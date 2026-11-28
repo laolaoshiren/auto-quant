@@ -204,7 +204,7 @@ import {
   signalHealthStateKey,
 } from './intel/signalHealthReport.js';
 import { SIGNAL_LIMITS } from './intel/signalHealth.js';
-import type { Ai500DimensionScores, RadarTier } from '../radar/ai500.js';
+import { AI500_DEFAULTS, type Ai500DimensionScores, type RadarTier } from '../radar/ai500.js';
 import { managedAttributionStore } from '../radar/attribution.js';
 import { RadarDeltaTracker } from '../radar/deltaTracker.js';
 import { formatVolumeProfileLine } from '../radar/volumeProfile.js';
@@ -5355,6 +5355,20 @@ export class AutoTrader {
        */
       roundTripFeeRate: memory.performance.roundTripFeeRate,
       minRiskBudgetRatio: this.deps.trader.mode === 'ai_managed' ? 0.35 : 0.5,
+      managedGuard:
+        this.deps.trader.mode === 'ai_managed'
+          ? {
+              radarBySymbol: this.lastManagedRadarBySymbol,
+              strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
+              pendingExposures: pendingRows.map((p) => ({
+                symbol: p.symbol,
+                side: p.side === 'long' ? ('long' as const) : ('short' as const),
+                entryPrice: p.entry_price,
+                stopLoss: p.stop_loss,
+                quantity: p.quantity,
+              })),
+            }
+          : undefined,
       /*
        * ⚠️ **交易所实际允许的杠杆上限** —— 与配置里那个取小。
        *

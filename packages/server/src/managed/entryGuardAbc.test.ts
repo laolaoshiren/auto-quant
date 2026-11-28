@@ -1,0 +1,540 @@
+/**
+ * 智能托管 2.0 夜间连亏复盘优化（方案 A + B + C）单元测试：
+ *   - A1：观察/弱势档（< strongThreshold）硬护栏禁止市价追单与穿价立即成交限价；强关注档（≥ strongThreshold）放行
+ *   - A2：观察档真正 Maker 限价单放行，但杠杆封顶（主流 ≤ 10x / 山寨 ≤ 8x）、风险减半（≤ 1.0%），且与 AQ_ENFORCE_RISK_BUDGET 兼容；小资金无法满足最小名义时明确拒单
+ *   - B ：同方向相关性总风险上限（≤ 3.0% 权益）+ 同向主流关联山寨风险减半 + 同批次多笔连开滚动扣减 + 保本仓豁免 + 反向不互相干扰 + cancel_pending 释放额度
+ *   - C ：Prompt 渲染急拉过伸山寨警示（≥ 2.2×ATR 禁盲挂静态回踩限价接飞刀）+ 同向相关性风险实时占用行 + A/B/C 硬规则文案
+ */
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  unboundedAiManagedConfig,
+  type Decision,
+  type Kline,
+  type MarketSnapshot,
+  type PositionView,
+} from '@aq/shared';
+
+import { scoreAi500Symbol } from '../radar/ai500.js';
+import { computeRadarDelta } from '../radar/deltaTracker.js';
+import { computeVolumeProfile } from '../radar/volumeProfile.js';
+import {
+  computeDirectionalRiskSummary,
+  RiskEngine,
+  type RiskEnvironment,
+} from '../risk/engine.js';
+import { buildManagedPrompts, type ManagedSymbolDossier } from './prompt.js';
+
+function makeSnapshot(symbol: string, price: number): MarketSnapshot {
+  return {
+    symbol,
+    sources: ['ai500_radar'],
+    price,
+    quoteVolume24h: 300_000_000,
+    priceChangePercent24h: -2.0,
+    high24h: price * 1.03,
+    low24h: price * 0.97,
+    primary: {
+      timeframe: '15m',
+      klines: [],
+      closes: [price],
+      volumes: [1000],
+      ema: { ema20: [price] },
+      rsi: { rsi7: [50] },
+      atr: { atr14: [price * 0.01] },
+      macd: null,
+    },
+    isMajor: symbol === 'BTCUSDT' || symbol === 'ETHUSDT',
+    timeframes: [],
+    derivatives: {
+      openInterest: 0,
+      openInterestUsd: 0,
+      openInterestAvg: 0,
+      openInterestChangePercent: {},
+      fundingRate: 0,
+      nextFundingTime: null,
+      markPrice: price,
+      indexPrice: price,
+    },
+    quant: null,
+  };
+}
+
+function makeDecision(overrides: Partial<Decision>): Decision {
+  return {
+    symbol: 'NEARUSDT',
+    action: 'open_short',
+    entryType: 'market',
+    limitPrice: null,
+    leverage: 15,
+    positionSizeUsd: 100,
+    stopLoss: 2.95,
+    takeProfit: 2.8,
+    riskUsd: 0,
+    reducePercent: null,
+    reduceQuantity: null,
+    confidence: 80,
+    reasoning: 'test entry',
+    setupScore: null,
+    setupScoreBasis: '',
+    adjustments: [],
+    ...overrides,
+  };
+}
+
+function makeBaseEnv(overrides: Partial<RiskEnvironment> = {}): RiskEnvironment {
+  const baseCfg = unboundedAiManagedConfig('aggressive');
+  const cfg = {
+    ...baseCfg,
+    throttle: { ...baseCfg.throttle, maxEntriesPerCycle: 5, maxEntriesPerHour: 10 },
+  };
+  const snapshots = new Map<string, MarketSnapshot>([
+    ['BTCUSDT', makeSnapshot('BTCUSDT', 59000)],
+    ['ZECUSDT', makeSnapshot('ZECUSDT', 715)],
+    ['NEARUSDT', makeSnapshot('NEARUSDT', 2.92)],
+    ['SSVUSDT', makeSnapshot('SSVUSDT', 2.8)],
+    ['SOLUSDT', makeSnapshot('SOLUSDT', 150)],
+  ]);
+  return {
+    config: cfg,
+    account: {
+      equity: 100,
+      availableBalance: 90,
+      marginUsed: 10,
+      positionCount: 0,
+    },
+    positions: new Map(),
+    pendingSymbols: new Set(),
+    snapshots,
+    minNotionalOf: (sym) => (sym === 'BTCUSDT' ? 100 : 5),
+    quantityFor: (_sym, notionalUsd, price) => {
+      if (!(price > 0) || !(notionalUsd > 0)) return 0;
+      return Math.floor((notionalUsd / price) * 1000) / 1000;
+    },
+    quantityUpFor: (_sym, qty) => Math.round((qty + 0.001) * 1000) / 1000,
+    entriesThisCycle: 0,
+    entriesLastHour: 0,
+    roundTripFeeRate: 0.001,
+    minRiskBudgetRatio: 0.35,
+    ...overrides,
+  };
+}
+
+test('★ 方案 A1：观察档(<75)硬护栏拒绝市价追单与穿价立即成交限价；强关注(≥75)正常放行', () => {
+  const engine = new RiskEngine();
+  const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
+    ['BTCUSDT', { score: 69, tier: 'watch' }],
+    ['NEARUSDT', { score: 71, tier: 'watch' }],
+    ['SOLUSDT', { score: 80, tier: 'strong' }],
+  ]);
+  const env = makeBaseEnv({
+    managedGuard: { radarBySymbol, strongThreshold: 75 },
+  });
+
+  // 1. 复现 #966 BTC (69分) 市价追空 → 必须拒绝
+  const btcMarket = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 20,
+        positionSizeUsd: 180,
+        stopLoss: 59355,
+        takeProfit: 58150,
+      }),
+    ],
+    env,
+  );
+  assert.equal(btcMarket.approved.length, 0);
+  assert.equal(btcMarket.rejected.length, 1);
+  assert.match(btcMarket.rejected[0]!.reason, /观察档禁市价追单/);
+
+  // 2. 复现 #968 NEAR (71分) 穿价立即成交限价空单 (limit 2.91 <= mark 2.92) → 必须拒绝
+  const nearCrossLimit = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_short',
+        entryType: 'limit',
+        limitPrice: 2.91,
+        leverage: 15,
+        positionSizeUsd: 60,
+        stopLoss: 2.96,
+        takeProfit: 2.75,
+      }),
+    ],
+    env,
+  );
+  assert.equal(nearCrossLimit.approved.length, 0);
+  assert.equal(nearCrossLimit.rejected.length, 1);
+  assert.match(nearCrossLimit.rejected[0]!.reason, /观察档禁穿价立即成交限价/);
+
+  // 3. 强关注 SOL (80分) 市价追突破 → 正常放行
+  const solStrong = engine.review(
+    [
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 147,
+        takeProfit: 160,
+      }),
+    ],
+    env,
+  );
+  assert.equal(solStrong.approved.length, 1);
+  assert.equal(solStrong.rejected.length, 0);
+});
+
+test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 风险减半（≤1%），兼容 AQ_ENFORCE_RISK_BUDGET 且拦住小资金超标大币', () => {
+  const prevBudget = process.env.AQ_ENFORCE_RISK_BUDGET;
+  process.env.AQ_ENFORCE_RISK_BUDGET = 'true';
+  try {
+    const engine = new RiskEngine();
+    const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
+      ['NEARUSDT', { score: 71, tier: 'watch' }],
+      ['BTCUSDT', { score: 69, tier: 'watch' }],
+    ]);
+
+    // 1. NEAR 观察档挂反抽 Maker 限价空单（limit 2.94 > mark 2.92，SL 2.999 ≈ 2% 止损）
+    // 权益 $100，观察档半风险上限 1.0% = $1.00 → 名义应被压至 ~$50，杠杆压至 8x，且不被 §9b 误杀
+    const nearMaker = engine.review(
+      [
+        makeDecision({
+          symbol: 'NEARUSDT',
+          action: 'open_short',
+          entryType: 'limit',
+          limitPrice: 2.94,
+          leverage: 15,
+          positionSizeUsd: 120,
+          stopLoss: 2.9988, // 2.0% stop distance
+          takeProfit: 2.75,
+        }),
+      ],
+      makeBaseEnv({
+        account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
+        managedGuard: { radarBySymbol, strongThreshold: 75 },
+      }),
+    );
+    assert.equal(nearMaker.rejected.length, 0, `不应误拒: ${nearMaker.rejected[0]?.reason}`);
+    assert.equal(nearMaker.approved.length, 1);
+    const approved = nearMaker.approved[0]!;
+    assert.equal(approved.leverage, 8, '山寨观察档杠杆必须封顶 8x');
+    assert.ok((approved.riskUsd ?? 0) <= 1.001, `观察档风险应 ≤ $1.00，实际 ${approved.riskUsd}`);
+    assert.ok(approved.adjustments.some((a) => a.includes('观察档')));
+
+    // 2. 小资金（$47）对观察档 BTC（最小名义 $100、0.6% SL → 最小风险 $0.60 > 1%=$0.47）挂 Maker 限价 → 明确拒绝
+    const smallAcctBtc = engine.review(
+      [
+        makeDecision({
+          symbol: 'BTCUSDT',
+          action: 'open_short',
+          entryType: 'limit',
+          limitPrice: 59100,
+          leverage: 20,
+          positionSizeUsd: 120,
+          stopLoss: 59454.6, // 0.6% stop distance
+          takeProfit: 58000,
+        }),
+      ],
+      makeBaseEnv({
+        account: { equity: 47, availableBalance: 47, marginUsed: 0, positionCount: 0 },
+        managedGuard: { radarBySymbol, strongThreshold: 75 },
+      }),
+    );
+    assert.equal(smallAcctBtc.approved.length, 0);
+    assert.equal(smallAcctBtc.rejected.length, 1);
+    assert.match(smallAcctBtc.rejected[0]!.reason, /观察档/);
+  } finally {
+    if (prevBudget === undefined) delete process.env.AQ_ENFORCE_RISK_BUDGET;
+    else process.env.AQ_ENFORCE_RISK_BUDGET = prevBudget;
+  }
+});
+
+test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性总风险严格 ≤3% 且同向山寨风险自动减半', () => {
+  const engine = new RiskEngine();
+  const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
+    ['BTCUSDT', { score: 80, tier: 'strong' }],
+    ['ZECUSDT', { score: 79, tier: 'strong' }],
+    ['NEARUSDT', { score: 78, tier: 'strong' }],
+    ['SOLUSDT', { score: 82, tier: 'strong' }],
+  ]);
+
+  // 1) 同批先开 BTC 空（$177 × 1% = $1.77 = 1.77%），再开 ZEC 空（请求 2.0%，剩余总预算 1.23%，但因已有同向主流空单被减半压至 ≤ 1.0%）
+  const halfBatch = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 15,
+        positionSizeUsd: 177,
+        stopLoss: 59590, // 1.0% SL → 0.003 * 590 = $1.77
+        takeProfit: 57500,
+      }),
+      makeDecision({
+        symbol: 'ZECUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 729.3, // 2.0% SL → requested $2.00, halved to ≤ $1.00 by major correlation
+        takeProfit: 680,
+      }),
+    ],
+    makeBaseEnv({
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
+      managedGuard: { radarBySymbol, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(halfBatch.approved.length, 2);
+  const zecHalfRisk = halfBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
+  assert.ok(zecHalfRisk <= 1.01, `已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecHalfRisk.toFixed(2)}U`);
+
+  // 2) 同向总风险满额（BTC $236 × 1% = 2.36% + ZEC 吃掉剩余 0.64% → 3.0% 满额），第 3 笔同向 NEAR 必须被拒，反向 SOL 正常放行
+  const batch = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 15,
+        positionSizeUsd: 236,
+        stopLoss: 59590, // 1.0% SL → 0.004 * 590 = $2.36 (2.36%)
+        takeProfit: 57500,
+      }),
+      makeDecision({
+        symbol: 'ZECUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 729.3, // 2.0% SL → clamped to remaining $0.64 (0.64%)
+        takeProfit: 680,
+      }),
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 75,
+        stopLoss: 2.9784, // 2.0% SL → remaining directional budget ~0 → must reject!
+        takeProfit: 2.75,
+      }),
+      // 反向多单 SOLUSDT 不占空头额度，应正常放行
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 147, // 2.0% SL → $2.00 long risk
+        takeProfit: 158,
+      }),
+    ],
+    makeBaseEnv({
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
+      managedGuard: { radarBySymbol, strongThreshold: 75 },
+    }),
+  );
+
+  const approvedSyms = batch.approved.map((d) => d.symbol);
+  assert.deepEqual(approvedSyms, ['BTCUSDT', 'ZECUSDT', 'SOLUSDT']);
+  assert.equal(batch.rejected.length, 1);
+  assert.equal(batch.rejected[0]!.decision.symbol, 'NEARUSDT');
+  assert.match(batch.rejected[0]!.reason, /同向相关性/);
+
+  const btcRisk = batch.approved.find((d) => d.symbol === 'BTCUSDT')!.riskUsd ?? 0;
+  const zecRisk = batch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
+  assert.ok(btcRisk + zecRisk <= 3.01, `同向空头总风险应 ≤ 3.0U，实际 ${(btcRisk + zecRisk).toFixed(2)}U`);
+  assert.ok(zecRisk <= 0.65, `剩余同向额度 0.64U 时，ZEC 空单风险应被压至 ≤ 0.64U，实际 ${zecRisk.toFixed(2)}U`);
+});
+
+test('★ 方案 B：保本仓不占同向相关性风险，cancel_pending 同批释放挂单风险额度', () => {
+  const engine = new RiskEngine();
+  const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
+    ['BTCUSDT', { score: 80, tier: 'strong' }],
+    ['SOLUSDT', { score: 81, tier: 'strong' }],
+  ]);
+
+  // 1. 已有 BTC 空单但止损已移至保本盈利侧（entry 60000, SL 59800）→ 剩余风险 = 0
+  const breakevenPos: PositionView = {
+    id: 1,
+    traderId: 21,
+    symbol: 'BTCUSDT',
+    side: 'short',
+    quantity: 0.005,
+    entryPrice: 60000,
+    markPrice: 59000,
+    liquidationPrice: 65000,
+    leverage: 10,
+    notional: 295,
+    marginUsed: 30,
+    unrealizedPnl: 5,
+    unrealizedPnlPercent: 16.6,
+    stopLoss: 59800,
+    takeProfit: 57000,
+    peakPnlPercent: 18,
+    openedAt: new Date().toISOString(),
+    openReasoning: 'test',
+  };
+  const summary = computeDirectionalRiskSummary([breakevenPos], [], 100, 2.5);
+  assert.equal(summary.shortRiskUsd, 0, '保本/盈利侧止损仓位剩余下行风险必须为 0');
+  assert.equal(summary.hasShortMajor, true);
+
+  // 2. 同批 cancel_pending 撤掉一张占 3% 风险的旧挂单后，新开同向 SOL 空单应顺利释放并通过
+  const verdict = engine.review(
+    [
+      makeDecision({
+        symbol: 'ZECUSDT',
+        action: 'cancel_pending',
+        entryType: 'market',
+        positionSizeUsd: 0,
+        stopLoss: null,
+        takeProfit: null,
+      }),
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 153, // 2% SL = $2.00
+        takeProfit: 142,
+      }),
+    ],
+    makeBaseEnv({
+      account: { equity: 100, availableBalance: 85, marginUsed: 15, positionCount: 1 },
+      pendingSymbols: new Set(['ZECUSDT']),
+      pendingMarginBySymbol: new Map([['ZECUSDT', 15]]),
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        pendingExposures: [
+          { symbol: 'ZECUSDT', side: 'short', entryPrice: 715, stopLoss: 730, quantity: 0.2 }, // $3.00 = 3.0% risk
+        ],
+      },
+    }),
+  );
+  assert.equal(verdict.rejected.length, 0, `撤单释放后不应被拒: ${verdict.rejected[0]?.reason}`);
+  assert.deepEqual(
+    verdict.approved.map((d) => `${d.action}:${d.symbol}`),
+    ['cancel_pending:ZECUSDT', 'open_short:SOLUSDT'],
+  );
+});
+
+test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关性实时占用与山寨急拉过伸警示', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const base = Date.UTC(2026, 10, 29, 0, 0, 0);
+  // 构造一个急拉远离 EMA20 的山寨币（末尾突然拉升）
+  const k15: Kline[] = [];
+  let p = 2.5;
+  for (let i = 0; i < 96; i += 1) {
+    const step = i >= 92 ? 0.032 : 0.0005;
+    const o = p;
+    const c = o * (1 + step);
+    k15.push({
+      openTime: base + i * 15 * 60_000,
+      closeTime: base + (i + 1) * 15 * 60_000 - 1,
+      open: o,
+      high: c * 1.003,
+      low: o * 0.998,
+      close: c,
+      volume: 100_000,
+      quoteVolume: 300_000,
+      trades: 100,
+      takerBuyBase: 60_000,
+      takerBuyQuote: 180_000,
+    });
+    p = c;
+  }
+  const radar = scoreAi500Symbol({
+    symbol: 'SSVUSDT',
+    price: p,
+    quoteVolume24h: 80_000_000,
+    changePercent24h: 12,
+    fundingRate: 0.0001,
+    klines15m: k15,
+    klines4h: k15.slice(-40),
+    openInterestUsd: 20_000_000,
+    oiChange1hPct: 1,
+    oiChange4hPct: 2,
+  });
+  // 强制构造一个 watch 档且 distEma20Atr >= 2.4 的档案以稳定断言
+  const watchOverextendedDossier: ManagedSymbolDossier = {
+    symbol: 'SSVUSDT',
+    isHeld: false,
+    radar: {
+      ...radar,
+      score: 71,
+      tier: 'watch',
+      metrics: { ...radar.metrics, distEma20Atr: 2.4 },
+    },
+    volumeProfile: computeVolumeProfile(k15, p),
+    delta: computeRadarDelta(null, {
+      symbol: 'SSVUSDT',
+      timestampMs: base,
+      score: 71,
+      bias: 'long',
+      price: p,
+      openInterestUsd: 20_000_000,
+      takerBuyRatio1h: 0.58,
+      pocOffsetPct: 0,
+    }),
+    klines: { '4h': k15.slice(-20), '15m': k15.slice(-20), '1m': k15.slice(-20) },
+    minNotionalUsd: 5,
+    maxLeverage: 15,
+  };
+
+  const ethShort: PositionView = {
+    id: 2,
+    traderId: 21,
+    symbol: 'ETHUSDT',
+    side: 'short',
+    quantity: 0.072,
+    entryPrice: 1645.5,
+    markPrice: 1646.5,
+    liquidationPrice: 1750,
+    leverage: 15,
+    notional: 118.5,
+    marginUsed: 7.9,
+    unrealizedPnl: -0.07,
+    unrealizedPnlPercent: -0.9,
+    stopLoss: 1652.5,
+    takeProfit: 1628,
+    peakPnlPercent: 4.3,
+    openedAt: new Date().toISOString(),
+    openReasoning: 'short',
+  };
+
+  const bundle = buildManagedPrompts({
+    traderName: '印钞机',
+    cycleNumber: 395,
+    now: new Date('2026-11-29T00:00:00Z'),
+    config: cfg,
+    account: { equity: 47.2, availableBalance: 39.3, unrealizedPnl: -0.07, marginUsed: 7.9, positionCount: 1 },
+    positions: [{ position: ethShort, snapshot: makeSnapshot('ETHUSDT', 1646.5), holdingMinutes: 45 }],
+    pendingEntries: [],
+    dossiers: [watchOverextendedDossier],
+    radarLeaderboard: [watchOverextendedDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 59200',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+
+  // System prompt 必须包含 A / B / C 三条硬规则
+  assert.match(bundle.systemPrompt, /观察档（< 75 分）防追单与半风险护栏/);
+  assert.match(bundle.systemPrompt, /同方向相关性总风险上限/);
+  assert.match(bundle.systemPrompt, /急拉山寨禁盲挂接飞刀/);
+
+  // Volatile prompt 必须展示实时同向相关性风险占用（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）且标出含主流
+  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/3\.0% · 空头 1\.07%\/3\.0%\(含主流·新同向山寨半风险\)/);
+
+  // 标的档案必须同时渲染观察档标签与急拉过伸警示
+  assert.match(bundle.volatilePrompt, /\[观察档<75: 禁市价追单\/仅结构位Maker限价\/半风险≤1\.0%\]/);
+  assert.match(bundle.volatilePrompt, /\[急拉过伸 2\.4×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认\]/);
+});

@@ -18,6 +18,7 @@ import {
   closeReasonLabel,
   fmtBeijingTime,
   inferManagedRiskProfile,
+  isMajorSymbol,
   MANAGED_RISK_PROFILES,
   type Kline,
   type StrategyConfig,
@@ -35,6 +36,10 @@ import {
   formatVolumeProfileLine,
   type VolumeProfileResult,
 } from '../radar/volumeProfile.js';
+import {
+  computeDirectionalRiskSummary,
+  MANAGED_GUARD_DEFAULTS,
+} from '../risk/engine.js';
 import type {
   PromptAccountInfo,
   PromptMemory,
@@ -204,6 +209,8 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
   const riskProfile = MANAGED_RISK_PROFILES[inferManagedRiskProfile(ctx.config)];
   const strongThr = ctx.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThr = ctx.calibration?.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
+  const watchRiskCapPct = Math.min(rc.riskPerTradePercent * 0.5, MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent);
+  const maxDirRiskPct = MANAGED_GUARD_DEFAULTS.maxDirectionalRiskPercent;
   const trailFloorPct = Math.max(2.5, rc.trailingStopPercent > 0 ? rc.trailingStopPercent : 2.5);
   const breakevenEnabled = rc.breakevenTriggerPercent > 0;
 
@@ -214,9 +221,10 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     '1. **高观望纪律（宁缺毋滥）**：没有明确优势时，本轮输出空决策或 `wait` 是最优秀的决策；绝不因为空仓而强行找单开仓。',
     '2. **AI500 多因子准入与入场方式（市价 vs 限价）**：',
     `   - 评分 ≥ ${strongThr}（强关注）且结构位置合理、量能/Taker/OI 确认、有清晰失效位 → 优先评估入场；`,
-    `   - 评分 ${watchThr}–${strongThr - 1}（观察）→ 仅当筹码位置极佳（回踩 POC/支撑阻力墙）且盈亏比 ≥ 3:1 时轻仓试仓，否则观望；`,
+    `   - 评分 ${watchThr}–${strongThr - 1}（观察）→ **硬护栏禁止 \`market\` 市价追单（含穿价立即成交限价）**，仅当筹码位置极佳（回踩 POC/支撑阻力墙挂 Maker \`limit\`）且盈亏比 ≥ 3:1 时轻仓试仓（单笔风险上限自动减半至 ≤ ${watchRiskCapPct.toFixed(1)}% 净值，杠杆封顶主流 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor}x / 山寨 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt}x），否则直接观望；`,
     `   - 评分 < ${watchThr} → 原则不新开仓（持仓管理除外）；`,
-    `   - **市价 vs 限价清晰分界**：刚放量突破/破位确认且距 15m EMA20 ≤ 1.8×ATR（无追单风险）时，**可直接用 \`market\` 市价切入**（或贴现价 0.2%–0.5% 限价）；对评分 ≥ ${strongThr}（强关注）或带 \`早期放量起爆\` 标签的突破机会，若担心满仓追高又怕踏空主浪，**允许先用 50% 计划仓位（不低于最小名义）\`market\` 市价上底仓，留 50% 等回踩或 +1R 确认后滚仓加码**，绝不因死挂 -3%~-5% 远价限价而全程踏空；只有偏离 15m EMA20 > 2.0×ATR、顶着强阻力墙或带有「追单风险」「长影线插针」警示时，才用 \`limit\` 回踩限价并填写合理的 \`wait_minutes\`（通常 20–45 分钟）；`,
+    `   - **市价 vs 限价清晰分界**：**仅对评分 ≥ ${strongThr}（强关注）**且刚放量突破/破位确认、距 15m EMA20 ≤ 1.8×ATR（无追单风险）的标的，**可直接用 \`market\` 市价切入**（或贴现价 0.2%–0.5% 限价）；若担心满仓追高又怕踏空主浪，**允许先用 50% 计划仓位（不低于最小名义）\`market\` 市价上底仓，留 50% 等回踩或 +1R 确认后滚仓加码**，绝不因死挂 -3%~-5% 远价限价而全程踏空；观察档（< ${strongThr}）或顶着强阻力墙/带「长影线插针」警示时，只用关键结构位 Maker \`limit\` 限价并填写合理的 \`wait_minutes\`（通常 20–45 分钟）；`,
+    '   - **急拉山寨禁盲挂接飞刀**：山寨币偏离 15m EMA20 ≥ 2.2×ATR（或带「追单风险」「急拉过伸」警示，尤其趋势分偏弱时），**严禁盲挂静态回踩限价单去接下跌/反抽飞刀**；须等价格自然回踩后在 15m 收出缩量止跌或二次放量同向确认 K 线再评估入场，否则直接 `wait`/`skip` 放弃；',
     '   - **挂单改价 / 撤单（严禁原地重挂远单）**：已有未成交限价挂单若行情已向顺势方向拉离 > 2.5% 且结构仍强，**可在同一轮 `finalize` 中直接同时提交 `cancel_pending` + `market`/近价底仓切入**，或直接撤单观望；**严禁撤掉远价限价单后在原远价位原地重挂**；',
     '   - **小资金物理可交易预检**：标的档案若标有 `[当前资金物理不可开]`（1.5×ATR 止损下连最小名义的风险都 > 2.5%），直接 `skip` 勿浪费算力；若标有 `[小仓容错可开]`（≥78 分强突破且贴最小名义风险 ≤ 2.5%），可按最小名义轻仓把握早期主升/主跌浪；',
     `3. **多空双向顺势、突破 TP 锚定 & 反抽止损缓冲**：遵循 4h 大趋势与 15m 结构共振，利用 1m 精确找入场与止损位；止损放在真实结构失效位之外（避开整数位与清算扫荡区）。**突破趋势 TP 锚定**：当标的处于多周期强共振突破口（评分 ≥ ${strongThr} 或带 \`早期放量起爆\` / \`三周期共振\` 标签）时，**严禁拿“正在突破的最近 15m 前高/前低”当止盈天花板来算 RR**（那会把所有真突破全杀掉），止盈目标应锚定 **4h/日线级前高前低、上方/下方清算磁吸区或 2.0R–3.0R 趋势延伸位**。**限价反抽入场（limit）易遇惯性插针，止损必须留足 \`1.8–2.0×ATR15m\` 缓冲**（放在反抽高/低点簇外侧，避免贴着 \`1.5×ATR\` 下限被 15 分钟噪音扫出）。`,
@@ -234,6 +242,8 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     `## 二、不可绕过的物理安全硬底线（当前风险护栏：${riskProfile.label}档）`,
     `- 最大同时持仓：${rc.maxPositions} 笔 · 保证金占用上限：${rc.maxMarginUsage}%`,
     `- 护栏杠杆上限：BTC/ETH ≤ ${rc.btcEthMaxLeverage}x，山寨 ≤ ${rc.altcoinMaxLeverage}x（单币实际再与交易所账户上限取小）`,
+    `- **观察档（< ${strongThr} 分）防追单与半风险护栏**：评分 < ${strongThr} 的标的严禁市价追单（含穿价立即成交限价），仅允许挂结构位 Maker 限价，单笔风险自动压至 ≤ ${watchRiskCapPct.toFixed(1)}% 净值、杠杆封顶主流 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor}x / 山寨 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt}x`,
+    `- **同方向相关性总风险上限**：同一方向（多或空）所有持仓与挂单的合计初始止损风险严格 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损已移至保本位及盈利侧的仓位不计入剩余风险）；已有 BTC/ETH 同向敞口时，新增同向山寨单笔风险上限自动减半，杜绝一根大盘 K 线触发多单连环爆仓`,
     `- 每笔开仓**必须**同时给出合法 stop_loss（且距入场至少覆盖 3× 往返手续费）；建议同时给出 take_profit（期望盈亏比 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1）`,
     breakevenEnabled
       ? `- **30 秒保本与自适应追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+1.0R 且价格走幅 ≥ 1.5%** 后自动把止损移至含 1.2× 费率缓冲（+0.12%）的保本位；浮盈达 **+1.5R** 后自动启动 **max(2.0×ATR15m, ${trailFloorPct.toFixed(1)}%)** 宽幅追踪。调保护位（\`adjust_protection\`）只允许更紧、禁止向亏损侧回退。`
@@ -412,6 +422,25 @@ function renderDossierBlock(
     }
   }
 
+  let entryGuardNote = '';
+  if (!d.isHeld) {
+    const notes: string[] = [];
+    if (r.score < strongThr) {
+      const watchCap = sizingCtx
+        ? Math.min(sizingCtx.riskPerTradePercent * 0.5, MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent)
+        : MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent;
+      notes.push(`[观察档<${strongThr}: 禁市价追单/仅结构位Maker限价/半风险≤${watchCap.toFixed(1)}%]`);
+    }
+    if (!isMajorSymbol(d.symbol) && (m.distEma20Atr >= 2.2 || r.tags.some((t) => t.includes('追单风险')))) {
+      notes.push(
+        `[急拉过伸 ${m.distEma20Atr}×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认]`,
+      );
+    }
+    if (notes.length > 0) {
+      entryGuardNote = ` · ${notes.join(' · ')}`;
+    }
+  }
+
   const rsLabel =
     m.rsAlpha1hPct !== undefined && m.rsAlpha1hPct !== null
       ? `RS(vs BTC 1h/4h) ${fmtSignedPct(m.rsAlpha1hPct, 1)} / ${fmtSignedPct(m.rsAlpha4hPct, 1)}`
@@ -424,7 +453,7 @@ function renderDossierBlock(
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
     `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}`,
     `- 动能变化：${formatRadarDeltaLine(d.delta)}`,
-    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage ? ` · 合约约束(最小额 ${fmtUsd(d.minNotionalUsd ?? 5)}, 最大杠杆 ${d.maxLeverage ?? 10}x)` : ''}${tradabilityNote}`,
+    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage ? ` · 合约约束(最小额 ${fmtUsd(d.minNotionalUsd ?? 5)}, 最大杠杆 ${d.maxLeverage ?? 10}x)` : ''}${tradabilityNote}${entryGuardNote}`,
   ];
 
   const klineBlocks: string[] = [];
@@ -457,9 +486,24 @@ function renderVolatileSection(
   const idleText =
     ctx.idleCycles !== undefined && ctx.idleCycles >= 3 ? ` · 已连续观望 ${ctx.idleCycles} 轮` : '';
 
+  const dirRisk = computeDirectionalRiskSummary(
+    ctx.positions.map((item) => item.position),
+    ctx.pendingEntries.map((pe) => ({
+      symbol: pe.symbol,
+      side: pe.side,
+      entryPrice: pe.limitPrice,
+      stopLoss: pe.stopLoss,
+      quantity: pe.quantity,
+    })),
+    acc.equity,
+    ctx.config.riskControl.fallbackStopLossPercent,
+  );
+  const maxDirPct = MANAGED_GUARD_DEFAULTS.maxDirectionalRiskPercent;
+
   const parts: string[] = [
     `# 轮次与账户快照（第 #${ctx.cycleNumber} 轮 · ${fmtBeijingTime(ctx.now, 'minute')} UTC+8 · 周期 ${ctx.cycleIntervalMinutes}m）`,
     `- 权益 ${fmtUsd(acc.equity)} · 可用 ${fmtUsd(acc.availableBalance)} · 已用保证金 ${fmtUsd(acc.marginUsed)} (${marginPct.toFixed(1)}%) · 浮盈 ${acc.unrealizedPnl >= 0 ? '+' : ''}${acc.unrealizedPnl.toFixed(2)}U · 持仓/挂单 ${acc.positionCount}/${ctx.config.riskControl.maxPositions}${costText}${idleText}`,
+    `- 同向相关性风险占用：多头 ${dirRisk.longRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasLongMajor ? '(含主流·新同向山寨半风险)' : ''} · 空头 ${dirRisk.shortRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasShortMajor ? '(含主流·新同向山寨半风险)' : ''}`,
   ];
 
   if (ctx.btcBenchmarkLine) {
