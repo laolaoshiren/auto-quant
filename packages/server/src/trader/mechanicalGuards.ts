@@ -5,13 +5,27 @@
  * - 持仓论点硬检查守卫（`applyThesisHardGuardForTrader`）
  * - 保本 / 移动止损守卫（`applyBreakevenGuardForTrader`、`isStopTighter`）
  */
-import type { CloseReason, Decision, PositionView, StrategyConfig, Trader } from '@aq/shared';
+import {
+  StrategyConfigSchema,
+  type CloseReason,
+  type Decision,
+  type PositionView,
+  type StrategyConfig,
+  type Trader,
+} from '@aq/shared';
 
 import type { ExchangePosition } from '../binance/broker.js';
 import { evaluateThesisHardCheck, managedThesisStore } from '../managed/thesis.js';
-import { shouldMoveStopToBreakeven } from '../risk/breakeven.js';
+import {
+  resolveManagedBreakevenParams,
+  shouldMoveStopToBreakeven,
+} from '../risk/breakeven.js';
 import { shouldCloseForDrawdown } from '../risk/engine.js';
-import { orders as orderStore, positions as positionStore } from '../store/repositories.js';
+import {
+  orders as orderStore,
+  positions as positionStore,
+  traders as traderStore,
+} from '../store/repositories.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
 
@@ -227,12 +241,39 @@ export function isStopTighter(
  * 顺序：**先撤旧、再挂新**（交易所不允许同一仓位并存两张条件单 `-4130`）；
  * 挂新失败时先尝试恢复安全侧旧止损，若恢复也失败则立即市价紧急平仓（§2.6）。
  */
+/**
+ * 为 `ai_managed` 保本/追踪守卫读取生效的 `StrategyConfig`（优先用调用方传入的 `getEffectiveConfig`，
+ * 缺省时回落读取数据库中 `traders.agent_config_json`，保证无需改动上游调用点即可按三档风险配置驱动）。
+ */
+function resolveManagedGuardConfig(
+  traderId: number,
+  getEffectiveConfig?: () => StrategyConfig,
+): StrategyConfig | null {
+  if (getEffectiveConfig) {
+    try {
+      return getEffectiveConfig();
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    const raw = traderStore.get(traderId)?.agentConfigJson;
+    if (!raw) return null;
+    const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function applyBreakevenGuardForTrader(input: {
   traderId: number;
   mode?: Trader['mode'];
   threshold: number;
   getTrailPercent: () => number;
-  /** 智能托管 2.0：按标的返回最新 15m ATR%（用于 max(2.0×ATR15m, 2.5%) 自适应追踪）。 */
+  /** 可选：返回当前生效策略配置（`ai_managed` 按三档风格驱动保本 R 与追踪宽度）。 */
+  getEffectiveConfig?: () => StrategyConfig;
+  /** 智能托管 2.0：按标的返回最新 15m ATR%（用于按档位自适应宽追踪）。 */
   getAtr15mPct?: (symbol: string) => number | null;
   getEffectivePositions: () => Promise<ExchangePosition[]>;
   toPositionView: (local: PositionRow) => PositionView;
@@ -288,6 +329,12 @@ export async function applyBreakevenGuardForTrader(input: {
     const isManagedV2 = input.mode === 'ai_managed';
     const activeThesis = isManagedV2 ? managedThesisStore.getActive(traderId, local.symbol) : null;
     const configuredTrail = input.getTrailPercent();
+    const managedParams = isManagedV2
+      ? resolveManagedBreakevenParams(
+          resolveManagedGuardConfig(traderId, input.getEffectiveConfig),
+          configuredTrail,
+        )
+      : null;
     const verdict = shouldMoveStopToBreakeven({
       side: view.side,
       entryPrice: view.entryPrice,
@@ -295,16 +342,16 @@ export async function applyBreakevenGuardForTrader(input: {
       markPrice: view.markPrice,
       unrealizedPnlPercent: view.unrealizedPnlPercent,
       triggerPercent: threshold,
-      trailPercent: isManagedV2 ? Math.max(2.5, configuredTrail) : configuredTrail,
-      ...(isManagedV2
+      trailPercent: managedParams ? managedParams.trailFloorPct : configuredTrail,
+      ...(managedParams
         ? {
-            breakevenTriggerR: 1.0,
-            minBreakevenPriceMovePct: 1.5,
-            breakevenFeeBufferPct: 0.12,
-            trailTriggerR: 1.5,
+            breakevenTriggerR: managedParams.breakevenTriggerR,
+            minBreakevenPriceMovePct: managedParams.minBreakevenPriceMovePct,
+            breakevenFeeBufferPct: managedParams.breakevenFeeBufferPct,
+            trailTriggerR: managedParams.trailTriggerR,
             initialStopLoss: activeThesis?.initialStopLoss ?? local.stop_loss,
             atr15mPct: input.getAtr15mPct?.(local.symbol) ?? null,
-            trailAtrMultiplier: 2.0,
+            trailAtrMultiplier: managedParams.trailAtrMultiplier,
           }
         : {}),
     });

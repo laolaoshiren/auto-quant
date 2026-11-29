@@ -25,6 +25,50 @@
  * 恰好是只有后者、没有前者时会出的病。
  */
 
+import {
+  inferManagedRiskProfile,
+  MANAGED_RISK_PROFILES,
+  type ManagedRiskProfileId,
+  type StrategyConfig,
+} from '@aq/shared';
+
+export interface ManagedBreakevenParams {
+  profileId: ManagedRiskProfileId;
+  breakevenTriggerR: number;
+  minBreakevenPriceMovePct: number;
+  breakevenFeeBufferPct: number;
+  trailTriggerR: number;
+  trailAtrMultiplier: number;
+  trailFloorPct: number;
+}
+
+/**
+ * 智能托管 2.0：根据当前策略配置的风险档位解析保本与自适应宽追踪参数。
+ * - `conservative`（稳健）：+1.0R 保本 / +1.5R 启追 / max(2.0×ATR15m, 2.5%)
+ * - `balanced`（平衡）：+1.25R 保本 / +2.0R 启追 / max(2.2×ATR15m, 3.0%)
+ * - `aggressive`（进取）：+1.5R 保本 / +2.5R 启追 / max(2.5×ATR15m, 3.5%)
+ */
+export function resolveManagedBreakevenParams(
+  config?: StrategyConfig | null,
+  configuredTrailPercent = 0,
+): ManagedBreakevenParams {
+  const profileId = inferManagedRiskProfile(config);
+  const spec = MANAGED_RISK_PROFILES[profileId];
+  const safeConfigured =
+    Number.isFinite(configuredTrailPercent) && configuredTrailPercent > 0
+      ? configuredTrailPercent
+      : 0;
+  return {
+    profileId,
+    breakevenTriggerR: spec.breakevenTriggerR,
+    minBreakevenPriceMovePct: 1.5,
+    breakevenFeeBufferPct: 0.12,
+    trailTriggerR: spec.trailingStartR,
+    trailAtrMultiplier: spec.trailingAtrMultiple,
+    trailFloorPct: Math.max(spec.trailingFloorPct, safeConfigured),
+  };
+}
+
 export interface BreakevenInput {
   side: 'long' | 'short';
   /** 开仓价。止损将移到这里。 */
@@ -89,6 +133,9 @@ export interface BreakevenInput {
   initialStopLoss?: number | null;
   atr15mPct?: number | null;
   trailAtrMultiplier?: number;
+  /** 可选：传入智能托管策略配置或档位，自动按 `MANAGED_RISK_PROFILES` 填充未显式指定的 R 倍数/追踪参数。 */
+  managedConfig?: StrategyConfig | null;
+  managedRiskProfile?: ManagedRiskProfileId;
 }
 
 export interface BreakevenVerdict {
@@ -133,10 +180,24 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
     return { move: false, newStop: null, reason: '该仓位没有止损，应由保护单路径处理，不由保本逻辑代劳。' };
   }
 
-  const useRAdaptive =
+  const profileSpec =
+    input.managedRiskProfile !== undefined
+      ? MANAGED_RISK_PROFILES[input.managedRiskProfile]
+      : input.managedConfig !== undefined && input.managedConfig !== null
+        ? MANAGED_RISK_PROFILES[inferManagedRiskProfile(input.managedConfig)]
+        : null;
+
+  const effectiveBreakevenTriggerR =
     input.breakevenTriggerR !== undefined &&
     Number.isFinite(input.breakevenTriggerR) &&
-    input.breakevenTriggerR > 0;
+    input.breakevenTriggerR > 0
+      ? input.breakevenTriggerR
+      : profileSpec?.breakevenTriggerR;
+
+  const useRAdaptive =
+    effectiveBreakevenTriggerR !== undefined &&
+    Number.isFinite(effectiveBreakevenTriggerR) &&
+    effectiveBreakevenTriggerR > 0;
 
   const priceMovePct =
     input.side === 'long'
@@ -161,7 +222,7 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
   const currentR = initialRiskDist > 0 ? favorableDist / initialRiskDist : null;
 
   if (useRAdaptive) {
-    const reqR = input.breakevenTriggerR!;
+    const reqR = effectiveBreakevenTriggerR!;
     const reqMovePct =
       input.minBreakevenPriceMovePct !== undefined &&
       Number.isFinite(input.minBreakevenPriceMovePct) &&
@@ -198,7 +259,9 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
     Number.isFinite(input.breakevenFeeBufferPct) &&
     input.breakevenFeeBufferPct >= 0
       ? input.breakevenFeeBufferPct
-      : 0;
+      : useRAdaptive && profileSpec !== null
+        ? 0.12
+        : 0;
   const breakeven =
     feeBufferPct > 0
       ? input.side === 'long'
@@ -212,19 +275,23 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
   /*
    * 追踪距离：
    * - 传统模式：沿用 `input.trailPercent`；
-   * - R 自适应模式：仅当 `currentR >= trailTriggerR`（默认 1.5R；无初始 R 时走幅 ≥2.5%）时启动，
-   *   追踪距离取 `max(trailPercent, atr15mPct * trailAtrMultiplier)`，防止 1.5% 固定追踪在 3% ATR 山寨中被噪音洗出。
+   * - R 自适应模式：仅当 `currentR >= trailTriggerR`（按档位 1.5R / 2.0R / 2.5R；无初始 R 时走幅 ≥2.5%）时启动，
+   *   追踪距离取 `max(trailFloor, atr15mPct * trailAtrMultiplier)`，防止窄追踪在山寨正常噪声中洗飞主升浪。
    */
-  const baseTrail =
+  const rawTrail =
     Number.isFinite(input.trailPercent) && input.trailPercent > 0 && input.trailPercent < 100
       ? input.trailPercent
       : 0;
+  const baseTrail =
+    useRAdaptive && profileSpec !== null
+      ? Math.max(rawTrail, profileSpec.trailingFloorPct)
+      : rawTrail;
   let trail = baseTrail;
   if (useRAdaptive) {
     const reqTrailR =
       input.trailTriggerR !== undefined && Number.isFinite(input.trailTriggerR) && input.trailTriggerR > 0
         ? input.trailTriggerR
-        : 1.5;
+        : (profileSpec?.trailingStartR ?? 1.5);
     const trailUnlocked = currentR !== null ? currentR >= reqTrailR : priceMovePct >= 2.5;
     if (!trailUnlocked) {
       trail = 0;
@@ -234,7 +301,7 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
         Number.isFinite(input.trailAtrMultiplier) &&
         input.trailAtrMultiplier > 0
           ? input.trailAtrMultiplier
-          : 2.0;
+          : (profileSpec?.trailingAtrMultiple ?? 2.0);
       const atrTrail =
         input.atr15mPct !== undefined &&
         input.atr15mPct !== null &&

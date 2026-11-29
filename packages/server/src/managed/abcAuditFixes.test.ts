@@ -29,7 +29,10 @@ import { AgentRuntime } from '../trader/agent/runtime.js';
 import { managedNotesStore } from './notes.js';
 import { buildManagedSystemPrompt } from './prompt.js';
 import { evaluateTraderManagedReadiness } from './readiness.js';
-import { managedThesisStore } from './thesis.js';
+import { buildDefaultThesisBounds, managedThesisStore } from './thesis.js';
+import { computePositionTactics, formatPositionTacticsLines } from './tactics.js';
+import type { Ai500Candidate } from '../radar/ai500.js';
+import type { PositionView } from '@aq/shared';
 
 initDb(':memory:');
 
@@ -358,12 +361,16 @@ test('★ B1：ai_managed R 倍数 + ATR 自适应保本与宽追踪，彻底防
   );
 });
 
-test('★ B2：RiskEngine §9b 在 minRiskBudgetRatio=0.35 下放行 48% 试仓底仓，默认 0.5 仍拒绝', () => {
+test('★ B2：RiskEngine §9b 固定策略下遵守 minRiskBudgetRatio；ai_managed（managedGuard 存在）跳过 §9b 防误杀窄止损主流单', () => {
   const prevFlag = process.env.AQ_ENFORCE_RISK_BUDGET;
   process.env.AQ_ENFORCE_RISK_BUDGET = 'true';
   try {
     const engine = new RiskEngine();
-    const config = unboundedAiManagedConfig('aggressive'); // riskPerTradePercent = 2.0 -> budget = $2.00 on $100
+    const baseCfg = unboundedAiManagedConfig('aggressive');
+    const config = {
+      ...baseCfg,
+      riskControl: { ...baseCfg.riskControl, riskPerTradePercent: 2.0 }, // 显式 2% 测试固定口径 0.5 vs 0.35
+    };
     const decision = {
       symbol: 'SSVUSDT',
       action: 'open_long' as const,
@@ -408,15 +415,156 @@ test('★ B2：RiskEngine §9b 在 minRiskBudgetRatio=0.35 下放行 48% 试仓�
     };
 
     const strictVerdict = engine.review([decision], baseEnv);
-    assert.equal(strictVerdict.approved.length, 0, '默认 0.5 下限应拒绝 48% 风险仓位');
+    assert.equal(strictVerdict.approved.length, 0, '无 managedGuard 时默认 0.5 下限应拒绝 48% 风险仓位');
 
-    const managedVerdict = engine.review([decision], {
+    const ratioVerdict = engine.review([decision], {
       ...baseEnv,
       minRiskBudgetRatio: 0.35,
     });
-    assert.equal(managedVerdict.approved.length, 1, 'ai_managed 0.35 下限应放行 48% 试仓底仓');
+    assert.equal(ratioVerdict.approved.length, 1, '0.35 下限应放行 48% 试仓底仓');
+
+    // 智能托管 2.0（传入 managedGuard）+ 进取档 5.5% 预算：即使窄止损风险仅占预算 15%，也跳过 §9b 避免误杀主流顺势单
+    const managedNarrowVerdict = engine.review(
+      [
+        {
+          ...decision,
+          positionSizeUsd: 24,
+          stopLoss: 2.45, // 2% SL → risk $0.48（仅占 $5.50 的 8.7%）
+        },
+      ],
+      {
+        ...baseEnv,
+        config: baseCfg, // riskPerTradePercent = 5.5%
+        managedGuard: {
+          radarBySymbol: new Map([['SSVUSDT', { score: 80, tier: 'strong' }]]),
+          strongThreshold: 75,
+        },
+      },
+    );
+    assert.equal(
+      managedNarrowVerdict.approved.length,
+      1,
+      `ai_managed 应跳过 §9b 硬拒，避免误杀窄止损单: ${managedNarrowVerdict.rejected[0]?.reason}`,
+    );
   } finally {
     if (prevFlag === undefined) delete process.env.AQ_ENFORCE_RISK_BUDGET;
     else process.env.AQ_ENFORCE_RISK_BUDGET = prevFlag;
   }
+});
+
+test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta / 解耦 isTailRunner 与加仓 / 进取 0.85R) & thesis(灾难 MAE / 36h·20h / updateOnAdd)', () => {
+  // 1) thesis 默认边界：主流 36h / 山寨 20h，MAE = max(slDistPct * 1.5, 8.0) 不抢跑止损
+  const t0 = Date.UTC(2026, 10, 29, 0, 0, 0);
+  const btcBounds = buildDefaultThesisBounds({ symbol: 'BTCUSDT', entryPrice: 60000, stopLoss: 58800, nowMs: t0 }); // 2% SL
+  assert.equal((Date.parse(btcBounds.timeStopAt) - t0) / 3600_000, 36, '主流默认时间止损应为 36h');
+  assert.equal(btcBounds.maxAdverseExcursionPct, 8.0, '2% SL 时默认 MAE 应为 8.0% 灾难兜底线而非 1.9% 抢跑');
+
+  const altBounds = buildDefaultThesisBounds({ symbol: 'SOLUSDT', entryPrice: 100, stopLoss: 94, nowMs: t0 }); // 6% SL
+  assert.equal((Date.parse(altBounds.timeStopAt) - t0) / 3600_000, 20, '山寨默认时间止损应为 20h');
+  assert.equal(altBounds.maxAdverseExcursionPct, 9.0, '6% SL 时默认 MAE 应为 6% * 1.5 = 9.0%');
+
+  // 2) thesis.updateOnAdd：风险侧新止损同步更新基准风险；保本侧新止损平移保留原 1R 避免分母塌缩
+  const { trader } = createManagedTrader('lifecycle-add');
+  managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    entryPrice: 100,
+    initialStopLoss: 96, // origRisk = 4
+    entryBasis: '突破',
+  });
+  managedThesisStore.updateOnAdd(trader.id, 'SOLUSDT', 102, 99);
+  let active = managedThesisStore.getActive(trader.id, 'SOLUSDT')!;
+  assert.equal(active.entryPrice, 102);
+  assert.equal(active.initialStopLoss, 99, '风险侧合并止损应同步更新 initialStopLoss');
+
+  // 再次零风险金字塔加仓并移损至保本盈利侧（104.2 > 均价 104）→ 应保留当前 1R=3 基准，平移至 101 避免 R 分母塌缩
+  managedThesisStore.updateOnAdd(trader.id, 'SOLUSDT', 104, 104.2);
+  active = managedThesisStore.getActive(trader.id, 'SOLUSDT')!;
+  assert.equal(active.entryPrice, 104);
+  assert.equal(active.initialStopLoss, 101, '保本侧止损应平移原 1R 风险单元，避免 |entry-sl| 塌缩至 0.2');
+
+  // 3) tactics：AI500 评分暴跌 -22（防追高扣分）但资金流健康 → isFading 必须为 false！
+  const smallPos: PositionView = {
+    id: 10,
+    traderId: trader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 0.16,
+    entryPrice: 100,
+    markPrice: 103.5, // +0.875R (SL=96 → 1R=4)
+    leverage: 10,
+    liquidationPrice: 91,
+    unrealizedPnl: 0.56,
+    unrealizedPnlPercent: 35,
+    peakPnlPercent: 35,
+    marginUsed: 1.6,
+    notional: 16.56, // < 2.2 * 12 = 26.4 → 尾仓区，但绝不能封杀加仓！
+    stopLoss: 96,
+    takeProfit: 112,
+    openedAt: new Date(t0).toISOString(),
+    openReasoning: 'breakout',
+  };
+  const healthyRadar = {
+    symbol: 'SOLUSDT',
+    score: 58, // 相对入场 80 暴跌 -22 分（防追高扣分），但方向仍为 long、OI 增长、Taker 强劲
+    tier: 'skip',
+    bias: 'long',
+    tags: [],
+    dimensions: { trend: 16, breakout: 10, oiFlow: 12, takerFlow: 10, funding: 5, alphaPosition: 5 },
+    metrics: {
+      price: 103.5,
+      quoteVolume24h: 300_000_000,
+      changePercent24h: 6,
+      openInterestUsd: 105_000_000,
+      oiChange1hPct: 2,
+      oiChange4hPct: 5,
+      fundingRate: 0.0001,
+      takerBuyRatio1h: 0.6,
+      atr15mPct: 1.2,
+      distEma20Atr: 2.3,
+      relativeStrength4hPct: 3,
+      volumeRatio15m: 1.5,
+    },
+  } as unknown as Ai500Candidate;
+  const thesisSnap = {
+    ...active,
+    entryPrice: 100,
+    initialStopLoss: 96,
+    entryRadarScore: 80,
+    entryOiUsd: 100_000_000,
+    entryTakerBuyRatio: 0.58,
+  };
+
+  const aggTactics = computePositionTactics({
+    position: smallPos,
+    thesis: thesisSnap,
+    radar: healthyRadar,
+    atr15m: 1.2,
+    minNotionalUsd: 12,
+    partialCloseCount: 0,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(aggTactics.decay.radarScoreDelta, -22);
+  assert.equal(aggTactics.decay.isFading, false, 'radarScoreDelta <= -15 不得再触发 isFading');
+  assert.equal(aggTactics.canPartialReduce, false, '小仓 < 2.2*minNotional 仍限制碎片减仓');
+  assert.equal(aggTactics.isTailRunner, true);
+  assert.equal(aggTactics.pyramid50.canZeroRiskPyramid, true, 'isTailRunner 绝不能封杀加仓，进取档 0.875R 必须允许无风险加仓');
+  assert.equal(aggTactics.stage, 'pyramid_ready');
+  assert.match(formatPositionTacticsLines(aggTactics, thesisSnap).join('\n'), /★可无风险加仓/);
+
+  // 4) 真实资金流反转（OI 流出 -6% 或顺向 Taker 骤降 -16pp）必须触发 isFading
+  const oiOutflowRadar = {
+    ...healthyRadar,
+    metrics: { ...healthyRadar.metrics, openInterestUsd: 93_000_000 },
+  } as unknown as Ai500Candidate;
+  const fadingByOi = computePositionTactics({
+    position: smallPos,
+    thesis: thesisSnap,
+    radar: oiOutflowRadar,
+    atr15m: 1.2,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(fadingByOi.decay.isFading, true, 'OI 显著净流出 -7% 必须触发真实衰减');
+  assert.equal(fadingByOi.pyramid50.canZeroRiskPyramid, false);
 });

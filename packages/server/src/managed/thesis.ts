@@ -200,9 +200,8 @@ export function evaluateThesisHardCheck(
 
 /**
  * 为新开仓位生成合理的默认论点参数（当模型未显式传入 `time_stop_hours`/`mae` 时兜底）：
- *   - 主流币（BTC/ETH）默认时间止损 12h，山寨币默认 8h；
- *   - 默认 MAE 设为初始止损距离的 92%（且落在 0.8%–8% 区间），既不抢在正常噪音里误触发，
- *     又能拦截止损未触发前的极端逆向拖拽。
+ *   - 主流币（BTC/ETH）默认时间止损 36h，山寨币默认 20h（给趋势波段留足展开时间）；
+ *   - 默认 MAE 设为 `max(slDistPct * 1.5, 8.0)`（真正灾难兜底线，彻底废除 `slDistPct * 0.95` 抢跑交易所止损）。
  */
 export function buildDefaultThesisBounds(params: {
   symbol: string;
@@ -211,10 +210,10 @@ export function buildDefaultThesisBounds(params: {
   nowMs?: number;
 }): { timeStopAt: string; maxAdverseExcursionPct: number | null; minProgressR: number } {
   const nowMs = params.nowMs ?? Date.now();
-  const hours = isMajorSymbol(params.symbol) ? 12 : 8;
+  const hours = isMajorSymbol(params.symbol) ? 36 : 20;
   const timeStopAt = new Date(nowMs + hours * 3600_000).toISOString();
 
-  let maxAdverseExcursionPct: number | null = null;
+  let maxAdverseExcursionPct: number | null = 8.0;
   if (
     params.stopLoss !== null &&
     Number.isFinite(params.stopLoss) &&
@@ -222,8 +221,8 @@ export function buildDefaultThesisBounds(params: {
     params.entryPrice > 0
   ) {
     const slDistPct = (Math.abs(params.entryPrice - params.stopLoss) / params.entryPrice) * 100;
-    if (slDistPct >= 0.6) {
-      maxAdverseExcursionPct = round2(Math.max(0.8, Math.min(8.0, slDistPct * 0.95)));
+    if (slDistPct > 0) {
+      maxAdverseExcursionPct = round2(Math.max(slDistPct * 1.5, 8.0));
     }
   }
   return { timeStopAt, maxAdverseExcursionPct, minProgressR: 0.3 };
@@ -552,17 +551,60 @@ export const managedThesisStore = {
     );
   },
 
-  /** BUG-8 修复：加仓后同步更新活跃论点的加权入场均价（保持与 positions.entry_price 一致）。 */
-  updateEntryPrice(traderId: number, symbol: string, newEntryPrice: number, nowMs = Date.now()): void {
+  /**
+   * 加仓后同步更新活跃论点的加权入场均价与基准风险单元（避免 R 倍数分母失真）：
+   * - 若传入 `newStopLoss` 且位于合并均价的风险侧（距离 ≥ 0.2%），同步更新 `initial_stop_loss` 为新止损；
+   * - 若传入 `newStopLoss` 已位于合并均价的保本/盈利侧（零风险金字塔加仓），将原 1R 风险单元平移锚定到新均价，
+   *   防止 `|entry - sl|` 塌缩为 0 或 0.12% 费率缓冲导致 R 倍数失真放大；
+   * - 未传 `newStopLoss` 时保持仅更新 `entry_price`（完全向后兼容）。
+   */
+  updateOnAdd(
+    traderId: number,
+    symbol: string,
+    newEntryPrice: number,
+    newStopLoss?: number | null,
+    nowMs = Date.now(),
+  ): void {
     if (!Number.isFinite(newEntryPrice) || newEntryPrice <= 0) return;
+    const norm = normalizeSymbol(symbol);
     const db = getDb();
+    const active = this.getActive(traderId, norm);
+    if (!active) return;
+
+    let nextInitialStop = active.initialStopLoss;
+    if (newStopLoss !== undefined && newStopLoss !== null && Number.isFinite(newStopLoss) && newStopLoss > 0) {
+      const onRiskSide =
+        active.side === 'long' ? newStopLoss < newEntryPrice : newStopLoss > newEntryPrice;
+      const distPct = Math.abs(newEntryPrice - newStopLoss) / newEntryPrice;
+      if (onRiskSide && distPct >= 0.002) {
+        nextInitialStop = newStopLoss;
+      } else {
+        const origRisk = Math.abs(active.entryPrice - active.initialStopLoss);
+        if (origRisk > 0) {
+          const shifted = active.side === 'long' ? newEntryPrice - origRisk : newEntryPrice + origRisk;
+          if (shifted > 0) nextInitialStop = shifted;
+        }
+      }
+    }
+
     db.run(
-      `UPDATE managed_theses SET entry_price = ?, updated_at = ? WHERE trader_id = ? AND symbol = ? AND status = 'active'`,
+      `UPDATE managed_theses SET entry_price = ?, initial_stop_loss = ?, updated_at = ? WHERE id = ?`,
       newEntryPrice,
+      nextInitialStop,
       new Date(nowMs).toISOString(),
-      traderId,
-      normalizeSymbol(symbol),
+      active.id,
     );
+  },
+
+  /** BUG-8 修复：加仓后同步更新活跃论点的加权入场均价（可选传入合并新止损同步基准风险单元）。 */
+  updateEntryPrice(
+    traderId: number,
+    symbol: string,
+    newEntryPrice: number,
+    nowMs = Date.now(),
+    newStopLoss?: number | null,
+  ): void {
+    this.updateOnAdd(traderId, symbol, newEntryPrice, newStopLoss, nowMs);
   },
 
   /** 更新持仓期间观测到的最高 R 与最大不利偏移水位。 */

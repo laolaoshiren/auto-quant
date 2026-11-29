@@ -396,17 +396,21 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
     '★ 止损必须保留 —— 那是结构要求（不许裸奔），不是替模型做交易决定',
   );
 
-  /* M1.1 / ABC 审计：智能托管默认关闭早期机械回撤守卫，开启交易所侧保本 + 追踪止损基线（2.5% 兜底 + ATR 自适应）。 */
+  /* M1.1 / ABC 审计：智能托管默认关闭早期机械回撤守卫，开启按档位驱动的保本 + 追踪止损基线。 */
+  const defaultSpec = MANAGED_RISK_PROFILES.balanced;
   assert.equal(cfg.drawdownGuard.enabled, false, '智能托管默认关闭早期机械回撤守卫');
-  assert.equal(rc.breakevenTriggerPercent, 5, '智能托管默认开启 5% 浮盈保本止损');
-  assert.equal(rc.trailingStopPercent, 2.5, '智能托管默认开启 2.5% 追踪止损基线');
+  assert.equal(rc.breakevenTriggerPercent, 5, '智能托管默认开启 5% 浮盈保本总开关');
+  assert.equal(rc.riskPerTradePercent, defaultSpec.riskPerTradePercent, '默认平衡档单笔风险预算必须同步为 3.5%');
+  assert.equal(rc.trailingStopPercent, defaultSpec.trailingFloorPct, '默认平衡档追踪止损底线必须同步为 3.0%');
 
-  /* 历史旧配置（125x / 100% / 熔断关闭）过 clampAiManagedHardLimits 后必须全部按回硬底线。 */
+  /* 历史旧配置（125x / 100% / 熔断关闭 / 旧默认 2% 风险）过 clampAiManagedHardLimits 后必须全部按回硬底线并自动升级对齐风险预算。 */
   const clamped = clampAiManagedHardLimits({
     ...cfg,
     riskControl: {
       ...rc,
       requireStopLoss: false,
+      riskPerTradePercent: 2,
+      trailingStopPercent: 2.5,
       maxPositions: 20,
       btcEthMaxLeverage: 125,
       altcoinMaxLeverage: 125,
@@ -418,10 +422,11 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
       maxTotalDrawdownPercent: 0,
     },
   });
-  /* 默认 balanced 档：必须按 balanced 档上限钳制，不可突破至 aggressive 的 30x/15x。 */
+  /* 默认 balanced 档：必须按 balanced 档上限钳制，且旧 2% 风险自动升级对齐 3.5%、2.5% 追踪对齐 3.0%。 */
   const bal = MANAGED_RISK_PROFILES.balanced;
   assert.equal(clamped.riskControl.requireStopLoss, true);
-  assert.equal(clamped.riskControl.marginBasedLimit, false);
+  assert.equal(clamped.riskControl.riskPerTradePercent, bal.riskPerTradePercent);
+  assert.equal(clamped.riskControl.trailingStopPercent, bal.trailingFloorPct);
   assert.equal(clamped.riskControl.maxPositions, bal.maxPositions);
   assert.equal(clamped.riskControl.btcEthMaxLeverage, bal.btcEthMaxLeverage);
   assert.equal(clamped.riskControl.altcoinMaxLeverage, bal.altcoinMaxLeverage);
@@ -429,12 +434,14 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(clamped.circuitBreaker.maxDailyLossPercent, bal.maxDailyLossPercent);
   assert.equal(clamped.circuitBreaker.maxTotalDrawdownPercent, bal.maxTotalDrawdownPercent);
 
-  /* 进取档 aggressive：按全局硬底线 AI_MANAGED_HARD_LIMITS 钳制。 */
+  /* 进取档 aggressive：按全局硬底线钳制，旧落库 2% 自动升级对齐 5.5%，且不再强制锁死 marginBasedLimit=false。 */
   const clampedAgg = clampAiManagedHardLimits({
     ...unboundedAiManagedConfig('aggressive'),
     riskControl: {
       ...rc,
       requireStopLoss: false,
+      riskPerTradePercent: 2,
+      trailingStopPercent: 2.5,
       marginBasedLimit: true,
       maxPositions: 20,
       btcEthMaxLeverage: 125,
@@ -447,8 +454,11 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
       maxTotalDrawdownPercent: 0,
     },
   });
+  const agg = MANAGED_RISK_PROFILES.aggressive;
   assert.equal(clampedAgg.riskControl.requireStopLoss, true);
-  assert.equal(clampedAgg.riskControl.marginBasedLimit, false);
+  assert.equal(clampedAgg.riskControl.marginBasedLimit, true, 'clampAiManagedHardLimits 不得再强制锁死 marginBasedLimit=false');
+  assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 5.5%');
+  assert.equal(clampedAgg.riskControl.trailingStopPercent, agg.trailingFloorPct, '旧存量进取档 2.5% 追踪必须升级对齐 3.5%');
   assert.equal(clampedAgg.riskControl.maxPositions, AI_MANAGED_HARD_LIMITS.maxPositions);
   assert.equal(clampedAgg.riskControl.btcEthMaxLeverage, AI_MANAGED_HARD_LIMITS.btcEthMaxLeverage);
   assert.equal(clampedAgg.riskControl.altcoinMaxLeverage, AI_MANAGED_HARD_LIMITS.altcoinMaxLeverage);
@@ -460,11 +470,49 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   );
 });
 
-test('智能托管三档风险护栏（稳健 / 平衡 / 进取）应用与历史配置推断正确', () => {
+test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略参数、应用与历史配置推断正确', () => {
   const def = unboundedAiManagedConfig();
   assert.equal(def.managedRiskProfile, 'balanced');
   assert.equal(def.riskControl.btcEthMaxLeverage, 20);
   assert.equal(def.riskControl.altcoinMaxLeverage, 10);
+  assert.equal(def.riskControl.riskPerTradePercent, 3.5);
+
+  assert.deepEqual(
+    {
+      risk: MANAGED_RISK_PROFILES.conservative.riskPerTradePercent,
+      dir: MANAGED_RISK_PROFILES.conservative.maxDirectionalRiskPercent,
+      beR: MANAGED_RISK_PROFILES.conservative.breakevenTriggerR,
+      trR: MANAGED_RISK_PROFILES.conservative.trailingStartR,
+      atrM: MANAGED_RISK_PROFILES.conservative.trailingAtrMultiple,
+      floor: MANAGED_RISK_PROFILES.conservative.trailingFloorPct,
+      halve: MANAGED_RISK_PROFILES.conservative.allowMajorAltHalving,
+    },
+    { risk: 2, dir: 5, beR: 1.0, trR: 1.5, atrM: 2.0, floor: 2.5, halve: true },
+  );
+  assert.deepEqual(
+    {
+      risk: MANAGED_RISK_PROFILES.balanced.riskPerTradePercent,
+      dir: MANAGED_RISK_PROFILES.balanced.maxDirectionalRiskPercent,
+      beR: MANAGED_RISK_PROFILES.balanced.breakevenTriggerR,
+      trR: MANAGED_RISK_PROFILES.balanced.trailingStartR,
+      atrM: MANAGED_RISK_PROFILES.balanced.trailingAtrMultiple,
+      floor: MANAGED_RISK_PROFILES.balanced.trailingFloorPct,
+      halve: MANAGED_RISK_PROFILES.balanced.allowMajorAltHalving,
+    },
+    { risk: 3.5, dir: 8, beR: 1.25, trR: 2.0, atrM: 2.2, floor: 3.0, halve: false },
+  );
+  assert.deepEqual(
+    {
+      risk: MANAGED_RISK_PROFILES.aggressive.riskPerTradePercent,
+      dir: MANAGED_RISK_PROFILES.aggressive.maxDirectionalRiskPercent,
+      beR: MANAGED_RISK_PROFILES.aggressive.breakevenTriggerR,
+      trR: MANAGED_RISK_PROFILES.aggressive.trailingStartR,
+      atrM: MANAGED_RISK_PROFILES.aggressive.trailingAtrMultiple,
+      floor: MANAGED_RISK_PROFILES.aggressive.trailingFloorPct,
+      halve: MANAGED_RISK_PROFILES.aggressive.allowMajorAltHalving,
+    },
+    { risk: 5.5, dir: 14, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: false },
+  );
 
   for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
     const spec = MANAGED_RISK_PROFILES[id];
@@ -473,6 +521,8 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）应用与历�
     assert.equal(applied.riskControl.btcEthMaxLeverage, spec.btcEthMaxLeverage);
     assert.equal(applied.riskControl.altcoinMaxLeverage, spec.altcoinMaxLeverage);
     assert.equal(applied.riskControl.maxMarginUsage, spec.maxMarginUsage);
+    assert.equal(applied.riskControl.riskPerTradePercent, spec.riskPerTradePercent);
+    assert.equal(applied.riskControl.trailingStopPercent, spec.trailingFloorPct);
     assert.equal(applied.circuitBreaker.maxDailyLossPercent, spec.maxDailyLossPercent);
     assert.equal(inferManagedRiskProfile(applied), id);
   }

@@ -121,18 +121,41 @@ function makeBaseEnv(overrides: Partial<RiskEnvironment> = {}): RiskEnvironment 
   };
 }
 
-test('★ 方案 A1：观察档(<75)硬护栏拒绝市价追单与穿价立即成交限价；强关注(≥75)正常放行', () => {
+test('★ 方案 A1：观察档(<75)护栏默认关闭（解绑坏尺子不误杀市价单），显式开启 enforceWatchTierGuard=true 时拦截市价与穿价限价', () => {
   const engine = new RiskEngine();
   const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
     ['BTCUSDT', { score: 69, tier: 'watch' }],
     ['NEARUSDT', { score: 71, tier: 'watch' }],
     ['SOLUSDT', { score: 80, tier: 'strong' }],
   ]);
-  const env = makeBaseEnv({
+
+  // 0. 默认 enforceWatchTierGuard=false：观察档 BTC/NEAR 市价与限价单正常放行，不再被坏尺子误杀
+  const defaultEnv = makeBaseEnv({
     managedGuard: { radarBySymbol, strongThreshold: 75 },
   });
+  const btcDefaultMarket = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 20,
+        positionSizeUsd: 180,
+        stopLoss: 59355,
+        takeProfit: 58150,
+      }),
+    ],
+    defaultEnv,
+  );
+  assert.equal(btcDefaultMarket.approved.length, 1, `默认关闭观察档护栏时应放行: ${btcDefaultMarket.rejected[0]?.reason}`);
+  assert.equal(btcDefaultMarket.approved[0]!.leverage, 20, '默认关闭观察档护栏时不得把主流杠杆压死到 10x');
 
-  // 1. 复现 #966 BTC (69分) 市价追空 → 必须拒绝
+  // 以下验证显式开启 enforceWatchTierGuard=true 时的可选硬护栏行为
+  const strictEnv = makeBaseEnv({
+    managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
+  });
+
+  // 1. 显式开启时：BTC (69分) 市价追空 → 拒绝
   const btcMarket = engine.review(
     [
       makeDecision({
@@ -145,13 +168,13 @@ test('★ 方案 A1：观察档(<75)硬护栏拒绝市价追单与穿价立即�
         takeProfit: 58150,
       }),
     ],
-    env,
+    strictEnv,
   );
   assert.equal(btcMarket.approved.length, 0);
   assert.equal(btcMarket.rejected.length, 1);
   assert.match(btcMarket.rejected[0]!.reason, /观察档禁市价追单/);
 
-  // 2. 复现 #968 NEAR (71分) 穿价立即成交限价空单 (limit 2.91 <= mark 2.92) → 必须拒绝
+  // 2. 显式开启时：NEAR (71分) 穿价立即成交限价空单 (limit 2.91 <= mark 2.92) → 拒绝
   const nearCrossLimit = engine.review(
     [
       makeDecision({
@@ -165,7 +188,7 @@ test('★ 方案 A1：观察档(<75)硬护栏拒绝市价追单与穿价立即�
         takeProfit: 2.75,
       }),
     ],
-    env,
+    strictEnv,
   );
   assert.equal(nearCrossLimit.approved.length, 0);
   assert.equal(nearCrossLimit.rejected.length, 1);
@@ -184,13 +207,13 @@ test('★ 方案 A1：观察档(<75)硬护栏拒绝市价追单与穿价立即�
         takeProfit: 160,
       }),
     ],
-    env,
+    strictEnv,
   );
   assert.equal(solStrong.approved.length, 1);
   assert.equal(solStrong.rejected.length, 0);
 });
 
-test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 风险减半（≤1%），兼容 AQ_ENFORCE_RISK_BUDGET 且拦住小资金超标大币', () => {
+test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker 限价单杠杆封顶 + 风险减半（≤1%）；ai_managed 下跳过 AQ_ENFORCE_RISK_BUDGET 误杀', () => {
   const prevBudget = process.env.AQ_ENFORCE_RISK_BUDGET;
   process.env.AQ_ENFORCE_RISK_BUDGET = 'true';
   try {
@@ -200,8 +223,7 @@ test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 
       ['BTCUSDT', { score: 69, tier: 'watch' }],
     ]);
 
-    // 1. NEAR 观察档挂反抽 Maker 限价空单（limit 2.94 > mark 2.92，SL 2.999 ≈ 2% 止损）
-    // 权益 $100，观察档半风险上限 1.0% = $1.00 → 名义应被压至 ~$50，杠杆压至 8x，且不被 §9b 误杀
+    // 1. NEAR 观察档（显式开启开关）挂反抽 Maker 限价空单 → 杠杆压至 8x，风险压至 ≤ $1.00，且不被 §9b 误杀
     const nearMaker = engine.review(
       [
         makeDecision({
@@ -217,17 +239,17 @@ test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 
       ],
       makeBaseEnv({
         account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
-        managedGuard: { radarBySymbol, strongThreshold: 75 },
+        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
       }),
     );
     assert.equal(nearMaker.rejected.length, 0, `不应误拒: ${nearMaker.rejected[0]?.reason}`);
     assert.equal(nearMaker.approved.length, 1);
     const approved = nearMaker.approved[0]!;
-    assert.equal(approved.leverage, 8, '山寨观察档杠杆必须封顶 8x');
+    assert.equal(approved.leverage, 8, '开启开关时山寨观察档杠杆必须封顶 8x');
     assert.ok((approved.riskUsd ?? 0) <= 1.001, `观察档风险应 ≤ $1.00，实际 ${approved.riskUsd}`);
     assert.ok(approved.adjustments.some((a) => a.includes('观察档')));
 
-    // 2. 小资金（$47）对观察档 BTC（最小名义 $100、0.6% SL → 最小风险 $0.60 > 1%=$0.47）挂 Maker 限价 → 明确拒绝
+    // 2. 小资金（$47）对观察档 BTC（最小名义 $100、0.6% SL → 最小风险 $0.60 > 1%=$0.47）在开启开关时明确拒绝
     const smallAcctBtc = engine.review(
       [
         makeDecision({
@@ -243,7 +265,7 @@ test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 
       ],
       makeBaseEnv({
         account: { equity: 47, availableBalance: 47, marginUsed: 0, positionCount: 0 },
-        managedGuard: { radarBySymbol, strongThreshold: 75 },
+        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
       }),
     );
     assert.equal(smallAcctBtc.approved.length, 0);
@@ -255,7 +277,7 @@ test('★ 方案 A2：观察档真正的 Maker 限价单放行但杠杆封顶 + 
   }
 });
 
-test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性总风险严格 ≤3% 且同向山寨风险自动减半', () => {
+test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含关联半风险 / 平衡 8% / 进取 14% 免半风险），同批滚动扣减且反向独立', () => {
   const engine = new RiskEngine();
   const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
     ['BTCUSDT', { score: 80, tier: 'strong' }],
@@ -264,14 +286,18 @@ test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性�
     ['SOLUSDT', { score: 82, tier: 'strong' }],
   ]);
 
-  // 1) 同批先开 BTC 空（$177 × 1% = $1.77 = 1.77%），再开 ZEC 空（请求 2.0%，剩余总预算 1.23%，但因已有同向主流空单被减半压至 ≤ 1.0%）
-  const halfBatch = engine.review(
+  // 1) 稳健档（conservative）：allowMajorAltHalving=true → 同批先开 BTC 空后，ZEC 空单风险被自动减半压至 ≤ 1.0%（$1.00）
+  const conservativeCfg = {
+    ...unboundedAiManagedConfig('conservative'),
+    throttle: { ...unboundedAiManagedConfig('conservative').throttle, maxEntriesPerCycle: 5, maxEntriesPerHour: 10 },
+  };
+  const conservativeBatch = engine.review(
     [
       makeDecision({
         symbol: 'BTCUSDT',
         action: 'open_short',
         entryType: 'market',
-        leverage: 15,
+        leverage: 10,
         positionSizeUsd: 177,
         stopLoss: 59590, // 1.0% SL → 0.003 * 590 = $1.77
         takeProfit: 57500,
@@ -280,9 +306,41 @@ test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性�
         symbol: 'ZECUSDT',
         action: 'open_short',
         entryType: 'market',
-        leverage: 10,
+        leverage: 5,
         positionSizeUsd: 100,
-        stopLoss: 729.3, // 2.0% SL → requested $2.00, halved to ≤ $1.00 by major correlation
+        stopLoss: 729.3, // 2.0% SL → requested $2.00, halved to ≤ $1.00 in conservative
+        takeProfit: 680,
+      }),
+    ],
+    makeBaseEnv({
+      config: conservativeCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
+      managedGuard: { radarBySymbol, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(conservativeBatch.approved.length, 2);
+  const zecConsRisk = conservativeBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
+  assert.ok(zecConsRisk <= 1.01, `稳健档已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecConsRisk.toFixed(2)}U`);
+
+  // 2) 进取档（aggressive）：maxDirectionalRiskPercent=14% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓
+  const aggressiveBatch = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 20,
+        positionSizeUsd: 354,
+        stopLoss: 59590, // 1.0% SL → $3.54
+        takeProfit: 57500,
+      }),
+      makeDecision({
+        symbol: 'ZECUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 200,
+        stopLoss: 729.3, // 2.0% SL → $4.00（不再被强制半风险压成 $1！）
         takeProfit: 680,
       }),
     ],
@@ -291,11 +349,11 @@ test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性�
       managedGuard: { radarBySymbol, strongThreshold: 75 },
     }),
   );
-  assert.equal(halfBatch.approved.length, 2);
-  const zecHalfRisk = halfBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
-  assert.ok(zecHalfRisk <= 1.01, `已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecHalfRisk.toFixed(2)}U`);
+  assert.equal(aggressiveBatch.approved.length, 2);
+  const zecAggRisk = aggressiveBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
+  assert.ok(zecAggRisk >= 3.8, `进取档同向山寨不应被强制半风险削减，预期 ~$4.00，实际 ${zecAggRisk.toFixed(2)}U`);
 
-  // 2) 同向总风险满额（BTC $236 × 1% = 2.36% + ZEC 吃掉剩余 0.64% → 3.0% 满额），第 3 笔同向 NEAR 必须被拒，反向 SOL 正常放行
+  // 3) 同向总风险满额（显式 3.0% 或档位上限）：BTC + ZEC 吃满额度，第 3 笔同向 NEAR 被拒，反向 SOL 正常放行
   const batch = engine.review(
     [
       makeDecision({
@@ -338,7 +396,7 @@ test('★ 方案 B：复现 #356 同批 BTC空+ZEC空连开 → 同向相关性�
     ],
     makeBaseEnv({
       account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
-      managedGuard: { radarBySymbol, strongThreshold: 75 },
+      managedGuard: { radarBySymbol, strongThreshold: 75, maxDirectionalRiskPercent: 3.0 },
     }),
   );
 

@@ -15,7 +15,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { shouldMoveStopToBreakeven, type BreakevenInput } from './breakeven.js';
+import { unboundedAiManagedConfig } from '@aq/shared';
+
+import {
+  resolveManagedBreakevenParams,
+  shouldMoveStopToBreakeven,
+  type BreakevenInput,
+} from './breakeven.js';
 
 const base = (over: Partial<BreakevenInput> = {}): BreakevenInput => ({
   side: 'long',
@@ -300,4 +306,116 @@ test('追踪防抖：已在盈利侧时微幅改善（<0.15%）不撤换保护�
   );
   assert.equal(realStep.move, true);
   assert.ok(realStep.newStop! < 58.6);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  智能托管 2.0 三档风格驱动保本与宽追踪                                       */
+/* -------------------------------------------------------------------------- */
+
+test('★ 智能托管三档参数映射：稳健(1.0R/1.5R/2.0×ATR/2.5%) · 平衡(1.25R/2.0R/2.2×ATR/3.0%) · 进取(1.5R/2.5R/2.5×ATR/3.5%)', () => {
+  const cons = resolveManagedBreakevenParams(unboundedAiManagedConfig('conservative'));
+  assert.deepEqual(
+    {
+      be: cons.breakevenTriggerR,
+      tr: cons.trailTriggerR,
+      atr: cons.trailAtrMultiplier,
+      floor: cons.trailFloorPct,
+    },
+    { be: 1.0, tr: 1.5, atr: 2.0, floor: 2.5 },
+  );
+
+  const bal = resolveManagedBreakevenParams(unboundedAiManagedConfig('balanced'));
+  assert.deepEqual(
+    {
+      be: bal.breakevenTriggerR,
+      tr: bal.trailTriggerR,
+      atr: bal.trailAtrMultiplier,
+      floor: bal.trailFloorPct,
+    },
+    { be: 1.25, tr: 2.0, atr: 2.2, floor: 3.0 },
+  );
+
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  assert.deepEqual(
+    {
+      be: agg.breakevenTriggerR,
+      tr: agg.trailTriggerR,
+      atr: agg.trailAtrMultiplier,
+      floor: agg.trailFloorPct,
+    },
+    { be: 1.5, tr: 2.5, atr: 2.5, floor: 3.5 },
+  );
+});
+
+test('★ 进取档保本/追踪门槛：1.2R 暂不移保本、1.6R 移含费率缓冲保本但不追踪、2.6R 启 2.5×ATR/3.5% 宽追踪', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  // entry=100, SL=96 → 1R = 4
+
+  // 1) +1.2R (mark=104.8, +4.8%)：低于进取档 1.5R，严禁过早移保本；同价位稳健档(1.0R)则会移
+  const agg12 = shouldMoveStopToBreakeven(
+    base({
+      entryPrice: 100,
+      currentStop: 96,
+      initialStopLoss: 96,
+      markPrice: 104.8,
+      unrealizedPnlPercent: 48,
+      triggerPercent: 5,
+      trailPercent: 3.5,
+      atr15mPct: 2.0,
+      managedConfig: aggCfg,
+    }),
+  );
+  assert.equal(agg12.move, false, '进取档在 1.2R (<1.5R) 不应过早移保本');
+
+  const cons12 = shouldMoveStopToBreakeven(
+    base({
+      entryPrice: 100,
+      currentStop: 96,
+      initialStopLoss: 96,
+      markPrice: 104.8,
+      unrealizedPnlPercent: 48,
+      triggerPercent: 5,
+      trailPercent: 2.5,
+      atr15mPct: 2.0,
+      managedConfig: unboundedAiManagedConfig('conservative'),
+    }),
+  );
+  assert.equal(cons12.move, true, '稳健档在 1.2R (≥1.0R) 应触发保本');
+
+  // 2) +2.0R (mark=108)：进取档 ≥1.5R 但 <2.5R → 移至含 +0.12% 费率缓冲保本位 (100.12)，暂不追踪
+  const agg20 = shouldMoveStopToBreakeven(
+    base({
+      entryPrice: 100,
+      currentStop: 96,
+      initialStopLoss: 96,
+      markPrice: 108,
+      unrealizedPnlPercent: 80,
+      triggerPercent: 5,
+      trailPercent: 3.5,
+      atr15mPct: 2.0,
+      managedConfig: aggCfg,
+    }),
+  );
+  assert.equal(agg20.move, true);
+  assert.ok(Math.abs(agg20.newStop! - 100.12) < 1e-6, `预期保本位 100.12，实得 ${agg20.newStop}`);
+
+  // 3) +2.8R (mark=111.2, ATR15m=2.0% → 2.5×ATR=5.0% > 3.5%) → 启动 5% 宽追踪 (111.2 * 0.95 = 105.64)
+  const agg28 = shouldMoveStopToBreakeven(
+    base({
+      entryPrice: 100,
+      currentStop: 100.12,
+      initialStopLoss: 96,
+      markPrice: 111.2,
+      unrealizedPnlPercent: 112,
+      triggerPercent: 5,
+      trailPercent: 3.5,
+      atr15mPct: 2.0,
+      managedConfig: aggCfg,
+    }),
+  );
+  assert.equal(agg28.move, true);
+  assert.ok(
+    Math.abs(agg28.newStop! - 111.2 * 0.95) < 1e-6,
+    `进取档 2.8R 应按 2.5×ATR=5% 宽追踪 (105.64)，实得 ${agg28.newStop}`,
+  );
 });

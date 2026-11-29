@@ -539,6 +539,20 @@ export interface ManagedRiskProfileSpec {
   maxMarginUsage: number;
   maxDailyLossPercent: number;
   maxTotalDrawdownPercent: number;
+  /** 单笔目标止损风险预算（% 权益），与风控/Prompt/复盘统一单一真相。 */
+  riskPerTradePercent: number;
+  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益）。 */
+  maxDirectionalRiskPercent: number;
+  /** 触发保本移损所需的最小 R 倍数。 */
+  breakevenTriggerR: number;
+  /** 启动自适应宽追踪止损所需的最小 R 倍数。 */
+  trailingStartR: number;
+  /** 自适应宽追踪止损的 15m ATR 倍数。 */
+  trailingAtrMultiple: number;
+  /** 宽追踪止损的最小价格回撤地板（%）。 */
+  trailingFloorPct: number;
+  /** 已有同向主流（BTC/ETH）敞口时，是否对新开同向山寨风险自动减半（仅稳健档启用）。 */
+  allowMajorAltHalving: boolean;
 }
 
 export const DEFAULT_MANAGED_RISK_PROFILE: ManagedRiskProfileId = 'balanced';
@@ -548,7 +562,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     id: 'conservative',
     label: '稳健',
     shortLabel: '稳健',
-    tagline: '低杠杆 · 紧熔断，适合大资金稳健复利',
+    tagline: '低杠杆 · 单笔 2% · 紧熔断，适合大资金稳健复利',
     maxPositions: 6,
     btcEthMaxLeverage: 10,
     altcoinMaxLeverage: 5,
@@ -557,12 +571,19 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 60,
     maxDailyLossPercent: 8,
     maxTotalDrawdownPercent: 25,
+    riskPerTradePercent: 2,
+    maxDirectionalRiskPercent: 5,
+    breakevenTriggerR: 1.0,
+    trailingStartR: 1.5,
+    trailingAtrMultiple: 2.0,
+    trailingFloorPct: 2.5,
+    allowMajorAltHalving: true,
   },
   balanced: {
     id: 'balanced',
     label: '平衡',
     shortLabel: '平衡',
-    tagline: '主流 20x / 山寨 10x，推荐默认档',
+    tagline: '主流 20x / 山寨 10x · 单笔 3.5%，推荐默认档',
     maxPositions: 8,
     btcEthMaxLeverage: 20,
     altcoinMaxLeverage: 10,
@@ -571,12 +592,19 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 80,
     maxDailyLossPercent: 12,
     maxTotalDrawdownPercent: 30,
+    riskPerTradePercent: 3.5,
+    maxDirectionalRiskPercent: 8,
+    breakevenTriggerR: 1.25,
+    trailingStartR: 2.0,
+    trailingAtrMultiple: 2.2,
+    trailingFloorPct: 3.0,
+    allowMajorAltHalving: false,
   },
   aggressive: {
     id: 'aggressive',
     label: '进取',
     shortLabel: '进取',
-    tagline: '主流 30x / 山寨 15x，适合小资金博弈',
+    tagline: '主流 30x / 山寨 15x · 单笔 5.5%，适合小资金博弈大波段',
     maxPositions: 10,
     btcEthMaxLeverage: 30,
     altcoinMaxLeverage: 15,
@@ -585,6 +613,13 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 85,
     maxDailyLossPercent: 20,
     maxTotalDrawdownPercent: 40,
+    riskPerTradePercent: 5.5,
+    maxDirectionalRiskPercent: 14,
+    breakevenTriggerR: 1.5,
+    trailingStartR: 2.5,
+    trailingAtrMultiple: 2.5,
+    trailingFloorPct: 3.5,
+    allowMajorAltHalving: false,
   },
 };
 
@@ -789,6 +824,8 @@ export function applyManagedRiskProfile(
       btcEthMaxPositionValueRatio: spec.btcEthMaxPositionValueRatio,
       altcoinMaxPositionValueRatio: spec.altcoinMaxPositionValueRatio,
       maxMarginUsage: spec.maxMarginUsage,
+      riskPerTradePercent: spec.riskPerTradePercent,
+      trailingStopPercent: spec.trailingFloorPct,
       requireStopLoss: true,
     },
     circuitBreaker: {
@@ -809,7 +846,11 @@ export function managedProfileLimitsFor(profile?: ManagedRiskProfileId) {
 /**
  * 把任意 `StrategyConfig` 钳制到其所属 `managedRiskProfile` 档位（以及全局物理底线）之内（纯函数，不改原对象）。
  *
- * 供运行期 `effectiveConfig()` 对历史已落库的旧 `ai_managed` 配置即时生效。
+ * 供运行期 `effectiveConfig()` 对历史已落库的旧 `ai_managed` 配置即时生效：
+ * - 物理安全上限（持仓数/杠杆/单币敞口/保证金占用/日亏与总回撤熔断/强制止损）严守档位底线；
+ * - 对历史存量配置中停留在旧 schema 默认值 `riskPerTradePercent = 2`（以及旧 `trailingStopPercent = 2.5`）的
+ *   `balanced` / `aggressive` 档机器人自动升级对齐到档位真实参数，避免重启后仍被 2% 锁死；
+ * - 不再强制锁死 `marginBasedLimit: false`，允许按需透传。
  */
 export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig {
   const rc = config.riskControl;
@@ -824,13 +865,27 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       ? limits.maxTotalDrawdownPercent
       : cb.maxTotalDrawdownPercent;
 
+  // 旧存量进取/平衡档配置若仍落库在历史默认值 2%（或非法非正数），自动升级对齐档位真实风险预算。
+  const alignedRiskPerTrade =
+    !Number.isFinite(rc.riskPerTradePercent) ||
+    rc.riskPerTradePercent <= 0 ||
+    (limits.riskPerTradePercent > 2 && rc.riskPerTradePercent === 2)
+      ? limits.riskPerTradePercent
+      : rc.riskPerTradePercent;
+
+  // 旧存量配置若停留在历史默认追踪底线 2.5%，同步升级至档位追踪宽度地板（0 = 显式关闭，保持不动）。
+  const alignedTrailingStop =
+    rc.trailingStopPercent > 0 && limits.trailingFloorPct > 2.5 && rc.trailingStopPercent === 2.5
+      ? limits.trailingFloorPct
+      : rc.trailingStopPercent;
+
   return {
     ...config,
     riskControl: {
       ...rc,
       requireStopLoss: true,
-      /* 托管模式禁止绕过单币名义倍数上限。 */
-      marginBasedLimit: false,
+      riskPerTradePercent: alignedRiskPerTrade,
+      trailingStopPercent: alignedTrailingStop,
       maxPositions: Math.min(rc.maxPositions, limits.maxPositions),
       btcEthMaxLeverage: Math.min(rc.btcEthMaxLeverage, limits.btcEthMaxLeverage),
       altcoinMaxLeverage: Math.min(rc.altcoinMaxLeverage, limits.altcoinMaxLeverage),
@@ -867,6 +922,7 @@ export function unboundedAiManagedConfig(
       btcEthMaxPositionValueRatio: spec.btcEthMaxPositionValueRatio,
       altcoinMaxPositionValueRatio: spec.altcoinMaxPositionValueRatio,
       maxMarginUsage: spec.maxMarginUsage,
+      riskPerTradePercent: spec.riskPerTradePercent,
       /* 门槛归零 —— "要不要出手"属于策略风格，由模型判断，不由数字拦。 */
       minRiskRewardRatio: 0,
       minConfidence: 0,
@@ -874,13 +930,14 @@ export function unboundedAiManagedConfig(
       requireTakeProfit: false,
       requireStopLoss: true,
       /*
-       * 智能托管 2.0（R 倍数 + ATR 自适应保护基线）：
-       * 关闭会在早期小回吐时砍死波段赢家的机械回撤守卫，改为：
-       * - 浮盈达 +1.0R 且价格走幅 ≥1.5% 后移至含 1.2× 费率缓冲保本位（breakevenTriggerPercent>0 为总开关）；
-       * - 达 +1.5R 后启动 max(2.0×ATR15m, 2.5%) 宽幅追踪，避免被山寨 15m 正常噪声洗飞主升浪。
+       * 智能托管 2.0（档位驱动的 R 倍数 + ATR 自适应保护基线）：
+       * 关闭会在早期小回吐时砍死波段赢家的机械回撤守卫，改为按档位驱动：
+       * - 稳健：+1.0R 保本 / +1.5R 启追 / max(2.0×ATR15m, 2.5%)；
+       * - 平衡：+1.25R 保本 / +2.0R 启追 / max(2.2×ATR15m, 3.0%)；
+       * - 进取：+1.5R 保本 / +2.5R 启追 / max(2.5×ATR15m, 3.5%)。
        */
       breakevenTriggerPercent: 5,
-      trailingStopPercent: 2.5,
+      trailingStopPercent: spec.trailingFloorPct,
     },
     drawdownGuard: {
       enabled: false,

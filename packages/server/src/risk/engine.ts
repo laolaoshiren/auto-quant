@@ -1,10 +1,12 @@
 import {
+  inferManagedRiskProfile,
   isCloseAction,
   isAdjustAction,
   isCancelPendingAction,
   isResizeAction,
   isMajorSymbol,
   isOpenAction,
+  MANAGED_RISK_PROFILES,
   type CircuitBreakerKind,
   type Decision,
   type MarketSnapshot,
@@ -126,9 +128,12 @@ export interface RiskEnvironment {
    */
   minRiskBudgetRatio?: number;
   /**
-   * 智能托管 2.0 专属入场硬护栏（仅 `ai_managed` 传入，固定策略 `strategy` 不受影响）：
-   *   - A. 观察/弱势档（`< strongThreshold`）禁市价追单（含穿价立即成交限价）、风险预算减半、杠杆封顶下移；
-   *   - B. 同方向相关性总初始止损风险上限（默认 ≤ 3.0% 权益），且已有同向主流（BTC/ETH）敞口时新开同向山寨风险自动减半。
+   * 智能托管 2.0 策略风格护栏层（仅 `ai_managed` 传入；固定策略 `strategy` 不传，逐字节不受影响）：
+   *   - 与「物理安全硬底线层」（杠杆/保证金/止损/交易所最小额/防重入）严格解耦；
+   *   - 同方向相关性总初始止损风险上限按当前配置档位驱动（稳健 5% / 平衡 8% / 进取 14%），
+   *     同向主流关联山寨半风险仅在稳健档（`allowMajorAltHalving === true`）生效；
+   *   - 观察/弱势档（`< strongThreshold`）禁市价/半风险/杠杆封顶降级为可选开关 `enforceWatchTierGuard`（默认 `false`），
+   *     避免在未校准或倒挂的雷达分数上误杀优质顺势单与制造老鼠仓。
    */
   managedGuard?: ManagedEntryGuardContext;
 }
@@ -155,26 +160,59 @@ export interface DirectionalRiskSummary {
 export interface ManagedEntryGuardContext {
   /** 本轮 AI500 雷达各标的评分与分级（symbol → { score, tier }）。不在 map 内不误拦。 */
   radarBySymbol: ReadonlyMap<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>;
-  /** 强关注准入红线（默认 75，与当前校准阈值同步）。低于此值触发观察档护栏。 */
+  /** 强关注准入红线（默认 75，与当前校准阈值同步）。仅在 `enforceWatchTierGuard === true` 时触发硬拦截。 */
   strongThreshold: number;
-  /** 观察档单笔最大初始止损风险占比（% 权益，默认 1.0%，与 riskPerTradePercent/2 取小）。 */
+  /**
+   * 是否对 `< strongThreshold` 观察/弱势档启用强制硬护栏（禁市价追单 / 杠杆封顶 / 半风险 1%）。
+   * 默认 `false`：解绑坏尺子，防止误杀优质单与压出极小老鼠仓。
+   */
+  enforceWatchTierGuard?: boolean;
+  /** 观察档单笔最大初始止损风险占比（% 权益，默认 1.0%，与 riskPerTradePercent/2 取小；仅开关启用时生效）。 */
   watchMaxRiskPercent?: number;
-  /** 观察档最大杠杆封顶：主流 BTC/ETH（默认 10x）。 */
+  /** 观察档最大杠杆封顶：主流 BTC/ETH（默认 10x；仅开关启用时生效）。 */
   watchMaxLeverageMajor?: number;
-  /** 观察档最大杠杆封顶：山寨（默认 8x）。 */
+  /** 观察档最大杠杆封顶：山寨（默认 8x；仅开关启用时生效）。 */
   watchMaxLeverageAlt?: number;
-  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益，默认 3.0%）。 */
+  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 8% / 14%）。 */
   maxDirectionalRiskPercent?: number;
   /** 当前待成交限价挂单（及同批次刚放行新仓）的风险敞口明细。 */
   pendingExposures?: readonly DirectionalExposureItem[];
 }
 
 export const MANAGED_GUARD_DEFAULTS = {
+  enforceWatchTierGuard: false,
   watchMaxRiskPercent: 1.0,
   watchMaxLeverageMajor: 10,
   watchMaxLeverageAlt: 8,
   maxDirectionalRiskPercent: 3.0,
 } as const;
+
+/**
+ * 智能托管策略风格层：解析当前配置生效的同方向相关性风险上限与关联半风险开关。
+ */
+export function resolveManagedStyleGuardSpec(
+  config: StrategyConfig,
+  managedGuard?: ManagedEntryGuardContext,
+): {
+  profileId: ReturnType<typeof inferManagedRiskProfile>;
+  maxDirectionalRiskPercent: number;
+  allowMajorAltHalving: boolean;
+  enforceWatchTierGuard: boolean;
+} {
+  const profileId = inferManagedRiskProfile(config);
+  const spec = MANAGED_RISK_PROFILES[profileId];
+  const explicitDirCap = managedGuard?.maxDirectionalRiskPercent;
+  const maxDirectionalRiskPercent =
+    explicitDirCap !== undefined && Number.isFinite(explicitDirCap) && explicitDirCap > 0
+      ? explicitDirCap
+      : spec.maxDirectionalRiskPercent;
+  return {
+    profileId,
+    maxDirectionalRiskPercent,
+    allowMajorAltHalving: spec.allowMajorAltHalving,
+    enforceWatchTierGuard: managedGuard?.enforceWatchTierGuard === true,
+  };
+}
 
 /**
  * 计算单笔持仓/挂单当前剩余初始止损风险（USDT）。
@@ -404,6 +442,55 @@ export class RiskEngine {
         : []),
     ];
 
+    const addEntryPrice =
+      decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0
+        ? (decision.limitPrice as number)
+        : price;
+    const oldStopForRisk = position.stopLoss;
+    const oldStopValidForRisk =
+      oldStopForRisk !== null &&
+      oldStopForRisk > 0 &&
+      (wantsLong ? oldStopForRisk < addEntryPrice : oldStopForRisk > addEntryPrice);
+    const proposedStopForRisk =
+      decision.stopLoss !== null &&
+      decision.stopLoss > 0 &&
+      (wantsLong ? decision.stopLoss < addEntryPrice : decision.stopLoss > addEntryPrice)
+        ? decision.stopLoss
+        : null;
+    const effectiveAddStopForRisk =
+      oldStopValidForRisk && proposedStopForRisk !== null
+        ? wantsLong
+          ? Math.max(oldStopForRisk, proposedStopForRisk)
+          : Math.min(oldStopForRisk, proposedStopForRisk)
+        : (proposedStopForRisk ?? (oldStopValidForRisk ? oldStopForRisk : null));
+
+    const prospectiveAddedQty = addEntryPrice > 0 ? capped / addEntryPrice : 0;
+    const prospectiveTotalQty = position.quantity + prospectiveAddedQty;
+    const prospectiveMergedEntry =
+      prospectiveTotalQty > 0
+        ? (position.quantity * position.entryPrice + prospectiveAddedQty * addEntryPrice) /
+          prospectiveTotalQty
+        : position.entryPrice;
+
+    /*
+     * 零风险金字塔加仓判定：
+     *   1) 原有仓位止损已在保本/盈利侧，或
+     *   2) 本次加仓后的有效合并止损位于合并均价的保本/盈利侧。
+     * 满足任一条件说明本次加仓不产生新增同向下行风险，豁免同向相关性风险额度占用。
+     */
+    const existingAtBreakeven =
+      oldStopForRisk !== null &&
+      oldStopForRisk > 0 &&
+      (wantsLong
+        ? oldStopForRisk >= position.entryPrice - 1e-9
+        : oldStopForRisk <= position.entryPrice + 1e-9);
+    const mergedAtBreakeven =
+      effectiveAddStopForRisk !== null &&
+      (wantsLong
+        ? effectiveAddStopForRisk >= prospectiveMergedEntry - 1e-9
+        : effectiveAddStopForRisk <= prospectiveMergedEntry + 1e-9);
+    const isZeroRiskAdd = existingAtBreakeven || mergedAtBreakeven;
+
     const verdict = this.reviewOpen(
       {
         ...decision,
@@ -418,15 +505,16 @@ export class RiskEngine {
         /* 加仓不占新的"开仓节流"额度的一部分吗？占 —— 它确实是一笔新的入场。 */
       },
       /*
-       * ⚠️ **加仓必须豁免"同标的重入"里"已有持仓"那一半，以及整仓风险预算下限。**
+       * ⚠️ **加仓必须豁免"同标的重入"里"已有持仓"那一半、整仓风险预算下限与人为 minPositionSize。**
        *
        * 加仓的语义就是"在已有持仓上再买一部分"，不豁免的话这条新判据会把
        * 每一笔加仓都拦死。`pending` 那一半**不豁免**：同标的既有持仓又有挂单
        * 本身就是缺口留下的异常状态，这时再加仓会让两笔敞口叠加，
        * 绕过上面按 `position.notional` 算的单仓名义上限。
-       * 同时 `isAdd: true` 豁免整仓单笔风险预算下限（小额分批加仓本身就小于整仓预算）。
+       * 同时 `isAdd: true` 豁免整仓单笔风险预算下限与人为 `minPositionSize`（仅守 `exchangeMin`）；
+       * 当 `isZeroRiskAdd === true` 时进一步豁免同向相关性风险额度占用。
        */
-      { allowExistingPosition: true, isAdd: true },
+      { allowExistingPosition: true, isAdd: true, skipDirectionalRiskGuard: isZeroRiskAdd },
     );
 
     if (!verdict.ok) return verdict;
@@ -850,8 +938,8 @@ export class RiskEngine {
       ...decisions.filter((d) => isCancelPendingAction(d.action)),
       ...decisions.filter((d) => isCloseAction(d.action)),
       /*
-       * 调保护位与减仓排在开仓之前 —— 与 `ACTION_PRIORITY` 同一个理由：
-       * **先把手里的仓位弄安全，再去冒险。**
+       * 调保护位与减仓排在加仓/开仓之前 —— 与 `ACTION_PRIORITY` 同一个理由：
+       * **先把手里的仓位弄安全，再优先给已有赢家顺势滚仓（add_to_position），最后再开新仓（open_*）。**
        *
        * ⚠️ **每一个动作都必须落进这个数组的某一个桶里。**
        * 我加这两个动作时只把它们从"其他"那个桶里排除掉，**忘了给它们自己的桶** ——
@@ -861,8 +949,8 @@ export class RiskEngine {
        */
       ...decisions.filter((d) => isAdjustAction(d.action)),
       ...decisions.filter((d) => d.action === 'reduce_position'),
-      ...decisions.filter((d) => isOpenAction(d.action)),
       ...decisions.filter((d) => d.action === 'add_to_position'),
+      ...decisions.filter((d) => isOpenAction(d.action)),
       ...decisions.filter(
         (d) =>
           !isCancelPendingAction(d.action) &&
@@ -950,9 +1038,17 @@ export class RiskEngine {
        * 那笔保证金与新增名义必须已经被算进去。
        */
       if (decision.action === 'add_to_position') {
+        const rollingManagedGuard: ManagedEntryGuardContext | undefined = env.managedGuard
+          ? {
+              ...env.managedGuard,
+              pendingExposures: [...rollingPendingExposures.values(), ...batchOpenedExposures],
+            }
+          : undefined;
         const verdict = this.reviewAdd(decision, {
           ...env,
           positions: rollingPositions,
+          pendingSymbols: rollingPending,
+          managedGuard: rollingManagedGuard,
           account: { ...env.account, positionCount, marginUsed, availableBalance },
           entriesThisCycle,
           entriesLastHour: env.entriesLastHour + entriesThisCycle,
@@ -963,8 +1059,14 @@ export class RiskEngine {
           const existing = rollingPositions.get(decision.symbol);
           const snapshot = env.snapshots.get(decision.symbol);
           const price = snapshot?.price ?? existing?.markPrice ?? 0;
+          const addFillPrice =
+            verdict.decision.entryType === 'limit' && (verdict.decision.limitPrice ?? 0) > 0
+              ? (verdict.decision.limitPrice as number)
+              : price;
           const addedMargin =
-            price > 0 ? verdict.decision.positionSizeUsd / Math.max(verdict.decision.leverage, 1) : 0;
+            addFillPrice > 0
+              ? verdict.decision.positionSizeUsd / Math.max(verdict.decision.leverage, 1)
+              : 0;
           if (addedMargin > 0) {
             marginUsed += addedMargin;
             availableBalance = Math.max(0, availableBalance - addedMargin);
@@ -973,12 +1075,18 @@ export class RiskEngine {
             const addedQty =
               typeof verdict.decision.quantity === 'number' && verdict.decision.quantity > 0
                 ? verdict.decision.quantity
-                : price > 0
-                  ? verdict.decision.positionSizeUsd / price
+                : addFillPrice > 0
+                  ? verdict.decision.positionSizeUsd / addFillPrice
                   : 0;
+            const totalQty = existing.quantity + addedQty;
+            const mergedEntryPrice =
+              totalQty > 0 && addFillPrice > 0
+                ? (existing.quantity * existing.entryPrice + addedQty * addFillPrice) / totalQty
+                : existing.entryPrice;
             rollingPositions.set(decision.symbol, {
               ...existing,
-              quantity: existing.quantity + addedQty,
+              entryPrice: mergedEntryPrice,
+              quantity: totalQty,
               notional: existing.notional + verdict.decision.positionSizeUsd,
               marginUsed: existing.marginUsed + addedMargin,
               stopLoss: verdict.decision.stopLoss,
@@ -1144,9 +1252,13 @@ export class RiskEngine {
       allowExistingPosition?: boolean;
       /**
        * 标记本笔调用来自加仓（`reviewAdd`）。
-       * 加仓分批规模通常小于整仓单笔风险预算，因此豁免 §9b 整仓风险预算下限检查。
+       * 加仓分批规模通常小于整仓单笔风险预算，豁免 §9b 整仓风险预算下限与人为 `minPositionSize`（仅守 `exchangeMin`）。
        */
       isAdd?: boolean;
+      /**
+       * 零风险加仓豁免：原有仓位或本次加仓已将合并止损移至保本/盈利侧时，不占用新增同向相关性风险额度。
+       */
+      skipDirectionalRiskGuard?: boolean;
       /**
        * **本批次里已经放行过开仓的标的**（由 `review()` 逐笔累加）。
        *
@@ -1274,11 +1386,16 @@ export class RiskEngine {
         ? (decision.limitPrice as number)
         : price;
 
-    /* --- 0c. 智能托管 2.0 观察档防市价追单硬护栏（方案 A） ----------------- */
-    const managedGuard = !options.isAdd ? env.managedGuard : undefined;
-    const radarEntry = managedGuard?.radarBySymbol.get(symbol);
+    /* --- 0c. 智能托管策略风格层：可选观察档防市价追单护栏（默认关闭，仅显式开启生效） --- */
+    const managedGuard = env.managedGuard;
+    const managedStyleSpec = managedGuard
+      ? resolveManagedStyleGuardSpec(config, managedGuard)
+      : null;
+    const enforceWatchGuard =
+      !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
+    const radarEntry = enforceWatchGuard ? managedGuard?.radarBySymbol.get(symbol) : undefined;
     const strongThr = managedGuard?.strongThreshold ?? 75;
-    const isWatchOrWeak = radarEntry !== undefined && radarEntry.score < strongThr;
+    const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && radarEntry.score < strongThr;
     if (isWatchOrWeak) {
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;
       const tierText = radarEntry.tier === 'watch' ? '观察档' : '偏弱档';
@@ -1666,11 +1783,11 @@ export class RiskEngine {
       marginClamped = true;
     }
 
-    /* --- 9a. 智能托管 2.0 观察档半风险与同向相关性总风险硬护栏（方案 A + B） --- */
+    /* --- 9a. 智能托管策略风格层：同向相关性总风险上限（按档位 5%/8%/14%）+ 可选观察档/稳健档关联半风险 --- */
     let activeRiskCapUsd: number | null = null;
     const riskCapLabels: string[] = [];
-    if (managedGuard && stopDistancePercent > 0) {
-      // 方案 A：观察/弱势档（< strongThreshold）单笔风险预算减半（≤ min(base/2, 1.0%)）
+    if (managedGuard && managedStyleSpec && stopDistancePercent > 0) {
+      // 可选观察档护栏（仅 enforceWatchTierGuard === true 时生效；默认关闭避免坏尺子制造老鼠仓）
       if (isWatchOrWeak && radarEntry) {
         const watchRiskCapPct = Math.min(
           risk.riskPerTradePercent * 0.5,
@@ -1683,48 +1800,55 @@ export class RiskEngine {
         }
       }
 
-      // 方案 B：同方向所有持仓+挂单合计初始止损风险上限（默认 ≤ 3.0% 权益）+ 同向主流关联山寨半风险
-      const dirSummary = computeDirectionalRiskSummary(
-        env.positions.values(),
-        managedGuard.pendingExposures ?? [],
-        account.equity,
-        risk.fallbackStopLossPercent,
-      );
-      const existingDirRiskUsd = isLong ? dirSummary.longRiskUsd : dirSummary.shortRiskUsd;
-      const existingDirRiskPct = isLong ? dirSummary.longRiskPercent : dirSummary.shortRiskPercent;
-      const hasSameDirMajor = isLong ? dirSummary.hasLongMajor : dirSummary.hasShortMajor;
-      const maxDirPct =
-        managedGuard.maxDirectionalRiskPercent ?? MANAGED_GUARD_DEFAULTS.maxDirectionalRiskPercent;
-      const maxDirUsd = (account.equity * maxDirPct) / 100;
-      const remainingDirUsd = Math.max(0, maxDirUsd - existingDirRiskUsd);
-
-      if (existingDirRiskUsd > 0 && remainingDirUsd <= 1e-9) {
-        return {
-          ok: false,
-          reason:
-            `同向相关性风险已满（硬护栏）：当前${isLong ? '多头' : '空头'}已有敞口初始止损风险 $${existingDirRiskUsd.toFixed(2)}` +
-            `（占权益 ${existingDirRiskPct.toFixed(2)}% ≥ 上限 ${maxDirPct.toFixed(1)}%），禁止继续叠加同向风险。` +
-            `请等待现有同向仓位止损移至保本、减仓，或改选反向/观望。`,
-        };
-      }
-      if (maxDirUsd > 0) {
-        activeRiskCapUsd =
-          activeRiskCapUsd === null ? remainingDirUsd : Math.min(activeRiskCapUsd, remainingDirUsd);
-        riskCapLabels.push(
-          existingDirRiskUsd > 0
-            ? `同向相关性剩余额度 ${((remainingDirUsd / account.equity) * 100).toFixed(2)}%（已占 ${existingDirRiskPct.toFixed(2)}%/${maxDirPct.toFixed(1)}%）`
-            : `同向总风险上限 ${maxDirPct.toFixed(1)}%`,
+      // 同方向所有持仓+挂单合计初始止损风险上限（按档位：稳健 5% / 平衡 8% / 进取 14%）；
+      // 零风险加仓（原仓位或合并止损已到保本/盈利侧）不占用新增同向风险额度。
+      if (!options.skipDirectionalRiskGuard) {
+        const dirSummary = computeDirectionalRiskSummary(
+          env.positions.values(),
+          managedGuard.pendingExposures ?? [],
+          account.equity,
+          risk.fallbackStopLossPercent,
         );
-      }
-      if (!isMajorSymbol(symbol) && hasSameDirMajor) {
-        const altCorrelatedCapPct = risk.riskPerTradePercent * 0.5;
-        const altCorrelatedCapUsd = (account.equity * altCorrelatedCapPct) / 100;
-        if (altCorrelatedCapUsd > 0) {
+        const existingDirRiskUsd = isLong ? dirSummary.longRiskUsd : dirSummary.shortRiskUsd;
+        const existingDirRiskPct = isLong ? dirSummary.longRiskPercent : dirSummary.shortRiskPercent;
+        const hasSameDirMajor = isLong ? dirSummary.hasLongMajor : dirSummary.hasShortMajor;
+        const maxDirPct = managedStyleSpec.maxDirectionalRiskPercent;
+        const maxDirUsd = (account.equity * maxDirPct) / 100;
+        const remainingDirUsd = Math.max(0, maxDirUsd - existingDirRiskUsd);
+
+        if (existingDirRiskUsd > 0 && remainingDirUsd <= 1e-9) {
+          return {
+            ok: false,
+            reason:
+              `同向相关性风险已满（护栏）：当前${isLong ? '多头' : '空头'}已有敞口初始止损风险 $${existingDirRiskUsd.toFixed(2)}` +
+              `（占权益 ${existingDirRiskPct.toFixed(2)}% ≥ 上限 ${maxDirPct.toFixed(1)}%），禁止继续叠加同向风险。` +
+              `请等待现有同向仓位止损移至保本、减仓，或改选反向/观望。`,
+          };
+        }
+        if (maxDirUsd > 0) {
           activeRiskCapUsd =
-            activeRiskCapUsd === null
-              ? altCorrelatedCapUsd
-              : Math.min(activeRiskCapUsd, altCorrelatedCapUsd);
-          riskCapLabels.push(`已有同向主流敞口，同向山寨风险减半上限 ${altCorrelatedCapPct.toFixed(2)}%`);
+            activeRiskCapUsd === null ? remainingDirUsd : Math.min(activeRiskCapUsd, remainingDirUsd);
+          riskCapLabels.push(
+            existingDirRiskUsd > 0
+              ? `同向相关性剩余额度 ${((remainingDirUsd / account.equity) * 100).toFixed(2)}%（已占 ${existingDirRiskPct.toFixed(2)}%/${maxDirPct.toFixed(1)}%）`
+              : `同向总风险上限 ${maxDirPct.toFixed(1)}%`,
+          );
+        }
+        if (
+          !options.isAdd &&
+          managedStyleSpec.allowMajorAltHalving &&
+          !isMajorSymbol(symbol) &&
+          hasSameDirMajor
+        ) {
+          const altCorrelatedCapPct = risk.riskPerTradePercent * 0.5;
+          const altCorrelatedCapUsd = (account.equity * altCorrelatedCapPct) / 100;
+          if (altCorrelatedCapUsd > 0) {
+            activeRiskCapUsd =
+              activeRiskCapUsd === null
+                ? altCorrelatedCapUsd
+                : Math.min(activeRiskCapUsd, altCorrelatedCapUsd);
+            riskCapLabels.push(`已有同向主流敞口，稳健档同向山寨风险减半上限 ${altCorrelatedCapPct.toFixed(2)}%`);
+          }
         }
       }
     }
@@ -1742,16 +1866,17 @@ export class RiskEngine {
       }
     }
 
-    /* --- 9b. 单笔风险预算下限（原 §7.5，移至最终 notional 确定之后） -------- */
+    /* --- 9b. 单笔风险预算下限（固定策略模式专用；智能托管模式由 managedGuard 跳过防误杀窄止损主流单） --- */
     /*
      * 移到 §9 之后的原因：
      *   1) 模型可能省略 positionSizeUsd 而由 §8 按 riskUsd 或 10% 权益反推，在 §7.5 提前检查会误杀合法决策；
      *   2) 若 positionSizeUsd 为 NaN 或被 §8/§9 裁小，这里基于清洗后的最终 notional 检查，防 NaN 绕过或缩水后漏检；
      *   3) 加仓（options.isAdd）豁免整仓风险预算下限；
-     *   4) 若已被 §9a（观察档半风险 / 同向相关性上限）主动压低风险上限，则下限基准同步按压低后的预算计算，避免误杀合法轻仓。
+     *   4) 智能托管模式（managedGuard 存在）跳过 §9b 风险预算下限硬拒，避免窄止损主流顺势单（ETH/ZEC 等）在杠杆/保证金约束下被误杀。
      */
     if (
       !options.isAdd &&
+      env.managedGuard === undefined &&
       process.env.AQ_ENFORCE_RISK_BUDGET === 'true' &&
       stopDistancePercent > 0
     ) {
@@ -1787,38 +1912,30 @@ export class RiskEngine {
       }
     }
 
-    /* --- 10. Minimums ---------------------------------------------------- */
+    /* --- 10. Minimums（物理安全硬底线层：交易所最小名义 vs 人为 minPositionSize） --- */
     /*
-     * ⚠️ **`marginBasedLimit` 下不再用 `minPositionSize`**
-     *（2026-10-13 用户要求：「可以取消最小开仓的要求（要保证交易所有效性）」）。
-     *
-     * ## 为什么这两者要分开
-     *
-     * ```
-     *   minPositionSize  —— 一个人为的偏好（"我不想做太小的仓"）
-     *   exchangeMin      —— 交易所的物理下限（低于它**根本发不出去**）
-     * ```
-     * 用户要取消的是**前者**，而后者**必须保留** ——
-     * 否则会发出必然被交易所拒绝的单（那是纯粹的浪费，且会让日志充满假失败）。
-     *
-     * ⚠️ 默认（`marginBasedLimit: false`）仍然是 `max(两者)` —— 行为不变。
+     * ⚠️ **`marginBasedLimit` / 加仓（`isAdd`） / 智能托管小资金（`< $300`）不再受人为 `minPositionSize` 卡死，
+     * 仅守交易所物理下限 `exchangeMin`。**
+     * 固定策略模式（无 `managedGuard` 且 `marginBasedLimit: false` 且非加仓）仍然执行 `max(minPositionSize, exchangeMin)` —— 逐字节不变。
      */
     const exchangeMin = env.minNotionalOf(symbol);
-    const effectiveMin = useMarginLimit ? exchangeMin : Math.max(risk.minPositionSize, exchangeMin);
+    const smallManagedAccount = env.managedGuard !== undefined && account.equity < 300;
+    const bypassArtificialMin = useMarginLimit || options.isAdd === true || smallManagedAccount;
+    const effectiveMin = useMarginLimit ? exchangeMin : bypassArtificialMin ? exchangeMin : Math.max(risk.minPositionSize, exchangeMin);
     if (notional < effectiveMin) {
       if (riskGuardClamped && riskCapLabels.length > 0) {
         return {
           ok: false,
           reason:
             `受护栏限制（${riskCapLabels.join('；')}），允许最大名义 $${notional.toFixed(2)} ` +
-            `低于${useMarginLimit ? '交易所下限' : '最低要求'} $${effectiveMin.toFixed(2)} —— ` +
+            `低于${bypassArtificialMin ? '交易所下限' : '最低要求'} $${effectiveMin.toFixed(2)} —— ` +
             `请放弃该低性价比/高相关提案，等待强关注标的或同向仓位移动止损至保本后再开。`,
         };
       }
       return {
         ok: false,
         reason:
-          useMarginLimit
+          bypassArtificialMin
             ? `仓位名义价值 $${notional.toFixed(2)} 低于交易所下限 $${effectiveMin.toFixed(2)}（低于它发不出去）。`
             : `仓位名义价值 $${notional.toFixed(2)} 低于最低要求 $${effectiveMin.toFixed(2)}。`,
       };

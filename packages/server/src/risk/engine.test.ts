@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   defaultStrategyConfig,
+  unboundedAiManagedConfig,
   type Decision,
   type MarketSnapshot,
   type PositionView,
@@ -2350,6 +2351,199 @@ test('★ requireTakeProfit=false 且模型未给止盈时保留 takeProfit=null
   assert.equal(verdict.rejected.length, 0, JSON.stringify(verdict.rejected));
   assert.equal(verdict.approved.length, 1);
   assert.equal(verdict.approved[0]!.takeProfit, null, '关闭 requireTakeProfit 时不应强注兜底固定止盈');
+});
+
+test('★ 审核顺序：add_to_position 必须排在 open_long/open_short 之前，赢家滚仓优先获得保证金与节流配额', () => {
+  const cfg = configWith({
+    riskControl: {
+      ...defaultStrategyConfig().riskControl,
+      minRiskRewardRatio: 0,
+      minConfidence: 0,
+      requireTakeProfit: false,
+      maxPositions: 3,
+      altcoinMaxLeverage: 10,
+      altcoinMaxPositionValueRatio: 5,
+    },
+    throttle: {
+      ...defaultStrategyConfig().throttle,
+      maxEntriesPerCycle: 1, // 本轮仅 1 个入场配额：必须优先给 add_to_position 而非新开 open_long
+      maxEntriesPerHour: 5,
+    },
+  });
+  const env = environment({
+    config: cfg,
+    account: { equity: 100, availableBalance: 80, marginUsed: 20, positionCount: 1 },
+    positions: new Map([
+      [
+        'SOLUSDT',
+        position({
+          symbol: 'SOLUSDT',
+          side: 'long',
+          quantity: 0.5,
+          entryPrice: 100,
+          markPrice: 106,
+          leverage: 10,
+          notional: 53,
+          marginUsed: 5.3,
+          stopLoss: 96,
+          takeProfit: 120,
+        }),
+      ],
+    ]),
+    snapshots: new Map([
+      ['SOLUSDT', snapshot('SOLUSDT', 106)],
+      ['ETHUSDT', snapshot('ETHUSDT', 2500)],
+    ]),
+  });
+
+  // 故意把 open_long 写在输入数组前面，验证引擎重排后优先批准 add_to_position
+  const verdict = engine.review(
+    [
+      openDecision({
+        symbol: 'ETHUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 100,
+        stopLoss: 2450,
+        takeProfit: 2700,
+      }),
+      addDecision({
+        symbol: 'SOLUSDT',
+        positionSizeUsd: 26,
+        stopLoss: 102.2,
+        takeProfit: 125,
+      }),
+    ],
+    env,
+  );
+  assert.equal(verdict.approved.length, 1);
+  assert.equal(verdict.approved[0]!.action, 'add_to_position', 'add_to_position 必须优先获得本轮配额');
+  assert.equal(verdict.rejected.length, 1);
+  assert.equal(verdict.rejected[0]!.decision.symbol, 'ETHUSDT');
+  assert.match(verdict.rejected[0]!.reason, /开仓节流/);
+});
+
+test('★ reviewAdd 解锁加仓：豁免人为 minPositionSize（仅守 exchangeMin），且零风险加仓不占同向相关性额度', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive'); // minPositionSize=12
+  const env = environment({
+    config: aggCfg,
+    account: { equity: 50, availableBalance: 45, marginUsed: 5, positionCount: 1 },
+    positions: new Map([
+      [
+        'SOLUSDT',
+        position({
+          symbol: 'SOLUSDT',
+          side: 'long',
+          quantity: 0.2,
+          entryPrice: 100,
+          markPrice: 106,
+          leverage: 10,
+          notional: 21.2,
+          marginUsed: 2.12,
+          stopLoss: 96,
+          takeProfit: 120,
+        }),
+      ],
+    ]),
+    snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 106)]]),
+    minNotionalOf: () => 5,
+    // 故意把同向相关性风险上限压到 1%（现有仓位已占 0.2*4=$0.80 = 1.6% ≥ 1% 已满额），
+    // 验证将合并止损移至保本侧（101.8 >= 合并均价 ~101.66）的零风险加仓仍然放行！
+    managedGuard: {
+      radarBySymbol: new Map([['SOLUSDT', { score: 80, tier: 'strong' }]]),
+      strongThreshold: 75,
+      maxDirectionalRiskPercent: 1.0,
+    },
+  });
+
+  // $8 加仓（< minPositionSize $12，但 ≥ exchangeMin $5），合并均价 ≈ (0.2*100 + 0.0754*106)/0.2754 ≈ 101.64
+  const verdict = engine.review(
+    [
+      addDecision({
+        symbol: 'SOLUSDT',
+        positionSizeUsd: 8,
+        stopLoss: 102.0, // > 101.64 → 零风险保本止损！
+        takeProfit: 125,
+      }),
+    ],
+    env,
+  );
+  assert.equal(verdict.rejected.length, 0, `零风险小额加仓不应被拒: ${verdict.rejected[0]?.reason}`);
+  assert.equal(verdict.approved.length, 1);
+  assert.equal(verdict.approved[0]!.action, 'add_to_position');
+  assert.ok(verdict.approved[0]!.positionSizeUsd >= 5 && verdict.approved[0]!.positionSizeUsd < 12);
+});
+
+test('★ 小资金解封：ai_managed（managedGuard 存在）且 equity < 300 时用 exchangeMin 替代 $12；固定策略模式与大资金仍守 minPositionSize', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive'); // minPositionSize=12
+  const solSnap = new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]);
+  const radar = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
+    ['SOLUSDT', { score: 80, tier: 'strong' }],
+  ]);
+
+  // 1) ai_managed + 小资金 $50 + $8 下单（≥ exchangeMin $5，< minPositionSize $12）→ 放行
+  const smallManaged = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        leverage: 10,
+        positionSizeUsd: 8,
+        stopLoss: 97,
+        takeProfit: 112,
+      }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: solSnap,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(smallManaged.approved.length, 1, `小资金托管应按 exchangeMin 放行: ${smallManaged.rejected[0]?.reason}`);
+
+  // 2) ai_managed + 大资金 $500 + $8 下单 → 仍守 minPositionSize ($12)
+  const largeManaged = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        leverage: 10,
+        positionSizeUsd: 8,
+        stopLoss: 97,
+        takeProfit: 112,
+      }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 500, availableBalance: 500, marginUsed: 0, positionCount: 0 },
+      snapshots: solSnap,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(largeManaged.approved.length, 0);
+  assert.match(largeManaged.rejected[0]!.reason, /最低要求 \$12\.00/);
+
+  // 3) 固定策略模式（无 managedGuard）+ $50 + $8 下单 → 行为逐字节不变，仍守 minPositionSize ($12)
+  const fixedSmall = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        leverage: 5,
+        positionSizeUsd: 8,
+        stopLoss: 97,
+        takeProfit: 112,
+      }),
+    ],
+    environment({
+      config: defaultStrategyConfig(),
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: solSnap,
+      minNotionalOf: () => 5,
+    }),
+  );
+  assert.equal(fixedSmall.approved.length, 0);
+  assert.match(fixedSmall.rejected[0]!.reason, /最低要求 \$12\.00/);
 });
 
 

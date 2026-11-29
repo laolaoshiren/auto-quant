@@ -9,7 +9,7 @@
  *   5. 阶段判定（试仓 `trial` / 无风险加仓就绪 `pyramid_ready` / 2R+锁利减仓 `scale_out_lock` / 防守 `defense`）
  */
 
-import type { PositionView } from '@aq/shared';
+import type { ManagedRiskProfileId, PositionView } from '@aq/shared';
 
 import type { Ai500Candidate } from '../radar/ai500.js';
 import { formatCompactPrice } from '../radar/volumeProfile.js';
@@ -65,7 +65,9 @@ export interface PositionTactics {
   decay: EntryFlowDecay;
   /** 本笔持仓已执行过的分批减仓次数（用于防碎片化连续对半切）。 */
   partialCloseCount: number;
-  /** 是否已进入尾仓/底仓阶段（已减仓 ≥ 2 次，或剩余名义 < 2.2×最小名义），此阶段严禁再切碎。 */
+  /** 是否允许执行分批减仓（`reduce_position`）；尾仓或已减仓 ≥ 2 次时为 `false`，但**绝不封杀加仓**。 */
+  canPartialReduce: boolean;
+  /** 是否已进入尾仓/底仓区（已减仓 ≥ 2 次，或剩余名义 < 2.2×最小名义），仅限制碎片减仓，不影响顺势加仓。 */
   isTailRunner: boolean;
   stage: PositionTacticStage;
   /** 一句话结构化战术指引（非强制，供 LLM 结合图表做最终拍板）。 */
@@ -84,6 +86,8 @@ export interface TacticsInput {
   minNotionalUsd?: number;
   /** 本笔持仓已发生过的部分减仓次数（默认 0）。 */
   partialCloseCount?: number;
+  /** 智能托管风险档位（进取档放宽无风险金字塔加仓起点至 R ≥ 0.85）。 */
+  riskProfile?: ManagedRiskProfileId;
   nowMs?: number;
 }
 
@@ -190,32 +194,45 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     radar.bias !== 'neutral' &&
     ((pos.side === 'long' && radar.bias === 'short') || (pos.side === 'short' && radar.bias === 'long'));
   /*
-   * 实盘校准（2026-11-25 5.5h 观察）：趋势中途正常整理常出现 Taker -10pp~-12pp 抖动（如 ADA/HYPE 随后再冲 +1.5R），
-   * 收紧衰减门槛至 radarScoreDelta <= -15 或 favorableTakerDeltaPp <= -14 或方向翻转/OI 显著流失，
-   * 避免趋势中途误报衰减导致过早切光主波段仓位。
+   * 实盘深度取证修复（2026-11-29）：
+   * 彻底移除 `radarScoreDelta <= -15` —— AI500 对「已经走出顺向波段的持仓」会触发防追高扣分
+   * （distEma20Atr 扩大扣分），这恰恰代表趋势在发力，绝非持仓动能衰减！
+   * 仅基于真实方向/资金流反转（方向翻转、OI 显著净流出 ≤ -5%、顺向 Taker 明显转弱 ≤ -14pp）判定衰减。
    */
   const isFading =
     biasFlipped ||
-    (radarScoreDelta !== null && radarScoreDelta <= -15) ||
     (favorableTakerDeltaPp !== null && favorableTakerDeltaPp <= -14) ||
     (oiChangePct !== null && oiChangePct <= -5);
 
   const partialCloseCount = Math.max(0, Math.floor(input.partialCloseCount ?? 0));
   const remainingNotional = pos.notional > 0 ? pos.notional : pos.quantity * mark;
   const effectiveMinNotional = Math.max(input.minNotionalUsd ?? 12, 5);
-  const isTailRunner =
-    partialCloseCount >= 2 ||
-    (remainingNotional > 0 && remainingNotional < effectiveMinNotional * 2.2);
+  /*
+   * `isTailRunner` 与 `canZeroRiskPyramid`（加仓）彻底解耦：
+   * `remainingNotional < 2.2 * minNotional` 仅限制碎片化减仓（`canPartialReduce = false`），
+   * 绝不封杀小资金底仓的顺势无风险加仓（`add_to_position`）！
+   */
+  const canPartialReduce =
+    partialCloseCount < 2 &&
+    !(remainingNotional > 0 && remainingNotional < effectiveMinNotional * 2.2);
+  const isTailRunner = !canPartialReduce;
+
+  const isAggressiveProfile = input.riskProfile === 'aggressive';
+  const pyramidMinR = isAggressiveProfile ? 0.85 : 1.0;
+  const minBufferAtr = isAggressiveProfile ? 0.5 : 0.7;
+  const minBufferPct = isAggressiveProfile ? 0.005 : 0.007;
 
   const canZeroRiskPyramid =
-    currentR >= 1.0 &&
+    currentR >= pyramidMinR &&
     breakevenGap > 0 &&
-    (breakevenBufferAtr === null ? breakevenGap / mark >= 0.007 : breakevenBufferAtr >= 0.7) &&
+    (breakevenBufferAtr === null
+      ? breakevenGap / mark >= minBufferPct
+      : breakevenBufferAtr >= minBufferAtr) &&
     !isFading &&
-    !isTailRunner &&
-    (radar === null || radar.score >= 65);
+    partialCloseCount < 2 &&
+    (radar === null || radar.score >= (isAggressiveProfile ? 55 : 65));
 
-  // 战术阶段判定与明确引导（防碎片连切 + 放行顺势金字塔滚仓 + 保护大赢家波段）
+  // 战术阶段判定与明确引导（防碎片连切 + 放行小资金顺势金字塔滚仓 + 保护大赢家波段）
   let stage: PositionTacticStage = 'trial';
   let guidance: string;
 
@@ -225,16 +242,17 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       adversePct > 0 && thesis?.maxAdverseExcursionPct
         ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，核对结构失效位与时间止损，破位即果断离场。`
         : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，守住原定结构止损，逻辑否定即果断平仓。`;
-  } else if (isTailRunner && currentR >= 0.3) {
-    stage = 'runner_hold';
-    guidance =
-      `已分批锁利 ${partialCloseCount} 次或余仓名义仅 $${remainingNotional.toFixed(1)}（尾仓区）：严禁继续碎片化 reduce_position！` +
-      '仅在出现「15m 放量反向吞没 + Taker 反转/结构失效」时一次性全平（close），否则交由结构移动止损与 TP 完整博弈大波段。';
   } else if (canZeroRiskPyramid && currentR < 2.2 && partialCloseCount === 0) {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，优先用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
-      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并将 take_profit 顺延拓展至 ${formatCompactPrice(suggestedExtendedTp)}（勿被旧 TP 剩余 RR 束缚）。`;
+      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并将 take_profit 顺延拓展至 ${formatCompactPrice(suggestedExtendedTp)}（勿被旧 TP 剩余 RR 束缚）。` +
+      (!canPartialReduce ? '（注：当前余仓偏小仅禁碎片减仓，不影响顺势无风险加仓。）' : '');
+  } else if (!canPartialReduce && currentR >= 0.3) {
+    stage = 'runner_hold';
+    guidance =
+      `已分批锁利 ${partialCloseCount} 次或余仓名义仅 $${remainingNotional.toFixed(1)}（尾仓区）：严禁继续碎片化 reduce_position！` +
+      '仅在出现「15m 放量反向吞没 + Taker 反转/结构失效」时一次性全平（close），否则交由结构移动止损与 TP 完整博弈大波段。';
   } else if (currentR >= 2.0 || (currentR >= 1.0 && isFading)) {
     stage = 'scale_out_lock';
     if (partialCloseCount === 0) {
@@ -252,7 +270,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并顺延 take_profit 至 ${formatCompactPrice(suggestedExtendedTp)}。`;
   } else {
     stage = 'trial';
-    guidance = `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，未破失效位不惊慌砍单，待 ≥1R 突破确认再评估无风险加仓或移损保本。`;
+    guidance = `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，未破失效位不惊慌砍单，待 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。`;
   }
 
   return {
@@ -279,6 +297,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       isFading,
     },
     partialCloseCount,
+    canPartialReduce,
     isTailRunner,
     stage,
     guidance,
