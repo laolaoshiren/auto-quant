@@ -284,15 +284,15 @@ function renderStableSection(ctx: ManagedPromptContext): string {
         : perf.wins > 0
           ? '∞'
           : '0.00';
-    const feeShareStr =
+    const feeShareNote =
       perf.grossPnl > 0
-        ? `${((perf.totalFees / perf.grossPnl) * 100).toFixed(0)}%`
+        ? `占总毛利 ${((perf.totalFees / perf.grossPnl) * 100).toFixed(0)}%`
         : totalWinUsd > 0
           ? `占盈利额 ${((perf.totalFees / totalWinUsd) * 100).toFixed(0)}%（总毛利为负）`
-          : '无正毛利';
+          : '总毛利为负且无盈利单';
     sections.push(
       `# 近期绩效自省（${perf.windowHours}h · ${perf.totalTrades} 笔）\n` +
-        `- 胜率 ${winRatePct.toFixed(0)}%（${perf.wins}胜${perf.losses}负） · 盈亏比 ${payoffStr} / PF ${pfStr} · 净盈亏 ${perf.netPnl >= 0 ? '+' : ''}${perf.netPnl.toFixed(2)}U · 手续费 $${perf.totalFees.toFixed(2)}（占总毛利 ${feeShareStr}）`,
+        `- 胜率 ${winRatePct.toFixed(0)}%（${perf.wins}胜${perf.losses}负） · 盈亏比 ${payoffStr} / PF ${pfStr} · 净盈亏 ${perf.netPnl >= 0 ? '+' : ''}${perf.netPnl.toFixed(2)}U · 手续费 $${perf.totalFees.toFixed(2)}（${feeShareNote}）`,
     );
   }
 
@@ -590,14 +590,17 @@ export function buildManagedPrompts(ctx: ManagedPromptContext): ManagedPromptBun
   const systemPrompt = buildManagedSystemPrompt(ctx);
   let stablePrompt = renderStableSection(ctx);
 
+  // 优先压缩单标的 K 线根数，尽可能保留全部 6 个双轨非持仓标的（2 核心主流 + 4 山寨龙头），
+  // 只有在高持仓压力下才逐步减少非持仓展开数，避免双轨主流常驻标的被静默截断。
   const levels: Array<{
     maxNonHeld: number;
     bars: { '4h': number; '15m': number; '1m': number };
   }> = [
     { maxNonHeld: 6, bars: { '4h': MANAGED_KLINE_BARS, '15m': MANAGED_KLINE_BARS, '1m': MANAGED_KLINE_BARS } },
-    { maxNonHeld: 4, bars: { '4h': 24, '15m': 24, '1m': 20 } },
-    { maxNonHeld: 3, bars: { '4h': 20, '15m': 20, '1m': 15 } },
-    { maxNonHeld: 3, bars: { '4h': 12, '15m': 12, '1m': 10 } },
+    { maxNonHeld: 6, bars: { '4h': 22, '15m': 22, '1m': 18 } },
+    { maxNonHeld: 6, bars: { '4h': 16, '15m': 16, '1m': 12 } },
+    { maxNonHeld: 5, bars: { '4h': 14, '15m': 14, '1m': 10 } },
+    { maxNonHeld: 4, bars: { '4h': 12, '15m': 12, '1m': 8 } },
     { maxNonHeld: 2, bars: { '4h': 6, '15m': 6, '1m': 0 } },
   ];
 

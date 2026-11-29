@@ -408,29 +408,27 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
 
   // 双轨展开候选集合（最多 TOP_RADAR_PICKS = 6）：
   //   1) 轨 1 强制保底：核心主流常驻池中得分最高的前 2 个主流币必进 dossiers；
-  //   2) 其余名额按综合得分从全量榜单顺延补齐至 6 个（常规构成即 2 主流 + 4 山寨龙头）。
+  //   2) 其余名额按综合得分从全量榜单顺延补齐至 6 个（常规构成即 2 主流 + 4 山寨龙头）；
+  //   3) 排序保护：前 4 位锁定为「Top2 山寨 + Top2 保底主流」按分降序，后 2 位放其余山寨，
+  //      确保即使在极端多持仓压缩到 maxNonHeld=4 时，保底主流币也不会被静默截断。
   const topCoreMajors = rankResult.ranked
     .filter((c) => CORE_MAJOR_SYMBOL_SET.has(c.symbol))
     .slice(0, GUARANTEED_CORE_MAJOR_PICKS);
-  const selectedRadarPicks: Ai500Candidate[] = [];
-  const radarPickSet = new Set<string>();
-  for (const c of topCoreMajors) {
-    if (selectedRadarPicks.length < TOP_RADAR_PICKS && !radarPickSet.has(c.symbol)) {
-      radarPickSet.add(c.symbol);
-      selectedRadarPicks.push(c);
-    }
-  }
+  const coreMajorSet = new Set(topCoreMajors.map((c) => c.symbol));
+  const otherPicks: Ai500Candidate[] = [];
   for (const c of rankResult.ranked) {
-    if (selectedRadarPicks.length >= TOP_RADAR_PICKS) break;
-    if (!radarPickSet.has(c.symbol)) {
-      radarPickSet.add(c.symbol);
-      selectedRadarPicks.push(c);
+    if (topCoreMajors.length + otherPicks.length >= TOP_RADAR_PICKS) break;
+    if (!coreMajorSet.has(c.symbol)) {
+      otherPicks.push(c);
     }
   }
-  selectedRadarPicks.sort((a, b) => {
+  const byScoreDesc = (a: Ai500Candidate, b: Ai500Candidate): number => {
     if (b.score !== a.score) return b.score - a.score;
     return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
-  });
+  };
+  const protectedCoreBlock = [...otherPicks.slice(0, 2), ...topCoreMajors].sort(byScoreDesc);
+  const tailOtherBlock = otherPicks.slice(2).sort(byScoreDesc);
+  const selectedRadarPicks: Ai500Candidate[] = [...protectedCoreBlock, ...tailOtherBlock];
 
   // 最终展开集合：全部当前持仓 + 在途限价挂单 + 异动强制展开 + 双轨 Top 6 雷达高分标的（去重）
   const expandOrder: string[] = [];

@@ -333,6 +333,65 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
   assert.match(bundle.volatilePrompt, /- 衍生品强平与大户：强平1h 多\$320K\/空\$1\.9M\(轧空\) · 大户多空比 1\.62\(\+0\.08\) · 主动买卖比 1\.18\(\+0\.06\)/);
 });
 
+test('★ 回归：1持仓+6双轨候选优先压K线根数保留全部7个dossier，且总毛利为负时手续费文案不重复', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dossiers = [
+    makeDossier('XMRUSDT', 418.6, true),
+    makeDossier('AKEUSDT', 0.0005, false),
+    makeDossier('TRUMPUSDT', 0.73, false),
+    makeDossier('XRPUSDT', 2.45, false),
+    makeDossier('BTCUSDT', 95000, false),
+    makeDossier('TAGUSDT', 0.00041, false),
+    makeDossier('SKYUSDT', 0.072, false),
+  ];
+
+  const bundle = buildManagedPrompts({
+    traderName: 'dual-track-compaction-check',
+    cycleNumber: 445,
+    now: new Date('2026-11-29T11:30:00Z'),
+    config: cfg,
+    account: { equity: 48.09, availableBalance: 45.6, unrealizedPnl: -0.22, marginUsed: 2.5, positionCount: 1 },
+    positions: [],
+    pendingEntries: [],
+    dossiers,
+    radarLeaderboard: dossiers.map((d) => d.radar),
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+    memory: {
+      performance: {
+        windowHours: 168,
+        totalTrades: 9,
+        wins: 2,
+        losses: 7,
+        grossPnl: -1.4,
+        totalFees: 0.46,
+        totalFunding: 0,
+        netPnl: -1.86,
+        avgWin: 0.92,
+        avgLoss: 0.46,
+        realizedPayoffRatio: 2.0,
+        roundTripFeeRate: 0.001,
+        byCloseReason: [],
+        idleCycles: 0,
+      },
+      recentCloses: [],
+      throttle: { entriesThisHour: 0, maxEntriesPerHour: 10, minutesSinceLastExit: null, reentryCooldownMinutes: 0 },
+      recentRejections: [],
+      lessons: [],
+    },
+  });
+
+  assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT, `Prompt 超限: ${bundle.userPrompt.length}`);
+  assert.equal(bundle.stats.expandedSymbols, 7, '1 持仓 + 6 双轨非持仓必须全部保留，不得静默截断主流币');
+  assert.match(bundle.volatilePrompt, /## XRPUSDT —/);
+  assert.match(bundle.volatilePrompt, /## BTCUSDT —/);
+  assert.match(bundle.volatilePrompt, /## TAGUSDT —/);
+  assert.match(bundle.volatilePrompt, /## SKYUSDT —/);
+  assert.match(bundle.stablePrompt, /手续费 \$0\.46（占盈利额 25%（总毛利为负））/);
+  assert.doesNotMatch(bundle.stablePrompt, /占总毛利 占盈利额/);
+});
+
 /* -------------------------------------------------------------------------- */
 /*  End-to-End AutoTrader Integration (ai_managed 2.0)                         */
 /* -------------------------------------------------------------------------- */
