@@ -387,7 +387,13 @@ function renderPositionsSection(ctx: ManagedPromptContext): string {
 function renderDossierBlock(
   d: ManagedSymbolDossier,
   bars: { '4h': number; '15m': number; '1m': number },
-  sizingCtx?: { equity: number; riskPerTradePercent: number; minPositionSize: number },
+  sizingCtx?: {
+    equity: number;
+    riskPerTradePercent: number;
+    minPositionSize: number;
+    btcEthMaxLeverage: number;
+    altcoinMaxLeverage: number;
+  },
   calibration?: ManagedPromptContext['calibration'],
 ): string {
   const r = d.radar;
@@ -400,6 +406,28 @@ function renderDossierBlock(
   const w: Ai500Weights = { ...DEFAULT_AI500_WEIGHTS, ...(calibration?.weights ?? {}) };
 
   /*
+   * 实盘 #411 排障修复（2026-11-29）：
+   * 此前 `合约约束` 直接渲染交易所最小额 `d.minNotionalUsd`（如 $5.00），
+   * 而 `RiskEngine` §10 在 `marginBasedLimit=false` 时按 `max(minPositionSize, exchangeMin)`（如 $12.00）校验，
+   * 导致模型按 $5 门槛精细计算 $10 限价单后被风控以「低于最低要求 $12.00」误杀。
+   * 统一取 `effectiveMinNotional` 与 `effectiveMaxLev` 与风控引擎完全同口径。
+   */
+  const effectiveMinNotional = Math.max(d.minNotionalUsd ?? 5, sizingCtx?.minPositionSize ?? 0);
+  const configMaxLev = sizingCtx
+    ? isMajorSymbol(d.symbol)
+      ? sizingCtx.btcEthMaxLeverage
+      : sizingCtx.altcoinMaxLeverage
+    : (d.maxLeverage ?? 10);
+  const baseMaxLev = d.maxLeverage ? Math.min(d.maxLeverage, configMaxLev) : configMaxLev;
+  const watchLevCap =
+    !d.isHeld && r.score < strongThr
+      ? isMajorSymbol(d.symbol)
+        ? MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor
+        : MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt
+      : baseMaxLev;
+  const effectiveMaxLev = Math.min(baseMaxLev, watchLevCap);
+
+  /*
    * 实盘路线④：小资金高波动强币物理可交易预检（直接算清，省掉模型反复心算与白耗算力）
    * - minLegalStopPct = max(1.5 × ATR15m, 0.35%)
    * - 若按正常单笔风险预算算出的名义 < 最小名义门槛：
@@ -408,7 +436,7 @@ function renderDossierBlock(
    */
   let tradabilityNote = '';
   if (!d.isHeld && sizingCtx && sizingCtx.equity > 0 && m.atr15mPct > 0) {
-    const minNotional = Math.max(d.minNotionalUsd ?? 5, sizingCtx.minPositionSize);
+    const minNotional = effectiveMinNotional;
     const minLegalStopPct = Math.max(1.5 * m.atr15mPct, 0.35);
     const riskBudgetUsd = (sizingCtx.equity * sizingCtx.riskPerTradePercent) / 100;
     const maxNotionalAtBudget = riskBudgetUsd / (minLegalStopPct / 100);
@@ -453,7 +481,7 @@ function renderDossierBlock(
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
     `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}`,
     `- 动能变化：${formatRadarDeltaLine(d.delta)}`,
-    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage ? ` · 合约约束(最小额 ${fmtUsd(d.minNotionalUsd ?? 5)}, 最大杠杆 ${d.maxLeverage ?? 10}x)` : ''}${tradabilityNote}${entryGuardNote}`,
+    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage || sizingCtx ? ` · 合约约束(最小额 ${fmtUsd(effectiveMinNotional)}, 最大杠杆 ${effectiveMaxLev}x)` : ''}${tradabilityNote}${entryGuardNote}`,
   ];
 
   const klineBlocks: string[] = [];
@@ -525,6 +553,8 @@ function renderVolatileSection(
       equity: acc.equity,
       riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent,
       minPositionSize: ctx.config.riskControl.marginBasedLimit ? 0 : ctx.config.riskControl.minPositionSize,
+      btcEthMaxLeverage: ctx.config.riskControl.btcEthMaxLeverage,
+      altcoinMaxLeverage: ctx.config.riskControl.altcoinMaxLeverage,
     };
     parts.push(
       '',

@@ -534,7 +534,8 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   // Volatile prompt 必须展示实时同向相关性风险占用（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）且标出含主流
   assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/3\.0% · 空头 1\.07%\/3\.0%\(含主流·新同向山寨半风险\)/);
 
-  // 标的档案必须同时渲染观察档标签与急拉过伸警示
+  // 标的档案必须同时渲染观察档标签、急拉过伸警示，以及与风控同口径的有效最小名义与观察档杠杆上限（防 #411 展示 $5 实际拦 $12）
   assert.match(bundle.volatilePrompt, /\[观察档<75: 禁市价追单\/仅结构位Maker限价\/半风险≤1\.0%\]/);
   assert.match(bundle.volatilePrompt, /\[急拉过伸 2\.4×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认\]/);
+  assert.match(bundle.volatilePrompt, /合约约束\(最小额 \$12\.00, 最大杠杆 8x\)/);
 });
