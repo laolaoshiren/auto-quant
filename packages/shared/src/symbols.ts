@@ -10,6 +10,22 @@
 export const MAJOR_BASE_ASSETS: ReadonlySet<string> = new Set(['BTC', 'ETH']);
 
 /**
+ * 轨 1 核心主流常驻池（6 大高流动性加密主流永续）：
+ * 无论 24h 涨跌与山寨热度如何，每轮 AI500 扫描都无条件进入初筛并打分，
+ * 避免 BTC/ETH/SOL/BNB/XRP/DOGE 主浪被小币噪音挤出视野。
+ */
+export const CORE_MAJOR_SYMBOLS = [
+  'BTCUSDT',
+  'ETHUSDT',
+  'SOLUSDT',
+  'BNBUSDT',
+  'XRPUSDT',
+  'DOGEUSDT',
+] as const;
+
+export const CORE_MAJOR_SYMBOL_SET: ReadonlySet<string> = new Set(CORE_MAJOR_SYMBOLS);
+
+/**
  * Accept the many ways a human (or a language model) writes a symbol and
  * canonicalise it:
  *
@@ -96,4 +112,79 @@ export function isStableBaseAsset(symbol: string): boolean {
  */
 export function isMajorSymbol(symbol: string): boolean {
   return MAJOR_BASE_ASSETS.has(baseAssetOf(symbol));
+}
+
+/**
+ * 币安上线的非加密永续资产（美股、杠杆 ETF、大宗商品、贵金属、股指等）：
+ * 其交易时段、跳空特征与波动结构与 7×24 加密永续截然不同，默认从加密量化雷达选币池剔除。
+ */
+const NON_CRYPTO_BASE_ASSETS: ReadonlySet<string> = new Set([
+  // 美股与半导体 / 杠杆 ETF
+  'SOXL',
+  'SOXS',
+  'NVDA',
+  'TSLA',
+  'AAPL',
+  'AMZN',
+  'MSFT',
+  'GOOG',
+  'GOOGL',
+  'META',
+  'MSTR',
+  'COIN',
+  'CRCL',
+  'SNDK',
+  'SKHYNIX',
+  'AMD',
+  'INTC',
+  'NFLX',
+  'PLTR',
+  'HOOD',
+  'TSM',
+  'AVGO',
+  'MU',
+  'BABA',
+  'ORCL',
+  'SMCI',
+  'SPY',
+  'QQQ',
+  'TQQQ',
+  'SQQQ',
+  'GLD',
+  'SLV',
+  'TLT',
+  // 贵金属 / 黄金挂钩 / 大宗商品
+  'XAU',
+  'XAG',
+  'XPT',
+  'XPD',
+  'PAXG',
+  'XAUT',
+  'GOLD',
+  'SILVER',
+  'OIL',
+  'USO',
+  'WTI',
+  'BRENT',
+  'USOIL',
+  'UKOIL',
+  'NATGAS',
+  'COPPER',
+  // 传统股指与美元指数
+  'SPX',
+  'NDX',
+  'SPX500',
+  'NAS100',
+  'US500',
+  'US100',
+  'US30',
+  'DXY',
+]);
+
+/**
+ * True when the symbol represents a non-crypto TradFi asset (US equities, ETFs,
+ * commodities, precious metals, or traditional equity indices) listed as a perp.
+ */
+export function isNonCryptoAsset(symbol: string): boolean {
+  return NON_CRYPTO_BASE_ASSETS.has(baseAssetOf(symbol));
 }

@@ -592,3 +592,152 @@ test('★ AI500 2.0 识破放量反砸派发（MMT型）与极端日内透支（
     `MANTRA型透支妖币应被阶梯降权至 <70，实际 ${mantraRes.score}`,
   );
 });
+
+test('★ Track 2 流动性与非加密过滤：默认剔除美股/黄金/ETF 永续，且采用 $20M 成交额 / $8M OI 默认门槛', () => {
+  const rows: RadarUniverseRow[] = [
+    { symbol: 'BTCUSDT', price: 95000, quoteVolume24h: 8_000_000_000, changePercent24h: 1.0, high24h: 96000, low24h: 94000, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+    { symbol: 'SOLUSDT', price: 190, quoteVolume24h: 900_000_000, changePercent24h: 8.5, high24h: 195, low24h: 175, fundingRate: 0.0001, openInterestUsd: 500_000_000 },
+    { symbol: 'MIDALTUSDT', price: 3.2, quoteVolume24h: 22_000_000, changePercent24h: 6.5, high24h: 3.3, low24h: 2.95, fundingRate: -0.0001, openInterestUsd: 9_000_000 },
+    { symbol: 'LOWVOLUSDT', price: 1.1, quoteVolume24h: 18_000_000, changePercent24h: 9.0, high24h: 1.2, low24h: 1.0, fundingRate: 0, openInterestUsd: 10_000_000 },
+    { symbol: 'LOWOIUSDT', price: 1.1, quoteVolume24h: 35_000_000, changePercent24h: 9.0, high24h: 1.2, low24h: 1.0, fundingRate: 0, openInterestUsd: 6_500_000 },
+    { symbol: 'NVDAUSDT', price: 140, quoteVolume24h: 500_000_000, changePercent24h: 5.0, high24h: 144, low24h: 133, fundingRate: 0.0001, openInterestUsd: 150_000_000 },
+    { symbol: 'XAUUSDT', price: 2700, quoteVolume24h: 600_000_000, changePercent24h: 2.0, high24h: 2710, low24h: 2650, fundingRate: 0.0001, openInterestUsd: 200_000_000 },
+    { symbol: 'PAXGUSDT', price: 2705, quoteVolume24h: 300_000_000, changePercent24h: 1.8, high24h: 2715, low24h: 2660, fundingRate: 0.0001, openInterestUsd: 100_000_000 },
+    { symbol: 'SOXLUSDT', price: 32, quoteVolume24h: 400_000_000, changePercent24h: 8.0, high24h: 33, low24h: 29, fundingRate: 0.0001, openInterestUsd: 80_000_000 },
+  ];
+
+  const filtered = filterRadarUniverse(rows);
+  assert.deepEqual(
+    filtered.map((r) => r.symbol).sort(),
+    ['BTCUSDT', 'MIDALTUSDT', 'SOLUSDT'],
+  );
+});
+
+test('★ Track 2 废除 min(atrNow, atrPrev) 绞杀：低波蓄势首根真突破拿高 breakout 且 posPts 不再被扣到 0', () => {
+  // 构造极窄低波蓄势箱体（前 78 根振幅仅 ±0.25%），第 79–80 根干净实体放量首破（+1.8%，distEma20Atr ~2.4–3.2×ATR）
+  const k15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.0001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_500_000,
+    takerBuyRatio: 0.54,
+  });
+  for (let i = 0; i < 79; i += 1) {
+    const k = k15[i]!;
+    k.open = 100;
+    k.close = 100 * (1 + (i % 2 === 0 ? 0.0008 : -0.0004));
+    k.high = 100.25;
+    k.low = 99.75;
+    k.quoteVolume = 1_500_000;
+    k.takerBuyQuote = 1_500_000 * 0.54;
+  }
+  const lastBar = k15[79]!;
+  lastBar.open = 100.1;
+  lastBar.close = 102.0; // 首根实体突破 +1.9%
+  lastBar.high = 102.15;
+  lastBar.low = 100.0;
+  lastBar.quoteVolume = 4_500_000; // 3x 放量
+  lastBar.takerBuyQuote = 4_500_000 * 0.56; // 真实永续 56% 主动买盘（新校准满分档）
+
+  // 4h 周期仍处于前期平盘/微弱滞后，验证降低 4h EMA50 滞后权重后主浪早期即可获高分
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 102,
+    stepPct: -0.0005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 20_000_000,
+    takerBuyRatio: 0.51,
+  });
+  k4h[43]!.close = 100.5;
+  k4h[44]!.open = 100.5;
+  k4h[44]!.close = 102.0;
+  k4h[44]!.high = 102.2;
+  k4h[44]!.low = 100.2;
+
+  const freshRes = scoreAi500Symbol({
+    symbol: 'SOLUSDT',
+    price: lastBar.close,
+    quoteVolume24h: 1_200_000_000,
+    changePercent24h: 4.5,
+    fundingRate: -0.0001,
+    klines15m: k15,
+    klines4h: k4h,
+    openInterestUsd: 450_000_000,
+    oiChange1hPct: 3.2,
+    oiChange4hPct: 5.5,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.2,
+  });
+
+  assert.equal(freshRes.bias, 'long');
+  assert.ok(
+    freshRes.dimensions.breakout >= 15,
+    `低波蓄势首根真突破 breakout 应拿高分(≥15)，实际 ${freshRes.dimensions.breakout}`,
+  );
+  assert.ok(
+    freshRes.dimensions.alphaPosition >= 12,
+    `首根真突破不应被 distEma20Atr 扣光 posPts，实际 alphaPosition=${freshRes.dimensions.alphaPosition} (dist=${freshRes.metrics.distEma20Atr})`,
+  );
+  assert.equal(
+    freshRes.metrics.overextendedPenalty,
+    0,
+    `首根真突破不应触发防追高扣分，实际 ${freshRes.metrics.overextendedPenalty}`,
+  );
+  assert.ok(
+    !freshRes.tags.some((t) => t.startsWith('追单风险')),
+    `首根真突破不应误标追单风险，实际 tags=${freshRes.tags.join(',')}`,
+  );
+  assert.ok(
+    freshRes.dimensions.takerFlow >= 12,
+    `校准后 55%+ 主动买盘应拿到高分(≥12)，实际 ${freshRes.dimensions.takerFlow}`,
+  );
+  assert.ok(
+    freshRes.score >= 78,
+    `低波蓄势首根真突破应直接进强关注(≥78)，实际 ${freshRes.score}`,
+  );
+
+  // 对比：高位连续多根拉伸透支（4h 已大涨 +14% 且 distEma20Atr > 3.5）仍应温和触发追单扣分
+  const stretched15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_500_000,
+    takerBuyRatio: 0.55,
+  });
+  let sp = stretched15[63]!.close;
+  for (let i = 64; i < 80; i += 1) {
+    const k = stretched15[i]!;
+    k.open = sp;
+    k.close = sp * 1.0085;
+    k.high = k.close * 1.001;
+    k.low = k.open * 0.999;
+    k.quoteVolume = 1_500_000;
+    k.takerBuyQuote = 1_500_000 * 0.55;
+    sp = k.close;
+  }
+  const stretchedRes = scoreAi500Symbol({
+    symbol: 'OVEREXTUSDT',
+    price: stretched15[79]!.close,
+    quoteVolume24h: 200_000_000,
+    changePercent24h: 24,
+    fundingRate: 0.0002,
+    klines15m: stretched15,
+    klines4h: k4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: 1.5,
+    oiChange4hPct: 3.0,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.2,
+  });
+
+  assert.ok(
+    (stretchedRes.metrics.overextendedPenalty ?? 0) > 0,
+    `高位连续拉伸透支（dist=${stretchedRes.metrics.distEma20Atr}, 4h=${stretchedRes.metrics.change4hPct}%）应记录独立 overextendedPenalty`,
+  );
+  assert.ok(
+    freshRes.score > stretchedRes.score,
+    `首根真突破(${freshRes.score})应高于高位连续拉伸追高(${stretchedRes.score})`,
+  );
+});

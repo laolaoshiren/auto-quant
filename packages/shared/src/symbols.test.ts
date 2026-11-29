@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { isStableBaseAsset, isMajorSymbol, normalizeSymbol, baseAssetOf } from './symbols.js';
+import {
+  CORE_MAJOR_SYMBOLS,
+  CORE_MAJOR_SYMBOL_SET,
+  isNonCryptoAsset,
+  isStableBaseAsset,
+  isMajorSymbol,
+  normalizeSymbol,
+  baseAssetOf,
+} from './symbols.js';
 
 /**
  * `isStableBaseAsset` 的判据与边界。
@@ -81,4 +89,65 @@ test('normalizeSymbol 的既有行为未被本次改动影响', () => {
   assert.equal(normalizeSymbol('btc/usdt'), 'BTCUSDT');
   assert.equal(normalizeSymbol('BTC_USDT'), 'BTCUSDT');
   assert.equal(normalizeSymbol('BTCUSDT.P'), 'BTCUSDT');
+});
+
+test('CORE_MAJOR_SYMBOLS 包含 6 大核心主流币且不被稳定币或非加密过滤误杀', () => {
+  assert.deepEqual(
+    [...CORE_MAJOR_SYMBOLS],
+    ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT'],
+  );
+  for (const sym of CORE_MAJOR_SYMBOLS) {
+    assert.equal(CORE_MAJOR_SYMBOL_SET.has(sym), true);
+    assert.equal(isStableBaseAsset(sym), false);
+    assert.equal(isNonCryptoAsset(sym), false);
+  }
+});
+
+test('isNonCryptoAsset 准确识别美股/ETF/黄金/原油/股指永续，不误杀加密标的', () => {
+  const nonCrypto = [
+    'SOXLUSDT',
+    'SOXSUSDT',
+    'NVDAUSDT',
+    'TSLAUSDT',
+    'AAPLUSDT',
+    'AMZNUSDT',
+    'MSFTUSDT',
+    'GOOGUSDT',
+    'METAUSDT',
+    'MSTRUSDT',
+    'COINUSDT',
+    'CRCLUSDT',
+    'SNDKUSDT',
+    'SKHYNIXUSDT',
+    'XAUUSDT',
+    'XAGUSDT',
+    'PAXGUSDT',
+    'XAUTUSDT',
+    'SPXUSDT',
+    'NDXUSDT',
+    'OILUSDT',
+    'USOUSDT',
+    'nvda-usdt',
+    'XAUUSDT.P',
+  ];
+  for (const sym of nonCrypto) {
+    assert.equal(isNonCryptoAsset(sym), true, `${sym} 应判为非加密资产`);
+  }
+
+  const crypto = [
+    'BTCUSDT',
+    'ETHUSDT',
+    'SOLUSDT',
+    'BNBUSDT',
+    'XRPUSDT',
+    'DOGEUSDT',
+    'XMRUSDT',
+    'ZECUSDT',
+    'SUIUSDT',
+    'AVAXUSDT',
+    '1000PEPEUSDT',
+  ];
+  for (const sym of crypto) {
+    assert.equal(isNonCryptoAsset(sym), false, `${sym} 是真实加密标的，不得被过滤`);
+  }
 });

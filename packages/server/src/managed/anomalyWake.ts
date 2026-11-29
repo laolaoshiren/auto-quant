@@ -10,7 +10,13 @@
  *   - 内置四道防刷屏护栏：距上轮完成 ≥ 3m、全局唤醒冷却 ≥ 5m、原定周期 ≤ 90s 时不重复唤醒、同标的 15m 冷却。
  */
 
-import type { Kline, StrategyConfig } from '@aq/shared';
+import {
+  CORE_MAJOR_SYMBOL_SET,
+  isNonCryptoAsset,
+  isStableBaseAsset,
+  type Kline,
+  type StrategyConfig,
+} from '@aq/shared';
 
 import { createLogger } from '../logger.js';
 import { atr, last } from '../market/indicators.js';
@@ -26,6 +32,12 @@ import {
   type Ai500Weights,
 } from '../radar/ai500.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
+import {
+  ALT_SCAN_MIN_OI_USD,
+  ALT_SCAN_MIN_QUOTE_VOLUME_24H,
+  PULSE_MIN_OI_USD,
+  PULSE_MIN_QUOTE_VOLUME_24H,
+} from './cycle.js';
 
 const log = createLogger('managed:anomaly');
 
@@ -219,10 +231,11 @@ export function evaluateAnomalyCandidates(input: {
     }
   }
 
-  // 3) 全市场新突发起爆机会（仅从未持仓、未挂单、非冷却、无高危透支警示标的里挑选最高分）
+  // 3) 全市场新突发起爆机会（仅从未持仓、未挂单、非冷却、非非加密资产、无高危透支警示标的里挑选最高分）
   let best: Ai500Candidate | null = null;
   for (const c of input.candidates) {
     if (input.heldSymbols.has(c.symbol) || input.pendingSymbols.has(c.symbol)) continue;
+    if (isNonCryptoAsset(c.symbol) || isStableBaseAsset(c.symbol)) continue;
     if (isCooling(c.symbol)) continue;
     if (c.bias === 'neutral') continue;
     if (c.tags.some((t) => ANOMALY_DISQUALIFYING_WARNING_RE.test(t))) continue;
@@ -299,19 +312,42 @@ export async function scanManagedAnomaly(
   });
   if (universeRows.length === 0) return null;
 
-  const minVol = Math.max(
-    AI500_DEFAULTS.minQuoteVolume24h,
-    input.config.coinSource.minQuoteVolume24h ?? 0,
-  );
-  const liquid = filterRadarUniverse(universeRows, {
-    minQuoteVolume24h: minVol,
-    excludeStablecoins: input.config.coinSource.excludeStablecoins ?? true,
-    alwaysInclude: alwaysSet,
-  });
-  const pulseSymbols = getSharedMarketPulse().getHotSymbols({
+  // 统一使用与 cycle.ts 一致的双轨流动性门槛（彻底脱离旧 config.coinSource.minQuoteVolume24h 100M）：
+  //   · 常规扫描：Vol24h ≥ $20M 且 OI ≥ $8M + 过滤稳定币与非加密资产
+  //   · WS 脉冲通道：Vol24h ≥ $15M 且 OI ≥ $5M + 过滤稳定币与非加密资产
+  const excludeStables = input.config.coinSource.excludeStablecoins ?? true;
+  const rawRowBySym = new Map(universeRows.map((r) => [r.symbol, r]));
+  const rawPulseSymbols = getSharedMarketPulse().getHotSymbols({
     limit: 4,
-    minQuoteVolume24h: minVol,
+    minQuoteVolume24h: PULSE_MIN_QUOTE_VOLUME_24H,
     nowMs,
+  });
+  const pulseEligibleSet = new Set<string>();
+  const pulseSymbols: string[] = [];
+  for (const sym of rawPulseSymbols) {
+    const row = rawRowBySym.get(sym);
+    if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
+    if (excludeStables && isStableBaseAsset(sym)) continue;
+    if (isNonCryptoAsset(sym)) continue;
+    if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < PULSE_MIN_QUOTE_VOLUME_24H) continue;
+    if (
+      row.openInterestUsd !== undefined &&
+      row.openInterestUsd !== null &&
+      Number.isFinite(row.openInterestUsd) &&
+      row.openInterestUsd < PULSE_MIN_OI_USD
+    ) {
+      continue;
+    }
+    pulseEligibleSet.add(sym);
+    pulseSymbols.push(sym);
+  }
+
+  const liquid = filterRadarUniverse(universeRows, {
+    minQuoteVolume24h: ALT_SCAN_MIN_QUOTE_VOLUME_24H,
+    minOpenInterestUsd: ALT_SCAN_MIN_OI_USD,
+    excludeStablecoins: excludeStables,
+    excludeNonCrypto: true,
+    alwaysInclude: new Set([...alwaysSet, ...pulseEligibleSet]),
   });
   const prescreened = selectPrescreenSymbols(liquid, {
     limit: ANOMALY_PRESCREEN_LIMIT,
@@ -348,6 +384,19 @@ export async function scanManagedAnomaly(
     if (shock) shockBySymbol.set(sym, shock);
   }
 
+  // 最高优先级立即短路：一旦命中「持仓异动」或「BTC 极端急跌/急拉保护」，零延迟立刻唤醒，不再等待山寨打分与 OI 补拉
+  const urgentProtection = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol,
+    heldSymbols: heldSet,
+    pendingSymbols: pendingSet,
+    cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+    nowMs,
+  });
+  if (urgentProtection) {
+    return urgentProtection;
+  }
+
   const btcEntry = fetched.get('BTCUSDT');
   const btcReturn1hPct = btcEntry ? computeReturnPct(btcEntry.klines15m, 4) : null;
   const btcReturn4hPct = btcEntry
@@ -364,6 +413,18 @@ export async function scanManagedAnomaly(
 
   const candidates: Ai500Candidate[] = [];
   for (const [sym, item] of fetched) {
+    if (!heldSet.has(sym) && !CORE_MAJOR_SYMBOL_SET.has(sym)) {
+      if (isNonCryptoAsset(sym)) continue;
+      const requiredOi = pulseEligibleSet.has(sym) ? PULSE_MIN_OI_USD : ALT_SCAN_MIN_OI_USD;
+      if (
+        item.row.openInterestUsd !== undefined &&
+        item.row.openInterestUsd !== null &&
+        Number.isFinite(item.row.openInterestUsd) &&
+        item.row.openInterestUsd < requiredOi
+      ) {
+        continue;
+      }
+    }
     candidates.push(
       scoreAi500Symbol(
         {

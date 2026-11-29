@@ -5,12 +5,13 @@
  *   1. 纯函数统计引擎 `computeAi500Attribution()`：将每笔已平仓交易的入场 6 维 AI500 评分与
  *      实际净盈亏 / R 倍数对齐，计算每个子因子的皮尔逊相关系数 `r`、赢单/亏单均值差 `edge`、
  *      高分组 vs 低分组胜率与平均 R，以及各准入档位（`strong` / `watch` / `skip`）的期望表现；
- *   2. 严格防过拟合护栏：
- *      - 最小样本门槛 `MIN_CALIBRATION_SAMPLES = 15`：样本不足时只输出诊断报告，不改权重；
- *      - 样本收缩系数 `min(1, sampleSize / 40)` + 单因子相对基准最大偏移 `±4` + 绝对边界 `[8, 30]`
+ *   2. 严格防过拟合与防负反馈螺旋护栏：
+ *      - 最小样本门槛 `MIN_CALIBRATION_SAMPLES = 50`：样本不足时只输出诊断报告，不改权重与红线；
+ *      - 样本收缩系数 `min(1, sampleSize / 100)` + 单因子相对基准最大偏移 `±4` + 绝对边界 `[8, 30]`
  *        + 精确归一至总和 `100`；
- *      - 准入红线有界微调：`strongThreshold ∈ [70, 85]`、`watchThreshold ∈ [60, 72]`、
- *        且恒保证 `strongThreshold - watchThreshold ≥ 8`；
+ *      - 准入红线单调性守卫：仅当 `strongTier.avgR > watchTier.avgR` 验证正向单调成立时才允许
+ *        有界微调（`strongThreshold ∈ [70, 85]`、`watchThreshold ∈ [60, 72]`、梯度 `≥ 8`）；
+ *        严禁在 `strong` 跑输 `watch` 时反向抬高 `strongThreshold` 制造负反馈螺旋；
  *   3. SQLite 仓库 `managedAttributionStore`：在每笔 `ai_managed` 平仓入账后自动重算并落盘，
  *      下一轮 `runManagedRadarCycle()` 自动读取生效权重与红线。
  */
@@ -48,8 +49,8 @@ export const AI500_FACTOR_LABELS: Record<Ai500FactorKey, string> = {
   alphaPosition: 'RS与位置',
 };
 
-/** 启用自动权重校准所需的最小已归因成交笔数（防小样本噪声过拟合）。 */
-export const MIN_CALIBRATION_SAMPLES = 15;
+/** 启用自动权重与阈值校准所需的最小已归因成交笔数（提高至 50 笔，彻底杜绝小样本噪声负优化）。 */
+export const MIN_CALIBRATION_SAMPLES = 50;
 
 export interface AttributionSample {
   tradeId: number | null;
@@ -254,7 +255,7 @@ export function computeAi500Attribution(
   const applied = sampleSize >= minSamples;
 
   // 1) 逐因子统计相关性、赢亏均值差与高低分组胜率
-  const shrinkage = applied ? clamp(sampleSize / 40, 0.35, 1) : 0;
+  const shrinkage = applied ? clamp(sampleSize / 100, 0.35, 1) : 0;
   const rawTargets: Record<Ai500FactorKey, number> = { ...baselineWeights };
   const dimRows: DimensionAttribution[] = [];
 
@@ -350,32 +351,49 @@ export function computeAi500Attribution(
 
   let strongThreshold: number = AI500_DEFAULTS.strongThreshold;
   let watchThreshold: number = AI500_DEFAULTS.watchThreshold;
+  let monotonicityFrozenNote = '';
   if (applied) {
     const strongTier = tiers.find((t) => t.tier === 'strong');
     const watchTier = tiers.find((t) => t.tier === 'watch');
-    // 若 watch 档位明显负期望（≥5 笔且 avgR < -0.15），抬高观察门槛防低分假突破
-    if (watchTier && watchTier.count >= 5) {
+    const hasComparableTiers =
+      strongTier !== undefined &&
+      watchTier !== undefined &&
+      strongTier.count >= 5 &&
+      watchTier.count >= 5;
+    const isMonotonicPositive = hasComparableTiers && strongTier.avgR > watchTier.avgR;
+
+    // 仅当 strongTier.avgR > watchTier.avgR 验证正向单调成立时才允许微调红线；
+    // 彻底禁止在 strong 跑输 watch 时反向抬高 strongThreshold 触发负反馈螺旋！
+    if (isMonotonicPositive) {
       if (watchTier.avgR < -0.15) watchThreshold = clamp(watchThreshold + 3, 60, 72);
-      else if (watchTier.avgR > 0.45 && watchTier.winRatePct >= 55) watchThreshold = clamp(watchThreshold - 2, 60, 72);
-    }
-    // 若 strong 档位盈利强而 watch 弱，维持或微调强关注红线；若 strong 档位也偏弱则收紧红线
-    if (strongTier && strongTier.count >= 5) {
+      else if (watchTier.avgR > 0.45 && watchTier.winRatePct >= 55) {
+        watchThreshold = clamp(watchThreshold - 2, 60, 72);
+      }
+
       if (strongTier.avgR < 0) strongThreshold = clamp(strongThreshold + 3, 70, 85);
-      else if (strongTier.avgR > 0.6 && strongTier.winRatePct >= 60) strongThreshold = clamp(strongThreshold - 2, 70, 85);
-    }
-    // 恒保证 strong 与 watch 至少留 8 分梯度
-    if (strongThreshold - watchThreshold < 8) {
-      strongThreshold = clamp(watchThreshold + 8, 70, 85);
+      else if (strongTier.avgR > 0.6 && strongTier.winRatePct >= 60) {
+        strongThreshold = clamp(strongThreshold - 2, 70, 85);
+      }
+
+      // 恒保证 strong 与 watch 至少留 8 分梯度
+      if (strongThreshold - watchThreshold < 8) {
+        strongThreshold = clamp(watchThreshold + 8, 70, 85);
+      }
+    } else if (hasComparableTiers && strongTier.avgR <= watchTier.avgR) {
+      monotonicityFrozenNote = `（警告：strong avgR=${strongTier.avgR.toFixed(2)} ≤ watch avgR=${watchTier.avgR.toFixed(2)} 单调性倒挂，已冻结红线微调防负反馈螺旋）`;
+    } else {
+      monotonicityFrozenNote = '（strong/watch 可比样本不足，红线维持默认）';
     }
   }
 
   const sortedByCorr = [...dimRows].sort((a, b) => b.correlationR - a.correlationR);
   const topFactor = sortedByCorr[0];
   const weakFactor = sortedByCorr[sortedByCorr.length - 1];
+  const baseWeightLabel = AI500_FACTOR_KEYS.map((k) => baselineWeights[k]).join('/');
 
   const reason = applied
-    ? `基于 ${sampleSize} 笔已归因成交完成因子权重与红线校准（强关注 ≥${strongThreshold} / 观察 ≥${watchThreshold}）。`
-    : `已归因样本 ${sampleSize}/${minSamples} 笔，暂维持基准权重（20/20/15/15/15/15）防小样本过拟合。`;
+    ? `基于 ${sampleSize} 笔已归因成交完成因子权重与红线校准（强关注 ≥${strongThreshold} / 观察 ≥${watchThreshold}）${monotonicityFrozenNote}。`
+    : `已归因样本 ${sampleSize}/${minSamples} 笔，暂维持基准权重（${baseWeightLabel}）与默认红线防小样本过拟合。`;
 
   const summaryLine =
     sampleSize >= 3 && topFactor && weakFactor
@@ -563,7 +581,7 @@ export const managedAttributionStore = {
       `SELECT * FROM managed_radar_calibration WHERE trader_id = ?`,
       traderId,
     );
-    if (!row || row.applied !== 1) {
+    if (!row || row.applied !== 1 || row.sample_size < MIN_CALIBRATION_SAMPLES) {
       return {
         weights: { ...DEFAULT_AI500_WEIGHTS },
         strongThreshold: AI500_DEFAULTS.strongThreshold,

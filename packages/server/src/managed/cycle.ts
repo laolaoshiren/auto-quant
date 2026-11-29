@@ -7,7 +7,16 @@
  * `autoTrader.ts` 仅需在 `mode === 'ai_managed'` 处做极薄委托，不往 1.47 万行主文件堆业务代码。
  */
 
-import type { Kline, MarketSnapshot, StrategyConfig } from '@aq/shared';
+import {
+  CORE_MAJOR_SYMBOLS,
+  CORE_MAJOR_SYMBOL_SET,
+  isNonCryptoAsset,
+  isStableBaseAsset,
+  normalizeSymbol,
+  type Kline,
+  type MarketSnapshot,
+  type StrategyConfig,
+} from '@aq/shared';
 
 import type { SymbolRegistry } from '../binance/symbols.js';
 import { createLogger } from '../logger.js';
@@ -25,6 +34,11 @@ import {
   type RadarUniverseRow,
 } from '../radar/ai500.js';
 import type { RadarDeltaTracker } from '../radar/deltaTracker.js';
+import {
+  getSharedDerivativesFlow,
+  type DerivativesFlowProvider,
+  type SymbolDerivativesFlow,
+} from '../radar/derivativesFlow.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import { computeVolumeProfile, formatCompactPrice } from '../radar/volumeProfile.js';
 import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
@@ -32,7 +46,15 @@ import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
 const log = createLogger('managed:cycle');
 
 const CONCURRENCY = 6;
-const TOP_RADAR_PICKS = 4; // 展开 Top 4 高分候选 + 全部当前持仓，让 Prompt 稳稳落在 18K–26K 甜点区
+/** 展开候选上限：2 核心主流保底 + 4 山寨/综合龙头（仍受 prompt.ts 3 万字逐级压缩保护）。 */
+export const TOP_RADAR_PICKS = 6;
+/** 轨 1 核心主流常驻池每轮强制展开得分最高的前 2 个主流币。 */
+export const GUARANTEED_CORE_MAJOR_PICKS = 2;
+/** 轨 2 山寨起爆池独立门槛（彻底脱离旧 config.coinSource.minQuoteVolume24h 100M 继承）。 */
+export const ALT_SCAN_MIN_QUOTE_VOLUME_24H = AI500_DEFAULTS.minQuoteVolume24h; // $20M
+export const ALT_SCAN_MIN_OI_USD = AI500_DEFAULTS.minOpenInterestUsd; // $8M
+export const PULSE_MIN_QUOTE_VOLUME_24H = 15_000_000; // $15M
+export const PULSE_MIN_OI_USD = 5_000_000; // $5M
 
 /* -------------------------------------------------------------------------- */
 /*  Public types                                                               */
@@ -46,8 +68,10 @@ export interface ManagedCycleInput {
   deltaTracker: RadarDeltaTracker;
   /** 本轮当前持仓标的（必须无条件展开）。 */
   heldSymbols: readonly string[];
-  /** BUG-6 修复：本轮在途限价挂单标的（即使跌出 Top 4 也必须展开完整三周期 K 线，避免模型盲评）。 */
+  /** BUG-6 修复：本轮在途限价挂单标的（即使跌出 Top 6 也必须展开完整三周期 K 线，避免模型盲评）。 */
   pendingSymbols?: readonly string[];
+  /** 强制展开标的（例如异动唤醒的 `trigger.symbol`，无条件进初筛、打分与 `dossiers`，绝不蒸发）。 */
+  forcedSymbols?: readonly string[];
   /** 观察名单标的（优先进入初筛）。 */
   watchedSymbols: readonly string[];
   /** 上游已有快照（用于 static 模式或测试替身无缝降级）。 */
@@ -60,16 +84,20 @@ export interface ManagedCycleInput {
     strongThreshold?: number;
     watchThreshold?: number;
   };
+  /** P2.2：可选衍生品流数据源注入（缺省使用进程级共享公共强平流+大户比服务）。 */
+  derivativesFlow?: DerivativesFlowProvider;
   nowMs?: number;
 }
 
 export interface ManagedCycleResult {
-  /** 已组装好的深度展开标的档案（持仓在前 + Top 雷达高分在后）。 */
+  /** 已组装好的深度展开标的档案（持仓/挂单/强制展开在前 + 2 主流保底 + 综合 Top 6 雷达高分在后）。 */
   dossiers: ManagedSymbolDossier[];
   /** 全市场雷达 Top 10 极简榜。 */
   radarLeaderboard: Ai500Candidate[];
   /** 需要并入本轮 `snapshots` 以通过风控与解析器校验的完整快照列表。 */
   snapshots: MarketSnapshot[];
+  /** P2.2：展开标的对应的实时强平流 + 大户多空比 + 主动买卖量比映射（供下游 Prompt 无冲突接入）。 */
+  derivativesFlowBySymbol: Map<string, SymbolDerivativesFlow>;
   /** BTC 市场基准单行摘要。 */
   btcBenchmarkLine: string | null;
   /** 写入运行日志与审计摘要的一句话雷达战报。 */
@@ -114,13 +142,27 @@ async function mapConcurrent<T, R>(
  */
 export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<ManagedCycleResult> {
   const nowMs = input.nowMs ?? Date.now();
-  const heldSet = new Set(input.heldSymbols);
-  const pendingList = input.pendingSymbols ?? [];
+  const heldList = input.heldSymbols.map(normalizeSymbol);
+  const pendingList = (input.pendingSymbols ?? []).map(normalizeSymbol);
+  const forcedList = (input.forcedSymbols ?? []).map(normalizeSymbol);
+  const watchedList = input.watchedSymbols.map(normalizeSymbol);
+
+  const heldSet = new Set(heldList);
+  const pendingSet = new Set(pendingList);
+  const forcedSet = new Set(forcedList);
+  // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 观察名单 永远无条件进初筛并打分
   const alwaysSet = new Set<string>([
-    ...input.heldSymbols,
+    ...heldList,
     ...pendingList,
-    ...input.watchedSymbols,
-    'BTCUSDT',
+    ...forcedList,
+    ...watchedList,
+    ...CORE_MAJOR_SYMBOLS,
+  ]);
+  const exemptOiSet = new Set<string>([
+    ...heldList,
+    ...pendingList,
+    ...forcedList,
+    ...CORE_MAJOR_SYMBOLS,
   ]);
 
   const snapshotBySymbol = new Map<string, MarketSnapshot>(
@@ -213,23 +255,49 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     }
   };
 
+  const pulseEligibleSet = new Set<string>();
+
   if (universeRows.length > 0) {
-    const minVol = Math.max(
-      AI500_DEFAULTS.minQuoteVolume24h,
-      input.config.coinSource.minQuoteVolume24h ?? 0,
-    );
-    const liquid = filterRadarUniverse(universeRows, {
-      minQuoteVolume24h: minVol,
-      excludeStablecoins: input.config.coinSource.excludeStablecoins ?? true,
-      alwaysInclude: alwaysSet,
-    });
-    const pulseSymbols = getSharedMarketPulse().getHotSymbols({
+    // 双轨独立门槛：彻底脱离旧 config.coinSource.minQuoteVolume24h（100M）的继承！
+    //   · 轨 1（核心主流常驻池）：CORE_MAJOR_SYMBOLS 6 币永远无条件进初筛并打分；
+    //   · 轨 2（山寨起爆池）：常规扫描 Vol24h ≥ $20M 且 OI ≥ $8M（剔除稳定币与非加密资产），
+    //     WS 脉冲通道 Vol24h ≥ $15M 且 OI ≥ $5M。
+    const excludeStables = input.config.coinSource.excludeStablecoins ?? true;
+    const rawRowBySym = new Map(universeRows.map((r) => [r.symbol, r]));
+    const rawPulseSymbols = getSharedMarketPulse().getHotSymbols({
       limit: 8,
-      minQuoteVolume24h: minVol,
+      minQuoteVolume24h: PULSE_MIN_QUOTE_VOLUME_24H,
       nowMs,
     });
+    const pulseSymbols: string[] = [];
+    for (const sym of rawPulseSymbols) {
+      const row = rawRowBySym.get(sym);
+      if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
+      if (excludeStables && isStableBaseAsset(sym)) continue;
+      if (isNonCryptoAsset(sym)) continue;
+      if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < PULSE_MIN_QUOTE_VOLUME_24H) continue;
+      if (
+        row.openInterestUsd !== undefined &&
+        row.openInterestUsd !== null &&
+        Number.isFinite(row.openInterestUsd) &&
+        row.openInterestUsd < PULSE_MIN_OI_USD
+      ) {
+        continue;
+      }
+      pulseEligibleSet.add(sym);
+      pulseSymbols.push(sym);
+    }
+
+    const liquid = filterRadarUniverse(universeRows, {
+      minQuoteVolume24h: ALT_SCAN_MIN_QUOTE_VOLUME_24H,
+      minOpenInterestUsd: ALT_SCAN_MIN_OI_USD,
+      excludeStablecoins: excludeStables,
+      excludeNonCrypto: true,
+      alwaysInclude: new Set([...alwaysSet, ...pulseEligibleSet]),
+    });
+    const prescreenLimit = Math.min(40, Math.max(AI500_DEFAULTS.prescreenLimit, alwaysSet.size + 12));
     const prescreened = selectPrescreenSymbols(liquid, {
-      limit: AI500_DEFAULTS.prescreenLimit,
+      limit: prescreenLimit,
       alwaysInclude: alwaysSet,
       pulseSymbols,
     });
@@ -298,14 +366,13 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   // 3) 执行六维 AI500 评分并排序
   const scored: Ai500Candidate[] = [];
   for (const [sym, item] of rawInputs) {
-    // 若配置了严格流动性底线，OI 显著低于 5M 的非持仓山寨跳过
-    if (
-      !heldSet.has(sym) &&
-      item.openInterestUsd !== null &&
-      item.openInterestUsd < AI500_DEFAULTS.minOpenInterestUsd &&
-      universeRows.length > 0
-    ) {
-      continue;
+    // 双轨 OI 门槛校验：持仓 / 挂单 / 强制展开 / 6 核心主流豁免；WS 脉冲池要求 OI ≥ $5M；常规山寨池要求 OI ≥ $8M
+    if (!exemptOiSet.has(sym) && universeRows.length > 0) {
+      if (isNonCryptoAsset(sym)) continue;
+      const requiredOi = pulseEligibleSet.has(sym) ? PULSE_MIN_OI_USD : ALT_SCAN_MIN_OI_USD;
+      if (item.openInterestUsd !== null && item.openInterestUsd < requiredOi) {
+        continue;
+      }
     }
     scored.push(
       scoreAi500Symbol(
@@ -339,10 +406,36 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   });
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
 
-  // 最终展开集合：全部当前持仓 + 在途限价挂单 + Top 4 雷达高分标的（去重）
+  // 双轨展开候选集合（最多 TOP_RADAR_PICKS = 6）：
+  //   1) 轨 1 强制保底：核心主流常驻池中得分最高的前 2 个主流币必进 dossiers；
+  //   2) 其余名额按综合得分从全量榜单顺延补齐至 6 个（常规构成即 2 主流 + 4 山寨龙头）。
+  const topCoreMajors = rankResult.ranked
+    .filter((c) => CORE_MAJOR_SYMBOL_SET.has(c.symbol))
+    .slice(0, GUARANTEED_CORE_MAJOR_PICKS);
+  const selectedRadarPicks: Ai500Candidate[] = [];
+  const radarPickSet = new Set<string>();
+  for (const c of topCoreMajors) {
+    if (selectedRadarPicks.length < TOP_RADAR_PICKS && !radarPickSet.has(c.symbol)) {
+      radarPickSet.add(c.symbol);
+      selectedRadarPicks.push(c);
+    }
+  }
+  for (const c of rankResult.ranked) {
+    if (selectedRadarPicks.length >= TOP_RADAR_PICKS) break;
+    if (!radarPickSet.has(c.symbol)) {
+      radarPickSet.add(c.symbol);
+      selectedRadarPicks.push(c);
+    }
+  }
+  selectedRadarPicks.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
+  });
+
+  // 最终展开集合：全部当前持仓 + 在途限价挂单 + 异动强制展开 + 双轨 Top 6 雷达高分标的（去重）
   const expandOrder: string[] = [];
   const seen = new Set<string>();
-  for (const sym of input.heldSymbols) {
+  for (const sym of heldList) {
     if (scoreBySym.has(sym) && !seen.has(sym)) {
       seen.add(sym);
       expandOrder.push(sym);
@@ -354,18 +447,41 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       expandOrder.push(sym);
     }
   }
-  for (const c of rankResult.topCandidates) {
+  for (const sym of forcedList) {
+    if (scoreBySym.has(sym) && !seen.has(sym)) {
+      seen.add(sym);
+      expandOrder.push(sym);
+    }
+  }
+  for (const c of selectedRadarPicks) {
     if (!seen.has(c.symbol)) {
       seen.add(c.symbol);
       expandOrder.push(c.symbol);
     }
   }
 
-  // 4) 仅对展开标的并发补拉 1m(30) K 线 + 确保对应 MarketSnapshot 就绪（供风控与下单使用）
+  const derivativesFlowBySymbol = new Map<string, SymbolDerivativesFlow>();
+  const sharedFlow = getSharedDerivativesFlow();
+  const skipPublicRest =
+    !input.derivativesFlow &&
+    (universeRows.length === 0 || process.env.AQ_DISABLE_PUBLIC_DERIVATIVES_FETCH === 'true');
+
+  const safeGetDerivativesFlow = async (sym: string): Promise<SymbolDerivativesFlow | null> => {
+    try {
+      if (input.derivativesFlow) {
+        return await input.derivativesFlow.getSymbolFlow(sym, nowMs);
+      }
+      return await sharedFlow.getSymbolFlow(sym, nowMs, { skipRest: skipPublicRest });
+    } catch {
+      return null;
+    }
+  };
+
+  // 4) 仅对展开标的并发补拉 1m(30) K 线 + 确保对应 MarketSnapshot 就绪 + P2.2 衍生品流（优雅降级）
   const dossiers = await mapConcurrent(expandOrder, CONCURRENCY, async (sym) => {
     const item = rawInputs.get(sym)!;
     const radar = scoreBySym.get(sym)!;
-    const [k1m, ensuredSnap] = await Promise.all([
+    const [k1m, ensuredSnap, derivFlow] = await Promise.all([
       safeGetKlines(sym, '1m', MANAGED_KLINE_BARS),
       snapshotBySymbol.has(sym)
         ? Promise.resolve(snapshotBySymbol.get(sym)!)
@@ -374,9 +490,11 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
               .buildSnapshot(sym, input.config.indicators, ['ai500_radar'])
               .catch(() => null)
           : Promise.resolve(null),
+      safeGetDerivativesFlow(sym),
     ]);
 
     if (ensuredSnap) snapshotBySymbol.set(sym, ensuredSnap);
+    if (derivFlow) derivativesFlowBySymbol.set(sym, derivFlow);
 
     const vpKlines = item.klines15m.length >= 3 ? item.klines15m : item.klines4h;
     const volumeProfile = computeVolumeProfile(vpKlines, radar.metrics.price);
@@ -428,7 +546,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
 
   const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThr = input.calibration?.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
-  const topSummary = rankResult.topCandidates
+  const topSummary = selectedRadarPicks
     .map((c) => `${c.symbol} ${c.score}分(${c.bias === 'long' ? '多' : c.bias === 'short' ? '空' : '中'})`)
     .join(' · ');
   const radarSummaryLine =
@@ -439,6 +557,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     dossiers,
     radarLeaderboard: rankResult.ranked.slice(0, 10),
     snapshots: finalSnapshots,
+    derivativesFlowBySymbol,
     btcBenchmarkLine,
     radarSummaryLine,
   };
