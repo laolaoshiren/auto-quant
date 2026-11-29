@@ -10,7 +10,7 @@
  *   - WS 断线、未热身或单测环境下静默返回空列表，100% 无感回退原有初筛逻辑，零副作用。
  */
 
-import { isStableBaseAsset } from '@aq/shared';
+import { isNonCryptoAsset, isStableBaseAsset } from '@aq/shared';
 
 import { buildMarketStreamUrl, type BinanceEndpoints } from '../binance/endpoints.js';
 import { ResilientStream, type StreamState } from '../binance/ws.js';
@@ -82,7 +82,7 @@ export interface MarketPulseSignal {
 export interface MarketPulseQueryOptions {
   /** 最多返回多少个脉冲提名标的（默认 8）。 */
   limit?: number;
-  /** 24h 成交额硬下限（默认 30,000,000 USDT，绝不放宽流动性底线）。 */
+  /** 24h 成交额硬下限（默认 15,000,000 USDT，对应轨 2 WS 脉冲通道门槛）。 */
   minQuoteVolume24h?: number;
   /** 当前时间戳（ms，缺省用 `Date.now()`）。 */
   nowMs?: number;
@@ -140,6 +140,7 @@ export class MarketPulseTracker {
       const symbol = item.s.toUpperCase();
       if (!symbol.endsWith('USDT')) continue;
       if (isStableBaseAsset(symbol)) continue;
+      if (isNonCryptoAsset(symbol)) continue;
 
       const price = toNum(item.c);
       const open24h = toNum(item.o);
@@ -232,13 +233,14 @@ export class MarketPulseTracker {
   /** 计算当前处于突发点火状态的优质高流动性标的列表（按脉冲强度降序）。 */
   getHotSignals(options: MarketPulseQueryOptions = {}): MarketPulseSignal[] {
     const limit = Math.max(1, options.limit ?? 8);
-    const minVol = options.minQuoteVolume24h ?? 30_000_000;
+    const minVol = options.minQuoteVolume24h ?? 15_000_000;
     const nowMs = options.nowMs ?? Date.now();
     const nowMinute = Math.floor(nowMs / 60_000);
 
     const out: MarketPulseSignal[] = [];
 
     for (const st of this.states.values()) {
+      if (isNonCryptoAsset(st.symbol)) continue;
       if (st.quoteVolume24h < minVol) continue;
       if (nowMs - st.lastEventAtMs > FRESH_SIGNAL_MAX_AGE_MS) continue;
       if (st.buckets.length < MIN_WARMUP_BUCKETS) continue;

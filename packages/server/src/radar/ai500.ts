@@ -6,15 +6,15 @@
  * 把真正高信噪比的候选交给 `ai_managed` 2.0 大脑决策。
  *
  * 六维评分体系（满分 100，严格无前视偏差）：
- *   1. 多周期趋势共振（20 分）：4h + 1h（可由 15m 聚合）+ 15m EMA 排列与斜率一致度
- *   2. 放量真突破 & K 线实体饱满度（20 分）：量比放大 + 区间突破/蓄势 + 过滤长影线插针
- *   3. 合约资金流共振（15 分）：价格方向与 OI 增仓同向确认，区分真资金进场与空心拉盘
- *   4. Taker 主动买卖盘净流 & CVD（15 分）：直接利用 K 线 `takerBuyQuote`/`quoteVolume` 计算主动流向与加速度
- *   5. 资金费率挤压与拥挤度（15 分）：奖励轧空/轧多燃料，惩罚极端拥挤单边追仓
- *   6. 相对 BTC 超额强弱（RS Alpha）+ 启动位置性价比（15 分）：奖励强势领涨/领跌龙头，严惩偏离 EMA20 > 2.5×ATR 追高
+ *   1. 多周期趋势共振（18 分）：1h + 15m 结构共振与动量加速为主，温和融合 4h 趋势（降低 4h EMA50 滞后权重）
+ *   2. 放量真突破 & K 线实体饱满度（18 分）：量比放大 + 区间突破/低波蓄势扩张 + 过滤长影线插针与反砸派发
+ *   3. 合约资金流共振（18 分）：价格方向与 OI 增仓同向确认，强区分真资金进场与空心拉盘
+ *   4. Taker 主动买卖盘净流 & CVD（15 分）：按加密永续真实主动流分布校准（55%+ 满分、52.5%+ 优良）
+ *   5. 资金费率挤压与拥挤度（13 分）：奖励轧空/轧多燃料，惩罚极端拥挤单边追仓
+ *   6. 相对 BTC 超额强弱（RS Alpha）+ 启动位置性价比（18 分）：奖励强势领涨/领跌龙头，区分低波首根真突破与高位连续透支
  */
 
-import { isStableBaseAsset, type Kline } from '@aq/shared';
+import { isNonCryptoAsset, isStableBaseAsset, type Kline } from '@aq/shared';
 
 import { atr, ema, last } from '../market/indicators.js';
 
@@ -38,13 +38,15 @@ export interface RadarUniverseRow {
 }
 
 export interface RadarLiquidityOptions {
-  /** 24h 成交额硬下限（USDT，默认 30,000,000）。 */
+  /** 24h 成交额硬下限（USDT，默认 20,000,000）。 */
   minQuoteVolume24h?: number;
-  /** 持仓量硬下限（USDT，默认 5,000,000；若未提供 OI 则不因缺失误杀）。 */
+  /** 持仓量硬下限（USDT，默认 8,000,000；若未提供 OI 则不因缺失误杀）。 */
   minOpenInterestUsd?: number;
   /** 是否排除稳定币（默认 true）。 */
   excludeStablecoins?: boolean;
-  /** 永远豁免保留的标的（例如当前持仓与 BTC 基准）。 */
+  /** 是否排除非加密永续（美股/ETF/黄金/原油/股指等，默认 true）。 */
+  excludeNonCrypto?: boolean;
+  /** 永远豁免保留的标的（例如当前持仓、强制展开标的与核心主流池）。 */
   alwaysInclude?: ReadonlySet<string>;
 }
 
@@ -71,17 +73,17 @@ export interface Ai500ScoreInput {
 }
 
 export interface Ai500DimensionScores {
-  /** 1. 多周期趋势共振（0–20） */
+  /** 1. 多周期趋势共振（0–18） */
   trend: number;
-  /** 2. 放量真突破 & 实体饱满度（0–20） */
+  /** 2. 放量真突破 & 实体饱满度（0–18） */
   breakout: number;
-  /** 3. 合约资金流 OI 共振（0–15） */
+  /** 3. 合约资金流 OI 共振（0–18） */
   oiFlow: number;
   /** 4. Taker 主动买卖盘净流 & CVD（0–15） */
   takerFlow: number;
-  /** 5. 资金费率挤压与拥挤度（0–15） */
+  /** 5. 资金费率挤压与拥挤度（0–13） */
   funding: number;
-  /** 6. RS Alpha + 启动位置性价比（0–15） */
+  /** 6. RS Alpha + 启动位置性价比（0–18） */
   alphaPosition: number;
 }
 
@@ -89,12 +91,12 @@ export interface Ai500DimensionScores {
 export type Ai500Weights = Ai500DimensionScores;
 
 export const DEFAULT_AI500_WEIGHTS: Readonly<Ai500Weights> = {
-  trend: 20,
-  breakout: 20,
-  oiFlow: 15,
+  trend: 18,
+  breakout: 18,
+  oiFlow: 18,
   takerFlow: 15,
-  funding: 15,
-  alphaPosition: 15,
+  funding: 13,
+  alphaPosition: 18,
 } as const;
 
 export interface Ai500Metrics {
@@ -109,6 +111,8 @@ export interface Ai500Metrics {
   bodyRatio15m: number;
   atr15mPct: number;
   distEma20Atr: number;
+  /** 独立保留的防追高扣分值（0 表示无追高扣分，方便下游区分主浪与追高而不扭曲持仓监控）。 */
+  overextendedPenalty?: number;
   takerBuyRatio1h: number;
   takerBuyRatio4h: number;
   cvdTrend: 'rising' | 'falling' | 'flat';
@@ -142,11 +146,11 @@ export interface Ai500RankOptions {
 }
 
 export const AI500_DEFAULTS = {
-  minQuoteVolume24h: 30_000_000,
-  minOpenInterestUsd: 5_000_000,
+  minQuoteVolume24h: 20_000_000,
+  minOpenInterestUsd: 8_000_000,
   strongThreshold: 75,
   watchThreshold: 65,
-  topN: 5,
+  topN: 6,
   prescreenLimit: 30,
 } as const;
 
@@ -201,8 +205,15 @@ export function aggregate15mTo1h(klines15m: readonly Kline[]): Kline[] {
   return out;
 }
 
-/** 计算单个周期的趋势方向分（-1 空头共振 … +1 多头共振）。 */
-function timeframeTrendSignal(klines: readonly Kline[]): number {
+/**
+ * 计算单个周期的趋势方向分（-1 空头共振 … +1 多头共振）。
+ * `reduceSlowLag = true` 用于 4h 周期：降低 4h EMA50（跨越 8.3 天）的滞后权重，
+ * 提高 EMA9/EMA20 排列与近期斜率权重，防止新主浪起势早期被慢线否决。
+ */
+function timeframeTrendSignal(
+  klines: readonly Kline[],
+  options: { reduceSlowLag?: boolean } = {},
+): number {
   if (klines.length < 10) return 0;
   const closes = klines.map((k) => k.close);
   const price = closes[closes.length - 1]!;
@@ -219,22 +230,31 @@ function timeframeTrendSignal(klines: readonly Kline[]): number {
   const s = last(emaSlow);
   const mPrevIdx = Math.max(0, emaMid.length - 4);
   const mPrev = emaMid[mPrevIdx] ?? m;
+  const fPrevIdx = Math.max(0, emaFast.length - 3);
+  const fPrev = emaFast[fPrevIdx] ?? f;
+
+  const fastMidW = options.reduceSlowLag ? 0.5 : 0.45;
+  const priceMidW = options.reduceSlowLag ? 0.2 : 0.15;
+  const slowW = options.reduceSlowLag ? 0.15 : 0.25;
+  const slopeW = options.reduceSlowLag ? 0.35 : 0.3;
 
   let vote = 0;
   if (f !== null && m !== null) {
-    if (price > f && f > m) vote += 0.45;
-    else if (price < f && f < m) vote -= 0.45;
-    else if (price > m) vote += 0.15;
-    else if (price < m) vote -= 0.15;
+    if (price > f && f > m) vote += fastMidW;
+    else if (price < f && f < m) vote -= fastMidW;
+    else if (price > m) vote += priceMidW;
+    else if (price < m) vote -= priceMidW;
   }
   if (m !== null && s !== null) {
-    if (m > s) vote += 0.3;
-    else if (m < s) vote -= 0.3;
+    if (m > s) vote += slowW;
+    else if (m < s) vote -= slowW;
   }
   if (m !== null && mPrev !== null && mPrev > 0) {
-    const slopePct = ((m - mPrev) / mPrev) * 100;
-    if (slopePct > 0.12) vote += 0.25;
-    else if (slopePct < -0.12) vote -= 0.25;
+    const midSlopePct = ((m - mPrev) / mPrev) * 100;
+    const fastSlopePct = f !== null && fPrev !== null && fPrev > 0 ? ((f - fPrev) / fPrev) * 100 : midSlopePct;
+    const effSlope = options.reduceSlowLag ? midSlopePct * 0.55 + fastSlopePct * 0.45 : midSlopePct;
+    if (effSlope > 0.12) vote += slopeW;
+    else if (effSlope < -0.12) vote -= slopeW;
   }
   return clamp(vote, -1, 1);
 }
@@ -255,7 +275,7 @@ function takerBuyRatioOf(slice: readonly Kline[]): number {
   return total > 0 ? buy / total : 0.5;
 }
 
-/** 从最近若干根 15m K 线判断主动净买盘 CVD 走势。 */
+/** 从最近若干根 15m K 线判断主动净买盘 CVD 走势（校准至加密永续真实主动流区间）。 */
 function detectCvdTrend(klines15m: readonly Kline[]): 'rising' | 'falling' | 'flat' {
   const window = klines15m.slice(-16);
   if (window.length < 6) return 'flat';
@@ -263,10 +283,10 @@ function detectCvdTrend(klines15m: readonly Kline[]): 'rising' | 'falling' | 'fl
   const firstHalf = takerBuyRatioOf(window.slice(0, half));
   const secondHalf = takerBuyRatioOf(window.slice(half));
   const recentDelta = secondHalf - firstHalf;
-  if (secondHalf >= 0.53 && recentDelta >= 0.015) return 'rising';
-  if (secondHalf <= 0.47 && recentDelta <= -0.015) return 'falling';
-  if (secondHalf >= 0.56) return 'rising';
-  if (secondHalf <= 0.44) return 'falling';
+  if (secondHalf >= 0.52 && recentDelta >= 0.01) return 'rising';
+  if (secondHalf <= 0.48 && recentDelta <= -0.01) return 'falling';
+  if (secondHalf >= 0.545) return 'rising';
+  if (secondHalf <= 0.455) return 'falling';
   return 'flat';
 }
 
@@ -275,8 +295,8 @@ function detectCvdTrend(klines15m: readonly Kline[]): 'rising' | 'falling' | 'fl
 /* -------------------------------------------------------------------------- */
 
 /**
- * 流动性硬过滤：剔除稳定币、异常价格、低成交额及低持仓量垃圾币。
- * `alwaysInclude`（例如当前持仓与 BTC 基准）会豁免过滤以防管理盲区。
+ * 流动性与资产类别硬过滤：剔除稳定币、非加密永续（美股/ETF/黄金/原油/股指）、异常价格、低成交额及低持仓量垃圾币。
+ * `alwaysInclude`（例如当前持仓、强制唤醒标的与核心主流池）会豁免过滤以防管理盲区。
  */
 export function filterRadarUniverse(
   rows: readonly RadarUniverseRow[],
@@ -285,12 +305,14 @@ export function filterRadarUniverse(
   const minVol = options.minQuoteVolume24h ?? AI500_DEFAULTS.minQuoteVolume24h;
   const minOi = options.minOpenInterestUsd ?? AI500_DEFAULTS.minOpenInterestUsd;
   const excludeStables = options.excludeStablecoins ?? true;
+  const excludeNonCrypto = options.excludeNonCrypto ?? true;
   const always = options.alwaysInclude ?? new Set<string>();
 
   return rows.filter((row) => {
     if (!Number.isFinite(row.price) || row.price <= 0) return false;
     if (always.has(row.symbol)) return true;
     if (excludeStables && isStableBaseAsset(row.symbol)) return false;
+    if (excludeNonCrypto && isNonCryptoAsset(row.symbol)) return false;
     if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < minVol) return false;
     if (
       row.openInterestUsd !== undefined &&
@@ -468,54 +490,82 @@ export function scoreAi500Symbol(
   const change1hPct = computeReturnPct(k15, 4);
   const change4hPct = k15.length >= 17 ? computeReturnPct(k15, 16) : computeReturnPct(k4h, 1);
 
-  // --- 确定主导顺势方向（多空对称）---
-  const sig4h = timeframeTrendSignal(k4h);
+  // --- 确定主导顺势方向（多空对称；加大 1h + 15m 结构共振与动量加速权重，降低 4h EMA50 滞后权重）---
+  const sig4h = timeframeTrendSignal(k4h, { reduceSlowLag: true });
   const sig1h = timeframeTrendSignal(k1h);
   const sig15m = timeframeTrendSignal(k15);
-  const compositeDir = sig4h * 0.45 + sig1h * 0.3 + sig15m * 0.25;
+  const compositeDir = sig4h * 0.25 + sig1h * 0.4 + sig15m * 0.35;
 
   let bias: RadarBias = 'neutral';
-  if (compositeDir >= 0.18) bias = 'long';
-  else if (compositeDir <= -0.18) bias = 'short';
+  if (compositeDir >= 0.16) bias = 'long';
+  else if (compositeDir <= -0.16) bias = 'short';
+  else if (Math.abs(change1hPct) >= 0.8) bias = change1hPct > 0 ? 'long' : 'short';
   else if (Math.abs(change4hPct) >= 1.2) bias = change4hPct > 0 ? 'long' : 'short';
 
   const dir = bias === 'long' ? 1 : bias === 'short' ? -1 : 0;
   const tags: string[] = [];
 
-  /* ── 维度 1：多周期趋势共振（0–20） ───────────────────────────────────── */
+  /* ── 维度 1：多周期趋势共振 & 动量加速（0–18） ──────────────────────────── */
   let trendScore = 0;
   if (dir !== 0) {
     const a4h = Math.max(0, sig4h * dir);
     const a1h = Math.max(0, sig1h * dir);
     const a15 = Math.max(0, sig15m * dir);
-    // 权重：4h 45% + 1h 30% + 15m 25%
-    trendScore = (a4h * 0.45 + a1h * 0.3 + a15 * 0.25) * 20;
-    // 若 4h 明显逆势（与主导方向相反），扣分防逆势摸顶抄底
-    if (sig4h * dir < -0.3) trendScore = Math.max(0, trendScore - 5);
-    if (a4h >= 0.55 && a1h >= 0.5 && a15 >= 0.45) {
+    // 权重：4h 25% + 1h 40% + 15m 35%（让主浪起势早期即获高分，不再等 4h EMA50 滞后走完 70–90% 才亮灯）
+    trendScore = (a4h * 0.25 + a1h * 0.4 + a15 * 0.35) * 16.5;
+
+    // 1h + 15m 动量加速度加分（捕捉 SOL/XMR/ZEC 等主浪早期起势）
+    const aligned1h = change1hPct * dir;
+    const aligned4h = change4hPct * dir;
+    let momAccel = false;
+    if (a1h >= 0.5 && a15 >= 0.5) {
+      if (aligned1h >= 1.0 && (aligned4h <= 0 || aligned1h >= (aligned4h / 4) * 1.15)) {
+        trendScore += 2.5;
+        momAccel = true;
+      } else if (aligned4h >= 2.0 && aligned1h >= 0.5) {
+        trendScore += 1.5;
+      } else if (aligned1h >= 0.5) {
+        trendScore += 0.8;
+      }
+    }
+
+    // 仅当 4h 明显强逆势（<-0.55）时温和扣分，避免刚反转时被滞后 4h EMA50 扼杀
+    if (sig4h * dir < -0.55) trendScore = Math.max(0, trendScore - 2.5);
+    if (a4h >= 0.45 && a1h >= 0.5 && a15 >= 0.45) {
       tags.push(dir > 0 ? '三周期多头共振' : '三周期空头共振');
+    } else if (momAccel && a1h >= 0.65 && a15 >= 0.65) {
+      tags.push(dir > 0 ? '主浪多头加速' : '主浪空头加速');
     }
   }
-  trendScore = clamp(round1(trendScore), 0, 20);
+  trendScore = clamp(round1(trendScore), 0, DEFAULT_AI500_WEIGHTS.trend);
 
-  /* ── 公共波动与均线基线（供维度 2 与维度 6 共享，避免重复计算） ────────── */
+  /* ── 公共波动与均线基线（废除 min(atrNow, atrPrev) 误杀低波首根起爆棒） ── */
   const closes15 = k15.map((k) => k.close);
   const ema20Series = ema(closes15, Math.min(20, Math.max(5, closes15.length)));
   const ema20Now = last(ema20Series) ?? price;
   const atrSeries = atr([...k15], Math.min(14, Math.max(3, k15.length - 1)));
   const atrNow = last(atrSeries) ?? price * 0.01;
-  // 用前一根收盘时的常规 ATR 兜底比较，防止单根暴力插针把自身 ATR 拉大从而掩盖追高偏离
   const atrPrev = atrSeries.length >= 2 ? (atrSeries[atrSeries.length - 2] ?? atrNow) : atrNow;
-  const baselineAtr = Math.min(atrNow, atrPrev > 0 ? atrPrev : atrNow);
-  const atr15mPct = price > 0 ? (atrNow / price) * 100 : 1;
-  const distEma20Atr = baselineAtr > 0 ? Math.abs(price - ema20Now) / baselineAtr : 0;
+  const effectiveAtr = atrNow > 0 ? atrNow : price * 0.01;
+  const atr15mPct = price > 0 ? (effectiveAtr / price) * 100 : 1;
+  const distEma20Atr = effectiveAtr > 0 ? Math.abs(price - ema20Now) / effectiveAtr : 0;
+  const distEma20PrevAtr = atrPrev > 0 ? Math.abs(price - ema20Now) / atrPrev : distEma20Atr;
+  // 记录 2 根前的 EMA20 偏离，用于区分「低波蓄势第 1–2 根真突破」与「高位连续多根透支」
+  const prev2Close = k15.length >= 3 ? k15[k15.length - 3]!.close : price;
+  const prev2Ema20 =
+    ema20Series.length >= 3 ? (ema20Series[ema20Series.length - 3] ?? ema20Now) : ema20Now;
+  const prev2DistAtr = effectiveAtr > 0 ? Math.abs(prev2Close - prev2Ema20) / effectiveAtr : 0;
 
-  /* ── 维度 2：放量真突破 & K 线实体饱满度（0–20） ─────────────────────── */
+  /* ── 维度 2：放量真突破 & K 线实体饱满度（0–18） ─────────────────────── */
   let volRatio15m = 1;
   let bodyRatio15m = 0.5;
   let breakoutScore = 0;
   let badRejection = false;
   let distributionDump = false;
+  let strongBreak = false;
+  let squeezeExpansion = false;
+  let goldenRetest = false;
+  let candleDir = 0;
 
   if (k15.length >= 6 && last15) {
     const baseWindow = k15.slice(-21, -1);
@@ -530,7 +580,7 @@ export function scoreAi500Symbol(
     // 最近 2 根合体或最新 1 根实体饱满度
     const range = Math.max(last15.high - last15.low, 1e-12);
     const rawBody = Math.abs(last15.close - last15.open) / range;
-    const candleDir = last15.close >= last15.open ? 1 : -1;
+    candleDir = last15.close >= last15.open ? 1 : -1;
     bodyRatio15m = rawBody;
 
     // 区间位置 / 突破判断（相对前 20 根高低点）
@@ -545,7 +595,7 @@ export function scoreAi500Symbol(
           ? price <= priorLow * 1.002 || (price - priorLow) / priorSpan <= 0.15
           : false;
 
-    const strongBreak =
+    strongBreak =
       dir > 0 ? price > priorHigh * 1.0005 : dir < 0 ? price < priorLow * 0.9995 : false;
 
     // 逆向插针惩罚：多头出现超长上影（>55% 振幅）或空头出现超长下影
@@ -554,7 +604,7 @@ export function scoreAi500Symbol(
     badRejection = (dir > 0 && upperWickRatio > 0.55) || (dir < 0 && lowerWickRatio > 0.55);
 
     // 近期放量反砸/派发检测：最近 3 根 15m 出现放量逆向大实体砸盘/拉盘，且现价距 3 根极值已回吐 ≥1.2×ATR
-    if (dir !== 0 && k15.length >= 8 && baselineAtr > 0) {
+    if (dir !== 0 && k15.length >= 8 && effectiveAtr > 0) {
       const recent3 = k15.slice(-3);
       const recent3Extreme =
         dir > 0 ? Math.max(...recent3.map((k) => k.high)) : Math.min(...recent3.map((k) => k.low));
@@ -570,15 +620,14 @@ export function scoreAi500Symbol(
           bDir === -dir &&
           bVolRatio >= 1.6 &&
           bBodyRatio >= 0.55 &&
-          bBody >= baselineAtr * 0.85 &&
+          bBody >= effectiveAtr * 0.85 &&
           !reclaimed
         );
       });
-      distributionDump = hasHeavyCounterBar && pullOff >= baselineAtr * 1.2;
+      distributionDump = hasHeavyCounterBar && pullOff >= effectiveAtr * 1.2;
     }
 
     // 突破后黄金缩量回踩确认（前一根放量实体真突破 + 当前根缩量窄幅回踩守住突破位，防误杀最佳二次上车点）
-    let goldenRetest = false;
     if (dir !== 0 && k15.length >= 8 && !badRejection && !distributionDump) {
       const prev15 = k15[k15.length - 2]!;
       const prevBase = k15.slice(-22, -2);
@@ -601,7 +650,7 @@ export function scoreAi500Symbol(
             : last15.close <= prevPriorLow * 1.003 &&
               last15.close <= prev15.open - prevBodyLen * 0.4;
         const retestTight =
-          Math.abs(last15.close - last15.open) <= Math.max(prevBodyLen * 0.55, baselineAtr * 0.9);
+          Math.abs(last15.close - last15.open) <= Math.max(prevBodyLen * 0.55, effectiveAtr * 0.9);
         goldenRetest =
           prevBroke &&
           prevDir === dir &&
@@ -614,15 +663,15 @@ export function scoreAi500Symbol(
       }
     }
 
-    // 放量分（0–8）
+    // 放量分（0–7）
     const volPts =
-      volRatio15m >= 2.2 ? 8 : volRatio15m >= 1.5 ? 6 : volRatio15m >= 1.15 ? 4 : volRatio15m >= 0.85 ? 2 : 0.5;
-    // 突破/临界分（0–6）
-    const levelPts = strongBreak ? 6 : goldenRetest ? 5.5 : brokeDir ? 4.5 : 1.5;
-    // 实体饱满分（0–6）：同向饱满加分，黄金缩量回踩保分，长逆向影线/插针严扣
+      volRatio15m >= 2.2 ? 7 : volRatio15m >= 1.5 ? 5.5 : volRatio15m >= 1.15 ? 3.5 : volRatio15m >= 0.85 ? 2 : 0.5;
+    // 突破/临界分（0–5.5）
+    const levelPts = strongBreak ? 5.5 : goldenRetest ? 5 : brokeDir ? 4 : 1.5;
+    // 实体饱满分（0–5.5）：同向饱满加分，黄金缩量回踩保分，长逆向影线/插针严扣
     let bodyPts = 0;
     if (dir !== 0 && candleDir === dir) {
-      bodyPts = rawBody >= 0.65 ? 6 : rawBody >= 0.45 ? 4.5 : rawBody >= 0.25 ? 2.5 : 0.5;
+      bodyPts = rawBody >= 0.65 ? 5.5 : rawBody >= 0.45 ? 4 : rawBody >= 0.25 ? 2 : 0.5;
     } else if (goldenRetest) {
       bodyPts = 4.5; // 前一根放量突破后的健康缩量回踩
     } else if (rawBody < 0.25) {
@@ -640,7 +689,7 @@ export function scoreAi500Symbol(
         ? baseWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / baseWindow.length
         : range;
     const priorBoxPct = price > 0 ? (priorSpan / price) * 100 : 99;
-    const squeezeExpansion =
+    squeezeExpansion =
       dir !== 0 &&
       !badRejection &&
       !distributionDump &&
@@ -649,7 +698,7 @@ export function scoreAi500Symbol(
       candleDir === dir &&
       volRatio15m >= 1.6 &&
       rawBody >= 0.55 &&
-      atr15mPct >= 0.3 &&
+      atr15mPct >= 0.2 &&
       atr15mPct <= 3.0 &&
       priorAvgRange > 0 &&
       range >= priorAvgRange * 1.45 &&
@@ -677,47 +726,50 @@ export function scoreAi500Symbol(
       tags.push('缩量假突破警惕');
     }
   }
-  breakoutScore = clamp(round1(breakoutScore), 0, 20);
+  breakoutScore = clamp(round1(breakoutScore), 0, DEFAULT_AI500_WEIGHTS.breakout);
 
-  /* ── 维度 3：合约资金流 OI 共振（0–15） ────────────────────────────────── */
+  /* ── 维度 3：合约资金流 OI 共振（0–18，高正相关因子加强区分度） ──────────── */
   const oiUsd = input.openInterestUsd ?? null;
   const oiCh1h = input.oiChange1hPct ?? null;
   const oiCh4h = input.oiChange4hPct ?? null;
-  let oiFlowScore = 7.5; // 无 OI 数据时保持中性，不畸变
+  let oiFlowScore = 9; // 无 OI 数据时保持中性，不畸变
 
   if (oiCh1h !== null || oiCh4h !== null) {
     const ch1 = oiCh1h ?? 0;
     const ch4 = oiCh4h ?? ch1;
-    const alignedMove = dir !== 0 && (change4hPct * dir > 0.3 || change1hPct * dir > 0.2);
+    const alignedMove = dir !== 0 && (change4hPct * dir > 0.25 || change1hPct * dir > 0.15);
 
     if (alignedMove) {
       // 真资金同向增仓：价格顺向走 + OI 同步扩张
-      if (ch1 >= 2.5 || ch4 >= 5) {
-        oiFlowScore = 15;
+      if (ch1 >= 3.0 || ch4 >= 6.0) {
+        oiFlowScore = 18;
         tags.push(`OI增仓共振(${(ch4 >= ch1 ? ch4 : ch1) >= 0 ? '+' : ''}${(ch4 >= ch1 ? ch4 : ch1).toFixed(1)}%)`);
-      } else if (ch1 >= 1.0 || ch4 >= 2.0) {
-        oiFlowScore = 12;
+      } else if (ch1 >= 1.8 || ch4 >= 3.5) {
+        oiFlowScore = 15.5;
+        tags.push(`OI增仓共振(+${Math.max(ch1, ch4).toFixed(1)}%)`);
+      } else if (ch1 >= 0.8 || ch4 >= 1.5) {
+        oiFlowScore = 13;
         tags.push(`OI温和增仓(+${Math.max(ch1, ch4).toFixed(1)}%)`);
       } else if (ch1 >= 0 && ch4 >= -0.5) {
-        oiFlowScore = 8.5;
+        oiFlowScore = 9.5;
       } else {
         // 价格动了但 OI 明显下降 → 空头回补/多头止损引发的空心波动
-        oiFlowScore = ch4 <= -3 ? 2.5 : 4.5;
+        oiFlowScore = ch4 <= -3 ? 1.5 : 4.5;
         tags.push('OI背离(空心波动)');
       }
     } else {
       // 蓄势阶段：价格未起爆但 OI 悄悄堆高
-      oiFlowScore = ch4 >= 3 ? 11 : ch4 >= 1 ? 8.5 : 6;
+      oiFlowScore = ch4 >= 3.5 ? 13 : ch4 >= 1.5 ? 10.5 : ch4 >= 0 ? 8 : 5.5;
     }
 
-    // 极低 OI/成交额健康度微调
+    // 极低 OI 健康度微调
     if (oiUsd !== null && input.quoteVolume24h > 0 && oiUsd < AI500_DEFAULTS.minOpenInterestUsd) {
       oiFlowScore = Math.max(0, oiFlowScore - 3);
     }
   }
-  oiFlowScore = clamp(round1(oiFlowScore), 0, 15);
+  oiFlowScore = clamp(round1(oiFlowScore), 0, DEFAULT_AI500_WEIGHTS.oiFlow);
 
-  /* ── 维度 4：Taker 主动买卖盘净流 & CVD（0–15） ───────────────────────── */
+  /* ── 维度 4：Taker 主动买卖盘净流 & CVD（0–15，校准至真实永续分布） ─────── */
   const takerBuyRatio1h = takerBuyRatioOf(k15.slice(-4));
   const takerBuyRatio4h = takerBuyRatioOf(k15.slice(-16));
   const cvdTrend = detectCvdTrend(k15);
@@ -727,67 +779,69 @@ export function scoreAi500Symbol(
     // 统一成「顺向主动占比」：多头看买入占比，空头看卖出占比（1 - buyRatio）
     const fav1h = dir > 0 ? takerBuyRatio1h : 1 - takerBuyRatio1h;
     const fav4h = dir > 0 ? takerBuyRatio4h : 1 - takerBuyRatio4h;
-    const weighted = fav1h * 0.6 + fav4h * 0.4;
+    const weighted = fav1h * 0.65 + fav4h * 0.35;
 
-    if (weighted >= 0.59) takerFlowScore = 13.5;
-    else if (weighted >= 0.55) takerFlowScore = 11.5;
-    else if (weighted >= 0.52) takerFlowScore = 9.5;
-    else if (weighted >= 0.48) takerFlowScore = 6.5;
-    else takerFlowScore = 2.5; // 主动流向与趋势相反（出货/吸筹背离）
+    // 校准至加密永续真实有效区间：55%+ 满分档、52.5%+ 优良档（替代脱离现实的 59%）
+    if (weighted >= 0.55) takerFlowScore = 13.5;
+    else if (weighted >= 0.525) takerFlowScore = 11.5;
+    else if (weighted >= 0.505) takerFlowScore = 9.0;
+    else if (weighted >= 0.485) takerFlowScore = 6.0;
+    else if (weighted >= 0.465) takerFlowScore = 3.5;
+    else takerFlowScore = 1.5; // 主动流向与趋势相反（出货/吸筹背离）
 
     const cvdAligned = (dir > 0 && cvdTrend === 'rising') || (dir < 0 && cvdTrend === 'falling');
     const cvdOpposite = (dir > 0 && cvdTrend === 'falling') || (dir < 0 && cvdTrend === 'rising');
     if (cvdAligned) takerFlowScore += 1.5;
     else if (cvdOpposite) takerFlowScore -= 2.5;
 
-    if (weighted >= 0.55) {
+    if (weighted >= 0.525) {
       tags.push(dir > 0 ? `Taker净买${Math.round(fav1h * 100)}%` : `Taker净卖${Math.round(fav1h * 100)}%`);
-    } else if (weighted < 0.46) {
+    } else if (weighted < 0.475) {
       tags.push('主动买卖背离');
     }
   }
-  takerFlowScore = clamp(round1(takerFlowScore), 0, 15);
+  takerFlowScore = clamp(round1(takerFlowScore), 0, DEFAULT_AI500_WEIGHTS.takerFlow);
 
-  /* ── 维度 5：资金费率挤压与拥挤度（0–15） ────────────────────────────── */
+  /* ── 维度 5：资金费率挤压与拥挤度（0–13） ────────────────────────────── */
   const frPct = input.fundingRate !== null && Number.isFinite(input.fundingRate) ? input.fundingRate * 100 : null;
-  let fundingScore = 8; // 无费率时中性
+  let fundingScore = 7; // 无费率时中性
 
   if (frPct !== null && dir !== 0) {
     if (dir > 0) {
       // 多头：负费率 = 轧空燃料（最优）；轻微正费率 = 正常；极端正费率 = 多头过挤风险
       if (frPct <= -0.02) {
-        fundingScore = 15;
+        fundingScore = 13;
         tags.push(`负费率轧空(${frPct.toFixed(3)}%)`);
       } else if (frPct < 0) {
-        fundingScore = 13;
+        fundingScore = 11.5;
       } else if (frPct <= 0.015) {
-        fundingScore = 10.5;
+        fundingScore = 9.5;
       } else if (frPct <= 0.035) {
-        fundingScore = 7;
+        fundingScore = 6;
       } else {
-        fundingScore = 2;
+        fundingScore = 1.5;
         tags.push(`多头拥挤(费率+${frPct.toFixed(3)}%)`);
       }
     } else {
       // 空头：偏高正费率 = 挤多燃料（最优）；轻微负费率 = 正常；极端负费率 = 轧空风险
       if (frPct >= 0.025) {
-        fundingScore = 15;
+        fundingScore = 13;
         tags.push(`高正费率挤多(+${frPct.toFixed(3)}%)`);
       } else if (frPct > 0.005) {
-        fundingScore = 12;
+        fundingScore = 10.5;
       } else if (frPct >= -0.015) {
-        fundingScore = 10;
+        fundingScore = 9;
       } else if (frPct >= -0.035) {
-        fundingScore = 6.5;
+        fundingScore = 5.5;
       } else {
-        fundingScore = 2;
+        fundingScore = 1.5;
         tags.push(`空头拥挤(费率${frPct.toFixed(3)}%)`);
       }
     }
   }
-  fundingScore = clamp(round1(fundingScore), 0, 15);
+  fundingScore = clamp(round1(fundingScore), 0, DEFAULT_AI500_WEIGHTS.funding);
 
-  /* ── 维度 6：相对 BTC 超额强弱（RS Alpha 1h+4h）+ 启动位置性价比（0–15） ─ */
+  /* ── 维度 6：相对 BTC 超额强弱（RS Alpha 1h+4h）+ 启动位置性价比（0–18） ─ */
   const rsAlpha1hPct =
     input.btcReturn1hPct !== undefined && input.btcReturn1hPct !== null && Number.isFinite(input.btcReturn1hPct)
       ? round1(change1hPct - input.btcReturn1hPct)
@@ -797,68 +851,112 @@ export function scoreAi500Symbol(
       ? round1(change4hPct - input.btcReturn4hPct)
       : null;
 
-  // 子项 6a：RS Alpha（0–8），融合 1h 突发领涨/领跌（×1.15 灵敏度）与 4h 持续强弱，第一时间发现刚起势龙头
-  let rsPts = 4;
+  // 子项 6a：RS Alpha（0–10），融合 1h 突发领涨/领跌（×1.2 灵敏度）与 4h 持续强弱，第一时间发现刚起势龙头
+  let rsPts = 5;
   if ((rsAlpha4hPct !== null || rsAlpha1hPct !== null) && dir !== 0) {
     const alpha4h = rsAlpha4hPct !== null ? rsAlpha4hPct * dir : null;
     const alpha1h = rsAlpha1hPct !== null ? rsAlpha1hPct * dir : null;
     const effectiveAlpha =
       alpha4h !== null && alpha1h !== null
-        ? Math.max(alpha4h, alpha1h * 1.15)
+        ? Math.max(alpha4h, alpha1h * 1.2)
         : alpha4h !== null
           ? alpha4h
-          : alpha1h! * 1.15;
+          : alpha1h! * 1.2;
 
-    if (effectiveAlpha >= 3.0) {
-      rsPts = 8;
-    } else if (effectiveAlpha >= 1.2) {
-      rsPts = 6.5;
+    if (effectiveAlpha >= 4.0) {
+      rsPts = 10;
+    } else if (effectiveAlpha >= 2.2) {
+      rsPts = 8.5;
+    } else if (effectiveAlpha >= 1.0) {
+      rsPts = 7;
     } else if (effectiveAlpha >= 0) {
-      rsPts = 4.5;
+      rsPts = 5;
     } else if (effectiveAlpha >= -1.5) {
       rsPts = 2.5;
     } else {
-      rsPts = 1;
+      rsPts = 0.5;
     }
 
-    if (alpha1h !== null && alpha1h >= 2.2 && (alpha4h === null || alpha1h * 1.15 >= alpha4h)) {
+    if (alpha1h !== null && alpha1h >= 2.0 && (alpha4h === null || alpha1h * 1.2 >= alpha4h)) {
       tags.push(`1h强势${dir > 0 ? '领涨' : '领跌'}(${rsAlpha1hPct! >= 0 ? '+' : ''}${rsAlpha1hPct!.toFixed(1)}%)`);
-    } else if (alpha4h !== null && alpha4h >= 3.0) {
+    } else if (alpha4h !== null && alpha4h >= 2.5) {
       tags.push(`跑${dir > 0 ? '赢' : '输'}BTC(${rsAlpha4hPct! >= 0 ? '+' : ''}${rsAlpha4hPct!.toFixed(1)}%)`);
     }
   }
 
-  // 子项 6b：启动位置性价比（0–7），严惩 >2.5×ATR 追高/追空
+  // 子项 6b：启动位置性价比（0–8）
+  // 关键解耦：区分「低波蓄势第 1–2 根真突破扩张」与「高位连续多根透支追高」，彻底消除 breakout 与 distEma20Atr 互相绞杀
   const movedAlongDir = dir !== 0 ? (price - ema20Now) * dir > 0 : false;
-  let posPts = 4;
+  const abs24h = Math.abs(input.changePercent24h);
+  const isFreshBreakout =
+    dir !== 0 &&
+    movedAlongDir &&
+    !badRejection &&
+    !distributionDump &&
+    (strongBreak || squeezeExpansion || goldenRetest) &&
+    (goldenRetest || (candleDir === dir && bodyRatio15m >= 0.48)) &&
+    volRatio15m >= 1.5 &&
+    prev2DistAtr <= 2.0 &&
+    Math.abs(change4hPct) <= 12 &&
+    abs24h <= 35;
+
+  // 识别「缩量弱实体单根暴力插针」：单根巨幅影线会临时撑大 atrNow，需按前一根常规 ATR 识破追单陷阱（不影响放量实体真突破）
+  const wickSpikeChase =
+    movedAlongDir &&
+    !isFreshBreakout &&
+    bodyRatio15m < 0.35 &&
+    volRatio15m < 1.0 &&
+    distEma20PrevAtr > 3.5;
+
+  let posPts = 4.5;
   if (movedAlongDir) {
-    if (distEma20Atr >= 0.25 && distEma20Atr <= 1.6) {
-      posPts = 7; // 刚起爆或回踩均线起跳的黄金甜点
+    if (isFreshBreakout) {
+      // 低波蓄势后的第 1–2 根真起爆棒：即使单根扩张导致 distEma20Atr 达 2–3.5×ATR 也不再被误杀到 0 分
+      if (distEma20Atr <= 2.8) {
+        posPts = 8;
+      } else if (distEma20Atr <= 3.6) {
+        posPts = 6.5;
+      } else if (distEma20Atr <= 4.5) {
+        posPts = 4;
+      } else {
+        posPts = 1.5;
+        tags.push(`追单风险(${distEma20Atr.toFixed(1)}×ATR)`);
+      }
+    } else if (wickSpikeChase) {
+      posPts = 1;
+      tags.push(`追单风险(${distEma20PrevAtr.toFixed(1)}×ATR)`);
+    } else if (distEma20Atr >= 0.25 && distEma20Atr <= 1.8) {
+      posPts = 8; // 刚起爆或回踩均线起跳的黄金甜点
     } else if (distEma20Atr < 0.25) {
-      posPts = 5.5;
-    } else if (distEma20Atr <= 2.5) {
-      posPts = 3.5;
+      posPts = 6;
+    } else if (distEma20Atr <= 2.8) {
+      posPts = 4.5;
+    } else if (distEma20Atr <= 3.5) {
+      posPts = 2.5;
     } else {
-      // 严惩追高/追空
-      posPts = 0;
+      // 高位连续拉伸透支才温和降位置分并标注追单风险
+      posPts = 1;
       tags.push(`追单风险(${distEma20Atr.toFixed(1)}×ATR)`);
     }
   } else {
     // 回调靠近均线下方但未破大结构，中等位置分
-    posPts = distEma20Atr <= 1.5 ? 5 : 2;
+    posPts = distEma20Atr <= 1.5 ? 5.5 : 2;
+  }
+  if (abs24h > 60) {
+    posPts = Math.min(posPts, 3);
   }
 
   let alphaPositionScore = rsPts + posPts;
   /*
-   * 实盘校准（2026-11-26 AI500 2.0 抓早不抓晚）：
-   *   1) 早期放量起爆加权（+3）：ATR 尚未拉爆（0.45%–3.2%）、24h 涨幅未透支（≤45%）、
-   *      无插针/无放量反砸、刚离均线（0.25–1.6×ATR）放量实体起爆时抢先浮出榜单；
-   *   2) 末期高波动 / 日内透支阶梯降权（最高 -16）：
-   *      · ATR15m > 4.5% 且 |24h| > 35% → -10 分（如 MANTRA +96%/ATR 5.5%、BIGTIME +60%/ATR 5.8%）
+   * 实盘校准（抓早不抓晚）：
+   *   1) 早期放量起爆加权（+2.5）：低波蓄势首根突破允许 distEma20Atr ≤ 3.0，常规允许 ≤ 1.8，
+   *      避免刚起爆的放量真突破被 distEma20Atr 自己绞杀；
+   *   2) 末期高波动 / 日内透支阶梯降权（最高 -20）：
+   *      · ATR15m > 4.5% 且 |24h| > 35% → -12 分
    *      · 否则 ATR15m > 5.0% → -6 分
-   *      · |24h| > 60% 额外 -6 分（日内透支警示），彻底让末期巨震妖币让位给早期真突破龙头。
+   *      · |24h| > 60% 额外 -8 分（日内透支警示），让末期巨震妖币让位给早期真突破龙头。
    */
-  const abs24h = Math.abs(input.changePercent24h);
+  const earlyMaxDistAtr = isFreshBreakout ? 3.0 : 1.8;
   const earlyIgnition =
     dir !== 0 &&
     movedAlongDir &&
@@ -868,33 +966,52 @@ export function scoreAi500Symbol(
     volRatio15m >= 1.8 &&
     bodyRatio15m >= 0.5 &&
     distEma20Atr >= 0.25 &&
-    distEma20Atr <= 1.6 &&
-    atr15mPct >= 0.45 &&
+    distEma20Atr <= earlyMaxDistAtr &&
+    atr15mPct >= 0.3 &&
     atr15mPct <= 3.2;
   if (earlyIgnition) {
-    breakoutScore = clamp(round1(breakoutScore + 3), 0, 20);
+    breakoutScore = clamp(round1(breakoutScore + 2.5), 0, DEFAULT_AI500_WEIGHTS.breakout);
     // 置顶于正向标签前列，避免被 orderedTags.slice(0, 6) 截断
     tags.unshift('早期放量起爆');
   }
 
   let lateBlowoffPenalty = 0;
   if (atr15mPct > 4.5 && abs24h > 35) {
-    lateBlowoffPenalty += 10;
+    lateBlowoffPenalty += 12;
     tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
   } else if (atr15mPct > 5.0) {
     lateBlowoffPenalty += 6;
     tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
   }
   if (abs24h > 60) {
-    lateBlowoffPenalty += 6;
+    lateBlowoffPenalty += 8;
     tags.push(`日内透支警示(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
   }
-  lateBlowoffPenalty = Math.min(16, lateBlowoffPenalty);
+  lateBlowoffPenalty = Math.min(20, lateBlowoffPenalty);
 
-  // 极端追高（>3.2×ATR）进一步扣除总分，防止高分误导模型追在尖顶
-  const overextendedPenalty = movedAlongDir && distEma20Atr > 3.2 ? 8 : 0;
+  // 独立保留的温和防追高扣分：仅在非首根真突破且已明显高位透支（或长影线插针过伸）时触发，避免扭曲持仓监控
+  let overextendedPenalty = 0;
+  if (movedAlongDir) {
+    if (!isFreshBreakout) {
+      if (distEma20Atr > 3.5 && Math.abs(change4hPct) > 8) {
+        overextendedPenalty = 5;
+      } else if (distEma20Atr > 4.0) {
+        overextendedPenalty = 4;
+      } else if (distEma20Atr > 3.5) {
+        overextendedPenalty = 2.5;
+      }
+      if (badRejection && distEma20Atr > 2.5) {
+        overextendedPenalty = Math.max(overextendedPenalty, 4);
+        if (!tags.some((t) => t.startsWith('追单风险'))) {
+          tags.push(`追单风险(${distEma20Atr.toFixed(1)}×ATR)`);
+        }
+      }
+    } else if (distEma20Atr > 4.5) {
+      overextendedPenalty = 3;
+    }
+  }
   const totalPenalty = overextendedPenalty + lateBlowoffPenalty;
-  alphaPositionScore = clamp(round1(alphaPositionScore), 0, 15);
+  alphaPositionScore = clamp(round1(alphaPositionScore), 0, DEFAULT_AI500_WEIGHTS.alphaPosition);
 
   const rawTotal = useCustomWeights
     ? ((trendScore / DEFAULT_AI500_WEIGHTS.trend) * weights.trend +
@@ -946,6 +1063,7 @@ export function scoreAi500Symbol(
       bodyRatio15m: Math.round(bodyRatio15m * 100) / 100,
       atr15mPct: Math.round(atr15mPct * 100) / 100,
       distEma20Atr: round1(distEma20Atr),
+      overextendedPenalty: round1(overextendedPenalty),
       takerBuyRatio1h: Math.round(takerBuyRatio1h * 1000) / 1000,
       takerBuyRatio4h: Math.round(takerBuyRatio4h * 1000) / 1000,
       cvdTrend,

@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import type { Kline } from '@aq/shared';
+import { defaultStrategyConfig, type Kline } from '@aq/shared';
 
-import type { Ai500Candidate } from '../radar/ai500.js';
+import type { MarketPort } from '../market/port.js';
+import type { MarketDataService } from '../market/service.js';
+import type { Ai500Candidate, RadarUniverseRow } from '../radar/ai500.js';
 import {
   ANOMALY_GLOBAL_COOLDOWN_MS,
   ANOMALY_MIN_SINCE_CYCLE_MS,
   ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS,
   detectBarShock,
   evaluateAnomalyCandidates,
+  scanManagedAnomaly,
   shouldRunAnomalyScan,
   type BarShockResult,
 } from './anomalyWake.js';
@@ -225,4 +228,64 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
     nowMs: now,
   });
   assert.equal(trigWarnBlocked, null, '带高波动/反砸警示的标的绝不触发异动唤醒');
+
+  // 5) 非加密永续（美股/黄金）绝不触发 breakout_ignition 唤醒
+  const trigNonCrypto = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'NVDAUSDT', score: 88 }), makeCandidate({ symbol: 'XAUUSDT', score: 86 })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigNonCrypto, null, '非加密美股/黄金永续不得触发异动起爆唤醒');
+});
+
+test('★ scanManagedAnomaly：统一 Vol≥20M/OI≥8M + 非加密过滤，且持仓/BTC 急变立即优先短路', async () => {
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.coinSource.minQuoteVolume24h = 100_000_000; // 旧配置 100M，验证已脱离继承
+
+  const btcBars = makeFlatBars(80, 95_000, 0.004);
+  const lastBtc = btcBars[btcBars.length - 1]!;
+  lastBtc.close = lastBtc.open * 0.978; // BTC 15m 急砸 -2.2%
+  lastBtc.low = lastBtc.open * 0.975;
+
+  const altBars = makeFlatBars(80, 10, 0.005);
+  const universe: RadarUniverseRow[] = [
+    { symbol: 'BTCUSDT', price: lastBtc.close, quoteVolume24h: 8_000_000_000, changePercent24h: -2.2, high24h: 96000, low24h: 92500, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+    { symbol: 'NVDAUSDT', price: 140, quoteVolume24h: 500_000_000, changePercent24h: 8.5, high24h: 145, low24h: 130, fundingRate: -0.0002, openInterestUsd: 200_000_000 },
+    { symbol: 'LOWOIUSDT', price: 1.5, quoteVolume24h: 25_000_000, changePercent24h: 9.0, high24h: 1.6, low24h: 1.35, fundingRate: -0.0002, openInterestUsd: 4_000_000 },
+    { symbol: 'MIDALTUSDT', price: 10, quoteVolume24h: 24_000_000, changePercent24h: 7.0, high24h: 10.2, low24h: 9.3, fundingRate: -0.0001, openInterestUsd: 10_000_000 },
+  ];
+
+  const fetchedSyms: string[] = [];
+  let oiHistCalls = 0;
+
+  const trigger = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => universe,
+      getKlines: async (sym: string) => {
+        fetchedSyms.push(sym);
+        return sym === 'BTCUSDT' ? btcBars : altBars;
+      },
+    } as unknown as MarketDataService,
+    market: {
+      openInterestHist: async () => {
+        oiHistCalls += 1;
+        return [];
+      },
+    } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    nowMs: Date.UTC(2026, 10, 29, 10, 0, 0),
+  });
+
+  assert.ok(trigger && trigger.kind === 'btc_shock' && trigger.symbol === 'BTCUSDT', 'BTC 极端急砸必须最高优先级触发保护唤醒');
+  assert.equal(oiHistCalls, 0, '命中 BTC/持仓保护时应立即短路返回，不浪费额外山寨 OI 查询');
+  assert.ok(fetchedSyms.includes('MIDALTUSDT'), '脱离旧 100M 门槛后，24M Vol / 10M OI 加密山寨应被纳入扫描');
+  assert.ok(!fetchedSyms.includes('NVDAUSDT'), '美股永续应被过滤');
+  assert.ok(!fetchedSyms.includes('LOWOIUSDT'), 'OI < $8M 山寨应被过滤');
 });
