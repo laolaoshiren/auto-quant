@@ -7467,7 +7467,7 @@ export class AutoTrader {
           plan?.timeStopHours === undefined ? (persistedPending?.timeStopAt ?? undefined) : undefined,
         minProgressR: plan?.minProgressR ?? persistedPending?.minProgressR,
         maxAdverseExcursionPct:
-          plan?.maxAdverseExcursionPct ?? persistedPending?.maxAdverseExcursionPct,
+          plan?.maxAdverseExcursionPct ?? (persistedPending?.maxAdverseExcursionPct ?? undefined),
         entryRadarScore: radarSnap?.score ?? persistedPending?.entryRadarScore ?? null,
         entryOiUsd: radarSnap?.oiUsd ?? persistedPending?.entryOiUsd ?? null,
         entryTakerBuyRatio: radarSnap?.takerBuyRatio1h ?? persistedPending?.entryTakerBuyRatio ?? null,

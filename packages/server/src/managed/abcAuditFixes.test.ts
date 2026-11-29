@@ -204,6 +204,38 @@ test('★ BUG-5 & BUG-3B & BUG-8A：限价挂单论点持久化跨重启不丢 +
     closeReason: 'stop_loss',
     realizedR: 1.92,
   });
+
+  // 回归：限价挂单留空 MAE 时，consumePending → upsertActive 不得把 SQLite NULL 透传成禁用灾难 MAE
+  managedThesisStore.savePending({
+    traderId: trader.id,
+    symbol: 'SENTUSDT',
+    side: 'long',
+    entryPrice: 0.0257,
+    initialStopLoss: 0.0248,
+    entryBasis: '留空 MAE 走默认灾难线',
+  });
+  const pendingNoMae = managedThesisStore.consumePending(trader.id, 'SENTUSDT');
+  assert.ok(pendingNoMae);
+  assert.equal(pendingNoMae.maxAdverseExcursionPct, null);
+  const activeWithDefaultMae = managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'SENTUSDT',
+    side: 'long',
+    entryPrice: 0.0257,
+    initialStopLoss: 0.0248,
+    entryBasis: pendingNoMae.entryBasis,
+    maxAdverseExcursionPct: pendingNoMae.maxAdverseExcursionPct ?? undefined,
+  });
+  assert.equal(
+    activeWithDefaultMae.maxAdverseExcursionPct,
+    8.0,
+    '限价单留空 MAE 成交转正后必须回落默认灾难 MAE 8.0%，不得被 NULL 置空',
+  );
+  const autoTraderSrc = readFileSync(new URL('../trader/autoTrader.ts', import.meta.url), 'utf8');
+  assert.ok(
+    autoTraderSrc.includes('persistedPending?.maxAdverseExcursionPct ?? undefined'),
+    'autoTrader.ts 透传 pending MAE 时必须将 SQLite null 转为 undefined',
+  );
   const closedRow = getDb().get<{ realized_r: number; realized_net_pnl: number }>(
     `SELECT realized_r, realized_net_pnl FROM managed_theses WHERE trader_id = ? AND symbol = 'SSVUSDT' AND status = 'closed' ORDER BY id DESC LIMIT 1`,
     trader.id,
