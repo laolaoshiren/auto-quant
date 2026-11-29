@@ -78,8 +78,8 @@ test('M4.3 成交归因：样本不足维持基准权重，样本达标后按相
     closedAt: '2026-11-24T12:00:00Z',
   });
 
-  // 1) 样本不足（5 笔 < 15）→ 不改权重
-  const few = Array.from({ length: 5 }, (_, i) =>
+  // 1) 样本不足（24 笔 < 50）→ 不改权重（防小样本过拟合）
+  const few = Array.from({ length: 24 }, (_, i) =>
     mkSample(
       i,
       { trend: 16, breakout: 15, oiFlow: 13, takerFlow: 13, funding: 10, alphaPosition: 10 },
@@ -89,13 +89,13 @@ test('M4.3 成交归因：样本不足维持基准权重，样本达标后按相
   );
   const fewReport = computeAi500Attribution(few);
   assert.equal(fewReport.applied, false);
-  assert.equal(fewReport.sampleSize, 5);
+  assert.equal(fewReport.sampleSize, 24);
   assert.deepEqual(fewReport.weights, DEFAULT_AI500_WEIGHTS);
 
-  // 2) 样本充足（24 笔）：oiFlow / takerFlow 与盈利强正相关，funding 与盈利强负相关
+  // 2) 样本充足（52 笔 ≥ 50）：oiFlow / takerFlow 与盈利强正相关，funding 与盈利强负相关
   const rich: AttributionSample[] = [];
-  for (let i = 0; i < 24; i++) {
-    const isWin = i < 14;
+  for (let i = 0; i < 52; i++) {
+    const isWin = i < 32;
     rich.push(
       mkSample(
         i,
@@ -115,7 +115,7 @@ test('M4.3 成交归因：样本不足维持基准权重，样本达标后按相
   }
   const richReport = computeAi500Attribution(rich);
   assert.equal(richReport.applied, true);
-  assert.equal(richReport.sampleSize, 24);
+  assert.equal(richReport.sampleSize, 52);
   assert.ok(richReport.sampleSize >= MIN_CALIBRATION_SAMPLES);
 
   const wSum =
@@ -211,7 +211,7 @@ test('M4.3 SQLite v21 闭环：入场六维快照落库 → 平仓回填 realize
       dryRun: true,
     });
 
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 52; i++) {
       const sym = `T${i}USDT`;
       const isWin = i % 3 !== 0;
       managedThesisStore.upsertActive({
@@ -242,15 +242,15 @@ test('M4.3 SQLite v21 闭环：入场六维快照落库 → 平仓回填 realize
 
     const report = managedAttributionStore.recompute(trader.id);
     assert.equal(report.applied, true);
-    assert.equal(report.sampleSize, 16);
+    assert.equal(report.sampleSize, 52);
 
     const active = managedAttributionStore.getActiveOptions(trader.id);
     assert.equal(active.applied, true);
-    assert.equal(active.sampleSize, 16);
+    assert.equal(active.sampleSize, 52);
     assert.deepEqual(active.weights, report.weights);
 
     const fetched = managedAttributionStore.get(trader.id);
-    assert.equal(fetched.sampleSize, 16);
+    assert.equal(fetched.sampleSize, 52);
     assert.equal(fetched.applied, true);
   } finally {
     closeDb();

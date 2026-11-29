@@ -584,16 +584,36 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
     enableAgenticProtocol: true,
   });
 
-  // System prompt 必须包含 A / B / C 三条硬规则
-  assert.match(bundle.systemPrompt, /观察档（< 75 分）防追单与半风险护栏/);
+  // System prompt 必须瘦身并移除过时观察档禁令，同时保留同向相关性上限与急拉接飞刀纪律
+  assert.doesNotMatch(bundle.systemPrompt, /观察档（< 75 分）防追单与半风险护栏/);
+  assert.match(bundle.systemPrompt, /不再因评分 < 75 禁市价/);
   assert.match(bundle.systemPrompt, /同方向相关性总风险上限/);
   assert.match(bundle.systemPrompt, /急拉山寨禁盲挂接飞刀/);
+  assert.match(bundle.systemPrompt, /model_decision/);
 
-  // Volatile prompt 必须展示实时同向相关性风险占用（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）且标出含主流
-  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/3\.0% · 空头 1\.07%\/3\.0%\(含主流·新同向山寨半风险\)/);
+  // Volatile prompt 进取档使用 14.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
+  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/14\.0% · 空头 1\.07%\/14\.0%\(含主流\)/);
 
-  // 标的档案必须同时渲染观察档标签、急拉过伸警示，以及与风控同口径的有效最小名义与观察档杠杆上限（防 #411 展示 $5 实际拦 $12）
-  assert.match(bundle.volatilePrompt, /\[观察档<75: 禁市价追单\/仅结构位Maker限价\/半风险≤1\.0%\]/);
+  // 标的档案移除旧观察档干扰标签，保留急拉过伸警示；小资金 (<$300) 与 RiskEngine 同口径展示真实 exchangeMin ($5) 与档位杠杆上限 (15x)
+  assert.doesNotMatch(bundle.volatilePrompt, /\[观察档<75:/);
   assert.match(bundle.volatilePrompt, /\[急拉过伸 2\.4×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认\]/);
-  assert.match(bundle.volatilePrompt, /合约约束\(最小额 \$12\.00, 最大杠杆 8x\)/);
+  assert.match(bundle.volatilePrompt, /合约约束\(最小额 \$5\.00, 最大杠杆 15x\)/);
+
+  // 稳健档应展示 5.0% 同向相关性上限与「含主流·新同向山寨半风险」
+  const conservativeBundle = buildManagedPrompts({
+    traderName: '稳健档',
+    cycleNumber: 396,
+    now: new Date('2026-11-29T00:00:00Z'),
+    config: unboundedAiManagedConfig('conservative'),
+    account: { equity: 500, availableBalance: 450, unrealizedPnl: 0, marginUsed: 50, positionCount: 1 },
+    positions: [{ position: ethShort, snapshot: makeSnapshot('ETHUSDT', 1646.5), holdingMinutes: 45 }],
+    pendingEntries: [],
+    dossiers: [watchOverextendedDossier],
+    radarLeaderboard: [watchOverextendedDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 59200',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+  assert.match(conservativeBundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/5\.0% · 空头 0\.10%\/5\.0%\(含主流·新同向山寨半风险\)/);
+  assert.match(conservativeBundle.volatilePrompt, /合约约束\(最小额 \$12\.00, 最大杠杆 5x\)/);
 });

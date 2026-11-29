@@ -262,7 +262,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
                 type: 'string',
                 enum: ['market', 'limit'],
                 description:
-                  '入场类型：仅强关注(≥75分)放量突破刚确认且距 15m EMA20 ≤ 1.8×ATR 可用 market 市价切入（或先用 50% 计划仓位市价上底仓）；观察/弱势档(<75分)硬护栏严禁 market 及穿价立即成交限价，只允许挂关键结构位 Maker limit；急拉过伸山寨(≥2.2×ATR)严禁盲挂静态回踩限价接飞刀，严禁撤单后在原远价位原地重挂。',
+                  '入场类型：强趋势放量突破刚确认且距 15m EMA20 未极端过伸时可直接用 market 市价切入（或先用 50% 计划仓位市价上底仓，留 50% 待回踩/+1R 滚仓）；结构回踩或顶着强阻力墙时可用关键结构位 limit 限价；急拉过伸山寨(≥2.2×ATR)严禁盲挂静态回踩限价接飞刀，严禁撤单后在原远价位原地重挂。',
               },
               limit_price: { type: 'number', description: '限价入场价（entry_type=limit 时必填）。' },
               wait_minutes: {

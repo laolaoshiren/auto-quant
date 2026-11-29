@@ -289,8 +289,18 @@ test('★ M3.2 持仓战术面板：准确计算 +50% 金字塔合并均价与�
   assert.match(lines.join('\n'), /★可无风险加仓/);
   assert.match(lines.join('\n'), /\+50%加仓模拟/);
 
-  // 若入场后评分暴跌 -18 分 → 应识别动能衰减并转为锁利减仓阶段
-  const fadedThesis = { ...thesis, entryRadarScore: strongRadar.score + 18 };
+  // AI500 评分因趋势拉升防追高扣分（-18 分）但资金流健康时，不得误判为动能衰减
+  const scoreDropOnlyThesis = { ...thesis, entryRadarScore: strongRadar.score + 18 };
+  const tScoreDrop = computePositionTactics({
+    position: pos,
+    thesis: scoreDropOnlyThesis,
+    radar: strongRadar,
+    atr15m: 1.2,
+  });
+  assert.equal(tScoreDrop.decay.isFading, false, '单纯 radarScoreDelta <= -15 不得误判衰减');
+
+  // 若出现真实资金流衰减（OI 显著净流出 -8% 或顺向 Taker 骤降 -16pp）→ 应识别衰减并转为锁利减仓阶段
+  const fadedThesis = { ...thesis, entryOiUsd: 245_000_000, entryTakerBuyRatio: 0.78 };
   const t2 = computePositionTactics({
     position: pos,
     thesis: fadedThesis,

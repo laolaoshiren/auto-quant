@@ -1,6 +1,9 @@
 import {
   clampAiManagedHardLimits,
   closeReasonLabel,
+  CORE_MAJOR_SYMBOL_SET,
+  inferManagedRiskProfile,
+  isNonCryptoAsset,
   isStableBaseAsset,
   isCloseAction,
   isAdjustAction,
@@ -8,6 +11,7 @@ import {
   isSkipAction,
   isResizeAction,
   isOpenAction,
+  MANAGED_RISK_PROFILES,
   normalizeSymbol,
   exchangeErrorCode,
   StrategyConfigSchema,
@@ -207,9 +211,9 @@ import { SIGNAL_LIMITS } from './intel/signalHealth.js';
 import { AI500_DEFAULTS, type Ai500DimensionScores, type RadarTier } from '../radar/ai500.js';
 import { managedAttributionStore } from '../radar/attribution.js';
 import { RadarDeltaTracker } from '../radar/deltaTracker.js';
+import { getSharedForceOrderStream } from '../radar/derivativesFlow.js';
 import { formatVolumeProfileLine } from '../radar/volumeProfile.js';
 import {
-  ANOMALY_BREAKOUT_MIN_SCORE,
   ANOMALY_SYMBOL_COOLDOWN_MS,
   ANOMALY_WAKE_DELAY_MS,
   ANOMALY_WATCH_DEFAULT_SECONDS,
@@ -217,7 +221,11 @@ import {
   shouldRunAnomalyScan,
   type ManagedAnomalyTrigger,
 } from '../managed/anomalyWake.js';
-import { runManagedRadarCycle, type ManagedCycleResult } from '../managed/cycle.js';
+import {
+  ALT_SCAN_MIN_QUOTE_VOLUME_24H,
+  runManagedRadarCycle,
+  type ManagedCycleResult,
+} from '../managed/cycle.js';
 import { runManagedAgenticLoop, type PendingThesisPlan } from '../managed/engine.js';
 import { managedNotesStore } from '../managed/notes.js';
 import { buildManagedPrompts } from '../managed/prompt.js';
@@ -1130,6 +1138,8 @@ export class AutoTrader {
   private lastCycleFinishedAtMs = 0;
   private lastAnomalyWakeAtMs = 0;
   private anomalyCooldownBySymbol = new Map<string, number>();
+  /** 异动雷达触发唤醒时缓存的标的，下一轮雷达扫描强制展开（防吞标的 BUG），用后立即清空。 */
+  private pendingAnomalyForcedSymbols = new Set<string>();
   /**
    * **各标的的基准价**（`symbol → 价格`）—— 上次评估时记下的。
    *
@@ -1490,6 +1500,7 @@ export class AutoTrader {
     // BUG-1 修复：在启动 30s 保护守卫之前立即同步一次持久化配置，彻底消除重启窗口期回退默认配置的风险。
     this.syncManagedConfigFromDb();
     this.loadPersistedAnomalyCooldowns();
+    this.loadPersistedAtr15m();
 
     const mode = await this.deps.broker.ensureOneWayMode().catch((error) => ({
       changed: false,
@@ -1879,11 +1890,60 @@ export class AutoTrader {
     }, seconds * 1000);
     timer.unref();
     this.anomalyWatchTimer = timer;
+    // P2.2：真实非测试环境启动共享强平流 WS（非阻塞，失败自动降级；单测/模拟盘跳过以免挂死进程退出）
+    if (
+      !process.env.NODE_TEST_CONTEXT &&
+      process.env.NODE_ENV !== 'test' &&
+      process.env.AQ_DISABLE_PUBLIC_DERIVATIVES_FETCH !== 'true' &&
+      !this.isDryRun &&
+      !getSharedForceOrderStream().getStatus().running
+    ) {
+      void getSharedForceOrderStream()
+        .start()
+        .catch((error) => {
+          log.warn(
+            `[${this.deps.trader.name}] 公开强平流 WS 启动跳过（自动静默降级）：${(error as Error).message}`,
+          );
+        });
+    }
     this.emit('info', `异动雷达监控已启动（每 ${seconds} 秒纯数学轻量扫描，重大行情提前唤醒）。`);
   }
 
   private anomalyCooldownKey(): string {
     return `managed:anomaly_cooldown:${this.deps.trader.id}`;
+  }
+
+  private atr15mCacheKey(): string {
+    return `managed_atr15m:${this.deps.trader.id}`;
+  }
+
+  /** 启动时恢复持久化 15m ATR 缓存，防止服务重启后首轮前追踪止损退化为固定 2.5%。 */
+  private loadPersistedAtr15m(): void {
+    try {
+      const raw = settings.get(this.atr15mCacheKey());
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, number>;
+      for (const [sym, val] of Object.entries(parsed)) {
+        if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+          this.lastAtr15mBySymbol.set(normalizeSymbol(sym), val);
+        }
+      }
+    } catch {
+      /* ATR 缓存损坏时忽略 */
+    }
+  }
+
+  private persistAtr15m(): void {
+    try {
+      if (this.lastAtr15mBySymbol.size === 0) return;
+      const out: Record<string, number> = {};
+      for (const [sym, val] of Array.from(this.lastAtr15mBySymbol.entries()).slice(-80)) {
+        if (Number.isFinite(val) && val > 0) out[sym] = val;
+      }
+      settings.set(this.atr15mCacheKey(), JSON.stringify(out));
+    } catch {
+      /* 持久化失败不阻断交易 */
+    }
   }
 
   /** BUG-9 修复：从 settings 恢复未过期的标的异动冷却表，避免部署重启后短时间内重复唤醒同一标的。 */
@@ -1921,7 +1981,9 @@ export class AutoTrader {
       clearInterval(this.anomalyWatchTimer);
       this.anomalyWatchTimer = null;
     }
+    this.pendingAnomalyForcedSymbols.clear();
     this.persistAnomalyCooldowns();
+    this.persistAtr15m();
   }
 
   private async runAnomalyScanTick(): Promise<void> {
@@ -1996,7 +2058,9 @@ export class AutoTrader {
       if (until <= now) this.anomalyCooldownBySymbol.delete(sym);
     }
     this.lastAnomalyWakeAtMs = now;
-    this.anomalyCooldownBySymbol.set(trigger.symbol, now + ANOMALY_SYMBOL_COOLDOWN_MS);
+    const triggerSym = normalizeSymbol(trigger.symbol);
+    this.anomalyCooldownBySymbol.set(triggerSym, now + ANOMALY_SYMBOL_COOLDOWN_MS);
+    this.pendingAnomalyForcedSymbols.add(triggerSym);
     this.persistAnomalyCooldowns();
 
     if (this.timer) {
@@ -3938,6 +4002,8 @@ export class AutoTrader {
       } catch {
         /* 校准读取异常不阻断雷达主循环 */
       }
+      const forcedSymbols = Array.from(this.pendingAnomalyForcedSymbols);
+      this.pendingAnomalyForcedSymbols.clear();
       managedRadar = await runManagedRadarCycle({
         config,
         market: this.deps.market,
@@ -3946,6 +4012,7 @@ export class AutoTrader {
         deltaTracker: this.radarDeltaTracker,
         heldSymbols: held,
         pendingSymbols: pendingSymbolsPre,
+        forcedSymbols,
         watchedSymbols: watched,
         existingSnapshots: snapshots,
         leverageCaps: this.leverageCapCache,
@@ -4001,16 +4068,7 @@ export class AutoTrader {
           }
         }
         this.lastManagedRadarBySymbol = radarMap;
-        // 本轮常规扫描已评估过的高分强关注标的记入 15m 冷却，避免 3m 异动雷达针对刚看过的老标的重复唤醒
-        const radarNow = Date.now();
-        let cooldownUpdated = false;
-        for (const c of managedRadar.radarLeaderboard) {
-          if (c.score >= ANOMALY_BREAKOUT_MIN_SCORE) {
-            this.anomalyCooldownBySymbol.set(c.symbol, radarNow + ANOMALY_SYMBOL_COOLDOWN_MS);
-            cooldownUpdated = true;
-          }
-        }
-        if (cooldownUpdated) this.persistAnomalyCooldowns();
+        this.persistAtr15m();
         managedRadarStore.save({
           traderId,
           btcBenchmark: managedRadar.btcBenchmarkLine,
@@ -4587,6 +4645,7 @@ export class AutoTrader {
         managedNotes,
         enableAgenticProtocol: typeof this.deps.model.chat === 'function',
         calibration: managedCalibration,
+        derivativesFlowBySymbol: managedRadar.derivativesFlowBySymbol,
       });
       systemPrompt = managedBundle.systemPrompt;
       stablePrompt = managedBundle.stablePrompt;
@@ -5153,11 +5212,12 @@ export class AutoTrader {
       for (const sym of outOfPool) {
         if (!this.deps.registry.get(sym)) continue;
         if (config.coinSource.excludeStablecoins && isStableBaseAsset(sym)) continue;
+        if (isNonCryptoAsset(sym)) continue;
         const snap = await this.deps.marketData
           .buildSnapshot(sym, config.indicators, ['ai_discovered'])
           .catch(() => null);
         if (!snap) continue;
-        const minVol = config.coinSource.minQuoteVolume24h;
+        const minVol = CORE_MAJOR_SYMBOL_SET.has(sym) ? 0 : ALT_SCAN_MIN_QUOTE_VOLUME_24H;
         if (minVol > 0 && snap.quoteVolume24h < minVol) {
           this.emit(
             'info',
@@ -5360,6 +5420,9 @@ export class AutoTrader {
           ? {
               radarBySymbol: this.lastManagedRadarBySymbol,
               strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
+              enforceWatchTierGuard: false,
+              maxDirectionalRiskPercent:
+                MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
               pendingExposures: pendingRows.map((p) => ({
                 symbol: p.symbol,
                 side: p.side === 'long' ? ('long' as const) : ('short' as const),
@@ -5390,11 +5453,18 @@ export class AutoTrader {
     });
 
     for (const rejection of verdict.rejected) {
+      const detail =
+        rejection.decision.action === 'reduce_position'
+          ? `${rejection.reason}（本次减仓未执行，当前持仓数量 100% 未变。）`
+          : rejection.reason;
+      if (rejection.decision.action === 'reduce_position') {
+        this.emit('warn', `[减仓未执行] ${rejection.decision.symbol}：${detail}`);
+      }
       executionLog.push({
         action: rejection.decision.action,
         symbol: rejection.decision.symbol,
         status: 'rejected',
-        detail: rejection.reason,
+        detail,
       });
     }
 
@@ -7421,6 +7491,7 @@ export class AutoTrader {
       traderId: this.deps.trader.id,
       mode: this.deps.trader.mode,
       threshold,
+      getEffectiveConfig: () => this.effectiveConfig(),
       getTrailPercent: () => this.effectiveConfig().riskControl.trailingStopPercent,
       getAtr15mPct: (sym) => this.lastAtr15mBySymbol.get(normalizeSymbol(sym)) ?? null,
       getEffectivePositions: () => this.effectivePositions(),
@@ -8276,6 +8347,7 @@ export class AutoTrader {
      */
     const happened = input.log.filter((entry) => {
       if (entry.status === 'failed') return true;
+      if (entry.status === 'skipped' && entry.action === 'reduce_position') return true;
       if (
         entry.status === 'ok' &&
         (entry.action === 'open_long' ||
@@ -8303,9 +8375,15 @@ export class AutoTrader {
             ? '✅ 已执行'
             : entry.status === 'submitted'
               ? '⧗ 已挂单（未成交）'
-              : entry.status === 'rejected'
-                ? '⊘ 被风控拒绝（**没有执行**）'
-                : '⚠️ 执行失败';
+              : entry.status === 'skipped'
+                ? entry.action === 'reduce_position'
+                  ? '⊘ 已跳过（**本次减仓未执行，当前持仓数量 100% 未变**）'
+                  : '⊘ 已跳过（**没有执行**）'
+                : entry.status === 'rejected'
+                  ? entry.action === 'reduce_position'
+                    ? '⊘ 被风控拒绝（**本次减仓未执行，当前持仓数量 100% 未变**）'
+                    : '⊘ 被风控拒绝（**没有执行**）'
+                  : '⚠️ 执行失败';
         return `${head} ${entry.action} ${entry.symbol}\n   ${entry.detail}`;
       })
       .join('\n');
@@ -9618,10 +9696,6 @@ export class AutoTrader {
       entryPrice: newEntry,
       marginUsed: (newQty * newEntry) / Math.max(local.leverage, 1),
     });
-    if (this.deps.trader.mode === 'ai_managed') {
-      /* BUG-8A 修复：加仓后同步更新活跃持仓论点的加权入场均价，确保 R 倍数与 MAE 计算对齐最新均价。 */
-      managedThesisStore.updateEntryPrice(traderId, decision.symbol, newEntry);
-    }
 
     /*
      * ⚠️ **加仓也要写"入场事件"。**
@@ -9706,6 +9780,11 @@ export class AutoTrader {
       };
     }
 
+    if (this.deps.trader.mode === 'ai_managed') {
+      /* 加仓并重挂保护成功后同步更新活跃论点的加权均价与基准风险单元（initialStopLoss）。 */
+      managedThesisStore.updateOnAdd(traderId, decision.symbol, newEntry, stopForProtection);
+    }
+
     return {
       action: decision.action,
       symbol: decision.symbol,
@@ -9752,11 +9831,15 @@ export class AutoTrader {
       refPrice > 0 ? refPrice : local.entry_price,
     );
     if (!(reduceQty > 0) || reduceQty >= local.quantity) {
+      const detail =
+        `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行，当前持仓数量 100% 未变（仍持有 ${local.quantity}）` +
+        `—— 要全部平掉请用 close_${local.side}。`;
+      this.emit('warn', `[减仓未执行] ${decision.symbol}：${detail}`);
       return {
         action: decision.action,
         symbol: decision.symbol,
         status: 'skipped',
-        detail: `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}）—— 要全部平掉请用 close_${local.side}。`,
+        detail,
       };
     }
 

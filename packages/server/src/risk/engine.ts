@@ -474,22 +474,16 @@ export class RiskEngine {
 
     /*
      * 零风险金字塔加仓判定：
-     *   1) 原有仓位止损已在保本/盈利侧，或
-     *   2) 本次加仓后的有效合并止损位于合并均价的保本/盈利侧。
-     * 满足任一条件说明本次加仓不产生新增同向下行风险，豁免同向相关性风险额度占用。
+     * 仅当本次加仓后的有效合并止损位于合并均价的保本/盈利侧（`mergedAtBreakeven`）时，
+     * 整笔合并仓位才真正不产生新增同向下行风险，方可豁免同向相关性风险额度占用；
+     * 若仅原仓位已保本但高位大幅加仓拉高均价而未同步抬高止损，会产生真实新增下行风险，绝不可豁免。
      */
-    const existingAtBreakeven =
-      oldStopForRisk !== null &&
-      oldStopForRisk > 0 &&
-      (wantsLong
-        ? oldStopForRisk >= position.entryPrice - 1e-9
-        : oldStopForRisk <= position.entryPrice + 1e-9);
     const mergedAtBreakeven =
       effectiveAddStopForRisk !== null &&
       (wantsLong
         ? effectiveAddStopForRisk >= prospectiveMergedEntry - 1e-9
         : effectiveAddStopForRisk <= prospectiveMergedEntry + 1e-9);
-    const isZeroRiskAdd = existingAtBreakeven || mergedAtBreakeven;
+    const isZeroRiskAdd = mergedAtBreakeven;
 
     const verdict = this.reviewOpen(
       {

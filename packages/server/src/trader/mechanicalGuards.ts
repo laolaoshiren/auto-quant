@@ -6,6 +6,7 @@
  * - 保本 / 移动止损守卫（`applyBreakevenGuardForTrader`、`isStopTighter`）
  */
 import {
+  clampAiManagedHardLimits,
   StrategyConfigSchema,
   type CloseReason,
   type Decision,
@@ -260,7 +261,7 @@ function resolveManagedGuardConfig(
     const raw = traderStore.get(traderId)?.agentConfigJson;
     if (!raw) return null;
     const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
+    return parsed.success ? clampAiManagedHardLimits(parsed.data) : null;
   } catch {
     return null;
   }

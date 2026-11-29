@@ -8,6 +8,7 @@ import { setUnrecognizedErrorSink } from './llm/errors.js';
 import { buildServer, bootstrapOwnerAccount, recordUnhandledRejection } from './api/server.js';
 import { BalanceService } from './services/balance.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
+import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
 import { TraderManager } from './trader/manager.js';
 import { ROLE_GROUP_LADDERS } from './trader/routedModel.js';
 import { resolveTeamGateway } from './trader/teamGateway.js';
@@ -116,6 +117,10 @@ async function main(): Promise<void> {
   // 全市场零 REST 权重 WS 实时脉冲雷达（非阻塞启动，失败不影响交易主链路）
   void startSharedMarketPulse(publicConnection.endpoints).catch((error) => {
     log.warn(`全市场 WS 脉冲雷达启动跳过（自动使用常规初筛）：${(error as Error).message}`);
+  });
+  // P2.2 全市场公开强平流 WS（非阻塞启动，失败静默降级不影响交易主链路）
+  void startSharedDerivativesFlow(publicConnection.endpoints).catch((error) => {
+    log.warn(`全市场公开强平流 WS 启动跳过（自动静默降级）：${(error as Error).message}`);
   });
 
   /* --- Services --------------------------------------------------------- */
@@ -245,6 +250,7 @@ async function main(): Promise<void> {
        */
       await manager.stopAll(signal);
       await stopSharedMarketPulse();
+      await stopSharedDerivativesFlow();
       await app.close();
     } finally {
       closeDb();

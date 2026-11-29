@@ -826,6 +826,7 @@ export function applyManagedRiskProfile(
       maxMarginUsage: spec.maxMarginUsage,
       riskPerTradePercent: spec.riskPerTradePercent,
       trailingStopPercent: spec.trailingFloorPct,
+      marginBasedLimit: profile === 'aggressive',
       requireStopLoss: true,
     },
     circuitBreaker: {
@@ -855,7 +856,8 @@ export function managedProfileLimitsFor(profile?: ManagedRiskProfileId) {
 export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig {
   const rc = config.riskControl;
   const cb = config.circuitBreaker;
-  const limits = managedProfileLimitsFor(config.managedRiskProfile);
+  const resolvedProfile = config.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+  const limits = managedProfileLimitsFor(resolvedProfile);
   const dailyLoss =
     cb.maxDailyLossPercent <= 0 || cb.maxDailyLossPercent > limits.maxDailyLossPercent
       ? limits.maxDailyLossPercent
@@ -879,6 +881,10 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       ? limits.trailingFloorPct
       : rc.trailingStopPercent;
 
+  // 进取档（aggressive）旧存量落库 `marginBasedLimit: false` 在重启加载时自动升级为 `true`（解锁小资金真实杠杆空间）；
+  // 稳健/平衡档与固定策略均保持原有值不受影响。
+  const alignedMarginBasedLimit = resolvedProfile === 'aggressive' ? true : rc.marginBasedLimit;
+
   return {
     ...config,
     riskControl: {
@@ -886,6 +892,7 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       requireStopLoss: true,
       riskPerTradePercent: alignedRiskPerTrade,
       trailingStopPercent: alignedTrailingStop,
+      marginBasedLimit: alignedMarginBasedLimit,
       maxPositions: Math.min(rc.maxPositions, limits.maxPositions),
       btcEthMaxLeverage: Math.min(rc.btcEthMaxLeverage, limits.btcEthMaxLeverage),
       altcoinMaxLeverage: Math.min(rc.altcoinMaxLeverage, limits.altcoinMaxLeverage),
@@ -923,6 +930,7 @@ export function unboundedAiManagedConfig(
       altcoinMaxPositionValueRatio: spec.altcoinMaxPositionValueRatio,
       maxMarginUsage: spec.maxMarginUsage,
       riskPerTradePercent: spec.riskPerTradePercent,
+      marginBasedLimit: profile === 'aggressive',
       /* 门槛归零 —— "要不要出手"属于策略风格，由模型判断，不由数字拦。 */
       minRiskRewardRatio: 0,
       minConfidence: 0,

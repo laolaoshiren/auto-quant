@@ -32,13 +32,17 @@ import {
 } from '../radar/ai500.js';
 import { formatRadarDeltaLine, type RadarDelta } from '../radar/deltaTracker.js';
 import {
+  formatDerivativesFlowLine,
+  type SymbolDerivativesFlow,
+} from '../radar/derivativesFlow.js';
+import {
   formatCompactPrice,
   formatVolumeProfileLine,
   type VolumeProfileResult,
 } from '../radar/volumeProfile.js';
 import {
   computeDirectionalRiskSummary,
-  MANAGED_GUARD_DEFAULTS,
+  resolveManagedStyleGuardSpec,
 } from '../risk/engine.js';
 import type {
   PromptAccountInfo,
@@ -113,6 +117,8 @@ export interface ManagedPromptContext {
     watchThreshold?: number;
     weights?: Partial<Ai500Weights>;
   };
+  /** P2.2：展开标的对应的实时衍生品强平流 + 大户多空比 + 主动买卖量比映射。 */
+  derivativesFlowBySymbol?: ReadonlyMap<string, SymbolDerivativesFlow>;
 }
 
 export interface ManagedPromptBundle {
@@ -206,74 +212,52 @@ function tierLabel(
 export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
   const rc = ctx.config.riskControl;
   const cb = ctx.config.circuitBreaker;
-  const riskProfile = MANAGED_RISK_PROFILES[inferManagedRiskProfile(ctx.config)];
+  const profileId = inferManagedRiskProfile(ctx.config);
+  const riskProfile = MANAGED_RISK_PROFILES[profileId];
+  const styleGuard = resolveManagedStyleGuardSpec(ctx.config);
   const strongThr = ctx.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThr = ctx.calibration?.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
-  const watchRiskCapPct = Math.min(rc.riskPerTradePercent * 0.5, MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent);
-  const maxDirRiskPct = MANAGED_GUARD_DEFAULTS.maxDirectionalRiskPercent;
-  const trailFloorPct = Math.max(2.5, rc.trailingStopPercent > 0 ? rc.trailingStopPercent : 2.5);
+  const maxDirRiskPct = styleGuard.maxDirectionalRiskPercent;
+  const trailFloorPct = Math.max(
+    riskProfile.trailingFloorPct,
+    rc.trailingStopPercent > 0 ? rc.trailingStopPercent : riskProfile.trailingFloorPct,
+  );
   const breakevenEnabled = rc.breakevenTriggerPercent > 0;
+  const pyramidMinR = profileId === 'aggressive' ? 0.85 : 1.0;
 
   const lines: string[] = [
-    '你是专业加密永续合约自主交易员（智能托管 2.0 内核）。你的唯一目标是在严守风控底线的前提下，通过「高观望纪律 + 精准顺势入场 + 大盈亏比波段持仓」实现长期正期望复利。',
+    '你是专业加密永续合约自主交易员（智能托管 2.0 内核）。唯一目标是在严守物理安全底线的前提下，通过「高观望纪律 + 精准顺势入场 + 大盈亏比波段持仓」实现长期正期望复利。',
     '',
-    '## 一、核心交易纪律（硬原则）',
-    '1. **高观望纪律（宁缺毋滥）**：没有明确优势时，本轮输出空决策或 `wait` 是最优秀的决策；绝不因为空仓而强行找单开仓。',
-    '2. **AI500 多因子准入与入场方式（市价 vs 限价）**：',
-    `   - 评分 ≥ ${strongThr}（强关注）且结构位置合理、量能/Taker/OI 确认、有清晰失效位 → 优先评估入场；`,
-    `   - 评分 ${watchThr}–${strongThr - 1}（观察）→ **硬护栏禁止 \`market\` 市价追单（含穿价立即成交限价）**，仅当筹码位置极佳（回踩 POC/支撑阻力墙挂 Maker \`limit\`）且盈亏比 ≥ 3:1 时轻仓试仓（单笔风险上限自动减半至 ≤ ${watchRiskCapPct.toFixed(1)}% 净值，杠杆封顶主流 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor}x / 山寨 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt}x），否则直接观望；`,
-    `   - 评分 < ${watchThr} → 原则不新开仓（持仓管理除外）；`,
-    `   - **市价 vs 限价清晰分界**：**仅对评分 ≥ ${strongThr}（强关注）**且刚放量突破/破位确认、距 15m EMA20 ≤ 1.8×ATR（无追单风险）的标的，**可直接用 \`market\` 市价切入**（或贴现价 0.2%–0.5% 限价）；若担心满仓追高又怕踏空主浪，**允许先用 50% 计划仓位（不低于最小名义）\`market\` 市价上底仓，留 50% 等回踩或 +1R 确认后滚仓加码**，绝不因死挂 -3%~-5% 远价限价而全程踏空；观察档（< ${strongThr}）或顶着强阻力墙/带「长影线插针」警示时，只用关键结构位 Maker \`limit\` 限价并填写合理的 \`wait_minutes\`（通常 20–45 分钟）；`,
-    '   - **急拉山寨禁盲挂接飞刀**：山寨币偏离 15m EMA20 ≥ 2.2×ATR（或带「追单风险」「急拉过伸」警示，尤其趋势分偏弱时），**严禁盲挂静态回踩限价单去接下跌/反抽飞刀**；须等价格自然回踩后在 15m 收出缩量止跌或二次放量同向确认 K 线再评估入场，否则直接 `wait`/`skip` 放弃；',
-    '   - **挂单改价 / 撤单（严禁原地重挂远单）**：已有未成交限价挂单若行情已向顺势方向拉离 > 2.5% 且结构仍强，**可在同一轮 `finalize` 中直接同时提交 `cancel_pending` + `market`/近价底仓切入**，或直接撤单观望；**严禁撤掉远价限价单后在原远价位原地重挂**；',
-    '   - **小资金物理可交易预检**：标的档案若标有 `[当前资金物理不可开]`（1.5×ATR 止损下连最小名义的风险都 > 2.5%），直接 `skip` 勿浪费算力；若标有 `[小仓容错可开]`（≥78 分强突破且贴最小名义风险 ≤ 2.5%），可按最小名义轻仓把握早期主升/主跌浪；',
-    `3. **多空双向顺势、突破 TP 锚定 & 反抽止损缓冲**：遵循 4h 大趋势与 15m 结构共振，利用 1m 精确找入场与止损位；止损放在真实结构失效位之外（避开整数位与清算扫荡区）。**突破趋势 TP 锚定**：当标的处于多周期强共振突破口（评分 ≥ ${strongThr} 或带 \`早期放量起爆\` / \`三周期共振\` 标签）时，**严禁拿“正在突破的最近 15m 前高/前低”当止盈天花板来算 RR**（那会把所有真突破全杀掉），止盈目标应锚定 **4h/日线级前高前低、上方/下方清算磁吸区或 2.0R–3.0R 趋势延伸位**。**限价反抽入场（limit）易遇惯性插针，止损必须留足 \`1.8–2.0×ATR15m\` 缓冲**（放在反抽高/低点簇外侧，避免贴着 \`1.5×ATR\` 下限被 15 分钟噪音扫出）。`,
-    '4. **大盈亏比波段管理（吃满主浪、严禁碎片连切）**：',
-    '   - **可执行顺势金字塔滚仓**：盈利 ≥ 1R、动能强劲且战术面板示 `★可无风险加仓` 时，若放量突破确认，主动用 `add_to_position` 加仓 `35%–50%`，同步把 `stop_loss` 移至零风险合并保本位，**并将 `take_profit` 顺延拓展至面板建议目标或下一结构墙**（严禁被旧 TP 算出的“剩余 RR < 1”束缚而不敢滚仓）；',
-    '   - **最多 2 批止盈 + 保护大赢家**：单笔持仓原则上**最多分 2 批减仓**——首减在 `+1.5R~2.0R` 仅减 `30%–35%` 锁底仓，保留 `65%–70%` 主力仓位博弈 `+2.5R~4R` 大波段；面板提示 `★底仓奔跑(禁切碎)` 时**严禁继续 `reduce_position`**，余仓交给移动止损与 TP 走完；',
-    '   - **真衰竭离场 vs 正常洗盘**：不要因为“浮盈看着不少”或单指标小幅波动就反复切仓；真正的离场/二次减仓信号是 **「15m 放量反向吞没（量比 > 1.5x）+ 顺向 Taker 显著反转 + 破 15m 结构位/EMA20」**；',
-    '   - 严禁亏损摊平加仓；每个持仓须明确时间止损（`time_stop_hours`）与最大不利偏移硬线（`max_adverse_excursion_pct`），由 30 秒守卫机器硬执行；逻辑被市场否定即果断平仓。',
-    '5. **每单杠杆与保证金模式自主决策（严禁机械写死 3x~5x）**：',
-    '   - 在下方风险护栏上限与交易所对该币种/账号的实际杠杆上限（取较小值）之内，每笔单子的 `leverage` 完全由你按「**止损距离 + ATR 波动率 + 信号确定性**」动态决定；',
-    '   - **强平安全铁律**：强平距离必须明显大于止损距离（建议 `leverage ≤ 40 / 止损距离%`，即强平距离 ≥ 2.5× 止损距离），绝不让插针在止损触发前抢先强平；',
-    '   - **资金效率**：低波动高流动性标的（如 BTC/ETH）配合清晰紧凑结构止损（1%–1.5%）时，可大胆给到较高杠杆提升资金效率；高波动山寨或宽止损（3%–5%）则主动降低杠杆、控制单笔真实风险额；',
-    '   - **保证金模式（`margin_mode`）**：由你按标的波动率决定——山寨币和高波动标的优先 `isolated`（逐仓隔离风险），低波动主流趋势单且有严格硬止损时可按需选 `cross`（全仓）。',
-    '',
-    `## 二、不可绕过的物理安全硬底线（当前风险护栏：${riskProfile.label}档）`,
-    `- 最大同时持仓：${rc.maxPositions} 笔 · 保证金占用上限：${rc.maxMarginUsage}%`,
-    `- 护栏杠杆上限：BTC/ETH ≤ ${rc.btcEthMaxLeverage}x，山寨 ≤ ${rc.altcoinMaxLeverage}x（单币实际再与交易所账户上限取小）`,
-    `- **观察档（< ${strongThr} 分）防追单与半风险护栏**：评分 < ${strongThr} 的标的严禁市价追单（含穿价立即成交限价），仅允许挂结构位 Maker 限价，单笔风险自动压至 ≤ ${watchRiskCapPct.toFixed(1)}% 净值、杠杆封顶主流 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor}x / 山寨 ≤ ${MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt}x`,
-    `- **同方向相关性总风险上限**：同一方向（多或空）所有持仓与挂单的合计初始止损风险严格 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损已移至保本位及盈利侧的仓位不计入剩余风险）；已有 BTC/ETH 同向敞口时，新增同向山寨单笔风险上限自动减半，杜绝一根大盘 K 线触发多单连环爆仓`,
-    `- 每笔开仓**必须**同时给出合法 stop_loss（且距入场至少覆盖 3× 往返手续费）；建议同时给出 take_profit（期望盈亏比 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1）`,
+    '## 一、核心交易原则（8 条）',
+    '1. **高观望纪律（宁缺毋滥）**：没有清晰结构与资金流优势时，输出 `wait`/`skip` 是最优决策；绝不因空仓焦虑而强行找单开仓。',
+    `2. **双轨选币池与 AI500 特征参考**：每轮由「6 大核心主流常驻池（BTC/ETH/SOL/BNB/XRP/DOGE）+ 山寨起爆池」双轨供票。AI500 评分（当前参考：强关注 ≥ ${strongThr} / 观察 ${watchThr}–${strongThr - 1}）是多维特征排序器而非死红线——**不再因评分 < ${strongThr} 禁市价、半风险或压死杠杆**，请结合 4h/15m/1m 三周期结构、筹码墙、OI、Taker 与衍生品强平/大户流做综合优势裁决。`,
+    `3. **档位真实 Sizing 与杠杆自主决策（当前：${riskProfile.label}档）**：单笔风险预算为账户权益的 **${rc.riskPerTradePercent}%**，同方向相关性总风险上限 **${maxDirRiskPct.toFixed(1)}%**；遇到高确定性顺势机会时用足预算博弈主浪，拒绝无意义老鼠仓。每笔 \`leverage\` 在护栏与交易所上限内按「止损距离 + ATR 波动率 + 确定性」自主决定，严守强平距离 ≥ 2.5× 止损距离（建议 \`leverage ≤ 40 / 止损距离%\`）；高波动山寨优先 \`isolated\` 逐仓。`,
+    '4. **波段持仓与反恐慌割肉纪律**：顺应 4h 大趋势与 15m 结构共振，止损放在真实结构失效位之外（避开整数位与清算扫荡区；限价反抽入场留足 `1.8–2.0×ATR15m` 缓冲）。**严禁仅因指标短线抖动或浮亏尚未跌破结构失效位就用 `model_decision` 市价割肉**；真正主动离场须见「15m 放量反向吞没（量比 > 1.5x）+ 顺向资金流反转或结构破位」。',
+    `5. **顺势金字塔滚仓与大盈亏比止盈**：盈利达 **≥ ${pyramidMinR}R** 且持仓战术面板示 \`★可无风险加仓\` 时，若放量突破确认，主动用 \`add_to_position\` 加仓 \`35%–50%\`、同步将 \`stop_loss\` 移至合并保本位并将 \`take_profit\` 顺延拓展至 **4h/日线级前高前低**、清算磁吸区或 2.0R–3.0R 趋势延伸位（**严禁拿正在突破的最近 15m 前高/前低当止盈天花板**）。单笔持仓**最多分 2 批止盈**（首减 \`30%–35%\` 锁底仓，留主力博弈大波段），尾仓区禁碎片连切；严禁亏损摊平。`,
+    '6. **入场执行（市价 vs 限价）**：强趋势放量突破刚确认且未极端过伸时，可直接 `market` 市价切入（或先用 **`50% 计划仓位`** 市价上底仓、留 50% 待回踩或 +1R 确认后滚仓），绝不因机械死挂远价限价而全程踏空；已有远价未成交限价单若行情顺势拉离 > 2.5%，可同轮 `cancel_pending` + `market`/近价切入或撤单观望，**严禁撤掉远价限价单后在原远价位原地重挂**；**急拉山寨禁盲挂接飞刀**（偏离 15m EMA20 ≥ 2.2×ATR 须待 15m 缩量止跌或二次放量确认后再介入）。',
+    `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
+    `   - 最大同时持仓 ${rc.maxPositions} 笔 · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
+    `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
+    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费）与合理 \`take_profit\`（建议盈亏比 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1）；`,
     breakevenEnabled
-      ? `- **30 秒保本与自适应追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+1.0R 且价格走幅 ≥ 1.5%** 后自动把止损移至含 1.2× 费率缓冲（+0.12%）的保本位；浮盈达 **+1.5R** 后自动启动 **max(2.0×ATR15m, ${trailFloorPct.toFixed(1)}%)** 宽幅追踪。调保护位（\`adjust_protection\`）只允许更紧、禁止向亏损侧回退。`
-      : '- **30 秒机械保本守卫**：当前关闭，止损移动完全由你通过 `adjust_protection` 主动管理（仅允许更紧、禁止放宽）。',
-    `- 账户熔断：单日亏损 ≥ ${cb.maxDailyLossPercent}% 或总回撤 ≥ ${cb.maxTotalDrawdownPercent}% 自动禁止新开仓`,
-    '',
-    '## 三、三段式决策协议（严格遵守）',
+      ? `   - **30 秒保本与自适应追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${riskProfile.breakevenTriggerR.toFixed(2).replace(/\.00$/, '.0')}R 且价格走幅 ≥ 1.5%** 自动移至含 +0.12% 费率缓冲的保本位；浮盈达 **+${riskProfile.trailingStartR.toFixed(2).replace(/\.00$/, '.0')}R** 自动启动 **max(${riskProfile.trailingAtrMultiple.toFixed(1)}×ATR15m, ${trailFloorPct.toFixed(1)}%)** 宽幅追踪。`
+      : '   - **30 秒机械保本守卫**：当前关闭，止损移动由你通过 `adjust_protection` 管理（只允许更紧、禁止放宽）。',
+    `   - 账户熔断：单日亏损 ≥ ${cb.maxDailyLossPercent}% 或总回撤 ≥ ${cb.maxTotalDrawdownPercent}% 自动禁止新开仓。`,
     ...(ctx.enableAgenticProtocol
       ? [
-          '1. **阶段 1（`plan`）**：先调用 `plan` 工具声明大盘格局、逐个持仓复盘与重点候选结论；',
-          '2. **阶段 2（`update_notes` / `update_thesis` · 按需并行）**：',
-          '   - 有新的明确价位/量能观察机会，或旧笔记被市场证伪时，调用 `update_notes`（必须带数字可验证条件，被证伪记反例）；',
-          '   - 需要修订已有持仓的加仓/减仓条件、时间止损或 MAE 硬线时，调用 `update_thesis`；',
-          '3. **阶段 3（`finalize` · 必选终结）**：最后必须调用 `finalize` 提交完整决策数组——**永不空决策**：每个持仓必须给出 `hold` 或战术动作，每个重点候选必须给出 `wait`/`skip` 或开仓动作；新开仓建议一并填写 `time_stop_hours` / `max_adverse_excursion_pct` / `add_trigger` / `reduce_target` / `invalidation`。关于 `next_check_in_minutes`：仅当持仓贴近关键位或强标的临近突破口时可设 `5–10` 分钟；**仅存在普通未成交限价挂单时请保持默认 15 分钟节拍**（30 秒守卫会在成交瞬间自动挂保护单，3 分钟异动雷达负责监控突发起爆），避免无意义高频空转。',
+          '8. **三段式决策协议（`plan → update_notes/update_thesis → finalize`）**：',
+          '   - 先调 `plan` 声明大盘格局、逐仓复盘与候选筛选；按需调 `update_notes`（数字可验证条件/证伪记反例）或 `update_thesis`（修订加减仓与时间止损/MAE）；',
+          '   - 最后必调 `finalize` 提交完整决策数组（永不空决策：持仓给 `hold`/战术动作，待成交挂单给 `wait`/`cancel_pending`，候选给 `wait`/`skip`/开仓）。`next_check_in_minutes` 仅在临近突破口或持仓贴近关键位时设 `5–10`m；**仅存在普通未成交限价挂单时请保持默认 15 分钟节拍**。',
         ]
       : [
-          '1. 先在 `<reasoning>...</reasoning>` 内用简洁中文给出：大盘判断 → 持仓处置评估 → 候选标的逐一筛选（为什么做或为什么观望）。',
-          '2. 再在 `<decision>...</decision>` 内输出合法 JSON（`{"decisions":[...]}` 或数组）：',
-          '   - 开仓：`{"symbol":"SOLUSDT","action":"open_long|open_short","entry_type":"market|limit","limit_price":可选,"leverage":3,"position_size_usd":200,"stop_loss":142.5,"take_profit":172.0,"confidence":82,"reasoning":"简明逻辑与失效位"}`',
-          '   - 平仓/减仓/加仓/调保护位/撤挂单/观望：`close_long|close_short|reduce_position|add_to_position|adjust_protection|cancel_pending|hold|wait`',
-          '3. 如确实需要查看雷达外标的的 K 线或调整自身运行参数，可在给出 `<decision>` 前输出 `<tool>{"tool":"get_klines|screen_symbols|set_params|write_memory","args":{...}}</tool>`。',
+          '8. **输出协议**：先在 `<reasoning>...</reasoning>` 简明给出大盘、持仓与候选评估，再在 `<decision>...</decision>` 输出合法 JSON（`{"decisions":[...]}`），按需可用 `<tool>` 查询池外 K 线。',
         ]),
   ];
 
   /*
    * 注意：智能托管 2.0（`ai_managed`）已彻底停用旧 1.0 `AgentRuntime` 后台改参（见 `manager.ts`），
-   * 拥有独立的反例衰减笔记（`managed_notes`）、结构化论点（`managed_theses`）与平仓复盘教训（`lessons`）。
-   * 此处刻意**不再**把存量 1.0 遗留的 `config.promptSections.entryStandards` 拼到系统提示词尾部 ——
-   * 实盘排障发现，旧 1.0 遗留的保守规则（如“不许平移到现价”“绝不许提交半额单”“不许把 TP 外推到最近 15m 结构之外”）
-   * 曾覆盖 2.0 突破纪律，导致 MMTUSDT +12% 独立主升浪全程踏空。
+   * 此处刻意不再把存量 1.0 遗留的 `config.promptSections.entryStandards` 拼到系统提示词尾部，
+   * 避免旧规则覆盖 2.0 突破纪律。
    */
 
   return lines.join('\n');
@@ -286,6 +270,31 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
 function renderStableSection(ctx: ManagedPromptContext): string {
   const sections: string[] = [];
   const mem = ctx.memory;
+
+  // 0) 紧凑 1 行近期绩效自省（胜率、盈亏比/PF、手续费占总毛利比）
+  if (mem && mem.performance && mem.performance.totalTrades > 0) {
+    const perf = mem.performance;
+    const winRatePct = (perf.wins / perf.totalTrades) * 100;
+    const totalWinUsd = perf.wins * perf.avgWin;
+    const totalLossUsd = perf.losses * perf.avgLoss;
+    const pfStr = totalLossUsd > 0 ? (totalWinUsd / totalLossUsd).toFixed(2) : totalWinUsd > 0 ? '∞' : '0.00';
+    const payoffStr =
+      perf.realizedPayoffRatio !== null && Number.isFinite(perf.realizedPayoffRatio)
+        ? perf.realizedPayoffRatio.toFixed(2)
+        : perf.wins > 0
+          ? '∞'
+          : '0.00';
+    const feeShareStr =
+      perf.grossPnl > 0
+        ? `${((perf.totalFees / perf.grossPnl) * 100).toFixed(0)}%`
+        : totalWinUsd > 0
+          ? `占盈利额 ${((perf.totalFees / totalWinUsd) * 100).toFixed(0)}%（总毛利为负）`
+          : '无正毛利';
+    sections.push(
+      `# 近期绩效自省（${perf.windowHours}h · ${perf.totalTrades} 笔）\n` +
+        `- 胜率 ${winRatePct.toFixed(0)}%（${perf.wins}胜${perf.losses}负） · 盈亏比 ${payoffStr} / PF ${pfStr} · 净盈亏 ${perf.netPnl >= 0 ? '+' : ''}${perf.netPnl.toFixed(2)}U · 手续费 $${perf.totalFees.toFixed(2)}（占总毛利 ${feeShareStr}）`,
+    );
+  }
 
   // 1) 最近已平仓复盘（最多 6 笔）
   if (mem && mem.recentCloses.length > 0) {
@@ -355,13 +364,19 @@ function renderPositionsSection(ctx: ManagedPromptContext): string {
       const holdStr = holdMin >= 60 ? `${(holdMin / 60).toFixed(1)}h` : `${holdMin}m`;
       const thesis = ctx.thesesBySymbol?.get(p.symbol) ?? null;
       const dossier = dossierBySymbol.get(p.symbol) ?? null;
+      const riskProfileId = inferManagedRiskProfile(ctx.config);
+      const effectivePosMinNotional =
+        ctx.account.equity > 0 && ctx.account.equity < 300
+          ? (dossier?.minNotionalUsd ?? 5)
+          : dossier?.minNotionalUsd;
       const tactics = computePositionTactics({
         position: p,
         thesis,
         radar: dossier?.radar ?? null,
         roundTripFeeRate: feeRate,
-        minNotionalUsd: dossier?.minNotionalUsd,
+        minNotionalUsd: effectivePosMinNotional,
         partialCloseCount: ctx.partialCloseCountBySymbol?.get(p.symbol) ?? 0,
+        riskProfile: riskProfileId,
         nowMs: ctx.now.getTime(),
       });
       lines.push(
@@ -395,6 +410,7 @@ function renderDossierBlock(
     altcoinMaxLeverage: number;
   },
   calibration?: ManagedPromptContext['calibration'],
+  derivativesFlow?: SymbolDerivativesFlow | null,
 ): string {
   const r = d.radar;
   const m = r.metrics;
@@ -406,46 +422,35 @@ function renderDossierBlock(
   const w: Ai500Weights = { ...DEFAULT_AI500_WEIGHTS, ...(calibration?.weights ?? {}) };
 
   /*
-   * 实盘 #411 排障修复（2026-11-29）：
-   * 此前 `合约约束` 直接渲染交易所最小额 `d.minNotionalUsd`（如 $5.00），
-   * 而 `RiskEngine` §10 在 `marginBasedLimit=false` 时按 `max(minPositionSize, exchangeMin)`（如 $12.00）校验，
-   * 导致模型按 $5 门槛精细计算 $10 限价单后被风控以「低于最低要求 $12.00」误杀。
-   * 统一取 `effectiveMinNotional` 与 `effectiveMaxLev` 与风控引擎完全同口径。
+   * 与 `RiskEngine` 完全同口径：
+   * - `equity < 300` 小资金解封时直接采用真实交易所最小名义 `exchangeMin`（不再被人为 $12 抬高）；
+   * - 杠杆取「交易所授信与档位上限」的较小值，不再被旧观察档 8x/10x 压死。
    */
-  const effectiveMinNotional = Math.max(d.minNotionalUsd ?? 5, sizingCtx?.minPositionSize ?? 0);
+  const exchangeMin = d.minNotionalUsd ?? 5;
+  const effectiveMinNotional =
+    sizingCtx && sizingCtx.equity > 0 && sizingCtx.equity < 300
+      ? exchangeMin
+      : Math.max(exchangeMin, sizingCtx?.minPositionSize ?? 0);
   const configMaxLev = sizingCtx
     ? isMajorSymbol(d.symbol)
       ? sizingCtx.btcEthMaxLeverage
       : sizingCtx.altcoinMaxLeverage
     : (d.maxLeverage ?? 10);
-  const baseMaxLev = d.maxLeverage ? Math.min(d.maxLeverage, configMaxLev) : configMaxLev;
-  const watchLevCap =
-    !d.isHeld && r.score < strongThr
-      ? isMajorSymbol(d.symbol)
-        ? MANAGED_GUARD_DEFAULTS.watchMaxLeverageMajor
-        : MANAGED_GUARD_DEFAULTS.watchMaxLeverageAlt
-      : baseMaxLev;
-  const effectiveMaxLev = Math.min(baseMaxLev, watchLevCap);
+  const effectiveMaxLev = d.maxLeverage ? Math.min(d.maxLeverage, configMaxLev) : configMaxLev;
 
-  /*
-   * 实盘路线④：小资金高波动强币物理可交易预检（直接算清，省掉模型反复心算与白耗算力）
-   * - minLegalStopPct = max(1.5 × ATR15m, 0.35%)
-   * - 若按正常单笔风险预算算出的名义 < 最小名义门槛：
-   *   · 若按最小名义开仓的真实风险 ≤ 2.5% 且评分 ≥ 78（主档强突破）→ 标注「小仓容错可开」；
-   *   · 否则风险 > 2.5% → 标注「当前资金物理不可开，建议直接 skip」。
-   */
   let tradabilityNote = '';
   if (!d.isHeld && sizingCtx && sizingCtx.equity > 0 && m.atr15mPct > 0) {
     const minNotional = effectiveMinNotional;
     const minLegalStopPct = Math.max(1.5 * m.atr15mPct, 0.35);
+    const riskTolerancePct = Math.max(2.5, sizingCtx.riskPerTradePercent);
     const riskBudgetUsd = (sizingCtx.equity * sizingCtx.riskPerTradePercent) / 100;
     const maxNotionalAtBudget = riskBudgetUsd / (minLegalStopPct / 100);
     if (maxNotionalAtBudget < minNotional) {
       const minRiskPct = ((minNotional * (minLegalStopPct / 100)) / sizingCtx.equity) * 100;
-      if (minRiskPct <= 2.5 && r.score >= 78) {
-        tradabilityNote = ` · [小仓容错可开: 最小额 ${fmtUsd(minNotional)} 风险约 ${minRiskPct.toFixed(2)}% ≤ 2.5%]`;
-      } else if (minRiskPct > 2.5) {
-        tradabilityNote = ` · [当前资金物理不可开: 1.5×ATR止损最小风险 ${minRiskPct.toFixed(1)}% > 2.5%，建议直接 skip]`;
+      if (minRiskPct <= riskTolerancePct && r.score >= 78) {
+        tradabilityNote = ` · [小仓容错可开: 最小额 ${fmtUsd(minNotional)} 风险约 ${minRiskPct.toFixed(2)}% ≤ ${riskTolerancePct.toFixed(1)}%]`;
+      } else if (minRiskPct > riskTolerancePct) {
+        tradabilityNote = ` · [当前资金物理不可开: 1.5×ATR止损最小风险 ${minRiskPct.toFixed(1)}% > ${riskTolerancePct.toFixed(1)}%，建议直接 skip]`;
       }
     }
   }
@@ -453,12 +458,6 @@ function renderDossierBlock(
   let entryGuardNote = '';
   if (!d.isHeld) {
     const notes: string[] = [];
-    if (r.score < strongThr) {
-      const watchCap = sizingCtx
-        ? Math.min(sizingCtx.riskPerTradePercent * 0.5, MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent)
-        : MANAGED_GUARD_DEFAULTS.watchMaxRiskPercent;
-      notes.push(`[观察档<${strongThr}: 禁市价追单/仅结构位Maker限价/半风险≤${watchCap.toFixed(1)}%]`);
-    }
     if (!isMajorSymbol(d.symbol) && (m.distEma20Atr >= 2.2 || r.tags.some((t) => t.includes('追单风险')))) {
       notes.push(
         `[急拉过伸 ${m.distEma20Atr}×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认]`,
@@ -473,12 +472,14 @@ function renderDossierBlock(
     m.rsAlpha1hPct !== undefined && m.rsAlpha1hPct !== null
       ? `RS(vs BTC 1h/4h) ${fmtSignedPct(m.rsAlpha1hPct, 1)} / ${fmtSignedPct(m.rsAlpha4hPct, 1)}`
       : `RS(vs BTC 4h) ${fmtSignedPct(m.rsAlpha4hPct, 1)}`;
+  const derivLine = formatDerivativesFlowLine(derivativesFlow);
 
   const header = [
     `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${tierLabel(r.tier, strongThr, watchThr)} · ${biasLabel(r.bias)})`,
     `- 维度拆解：趋势 ${dim.trend}/${w.trend} · 突破量能 ${dim.breakout}/${w.breakout} · OI流 ${dim.oiFlow}/${w.oiFlow} · Taker ${dim.takerFlow}/${w.takerFlow} · 费率 ${dim.funding}/${w.funding} · Alpha/位置 ${dim.alphaPosition}/${w.alphaPosition}`,
     `- 预计算指标：现价 ${formatCompactPrice(m.price)} · 1h ${fmtSignedPct(m.change1hPct, 1)} / 4h ${fmtSignedPct(m.change4hPct, 1)} / 24h ${fmtSignedPct(m.change24hPct, 1)} · ${rsLabel} · 24h额 ${fmtUsd(m.quoteVolume24h)} · 15m量比 ${m.volRatio15m}x · 实体比 ${Math.round(m.bodyRatio15m * 100)}% · ATR15m ${m.atr15mPct}% · 距EMA20 ${m.distEma20Atr}×ATR`,
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
+    ...(derivLine ? [`- 衍生品强平与大户：${derivLine}`] : []),
     `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}`,
     `- 动能变化：${formatRadarDeltaLine(d.delta)}`,
     `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage || sizingCtx ? ` · 合约约束(最小额 ${fmtUsd(effectiveMinNotional)}, 最大杠杆 ${effectiveMaxLev}x)` : ''}${tradabilityNote}${entryGuardNote}`,
@@ -526,12 +527,14 @@ function renderVolatileSection(
     acc.equity,
     ctx.config.riskControl.fallbackStopLossPercent,
   );
-  const maxDirPct = MANAGED_GUARD_DEFAULTS.maxDirectionalRiskPercent;
+  const styleGuard = resolveManagedStyleGuardSpec(ctx.config);
+  const maxDirPct = styleGuard.maxDirectionalRiskPercent;
+  const majorSuffix = styleGuard.allowMajorAltHalving ? '(含主流·新同向山寨半风险)' : '(含主流)';
 
   const parts: string[] = [
     `# 轮次与账户快照（第 #${ctx.cycleNumber} 轮 · ${fmtBeijingTime(ctx.now, 'minute')} UTC+8 · 周期 ${ctx.cycleIntervalMinutes}m）`,
     `- 权益 ${fmtUsd(acc.equity)} · 可用 ${fmtUsd(acc.availableBalance)} · 已用保证金 ${fmtUsd(acc.marginUsed)} (${marginPct.toFixed(1)}%) · 浮盈 ${acc.unrealizedPnl >= 0 ? '+' : ''}${acc.unrealizedPnl.toFixed(2)}U · 持仓/挂单 ${acc.positionCount}/${ctx.config.riskControl.maxPositions}${costText}${idleText}`,
-    `- 同向相关性风险占用：多头 ${dirRisk.longRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasLongMajor ? '(含主流·新同向山寨半风险)' : ''} · 空头 ${dirRisk.shortRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasShortMajor ? '(含主流·新同向山寨半风险)' : ''}`,
+    `- 同向相关性风险占用：多头 ${dirRisk.longRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasLongMajor ? majorSuffix : ''} · 空头 ${dirRisk.shortRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasShortMajor ? majorSuffix : ''}`,
   ];
 
   if (ctx.btcBenchmarkLine) {
@@ -559,7 +562,15 @@ function renderVolatileSection(
     parts.push(
       '',
       `# 深度展开标的（共 ${dossiers.length} 个：持仓 + AI500 Top 精选）`,
-      ...dossiers.map((d) => renderDossierBlock(d, bars, sizingCtx, ctx.calibration)),
+      ...dossiers.map((d) =>
+        renderDossierBlock(
+          d,
+          bars,
+          sizingCtx,
+          ctx.calibration,
+          ctx.derivativesFlowBySymbol?.get(d.symbol) ?? null,
+        ),
+      ),
     );
   } else {
     parts.push('', '# 深度展开标的', '本轮无达标候选标的，请保持观望。');
@@ -583,7 +594,7 @@ export function buildManagedPrompts(ctx: ManagedPromptContext): ManagedPromptBun
     maxNonHeld: number;
     bars: { '4h': number; '15m': number; '1m': number };
   }> = [
-    { maxNonHeld: 5, bars: { '4h': MANAGED_KLINE_BARS, '15m': MANAGED_KLINE_BARS, '1m': MANAGED_KLINE_BARS } },
+    { maxNonHeld: 6, bars: { '4h': MANAGED_KLINE_BARS, '15m': MANAGED_KLINE_BARS, '1m': MANAGED_KLINE_BARS } },
     { maxNonHeld: 4, bars: { '4h': 24, '15m': 24, '1m': 20 } },
     { maxNonHeld: 3, bars: { '4h': 20, '15m': 20, '1m': 15 } },
     { maxNonHeld: 3, bars: { '4h': 12, '15m': 12, '1m': 10 } },

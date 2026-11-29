@@ -2474,35 +2474,106 @@ test('★ reviewAdd 解锁加仓：豁免人为 minPositionSize（仅守 exchang
   assert.ok(verdict.approved[0]!.positionSizeUsd >= 5 && verdict.approved[0]!.positionSizeUsd < 12);
 });
 
-test('★ 小资金解封：ai_managed（managedGuard 存在）且 equity < 300 时用 exchangeMin 替代 $12；固定策略模式与大资金仍守 minPositionSize', () => {
-  const aggCfg = unboundedAiManagedConfig('aggressive'); // minPositionSize=12
+test('★ reviewAdd 反例守卫：原仓止损已保本但高位大幅加仓拉高均价且未抬高止损时，不得豁免同向相关性风险上限', () => {
+  const balCfg = unboundedAiManagedConfig('balanced');
+  // 原多单 entry=100, qty=1, stop=100.1（原仓已保本），现价 110 拟加仓 $220 (qty=2) 且止损仍停在 100.1：
+  // 合并均价 = (100 + 220)/3 = 106.67 > 100.1 → 产生真实新增下行风险！
+  // 同方向另有一笔满额风控敞口（或紧同向预算 2% = $2），本笔加仓风险高达 ~$19.70，绝不能因原仓保本绕过护栏！
+  const env = environment({
+    config: balCfg,
+    account: { equity: 100, availableBalance: 70, marginUsed: 30, positionCount: 2 },
+    positions: new Map([
+      [
+        'SOLUSDT',
+        position({
+          symbol: 'SOLUSDT',
+          side: 'long',
+          quantity: 1,
+          entryPrice: 100,
+          markPrice: 110,
+          leverage: 10,
+          notional: 110,
+          marginUsed: 11,
+          stopLoss: 100.1, // 原仓已保本
+          takeProfit: 140,
+        }),
+      ],
+      [
+        'ETHUSDT',
+        position({
+          symbol: 'ETHUSDT',
+          side: 'long',
+          quantity: 0.1,
+          entryPrice: 2000,
+          markPrice: 2000,
+          leverage: 10,
+          notional: 200,
+          marginUsed: 20,
+          stopLoss: 1980, // 已占 $2.00 = 2.0% 同向多头风险（占满 maxDirectionalRiskPercent=2.0%）
+          takeProfit: 2200,
+        }),
+      ],
+    ]),
+    snapshots: new Map([
+      ['SOLUSDT', snapshot('SOLUSDT', 110)],
+      ['ETHUSDT', snapshot('ETHUSDT', 2000)],
+    ]),
+    minNotionalOf: () => 5,
+    managedGuard: {
+      radarBySymbol: new Map([['SOLUSDT', { score: 82, tier: 'strong' }]]),
+      strongThreshold: 75,
+      maxDirectionalRiskPercent: 2.0,
+    },
+  });
+
+  const verdict = engine.review(
+    [
+      addDecision({
+        symbol: 'SOLUSDT',
+        positionSizeUsd: 220, // qty=2 @ 110 → 合并均价 106.67 > SL 100.1，非零风险！
+        stopLoss: 100.1,
+        takeProfit: 145,
+      }),
+    ],
+    env,
+  );
+  assert.equal(verdict.approved.length, 0, '非保本合并加仓绝不可因原仓保本而绕过同向相关性风险上限');
+  assert.equal(verdict.rejected.length, 1);
+  assert.match(verdict.rejected[0]!.reason, /同向相关性/);
+});
+
+test('★ 小资金解封：ai_managed（managedGuard 存在）且 equity < 300 时用 exchangeMin 替代 $12；固定策略模式与非 marginBasedLimit 大资金仍守 minPositionSize', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive'); // marginBasedLimit=true
+  const balCfg = unboundedAiManagedConfig('balanced'); // marginBasedLimit=false, minPositionSize=12
   const solSnap = new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]);
   const radar = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
     ['SOLUSDT', { score: 80, tier: 'strong' }],
   ]);
 
-  // 1) ai_managed + 小资金 $50 + $8 下单（≥ exchangeMin $5，< minPositionSize $12）→ 放行
-  const smallManaged = engine.review(
-    [
-      openDecision({
-        symbol: 'SOLUSDT',
-        leverage: 10,
-        positionSizeUsd: 8,
-        stopLoss: 97,
-        takeProfit: 112,
+  // 1) ai_managed + 小资金 $50 + $8 下单（≥ exchangeMin $5，< minPositionSize $12）→ 平衡/进取均按 exchangeMin 放行
+  for (const cfg of [balCfg, aggCfg]) {
+    const smallManaged = engine.review(
+      [
+        openDecision({
+          symbol: 'SOLUSDT',
+          leverage: 10,
+          positionSizeUsd: 8,
+          stopLoss: 97,
+          takeProfit: 112,
+        }),
+      ],
+      environment({
+        config: cfg,
+        account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+        snapshots: solSnap,
+        minNotionalOf: () => 5,
+        managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
       }),
-    ],
-    environment({
-      config: aggCfg,
-      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
-      snapshots: solSnap,
-      minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
-    }),
-  );
-  assert.equal(smallManaged.approved.length, 1, `小资金托管应按 exchangeMin 放行: ${smallManaged.rejected[0]?.reason}`);
+    );
+    assert.equal(smallManaged.approved.length, 1, `小资金托管应按 exchangeMin 放行: ${smallManaged.rejected[0]?.reason}`);
+  }
 
-  // 2) ai_managed + 大资金 $500 + $8 下单 → 仍守 minPositionSize ($12)
+  // 2) ai_managed（marginBasedLimit=false 的平衡档）+ 大资金 $500 + $8 下单 → 仍守 minPositionSize ($12)
   const largeManaged = engine.review(
     [
       openDecision({
@@ -2514,7 +2585,7 @@ test('★ 小资金解封：ai_managed（managedGuard 存在）且 equity < 300 
       }),
     ],
     environment({
-      config: aggCfg,
+      config: balCfg,
       account: { equity: 500, availableBalance: 500, marginUsed: 0, positionCount: 0 },
       snapshots: solSnap,
       minNotionalOf: () => 5,

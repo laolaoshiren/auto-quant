@@ -256,14 +256,15 @@ test('★ BUG-8B/8C：Prompt 动态展示校准阈值 + 归因小样本补余不
     enableAgenticProtocol: true,
     calibration: { strongThreshold: 78, watchThreshold: 67 },
   });
-  assert.match(sysPrompt, /评分 ≥ 78（强关注）/);
-  assert.match(sysPrompt, /评分 67–77（观察）/);
-  assert.match(sysPrompt, /\+1\.0R 且价格走幅 ≥ 1\.5%/, 'Prompt 必须如实披露 R 倍数保本守卫');
+  assert.match(sysPrompt, /强关注 ≥ 78 \/ 观察 67–77/);
+  assert.match(sysPrompt, /\+1\.50?R 且价格走幅 ≥ 1\.5%/, '进取档 Prompt 必须如实披露 +1.5R 保本守卫');
+  assert.match(sysPrompt, /5\.5%/, '进取档 Prompt 必须披露 5.5% 单笔风险预算');
+  assert.match(sysPrompt, /14\.0%/, '进取档 Prompt 必须披露 14.0% 同向相关性上限');
   assert.match(sysPrompt, /仅存在普通未成交限价挂单时请保持默认 15 分钟节拍/);
 
-  // 构造 breakout 明显负相关的小样本（17 笔），验证 breakout 权重确实下调而不是被补余抵消成 0
-  const samples = Array.from({ length: 17 }, (_, i) => {
-    const win = i < 9;
+  // 构造 breakout 明显负相关的达标样本（52 笔 ≥ 50），验证 breakout 权重确实下调而不是被补余抵消成 0
+  const samples = Array.from({ length: 52 }, (_, i) => {
+    const win = i < 28;
     return {
       tradeId: i + 1,
       symbol: `COIN${i}USDT`,
@@ -287,7 +288,7 @@ test('★ BUG-8B/8C：Prompt 动态展示校准阈值 + 归因小样本补余不
   const attr = computeAi500Attribution(samples);
   assert.equal(attr.applied, true);
   assert.ok(
-    attr.weights.breakout < 20,
+    attr.weights.breakout < 18,
     `明显负相关的 breakout 权重应下调（实际 ${attr.weights.breakout}）`,
   );
   const weightSum = Object.values(attr.weights).reduce((a: number, b: number) => a + b, 0);

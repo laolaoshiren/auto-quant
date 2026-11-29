@@ -443,7 +443,7 @@ export function applyAgentPatch(current: StrategyConfig, patch: unknown): AgentP
     delete finalConfig.managedRiskProfile;
   }
   const limits = managedProfileLimitsFor(current.managedRiskProfile);
-  if (finalConfig.riskControl.marginBasedLimit === true) {
+  if (current.managedRiskProfile !== 'aggressive' && finalConfig.riskControl.marginBasedLimit === true) {
     const askedMarginBased = readPath(known, 'riskControl.marginBasedLimit');
     finalConfig.riskControl.marginBasedLimit = false;
     if (askedMarginBased !== undefined) {
@@ -451,7 +451,7 @@ export function applyAgentPatch(current: StrategyConfig, patch: unknown): AgentP
         field: 'riskControl.marginBasedLimit',
         asked: askedMarginBased,
         allowed: false,
-        why: '托管模式下禁止开启 marginBasedLimit 以绕过单币名义倍数硬上限。',
+        why: '稳健/平衡托管档位禁止开启 marginBasedLimit 以绕过单币名义倍数硬上限。',
       });
     }
   }

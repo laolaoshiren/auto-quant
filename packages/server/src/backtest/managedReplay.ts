@@ -28,6 +28,7 @@ import {
   type StrategyConfig,
 } from '@aq/shared';
 
+import { netPnlOf } from '../binance/income.js';
 import { atr, computeTimeframeIndicators, last } from '../market/indicators.js';
 import {
   AI500_DEFAULTS,
@@ -927,7 +928,7 @@ export function runManagedReplay(
       pos.side === 'long'
         ? (exitPrice - pos.entryPrice) * pos.quantity
         : (pos.entryPrice - exitPrice) * pos.quantity;
-    const netPnl = grossPnl - totalFee;
+    const netPnl = netPnlOf({ grossPnl, fee: totalFee, fundingFee: 0 });
     const initialRiskUsd = Math.abs(pos.entryPrice - pos.initialStopLoss) * pos.quantity;
     const rMultiple = initialRiskUsd > 0 ? netPnl / initialRiskUsd : 0;
     const holdingHours = Math.max(0, (exitTime - pos.entryTime) / 3_600_000);

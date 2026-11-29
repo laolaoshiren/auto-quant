@@ -238,6 +238,101 @@ test('★ ai_managed 2.0 屏蔽旧 1.0 遗留 entryStandards 注入，并内置�
   assert.match(bundle.systemPrompt, /4h\/日线级前高前低/);
 });
 
+test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省单行渲染且严守 ≤ 30,000 字符', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dossier = makeDossier('SOLUSDT', 150, false);
+  const derivativesFlowBySymbol = new Map([
+    [
+      'SOLUSDT',
+      {
+        symbol: 'SOLUSDT',
+        liquidations: {
+          symbol: 'SOLUSDT',
+          window1h: {
+            longLiqUsd: 320_000,
+            shortLiqUsd: 1_850_000,
+            totalLiqUsd: 2_170_000,
+            count: 24,
+            dominant: 'short_squeeze' as const,
+          },
+          window4h: {
+            longLiqUsd: 900_000,
+            shortLiqUsd: 2_400_000,
+            totalLiqUsd: 3_300_000,
+            count: 60,
+            dominant: 'short_squeeze' as const,
+          },
+          updatedAtMs: Date.UTC(2026, 10, 29, 0, 0, 0),
+        },
+        topTraderPositionRatio: {
+          ratio: 1.62,
+          delta: 0.08,
+          longAccountPct: 61.8,
+          shortAccountPct: 38.2,
+          timestampMs: Date.UTC(2026, 10, 29, 0, 0, 0),
+        },
+        takerLongShortRatio: {
+          buySellRatio: 1.18,
+          delta: 0.06,
+          buyVol: 5_000_000,
+          sellVol: 4_200_000,
+          timestampMs: Date.UTC(2026, 10, 29, 0, 0, 0),
+        },
+        fetchedAtMs: Date.UTC(2026, 10, 29, 0, 0, 0),
+      },
+    ],
+  ]);
+
+  const bundle = buildManagedPrompts({
+    traderName: 'phase2-check',
+    cycleNumber: 120,
+    now: new Date('2026-11-29T00:00:00Z'),
+    config: cfg,
+    account: { equity: 50, availableBalance: 50, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [dossier],
+    radarLeaderboard: [dossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+    derivativesFlowBySymbol,
+    memory: {
+      performance: {
+        windowHours: 168,
+        totalTrades: 10,
+        wins: 4,
+        losses: 6,
+        grossPnl: 12.0,
+        totalFees: 2.4,
+        totalFunding: 0,
+        netPnl: 9.6,
+        avgWin: 6.0,
+        avgLoss: 2.0,
+        realizedPayoffRatio: 3.0,
+        roundTripFeeRate: 0.001,
+        byCloseReason: [],
+        idleCycles: 0,
+      },
+      recentCloses: [],
+      throttle: { entriesThisHour: 0, maxEntriesPerHour: 10, minutesSinceLastExit: null, reentryCooldownMinutes: 0 },
+      recentRejections: [],
+      lessons: [],
+    },
+  });
+
+  assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
+  assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
+  assert.match(bundle.systemPrompt, /5\.5%/);
+  assert.match(bundle.systemPrompt, /14\.0%/);
+  assert.match(bundle.systemPrompt, /≥ 0\.85R/);
+  assert.match(bundle.systemPrompt, /model_decision/);
+  assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
+  assert.match(bundle.stablePrompt, /胜率 40%（4胜6负） · 盈亏比 3\.00 \/ PF 2\.00/);
+  assert.match(bundle.stablePrompt, /占总毛利 20%/);
+  assert.match(bundle.volatilePrompt, /- 衍生品强平与大户：强平1h 多\$320K\/空\$1\.9M\(轧空\) · 大户多空比 1\.62\(\+0\.08\) · 主动买卖比 1\.18\(\+0\.06\)/);
+});
+
 /* -------------------------------------------------------------------------- */
 /*  End-to-End AutoTrader Integration (ai_managed 2.0)                         */
 /* -------------------------------------------------------------------------- */

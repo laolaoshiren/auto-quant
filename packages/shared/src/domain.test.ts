@@ -32,6 +32,7 @@ import {
 import {
   AI_MANAGED_HARD_LIMITS,
   MANAGED_RISK_PROFILES,
+  StrategyConfigSchema,
   applyManagedRiskProfile,
   clampAiManagedHardLimits,
   defaultStrategyConfig,
@@ -434,15 +435,21 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(clamped.circuitBreaker.maxDailyLossPercent, bal.maxDailyLossPercent);
   assert.equal(clamped.circuitBreaker.maxTotalDrawdownPercent, bal.maxTotalDrawdownPercent);
 
-  /* 进取档 aggressive：按全局硬底线钳制，旧落库 2% 自动升级对齐 5.5%，且不再强制锁死 marginBasedLimit=false。 */
-  const clampedAgg = clampAiManagedHardLimits({
+  /* 进取档 aggressive：旧生产 #21 落库含 risk=2 / trailing=2.5 / marginBasedLimit=false / minQuoteVolume24h=100M，
+   * 经 clampAiManagedHardLimits 重启加载后必须无缝自动升级为 5.5 / 3.5 / marginBasedLimit=true（无需人工改库）。 */
+  const legacyProdAgg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
+    managedRiskProfile: 'aggressive',
+    coinSource: {
+      ...unboundedAiManagedConfig('aggressive').coinSource,
+      minQuoteVolume24h: 100_000_000,
+    },
     riskControl: {
       ...rc,
       requireStopLoss: false,
       riskPerTradePercent: 2,
       trailingStopPercent: 2.5,
-      marginBasedLimit: true,
+      marginBasedLimit: false,
       maxPositions: 20,
       btcEthMaxLeverage: 125,
       altcoinMaxLeverage: 125,
@@ -454,9 +461,10 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
       maxTotalDrawdownPercent: 0,
     },
   });
+  const clampedAgg = clampAiManagedHardLimits(legacyProdAgg);
   const agg = MANAGED_RISK_PROFILES.aggressive;
   assert.equal(clampedAgg.riskControl.requireStopLoss, true);
-  assert.equal(clampedAgg.riskControl.marginBasedLimit, true, 'clampAiManagedHardLimits 不得再强制锁死 marginBasedLimit=false');
+  assert.equal(clampedAgg.riskControl.marginBasedLimit, true, '旧生产进取档 marginBasedLimit=false 重启后必须自动升级为 true');
   assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 5.5%');
   assert.equal(clampedAgg.riskControl.trailingStopPercent, agg.trailingFloorPct, '旧存量进取档 2.5% 追踪必须升级对齐 3.5%');
   assert.equal(clampedAgg.riskControl.maxPositions, AI_MANAGED_HARD_LIMITS.maxPositions);
@@ -468,6 +476,14 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
     clampedAgg.circuitBreaker.maxTotalDrawdownPercent,
     AI_MANAGED_HARD_LIMITS.maxTotalDrawdownPercent,
   );
+
+  // 稳健档与固定策略默认均保持 marginBasedLimit: false，零污染
+  assert.equal(unboundedAiManagedConfig('conservative').riskControl.marginBasedLimit, false);
+  assert.equal(unboundedAiManagedConfig('balanced').riskControl.marginBasedLimit, false);
+  assert.equal(unboundedAiManagedConfig('aggressive').riskControl.marginBasedLimit, true);
+  assert.equal(defaultStrategyConfig().riskControl.marginBasedLimit, false);
+  assert.equal(applyManagedRiskProfile(defaultStrategyConfig(), 'aggressive').riskControl.marginBasedLimit, true);
+  assert.equal(applyManagedRiskProfile(defaultStrategyConfig(), 'conservative').riskControl.marginBasedLimit, false);
 });
 
 test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略参数、应用与历史配置推断正确', () => {

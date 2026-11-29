@@ -163,6 +163,18 @@ test('★ 稳健档（conservative）补丁不得突破 10/5x 档位上限，且
   assert.equal(result.config.riskControl.altcoinMaxLeverage, 5);
   assert.equal(result.config.riskControl.marginBasedLimit, false);
   assert.equal(result.config.managedRiskProfile, 'conservative');
+
+  // 进取档（aggressive）允许保留 marginBasedLimit=true（不被 patch 强行写回 false）
+  const aggressive = StrategyConfigSchema.parse({
+    ...base(),
+    managedRiskProfile: 'aggressive',
+    riskControl: { ...base().riskControl, marginBasedLimit: true },
+  }) as StrategyConfig;
+  const aggRes = applyAgentPatch(aggressive, {
+    riskControl: { riskPerTradePercent: 5.5 },
+  });
+  assert.equal(aggRes.rejected, null);
+  assert.equal(aggRes.config.riskControl.marginBasedLimit, true);
 });
 
 test('越界值得整体拒绝，而不是部分生效', () => {

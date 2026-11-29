@@ -15,6 +15,7 @@ import { isNonCryptoAsset, isStableBaseAsset, normalizeSymbol } from '@aq/shared
 
 import { buildMarketStreamUrl, type BinanceEndpoints } from '../binance/endpoints.js';
 import { ResilientStream, type StreamState } from '../binance/ws.js';
+import { fetchGuarded } from '../llm/http.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('radar:derivativesFlow');
@@ -492,7 +493,7 @@ export class DerivativesFlowRestClient {
     this.timeoutMs = Math.max(100, options.timeoutMs ?? DERIVATIVES_FLOW_TIMEOUT_MS);
     this.fetchImpl =
       options.fetchImpl ??
-      ((url, init) => fetch(url, init) as Promise<DerivativesFlowFetchResponse>);
+      ((url, init) => fetchGuarded(url, init ?? {}) as Promise<DerivativesFlowFetchResponse>);
     this.nowFn = options.now ?? (() => Date.now());
   }
 
@@ -749,6 +750,11 @@ const sharedDerivativesFlow = new DerivativesFlowService();
 /** 获取进程级共享衍生品流单例（全服仅 1 条 `!forceOrder@arr` WS 连接 + 共享 5m REST 缓存）。 */
 export function getSharedDerivativesFlow(): DerivativesFlowService {
   return sharedDerivativesFlow;
+}
+
+/** 获取进程级共享强平流 WS 单例（便捷别名，供生命周期挂载）。 */
+export function getSharedForceOrderStream(): BinanceForceOrderStream {
+  return sharedDerivativesFlow.forceOrderStream;
 }
 
 /** 启动进程级共享强平流 WS（非阻塞，失败不影响交易主链路）。 */
