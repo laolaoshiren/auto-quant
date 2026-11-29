@@ -1690,44 +1690,50 @@ export function TraderPage() {
    *   · 越界告警（推送断开）—— warn 黄。
    * 区域之间用一条淡竖线分隔，扫一眼就能分清"这一段在说什么"。
    */
+  const managedPresetShortModel = AI_MANAGED_PRESET_MODEL.includes('/')
+    ? AI_MANAGED_PRESET_MODEL.slice(AI_MANAGED_PRESET_MODEL.indexOf('/') + 1)
+    : AI_MANAGED_PRESET_MODEL;
+
   const secondaryFacts = (
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-ink-lo">
-      <span className="flex items-center gap-1">
+    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-1 text-xs text-ink-lo lg:flex-nowrap">
+      <span className="flex shrink-0 items-center gap-1">
         <ModeBadge mode={trader.mode} />
         <MoneyBadge dryRun={ownPaper} title={paperFactTitle} />
       </span>
 
-      <span aria-hidden className="text-base-700">
+      <span aria-hidden className="shrink-0 text-base-700">
         |
       </span>
 
       <span
-        className="flex items-center gap-1"
+        className="flex shrink-0 items-center gap-0.5 whitespace-nowrap"
         title={
           trader.mode === 'ai_managed'
             ? '决策间隔由 AI 自己决定（1–1440 分钟），改完下一轮即生效。'
             : '该机器人每多久跑一次决策周期。'
         }
       >
-        <span className="text-ink-faint">每</span>
         <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
-        <span className="text-ink-faint">一轮</span>
+        <span className="text-ink-faint">/轮</span>
       </span>
-      <span aria-hidden className="text-base-700">
+      <span aria-hidden className="shrink-0 text-base-700">
         |
       </span>
 
-      <span className="flex items-center gap-1" title="最近一次决策周期的时间。">
-        <span className="text-ink-faint">最近轮</span>
+      <span
+        className="flex shrink-0 items-center gap-1 whitespace-nowrap"
+        title="最近一次决策周期的时间。"
+      >
+        <span className="text-ink-faint">最近</span>
         <span className="text-ink-mid">{timeAgo(trader.lastCycleAt)}</span>
       </span>
-      <span aria-hidden className="text-base-700">
+      <span aria-hidden className="shrink-0 text-base-700">
         |
       </span>
 
       {trader.mode === 'ai_team' ? (
         <span
-          className="flex items-center gap-1"
+          className="flex shrink-0 items-center gap-1 whitespace-nowrap"
           title="团队模式的模型由独立 magpie 网关按角色调度，与「AI 模型」列表无关。"
         >
           <span className="text-ink-faint">模型</span>
@@ -1738,11 +1744,10 @@ export function TraderPage() {
           className="flex min-w-0 items-center gap-1"
           title={`智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`}
         >
-          <span className="text-ink-faint">模型</span>
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
-            magpie 网关
+            magpie
           </span>
-          <span className="max-w-[13rem] truncate text-accent">{AI_MANAGED_PRESET_MODEL}</span>
+          <span className="min-w-0 truncate text-accent">{managedPresetShortModel}</span>
         </span>
       ) : (
         <Link
@@ -1782,7 +1787,7 @@ export function TraderPage() {
       )}
       {trader.mode === 'ai_managed' && (
         <>
-          <span aria-hidden className="text-base-700">
+          <span aria-hidden className="shrink-0 text-base-700">
             |
           </span>
           <ManagedRiskInlineSwitcher
