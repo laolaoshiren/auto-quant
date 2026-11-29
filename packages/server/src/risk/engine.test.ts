@@ -2617,5 +2617,139 @@ test('★ 小资金解封：ai_managed（managedGuard 存在）且 equity < 300 
   assert.match(fixedSmall.rejected[0]!.reason, /最低要求 \$12\.00/);
 });
 
+test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% 幻想挂单，放行近价限价与固定策略模式', () => {
+  const engine = new RiskEngine();
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([
+    ['BTCUSDT', snapshot('BTCUSDT', 60_000)],
+    ['AKEUSDT', snapshot('AKEUSDT', 1.0)],
+  ]);
+  const radar = new Map([
+    ['BTCUSDT', { score: 78, tier: 'strong' as const, bias: 'long' as const }],
+    ['AKEUSDT', { score: 82, tier: 'strong' as const, bias: 'short' as const }],
+  ]);
+
+  // 1) 山寨空单挂偏离 +3.2%（> 1.8% 上限）→ 拦截
+  const farAlt = engine.review(
+    [
+      openDecision({
+        symbol: 'AKEUSDT',
+        action: 'open_short',
+        entryType: 'limit',
+        limitPrice: 1.032,
+        leverage: 10,
+        positionSizeUsd: 60,
+        stopLoss: 1.06,
+        takeProfit: 0.96,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(farAlt.approved.length, 0);
+  assert.match(farAlt.rejected[0]!.reason, /远价限价拦截.*超过山寨上限 1\.8%/);
+
+  // 2) 山寨空单挂偏离 +1.2%（≤ 1.8% 上限）→ 放行
+  const nearAlt = engine.review(
+    [
+      openDecision({
+        symbol: 'AKEUSDT',
+        action: 'open_short',
+        entryType: 'limit',
+        limitPrice: 1.012,
+        leverage: 10,
+        positionSizeUsd: 60,
+        stopLoss: 1.04,
+        takeProfit: 0.94,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(nearAlt.approved.length, 1, `近价山寨限价应放行，实际拒绝：${nearAlt.rejected[0]?.reason ?? ''}`);
+
+  // 3) 主流多单挂偏离 -1.5%（> 1.2% 上限）→ 拦截
+  const farMajor = engine.review(
+    [
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 59_100,
+        leverage: 15,
+        positionSizeUsd: 120,
+        stopLoss: 58_300,
+        takeProfit: 61_500,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(farMajor.approved.length, 0);
+  assert.match(farMajor.rejected[0]!.reason, /远价限价拦截.*超过主流上限 1\.2%/);
+
+  // 4) 主流多单挂偏离 -0.8%（≤ 1.2% 上限）→ 放行
+  const nearMajor = engine.review(
+    [
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 59_520,
+        leverage: 15,
+        positionSizeUsd: 120,
+        stopLoss: 58_700,
+        takeProfit: 62_000,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(nearMajor.approved.length, 1, `近价主流限价应放行，实际拒绝：${nearMajor.rejected[0]?.reason ?? ''}`);
+
+  // 5) 固定策略模式（无 managedGuard）挂偏离 +3.2% → 不受影响，照常放行
+  const fixedFar = engine.review(
+    [
+      openDecision({
+        symbol: 'AKEUSDT',
+        action: 'open_short',
+        entryType: 'limit',
+        limitPrice: 1.032,
+        leverage: 5,
+        positionSizeUsd: 60,
+        stopLoss: 1.06,
+        takeProfit: 0.94,
+      }),
+    ],
+    environment({
+      config: defaultStrategyConfig(),
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+    }),
+  );
+  assert.equal(fixedFar.approved.length, 1, `固定策略模式不应被托管远价限价护栏拦截：${fixedFar.rejected[0]?.reason ?? ''}`);
+});
+
 
 

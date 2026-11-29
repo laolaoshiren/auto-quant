@@ -267,9 +267,13 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
                 type: 'string',
                 enum: ['market', 'limit'],
                 description:
-                  '入场类型：强趋势放量突破刚确认且距 15m EMA20 未极端过伸时可直接用 market 市价切入（或先用 50% 计划仓位市价上底仓，留 50% 待回踩/+1R 滚仓）；结构回踩或顶着强阻力墙时可用关键结构位 limit 限价；急拉过伸山寨(≥2.2×ATR)严禁盲挂静态回踩限价接飞刀，严禁撤单后在原远价位原地重挂。',
+                  '入场类型：顺势放量突破刚确认且未极端过伸(<2.2×ATR)时优先用 market 直接切入（全仓或先 50% 仓位市价上底仓，避免挂限价全程踏空）；仅在贴阻力墙需小幅回踩时才用 limit；急拉过伸山寨(≥2.2×ATR)严禁盲挂接飞刀，严禁撤单后在原远价位原地重挂。',
               },
-              limit_price: { type: 'number', description: '限价入场价（entry_type=limit 时必填）。' },
+              limit_price: {
+                type: 'number',
+                description:
+                  '限价入场价（entry_type=limit 时必填）。严守距现价硬上限：主流币 ≤1.2%、山寨币 ≤1.8%（建议 0.3%–1.2% 真实可成交区），超限会被风控直接拦截；想等 3%+ 大回调请直接 wait 记笔记勿挂死单。',
+              },
               wait_minutes: {
                 type: 'number',
                 description: '限价单耐心等待上限（分钟，15-90，到期未成交系统自动撤单释放名额）。',

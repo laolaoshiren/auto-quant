@@ -1413,6 +1413,38 @@ export class RiskEngine {
       }
     }
 
+    /* --- 0c. 智能托管远价限价上限（防「幻想远价挂单」白占名额与风险额度） --- */
+    /*
+     * 实盘统计：偏离现价 >2% 的回踩限价单成交率几乎为 0%，却白白锁住仓位名额与同向风险额度
+     * 长达 45 分钟；而 ≤1% 近价限价与破位市价切入成交高效且能吃到主浪。
+     * 因此对被动限价单（多单挂低于市价、空单挂高于市价）执行距离上限：
+     *   - 核心主流币 ≤ 1.2%
+     *   - 山寨币     ≤ 1.8%
+     */
+    if (
+      managedGuard !== undefined &&
+      decision.entryType === 'limit' &&
+      (decision.limitPrice ?? 0) > 0 &&
+      price > 0
+    ) {
+      const isPassiveLimit = isLong ? entryPrice < price : entryPrice > price;
+      if (isPassiveLimit) {
+        const limitOffsetPct = (Math.abs(price - entryPrice) / price) * 100;
+        const maxLimitOffsetPct = isMajorSymbol(symbol) ? 1.2 : 1.8;
+        if (limitOffsetPct > maxLimitOffsetPct) {
+          return {
+            ok: false,
+            reason:
+              `远价限价拦截（防踏空硬护栏）：${symbol} 挂单价 ${entryPrice} 偏离当前市价 ${price} 达 ${limitOffsetPct.toFixed(2)}%` +
+              `（超过${isMajorSymbol(symbol) ? '主流' : '山寨'}上限 ${maxLimitOffsetPct.toFixed(1)}%）。` +
+              `实盘偏离 >2% 的远价挂单极难成交却白占仓位名额与同向风险额度：` +
+              `若顺势突破已确认，请直接用 market（全仓或 50% 底仓）切入；若等小幅回踩，请将挂单价收近至偏离 ≤ ${maxLimitOffsetPct.toFixed(1)}%；` +
+              `若认为必须大回调 3%+ 才敢接，请直接 wait 记观察笔记等价格真的回落再出手。`,
+          };
+        }
+      }
+    }
+
     /* --- 1. Position slots ----------------------------------------------- */
     if (account.positionCount >= risk.maxPositions) {
       return {
