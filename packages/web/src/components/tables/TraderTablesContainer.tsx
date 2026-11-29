@@ -71,6 +71,7 @@ export function TraderTables({
   tab,
   onChange,
   positionCount,
+  totalTradesCount,
   paper,
   refreshToken,
   onSelectSymbol,
@@ -83,6 +84,8 @@ export function TraderTables({
   tab: TraderTabId;
   onChange: (tab: TraderTabId) => void;
   positionCount: number;
+  /** 历史已平仓成交总数（来自 `/stats` 全表 COUNT(*)，分页未翻完时也展示真实总数）。 */
+  totalTradesCount?: number;
   /** 这台机器人在不在模拟盘（由页面按 `isPaperView()` 算好传下来）。 */
   paper: boolean;
   /** Bumped by the caller after a manual 对账, so the tables refetch immediately. */
@@ -321,12 +324,22 @@ export function TraderTables({
     });
   }, []);
 
+  const tradesDisplayCount = useMemo(() => {
+    if (typeof totalTradesCount === 'number' && Number.isFinite(totalTradesCount) && totalTradesCount >= 0) {
+      if (!tradesPaging.hasMore && tradesPaging.hasLoadedOnce) {
+        return tradesPaging.rows.length;
+      }
+      return Math.max(totalTradesCount, tradesPaging.rows.length);
+    }
+    return tradesPaging.hasLoadedOnce ? tradesPaging.rows.length : undefined;
+  }, [totalTradesCount, tradesPaging.hasMore, tradesPaging.hasLoadedOnce, tradesPaging.rows.length]);
+
   const tabs: Array<{
     id: TraderTabId;
     label: string;
     icon: ReactNode;
     count?: number;
-    highlightTone?: 'up' | 'accent';
+    highlightTone?: 'up' | 'accent' | 'neutral';
   }> = [
     {
       id: 'positions',
@@ -342,7 +355,13 @@ export function TraderTables({
       count: openOrders.length,
       highlightTone: 'accent',
     },
-    { id: 'trades', label: '历史成交', icon: <History aria-hidden className="h-3.5 w-3.5" /> },
+    {
+      id: 'trades',
+      label: '历史成交',
+      icon: <History aria-hidden className="h-3.5 w-3.5" />,
+      count: tradesDisplayCount,
+      highlightTone: 'neutral',
+    },
     { id: 'history', label: '订单记录', icon: <FileText aria-hidden className="h-3.5 w-3.5" /> },
   ];
 
@@ -403,8 +422,14 @@ export function TraderTables({
             const countClass = hasCount
               ? item.highlightTone === 'up'
                 ? 'bg-up/20 text-up'
-                : 'bg-accent/20 text-accent'
-              : 'bg-base-800 text-ink-faint';
+                : item.highlightTone === 'accent'
+                  ? 'bg-accent/20 text-accent'
+                  : active
+                    ? 'bg-base-700/80 text-ink-hi'
+                    : 'bg-base-800 text-ink-mid'
+              : active
+                ? 'bg-base-700/60 text-ink-lo'
+                : 'bg-base-800 text-ink-faint';
             return (
               <button
                 key={item.id}

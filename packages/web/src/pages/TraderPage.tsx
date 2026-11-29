@@ -2638,6 +2638,7 @@ export function TraderPage() {
           tab={tableTab}
           onChange={setTableTab}
           positionCount={openPositionCount}
+          totalTradesCount={stats?.totalTrades}
           /*
            * **模拟盘判断的唯一入口**（台账 ORD-01）：三个事实源的取值顺序写在
            * `isPaperView()` 里，与**服务端** `isPaperTrader()` 同一条 ——
