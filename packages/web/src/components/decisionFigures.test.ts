@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { figureParts } from './DecisionFeed.js';
 import { extractPromptPositionContext } from '../lib/decisionFigures.js';
 import { isPendingOrderWaitDecision } from './DecisionAudit.js';
+import { isFoldableIdleDecision } from './decisionFeed/CycleBlock.js';
 import type { Decision } from '@aq/shared';
 
 /* -------------------------------------------------------------------------- */
@@ -345,4 +346,56 @@ test('★ 调整保护位必须完整展示从多少到多少、增减量与百�
   ).find((p) => p.key === 'target');
   assert.equal(lowerTp?.value, '62,400.00 → 62,000.00');
   assert.equal(lowerTp?.sub, '(-0.64%)');
+});
+
+test('★ 决策流自动折叠无动作的观望/兜底等待与跳过，保留在途挂单待成交、持仓与真实动作', () => {
+  // 后端缺省兜底补齐的 wait → 必须折叠
+  assert.equal(
+    isFoldableIdleDecision(
+      { action: 'wait', reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。' },
+      null,
+    ),
+    true,
+  );
+  // 普通空仓被动观望 wait → 必须折叠
+  assert.equal(
+    isFoldableIdleDecision(
+      { action: 'wait', reasoning: '55 分偏弱，价格困在区间中轴，方向不明继续观望。' },
+      null,
+    ),
+    true,
+  );
+  // 普通 skip → 必须折叠
+  assert.equal(
+    isFoldableIdleDecision({ action: 'skip', reasoning: '过伸放弃' }, null),
+    true,
+  );
+  // 在途限价挂单待成交 wait → 必须保留主视图
+  assert.equal(
+    isFoldableIdleDecision(
+      { action: 'wait', reasoning: '限价空 0.7298 继续有效待成交：三周期空头共振。' },
+      null,
+    ),
+    false,
+  );
+  assert.equal(
+    isFoldableIdleDecision(
+      { action: 'wait', reasoning: '限价空 @0.7298 尚未成交（现价 0.7280）。' },
+      null,
+    ),
+    false,
+  );
+  // 持仓 hold / 真实开平仓动作 / 有拦截报错结果 → 绝不折叠
+  assert.equal(
+    isFoldableIdleDecision({ action: 'hold', reasoning: '空单浮盈 +0.15R 继续持有' }, null),
+    false,
+  );
+  assert.equal(
+    isFoldableIdleDecision({ action: 'open_short', reasoning: '放量破位开空' }, null),
+    false,
+  );
+  assert.equal(
+    isFoldableIdleDecision({ action: 'wait', reasoning: '普通观望' }, { status: 'rejected' }),
+    false,
+  );
 });

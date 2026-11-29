@@ -24,7 +24,7 @@ import {
 import type { MarketSymbol } from '../../lib/api';
 import { resolveFigureContext } from '../../lib/decisionFigures';
 import { fmtInt, fmtLatency, timeAgo } from '../../lib/format';
-import { actionLabel } from '../DecisionAudit';
+import { actionLabel, isPendingOrderWaitDecision } from '../DecisionAudit';
 import { isManagedTrajectoryEntry, resolveManagedStageChips } from '../PowerlineTrajectory';
 import { cn } from '../ui';
 import { CycleDetails, type DetailTab } from './CycleDetails';
@@ -148,6 +148,33 @@ function priceOf(symbols: MarketSymbol[], symbol: string): number | null {
  * `export` 只是为了 SSR 验证脚本能够直接渲染它（`scripts/ssr-decision-feed.tsx`）。
  * 它在页面里的唯一调用点是下面的 `DecisionFeed`。
  */
+/**
+ * 判断一条决策是否属于「无动作的被动观望/跳过」，默认收入轮次底部的折叠条：
+ * - 任何触发真实执行/拦截/报错（`ok`/`submitted`/`rejected`/`failed`）的决策绝不折叠；
+ * - 所有 `skip` 折叠；
+ * - 普通空仓 `wait`（含托管 2.0 后端缺省兜底补齐的 `本轮未满足入场综合优势条件…`）折叠；
+ * - 在途限价挂单的「待成交」`wait`（`isPendingOrderWaitDecision`）以及持仓 `hold`、开平/加减/调保护/撤单保留在主视图。
+ */
+export function isFoldableIdleDecision(
+  decision: Pick<Decision, 'action' | 'reasoning'>,
+  outcome: Pick<ExecutionLogEntry, 'status'> | null,
+): boolean {
+  if (
+    outcome &&
+    (outcome.status === 'ok' ||
+      outcome.status === 'submitted' ||
+      outcome.status === 'rejected' ||
+      outcome.status === 'failed')
+  ) {
+    return false;
+  }
+  if (decision.action === 'skip') return true;
+  if (decision.action === 'wait') {
+    return !isPendingOrderWaitDecision(decision.action, decision.reasoning);
+  }
+  return false;
+}
+
 export function CycleBlock({
   record,
   symbols,
@@ -191,24 +218,24 @@ export function CycleBlock({
   const failed = plan.counts.failed;
 
   /*
-   * ── `skip` 折叠 ────────────────────────────────────────────────────────
+   * ── `skip` 与无动作 `wait` 折叠 ───────────────────────────────────────────
    *
-   * 提示词现在要求模型对**每一个候选标的**都留一条决策（不做的用 `skip`，带
-   * `setup_score`，见 `decision.ts` 里那段）—— 那是为了让它能校准自己的入场门槛。
-   * 但一轮有二十个候选，**决策流于是被十几条"跳过"刷满**，真正该看的那一两条
-   * 被挤到看不见的地方。用户的原话：「显示太多币种（把那些置信度低的或者你看看
-   * 用什么做参考把不重要的隐藏了，只保留重要的）」。
+   * 托管 2.0 后端会为模型未提及的候选标的兜底补齐 `wait`（"本轮未满足入场综合优势条件…"），
+   * 模型也会对无优势标的显式输出 `skip` 或普通空仓 `wait`。若全部平铺展开，每轮会被
+   * 5–6 张重复的"等待"卡片刷满首屏，反而淹没真正持仓 `hold`、挂单 `待成交` 与开平仓动作。
    *
-   * 所以：**有动作的照旧逐张显示；`skip` 收进一个可展开的折叠块**。
-   * 信息一条没丢（展开就在，而且每条的评分与理由都在），首屏只剩需要看的东西。
+   * 所以：有动作 / `hold` / 在途限价挂单 `待成交` / 有执行结果的照旧逐张显示；
+   * 其余 `skip` 与被动观望 `wait` 统一收进一个可展开的折叠块，信息零丢失。
    *
-   * ⚠️ **必须带着原下标一起过滤。** `plan.outcomes` 是**按 `record.decisions`
-   * 的下标对齐**的（见 `planExecution` 的说明），过滤之后下标会错位 ——
-   * 那样"这张卡片的结果"就会挂到别的决策上去。折叠块里那批也一样要带。
+   * ⚠️ **必须带着原下标一起过滤。** `plan.outcomes` 是按 `record.decisions`
+   * 的下标对齐的，过滤后保持原下标才能把每条决策的执行结果准确配对。
    */
-  const visible = decisions
-    .map((decision, index) => ({ decision, index }))
-    .filter(({ decision }) => decision.action !== 'skip');
+  const indexed = decisions.map((decision, index) => ({
+    decision,
+    index,
+    folded: isFoldableIdleDecision(decision, plan.outcomes[index] ?? null),
+  }));
+  const visible = indexed.filter((item) => !item.folded);
 
   /*
    * ## 同一标的出现多条时，标出"第几条 / 共几条"
@@ -233,10 +260,16 @@ export function CycleBlock({
     return { decision, index, nth, total: totalBySymbol.get(decision.symbol) ?? 1 };
   });
 
-  const skippedRows = decisions
-    .map((decision, index) => ({ decision, index }))
-    .filter(({ decision }) => decision.action === 'skip');
-  /** 被跳过的那批里分最高的一个 —— 折叠标题上给一个可比较的数，省得非展开不可。 */
+  const skippedRows = indexed.filter((item) => item.folded);
+  const hasFoldedSkip = skippedRows.some(({ decision }) => decision.action === 'skip');
+  const hasFoldedWait = skippedRows.some(({ decision }) => decision.action === 'wait');
+  const foldedSummaryLabel =
+    hasFoldedSkip && hasFoldedWait
+      ? `观望 / 跳过 ${skippedRows.length} 个标的`
+      : hasFoldedWait
+        ? `观望 ${skippedRows.length} 个标的`
+        : `跳过 ${skippedRows.length} 个标的`;
+  /** 被折叠的那批里分最高的一个 —— 折叠标题上给一个可比较的数，省得非展开不可。 */
   const topSkippedScore = skippedRows.reduce<number | null>(
     (best, { decision }) =>
       typeof decision.setupScore === 'number' && (best === null || decision.setupScore > best)
@@ -335,7 +368,7 @@ export function CycleBlock({
                       className="h-3.5 w-3.5 shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90"
                     />
                     <span className="shrink-0 font-medium text-ink-mid">
-                      跳过 {skippedRows.length} 个标的
+                      {foldedSummaryLabel}
                     </span>
                     {topSkippedScore !== null && (
                       <span className="num shrink-0 rounded bg-base-800 px-1.5 py-0.5 text-[11px] text-ink-lo">
