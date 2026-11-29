@@ -38,7 +38,8 @@ const PROFILE_SEGMENT_ACTIVE: Record<ManagedRiskProfileId, string> = {
 export function managedRiskProfileTitle(profile: ManagedRiskProfileId): string {
   const spec = MANAGED_RISK_PROFILES[profile];
   return (
-    `风险护栏 · ${spec.label}档：BTC/ETH ≤ ${spec.btcEthMaxLeverage}x · 山寨 ≤ ${spec.altcoinMaxLeverage}x · ` +
+    `风险护栏 · ${spec.label}档：单笔风险 ${spec.riskPerTradePercent}% · 同向 ≤ ${spec.maxDirectionalRiskPercent}% · ` +
+    `BTC/ETH ≤ ${spec.btcEthMaxLeverage}x · 山寨 ≤ ${spec.altcoinMaxLeverage}x · ` +
     `保证金 ≤ ${spec.maxMarginUsage}% · 日亏熔断 ${spec.maxDailyLossPercent}% / 总回撤 ${spec.maxTotalDrawdownPercent}%。` +
     '每单具体杠杆由模型在护栏与交易所真实上限内自主决策。'
   );
@@ -81,57 +82,90 @@ export function ManagedRiskInlineSwitcher({
   busy = false,
   disabled = false,
   feedback,
+  inline = false,
   onChange,
 }: {
   value: ManagedRiskProfileId | null | undefined;
   busy?: boolean;
   disabled?: boolean;
   feedback?: string | null;
+  /** 嵌入次要事实单行工具条时为 true：去掉独立外框与冗长标签，节约垂直高度。 */
+  inline?: boolean;
   onChange: (next: ManagedRiskProfileId) => void;
 }) {
   const current = value ?? DEFAULT_MANAGED_RISK_PROFILE;
   const spec = MANAGED_RISK_PROFILES[current];
+  const segmentGroup = (
+    <div
+      role="group"
+      aria-label="智能托管风险护栏档位"
+      className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-base-750 bg-base-950/70 p-0.5"
+    >
+      {MANAGED_RISK_PROFILE_IDS.map((id) => {
+        const item = MANAGED_RISK_PROFILES[id];
+        const Icon = PROFILE_ICON[id];
+        const active = current === id;
+        return (
+          <button
+            key={id}
+            type="button"
+            disabled={disabled || busy}
+            aria-pressed={active}
+            title={managedRiskProfileTitle(id)}
+            onClick={() => {
+              if (!active) onChange(id);
+            }}
+            className={cn(
+              inline
+                ? 'inline-flex h-5 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-medium leading-none transition'
+                : 'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-xs font-medium transition',
+              active
+                ? PROFILE_SEGMENT_ACTIVE[id]
+                : 'border-transparent text-ink-lo hover:bg-base-800/70 hover:text-ink-hi',
+              (disabled || busy) && 'cursor-not-allowed opacity-60',
+            )}
+          >
+            <Icon aria-hidden className="h-3 w-3 shrink-0" />
+            <span>{item.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  if (inline) {
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5">
+        {segmentGroup}
+        <span
+          className="num hidden whitespace-nowrap text-[11px] text-ink-lo 2xl:inline"
+          title={managedRiskProfileTitle(current)}
+        >
+          单笔 <strong className="font-semibold text-ink-hi">{spec.riskPerTradePercent}%</strong> ·{' '}
+          <strong className="font-semibold text-ink-hi">
+            {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
+          </strong>{' '}
+          · 熔断 <strong className="font-semibold text-ink-hi">{spec.maxDailyLossPercent}%</strong>
+        </span>
+        {busy ? (
+          <span className="whitespace-nowrap text-[11px] text-accent">切换中…</span>
+        ) : feedback ? (
+          <span className="whitespace-nowrap text-[11px] text-up">{feedback}</span>
+        ) : null}
+      </span>
+    );
+  }
+
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg border border-base-750 bg-base-900/60 px-2.5 py-1.5">
       <span className="text-xs font-medium text-ink-lo">风险护栏</span>
-      <div
-        role="group"
-        aria-label="智能托管风险护栏档位"
-        className="inline-flex items-center gap-1 rounded-md border border-base-750 bg-base-950/60 p-0.5"
-      >
-        {MANAGED_RISK_PROFILE_IDS.map((id) => {
-          const item = MANAGED_RISK_PROFILES[id];
-          const Icon = PROFILE_ICON[id];
-          const active = current === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              disabled={disabled || busy}
-              aria-pressed={active}
-              title={managedRiskProfileTitle(id)}
-              onClick={() => {
-                if (!active) onChange(id);
-              }}
-              className={cn(
-                'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-xs font-medium transition',
-                active
-                  ? PROFILE_SEGMENT_ACTIVE[id]
-                  : 'border-transparent text-ink-lo hover:bg-base-800/70 hover:text-ink-hi',
-                (disabled || busy) && 'cursor-not-allowed opacity-60',
-              )}
-            >
-              <Icon aria-hidden className="h-3 w-3 shrink-0" />
-              <span>{item.label}</span>
-            </button>
-          );
-        })}
-      </div>
+      {segmentGroup}
       <span
         className="num text-xs text-ink-lo"
-        title="上限护栏，每单实际杠杆由模型结合止损距离、波动率与交易所账户上限自主决策"
+        title={managedRiskProfileTitle(current)}
       >
-        主流 ≤ <strong className="font-semibold text-ink-hi">{spec.btcEthMaxLeverage}x</strong> · 山寨 ≤{' '}
+        单笔 <strong className="font-semibold text-ink-hi">{spec.riskPerTradePercent}%</strong> · 主流 ≤{' '}
+        <strong className="font-semibold text-ink-hi">{spec.btcEthMaxLeverage}x</strong> · 山寨 ≤{' '}
         <strong className="font-semibold text-ink-hi">{spec.altcoinMaxLeverage}x</strong> · 保证金 ≤{' '}
         <strong className="font-semibold text-ink-hi">{spec.maxMarginUsage}%</strong> · 日亏熔断{' '}
         <strong className="font-semibold text-ink-hi">{spec.maxDailyLossPercent}%</strong>
@@ -202,10 +236,10 @@ export function ManagedRiskProfileCards({
               </span>
             </span>
             <span className="num text-xs font-medium text-ink-mid">
-              主流 ≤ {spec.btcEthMaxLeverage}x · 山寨 ≤ {spec.altcoinMaxLeverage}x
+              单笔 {spec.riskPerTradePercent}% · 主流 ≤ {spec.btcEthMaxLeverage}x · 山寨 ≤ {spec.altcoinMaxLeverage}x
             </span>
             <span className="num text-[11px] text-ink-faint">
-              保证金 ≤ {spec.maxMarginUsage}% · 日亏 {spec.maxDailyLossPercent}%
+              同向 ≤ {spec.maxDirectionalRiskPercent}% · 保证金 ≤ {spec.maxMarginUsage}% · 日亏 {spec.maxDailyLossPercent}%
             </span>
           </label>
         );

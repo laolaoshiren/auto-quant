@@ -1742,7 +1742,7 @@ export function TraderPage() {
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
             magpie 网关
           </span>
-          <span className="truncate text-accent">{AI_MANAGED_PRESET_MODEL}</span>
+          <span className="max-w-[13rem] truncate text-accent">{AI_MANAGED_PRESET_MODEL}</span>
         </span>
       ) : (
         <Link
@@ -1778,6 +1778,21 @@ export function TraderPage() {
             <span className="text-ink-faint">策略</span>
             <span className="max-w-[14rem] truncate text-accent hover:underline">{strategy.name}</span>
           </Link>
+        </>
+      )}
+      {trader.mode === 'ai_managed' && (
+        <>
+          <span aria-hidden className="text-base-700">
+            |
+          </span>
+          <ManagedRiskInlineSwitcher
+            inline
+            value={trader.managedRiskProfile}
+            busy={riskProfileBusy}
+            disabled={status === 'starting'}
+            feedback={riskProfileFeedback}
+            onChange={(next) => void switchRiskProfile(next)}
+          />
         </>
       )}
       {/*
@@ -2245,22 +2260,9 @@ export function TraderPage() {
           </div>
         )}
 
-        {/* B. 指标行 + 一行次要事实（§3 的第 2 项） --------------------- */}
+        {/* B. 指标行 + 单行合并次要事实与风险护栏（节约垂直空间） --------------------- */}
         <div className="shrink-0">{metricCards}</div>
         <div className="shrink-0">{secondaryFacts}</div>
-
-        {/* 智能托管 2.0：外显风险护栏三档（无需进入设置即可直观查看与运行中一键切换） */}
-        {trader.mode === 'ai_managed' && (
-          <div className="shrink-0">
-            <ManagedRiskInlineSwitcher
-              value={trader.managedRiskProfile}
-              busy={riskProfileBusy}
-              disabled={status === 'starting'}
-              feedback={riskProfileFeedback}
-              onChange={(next) => void switchRiskProfile(next)}
-            />
-          </div>
-        )}
 
         {/*
           C. 交易所账户（共享钱包）—— **已整块删除**（用户 2026-11-10：
