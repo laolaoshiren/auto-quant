@@ -195,11 +195,16 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
         add_trigger: { type: 'string', description: '无风险金字塔加仓触发条件（如“盈利≥1R且突破156.2放量”）。' },
         reduce_target: { type: 'string', description: '分批减仓/止盈目标（如“到2R/阻力墙162.5减半锁利”）。' },
         invalidation: { type: 'string', description: '结构失效条件。' },
-        time_stop_hours: { type: 'number', description: '相对当前时间多少小时后触发时间止损（1-72）。' },
+        time_stop_hours: {
+          type: 'number',
+          description:
+            '【可选·建议留空用默认 20h(山寨)/36h(主流)】相对当前时间多少小时后触发无进展时间止损（1-72）；常规波段单切勿手动压短至 4-8h。',
+        },
         min_progress_r: { type: 'number', description: '到期要求的最低 R 进展（默认 0.3）。' },
         max_adverse_excursion_pct: {
           type: 'number',
-          description: '价格口径最大不利偏移硬线 %（0.4-15，触线由 30s 守卫强制平仓）。',
+          description:
+            '【可选·灾难兜底线·建议留空用默认 max(1.5×SL, 8%)】仅防交易所止损失效/极端插针的价格口径灾难硬线 %（须显著大于止损距离，切勿贴近 SL 以免提前抢跑止损）。',
         },
       },
       required: ['symbol'],
@@ -289,9 +294,16 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
               add_trigger: { type: 'string' },
               reduce_target: { type: 'string' },
               invalidation: { type: 'string' },
-              time_stop_hours: { type: 'number' },
+              time_stop_hours: {
+                type: 'number',
+                description: '【可选·建议留空用默认 20h(山寨)/36h(主流)】无进展时间止损小时数。',
+              },
               min_progress_r: { type: 'number' },
-              max_adverse_excursion_pct: { type: 'number' },
+              max_adverse_excursion_pct: {
+                type: 'number',
+                description:
+                  '【可选·建议留空用默认灾难线 max(1.5×SL, 8%)】仅作极端闪崩兜底，切勿贴近 SL 抢跑止损。',
+              },
             },
             required: ['symbol', 'action', 'confidence', 'reasoning'],
           },
