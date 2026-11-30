@@ -348,8 +348,8 @@ test('★ 调整保护位必须完整展示从多少到多少、增减量与百�
   assert.equal(lowerTp?.sub, '(-0.64%)');
 });
 
-test('★ 决策流自动折叠无动作的观望/兜底等待与跳过，保留在途挂单待成交、持仓与真实动作', () => {
-  // 后端缺省兜底补齐的 wait → 必须折叠
+test('★ 决策流仅折叠无实质内容的兜底观望/空话跳过，保留所有带真实盘面分析的 wait/skip、在途挂单与持仓', () => {
+  // 1) 后端缺省兜底补齐的 wait / 空理由 / 纯空话套话 → 必须折叠
   assert.equal(
     isFoldableIdleDecision(
       { action: 'wait', reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。' },
@@ -357,20 +357,40 @@ test('★ 决策流自动折叠无动作的观望/兜底等待与跳过，保留
     ),
     true,
   );
-  // 普通空仓被动观望 wait → 必须折叠
+  assert.equal(isFoldableIdleDecision({ action: 'wait', reasoning: '' }, null), true);
+  assert.equal(isFoldableIdleDecision({ action: 'wait', reasoning: '继续观望。' }, null), true);
+  assert.equal(isFoldableIdleDecision({ action: 'skip', reasoning: '无明确信号' }, null), true);
+  assert.equal(isFoldableIdleDecision({ action: 'skip', reasoning: '跳过' }, null), true);
+
+  // 2) 带具体盘面分析（分数、结构、点位、量价、触发条件）的 wait / skip → 绝不折叠，必须直接展开给用户看
   assert.equal(
     isFoldableIdleDecision(
-      { action: 'wait', reasoning: '55 分偏弱，价格困在区间中轴，方向不明继续观望。' },
+      {
+        action: 'wait',
+        reasoning:
+          '77分三共振趋势最强，但24h+32%抛物线、距EMA20 2×ATR、ATR15m 3.35%；按纪律等回踩1.635-1.660二次确认再介入。',
+      },
       null,
     ),
-    true,
+    false,
   );
-  // 普通 skip → 必须折叠
+  assert.equal(
+    isFoldableIdleDecision(
+      {
+        action: 'skip',
+        reasoning:
+          '59分，15m量比0.5x、Taker 49%、OI flat，上阻力60578(+0.62%)未破；无趋势动能，本轮跳过。',
+      },
+      null,
+    ),
+    false,
+  );
   assert.equal(
     isFoldableIdleDecision({ action: 'skip', reasoning: '过伸放弃' }, null),
-    true,
+    false,
   );
-  // 在途限价挂单待成交 wait → 必须保留主视图
+
+  // 3) 在途限价挂单待成交 wait → 必须保留主视图
   assert.equal(
     isFoldableIdleDecision(
       { action: 'wait', reasoning: '限价空 0.7298 继续有效待成交：三周期空头共振。' },
@@ -380,12 +400,13 @@ test('★ 决策流自动折叠无动作的观望/兜底等待与跳过，保留
   );
   assert.equal(
     isFoldableIdleDecision(
-      { action: 'wait', reasoning: '限价空 @0.7298 尚未成交（现价 0.7280）。' },
+      { action: 'wait', reasoning: '待成交限价挂单尚未触发失效条件，继续保留挂单等待成交。' },
       null,
     ),
     false,
   );
-  // 持仓 hold / 真实开平仓动作 / 有拦截报错结果 → 绝不折叠
+
+  // 4) 持仓 hold / 真实开平仓动作 / 有拦截报错结果 → 绝不折叠
   assert.equal(
     isFoldableIdleDecision({ action: 'hold', reasoning: '空单浮盈 +0.15R 继续持有' }, null),
     false,
@@ -395,7 +416,10 @@ test('★ 决策流自动折叠无动作的观望/兜底等待与跳过，保留
     false,
   );
   assert.equal(
-    isFoldableIdleDecision({ action: 'wait', reasoning: '普通观望' }, { status: 'rejected' }),
+    isFoldableIdleDecision(
+      { action: 'wait', reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。' },
+      { status: 'rejected' },
+    ),
     false,
   );
 });

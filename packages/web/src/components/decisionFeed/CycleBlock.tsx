@@ -149,11 +149,26 @@ function priceOf(symbols: MarketSymbol[], symbol: string): number | null {
  * 它在页面里的唯一调用点是下面的 `DecisionFeed`。
  */
 /**
- * 判断一条决策是否属于「无动作的被动观望/跳过」，默认收入轮次底部的折叠条：
+ * 判断 `wait` / `skip` 的理由是否属于「无实质盘面分析的系统兜底/纯套话」：
+ * - 命中后端缺省补齐的固定模板（如 `本轮未满足入场综合优势条件，继续观望等待结构与量能确认。`）→ 折叠；
+ * - 为空、纯空白或无任何结构/点位/指标信息的极短空话（如 `继续观望` / `暂无机会` / `跳过`）→ 折叠；
+ * - 只要模型写了具体盘面分析（AI500 分数、阻力/支撑、量比、ATR、OI、K 线形态或触发价位）→ 绝不折叠，直接默认展开。
+ */
+const BOILERPLATE_IDLE_REASONING_RE =
+  /^(?:本轮(?:未满足|暂未满足|未达|不满足|没有|无).{0,28}(?:确认|条件|机会|信号|优势|观望|等待|跳过)|(?:继续|保持|维持|暂且|暂时)?(?:观望|等待|跳过|不动|不操作|空仓观望)(?:等待(?:确认|机会|信号|结构|方向)?)?|暂无(?:明确)?(?:入场)?(?:机会|信号|优势|操作)|无(?:明确)?(?:交易|入场)?(?:机会|信号|优势|方向)|未(?:满足|达到|触发)(?:入场)?条件|跳过(?:本轮|观望)?|不(?:做|开仓|操作)|模型未(?:给出|返回|提及).{0,24}|系统兜底.{0,24})[。！!，,；;.\s]*$/;
+
+export function isMeaninglessIdleReasoning(reasoning?: string | null): boolean {
+  const text = (reasoning ?? '').trim();
+  if (!text) return true;
+  return BOILERPLATE_IDLE_REASONING_RE.test(text);
+}
+
+/**
+ * 判断一条决策是否属于「无意义/兜底模板式的观望或跳过」，默认收入轮次底部的折叠条：
  * - 任何触发真实执行/拦截/报错（`ok`/`submitted`/`rejected`/`failed`）的决策绝不折叠；
- * - 所有 `skip` 折叠；
- * - 普通空仓 `wait`（含托管 2.0 后端缺省兜底补齐的 `本轮未满足入场综合优势条件…`）折叠；
- * - 在途限价挂单的「待成交」`wait`（`isPendingOrderWaitDecision`）以及持仓 `hold`、开平/加减/调保护/撤单保留在主视图。
+ * - 持仓 `hold`、在途限价挂单「待成交」`wait`、开平/加减/调保护/撤单绝不折叠；
+ * - 有具体盘面分析内容的 `wait` / `skip`（模型真正写了点位、量价、结构与触发条件）直接默认展开；
+ * - **仅**折叠空理由、系统兜底补齐（`本轮未满足入场综合优势条件…`）或纯空话套话的 `wait` / `skip`。
  */
 export function isFoldableIdleDecision(
   decision: Pick<Decision, 'action' | 'reasoning'>,
@@ -168,11 +183,11 @@ export function isFoldableIdleDecision(
   ) {
     return false;
   }
-  if (decision.action === 'skip') return true;
-  if (decision.action === 'wait') {
-    return !isPendingOrderWaitDecision(decision.action, decision.reasoning);
+  if (decision.action !== 'wait' && decision.action !== 'skip') return false;
+  if (decision.action === 'wait' && isPendingOrderWaitDecision(decision.action, decision.reasoning)) {
+    return false;
   }
-  return false;
+  return isMeaninglessIdleReasoning(decision.reasoning);
 }
 
 export function CycleBlock({
@@ -265,10 +280,10 @@ export function CycleBlock({
   const hasFoldedWait = skippedRows.some(({ decision }) => decision.action === 'wait');
   const foldedSummaryLabel =
     hasFoldedSkip && hasFoldedWait
-      ? `观望 / 跳过 ${skippedRows.length} 个标的`
+      ? `默认观望 / 跳过 ${skippedRows.length} 个标的`
       : hasFoldedWait
-        ? `观望 ${skippedRows.length} 个标的`
-        : `跳过 ${skippedRows.length} 个标的`;
+        ? `默认观望 ${skippedRows.length} 个标的`
+        : `无分析跳过 ${skippedRows.length} 个标的`;
   /** 被折叠的那批里分最高的一个 —— 折叠标题上给一个可比较的数，省得非展开不可。 */
   const topSkippedScore = skippedRows.reduce<number | null>(
     (best, { decision }) =>
