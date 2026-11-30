@@ -175,6 +175,13 @@ export interface ManagedEntryGuardContext {
   watchMaxLeverageAlt?: number;
   /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 8% / 14%）。 */
   maxDirectionalRiskPercent?: number;
+  /**
+   * 机构级动态回撤/连亏风险缩放系数（CPPI，默认 `1.0`；警戒档 `0.70` / 防御档 `0.45`）。
+   * 处于 `(0, 1)` 时自动同步缩容单笔最大止损风险预算与同方向总风险上限，防止满仓直撞熔断墙。
+   */
+  dynamicRiskScale?: number;
+  /** 可选动态降档中文标签（如 `深度防御 45%`），用于调整/拒单日志可读性。 */
+  dynamicRiskLabel?: string;
   /** 当前待成交限价挂单（及同批次刚放行新仓）的风险敞口明细。 */
   pendingExposures?: readonly DirectionalExposureItem[];
 }
@@ -196,19 +203,26 @@ export function resolveManagedStyleGuardSpec(
 ): {
   profileId: ReturnType<typeof inferManagedRiskProfile>;
   maxDirectionalRiskPercent: number;
+  dynamicRiskScale: number;
   allowMajorAltHalving: boolean;
   enforceWatchTierGuard: boolean;
 } {
   const profileId = inferManagedRiskProfile(config);
   const spec = MANAGED_RISK_PROFILES[profileId];
   const explicitDirCap = managedGuard?.maxDirectionalRiskPercent;
-  const maxDirectionalRiskPercent =
+  const baseMaxDirectionalRiskPercent =
     explicitDirCap !== undefined && Number.isFinite(explicitDirCap) && explicitDirCap > 0
       ? explicitDirCap
       : spec.maxDirectionalRiskPercent;
+  const rawScale = managedGuard?.dynamicRiskScale;
+  const dynamicRiskScale =
+    rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0 && rawScale < 1
+      ? rawScale
+      : 1;
   return {
     profileId,
-    maxDirectionalRiskPercent,
+    maxDirectionalRiskPercent: baseMaxDirectionalRiskPercent * dynamicRiskScale,
+    dynamicRiskScale,
     allowMajorAltHalving: spec.allowMajorAltHalving,
     enforceWatchTierGuard: managedGuard?.enforceWatchTierGuard === true,
   };
@@ -1809,10 +1823,27 @@ export class RiskEngine {
       marginClamped = true;
     }
 
-    /* --- 9a. 智能托管策略风格层：同向相关性总风险上限（按档位 5%/8%/14%）+ 可选观察档/稳健档关联半风险 --- */
+    /* --- 9a. 智能托管策略风格层：同向相关性总风险上限（按档位 5%/8%/14%）+ 动态 CPPI 回撤降档 + 可选观察档/稳健档关联半风险 --- */
     let activeRiskCapUsd: number | null = null;
     const riskCapLabels: string[] = [];
     if (managedGuard && managedStyleSpec && stopDistancePercent > 0) {
+      // 机构级动态回撤/连亏降档（CPPI）：处于警戒/防御期时硬性压低单笔初始止损风险上限（零风险滚仓豁免）
+      if (!options.skipDirectionalRiskGuard && managedStyleSpec.dynamicRiskScale < 0.999) {
+        const dynamicSingleRiskPct = risk.riskPerTradePercent * managedStyleSpec.dynamicRiskScale;
+        const dynamicSingleCapUsd = (account.equity * dynamicSingleRiskPct) / 100;
+        if (dynamicSingleCapUsd > 0) {
+          activeRiskCapUsd =
+            activeRiskCapUsd === null
+              ? dynamicSingleCapUsd
+              : Math.min(activeRiskCapUsd, dynamicSingleCapUsd);
+          const scaleLabel =
+            managedGuard.dynamicRiskLabel ?? `${Math.round(managedStyleSpec.dynamicRiskScale * 100)}%`;
+          riskCapLabels.push(
+            `动态回撤降档(${scaleLabel})单笔风险上限 ${dynamicSingleRiskPct.toFixed(2)}%`,
+          );
+        }
+      }
+
       // 可选观察档护栏（仅 enforceWatchTierGuard === true 时生效；默认关闭避免坏尺子制造老鼠仓）
       if (isWatchOrWeak && radarEntry) {
         const watchRiskCapPct = Math.min(

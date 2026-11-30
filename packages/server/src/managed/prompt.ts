@@ -40,6 +40,11 @@ import {
   formatVolumeProfileLine,
   type VolumeProfileResult,
 } from '../radar/volumeProfile.js';
+import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
+import {
+  formatDynamicRiskThrottleNote,
+  type DynamicRiskThrottleResult,
+} from '../risk/drawdownThrottle.js';
 import {
   computeDirectionalRiskSummary,
   resolveManagedStyleGuardSpec,
@@ -119,6 +124,8 @@ export interface ManagedPromptContext {
   };
   /** P2.2：展开标的对应的实时衍生品强平流 + 大户多空比 + 主动买卖量比映射。 */
   derivativesFlowBySymbol?: ReadonlyMap<string, SymbolDerivativesFlow>;
+  /** 机构级动态回撤与连亏自适应风险降档状态（满档时 scale=1.0 不渲染额外文本）。 */
+  dynamicRiskThrottle?: DynamicRiskThrottleResult | null;
 }
 
 export interface ManagedPromptBundle {
@@ -218,10 +225,8 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
   const strongThr = ctx.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThr = ctx.calibration?.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
   const maxDirRiskPct = styleGuard.maxDirectionalRiskPercent;
-  const trailFloorPct = Math.max(
-    riskProfile.trailingFloorPct,
-    rc.trailingStopPercent > 0 ? rc.trailingStopPercent : riskProfile.trailingFloorPct,
-  );
+  const beParams = resolveManagedBreakevenParams(ctx.config, rc.trailingStopPercent);
+  const fmtR = (v: number): string => v.toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1');
   const breakevenEnabled = rc.breakevenTriggerPercent > 0;
   const pyramidMinR = profileId === 'aggressive' ? 0.85 : 1.0;
 
@@ -243,9 +248,9 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
     `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费）与合理 \`take_profit\`（建议盈亏比 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1）；`,
     breakevenEnabled
-      ? `   - **30 秒保本与自适应追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${riskProfile.breakevenTriggerR.toFixed(2).replace(/\.00$/, '.0')}R 且价格走幅 ≥ 1.5%** 自动移至含 +0.12% 费率缓冲的保本位；浮盈达 **+${riskProfile.trailingStartR.toFixed(2).replace(/\.00$/, '.0')}R** 自动启动 **max(${riskProfile.trailingAtrMultiple.toFixed(1)}×ATR15m, ${trailFloorPct.toFixed(1)}%)** 宽幅追踪。`
+      ? `   - **30 秒三段式保本/锁利/追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${fmtR(beParams.breakevenTriggerR)}R 且价格走幅 ≥ ${beParams.minBreakevenPriceMovePct}%** 自动移至含 +${beParams.breakevenFeeBufferPct}% 费率缓冲的保本位；浮盈达 **+${fmtR(beParams.profitLockTriggerR)}R** 自动阶梯锁利将止损抬升至 **+${fmtR(beParams.profitLockFloorR)}R** 实质利润位（防 V 反归零）；浮盈达 **+${fmtR(beParams.trailTriggerR)}R** 自动启动 **max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)** 宽幅追踪。`
       : '   - **30 秒机械保本守卫**：当前关闭，止损移动由你通过 `adjust_protection` 管理（只允许更紧、禁止放宽）。',
-    `   - 账户熔断：单日亏损 ≥ ${cb.maxDailyLossPercent}% 或总回撤 ≥ ${cb.maxTotalDrawdownPercent}% 自动禁止新开仓。`,
+    `   - 账户熔断与动态 CPPI 降档：单日亏损 ≥ ${cb.maxDailyLossPercent}% 或总回撤 ≥ ${cb.maxTotalDrawdownPercent}% 自动禁止新开仓；进入熔断线 35%/60% 或连续有效亏损 3/5 笔时，自动平滑缩容单笔与同向预算至 70%/45%，打出真趋势盈利后步进恢复。`,
     ...(ctx.enableAgenticProtocol
       ? [
           '8. **三段式决策协议（`plan → update_notes/update_thesis → finalize`）**：',
@@ -531,13 +536,28 @@ function renderVolatileSection(
     ctx.config.riskControl.fallbackStopLossPercent,
   );
   const styleGuard = resolveManagedStyleGuardSpec(ctx.config);
-  const maxDirPct = styleGuard.maxDirectionalRiskPercent;
+  const dynamicScale =
+    ctx.dynamicRiskThrottle &&
+    Number.isFinite(ctx.dynamicRiskThrottle.scale) &&
+    ctx.dynamicRiskThrottle.scale > 0 &&
+    ctx.dynamicRiskThrottle.scale < 1
+      ? ctx.dynamicRiskThrottle.scale
+      : 1;
+  const maxDirPct = styleGuard.maxDirectionalRiskPercent * dynamicScale;
   const majorSuffix = styleGuard.allowMajorAltHalving ? '(含主流·新同向山寨半风险)' : '(含主流)';
+  const throttleNote = ctx.dynamicRiskThrottle
+    ? formatDynamicRiskThrottleNote(
+        ctx.dynamicRiskThrottle,
+        ctx.config.riskControl.riskPerTradePercent,
+        styleGuard.maxDirectionalRiskPercent,
+      )
+    : null;
 
   const parts: string[] = [
     `# 轮次与账户快照（第 #${ctx.cycleNumber} 轮 · ${fmtBeijingTime(ctx.now, 'minute')} UTC+8 · 周期 ${ctx.cycleIntervalMinutes}m）`,
     `- 权益 ${fmtUsd(acc.equity)} · 可用 ${fmtUsd(acc.availableBalance)} · 已用保证金 ${fmtUsd(acc.marginUsed)} (${marginPct.toFixed(1)}%) · 浮盈 ${acc.unrealizedPnl >= 0 ? '+' : ''}${acc.unrealizedPnl.toFixed(2)}U · 持仓/挂单 ${acc.positionCount}/${ctx.config.riskControl.maxPositions}${costText}${idleText}`,
     `- 同向相关性风险占用：多头 ${dirRisk.longRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasLongMajor ? majorSuffix : ''} · 空头 ${dirRisk.shortRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasShortMajor ? majorSuffix : ''}`,
+    ...(throttleNote ? [`- ${throttleNote}`] : []),
   ];
 
   if (ctx.btcBenchmarkLine) {
@@ -557,7 +577,7 @@ function renderVolatileSection(
   if (dossiers.length > 0) {
     const sizingCtx = {
       equity: acc.equity,
-      riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent,
+      riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent * dynamicScale,
       minPositionSize: ctx.config.riskControl.marginBasedLimit ? 0 : ctx.config.riskControl.minPositionSize,
       btcEthMaxLeverage: ctx.config.riskControl.btcEthMaxLeverage,
       altcoinMaxLeverage: ctx.config.riskControl.altcoinMaxLeverage,

@@ -759,3 +759,47 @@ test('★ M2 端到端集成：ai_managed 走全市场 AI500 雷达 → ≤3万�
     else process.env.AQ_ENFORCE_RISK_BUDGET = prevBudget;
   }
 });
+
+test('★ Prompt 同步渲染三段式阶梯锁利规则 + 深度防御 CPPI 动态降档预算（与风控引擎口径一致）', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dossier = makeDossier('SOLUSDT', 150, false);
+  const bundle = buildManagedPrompts({
+    traderName: 'quant-cppi-check',
+    cycleNumber: 501,
+    now: new Date('2026-11-30T00:30:00Z'),
+    config: cfg,
+    account: {
+      equity: 40.47,
+      availableBalance: 40.47,
+      marginUsed: 0,
+      unrealizedPnl: 0,
+      positionCount: 0,
+    },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [dossier],
+    radarLeaderboard: [dossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 60200 · 1h +0.3% · 4h -0.8% · 24h -1.2%',
+    cycleIntervalMinutes: 15,
+    dynamicRiskThrottle: {
+      scale: 0.45,
+      regime: 'defense',
+      reasons: ['总回撤 15.8%（占总熔断 40%）', '连续有效亏损 5 笔'],
+      dailyBreakerUsage: 0.25,
+      totalBreakerUsage: 0.395,
+      consecutiveLosses: 5,
+    },
+  });
+
+  // System Prompt 明确写入进取档三段式棘轮（+1.5R 保本 / +1.8R 锁 +0.6R / +2.5R 追踪）与动态 CPPI 规则
+  assert.match(bundle.systemPrompt, /\+1\.5R/);
+  assert.match(bundle.systemPrompt, /\+1\.8R.*?\+0\.6R/);
+  assert.match(bundle.systemPrompt, /\+2\.5R/);
+  assert.match(bundle.systemPrompt, /动态 CPPI 降档/);
+
+  // Volatile User Prompt 同步展示深度防御降档横幅，并把同向总上限从 14.0% 同步缩容显示为 6.3%
+  assert.match(bundle.userPrompt, /动态回撤降档\[深度防御 · 45%\]/);
+  assert.match(bundle.userPrompt, /有效预算 2\.48%/);
+  assert.match(bundle.userPrompt, /多头 0\.00%\/6\.3%/);
+  assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
+});

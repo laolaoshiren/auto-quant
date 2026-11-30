@@ -2751,5 +2751,102 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
   assert.equal(fixedFar.approved.length, 1, `固定策略模式不应被托管远价限价护栏拦截：${fixedFar.rejected[0]?.reason ?? ''}`);
 });
 
+test('★ 机构级动态 CPPI 回撤降档（dynamicRiskScale=0.45）：同步硬钳制单笔风险预算与同方向总风险上限', () => {
+  const cfg = unboundedAiManagedConfig('aggressive'); // 5.5% 单笔, 12% 同向
+  const snaps = new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]);
+  const radar = new Map([['SOLUSDT', { score: 84, tier: 'strong' as const }]]);
+
+  // 权益 $100，止损距 2.5%：满档单笔风险 $5.50 → 名义 $220；
+  // 深度防御 45% 时单笔上限 = 5.5% × 0.45 = 2.475% ($2.475) → 最大名义 = $99.00！
+  const throttled = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 220, // 模型仍按满档报 $220，风控引擎必须硬裁到 ~$99
+        stopLoss: 97.5,
+        takeProfit: 107.5,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: radar,
+        strongThreshold: 75,
+        maxDirectionalRiskPercent: 12,
+        dynamicRiskScale: 0.45,
+        dynamicRiskLabel: '深度防御 45%',
+      },
+    }),
+  );
+
+  assert.equal(throttled.approved.length, 1, `降档后应裁剪放行而非误拒：${throttled.rejected[0]?.reason ?? ''}`);
+  const d = throttled.approved[0]!;
+  assert.ok(
+    d.positionSizeUsd <= 99.5,
+    `深度防御 45% 下单笔名义应被硬钳制在 ≤ $99.5，实得 $${d.positionSizeUsd.toFixed(2)}`,
+  );
+  assert.ok(
+    d.adjustments.some((a) => a.includes('动态回撤降档(深度防御 45%)')),
+    `调整记录应写明动态回撤降档原因：${JSON.stringify(d.adjustments)}`,
+  );
+
+  // 同时验证同向相关性上限已同步缩容至 12% × 0.45 = 5.4%：若已有 $5.50 多头风险（5.5% ≥ 5.4%），新多单必须被拒
+  const dirFull = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 80,
+        stopLoss: 97.5,
+        takeProfit: 107.5,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 80, marginUsed: 20, positionCount: 1 },
+      positions: new Map([
+        [
+          'ETHUSDT',
+          position({
+            symbol: 'ETHUSDT',
+            side: 'long',
+            quantity: 0.11,
+            entryPrice: 2000,
+            markPrice: 2000,
+            stopLoss: 1950, // 风险 = 50 * 0.11 = $5.50 (5.5% > 5.4%)
+            takeProfit: 2150,
+            leverage: 10,
+            notional: 220,
+            marginUsed: 22,
+          }),
+        ],
+      ]),
+      snapshots: new Map([
+        ['SOLUSDT', snapshot('SOLUSDT', 100)],
+        ['ETHUSDT', snapshot('ETHUSDT', 2000)],
+      ]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: radar,
+        strongThreshold: 75,
+        maxDirectionalRiskPercent: 12,
+        dynamicRiskScale: 0.45,
+        dynamicRiskLabel: '深度防御 45%',
+      },
+    }),
+  );
+  assert.equal(dirFull.approved.length, 0, '同向风险已占 5.5% ≥ 降档后上限 5.4%，必须拒绝叠加新多单');
+  assert.match(dirFull.rejected[0]?.reason ?? '', /同向相关性风险已满/);
+});
+
+
 
 

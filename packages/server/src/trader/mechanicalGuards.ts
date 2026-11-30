@@ -349,6 +349,8 @@ export async function applyBreakevenGuardForTrader(input: {
             breakevenTriggerR: managedParams.breakevenTriggerR,
             minBreakevenPriceMovePct: managedParams.minBreakevenPriceMovePct,
             breakevenFeeBufferPct: managedParams.breakevenFeeBufferPct,
+            profitLockTriggerR: managedParams.profitLockTriggerR,
+            profitLockFloorR: managedParams.profitLockFloorR,
             trailTriggerR: managedParams.trailTriggerR,
             initialStopLoss: activeThesis?.initialStopLoss ?? local.stop_loss,
             atr15mPct: input.getAtr15mPct?.(local.symbol) ?? null,

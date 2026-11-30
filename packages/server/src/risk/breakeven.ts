@@ -37,16 +37,18 @@ export interface ManagedBreakevenParams {
   breakevenTriggerR: number;
   minBreakevenPriceMovePct: number;
   breakevenFeeBufferPct: number;
+  profitLockTriggerR: number;
+  profitLockFloorR: number;
   trailTriggerR: number;
   trailAtrMultiplier: number;
   trailFloorPct: number;
 }
 
 /**
- * 智能托管 2.0：根据当前策略配置的风险档位解析保本与自适应宽追踪参数。
- * - `conservative`（稳健）：+1.0R 保本 / +1.5R 启追 / max(2.0×ATR15m, 2.5%)
- * - `balanced`（平衡）：+1.25R 保本 / +2.0R 启追 / max(2.2×ATR15m, 3.0%)
- * - `aggressive`（进取）：+1.5R 保本 / +2.5R 启追 / max(2.5×ATR15m, 3.5%)
+ * 智能托管 2.0：根据当前策略配置的风险档位解析三段式保护参数（保本 → 阶梯锁利 → 自适应宽追踪）。
+ * - `conservative`（稳健）：+1.0R 保本 / +1.25R 锁 +0.35R / +1.5R 启追 / max(2.0×ATR15m, 2.5%)
+ * - `balanced`（平衡）：+1.25R 保本 / +1.55R 锁 +0.45R / +2.0R 启追 / max(2.2×ATR15m, 3.0%)
+ * - `aggressive`（进取）：+1.5R 保本 / +1.80R 锁 +0.60R / +2.5R 启追 / max(2.5×ATR15m, 3.5%)
  */
 export function resolveManagedBreakevenParams(
   config?: StrategyConfig | null,
@@ -58,11 +60,19 @@ export function resolveManagedBreakevenParams(
     Number.isFinite(configuredTrailPercent) && configuredTrailPercent > 0
       ? configuredTrailPercent
       : 0;
+  const defaultProfitLock =
+    profileId === 'aggressive'
+      ? { triggerR: 1.8, floorR: 0.6 }
+      : profileId === 'balanced'
+        ? { triggerR: 1.55, floorR: 0.45 }
+        : { triggerR: 1.25, floorR: 0.35 };
   return {
     profileId,
     breakevenTriggerR: spec.breakevenTriggerR,
     minBreakevenPriceMovePct: 1.5,
     breakevenFeeBufferPct: 0.12,
+    profitLockTriggerR: defaultProfitLock.triggerR,
+    profitLockFloorR: defaultProfitLock.floorR,
     trailTriggerR: spec.trailingStartR,
     trailAtrMultiplier: spec.trailingAtrMultiple,
     trailFloorPct: Math.max(spec.trailingFloorPct, safeConfigured),
@@ -129,6 +139,10 @@ export interface BreakevenInput {
   breakevenTriggerR?: number;
   minBreakevenPriceMovePct?: number;
   breakevenFeeBufferPct?: number;
+  /** 可选 Stage 1.5 阶梯锁利触发 R（例如 1.75 表示浮盈达 +1.75R 时将硬地板抬升至 +profitLockFloorR）。 */
+  profitLockTriggerR?: number;
+  /** 可选 Stage 1.5 阶梯锁利地板 R（例如 0.50 表示锁定 +0.50R 实质利润，留足 ≥1.25R 呼吸空间）。 */
+  profitLockFloorR?: number;
   trailTriggerR?: number;
   initialStopLoss?: number | null;
   atr15mPct?: number | null;
@@ -221,6 +235,8 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
       : input.entryPrice - input.markPrice;
   const currentR = initialRiskDist > 0 ? favorableDist / initialRiskDist : null;
 
+  const R_EPS = 1e-9;
+
   if (useRAdaptive) {
     const reqR = effectiveBreakevenTriggerR!;
     const reqMovePct =
@@ -229,8 +245,8 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
       input.minBreakevenPriceMovePct > 0
         ? input.minBreakevenPriceMovePct
         : 1.5;
-    const hitR = currentR !== null ? currentR >= reqR : true;
-    const hitMove = priceMovePct >= reqMovePct;
+    const hitR = currentR !== null ? currentR + R_EPS >= reqR : true;
+    const hitMove = priceMovePct + R_EPS >= reqMovePct;
     if (!hitR || !hitMove) {
       const rTxt = currentR !== null ? `${currentR.toFixed(2)}R / 需 ≥${reqR}R` : '无初始R基准';
       return {
@@ -269,8 +285,45 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
         : input.entryPrice * (1 - feeBufferPct / 100)
       : input.entryPrice;
 
-  const stillAtRisk =
-    input.side === 'long' ? input.currentStop < breakeven : input.currentStop > breakeven;
+  /*
+   * Stage 1.5 盈利阶梯锁利棘轮（消除 +1.5R 到 +2.5R 之间 95% 浮盈全回吐死区）：
+   * - 仅当传入或配置了合法 `profitLockTriggerR > 0` 与 `profitLockFloorR > 0`，
+   *   且 `currentR >= profitLockTriggerR` 时生效；
+   * - 把硬地板从「保本位」单向抬升至 `entry ± profitLockFloorR × 1R`（如 +0.5R），
+   *   仍留足 ≥1.25R 趋势呼吸空间不洗飞主浪，同时杜绝 +1.8R 赢家遇 V 反退回 $0.05。
+   */
+  const effectiveProfitLockTriggerR =
+    input.profitLockTriggerR !== undefined && Number.isFinite(input.profitLockTriggerR)
+      ? input.profitLockTriggerR
+      : 0;
+  const effectiveProfitLockFloorR =
+    input.profitLockFloorR !== undefined && Number.isFinite(input.profitLockFloorR)
+      ? input.profitLockFloorR
+      : 0;
+
+  let floorStop = breakeven;
+  let profitLocked = false;
+  if (
+    useRAdaptive &&
+    currentR !== null &&
+    initialRiskDist > 0 &&
+    effectiveProfitLockTriggerR > 0 &&
+    effectiveProfitLockFloorR > 0 &&
+    currentR + R_EPS >= effectiveProfitLockTriggerR
+  ) {
+    const lockedStop =
+      input.side === 'long'
+        ? input.entryPrice + initialRiskDist * effectiveProfitLockFloorR
+        : input.entryPrice - initialRiskDist * effectiveProfitLockFloorR;
+    const betterThanBe = input.side === 'long' ? lockedStop > floorStop : lockedStop < floorStop;
+    if (betterThanBe) {
+      floorStop = lockedStop;
+      profitLocked = true;
+    }
+  }
+
+  const stillBelowFloor =
+    input.side === 'long' ? input.currentStop < floorStop : input.currentStop > floorStop;
 
   /*
    * 追踪距离：
@@ -292,7 +345,7 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
       input.trailTriggerR !== undefined && Number.isFinite(input.trailTriggerR) && input.trailTriggerR > 0
         ? input.trailTriggerR
         : (profileSpec?.trailingStartR ?? 1.5);
-    const trailUnlocked = currentR !== null ? currentR >= reqTrailR : priceMovePct >= 2.5;
+    const trailUnlocked = currentR !== null ? currentR + R_EPS >= reqTrailR : priceMovePct + R_EPS >= 2.5;
     if (!trailUnlocked) {
       trail = 0;
     } else {
@@ -314,11 +367,11 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
     }
   }
 
-  if (!stillAtRisk && trail === 0) {
+  if (!stillBelowFloor && trail === 0) {
     return {
       move: false,
       newStop: null,
-      reason: `止损 ${input.currentStop} 已在保本位 ${breakeven.toFixed(6)} 或更好的一侧，无需调整（止损只往有利方向移）。`,
+      reason: `止损 ${input.currentStop} 已在${profitLocked ? '锁利位' : '保本位'} ${floorStop.toFixed(6)} 或更好的一侧，无需调整（止损只往有利方向移）。`,
     };
   }
 
@@ -331,10 +384,10 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
 
   const candidate =
     trailed === null
-      ? breakeven
+      ? floorStop
       : input.side === 'long'
-        ? Math.max(breakeven, trailed)
-        : Math.min(breakeven, trailed);
+        ? Math.max(floorStop, trailed)
+        : Math.min(floorStop, trailed);
 
   /*
    * 与现有止损取更有利的一个 —— **这一句就是棘轮**。
@@ -357,10 +410,11 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
   }
 
   /*
-   * 追踪阶段防抖：止损已在保本或盈利侧时，忽略小于最小步长的微幅改善，
-   * 避免每 30 秒因 0.008% 的噪声跳动就撤换实盘保护单。
+   * 追踪阶段防抖：止损已到达当前地板（保本位或阶梯锁利位）及更好侧后的增量追踪阶段，
+   * 忽略小于最小步长的微幅改善，避免每 30 秒因微小抖动撤换保护单；
+   * 首次上移至保本位或阶梯锁利位（stillBelowFloor=true）不受防抖阻挡。
    */
-  if (!stillAtRisk && trail > 0) {
+  if (!stillBelowFloor && trail > 0) {
     const minStep =
       input.minStepPercent !== undefined && Number.isFinite(input.minStepPercent) && input.minStepPercent >= 0
         ? input.minStepPercent
@@ -392,14 +446,18 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
     };
   }
 
+  const usedTrailStop = trailed !== null && candidate === trailed && candidate !== floorStop;
+
   return {
     move: true,
     newStop: candidate,
     reason: useRAdaptive
       ? `进展 ${currentR !== null ? `${currentR.toFixed(2)}R` : `${priceMovePct.toFixed(2)}%`}（价格 ${priceMovePct >= 0 ? '+' : ''}${priceMovePct.toFixed(2)}%），` +
-        (trail > 0
+        (usedTrailStop
           ? `启动自适应宽追踪（回撤距 ${trail.toFixed(2)}%），把止损从 ${input.currentStop} 移到 ${candidate.toFixed(6)}`
-          : `移至含费率缓冲保本位 ${breakeven.toFixed(6)}（原止损 ${input.currentStop}）`) +
+          : profitLocked
+            ? `触发阶梯锁利，将止损抬升至 +${effectiveProfitLockFloorR.toFixed(2).replace(/\.00$/, '')}R 利润位 ${floorStop.toFixed(6)}（原止损 ${input.currentStop}）`
+            : `移至含费率缓冲保本位 ${breakeven.toFixed(6)}（原止损 ${input.currentStop}）`) +
         '（只往有利方向移，不再退回）。'
       : `浮盈 ${input.unrealizedPnlPercent.toFixed(2)}% 已达保本阈值 ${input.triggerPercent}%，` +
         (trail > 0

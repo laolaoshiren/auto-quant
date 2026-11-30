@@ -43,6 +43,12 @@ import { createLogger } from '../logger.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
 import {
+  computeDynamicRiskThrottle,
+  formatDynamicRiskThrottleNote,
+  summarizeEffectiveTradeStreak,
+  type DynamicRiskThrottleResult,
+} from '../risk/drawdownThrottle.js';
+import {
   checkCircuitBreakers,
   RiskEngine,
   type CircuitBreakerVerdict,
@@ -3795,8 +3801,9 @@ export class AutoTrader {
      * the peak is unrealised *profit*.
      */
     const highWater = equityStore.realizedHighWaterMark(traderId);
+    const dailyRealizedPnl = tradeStore.realizedPnlToday(traderId);
     const breaker = checkCircuitBreakers(config, account.equity, {
-      dailyRealizedPnl: tradeStore.realizedPnlToday(traderId),
+      dailyRealizedPnl,
       highWaterEquity: highWater,
     });
     /*
@@ -3812,6 +3819,50 @@ export class AutoTrader {
       if (this.stateNotices.has('circuit-breaker')) {
         this.clearStateNotice('circuit-breaker');
         this.emit('info', '熔断已解除，恢复正常决策。');
+      }
+    }
+
+    // 机构级动态回撤与连亏自适应降档风控（CPPI，仅 ai_managed 生效）：
+    // 禁止满风险一路撞向日亏/总回撤硬熔断墙，按 35%/60% 熔断线或 3/5 连亏平滑缩容至 70%/45%。
+    let managedDynamicThrottle: DynamicRiskThrottleResult | null = null;
+    if (this.deps.trader.mode === 'ai_managed') {
+      const dailyLossPercent =
+        account.equity > 0 && dailyRealizedPnl < 0
+          ? (Math.abs(dailyRealizedPnl) / account.equity) * 100
+          : 0;
+      const totalDrawdownPercent =
+        highWater > 0 ? Math.max(0, ((highWater - account.equity) / highWater) * 100) : 0;
+      const recentClosedForThrottle = tradeStore.list(traderId, 20);
+      const streakSummary = summarizeEffectiveTradeStreak(
+        recentClosedForThrottle.map((t) => ({ netPnl: t.netPnl })),
+        account.equity,
+        config.riskControl.riskPerTradePercent,
+      );
+      managedDynamicThrottle = computeDynamicRiskThrottle({
+        dailyLossPercent,
+        totalDrawdownPercent,
+        consecutiveLosses: streakSummary.consecutiveLosses,
+        trendRecoveryConfirmed: streakSummary.trendRecoveryConfirmed,
+        maxDailyLossPercent: config.circuitBreaker.maxDailyLossPercent,
+        maxTotalDrawdownPercent: config.circuitBreaker.maxTotalDrawdownPercent,
+      });
+      const baseMaxDirPct =
+        MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent;
+      const throttleNote = formatDynamicRiskThrottleNote(
+        managedDynamicThrottle,
+        config.riskControl.riskPerTradePercent,
+        baseMaxDirPct,
+      );
+      if (throttleNote) {
+        this.emitOnChange(
+          'managed-dynamic-throttle',
+          'warn',
+          `[智能托管2.0] ${throttleNote}`,
+          `${managedDynamicThrottle.regime}:${Math.round(managedDynamicThrottle.scale * 100)}`,
+        );
+      } else if (this.stateNotices.has('managed-dynamic-throttle')) {
+        this.clearStateNotice('managed-dynamic-throttle');
+        this.emit('info', '[智能托管2.0] 回撤与连亏状态已修复，单笔与同向风险预算自动恢复 100% 满档。');
       }
     }
 
@@ -4646,6 +4697,7 @@ export class AutoTrader {
         enableAgenticProtocol: typeof this.deps.model.chat === 'function',
         calibration: managedCalibration,
         derivativesFlowBySymbol: managedRadar.derivativesFlowBySymbol,
+        dynamicRiskThrottle: managedDynamicThrottle,
       });
       systemPrompt = managedBundle.systemPrompt;
       stablePrompt = managedBundle.stablePrompt;
@@ -5423,6 +5475,12 @@ export class AutoTrader {
               enforceWatchTierGuard: false,
               maxDirectionalRiskPercent:
                 MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
+              ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999
+                ? {
+                    dynamicRiskScale: managedDynamicThrottle.scale,
+                    dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
+                  }
+                : {}),
               pendingExposures: pendingRows.map((p) => ({
                 symbol: p.symbol,
                 side: p.side === 'long' ? ('long' as const) : ('short' as const),

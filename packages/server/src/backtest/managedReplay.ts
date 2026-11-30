@@ -40,6 +40,11 @@ import {
 import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
 import { shouldMoveStopToBreakeven } from '../risk/breakeven.js';
 import {
+  computeDynamicRiskThrottle,
+  summarizeEffectiveTradeStreak,
+  type DynamicRiskThrottleTiers,
+} from '../risk/drawdownThrottle.js';
+import {
   RiskEngine,
   type DirectionalExposureItem,
   type RiskEnvironment,
@@ -90,6 +95,14 @@ export interface ReplayProfileConfig {
   minBreakevenPriceMovePct?: number;
   /** 保本位向盈利侧偏移的手续费缓冲（%，默认 0.12）。 */
   breakevenFeeBufferPct?: number;
+  /** 可选 Stage 1.5 阶梯锁利触发 R（例如 1.75）。 */
+  profitLockTriggerR?: number;
+  /** 可选 Stage 1.5 阶梯锁利地板 R（例如 0.50）。 */
+  profitLockFloorR?: number;
+  /** 是否启用机构 CPPI 动态回撤与连亏自适应降档风控（默认 false 保持旧回放逐字节兼容）。 */
+  enableDynamicDrawdownThrottle?: boolean;
+  /** 可选自定义动态回撤降档阶梯（供网格 A/B 对比）。 */
+  dynamicRiskTiers?: Partial<DynamicRiskThrottleTiers>;
   /** 启动自适应追踪止损所需的最小 R 倍数（例如 1.5 或 2.5）。 */
   trailingStartR: number;
   /** 自适应追踪止损的 ATR15m 倍数（例如 2.0 或 3.0）。 */
@@ -331,7 +344,7 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
     },
     {
       id: 'v2_balanced',
-      name: '新平衡 (3.5%风险/仅强75+/1.25R保本/1.8xMAE)',
+      name: '新平衡 (3.5%风险/1.25R保本/1.55R锁利/CPPI)',
       baseProfile: 'balanced',
       riskPerTradePercent: 3.5,
       maxDirectionalRiskPercent: 8.0,
@@ -340,12 +353,15 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
       breakevenTriggerR: 1.25,
       minBreakevenPriceMovePct: 1.5,
       breakevenFeeBufferPct: 0.12,
+      profitLockTriggerR: 1.55,
+      profitLockFloorR: 0.45,
       trailingStartR: 2.0,
       trailingAtrMultiple: 2.5,
       trailingFloorPct: 3.0,
       maeMultipleOfSl: 1.8,
       timeStopHours: 16,
       timeStopMinProgressR: 0.3,
+      enableDynamicDrawdownThrottle: true,
       roundTripFeeRate: 0.001,
       initialEquity,
       maxLeverage: 15,
@@ -354,7 +370,7 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
     },
     {
       id: 'v2_aggressive',
-      name: '新进取 (5.5%风险/仅强75+/1.5R保本/2.5R追踪)',
+      name: '新进取 (5.5%风险/1.5R保本/1.8R锁利/CPPI)',
       baseProfile: 'aggressive',
       riskPerTradePercent: 5.5,
       maxDirectionalRiskPercent: 12.0,
@@ -363,12 +379,15 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
       breakevenTriggerR: 1.5,
       minBreakevenPriceMovePct: 1.8,
       breakevenFeeBufferPct: 0.12,
+      profitLockTriggerR: 1.8,
+      profitLockFloorR: 0.6,
       trailingStartR: 2.5,
       trailingAtrMultiple: 3.0,
       trailingFloorPct: 3.5,
       maeMultipleOfSl: 2.0,
       timeStopHours: 24,
       timeStopMinProgressR: 0.25,
+      enableDynamicDrawdownThrottle: true,
       roundTripFeeRate: 0.001,
       initialEquity,
       maxLeverage: 20,
@@ -913,6 +932,8 @@ export function runManagedReplay(
 
   let highWaterEquity = initialEquity;
   let maxDrawdownPct = 0;
+  let currentUtcDay = -1;
+  let dayStartEquity = initialEquity;
 
   const closePosition = (
     pos: OpenSimPosition,
@@ -1010,6 +1031,12 @@ export function runManagedReplay(
       }
     }
 
+    const stepUtcDay = Math.floor(T / 86_400_000);
+    if (stepUtcDay !== currentUtcDay) {
+      currentUtcDay = stepUtcDay;
+      dayStartEquity = computeMarkToMarketEquity(latestPrices);
+    }
+
     // 1) 先撮合已有待成交 Maker 限价挂单（在上一根或更早挂出，检查本根 bar 是否触价成交）
     for (const [symbol, pend] of [...pendingLimits.entries()]) {
       const active = activeBarsThisStep.get(symbol);
@@ -1099,6 +1126,8 @@ export function runManagedReplay(
           breakevenTriggerR: profile.breakevenTriggerR,
           minBreakevenPriceMovePct: profile.minBreakevenPriceMovePct ?? 1.5,
           breakevenFeeBufferPct: profile.breakevenFeeBufferPct ?? 0.12,
+          profitLockTriggerR: profile.profitLockTriggerR,
+          profitLockFloorR: profile.profitLockFloorR,
           trailTriggerR: profile.trailingStartR,
           initialStopLoss: pos.initialStopLoss,
           atr15mPct,
@@ -1257,7 +1286,39 @@ export function runManagedReplay(
         profile,
       });
 
-      const riskUsd = (equityNow * profile.riskPerTradePercent) / 100;
+      let effectiveRiskPct = profile.riskPerTradePercent;
+      let effectiveMaxDirPct = profile.maxDirectionalRiskPercent;
+      if (profile.enableDynamicDrawdownThrottle) {
+        const dailyLossPct =
+          dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - equityNow) / dayStartEquity) * 100) : 0;
+        const totalDdPct =
+          highWaterEquity > 0
+            ? Math.max(0, ((highWaterEquity - equityNow) / highWaterEquity) * 100)
+            : 0;
+        const recentClosedDesc = trades
+          .slice(-12)
+          .reverse()
+          .map((t) => ({ netPnl: t.netPnl, realizedR: t.rMultiple }));
+        const streakSummary = summarizeEffectiveTradeStreak(
+          recentClosedDesc,
+          equityNow,
+          profile.riskPerTradePercent,
+        );
+        const profileSpec = MANAGED_RISK_PROFILES[profile.baseProfile ?? 'balanced'];
+        const throttle = computeDynamicRiskThrottle({
+          dailyLossPercent: dailyLossPct,
+          totalDrawdownPercent: totalDdPct,
+          consecutiveLosses: streakSummary.consecutiveLosses,
+          trendRecoveryConfirmed: streakSummary.trendRecoveryConfirmed,
+          maxDailyLossPercent: profileSpec.maxDailyLossPercent,
+          maxTotalDrawdownPercent: profileSpec.maxTotalDrawdownPercent,
+          tiers: profile.dynamicRiskTiers,
+        });
+        effectiveRiskPct = profile.riskPerTradePercent * throttle.scale;
+        effectiveMaxDirPct = profile.maxDirectionalRiskPercent * throttle.scale;
+      }
+
+      const riskUsd = (equityNow * effectiveRiskPct) / 100;
       const slDist = Math.abs(plannedEntry - stopLoss);
       const targetNotional = slDist > 0 ? (riskUsd / slDist) * plannedEntry : equityNow * 0.5;
 
@@ -1324,7 +1385,7 @@ export function runManagedReplay(
           watchMaxRiskPercent: Math.max(0.5, profile.riskPerTradePercent * 0.5),
           watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
           watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
-          maxDirectionalRiskPercent: profile.maxDirectionalRiskPercent,
+          maxDirectionalRiskPercent: effectiveMaxDirPct,
           pendingExposures,
         },
       };

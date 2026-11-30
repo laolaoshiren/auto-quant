@@ -419,3 +419,121 @@ test('★ 进取档保本/追踪门槛：1.2R 暂不移保本、1.6R 移含费�
     `进取档 2.8R 应按 2.5×ATR=5% 宽追踪 (105.64)，实得 ${agg28.newStop}`,
   );
 });
+
+test('★ Stage 1.5 阶梯锁利棘轮：三档参数映射 + 实盘 TRUMPUSDT +1.8R 空单锁 +0.6R 利润防 V 反归零', () => {
+  const cons = resolveManagedBreakevenParams(unboundedAiManagedConfig('conservative'));
+  const bal = resolveManagedBreakevenParams(unboundedAiManagedConfig('balanced'));
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  assert.deepEqual(
+    {
+      cons: [cons.profitLockTriggerR, cons.profitLockFloorR],
+      bal: [bal.profitLockTriggerR, bal.profitLockFloorR],
+      agg: [agg.profitLockTriggerR, agg.profitLockFloorR],
+    },
+    {
+      cons: [1.25, 0.35],
+      bal: [1.55, 0.45],
+      agg: [1.8, 0.6],
+    },
+  );
+
+  // 实盘 TRUMPUSDT 空单回放：entry=0.71, initialSL=0.7225 (1R=0.0125), 此前在 +1.5R 已移保本至 0.709148
+  // 当价格跌至 0.6875 (+1.80R) 时：必须从保本位 0.709148 压低至 +0.60R 锁利位 0.7025（而非坐视 V 反打回保本 +$0.05）
+  const trumpLocked = shouldMoveStopToBreakeven(
+    base({
+      side: 'short',
+      entryPrice: 0.71,
+      initialStopLoss: 0.7225,
+      currentStop: 0.709148,
+      markPrice: 0.6875,
+      unrealizedPnlPercent: 31.6,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.5,
+    }),
+  );
+  assert.equal(trumpLocked.move, true, '空单达 +1.80R 时必须触发 Stage 1.5 阶梯锁利');
+  assert.ok(
+    Math.abs(trumpLocked.newStop! - 0.7025) < 1e-6,
+    `预期锁定 +0.60R 止损位 0.7025，实得 ${trumpLocked.newStop}`,
+  );
+  assert.match(trumpLocked.reason, /阶梯锁利/);
+
+  // 价格随后 V 反回抽到 0.6975 (+1.0R)：棘轮永不回退，止损锁死在 0.7025
+  const pullback = shouldMoveStopToBreakeven(
+    base({
+      side: 'short',
+      entryPrice: 0.71,
+      initialStopLoss: 0.7225,
+      currentStop: 0.7025,
+      markPrice: 0.6975,
+      unrealizedPnlPercent: 17.6,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.5,
+    }),
+  );
+  assert.equal(pullback.move, false, '锁利后回撤绝不可放宽止损');
+
+  // 做多方向 +1.80R 锁利与 +3.0R 顺畅接管宽追踪
+  const longLocked = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 98, // 1R = 2
+      currentStop: 100.12,
+      markPrice: 103.6, // +1.80R, +3.6%
+      unrealizedPnlPercent: 36,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.2,
+    }),
+  );
+  assert.equal(longLocked.move, true);
+  assert.ok(Math.abs(longLocked.newStop! - 101.2) < 1e-6, `预期多单锁利位 101.2，实得 ${longLocked.newStop}`);
+
+  // 突破至 +3.5R (mark=107, 宽追踪 3.5% → 103.255 > 101.2)：自然交棒自适应宽追踪
+  const longTrail = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 98,
+      currentStop: 101.2,
+      markPrice: 107,
+      unrealizedPnlPercent: 70,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.2,
+    }),
+  );
+  assert.equal(longTrail.move, true);
+  assert.ok(Math.abs(longTrail.newStop! - 107 * 0.965) < 1e-6);
+});
