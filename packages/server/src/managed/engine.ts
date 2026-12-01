@@ -24,7 +24,7 @@ import {
   type Timeframe,
 } from '@aq/shared';
 
-import type { ChatMessage, ToolCall, ToolSpec } from '../llm/types.js';
+import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 import type { RadarBias } from '../radar/ai500.js';
 import { managedNotesStore } from './notes.js';
 import {
@@ -82,7 +82,7 @@ export interface ManagedChatModel {
       signal?: AbortSignal;
       maxTokens?: number;
       tools?: readonly ToolSpec[];
-      toolChoice?: 'auto' | 'none' | 'required';
+      toolChoice?: ToolChoice;
     },
   ): Promise<{
     text: string;
@@ -95,6 +95,8 @@ export interface ManagedChatModel {
       reasoningTokens?: number | null;
     };
     toolCalls?: ToolCall[];
+    reasoningContent?: string;
+    thinkingBlocks?: unknown[];
   }>;
 }
 
@@ -158,6 +160,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       '【第 1 步】声明本轮交易计划：大盘状态、当前持仓的逐一检查结论，以及本轮重点评估的 AI500 高分候选。常规轮次应先调用 plan（可与 update_notes / update_thesis 同轮并行）。',
     parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         market_regime: {
           type: 'string',
@@ -168,6 +171,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
           description: '逐个当前持仓的简明评估。',
           items: {
             type: 'object',
+            additionalProperties: false,
             properties: {
               symbol: { type: 'string' },
               status: { type: 'string', description: '论点是否依然成立、是否达加仓/锁利/离场条件。' },
@@ -180,6 +184,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
           description: '本轮重点关注的候选标的与初步筛选结论。',
           items: {
             type: 'object',
+            additionalProperties: false,
             properties: {
               symbol: { type: 'string' },
               view: { type: 'string' },
@@ -197,6 +202,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       '【第 2 步·可选】维护按标的唯一替换的跨轮观察笔记（强制包含可验证的数字价位/量比/指标触发条件），或在旧观察被市场证伪时累加 counterexamples 反例计数。',
     parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         op: {
           type: 'string',
@@ -222,6 +228,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       '【第 2 步·可选】更新当前已持有仓位的结构化论点（加仓条件、减仓目标、结构失效位、时间止损小时数 time_stop_hours、最低进展 min_progress_r、最大不利偏移硬线 max_adverse_excursion_pct）。严禁提前将本轮尚未成交的减仓/加仓/移损写成“已减仓/已加仓/已移损”的既成事实——只写未来触发条件与结构目标，已执行状态由系统在真实成交后自动同步。',
     parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         symbol: { type: 'string', description: '已持仓标的（如 SOLUSDT）。' },
         entry_basis: { type: 'string', description: '开仓核心依据。' },
@@ -249,6 +256,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       '【可选·限流】仅在确需查验“上方档案未展开”的雷达外标的时拉取 K 线（每轮最多 4 次）。上方已展开标的自带最新 30 根 4h/15m/1m K 线，严禁重复拉取以免拖慢周期错过行情。',
     parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         symbol: { type: 'string' },
         timeframe: { type: 'string', enum: ['1m', '5m', '15m', '1h', '4h', '1d'] },
@@ -263,6 +271,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       '【第 3 步·必选终结】提交本轮最终交易决策。严禁空决策：必须对每个已成交的真实持仓给出 hold 或战术动作（close/reduce/add/adjust_protection）；对未成交的待成交限价挂单，继续保留等待成交必须用 wait（切勿用 hold），需撤单时用 cancel_pending；对每个重点候选给出 wait/skip 或开仓动作（open_long/open_short）。执行 add_to_position 顺势滚仓时，请同步传入 position_size_usd、合并保本 stop_loss 以及顺延拓展后的新 take_profit。调用此工具后本轮决策立即结束。',
     parameters: {
       type: 'object',
+      additionalProperties: false,
       properties: {
         summary: {
           type: 'string',
@@ -278,6 +287,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
           description: '本轮完整决策列表。',
           items: {
             type: 'object',
+            additionalProperties: false,
             properties: {
               symbol: { type: 'string' },
               action: {
@@ -355,16 +365,25 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
 /*  Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
 
-function safeParseArgs(raw: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    /* ignore invalid JSON */
+export type ParsedToolArgs =
+  | { ok: true; args: Record<string, unknown> }
+  | { ok: false; error: string };
+
+export function safeParseArgs(raw: string): ParsedToolArgs {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: false, error: '参数为空字符串' };
   }
-  return {};
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { ok: true, args: parsed as Record<string, unknown> };
+    }
+    const actualType = parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed;
+    return { ok: false, error: `解析结果为 ${actualType} 而非 JSON 对象` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function addNullable(a: number | null, b: number | null | undefined): number | null {
@@ -580,12 +599,11 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
   /*
    * 默认 5 轮（原 4 轮实盘 Cycle #51 撞坑：模型连查 3 轮 get_klines 后在第 4 轮调了 plan+update_notes，
    * 没收到“这是最后一轮”的硬约束，直接撞上限退回 fallback_hold_wait 静默丢掉了整轮刚算好的 XRPUSDT 挂单）。
-   * 第 1~(maxRounds-1) 轮保持完整工具列表以维持前缀缓存高命中；仅当进入最后一轮仍未 finalize 时，
-   * 收窄工具集为仅保留 finalize + toolChoice:'required'，确保整轮推理绝不被白白丢弃。
+   * 全部轮次保持完整 `MANAGED_AGENT_TOOLS` 不变以保护供应商 KV 缓存前缀；进入最后一轮仍未 finalize 时，
+   * 改用定向 `toolChoice: { type: 'function', name: 'finalize' }` 强制拍板。
    */
   const maxRounds = Math.max(2, Math.min(8, input.maxRounds ?? 5));
   const maxKlineCalls = Math.max(1, Math.min(12, input.maxKlineCalls ?? 4));
-  const finalizeOnlyTools = MANAGED_AGENT_TOOLS.filter((tool) => tool.name === 'finalize');
   const expandedSet = new Set(
     (input.expandedSymbols ?? []).map((s) => normalizeSymbol(s)).filter(Boolean),
   );
@@ -639,8 +657,8 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     }
     const res = await input.model.chat(messages, {
       signal: input.signal,
-      tools: isFinalTurn ? finalizeOnlyTools : MANAGED_AGENT_TOOLS,
-      toolChoice: isFinalTurn ? 'required' : 'auto',
+      tools: MANAGED_AGENT_TOOLS,
+      toolChoice: isFinalTurn ? { type: 'function', name: 'finalize' } : 'auto',
     });
 
     totalLatencyMs += res.latencyMs;
@@ -680,7 +698,12 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
         };
       }
       // 既没调工具也没给 `<decision>`：催促调用 `finalize` 拍板
-      messages.push({ role: 'assistant', content: res.text });
+      messages.push({
+        role: 'assistant',
+        content: res.text,
+        ...(res.reasoningContent !== undefined ? { reasoningContent: res.reasoningContent } : {}),
+        ...(res.thinkingBlocks !== undefined ? { thinkingBlocks: res.thinkingBlocks } : {}),
+      });
       messages.push({
         role: 'user',
         content: '请立即调用 `finalize` 工具提交本轮完整决策（每个持仓与重点候选都需明确表态），不得空返。',
@@ -688,10 +711,12 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       continue;
     }
 
-    // 记录 assistant 工具调用消息
+    // 记录 assistant 工具调用消息（原样保留 DeepSeek reasoningContent / Anthropic thinkingBlocks / Gemini thoughtSignature）
     messages.push({
       role: 'assistant',
       content: res.text,
+      ...(res.reasoningContent !== undefined ? { reasoningContent: res.reasoningContent } : {}),
+      ...(res.thinkingBlocks !== undefined ? { thinkingBlocks: res.thinkingBlocks } : {}),
       toolCalls: calls,
     });
 
@@ -703,7 +728,21 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     } | null = null;
 
     for (const call of calls) {
-      const args = safeParseArgs(call.arguments);
+      const parsedArgs = safeParseArgs(call.arguments);
+      if (!parsedArgs.ok) {
+        stageTrace.push(`args_err:${call.name}`);
+        messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: JSON.stringify({
+            ok: false,
+            error: `参数不是合法 JSON 对象: ${parsedArgs.error}，请修正 JSON 语法后重新调用该工具`,
+          }),
+        });
+        continue;
+      }
+      const args = parsedArgs.args;
 
       if (call.name === 'plan') {
         const regime = asText(args['market_regime']) ?? '已评估当前格局';

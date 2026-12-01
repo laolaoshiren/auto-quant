@@ -7,6 +7,7 @@ import {
   type FinishReason,
   type OutboundRequest,
   type ToolCall,
+  type ToolChoice,
   type ToolSpec,
   type WireUsage,
 } from './types.js';
@@ -32,8 +33,13 @@ export interface AnthropicBodyOptions {
   jsonSchema?: Record<string, unknown>;
   /** 原生 function calling 的工具清单（2026-10-23，见 `types.ts` 的 `ChatRequest.tools`）。 */
   tools?: readonly ToolSpec[];
-  toolChoice?: 'auto' | 'none' | 'required';
+  toolChoice?: ToolChoice;
+  /** 是否开启 Anthropic Messages API SSE 流式（默认 false）。 */
+  stream?: boolean;
 }
+
+const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
+const EPHEMERAL_CACHE_CONTROL = { type: 'ephemeral' } as const;
 
 type JsonObject = Record<string, unknown>;
 
@@ -74,6 +80,43 @@ export function rejectsSamplingParameters(model: string): boolean {
 /* -------------------------------------------------------------------------- */
 /*  Request building                                                           */
 /* -------------------------------------------------------------------------- */
+
+function isToolResultMessage(msg: JsonObject): boolean {
+  const content = msg['content'];
+  if (!Array.isArray(content) || content.length === 0) return false;
+  return content.some((block) => asObject(block)?.['type'] === 'tool_result');
+}
+
+/**
+ * 给单条 wire 消息末尾的最后一个可缓存块挂上 `cache_control: { type: 'ephemeral' }`。
+ * 严禁把 `cache_control` 挂在 `thinking` / `redacted_thinking` 或空文本块上（Anthropic 规范直接拒 400）。
+ */
+function tryMarkMessageCacheControl(msg: JsonObject): boolean {
+  const content = msg['content'];
+  if (typeof content === 'string') {
+    if (content === '') return false;
+    msg['content'] = [
+      {
+        type: 'text',
+        text: content,
+        cache_control: { ...EPHEMERAL_CACHE_CONTROL },
+      },
+    ];
+    return true;
+  }
+  if (!Array.isArray(content) || content.length === 0) return false;
+  for (let i = content.length - 1; i >= 0; i -= 1) {
+    const block = asObject(content[i]);
+    if (!block) continue;
+    const blockType = block['type'];
+    if (blockType === 'thinking' || blockType === 'redacted_thinking') continue;
+    if (blockType === 'text' && (typeof block['text'] !== 'string' || block['text'] === '')) continue;
+    if ('cache_control' in block) return false;
+    content[i] = { ...block, cache_control: { ...EPHEMERAL_CACHE_CONTROL } };
+    return true;
+  }
+  return false;
+}
 
 export function buildBody(
   model: string,
@@ -123,25 +166,39 @@ export function buildBody(
       }
       continue;
     }
-    if (m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0) {
+    const thinkingBlocks =
+      m.role === 'assistant' && Array.isArray(m.thinkingBlocks) && m.thinkingBlocks.length > 0
+        ? m.thinkingBlocks
+        : undefined;
+    const hasToolCalls = m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0;
+    if (hasToolCalls || thinkingBlocks !== undefined) {
       /*
-       * 助手消息：文字块 + 若干个 tool_use 块（同一轮可以并行调多个）。
-       * 文字为空时只放 tool_use 块 —— 塞一个空 text 块会被判 invalid。
+       * 助手消息：原样 thinking / redacted_thinking 块（必须排在最前以通过签名校验）
+       * + 文字块 + 若干个 tool_use 块（同一轮可以并行调多个）。
+       * 文字为空时不塞空 text 块 —— 空 text 块会被判 invalid。
        */
-      const blocks: JsonObject[] = [];
-      if (m.content !== '') blocks.push({ type: 'text', text: m.content });
-      for (const c of m.toolCalls) {
-        let input: JsonObject = {};
-        try {
-          const parsed: unknown = JSON.parse(c.arguments);
-          /* Anthropic 严格要求 `tool_use.input` 是 JSON 对象（不能是数组/原始值/null）。 */
-          if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            input = parsed as JsonObject;
-          }
-        } catch {
-          /* 参数不是合法 JSON：留空对象，让模型在下一轮看到"工具没收到参数"而不是整轮炸掉。 */
+      const blocks: unknown[] = [];
+      if (thinkingBlocks !== undefined) {
+        for (const tb of thinkingBlocks) {
+          const obj = asObject(tb);
+          blocks.push(obj ? { ...obj } : tb);
         }
-        blocks.push({ type: 'tool_use', id: c.id, name: c.name, input });
+      }
+      if (m.content !== '') blocks.push({ type: 'text', text: m.content });
+      if (m.toolCalls !== undefined) {
+        for (const c of m.toolCalls) {
+          let input: JsonObject = {};
+          try {
+            const parsed: unknown = JSON.parse(c.arguments);
+            /* Anthropic 严格要求 `tool_use.input` 是 JSON 对象（不能是数组/原始值/null）。 */
+            if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              input = parsed as JsonObject;
+            }
+          } catch {
+            /* 参数不是合法 JSON：留空对象，让模型在下一轮看到"工具没收到参数"而不是整轮炸掉。 */
+          }
+          blocks.push({ type: 'tool_use', id: c.id, name: c.name, input });
+        }
       }
       wireMessages.push({ role: 'assistant', content: blocks });
       continue;
@@ -149,15 +206,26 @@ export function buildBody(
     wireMessages.push({ role: m.role, content: m.content });
   }
 
+  let cacheBreakpointsUsed = 0;
+
   const body: JsonObject = {
     model,
     max_tokens: options.maxTokens ?? DEFAULT_MAX_TOKENS,
     messages: wireMessages,
-    stream: false,
+    stream: options.stream === true,
   };
 
-  // `system` is top-level. There is no `system` role in `messages` at all.
-  if (system !== undefined) body['system'] = system;
+  // `system` 以 block 数组形式携带 Prompt Caching 断点（严格计入 ≤ 4 预算）。
+  if (system !== undefined) {
+    body['system'] = [
+      {
+        type: 'text',
+        text: system,
+        cache_control: { ...EPHEMERAL_CACHE_CONTROL },
+      },
+    ];
+    cacheBreakpointsUsed += 1;
+  }
 
   if (options.temperature !== undefined && !rejectsSamplingParameters(model)) {
     body['temperature'] = options.temperature;
@@ -181,26 +249,78 @@ export function buildBody(
    * OpenAI 那层 `{type:'function', function:{…}}` 包装，且 schema 字段叫
    * `input_schema` 而不是 `parameters`。照抄 OpenAI 的形状会被网关拒收。
    *
+   * 为最后一个 tool 定义挂上 `cache_control: { type: 'ephemeral' }`，
+   * 使整个 tools 前缀纳入 Prompt Caching。
+   *
    * ⚠️ 与 `output_config` 的 `json_schema` **互斥**：要求"必须吐某个 schema
    * 的 JSON"和"你可以选择调工具"是两条相反的指令，同时发会让模型永远
    * 不调工具（它被约束成只能输出那个 schema）。
    */
   if (options.tools !== undefined && options.tools.length > 0) {
-    body['tools'] = options.tools.map((t) => ({
+    const canCacheTools = cacheBreakpointsUsed < MAX_ANTHROPIC_CACHE_BREAKPOINTS;
+    body['tools'] = options.tools.map((t, index) => ({
       name: t.name,
       description: t.description,
       input_schema: t.parameters,
+      ...(canCacheTools && index === options.tools!.length - 1
+        ? { cache_control: { ...EPHEMERAL_CACHE_CONTROL } }
+        : {}),
     }));
+    if (canCacheTools) cacheBreakpointsUsed += 1;
     /*
-     * Anthropic 的 `tool_choice` 形状也与 OpenAI 不同：
-     *   auto     → {type:'auto'}
-     *     required → {type:'any'}          ← 名字完全不一样
-     *   none     → 省略（没有 'none' 这个 type）
+     * Anthropic 的 `tool_choice` 形状：
+     *   auto                       → {type:'auto'}
+     *   required                   → {type:'any'}
+     *   {type:'function', name}    → {type:'tool', name}
+     *   none                       → 省略
      */
     const choice = options.toolChoice;
-    if (choice === 'required') body['tool_choice'] = { type: 'any' };
-    else if (choice === 'auto') body['tool_choice'] = { type: 'auto' };
+    if (typeof choice === 'object' && choice !== null) {
+      body['tool_choice'] = { type: 'tool', name: choice.name };
+    } else if (choice === 'required') {
+      body['tool_choice'] = { type: 'any' };
+    } else if (choice === 'auto') {
+      body['tool_choice'] = { type: 'auto' };
+    }
     delete body['output_config'];
+  }
+
+  /*
+   * 多轮对话 / 多轮工具循环 Prompt Caching 断点（全请求严格 ≤ 4 个断点）：
+   *   - 工具循环中：给最新一条 `tool_result` 消息挂断点（供下一轮命中），若有多轮
+   *     `tool_result` 且剩余预算允许，再给前一条 `tool_result` 挂断点（让本轮立刻命中）；
+   *   - 末尾是普通 `user` 追加提示（例如末轮拍板提示或拆分后的动态段）时，给它之前
+   *     最近一条可缓存的稳定前序消息挂断点。
+   */
+  let remainingBreakpoints = MAX_ANTHROPIC_CACHE_BREAKPOINTS - cacheBreakpointsUsed;
+  if (remainingBreakpoints > 0 && wireMessages.length >= 2) {
+    const toolResultIndices: number[] = [];
+    for (let i = 0; i < wireMessages.length; i += 1) {
+      if (isToolResultMessage(wireMessages[i]!)) toolResultIndices.push(i);
+    }
+
+    if (
+      toolResultIndices.length > 0 &&
+      toolResultIndices[toolResultIndices.length - 1] === wireMessages.length - 1
+    ) {
+      const latestIdx = toolResultIndices[toolResultIndices.length - 1]!;
+      if (tryMarkMessageCacheControl(wireMessages[latestIdx]!)) {
+        remainingBreakpoints -= 1;
+      }
+      if (remainingBreakpoints > 0 && toolResultIndices.length >= 2) {
+        const prevIdx = toolResultIndices[toolResultIndices.length - 2]!;
+        if (tryMarkMessageCacheControl(wireMessages[prevIdx]!)) {
+          remainingBreakpoints -= 1;
+        }
+      }
+    } else {
+      for (let i = wireMessages.length - 2; i >= 0 && remainingBreakpoints > 0; i -= 1) {
+        if (tryMarkMessageCacheControl(wireMessages[i]!)) {
+          remainingBreakpoints -= 1;
+          break;
+        }
+      }
+    }
   }
 
   return body;
@@ -295,6 +415,22 @@ export interface AnthropicParsedResponse {
   isEmpty: boolean;
   /** 原生 function calling 的产出（2026-10-23）。`undefined` = 这一轮没调工具。 */
   toolCalls?: ToolCall[];
+  /** 原样保留的 `thinking` / `redacted_thinking` 块，多轮工具调用时需置顶回传。 */
+  thinkingBlocks?: unknown[];
+}
+
+/** 原样提取 `content[]` 中 `thinking` 与 `redacted_thinking` 块（保留 `signature` / `data`）。 */
+export function extractThinkingBlocks(content: unknown): unknown[] | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const out: unknown[] = [];
+  for (const block of content) {
+    const item = asObject(block);
+    if (!item) continue;
+    if (item['type'] === 'thinking' || item['type'] === 'redacted_thinking') {
+      out.push({ ...item });
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -342,6 +478,7 @@ export function parseResponse(
   const model = typeof root['model'] === 'string' ? String(root['model']) : fallbackModel;
   const text = extractText(root['content']);
   const toolCalls = extractToolCalls(root['content']);
+  const thinkingBlocks = extractThinkingBlocks(root['content']);
 
   /*
    * ⚠️ 有 tool_use 块时 `finishReason` 必须是 `tool_calls`。
@@ -358,5 +495,6 @@ export function parseResponse(
     /* 只发起工具调用、没有说话，是工具循环的正常一轮 —— 不是空回复。 */
     isEmpty: text.trim() === '' && toolCalls === undefined,
     ...(toolCalls !== undefined ? { toolCalls } : {}),
+    ...(thinkingBlocks !== undefined ? { thinkingBlocks } : {}),
   };
 }

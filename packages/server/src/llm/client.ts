@@ -1,8 +1,31 @@
 import { getProvider, type LlmProviderId, type LlmProviderDescriptor } from '@aq/shared';
 import { createLogger } from '../logger.js';
 import { maskSecret } from '../crypto/vault.js';
-import { LlmError, abortError, emptyCompletionError, isRetryable, timeoutError } from './errors.js';
-import { executeJsonRequest, executeStreamRequest } from './http.js';
+import {
+  LlmError,
+  abortError,
+  classifyHttpError,
+  connectionError,
+  emptyCompletionError,
+  isRetryable,
+  timeoutError,
+} from './errors.js';
+import {
+  STREAM_IDLE_TIMEOUT_MS,
+  executeJsonRequest,
+  executeStreamRequest,
+  fetchGuarded,
+  parseRetryAfter,
+  safeJsonParse,
+  type JsonResponse,
+} from './http.js';
+import {
+  hasAnthropicStreamOutputDelta,
+  hasGeminiStreamOutputDelta,
+  mergeAnthropicStreamChunks,
+  mergeGeminiStreamChunks,
+  readSseStreamLines,
+} from './stream.js';
 import { nextReasoningEffort } from './effortFallback.js';
 import * as openai from './openaiCompatible.js';
 import * as anthropic from './anthropic.js';
@@ -13,6 +36,7 @@ import {
   type ChatResult,
   type OutboundRequest,
   type ToolCall,
+  type ToolChoice,
   type ToolSpec,
 } from './types.js';
 import { checkOutboundUrl, parseHostAllowlist } from './urlGuard.js';
@@ -228,7 +252,7 @@ export interface ChatCallOptions {
    */
   tools?: readonly ToolSpec[];
   /** 工具选择策略。不传 = `auto`。 */
-  toolChoice?: 'auto' | 'none' | 'required';
+  toolChoice?: ToolChoice;
 }
 
 /**
@@ -269,7 +293,130 @@ function isReasoningEffortBadRequest(error: LlmError): boolean {
 }
 
 function isStreamBadRequest(error: LlmError): boolean {
-  return /\b(?:stream_options|stream|streaming|include_usage|sse)\b/i.test(badRequestDetail(error));
+  return /\b(?:stream_options|stream|streaming|streamGenerateContent|include_usage|sse)\b|alt=sse/i.test(
+    badRequestDetail(error),
+  );
+}
+
+function isToolChoiceBadRequest(error: LlmError): boolean {
+  return /\b(?:tool_choice|toolchoice|tool_config|toolconfig|allowed_function_names|allowedfunctionnames|function_calling_config|functioncallingconfig)\b|tool[\s_-]*choice/i.test(
+    badRequestDetail(error),
+  );
+}
+
+function isTimeoutErrorLike(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { name?: unknown }).name === 'TimeoutError'
+  );
+}
+
+/**
+ * Anthropic / Gemini 原生 SSE 流式请求执行器（与 `http.ts:executeStreamRequest` 同构：
+ * 复用 `fetchGuarded` 连接层防线、空闲超时重置、非 2xx 错误分类与精准 TTFT 测量）。
+ */
+async function executeDialectStreamRequest(
+  provider: LlmProviderId | string,
+  dialect: 'anthropic' | 'gemini',
+  request: OutboundRequest,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {},
+): Promise<JsonResponse> {
+  const idleMs = Math.max(STREAM_IDLE_TIMEOUT_MS, options.timeoutMs ?? 0);
+  const stall = new AbortController();
+  let idleTimer: NodeJS.Timeout | null = null;
+  const bumpIdle = (): void => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => stall.abort(new Error('stream idle')), idleMs);
+    idleTimer.unref?.();
+  };
+  bumpIdle();
+  const signals = options.signal ? [stall.signal, options.signal] : [stall.signal];
+  const signal = signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
+
+  const isOutputDelta =
+    dialect === 'anthropic' ? hasAnthropicStreamOutputDelta : hasGeminiStreamOutputDelta;
+  const mergeChunks =
+    dialect === 'anthropic' ? mergeAnthropicStreamChunks : mergeGeminiStreamChunks;
+
+  let response: Response;
+  let lines: string[] | null = null;
+  let jsonBody: unknown = undefined;
+  let rawText = '';
+  const requestStartedAt = Date.now();
+  let ttftMs: number | null = null;
+  try {
+    try {
+      response = await fetchGuarded(request.url, {
+        method: 'POST',
+        headers: { ...request.headers, accept: 'text/event-stream' },
+        body: JSON.stringify(request.body),
+        signal,
+      });
+    } catch (error) {
+      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
+      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
+        throw timeoutError(String(provider), options.timeoutMs ?? 0);
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw abortError(String(provider), error);
+      }
+      throw connectionError(String(provider), error);
+    }
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      const error = classifyHttpError(String(provider), response.status, safeJsonParse(errText), errText);
+      error.retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+      throw error;
+    }
+
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    try {
+      if (contentType.includes('application/json')) {
+        rawText = await response.text();
+        bumpIdle();
+        jsonBody = safeJsonParse(rawText);
+        ttftMs = Math.max(1, Date.now() - requestStartedAt);
+      } else {
+        lines = await readSseStreamLines(
+          response,
+          bumpIdle,
+          undefined,
+          () => {
+            if (ttftMs === null) {
+              ttftMs = Math.max(1, Date.now() - requestStartedAt);
+            }
+          },
+          isOutputDelta,
+        );
+      }
+    } catch (error) {
+      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
+      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
+        throw timeoutError(String(provider), options.timeoutMs ?? 0);
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw abortError(String(provider), error);
+      }
+      throw connectionError(String(provider), error);
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+  }
+
+  const body = lines !== null ? mergeChunks(lines) : jsonBody;
+  return {
+    status: response.status,
+    ok: response.ok,
+    body,
+    rawText,
+    retryAfterMs: parseRetryAfter(response.headers.get('retry-after')),
+    ttftMs,
+  };
 }
 
 /**
@@ -359,6 +506,8 @@ export class LlmClient {
    * 于是不降级就等于每轮都炸。
    */
   private streamDisabled = false;
+  /** 对象形式定向 `tool_choice` 被网关 400 拒绝后置位，后续自动降级为 `'required'`。 */
+  private namedToolChoiceDisabled = false;
   /**
    * 这一实例内已经发生过多少次"网关/请求超时"。
    *
@@ -551,7 +700,16 @@ export class LlmClient {
      */
     const totalBudgetMs = Math.min(this.timeoutMs * (this.maxRetries + 1), MAX_TOTAL_CHAT_MS);
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+    /*
+     * 协议降级（各自最多触发 1 次，且不消耗网络重试 `attempt` 配额）：
+     * 即使 `maxRetries === 0` 也能完成 reasoning_effort / stream / 对象 tool_choice 的降级恢复，
+     * 同时由独立一次性布尔闸门严格封顶，绝不会死循环。
+     */
+    let effortDroppedInCall = false;
+    let streamDisabledInCall = false;
+    let toolChoiceDowngradedInCall = false;
+
+    for (let attempt = 0; attempt <= this.maxRetries; ) {
       if (options.signal?.aborted) {
         throw abortError(this.provider, options.signal.reason);
       }
@@ -595,6 +753,12 @@ export class LlmClient {
         timeoutMs: this.timeoutMs,
       });
 
+      const attemptedWithStream = this.shouldStream(options);
+      const attemptedWithNamedToolChoice =
+        typeof options.toolChoice === 'object' &&
+        options.toolChoice !== null &&
+        !this.namedToolChoiceDisabled;
+
       try {
         /* options 原样透传 —— 含 per-call maxTokens 覆盖（见 chat() 的说明）。 */
         const result = await this.attempt(messages, startedAt, startedAtIso, options);
@@ -611,25 +775,16 @@ export class LlmClient {
         lastError = error;
 
         /*
-         * ⚠️ **降级：`reasoning_effort` 被拒时，去掉它重来一次。**
-         *
-         * 这个参数不是所有 provider 都认。而 400 被正确地归为**不可重试**
-         * （重试改变不了结果）—— 于是不支持的 provider 会让**每一轮决策都失败**。
-         *
-         * **这不是「重试同一个请求」，而是「换一个更保守的请求」**：
-         * 去掉那个可能不被接受的参数。代价只是多一个往返，
-         * 收益是「默认 high」这个要求不会变成一次全线故障。
-         *
-         * 只做一次（`effortDropped` 守住），而且**清掉之后就不再恢复** ——
-         * 一个已经被拒的参数，下一轮再带上只会再被拒一次。
-         * 这个判断活在客户端实例上，而实例是每个机器人一个、随进程存活。
+         * 1) 协议降级：`reasoning_effort` 被 400 拒绝 → 去掉该参数立即重来（不消耗 attempt）。
          */
         if (
+          !effortDroppedInCall &&
           this.reasoningEffort !== undefined &&
           error instanceof LlmError &&
           error.kind === 'bad_request' &&
           isReasoningEffortBadRequest(error)
         ) {
+          effortDroppedInCall = true;
           const dropped = this.reasoningEffort;
           this.reasoningEffort = undefined;
           log.warn(
@@ -637,52 +792,45 @@ export class LlmClient {
               '这次调用不会因为一个可选的思考等级而失败。',
             { ...this.logOwner(options.context), provider: this.provider, model: this.model, status: error.status },
           );
-          /*
-           * ⚠️ **`continue` 会消耗一次重试预算 —— 注释原来写反了。**
-           *
-           * 这里是 `for (let attempt = 0; attempt <= this.maxRetries; attempt += 1)`，
-           * 而 `for` 里的 `continue` **会执行 `attempt += 1`**。原来那句注释说
-           * "`attempt` 不递增 —— 这次降级不算一次重试"，描述的语义并没有发生。
-           *
-           * 后果有限但不为零：`maxRetries: 3` 时少一次重试预算。真正会出事的是
-           * `maxRetries: 0`（API 允许这么配）—— 那种情况下 `attempt` 直接变 1、
-           * 循环条件不再成立，**去掉 `reasoning_effort` 的降级重试永远不会发生**，
-           * `bad_request` 会原样抛出去。
-           *
-           * 这条注释改成陈述事实。要不要把"降级不计入重试"真的实现出来是另一个决定
-           * （改循环结构），但那属于行为变更，不该顺手做。
-           */
           continue;
         }
 
         /*
-         * ⚠️ **流式被网关拒绝 → 退回非流式重来一次。**
-         *
-         * 与上面 `reasoning_effort` 的降级同一类：`stream` 是一个**可选优化**
-         * （它解决网关 100 秒的源站超时，见 `stream.ts`），而某些 OpenAI 兼容
-         * 网关不认 `stream` 或 `stream_options`，会返回 400 ——
-         * 而 400 被正确归为"不可重试"，于是不降级就等于**每一轮都失败**。
-         *
-         * 只做一次（`streamDisabled` 守住），且**关掉就不再打开** ——
-         * 一个已经拒绝过流式的端点，下一轮再试只会再被拒一次。
-         * 这个标记活在客户端实例上，而实例是每个机器人一个、随进程存活。
-         *
-         * ⚠️ 必须检查错误消息确与 `stream`/`stream_options` 相关，避免把上下文超长或
-         * schema 错误误判成"不支持流式"而永久关闭流式（退回非流式会重新触发 524）。
+         * 2) 协议降级：流式请求被 400 拒绝（覆盖 OpenAI / Anthropic / Gemini）→ 退回非流式立即重来（不消耗 attempt）。
          */
         if (
-          this.descriptor.openAiCompatible &&
-          options.probe !== true &&
-          !this.usesAnthropicProtocol() &&
+          !streamDisabledInCall &&
+          attemptedWithStream &&
           !this.streamDisabled &&
           error instanceof LlmError &&
           error.kind === 'bad_request' &&
           isStreamBadRequest(error)
         ) {
+          streamDisabledInCall = true;
           this.streamDisabled = true;
           log.warn(
             `${this.provider} 拒绝了流式请求（HTTP ${error.status}），已退回非流式并立即重试 —— ` +
               '这次调用不会因为一个可选优化而失败。',
+            { ...this.logOwner(options.context), provider: this.provider, model: this.model, status: error.status },
+          );
+          continue;
+        }
+
+        /*
+         * 3) 协议降级：对象形式定向 `tool_choice` 被 400 拒绝 → 自动降级为 `'required'` 立即重来（不消耗 attempt）。
+         */
+        if (
+          !toolChoiceDowngradedInCall &&
+          attemptedWithNamedToolChoice &&
+          !this.namedToolChoiceDisabled &&
+          error instanceof LlmError &&
+          error.kind === 'bad_request' &&
+          isToolChoiceBadRequest(error)
+        ) {
+          toolChoiceDowngradedInCall = true;
+          this.namedToolChoiceDisabled = true;
+          log.warn(
+            `${this.provider} 拒绝了对象形式 tool_choice（HTTP ${error.status}），已降级为 required 并立即重试。`,
             { ...this.logOwner(options.context), provider: this.provider, model: this.model, status: error.status },
           );
           continue;
@@ -730,6 +878,7 @@ export class LlmClient {
           retryAfterMs,
         });
         await sleep(delayMs, this.provider, options.signal);
+        attempt += 1;
       }
     }
 
@@ -776,11 +925,24 @@ export class LlmClient {
     return usesAnthropicProtocol(this.provider, this.model);
   }
 
+  private protocolDialect(): 'anthropic' | 'openai' | 'gemini' {
+    if (this.usesAnthropicProtocol()) return 'anthropic';
+    if (this.descriptor.openAiCompatible) return 'openai';
+    if (this.provider === 'gemini') return 'gemini';
+    throw new LlmError(`No adapter for provider ${this.provider}`, null, this.provider, false);
+  }
+
+  private shouldStream(options: ChatCallOptions): boolean {
+    if (options.probe === true || this.streamDisabled) return false;
+    const dialect = this.protocolDialect();
+    return dialect === 'openai' || dialect === 'anthropic' || dialect === 'gemini';
+  }
+
   private buildRequest(
     messages: ChatMessage[],
     probe: boolean,
     maxTokensOverride?: number,
-    toolOverride?: { tools?: readonly ToolSpec[]; toolChoice?: 'auto' | 'none' | 'required' },
+    toolOverride?: { tools?: readonly ToolSpec[]; toolChoice?: ToolChoice },
     stream = false,
   ): OutboundRequest {
     /*
@@ -891,79 +1053,44 @@ export class LlmClient {
     options: ChatCallOptions = {},
   ): Promise<ChatResult> {
     const probe = options.probe === true;
-    /*
-     * ⚠️ **OpenAI 兼容的 provider 默认走流式**（探测请求除外）。
-     *
-     * 必须在 `buildRequest()` 之前先算出 `useStream` 并传进 bodyOptions，
-     * 否则发出的请求头是 `accept: text/event-stream` 而请求体却是 `"stream": false`
-     * 且缺失 `stream_options: { include_usage: true }`。
-     *
-     * 非流式要等整个响应生成完才返回响应头，而链路上的网关等 100 秒就发
-     * `HTTP 524`；我们的请求实测 60–205 秒 —— **整轮决策作废**
-     * （2026-10-01 实测：一轮 8 轮里 4 次）。见 `stream.ts`。
-     *
-     * `streamDisabled` 是一次性的自我降级：若某个网关**不接受**流式参数
-     * （返回 400），这一实例此后就退回非流式 —— 不能让一个可选优化
-     * 变成"每一轮都失败"。
-     */
-    /*
-     * ⚠️ **Anthropic 路径必须排除在流式之外。**
-     *
-     * `executeStreamRequest(this.provider, …)` 是**按供应商**选解析器的 ——
-     * `opencode` 会拿到 OpenAI 的 SSE 解析器，而 `/v1/messages` 返回的是
-     * Anthropic 自己的事件格式（`content_block_delta` 等）。硬走流式会解析出空内容。
-     *
-     * 代价：claude 走非流式，而那条路要等整段生成完才回响应头 ——
-     * 链路上的网关等 100 秒会发 `HTTP 524`。Haiku 是快模型（实测 1.8–4.6 秒），
-     * 但**我们的提示词很大**，真撞上 524 时的正解是补 Anthropic 的 SSE 解析，
-     * 而不是把它塞进 OpenAI 的解析器。**先把协议发对，再谈流式。**
-     */
-    const useStream =
-      this.descriptor.openAiCompatible &&
-      !probe &&
-      !this.streamDisabled &&
-      !this.usesAnthropicProtocol();
+    const dialect = this.protocolDialect();
+    const useStream = this.shouldStream(options);
+    const effectiveToolChoice: ToolChoice | undefined =
+      typeof options.toolChoice === 'object' &&
+      options.toolChoice !== null &&
+      this.namedToolChoiceDisabled
+        ? 'required'
+        : options.toolChoice;
     const request = this.buildRequest(
       messages,
       probe,
       options.maxTokens,
       {
         ...(options.tools !== undefined ? { tools: options.tools } : {}),
-        ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+        ...(effectiveToolChoice !== undefined ? { toolChoice: effectiveToolChoice } : {}),
       },
       useStream,
     );
     /*
      * ⚠️ **两个取消源要合并：本客户端自己的超时 + 调用方传来的 signal。**
      *
-     * 只有前者时，调用方（`AutoTrader.inCycle` 的硬超时）`abort()` 了也没用 ——
-     * 请求会一直挂到 300 秒的单次上限。而那个硬超时正是为了把"卡住的轮次"
-     * 收掉（2026-10-02：这类僵尸轮次累积到把服务器内存耗尽），
-     * 所以它必须能真正打断网络等待。
-     *
-     * `AbortSignal.any` 是 Node 20.3+ 的能力，本项目要求 ≥22.5，可以用。
-     * 任一信号触发都会中止这一跳；重试循环会照常进入下一次尝试，
-     * 而那时 `signal.aborted` 仍为真 —— 上层会看到这一轮被判定为失败。
-     */
-    /*
-     * ⚠️ **流式路径不能套"总时长超时"（2026-10-10，用户实测）。**
-     *
-     * 那条判据会误杀慢模型：≈30 tok/s 的模型回答长问题时，总时长必然比
-     * 按 ≈300 tok/s 设计的阈值大得多 —— 于是它**一边正常吐字、一边被判失败**。
-     * 流式自己按"多久没有数据"判定卡住（见 `http.ts` 的 `STREAM_IDLE_TIMEOUT_MS`），
-     * 外层还有轮次硬超时兜底。
+     * 流式路径不套总时长超时，改由 http / stream 层按空闲超时判定卡住，避免误杀慢模型。
      */
     const signal = useStream
-      ? /* 流式：只把调用方的取消信号交出去，"卡住"由 http 层判。 */
-        (options.signal ?? new AbortController().signal)
+      ? (options.signal ?? new AbortController().signal)
       : options.signal === undefined
         ? AbortSignal.timeout(this.timeoutMs)
         : AbortSignal.any([AbortSignal.timeout(this.timeoutMs), options.signal]);
     const response = useStream
-      ? await executeStreamRequest(this.provider, request, {
-          signal,
-          timeoutMs: this.timeoutMs,
-        })
+      ? dialect === 'openai'
+        ? await executeStreamRequest(this.provider, request, {
+            signal,
+            timeoutMs: this.timeoutMs,
+          })
+        : await executeDialectStreamRequest(this.provider, dialect, request, {
+            signal,
+            timeoutMs: this.timeoutMs,
+          })
       : await executeJsonRequest(this.provider, request, {
           signal,
           timeoutMs: this.timeoutMs,
@@ -993,20 +1120,8 @@ export class LlmClient {
 
     /*
      * The concrete model the provider actually served. This differs from the
-     * configured id on OpenRouter aliases and xAI `latest`, so it is logged.
-     *
-     * ⚠️ **只在它变化时打一次**（外部 issue #178）。
-     *
-     * 这个条件在别名 / `latest` 场景下**每次成功调用都成立**，所以原来
-     * 用 `info` 级别打的话就是每次一行 —— 线上实测最近 300 行里 93 行（31%）
-     * 是同一句，把排障页真正要看的决策/平仓/错误挤掉了近三分之一版面。
-     *
-     * 而它**不是无用信息**（"服务商真的换了模型"值得知道），所以不能简单删掉
-     * 或降到 `debug`（那会让默认视图连信号一起丢）。正确的形态是**去重**：
-     * 记住上一次的值，只在**变化**时打 —— 重复 93 遍没有信息量，"A → B"有。
-     *
-     * 首次出现仍然打一行（`lastServedModel` 初值为 `undefined`），
-     * 这样"这台机器一直在用哪个具体模型"这件事在日志里始终有据可查。
+     * configured id on OpenRouter aliases and xAI `latest`, so it is logged
+     * only when it changes (issue #178).
      */
     if (parsed.model && parsed.model !== this.model && parsed.model !== this.lastServedModel) {
       log.info(`${this.provider} 回显的模型名与请求的不一致`, {
@@ -1031,6 +1146,8 @@ export class LlmClient {
       raw: response.body,
       /* 原生 function calling 的产出（没有就不写这个字段 —— 见 `ChatResult.toolCalls`）。 */
       ...(parsed.toolCalls !== undefined ? { toolCalls: parsed.toolCalls } : {}),
+      ...(parsed.reasoningContent !== undefined ? { reasoningContent: parsed.reasoningContent } : {}),
+      ...(parsed.thinkingBlocks !== undefined ? { thinkingBlocks: parsed.thinkingBlocks } : {}),
     };
   }
 
@@ -1041,6 +1158,8 @@ export class LlmClient {
     model: string | null;
     isEmpty: boolean;
     toolCalls?: ToolCall[];
+    reasoningContent?: string;
+    thinkingBlocks?: unknown[];
   } {
     /*
      * ⚠️ **顺序是契约：Anthropic 必须排在 `openAiCompatible` 之前。**

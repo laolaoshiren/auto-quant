@@ -7,16 +7,17 @@ import {
   type FinishReason,
   type OutboundRequest,
   type ToolCall,
+  type ToolChoice,
   type ToolSpec,
   type WireUsage,
 } from './types.js';
 
 /**
- * Native Gemini `generateContent` (B.4).
+ * Native Gemini `generateContent` / `streamGenerateContent` (B.4).
  *
  * Everything about this dialect differs from the OpenAI one: the credential
- * travels as a query parameter, the conversation lives in `contents` with
- * `parts` (and role `model`, never `assistant`), the system prompt is a
+ * travels in the `x-goog-api-key` header, the conversation lives in `contents`
+ * with `parts` (and role `model`, never `assistant`), the system prompt is a
  * top-level `systemInstruction`, and schema types are SCREAMING-CASE.
  */
 
@@ -27,7 +28,14 @@ export interface GeminiBodyOptions {
   jsonSchema?: Record<string, unknown>;
   /** 原生 function calling 的工具清单（2026-10-23，见 `types.ts` 的 `ChatRequest.tools`）。 */
   tools?: readonly ToolSpec[];
-  toolChoice?: 'auto' | 'none' | 'required';
+  toolChoice?: ToolChoice;
+  /** 是否走 `streamGenerateContent?alt=sse` 流式端点（默认 false）。 */
+  stream?: boolean;
+}
+
+/** 识别由 `extractToolCalls` 在上游未返回 `call.id` 时合成的占位 id（回放时不泄露到线协议）。 */
+function isSyntheticGeminiCallId(id: string | undefined): boolean {
+  return id === undefined || id === '' || /^gemini_\d+_/.test(id);
 }
 
 type JsonObject = Record<string, unknown>;
@@ -150,65 +158,132 @@ export function buildBody(
 
   /*
    * ══════════════════════════════════════════════════════════════════════════
-   *  ⚠️ **Gemini 的工具消息形状是三家差别最大的**（2026-10-23）
+   *  ⚠️ **Gemini 的工具消息形状是三家差别最大的**
    * ══════════════════════════════════════════════════════════════════════════
    *
    * | | OpenAI | Gemini |
    * |---|---|---|
-   * | 模型发起调用 | `message.tool_calls[]` | `parts[]` 里 `{functionCall:{name,args}}` |
-   * | 回传结果 | `role:'tool'` | `role:'user'`，parts 里 `{functionResponse:{name,response}}` |
+   * | 模型发起调用 | `message.tool_calls[]` | `parts[]` 里 `{functionCall:{id?,name,args}, thoughtSignature?}` |
+   * | 回传结果 | `role:'tool'` | `role:'user'`，parts 里 `{functionResponse:{id?,name,response}}` |
    * | 工具声明 | `tools:[{type:'function',…}]` | `tools:[{functionDeclarations:[…]}]` |
    *
-   * ⚠️ **Gemini 没有 `tool` 角色**（只有 `user` / `model`）—— 工具结果要以
-   * `user` 身份、以 `functionResponse` part 的形式回传。
-   *
-   * ⚠️ **`functionResponse` 用 `name` 而不是 `id` 关联** —— 这是与 OpenAI
-   * 最大的语义差异：OpenAI 靠 `tool_call_id`，Gemini 靠**工具名**。
-   * 所以同名工具一轮内不能并行调两次（我们的工具集没有这种情况，
-   * 但若以后加了就必须改协议）。
-   */
-  /*
-   * 连续多条 `role: 'tool'` 消息必须合并进紧跟 model 之后的**单条 `user` 消息**
-   * 的 `parts[]` 里：Gemini 要求同一轮并行 `functionCall` 的所有 `functionResponse`
-   * 在同一条 `user` turn 中一起回传，拆成多条连续 `user` turn 会被拒。
+   * 关键协议要求：
+   *   1. 同轮并行调用（含 2–4 次同名工具如 `update_notes` / `get_klines`）的所有连续
+   *      `role: 'tool'` 消息必须合并到同一个 `user` turn 的 `parts[]` 中；
+   *   2. 严格按 `toolCallId` 匹配前一条 `assistant(toolCalls)` 中的调用名称与原始顺序，
+   *      若该 call 带有非合成 `id` 则一并写入 `functionCall.id` / `functionResponse.id`；
+   *   3. 思考模型在 `functionCall` part 上返回的 `thoughtSignature` 必须原样回传。
    */
   const contents: JsonObject[] = [];
-  for (const m of turns) {
+  let lastAssistantToolCalls: readonly ToolCall[] | undefined;
+
+  for (let i = 0; i < turns.length; ) {
+    const m = turns[i]!;
     if (m.role === 'tool') {
-      const part: JsonObject = {
-        functionResponse: {
-          name: m.toolName ?? m.toolCallId ?? '',
-          response: safeParseObject(m.content),
-        },
-      };
-      const prev = contents[contents.length - 1];
-      const prevParts = prev && prev['role'] === 'user' && Array.isArray(prev['parts'])
-        ? (prev['parts'] as JsonObject[])
-        : null;
-      if (prevParts !== null && prevParts[prevParts.length - 1]?.['functionResponse'] !== undefined) {
-        prevParts.push(part);
-      } else {
-        contents.push({ role: 'user', parts: [part] });
+      const toolRun: ChatMessage[] = [];
+      while (i < turns.length && turns[i]!.role === 'tool') {
+        toolRun.push(turns[i]!);
+        i += 1;
       }
+
+      const expectedCalls = lastAssistantToolCalls ?? [];
+      const claimedCallIndices = new Set<number>();
+      const callIndexById = new Map<string, number>();
+      for (let idx = 0; idx < expectedCalls.length; idx += 1) {
+        callIndexById.set(expectedCalls[idx]!.id, idx);
+      }
+
+      const entries: Array<{
+        msg: ChatMessage;
+        matchedCall?: ToolCall;
+        order: number;
+        originalIdx: number;
+      }> = toolRun.map((msg, originalIdx) => ({
+        msg,
+        order: expectedCalls.length + originalIdx,
+        originalIdx,
+      }));
+
+      // 第一轮：严格按 toolCallId 精确绑定前一条 assistant.toolCalls 中的位置与名称
+      for (const entry of entries) {
+        const callId = entry.msg.toolCallId;
+        if (callId !== undefined && callIndexById.has(callId)) {
+          const callIdx = callIndexById.get(callId)!;
+          if (!claimedCallIndices.has(callIdx)) {
+            claimedCallIndices.add(callIdx);
+            entry.matchedCall = expectedCalls[callIdx];
+            entry.order = callIdx;
+          }
+        }
+      }
+
+      // 第二轮兜底：若缺少 toolCallId，按 toolName 匹配首个未认领的调用槽位
+      for (const entry of entries) {
+        if (entry.matchedCall !== undefined) continue;
+        const wantedName = entry.msg.toolName;
+        if (!wantedName) continue;
+        for (let idx = 0; idx < expectedCalls.length; idx += 1) {
+          if (claimedCallIndices.has(idx)) continue;
+          if (expectedCalls[idx]!.name === wantedName) {
+            claimedCallIndices.add(idx);
+            entry.matchedCall = expectedCalls[idx];
+            entry.order = idx;
+            break;
+          }
+        }
+      }
+
+      entries.sort((a, b) => a.order - b.order || a.originalIdx - b.originalIdx);
+
+      const parts: JsonObject[] = entries.map((entry) => {
+        const name = entry.matchedCall?.name ?? entry.msg.toolName ?? entry.msg.toolCallId ?? '';
+        const callId = entry.matchedCall?.id ?? entry.msg.toolCallId;
+        const functionResponse: JsonObject = {
+          name,
+          response: safeParseObject(entry.msg.content),
+        };
+        if (!isSyntheticGeminiCallId(callId)) {
+          functionResponse['id'] = callId;
+        }
+        return { functionResponse };
+      });
+
+      contents.push({ role: 'user', parts });
+      lastAssistantToolCalls = undefined;
       continue;
     }
+
     if (m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0) {
       const parts: JsonObject[] = [];
       if (m.content !== '') parts.push({ text: m.content });
       for (const c of m.toolCalls) {
-        parts.push({
-          functionCall: { name: c.name, args: safeParseObject(c.arguments) },
-        });
+        const functionCall: JsonObject = {
+          name: c.name,
+          args: safeParseObject(c.arguments),
+        };
+        if (!isSyntheticGeminiCallId(c.id)) {
+          functionCall['id'] = c.id;
+        }
+        const part: JsonObject = { functionCall };
+        if (typeof c.thoughtSignature === 'string' && c.thoughtSignature.length > 0) {
+          part['thoughtSignature'] = c.thoughtSignature;
+        }
+        parts.push(part);
       }
       // Role `model` — the string `assistant` is not a valid Gemini role.
       contents.push({ role: 'model', parts });
+      lastAssistantToolCalls = m.toolCalls;
+      i += 1;
       continue;
     }
+
     contents.push({
       // Role `model` — the string `assistant` is not a valid Gemini role.
       role: m.role === 'assistant' ? 'model' : 'user',
       parts: [{ text: m.content }],
     });
+    lastAssistantToolCalls = undefined;
+    i += 1;
   }
   const body: JsonObject = { contents };
 
@@ -270,15 +345,22 @@ export function buildBody(
       },
     ];
     /*
-     * `toolConfig.functionCallingConfig.mode`：
-     *   AUTO（默认） / ANY（必须调一个） / NONE（不许调）
+     * `toolConfig.functionCallingConfig`：
+     *   AUTO（默认） / ANY（必须调一个） / ANY + allowedFunctionNames（定向强制某工具） / NONE（不许调）
      *
-     * ⚠️ 只在 `required` 时显式写 —— `AUTO` 是默认值，写了反而多一个
-     * 网关可能不认的字段（各家兼容层对 toolConfig 的支持不一致）。
+     * ⚠️ 只在显式约束时才写 —— `AUTO` 是默认值，写了反而多一个网关可能不认的字段。
      */
-    if (options.toolChoice === 'required') {
+    const choice = options.toolChoice;
+    if (typeof choice === 'object' && choice !== null) {
+      body['toolConfig'] = {
+        functionCallingConfig: {
+          mode: 'ANY',
+          allowedFunctionNames: [choice.name],
+        },
+      };
+    } else if (choice === 'required') {
       body['toolConfig'] = { functionCallingConfig: { mode: 'ANY' } };
-    } else if (options.toolChoice === 'none') {
+    } else if (choice === 'none') {
       body['toolConfig'] = { functionCallingConfig: { mode: 'NONE' } };
     }
     delete generationConfig['responseMimeType'];
@@ -309,9 +391,8 @@ function safeParseObject(text: string): JsonObject {
 }
 
 /**
- * The API key goes in the `key` query parameter on this endpoint. The header
- * form (`x-goog-api-key`) is documented too, but the query form is the one the
- * REST examples use and works identically for `generateContent`.
+ * 通过 `x-goog-api-key` 请求头鉴权（不再把 API key 拼在 URL `?key=...` 中，避免代理/日志泄露）。
+ * 流式模式切到 `:streamGenerateContent?alt=sse`。
  */
 export function buildRequest(
   apiKey: string,
@@ -321,10 +402,17 @@ export function buildRequest(
   options: GeminiBodyOptions = {},
 ): OutboundRequest {
   const normalized = model.startsWith('models/') ? model : `models/${model}`;
-  const url = `${joinUrl(baseUrl, `${normalized}:generateContent`)}?key=${encodeURIComponent(apiKey)}`;
+  const endpoint =
+    options.stream === true
+      ? `${normalized}:streamGenerateContent?alt=sse`
+      : `${normalized}:generateContent`;
+  const url = joinUrl(baseUrl, endpoint);
   return {
     url,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'x-goog-api-key': apiKey,
+    },
     body: buildBody(messages, options),
   };
 }
@@ -405,20 +493,17 @@ export interface GeminiParsedResponse {
 }
 
 /**
- * 从 Gemini 的 `content.parts[]` 里取出 `functionCall` 块（2026-10-23）。
+ * 从 Gemini 的 `content.parts[]` 里取出 `functionCall` 块。
  *
  * ```jsonc
  *   {"content":{"parts":[
  *     {"text":"我先看一下…"},
- *     {"functionCall":{"name":"get_performance","args":{"window":"7d"}}}
+ *     {"functionCall":{"id":"fc_1","name":"get_performance","args":{"window":"7d"}},"thoughtSignature":"sig_..."}
  *   ]}}
  * ```
  *
- * ⚠️ **Gemini 不给调用 id** —— 它是靠工具名关联结果的（见 `buildBody` 那段）。
- * 这里合成一个稳定 id（`gemini_<i>_<name>`）填进 `ToolCall.id`，
- * 好让上游的 `ChatMessage.toolCallId` 字段有值可放；真正回传时 Gemini 只用
- * `toolName`。**合成 id 而不是留空**：留空会让上游的去重/匹配逻辑
- * 把所有 Gemini 调用当成同一次。
+ * - 若 `call.id` 存在且为非空字符串则优先保留为 `ToolCall.id`，否则合成稳定 id（`gemini_<i>_<name>`）；
+ * - 若 `part.thoughtSignature`（字符串）存在则保留到 `ToolCall.thoughtSignature`，供多轮重放原样回传。
  */
 export function extractToolCalls(content: unknown): ToolCall[] | undefined {
   const record = asObject(content);
@@ -437,7 +522,16 @@ export function extractToolCalls(content: unknown): ToolCall[] | undefined {
     const args = call['args'];
     const argsText =
       typeof args === 'string' ? args : args === undefined || args === null ? '{}' : JSON.stringify(args);
-    out.push({ id: `gemini_${index}_${name}`, name, arguments: argsText });
+    const id =
+      typeof call['id'] === 'string' && call['id'] !== '' ? call['id'] : `gemini_${index}_${name}`;
+    const rawSig = block['thoughtSignature'] ?? block['thought_signature'];
+    const thoughtSignature = typeof rawSig === 'string' && rawSig.length > 0 ? rawSig : undefined;
+    out.push({
+      id,
+      name,
+      arguments: argsText,
+      ...(thoughtSignature !== undefined ? { thoughtSignature } : {}),
+    });
   }
   return out.length > 0 ? out : undefined;
 }

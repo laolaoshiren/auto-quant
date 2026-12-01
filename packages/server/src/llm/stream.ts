@@ -39,6 +39,34 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function parseSseDataRecord(rawLine: string): Record<string, unknown> | null {
+  const line = rawLine.trim();
+  if (line === '' || line.startsWith(':') || line.startsWith('event:') || line.startsWith('id:') || line.startsWith('retry:')) {
+    return null;
+  }
+  const payload = line.startsWith('data:') ? line.slice(5).trim() : line;
+  if (payload === '' || payload === '[DONE]') return null;
+  try {
+    return asRecord(JSON.parse(payload));
+  } catch {
+    return null;
+  }
+}
+
+function mergeUsageRecord(
+  base: Record<string, unknown> | undefined,
+  patch: Record<string, unknown> | null,
+): Record<string, unknown> | undefined {
+  if (patch === null) return base;
+  const merged: Record<string, unknown> = { ...(base ?? {}) };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined && value !== null) {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
 /**
  * 合并 SSE 的 `data:` 行。
  *
@@ -234,24 +262,367 @@ export function hasOpenAiStreamOutputDelta(rawLine: string): boolean {
 }
 
 /**
- * 从一个 SSE `Response` 读出全部 `data:` 行。
+ * 把 Anthropic Messages API 的 **SSE 分片**重组成与非流式响应完全相同的 `message` 对象。
  *
- * ⚠️ **这里才是流式的价值所在**：`fetch` 一拿到响应头就返回，
- * 所以网关的 100 秒超时不再作用于"生成耗时"。而本函数会一直读到流结束 ——
- * 对上层来说，返回时机与非流式一样，只是**期间连接是活的**。
+ * 处理事件：
+ *   - `message_start`：提取 `id` / `model` / 初始 `usage`（含 `input_tokens`、`cache_*_input_tokens`）
+ *   - `content_block_start`：建立 `text` / `thinking` / `redacted_thinking` / `tool_use` 块槽位
+ *   - `content_block_delta`：增量拼接 `text_delta` / `thinking_delta` / `signature_delta` / `input_json_delta`
+ *   - `message_delta`：更新 `stop_reason` / `stop_sequence` 并合并增量 `usage`（如 `output_tokens`）
+ *   - `message_stop` / `ping` / 注释行 / 坏 JSON 分片：安全跳过，已拿到的内容全部保留
  */
-export async function readOpenAiStreamLines(
+export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
+  type PartialBlock =
+    | { kind: 'text'; index: number; text: string }
+    | { kind: 'thinking'; index: number; thinking: string; signature?: string }
+    | {
+        kind: 'tool_use';
+        index: number;
+        id?: string;
+        name?: string;
+        initialInput?: unknown;
+        partialJson: string;
+      }
+    | { kind: 'raw'; index: number; block: Record<string, unknown> };
+
+  let id: string | null = null;
+  let model: string | null = null;
+  let stopReason: string | null = null;
+  let stopSequence: unknown = undefined;
+  let usage: Record<string, unknown> | undefined = undefined;
+  const blocks = new Map<number, PartialBlock>();
+
+  const nextFreeIndex = (): number => {
+    let idx = blocks.size;
+    while (blocks.has(idx)) idx += 1;
+    return idx;
+  };
+
+  for (const rawLine of lines) {
+    const chunk = parseSseDataRecord(rawLine);
+    if (chunk === null) continue;
+
+    const eventType = typeof chunk['type'] === 'string' ? chunk['type'] : '';
+
+    if (eventType === 'message_start') {
+      const msg = asRecord(chunk['message']);
+      if (msg === null) continue;
+      if (typeof msg['id'] === 'string' && msg['id'] !== '') id = msg['id'];
+      if (typeof msg['model'] === 'string' && msg['model'] !== '') model = msg['model'];
+      if (typeof msg['stop_reason'] === 'string' && msg['stop_reason'] !== '') {
+        stopReason = msg['stop_reason'];
+      }
+      if ('stop_sequence' in msg) stopSequence = msg['stop_sequence'];
+      usage = mergeUsageRecord(usage, asRecord(msg['usage']));
+      continue;
+    }
+
+    if (eventType === 'content_block_start') {
+      const index =
+        typeof chunk['index'] === 'number' && Number.isFinite(chunk['index'])
+          ? chunk['index']
+          : nextFreeIndex();
+      const cb = asRecord(chunk['content_block']);
+      if (cb === null) continue;
+      const blockType = typeof cb['type'] === 'string' ? cb['type'] : '';
+      if (blockType === 'text') {
+        blocks.set(index, {
+          kind: 'text',
+          index,
+          text: typeof cb['text'] === 'string' ? cb['text'] : '',
+        });
+      } else if (blockType === 'thinking') {
+        blocks.set(index, {
+          kind: 'thinking',
+          index,
+          thinking: typeof cb['thinking'] === 'string' ? cb['thinking'] : '',
+          ...(typeof cb['signature'] === 'string' ? { signature: cb['signature'] } : {}),
+        });
+      } else if (blockType === 'tool_use') {
+        blocks.set(index, {
+          kind: 'tool_use',
+          index,
+          ...(typeof cb['id'] === 'string' && cb['id'] !== '' ? { id: cb['id'] } : {}),
+          ...(typeof cb['name'] === 'string' && cb['name'] !== '' ? { name: cb['name'] } : {}),
+          initialInput: cb['input'],
+          partialJson: '',
+        });
+      } else {
+        blocks.set(index, { kind: 'raw', index, block: { ...cb } });
+      }
+      continue;
+    }
+
+    if (eventType === 'content_block_delta') {
+      const index =
+        typeof chunk['index'] === 'number' && Number.isFinite(chunk['index'])
+          ? chunk['index']
+          : blocks.size > 0
+            ? Math.max(...blocks.keys())
+            : 0;
+      const delta = asRecord(chunk['delta']);
+      if (delta === null) continue;
+      const deltaType = typeof delta['type'] === 'string' ? delta['type'] : '';
+
+      if (deltaType === 'text_delta') {
+        let slot = blocks.get(index);
+        if (!slot || slot.kind !== 'text') {
+          slot = { kind: 'text', index, text: '' };
+          blocks.set(index, slot);
+        }
+        if (typeof delta['text'] === 'string') slot.text += delta['text'];
+      } else if (deltaType === 'thinking_delta') {
+        let slot = blocks.get(index);
+        if (!slot || slot.kind !== 'thinking') {
+          slot = { kind: 'thinking', index, thinking: '' };
+          blocks.set(index, slot);
+        }
+        if (typeof delta['thinking'] === 'string') slot.thinking += delta['thinking'];
+      } else if (deltaType === 'signature_delta') {
+        let slot = blocks.get(index);
+        if (!slot || slot.kind !== 'thinking') {
+          slot = { kind: 'thinking', index, thinking: '' };
+          blocks.set(index, slot);
+        }
+        if (typeof delta['signature'] === 'string') {
+          slot.signature = (slot.signature ?? '') + delta['signature'];
+        }
+      } else if (deltaType === 'input_json_delta') {
+        let slot = blocks.get(index);
+        if (!slot || slot.kind !== 'tool_use') {
+          slot = { kind: 'tool_use', index, partialJson: '' };
+          blocks.set(index, slot);
+        }
+        if (typeof delta['partial_json'] === 'string') {
+          slot.partialJson += delta['partial_json'];
+        }
+      }
+      continue;
+    }
+
+    if (eventType === 'message_delta') {
+      const delta = asRecord(chunk['delta']);
+      if (delta !== null) {
+        if (typeof delta['stop_reason'] === 'string' && delta['stop_reason'] !== '') {
+          stopReason = delta['stop_reason'];
+        }
+        if ('stop_sequence' in delta) stopSequence = delta['stop_sequence'];
+      }
+      usage = mergeUsageRecord(usage, asRecord(chunk['usage']));
+      continue;
+    }
+
+    if (eventType === 'message_stop') {
+      continue;
+    }
+  }
+
+  const content: Record<string, unknown>[] = [...blocks.values()]
+    .sort((a, b) => a.index - b.index)
+    .map((slot) => {
+      if (slot.kind === 'text') {
+        return { type: 'text', text: slot.text };
+      }
+      if (slot.kind === 'thinking') {
+        return {
+          type: 'thinking',
+          thinking: slot.thinking,
+          ...(slot.signature !== undefined ? { signature: slot.signature } : {}),
+        };
+      }
+      if (slot.kind === 'tool_use') {
+        let input: unknown = slot.initialInput ?? {};
+        if (slot.partialJson.length > 0) {
+          try {
+            input = JSON.parse(slot.partialJson);
+          } catch {
+            /* 保留畸形原始字符串，供上层协议纠错回传模型重调。 */
+            input = slot.partialJson;
+          }
+        }
+        return {
+          type: 'tool_use',
+          ...(slot.id !== undefined ? { id: slot.id } : {}),
+          ...(slot.name !== undefined ? { name: slot.name } : {}),
+          input,
+        };
+      }
+      return slot.block;
+    });
+
+  const out: Record<string, unknown> = {
+    type: 'message',
+    role: 'assistant',
+    content,
+    stop_reason: stopReason,
+  };
+  if (id !== null) out['id'] = id;
+  if (model !== null) out['model'] = model;
+  if (stopSequence !== undefined) out['stop_sequence'] = stopSequence;
+  if (usage !== undefined) out['usage'] = usage;
+  return out;
+}
+
+/** 判断单条 Anthropic SSE 行是否携带真实模型输出（用于精准测量 TTFT）。 */
+export function hasAnthropicStreamOutputDelta(rawLine: string): boolean {
+  const chunk = parseSseDataRecord(rawLine);
+  if (chunk === null) return false;
+  const eventType = typeof chunk['type'] === 'string' ? chunk['type'] : '';
+  if (eventType === 'content_block_start') {
+    const cb = asRecord(chunk['content_block']);
+    if (cb === null) return false;
+    const blockType = typeof cb['type'] === 'string' ? cb['type'] : '';
+    if (blockType === 'tool_use' && typeof cb['name'] === 'string' && cb['name'].length > 0) {
+      return true;
+    }
+    if (blockType === 'text' && typeof cb['text'] === 'string' && cb['text'].length > 0) {
+      return true;
+    }
+    if (blockType === 'thinking' && typeof cb['thinking'] === 'string' && cb['thinking'].length > 0) {
+      return true;
+    }
+    if (blockType === 'redacted_thinking') return true;
+    return false;
+  }
+  if (eventType === 'content_block_delta') {
+    const delta = asRecord(chunk['delta']);
+    if (delta === null) return false;
+    const deltaType = typeof delta['type'] === 'string' ? delta['type'] : '';
+    if (deltaType === 'text_delta' && typeof delta['text'] === 'string' && delta['text'].length > 0) {
+      return true;
+    }
+    if (
+      deltaType === 'thinking_delta' &&
+      typeof delta['thinking'] === 'string' &&
+      delta['thinking'].length > 0
+    ) {
+      return true;
+    }
+    if (
+      deltaType === 'input_json_delta' &&
+      typeof delta['partial_json'] === 'string' &&
+      delta['partial_json'].length > 0
+    ) {
+      return true;
+    }
+    if (
+      deltaType === 'signature_delta' &&
+      typeof delta['signature'] === 'string' &&
+      delta['signature'].length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 把 Gemini `streamGenerateContent?alt=sse` 的多个 candidate分片重组成与非流式一致的响应对象。
+ *
+ * 合并要点：
+ *   - 相邻普通文本 part（及相邻思考文本 part）自动拼接；
+ *   - 保留 `functionCall` 与 part 级 `thoughtSignature` 完整原样；
+ *   - 合并最新 `finishReason`、`modelVersion`、`promptFeedback` 与 `usageMetadata`。
+ */
+export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
+  let modelVersion: string | null = null;
+  let promptFeedback: Record<string, unknown> | undefined = undefined;
+  let usageMetadata: Record<string, unknown> | undefined = undefined;
+  let finishReason: string | null = null;
+  let hasCandidate = false;
+  const parts: Record<string, unknown>[] = [];
+
+  const isMergeableTextPart = (part: Record<string, unknown>): boolean =>
+    typeof part['text'] === 'string' &&
+    part['functionCall'] === undefined &&
+    part['thoughtSignature'] === undefined &&
+    part['thought_signature'] === undefined;
+
+  for (const rawLine of lines) {
+    const chunk = parseSseDataRecord(rawLine);
+    if (chunk === null) continue;
+
+    if (typeof chunk['modelVersion'] === 'string' && chunk['modelVersion'] !== '') {
+      modelVersion = chunk['modelVersion'];
+    }
+    const feedback = asRecord(chunk['promptFeedback']);
+    if (feedback !== null) promptFeedback = feedback;
+    usageMetadata = mergeUsageRecord(usageMetadata, asRecord(chunk['usageMetadata']));
+
+    const candidates = chunk['candidates'];
+    if (!Array.isArray(candidates) || candidates.length === 0) continue;
+    const cand = asRecord(candidates[0]);
+    if (cand === null) continue;
+    hasCandidate = true;
+
+    if (typeof cand['finishReason'] === 'string' && cand['finishReason'] !== '') {
+      finishReason = cand['finishReason'];
+    }
+    const content = asRecord(cand['content']);
+    const chunkParts = content?.['parts'];
+    if (!Array.isArray(chunkParts)) continue;
+
+    for (const rawPart of chunkParts) {
+      const part = asRecord(rawPart);
+      if (part === null) continue;
+
+      if (isMergeableTextPart(part) && parts.length > 0) {
+        const last = parts[parts.length - 1]!;
+        if (isMergeableTextPart(last) && (last['thought'] === true) === (part['thought'] === true)) {
+          last['text'] = `${String(last['text'])}${String(part['text'])}`;
+          continue;
+        }
+      }
+      parts.push({ ...part });
+    }
+  }
+
+  const out: Record<string, unknown> = {};
+  if (hasCandidate) {
+    out['candidates'] = [
+      {
+        index: 0,
+        content: { role: 'model', parts },
+        ...(finishReason !== null ? { finishReason } : {}),
+      },
+    ];
+  }
+  if (promptFeedback !== undefined) out['promptFeedback'] = promptFeedback;
+  if (usageMetadata !== undefined) out['usageMetadata'] = usageMetadata;
+  if (modelVersion !== null) out['modelVersion'] = modelVersion;
+  return out;
+}
+
+/** 判断单条 Gemini SSE 行是否携带真实模型输出（用于精准测量 TTFT）。 */
+export function hasGeminiStreamOutputDelta(rawLine: string): boolean {
+  const chunk = parseSseDataRecord(rawLine);
+  if (chunk === null) return false;
+  const candidates = chunk['candidates'];
+  if (!Array.isArray(candidates) || candidates.length === 0) return false;
+  const cand = asRecord(candidates[0]);
+  if (cand === null) return false;
+  const content = asRecord(cand['content']);
+  const parts = content?.['parts'];
+  if (!Array.isArray(parts)) return false;
+  for (const rawPart of parts) {
+    const part = asRecord(rawPart);
+    if (part === null) continue;
+    if (typeof part['text'] === 'string' && part['text'].length > 0) return true;
+    const call = asRecord(part['functionCall']);
+    if (call !== null && typeof call['name'] === 'string' && call['name'].length > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * 通用 SSE 行读取器：强制字节上限、按块重置空闲计时器，并在首个真实输出分片时触发一次 `onFirstOutput`。
+ */
+export async function readSseStreamLines(
   response: Response,
-  /**
-   * 每收到一块数据就调一次 —— 给调用方**重置"卡住"计时器**用。
-   *
-   * 见 `http.ts` 的 `executeStreamRequest`：慢模型一边正常吐字、一边撞总时长超时，
-   * 是 2026-10-10 用户实测到的问题。**判据该是"有没有在动"，不是"一共花了多久"。**
-   */
   onActivity?: () => void,
   maxBytes = MAX_STREAM_BYTES,
-  /** 收到第一条携带真实模型输出（content / reasoning_content / tool_calls）的 SSE 分片时触发一次，用于精准记录 TTFT。 */
   onFirstOutput?: () => void,
+  isOutputDelta: (rawLine: string) => boolean = hasOpenAiStreamOutputDelta,
 ): Promise<string[]> {
   const body = response.body;
   if (body === null) return [];
@@ -264,7 +635,7 @@ export async function readOpenAiStreamLines(
 
   const inspectLineForFirstOutput = (line: string): void => {
     if (firstOutputNotified || !onFirstOutput) return;
-    if (hasOpenAiStreamOutputDelta(line)) {
+    if (isOutputDelta(line)) {
       firstOutputNotified = true;
       onFirstOutput();
     }
@@ -305,4 +676,16 @@ export async function readOpenAiStreamLines(
   } finally {
     reader.releaseLock();
   }
+}
+
+/**
+ * 从一个 SSE `Response` 读出全部 `data:` 行（OpenAI 兼容方言入口，保持既有导出签名不变）。
+ */
+export async function readOpenAiStreamLines(
+  response: Response,
+  onActivity?: () => void,
+  maxBytes = MAX_STREAM_BYTES,
+  onFirstOutput?: () => void,
+): Promise<string[]> {
+  return readSseStreamLines(response, onActivity, maxBytes, onFirstOutput, hasOpenAiStreamOutputDelta);
 }

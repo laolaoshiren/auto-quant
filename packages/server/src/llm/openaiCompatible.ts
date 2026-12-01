@@ -8,6 +8,7 @@ import {
   type FinishReason,
   type OutboundRequest,
   type ToolCall,
+  type ToolChoice,
   type ToolSpec,
   type WireUsage,
 } from './types.js';
@@ -32,7 +33,7 @@ export interface OpenAiBodyOptions {
    * 换成"协议保证的 tool_calls"的关键一步。
    */
   tools?: readonly ToolSpec[];
-  toolChoice?: 'auto' | 'none' | 'required';
+  toolChoice?: ToolChoice;
   /**
    * 思考等级，翻译成 OpenAI 的 `reasoning_effort`。
    *
@@ -162,6 +163,13 @@ export function buildBody(
     if (m.role === 'tool' && m.toolCallId !== undefined) {
       base['tool_call_id'] = m.toolCallId;
     }
+    /*
+     * DeepSeek Thinking / Reasoner 原生协议要求：多轮工具调用重放 assistant 消息时
+     * 必须原样带回 `reasoning_content`（即使同时带 `tool_calls`），否则服务端返回 400。
+     */
+    if (m.role === 'assistant' && m.reasoningContent !== undefined) {
+      base['reasoning_content'] = m.reasoningContent;
+    }
     if (m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0) {
       base['tool_calls'] = m.toolCalls.map((c) => ({
         id: c.id,
@@ -262,7 +270,11 @@ export function buildBody(
         parameters: t.parameters,
       },
     }));
-    body['tool_choice'] = options.toolChoice ?? 'auto';
+    const choice = options.toolChoice ?? 'auto';
+    body['tool_choice'] =
+      typeof choice === 'string'
+        ? choice
+        : { type: 'function', function: { name: choice.name } };
     /*
      * tools 模式下必须撤掉 response_format —— 见上面那段互斥说明。
      * 用 delete 而不是"不写"，因为上面可能已经按 jsonMode 写进去了。
@@ -419,6 +431,8 @@ export interface OpenAiParsedResponse {
    * 免得上层要区分两种"没工具"的状态。
    */
   toolCalls?: ToolCall[];
+  /** DeepSeek Thinking / Reasoner 等推理模型返回的非空 `reasoning_content`。 */
+  reasoningContent?: string;
 }
 
 /**
@@ -481,6 +495,9 @@ export function parseResponse(
   const message = asObject(first['message']) ?? {};
   let text = extractText(message['content']);
   if (provider === 'minimax') text = stripThinkTags(text);
+  const rawReasoning = message['reasoning_content'];
+  const reasoningContent =
+    typeof rawReasoning === 'string' && rawReasoning.length > 0 ? rawReasoning : undefined;
 
   const usage = normalizeUsage(asObject(root['usage']) as WireUsage | null);
   const model = typeof root['model'] === 'string' ? String(root['model']) : fallbackModel;
@@ -529,5 +546,6 @@ export function parseResponse(
     model,
     isEmpty: text.trim() === '' && toolCalls === undefined,
     toolCalls,
+    ...(reasoningContent !== undefined ? { reasoningContent } : {}),
   };
 }

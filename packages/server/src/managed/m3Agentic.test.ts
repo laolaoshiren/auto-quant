@@ -756,10 +756,11 @@ test('★ M3.4 直接单元验证 runManagedAgenticLoop：支持 update_thesis �
   assert.match(res.text, /"symbol":"SOLUSDT","action":"wait"/);
 });
 
-test('★ 实盘回归（Cycle #51）：进入最终回合时仅暴露 finalize 工具并提示拍板，防止模型在末轮调 plan/notes 导致静默丢单', async () => {
+test('★ 实盘回归（Cycle #51）：进入最终回合时保持完整 tools 保护缓存并定向强制 finalize，防止末轮丢单', async () => {
   const trader = createPaperTrader('m3-engine-final-turn-lock');
   const seenToolCounts: number[] = [];
   const seenToolNamesPerTurn: string[][] = [];
+  const seenToolChoices: unknown[] = [];
 
   let turn = 0;
   const res = await runManagedAgenticLoop({
@@ -776,6 +777,7 @@ test('★ 实盘回归（Cycle #51）：进入最终回合时仅暴露 finalize 
         turn += 1;
         seenToolCounts.push(opts?.tools?.length ?? 0);
         seenToolNamesPerTurn.push((opts?.tools ?? []).map((t) => t.name));
+        seenToolChoices.push(opts?.toolChoice);
         if (turn === 1) {
           return {
             text: '',
@@ -838,8 +840,9 @@ test('★ 实盘回归（Cycle #51）：进入最终回合时仅暴露 finalize 
   });
 
   assert.equal(res.usedFinalizeTool, true);
-  assert.deepEqual(seenToolCounts, [5, 5, 1], '前两轮保持完整 5 工具维持缓存，末轮仅暴露 finalize');
-  assert.deepEqual(seenToolNamesPerTurn[2], ['finalize']);
+  assert.deepEqual(seenToolCounts, [5, 5, 5], '所有轮次保持完整 5 工具稳定前缀以保护 KV 缓存');
+  assert.deepEqual(seenToolNamesPerTurn[2], seenToolNamesPerTurn[0]);
+  assert.deepEqual(seenToolChoices, ['auto', 'auto', { type: 'function', name: 'finalize' }]);
   assert.match(res.text, /"symbol":"XRPUSDT","action":"open_short"/);
 });
 

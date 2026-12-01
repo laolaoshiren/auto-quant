@@ -40,6 +40,16 @@ export interface ChatMessage {
   toolName?: string;
   /** `role === 'assistant'` 且这一轮要调工具时填。 */
   toolCalls?: ToolCall[];
+  /**
+   * `role === 'assistant'` 时可选：DeepSeek Thinking/Reasoner 等 OpenAI 兼容推理模型
+   * 返回的原始 `reasoning_content`，在多轮工具调用中必须原样回传以免服务端报 400。
+   */
+  reasoningContent?: string;
+  /**
+   * `role === 'assistant'` 时可选：Anthropic 返回的原始 `thinking` / `redacted_thinking`
+   * 内容块数组，在多轮工具调用中必须原样置顶回传以通过签名校验。
+   */
+  thinkingBlocks?: unknown[];
 }
 
 /** 模型发起的一次工具调用（各家 provider 归一化后的形状）。 */
@@ -56,7 +66,12 @@ export interface ToolCall {
    * 也能让上层决定是重试还是放弃。解析发生在真正要用它的地方。
    */
   arguments: string;
+  /** Gemini 思考模型在 `functionCall` part 上附带的 `thoughtSignature`，多轮重放时需原样回传。 */
+  thoughtSignature?: string;
 }
+
+/** 工具选择策略：支持自动/禁用/任意必调，以及定向指定某个函数名（保持 `tools` 前缀稳定保护 KV 缓存）。 */
+export type ToolChoice = 'auto' | 'required' | 'none' | { type: 'function'; name: string };
 
 /** 工具声明（`tools` 参数里的一项）。 */
 export interface ToolSpec {
@@ -101,7 +116,7 @@ export interface ChatRequest {
    */
   tools?: readonly ToolSpec[];
   /** 强制/建议如何选工具。不传 = 由模型决定。 */
-  toolChoice?: 'auto' | 'none' | 'required';
+  toolChoice?: ToolChoice;
   /**
    * 请求模型在回答前思考多久。
    *
@@ -164,6 +179,10 @@ export interface ChatResult {
    * 一轮本该结束的对话卡在等一个永远不来的工具调用上。
    */
   toolCalls?: ToolCall[];
+  /** OpenAI 兼容推理模型（如 DeepSeek Thinking/Reasoner）返回的原始 `reasoning_content`。 */
+  reasoningContent?: string;
+  /** Anthropic 返回的原始 `thinking` / `redacted_thinking` 内容块，用于多轮工具调用原样回传。 */
+  thinkingBlocks?: unknown[];
 }
 
 /** Usage as every provider eventually spells it, before normalisation. */
@@ -173,6 +192,9 @@ export interface WireUsage {
   total_tokens?: number | null;
   input_tokens?: number | null;
   output_tokens?: number | null;
+  /** Anthropic Prompt Caching 统计字段（`input_tokens` 仅含未缓存新增部分）。 */
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
   /** Gemini reports `responseTokenCount`; older payloads use the snake_case twin. */
   candidatesTokenCount?: number | null;
   candidates_token_count?: number | null;
@@ -180,6 +202,11 @@ export interface WireUsage {
   responseTokenCount?: number | null;
   promptTokenCount?: number | null;
   totalTokenCount?: number | null;
+  /** Gemini Context Caching & Thinking token 统计字段。 */
+  cachedContentTokenCount?: number | null;
+  cached_content_token_count?: number | null;
+  thoughtsTokenCount?: number | null;
+  thoughts_token_count?: number | null;
   /**
    * OpenAI 系把缓存命中与思考 token 放在**嵌套对象**里，
    * 而且这两个对象**只有部分服务商返回**。
@@ -259,9 +286,27 @@ export function toTokenCount(value: unknown): number | null {
 export function normalizeUsage(usage: WireUsage | null | undefined): ChatUsage {
   if (!usage) return { ...EMPTY_USAGE };
 
-  const prompt = toTokenCount(
-    usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? null,
-  );
+  const rawPromptTokens = toTokenCount(usage.prompt_tokens ?? null);
+  const rawInputTokens = toTokenCount(usage.input_tokens ?? null);
+  const rawGeminiPromptTokens = toTokenCount(usage.promptTokenCount ?? null);
+  const anthropicCacheRead = toTokenCount(usage.cache_read_input_tokens ?? null);
+  const anthropicCacheCreation = toTokenCount(usage.cache_creation_input_tokens ?? null);
+
+  /*
+   * Anthropic 口径对齐：
+   * Anthropic 的 `input_tokens` 仅统计“未命中缓存的新增输入”，不含 `cache_read_input_tokens`
+   * 与 `cache_creation_input_tokens`。而 OpenAI / DeepSeek / Gemini 的总输入 token 均已包含
+   * 缓存部分；若不加回，`cachedTokens / promptTokens` 命中率会超过 100% 且与其它供应商不可比。
+   */
+  const isAnthropicDialect = rawPromptTokens === null && rawInputTokens !== null;
+  const hasAnthropicCacheFields =
+    anthropicCacheRead !== null || anthropicCacheCreation !== null;
+  const prompt = isAnthropicDialect
+    ? hasAnthropicCacheFields
+      ? rawInputTokens + (anthropicCacheRead ?? 0) + (anthropicCacheCreation ?? 0)
+      : rawInputTokens
+    : (rawPromptTokens ?? rawInputTokens ?? rawGeminiPromptTokens ?? null);
+
   const completion = toTokenCount(
     usage.completion_tokens ??
       usage.output_tokens ??
@@ -285,30 +330,28 @@ export function normalizeUsage(usage: WireUsage | null | undefined): ChatUsage {
    * 把它们合成 `?? 0` 会让"不支持上报的 provider"看起来像"缓存全没命中"，
    * 而这两件事的结论完全相反：前者该换供应商，后者该查提示词。
    *
-   * ## 为什么值得单独记
+   * ## 全供应商口径
+   *   · OpenAI 系（以及多数网关）：`prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens`
+   *   · DeepSeek 原生：`prompt_cache_hit_tokens`
+   *   · Anthropic：`cache_read_input_tokens`
+   *   · Gemini：`cachedContentTokenCount` / `thoughtsTokenCount`
    *
-   * 缓存命中价与未命中价**差 50 倍**（DeepSeek flash：$0.003 对 $0.15
-   * 每百万 token）。少了这个字段，成本问题就只能靠猜 ——
-   * 实测这个项目**命中率 99.6%**，而在此之前没有任何地方能看到这个数字。
-   *
-   * `reasoning_tokens` 同理：它会计入 `completion_tokens`，
-   * 而输出价是缓存命中输入价的 **200 倍**，所以"钱花在思考上还是花在正文上"
-   * 是一个必须能分开看的账。
-   */
-  /*
-   * ⚠️ **两个口径都要读，顺序不能反。**
-   *
-   * OpenAI 系（以及多数网关）报告在 `prompt_tokens_details.cached_tokens`；
-   * **DeepSeek 原生报告在顶层的 `prompt_cache_hit_tokens`**（见上面接口的注释）。
-   * 只读前者的结果是：在 DeepSeek 上**永远显示缓存 0%**，而实际上服务商那边
-   * 可能已经命中了 —— 那会让人以为"缓存没生效"，进而去查错的方向。
-   *
-   * 用 `??` 而不是相加：同一个数不该被两个口径各算一次。
+   * 用 `??` 而不是相加：同一个数不该被多个口径各算一次，且严格保留 `0` vs `null`。
    */
   const cached = toTokenCount(
-    usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? null,
+    usage.prompt_tokens_details?.cached_tokens ??
+      usage.prompt_cache_hit_tokens ??
+      usage.cache_read_input_tokens ??
+      usage.cachedContentTokenCount ??
+      usage.cached_content_token_count ??
+      null,
   );
-  const reasoning = toTokenCount(usage.completion_tokens_details?.reasoning_tokens ?? null);
+  const reasoning = toTokenCount(
+    usage.completion_tokens_details?.reasoning_tokens ??
+      usage.thoughtsTokenCount ??
+      usage.thoughts_token_count ??
+      null,
+  );
 
   return {
     promptTokens: prompt,

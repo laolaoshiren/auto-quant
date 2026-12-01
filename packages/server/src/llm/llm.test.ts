@@ -126,9 +126,15 @@ test('openai-compatible request: OpenRouter gets attribution headers, others do 
   assert.equal(deepseek.headers['authorization'], 'Bearer k');
 });
 
-test('anthropic body: system prompt is top-level and max_tokens is always present', () => {
+test('anthropic body: system prompt is top-level cacheable block array and max_tokens is always present', () => {
   const body = anthropic.buildBody('claude-opus-5', conversation, { maxTokens: 2048 });
-  assert.equal(body['system'], 'You are a terse trading assistant.');
+  assert.deepEqual(body['system'], [
+    {
+      type: 'text',
+      text: 'You are a terse trading assistant.',
+      cache_control: { type: 'ephemeral' },
+    },
+  ]);
   const messages = body['messages'] as JsonObject[];
   assert.equal(messages.length, 1);
   assert.equal(messages[0]?.['role'], 'user');
@@ -197,7 +203,7 @@ test('gemini body: role is model, not assistant, and system is systemInstruction
   assert.equal(config['maxOutputTokens'], 2048);
 });
 
-test('gemini request: api key is a query parameter and the model is in the path', () => {
+test('gemini request: api key travels in x-goog-api-key header, never in URL query', () => {
   const request = gemini.buildRequest(
     'AIza-key',
     'https://generativelanguage.googleapis.com/v1beta',
@@ -206,9 +212,24 @@ test('gemini request: api key is a query parameter and the model is in the path'
   );
   assert.equal(
     request.url,
-    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=AIza-key',
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent',
   );
+  assert.equal(request.url.includes('?key='), false);
+  assert.equal(request.headers['x-goog-api-key'], 'AIza-key');
   assert.equal(request.headers['authorization'], undefined);
+
+  const streamReq = gemini.buildRequest(
+    'AIza-key',
+    'https://generativelanguage.googleapis.com/v1beta',
+    'gemini-3.8-flash',
+    conversation,
+    { stream: true },
+  );
+  assert.equal(
+    streamReq.url,
+    'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse',
+  );
+  assert.equal(streamReq.headers['x-goog-api-key'], 'AIza-key');
 });
 
 test('gemini schema: types are SCREAMING-CASE and unsupported keys are dropped', () => {
