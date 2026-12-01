@@ -1,20 +1,26 @@
 /**
- * AI500 六维量化多因子选币雷达（`packages/server/src/radar/ai500.ts`）
+ * AI500 v3 多原型四轨量化选币雷达（`packages/server/src/radar/ai500.ts`）
  *
- * 目标：在全市场数百个 USDT 永续合约中，通过纯确定性量化模型筛选出最具短期起爆潜力的
- * Top 3–5 标的（原生支持多空双向顺势），剔除低流动垃圾币与已过度拉伸的追高陷阱，
- * 把真正高信噪比的候选交给 `ai_managed` 2.0 大脑决策。
+ * 目标：在全市场数百个 USDT 永续合约中，通过纯确定性量化模型识别四类正交高盈亏比机会原型
+ * （早期起爆 `ignition` / 强趋势缩量回踩 `pullback` / 极端挤压回收 `squeeze` / 波动压缩蓄势 `compression`），
+ * 融合空间前置过滤（贴墙阻断）、BTC 4h Regime 条件化、衍生品微结构与横截面百分位排序，
+ * 剔除低流动垃圾币、贴墙废票与已过度拉伸的追高陷阱，把高信噪比候选交给 `ai_managed` 大脑决策。
  *
- * 六维评分体系（满分 100，严格无前视偏差）：
+ * 六维核心评分体系（满分 100，严格无前视偏差）：
  *   1. 多周期趋势共振（18 分）：1h + 15m 结构共振与动量加速为主，温和融合 4h 趋势（降低 4h EMA50 滞后权重）
  *   2. 放量真突破 & K 线实体饱满度（18 分）：量比放大 + 区间突破/低波蓄势扩张 + 过滤长影线插针与反砸派发
- *   3. 合约资金流共振（18 分）：价格方向与 OI 增仓同向确认，强区分真资金进场与空心拉盘
+ *   3. 合约资金流共振（18 分）：价格方向与 OI 增仓同向确认，熊/牛逆势自动封顶防诱多/诱空
  *   4. Taker 主动买卖盘净流 & CVD（15 分）：按加密永续真实主动流分布校准（55%+ 满分、52.5%+ 优良）
- *   5. 资金费率挤压与拥挤度（13 分）：奖励轧空/轧多燃料，惩罚极端拥挤单边追仓
- *   6. 相对 BTC 超额强弱（RS Alpha）+ 启动位置性价比（18 分）：奖励强势领涨/领跌龙头，区分低波首根真突破与高位连续透支
+ *   5. 资金费率非对称风控（13 分）：常规中性基线 + 严厉惩罚极端同向拥挤，轧空燃料转交 `squeeze` 原型确认
+ *   6. 相对 BTC 超额强弱（RS Alpha）+ 启动位置与顺向空间（18 分）：强正相关核心因子，结合顺向距墙净空间加权
  */
 
-import { isNonCryptoAsset, isStableBaseAsset, type Kline } from '@aq/shared';
+import {
+  CORE_MAJOR_SYMBOL_SET,
+  isNonCryptoAsset,
+  isStableBaseAsset,
+  type Kline,
+} from '@aq/shared';
 
 import { atr, ema, last } from '../market/indicators.js';
 
@@ -25,6 +31,21 @@ import { atr, ema, last } from '../market/indicators.js';
 export type RadarBias = 'long' | 'short' | 'neutral';
 
 export type RadarTier = 'strong' | 'watch' | 'skip';
+
+export type Ai500BtcRegime = 'bull_trend' | 'bear_trend' | 'range_chop';
+
+export type Ai500Archetype = 'ignition' | 'pullback' | 'squeeze' | 'compression' | 'none';
+
+export interface Ai500DerivativesFlowInput {
+  /** 1h 强平偏斜度 ∈ [-1, 1]：(shortLiqUsd - longLiqUsd) / totalLiqUsd；正值偏空头强平（利多），负值偏多头强平（利空）。 */
+  liquidationImbalance1h?: number | null;
+  /** 大户多空持仓比（>1 多头占优，<1 空头占优）。 */
+  topTraderLongShortRatio?: number | null;
+  /** 大户多空持仓比变化百分比（%）。 */
+  topTraderRatioChangePct?: number | null;
+  /** 主动买卖量比（>1 主动买占优，<1 主动卖占优）。 */
+  takerBuySellRatio?: number | null;
+}
 
 export interface RadarUniverseRow {
   symbol: string;
@@ -70,6 +91,16 @@ export interface Ai500ScoreInput {
   /** 市场基准 BTC 同窗口涨跌幅（%），用于计算相对强弱 RS Alpha。 */
   btcReturn1hPct?: number | null;
   btcReturn4hPct?: number | null;
+  /** 可选 BTC 4h 宏观格局，用于条件化多空风控与震荡权重微调。 */
+  btcRegime?: Ai500BtcRegime | null;
+  /** 可选顺向距最近阻力/支撑墙的净空间，以 ATR15m 计（<0.8 触发贴墙过滤）。 */
+  headroomToWallAtr?: number | null;
+  /** 可选顺向距墙百分比空间（%）。 */
+  headroomToWallPct?: number | null;
+  /** 可选盘口买卖价差百分比（%，>0.12% 触发流动性惩罚）。 */
+  spreadPct?: number | null;
+  /** 可选衍生品微结构（强平偏斜、大户多空比与主动买卖比）。 */
+  derivativesFlow?: Ai500DerivativesFlowInput | null;
 }
 
 export interface Ai500DimensionScores {
@@ -120,6 +151,8 @@ export interface Ai500Metrics {
   oiChange1hPct: number | null;
   oiChange4hPct: number | null;
   fundingRatePct: number | null;
+  headroomToWallPct?: number | null;
+  spreadPct?: number | null;
 }
 
 export interface Ai500Candidate {
@@ -134,6 +167,44 @@ export interface Ai500Candidate {
   metrics: Ai500Metrics;
   /** 简明结构化触发/警示标签 */
   tags: string[];
+  /** 主导机会原型轨道（`scoreAi500Symbol` 恒填充） */
+  archetype?: Ai500Archetype;
+  /** 主导原型专属契合分（0–100，`scoreAi500Symbol` 恒填充） */
+  archetypeScore?: number;
+  /** 紧凑中文原型原因，供下游 Prompt 与日志展示 */
+  archetypeReason?: string;
+  /** 全扫描池横截面百分位 Rank（0–100，`rankAi500Candidates` 内计算） */
+  crossSectionPercentile?: number;
+  /** 全扫描池横截面 Z-score（`rankAi500Candidates` 内计算） */
+  crossSectionZScore?: number;
+  /** 顺向距最近阻力/支撑墙的净空间（ATR15m 倍数） */
+  headroomToWallAtr?: number | null;
+  /** 顺向净空间 < 0.8×ATR 时为 true */
+  wallBlocked?: boolean;
+  /** 满足任意一条原型准入条件或 score >= strongThreshold 且未 wallBlocked */
+  qualified?: boolean;
+}
+
+/** `scoreAi500Symbol` 的强类型返回值（保证核心 v3 字段恒已填充，且完全兼容 `Ai500Candidate`）。 */
+export interface Ai500ScoredCandidate extends Ai500Candidate {
+  archetype: Ai500Archetype;
+  archetypeScore: number;
+  headroomToWallAtr: number | null;
+  wallBlocked: boolean;
+  qualified: boolean;
+}
+
+export interface MultiArchetypeSelectOptions {
+  /** 最终保留 Top N（默认 `AI500_DEFAULTS.topN` = 6）。 */
+  topN?: number;
+  /** 核心主流常驻集合（默认 `@aq/shared` 的 `CORE_MAJOR_SYMBOL_SET`）。 */
+  coreMajorSet?: ReadonlySet<string>;
+  /** 核心主流保底名额（默认 2）。 */
+  guaranteedCoreMajors?: number;
+  /** 当非贴墙候选不足时最多允许回补的贴墙候选数（缺省时仅在非贴墙候选不足时顺延补齐）。 */
+  maxWallBlocked?: number;
+  /** 原型代表准入最低专属契合分（默认 68）。 */
+  minArchetypeScore?: number;
 }
 
 export interface Ai500RankOptions {
@@ -154,6 +225,29 @@ export const AI500_DEFAULTS = {
   prescreenLimit: 30,
 } as const;
 
+export const AI500_ARCHETYPE_LABELS: Readonly<Record<Ai500Archetype, string>> = {
+  ignition: '早期起爆',
+  pullback: '趋势回踩',
+  squeeze: '挤压回收',
+  compression: '波动压缩',
+  none: '无原型',
+} as const;
+
+const ARCHETYPE_PRIORITY: Readonly<Record<Ai500Archetype, number>> = {
+  ignition: 4,
+  pullback: 3,
+  squeeze: 2,
+  compression: 1,
+  none: 0,
+};
+
+const ACTIONABLE_ARCHETYPES: readonly Exclude<Ai500Archetype, 'none'>[] = [
+  'ignition',
+  'pullback',
+  'squeeze',
+  'compression',
+];
+
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
@@ -165,6 +259,10 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function round1(v: number): number {
   return Math.round(v * 10) / 10;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
 }
 
 /** 从 K 线尾部计算 N 根跨度的收盘价涨跌幅（%）。 */
@@ -436,11 +534,11 @@ export function selectPrescreenSymbols(
 }
 
 /* -------------------------------------------------------------------------- */
-/*  2. Core 6-Factor AI500 Scoring Engine (Pure)                               */
+/*  2. Core 6-Factor + Multi-Archetype AI500 v3 Scoring Engine (Pure)          */
 /* -------------------------------------------------------------------------- */
 
 /**
- * 对单个标的执行 6 维 AI500 量化评分（0–100，多空双向对称）。
+ * 对单个标的执行 AI500 v3 六维量化评分 + 四条正交机会原型判定（0–100，多空双向对称）。
  * 纯函数、零 I/O、零随机性，可直接离线回测与单元测试。
  */
 export function scoreAi500Symbol(
@@ -450,7 +548,7 @@ export function scoreAi500Symbol(
     watchThreshold?: number;
     weights?: Partial<Ai500Weights>;
   } = {},
-): Ai500Candidate {
+): Ai500ScoredCandidate {
   const strongThreshold = thresholds.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThreshold = thresholds.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
   const weights: Ai500Weights = {
@@ -482,6 +580,7 @@ export function scoreAi500Symbol(
   const k1h = input.klines1h && input.klines1h.length >= 10 ? input.klines1h : aggregate15mTo1h(k15);
 
   const last15 = k15[k15.length - 1];
+  const prev15 = k15.length >= 2 ? k15[k15.length - 2] : undefined;
   const price =
     Number.isFinite(input.price) && input.price > 0
       ? input.price
@@ -489,6 +588,97 @@ export function scoreAi500Symbol(
 
   const change1hPct = computeReturnPct(k15, 4);
   const change4hPct = k15.length >= 17 ? computeReturnPct(k15, 16) : computeReturnPct(k4h, 1);
+
+  /* ── 公共波动、均线、箱体压缩与费率/OI 预计算（零前视） ─────────────────── */
+  const closes15 = k15.map((k) => k.close);
+  const ema20Series = ema(closes15, Math.min(20, Math.max(5, closes15.length)));
+  const ema20Now = last(ema20Series) ?? price;
+  const atrSeries = atr([...k15], Math.min(14, Math.max(3, k15.length - 1)));
+  const atrNow = last(atrSeries) ?? price * 0.01;
+  const atrPrev = atrSeries.length >= 2 ? (atrSeries[atrSeries.length - 2] ?? atrNow) : atrNow;
+  const effectiveAtr = atrNow > 0 ? atrNow : price * 0.01;
+  const atr15mPct = price > 0 ? (effectiveAtr / price) * 100 : 1;
+  const distEma20Atr = effectiveAtr > 0 ? Math.abs(price - ema20Now) / effectiveAtr : 0;
+  const distEma20PrevAtr = atrPrev > 0 ? Math.abs(price - ema20Now) / atrPrev : distEma20Atr;
+  // 记录 2 根前的 EMA20 偏离，用于区分「低波蓄势第 1–2 根真突破」与「高位连续多根透支」
+  const prev2Close = k15.length >= 3 ? k15[k15.length - 3]!.close : price;
+  const prev2Ema20 =
+    ema20Series.length >= 3 ? (ema20Series[ema20Series.length - 3] ?? ema20Now) : ema20Now;
+  const prev2DistAtr = effectiveAtr > 0 ? Math.abs(prev2Close - prev2Ema20) / effectiveAtr : 0;
+
+  const oiUsd = input.openInterestUsd ?? null;
+  const oiCh1h =
+    input.oiChange1hPct !== undefined &&
+    input.oiChange1hPct !== null &&
+    Number.isFinite(input.oiChange1hPct)
+      ? input.oiChange1hPct
+      : null;
+  const oiCh4h =
+    input.oiChange4hPct !== undefined &&
+    input.oiChange4hPct !== null &&
+    Number.isFinite(input.oiChange4hPct)
+      ? input.oiChange4hPct
+      : null;
+  const frPct =
+    input.fundingRate !== null && Number.isFinite(input.fundingRate) ? input.fundingRate * 100 : null;
+  const liqImb1h =
+    input.derivativesFlow?.liquidationImbalance1h !== undefined &&
+    input.derivativesFlow?.liquidationImbalance1h !== null &&
+    Number.isFinite(input.derivativesFlow.liquidationImbalance1h)
+      ? clamp(input.derivativesFlow.liquidationImbalance1h, -1, 1)
+      : null;
+
+  // 最近 12–16 根 15m 波动压缩箱体特征（用于 compression 原型及横盘蓄势方向归属）
+  const compWindowLen = k15.length >= 16 ? 16 : k15.length >= 12 ? k15.length : 0;
+  const compWindow = compWindowLen >= 12 ? k15.slice(-compWindowLen) : [];
+  const compHigh = compWindow.length > 0 ? Math.max(...compWindow.map((k) => k.high)) : price;
+  const compLow = compWindow.length > 0 ? Math.min(...compWindow.map((k) => k.low)) : price;
+  const compSpan = Math.max(0, compHigh - compLow);
+  const compBoxWidthPct = price > 0 ? (compSpan / price) * 100 : 99;
+  const compBoxWidthAtr = effectiveAtr > 0 ? compSpan / effectiveAtr : 99;
+  const compPos = compSpan > 0 ? clamp((price - compLow) / compSpan, 0, 1) : 0.5;
+  const compAvgRange =
+    compWindow.length > 0
+      ? compWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / compWindow.length
+      : 0;
+  const compRefWindow =
+    compWindowLen >= 12 && k15.length >= compWindowLen + 8
+      ? k15.slice(Math.max(0, k15.length - compWindowLen - 32), k15.length - compWindowLen)
+      : [];
+  const compRefAvgRange =
+    compRefWindow.length >= 8
+      ? compRefWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / compRefWindow.length
+      : compAvgRange;
+  const compRangeContraction =
+    compRefAvgRange > 0 && compAvgRange > 0 ? compAvgRange / compRefAvgRange : 1;
+  const isTightCompressionBox =
+    compWindow.length >= 12 &&
+    compSpan > 0 &&
+    atr15mPct >= 0.25 &&
+    atr15mPct <= 2.2 &&
+    compBoxWidthAtr <= 4.2 &&
+    compBoxWidthPct <= 4.0 &&
+    (compRangeContraction <= 0.82 ||
+      compBoxWidthAtr <= 3.2 ||
+      compBoxWidthPct <= Math.max(atr15mPct * 3.0, 2.2));
+  const oiQuietBuildup =
+    (oiCh4h !== null && oiCh4h >= 1.5) || (oiCh1h !== null && oiCh1h >= 0.8);
+
+  // 最新 15m 与前一根影线比例（兼用于 badRejection 与 squeeze 扫损回收确认）
+  const lastRange = last15 ? Math.max(last15.high - last15.low, 1e-12) : 1;
+  const upperWickRatio = last15
+    ? (last15.high - Math.max(last15.open, last15.close)) / lastRange
+    : 0;
+  const lowerWickRatio = last15
+    ? (Math.min(last15.open, last15.close) - last15.low) / lastRange
+    : 0;
+  const prevRange = prev15 ? Math.max(prev15.high - prev15.low, 1e-12) : 1;
+  const prevUpperWickRatio = prev15
+    ? (prev15.high - Math.max(prev15.open, prev15.close)) / prevRange
+    : 0;
+  const prevLowerWickRatio = prev15
+    ? (Math.min(prev15.open, prev15.close) - prev15.low) / prevRange
+    : 0;
 
   // --- 确定主导顺势方向（多空对称；加大 1h + 15m 结构共振与动量加速权重，降低 4h EMA50 滞后权重）---
   const sig4h = timeframeTrendSignal(k4h, { reduceSlowLag: true });
@@ -499,18 +689,42 @@ export function scoreAi500Symbol(
   let bias: RadarBias = 'neutral';
   if (compositeDir >= 0.16) bias = 'long';
   else if (compositeDir <= -0.16) bias = 'short';
+  else if (sig4h >= 0.45 && sig1h >= 0.45) bias = 'long';
+  else if (sig4h <= -0.45 && sig1h <= -0.45) bias = 'short';
   else if (Math.abs(change1hPct) >= 0.8) bias = change1hPct > 0 ? 'long' : 'short';
   else if (Math.abs(change4hPct) >= 1.2) bias = change4hPct > 0 ? 'long' : 'short';
+  else if (isTightCompressionBox && oiQuietBuildup) {
+    // 长期窄幅压缩箱体无显著均线斜率时，按贴近上/下沿推断蓄势方向
+    if (compPos >= 0.75) bias = 'long';
+    else if (compPos <= 0.25) bias = 'short';
+  } else if (last15) {
+    // 极端费率/强平扫损回收且非对称长影线单针探底/探顶时允许确立回收方向（过滤对称十字星/纺锤线）
+    const longSqueezeSweep =
+      lowerWickRatio >= 0.42 &&
+      lowerWickRatio >= upperWickRatio * 1.8 &&
+      (last15.close - last15.low) / lastRange >= 0.6 &&
+      ((frPct !== null && frPct <= -0.025) || (liqImb1h !== null && Math.abs(liqImb1h) >= 0.4));
+    const shortSqueezeSweep =
+      upperWickRatio >= 0.42 &&
+      upperWickRatio >= lowerWickRatio * 1.8 &&
+      (last15.high - last15.close) / lastRange >= 0.6 &&
+      ((frPct !== null && frPct >= 0.025) || (liqImb1h !== null && Math.abs(liqImb1h) >= 0.4));
+    if (longSqueezeSweep && !shortSqueezeSweep) bias = 'long';
+    else if (shortSqueezeSweep && !longSqueezeSweep) bias = 'short';
+  }
 
   const dir = bias === 'long' ? 1 : bias === 'short' ? -1 : 0;
   const tags: string[] = [];
 
   /* ── 维度 1：多周期趋势共振 & 动量加速（0–18） ──────────────────────────── */
+  let a4h = 0;
+  let a1h = 0;
+  let a15 = 0;
   let trendScore = 0;
   if (dir !== 0) {
-    const a4h = Math.max(0, sig4h * dir);
-    const a1h = Math.max(0, sig1h * dir);
-    const a15 = Math.max(0, sig15m * dir);
+    a4h = Math.max(0, sig4h * dir);
+    a1h = Math.max(0, sig1h * dir);
+    a15 = Math.max(0, sig15m * dir);
     // 权重：4h 25% + 1h 40% + 15m 35%（让主浪起势早期即获高分，不再等 4h EMA50 滞后走完 70–90% 才亮灯）
     trendScore = (a4h * 0.25 + a1h * 0.4 + a15 * 0.35) * 16.5;
 
@@ -539,23 +753,6 @@ export function scoreAi500Symbol(
   }
   trendScore = clamp(round1(trendScore), 0, DEFAULT_AI500_WEIGHTS.trend);
 
-  /* ── 公共波动与均线基线（废除 min(atrNow, atrPrev) 误杀低波首根起爆棒） ── */
-  const closes15 = k15.map((k) => k.close);
-  const ema20Series = ema(closes15, Math.min(20, Math.max(5, closes15.length)));
-  const ema20Now = last(ema20Series) ?? price;
-  const atrSeries = atr([...k15], Math.min(14, Math.max(3, k15.length - 1)));
-  const atrNow = last(atrSeries) ?? price * 0.01;
-  const atrPrev = atrSeries.length >= 2 ? (atrSeries[atrSeries.length - 2] ?? atrNow) : atrNow;
-  const effectiveAtr = atrNow > 0 ? atrNow : price * 0.01;
-  const atr15mPct = price > 0 ? (effectiveAtr / price) * 100 : 1;
-  const distEma20Atr = effectiveAtr > 0 ? Math.abs(price - ema20Now) / effectiveAtr : 0;
-  const distEma20PrevAtr = atrPrev > 0 ? Math.abs(price - ema20Now) / atrPrev : distEma20Atr;
-  // 记录 2 根前的 EMA20 偏离，用于区分「低波蓄势第 1–2 根真突破」与「高位连续多根透支」
-  const prev2Close = k15.length >= 3 ? k15[k15.length - 3]!.close : price;
-  const prev2Ema20 =
-    ema20Series.length >= 3 ? (ema20Series[ema20Series.length - 3] ?? ema20Now) : ema20Now;
-  const prev2DistAtr = effectiveAtr > 0 ? Math.abs(prev2Close - prev2Ema20) / effectiveAtr : 0;
-
   /* ── 维度 2：放量真突破 & K 线实体饱满度（0–18） ─────────────────────── */
   let volRatio15m = 1;
   let bodyRatio15m = 0.5;
@@ -578,7 +775,7 @@ export function scoreAi500Symbol(
     volRatio15m = avgVol > 0 ? Math.max(last15.quoteVolume, recent2Avg) / avgVol : 1;
 
     // 最近 2 根合体或最新 1 根实体饱满度
-    const range = Math.max(last15.high - last15.low, 1e-12);
+    const range = lastRange;
     const rawBody = Math.abs(last15.close - last15.open) / range;
     candleDir = last15.close >= last15.open ? 1 : -1;
     bodyRatio15m = rawBody;
@@ -599,8 +796,6 @@ export function scoreAi500Symbol(
       dir > 0 ? price > priorHigh * 1.0005 : dir < 0 ? price < priorLow * 0.9995 : false;
 
     // 逆向插针惩罚：多头出现超长上影（>55% 振幅）或空头出现超长下影
-    const upperWickRatio = (last15.high - Math.max(last15.open, last15.close)) / range;
-    const lowerWickRatio = (Math.min(last15.open, last15.close) - last15.low) / range;
     badRejection = (dir > 0 && upperWickRatio > 0.55) || (dir < 0 && lowerWickRatio > 0.55);
 
     // 近期放量反砸/派发检测：最近 3 根 15m 出现放量逆向大实体砸盘/拉盘，且现价距 3 根极值已回吐 ≥1.2×ATR
@@ -628,13 +823,11 @@ export function scoreAi500Symbol(
     }
 
     // 突破后黄金缩量回踩确认（前一根放量实体真突破 + 当前根缩量窄幅回踩守住突破位，防误杀最佳二次上车点）
-    if (dir !== 0 && k15.length >= 8 && !badRejection && !distributionDump) {
-      const prev15 = k15[k15.length - 2]!;
+    if (dir !== 0 && k15.length >= 8 && !badRejection && !distributionDump && prev15) {
       const prevBase = k15.slice(-22, -2);
       if (prevBase.length >= 5) {
         const prevPriorHigh = Math.max(...prevBase.map((k) => k.high));
         const prevPriorLow = Math.min(...prevBase.map((k) => k.low));
-        const prevRange = Math.max(prev15.high - prev15.low, 1e-12);
         const prevBodyLen = Math.abs(prev15.close - prev15.open);
         const prevBodyRatio = prevBodyLen / prevRange;
         const prevDir = prev15.close >= prev15.open ? 1 : -1;
@@ -728,10 +921,7 @@ export function scoreAi500Symbol(
   }
   breakoutScore = clamp(round1(breakoutScore), 0, DEFAULT_AI500_WEIGHTS.breakout);
 
-  /* ── 维度 3：合约资金流 OI 共振（0–18，高正相关因子加强区分度） ──────────── */
-  const oiUsd = input.openInterestUsd ?? null;
-  const oiCh1h = input.oiChange1hPct ?? null;
-  const oiCh4h = input.oiChange4hPct ?? null;
+  /* ── 维度 3：合约资金流 OI 共振（0–18，叠加 BTC Regime 逆势封顶防诱多/诱空） */
   let oiFlowScore = 9; // 无 OI 数据时保持中性，不畸变
 
   if (oiCh1h !== null || oiCh4h !== null) {
@@ -767,6 +957,23 @@ export function scoreAi500Symbol(
       oiFlowScore = Math.max(0, oiFlowScore - 3);
     }
   }
+
+  // BTC 4h 宏观格局条件化：熊市逆势做多 / 牛市逆势做空抑制 OI 激增诱多/诱空加分
+  const btcRegime = input.btcRegime ?? null;
+  const isCounterMacroLong = btcRegime === 'bear_trend' && bias === 'long';
+  const isCounterMacroShort = btcRegime === 'bull_trend' && bias === 'short';
+  let regimePenalty = 0;
+  if (isCounterMacroLong || isCounterMacroShort) {
+    oiFlowScore = Math.min(oiFlowScore, 12);
+    const oiTrapSpike =
+      (oiCh1h !== null && oiCh1h >= 2.5) || (oiCh4h !== null && oiCh4h >= 5.0);
+    if (oiTrapSpike) {
+      tags.push(isCounterMacroLong ? '熊市逆势诱多警惕' : '牛市逆势诱空警惕');
+      regimePenalty = 5;
+    } else {
+      regimePenalty = 3;
+    }
+  }
   oiFlowScore = clamp(round1(oiFlowScore), 0, DEFAULT_AI500_WEIGHTS.oiFlow);
 
   /* ── 维度 4：Taker 主动买卖盘净流 & CVD（0–15，校准至真实永续分布） ─────── */
@@ -774,19 +981,20 @@ export function scoreAi500Symbol(
   const takerBuyRatio4h = takerBuyRatioOf(k15.slice(-16));
   const cvdTrend = detectCvdTrend(k15);
   let takerFlowScore = 7.5;
+  let weightedFavorableTaker = 0.5;
 
   if (dir !== 0 && k15.length >= 4) {
     // 统一成「顺向主动占比」：多头看买入占比，空头看卖出占比（1 - buyRatio）
     const fav1h = dir > 0 ? takerBuyRatio1h : 1 - takerBuyRatio1h;
     const fav4h = dir > 0 ? takerBuyRatio4h : 1 - takerBuyRatio4h;
-    const weighted = fav1h * 0.65 + fav4h * 0.35;
+    weightedFavorableTaker = fav1h * 0.65 + fav4h * 0.35;
 
     // 校准至加密永续真实有效区间：55%+ 满分档、52.5%+ 优良档（替代脱离现实的 59%）
-    if (weighted >= 0.55) takerFlowScore = 13.5;
-    else if (weighted >= 0.525) takerFlowScore = 11.5;
-    else if (weighted >= 0.505) takerFlowScore = 9.0;
-    else if (weighted >= 0.485) takerFlowScore = 6.0;
-    else if (weighted >= 0.465) takerFlowScore = 3.5;
+    if (weightedFavorableTaker >= 0.55) takerFlowScore = 13.5;
+    else if (weightedFavorableTaker >= 0.525) takerFlowScore = 11.5;
+    else if (weightedFavorableTaker >= 0.505) takerFlowScore = 9.0;
+    else if (weightedFavorableTaker >= 0.485) takerFlowScore = 6.0;
+    else if (weightedFavorableTaker >= 0.465) takerFlowScore = 3.5;
     else takerFlowScore = 1.5; // 主动流向与趋势相反（出货/吸筹背离）
 
     const cvdAligned = (dir > 0 && cvdTrend === 'rising') || (dir < 0 && cvdTrend === 'falling');
@@ -794,54 +1002,111 @@ export function scoreAi500Symbol(
     if (cvdAligned) takerFlowScore += 1.5;
     else if (cvdOpposite) takerFlowScore -= 2.5;
 
-    if (weighted >= 0.525) {
+    if (weightedFavorableTaker >= 0.525) {
       tags.push(dir > 0 ? `Taker净买${Math.round(fav1h * 100)}%` : `Taker净卖${Math.round(fav1h * 100)}%`);
-    } else if (weighted < 0.475) {
+    } else if (weightedFavorableTaker < 0.475) {
       tags.push('主动买卖背离');
     }
   }
   takerFlowScore = clamp(round1(takerFlowScore), 0, DEFAULT_AI500_WEIGHTS.takerFlow);
 
-  /* ── 维度 5：资金费率挤压与拥挤度（0–13） ────────────────────────────── */
-  const frPct = input.fundingRate !== null && Number.isFinite(input.fundingRate) ? input.fundingRate * 100 : null;
-  let fundingScore = 7; // 无费率时中性
+  /* ── 维度 5：资金费率非对称风控惩罚项（0–13） ──────────────────────────── */
+  // 实盘归因重校准：常规中性费率给基线（8.5–9），轻微有利微加（封顶 10.5，杜绝负费率无脑满分的过拟合）；
+  // 核心作用是对同向极端拥挤费率做严厉惩罚（1.5–4 分），极端轧空燃料转交 `squeeze` 原型结合影线回收确认。
+  let fundingScore = 8.5; // 无费率时中性基线
+  let isFundingCrowded = false;
 
   if (frPct !== null && dir !== 0) {
     if (dir > 0) {
-      // 多头：负费率 = 轧空燃料（最优）；轻微正费率 = 正常；极端正费率 = 多头过挤风险
-      if (frPct <= -0.02) {
-        fundingScore = 13;
+      if (frPct <= -0.025) {
+        fundingScore = 10.5;
         tags.push(`负费率轧空(${frPct.toFixed(3)}%)`);
       } else if (frPct < 0) {
-        fundingScore = 11.5;
+        fundingScore = 10;
       } else if (frPct <= 0.015) {
-        fundingScore = 9.5;
+        fundingScore = 9;
+      } else if (frPct <= 0.025) {
+        fundingScore = 6.5;
       } else if (frPct <= 0.035) {
-        fundingScore = 6;
+        fundingScore = 4;
+        isFundingCrowded = true;
+        tags.push(`多头拥挤(费率+${frPct.toFixed(3)}%)`);
       } else {
         fundingScore = 1.5;
+        isFundingCrowded = true;
         tags.push(`多头拥挤(费率+${frPct.toFixed(3)}%)`);
       }
     } else {
-      // 空头：偏高正费率 = 挤多燃料（最优）；轻微负费率 = 正常；极端负费率 = 轧空风险
       if (frPct >= 0.025) {
-        fundingScore = 13;
+        fundingScore = 10.5;
         tags.push(`高正费率挤多(+${frPct.toFixed(3)}%)`);
       } else if (frPct > 0.005) {
-        fundingScore = 10.5;
+        fundingScore = 10;
       } else if (frPct >= -0.015) {
         fundingScore = 9;
+      } else if (frPct >= -0.025) {
+        fundingScore = 6.5;
       } else if (frPct >= -0.035) {
-        fundingScore = 5.5;
+        fundingScore = 4;
+        isFundingCrowded = true;
+        tags.push(`空头拥挤(费率${frPct.toFixed(3)}%)`);
       } else {
         fundingScore = 1.5;
+        isFundingCrowded = true;
         tags.push(`空头拥挤(费率${frPct.toFixed(3)}%)`);
       }
     }
   }
   fundingScore = clamp(round1(fundingScore), 0, DEFAULT_AI500_WEIGHTS.funding);
 
-  /* ── 维度 6：相对 BTC 超额强弱（RS Alpha 1h+4h）+ 启动位置性价比（0–18） ─ */
+  /* ── 空间前置过滤（顺向距阻力/支撑墙净空间）& 点差流动性惩罚 ─────────────── */
+  const headroomToWallPct =
+    input.headroomToWallPct !== undefined &&
+    input.headroomToWallPct !== null &&
+    Number.isFinite(input.headroomToWallPct)
+      ? round2(Math.max(0, input.headroomToWallPct))
+      : null;
+  const headroomToWallAtr =
+    input.headroomToWallAtr !== undefined &&
+    input.headroomToWallAtr !== null &&
+    Number.isFinite(input.headroomToWallAtr)
+      ? round1(Math.max(0, input.headroomToWallAtr))
+      : headroomToWallPct !== null && atr15mPct > 0
+        ? round1(Math.max(0, headroomToWallPct / atr15mPct))
+        : null;
+  const wallBlocked = headroomToWallAtr !== null && headroomToWallAtr < 0.8;
+
+  let wallPenalty = 0;
+  let wallHeadroomBonus = 0;
+  if (headroomToWallAtr !== null) {
+    if (headroomToWallAtr < 0.6) {
+      wallPenalty = 10;
+      tags.push(`贴墙无空间(${headroomToWallAtr.toFixed(1)}×ATR)`);
+    } else if (headroomToWallAtr < 0.8) {
+      wallPenalty = 6;
+      tags.push(`贴墙无空间(${headroomToWallAtr.toFixed(1)}×ATR)`);
+    } else if (headroomToWallAtr < 1.2) {
+      wallPenalty = 2.5;
+    } else if (headroomToWallAtr >= 2.5) {
+      wallHeadroomBonus = 1.5;
+      tags.push('顺向空间充裕');
+    }
+  }
+
+  const spreadPct =
+    input.spreadPct !== undefined &&
+    input.spreadPct !== null &&
+    Number.isFinite(input.spreadPct) &&
+    input.spreadPct >= 0
+      ? round2(input.spreadPct)
+      : null;
+  let spreadPenalty = 0;
+  if (spreadPct !== null && spreadPct > 0.12) {
+    spreadPenalty = clamp(round1(4 + ((spreadPct - 0.12) / 0.18) * 4), 4, 8);
+    tags.push(`点差偏宽(${spreadPct.toFixed(2)}%)`);
+  }
+
+  /* ── 维度 6：相对 BTC 超额强弱（RS Alpha 1h+4h）+ 启动位置与净空间（0–18） ─ */
   const rsAlpha1hPct =
     input.btcReturn1hPct !== undefined && input.btcReturn1hPct !== null && Number.isFinite(input.btcReturn1hPct)
       ? round1(change1hPct - input.btcReturn1hPct)
@@ -908,6 +1173,16 @@ export function scoreAi500Symbol(
     volRatio15m < 1.0 &&
     distEma20PrevAtr > 3.5;
 
+  const isTrendPullbackZone =
+    dir !== 0 &&
+    a4h >= 0.45 &&
+    a1h >= 0.45 &&
+    distEma20Atr <= 1.35 &&
+    volRatio15m <= 1.2 &&
+    !badRejection &&
+    !distributionDump &&
+    abs24h <= 45;
+
   let posPts = 4.5;
   if (movedAlongDir) {
     if (isFreshBreakout) {
@@ -928,7 +1203,7 @@ export function scoreAi500Symbol(
     } else if (distEma20Atr >= 0.25 && distEma20Atr <= 1.8) {
       posPts = 8; // 刚起爆或回踩均线起跳的黄金甜点
     } else if (distEma20Atr < 0.25) {
-      posPts = 6;
+      posPts = isTrendPullbackZone ? 8 : 6;
     } else if (distEma20Atr <= 2.8) {
       posPts = 4.5;
     } else if (distEma20Atr <= 3.5) {
@@ -938,15 +1213,18 @@ export function scoreAi500Symbol(
       posPts = 1;
       tags.push(`追单风险(${distEma20Atr.toFixed(1)}×ATR)`);
     }
+  } else if (isTrendPullbackZone) {
+    // 强趋势缩量回踩贴近或微探 EMA20，高盈亏比结构位给优厚位置分
+    posPts = distEma20Atr <= 0.85 ? 8 : 7;
   } else {
-    // 回调靠近均线下方但未破大结构，中等位置分
+    // 普通回调靠近均线下方但未破大结构，中等位置分
     posPts = distEma20Atr <= 1.5 ? 5.5 : 2;
   }
   if (abs24h > 60) {
     posPts = Math.min(posPts, 3);
   }
 
-  let alphaPositionScore = rsPts + posPts;
+  let alphaPositionScore = rsPts + posPts + wallHeadroomBonus;
   /*
    * 实盘校准（抓早不抓晚）：
    *   1) 早期放量起爆加权（+2.5）：低波蓄势首根突破允许 distEma20Atr ≤ 3.0，常规允许 ≤ 1.8，
@@ -971,7 +1249,7 @@ export function scoreAi500Symbol(
     atr15mPct <= 3.2;
   if (earlyIgnition) {
     breakoutScore = clamp(round1(breakoutScore + 2.5), 0, DEFAULT_AI500_WEIGHTS.breakout);
-    // 置顶于正向标签前列，避免被 orderedTags.slice(0, 6) 截断
+    // 置顶于正向标签前列，避免被截断
     tags.unshift('早期放量起爆');
   }
 
@@ -1010,39 +1288,324 @@ export function scoreAi500Symbol(
       overextendedPenalty = 3;
     }
   }
-  const totalPenalty = overextendedPenalty + lateBlowoffPenalty;
   alphaPositionScore = clamp(round1(alphaPositionScore), 0, DEFAULT_AI500_WEIGHTS.alphaPosition);
 
-  const rawTotal = useCustomWeights
-    ? ((trendScore / DEFAULT_AI500_WEIGHTS.trend) * weights.trend +
-        (breakoutScore / DEFAULT_AI500_WEIGHTS.breakout) * weights.breakout +
-        (oiFlowScore / DEFAULT_AI500_WEIGHTS.oiFlow) * weights.oiFlow +
-        (takerFlowScore / DEFAULT_AI500_WEIGHTS.takerFlow) * weights.takerFlow +
-        (fundingScore / DEFAULT_AI500_WEIGHTS.funding) * weights.funding +
-        (alphaPositionScore / DEFAULT_AI500_WEIGHTS.alphaPosition) * weights.alphaPosition) *
-        (100 / weightSum) -
-      totalPenalty
-    : trendScore +
-      breakoutScore +
-      oiFlowScore +
-      takerFlowScore +
-      fundingScore +
-      alphaPositionScore -
-      totalPenalty;
+  /* ── 四条正交机会原型轨道判定（严格零前视） ──────────────────────────────── */
+  interface ArchetypeMatch {
+    archetype: Exclude<Ai500Archetype, 'none'>;
+    score: number;
+    reason: string;
+  }
+  const archetypeMatches: ArchetypeMatch[] = [];
+
+  // 扫损顺向非对称长影线止跌/回收检测（供 squeeze 原型与衍生品流背离免误杀复用；过滤对称十字星/纺锤线）
+  const squeezeReclaimWick =
+    dir !== 0 &&
+    !badRejection &&
+    !distributionDump &&
+    last15 !== undefined &&
+    (dir > 0
+      ? (lowerWickRatio >= 0.42 &&
+          lowerWickRatio >= upperWickRatio * 1.8 &&
+          (last15.close - last15.low) / lastRange >= 0.6) ||
+        (prev15 !== undefined &&
+          prevLowerWickRatio >= 0.45 &&
+          prevLowerWickRatio >= prevUpperWickRatio * 1.8 &&
+          last15.close > prev15.close &&
+          candleDir > 0)
+      : (upperWickRatio >= 0.42 &&
+          upperWickRatio >= lowerWickRatio * 1.8 &&
+          (last15.high - last15.close) / lastRange >= 0.6) ||
+        (prev15 !== undefined &&
+          prevUpperWickRatio >= 0.45 &&
+          prevUpperWickRatio >= prevLowerWickRatio * 1.8 &&
+          last15.close < prev15.close &&
+          candleDir < 0));
+
+  if (dir !== 0 && !wallBlocked && !badRejection && !distributionDump) {
+    // 1) ignition（早期放量起爆）
+    if ((earlyIgnition || squeezeExpansion) && distEma20Atr <= 2.8 && abs24h <= 45) {
+      let s = 68;
+      if (squeezeExpansion) s += 6;
+      if (earlyIgnition) s += 5;
+      s += volRatio15m >= 2.2 ? 6 : volRatio15m >= 1.8 ? 4 : 2;
+      s += bodyRatio15m >= 0.7 ? 5 : bodyRatio15m >= 0.55 ? 3 : 1;
+      s += distEma20Atr <= 1.8 ? 5 : distEma20Atr <= 2.4 ? 3 : 1;
+      if ((oiCh1h ?? 0) >= 1.5 || (oiCh4h ?? 0) >= 3.0) s += 3;
+      if (weightedFavorableTaker >= 0.525) s += 2;
+      if (headroomToWallAtr !== null && headroomToWallAtr >= 2.5) s += 2;
+      const ignitionScore = Math.round(clamp(s, 68, 98));
+      archetypeMatches.push({
+        archetype: 'ignition',
+        score: ignitionScore,
+        reason: `${squeezeExpansion ? '蓄势首破起爆' : '早期放量起爆'}(量比${volRatio15m.toFixed(1)}x, 距EMA20 ${distEma20Atr.toFixed(1)}×ATR)`,
+      });
+    }
+
+    // 2) pullback（强趋势缩量回踩 / 突破黄金回踩确认）
+    if (
+      (isTrendPullbackZone && atr15mPct <= 4.5) ||
+      (goldenRetest && abs24h <= 45 && atr15mPct <= 4.5)
+    ) {
+      let s = 72;
+      const htfStrength = a4h + a1h;
+      s += htfStrength >= 1.6 ? 6 : htfStrength >= 1.2 ? 4 : htfStrength >= 0.9 ? 2.5 : 1;
+      s += distEma20Atr <= 0.6 ? 5 : distEma20Atr <= 1.0 ? 3.5 : 1.5;
+      s += goldenRetest ? 5 : volRatio15m <= 0.75 ? 4 : volRatio15m <= 1.0 ? 2.5 : 1;
+      if (rsPts >= 7) s += 2;
+      if ((oiCh4h ?? 0) >= 1.0 || (oiCh1h ?? 0) >= 0.5) s += 2;
+      else if ((oiCh4h ?? 0) <= -3.0) s -= 4;
+      if (headroomToWallAtr !== null && headroomToWallAtr >= 2.5) s += 2;
+      const pullbackScore = Math.round(clamp(s, 72, 92));
+      archetypeMatches.push({
+        archetype: 'pullback',
+        score: pullbackScore,
+        reason: goldenRetest
+          ? `突破后缩量回踩守位(量比${volRatio15m.toFixed(1)}x, 距EMA20 ${distEma20Atr.toFixed(1)}×ATR)`
+          : `4h/1h强趋势缩量回踩EMA20(距均线${distEma20Atr.toFixed(1)}×ATR, 量比${volRatio15m.toFixed(1)}x)`,
+      });
+    }
+
+    // 3) squeeze（极端费率 / 强平挤压回收）
+    const extremeAdverseFunding =
+      frPct !== null && ((dir > 0 && frPct <= -0.025) || (dir < 0 && frPct >= 0.025));
+    const strongLiqSkew = liqImb1h !== null && Math.abs(liqImb1h) >= 0.4;
+    const significantOiShift =
+      (oiCh1h !== null && Math.abs(oiCh1h) >= 2.0) ||
+      (oiCh4h !== null && Math.abs(oiCh4h) >= 4.0);
+    if ((extremeAdverseFunding || strongLiqSkew) && (squeezeReclaimWick || significantOiShift)) {
+      let s = 68;
+      if (extremeAdverseFunding) s += Math.abs(frPct!) >= 0.05 ? 8 : 5;
+      if (strongLiqSkew) s += Math.abs(liqImb1h!) >= 0.65 ? 8 : 5;
+      if (squeezeReclaimWick) s += 8;
+      if (significantOiShift) s += 4;
+      if (distEma20Atr <= 2.2) s += 3;
+      if (headroomToWallAtr !== null && headroomToWallAtr >= 2.0) s += 2;
+      const squeezeScore = Math.round(clamp(s, 68, 96));
+      const fuelParts: string[] = [];
+      if (extremeAdverseFunding && frPct !== null) {
+        fuelParts.push(`费率${frPct >= 0 ? '+' : ''}${frPct.toFixed(3)}%`);
+      }
+      if (strongLiqSkew && liqImb1h !== null) {
+        fuelParts.push(`强平偏斜${liqImb1h >= 0 ? '+' : ''}${Math.round(liqImb1h * 100)}%`);
+      }
+      const confirmPart = squeezeReclaimWick ? '长影线扫损回收' : 'OI异动挤压';
+      archetypeMatches.push({
+        archetype: 'squeeze',
+        score: squeezeScore,
+        reason: `${fuelParts.join('+')}叠加${confirmPart}`,
+      });
+    }
+
+    // 4) compression（低波窄幅箱体压缩蓄势预警）
+    const nearAlignedEdge = (dir > 0 && compPos >= 0.75) || (dir < 0 && compPos <= 0.25);
+    if (isTightCompressionBox && nearAlignedEdge && oiQuietBuildup && abs24h <= 35) {
+      const edgeDistRatio = dir > 0 ? Math.max(0, 1 - compPos) : Math.max(0, compPos);
+      let s = 70;
+      s += compBoxWidthAtr <= 2.4 ? 7 : compBoxWidthAtr <= 3.2 ? 4.5 : 2;
+      s += compRangeContraction <= 0.65 ? 6 : compRangeContraction <= 0.8 ? 3 : 0;
+      s += edgeDistRatio <= 0.1 ? 5 : edgeDistRatio <= 0.18 ? 3 : 1.5;
+      s += (oiCh4h ?? 0) >= 3.5 || (oiCh1h ?? 0) >= 2.0 ? 5 : 2.5;
+      if (a4h >= 0.35 || a1h >= 0.35) s += 3;
+      if (headroomToWallAtr !== null && headroomToWallAtr >= 2.5) s += 2;
+      const compressionScore = Math.round(clamp(s, 70, 94));
+      archetypeMatches.push({
+        archetype: 'compression',
+        score: compressionScore,
+        reason: `${compWindow.length}根15m窄幅压缩(${compBoxWidthAtr.toFixed(1)}×ATR)贴${dir > 0 ? '上沿' : '下沿'}且OI堆高`,
+      });
+    }
+  }
+
+  // 主原型裁决：按 archetypeScore 降序，平手优先级 ignition > pullback > squeeze > compression
+  let archetype: Ai500Archetype = 'none';
+  let archetypeScore = 0;
+  let archetypeReason: string | undefined;
+  if (archetypeMatches.length > 0) {
+    archetypeMatches.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return ARCHETYPE_PRIORITY[b.archetype] - ARCHETYPE_PRIORITY[a.archetype];
+    });
+    const bestMatch = archetypeMatches[0]!;
+    archetype = bestMatch.archetype;
+    archetypeScore = bestMatch.score;
+    archetypeReason = bestMatch.reason;
+  }
+
+  // 震荡态（range_chop）对 pullback / squeeze 原型减少追高失分并轻度加权
+  if (btcRegime === 'range_chop' && (archetype === 'pullback' || archetype === 'squeeze')) {
+    archetypeScore = Math.min(98, archetypeScore + 3);
+    if (distEma20Atr <= 2.5) {
+      overextendedPenalty = Math.max(0, overextendedPenalty - 1.5);
+    }
+  }
+
+  if (archetype !== 'none') {
+    tags.push(`原型:${AI500_ARCHETYPE_LABELS[archetype]}`);
+  }
+
+  /* ── 衍生品微结构微调（±2.5，独立于核心 6 维防畸变归因） ─────────────────── */
+  let derivativesAdj = 0;
+  if (dir !== 0 && input.derivativesFlow) {
+    const df = input.derivativesFlow;
+    if (liqImb1h !== null) {
+      const alignedLiq = liqImb1h * dir;
+      if (alignedLiq >= 0.4) {
+        derivativesAdj += 1.25;
+      } else if (alignedLiq >= 0.2) {
+        derivativesAdj += 0.6;
+      } else if (alignedLiq <= -0.45 && !squeezeReclaimWick) {
+        derivativesAdj -= 1.25;
+      } else if (alignedLiq <= -0.25 && !squeezeReclaimWick) {
+        derivativesAdj -= 0.6;
+      }
+    }
+    if (
+      df.topTraderRatioChangePct !== undefined &&
+      df.topTraderRatioChangePct !== null &&
+      Number.isFinite(df.topTraderRatioChangePct)
+    ) {
+      const alignedTopChg = df.topTraderRatioChangePct * dir;
+      if (alignedTopChg >= 2.0) derivativesAdj += 1.0;
+      else if (alignedTopChg >= 0.8) derivativesAdj += 0.5;
+      else if (alignedTopChg <= -2.0) derivativesAdj -= 1.2;
+      else if (alignedTopChg <= -0.8) derivativesAdj -= 0.6;
+    }
+    if (
+      df.topTraderLongShortRatio !== undefined &&
+      df.topTraderLongShortRatio !== null &&
+      Number.isFinite(df.topTraderLongShortRatio) &&
+      df.topTraderLongShortRatio > 0
+    ) {
+      const topRatio = df.topTraderLongShortRatio;
+      if ((dir > 0 && topRatio >= 1.2) || (dir < 0 && topRatio <= 0.83)) {
+        derivativesAdj += 0.35;
+      } else if ((dir > 0 && topRatio <= 0.78) || (dir < 0 && topRatio >= 1.28)) {
+        derivativesAdj -= 0.5;
+      }
+    }
+    if (
+      df.takerBuySellRatio !== undefined &&
+      df.takerBuySellRatio !== null &&
+      Number.isFinite(df.takerBuySellRatio) &&
+      df.takerBuySellRatio > 0
+    ) {
+      const alignedTbs = dir > 0 ? df.takerBuySellRatio - 1 : 1 / df.takerBuySellRatio - 1;
+      if (alignedTbs >= 0.15) derivativesAdj += 0.5;
+      else if (alignedTbs <= -0.15) derivativesAdj -= 0.6;
+    }
+    derivativesAdj = clamp(round1(derivativesAdj), -2.5, 2.5);
+    if (derivativesAdj >= 1.5) {
+      tags.push('衍生品流共振');
+    } else if (derivativesAdj <= -1.5) {
+      tags.push('衍生品流背离警惕');
+    }
+  }
+
+  /* ── BTC 震荡态动态权重偏移（无 btcRegime 或趋势态严格走原权重） ─────────── */
+  let effectiveWeights: Ai500Weights = weights;
+  let effectiveWeightSum = weightSum;
+  let useWeightedTotal = useCustomWeights;
+  if (btcRegime === 'range_chop' && weightSum > 0) {
+    const trendTrim = Math.min(3, Math.max(0, weights.trend - 8));
+    const breakoutTrim = Math.min(2, Math.max(0, weights.breakout - 8));
+    effectiveWeights = {
+      ...weights,
+      trend: weights.trend - trendTrim,
+      breakout: weights.breakout - breakoutTrim,
+      alphaPosition: weights.alphaPosition + trendTrim + breakoutTrim,
+    };
+    effectiveWeightSum =
+      effectiveWeights.trend +
+      effectiveWeights.breakout +
+      effectiveWeights.oiFlow +
+      effectiveWeights.takerFlow +
+      effectiveWeights.funding +
+      effectiveWeights.alphaPosition;
+    useWeightedTotal = true;
+  }
+
+  const totalPenalty =
+    overextendedPenalty + lateBlowoffPenalty + wallPenalty + spreadPenalty + regimePenalty;
+
+  let rawTotal =
+    (useWeightedTotal
+      ? ((trendScore / DEFAULT_AI500_WEIGHTS.trend) * effectiveWeights.trend +
+          (breakoutScore / DEFAULT_AI500_WEIGHTS.breakout) * effectiveWeights.breakout +
+          (oiFlowScore / DEFAULT_AI500_WEIGHTS.oiFlow) * effectiveWeights.oiFlow +
+          (takerFlowScore / DEFAULT_AI500_WEIGHTS.takerFlow) * effectiveWeights.takerFlow +
+          (fundingScore / DEFAULT_AI500_WEIGHTS.funding) * effectiveWeights.funding +
+          (alphaPositionScore / DEFAULT_AI500_WEIGHTS.alphaPosition) *
+            effectiveWeights.alphaPosition) *
+        (100 / effectiveWeightSum)
+      : trendScore +
+        breakoutScore +
+        oiFlowScore +
+        takerFlowScore +
+        fundingScore +
+        alphaPositionScore) -
+    totalPenalty +
+    derivativesAdj;
+
+  // 非追高原型结构补偿与合理总分保底：
+  // 1) 强趋势缩量回踩 / 扫损回收因 15m 尚未放量突破在 breakout 维天然失分，按其余维度质量给予有界结构补偿，
+  //    确保优质回踩（如三周期共振+强 Taker/OI）稳定高于弱震荡币，且不会被压死在 60 以下；
+  // 2) 仅在无贴墙、无插针、无反砸、无高波透支且非费率拥挤时生效，严守所有风控扣分。
+  if (
+    !wallBlocked &&
+    !badRejection &&
+    !distributionDump &&
+    lateBlowoffPenalty === 0 &&
+    !isFundingCrowded
+  ) {
+    const riskDrag = spreadPenalty + regimePenalty + Math.max(0, -derivativesAdj);
+    if (archetype === 'pullback' && archetypeScore >= 72) {
+      const qualityMult = takerFlowScore >= 9.5 || oiFlowScore >= 12 ? 1.0 : 0.55;
+      const pullbackCredit = Math.max(0, Math.min(5.0, (12 - breakoutScore) * 0.5)) * qualityMult;
+      const pullbackFloor =
+        clamp(64 + (archetypeScore - 72) * 0.35, 65, 71) +
+        (btcRegime === 'range_chop' ? 2 : 0) -
+        riskDrag;
+      rawTotal = Math.max(rawTotal + pullbackCredit, pullbackFloor);
+    } else if (archetype === 'squeeze' && archetypeScore >= 72 && squeezeReclaimWick) {
+      const squeezeCredit = Math.max(0, Math.min(4.0, (11 - breakoutScore) * 0.45));
+      const squeezeFloor =
+        clamp(63 + (archetypeScore - 72) * 0.35, 64, 70) +
+        (btcRegime === 'range_chop' ? 2 : 0) -
+        riskDrag;
+      rawTotal = Math.max(rawTotal + squeezeCredit, squeezeFloor);
+    } else if (archetype === 'compression' && archetypeScore >= 70) {
+      const compressionFloor = clamp(62 + (archetypeScore - 70) * 0.35, 63, 69) - riskDrag;
+      rawTotal = Math.max(rawTotal, compressionFloor);
+    }
+  }
 
   const score = Math.round(clamp(rawTotal, 0, 100));
   const tier: RadarTier =
     score >= strongThreshold ? 'strong' : score >= watchThreshold ? 'watch' : 'skip';
+  const qualified =
+    !wallBlocked && (score >= strongThreshold || (archetype !== 'none' && archetypeScore >= 68));
 
-  // 风险警示标签排在前面，确保追单/插针/反砸/高波动警示/OI背离/拥挤警示绝不会被截断
-  const isWarning = (t: string): boolean => /风险|警惕|警示|背离|拥挤/.test(t);
-  const orderedTags = [...tags.filter(isWarning), ...tags.filter((t) => !isWarning(t))].slice(0, 6);
+  // 风险警示标签排在最前，原型标签紧随其后，确保警示与原型绝不会被截断
+  const isWarning = (t: string): boolean => /风险|警惕|警示|背离|拥挤|贴墙|点差/.test(t);
+  const isArchetypeTag = (t: string): boolean => t.startsWith('原型:');
+  const orderedTags = [
+    ...tags.filter(isWarning),
+    ...tags.filter((t) => !isWarning(t) && isArchetypeTag(t)),
+    ...tags.filter((t) => !isWarning(t) && !isArchetypeTag(t)),
+  ].slice(0, 7);
 
   return {
     symbol: input.symbol,
     score,
     tier,
     bias,
+    archetype,
+    archetypeScore,
+    ...(archetypeReason ? { archetypeReason } : {}),
+    headroomToWallAtr,
+    wallBlocked,
+    qualified,
     dimensions: {
       trend: trendScore,
       breakout: breakoutScore,
@@ -1071,19 +1634,21 @@ export function scoreAi500Symbol(
       oiChange1hPct: oiCh1h !== null ? round1(oiCh1h) : null,
       oiChange4hPct: oiCh4h !== null ? round1(oiCh4h) : null,
       fundingRatePct: frPct !== null ? Math.round(frPct * 10000) / 10000 : null,
+      ...(headroomToWallPct !== null ? { headroomToWallPct } : {}),
+      ...(spreadPct !== null ? { spreadPct } : {}),
     },
     tags: orderedTags,
   };
 }
 
 /* -------------------------------------------------------------------------- */
-/*  3. Ranking & Top-N Selection                                               */
+/*  3. Cross-Sectional Ranking & Multi-Archetype Selection                     */
 /* -------------------------------------------------------------------------- */
 
 export interface Ai500RankResult {
-  /** 全量排序结果（分值降序） */
+  /** 全量排序结果（分值降序，含横截面百分位与 Z-score） */
   ranked: Ai500Candidate[];
-  /** 最终入选 Top N（默认 3–5 个），用于展开三周期 K 线 */
+  /** 最终入选 Top N（默认 6 个），用于展开三周期 K 线 */
   topCandidates: Ai500Candidate[];
   /** 强关注标的数（score >= strongThreshold） */
   strongCount: number;
@@ -1092,7 +1657,8 @@ export interface Ai500RankResult {
 }
 
 /**
- * 按 AI500 综合分降序排列，选出 Top N（默认 5）候选并统计各档位分布。
+ * 按 AI500 综合分降序排列，计算全扫描池横截面百分位 Rank（0–100）与 Z-score，
+ * 并选出 Top N 候选与各档位统计。
  */
 export function rankAi500Candidates(
   candidates: readonly Ai500Candidate[],
@@ -1102,15 +1668,46 @@ export function rankAi500Candidates(
   const strongThreshold = options.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThreshold = options.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
 
-  const ranked = [...candidates]
-    .map((c) => ({
+  const sorted = [...candidates].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
+  });
+
+  const n = sorted.length;
+  const meanScore = n > 0 ? sorted.reduce((s, c) => s + c.score, 0) / n : 0;
+  const variance =
+    n > 0 ? sorted.reduce((s, c) => s + (c.score - meanScore) ** 2, 0) / n : 0;
+  const stdScore = Math.sqrt(variance);
+
+  const ranked: Ai500Candidate[] = sorted.map((c) => {
+    let below = 0;
+    let equal = 0;
+    for (const other of sorted) {
+      if (other.score < c.score) below += 1;
+      else if (other.score === c.score) equal += 1;
+    }
+    const crossSectionPercentile =
+      n <= 1 ? 50 : round1(clamp(((below + 0.5 * (equal - 1)) / (n - 1)) * 100, 0, 100));
+    const crossSectionZScore = stdScore > 1e-6 ? round2((c.score - meanScore) / stdScore) : 0;
+    const tier: RadarTier =
+      c.score >= strongThreshold ? 'strong' : c.score >= watchThreshold ? 'watch' : 'skip';
+    const wallBlocked = c.wallBlocked ?? false;
+    const archetype = c.archetype ?? 'none';
+    const archetypeScore = c.archetypeScore ?? 0;
+    const qualified =
+      !wallBlocked && (c.score >= strongThreshold || (archetype !== 'none' && archetypeScore >= 68));
+
+    return {
       ...c,
-      tier: (c.score >= strongThreshold ? 'strong' : c.score >= watchThreshold ? 'watch' : 'skip') as RadarTier,
-    }))
-    .sort((a, b) => {
-      if (b.score !== a.score) return b.score - a.score;
-      return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
-    });
+      tier,
+      archetype,
+      archetypeScore,
+      wallBlocked,
+      qualified,
+      crossSectionPercentile,
+      crossSectionZScore,
+    };
+  });
 
   const strongCount = ranked.filter((c) => c.tier === 'strong').length;
   const watchCount = ranked.filter((c) => c.tier === 'watch').length;
@@ -1121,4 +1718,132 @@ export function rankAi500Candidates(
     strongCount,
     watchCount,
   };
+}
+
+/**
+ * AI500 v3 多原型四轨选票器：
+ *   1. 优先过滤 `wallBlocked === true` 的贴墙无空间废票（除非非贴墙候选不足）；
+ *   2. 保证核心主流池保底（默认 2 个，且置于前排保护段防止上游裁剪丢失）；
+ *   3. 从非主流干净候选中按四条正交原型（`ignition` / `pullback` / `squeeze` / `compression`）
+ *      各挑选 `archetypeScore >= 68` 的最优代表，确保机会结构多样性；
+ *   4. 剩余名额按综合分与横截面百分位顺延补齐至 `topN`，严格去重。
+ */
+export function selectMultiArchetypeCandidates(
+  ranked: readonly Ai500Candidate[],
+  options: MultiArchetypeSelectOptions = {},
+): Ai500Candidate[] {
+  const topN = Math.max(1, options.topN ?? AI500_DEFAULTS.topN);
+  const coreMajorSet = options.coreMajorSet ?? CORE_MAJOR_SYMBOL_SET;
+  const guaranteedCoreMajors = Math.max(0, Math.min(topN, options.guaranteedCoreMajors ?? 2));
+  const minArchetypeScore = options.minArchetypeScore ?? 68;
+  const maxWallBlocked =
+    options.maxWallBlocked !== undefined ? Math.max(0, options.maxWallBlocked) : topN;
+
+  const compareByScoreAndPct = (a: Ai500Candidate, b: Ai500Candidate): number => {
+    if (b.score !== a.score) return b.score - a.score;
+    const pctDiff = (b.crossSectionPercentile ?? 0) - (a.crossSectionPercentile ?? 0);
+    if (pctDiff !== 0) return pctDiff;
+    return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
+  };
+
+  const compareByArchetype = (a: Ai500Candidate, b: Ai500Candidate): number => {
+    const archDiff = (b.archetypeScore ?? 0) - (a.archetypeScore ?? 0);
+    if (archDiff !== 0) return archDiff;
+    return compareByScoreAndPct(a, b);
+  };
+
+  // 去重并排序
+  const dedupedMap = new Map<string, Ai500Candidate>();
+  for (const c of ranked) {
+    const existing = dedupedMap.get(c.symbol);
+    if (!existing || compareByScoreAndPct(c, existing) < 0) {
+      dedupedMap.set(c.symbol, c);
+    }
+  }
+  const allSorted = [...dedupedMap.values()].sort(compareByScoreAndPct);
+  const cleanPool = allSorted.filter((c) => c.wallBlocked !== true);
+  const blockedPool = allSorted.filter((c) => c.wallBlocked === true);
+
+  const pickedSymbols = new Set<string>();
+  const corePicks: Ai500Candidate[] = [];
+  const otherCleanPicks: Ai500Candidate[] = [];
+  const fallbackBlockedPicks: Ai500Candidate[] = [];
+
+  const totalPicked = (): number =>
+    corePicks.length + otherCleanPicks.length + fallbackBlockedPicks.length;
+
+  // 1) 核心主流保底（优先从非贴墙干净池选取）
+  for (const c of cleanPool) {
+    if (corePicks.length >= guaranteedCoreMajors) break;
+    if (coreMajorSet.has(c.symbol) && !pickedSymbols.has(c.symbol)) {
+      corePicks.push(c);
+      pickedSymbols.add(c.symbol);
+    }
+  }
+
+  // 2) 非主流四轨原型多样性配额：各原型取 archetypeScore >= minArchetypeScore 的最优代表
+  const nonMajorClean = cleanPool.filter(
+    (c) => !pickedSymbols.has(c.symbol) && !coreMajorSet.has(c.symbol),
+  );
+  for (const arch of ACTIONABLE_ARCHETYPES) {
+    if (totalPicked() >= topN) break;
+    const bestForArch = nonMajorClean
+      .filter(
+        (c) =>
+          !pickedSymbols.has(c.symbol) &&
+          c.archetype === arch &&
+          (c.archetypeScore ?? 0) >= minArchetypeScore,
+      )
+      .sort(compareByArchetype)[0];
+    if (bestForArch) {
+      otherCleanPicks.push(bestForArch);
+      pickedSymbols.add(bestForArch.symbol);
+    }
+  }
+
+  // 3) 干净池按综合分与横截面百分位顺延补齐至 topN
+  for (const c of cleanPool) {
+    if (totalPicked() >= topN) break;
+    if (!pickedSymbols.has(c.symbol)) {
+      otherCleanPicks.push(c);
+      pickedSymbols.add(c.symbol);
+    }
+  }
+
+  // 4) 仅当非贴墙干净候选不足时，按配额从贴墙池回补（优先补齐核心主流，再补高分）
+  if (totalPicked() < topN && maxWallBlocked > 0 && blockedPool.length > 0) {
+    const blockedBudget = Math.min(maxWallBlocked, topN - totalPicked());
+    let usedBlocked = 0;
+
+    if (corePicks.length < guaranteedCoreMajors) {
+      for (const c of blockedPool) {
+        if (usedBlocked >= blockedBudget || corePicks.length >= guaranteedCoreMajors) break;
+        if (coreMajorSet.has(c.symbol) && !pickedSymbols.has(c.symbol)) {
+          fallbackBlockedPicks.push(c);
+          pickedSymbols.add(c.symbol);
+          usedBlocked += 1;
+        }
+      }
+    }
+
+    for (const c of blockedPool) {
+      if (usedBlocked >= blockedBudget || totalPicked() >= topN) break;
+      if (!pickedSymbols.has(c.symbol)) {
+        fallbackBlockedPicks.push(c);
+        pickedSymbols.add(c.symbol);
+        usedBlocked += 1;
+      }
+    }
+  }
+
+  // 排序保护：确保核心主流保底块处于前 4 位（防止多持仓时被截断），贴墙回补永远垫底
+  const sortedOthers = [...otherCleanPicks].sort(compareByScoreAndPct);
+  const frontOtherCount =
+    corePicks.length > 0 ? Math.min(sortedOthers.length, Math.max(2, 4 - corePicks.length)) : sortedOthers.length;
+  const protectedBlock = [...sortedOthers.slice(0, frontOtherCount), ...corePicks].sort(
+    compareByScoreAndPct,
+  );
+  const tailCleanBlock = sortedOthers.slice(frontOtherCount);
+
+  return [...protectedBlock, ...tailCleanBlock, ...fallbackBlockedPicks].slice(0, topN);
 }

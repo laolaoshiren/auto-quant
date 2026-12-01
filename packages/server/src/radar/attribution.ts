@@ -24,6 +24,10 @@ import {
   type Ai500Weights,
   type RadarTier,
 } from './ai500.js';
+import {
+  normalizeBoundedIntegerWeights,
+  type Ai500ForwardEvalReport,
+} from './rankIc.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Public Types & Constants                                                   */
@@ -87,6 +91,8 @@ export interface DimensionAttribution {
   highBucketAvgR: number;
   /** 低半区平均 R 倍数。 */
   lowBucketAvgR: number;
+  /** 可选合入的全市场前瞻 Rank-IC 均值（未传入前瞻报告时为 null）。 */
+  rankIc?: number | null;
 }
 
 export interface TierAttribution {
@@ -113,6 +119,8 @@ export interface Ai500CalibrationReport {
   tiers: TierAttribution[];
   summaryLine: string;
   updatedAt: string;
+  /** 是否在本次校准中合入了全市场前瞻 Rank-IC 信号。 */
+  forwardRankIcApplied?: boolean;
 }
 
 export interface ActiveRadarCalibration {
@@ -167,84 +175,22 @@ function pearson(xs: readonly number[], ys: readonly number[]): number {
   return clamp(num / denom, -1, 1);
 }
 
-/**
- * 将一组浮点目标权重在 `[minW, maxW]` 区间内归一为精确求和 100 的整数权重。
- */
-function normalizeIntegerWeights(
-  raw: Record<Ai500FactorKey, number>,
-  minW = 8,
-  maxW = 30,
-  baseline?: Ai500Weights,
-): Ai500Weights {
-  const clamped: Record<Ai500FactorKey, number> = {
-    trend: clamp(raw.trend, minW, maxW),
-    breakout: clamp(raw.breakout, minW, maxW),
-    oiFlow: clamp(raw.oiFlow, minW, maxW),
-    takerFlow: clamp(raw.takerFlow, minW, maxW),
-    funding: clamp(raw.funding, minW, maxW),
-    alphaPosition: clamp(raw.alphaPosition, minW, maxW),
-  };
-
-  const sumRaw = AI500_FACTOR_KEYS.reduce((s, k) => s + clamped[k], 0);
-  const scaled: Record<Ai500FactorKey, number> = { ...clamped };
-  if (sumRaw > 0) {
-    for (const k of AI500_FACTOR_KEYS) {
-      scaled[k] = clamp((clamped[k] / sumRaw) * 100, minW, maxW);
-    }
-  }
-
-  const rounded: Ai500Weights = {
-    trend: Math.round(scaled.trend),
-    breakout: Math.round(scaled.breakout),
-    oiFlow: Math.round(scaled.oiFlow),
-    takerFlow: Math.round(scaled.takerFlow),
-    funding: Math.round(scaled.funding),
-    alphaPosition: Math.round(scaled.alphaPosition),
-  };
-
-  let diff = 100 - AI500_FACTOR_KEYS.reduce((s, k) => s + rounded[k], 0);
-  // BUG-8 修复：补余优先分配给与 diff 同向调整的因子（避免把 +1 补余加回被负向调减的弱因子，造成小样本死区）
-  const order = [...AI500_FACTOR_KEYS].sort((a, b) => {
-    if (baseline) {
-      const aDelta = scaled[a] - baseline[a];
-      const bDelta = scaled[b] - baseline[b];
-      const aAligned = diff > 0 ? aDelta >= 0 : aDelta <= 0;
-      const bAligned = diff > 0 ? bDelta >= 0 : bDelta <= 0;
-      if (aAligned !== bAligned) return aAligned ? -1 : 1;
-    }
-    return diff > 0
-      ? (scaled[b] - rounded[b]) - (scaled[a] - rounded[a])
-      : (scaled[a] - rounded[a]) - (scaled[b] - rounded[b]);
-  });
-  let guard = 0;
-  while (diff !== 0 && guard < 32) {
-    let moved = false;
-    for (const k of order) {
-      if (diff === 0) break;
-      if (diff > 0 && rounded[k] < maxW) {
-        rounded[k] += 1;
-        diff -= 1;
-        moved = true;
-      } else if (diff < 0 && rounded[k] > minW) {
-        rounded[k] -= 1;
-        diff += 1;
-        moved = true;
-      }
-    }
-    if (!moved) break;
-    guard += 1;
-  }
-
-  return rounded;
-}
-
 /* -------------------------------------------------------------------------- */
 /*  Pure Deterministic Attribution & Calibration Engine                        */
 /* -------------------------------------------------------------------------- */
 
+export interface AttributionComputeOptions {
+  nowIso?: string;
+  minSamples?: number;
+  /** 可选全市场前瞻 Rank-IC 评估报告，用于合入去偏信号消除成交截断偏差。 */
+  forwardRankIc?: Ai500ForwardEvalReport | null;
+  /** 前瞻 Rank-IC 信号融合比例（0–1，默认 0.55）。 */
+  forwardRankIcBlend?: number;
+}
+
 export function computeAi500Attribution(
   samples: readonly AttributionSample[],
-  options: { nowIso?: string; minSamples?: number } = {},
+  options: AttributionComputeOptions = {},
 ): Ai500CalibrationReport {
   const nowIso = options.nowIso ?? new Date().toISOString();
   const minSamples = Math.max(5, options.minSamples ?? MIN_CALIBRATION_SAMPLES);
@@ -254,9 +200,26 @@ export function computeAi500Attribution(
   const sampleSize = withDims.length;
   const applied = sampleSize >= minSamples;
 
-  // 1) 逐因子统计相关性、赢亏均值差与高低分组胜率
-  const shrinkage = applied ? clamp(sampleSize / 100, 0.35, 1) : 0;
+  const forwardReport = options.forwardRankIc ?? null;
+  const forwardCycles = forwardReport
+    ? Math.max(forwardReport.validCycles4h, forwardReport.validCycles12h)
+    : 0;
+  const useForwardRankIc = forwardReport !== null && forwardCycles >= 4;
+  const icBlend = useForwardRankIc ? clamp(options.forwardRankIcBlend ?? 0.55, 0, 1) : 0;
+
+  // 1) 逐因子统计相关性、赢亏均值差与高低分组胜率 / R 差，并可选合入前瞻 Rank-IC 信号
+  // 修正旧版 `signal * 4 * shrinkage` 在温和真实相关性（如 |r|≈0.11–0.15）下全部四舍五入回 0 的空转死区：
+  // 结合标准化相关系数、高低半区 R 差与胜率差，并辅以六维内部相对去均值，使真实温和边缘能够有效驱动 ±1–±5 权移。
+  const shrinkage = applied ? clamp(sampleSize / 80, 0.55, 1) : 0;
   const rawTargets: Record<Ai500FactorKey, number> = { ...baselineWeights };
+  const combinedSignals: Record<Ai500FactorKey, number> = {
+    trend: 0,
+    breakout: 0,
+    oiFlow: 0,
+    takerFlow: 0,
+    funding: 0,
+    alphaPosition: 0,
+  };
   const dimRows: DimensionAttribution[] = [];
 
   for (const key of AI500_FACTOR_KEYS) {
@@ -299,10 +262,35 @@ export function computeAi500Attribution(
     const highAvgR = round2(mean(highSamples.map((s) => s.realizedR)));
     const lowAvgR = round2(mean(lowSamples.map((s) => s.realizedR)));
 
-    // 合成信号强度：相关系数占 70% + 赢亏均值差占 30%，单因子相对基准最多偏移 ±4 分
-    const edgeNorm = clamp(edgePct / 30, -1, 1);
-    const signal = clamp(corr * 0.7 + edgeNorm * 0.3, -1, 1);
-    rawTargets[key] = baseMax + signal * 4 * shrinkage;
+    const corrSignal = clamp(corr / 0.3, -1, 1);
+    const edgeNorm = clamp(edgePct / 15, -1, 1);
+    const bucketRSignal =
+      highSamples.length > 0 && lowSamples.length > 0
+        ? clamp((highAvgR - lowAvgR) / 0.8, -1, 1)
+        : 0;
+    const bucketWinSignal =
+      highSamples.length > 0 && lowSamples.length > 0
+        ? clamp((highWinRate - lowWinRate) / 25, -1, 1)
+        : 0;
+    const tradeSignal = clamp(
+      corrSignal * 0.45 + edgeNorm * 0.2 + bucketRSignal * 0.25 + bucketWinSignal * 0.1,
+      -1,
+      1,
+    );
+
+    let factorRankIc: number | null = null;
+    let combinedSignal = tradeSignal;
+    if (useForwardRankIc && forwardReport) {
+      const f = forwardReport.factors.find((item) => item.key === key);
+      if (f && f.cycles > 0) {
+        factorRankIc = f.meanIc;
+        const icNorm = clamp(f.meanIc / 0.18, -1, 1);
+        const icirNorm = clamp(f.icir / 1.5, -1, 1);
+        const rankIcSignal = clamp(icNorm * 0.65 + icirNorm * 0.35, -1, 1);
+        combinedSignal = clamp(tradeSignal * (1 - icBlend) + rankIcSignal * icBlend, -1, 1);
+      }
+    }
+    combinedSignals[key] = combinedSignal;
 
     dimRows.push({
       key,
@@ -318,11 +306,20 @@ export function computeAi500Attribution(
       lowBucketWinRate: lowWinRate,
       highBucketAvgR: highAvgR,
       lowBucketAvgR: lowAvgR,
+      ...(factorRankIc !== null ? { rankIc: factorRankIc } : {}),
     });
   }
 
+  const meanCombinedSignal = mean(AI500_FACTOR_KEYS.map((k) => combinedSignals[k]));
+  const maxShift = 5;
+  for (const key of AI500_FACTOR_KEYS) {
+    const sig = combinedSignals[key];
+    const effectiveSig = clamp(sig * 0.65 + (sig - meanCombinedSignal) * 0.35, -1, 1);
+    rawTargets[key] = clamp(baselineWeights[key] + effectiveSig * maxShift * shrinkage, 8, 30);
+  }
+
   const finalWeights = applied
-    ? normalizeIntegerWeights(rawTargets, 8, 30, baselineWeights)
+    ? normalizeBoundedIntegerWeights(rawTargets, 8, 30, baselineWeights)
     : { ...baselineWeights };
   for (const row of dimRows) {
     row.recommendedWeight = finalWeights[row.key];
@@ -391,8 +388,11 @@ export function computeAi500Attribution(
   const weakFactor = sortedByCorr[sortedByCorr.length - 1];
   const baseWeightLabel = AI500_FACTOR_KEYS.map((k) => baselineWeights[k]).join('/');
 
+  const rankIcNote =
+    applied && useForwardRankIc ? `（已融合 ${forwardCycles} 轮全市场前瞻 Rank-IC 去偏信号）` : '';
+
   const reason = applied
-    ? `基于 ${sampleSize} 笔已归因成交完成因子权重与红线校准（强关注 ≥${strongThreshold} / 观察 ≥${watchThreshold}）${monotonicityFrozenNote}。`
+    ? `基于 ${sampleSize} 笔已归因成交完成因子权重与红线校准（强关注 ≥${strongThreshold} / 观察 ≥${watchThreshold}）${rankIcNote}${monotonicityFrozenNote}。`
     : `已归因样本 ${sampleSize}/${minSamples} 笔，暂维持基准权重（${baseWeightLabel}）与默认红线防小样本过拟合。`;
 
   const summaryLine =
@@ -413,6 +413,7 @@ export function computeAi500Attribution(
     tiers,
     summaryLine,
     updatedAt: nowIso,
+    forwardRankIcApplied: applied && useForwardRankIc,
   };
 }
 

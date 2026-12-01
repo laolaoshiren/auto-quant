@@ -12,6 +12,7 @@ import {
   MIN_CALIBRATION_SAMPLES,
   type AttributionSample,
 } from './attribution.js';
+import { evaluateAi500ForwardRankIc, type ForwardSnapshotRow } from './rankIc.js';
 
 function makeSample(
   idx: number,
@@ -186,4 +187,113 @@ test('★ SQLite 兼容护栏：getActiveOptions 自动拦截历史小样本(<50
   } finally {
     closeDb();
   }
+});
+
+test('★ 归因死区修复：51 笔实盘温和相关性（alphaPosition r≈+0.13 / takerFlow r≈-0.11）不再全部四舍五入回 delta=0', () => {
+  // 构造贴近 51 笔真实成交统计分布的样本：
+  // alphaPosition 温和正相关（高半区正期望，低半区负期望）；takerFlow / funding 温和负相关
+  const liveLikeSamples: AttributionSample[] = [];
+  for (let i = 0; i < 51; i += 1) {
+    const highAlpha = i % 2 === 0;
+    const isWin = highAlpha ? i % 5 !== 0 : i % 3 === 0;
+    const realizedR = isWin ? 1.15 : -0.95;
+    liveLikeSamples.push(
+      makeSample(
+        i,
+        i < 26 ? 'strong' : 'watch',
+        isWin ? 11.5 : -9.5,
+        realizedR,
+        {
+          trend: 17, // 饱和因子
+          breakout: 14 + (i % 3),
+          oiFlow: 12 + (i % 4),
+          takerFlow: isWin ? 10 : 12, // 温和负相关
+          funding: isWin ? 8.5 : 10, // 高半区胜率显著低于低半区
+          alphaPosition: highAlpha ? 15 : 11, // 温和正相关核心因子
+        },
+      ),
+    );
+  }
+
+  const report = computeAi500Attribution(liveLikeSamples);
+  assert.equal(report.applied, true);
+  assert.equal(report.sampleSize, 51);
+  const sum = Object.values(report.weights).reduce((a, b) => a + b, 0);
+  assert.equal(sum, 100);
+  for (const w of Object.values(report.weights)) {
+    assert.ok(w >= 8 && w <= 30);
+  }
+  const anyMoved = report.dimensions.some((d) => d.deltaWeight !== 0);
+  assert.equal(anyMoved, true, '温和有效相关性不应全部四舍五入回 deltaWeight=0 空转');
+  assert.ok(
+    report.weights.alphaPosition > DEFAULT_AI500_WEIGHTS.alphaPosition,
+    `温和正相关的 alphaPosition 应获得正向权重上调，实际 ${report.weights.alphaPosition}`,
+  );
+  assert.ok(
+    report.weights.takerFlow < DEFAULT_AI500_WEIGHTS.takerFlow ||
+      report.weights.funding < DEFAULT_AI500_WEIGHTS.funding,
+    '负相关因子权重应下调',
+  );
+});
+
+test('★ 归因可选合入全市场前瞻 Rank-IC 信号：消除截断样本偏差并严守 [8, 30] 与总和 100', () => {
+  // 成交样本本身完全中性无相关性，靠前瞻全市场 Rank-IC 报告注入去偏信号
+  const flatTrades: AttributionSample[] = Array.from({ length: 52 }, (_, i) => {
+    const isWin = i % 2 === 0;
+    return makeSample(i, i < 26 ? 'strong' : 'watch', isWin ? 10 : -10, isWin ? 1.0 : -1.0, {
+      trend: 15,
+      breakout: 15,
+      oiFlow: 14,
+      takerFlow: 11,
+      funding: 9,
+      alphaPosition: 14,
+    });
+  });
+
+  const forwardRows: ForwardSnapshotRow[] = [];
+  for (let c = 0; c < 6; c += 1) {
+    for (let i = 0; i < 8; i += 1) {
+      forwardRows.push({
+        cycleKey: `fwd-${c}`,
+        symbol: `F${i}USDT`,
+        bias: 'long',
+        score: 55 + i * 4,
+        dimensions: {
+          trend: 17 - i, // 前瞻强负 IC
+          breakout: 12,
+          oiFlow: 10 + i * 0.8, // 前瞻正 IC
+          takerFlow: 10,
+          funding: 11 - i * 0.6, // 前瞻负 IC
+          alphaPosition: 6 + i * 1.6, // 前瞻强正 IC
+        },
+        atr15mPct: 1.0,
+        forwardReturn4hPct: (i - 3.5) * 1.2,
+        forwardReturn12hPct: (i - 3.5) * 1.8,
+      });
+    }
+  }
+  const forwardReport = evaluateAi500ForwardRankIc(forwardRows);
+
+  const reportWithoutIc = computeAi500Attribution(flatTrades);
+  assert.equal(reportWithoutIc.forwardRankIcApplied, false);
+  assert.deepEqual(reportWithoutIc.weights, DEFAULT_AI500_WEIGHTS);
+
+  const reportWithIc = computeAi500Attribution(flatTrades, { forwardRankIc: forwardReport });
+  assert.equal(reportWithIc.forwardRankIcApplied, true);
+  assert.equal(Object.values(reportWithIc.weights).reduce((a, b) => a + b, 0), 100);
+  for (const w of Object.values(reportWithIc.weights)) {
+    assert.ok(w >= 8 && w <= 30);
+  }
+  assert.ok(
+    reportWithIc.weights.alphaPosition > DEFAULT_AI500_WEIGHTS.alphaPosition,
+    `融合前瞻正 IC 后 alphaPosition 权重应上调，实际 ${reportWithIc.weights.alphaPosition}`,
+  );
+  assert.ok(
+    reportWithIc.weights.trend < DEFAULT_AI500_WEIGHTS.trend,
+    `融合前瞻负 IC 后 trend 权重应下调，实际 ${reportWithIc.weights.trend}`,
+  );
+  assert.ok(
+    reportWithIc.dimensions.every((d) => typeof d.rankIc === 'number'),
+    '融合前瞻 Rank-IC 后各维度应附带 rankIc 字段',
+  );
 });

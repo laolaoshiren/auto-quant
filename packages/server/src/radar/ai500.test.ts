@@ -11,7 +11,9 @@ import {
   filterRadarUniverse,
   rankAi500Candidates,
   scoreAi500Symbol,
+  selectMultiArchetypeCandidates,
   selectPrescreenSymbols,
+  type Ai500Candidate,
   type RadarUniverseRow,
 } from './ai500.js';
 
@@ -739,5 +741,509 @@ test('★ Track 2 废除 min(atrNow, atrPrev) 绞杀：低波蓄势首根真突�
   assert.ok(
     freshRes.score > stretchedRes.score,
     `首根真突破(${freshRes.score})应高于高位连续拉伸追高(${stretchedRes.score})`,
+  );
+});
+
+test('★ AI500 v3 四条正交原型轨道：ignition / pullback / squeeze / compression 精确识别且缩量回踩不再被压死在 60 以下', () => {
+  const bull4h = makeTrendKlines({
+    count: 45,
+    startPrice: 80,
+    stepPct: 0.006,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 30_000_000,
+    takerBuyRatio: 0.58,
+  });
+
+  // 1) ignition（早期放量起爆：温和震荡蓄势 ATR≈0.9% 后刚离 EMA20 放量实体起爆）
+  const ign15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.0004,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.6,
+    lastVolMultiplier: 2.5,
+    lastBodyRatio: 0.78,
+    lastJumpPct: 0.007,
+  });
+  for (let i = 0; i < ign15.length - 1; i += 1) {
+    const k = ign15[i]!;
+    k.high = Math.max(k.high, k.close * 1.0045);
+    k.low = Math.min(k.low, k.close * 0.9955);
+  }
+  const ignRes = scoreAi500Symbol({
+    symbol: 'IGNUSDT',
+    price: ign15[79]!.close,
+    quoteVolume24h: 350_000_000,
+    changePercent24h: 8.0,
+    fundingRate: 0.00005,
+    klines15m: ign15,
+    klines4h: bull4h,
+    openInterestUsd: 120_000_000,
+    oiChange1hPct: 2.4,
+    oiChange4hPct: 4.8,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.3,
+    headroomToWallAtr: 3.2,
+  });
+  assert.equal(ignRes.archetype, 'ignition');
+  assert.ok(ignRes.archetypeScore >= 78, `ignition 原型分应 ≥78，实际 ${ignRes.archetypeScore}`);
+  assert.equal(ignRes.qualified, true);
+  assert.ok(ignRes.tags.includes('原型:早期起爆'));
+  assert.ok(ignRes.archetypeReason && ignRes.archetypeReason.length > 0);
+
+  // 2) pullback（强趋势缩量回踩 EMA20：最后 3 根温和缩量小阴线贴近 EMA20，无放量突破阳线）
+  const pb15 = makeTrendKlines({
+    count: 80,
+    startPrice: 92,
+    stepPct: 0.0018,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_200_000,
+    takerBuyRatio: 0.54,
+  });
+  // 让最后 3 根缩量回调至接近 EMA20，且最后一根是缩量小阴线（volRatio ≈ 0.6）
+  let pbPrice = pb15[76]!.close;
+  for (let i = 77; i < 80; i += 1) {
+    const k = pb15[i]!;
+    k.open = pbPrice;
+    k.close = pbPrice * 0.9965;
+    k.high = pbPrice * 1.0005;
+    k.low = k.close * 0.9985;
+    k.quoteVolume = 1_300_000;
+    k.takerBuyQuote = 1_300_000 * 0.48;
+    pbPrice = k.close;
+  }
+  const pbRes = scoreAi500Symbol({
+    symbol: 'PBUSDT',
+    price: pb15[79]!.close,
+    quoteVolume24h: 260_000_000,
+    changePercent24h: 6.5,
+    fundingRate: 0.00008,
+    klines15m: pb15,
+    klines4h: bull4h,
+    openInterestUsd: 90_000_000,
+    oiChange1hPct: 0.9,
+    oiChange4hPct: 2.2,
+    btcReturn1hPct: 0.0,
+    btcReturn4hPct: 0.3,
+    headroomToWallAtr: 2.8,
+  });
+  assert.equal(pbRes.bias, 'long');
+  assert.equal(pbRes.archetype, 'pullback', `强趋势缩量回踩应识别为 pullback，实际 ${pbRes.archetype}`);
+  assert.ok(
+    pbRes.archetypeScore >= 72 && pbRes.archetypeScore <= 92,
+    `pullback 契合分应在 72–92，实际 ${pbRes.archetypeScore}`,
+  );
+  assert.ok(
+    pbRes.score >= 65,
+    `结构完好的强趋势缩量回踩应获总分保底(≥65)，不再被压死在 60 以下，实际 ${pbRes.score}`,
+  );
+  assert.equal(pbRes.qualified, true);
+  assert.ok(pbRes.tags.includes('原型:趋势回踩'), `应写 原型:趋势回踩，实际 ${pbRes.tags.join(',')}`);
+
+  // 3) squeeze（极端负费率 + 强平偏斜 + 15m 长下影扫损回收）
+  const sq15 = makeTrendKlines({
+    count: 80,
+    startPrice: 10,
+    stepPct: 0.0002,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_800_000,
+    takerBuyRatio: 0.51,
+  });
+  const sqLast = sq15[79]!;
+  sqLast.open = sq15[78]!.close;
+  sqLast.low = sqLast.open * 0.972; // 深度向下扫损插针
+  sqLast.close = sqLast.open * 1.003; // 强力收回开盘上方（下影占比 > 75%）
+  sqLast.high = sqLast.close * 1.003;
+  sqLast.quoteVolume = 2_400_000;
+  sqLast.takerBuyQuote = 2_400_000 * 0.56;
+  const sqRes = scoreAi500Symbol({
+    symbol: 'SQZUSDT',
+    price: sqLast.close,
+    quoteVolume24h: 190_000_000,
+    changePercent24h: -2.0,
+    fundingRate: -0.00045, // -0.045% 极端负费率
+    klines15m: sq15,
+    klines4h: bull4h,
+    openInterestUsd: 70_000_000,
+    oiChange1hPct: -2.6, // 空头止损/挤压平仓导致 OI 明显变动
+    oiChange4hPct: -4.2,
+    btcReturn1hPct: 0.0,
+    btcReturn4hPct: 0.1,
+    headroomToWallAtr: 2.6,
+    derivativesFlow: {
+      liquidationImbalance1h: 0.62,
+      topTraderRatioChangePct: 1.5,
+    },
+  });
+  assert.equal(sqRes.bias, 'long');
+  assert.equal(sqRes.archetype, 'squeeze', `极端负费率+扫损下影回收应识别为 squeeze，实际 ${sqRes.archetype}`);
+  assert.ok(sqRes.archetypeScore >= 75, `squeeze 契合分应 ≥75，实际 ${sqRes.archetypeScore}`);
+  assert.equal(sqRes.qualified, true);
+  assert.ok(sqRes.tags.includes('原型:挤压回收'));
+
+  // 4) compression（16 根窄幅波动压缩箱体 + 贴近上沿 + OI 悄然堆高）
+  const comp15 = makeTrendKlines({
+    count: 80,
+    startPrice: 20,
+    stepPct: 0.0001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_500_000,
+    takerBuyRatio: 0.52,
+  });
+  // 前段波动较大（±1.2%），最近 16 根明显收敛为窄箱体（±0.35%），现价贴近箱体上沿
+  for (let i = 30; i < 64; i += 1) {
+    const k = comp15[i]!;
+    k.high = k.close * 1.012;
+    k.low = k.close * 0.988;
+  }
+  const anchor = comp15[63]!.close;
+  for (let i = 64; i < 80; i += 1) {
+    const k = comp15[i]!;
+    k.open = anchor * (1 + (i % 2 === 0 ? -0.001 : 0.001));
+    k.close = i === 79 ? anchor * 1.003 : anchor * (1 + (i % 2 === 0 ? 0.001 : -0.001));
+    k.high = anchor * 1.0035;
+    k.low = anchor * 0.9965;
+    k.quoteVolume = 1_100_000;
+    k.takerBuyQuote = 1_100_000 * 0.52;
+  }
+  const comp4h = makeTrendKlines({
+    count: 45,
+    startPrice: 19.5,
+    stepPct: 0.0005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 15_000_000,
+    takerBuyRatio: 0.51,
+  });
+  const compRes = scoreAi500Symbol({
+    symbol: 'COMPUSDT',
+    price: comp15[79]!.close,
+    quoteVolume24h: 150_000_000,
+    changePercent24h: 1.8,
+    fundingRate: 0.00005,
+    klines15m: comp15,
+    klines4h: comp4h,
+    openInterestUsd: 65_000_000,
+    oiChange1hPct: 1.2,
+    oiChange4hPct: 3.1,
+    btcReturn1hPct: 0.0,
+    btcReturn4hPct: 0.0,
+    headroomToWallAtr: 2.9,
+  });
+  assert.equal(compRes.bias, 'long');
+  assert.equal(compRes.archetype, 'compression', `低波压缩贴沿+OI堆高应识别为 compression，实际 ${compRes.archetype}`);
+  assert.ok(compRes.archetypeScore >= 72, `compression 契合分应 ≥72，实际 ${compRes.archetypeScore}`);
+  assert.equal(compRes.qualified, true);
+  assert.ok(compRes.tags.includes('原型:波动压缩'));
+});
+
+test('★ AI500 v3 空间前置过滤 + 点差惩罚 + 非对称费率风控重校准', () => {
+  const k15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.58,
+    lastVolMultiplier: 2.3,
+    lastBodyRatio: 0.75,
+    lastJumpPct: 0.004,
+  });
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 82,
+    stepPct: 0.005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 28_000_000,
+    takerBuyRatio: 0.58,
+  });
+  const baseInput = {
+    symbol: 'WALLUSDT',
+    price: k15[79]!.close,
+    quoteVolume24h: 320_000_000,
+    changePercent24h: 7.5,
+    fundingRate: 0.00008, // 常规中性正费率 +0.008%
+    klines15m: k15,
+    klines4h: k4h,
+    openInterestUsd: 120_000_000,
+    oiChange1hPct: 2.2,
+    oiChange4hPct: 4.5,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.3,
+  };
+
+  const noWall = scoreAi500Symbol(baseInput);
+  const tightWall = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 0.45 });
+  const midWall = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 0.72 });
+  const mildWall = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 1.0 });
+  const wideRoom = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 3.1 });
+  const wideSpread = scoreAi500Symbol({ ...baseInput, spreadPct: 0.26 });
+
+  assert.equal(noWall.wallBlocked, false);
+  assert.equal(tightWall.wallBlocked, true);
+  assert.equal(tightWall.qualified, false, '贴墙无空间必须拦截 qualified');
+  assert.equal(tightWall.archetype, 'none');
+  assert.ok(tightWall.tags[0]?.startsWith('贴墙无空间'), `贴墙警示应置顶，实际 ${tightWall.tags.join(',')}`);
+  assert.ok(noWall.score - tightWall.score >= 9, `距墙 <0.6×ATR 应扣 10 分，差值 ${noWall.score - tightWall.score}`);
+
+  assert.equal(midWall.wallBlocked, true);
+  assert.equal(midWall.qualified, false);
+  assert.ok(noWall.score - midWall.score >= 5 && noWall.score - midWall.score <= 7);
+
+  assert.equal(mildWall.wallBlocked, false);
+  assert.ok(noWall.score - mildWall.score >= 2 && noWall.score - mildWall.score <= 3);
+
+  assert.equal(wideRoom.wallBlocked, false);
+  assert.ok(wideRoom.tags.includes('顺向空间充裕'));
+  assert.ok(wideRoom.dimensions.alphaPosition >= noWall.dimensions.alphaPosition);
+
+  assert.ok(wideSpread.tags.some((t) => t.startsWith('点差偏宽')));
+  assert.ok(noWall.score - wideSpread.score >= 4 && noWall.score - wideSpread.score <= 8);
+
+  // 非对称费率重校准：负费率不再无脑拉满 13/13（封顶 10.5），极端同向拥挤严扣到 1.5/13
+  const negFunding = scoreAi500Symbol({ ...baseInput, fundingRate: -0.00035 });
+  const crowdedFunding = scoreAi500Symbol({ ...baseInput, fundingRate: 0.00045 });
+  assert.equal(noWall.dimensions.funding, 9, '中性费率应给 9/13 基线');
+  assert.ok(negFunding.dimensions.funding <= 10.5, `负费率不应再无脑满分 13，实际 ${negFunding.dimensions.funding}`);
+  assert.ok(crowdedFunding.dimensions.funding <= 4, `极端拥挤正费率应严厉惩罚，实际 ${crowdedFunding.dimensions.funding}`);
+  assert.ok(crowdedFunding.tags.some((t) => t.startsWith('多头拥挤')));
+});
+
+test('★ AI500 v3 BTC 4h Regime 条件化（熊市逆势诱多封顶 / 牛市逆势诱空对称 / 震荡偏好高位置）与衍生品微结构', () => {
+  const bull15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.58,
+    lastVolMultiplier: 2.2,
+    lastBodyRatio: 0.72,
+    lastJumpPct: 0.004,
+  });
+  const bull4h = makeTrendKlines({
+    count: 45,
+    startPrice: 82,
+    stepPct: 0.005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 25_000_000,
+    takerBuyRatio: 0.58,
+  });
+  const longBase = {
+    symbol: 'ALTUSDT',
+    price: bull15[79]!.close,
+    quoteVolume24h: 220_000_000,
+    changePercent24h: 7.0,
+    fundingRate: 0.00005,
+    klines15m: bull15,
+    klines4h: bull4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: 3.6,
+    oiChange4hPct: 6.5,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.2,
+  };
+
+  const inBull = scoreAi500Symbol({ ...longBase, btcRegime: 'bull_trend' });
+  const inBear = scoreAi500Symbol({ ...longBase, btcRegime: 'bear_trend' });
+  assert.equal(inBull.dimensions.oiFlow, 18);
+  assert.ok(inBear.dimensions.oiFlow <= 12, `熊市逆势做多 OI 分必须封顶 ≤12，实际 ${inBear.dimensions.oiFlow}`);
+  assert.ok(inBear.tags.includes('熊市逆势诱多警惕'), `应打 熊市逆势诱多警惕，实际 ${inBear.tags.join(',')}`);
+  assert.ok(inBear.score < inBull.score, '熊市逆势做多总分应低于顺势牛市');
+
+  // 对称检验：牛市逆势做空 + OI 激增
+  const bear15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: -0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.41,
+    lastVolMultiplier: 2.2,
+    lastBodyRatio: 0.72,
+    lastJumpPct: -0.004,
+  });
+  const bear4h = makeTrendKlines({
+    count: 45,
+    startPrice: 120,
+    stepPct: -0.005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 25_000_000,
+    takerBuyRatio: 0.42,
+  });
+  const shortInBull = scoreAi500Symbol({
+    symbol: 'SHRTUSDT',
+    price: bear15[79]!.close,
+    quoteVolume24h: 220_000_000,
+    changePercent24h: -7.0,
+    fundingRate: -0.00005,
+    klines15m: bear15,
+    klines4h: bear4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: 3.5,
+    oiChange4hPct: 6.2,
+    btcReturn1hPct: 0.2,
+    btcReturn4hPct: 0.5,
+    btcRegime: 'bull_trend',
+  });
+  assert.equal(shortInBull.bias, 'short');
+  assert.ok(shortInBull.dimensions.oiFlow <= 12);
+  assert.ok(shortInBull.tags.includes('牛市逆势诱空警惕'));
+
+  // 震荡态（range_chop）：提高 alphaPosition 权重、压缩追高权重
+  const chaser15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.0012,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.56,
+  });
+  let cp = chaser15[63]!.close;
+  for (let i = 64; i < 80; i += 1) {
+    const k = chaser15[i]!;
+    k.open = cp;
+    k.close = cp * 1.008;
+    k.high = k.close * 1.001;
+    k.low = k.open * 0.999;
+    k.quoteVolume = 2_600_000;
+    k.takerBuyQuote = 2_600_000 * 0.57;
+    cp = k.close;
+  }
+  const chaseNoRegime = scoreAi500Symbol({
+    ...longBase,
+    price: chaser15[79]!.close,
+    klines15m: chaser15,
+    btcReturn1hPct: 5.0,
+    btcReturn4hPct: 16.0, // 低 RS Alpha + 追高位置差
+  });
+  const chaseInChop = scoreAi500Symbol({
+    ...longBase,
+    price: chaser15[79]!.close,
+    klines15m: chaser15,
+    btcReturn1hPct: 5.0,
+    btcReturn4hPct: 16.0,
+    btcRegime: 'range_chop',
+  });
+  assert.ok(
+    chaseInChop.score < chaseNoRegime.score,
+    `震荡态应对高 trend/低 alphaPosition 的追高标的降权 (${chaseInChop.score} < ${chaseNoRegime.score})`,
+  );
+
+  // 衍生品微结构加减分（±2.5）
+  const derivAligned = scoreAi500Symbol({
+    ...longBase,
+    derivativesFlow: {
+      liquidationImbalance1h: 0.65,
+      topTraderLongShortRatio: 1.4,
+      topTraderRatioChangePct: 3.2,
+      takerBuySellRatio: 1.25,
+    },
+  });
+  const derivDiverged = scoreAi500Symbol({
+    ...longBase,
+    derivativesFlow: {
+      liquidationImbalance1h: -0.65,
+      topTraderLongShortRatio: 0.72,
+      topTraderRatioChangePct: -3.5,
+      takerBuySellRatio: 0.78,
+    },
+  });
+  assert.ok(derivAligned.tags.includes('衍生品流共振'));
+  assert.ok(derivDiverged.tags.includes('衍生品流背离警惕'));
+  assert.ok(
+    derivAligned.score - derivDiverged.score >= 4 && derivAligned.score - derivDiverged.score <= 6,
+    `衍生品顺向共振(${derivAligned.score})与逆向背离(${derivDiverged.score})应拉开约 5 分差距`,
+  );
+});
+
+test('★ AI500 v3 横截面百分位 / Z-score 与多原型四轨选票器 selectMultiArchetypeCandidates', () => {
+  const mkCand = (
+    symbol: string,
+    score: number,
+    opts: Partial<Ai500Candidate> = {},
+  ): Ai500Candidate => ({
+    symbol,
+    score,
+    tier: score >= 75 ? 'strong' : score >= 65 ? 'watch' : 'skip',
+    bias: 'long',
+    archetype: 'none',
+    archetypeScore: 0,
+    wallBlocked: false,
+    qualified: score >= 75,
+    dimensions: { trend: 14, breakout: 12, oiFlow: 12, takerFlow: 10, funding: 9, alphaPosition: 13 },
+    metrics: {
+      price: 100,
+      quoteVolume24h: 100_000_000,
+      change1hPct: 1.2,
+      change4hPct: 3.1,
+      change24hPct: 5.5,
+      rsAlpha4hPct: 2.0,
+      volRatio15m: 1.4,
+      bodyRatio15m: 0.6,
+      atr15mPct: 1.1,
+      distEma20Atr: 0.9,
+      takerBuyRatio1h: 0.54,
+      takerBuyRatio4h: 0.53,
+      cvdTrend: 'rising',
+      openInterestUsd: 50_000_000,
+      oiChange1hPct: 1.5,
+      oiChange4hPct: 3.0,
+      fundingRatePct: 0.01,
+    },
+    tags: [],
+    ...opts,
+  });
+
+  const pool: Ai500Candidate[] = [
+    mkCand('WALLTRAPUSDT', 91, { wallBlocked: true, archetype: 'none', archetypeScore: 0 }),
+    mkCand('BTCUSDT', 76, { archetype: 'ignition', archetypeScore: 80 }),
+    mkCand('ETHUSDT', 72, { archetype: 'pullback', archetypeScore: 76 }),
+    mkCand('SOLUSDT', 68, { archetype: 'none', archetypeScore: 0 }),
+    mkCand('IGN1USDT', 86, { archetype: 'ignition', archetypeScore: 90 }),
+    mkCand('IGN2USDT', 84, { archetype: 'ignition', archetypeScore: 82 }),
+    mkCand('PB1USDT', 71, { archetype: 'pullback', archetypeScore: 85 }),
+    mkCand('SQZ1USDT', 69, { archetype: 'squeeze', archetypeScore: 83 }),
+    mkCand('COMP1USDT', 67, { archetype: 'compression', archetypeScore: 79 }),
+    mkCand('WEAKUSDT', 52, { archetype: 'none', archetypeScore: 0 }),
+  ];
+
+  const rankResult = rankAi500Candidates(pool, { topN: 6 });
+  assert.equal(rankResult.ranked[0]!.crossSectionPercentile, 100);
+  assert.equal(rankResult.ranked[rankResult.ranked.length - 1]!.crossSectionPercentile, 0);
+  assert.ok((rankResult.ranked[0]!.crossSectionZScore ?? 0) > 1.0);
+  assert.ok((rankResult.ranked[rankResult.ranked.length - 1]!.crossSectionZScore ?? 0) < -1.0);
+
+  // 多原型选票器：剔除贴墙废票 WALLTRAPUSDT + 保底 2 主流(BTC/ETH) + 覆盖 4 条非主流原型轨道
+  const selected = selectMultiArchetypeCandidates(rankResult.ranked, {
+    topN: 6,
+    coreMajorSet: new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']),
+    guaranteedCoreMajors: 2,
+  });
+  const selectedSyms = selected.map((c) => c.symbol);
+  assert.equal(selected.length, 6);
+  assert.equal(new Set(selectedSyms).size, 6, '选票结果严禁重复');
+  assert.ok(!selectedSyms.includes('WALLTRAPUSDT'), '非贴墙候选充足时应剔除贴墙废票');
+  assert.ok(selectedSyms.includes('BTCUSDT') && selectedSyms.includes('ETHUSDT'), '应保底前 2 核心主流');
+  assert.ok(selectedSyms.includes('IGN1USDT'), '应选出 ignition 最优非主流代表');
+  assert.ok(selectedSyms.includes('PB1USDT'), '应选出 pullback 最优非主流代表');
+  assert.ok(selectedSyms.includes('SQZ1USDT'), '应选出 squeeze 最优非主流代表');
+  assert.ok(selectedSyms.includes('COMP1USDT'), '应选出 compression 最优非主流代表');
+  // 保底主流必须在 Top 4 保护段内
+  const top4Syms = selectedSyms.slice(0, 4);
+  assert.ok(top4Syms.includes('BTCUSDT') && top4Syms.includes('ETHUSDT'));
+
+  // 非贴墙候选不足时按 maxWallBlocked 优雅回补
+  const scarce = selectMultiArchetypeCandidates(
+    [
+      mkCand('CLEAN1USDT', 78),
+      mkCand('BLOCK1USDT', 88, { wallBlocked: true }),
+      mkCand('BLOCK2USDT', 85, { wallBlocked: true }),
+    ],
+    { topN: 3, coreMajorSet: new Set(), guaranteedCoreMajors: 0, maxWallBlocked: 1 },
+  );
+  assert.deepEqual(
+    scarce.map((c) => c.symbol),
+    ['CLEAN1USDT', 'BLOCK1USDT'],
   );
 });
