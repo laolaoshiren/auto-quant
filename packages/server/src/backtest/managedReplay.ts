@@ -33,8 +33,12 @@ import { atr, computeTimeframeIndicators, ema, last } from '../market/indicators
 import {
   AI500_DEFAULTS,
   computeReturnPct,
+  rankAi500Candidates,
   scoreAi500Symbol,
+  selectMultiArchetypeCandidates,
+  type Ai500Archetype,
   type Ai500Candidate,
+  type Ai500ScoredCandidate,
   type RadarTier,
 } from '../radar/ai500.js';
 import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
@@ -190,6 +194,10 @@ export interface ReplayProfileConfig {
   evaluationStartTime?: number;
   /** 可选：评测截止时间（ms，严格截断未来数据）。 */
   evaluationEndTime?: number;
+  /** 可选：启用 AI500 v3 全量链路（传入 btcRegime + 顺向 headroomToWallAtr + wallBlocked 拦截 + 四原型 qualified 准入 + 多原型排序；默认 false 保持旧回放逐字节兼容）。 */
+  enableAi500V3?: boolean;
+  /** 可选：启用 AI500 v3 时的筹码墙最小成交额占比门槛（默认 0，沿用 computeVolumeProfile 原始墙）。 */
+  minWallVolumeShare?: number;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -235,6 +243,10 @@ export interface ReplayTrade {
   entryScore: number;
   /** 入场时 AI500 标准分档（strong ≥ 75 / watch 65–74 / skip < 65）。 */
   entryTier: RadarTier;
+  /** 可选：启用 AI500 v3 时记录入场主导机会原型。 */
+  entryArchetype?: Ai500Archetype;
+  /** 可选：启用 AI500 v3 时记录入场原型契合分。 */
+  entryArchetypeScore?: number;
   closeReason: ReplayCloseReason;
 }
 
@@ -257,6 +269,11 @@ export interface ReplayBarTraceEntry {
   oiChange4hPct?: number | null;
   fundingRate?: number | null;
   btcMacroRegime?: BtcMacroRegimeState['regime'];
+  archetype?: Ai500Archetype;
+  archetypeScore?: number;
+  wallBlocked?: boolean;
+  qualified?: boolean;
+  headroomToWallAtr?: number | null;
 }
 
 export interface TierAuditBucket {
@@ -434,6 +451,8 @@ interface OpenSimPosition {
   nextFundingIdx: number;
   entryScore: number;
   entryTier: RadarTier;
+  entryArchetype?: Ai500Archetype;
+  entryArchetypeScore?: number;
   peakPnlPercent: number;
 }
 
@@ -449,6 +468,8 @@ interface PendingLimitOrder {
   marginUsed: number;
   entryScore: number;
   entryTier: RadarTier;
+  entryArchetype?: Ai500Archetype;
+  entryArchetypeScore?: number;
   placedBarIndex: number;
   expiresAtTime: number;
 }
@@ -1353,6 +1374,10 @@ export function runManagedReplay(
       rMultiple,
       entryScore: pos.entryScore,
       entryTier: pos.entryTier,
+      ...(pos.entryArchetype !== undefined ? { entryArchetype: pos.entryArchetype } : {}),
+      ...(pos.entryArchetypeScore !== undefined
+        ? { entryArchetypeScore: pos.entryArchetypeScore }
+        : {}),
       closeReason: reason,
     });
   };
@@ -1462,7 +1487,10 @@ export function runManagedReplay(
     let btcRegime: BtcMacroRegimeState | null = null;
     if (
       btcCursor &&
-      (btcMacroMode !== 'off' || profile.regimeAdaptiveProfitLock || profile.recordTrace)
+      (btcMacroMode !== 'off' ||
+        profile.regimeAdaptiveProfitLock ||
+        profile.enableAi500V3 ||
+        profile.recordTrace)
     ) {
       const btc4hVisible = btcCursor.klines4h
         ? btcCursor.klines4h.slice(
@@ -1515,6 +1543,10 @@ export function runManagedReplay(
         nextFundingIdx: cursor.lastSeenFundingIdx + 1,
         entryScore: pend.entryScore,
         entryTier: pend.entryTier,
+        ...(pend.entryArchetype !== undefined ? { entryArchetype: pend.entryArchetype } : {}),
+        ...(pend.entryArchetypeScore !== undefined
+          ? { entryArchetypeScore: pend.entryArchetypeScore }
+          : {}),
         peakPnlPercent: 0,
       };
       if (profile.simulateLiquidation) {
@@ -1666,12 +1698,15 @@ export function runManagedReplay(
       cursor: SymbolCursor;
       bar: Kline;
       visible15m: readonly Kline[];
-      candidate: Ai500Candidate;
+      candidate: Ai500ScoredCandidate;
+      volumeProfile: VolumeProfileResult | null;
       oiChange1hPct: number | null;
       oiChange4hPct: number | null;
       fundingRate: number | null;
     }
 
+    const useAi500V3 = profile.enableAi500V3 === true;
+    const minWallShare = Math.max(0, profile.minWallVolumeShare ?? 0);
     const opportunities: ScoredOpportunity[] = [];
     const radarBySymbol = new Map<string, { score: number; tier: RadarTier }>();
 
@@ -1698,7 +1733,7 @@ export function runManagedReplay(
       const oiSnap = resolveOiMetricsAt(cursor.oiSeries, cursor.lastSeenOiIdx, T);
       const latestFunding = resolveLatestFundingRate(cursor, T);
 
-      const candidate = scoreAi500Symbol({
+      const baseScoreInput = {
         symbol,
         price: bar.close,
         quoteVolume24h: quoteVolume24h > 0 ? quoteVolume24h : 50_000_000,
@@ -1711,7 +1746,34 @@ export function runManagedReplay(
         oiChange4hPct: oiSnap.oiChange4hPct,
         btcReturn1hPct: symbol.toUpperCase() === 'BTCUSDT' ? null : btcRet1h,
         btcReturn4hPct: symbol.toUpperCase() === 'BTCUSDT' ? null : btcRet4h,
-      });
+      };
+
+      let candidate: Ai500ScoredCandidate;
+      let precomputedVp: VolumeProfileResult | null = null;
+      if (useAi500V3) {
+        const probe = scoreAi500Symbol(baseScoreInput);
+        precomputedVp = computeVolumeProfile(visible15m, bar.close);
+        const rawWall =
+          probe.bias === 'long'
+            ? precomputedVp?.upperWall ?? null
+            : probe.bias === 'short'
+              ? precomputedVp?.lowerWall ?? null
+              : null;
+        const wall = rawWall && (minWallShare <= 0 || rawWall.volumeShare >= minWallShare) ? rawWall : null;
+        const headroomToWallPct = wall ? Math.max(0, Math.abs(wall.offsetPct)) : null;
+        const headroomToWallAtr =
+          headroomToWallPct !== null && probe.metrics.atr15mPct > 0
+            ? headroomToWallPct / probe.metrics.atr15mPct
+            : null;
+        candidate = scoreAi500Symbol({
+          ...baseScoreInput,
+          btcRegime: btcRegime?.regime ?? null,
+          headroomToWallPct,
+          headroomToWallAtr,
+        });
+      } else {
+        candidate = scoreAi500Symbol(baseScoreInput);
+      }
 
       radarBySymbol.set(symbol, { score: candidate.score, tier: candidate.tier });
       opportunities.push({
@@ -1720,14 +1782,44 @@ export function runManagedReplay(
         bar,
         visible15m,
         candidate,
+        volumeProfile: precomputedVp,
         oiChange1hPct: oiSnap.oiChange1hPct,
         oiChange4hPct: oiSnap.oiChange4hPct,
         fundingRate: latestFunding,
       });
     }
 
-    // 按 AI500 评分降序择优开仓
-    opportunities.sort((a, b) => b.candidate.score - a.candidate.score);
+    // 选票排序：v3 走横截面百分位 + 多原型四轨排序，v2 保持纯按综合分降序
+    if (useAi500V3 && opportunities.length > 0) {
+      const oppBySymbol = new Map(opportunities.map((o) => [o.symbol, o]));
+      const rankedResult = rankAi500Candidates(
+        opportunities.map((o) => o.candidate),
+        {
+          topN: Math.max(AI500_DEFAULTS.topN, opportunities.length),
+          strongThreshold: AI500_DEFAULTS.strongThreshold,
+          watchThreshold: AI500_DEFAULTS.watchThreshold,
+        },
+      );
+      const selected = selectMultiArchetypeCandidates(rankedResult.ranked, {
+        topN: Math.max(AI500_DEFAULTS.topN, opportunities.length),
+      });
+      const orderedOpps: ScoredOpportunity[] = [];
+      const seen = new Set<string>();
+      for (const c of selected) {
+        const opp = oppBySymbol.get(c.symbol);
+        if (opp && !seen.has(c.symbol)) {
+          orderedOpps.push(opp);
+          seen.add(c.symbol);
+        }
+      }
+      for (const opp of opportunities) {
+        if (!seen.has(opp.symbol)) orderedOpps.push(opp);
+      }
+      opportunities.length = 0;
+      opportunities.push(...orderedOpps);
+    } else {
+      opportunities.sort((a, b) => b.candidate.score - a.candidate.score);
+    }
 
     const breakerActive =
       profile.enableCircuitBreaker === true &&
@@ -1756,6 +1848,15 @@ export function runManagedReplay(
             : {}),
           ...(cursor.fundingSeries ? { fundingRate: opp.fundingRate } : {}),
           ...(btcRegime !== null ? { btcMacroRegime: btcRegime.regime } : {}),
+          ...(useAi500V3
+            ? {
+                archetype: candidate.archetype,
+                archetypeScore: candidate.archetypeScore,
+                wallBlocked: candidate.wallBlocked,
+                qualified: candidate.qualified,
+                headroomToWallAtr: candidate.headroomToWallAtr,
+              }
+            : {}),
         });
       };
 
@@ -1773,8 +1874,21 @@ export function runManagedReplay(
         continue;
       }
 
-      if (candidate.bias === 'neutral' || candidate.score < effectiveMinScore) {
-        pushTrace('skipped', candidate.bias === 'neutral' ? 'neutral_bias' : 'below_min_score');
+      if (candidate.bias === 'neutral') {
+        pushTrace('skipped', 'neutral_bias');
+        continue;
+      }
+      if (useAi500V3) {
+        if (candidate.wallBlocked) {
+          pushTrace('skipped', 'wall_blocked');
+          continue;
+        }
+        if (!candidate.qualified && candidate.score < effectiveMinScore) {
+          pushTrace('skipped', 'below_min_score');
+          continue;
+        }
+      } else if (candidate.score < effectiveMinScore) {
+        pushTrace('skipped', 'below_min_score');
         continue;
       }
 
@@ -1804,7 +1918,7 @@ export function runManagedReplay(
       const atrVal =
         last(atr([...visible15m], Math.min(14, Math.max(3, visible15m.length - 1)))) ??
         bar.close * 0.015;
-      const vp = computeVolumeProfile(visible15m, bar.close);
+      const vp = opp.volumeProfile ?? computeVolumeProfile(visible15m, bar.close);
 
       // 观察/偏弱档在 auto 模式下走回踩 Maker 限价单（满足风控硬护栏），强关注或 market 模式走市价
       const useLimitEntry =
@@ -1970,6 +2084,12 @@ export function runManagedReplay(
           marginUsed: limitNotional / Math.max(1, approved.leverage),
           entryScore: candidate.score,
           entryTier: candidate.tier,
+          ...(useAi500V3
+            ? {
+                entryArchetype: candidate.archetype,
+                entryArchetypeScore: candidate.archetypeScore,
+              }
+            : {}),
           placedBarIndex: barStep,
           expiresAtTime: T + PENDING_LIMIT_TIMEOUT_MS,
         });
@@ -2013,6 +2133,12 @@ export function runManagedReplay(
           nextFundingIdx: cursor.lastSeenFundingIdx + 1,
           entryScore: candidate.score,
           entryTier: candidate.tier,
+          ...(useAi500V3
+            ? {
+                entryArchetype: candidate.archetype,
+                entryArchetypeScore: candidate.archetypeScore,
+              }
+            : {}),
           peakPnlPercent: 0,
         };
         if (profile.simulateLiquidation) {

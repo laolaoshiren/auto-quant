@@ -1353,3 +1353,125 @@ test('Bailey & López de Prado 2014 DSR 公式精度校验（绝无重复乘 sqr
   assert.deepEqual(wfoA.folds[0]!.report.trades, wfoB.folds[0]!.report.trades);
   assert.deepEqual(wfoA.folds[1]!.report.trades, wfoB.folds[1]!.report.trades);
 });
+
+/* -------------------------------------------------------------------------- */
+/*  Test 11: AI500 v3 Compatibility Mode (Zero Look-Ahead + Wall Block + Arch) */
+/* -------------------------------------------------------------------------- */
+
+test('AI500 v3 兼容回放模式：零前视偏差、贴墙硬拦截、四原型 qualified 准入与精确资金闭环', () => {
+  const bars = 260;
+  const cutoffBar = 185;
+  const btcA = buildBullTrendSeries(bars, 60_000);
+  const solA = buildBullTrendSeries(bars, 100);
+  const xmrA = buildBearTrendSeries(bars, 200);
+
+  // 构造贴墙场景币：前期高位巨量横盘堆出阻力墙，回落后放量反抽直逼阻力墙下沿 <0.6×ATR
+  const wallA: Kline[] = [];
+  let wp = 80;
+  for (let i = 0; i < bars; i += 1) {
+    const cycle = i % 60;
+    let open = wp;
+    let close = wp;
+    let qv = 1_500_000;
+    let tbr = 0.52;
+    if (cycle < 16) {
+      close = 83.2 * (1 + (cycle % 2 === 0 ? 0.001 : -0.001));
+      qv = 9_500_000;
+      tbr = 0.5;
+    } else if (cycle < 28) {
+      const t = (cycle - 15) / 12;
+      close = 83.2 * (1 - 0.04 * t);
+      qv = 1_200_000;
+      tbr = 0.48;
+    } else if (cycle < 40) {
+      const t = (cycle - 27) / 12;
+      close = 83.2 * (0.96 + 0.0365 * t);
+      qv = cycle >= 37 ? 3_800_000 : 2_000_000;
+      tbr = 0.62;
+    } else {
+      const t = (cycle - 39) / 20;
+      close = 83.2 * (0.996 - 0.045 * t);
+      qv = 2_000_000;
+      tbr = 0.44;
+    }
+    const high = Math.max(open, close) * 1.0015;
+    const low = Math.min(open, close) * 0.9985;
+    wallA.push(makeBar({ index: i, open, high, low, close, quoteVolume: qv, takerBuyRatio: tbr }));
+    wp = close;
+  }
+
+  // 篡改 cutoffBar 之后的未来 K 线，验证 v3 兼容回放严格零前视
+  const mutateFuture = (ks: readonly Kline[]): Kline[] =>
+    ks.map((k, idx) =>
+      idx <= cutoffBar
+        ? { ...k }
+        : {
+            ...k,
+            open: k.open * 0.35,
+            high: k.high * 0.4,
+            low: k.low * 0.25,
+            close: k.close * 0.3,
+            quoteVolume: k.quoteVolume * 12,
+          },
+    );
+
+  const v3Profile = makeTestProfile({
+    id: 'ai500_v3_compat',
+    name: 'AI500 v3 全量兼容模式',
+    enableAi500V3: true,
+    recordTrace: true,
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+  });
+
+  const repA = runManagedReplay(
+    {
+      label: 'AI500 v3 Compat A',
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btcA },
+        { symbol: 'SOLUSDT', klines15m: solA },
+        { symbol: 'XMRUSDT', klines15m: xmrA },
+        { symbol: 'WALLUSDT', klines15m: wallA },
+      ],
+    },
+    v3Profile,
+  );
+  const repB = runManagedReplay(
+    {
+      label: 'AI500 v3 Compat B (future mutated)',
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: mutateFuture(btcA) },
+        { symbol: 'SOLUSDT', klines15m: mutateFuture(solA) },
+        { symbol: 'XMRUSDT', klines15m: mutateFuture(xmrA) },
+        { symbol: 'WALLUSDT', klines15m: mutateFuture(wallA) },
+      ],
+    },
+    v3Profile,
+  );
+
+  // 1) 严格零前视：cutoff 及之前的 v3 轨迹（含 archetype / wallBlocked / qualified / headroomToWallAtr）逐字段完全一致
+  assert.ok(repA.trace && repB.trace);
+  const prefixA = repA.trace.filter((e) => e.barIndex <= cutoffBar);
+  const prefixB = repB.trace.filter((e) => e.barIndex <= cutoffBar);
+  assert.ok(prefixA.length > 0);
+  assert.deepEqual(prefixA, prefixB, 'v3 模式篡改未来 K 线绝不得污染历史评分、原型或贴墙状态');
+
+  // 2) 贴墙拦截在 trace 中有明确记录，且被拦截 bar 绝不开仓
+  assert.ok(
+    repA.trace.some((e) => e.reason === 'wall_blocked' && e.wallBlocked === true),
+    'v3 模式必须记录 wall_blocked 硬拦截轨迹',
+  );
+
+  // 3) 成交记录正确回填 entryArchetype 与精确净值闭环
+  assert.ok(repA.totalTrades >= 1, 'v3 模式在趋势夹具上应产出有效交易');
+  for (const t of repA.trades) {
+    assert.ok(t.entryArchetype !== undefined, 'v3 交易必须填充 entryArchetype');
+    assert.ok(t.entryArchetypeScore !== undefined, 'v3 交易必须填充 entryArchetypeScore');
+  }
+  const sumNet = repA.trades.reduce((s, t) => s + t.netPnl, 0);
+  assert.ok(
+    Math.abs(repA.finalEquity - (repA.initialEquity + sumNet)) < 1e-9,
+    'v3 兼容模式必须严格满足 finalEquity === initialEquity + sum(netPnl)',
+  );
+});
