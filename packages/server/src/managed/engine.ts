@@ -470,10 +470,13 @@ const EXECUTABLE_FINALIZE_ACTIONS = new Set<string>([
 ]);
 
 const SUMMARY_ACTIVE_ENTRY_RE =
-  /(?:(?:市价|限价|已市价|已挂|挂\s*GTX|直接|切入|建仓)[^。；;\n]{0,16}(?:做?多|做?空|开多|开空|底仓|半仓|试仓)|(?:open_long|open_short|市价[多空]\s*\d|限价[多空]\s*@))[^。；;\n]{0,48}(?:SL|止损|TP|止盈)/gi;
+  /(?:(?:市价|限价|已市价|已挂|挂\s*GTX|直接|切入|建仓)[^。；;\n]{0,16}(?:做?多|做?空|开多|开空|底仓|半仓|试仓)|(?:open_long|open_short|市价[多空]\s*\d|限价[多空]\s*@))[^。；;\n]{0,48}(?:(?:SL|止损|TP|止盈)\s*[:：=@]?\s*\d|(?:SL|止损)[^。；;\n]{0,18}(?:TP|止盈))/gi;
 
 const SUMMARY_CONDITIONAL_OR_NEGATED_PREFIX_RE =
   /(?:若|如果|仅在|仅当|仅接受|等待?|须待|除非|保留|继续保留|已有|原挂单|不追|严?禁|未满足|未触发|放弃|跳过|观望|暂不|不开|不参与|撤[单掉]|取消)/;
+
+const SUMMARY_AVOIDANCE_CLAUSE_RE =
+  /(?:继续保留|保留挂单|待成交|追[多空高跌]|接飞?刀|教训|镜像|同构|赔率(?:不足|不合格|崩)|RR\s*<|不合格|不参与|放弃)/;
 
 /**
  * 检测 `finalize` 摘要与 `decisions` 数组之间的“嘴上说开仓、数组漏提交”自相矛盾（实盘 #746 ETHUSDT 回归）：
@@ -506,7 +509,7 @@ export function detectFinalizeSplitBrain(params: {
     const immediatePrefix = lastSep >= 0 ? prefix.slice(lastSep + 1) : prefix;
     if (
       SUMMARY_CONDITIONAL_OR_NEGATED_PREFIX_RE.test(immediatePrefix) ||
-      /(?:继续保留|保留挂单|待成交)/.test(clause)
+      SUMMARY_AVOIDANCE_CLAUSE_RE.test(clause)
     ) {
       continue;
     }

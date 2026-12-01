@@ -407,4 +407,13 @@ test('★★★ 线上回归（#746 ETHUSDT）：finalize 摘要声明市价开�
   assert.equal(res.usedFinalizeTool, true);
   assert.ok(res.stageTrace.includes('finalize_self_check_retry'));
   assert.match(res.text, /"symbol":"ETHUSDT","action":"open_short"/);
+
+  // 实盘 #5764 回归：summary 出现避坑/复盘警示语（“市价追空＝ZEC/TAG 教训的镜像（目标空间 < 止损）”）绝不误拦
+  const falsePos = detectFinalizeSplitBrain({
+    summary:
+      '全市场处于脉冲末端，此时市价追空＝ZEC/TAG 教训的镜像（目标空间 < 止损），赔率不合格，全员 wait 观望。',
+    normalizedDecisions: [{ symbol: 'ARIAUSDT', action: 'wait' }],
+    droppedInvalidCount: 0,
+  });
+  assert.equal(falsePos, null, '避坑警示语（市价追空/教训/目标空间<止损）不得触发自检误拦');
 });
