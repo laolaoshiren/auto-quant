@@ -163,17 +163,25 @@ export function isMeaninglessIdleReasoning(reasoning?: string | null): boolean {
   return BOILERPLATE_IDLE_REASONING_RE.test(text);
 }
 
+export type DecisionDisplayTier = 'primary' | 'candidate' | 'filler';
+
 /**
- * 判断一条决策是否属于「无意义/兜底模板式的观望或跳过」，默认收入轮次底部的折叠条：
- * - 任何触发真实执行/拦截/报错（`ok`/`submitted`/`rejected`/`failed`）的决策绝不折叠；
- * - 持仓 `hold`、在途限价挂单「待成交」`wait`、开平/加减/调保护/撤单绝不折叠；
- * - 有具体盘面分析内容的 `wait` / `skip`（模型真正写了点位、量价、结构与触发条件）直接默认展开；
- * - **仅**折叠空理由、系统兜底补齐（`本轮未满足入场综合优势条件…`）或纯空话套话的 `wait` / `skip`。
+ * 决策流三层信息分级（全站唯一、确定性规则，彻底消除折叠/展开错乱）：
+ *
+ * 1. **`primary`（实盘焦点 · 永远展开）**：
+ *    - 真实交易动作（开平/加减/调保护/撤单）、任何有执行/拦截/报错结果的提案、
+ *      在途持仓 `hold`、在途限价挂单 `待成交`（`isPendingOrderWaitDecision`）。
+ * 2. **`candidate`（候选盘面分析 · 统一归入「候选分析」区块）**：
+ *    - 模型写了实质盘面分析（点位/结构/量价/触发条件）的 `wait` / `skip`；
+ *    - **最新一轮默认展开**（进页面直接看清 AI 最新思路），**历史轮次默认收为 1 行芯片栏**（随时点开）。
+ * 3. **`filler`（系统兜底空话 · 永远不占正文）**：
+ *    - 后端缺省补齐（`本轮未满足入场综合优势条件…`）或纯空话套话；
+ *    - 有候选分析时并入其底部一行灰字脚注（绝不单独另起突兀盒子），全轮仅兜底时默认收起为一行灰条。
  */
-export function isFoldableIdleDecision(
+export function classifyDecisionTier(
   decision: Pick<Decision, 'action' | 'reasoning'>,
   outcome: Pick<ExecutionLogEntry, 'status'> | null,
-): boolean {
+): DecisionDisplayTier {
   if (
     outcome &&
     (outcome.status === 'ok' ||
@@ -181,13 +189,27 @@ export function isFoldableIdleDecision(
       outcome.status === 'rejected' ||
       outcome.status === 'failed')
   ) {
-    return false;
+    return 'primary';
   }
-  if (decision.action !== 'wait' && decision.action !== 'skip') return false;
+  if (decision.action !== 'wait' && decision.action !== 'skip') {
+    return 'primary';
+  }
   if (decision.action === 'wait' && isPendingOrderWaitDecision(decision.action, decision.reasoning)) {
-    return false;
+    return 'primary';
   }
-  return isMeaninglessIdleReasoning(decision.reasoning);
+  return isMeaninglessIdleReasoning(decision.reasoning) ? 'filler' : 'candidate';
+}
+
+/** 便捷断言：给定某条决策与所在轮次是否为最新轮，判断其默认是否应处于折叠态。 */
+export function isFoldableIdleDecision(
+  decision: Pick<Decision, 'action' | 'reasoning'>,
+  outcome: Pick<ExecutionLogEntry, 'status'> | null,
+  isLatest = false,
+): boolean {
+  const tier = classifyDecisionTier(decision, outcome);
+  if (tier === 'primary') return false;
+  if (tier === 'filler') return true;
+  return !isLatest;
 }
 
 export function CycleBlock({
@@ -195,14 +217,19 @@ export function CycleBlock({
   symbols,
   mode = 'strategy',
   pricing = null,
+  isLatest = false,
   onSelectSymbol,
 }: {
   record: DecisionRecord;
   symbols: MarketSymbol[];
   mode?: TraderMode;
   pricing?: TokenPricingPerMillion | null;
+  /** 是否为当前决策流最新一轮（第 1 条）：最新一轮默认展开「候选分析」，历史轮次默认收起。 */
+  isLatest?: boolean;
   onSelectSymbol?: (symbol: string) => void;
 }) {
+  const [candidatesOpen, setCandidatesOpen] = useState(isLatest);
+  const [fillerOnlyOpen, setFillerOnlyOpen] = useState(false);
   /*
    * ⚠️ **这两个字段要在这里兜一次底，不能假设它们一定存在。**
    *
@@ -233,59 +260,44 @@ export function CycleBlock({
   const failed = plan.counts.failed;
 
   /*
-   * ── `skip` 与无动作 `wait` 折叠 ───────────────────────────────────────────
-   *
-   * 托管 2.0 后端会为模型未提及的候选标的兜底补齐 `wait`（"本轮未满足入场综合优势条件…"），
-   * 模型也会对无优势标的显式输出 `skip` 或普通空仓 `wait`。若全部平铺展开，每轮会被
-   * 5–6 张重复的"等待"卡片刷满首屏，反而淹没真正持仓 `hold`、挂单 `待成交` 与开平仓动作。
-   *
-   * 所以：有动作 / `hold` / 在途限价挂单 `待成交` / 有执行结果的照旧逐张显示；
-   * 其余 `skip` 与被动观望 `wait` 统一收进一个可展开的折叠块，信息零丢失。
-   *
-   * ⚠️ **必须带着原下标一起过滤。** `plan.outcomes` 是按 `record.decisions`
-   * 的下标对齐的，过滤后保持原下标才能把每条决策的执行结果准确配对。
+   * ── 三层统一分组（primary / candidate / filler）──────────────────────────────
+   * ⚠️ **必须带着原下标一起分组**：`plan.outcomes` 按 `record.decisions` 下标对齐。
    */
   const indexed = decisions.map((decision, index) => ({
     decision,
     index,
-    folded: isFoldableIdleDecision(decision, plan.outcomes[index] ?? null),
+    tier: classifyDecisionTier(decision, plan.outcomes[index] ?? null),
   }));
-  const visible = indexed.filter((item) => !item.folded);
+  const primaryItems = indexed.filter((item) => item.tier === 'primary');
+  const candidateRows = [
+    ...indexed.filter((item) => item.tier === 'candidate' && item.decision.action === 'wait'),
+    ...indexed.filter((item) => item.tier === 'candidate' && item.decision.action !== 'wait'),
+  ];
+  const fillerRows = indexed.filter((item) => item.tier === 'filler');
 
   /*
-   * ## 同一标的出现多条时，标出"第几条 / 共几条"
-   *
-   * 用户 2026-10-03 的反馈（附截图）：「ETHUSDT 为什么一周期出现 2 次？」
-   *
-   * 核实：**那两条都是模型的真实输出** —— 一轮里它对 ETHUSDT 给了两条 `hold`
-   * （一条讲"止损离现价太近"、一条讲"持仓名额已满"）。渲染层如实显示了两条，
-   * 那是审计该有的行为，**不该被去重掉**：隐藏它等于替模型改写记录。
-   *
-   * 但"同一个币突然出现两行"确实让人以为界面出了 bug。所以补一个**计数标注** ——
-   * 一行解释成本，换来"这是模型给了两条，不是界面重复"。
+   * 同一标的出现多条时，标出"第几条 / 共几条"（仅统计主视图的 primaryRows）。
    */
   const totalBySymbol = new Map<string, number>();
-  for (const { decision } of visible) {
+  for (const { decision } of primaryItems) {
     totalBySymbol.set(decision.symbol, (totalBySymbol.get(decision.symbol) ?? 0) + 1);
   }
   const seenOrder = new Map<string, number>();
-  const visibleRows = visible.map(({ decision, index }) => {
+  const primaryRows = primaryItems.map(({ decision, index }) => {
     const nth = (seenOrder.get(decision.symbol) ?? 0) + 1;
     seenOrder.set(decision.symbol, nth);
     return { decision, index, nth, total: totalBySymbol.get(decision.symbol) ?? 1 };
   });
 
-  const skippedRows = indexed.filter((item) => item.folded);
-  const hasFoldedSkip = skippedRows.some(({ decision }) => decision.action === 'skip');
-  const hasFoldedWait = skippedRows.some(({ decision }) => decision.action === 'wait');
-  const foldedSummaryLabel =
-    hasFoldedSkip && hasFoldedWait
-      ? `默认观望 / 跳过 ${skippedRows.length} 个标的`
-      : hasFoldedWait
-        ? `默认观望 ${skippedRows.length} 个标的`
-        : `无分析跳过 ${skippedRows.length} 个标的`;
-  /** 被折叠的那批里分最高的一个 —— 折叠标题上给一个可比较的数，省得非展开不可。 */
-  const topSkippedScore = skippedRows.reduce<number | null>(
+  const candidateWaitCount = candidateRows.filter(({ decision }) => decision.action === 'wait').length;
+  const candidateSkipCount = candidateRows.length - candidateWaitCount;
+  const candidateCountText =
+    candidateWaitCount > 0 && candidateSkipCount > 0
+      ? `${candidateWaitCount} 等待 · ${candidateSkipCount} 跳过`
+      : candidateWaitCount > 0
+        ? `${candidateWaitCount} 等待`
+        : `${candidateSkipCount} 跳过`;
+  const topCandidateScore = candidateRows.reduce<number | null>(
     (best, { decision }) =>
       typeof decision.setupScore === 'number' && (best === null || decision.setupScore > best)
         ? decision.setupScore
@@ -359,7 +371,7 @@ export function CycleBlock({
 
         {decisions.length > 0 && (
           <div className="divide-y divide-base-750/80">
-            {visibleRows.map(({ decision, index, nth, total }) => {
+            {primaryRows.map(({ decision, index, nth, total }) => {
               const rowOutcome = plan.outcomes[index] ?? null;
               return (
                 <div key={`${decision.symbol}-${index}`} className="py-2.5 first:pt-0 last:pb-0">
@@ -374,61 +386,145 @@ export function CycleBlock({
                 </div>
               );
             })}
-            {skippedRows.length > 0 && (
+
+            {candidateRows.length > 0 && (
               <div className="pt-2.5 first:pt-0">
-                <details className="group rounded-lg border border-base-750/90 bg-base-900/55 px-2.5 py-2 transition-colors hover:border-base-600/70">
-                  <summary className="flex cursor-pointer list-none select-none flex-wrap items-center gap-1.5 text-xs text-ink-lo [&::-webkit-details-marker]:hidden">
-                    <ChevronRight
-                      aria-hidden
-                      className="h-3.5 w-3.5 shrink-0 text-ink-faint transition-transform duration-150 group-open:rotate-90"
-                    />
-                    <span className="shrink-0 font-medium text-ink-mid">
-                      {foldedSummaryLabel}
+                <div className="rounded-lg border border-base-750/90 bg-base-900/50 transition-colors hover:border-base-600/70">
+                  <button
+                    type="button"
+                    aria-expanded={candidatesOpen}
+                    onClick={() => setCandidatesOpen((prev) => !prev)}
+                    className="flex w-full cursor-pointer select-none flex-wrap items-center gap-1.5 px-2.5 py-2 text-left text-xs text-ink-lo"
+                  >
+                    {candidatesOpen ? (
+                      <ChevronDown aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                    ) : (
+                      <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                    )}
+                    <span className="shrink-0 font-medium text-ink-mid">候选分析</span>
+                    <span className="num shrink-0 rounded bg-base-800/90 px-1.5 py-0.5 text-[11px] text-ink-lo">
+                      {candidateCountText}
                     </span>
-                    {topSkippedScore !== null && (
-                      <span className="num shrink-0 rounded bg-base-800 px-1.5 py-0.5 text-[11px] text-ink-lo">
-                        最高 {topSkippedScore} 分
+                    {topCandidateScore !== null && (
+                      <span className="num shrink-0 rounded bg-base-800/90 px-1.5 py-0.5 text-[11px] text-ink-lo">
+                        最高 {topCandidateScore} 分
                       </span>
                     )}
-                    <span className="flex flex-wrap items-center gap-1">
-                      {skippedRows.slice(0, 8).map(({ decision }, i) => (
-                        <span
-                          key={`${decision.symbol}-${i}`}
-                          className="rounded bg-base-800/90 px-1.5 py-0.5 font-mono text-[11px] font-medium text-ink-mid"
-                        >
-                          {decision.symbol}
-                        </span>
-                      ))}
-                      {skippedRows.length > 8 && (
-                        <span className="text-[11px] text-ink-faint">
-                          +{skippedRows.length - 8}
-                        </span>
+                    {!candidatesOpen && (
+                      <span className="flex flex-wrap items-center gap-1">
+                        {candidateRows.slice(0, 7).map(({ decision }, i) => (
+                          <span
+                            key={`${decision.symbol}-${i}`}
+                            className={cn(
+                              'rounded px-1.5 py-0.5 font-mono text-[11px] font-medium',
+                              decision.action === 'wait'
+                                ? "bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
+                                : 'bg-base-800/90 text-ink-lo',
+                            )}
+                          >
+                            {decision.symbol.replace(/USDT$/, '')}
+                          </span>
+                        ))}
+                        {candidateRows.length > 7 && (
+                          <span className="text-[11px] text-ink-faint">
+                            +{candidateRows.length - 7}
+                          </span>
+                        )}
+                        {fillerRows.length > 0 && (
+                          <span className="text-[11px] text-ink-faint">
+                            · 另有 {fillerRows.length} 项默认观望
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    <span className="ml-auto shrink-0 text-[11px] text-ink-faint">
+                      {candidatesOpen ? '收起' : '展开'}
+                    </span>
+                  </button>
+
+                  {candidatesOpen && (
+                    <div className="divide-y divide-base-750/70 border-t border-base-750/70 px-2.5 pb-2.5 pt-2">
+                      {candidateRows.map(({ decision, index }) => {
+                        const rowOutcome = plan.outcomes[index] ?? null;
+                        return (
+                          <div key={`cand-${decision.symbol}-${index}`} className="py-2 first:pt-0 last:pb-0">
+                            <DecisionRow
+                              decision={decision}
+                              price={priceOf(symbols, decision.symbol)}
+                              outcome={rowOutcome}
+                              figureContext={resolveFigureContext(record.userPrompt, decision.symbol, rowOutcome)}
+                              onSelectSymbol={onSelectSymbol}
+                            />
+                          </div>
+                        );
+                      })}
+                      {fillerRows.length > 0 && (
+                        <p className="pt-2 text-[11px] text-ink-faint">
+                          另有 {fillerRows.length} 个标的为系统默认观望（无额外盘面分析）：
+                          {fillerRows.map(({ decision }) => decision.symbol).join('、')}
+                        </p>
                       )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {candidateRows.length === 0 && fillerRows.length > 0 && (
+              <div className="pt-2.5 first:pt-0">
+                <div className="rounded-lg border border-base-750/80 bg-base-900/45">
+                  <button
+                    type="button"
+                    aria-expanded={fillerOnlyOpen}
+                    onClick={() => setFillerOnlyOpen((prev) => !prev)}
+                    className="flex w-full cursor-pointer select-none flex-wrap items-center gap-1.5 px-2.5 py-2 text-left text-xs text-ink-faint"
+                  >
+                    {fillerOnlyOpen ? (
+                      <ChevronDown aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="shrink-0 font-medium text-ink-lo">
+                      默认观望 {fillerRows.length} 个标的（无盘面分析）
                     </span>
-                    <span className="ml-auto hidden text-[11px] text-ink-faint group-open:hidden sm:inline">
-                      展开理由
+                    {!fillerOnlyOpen && (
+                      <span className="flex flex-wrap items-center gap-1">
+                        {fillerRows.slice(0, 7).map(({ decision }, i) => (
+                          <span
+                            key={`fill-${decision.symbol}-${i}`}
+                            className="rounded bg-base-800/80 px-1.5 py-0.5 font-mono text-[11px] text-ink-lo"
+                          >
+                            {decision.symbol.replace(/USDT$/, '')}
+                          </span>
+                        ))}
+                        {fillerRows.length > 7 && (
+                          <span className="text-[11px]">+{fillerRows.length - 7}</span>
+                        )}
+                      </span>
+                    )}
+                    <span className="ml-auto shrink-0 text-[11px]">
+                      {fillerOnlyOpen ? '收起' : '展开'}
                     </span>
-                    <span className="ml-auto hidden text-[11px] text-ink-faint sm:group-open:inline">
-                      收起理由
-                    </span>
-                  </summary>
-                  <div className="mt-2.5 divide-y divide-base-750/70 border-t border-base-750/70 pt-2.5">
-                    {skippedRows.map(({ decision, index }) => {
-                      const rowOutcome = plan.outcomes[index] ?? null;
-                      return (
-                        <div key={`skip-${decision.symbol}-${index}`} className="py-2 first:pt-0 last:pb-0">
-                          <DecisionRow
-                            decision={decision}
-                            price={priceOf(symbols, decision.symbol)}
-                            outcome={rowOutcome}
-                            figureContext={resolveFigureContext(record.userPrompt, decision.symbol, rowOutcome)}
-                            onSelectSymbol={onSelectSymbol}
-                          />
-                        </div>
-                      );
-                    })}
-                  </div>
-                </details>
+                  </button>
+                  {fillerOnlyOpen && (
+                    <div className="divide-y divide-base-750/70 border-t border-base-750/70 px-2.5 pb-2.5 pt-2">
+                      {fillerRows.map(({ decision, index }) => {
+                        const rowOutcome = plan.outcomes[index] ?? null;
+                        return (
+                          <div key={`fill-row-${decision.symbol}-${index}`} className="py-2 first:pt-0 last:pb-0">
+                            <DecisionRow
+                              decision={decision}
+                              price={priceOf(symbols, decision.symbol)}
+                              outcome={rowOutcome}
+                              figureContext={resolveFigureContext(record.userPrompt, decision.symbol, rowOutcome)}
+                              onSelectSymbol={onSelectSymbol}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

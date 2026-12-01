@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { figureParts } from './DecisionFeed.js';
 import { extractPromptPositionContext } from '../lib/decisionFigures.js';
 import { isPendingOrderWaitDecision } from './DecisionAudit.js';
-import { isFoldableIdleDecision } from './decisionFeed/CycleBlock.js';
+import {
+  classifyDecisionTier,
+  isFoldableIdleDecision,
+} from './decisionFeed/CycleBlock.js';
 import type { Decision } from '@aq/shared';
 
 /* -------------------------------------------------------------------------- */
@@ -348,78 +351,63 @@ test('★ 调整保护位必须完整展示从多少到多少、增减量与百�
   assert.equal(lowerTp?.sub, '(-0.64%)');
 });
 
-test('★ 决策流仅折叠无实质内容的兜底观望/空话跳过，保留所有带真实盘面分析的 wait/skip、在途挂单与持仓', () => {
-  // 1) 后端缺省兜底补齐的 wait / 空理由 / 纯空话套话 → 必须折叠
-  assert.equal(
-    isFoldableIdleDecision(
-      { action: 'wait', reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。' },
-      null,
-    ),
-    true,
-  );
-  assert.equal(isFoldableIdleDecision({ action: 'wait', reasoning: '' }, null), true);
-  assert.equal(isFoldableIdleDecision({ action: 'wait', reasoning: '继续观望。' }, null), true);
-  assert.equal(isFoldableIdleDecision({ action: 'skip', reasoning: '无明确信号' }, null), true);
-  assert.equal(isFoldableIdleDecision({ action: 'skip', reasoning: '跳过' }, null), true);
+test('★ 决策流三层分级：primary 永远展开 · candidate 仅最新轮展开/历史轮收起 · filler 永不占正文，并兼容 #654 在途限价待成交', () => {
+  // 1) filler（系统兜底 / 空理由 / 纯套话）→ 任何轮次均不展开正文
+  const backfill = {
+    action: 'wait' as const,
+    reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。',
+  };
+  assert.equal(classifyDecisionTier(backfill, null), 'filler');
+  assert.equal(isFoldableIdleDecision(backfill, null, true), true);
+  assert.equal(isFoldableIdleDecision(backfill, null, false), true);
+  assert.equal(classifyDecisionTier({ action: 'wait', reasoning: '' }, null), 'filler');
+  assert.equal(classifyDecisionTier({ action: 'wait', reasoning: '继续观望。' }, null), 'filler');
+  assert.equal(classifyDecisionTier({ action: 'skip', reasoning: '无明确信号' }, null), 'filler');
+  assert.equal(classifyDecisionTier({ action: 'skip', reasoning: '跳过' }, null), 'filler');
 
-  // 2) 带具体盘面分析（分数、结构、点位、量价、触发条件）的 wait / skip → 绝不折叠，必须直接展开给用户看
-  assert.equal(
-    isFoldableIdleDecision(
-      {
-        action: 'wait',
-        reasoning:
-          '77分三共振趋势最强，但24h+32%抛物线、距EMA20 2×ATR、ATR15m 3.35%；按纪律等回踩1.635-1.660二次确认再介入。',
-      },
-      null,
-    ),
-    false,
-  );
-  assert.equal(
-    isFoldableIdleDecision(
-      {
-        action: 'skip',
-        reasoning:
-          '59分，15m量比0.5x、Taker 49%、OI flat，上阻力60578(+0.62%)未破；无趋势动能，本轮跳过。',
-      },
-      null,
-    ),
-    false,
-  );
-  assert.equal(
-    isFoldableIdleDecision({ action: 'skip', reasoning: '过伸放弃' }, null),
-    false,
-  );
+  // 2) candidate（带具体盘面分析的 wait / skip）→ 最新轮默认展开，历史轮默认收进「候选分析」一行芯片栏
+  const richWait = {
+    action: 'wait' as const,
+    reasoning:
+      '77分三共振趋势最强，但24h+32%抛物线、距EMA20 2×ATR、ATR15m 3.35%；按纪律等回踩1.635-1.660二次确认再介入。',
+  };
+  const richSkip = {
+    action: 'skip' as const,
+    reasoning:
+      '59分，15m量比0.5x、Taker 49%、OI flat，上阻力60578(+0.62%)未破；无趋势动能，本轮跳过。',
+  };
+  assert.equal(classifyDecisionTier(richWait, null), 'candidate');
+  assert.equal(classifyDecisionTier(richSkip, null), 'candidate');
+  assert.equal(isFoldableIdleDecision(richWait, null, true), false, '最新轮有分析的等待应默认展开');
+  assert.equal(isFoldableIdleDecision(richSkip, null, true), false, '最新轮有分析的跳过应默认展开');
+  assert.equal(isFoldableIdleDecision(richWait, null, false), true, '历史轮候选分析应默认收起');
+  assert.equal(isFoldableIdleDecision(richSkip, null, false), true, '历史轮候选分析应默认收起');
 
-  // 3) 在途限价挂单待成交 wait → 必须保留主视图
+  // 3) primary（在途限价挂单待成交 wait，含 #654 MMTUSDT 实盘长文案回归）→ 任何轮次永远展开
+  const mmtPending = {
+    action: 'wait' as const,
+    reasoning:
+      '限价空 @0.1192 已等 47m，现价 0.1179 偏离仅 1.1%（未触发 2% 撤单规则）；空头结构完整（4h -2.0%、三周期空头共振、Taker 净卖 53%、跑输 BTC 4.0%），挂单价位对应 POC/阻力 0.1188 反抽区，SL 0.1212、TP 0.1148 RR≈2.2，继续等待成交。',
+  };
+  assert.equal(classifyDecisionTier(mmtPending, null), 'primary');
+  assert.equal(isFoldableIdleDecision(mmtPending, null, false), false);
   assert.equal(
-    isFoldableIdleDecision(
-      { action: 'wait', reasoning: '限价空 0.7298 继续有效待成交：三周期空头共振。' },
-      null,
-    ),
-    false,
-  );
-  assert.equal(
-    isFoldableIdleDecision(
+    classifyDecisionTier(
       { action: 'wait', reasoning: '待成交限价挂单尚未触发失效条件，继续保留挂单等待成交。' },
       null,
     ),
-    false,
+    'primary',
   );
 
-  // 4) 持仓 hold / 真实开平仓动作 / 有拦截报错结果 → 绝不折叠
+  // 4) primary（持仓 hold / 真实开平仓动作 / 有拦截报错结果）→ 任何轮次永远展开
   assert.equal(
-    isFoldableIdleDecision({ action: 'hold', reasoning: '空单浮盈 +0.15R 继续持有' }, null),
-    false,
+    classifyDecisionTier({ action: 'hold', reasoning: '空单浮盈 +0.15R 继续持有' }, null),
+    'primary',
   );
   assert.equal(
-    isFoldableIdleDecision({ action: 'open_short', reasoning: '放量破位开空' }, null),
-    false,
+    classifyDecisionTier({ action: 'open_short', reasoning: '放量破位开空' }, null),
+    'primary',
   );
-  assert.equal(
-    isFoldableIdleDecision(
-      { action: 'wait', reasoning: '本轮未满足入场综合优势条件，继续观望等待结构与量能确认。' },
-      { status: 'rejected' },
-    ),
-    false,
-  );
+  assert.equal(classifyDecisionTier(backfill, { status: 'rejected' }), 'primary');
+  assert.equal(isFoldableIdleDecision(backfill, { status: 'rejected' }, false), false);
 });

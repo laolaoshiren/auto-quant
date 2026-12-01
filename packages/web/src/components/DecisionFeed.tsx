@@ -1430,7 +1430,7 @@ export function DecisionFeed({
             所以删掉这段对 `strategy` / `ai_managed` **没有任何影响**。
           */}
 
-          {runs.map((run) => (
+          {runs.map((run, runIndex) => (
             <div key={run.record.id}>
               {/*
                 ⚠️ **每一轮单独包错误边界**（本轮实测踩到）。
@@ -1465,6 +1465,7 @@ export function DecisionFeed({
                     symbols={symbolsQuery.data ?? []}
                     mode={mode}
                     pricing={tokenPricing}
+                    isLatest={runIndex === 0}
                     onSelectSymbol={onSelectSymbol}
                   />
                 )}
