@@ -760,6 +760,84 @@ export const managedThesisStore = {
     );
   },
 
+  /**
+   * 当对账（`reconcileTradeHistory`）按交易所权威成交口径修正了一笔已平仓交易的
+   * `exit_price` / `net_pnl` 后，同步修正绑定到该 `closed_trade_id` 的历史论点归因，
+   * 避免 `trades` 已修正但 `managed_theses` 与 AI500 归因永久停留于延迟回退口径。
+   */
+  syncClosedOutcomeForTrade(
+    traderId: number,
+    tradeId: number,
+    outcome: {
+      netPnl: number;
+      exitPrice: number;
+      realizedR?: number | null;
+      /** 分批平仓整回合总数量，用于在无显式 realizedR 时按 `netPnl / (initialRisk * totalRoundQty)` 折算加权 R。 */
+      totalRoundQty?: number;
+      nowMs?: number;
+    },
+  ): boolean {
+    const db = getDb();
+    const row = db.get<ThesisRow & { realized_net_pnl: number | null; realized_r: number | null }>(
+      `SELECT * FROM managed_theses
+       WHERE trader_id = ? AND closed_trade_id = ? AND status = 'closed'
+       ORDER BY id DESC LIMIT 1`,
+      traderId,
+      tradeId,
+    );
+    if (!row) return false;
+
+    const initialRisk = Math.abs(row.entry_price - row.initial_stop_loss);
+    const favorableMove =
+      row.side === 'long'
+        ? outcome.exitPrice - row.entry_price
+        : row.entry_price - outcome.exitPrice;
+    const weightedRoundR =
+      initialRisk > 0 &&
+      outcome.totalRoundQty !== undefined &&
+      Number.isFinite(outcome.totalRoundQty) &&
+      outcome.totalRoundQty > 0
+        ? round2(outcome.netPnl / (initialRisk * outcome.totalRoundQty))
+        : null;
+    const computedR =
+      weightedRoundR !== null
+        ? weightedRoundR
+        : initialRisk > 0 && Number.isFinite(outcome.exitPrice) && outcome.exitPrice > 0
+          ? round2(favorableMove / initialRisk)
+          : 0;
+    const nextR =
+      outcome.realizedR !== undefined &&
+      outcome.realizedR !== null &&
+      Number.isFinite(outcome.realizedR)
+        ? round2(outcome.realizedR)
+        : computedR;
+    const nextNet = round2(outcome.netPnl);
+
+    const prevNet = row.realized_net_pnl ?? Number.NaN;
+    const prevR = row.realized_r ?? Number.NaN;
+    if (
+      Number.isFinite(prevNet) &&
+      Number.isFinite(prevR) &&
+      Math.abs(prevNet - nextNet) < 0.005 &&
+      Math.abs(prevR - nextR) < 0.005
+    ) {
+      return false;
+    }
+
+    db.run(
+      `UPDATE managed_theses
+       SET realized_net_pnl = ?,
+           realized_r = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      nextNet,
+      nextR,
+      new Date(outcome.nowMs ?? Date.now()).toISOString(),
+      row.id,
+    );
+    return true;
+  },
+
   /** 清理孤儿论点（仓位已不存在但论点仍标 active 的情况）。 */
   closeMissingPositions(traderId: number, openSymbols: ReadonlySet<string>, nowMs = Date.now()): number {
     const active = this.listActive(traderId);

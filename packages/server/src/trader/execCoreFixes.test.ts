@@ -29,9 +29,12 @@ import {
 import { AutoTrader, buildCppiStreakSamples, type DecisionModel } from './autoTrader.js';
 import { bookClosedPositionForTrader } from './closeBooking.js';
 import { applyBreakevenGuardForTrader } from './mechanicalGuards.js';
+import { managedThesisStore } from '../managed/thesis.js';
 import {
+  bookVanishedPositionForTrader,
   detectCloseReasonForPosition,
   ensureStopsOnOpenPositionsForTrader,
+  lastFillForSymbol,
   reconcilePositionsForTrader,
 } from './positionReconcile.js';
 import { reconcileTradeHistoryForTrader } from './tradeHistoryReconcile.js';
@@ -1422,4 +1425,242 @@ test('★★★ Switch B：ai_managed GTX 限价回退/拒追 + 被动 Maker LIM
     getUserTrades: async () => [],
   });
   assert.equal(reason, 'take_profit', '常规 Maker LIMIT reduceOnly 止盈成交后 detectCloseReason 必须识别为 take_profit');
+});
+
+test('★★★ 2026-12-02 实盘 OPUSDT 回归：userTrades 延迟时 lastFillForSymbol 绝不把开仓腿当平仓价，bookVanishedPosition 从已触发保护单回读权威成交价', async () => {
+  const openedAt = '2026-12-01T19:12:29.917Z';
+  const openedMs = Date.parse(openedAt);
+  const entryFill: BinanceUserTrade = {
+    symbol: 'OPUSDT',
+    id: '1',
+    orderId: '21106684093',
+    side: 'BUY',
+    positionSide: 'BOTH',
+    price: '0.0738',
+    qty: '948.5',
+    quoteQty: '69.9993',
+    realizedPnl: '0',
+    marginAsset: 'USDT',
+    commission: '0.01399986',
+    commissionAsset: 'USDT',
+    time: openedMs,
+    maker: true,
+    buyer: true,
+  };
+  const oldSellFromPrevRound: BinanceUserTrade = {
+    ...entryFill,
+    id: '0',
+    orderId: '21100000001',
+    side: 'SELL',
+    buyer: false,
+    price: '0.0810',
+    time: openedMs - 600_000,
+  };
+
+  // 1) /userTrades 尚未落盘平仓腿（只有上一回合旧卖单 + 本回合开仓买单）：必须返回 0 而不是 0.0738 / 0.0810
+  const lagged = await lastFillForSymbol({
+    symbol: 'OPUSDT',
+    position: { side: 'long', entryOrderId: '21106684093', openedAt },
+    getUserTrades: async () => [oldSellFromPrevRound, entryFill],
+    settlementFeeOf: (fills) => fills.reduce((s, f) => s + Number(f.commission), 0),
+  });
+  assert.equal(lagged.price, 0, 'userTrades 延迟未含平仓腿时 price 必须为 0，绝不返回开仓价 0.0738');
+  assert.equal(lagged.fee, 0, '绝不把开仓手续费 0.014 误报为平仓手续费');
+  assert.equal(lagged.orderId, null);
+
+  // 2) 同单多笔分片平仓成交到位后，按成交量加权均价并累加佣金
+  const exitFillA: BinanceUserTrade = {
+    ...entryFill,
+    id: '2',
+    orderId: '21107389372',
+    side: 'SELL',
+    buyer: false,
+    price: '0.0723',
+    qty: '448.5',
+    commission: '0.0162',
+    time: openedMs + 12_281_000,
+  };
+  const exitFillB: BinanceUserTrade = {
+    ...entryFill,
+    id: '3',
+    orderId: '21107389372',
+    side: 'SELL',
+    buyer: false,
+    price: '0.0722',
+    qty: '500',
+    commission: '0.0181',
+    time: openedMs + 12_281_005,
+  };
+  const settled = await lastFillForSymbol({
+    symbol: 'OPUSDT',
+    position: { side: 'long', entryOrderId: '21106684093', openedAt },
+    getUserTrades: async () => [oldSellFromPrevRound, entryFill, exitFillA, exitFillB],
+    settlementFeeOf: (fills) => fills.reduce((s, f) => s + Number(f.commission), 0),
+  });
+  const expectedAvg = (0.0723 * 448.5 + 0.0722 * 500) / 948.5;
+  assert.ok(Math.abs(settled.price - expectedAvg) < 1e-9, `应按量加权汇总均价，实得 ${settled.price}`);
+  assert.ok(Math.abs(settled.fee - 0.0343) < 1e-9, `应累加同单分片佣金，实得 ${settled.fee}`);
+  assert.equal(settled.orderId, '21107389372');
+
+  // 3) bookVanishedPositionForTrader：当 userTrades 延迟返回 0 时，从已触发 Algo STOP_MARKET 读取 actualPrice 0.07225
+  const localPos = {
+    id: 1290,
+    trader_id: traderId,
+    symbol: 'OPUSDT',
+    side: 'long',
+    quantity: 948.5,
+    entry_price: 0.0738,
+    leverage: 10,
+    liquidation_price: null,
+    margin_used: 7,
+    peak_pnl_percent: 0.8,
+    stop_loss: 0.0722,
+    take_profit: 0.0768,
+    stop_order_id: '4000002231873784',
+    tp_order_id: '21106717742',
+    open_reasoning: '',
+    opened_at: openedAt,
+    status: 'open',
+    realized_partial_pnl: 0,
+    booked_partial_qty: 0,
+    entry_order_id: '21106684093',
+    wait_minutes: null,
+    intel_keys: '[]',
+    booked_partial_entry_fee: 0,
+  } as ReturnType<typeof positionStore.open>[number];
+
+  let bookedStop: { reason: string; exitPrice: number; fee: number; exitOrderId?: string | null } | null = null;
+  await bookVanishedPositionForTrader({
+    local: localPos,
+    lastFillFor: async (symbol, pos) =>
+      lastFillForSymbol({
+        symbol,
+        ...(pos ? { position: pos } : {}),
+        getUserTrades: async () => [entryFill],
+        settlementFeeOf: (fills) => fills.reduce((s, f) => s + Number(f.commission), 0),
+      }),
+    getMarkPrice: async () => 0.0719,
+    getAlgoOrder: async (algoId) => {
+      if (algoId === '4000002231873784') {
+        return {
+          algoId: '4000002231873784',
+          clientAlgoId: 'stop_loss-op',
+          algoType: 'CONDITIONAL',
+          orderType: 'STOP_MARKET',
+          symbol: 'OPUSDT',
+          side: 'SELL',
+          positionSide: 'BOTH',
+          timeInForce: 'GTC',
+          quantity: '948.5',
+          algoStatus: 'FINISHED',
+          triggerPrice: '0.0722',
+          price: '0',
+          closePosition: true,
+          reduceOnly: true,
+          workingType: 'MARK_PRICE',
+          priceProtect: false,
+          actualOrderId: '21107389372',
+          actualPrice: '0.07225000',
+          actualQty: '948.5',
+          createTime: openedMs,
+          updateTime: openedMs + 12_281_000,
+          triggerTime: openedMs + 12_281_000,
+        };
+      }
+      return 'not-found';
+    },
+    detectCloseReason: async () => 'external',
+    bookClosedPosition: async (_row, reason, exitPrice, fee, _closedAt, exitOrderId) => {
+      bookedStop = { reason, exitPrice, fee, exitOrderId };
+    },
+  });
+  assert.ok(bookedStop !== null);
+  assert.equal((bookedStop as { reason: string }).reason, 'stop_loss');
+  assert.equal((bookedStop as { exitPrice: number }).exitPrice, 0.07225, '必须采用交易所止损单真实成交价 actualPrice');
+  assert.equal((bookedStop as { fee: number }).fee, 0);
+  assert.equal((bookedStop as { exitOrderId?: string | null }).exitOrderId, '21107389372');
+
+  // 4) Switch B 常规 Maker LIMIT 止盈单成交且 userTrades 延迟时，从 getOrder 回读 avgPrice
+  let bookedTp: { reason: string; exitPrice: number; exitOrderId?: string | null } | null = null;
+  await bookVanishedPositionForTrader({
+    local: localPos,
+    lastFillFor: async () => ({ price: 0, fee: 0, orderId: null }),
+    getMarkPrice: async () => 0.0765,
+    getAlgoOrder: async () => 'not-found',
+    getOrder: async (_sym, id) =>
+      id === '21106717742'
+        ? { orderId: '21106717742', status: 'FILLED', avgPrice: '0.0768000', price: '0.0768000' }
+        : null,
+    detectCloseReason: async () => 'external',
+    bookClosedPosition: async (_row, reason, exitPrice, _fee, _closedAt, exitOrderId) => {
+      bookedTp = { reason, exitPrice, exitOrderId };
+    },
+  });
+  assert.ok(bookedTp !== null);
+  assert.equal((bookedTp as { reason: string }).reason, 'take_profit');
+  assert.equal((bookedTp as { exitPrice: number }).exitPrice, 0.0768);
+  assert.equal((bookedTp as { exitOrderId?: string | null }).exitOrderId, '21106717742');
+});
+
+test('★★★ 2026-12-02 回归：对账修正已平仓成交后必须同步刷新 managed_theses 归因净盈亏与 realized_r', () => {
+  const openedAt = '2026-12-01T19:12:29.917Z';
+  const trade = tradeStore.insert({
+    traderId,
+    symbol: 'OPUSDT',
+    side: 'long',
+    quantity: 948.5,
+    entryPrice: 0.0738,
+    exitPrice: 0.0738,
+    leverage: 10,
+    grossPnl: 0,
+    entryFee: 0.014,
+    exitFee: 0,
+    fundingFee: 0,
+    closeReason: 'stop_loss',
+    openedAt,
+    closedAt: '2026-12-01T22:37:16.533Z',
+    source: 'bot',
+    entryOrderId: '21106684093',
+    exitOrderId: null,
+    idempotent: false,
+  });
+
+  managedThesisStore.upsertActive({
+    traderId,
+    symbol: 'OPUSDT',
+    side: 'long',
+    entryPrice: 0.0738,
+    initialStopLoss: 0.0722,
+    entryBasis: '回踩多单测试',
+    entryRadarScore: 78,
+    entryTier: 'strong',
+  });
+  managedThesisStore.markClosedWithOutcome(traderId, 'OPUSDT', {
+    tradeId: trade.id,
+    netPnl: -0.014,
+    exitPrice: 0.0738,
+    closeReason: 'stop_loss',
+  });
+
+  const synced = managedThesisStore.syncClosedOutcomeForTrade(traderId, trade.id, {
+    netPnl: -1.5184,
+    exitPrice: 0.07225,
+  });
+  assert.equal(synced, true, '当对账修正净盈亏与出场价后应返回 true 并写回论点');
+
+  const row = getDb().get<{ realized_net_pnl: number; realized_r: number }>(
+    'SELECT realized_net_pnl, realized_r FROM managed_theses WHERE trader_id = ? AND closed_trade_id = ?',
+    traderId,
+    trade.id,
+  );
+  assert.ok(row !== undefined);
+  assert.equal(row.realized_net_pnl, -1.52);
+  assert.equal(row.realized_r, -0.97);
+
+  // 幂等校验：数值未变时返回 false 不重复写库
+  const noop = managedThesisStore.syncClosedOutcomeForTrade(traderId, trade.id, {
+    netPnl: -1.5184,
+    exitPrice: 0.07225,
+  });
+  assert.equal(noop, false);
 });

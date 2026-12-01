@@ -7443,12 +7443,21 @@ export class AutoTrader {
   private async bookVanishedPosition(local: PositionRow): Promise<void> {
     await bookVanishedPositionForTrader({
       local,
-      lastFillFor: (symbol) => this.lastFillFor(symbol),
+      lastFillFor: (symbol, position) => this.lastFillFor(symbol, position),
       getMarkPrice: (symbol) => this.deps.broker.getMarkPrice(symbol),
+      getAlgoOrder: (id) => this.deps.broker.getAlgoOrder(id),
+      getOrder: (sym, id) => this.deps.broker.getOrder(sym, id),
       detectCloseReason: (symbol, stopOrderId, tpOrderId, exitPrice, entryPrice, stopLoss, takeProfit) =>
         this.detectCloseReason(symbol, stopOrderId, tpOrderId, exitPrice, entryPrice, stopLoss, takeProfit),
-      bookClosedPosition: async (row, reason, exitPrice, fee) => {
-        await this.bookClosedPosition(row, reason, exitPrice, fee);
+      bookClosedPosition: async (row, reason, exitPrice, fee, closedAt, exitOrderId) => {
+        await this.bookClosedPosition(
+          row,
+          reason,
+          exitPrice,
+          fee,
+          closedAt,
+          exitOrderId ? { exitOrderId } : undefined,
+        );
       },
     });
     if (!this.isDryRun) {
@@ -7543,9 +7552,13 @@ export class AutoTrader {
     return inferReasonFromPrice(exitPrice, stopLoss, takeProfit);
   }
 
-  private async lastFillFor(symbol: string): Promise<{ price: number; fee: number }> {
+  private async lastFillFor(
+    symbol: string,
+    position?: { side: 'long' | 'short'; entryOrderId?: string | null; openedAt?: string | null },
+  ): Promise<{ price: number; fee: number; orderId?: string | null }> {
     return lastFillForSymbol({
       symbol,
+      ...(position ? { position } : {}),
       getUserTrades: (sym, limit) => this.deps.broker.getUserTrades(sym, limit),
       settlementFeeOf: (fills, sym) => this.settlementFeeOf(fills, sym),
     });
@@ -11463,7 +11476,16 @@ export class AutoTrader {
             await this.bookVanishedPosition(local);
             await this.settleStaleOrders(symbol, { ignoreGraceWindow: true }).catch(() => undefined);
           }
-          const fill = await this.lastFillFor(symbol).catch(() => ({ price: 0, fee: 0 }));
+          const fill = await this.lastFillFor(
+            symbol,
+            local
+              ? {
+                  side: local.side === 'short' ? 'short' : 'long',
+                  entryOrderId: local.entry_order_id,
+                  openedAt: local.opened_at,
+                }
+              : { side: side === 'SELL' ? 'long' : 'short' },
+          ).catch(() => ({ price: 0, fee: 0 }));
           this.emit('info', `${symbol} 平仓前核查交易所已空仓，已干净结清本地账本。`);
           return {
             avgPrice: fill.price > 0 ? fill.price : (local?.entry_price ?? 0),
@@ -11510,7 +11532,20 @@ export class AutoTrader {
               const avgPrice =
                 totalFilled > 0 && weightedNotional > 0
                   ? weightedNotional / totalFilled
-                  : lastAvgPrice || (await this.lastFillFor(symbol).catch(() => ({ price: 0, fee: 0 }))).price || (local?.entry_price ?? 0);
+                  : lastAvgPrice ||
+                    (
+                      await this.lastFillFor(
+                        symbol,
+                        local
+                          ? {
+                              side: local.side === 'short' ? 'short' : 'long',
+                              entryOrderId: local.entry_order_id,
+                              openedAt: local.opened_at,
+                            }
+                          : { side: side === 'SELL' ? 'long' : 'short' },
+                      ).catch(() => ({ price: 0, fee: 0 }))
+                    ).price ||
+                    (local?.entry_price ?? 0);
               this.emit('info', `${symbol} 平仓遇 -2022 后确认交易所已空仓，已干净结清本地账本。`);
               return {
                 avgPrice,
@@ -11645,7 +11680,16 @@ export class AutoTrader {
             await this.bookVanishedPosition(local);
             await this.settleStaleOrders(symbol, { ignoreGraceWindow: true }).catch(() => undefined);
           }
-          const fill = await this.lastFillFor(symbol).catch(() => ({ price: 0, fee: 0 }));
+          const fill = await this.lastFillFor(
+            symbol,
+            local
+              ? {
+                  side: local.side === 'short' ? 'short' : 'long',
+                  entryOrderId: local.entry_order_id,
+                  openedAt: local.opened_at,
+                }
+              : { side: side === 'SELL' ? 'long' : 'short' },
+          ).catch(() => ({ price: 0, fee: 0 }));
           this.emit('info', `${symbol} 平仓遇 -2022 后确认交易所已空仓，已干净结清本地账本。`);
           return {
             avgPrice: fill.price > 0 ? fill.price : (local?.entry_price ?? 0),

@@ -566,12 +566,113 @@ export async function ensureStopsOnOpenPositionsForTrader(input: {
 }
 
 /**
+ * 消失持仓的平仓成交过滤上下文：
+ * 币安 `/fapi/v1/userTrades` 存在数秒最终一致性延迟，仓位刚被交易所止损/止盈单打掉时，
+ * `fills` 尾部可能还是这笔仓位自己的【开仓成交】。传入持仓方向、开仓单号与开仓时刻后，
+ * `lastFillForSymbol` 绝不会把开仓腿误当平仓价返回（2026-12-02 #21 OPUSDT #1001 实盘事故）。
+ */
+export interface LastFillPositionContext {
+  side: 'long' | 'short';
+  entryOrderId?: string | null;
+  openedAt?: string | null;
+}
+
+export interface LastFillResult {
+  price: number;
+  fee: number;
+  orderId?: string | null;
+}
+
+/**
+ * 当 `/fapi/v1/userTrades` 尚未落盘时，直接从已触发的交易所保护单回读权威成交价与单号：
+ * - 条件单（STOP_MARKET / TAKE_PROFIT_MARKET）：`actualPrice` / `actualOrderId` / `triggerTime`
+ * - Switch B 常规 Maker LIMIT 止盈单：`avgPrice` / `price` / `orderId`
+ */
+async function recoverFromFiredProtection(input: {
+  symbol: string;
+  stopOrderId: string | null;
+  tpOrderId: string | null;
+  getAlgoOrder?: (algoId: string) => Promise<BinanceAlgoOrderResponse | null | 'not-found'>;
+  getOrder?: (
+    symbol: string,
+    orderId: string,
+  ) => Promise<{
+    orderId?: string | number;
+    status?: string;
+    avgPrice?: string | number;
+    price?: string | number;
+    updateTime?: number;
+  } | null>;
+}): Promise<{
+  reason: CloseReason | null;
+  exitPrice: number;
+  exitOrderId: string | null;
+  closedAt?: string;
+}> {
+  const { symbol, stopOrderId, tpOrderId, getAlgoOrder, getOrder } = input;
+  if (!getAlgoOrder && !getOrder) {
+    return { reason: null, exitPrice: 0, exitOrderId: null };
+  }
+  const fired = (status: string | undefined): boolean =>
+    status === 'FINISHED' || status === 'TRIGGERED' || status === 'FILLED';
+  const [stopOrder, tpOrder] = await Promise.all([
+    stopOrderId && getAlgoOrder ? getAlgoOrder(stopOrderId).catch(() => null) : Promise.resolve(null),
+    tpOrderId && getAlgoOrder ? getAlgoOrder(tpOrderId).catch(() => null) : Promise.resolve(null),
+  ]);
+  if (stopOrder && stopOrder !== 'not-found' && fired(stopOrder.algoStatus)) {
+    const actualPrice = Number(stopOrder.actualPrice) || 0;
+    const triggerMs = Number(stopOrder.triggerTime) || Number(stopOrder.updateTime) || 0;
+    return {
+      reason: 'stop_loss',
+      exitPrice: actualPrice > 0 ? actualPrice : 0,
+      exitOrderId: stopOrder.actualOrderId ? String(stopOrder.actualOrderId) : null,
+      ...(triggerMs > 0 ? { closedAt: new Date(triggerMs).toISOString() } : {}),
+    };
+  }
+  if (tpOrder && tpOrder !== 'not-found' && fired(tpOrder.algoStatus)) {
+    const actualPrice = Number(tpOrder.actualPrice) || 0;
+    const triggerMs = Number(tpOrder.triggerTime) || Number(tpOrder.updateTime) || 0;
+    return {
+      reason: 'take_profit',
+      exitPrice: actualPrice > 0 ? actualPrice : 0,
+      exitOrderId: tpOrder.actualOrderId ? String(tpOrder.actualOrderId) : null,
+      ...(triggerMs > 0 ? { closedAt: new Date(triggerMs).toISOString() } : {}),
+    };
+  }
+  if ((tpOrder === null || tpOrder === 'not-found') && tpOrderId && getOrder) {
+    const regTp = await getOrder(symbol, tpOrderId).catch(() => null);
+    if (regTp && fired(regTp.status)) {
+      const avg = Number(regTp.avgPrice) || Number(regTp.price) || 0;
+      const updateMs = Number(regTp.updateTime) || 0;
+      return {
+        reason: 'take_profit',
+        exitPrice: avg > 0 ? avg : 0,
+        exitOrderId: regTp.orderId !== undefined ? String(regTp.orderId) : tpOrderId,
+        ...(updateMs > 0 ? { closedAt: new Date(updateMs).toISOString() } : {}),
+      };
+    }
+  }
+  return { reason: null, exitPrice: 0, exitOrderId: null };
+}
+
+/**
  * Book a local position the exchange no longer holds, and close the row.
  */
 export async function bookVanishedPositionForTrader(input: {
   local: PositionRow;
-  lastFillFor: (symbol: string) => Promise<{ price: number; fee: number }>;
+  lastFillFor: (symbol: string, position?: LastFillPositionContext) => Promise<LastFillResult>;
   getMarkPrice: (symbol: string) => Promise<number>;
+  getAlgoOrder?: (algoId: string) => Promise<BinanceAlgoOrderResponse | null | 'not-found'>;
+  getOrder?: (
+    symbol: string,
+    orderId: string,
+  ) => Promise<{
+    orderId?: string | number;
+    status?: string;
+    avgPrice?: string | number;
+    price?: string | number;
+    updateTime?: number;
+  } | null>;
   detectCloseReason: (
     symbol: string,
     stopOrderId: string | null,
@@ -586,23 +687,53 @@ export async function bookVanishedPositionForTrader(input: {
     reason: CloseReason,
     exitPrice: number,
     fee: number,
+    closedAt?: string,
+    exitOrderId?: string | null,
   ) => Promise<unknown>;
 }): Promise<void> {
   const { local } = input;
-  const fill = await input.lastFillFor(local.symbol);
-  const exitPrice =
-    fill.price > 0 ? fill.price : await input.getMarkPrice(local.symbol).catch(() => 0);
+  const fill = await input.lastFillFor(local.symbol, {
+    side: local.side === 'short' ? 'short' : 'long',
+    entryOrderId: local.entry_order_id,
+    openedAt: local.opened_at,
+  });
 
-  const reason = await input.detectCloseReason(
-    local.symbol,
-    local.stop_order_id,
-    local.tp_order_id,
-    exitPrice,
-    local.entry_price,
-    local.stop_loss,
-    local.take_profit,
-  );
-  await input.bookClosedPosition(local, reason, exitPrice, fill.fee);
+  /*
+   * 优先级：① 严格过滤后的平仓成交（方向反向、非开仓单、时间晚于开仓）；
+   * ② 若 `/userTrades` 延迟尚未可见，立刻从已触发的交易所止损/止盈单读取 `actualPrice`/`avgPrice`；
+   * ③ 再兜底实时标记价（绝不把开仓价当成平仓价写账并污染复盘记忆）。
+   */
+  const prot =
+    fill.price > 0
+      ? { reason: null as CloseReason | null, exitPrice: 0, exitOrderId: null as string | null, closedAt: undefined }
+      : await recoverFromFiredProtection({
+          symbol: local.symbol,
+          stopOrderId: local.stop_order_id,
+          tpOrderId: local.tp_order_id,
+          ...(input.getAlgoOrder ? { getAlgoOrder: input.getAlgoOrder } : {}),
+          ...(input.getOrder ? { getOrder: input.getOrder } : {}),
+        });
+
+  const exitPrice =
+    fill.price > 0
+      ? fill.price
+      : prot.exitPrice > 0
+        ? prot.exitPrice
+        : await input.getMarkPrice(local.symbol).catch(() => 0);
+
+  const reason =
+    prot.reason ??
+    (await input.detectCloseReason(
+      local.symbol,
+      local.stop_order_id,
+      local.tp_order_id,
+      exitPrice,
+      local.entry_price,
+      local.stop_loss,
+      local.take_profit,
+    ));
+  const exitOrderId = fill.orderId ?? prot.exitOrderId ?? null;
+  await input.bookClosedPosition(local, reason, exitPrice, fill.fee, prot.closedAt, exitOrderId);
 }
 
 /**
@@ -696,24 +827,78 @@ export function reasonFromPrice(
 /**
  * The most recent fill for a symbol, used to recover the true exit price and
  * commission.
+ *
+ * 当提供 `position` 上下文时，严格过滤只取属于平仓腿的成交（方向必须与持仓相反、
+ * `orderId !== entryOrderId`、成交时刻不早于开仓前 5s 容差），并对同一平仓单的多笔分片
+ * 按成交量加权汇总均价与佣金；若因交易所 `/userTrades` 最终一致性延迟而尚无合格平仓成交，
+ * 宁可返回 `{ price: 0, fee: 0, orderId: null }` 让上游回查保护单/标记价，也绝不误把开仓腿当成平仓价。
  */
 export async function lastFillForSymbol(input: {
   symbol: string;
+  position?: LastFillPositionContext;
   getUserTrades: (symbol: string, limit: number) => Promise<BinanceUserTrade[]>;
   settlementFeeOf: (fills: readonly BinanceUserTrade[], symbol: string) => number;
-}): Promise<{ price: number; fee: number }> {
+}): Promise<LastFillResult> {
   try {
     const fills = await input.getUserTrades(input.symbol, 20);
-    const latest = fills[fills.length - 1];
-    if (latest) {
-      return {
-        price: Number(latest.price) || 0,
-        /* 单笔成交同样要按结算资产口径：BNB 抵扣的 `commission` 不是 USDT。 */
-        fee: input.settlementFeeOf([latest], input.symbol),
-      };
+    if (fills.length === 0) return { price: 0, fee: 0, orderId: null };
+
+    if (!input.position) {
+      const latest = fills[fills.length - 1];
+      if (latest) {
+        return {
+          price: Number(latest.price) || 0,
+          /* 单笔成交同样要按结算资产口径：BNB 抵扣的 `commission` 不是 USDT。 */
+          fee: input.settlementFeeOf([latest], input.symbol),
+          orderId: latest.orderId !== undefined ? String(latest.orderId) : null,
+        };
+      }
+      return { price: 0, fee: 0, orderId: null };
     }
+
+    const expectedExitSide = input.position.side === 'long' ? 'SELL' : 'BUY';
+    const entryOrderId = input.position.entryOrderId ? String(input.position.entryOrderId) : null;
+    const openedAtMs = input.position.openedAt ? Date.parse(input.position.openedAt) : Number.NaN;
+
+    const closingFills = fills.filter((f) => {
+      const side = typeof f.side === 'string' ? f.side.toUpperCase() : '';
+      if (side && side !== expectedExitSide) return false;
+      if (entryOrderId && String(f.orderId) === entryOrderId) return false;
+      const fillTime = Number(f.time);
+      if (Number.isFinite(openedAtMs) && Number.isFinite(fillTime) && fillTime > 0) {
+        if (fillTime < openedAtMs - 5_000) return false;
+      }
+      return true;
+    });
+
+    const latest = closingFills[closingFills.length - 1];
+    if (!latest) return { price: 0, fee: 0, orderId: null };
+
+    const latestOrderId = latest.orderId !== undefined ? String(latest.orderId) : null;
+    const group =
+      latestOrderId !== null
+        ? closingFills.filter((f) => String(f.orderId) === latestOrderId)
+        : [latest];
+
+    let totalQty = 0;
+    let totalNotional = 0;
+    for (const f of group) {
+      const px = Number(f.price) || 0;
+      const qty = Math.abs(Number(f.qty) || 0);
+      if (px > 0 && qty > 0) {
+        totalQty += qty;
+        totalNotional += px * qty;
+      }
+    }
+    const weightedPrice = totalQty > 0 ? totalNotional / totalQty : Number(latest.price) || 0;
+    return {
+      price: weightedPrice,
+      /* 同单多笔分片统一按结算资产口径累加佣金：BNB 抵扣的 `commission` 不是 USDT。 */
+      fee: input.settlementFeeOf(group, input.symbol),
+      orderId: latestOrderId,
+    };
   } catch {
-    /* caller falls back to the mark price */
+    /* caller falls back to protection order or mark price */
   }
-  return { price: 0, fee: 0 };
+  return { price: 0, fee: 0, orderId: null };
 }

@@ -21,6 +21,8 @@ import {
 } from '../binance/income.js';
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
+import { managedThesisStore } from '../managed/thesis.js';
+import { managedAttributionStore } from '../radar/attribution.js';
 import {
   equity as equityStore,
   orderIdIn,
@@ -279,6 +281,7 @@ export async function reconcileTradeHistoryForTrader(
 
   let recovered = 0;
   let corrected = 0;
+  const correctedTradeIds = new Set<number>();
   /**
    * 本轮**尝试**修正的笔数，与其中**被判"边界存疑、保留本地"**的笔数。
    *
@@ -672,6 +675,7 @@ export async function reconcileTradeHistoryForTrader(
             if (figureWrite.applied) {
               correctedAttempted += 1;
               corrected += 1;
+              correctedTradeIds.add(finalRow.id);
             } else if (figureWrite.keptLocalQuantity > 0) {
               correctedAttempted += 1;
               keptForBoundary += 1;
@@ -792,6 +796,7 @@ export async function reconcileTradeHistoryForTrader(
         if (figureWrite.applied) {
           correctedAttempted += 1;
           corrected += 1;
+          correctedTradeIds.add(existingId);
         } else if (figureWrite.keptLocalQuantity > 0) {
           correctedAttempted += 1;
           keptForBoundary += 1;
@@ -964,6 +969,7 @@ export async function reconcileTradeHistoryForTrader(
         if (figureWrite.applied) {
           correctedAttempted += 1;
           corrected += 1;
+          correctedTradeIds.add(booked.id);
         } else if (figureWrite.keptLocalQuantity > 0) {
           correctedAttempted += 1;
           keptForBoundary += 1;
@@ -988,6 +994,43 @@ export async function reconcileTradeHistoryForTrader(
           `${trip.quantity} @ ${trip.entryPrice} → ${trip.exitPrice}，净 ${net >= 0 ? '+' : ''}${net.toFixed(4)} USDT。` +
           '（平仓发生在机器人未运行时，已从交易所成交记录恢复）',
       );
+    }
+  }
+
+  /*
+   * 若本轮对账按交易所权威口径修正了某笔已平仓成交（`applyExchangeFigures.applied`），
+   * 同步回填该成交绑定的 `managed_theses` 归因与 AI500 因子统计，杜绝 `trades` 已修正但论点/归因残留旧值。
+   */
+  if (ctx.trader.mode === 'ai_managed' && correctedTradeIds.size > 0) {
+    try {
+      const recentTrades = tradeStore.list(traderId, 200);
+      let anyThesisUpdated = false;
+      for (const correctedId of correctedTradeIds) {
+        const t = recentTrades.find((row) => row.id === correctedId);
+        if (!t) continue;
+        const roundTrades = recentTrades.filter(
+          (row) => row.symbol === t.symbol && row.openedAt === t.openedAt,
+        );
+        const roundNetPnl =
+          roundTrades.length > 0
+            ? roundTrades.reduce((sum, row) => sum + row.netPnl, 0)
+            : t.netPnl;
+        const totalRoundQty =
+          roundTrades.length > 1
+            ? roundTrades.reduce((sum, row) => sum + row.quantity, 0)
+            : undefined;
+        const changed = managedThesisStore.syncClosedOutcomeForTrade(traderId, correctedId, {
+          netPnl: roundNetPnl,
+          exitPrice: t.exitPrice,
+          ...(totalRoundQty !== undefined && totalRoundQty > 0 ? { totalRoundQty } : {}),
+        });
+        if (changed) anyThesisUpdated = true;
+      }
+      if (anyThesisUpdated) {
+        managedAttributionStore.recompute(traderId);
+      }
+    } catch {
+      /* 归因同步失败不阻断对账主流程 */
     }
   }
 
