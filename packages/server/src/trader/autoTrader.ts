@@ -4964,6 +4964,7 @@ export class AutoTrader {
     let stablePrompt: string;
     let volatilePrompt: string;
     let userPrompt: string;
+    let managedRenderedDossierSymbols: string[] = [];
 
     if (this.deps.trader.mode === 'ai_managed' && managedRadar) {
       const thesesBySymbol = new Map(
@@ -5013,6 +5014,7 @@ export class AutoTrader {
       stablePrompt = managedBundle.stablePrompt;
       volatilePrompt = managedBundle.volatilePrompt;
       userPrompt = managedBundle.userPrompt;
+      managedRenderedDossierSymbols = managedBundle.renderedDossierSymbols;
       this.emit(
         'info',
         `[智能托管2.0] 精简 Prompt 就绪：${managedBundle.stats.userChars} 字符（展开 ${managedBundle.stats.expandedSymbols} 标的，K 线 4h:${managedBundle.stats.barsPerTf['4h']}/15m:${managedBundle.stats.barsPerTf['15m']}/1m:${managedBundle.stats.barsPerTf['1m']}）`,
@@ -5133,10 +5135,10 @@ export class AutoTrader {
         baseMessages,
         openPositions: promptPositions.map((p) => p.position),
         pendingSymbols: pendingSymbolsForEngine,
-        candidateSymbols: managedRadar.dossiers
-          .filter((d) => !heldSetForEngine.has(d.symbol))
-          .map((d) => d.symbol),
-        expandedSymbols: managedRadar.dossiers.map((d) => d.symbol),
+        candidateSymbols: managedRenderedDossierSymbols.filter(
+          (sym) => !heldSetForEngine.has(sym),
+        ),
+        expandedSymbols: managedRenderedDossierSymbols,
         getKlines: async (symbol, timeframe, count) => {
           const rows = (await this.deps.marketData.getKlines(symbol, timeframe, count)) as Kline[];
           if (rows.length > 0) {

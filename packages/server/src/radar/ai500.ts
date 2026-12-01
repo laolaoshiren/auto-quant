@@ -1682,11 +1682,18 @@ export function scoreAi500Symbol(
   const score = Math.round(clamp(rawTotal, 0, 100));
   const tier: RadarTier =
     score >= strongThreshold ? 'strong' : score >= watchThreshold ? 'watch' : 'skip';
-  // compression 降级为观察/蓄势预警原型，绝不单独触发 qualified；
-  // 开关 D 默认硬拦截逆明确 BTC 4h 趋势新开仓：counterMacro === true 时，
-  // 包括 squeeze 在内所有原型及高分均不置 qualified=true（仍保留 archetype/tags 供观察展示）
+  const isSqueezeArchetype = archetype === 'squeeze';
+  const archetypeWarningRe = isSqueezeArchetype
+    ? /放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/
+    : /OI背离|放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/;
+  const minArchetypeTotalScore = isSqueezeArchetype
+    ? Math.max(60, watchThreshold - 5)
+    : watchThreshold;
+  const hasArchetypeDisqualifyingWarning = tags.some((t) => archetypeWarningRe.test(t));
   const archetypeQualifies =
     !isCounterMacro &&
+    score >= minArchetypeTotalScore &&
+    !hasArchetypeDisqualifyingWarning &&
     archetype !== 'none' &&
     archetype !== 'compression' &&
     archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
@@ -1803,8 +1810,20 @@ export function rankAi500Candidates(
     const archetype = c.archetype ?? 'none';
     const archetypeScore = c.archetypeScore ?? 0;
     const isCounterMacro = c.counterMacro === true;
+    const isSqueezeArchetype = archetype === 'squeeze';
+    const archetypeWarningRe = isSqueezeArchetype
+      ? /放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/
+      : /OI背离|放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/;
+    const minArchetypeTotalScore = isSqueezeArchetype
+      ? Math.max(60, watchThreshold - 5)
+      : watchThreshold;
+    const hasArchetypeDisqualifyingWarning = (c.tags ?? []).some((t) =>
+      archetypeWarningRe.test(t),
+    );
     const archetypeQualifies =
       !isCounterMacro &&
+      c.score >= minArchetypeTotalScore &&
+      !hasArchetypeDisqualifyingWarning &&
       archetype !== 'none' &&
       archetype !== 'compression' &&
       archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
@@ -1851,7 +1870,7 @@ export function selectMultiArchetypeCandidates(
   const topN = Math.max(1, options.topN ?? AI500_DEFAULTS.topN);
   const coreMajorSet = options.coreMajorSet ?? CORE_MAJOR_SYMBOL_SET;
   const guaranteedCoreMajors = Math.max(0, Math.min(topN, options.guaranteedCoreMajors ?? 2));
-  const minArchetypeScore = options.minArchetypeScore ?? 68;
+  const minArchetypeScore = options.minArchetypeScore ?? AI500_ARCHETYPE_QUALIFY_THRESHOLD;
   const watchThreshold = options.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
   const excludeSymbols = options.excludeSymbols;
   const maxWallBlocked =
@@ -1900,17 +1919,24 @@ export function selectMultiArchetypeCandidates(
     }
   }
 
-  // 2) 非主流三条可交易原型多样性配额（仅 ignition / pullback / squeeze 优先占位）
+  // 2) 非主流三条可交易原型多样性配额（仅 ignition / pullback / squeeze 且综合分 >= watchThreshold、无致命警示优先占位）
   const nonMajorClean = cleanPool.filter(
     (c) => !pickedSymbols.has(c.symbol) && !coreMajorSet.has(c.symbol),
   );
   for (const arch of ACTIONABLE_ARCHETYPES) {
     if (totalPicked() >= topN) break;
+    const archWarningRe =
+      arch === 'squeeze'
+        ? /放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/
+        : /OI背离|放量反砸|高波动警示|日内透支警示|追单风险|主动买卖背离/;
+    const archMinScore = arch === 'squeeze' ? Math.max(60, watchThreshold - 5) : watchThreshold;
     const bestForArch = nonMajorClean
       .filter(
         (c) =>
           !pickedSymbols.has(c.symbol) &&
           c.counterMacro !== true &&
+          c.score >= archMinScore &&
+          !(c.tags ?? []).some((t) => archWarningRe.test(t)) &&
           c.archetype === arch &&
           (c.archetypeScore ?? 0) >= minArchetypeScore,
       )

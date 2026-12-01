@@ -22,6 +22,12 @@ import type { ManagedNote } from './notes.js';
 /** 默认区间触达容差（百分比点数：0.25 表示 0.25% = 0.0025）。 */
 export const DEFAULT_NOTE_ZONE_TOLERANCE_PCT = 0.25;
 
+/** 突破/跌破触发允许的新鲜追近带宽（百分比点数：2.0 表示现价超过突破位 >2% 视为过期已走远，不再反复唤醒）。 */
+export const DEFAULT_NOTE_BREAK_PROXIMITY_PCT = 2.0;
+
+/** 仅靠 15m 影线扫入区间时，现价距区间边缘的最大允许偏离（百分比点数：1.2%）。 */
+const NOTE_ZONE_WICK_MAX_DRIFT_PCT = 1.2;
+
 /** 传入 referencePrice 时允许的最大价格偏离比例（> 35% 视为数量级误匹配直接丢弃）。 */
 export const NOTE_TRIGGER_MAX_REFERENCE_DEVIATION_RATIO = 0.35;
 
@@ -73,6 +79,13 @@ export interface EvaluateNotePriceTriggersInput {
 
 const INVALIDATION_RE =
   /(?:(?:则|即|就|直接|立即)?(?:删除|作废|失效|证伪|撤销|取消|放弃|废弃|移除|清掉|淘汰)|(?:失效|证伪)(?:条件|位|价|线)?\s*[:：]?|\b(?:invalidat(?:e|ed|ion)|invalid|delete|cancel|discard|void|abandon)\b)/i;
+
+/** 纯持仓退出/止盈/维持观察子句（无新开仓意图时标记为非开仓触发，避免平仓后的旧持仓笔记误唤醒开新单）。 */
+const EXIT_OR_HOLD_ACTION_RE =
+  /(?:余仓全平|全部平仓|全部离场|平仓离场|清仓|全平|余仓减|仅\s*TP|TP\s*顺延|原限价.*持有|继续持有|撤单观望|不加仓)/i;
+
+const ENTRY_ACTION_RE =
+  /(?:market|limit|开多|开空|做多|做空|入场|进场|进多|进空|追多|追空|买多|卖空|挂(?:多|空|单)|(?:市价|限价|半仓)[^；;。\n]{0,6}(?:多|空)|多半仓|空半仓)/i;
 
 const CONDITION_OPENER_RE =
   /(?:若|如果|如|一旦|失效(?:条件|位|价|线)?\s*[:：]|证伪(?:条件|位|价|线)?\s*[:：]|invalidation\s*[:：]|invalidate\b|delete\s+if\b|cancel\s+if\b)/i;
@@ -262,7 +275,8 @@ function splitTriggerClauses(rawText: string): Array<{ text: string; isInvalidat
 
   return clauses.map((text) => ({
     text,
-    isInvalidation: INVALIDATION_RE.test(text),
+    isInvalidation:
+      INVALIDATION_RE.test(text) || (EXIT_OR_HOLD_ACTION_RE.test(text) && !ENTRY_ACTION_RE.test(text)),
   }));
 }
 
@@ -403,6 +417,7 @@ export function parseNotePriceTriggers(
     const masked = maskNonPriceTokens(clause.text);
     const consumed: Span[] = [];
     const invPrefix = clause.isInvalidation ? '失效：' : '';
+    let clauseHasEntryZone = false;
 
     // 1) 区间回踩/反抽（优先级最高，先占位防单价规则重复提取端点）
     for (const match of masked.matchAll(ZONE_RANGE_RE)) {
@@ -423,6 +438,7 @@ export function parseNotePriceTriggers(
       const prefix = inferZonePrefix(clause.text.slice(0, idx));
       const lowStr = a <= b ? rawA.replace(/,/g, '') : rawB.replace(/,/g, '');
       const highStr = a <= b ? rawB.replace(/,/g, '') : rawA.replace(/,/g, '');
+      if (!clause.isInvalidation) clauseHasEntryZone = true;
       pushTrigger({
         kind: 'zone',
         low,
@@ -432,7 +448,33 @@ export function parseNotePriceTriggers(
       });
     }
 
-    // 2) 向下跌破/失守
+    // 2) 单价回踩/反抽（置于突破之前：若同一子句已存在回踩/反抽主触发，后续“且次根站回 X”属二次确认而非独立追破触发）
+    for (const match of masked.matchAll(SINGLE_ZONE_RE)) {
+      const idx = match.index ?? 0;
+      const span: Span = { start: idx, end: idx + match[0].length };
+      if (overlapsAny(span, consumed)) continue;
+
+      const rawPrice = match[1]!;
+      const price = parsePriceLiteral(rawPrice);
+      if (price === null) continue;
+
+      consumed.push(span);
+      const verb = extractCompactVerb(match[0], '回踩');
+      if (!clause.isInvalidation) clauseHasEntryZone = true;
+      pushTrigger({
+        kind: 'zone',
+        low: price,
+        high: price,
+        label: `${invPrefix}${verb} ${rawPrice.replace(/,/g, '')}`,
+        isInvalidation: clause.isInvalidation || undefined,
+      });
+    }
+
+    // 若本条入场子句已有回踩/反抽区间主条件（如 `回踩 0.695-0.702 ... 且次根站回 0.710`），
+    // 不再把同句的二次站回/收回确认价误拆成独立 `break_above/break_below`，避免价格尚未回踩就反复误唤醒。
+    if (clauseHasEntryZone) continue;
+
+    // 3) 向下跌破/失守
     for (const match of masked.matchAll(BREAK_BELOW_PREFIX_RE)) {
       const idx = match.index ?? 0;
       const span: Span = { start: idx, end: idx + match[0].length };
@@ -453,7 +495,7 @@ export function parseNotePriceTriggers(
       });
     }
 
-    // 3) 向上突破/站上/收回
+    // 4) 向上突破/站上/收回
     for (const match of masked.matchAll(BREAK_ABOVE_PREFIX_RE)) {
       const idx = match.index ?? 0;
       const span: Span = { start: idx, end: idx + match[0].length };
@@ -467,27 +509,6 @@ export function parseNotePriceTriggers(
       const verb = extractCompactVerb(match[0], '突破');
       pushTrigger({
         kind: 'break_above',
-        low: price,
-        high: price,
-        label: `${invPrefix}${verb} ${rawPrice.replace(/,/g, '')}`,
-        isInvalidation: clause.isInvalidation || undefined,
-      });
-    }
-
-    // 4) 单价回踩/反抽（优先于后置方向词，防止 `回踩 0.0512 上方企稳` 被误判为向上突破）
-    for (const match of masked.matchAll(SINGLE_ZONE_RE)) {
-      const idx = match.index ?? 0;
-      const span: Span = { start: idx, end: idx + match[0].length };
-      if (overlapsAny(span, consumed)) continue;
-
-      const rawPrice = match[1]!;
-      const price = parsePriceLiteral(rawPrice);
-      if (price === null) continue;
-
-      consumed.push(span);
-      const verb = extractCompactVerb(match[0], '回踩');
-      pushTrigger({
-        kind: 'zone',
         low: price,
         high: price,
         label: `${invPrefix}${verb} ${rawPrice.replace(/,/g, '')}`,
@@ -654,14 +675,34 @@ export function evaluateNotePriceTriggers(input: EvaluateNotePriceTriggersInput)
       if (trigger.kind === 'zone') {
         const zoneLow = trigger.low * (1 - tol);
         const zoneHigh = trigger.high * (1 + tol);
+        const wickMaxDrift = NOTE_ZONE_WICK_MAX_DRIFT_PCT / 100;
         hitByCurrentPrice = currentPrice >= zoneLow && currentPrice <= zoneHigh;
-        hitByBar = barHigh >= zoneLow && barLow <= zoneHigh;
+        // 仅靠 15m 影线触发时要求影线真实进入 [low, high]（不叠加外扩容差）且现价未远偏区间 >1.2%
+        hitByBar =
+          barHigh >= trigger.low &&
+          barLow <= trigger.high &&
+          currentPrice >= trigger.low * (1 - wickMaxDrift) &&
+          currentPrice <= trigger.high * (1 + wickMaxDrift);
       } else if (trigger.kind === 'break_above') {
-        hitByCurrentPrice = currentPrice >= trigger.low;
-        hitByBar = barHigh >= trigger.low;
+        const breakProx = DEFAULT_NOTE_BREAK_PROXIMITY_PCT / 100;
+        // 仅触发新鲜/临近突破（现价位于突破位 0%..+2% 内，或当根 15m K 线刚向上穿破该价位），
+        // 彻底拦截价格早已涨离 +4.5% / +24.5% 的陈旧笔记反复刷屏唤醒。
+        hitByCurrentPrice =
+          currentPrice >= trigger.low && currentPrice <= trigger.low * (1 + breakProx);
+        hitByBar =
+          barLow <= trigger.low * 1.005 &&
+          barHigh >= trigger.low &&
+          currentPrice >= trigger.low * 0.995 &&
+          currentPrice <= trigger.low * (1 + breakProx * 1.5);
       } else {
-        hitByCurrentPrice = currentPrice <= trigger.high;
-        hitByBar = barLow <= trigger.high;
+        const breakProx = DEFAULT_NOTE_BREAK_PROXIMITY_PCT / 100;
+        hitByCurrentPrice =
+          currentPrice <= trigger.high && currentPrice >= trigger.high * (1 - breakProx);
+        hitByBar =
+          barHigh >= trigger.high * 0.995 &&
+          barLow <= trigger.high &&
+          currentPrice <= trigger.high * 1.005 &&
+          currentPrice >= trigger.high * (1 - breakProx * 1.5);
       }
 
       if (!hitByCurrentPrice && !hitByBar) continue;

@@ -153,6 +153,8 @@ export interface ManagedPromptBundle {
   stablePrompt: string;
   volatilePrompt: string;
   userPrompt: string;
+  /** 本轮最终实际渲染进 Prompt（通过压缩后仍保留完整 K 线档案）的标的列表，供 `engine.ts` 精确防重复拉 K。 */
+  renderedDossierSymbols: string[];
   stats: {
     userChars: number;
     systemChars: number;
@@ -714,7 +716,8 @@ function selectDossiersForCompaction(
 
   const held: ManagedSymbolDossier[] = [];
   const pending: ManagedSymbolDossier[] = [];
-  const forced: ManagedSymbolDossier[] = [];
+  const explicitForced: ManagedSymbolDossier[] = [];
+  const passiveNoteTriggered: ManagedSymbolDossier[] = [];
   const restNonHeld: ManagedSymbolDossier[] = [];
 
   for (const d of ctx.dossiers) {
@@ -723,19 +726,18 @@ function selectDossiersForCompaction(
       held.push(d);
     } else if (d.isPending === true || pendingSet.has(sym)) {
       pending.push(d);
-    } else if (
-      d.isForced === true ||
-      forcedSet.has(sym) ||
-      d.isNoteTriggered === true ||
-      noteTriggeredSet.has(sym)
-    ) {
-      forced.push(d);
+    } else if (d.isForced === true || forcedSet.has(sym)) {
+      explicitForced.push(d);
+    } else if (d.isNoteTriggered === true || noteTriggeredSet.has(sym)) {
+      passiveNoteTriggered.push(d);
     } else {
       restNonHeld.push(d);
     }
   }
 
-  let coveredMajors = [...held, ...pending, ...forced].filter(isMajorDossier).length;
+  let coveredMajors = [...held, ...pending, ...explicitForced, ...passiveNoteTriggered].filter(
+    isMajorDossier,
+  ).length;
   const protectedMajors: ManagedSymbolDossier[] = [];
   const protectedMajorSet = new Set<string>();
   const neededMajors = Math.max(0, 2 - coveredMajors);
@@ -756,10 +758,28 @@ function selectDossiersForCompaction(
     }
   }
 
-  const protectedNonHeld = [...pending, ...forced, ...protectedMajors];
+  // 保护 Top 2 全市场强关注/原型达标龙头，严防被动笔记触发标的挤掉头号 80+ 分龙头（如 BTWUSDT 82分）
   const regularPool = restNonHeld.filter((d) => !protectedMajorSet.has(normalizeSymbol(d.symbol)));
+  const topQualifiedLeaders = regularPool
+    .filter((d) => d.radar.tier === 'strong' || d.radar.qualified === true)
+    .slice(0, 2);
+  const leaderSet = new Set(topQualifiedLeaders.map((d) => normalizeSymbol(d.symbol)));
+  const remainingRegular = regularPool.filter((d) => !leaderSet.has(normalizeSymbol(d.symbol)));
+
+  // 被动笔记触发保护上限 2 个（若强关注龙头与显式强制展开后仍有富余，可从 regular 继续补入）
+  const protectedNotePicks = passiveNoteTriggered.slice(0, 2);
+  const overflowNotePicks = passiveNoteTriggered.slice(2);
+
+  const protectedNonHeld = [
+    ...pending,
+    ...explicitForced,
+    ...topQualifiedLeaders,
+    ...protectedMajors,
+    ...protectedNotePicks,
+  ];
   const extraSlots = Math.max(0, maxNonHeld - protectedNonHeld.length);
-  const selectedNonHeld = [...protectedNonHeld, ...regularPool.slice(0, extraSlots)];
+  const tailPool = [...remainingRegular, ...overflowNotePicks];
+  const selectedNonHeld = [...protectedNonHeld, ...tailPool.slice(0, extraSlots)];
   return [...held, ...selectedNonHeld];
 }
 
@@ -824,6 +844,7 @@ export function buildManagedPrompts(ctx: ManagedPromptContext): ManagedPromptBun
     stablePrompt,
     volatilePrompt: chosenVolatile,
     userPrompt,
+    renderedDossierSymbols: chosenDossiers.map((d) => d.symbol),
     stats: {
       userChars: userPrompt.length,
       systemChars: systemPrompt.length,

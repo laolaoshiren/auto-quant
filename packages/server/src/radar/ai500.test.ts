@@ -1697,3 +1697,68 @@ test('★ AI500 v3 校准 #4/#5：放开原型分下限过滤平庸 range_chop p
     '平盘长上影叠加负向多头爆仓(-0.68)应正确触发 shortSqueezeSweep -> bias=short',
   );
 });
+
+test('★ 实盘热修回归：42 分低分 squeeze 不得置 qualified，51 分带主动买卖背离不得凭原型插队进 Top 6', () => {
+  const mk = (symbol: string, score: number, extra: Partial<Ai500Candidate> = {}): Ai500Candidate => ({
+    symbol,
+    score,
+    tier: score >= 75 ? 'strong' : score >= 65 ? 'watch' : 'skip',
+    bias: 'short',
+    archetype: 'none',
+    archetypeScore: 0,
+    wallBlocked: false,
+    qualified: false,
+    dimensions: { trend: 10, breakout: 8, oiFlow: 8, takerFlow: 6, funding: 8, alphaPosition: 10 },
+    metrics: {
+      price: 1,
+      quoteVolume24h: 80_000_000,
+      change1hPct: -1,
+      change4hPct: -2,
+      change24hPct: -4,
+      rsAlpha4hPct: -1,
+      volRatio15m: 1.1,
+      bodyRatio15m: 0.4,
+      atr15mPct: 1.5,
+      distEma20Atr: 1.0,
+      takerBuyRatio1h: 0.45,
+      takerBuyRatio4h: 0.48,
+      cvdTrend: 'falling',
+      openInterestUsd: 30_000_000,
+      oiChange1hPct: 0.5,
+      oiChange4hPct: 1.0,
+      fundingRatePct: 0.01,
+    },
+    tags: [],
+    ...extra,
+  });
+
+  const pool: Ai500Candidate[] = [
+    mk('BTCUSDT', 68, { bias: 'long' }),
+    mk('ETHUSDT', 66, { bias: 'long' }),
+    mk('CLEAN1USDT', 76, { bias: 'long' }),
+    mk('CLEAN2USDT', 70, { bias: 'long' }),
+    mk('CLEAN3USDT', 67, { bias: 'long' }),
+    mk('CLEAN4USDT', 66, { bias: 'long' }),
+    mk('FIGHTUSDT', 42, { archetype: 'squeeze', archetypeScore: 79, tags: ['原型:挤压回收'] }),
+    mk('XMRUSDT', 51, {
+      archetype: 'ignition',
+      archetypeScore: 73,
+      tags: ['主动买卖背离', '原型:早期起爆'],
+    }),
+    mk('PEPEOIUSDT', 67, {
+      archetype: 'ignition',
+      archetypeScore: 80,
+      tags: ['OI背离(空心波动)', '原型:早期起爆'],
+    }),
+  ];
+
+  const ranked = rankAi500Candidates(pool, { topN: 6 }).ranked;
+  assert.equal(ranked.find((c) => c.symbol === 'FIGHTUSDT')!.qualified, false, '42 分 squeeze 绝不得置 qualified');
+  assert.equal(ranked.find((c) => c.symbol === 'XMRUSDT')!.qualified, false, '51 分主动买卖背离不得置 qualified');
+  assert.equal(ranked.find((c) => c.symbol === 'PEPEOIUSDT')!.qualified, false, '带 OI背离的 ignition 不得置 qualified');
+
+  const picked = selectMultiArchetypeCandidates(ranked, { topN: 6 }).map((c) => c.symbol);
+  assert.ok(!picked.includes('FIGHTUSDT'), '42 分低分 squeeze 不得插队进 Top 6');
+  assert.ok(!picked.includes('XMRUSDT'), '51 分低分主动买卖背离不得插队进 Top 6');
+  assert.ok(picked.includes('CLEAN1USDT') && picked.includes('CLEAN2USDT'));
+});

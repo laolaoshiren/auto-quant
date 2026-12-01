@@ -561,3 +561,87 @@ test('★ notes.ts 增强：放宽触发条件上限至 240 字符防截断 B �
   assert.equal(active[1]!.priorityScore, 48);
   assert.equal(active[2]!.priorityScore, 40);
 });
+
+test('★ 实盘热修回归：隔离平仓/持仓管理笔记、回踩次根站回确认价、过期远偏突破(>2%)与未触达区间影线', () => {
+  const nowMs = Date.parse('2026-12-01T14:30:00.000Z');
+
+  // 1) ADAUSDT 已平仓后留下的持仓管理笔记（仅 TP 顺延 / 余仓全平 / 余仓减 30%）绝不作为新开仓唤醒
+  const adaTriggers = parseNotePriceTriggers(
+    'A) 15m 量比≥1.8x 且实体>60% 收上 0.1523 且 1m 不回 0.1512 → 仅 TP 顺延 0.1580（不加仓）；B) 15m 量比>1.5x 实体收破 0.1497（保本位）→ 余仓全平；C) 触及 0.1532 → 余仓减 30%，触及 0.1552 → 余仓全平。',
+    0.14967,
+  );
+  assert.equal(
+    adaTriggers.filter((t) => !t.isInvalidation).length,
+    0,
+    '纯持仓退出/止盈笔记不得产出任何非失效入场触发器',
+  );
+
+  // 2) RIVERUSDT 回踩区间子句中的“且次根站回 0.7100”属二次确认，绝不得拆成独立 break_above(0.71)
+  const riverTriggers = parseNotePriceTriggers(
+    'A) 15m 缩量(量比<1.3x)回踩 0.6950-0.7020 收长下影(tb>55%)且次根站回 0.7100 → limit 多 SL 0.6850 TP 0.7441/0.7700；B) 15m 量比≥1.8x 实体比>60% 收上 0.7363 且次根不回 0.7250 下方 → 市价 50% 仓多',
+    0.72,
+  );
+  assert.ok(
+    !riverTriggers.some((t) => t.kind === 'break_above' && t.low === 0.71),
+    '同子句的回踩次根站回确认价 0.71 不得拆成独立 break_above',
+  );
+  assert.ok(
+    riverTriggers.some((t) => t.kind === 'zone' && t.low === 0.695 && t.high === 0.702),
+    '主回踩区间 0.6950-0.7020 必须保留',
+  );
+  assert.ok(
+    riverTriggers.some((t) => t.kind === 'break_above' && t.low === 0.7363),
+    'B 方案独立突破位 0.7363 必须保留',
+  );
+
+  // 3) 实盘四连误唤醒场景全部静默：
+  //    - ENAUSDT 突破 0.104 但现价已 0.10872（+4.5% 走远过期）
+  //    - DOGEUSDT 回踩 0.0596-0.0599 但现价 0.05918、barHigh=0.05947 根本未进区间
+  //    - ADAUSDT 持仓平仓笔记
+  //    - 正常新鲜突破（ARIAUSDT 跌破 0.2299，现价 0.22995，barLow=0.22959）仍精准命中！
+  const matches = evaluateNotePriceTriggers({
+    notes: [
+      makeNote({
+        id: 101,
+        symbol: 'ENAUSDT',
+        triggerCondition: '15m 放量突破 0.104 → market 多',
+        confidence: 80,
+      }),
+      makeNote({
+        id: 102,
+        symbol: 'DOGEUSDT',
+        triggerCondition: 'B) 15m 量比<1.3x 回踩 0.0596-0.0599 收长下影 tb>55% 且次根站回 0.0603 → limit 多',
+        confidence: 70,
+      }),
+      makeNote({
+        id: 103,
+        symbol: 'ADAUSDT',
+        triggerCondition: 'B) 15m 量比>1.5x 实体收破 0.1497（保本位）→ 余仓全平',
+        confidence: 66,
+      }),
+      makeNote({
+        id: 104,
+        symbol: 'ARIAUSDT',
+        bias: 'short',
+        triggerCondition: 'B) 15m 量比≥2.0x 实体>60% 收破 0.2299 → market 空',
+        confidence: 62,
+      }),
+    ],
+    priceBySymbol: new Map([
+      ['ENAUSDT', { price: 0.10872, barLow: 0.108, barHigh: 0.1092 }],
+      ['DOGEUSDT', { price: 0.05918, barLow: 0.05906, barHigh: 0.05947 }],
+      ['ADAUSDT', { price: 0.14967, barLow: 0.1495, barHigh: 0.1502 }],
+      ['ARIAUSDT', { price: 0.22995, barLow: 0.22959, barHigh: 0.2383 }],
+    ]),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs,
+  });
+
+  assert.deepEqual(
+    matches.map((m) => m.note.symbol),
+    ['ARIAUSDT'],
+    '仅真正当根穿破 0.2299 的 ARIAUSDT 应命中，陈旧 ENA / 未进区 DOGE / 平仓笔记 ADA 全部拦截',
+  );
+});
