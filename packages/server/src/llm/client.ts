@@ -754,6 +754,10 @@ export class LlmClient {
       });
 
       const attemptedWithStream = this.shouldStream(options);
+      const attemptedWithReasoningEffort =
+        options.probe !== true &&
+        this.protocolDialect() === 'openai' &&
+        nextReasoningEffort(this.reasoningEffort, this.timeoutCount) !== undefined;
       const attemptedWithNamedToolChoice =
         typeof options.toolChoice === 'object' &&
         options.toolChoice !== null &&
@@ -775,10 +779,11 @@ export class LlmClient {
         lastError = error;
 
         /*
-         * 1) 协议降级：`reasoning_effort` 被 400 拒绝 → 去掉该参数立即重来（不消耗 attempt）。
+         * 1) 协议降级：仅当本次请求实际发送了 `reasoning_effort` 且被 400 拒绝 → 去掉该参数立即重来（不消耗 attempt）。
          */
         if (
           !effortDroppedInCall &&
+          attemptedWithReasoningEffort &&
           this.reasoningEffort !== undefined &&
           error instanceof LlmError &&
           error.kind === 'bad_request' &&

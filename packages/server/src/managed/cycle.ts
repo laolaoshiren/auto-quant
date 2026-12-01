@@ -24,6 +24,7 @@ import type { MarketPort } from '../market/port.js';
 import type { MarketDataService } from '../market/service.js';
 import {
   AI500_DEFAULTS,
+  AI500_MIN_WALL_VOLUME_SHARE,
   computeReturnPct,
   filterRadarUniverse,
   rankAi500Candidates,
@@ -102,13 +103,6 @@ export const AI500_ARCHETYPE_SHORT_LABELS: Readonly<Record<Ai500Archetype, strin
 /** 1h 强平偏斜有效总强平额底线（与 `derivativesFlow.ts` 保持同一去噪口径）。 */
 const MIN_LIQ_IMBALANCE_TOTAL_USD = 50_000;
 
-/**
- * 有效筹码墙最小成交额占比（5.0%，90d 实盘回放 #83 实证：过滤 <5% 弱噪点档位可将误拦率由 26.3% 降至 11.3%，
- * 收益由 +0.50% 跃升至 +9.95% / PF 1.12）：
- * 仅承认 `volumeShare >= 0.05` 的真实阻力/支撑筹码墙，低于 5% 的弱噪点档位不作为阻挡墙传入。
- */
-export const MIN_EFFECTIVE_WALL_VOLUME_SHARE = 0.05;
-
 /* -------------------------------------------------------------------------- */
 /*  AI500 v3 Pure Helpers (Headroom & Derivatives Flow Mapping)                */
 /* -------------------------------------------------------------------------- */
@@ -116,7 +110,7 @@ export const MIN_EFFECTIVE_WALL_VOLUME_SHARE = 0.05;
 /**
  * 基于筹码分布（VolumeProfile）与标的顺向方向计算顺向距最近有效筹码墙空间（% 与 ATR15m 倍数）。
  * - `long` 看上方阻力墙 `upperWall`；`short` 看下方支撑墙 `lowerWall`；
- * - 仅当墙体成交额占比 `volumeShare >= 0.05`（5% 以上真实筹码堆积）时计为有效墙；
+ * - 仅当墙体成交额占比 `volumeShare >= AI500_MIN_WALL_VOLUME_SHARE`（5% 以上真实筹码堆积）时计为有效墙；
  * - 低于 5% 的弱噪点档位或顺向无墙时返回 `null`（绝不误拦截主浪突破）。
  */
 export function computeDirectionalWallHeadroom(
@@ -135,7 +129,7 @@ export function computeDirectionalWallHeadroom(
   if (!wall || !Number.isFinite(wall.offsetPct)) {
     return { headroomToWallPct: null, headroomToWallAtr: null, wallVolumeShare: null };
   }
-  if (!Number.isFinite(wall.volumeShare) || wall.volumeShare < MIN_EFFECTIVE_WALL_VOLUME_SHARE) {
+  if (!Number.isFinite(wall.volumeShare) || wall.volumeShare < AI500_MIN_WALL_VOLUME_SHARE) {
     return { headroomToWallPct: null, headroomToWallAtr: null, wallVolumeShare: null };
   }
   const pct = Math.max(0, bias === 'long' ? wall.offsetPct : -wall.offsetPct);
@@ -221,7 +215,7 @@ export function scoreAi500WithVolumeProfile(
   if (headroomToWallPct === null && headroomToWallAtr === null) {
     return prelim;
   }
-  const pass2Input: Ai500ScoreInput & { wallVolumeShare?: number | null } = {
+  const pass2Input: Ai500ScoreInput = {
     ...scoreInput,
     headroomToWallPct,
     headroomToWallAtr,
@@ -282,7 +276,7 @@ export interface ManagedCycleResult {
   btcMacroRegime?: BtcMacroRegimeResult | null;
   /** 开关 D：可直接传入 Prompt 的 BTC 4h 宏观 Regime 单行摘要。 */
   macroRegimeSummary?: string | null;
-  /** AI500 v3 全扫描池达标候选总数（`qualified === true`，含四原型达标与强关注且非贴墙）。 */
+  /** AI500 v3 全扫描池达标候选总数（`qualified === true`，含三类交易原型起爆/回踩/挤压达标与强关注且非贴墙、非逆宏观）。 */
   qualifiedCount: number;
   /** 本轮已触达观察笔记结构价位的标的列表（融合异动唤醒与常规周期实时评估）。 */
   noteTriggeredSymbols: string[];
@@ -682,11 +676,21 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
   const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
 
-  // AI500 v3 多原型四轨选票：保留 2 保底主流 + 四原型多样化 + 过滤贴墙废票
+  // 排除已被 forced / held / pending / noteTriggered 锁定展开的非核心主流标的，避免去重后雷达 Top 6 配额缩水
+  const excludePreExpanded = new Set<string>();
+  for (const sym of [...heldSet, ...pendingSet, ...forcedSet, ...noteTriggeredSet]) {
+    if (!CORE_MAJOR_SYMBOL_SET.has(sym)) {
+      excludePreExpanded.add(sym);
+    }
+  }
+
+  // AI500 v3 多原型选票：保留 2 保底主流 + 三条可交易原型多样化 + 强关注/达标优先 + 过滤贴墙废票
   const selectedRadarPicks = selectMultiArchetypeCandidates(rankResult.ranked, {
     topN: TOP_RADAR_PICKS,
     coreMajorSet: CORE_MAJOR_SYMBOL_SET,
     guaranteedCoreMajors: GUARANTEED_CORE_MAJOR_PICKS,
+    watchThreshold: input.calibration?.watchThreshold,
+    excludeSymbols: excludePreExpanded,
   });
   const coreMajorSet = new Set(
     selectedRadarPicks

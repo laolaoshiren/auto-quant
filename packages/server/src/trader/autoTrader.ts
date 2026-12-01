@@ -221,6 +221,7 @@ import {
   AI500_DEFAULTS,
   type Ai500Archetype,
   type Ai500DimensionScores,
+  type RadarBias,
   type RadarTier,
 } from '../radar/ai500.js';
 import { managedAttributionStore } from '../radar/attribution.js';
@@ -1340,6 +1341,7 @@ export class AutoTrader {
     {
       score: number;
       tier: RadarTier;
+      bias?: RadarBias;
       dimensions: Ai500DimensionScores;
       oiUsd: number | null;
       takerBuyRatio1h: number;
@@ -4329,6 +4331,7 @@ export class AutoTrader {
           {
             score: number;
             tier: RadarTier;
+            bias?: RadarBias;
             dimensions: Ai500DimensionScores;
             oiUsd: number | null;
             takerBuyRatio1h: number;
@@ -4347,6 +4350,7 @@ export class AutoTrader {
             radarMap.set(d.symbol, {
               score: d.radar.score,
               tier: d.radar.tier,
+              bias: d.radar.bias,
               dimensions: d.radar.dimensions,
               oiUsd: d.radar.metrics.openInterestUsd,
               takerBuyRatio1h: d.radar.metrics.takerBuyRatio1h,
@@ -4364,6 +4368,7 @@ export class AutoTrader {
             radarMap.set(c.symbol, {
               score: c.score,
               tier: c.tier,
+              bias: c.bias,
               dimensions: c.dimensions,
               oiUsd: c.metrics.openInterestUsd,
               takerBuyRatio1h: c.metrics.takerBuyRatio1h,

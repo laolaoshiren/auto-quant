@@ -1453,6 +1453,12 @@ export interface ManagedRadarItemView {
   vpSummary: string | null;
   deltaState: string | null;
   scoreDelta: number | null;
+  archetype?: 'ignition' | 'pullback' | 'squeeze' | 'compression' | 'none';
+  archetypeScore?: number;
+  crossSectionPercentile?: number;
+  headroomToWallAtr?: number | null;
+  wallBlocked?: boolean;
+  qualified?: boolean;
 }
 
 export interface ManagedThesisView {

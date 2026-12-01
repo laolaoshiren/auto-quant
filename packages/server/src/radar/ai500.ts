@@ -183,7 +183,7 @@ export interface Ai500Candidate {
   headroomToWallAtr?: number | null;
   /** 顺向净空间 < 0.8×ATR（且非弱噪点墙）时为 true */
   wallBlocked?: boolean;
-  /** 满足可交易原型准入条件（非 compression、非逆宏观豁免且 archetypeScore >= 74）或 score >= strongThreshold 且未 wallBlocked */
+  /** 满足可交易原型准入条件（非 compression、非逆宏观且 archetypeScore >= 74）或 score >= strongThreshold，且未 wallBlocked、非 counterMacro */
   qualified?: boolean;
   /** 标的顺势方向是否与明确 BTC 4h 宏观趋势相反（bear_trend 做多 / bull_trend 做空） */
   counterMacro?: boolean;
@@ -209,6 +209,10 @@ export interface MultiArchetypeSelectOptions {
   maxWallBlocked?: number;
   /** 原型代表准入最低专属契合分（默认 68）。 */
   minArchetypeScore?: number;
+  /** 观察预警原型（`compression`）在剩余空槽补入所需的最低综合分（默认 `AI500_DEFAULTS.watchThreshold` = 65）。 */
+  watchThreshold?: number;
+  /** 已在外部锁定展开、需排除出双轨雷达 Top N 配额的标的集合（如非核心主流的 forced / held / pending / noteTriggered）。 */
+  excludeSymbols?: ReadonlySet<string>;
 }
 
 export interface Ai500RankOptions {
@@ -254,11 +258,10 @@ const ARCHETYPE_PRIORITY: Readonly<Record<Ai500Archetype, number>> = {
   none: 0,
 };
 
-const ACTIONABLE_ARCHETYPES: readonly Exclude<Ai500Archetype, 'none'>[] = [
+const ACTIONABLE_ARCHETYPES: readonly Exclude<Ai500Archetype, 'none' | 'compression'>[] = [
   'ignition',
   'pullback',
   'squeeze',
-  'compression',
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -1680,13 +1683,15 @@ export function scoreAi500Symbol(
   const tier: RadarTier =
     score >= strongThreshold ? 'strong' : score >= watchThreshold ? 'watch' : 'skip';
   // compression 降级为观察/蓄势预警原型，绝不单独触发 qualified；
-  // 逆明确宏观趋势下禁止非 squeeze 原型单靠原型豁免 qualified
+  // 开关 D 默认硬拦截逆明确 BTC 4h 趋势新开仓：counterMacro === true 时，
+  // 包括 squeeze 在内所有原型及高分均不置 qualified=true（仍保留 archetype/tags 供观察展示）
   const archetypeQualifies =
+    !isCounterMacro &&
     archetype !== 'none' &&
     archetype !== 'compression' &&
-    archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD &&
-    (!isCounterMacro || archetype === 'squeeze');
-  const qualified = !wallBlocked && (score >= strongThreshold || archetypeQualifies);
+    archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
+  const qualified =
+    !wallBlocked && !isCounterMacro && (score >= strongThreshold || archetypeQualifies);
 
   // 风险警示标签排在最前，原型标签紧随其后，确保警示与原型绝不会被截断
   const isWarning = (t: string): boolean => /风险|警惕|警示|背离|拥挤|贴墙|点差/.test(t);
@@ -1799,11 +1804,12 @@ export function rankAi500Candidates(
     const archetypeScore = c.archetypeScore ?? 0;
     const isCounterMacro = c.counterMacro === true;
     const archetypeQualifies =
+      !isCounterMacro &&
       archetype !== 'none' &&
       archetype !== 'compression' &&
-      archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD &&
-      (!isCounterMacro || archetype === 'squeeze');
-    const qualified = !wallBlocked && (c.score >= strongThreshold || archetypeQualifies);
+      archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
+    const qualified =
+      !wallBlocked && !isCounterMacro && (c.score >= strongThreshold || archetypeQualifies);
 
     return {
       ...c,
@@ -1829,12 +1835,14 @@ export function rankAi500Candidates(
 }
 
 /**
- * AI500 v3 多原型四轨选票器：
- *   1. 优先过滤 `wallBlocked === true` 的贴墙无空间废票（除非非贴墙候选不足）；
+ * AI500 v3 多原型选票器：
+ *   1. 优先过滤 `wallBlocked === true` 的贴墙无空间废票（除非非贴墙候选不足），并排除外部已锁定展开的 `excludeSymbols`；
  *   2. 保证核心主流池保底（默认 2 个，且置于前排保护段防止上游裁剪丢失）；
- *   3. 从非主流干净候选中按四条正交原型（`ignition` / `pullback` / `squeeze` / `compression`）
+ *   3. 从非主流干净候选中按三条可交易原型（`ignition` / `pullback` / `squeeze`）
  *      各挑选 `archetypeScore >= 68` 的最优代表，确保机会结构多样性；
- *   4. 剩余名额按综合分与横截面百分位顺延补齐至 `topN`，严格去重。
+ *   4. 优先排入所有剩余 `qualified === true` / `tier === 'strong'` 非贴墙标的，绝不被观察原型抢位；
+ *   5. 若仍有空槽，再补入 `score >= watchThreshold`（默认 65）且 `archetypeScore >= minArchetypeScore`
+ *      的最优 `compression` 观察预警代表，剩余名额按综合分与横截面百分位顺延补齐至 `topN`，严格去重。
  */
 export function selectMultiArchetypeCandidates(
   ranked: readonly Ai500Candidate[],
@@ -1844,6 +1852,8 @@ export function selectMultiArchetypeCandidates(
   const coreMajorSet = options.coreMajorSet ?? CORE_MAJOR_SYMBOL_SET;
   const guaranteedCoreMajors = Math.max(0, Math.min(topN, options.guaranteedCoreMajors ?? 2));
   const minArchetypeScore = options.minArchetypeScore ?? 68;
+  const watchThreshold = options.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
+  const excludeSymbols = options.excludeSymbols;
   const maxWallBlocked =
     options.maxWallBlocked !== undefined ? Math.max(0, options.maxWallBlocked) : topN;
 
@@ -1860,9 +1870,10 @@ export function selectMultiArchetypeCandidates(
     return compareByScoreAndPct(a, b);
   };
 
-  // 去重并排序
+  // 去重、排除外部已展开标的并排序
   const dedupedMap = new Map<string, Ai500Candidate>();
   for (const c of ranked) {
+    if (excludeSymbols?.has(c.symbol)) continue;
     const existing = dedupedMap.get(c.symbol);
     if (!existing || compareByScoreAndPct(c, existing) < 0) {
       dedupedMap.set(c.symbol, c);
@@ -1889,7 +1900,7 @@ export function selectMultiArchetypeCandidates(
     }
   }
 
-  // 2) 非主流四轨原型多样性配额：各原型取 archetypeScore >= minArchetypeScore 的最优代表
+  // 2) 非主流三条可交易原型多样性配额（仅 ignition / pullback / squeeze 优先占位）
   const nonMajorClean = cleanPool.filter(
     (c) => !pickedSymbols.has(c.symbol) && !coreMajorSet.has(c.symbol),
   );
@@ -1899,6 +1910,7 @@ export function selectMultiArchetypeCandidates(
       .filter(
         (c) =>
           !pickedSymbols.has(c.symbol) &&
+          c.counterMacro !== true &&
           c.archetype === arch &&
           (c.archetypeScore ?? 0) >= minArchetypeScore,
       )
@@ -1909,7 +1921,33 @@ export function selectMultiArchetypeCandidates(
     }
   }
 
-  // 3) 干净池按综合分与横截面百分位顺延补齐至 topN
+  // 3) 优先排入所有剩余 qualified / strong 非贴墙标的，确保观察原型绝不挤占可交易席位
+  for (const c of cleanPool) {
+    if (totalPicked() >= topN) break;
+    if (!pickedSymbols.has(c.symbol) && (c.qualified === true || c.tier === 'strong')) {
+      otherCleanPicks.push(c);
+      pickedSymbols.add(c.symbol);
+    }
+  }
+
+  // 4) 仅在仍有剩余空槽时，补入 score >= watchThreshold 的最优 compression 观察预警代表
+  if (totalPicked() < topN) {
+    const bestCompression = nonMajorClean
+      .filter(
+        (c) =>
+          !pickedSymbols.has(c.symbol) &&
+          c.archetype === 'compression' &&
+          c.score >= watchThreshold &&
+          (c.archetypeScore ?? 0) >= minArchetypeScore,
+      )
+      .sort(compareByArchetype)[0];
+    if (bestCompression) {
+      otherCleanPicks.push(bestCompression);
+      pickedSymbols.add(bestCompression.symbol);
+    }
+  }
+
+  // 5) 干净池按综合分与横截面百分位顺延补齐至 topN
   for (const c of cleanPool) {
     if (totalPicked() >= topN) break;
     if (!pickedSymbols.has(c.symbol)) {

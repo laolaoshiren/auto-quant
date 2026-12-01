@@ -135,6 +135,7 @@ test('★ 开关 D：classifyBtcMacroRegime 精准识别多头趋势 / 空头趋
   assert.equal(bull.riskMultiplierFor('long'), 1.0);
   assert.equal(bull.riskMultiplierFor('short'), 0.5);
   assert.match(bull.summary, /bull_trend/);
+  assert.match(bull.summary, /逆空默认风控硬拦截/);
 
   // 2) 稳健空头趋势（60 根 4h 持续走低）
   const bearCloses = Array.from({ length: 60 }, (_, i) => 75_000 * Math.pow(0.997, i));
@@ -148,6 +149,7 @@ test('★ 开关 D：classifyBtcMacroRegime 精准识别多头趋势 / 空头趋
   assert.equal(bear.riskMultiplierFor('short'), 1.0);
   assert.equal(bear.riskMultiplierFor('long'), 0.5);
   assert.match(bear.summary, /bear_trend/);
+  assert.match(bear.summary, /逆多默认风控硬拦截/);
 
   // 3) 区间拉锯震荡（来回锯齿，低效率比 ER）
   const chopCloses = Array.from({ length: 60 }, (_, i) => 68_000 * (1 + (i % 2 === 0 ? 0.012 : -0.012)));

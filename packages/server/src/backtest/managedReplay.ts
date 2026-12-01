@@ -32,6 +32,7 @@ import { netPnlOf } from '../binance/income.js';
 import { atr, computeTimeframeIndicators, ema, last } from '../market/indicators.js';
 import {
   AI500_DEFAULTS,
+  AI500_MIN_WALL_VOLUME_SHARE,
   computeReturnPct,
   rankAi500Candidates,
   scoreAi500Symbol,
@@ -196,7 +197,7 @@ export interface ReplayProfileConfig {
   evaluationEndTime?: number;
   /** 可选：启用 AI500 v3 全量链路（传入 btcRegime + 顺向 headroomToWallAtr + wallBlocked 拦截 + 四原型 qualified 准入 + 多原型排序；默认 false 保持旧回放逐字节兼容）。 */
   enableAi500V3?: boolean;
-  /** 可选：启用 AI500 v3 时的筹码墙最小成交额占比门槛（默认 0，沿用 computeVolumeProfile 原始墙）。 */
+  /** 可选：启用 AI500 v3 时的筹码墙最小成交额占比门槛（默认 `AI500_MIN_WALL_VOLUME_SHARE` = 0.05，与生产对齐；传 `0` 可做消融）。 */
   minWallVolumeShare?: number;
 }
 
@@ -1706,7 +1707,7 @@ export function runManagedReplay(
     }
 
     const useAi500V3 = profile.enableAi500V3 === true;
-    const minWallShare = Math.max(0, profile.minWallVolumeShare ?? 0);
+    const minWallShare = Math.max(0, profile.minWallVolumeShare ?? AI500_MIN_WALL_VOLUME_SHARE);
     const opportunities: ScoredOpportunity[] = [];
     const radarBySymbol = new Map<string, { score: number; tier: RadarTier }>();
 
@@ -1770,6 +1771,9 @@ export function runManagedReplay(
           btcRegime: btcRegime?.regime ?? null,
           headroomToWallPct,
           headroomToWallAtr,
+          ...(minWallShare >= AI500_MIN_WALL_VOLUME_SHARE && wall !== null
+            ? { wallVolumeShare: wall.volumeShare }
+            : {}),
         });
       } else {
         candidate = scoreAi500Symbol(baseScoreInput);

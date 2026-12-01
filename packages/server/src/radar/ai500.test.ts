@@ -1220,7 +1220,7 @@ test('★ AI500 v3 横截面百分位 / Z-score 与多原型四轨选票器 sele
   assert.ok((rankResult.ranked[0]!.crossSectionZScore ?? 0) > 1.0);
   assert.ok((rankResult.ranked[rankResult.ranked.length - 1]!.crossSectionZScore ?? 0) < -1.0);
 
-  // 多原型选票器：剔除贴墙废票 WALLTRAPUSDT + 保底 2 主流(BTC/ETH) + 覆盖 4 条非主流原型轨道
+  // 多原型选票器：剔除贴墙废票 WALLTRAPUSDT + 保底 2 主流(BTC/ETH) + 三条可交易原型多样化 + 强关注/达标优先不被 compression 挤掉
   const selected = selectMultiArchetypeCandidates(rankResult.ranked, {
     topN: 6,
     coreMajorSet: new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']),
@@ -1234,7 +1234,37 @@ test('★ AI500 v3 横截面百分位 / Z-score 与多原型四轨选票器 sele
   assert.ok(selectedSyms.includes('IGN1USDT'), '应选出 ignition 最优非主流代表');
   assert.ok(selectedSyms.includes('PB1USDT'), '应选出 pullback 最优非主流代表');
   assert.ok(selectedSyms.includes('SQZ1USDT'), '应选出 squeeze 最优非主流代表');
-  assert.ok(selectedSyms.includes('COMP1USDT'), '应选出 compression 最优非主流代表供观察笔记');
+  assert.ok(selectedSyms.includes('IGN2USDT'), '所有 strong/qualified 非贴墙标的应优先占位，不被低分 compression 挤出');
+  assert.ok(!selectedSyms.includes('COMP1USDT'), '6 个席位已全由 strong/qualified 占满时，compression 观察席绝不压过 84 分 strong');
+
+  // 当 strong/qualified 排完后仍有空槽时，compression(>=watchThreshold 65) 优先占观察席，而 <65 skip compression 不插队
+  const rankedWithSpareSlot = rankAi500Candidates(
+    [
+      ...pool.filter((c) => c.symbol !== 'IGN2USDT'),
+      mkCand('SKIPCOMPUSDT', 60, { archetype: 'compression', archetypeScore: 86, qualified: false }),
+    ],
+    { topN: 6 },
+  ).ranked;
+  const selectedWithComp = selectMultiArchetypeCandidates(rankedWithSpareSlot, {
+    topN: 6,
+    coreMajorSet: new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']),
+    guaranteedCoreMajors: 2,
+  });
+  const compSyms = selectedWithComp.map((c) => c.symbol);
+  assert.ok(compSyms.includes('COMP1USDT'), '有空槽时 score>=65 的 compression(67) 应优先补入观察席');
+  assert.ok(!compSyms.includes('SKIPCOMPUSDT'), 'score<65 的 skip compression 不得压过高分观察席');
+
+  // excludeSymbols：排除外部已锁定展开的非核心主流后，顺延补足至 topN
+  const selectedExcluding = selectMultiArchetypeCandidates(rankResult.ranked, {
+    topN: 6,
+    coreMajorSet: new Set(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']),
+    guaranteedCoreMajors: 2,
+    excludeSymbols: new Set(['IGN2USDT']),
+  });
+  assert.equal(selectedExcluding.length, 6);
+  assert.ok(!selectedExcluding.some((c) => c.symbol === 'IGN2USDT'));
+  assert.ok(selectedExcluding.some((c) => c.symbol === 'COMP1USDT'), '排除 IGN2USDT 后空出 1 槽应补入 COMP1USDT');
+
   // compression 降级为观察预警原型：rankAi500Candidates 中 score < strongThreshold 必须保持 qualified=false
   const rankedComp = rankResult.ranked.find((c) => c.symbol === 'COMP1USDT')!;
   assert.equal(rankedComp.qualified, false, 'rankAi500Candidates 不得把低分 compression 翻转为 qualified=true');
@@ -1329,7 +1359,7 @@ test('★ AI500 v3 校准 #1：AI500_MIN_WALL_VOLUME_SHARE=0.05 过滤弱噪点�
   assert.equal(legacyNull.score, strongWallEdge.score);
 });
 
-test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观折减禁止非 squeeze 原型豁免、极端 squeeze 保留例外', () => {
+test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观下包括 squeeze 在内所有原型均不置 qualified（与开关 D 硬拦口径一致）', () => {
   const bull4h = makeTrendKlines({
     count: 45,
     startPrice: 80,
@@ -1440,7 +1470,8 @@ test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观
   assert.ok(pbShortInBear.archetypeScore - pbShortInBull.archetypeScore >= 12);
   assert.equal(pbShortInBull.qualified, false, '牛市逆势做空 pullback 绝不可借原型豁免 qualified');
 
-  // 3) 极端方向校验 squeeze 在 bear_trend 下仍允许作为例外豁免 qualified
+  // 3) 极端方向校验 squeeze 在 bear_trend 逆宏观下也必须保持 qualified=false（与开关 D 硬拦一致），仅保留原型/标签供观察；
+  //    同一结构在 range_chop / bull_trend 非逆宏观下仍正常置 qualified=true
   const sq15 = makeTrendKlines({
     count: 80,
     startPrice: 10,
@@ -1456,7 +1487,7 @@ test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观
   sqLast.high = sqLast.close * 1.003;
   sqLast.quoteVolume = 2_400_000;
   sqLast.takerBuyQuote = 2_400_000 * 0.56;
-  const sqInBear = scoreAi500Symbol({
+  const sqBaseInput = {
     symbol: 'BEARSQZUSDT',
     price: sqLast.close,
     quoteVolume24h: 190_000_000,
@@ -1469,13 +1500,20 @@ test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观
     oiChange4hPct: -4.2,
     btcReturn1hPct: 0.0,
     btcReturn4hPct: 0.1,
-    btcRegime: 'bear_trend',
     headroomToWallAtr: 2.6,
     derivativesFlow: { liquidationImbalance1h: 0.62 },
-  });
+  };
+  const sqInBear = scoreAi500Symbol({ ...sqBaseInput, btcRegime: 'bear_trend' });
+  const sqInChop = scoreAi500Symbol({ ...sqBaseInput, btcRegime: 'range_chop' });
   assert.equal(sqInBear.archetype, 'squeeze');
+  assert.equal(sqInBear.counterMacro, true);
   assert.ok(sqInBear.archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD);
-  assert.equal(sqInBear.qualified, true, '经过方向校验的极端 squeeze 且未贴墙时在逆宏观下保留豁免');
+  assert.ok(sqInBear.tags.includes('原型:挤压回收'), '逆宏观 squeeze 应保留原型标签供观察展示');
+  assert.equal(sqInBear.qualified, false, '逆宏观下包括 squeeze 在内所有原型均不得置 qualified=true');
+  assert.equal(rankAi500Candidates([sqInBear]).ranked[0]!.qualified, false, 'rankAi500Candidates 也不得将逆宏观 squeeze 翻转为 qualified=true');
+  assert.equal(sqInChop.archetype, 'squeeze');
+  assert.equal(sqInChop.counterMacro, undefined);
+  assert.equal(sqInChop.qualified, true, '非逆宏观（range_chop）下极端 squeeze 仍正常 qualified=true');
 });
 
 test('★ AI500 v3 校准 #4/#5：放开原型分下限过滤平庸 range_chop pullback，且严格按方向校验 squeeze 强平偏斜符号', () => {

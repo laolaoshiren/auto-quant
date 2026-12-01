@@ -172,6 +172,7 @@ export interface DirectionalRiskSummary {
 export interface ManagedRadarGuardEntry {
   score: number;
   tier: 'strong' | 'watch' | 'skip';
+  bias?: 'long' | 'short' | 'neutral';
   archetype?: 'ignition' | 'pullback' | 'squeeze' | 'compression' | 'none';
   archetypeScore?: number;
   headroomToWallAtr?: number | null;
@@ -1599,21 +1600,37 @@ export class RiskEngine {
       !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
     const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
     const strongThr = managedGuard?.strongThreshold ?? 75;
+    const orderSide: 'long' | 'short' = isLong ? 'long' : 'short';
+    const isOppositeRadarBias =
+      radarEntry?.bias !== undefined &&
+      radarEntry.bias !== 'neutral' &&
+      radarEntry.bias !== orderSide;
+    const hasTradableArchetypeQualified =
+      radarEntry !== undefined &&
+      radarEntry.qualified === true &&
+      radarEntry.archetype !== 'compression' &&
+      !isOppositeRadarBias;
     const isSoftQualified =
       radarEntry !== undefined &&
       (radarEntry.score >= strongThr ||
-        radarEntry.qualified === true ||
+        hasTradableArchetypeQualified ||
         (managedGuard?.noteTriggeredSymbols?.has(symbol) === true && radarEntry.score >= 55));
     const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && !isSoftQualified;
     if (isWatchOrWeak) {
       const tierText = radarEntry.tier === 'watch' ? '观察档(watch)' : '偏弱档(skip)';
+      const oppositeBiasNote =
+        radarEntry.qualified === true &&
+        radarEntry.archetype !== 'compression' &&
+        isOppositeRadarBias
+          ? `，雷达原型达标方向为${radarEntry.bias === 'long' ? '做多(long)' : '做空(short)'}与当前开${isLong ? '多' : '空'}方向相反，不能借反向 qualified 豁免准入`
+          : '';
       if (watchTierMode === 'block') {
         return {
           ok: false,
           reason:
             `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}` +
-            `（${tierText}，未命中四原型达标亦未触发观察笔记价位），禁止新开仓；仅放行强关注 strong ≥ ${strongThr}` +
-            `、AI500 v3 原型达标(qualified) 或笔记触发且评分 ≥ 55 的标的` +
+            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行强关注 strong ≥ ${strongThr}` +
+            `、同向 AI500 v3 三类交易原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的` +
             `（保留达标标的的近价 Maker LIMIT 挂单与突破市价入场）。`,
         };
       }
@@ -1622,7 +1639,7 @@ export class RiskEngine {
         return {
           ok: false,
           reason:
-            `观察档禁市价追单（硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}（${tierText}），` +
+            `观察档禁市价追单（硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}（${tierText}${oppositeBiasNote}），` +
             `禁止使用 market 市价追突破/破位（震荡市极易追在扫损点并承受双边 Taker 手续费）。` +
             `请改用 limit 挂关键结构位（POC/支撑阻力墙）的 Maker 限价单，或等待评分升至 ≥ ${strongThr} 再入场。`,
         };
@@ -1632,7 +1649,7 @@ export class RiskEngine {
         return {
           ok: false,
           reason:
-            `观察档禁穿价立即成交限价（硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}（${tierText}），` +
+            `观察档禁穿价立即成交限价（硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}（${tierText}${oppositeBiasNote}），` +
             `挂单价 ${entryPrice} 已穿透当前市价 ${price}（等价市价追单）。请改挂真正回踩/反抽结构位的 Maker 限价单，或放弃观望。`,
         };
       }

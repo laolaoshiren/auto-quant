@@ -10,6 +10,7 @@ import {
   usesModelPicker,
 } from '@aq/shared';
 import { initDb, closeDb } from '../db/index.js';
+import { env } from '../env.js';
 import { Vault } from '../crypto/vault.js';
 import { aiModels, traders } from '../store/repositories.js';
 import { TraderManager } from './manager.js';
@@ -133,8 +134,13 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
 
   const savedUrl = process.env.MAGPIE_GATEWAY_URL;
   const savedKey = process.env.MAGPIE_GATEWAY_KEY;
+  const mutableEnv = env as { allowPrivateLlmHosts: string };
+  const savedAllowPrivate = mutableEnv.allowPrivateLlmHosts;
   process.env.MAGPIE_GATEWAY_URL = mock.baseUrl;
   process.env.MAGPIE_GATEWAY_KEY = 'sk-magpie-test-key';
+  mutableEnv.allowPrivateLlmHosts = savedAllowPrivate
+    ? `${savedAllowPrivate},127.0.0.1`
+    : '127.0.0.1';
 
   const originalStart = AutoTrader.prototype.start;
   const originalStop = AutoTrader.prototype.stop;
@@ -207,6 +213,7 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
     else process.env.MAGPIE_GATEWAY_URL = savedUrl;
     if (savedKey === undefined) delete process.env.MAGPIE_GATEWAY_KEY;
     else process.env.MAGPIE_GATEWAY_KEY = savedKey;
+    mutableEnv.allowPrivateLlmHosts = savedAllowPrivate;
     mock.server.close();
     closeDb();
     rmSync(workDir, { recursive: true, force: true });

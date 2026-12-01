@@ -28,6 +28,7 @@ import { classifyBtcMacroRegime } from '../managed/eventGate.js';
 import {
   AI500_ARCHETYPE_LABELS,
   AI500_DEFAULTS,
+  AI500_MIN_WALL_VOLUME_SHARE,
   computeReturnPct,
   rankAi500Candidates,
   scoreAi500Symbol,
@@ -101,8 +102,8 @@ export interface Ai500BenchmarkOptions {
   /** 计算横截面 Spearman Rank-IC 所需的最小有效标的数（默认 4）。 */
   minCrossSectionSize?: number;
   /**
-   * 可选：有效阻力/支撑墙最小成交额占比门槛（默认 0，严格按 `computeVolumeProfile` 原始墙输出）。
-   * 若设为如 `0.05`，则忽略成交额占比 `< 5%` 的微弱上/下影线档位，便于消融对比。
+   * 可选：有效阻力/支撑墙最小成交额占比门槛（默认 `AI500_MIN_WALL_VOLUME_SHARE` = 0.05，与生产口径一致）。
+   * 显式设为 `0` 可关闭弱墙过滤，便于消融对比。
    */
   minWallVolumeShare?: number;
   /** 是否在报告中保留逐截面逐标的轨迹（默认 false；单测零前视验证可开启）。 */
@@ -323,7 +324,7 @@ export function computeForwardWallHeadroom(
   }
 
   const wall = bias === 'long' ? vp.upperWall : vp.lowerWall;
-  const minShare = Math.max(0, options.minWallVolumeShare ?? 0);
+  const minShare = Math.max(0, options.minWallVolumeShare ?? AI500_MIN_WALL_VOLUME_SHARE);
   if (!wall || (minShare > 0 && wall.volumeShare < minShare)) {
     return {
       headroomToWallPct: null,
@@ -566,7 +567,7 @@ export function runAi500Benchmark(
   const strongThreshold = options.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThreshold = options.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
   const minCrossSectionSize = Math.max(3, Math.round(options.minCrossSectionSize ?? 4));
-  const minWallVolumeShare = Math.max(0, options.minWallVolumeShare ?? 0);
+  const minWallVolumeShare = Math.max(0, options.minWallVolumeShare ?? AI500_MIN_WALL_VOLUME_SHARE);
 
   interface SymbolCursor {
     series: BenchmarkSymbolSeries;
@@ -879,6 +880,9 @@ export function runAi500Benchmark(
           btcRegime,
           headroomToWallPct: headroom.headroomToWallPct,
           headroomToWallAtr: headroom.headroomToWallAtr,
+          ...(minWallVolumeShare >= AI500_MIN_WALL_VOLUME_SHARE && headroom.wallVolumeShare !== null
+            ? { wallVolumeShare: headroom.wallVolumeShare }
+            : {}),
           ...(derivativesFlow ? { derivativesFlow } : {}),
           ...(cursor.series.spreadPct !== undefined ? { spreadPct: cursor.series.spreadPct } : {}),
         },

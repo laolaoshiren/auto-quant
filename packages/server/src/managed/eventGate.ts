@@ -26,7 +26,7 @@ export interface ManagedLlmGateInput {
   isAnomalyWake: boolean;
   /** 本轮 AI500 全市场雷达最高分（无有效标的时可传 0/null/undefined）。 */
   topRadarScore: number | null | undefined;
-  /** 本轮 AI500 v3 达标候选数（四原型达标或强关注且非贴墙）；> 0 时放行唤醒 LLM。 */
+  /** 本轮 AI500 v3 达标候选数（三类交易原型起爆/回踩/挤压达标或强关注，且非贴墙、非逆宏观）；> 0 时放行唤醒 LLM。 */
   qualifiedRadarCount?: number;
   /** 本轮已触达观察笔记结构价位的标的数；> 0 时放行唤醒 LLM。 */
   noteTriggeredCount?: number;
@@ -268,11 +268,11 @@ export function classifyBtcMacroRegime(
 
   let summary: string;
   if (regime === 'bull_trend') {
-    summary = `多头趋势(bull_trend · EMA20 ${ema20Str} > EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 顺多 1.0× / 逆空 ${counterMult}×`;
+    summary = `多头趋势(bull_trend · EMA20 ${ema20Str} > EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 顺多放行(1.0×) / 逆空默认风控硬拦截(未开硬拦时降权 ${counterMult}×)`;
   } else if (regime === 'bear_trend') {
-    summary = `空头趋势(bear_trend · EMA20 ${ema20Str} < EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 顺空 1.0× / 逆多 ${counterMult}×`;
+    summary = `空头趋势(bear_trend · EMA20 ${ema20Str} < EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 顺空放行(1.0×) / 逆多默认风控硬拦截(未开硬拦时降权 ${counterMult}×)`;
   } else {
-    summary = `震荡中性(range_chop · EMA20 ${ema20Str} / EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 多空均 1.0×`;
+    summary = `震荡中性(range_chop · EMA20 ${ema20Str} / EMA50 ${ema50Str}, ${spreadStr}, 收盘 ${closeStr}, ER=${efficiencyRatio.toFixed(2)}, ATR4h=${atr4hPct.toFixed(2)}%) · 多空均放行(1.0×)`;
   }
 
   const riskMultiplierFor = (side: 'long' | 'short'): number => {

@@ -31,7 +31,7 @@ export interface PersistedRadarItem {
   headroomToWallAtr?: number | null;
   /** AI500 v3 是否贴墙无空间（< 0.8×ATR）。 */
   wallBlocked?: boolean;
-  /** AI500 v3 是否满足强关注或四原型达标准入（且非贴墙）。 */
+  /** AI500 v3 是否满足强关注或三类交易原型（起爆/回踩/挤压）达标准入（且非贴墙、非逆宏观）。 */
   qualified?: boolean;
 }
 

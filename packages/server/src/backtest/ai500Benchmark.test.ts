@@ -355,9 +355,9 @@ test('专项隔离验证：贴墙废票拦截（v2 strong 踩雷 vs v3 硬拦截
       oiMult = 0.999;
     } else if (i <= 124) {
       const t = (i - 107) / 17;
-      close = 104 * (0.957 + 0.0385 * t);
-      qv = i >= 120 ? 4_200_000 : 2_100_000;
-      tbr = 0.64;
+      close = 104 * (0.957 + 0.0404 * t);
+      qv = i >= 123 ? 6_500_000 : i >= 120 ? 4_200_000 : 2_100_000;
+      tbr = 0.66;
       oiMult = 1.015;
     } else {
       close = wp * 0.996;
@@ -365,7 +365,7 @@ test('专项隔离验证：贴墙废票拦截（v2 strong 踩雷 vs v3 硬拦截
       tbr = 0.4;
       oiMult = 0.995;
     }
-    const bar = makeBar(i, wp, Math.max(wp, close) * 1.0012, Math.min(wp, close) * 0.9988, close, qv, tbr);
+    const bar = makeBar(i, wp, Math.max(wp, close) * 1.0018, Math.min(wp, close) * 0.9982, close, qv, tbr);
     wall15.push(bar);
     woi *= oiMult;
     wallOi.push({ timestamp: bar.closeTime, openInterestUsd: woi });

@@ -800,4 +800,95 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
   );
   assert.equal(counterMacroBlocked.approved.length, 0, '开关 D 逆势硬护栏不可被原型/笔记触发绕过');
   assert.match(counterMacroBlocked.rejected[0]?.reason ?? '', /BTC 4h 宏观 Regime 逆势拦截/);
+
+  // 6) 方向一致性校验：雷达 bias='short' 的 qualified=true 不得豁免反向 open_long，但放行同向 open_short
+  const directionalRadar = new Map([
+    [
+      'NEARUSDT',
+      {
+        score: 70,
+        tier: 'watch' as const,
+        bias: 'short' as const,
+        archetype: 'pullback' as const,
+        archetypeScore: 81,
+        headroomToWallAtr: 2.4,
+        wallBlocked: false,
+        qualified: true,
+      },
+    ],
+    [
+      'SSVUSDT',
+      {
+        score: 70,
+        tier: 'watch' as const,
+        bias: 'long' as const,
+        archetype: 'compression' as const,
+        archetypeScore: 84,
+        headroomToWallAtr: 2.5,
+        wallBlocked: false,
+        qualified: true, // 防御性校验：即使上游误传 compression+qualified=true，风控也绝不放行
+      },
+    ],
+  ]);
+
+  const oppositeBiasRejected = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 2.86,
+        takeProfit: 3.1,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: { radarBySymbol: directionalRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(oppositeBiasRejected.approved.length, 0, '模型下单方向与雷达 bias 相反时绝不能借反向 qualified 豁免');
+  assert.match(oppositeBiasRejected.rejected[0]?.reason ?? '', /不能借反向 qualified 豁免准入/);
+
+  const alignedBiasApproved = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 2.9784,
+        takeProfit: 2.75,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: { radarBySymbol: directionalRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(
+    alignedBiasApproved.approved.length,
+    1,
+    `同向 qualified 应正常放行：${alignedBiasApproved.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 7) 防御性校验：compression 原型即便 qualified=true 也不得豁免低分观察档拦截
+  const compressionBlocked = engine.review(
+    [
+      makeDecision({
+        symbol: 'SSVUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 2.744,
+        takeProfit: 2.95,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: { radarBySymbol: directionalRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(compressionBlocked.approved.length, 0, 'compression 观察原型绝不得借 qualified 豁免 Switch B');
+  assert.match(compressionBlocked.rejected[0]?.reason ?? '', /三类交易原型（起爆\/回踩\/挤压）达标/);
 });

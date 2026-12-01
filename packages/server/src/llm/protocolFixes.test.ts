@@ -269,6 +269,52 @@ test('★★★ Fix 2 (Gemini)：并行同名工具（3 次 update_notes + 1 次
   );
 });
 
+test('★★★ Fix 2b (Gemini 末轮连续 user 合并)：assistant(toolCalls) → tool(result) → user(nudge) 合并为单个 user turn，严格维持 user/model 交替', () => {
+  const msgs: ChatMessage[] = [
+    { role: 'system', content: '你是交易员' },
+    { role: 'user', content: '请分析本轮市场' },
+    {
+      role: 'assistant',
+      content: '',
+      toolCalls: [
+        {
+          id: 'fc_plan_1',
+          name: 'plan',
+          arguments: '{"market_regime":"多头"}',
+          thoughtSignature: 'sig_plan_1',
+        },
+      ],
+    },
+    { role: 'tool', toolCallId: 'fc_plan_1', toolName: 'plan', content: '{"ok":true,"step":"planned"}' },
+    { role: 'user', content: '这是本周期最后一轮，请立即调用 finalize 提交最终决策数组。' },
+  ];
+
+  const body = gemini.buildBody(msgs, {
+    tools: SAMPLE_TOOLS,
+    toolChoice: { type: 'function', name: 'finalize' },
+  });
+  const contents = body['contents'] as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+
+  assert.equal(contents.length, 3, '必须严格保持 user → model → user 共 3 个 turns，绝不得出现连续两条 user');
+  assert.deepEqual(
+    contents.map((c) => c.role),
+    ['user', 'model', 'user'],
+  );
+
+  const lastUserParts = contents[2]!.parts;
+  assert.equal(lastUserParts.length, 2, '合并后的末尾 user turn 必须依次包含 functionResponse 与 text 两个 part');
+  assert.deepEqual(lastUserParts[0], {
+    functionResponse: {
+      id: 'fc_plan_1',
+      name: 'plan',
+      response: { ok: true, step: 'planned' },
+    },
+  });
+  assert.deepEqual(lastUserParts[1], {
+    text: '这是本周期最后一轮，请立即调用 finalize 提交最终决策数组。',
+  });
+});
+
 test('★★★ Fix 2 (Gemini SSE)：mergeGeminiStreamChunks 合并多片 text/thought/functionCall/thoughtSignature/usageMetadata', () => {
   const lines = [
     ': keep-alive',
@@ -794,6 +840,54 @@ test('★★★ Fix 6：协议降级不吃网络重试配额（maxRetries=1 时�
       (err: unknown) => err instanceof LlmError && err.kind === 'bad_request',
     );
     assert.equal(calls, 2, '对象 tool_choice 最多降级 1 次（总请求 2 次），绝不死循环');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('★★★ Fix 6b：未实际发送 reasoning_effort（probe 请求或非 OpenAI 协议）遇含 reasoning 字样 400 不触发无效重试且保留配置', async () => {
+  const origFetch = globalThis.fetch;
+  let calls = 0;
+  let lastBody: Record<string, unknown> | null = null;
+  globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+    calls += 1;
+    lastBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    if (calls === 1) {
+      return new Response(
+        JSON.stringify({ error: { message: 'Invalid prompt: reasoning syntax error' } }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        model: 'deepseek-chat',
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  }) as typeof globalThis.fetch;
+
+  try {
+    const client = new LlmClient({
+      provider: 'deepseek',
+      apiKey: 'sk-test',
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+      reasoningEffort: 'high',
+      maxRetries: 0,
+    });
+    // probe 请求未发送 reasoning_effort：400 应直接抛出（仅 1 次请求），不得触发无效降级重试
+    await assert.rejects(
+      () => client.chat([{ role: 'user', content: 'ping' }], { probe: true }),
+      (err: unknown) => err instanceof LlmError && err.kind === 'bad_request',
+    );
+    assert.equal(calls, 1, 'probe 未发送 reasoning_effort 时绝不多跑 1 次无效重试');
+
+    // 后续正常请求仍保留 reasoning_effort='high'
+    const res = await client.chat([{ role: 'user', content: 'real call' }]);
+    assert.equal(res.text, 'ok');
+    assert.equal(calls, 2);
+    assert.equal(lastBody?.['reasoning_effort'], 'high', '实例 reasoningEffort 不得被未发送该字段的 probe 400 误清');
   } finally {
     globalThis.fetch = origFetch;
   }

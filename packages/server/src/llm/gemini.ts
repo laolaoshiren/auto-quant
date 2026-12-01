@@ -177,6 +177,15 @@ export function buildBody(
   const contents: JsonObject[] = [];
   let lastAssistantToolCalls: readonly ToolCall[] | undefined;
 
+  const pushUserParts = (parts: readonly JsonObject[]): void => {
+    const prev = contents[contents.length - 1];
+    if (prev && prev['role'] === 'user' && Array.isArray(prev['parts'])) {
+      (prev['parts'] as JsonObject[]).push(...parts);
+      return;
+    }
+    contents.push({ role: 'user', parts: [...parts] });
+  };
+
   for (let i = 0; i < turns.length; ) {
     const m = turns[i]!;
     if (m.role === 'tool') {
@@ -248,7 +257,7 @@ export function buildBody(
         return { functionResponse };
       });
 
-      contents.push({ role: 'user', parts });
+      pushUserParts(parts);
       lastAssistantToolCalls = undefined;
       continue;
     }
@@ -277,11 +286,16 @@ export function buildBody(
       continue;
     }
 
-    contents.push({
+    if (m.role === 'assistant') {
       // Role `model` — the string `assistant` is not a valid Gemini role.
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    });
+      contents.push({
+        role: 'model',
+        parts: [{ text: m.content }],
+      });
+    } else {
+      // 严守 Gemini `user / model` 角色交替规范：若前一条已是 `user`（如工具回调后的末轮催促消息），并入其 parts[]。
+      pushUserParts([{ text: m.content }]);
+    }
     lastAssistantToolCalls = undefined;
     i += 1;
   }

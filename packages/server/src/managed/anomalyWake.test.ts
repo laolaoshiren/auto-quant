@@ -284,6 +284,46 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
   });
   assert.equal(trigOiDivBlocked, null, '带 OI背离 标签的空心波动标的绝不触发异动唤醒');
 
+  // 4b) 逆宏观 counterMacro === true 或带 逆势诱多/逆势诱空 警告标签的标的绝不触发无效 breakout_ignition 唤醒
+  const trigCounterMacroFlagBlocked = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({
+        symbol: 'CTRMACROUSDT',
+        score: 86,
+        counterMacro: true,
+        tags: ['早期放量起爆'],
+      }),
+    ],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigCounterMacroFlagBlocked, null, 'counterMacro=true 逆宏观标的不得触发无效 breakout_ignition 唤醒');
+
+  const trigCounterMacroTagBlocked = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({
+        symbol: 'TRAPTAGUSDT',
+        score: 85,
+        tags: ['熊市逆势诱多警惕', '早期放量起爆'],
+      }),
+      makeCandidate({
+        symbol: 'TRAPSHORTUSDT',
+        score: 85,
+        bias: 'short',
+        tags: ['牛市逆势诱空警惕', '早期放量起爆'],
+      }),
+    ],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigCounterMacroTagBlocked, null, '带逆势诱多/逆势诱空警告标签的标的不得触发无效 breakout_ignition 唤醒');
+
   // 5) 非加密永续（美股/黄金）绝不触发 breakout_ignition 唤醒
   const trigNonCrypto = evaluateAnomalyCandidates({
     candidates: [makeCandidate({ symbol: 'NVDAUSDT', score: 88 }), makeCandidate({ symbol: 'XAUUSDT', score: 86 })],
