@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import type { Kline } from '@aq/shared';
 
 import {
+  AI500_ARCHETYPE_QUALIFY_THRESHOLD,
+  AI500_MIN_WALL_VOLUME_SHARE,
   aggregate15mTo1h,
   filterRadarUniverse,
   rankAi500Candidates,
@@ -933,7 +935,11 @@ test('★ AI500 v3 四条正交原型轨道：ignition / pullback / squeeze / co
   assert.equal(compRes.bias, 'long');
   assert.equal(compRes.archetype, 'compression', `低波压缩贴沿+OI堆高应识别为 compression，实际 ${compRes.archetype}`);
   assert.ok(compRes.archetypeScore >= 72, `compression 契合分应 ≥72，实际 ${compRes.archetypeScore}`);
-  assert.equal(compRes.qualified, true);
+  assert.equal(
+    compRes.qualified,
+    false,
+    'compression 已降级为观察/蓄势预警原型，在自身 score < strongThreshold 时绝不可单独置 qualified=true',
+  );
   assert.ok(compRes.tags.includes('原型:波动压缩'));
 });
 
@@ -1228,7 +1234,10 @@ test('★ AI500 v3 横截面百分位 / Z-score 与多原型四轨选票器 sele
   assert.ok(selectedSyms.includes('IGN1USDT'), '应选出 ignition 最优非主流代表');
   assert.ok(selectedSyms.includes('PB1USDT'), '应选出 pullback 最优非主流代表');
   assert.ok(selectedSyms.includes('SQZ1USDT'), '应选出 squeeze 最优非主流代表');
-  assert.ok(selectedSyms.includes('COMP1USDT'), '应选出 compression 最优非主流代表');
+  assert.ok(selectedSyms.includes('COMP1USDT'), '应选出 compression 最优非主流代表供观察笔记');
+  // compression 降级为观察预警原型：rankAi500Candidates 中 score < strongThreshold 必须保持 qualified=false
+  const rankedComp = rankResult.ranked.find((c) => c.symbol === 'COMP1USDT')!;
+  assert.equal(rankedComp.qualified, false, 'rankAi500Candidates 不得把低分 compression 翻转为 qualified=true');
   // 保底主流必须在 Top 4 保护段内
   const top4Syms = selectedSyms.slice(0, 4);
   assert.ok(top4Syms.includes('BTCUSDT') && top4Syms.includes('ETHUSDT'));
@@ -1245,5 +1254,408 @@ test('★ AI500 v3 横截面百分位 / Z-score 与多原型四轨选票器 sele
   assert.deepEqual(
     scarce.map((c) => c.symbol),
     ['CLEAN1USDT', 'BLOCK1USDT'],
+  );
+});
+
+test('★ AI500 v3 校准 #1：AI500_MIN_WALL_VOLUME_SHARE=0.05 过滤弱噪点墙并保持缺省向后兼容', () => {
+  assert.equal(AI500_MIN_WALL_VOLUME_SHARE, 0.05);
+  assert.equal(AI500_ARCHETYPE_QUALIFY_THRESHOLD, 74);
+
+  const k15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.58,
+    lastVolMultiplier: 2.3,
+    lastBodyRatio: 0.76,
+    lastJumpPct: 0.004,
+  });
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 82,
+    stepPct: 0.005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 28_000_000,
+    takerBuyRatio: 0.58,
+  });
+  const baseInput = {
+    symbol: 'WSHAREUSDT',
+    price: k15[79]!.close,
+    quoteVolume24h: 320_000_000,
+    changePercent24h: 7.5,
+    fundingRate: 0.00008,
+    klines15m: k15,
+    klines4h: k4h,
+    openInterestUsd: 120_000_000,
+    oiChange1hPct: 2.2,
+    oiChange4hPct: 4.5,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.3,
+  };
+
+  const baseline = scoreAi500Symbol(baseInput);
+  // 弱墙噪点（wallVolumeShare = 0.03 < 0.05）：应忽略贴墙扣分与 wallBlocked
+  const weakWall = scoreAi500Symbol({
+    ...baseInput,
+    headroomToWallAtr: 0.4,
+    headroomToWallPct: 0.35,
+    wallVolumeShare: 0.03,
+  });
+  // 强墙临界（wallVolumeShare = 0.05 === 阈值）：正常触发贴墙阻断与扣分
+  const strongWallEdge = scoreAi500Symbol({
+    ...baseInput,
+    headroomToWallAtr: 0.4,
+    headroomToWallPct: 0.35,
+    wallVolumeShare: 0.05,
+  });
+  // 未传 wallVolumeShare（undefined / null）：严格向后兼容原逻辑
+  const legacyUndef = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 0.4 });
+  const legacyNull = scoreAi500Symbol({ ...baseInput, headroomToWallAtr: 0.4, wallVolumeShare: null });
+
+  assert.equal(weakWall.wallBlocked, false, 'wallVolumeShare < 5% 弱墙绝不可触发 wallBlocked');
+  assert.equal(weakWall.headroomToWallAtr, null, '弱墙应视为无有效墙（headroomToWallAtr=null）');
+  assert.equal(weakWall.score, baseline.score, '弱墙不应施加贴墙扣分');
+  assert.ok(!weakWall.tags.some((t) => t.startsWith('贴墙无空间')));
+
+  assert.equal(strongWallEdge.wallBlocked, true, 'wallVolumeShare >= 5% 应正常触发 wallBlocked');
+  assert.equal(strongWallEdge.qualified, false);
+  assert.ok(baseline.score - strongWallEdge.score >= 9);
+
+  assert.equal(legacyUndef.wallBlocked, true);
+  assert.equal(legacyNull.wallBlocked, true);
+  assert.equal(legacyUndef.score, strongWallEdge.score);
+  assert.equal(legacyNull.score, strongWallEdge.score);
+});
+
+test('★ AI500 v3 校准 #2/#3：compression 绝不单独 qualified、逆宏观折减禁止非 squeeze 原型豁免、极端 squeeze 保留例外', () => {
+  const bull4h = makeTrendKlines({
+    count: 45,
+    startPrice: 80,
+    stepPct: 0.006,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 30_000_000,
+    takerBuyRatio: 0.58,
+  });
+
+  // 1) 逆宏观 ignition（bear_trend 做多）：archetypeScore 显著折减（-14），且无法单靠原型豁免 qualified
+  const ign15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.0004,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.54,
+    lastVolMultiplier: 2.1,
+    lastBodyRatio: 0.7,
+    lastJumpPct: 0.006,
+  });
+  for (let i = 0; i < ign15.length - 1; i += 1) {
+    const k = ign15[i]!;
+    k.high = Math.max(k.high, k.close * 1.0045);
+    k.low = Math.min(k.low, k.close * 0.9955);
+  }
+  const ignBase = {
+    symbol: 'CTRMACROUSDT',
+    price: ign15[79]!.close,
+    quoteVolume24h: 260_000_000,
+    changePercent24h: 5.0,
+    fundingRate: 0.00018,
+    klines15m: ign15,
+    klines4h: bull4h,
+    openInterestUsd: 90_000_000,
+    oiChange1hPct: 2.6,
+    oiChange4hPct: 5.2,
+    btcReturn1hPct: 0.8,
+    btcReturn4hPct: 4.5, // 让 RS 偏弱，确保 bear_trend 下线性分 < 75，专测原型豁免隔离
+    headroomToWallAtr: 2.6,
+  };
+  const ignWithBull = scoreAi500Symbol({ ...ignBase, btcRegime: 'bull_trend' });
+  const ignCounterBear = scoreAi500Symbol({ ...ignBase, btcRegime: 'bear_trend' });
+
+  assert.equal(ignWithBull.archetype, 'ignition');
+  assert.equal(ignWithBull.qualified, true);
+  assert.equal(ignCounterBear.archetype, 'ignition');
+  assert.equal(ignCounterBear.counterMacro, true);
+  assert.ok(
+    ignWithBull.archetypeScore - ignCounterBear.archetypeScore >= 12,
+    `熊市逆势做多 ignition 原型分应折减 ≥12（顺=${ignWithBull.archetypeScore} vs 逆=${ignCounterBear.archetypeScore}）`,
+  );
+  assert.ok(ignCounterBear.score < 75, `预期逆宏观测试样本总分 <75，实际 ${ignCounterBear.score}`);
+  assert.equal(ignCounterBear.qualified, false, '逆宏观 ignition 绝不可单靠原型豁免 qualified');
+  // 经过 rankAi500Candidates 也不得被误翻转回 qualified=true
+  const rankedCounter = rankAi500Candidates([ignCounterBear]);
+  assert.equal(rankedCounter.ranked[0]!.qualified, false);
+
+  // 2) 对称验证：牛市逆势做空 pullback 折减且不得借原型豁免 qualified
+  const bear4h = makeTrendKlines({
+    count: 45,
+    startPrice: 120,
+    stepPct: -0.006,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 28_000_000,
+    takerBuyRatio: 0.42,
+  });
+  const pbShort15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: -0.0018,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_200_000,
+    takerBuyRatio: 0.45,
+  });
+  let sp = pbShort15[76]!.close;
+  for (let i = 77; i < 80; i += 1) {
+    const k = pbShort15[i]!;
+    k.open = sp;
+    k.close = sp * 1.003;
+    k.high = k.close * 1.001;
+    k.low = sp * 0.999;
+    k.quoteVolume = 1_200_000;
+    k.takerBuyQuote = 1_200_000 * 0.5;
+    sp = k.close;
+  }
+  const pbShortBase = {
+    symbol: 'SHRTPBUSDT',
+    price: pbShort15[79]!.close,
+    quoteVolume24h: 220_000_000,
+    changePercent24h: -5.5,
+    fundingRate: -0.00005,
+    klines15m: pbShort15,
+    klines4h: bear4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: 1.0,
+    oiChange4hPct: 2.5,
+    btcReturn1hPct: 0.0,
+    btcReturn4hPct: 0.0,
+    headroomToWallAtr: 2.6,
+  };
+  const pbShortInBear = scoreAi500Symbol({ ...pbShortBase, btcRegime: 'bear_trend' });
+  const pbShortInBull = scoreAi500Symbol({ ...pbShortBase, btcRegime: 'bull_trend' });
+  assert.equal(pbShortInBear.archetype, 'pullback');
+  assert.equal(pbShortInBear.qualified, true);
+  assert.equal(pbShortInBull.archetype, 'pullback');
+  assert.equal(pbShortInBull.counterMacro, true);
+  assert.ok(pbShortInBear.archetypeScore - pbShortInBull.archetypeScore >= 12);
+  assert.equal(pbShortInBull.qualified, false, '牛市逆势做空 pullback 绝不可借原型豁免 qualified');
+
+  // 3) 极端方向校验 squeeze 在 bear_trend 下仍允许作为例外豁免 qualified
+  const sq15 = makeTrendKlines({
+    count: 80,
+    startPrice: 10,
+    stepPct: 0.0002,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_800_000,
+    takerBuyRatio: 0.51,
+  });
+  const sqLast = sq15[79]!;
+  sqLast.open = sq15[78]!.close;
+  sqLast.low = sqLast.open * 0.972;
+  sqLast.close = sqLast.open * 1.003;
+  sqLast.high = sqLast.close * 1.003;
+  sqLast.quoteVolume = 2_400_000;
+  sqLast.takerBuyQuote = 2_400_000 * 0.56;
+  const sqInBear = scoreAi500Symbol({
+    symbol: 'BEARSQZUSDT',
+    price: sqLast.close,
+    quoteVolume24h: 190_000_000,
+    changePercent24h: -2.0,
+    fundingRate: -0.00045,
+    klines15m: sq15,
+    klines4h: bull4h,
+    openInterestUsd: 70_000_000,
+    oiChange1hPct: -2.6,
+    oiChange4hPct: -4.2,
+    btcReturn1hPct: 0.0,
+    btcReturn4hPct: 0.1,
+    btcRegime: 'bear_trend',
+    headroomToWallAtr: 2.6,
+    derivativesFlow: { liquidationImbalance1h: 0.62 },
+  });
+  assert.equal(sqInBear.archetype, 'squeeze');
+  assert.ok(sqInBear.archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD);
+  assert.equal(sqInBear.qualified, true, '经过方向校验的极端 squeeze 且未贴墙时在逆宏观下保留豁免');
+});
+
+test('★ AI500 v3 校准 #4/#5：放开原型分下限过滤平庸 range_chop pullback，且严格按方向校验 squeeze 强平偏斜符号', () => {
+  const bull4h = makeTrendKlines({
+    count: 45,
+    startPrice: 80,
+    stepPct: 0.004,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 25_000_000,
+    takerBuyRatio: 0.53,
+  });
+
+  // 1) 平庸 range_chop 噪音 pullback：未真正缩量(volRatio~1.1) + 主动卖盘背离(46%) + OI 撤离(-3.2%)
+  const weakPb15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.0008,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.52,
+  });
+  let wp = weakPb15[75]!.close;
+  for (let i = 76; i < 80; i += 1) {
+    const k = weakPb15[i]!;
+    k.open = wp;
+    k.close = wp * 0.998;
+    k.high = wp * 1.001;
+    k.low = k.close * 0.999;
+    k.quoteVolume = 2_150_000; // 未缩量
+    k.takerBuyQuote = 2_150_000 * 0.45; // 主动卖盘背离
+    wp = k.close;
+  }
+  const weakPbRes = scoreAi500Symbol({
+    symbol: 'WEAKPBUSDT',
+    price: weakPb15[79]!.close,
+    quoteVolume24h: 150_000_000,
+    changePercent24h: 1.5,
+    fundingRate: 0.0001,
+    klines15m: weakPb15,
+    klines4h: bull4h,
+    openInterestUsd: 60_000_000,
+    oiChange1hPct: -1.6,
+    oiChange4hPct: -3.2,
+    btcReturn1hPct: 0.5,
+    btcReturn4hPct: 1.5,
+    btcRegime: 'range_chop',
+  });
+  assert.equal(weakPbRes.bias, 'long');
+  if (weakPbRes.archetype === 'pullback') {
+    assert.ok(
+      weakPbRes.archetypeScore < 70,
+      `放开下限后，range_chop 缩量不足+流背离的平庸 pullback 原型分应落在 <70，实际 ${weakPbRes.archetypeScore}`,
+    );
+  }
+  assert.equal(weakPbRes.qualified, false, '平庸 range_chop pullback 不得触发 qualified');
+
+  // 2) 强平偏斜符号防反向误触发：liqImb1h = +0.68（空头爆仓利多）绝不可触发做空 squeeze！
+  const bear4h = makeTrendKlines({
+    count: 45,
+    startPrice: 120,
+    stepPct: -0.005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 25_000_000,
+    takerBuyRatio: 0.44,
+  });
+  const bear15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: -0.001,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_800_000,
+    takerBuyRatio: 0.45,
+  });
+  const wrongSignShort = scoreAi500Symbol({
+    symbol: 'WRONGSIGNUSDT',
+    price: bear15[79]!.close,
+    quoteVolume24h: 200_000_000,
+    changePercent24h: -3.5,
+    fundingRate: 0.00005, // 非极端费率
+    klines15m: bear15,
+    klines4h: bear4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: -2.8,
+    oiChange4hPct: -4.5,
+    headroomToWallAtr: 2.5,
+    derivativesFlow: { liquidationImbalance1h: 0.68 }, // 空头爆仓利多，与 bias='short' 反向！
+  });
+  assert.equal(wrongSignShort.bias, 'short');
+  assert.notEqual(
+    wrongSignShort.archetype,
+    'squeeze',
+    'liqImb1h=+0.68（空头爆仓利多）绝不可反向触发做空 squeeze',
+  );
+
+  // 对称正确方向：bias='short' + liqImb1h = -0.68（多头爆仓利空）+ 长上影扫损回收 -> 正常触发做空 squeeze
+  const shortSq15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: -0.0005,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_800_000,
+    takerBuyRatio: 0.47,
+  });
+  const sLast = shortSq15[79]!;
+  sLast.open = shortSq15[78]!.close;
+  sLast.high = sLast.open * 1.028; // 向上扫损长上影
+  sLast.close = sLast.open * 0.997; // 强力收回开盘下方
+  sLast.low = sLast.close * 0.997;
+  sLast.quoteVolume = 2_400_000;
+  sLast.takerBuyQuote = 2_400_000 * 0.42;
+  const rightSignShort = scoreAi500Symbol({
+    symbol: 'RIGHTSIGNUSDT',
+    price: sLast.close,
+    quoteVolume24h: 200_000_000,
+    changePercent24h: -1.8,
+    fundingRate: 0.00008,
+    klines15m: shortSq15,
+    klines4h: bear4h,
+    openInterestUsd: 80_000_000,
+    oiChange1hPct: -2.8,
+    oiChange4hPct: -4.5,
+    headroomToWallAtr: 2.5,
+    derivativesFlow: { liquidationImbalance1h: -0.68 }, // 多头爆仓利空，与 bias='short' 顺向！
+  });
+  assert.equal(rightSignShort.bias, 'short');
+  assert.equal(rightSignShort.archetype, 'squeeze', '顺向多头爆仓(-0.68)+长上影回收应触发做空 squeeze');
+  assert.ok(rightSignShort.archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD);
+  assert.equal(rightSignShort.qualified, true);
+
+  // 方向推断防反向：平盘长上影 + liqImb1h=+0.68（空头爆仓利多）绝不可通过 shortSqueezeSweep 误推 bias='short'
+  const flat15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_500_000,
+    takerBuyRatio: 0.5,
+  });
+  const flat4h = makeTrendKlines({
+    count: 45,
+    startPrice: 100,
+    stepPct: 0,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 15_000_000,
+    takerBuyRatio: 0.5,
+  });
+  const fLast = flat15[79]!;
+  fLast.open = 99.95;
+  fLast.high = 102.5;
+  fLast.close = 100.0;
+  fLast.low = 99.92;
+  const flatWrongLiq = scoreAi500Symbol({
+    symbol: 'FLATSWEEPUSDT',
+    price: fLast.close,
+    quoteVolume24h: 150_000_000,
+    changePercent24h: 0,
+    fundingRate: 0.00005,
+    klines15m: flat15,
+    klines4h: flat4h,
+    derivativesFlow: { liquidationImbalance1h: 0.68 },
+  });
+  assert.equal(
+    flatWrongLiq.bias,
+    'neutral',
+    '平盘长上影叠加正向空头爆仓(+0.68)绝不可误判为 shortSqueezeSweep',
+  );
+  // 对照：同一根平盘长上影叠加负向多头爆仓(-0.68)应准确触发 shortSqueezeSweep -> bias='short'
+  const flatRightLiq = scoreAi500Symbol({
+    symbol: 'FLATSWEEPOKUSDT',
+    price: fLast.close,
+    quoteVolume24h: 150_000_000,
+    changePercent24h: 0,
+    fundingRate: 0.00005,
+    klines15m: flat15,
+    klines4h: flat4h,
+    derivativesFlow: { liquidationImbalance1h: -0.68 },
+  });
+  assert.equal(
+    flatRightLiq.bias,
+    'short',
+    '平盘长上影叠加负向多头爆仓(-0.68)应正确触发 shortSqueezeSweep -> bias=short',
   );
 });
