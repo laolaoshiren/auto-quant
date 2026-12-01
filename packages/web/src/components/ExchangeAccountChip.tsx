@@ -16,6 +16,7 @@
  * 必须是结构化字段（`testnet`）渲染出来的徽章，不能靠名字里有没有「测试」两个字。
  */
 import type { ExchangeAccountRow } from '../lib/api';
+import { ExchangeLogo } from './ExchangeLogo';
 import { Badge } from './ui';
 
 /** 交易所短名（`EXCHANGES` 的 label 是"币安 USDT 本位合约"，在表格里太长）。 */
@@ -56,10 +57,19 @@ export function ExchangeAccountChip({
   const exchange = account.exchange ?? '';
   const short = exchangeShortLabel(exchange);
   const testnet = account.testnet === true;
+  const exchangeBadgeClass =
+    exchange === 'binance'
+      ? "inline-flex items-center gap-1 border-[#F0B90B]/35 bg-[#F0B90B]/10 text-[#F3C63F] [[data-skin='light']_&]:border-amber-600/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800"
+      : 'inline-flex items-center gap-1';
   return (
     <span className={`flex min-w-0 shrink-0 items-center gap-1 whitespace-nowrap ${className}`}>
-      <Badge tone={exchange === 'gate' ? 'accent' : 'neutral'} title={`交易所：${short}`}>
-        {short}
+      <Badge
+        tone={exchange === 'gate' ? 'accent' : 'neutral'}
+        className={exchangeBadgeClass}
+        title={`交易所：${short}`}
+      >
+        <ExchangeLogo exchange={exchange} className="h-3.5 w-3.5" />
+        <span>{short}</span>
       </Badge>
       <span className="min-w-0 max-w-[9rem] truncate text-xs text-ink-mid" title={account.label ?? ''}>
         {account.label ?? '未命名账户'}

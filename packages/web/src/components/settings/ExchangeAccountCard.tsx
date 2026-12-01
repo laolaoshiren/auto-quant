@@ -1,7 +1,8 @@
-import { Landmark, Pencil, RotateCw, Trash2, Wifi } from 'lucide-react';
+import { Pencil, RotateCw, Trash2, Wifi } from 'lucide-react';
 import type { ExchangeAccountRow, PreflightCheck } from '../../lib/api';
 import { Badge, Button, Collapsible, ErrorNote, cn } from '../ui';
 import { CheckList } from '../Badges';
+import { ExchangeLogo } from '../ExchangeLogo';
 import {
   DEFAULT_SETTLE_ASSET,
   fmtAmount,
@@ -73,12 +74,21 @@ export function ExchangeAccountCard({
       {/* 紧凑单行顶栏：图标 + 名称 + 标签 + 快捷动作 */}
       <div className="flex flex-wrap items-center gap-2 border-b border-base-800 bg-base-850/60 px-3 py-2">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-base-700 bg-base-800 text-ink-lo">
-          <Landmark aria-hidden className="h-3.5 w-3.5" />
+          <ExchangeLogo exchange={row.exchange} className="h-4 w-4" />
         </span>
         <span className="min-w-0 truncate text-sm font-bold text-ink-hi" title={row.label}>
           {row.label}
         </span>
-        <Badge tone="accent">{exchangeLabel.replace(/ USDT 本位合约/, '')}</Badge>
+        <Badge
+          tone={row.exchange === 'gate' ? 'accent' : 'neutral'}
+          className={
+            row.exchange === 'binance'
+              ? "border-[#F0B90B]/35 bg-[#F0B90B]/10 text-[#F3C63F] [[data-skin='light']_&]:border-amber-600/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800"
+              : undefined
+          }
+        >
+          {exchangeLabel.replace(/ USDT 本位合约/, '')}
+        </Badge>
         <Badge tone={row.testnet ? 'muted' : 'warn'} title={tradingEnvTitle(row.testnet)}>
           {tradingEnvLabel(row.testnet, 'short')}
         </Badge>

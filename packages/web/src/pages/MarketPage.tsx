@@ -17,6 +17,7 @@ import { useEvents } from '../lib/store';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
 import { Badge, Button, Empty, ErrorNote, Panel, Spinner3, TextInput, cn } from '../components/ui';
 import { CandlestickChart } from '../components/CandlestickChart';
+import { ExchangeLogo } from '../components/ExchangeLogo';
 import { fmtCompactAmount, fmtPercent, fmtPriceUsd, pnlColor } from '../lib/format';
 
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
@@ -211,8 +212,10 @@ export function MarketPage() {
               variant={exchange === item.id ? 'primary' : 'ghost'}
               aria-pressed={exchange === item.id}
               onClick={() => setExchange(item.id)}
+              className="gap-1.5"
             >
-              {item.label}
+              <ExchangeLogo exchange={item.id} className="h-3.5 w-3.5" />
+              <span>{item.label}</span>
             </Button>
           ))}
         </div>
