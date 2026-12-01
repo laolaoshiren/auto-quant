@@ -444,6 +444,77 @@ function extractMutatingSymbolsFromDecisionText(text: string): Set<string> {
  * 将 `finalize` 工具调用参数归一化为标准 `<reasoning>` + `<decision>` 文本，
  * 并强制补全任何遗漏持仓的 `hold` 与遗漏展开候选的 `wait`（永不空决策）。
  */
+export const VALID_FINALIZE_ACTIONS = new Set<string>([
+  'open_long',
+  'open_short',
+  'close_long',
+  'close_short',
+  'add_to_position',
+  'reduce_position',
+  'adjust_protection',
+  'cancel_pending',
+  'hold',
+  'wait',
+  'skip',
+]);
+
+const EXECUTABLE_FINALIZE_ACTIONS = new Set<string>([
+  'open_long',
+  'open_short',
+  'close_long',
+  'close_short',
+  'add_to_position',
+  'reduce_position',
+  'adjust_protection',
+  'cancel_pending',
+]);
+
+const SUMMARY_ACTIVE_ENTRY_RE =
+  /(?:(?:市价|限价|已市价|已挂|挂\s*GTX|直接|切入|建仓)[^。；;\n]{0,16}(?:做?多|做?空|开多|开空|底仓|半仓|试仓)|(?:open_long|open_short|市价[多空]\s*\d|限价[多空]\s*@))[^。；;\n]{0,48}(?:SL|止损|TP|止盈)/gi;
+
+const SUMMARY_CONDITIONAL_OR_NEGATED_PREFIX_RE =
+  /(?:若|如果|仅在|仅当|仅接受|等待?|须待|除非|保留|继续保留|已有|原挂单|不追|严?禁|未满足|未触发|放弃|跳过|观望|暂不|不开|不参与|撤[单掉]|取消)/;
+
+/**
+ * 检测 `finalize` 摘要与 `decisions` 数组之间的“嘴上说开仓、数组漏提交”自相矛盾（实盘 #746 ETHUSDT 回归）：
+ *   - 情况 1：模型在 `decisions` 中提交了缺少 symbol/action 或非法 action 的畸形条目被丢弃；
+ *   - 情况 2：模型在 `summary` 中明确声明本轮已/将执行具体开仓（含方向/仓位 + SL/TP，且前文非条件/否定/保留旧挂单句），
+ *            但 `decisions` 数组里竟然没有任何一条可执行动作（全部是 hold/wait/skip）。
+ */
+export function detectFinalizeSplitBrain(params: {
+  summary: string;
+  normalizedDecisions: readonly Record<string, unknown>[];
+  droppedInvalidCount: number;
+}): string | null {
+  if (params.droppedInvalidCount > 0) {
+    return `decisions 数组中有 ${params.droppedInvalidCount} 条决策缺少合法 symbol 或 action（允许动作：open_long/open_short/close_long/close_short/add_to_position/reduce_position/adjust_protection/cancel_pending/hold/wait/skip）`;
+  }
+  const hasExecutable = params.normalizedDecisions.some((d) =>
+    EXECUTABLE_FINALIZE_ACTIONS.has(String(d['action'] ?? '')),
+  );
+  if (hasExecutable) return null;
+
+  SUMMARY_ACTIVE_ENTRY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SUMMARY_ACTIVE_ENTRY_RE.exec(params.summary)) !== null) {
+    const startIdx = match.index;
+    const prefixStart = Math.max(0, startIdx - 28);
+    const prefix = params.summary.slice(prefixStart, startIdx);
+    const clause = match[0];
+    // 跳过“挂单继续保留”或“若/等/仅在...再市价空”等条件或保留描述
+    const lastSep = Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('；'), prefix.lastIndexOf(';'), prefix.lastIndexOf('\n'));
+    const immediatePrefix = lastSep >= 0 ? prefix.slice(lastSep + 1) : prefix;
+    if (
+      SUMMARY_CONDITIONAL_OR_NEGATED_PREFIX_RE.test(immediatePrefix) ||
+      /(?:继续保留|保留挂单|待成交)/.test(clause)
+    ) {
+      continue;
+    }
+    return `summary 声明了本轮具体开仓执行（“${clause.slice(0, 60)}”），但 decisions 数组里没有任何可执行开仓/调仓决策（全为 hold/wait/skip）`;
+  }
+  return null;
+}
+
 export function normalizeFinalizePayload(
   args: Record<string, unknown>,
   openPositions: readonly PositionView[],
@@ -454,6 +525,8 @@ export function normalizeFinalizePayload(
   pendingThesisPlans: Map<string, PendingThesisPlan>;
   mutatingSymbols: Set<string>;
   decisionCount: number;
+  droppedInvalidCount: number;
+  normalizedDecisions: Array<Record<string, unknown>>;
 } {
   const summary = asText(args['summary']) ?? '完成本轮三段式评估。';
   const nextCheck = asFiniteNumber(args['next_check_in_minutes']);
@@ -463,6 +536,7 @@ export function normalizeFinalizePayload(
   const mutatingSymbols = new Set<string>();
   const normalizedDecisions: Array<Record<string, unknown>> = [];
   const coveredSymbols = new Set<string>();
+  let droppedInvalidCount = 0;
   const openSymbolSet = new Set(openPositions.map((p) => normalizeSymbol(p.symbol)));
   const pendingSymbolSet = new Set(pendingSymbols.map((s) => normalizeSymbol(s)).filter(Boolean));
   const allowedObservationSymbols = new Set<string>([
@@ -472,12 +546,18 @@ export function normalizeFinalizePayload(
   ]);
 
   for (const item of rawList) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      droppedInvalidCount += 1;
+      continue;
+    }
     const obj = item as Record<string, unknown>;
     const sym = normalizeSymbol(String(obj['symbol'] ?? ''));
     const rawAction = String(obj['action'] ?? '').trim();
     let action = rawAction === 'add_position' ? 'add_to_position' : rawAction;
-    if (!sym || !action) continue;
+    if (!sym || !action || !VALID_FINALIZE_ACTIONS.has(action)) {
+      droppedInvalidCount += 1;
+      continue;
+    }
 
     // 语义防呆：`hold` 仅允许用于已成交的真实持仓；待成交限价挂单或观察标的误标 `hold` 一律纠偏为 `wait`
     if (action === 'hold' && !openSymbolSet.has(sym)) {
@@ -584,7 +664,14 @@ export function normalizeFinalizePayload(
 
   const safeSummary = summary.replace(/<\/?(?:decision|reasoning|tool)\b[^>]*>/gi, '');
   const text = `<reasoning>${safeSummary}</reasoning>\n<decision>${JSON.stringify(payload)}</decision>`;
-  return { text, pendingThesisPlans, mutatingSymbols, decisionCount: normalizedDecisions.length };
+  return {
+    text,
+    pendingThesisPlans,
+    mutatingSymbols,
+    decisionCount: normalizedDecisions.length,
+    droppedInvalidCount,
+    normalizedDecisions,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -609,6 +696,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
   );
   const fetchedKlines = new Set<string>();
   let klineCallsUsed = 0;
+  let finalizeSelfCheckRetries = 0;
   const nowMs = input.nowMs ?? Date.now();
   const messages: ChatMessage[] = [...input.baseMessages];
   const openPosBySymbol = new Map(input.openPositions.map((p) => [normalizeSymbol(p.symbol), p]));
@@ -1042,12 +1130,48 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       }
 
       if (call.name === 'finalize') {
-        finalized = normalizeFinalizePayload(
+        const candidateFinalize = normalizeFinalizePayload(
           args,
           input.openPositions,
           input.candidateSymbols,
           input.pendingSymbols,
         );
+        const splitBrainReason =
+          round < maxRounds && finalizeSelfCheckRetries < 1
+            ? detectFinalizeSplitBrain({
+                summary: asText(args['summary']) ?? '',
+                normalizedDecisions: candidateFinalize.normalizedDecisions,
+                droppedInvalidCount: candidateFinalize.droppedInvalidCount,
+              })
+            : null;
+        if (splitBrainReason) {
+          finalizeSelfCheckRetries += 1;
+          stageTrace.push('finalize_self_check_retry');
+          stageSteps.push({
+            kind: 'finalize',
+            round,
+            title: '自检纠偏',
+            summary: `检测到 finalize 摘要与决策数组不一致（${splitBrainReason}），要求模型补齐后重交`,
+          });
+          input.onStageEvent?.(
+            'finalize',
+            `阶段3[自检纠偏] 拦下不一致 finalize：${splitBrainReason}（要求模型重新提交）`,
+          );
+          messages.push({
+            role: 'tool',
+            toolCallId: call.id,
+            toolName: call.name,
+            content: JSON.stringify({
+              ok: false,
+              error:
+                `自检拦截：${splitBrainReason}。` +
+                `请立即重新调用 finalize：若本轮确实要开仓/调仓，必须在 decisions 数组中补齐完整可执行决策对象（含 symbol、action、entry_type、leverage、position_size_usd、stop_loss、take_profit、confidence、reasoning）；` +
+                `若本轮决定观望不开仓，请同步修正 summary（不要写“已市价开仓/底仓”）并如需清理虚假持仓笔记请顺手调用 update_notes。`,
+            }),
+          });
+          continue;
+        }
+        finalized = candidateFinalize;
         const nextCheckRaw = asFiniteNumber(args['next_check_in_minutes']);
         const nextCheckClamped =
           nextCheckRaw !== undefined && nextCheckRaw > 0

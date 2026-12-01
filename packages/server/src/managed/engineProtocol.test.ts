@@ -14,7 +14,12 @@ import { after, before, beforeEach, test } from 'node:test';
 import { closeDb, getDb, initDb } from '../db/index.js';
 import * as gemini from '../llm/gemini.js';
 import type { ChatMessage, ToolChoice } from '../llm/types.js';
-import { MANAGED_AGENT_TOOLS, runManagedAgenticLoop, safeParseArgs } from './engine.js';
+import {
+  detectFinalizeSplitBrain,
+  MANAGED_AGENT_TOOLS,
+  runManagedAgenticLoop,
+  safeParseArgs,
+} from './engine.js';
 
 let workDir: string;
 
@@ -283,4 +288,123 @@ test('★★★ Fix 1 & Fix 5：多轮工具循环原样保留 reasoningContent�
   assert.equal(asstMsg.reasoningContent, 'DeepSeek 思考链路内容');
   assert.deepEqual(asstMsg.thinkingBlocks, thinkingSample);
   assert.equal(asstMsg.toolCalls?.[0]?.thoughtSignature, 'sig_gemini_1');
+});
+
+test('★★★ 线上回归（#746 ETHUSDT）：finalize 摘要声明市价开仓但 decisions 漏提交时自动自检纠偏，且不误伤条件观望/保留挂单', async () => {
+  // 1) 正向命中：完整复现 #746（summary 明确写市价空 50% 底仓 + SL/TP，但 decisions 仅含 OPUSDT hold）
+  const hit746 = detectFinalizeSplitBrain({
+    summary:
+      '唯一可执行机会为 ETH：15m 放量 95.7M 实体下破 1685-1690 平台、下方弱支撑仅占 3%＝硬护栏空间通过，市价空 50% 底仓（风险约 1.3% 净值），SL 1687.5、TP 1656（约 2.1:1），剩余 50% 等 15m 放量二次破 1674.2 补入。',
+    normalizedDecisions: [{ symbol: 'OPUSDT', action: 'hold' }],
+    droppedInvalidCount: 0,
+  });
+  assert.ok(hit746 && hit746.includes('summary 声明了本轮具体开仓执行'), `应拦截 #746 分裂提交，实际=${hit746}`);
+
+  // 2) 正向命中：畸形 action 被丢弃
+  const hitInvalid = detectFinalizeSplitBrain({
+    summary: '常规评估完成。',
+    normalizedDecisions: [{ symbol: 'OPUSDT', action: 'hold' }],
+    droppedInvalidCount: 1,
+  });
+  assert.ok(hitInvalid && hitInvalid.includes('缺少合法 symbol 或 action'));
+
+  // 3) 负向不误伤：已有待成交限价挂单保留（#711）+ 条件式观望（等/仅在/若）+ 已包含实际 open_short
+  assert.equal(
+    detectFinalizeSplitBrain({
+      summary: '挂单：BTWUSDT 限价多 @2.252 继续保留（SL 2.185 / TP 2.400），其余观望。',
+      normalizedDecisions: [{ symbol: 'BTWUSDT', action: 'wait' }],
+      droppedInvalidCount: 0,
+    }),
+    null,
+    '保留已有挂单的描述不得误触发自检拦截',
+  );
+  assert.equal(
+    detectFinalizeSplitBrain({
+      summary: 'PIEVERSE 低量破位不追，等放量二次收破 2.892 再市价空，SL 2.945、TP 2.850。',
+      normalizedDecisions: [{ symbol: 'PIEVERSEUSDT', action: 'wait' }],
+      droppedInvalidCount: 0,
+    }),
+    null,
+    '“等...再市价空”条件式观望不得误触发自检拦截',
+  );
+  assert.equal(
+    detectFinalizeSplitBrain({
+      summary: '唯一可执行机会为 ETH，市价空 50% 底仓，SL 1687.5、TP 1656。',
+      normalizedDecisions: [{ symbol: 'ETHUSDT', action: 'open_short' }],
+      droppedInvalidCount: 0,
+    }),
+    null,
+    'decisions 已含可执行 open_short 时正常放行',
+  );
+
+  // 4) 端到端闭环：第 1 轮 finalize 漏交 ETHUSDT open_short → 引擎回传 ok:false 自检报错 → 第 2 轮补齐提交成功
+  let turn = 0;
+  let sawSelfCheckError = false;
+  const res = await runManagedAgenticLoop({
+    traderId: 21,
+    maxRounds: 4,
+    baseMessages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'start' },
+    ],
+    openPositions: [],
+    candidateSymbols: ['ETHUSDT'],
+    model: {
+      async chat(msgs) {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'fin_bad',
+                name: 'finalize',
+                arguments: JSON.stringify({
+                  summary: '唯一可执行机会为 ETH：放量下破平台，市价空 50% 底仓，SL 1687.5、TP 1656。',
+                  decisions: [],
+                }),
+              },
+            ],
+            latencyMs: 5,
+            usage: { promptTokens: 200, completionTokens: 60 },
+          };
+        }
+        const toolErr = msgs.find((m) => m.role === 'tool' && String(m.content).includes('自检拦截'));
+        sawSelfCheckError = Boolean(toolErr);
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'fin_ok',
+              name: 'finalize',
+              arguments: JSON.stringify({
+                summary: '唯一可执行机会为 ETH：放量下破平台，市价空 50% 底仓，SL 1687.5、TP 1656。',
+                decisions: [
+                  {
+                    symbol: 'ETHUSDT',
+                    action: 'open_short',
+                    entry_type: 'market',
+                    leverage: 10,
+                    position_size_usd: 100,
+                    stop_loss: 1687.5,
+                    take_profit: 1656,
+                    confidence: 68,
+                    reasoning: '放量实体下破平台市价空 50% 底仓',
+                  },
+                ],
+              }),
+            },
+          ],
+          latencyMs: 5,
+          usage: { promptTokens: 240, completionTokens: 90 },
+        };
+      },
+    },
+  });
+
+  assert.equal(turn, 2, '应在 1 次纠偏后顺利完成提交');
+  assert.equal(sawSelfCheckError, true, '必须将自检拦截原因通过 role:tool 交回模型修正');
+  assert.equal(res.usedFinalizeTool, true);
+  assert.ok(res.stageTrace.includes('finalize_self_check_retry'));
+  assert.match(res.text, /"symbol":"ETHUSDT","action":"open_short"/);
 });
