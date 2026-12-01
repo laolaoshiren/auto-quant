@@ -66,6 +66,17 @@ test('★ M2.2 POC 精准落在最大成交额价格带，且 VA 包含 POC 并�
   assert.match(line, /上阻力墙/);
   assert.match(line, /下支撑墙/);
   assert.match(line, /磁吸/);
+
+  // 弱阻力/弱支撑（volumeShare < 5%）不得渲染成“上阻力墙/下支撑墙”，防止 LLM 自行手算贴墙而踏空主浪
+  const weakLine = formatVolumeProfileLine({
+    ...vp,
+    upperWall: { price: 108, offsetPct: 1.2, volumeShare: 0.03 },
+    lowerWall: { price: 100, offsetPct: -1.5, volumeShare: 0.02 },
+  });
+  assert.match(weakLine, /弱阻力.*占3%·非硬墙/);
+  assert.match(weakLine, /弱支撑.*占2%·非硬墙/);
+  assert.doesNotMatch(weakLine, /上阻力墙/);
+  assert.doesNotMatch(weakLine, /下支撑墙/);
 });
 
 test('★ M2.2 边界防御：少于 3 根返回 null；纯平盘不产生 NaN', () => {

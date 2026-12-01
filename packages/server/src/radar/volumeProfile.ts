@@ -674,11 +674,30 @@ export function formatVolumeProfileLine(vp: VolumeProfileResult): string {
     `VA[${formatCompactPrice(vp.val)}~${formatCompactPrice(vp.vah)},${posCn}]`,
   ];
 
+  const STRONG_WALL_MIN_SHARE = 0.05;
   if (vp.upperWall) {
-    parts.push(`上阻力墙 ${formatCompactPrice(vp.upperWall.price)}(${fmtSignedPct(vp.upperWall.offsetPct)})`);
+    const sharePct = Math.round(vp.upperWall.volumeShare * 100);
+    if (vp.upperWall.volumeShare >= STRONG_WALL_MIN_SHARE) {
+      parts.push(
+        `上阻力墙 ${formatCompactPrice(vp.upperWall.price)}(${fmtSignedPct(vp.upperWall.offsetPct)},占${sharePct}%)`,
+      );
+    } else {
+      parts.push(
+        `弱阻力 ${formatCompactPrice(vp.upperWall.price)}(${fmtSignedPct(vp.upperWall.offsetPct)},占${sharePct}%·非硬墙)`,
+      );
+    }
   }
   if (vp.lowerWall) {
-    parts.push(`下支撑墙 ${formatCompactPrice(vp.lowerWall.price)}(${fmtSignedPct(vp.lowerWall.offsetPct)})`);
+    const sharePct = Math.round(vp.lowerWall.volumeShare * 100);
+    if (vp.lowerWall.volumeShare >= STRONG_WALL_MIN_SHARE) {
+      parts.push(
+        `下支撑墙 ${formatCompactPrice(vp.lowerWall.price)}(${fmtSignedPct(vp.lowerWall.offsetPct)},占${sharePct}%)`,
+      );
+    } else {
+      parts.push(
+        `弱支撑 ${formatCompactPrice(vp.lowerWall.price)}(${fmtSignedPct(vp.lowerWall.offsetPct)},占${sharePct}%·非硬墙)`,
+      );
+    }
   }
   const liqParts: string[] = [];
   if (vp.nearestShortLiq) {
