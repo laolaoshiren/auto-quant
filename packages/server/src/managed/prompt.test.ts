@@ -23,7 +23,7 @@ import { closeDb, getDb, initDb } from '../db/index.js';
 import type { MarketPort } from '../market/port.js';
 import type { MarketDataService } from '../market/service.js';
 import { scoreAi500Symbol, type RadarUniverseRow } from '../radar/ai500.js';
-import { computeRadarDelta } from '../radar/deltaTracker.js';
+import { computeRadarDelta, RadarDeltaTracker } from '../radar/deltaTracker.js';
 import { computeVolumeProfile } from '../radar/volumeProfile.js';
 import {
   aiModels,
@@ -33,10 +33,17 @@ import {
 import { AutoTrader, type DecisionModel } from '../trader/autoTrader.js';
 import type { BrokerPort } from '../trader/brokerPort.js';
 import {
+  computeDirectionalWallHeadroom,
+  runManagedRadarCycle,
+  toAi500DerivativesFlow,
+} from './cycle.js';
+import { managedNotesStore } from './notes.js';
+import {
   buildManagedPrompts,
   MANAGED_PROMPT_CHAR_LIMIT,
   type ManagedSymbolDossier,
 } from './prompt.js';
+import { managedRadarStore } from './radarStore.js';
 
 function makeSeries(
   count: number,
@@ -958,4 +965,322 @@ test('★ P2-2 压缩保护：高压触发 Lv4/Lv5 压缩时仍必须完整保�
   assert.match(bundle.volatilePrompt, /## WAKEUSDT —/, '异动唤醒 WAKEUSDT 不得被裁掉');
   assert.match(bundle.volatilePrompt, /## BTCUSDT —/, '核心主流保底 BTCUSDT 不得被裁掉');
   assert.match(bundle.volatilePrompt, /## ETHUSDT —/, '核心主流保底 ETHUSDT 不得被裁掉');
+});
+
+test('★ Stage 2 Prompt 渲染：展示四原型标签、截面百分位、顺向距墙/贴墙标记与 ★笔记触发已到位，且不破坏跨轮前缀缓存', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const pbBase = makeDossier('ETHUSDT', 3200, false);
+  const pbDossier: ManagedSymbolDossier = {
+    ...pbBase,
+    isNoteTriggered: true,
+    radar: {
+      ...pbBase.radar,
+      score: 71,
+      tier: 'watch',
+      bias: 'long',
+      archetype: 'pullback',
+      archetypeScore: 82,
+      crossSectionPercentile: 92,
+      headroomToWallAtr: 2.3,
+      wallBlocked: false,
+      qualified: true,
+    },
+  };
+  const wallBase = makeDossier('TRAPUSDT', 12.5, false);
+  const wallDossier: ManagedSymbolDossier = {
+    ...wallBase,
+    radar: {
+      ...wallBase.radar,
+      score: 68,
+      tier: 'watch',
+      bias: 'long',
+      archetype: 'none',
+      archetypeScore: 0,
+      crossSectionPercentile: 61,
+      headroomToWallAtr: 0.5,
+      wallBlocked: true,
+      qualified: false,
+    },
+  };
+  const compBase = makeDossier('COMPUSDT', 22.0, false);
+  const compDossier: ManagedSymbolDossier = {
+    ...compBase,
+    radar: {
+      ...compBase.radar,
+      score: 66,
+      tier: 'watch',
+      bias: 'long',
+      archetype: 'compression',
+      archetypeScore: 76,
+      crossSectionPercentile: 74,
+      headroomToWallAtr: 2.8,
+      wallBlocked: false,
+      qualified: false,
+    },
+  };
+
+  const b1 = buildManagedPrompts({
+    traderName: 'v3-prompt-check',
+    cycleNumber: 201,
+    now: new Date('2026-12-01T12:00:00Z'),
+    config: cfg,
+    account: { equity: 1000, availableBalance: 900, unrealizedPnl: 0, marginUsed: 100, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [pbDossier, wallDossier, compDossier],
+    radarLeaderboard: [pbDossier.radar, wallDossier.radar, compDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    noteTriggeredSymbols: new Set(['ETHUSDT']),
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+
+  const b2 = buildManagedPrompts({
+    traderName: 'v3-prompt-check',
+    cycleNumber: 202,
+    now: new Date('2026-12-01T12:15:00Z'),
+    config: cfg,
+    account: { equity: 1000, availableBalance: 900, unrealizedPnl: 0, marginUsed: 100, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [{ ...pbDossier, isNoteTriggered: false }],
+    radarLeaderboard: [pbDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95500',
+    noteTriggeredSymbols: new Set(),
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+
+  assert.match(b1.systemPrompt, /AI500 v3 多原型软分层/);
+  assert.match(b1.systemPrompt, /贴墙空间硬护栏/);
+  assert.match(b1.systemPrompt, /观察笔记价位直连触发/);
+  assert.match(b1.systemPrompt, /波动压缩 compression.*蓄势预警，优先记观察笔记，等放量破位再入/);
+  assert.match(b1.volatilePrompt, /## ETHUSDT — AI500 \*\*71\/100\*\*.*原型:趋势回踩\(82\).*P92.*空间 2\.3×ATR.*★笔记触发已到位/);
+  assert.match(b1.volatilePrompt, /## TRAPUSDT — AI500 \*\*68\/100\*\*.*P61.*⚠贴墙\(0\.5×ATR\)/);
+  assert.match(b1.volatilePrompt, /顺向贴墙无空间: 距墙 < 0\.8×ATR/);
+  assert.match(b1.volatilePrompt, /## COMPUSDT — AI500 \*\*66\/100\*\*.*原型:波动压缩\(76\)/);
+  assert.match(b1.volatilePrompt, /波动压缩蓄势预警: 优先记观察笔记，等放量破位再入/);
+  assert.equal(b1.systemPrompt, b2.systemPrompt, 'v3 systemPrompt 跨轮必须逐字节稳定');
+  assert.equal(b1.stablePrompt, b2.stablePrompt, '变更 noteTriggeredSymbols 与原型信息不得污染 stablePrompt 前缀缓存');
+});
+
+test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直连触发与 radarStore v3 向后兼容持久化', async () => {
+  const nowMs = Date.UTC(2026, 11, 1, 14, 0, 0);
+
+  // 1) computeDirectionalWallHeadroom：≥5% 真实筹码墙精准计算墙距，<5% 弱噪点档位一律过滤
+  const realWallVp = {
+    price: 100,
+    poc: 100.5,
+    pocOffsetPct: 0.5,
+    val: 98,
+    vah: 101,
+    valOffsetPct: -2,
+    vahOffsetPct: 1,
+    pricePosition: 'inside_va' as const,
+    upperWall: { price: 100.5, offsetPct: 0.5, volumeShare: 0.18 },
+    lowerWall: { price: 96.5, offsetPct: -3.5, volumeShare: 0.05 },
+    nearestShortLiq: null,
+    nearestLongLiq: null,
+    liquidationZones: [],
+  };
+  const longRoom = computeDirectionalWallHeadroom(realWallVp, 'long', 1.0);
+  assert.equal(longRoom.headroomToWallPct, 0.5);
+  assert.equal(longRoom.headroomToWallAtr, 0.5);
+  assert.equal(longRoom.wallVolumeShare, 0.18);
+  const shortRoom = computeDirectionalWallHeadroom(realWallVp, 'short', 1.0);
+  assert.equal(shortRoom.headroomToWallPct, 3.5);
+  assert.equal(shortRoom.headroomToWallAtr, 3.5);
+  assert.equal(shortRoom.wallVolumeShare, 0.05);
+
+  const weakWallVp = {
+    ...realWallVp,
+    pricePosition: 'above_va' as const,
+    upperWall: { price: 100.3, offsetPct: 0.3, volumeShare: 0.04 },
+  };
+  const weakRoom = computeDirectionalWallHeadroom(weakWallVp, 'long', 0.8);
+  assert.equal(weakRoom.headroomToWallAtr, null, '低于 5% 的弱噪点档位(volumeShare=4%)不得当作有效阻挡墙');
+  assert.equal(weakRoom.wallVolumeShare, null);
+
+  // 2) toAi500DerivativesFlow：正确映射强平偏斜、大户多空比变化与主动买卖比
+  const mappedFlow = toAi500DerivativesFlow({
+    symbol: 'SOLUSDT',
+    liquidations: {
+      symbol: 'SOLUSDT',
+      window1h: { longLiqUsd: 100_000, shortLiqUsd: 900_000, totalLiqUsd: 1_000_000, count: 12, dominant: 'short_squeeze' },
+      window4h: { longLiqUsd: 200_000, shortLiqUsd: 1_200_000, totalLiqUsd: 1_400_000, count: 20, dominant: 'short_squeeze' },
+      updatedAtMs: nowMs,
+    },
+    topTraderPositionRatio: { ratio: 1.5, delta: 0.1, longAccountPct: 60, shortAccountPct: 40, timestampMs: nowMs },
+    takerLongShortRatio: { buySellRatio: 1.22, delta: 0.05, buyVol: 5_000_000, sellVol: 4_100_000, timestampMs: nowMs },
+    fetchedAtMs: nowMs,
+  });
+  assert.ok(mappedFlow);
+  assert.ok(Math.abs((mappedFlow.liquidationImbalance1h ?? 0) - 0.8) < 1e-6);
+  assert.equal(mappedFlow.topTraderLongShortRatio, 1.5);
+  assert.ok((mappedFlow.topTraderRatioChangePct ?? 0) > 7);
+  assert.equal(mappedFlow.takerBuySellRatio, 1.22);
+
+  // 3) runManagedRadarCycle：识别上方重筹码贴墙币 wallBlocked=true + 常规周期检测 activeNotes 触达并展开 + radarSummaryLine 含 原型达标
+  const cfg: StrategyConfig = {
+    ...unboundedAiManagedConfig(),
+    coinSource: { ...unboundedAiManagedConfig().coinSource, sourceType: 'coinpool' },
+  };
+  const syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'WALLUSDT', 'NOTEUSDT'];
+  const registry = makeRegistry(syms);
+
+  const btc15 = makeSeries(96, 68000, 0.0001, 15 * 60_000, 10_000_000, 0.51);
+  const btc4h = makeSeries(60, 62000, 0.002, 4 * 3600_000, 80_000_000, 0.54);
+  const eth15 = makeSeries(96, 3100, 0.0005, 15 * 60_000, 6_000_000, 0.56);
+  const eth4h = makeSeries(60, 2900, 0.0025, 4 * 3600_000, 50_000_000, 0.56);
+  const sol15 = makeSeries(96, 134, 0.0012, 15 * 60_000, 4_000_000, 0.62);
+  const sol4h = makeSeries(60, 118, 0.0045, 4 * 3600_000, 30_000_000, 0.6);
+
+  // 构造 WALLUSDT：前 30 根在 100.5 形成厚重阻力墙，随后回落再拉回到 100.0（紧贴 100.5 墙 < 0.8×ATR）
+  const wall15: Kline[] = [];
+  for (let i = 0; i < 96; i += 1) {
+    const openTime = nowMs - (96 - i) * 15 * 60_000;
+    const closeTime = openTime + 15 * 60_000 - 1;
+    let o: number;
+    let c: number;
+    let qv: number;
+    if (i < 35) {
+      o = 100.4;
+      c = 100.55;
+      qv = 5_000_000;
+    } else if (i < 65) {
+      const p = 100.5 - (i - 35) * 0.14;
+      o = p;
+      c = p - 0.1;
+      qv = 1_500_000;
+    } else {
+      const p = 96.3 + (i - 65) * 0.123;
+      o = p;
+      c = i === 95 ? 100.0 : p + 0.1;
+      qv = i === 95 ? 4_000_000 : 2_000_000;
+    }
+    const h = Math.max(o, c) + 0.35;
+    const l = Math.min(o, c) - 0.35;
+    wall15.push({
+      openTime,
+      closeTime,
+      open: o,
+      high: h,
+      low: l,
+      close: c,
+      volume: qv / c,
+      quoteVolume: qv,
+      trades: 80,
+      takerBuyBase: (qv * 0.6) / c,
+      takerBuyQuote: qv * 0.6,
+    });
+  }
+  const wall4h = makeSeries(60, 88, 0.002, 4 * 3600_000, 20_000_000, 0.56);
+  const note15 = makeSeries(96, 5.0, 0.0001, 15 * 60_000, 2_000_000, 0.51);
+  const note4h = makeSeries(60, 4.9, 0.0002, 4 * 3600_000, 15_000_000, 0.51);
+  const notePrice = note15[note15.length - 1]!.close;
+
+  const universe: RadarUniverseRow[] = [
+    { symbol: 'BTCUSDT', price: btc15[btc15.length - 1]!.close, quoteVolume24h: 8_000_000_000, changePercent24h: 1.5, high24h: 70000, low24h: 67000, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+    { symbol: 'ETHUSDT', price: eth15[eth15.length - 1]!.close, quoteVolume24h: 4_000_000_000, changePercent24h: 2.5, high24h: 3300, low24h: 3050, fundingRate: 0.0001, openInterestUsd: 2_000_000_000 },
+    { symbol: 'SOLUSDT', price: sol15[sol15.length - 1]!.close, quoteVolume24h: 1_200_000_000, changePercent24h: 7.2, high24h: 155, low24h: 135, fundingRate: -0.0001, openInterestUsd: 400_000_000 },
+    { symbol: 'WALLUSDT', price: 100.0, quoteVolume24h: 300_000_000, changePercent24h: 5.0, high24h: 101.0, low24h: 95.0, fundingRate: 0.0001, openInterestUsd: 80_000_000 },
+    { symbol: 'NOTEUSDT', price: notePrice, quoteVolume24h: 50_000_000, changePercent24h: 0.6, high24h: notePrice * 1.02, low24h: notePrice * 0.98, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
+  ];
+  const kMap: Record<string, { '15m': Kline[]; '4h': Kline[]; '1m': Kline[] }> = {
+    BTCUSDT: { '15m': btc15, '4h': btc4h, '1m': btc15.slice(-30) },
+    ETHUSDT: { '15m': eth15, '4h': eth4h, '1m': eth15.slice(-30) },
+    SOLUSDT: { '15m': sol15, '4h': sol4h, '1m': sol15.slice(-30) },
+    WALLUSDT: { '15m': wall15, '4h': wall4h, '1m': wall15.slice(-30) },
+    NOTEUSDT: { '15m': note15, '4h': note4h, '1m': note15.slice(-30) },
+  };
+
+  const trader = traders.create({
+    name: 'v3-radar-store-check',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    paperStartingBalance: 1000,
+    mode: 'ai_managed',
+    dryRun: true,
+  });
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'NOTEUSDT',
+    note: '到达区间低吸',
+    triggerCondition: `回踩 ${(notePrice * 0.995).toFixed(3)}-${(notePrice * 1.005).toFixed(3)} 低吸`,
+    bias: 'long',
+    confidence: 80,
+    nowMs,
+  });
+  const activeNotes = managedNotesStore.listActive(trader.id);
+
+  const cycleRes = await runManagedRadarCycle({
+    config: cfg,
+    market: {
+      openInterest: async () => 500_000,
+      openInterestHist: async () => [
+        { sumOpenInterest: '450000' },
+        { sumOpenInterest: '465000' },
+        { sumOpenInterest: '480000' },
+        { sumOpenInterest: '490000' },
+        { sumOpenInterest: '500000' },
+      ],
+    } as unknown as MarketPort,
+    marketData: {
+      getUniverseOverview: async () => universe,
+      getKlines: async (sym: string, tf: '4h' | '15m' | '1m', count: number) => (kMap[sym]?.[tf] ?? []).slice(-count),
+      buildSnapshot: async () => null,
+    } as unknown as MarketDataService,
+    registry,
+    deltaTracker: new RadarDeltaTracker(),
+    heldSymbols: [],
+    watchedSymbols: [],
+    existingSnapshots: [],
+    activeNotes,
+    nowMs,
+  });
+
+  const wallRanked = cycleRes.radarLeaderboard.find((c) => c.symbol === 'WALLUSDT');
+  assert.ok(wallRanked, 'WALLUSDT 应在雷达榜中');
+  assert.equal(wallRanked.wallBlocked, true, '厚重阻力墙正下方 WALLUSDT 必须被空间前置标记 wallBlocked=true');
+  assert.ok(cycleRes.noteTriggeredSymbols.includes('NOTEUSDT'), '常规周期应纯内存检测到 NOTEUSDT 笔记价位触达');
+  const noteDossier = cycleRes.dossiers.find((d) => d.symbol === 'NOTEUSDT');
+  assert.ok(noteDossier && noteDossier.isNoteTriggered === true, '触达笔记标的应展开并标记 isNoteTriggered=true');
+  assert.match(cycleRes.radarSummaryLine, /原型达标 \d+/, 'radarSummaryLine 必须包含 原型达标 统计');
+
+  // 4) managedRadarStore 向后兼容持久化 v3 字段
+  managedRadarStore.save({
+    traderId: trader.id,
+    btcBenchmark: cycleRes.btcBenchmarkLine,
+    summary: cycleRes.radarSummaryLine,
+    items: cycleRes.radarLeaderboard.map((c) => ({
+      symbol: c.symbol,
+      score: c.score,
+      tier: c.tier,
+      bias: c.bias,
+      price: c.metrics.price,
+      change4hPct: c.metrics.change4hPct,
+      dimensions: c.dimensions,
+      tags: c.tags,
+      vpSummary: null,
+      deltaState: null,
+      scoreDelta: null,
+      archetype: c.archetype,
+      archetypeScore: c.archetypeScore,
+      crossSectionPercentile: c.crossSectionPercentile,
+      headroomToWallAtr: c.headroomToWallAtr ?? null,
+      wallBlocked: c.wallBlocked ?? false,
+      qualified: c.qualified ?? false,
+    })),
+    nowMs,
+  });
+  const savedSnap = managedRadarStore.get(trader.id);
+  assert.ok(savedSnap && savedSnap.items.length > 0);
+  const savedWall = savedSnap.items.find((i) => i.symbol === 'WALLUSDT');
+  assert.ok(savedWall);
+  assert.equal(savedWall.wallBlocked, true);
+  assert.equal(typeof savedWall.crossSectionPercentile, 'number');
+  assert.equal(typeof savedWall.qualified, 'boolean');
 });

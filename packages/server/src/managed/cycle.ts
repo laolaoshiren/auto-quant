@@ -28,9 +28,15 @@ import {
   filterRadarUniverse,
   rankAi500Candidates,
   scoreAi500Symbol,
+  selectMultiArchetypeCandidates,
   selectPrescreenSymbols,
+  type Ai500Archetype,
   type Ai500Candidate,
+  type Ai500DerivativesFlowInput,
+  type Ai500ScoreInput,
+  type Ai500ScoredCandidate,
   type Ai500Weights,
+  type RadarBias,
   type RadarUniverseRow,
 } from '../radar/ai500.js';
 import type { RadarDeltaTracker } from '../radar/deltaTracker.js';
@@ -40,11 +46,21 @@ import {
   type SymbolDerivativesFlow,
 } from '../radar/derivativesFlow.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
-import { computeVolumeProfile, formatCompactPrice } from '../radar/volumeProfile.js';
+import {
+  computeVolumeProfile,
+  formatCompactPrice,
+  type VolumeProfileResult,
+} from '../radar/volumeProfile.js';
 import {
   classifyBtcMacroRegime,
   type BtcMacroRegimeResult,
 } from './eventGate.js';
+import type { ManagedNote } from './notes.js';
+import {
+  evaluateNotePriceTriggers,
+  extractNoteWatchedSymbolsWithTriggers,
+  type NoteTriggerPriceSnapshot,
+} from './noteTrigger.js';
 import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
 
 export {
@@ -73,6 +89,146 @@ export const ALT_SCAN_MIN_QUOTE_VOLUME_24H = AI500_DEFAULTS.minQuoteVolume24h; /
 export const ALT_SCAN_MIN_OI_USD = AI500_DEFAULTS.minOpenInterestUsd; // $8M
 export const PULSE_MIN_QUOTE_VOLUME_24H = 15_000_000; // $15M
 export const PULSE_MIN_OI_USD = 5_000_000; // $5M
+
+/** AI500 v3 原型紧凑中文简标，供雷达摘要行与排行榜展示。 */
+export const AI500_ARCHETYPE_SHORT_LABELS: Readonly<Record<Ai500Archetype, string>> = {
+  ignition: '起爆',
+  pullback: '回踩',
+  squeeze: '挤压',
+  compression: '压缩',
+  none: '',
+} as const;
+
+/** 1h 强平偏斜有效总强平额底线（与 `derivativesFlow.ts` 保持同一去噪口径）。 */
+const MIN_LIQ_IMBALANCE_TOTAL_USD = 50_000;
+
+/**
+ * 有效筹码墙最小成交额占比（5.0%，90d 实盘回放 #83 实证：过滤 <5% 弱噪点档位可将误拦率由 26.3% 降至 11.3%，
+ * 收益由 +0.50% 跃升至 +9.95% / PF 1.12）：
+ * 仅承认 `volumeShare >= 0.05` 的真实阻力/支撑筹码墙，低于 5% 的弱噪点档位不作为阻挡墙传入。
+ */
+export const MIN_EFFECTIVE_WALL_VOLUME_SHARE = 0.05;
+
+/* -------------------------------------------------------------------------- */
+/*  AI500 v3 Pure Helpers (Headroom & Derivatives Flow Mapping)                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 基于筹码分布（VolumeProfile）与标的顺向方向计算顺向距最近有效筹码墙空间（% 与 ATR15m 倍数）。
+ * - `long` 看上方阻力墙 `upperWall`；`short` 看下方支撑墙 `lowerWall`；
+ * - 仅当墙体成交额占比 `volumeShare >= 0.05`（5% 以上真实筹码堆积）时计为有效墙；
+ * - 低于 5% 的弱噪点档位或顺向无墙时返回 `null`（绝不误拦截主浪突破）。
+ */
+export function computeDirectionalWallHeadroom(
+  vp: VolumeProfileResult | null,
+  bias: RadarBias,
+  atr15mPct: number,
+): {
+  headroomToWallPct: number | null;
+  headroomToWallAtr: number | null;
+  wallVolumeShare: number | null;
+} {
+  if (!vp || bias === 'neutral') {
+    return { headroomToWallPct: null, headroomToWallAtr: null, wallVolumeShare: null };
+  }
+  const wall = bias === 'long' ? vp.upperWall : vp.lowerWall;
+  if (!wall || !Number.isFinite(wall.offsetPct)) {
+    return { headroomToWallPct: null, headroomToWallAtr: null, wallVolumeShare: null };
+  }
+  if (!Number.isFinite(wall.volumeShare) || wall.volumeShare < MIN_EFFECTIVE_WALL_VOLUME_SHARE) {
+    return { headroomToWallPct: null, headroomToWallAtr: null, wallVolumeShare: null };
+  }
+  const pct = Math.max(0, bias === 'long' ? wall.offsetPct : -wall.offsetPct);
+  const atrMult = Number.isFinite(atr15mPct) && atr15mPct > 0 ? pct / atr15mPct : null;
+  return {
+    headroomToWallPct: pct,
+    headroomToWallAtr: atrMult,
+    wallVolumeShare: wall.volumeShare,
+  };
+}
+
+/**
+ * 将 `SymbolDerivativesFlow` 归一化为 `scoreAi500Symbol` 消费的 `Ai500DerivativesFlowInput`（零 I/O）。
+ */
+export function toAi500DerivativesFlow(
+  flow: SymbolDerivativesFlow | null | undefined,
+): Ai500DerivativesFlowInput | null {
+  if (!flow) return null;
+
+  const w1 = flow.liquidations?.window1h;
+  const liquidationImbalance1h =
+    w1 && Number.isFinite(w1.totalLiqUsd) && w1.totalLiqUsd >= MIN_LIQ_IMBALANCE_TOTAL_USD
+      ? (w1.shortLiqUsd - w1.longLiqUsd) / w1.totalLiqUsd
+      : null;
+
+  const top = flow.topTraderPositionRatio;
+  const topTraderLongShortRatio =
+    top && Number.isFinite(top.ratio) && top.ratio > 0 ? top.ratio : null;
+  let topTraderRatioChangePct: number | null = null;
+  if (top && top.delta !== null && Number.isFinite(top.delta) && Number.isFinite(top.ratio)) {
+    const prevRatio = top.ratio - top.delta;
+    if (prevRatio > 0) {
+      topTraderRatioChangePct = (top.delta / prevRatio) * 100;
+    }
+  }
+
+  const taker = flow.takerLongShortRatio;
+  const takerBuySellRatio =
+    taker && Number.isFinite(taker.buySellRatio) && taker.buySellRatio > 0
+      ? taker.buySellRatio
+      : null;
+
+  if (
+    liquidationImbalance1h === null &&
+    topTraderLongShortRatio === null &&
+    topTraderRatioChangePct === null &&
+    takerBuySellRatio === null
+  ) {
+    return null;
+  }
+
+  return {
+    liquidationImbalance1h,
+    topTraderLongShortRatio,
+    topTraderRatioChangePct,
+    takerBuySellRatio,
+  };
+}
+
+/**
+ * AI500 v3 两段式精准评分（纯数学零 I/O，<0.05ms）：
+ *   1. 初次不带墙距算得 100% 无前视的 `bias` 与 `atr15mPct`；
+ *   2. 按 `bias` 选取顺向最近筹码墙（多看 `upperWall` / 空看 `lowerWall`）计算 `headroomToWallAtr` 与 `headroomToWallPct`，
+ *      若存在顺向墙则精算一次最终分，确保顺向贴墙过滤与空间加分方向 100% 准确。
+ */
+export function scoreAi500WithVolumeProfile(
+  input: Omit<Ai500ScoreInput, 'headroomToWallAtr' | 'headroomToWallPct'> & {
+    volumeProfile: VolumeProfileResult | null;
+  },
+  thresholds: {
+    strongThreshold?: number;
+    watchThreshold?: number;
+    weights?: Partial<Ai500Weights>;
+  } = {},
+): Ai500ScoredCandidate {
+  const { volumeProfile, ...scoreInput } = input;
+  const prelim = scoreAi500Symbol(scoreInput, thresholds);
+  const { headroomToWallPct, headroomToWallAtr, wallVolumeShare } = computeDirectionalWallHeadroom(
+    volumeProfile,
+    prelim.bias,
+    prelim.metrics.atr15mPct,
+  );
+  if (headroomToWallPct === null && headroomToWallAtr === null) {
+    return prelim;
+  }
+  const pass2Input: Ai500ScoreInput & { wallVolumeShare?: number | null } = {
+    ...scoreInput,
+    headroomToWallPct,
+    headroomToWallAtr,
+    ...(wallVolumeShare !== null ? { wallVolumeShare } : {}),
+  };
+  return scoreAi500Symbol(pass2Input, thresholds);
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Public types                                                               */
@@ -104,11 +260,15 @@ export interface ManagedCycleInput {
   };
   /** P2.2：可选衍生品流数据源注入（缺省使用进程级共享公共强平流+大户比服务）。 */
   derivativesFlow?: DerivativesFlowProvider;
+  /** 可选活跃观察笔记：用于将带价位触发条件的笔记标的并入扫描并在本轮纯内存检测触达。 */
+  activeNotes?: readonly ManagedNote[];
+  /** 可选由异动唤醒预先传递的笔记价位触发标的（单轮消费，与本轮实时检测结果取并集）。 */
+  noteTriggeredSymbols?: readonly string[] | ReadonlySet<string>;
   nowMs?: number;
 }
 
 export interface ManagedCycleResult {
-  /** 已组装好的深度展开标的档案（持仓/挂单/强制展开在前 + 2 主流保底 + 综合 Top 6 雷达高分在后）。 */
+  /** 已组装好的深度展开标的档案（持仓/挂单/强制展开/笔记触发在前 + 多原型双轨 Top 6 雷达高分在后）。 */
   dossiers: ManagedSymbolDossier[];
   /** 全市场雷达 Top 10 极简榜。 */
   radarLeaderboard: Ai500Candidate[];
@@ -122,6 +282,10 @@ export interface ManagedCycleResult {
   btcMacroRegime?: BtcMacroRegimeResult | null;
   /** 开关 D：可直接传入 Prompt 的 BTC 4h 宏观 Regime 单行摘要。 */
   macroRegimeSummary?: string | null;
+  /** AI500 v3 全扫描池达标候选总数（`qualified === true`，含四原型达标与强关注且非贴墙）。 */
+  qualifiedCount: number;
+  /** 本轮已触达观察笔记结构价位的标的列表（融合异动唤醒与常规周期实时评估）。 */
+  noteTriggeredSymbols: string[];
   /** 写入运行日志与审计摘要的一句话雷达战报。 */
   radarSummaryLine: string;
 }
@@ -168,15 +332,21 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const pendingList = (input.pendingSymbols ?? []).map(normalizeSymbol);
   const forcedList = (input.forcedSymbols ?? []).map(normalizeSymbol);
   const watchedList = input.watchedSymbols.map(normalizeSymbol);
+  const preNoteTriggeredList = Array.from(input.noteTriggeredSymbols ?? [])
+    .map(normalizeSymbol)
+    .filter(Boolean);
+  const noteWatchedSet = extractNoteWatchedSymbolsWithTriggers(input.activeNotes ?? [], nowMs);
 
   const heldSet = new Set(heldList);
   const pendingSet = new Set(pendingList);
-  const forcedSet = new Set(forcedList);
-  // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 观察名单 永远无条件进初筛并打分
+  const forcedSet = new Set([...forcedList, ...preNoteTriggeredList]);
+  // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 笔记监控/触发 + 观察名单 永远无条件进初筛并打分
   const alwaysSet = new Set<string>([
     ...heldList,
     ...pendingList,
     ...forcedList,
+    ...preNoteTriggeredList,
+    ...noteWatchedSet,
     ...watchedList,
     ...CORE_MAJOR_SYMBOLS,
   ]);
@@ -184,6 +354,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     ...heldList,
     ...pendingList,
     ...forcedList,
+    ...preNoteTriggeredList,
     ...CORE_MAJOR_SYMBOLS,
   ]);
 
@@ -390,10 +561,54 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       : null;
   const macroRegimeSummary = btcMacroRegime?.summary ?? null;
 
-  // 3) 执行六维 AI500 评分并排序
+  // 2.5) 常规周期零成本纯内存检测观察笔记价位触达（前置执行：触发标的自动豁免 OI 过滤，确保必进评分与 dossiers 展开）
+  const noteTriggeredSet = new Set<string>(preNoteTriggeredList);
+  if (input.activeNotes && input.activeNotes.length > 0) {
+    const priceBySymbol = new Map<string, NoteTriggerPriceSnapshot>();
+    for (const [sym, item] of rawInputs) {
+      const last15 = item.klines15m[item.klines15m.length - 1];
+      const p =
+        Number.isFinite(item.row.price) && item.row.price > 0
+          ? item.row.price
+          : (last15?.close ?? 0);
+      if (p > 0) {
+        priceBySymbol.set(sym, {
+          price: p,
+          barHigh: last15?.high,
+          barLow: last15?.low,
+        });
+      }
+    }
+    const inCycleNoteMatches = evaluateNotePriceTriggers({
+      notes: input.activeNotes,
+      priceBySymbol,
+      heldSymbols: heldSet,
+      pendingSymbols: pendingSet,
+      cooldownUntilBySymbol: new Map(),
+      nowMs,
+    });
+    for (const m of inCycleNoteMatches) {
+      const norm = normalizeSymbol(m.note.symbol);
+      if (norm) {
+        noteTriggeredSet.add(norm);
+        exemptOiSet.add(norm);
+      }
+    }
+  }
+
+  // 3) 执行 AI500 v3 六维 + 四原型评分（先算轻量 VolumeProfile 缓存复用 + 顺向墙距两段精算 + BTC Regime + 零延迟强平流）
+  const sharedFlow = getSharedDerivativesFlow();
+  const volumeProfileBySym = new Map<string, VolumeProfileResult | null>();
+  const preFetchedFlowBySym = new Map<string, SymbolDerivativesFlow | null>();
   const scored: Ai500Candidate[] = [];
+  const scoreOpts = {
+    strongThreshold: input.calibration?.strongThreshold,
+    watchThreshold: input.calibration?.watchThreshold,
+    weights: input.calibration?.weights,
+  };
+
   for (const [sym, item] of rawInputs) {
-    // 双轨 OI 门槛校验：持仓 / 挂单 / 强制展开 / 6 核心主流豁免；WS 脉冲池要求 OI ≥ $5M；常规山寨池要求 OI ≥ $8M
+    // 双轨 OI 门槛校验：持仓 / 挂单 / 强制展开 / 笔记触发 / 6 核心主流豁免；WS 脉冲池要求 OI ≥ $5M；常规山寨池要求 OI ≥ $8M
     if (!exemptOiSet.has(sym) && universeRows.length > 0) {
       if (isNonCryptoAsset(sym)) continue;
       const requiredOi = pulseEligibleSet.has(sym) ? PULSE_MIN_OI_USD : ALT_SCAN_MIN_OI_USD;
@@ -401,8 +616,41 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
         continue;
       }
     }
+
+    const vpKlines = item.klines15m.length >= 3 ? item.klines15m : item.klines4h;
+    const vpPrice =
+      Number.isFinite(item.row.price) && item.row.price > 0
+        ? item.row.price
+        : (item.klines15m[item.klines15m.length - 1]?.close ??
+          item.klines4h[item.klines4h.length - 1]?.close ??
+          0);
+    const volumeProfile = computeVolumeProfile(vpKlines, vpPrice);
+    volumeProfileBySym.set(sym, volumeProfile);
+
+    // 零 REST 延迟获取共享内存强平流（绝不额外发 REST 请求拖慢全市场扫描）；测试/自定义注入 provider 时缓存复用
+    let scanFlow: SymbolDerivativesFlow | null = null;
+    try {
+      if (input.derivativesFlow) {
+        scanFlow = await input.derivativesFlow.getSymbolFlow(sym, nowMs);
+        preFetchedFlowBySym.set(sym, scanFlow);
+      } else {
+        scanFlow = await sharedFlow.getSymbolFlow(sym, nowMs, { skipRest: true });
+      }
+    } catch {
+      scanFlow = null;
+    }
+
+    const rawSpread =
+      (item.row as { spreadPct?: number | null }).spreadPct ??
+      (snapshotBySymbol.get(sym) as { spreadPct?: number | null } | undefined)?.spreadPct ??
+      null;
+    const spreadPct =
+      typeof rawSpread === 'number' && Number.isFinite(rawSpread) && rawSpread >= 0
+        ? rawSpread
+        : null;
+
     scored.push(
-      scoreAi500Symbol(
+      scoreAi500WithVolumeProfile(
         {
           symbol: sym,
           price: item.row.price,
@@ -416,12 +664,12 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
           oiChange4hPct: item.oiChange4hPct,
           btcReturn1hPct,
           btcReturn4hPct,
+          btcRegime: btcMacroRegime?.regime ?? null,
+          derivativesFlow: toAi500DerivativesFlow(scanFlow),
+          spreadPct,
+          volumeProfile,
         },
-        {
-          strongThreshold: input.calibration?.strongThreshold,
-          watchThreshold: input.calibration?.watchThreshold,
-          weights: input.calibration?.weights,
-        },
+        scoreOpts,
       ),
     );
   }
@@ -432,32 +680,21 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     watchThreshold: input.calibration?.watchThreshold,
   });
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
+  const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
 
-  // 双轨展开候选集合（最多 TOP_RADAR_PICKS = 6）：
-  //   1) 轨 1 强制保底：核心主流常驻池中得分最高的前 2 个主流币必进 dossiers；
-  //   2) 其余名额按综合得分从全量榜单顺延补齐至 6 个（常规构成即 2 主流 + 4 山寨龙头）；
-  //   3) 排序保护：前 4 位锁定为「Top2 山寨 + Top2 保底主流」按分降序，后 2 位放其余山寨，
-  //      确保即使在极端多持仓压缩到 maxNonHeld=4 时，保底主流币也不会被静默截断。
-  const topCoreMajors = rankResult.ranked
-    .filter((c) => CORE_MAJOR_SYMBOL_SET.has(c.symbol))
-    .slice(0, GUARANTEED_CORE_MAJOR_PICKS);
-  const coreMajorSet = new Set(topCoreMajors.map((c) => c.symbol));
-  const otherPicks: Ai500Candidate[] = [];
-  for (const c of rankResult.ranked) {
-    if (topCoreMajors.length + otherPicks.length >= TOP_RADAR_PICKS) break;
-    if (!coreMajorSet.has(c.symbol)) {
-      otherPicks.push(c);
-    }
-  }
-  const byScoreDesc = (a: Ai500Candidate, b: Ai500Candidate): number => {
-    if (b.score !== a.score) return b.score - a.score;
-    return b.metrics.quoteVolume24h - a.metrics.quoteVolume24h;
-  };
-  const protectedCoreBlock = [...otherPicks.slice(0, 2), ...topCoreMajors].sort(byScoreDesc);
-  const tailOtherBlock = otherPicks.slice(2).sort(byScoreDesc);
-  const selectedRadarPicks: Ai500Candidate[] = [...protectedCoreBlock, ...tailOtherBlock];
+  // AI500 v3 多原型四轨选票：保留 2 保底主流 + 四原型多样化 + 过滤贴墙废票
+  const selectedRadarPicks = selectMultiArchetypeCandidates(rankResult.ranked, {
+    topN: TOP_RADAR_PICKS,
+    coreMajorSet: CORE_MAJOR_SYMBOL_SET,
+    guaranteedCoreMajors: GUARANTEED_CORE_MAJOR_PICKS,
+  });
+  const coreMajorSet = new Set(
+    selectedRadarPicks
+      .filter((c) => CORE_MAJOR_SYMBOL_SET.has(c.symbol))
+      .map((c) => c.symbol),
+  );
 
-  // 最终展开集合：全部当前持仓 + 在途限价挂单 + 异动强制展开 + 双轨 Top 6 雷达高分标的（去重）
+  // 最终展开集合：全部当前持仓 + 在途限价挂单 + 异动强制展开 + 笔记触发标的 + AI500 v3 多原型 Top 6（去重）
   const expandOrder: string[] = [];
   const seen = new Set<string>();
   for (const sym of heldList) {
@@ -478,6 +715,12 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       expandOrder.push(sym);
     }
   }
+  for (const sym of noteTriggeredSet) {
+    if (scoreBySym.has(sym) && !seen.has(sym)) {
+      seen.add(sym);
+      expandOrder.push(sym);
+    }
+  }
   for (const c of selectedRadarPicks) {
     if (!seen.has(c.symbol)) {
       seen.add(c.symbol);
@@ -486,13 +729,15 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   }
 
   const derivativesFlowBySymbol = new Map<string, SymbolDerivativesFlow>();
-  const sharedFlow = getSharedDerivativesFlow();
   const skipPublicRest =
     !input.derivativesFlow &&
     (universeRows.length === 0 || process.env.AQ_DISABLE_PUBLIC_DERIVATIVES_FETCH === 'true');
 
   const safeGetDerivativesFlow = async (sym: string): Promise<SymbolDerivativesFlow | null> => {
     try {
+      if (preFetchedFlowBySym.has(sym)) {
+        return preFetchedFlowBySym.get(sym) ?? null;
+      }
       if (input.derivativesFlow) {
         return await input.derivativesFlow.getSymbolFlow(sym, nowMs);
       }
@@ -521,8 +766,13 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     if (ensuredSnap) snapshotBySymbol.set(sym, ensuredSnap);
     if (derivFlow) derivativesFlowBySymbol.set(sym, derivFlow);
 
-    const vpKlines = item.klines15m.length >= 3 ? item.klines15m : item.klines4h;
-    const volumeProfile = computeVolumeProfile(vpKlines, radar.metrics.price);
+    // 直接复用第 3 步已缓存的 VolumeProfile，绝不重复计算
+    const volumeProfile = volumeProfileBySym.has(sym)
+      ? (volumeProfileBySym.get(sym) ?? null)
+      : computeVolumeProfile(
+          item.klines15m.length >= 3 ? item.klines15m : item.klines4h,
+          radar.metrics.price,
+        );
     const delta = input.deltaTracker.observe({
       symbol: sym,
       timestampMs: nowMs,
@@ -540,6 +790,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       isHeld: heldSet.has(sym),
       isPending: pendingSet.has(sym),
       isForced: forcedSet.has(sym),
+      isNoteTriggered: noteTriggeredSet.has(sym),
       isCoreMajor: coreMajorSet.has(sym),
       radar,
       volumeProfile,
@@ -577,10 +828,15 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const watchThr = input.calibration?.watchThreshold ?? AI500_DEFAULTS.watchThreshold;
   const topSummary = selectedRadarPicks
-    .map((c) => `${c.symbol} ${c.score}分(${c.bias === 'long' ? '多' : c.bias === 'short' ? '空' : '中'})`)
+    .map((c) => {
+      const dirCn = c.bias === 'long' ? '多' : c.bias === 'short' ? '空' : '中';
+      const archShort = c.archetype ? AI500_ARCHETYPE_SHORT_LABELS[c.archetype] : '';
+      const wallMark = c.wallBlocked ? '·贴墙' : '';
+      return `${c.symbol} ${c.score}分(${dirCn}${archShort ? `·${archShort}` : ''}${wallMark})`;
+    })
     .join(' · ');
   const radarSummaryLine =
-    `[AI500雷达] 扫描 ${rawInputs.size} 标的 → 强关注(≥${strongThr}) ${rankResult.strongCount} · 观察(≥${watchThr}) ${rankResult.watchCount}` +
+    `[AI500雷达] 扫描 ${rawInputs.size} 标的 → 强关注(≥${strongThr}) ${rankResult.strongCount} · 原型达标 ${qualifiedCount} · 观察(≥${watchThr}) ${rankResult.watchCount}` +
     (topSummary ? ` · Top: ${topSummary}` : '');
 
   return {
@@ -591,6 +847,8 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     btcBenchmarkLine,
     btcMacroRegime,
     macroRegimeSummary,
+    qualifiedCount,
+    noteTriggeredSymbols: Array.from(noteTriggeredSet),
     radarSummaryLine,
   };
 }

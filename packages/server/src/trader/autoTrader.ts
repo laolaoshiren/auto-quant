@@ -217,7 +217,12 @@ import {
   signalHealthStateKey,
 } from './intel/signalHealthReport.js';
 import { SIGNAL_LIMITS } from './intel/signalHealth.js';
-import { AI500_DEFAULTS, type Ai500DimensionScores, type RadarTier } from '../radar/ai500.js';
+import {
+  AI500_DEFAULTS,
+  type Ai500Archetype,
+  type Ai500DimensionScores,
+  type RadarTier,
+} from '../radar/ai500.js';
 import { managedAttributionStore } from '../radar/attribution.js';
 import { RadarDeltaTracker } from '../radar/deltaTracker.js';
 import { getSharedForceOrderStream } from '../radar/derivativesFlow.js';
@@ -242,11 +247,15 @@ import {
   type PendingThesisPlan,
   type PendingThesisUpdate,
 } from '../managed/engine.js';
-import { managedNotesStore } from '../managed/notes.js';
+import { managedNotesStore, type ManagedNote } from '../managed/notes.js';
+import {
+  evaluateNotePriceTriggers,
+  type NoteTriggerPriceSnapshot,
+} from '../managed/noteTrigger.js';
 import { buildManagedPrompts } from '../managed/prompt.js';
 import { managedRadarStore } from '../managed/radarStore.js';
 import { managedThesisStore } from '../managed/thesis.js';
-import type { ChatMessage, ToolCall, ToolSpec } from '../llm/types.js';
+import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 
 const log = createLogger('trader');
 
@@ -637,7 +646,7 @@ export interface DecisionModel {
       signal?: AbortSignal;
       maxTokens?: number;
       tools?: readonly ToolSpec[];
-      toolChoice?: 'auto' | 'none' | 'required';
+      toolChoice?: ToolChoice;
     },
   ): Promise<{
     text: string;
@@ -650,6 +659,10 @@ export interface DecisionModel {
       reasoningTokens?: number | null;
     };
     toolCalls?: ToolCall[];
+    /** DeepSeek Thinking/Reasoner 等 OpenAI 兼容推理模型返回的原始 `reasoning_content`。 */
+    reasoningContent?: string;
+    /** Anthropic 返回的原始 `thinking` / `redacted_thinking` 内容块数组。 */
+    thinkingBlocks?: unknown[];
   }>;
 }
 
@@ -1321,7 +1334,7 @@ export class AutoTrader {
   private timer: NodeJS.Timeout | null = null;
   /** M2.3：智能托管 2.0 雷达 15m 环比增量追踪器（每个机器人实例独立维护）。 */
   private readonly radarDeltaTracker = new RadarDeltaTracker();
-  /** M3.1/M4.3：最近一轮雷达标的入场基准指标与六维因子缓存，供开仓论点落库与成交归因使用。 */
+  /** M3.1/M4.3：最近一轮雷达标的入场基准指标、六维因子与 AI500 v3 原型/空间状态缓存，供风控护栏与成交归因使用。 */
   private lastManagedRadarBySymbol = new Map<
     string,
     {
@@ -1330,6 +1343,11 @@ export class AutoTrader {
       dimensions: Ai500DimensionScores;
       oiUsd: number | null;
       takerBuyRatio1h: number;
+      archetype?: Ai500Archetype;
+      archetypeScore?: number;
+      headroomToWallAtr?: number | null;
+      wallBlocked?: boolean;
+      qualified?: boolean;
     }
   >();
   /** 智能托管 2.0：按标的缓存最新 15m ATR%（供 30s 守卫计算 max(2.0×ATR15m, 2.5%) 自适应追踪距）。 */
@@ -1384,6 +1402,8 @@ export class AutoTrader {
   private anomalyCooldownBySymbol = new Map<string, number>();
   /** 异动雷达触发唤醒时缓存的标的，下一轮雷达扫描强制展开（防吞标的 BUG），用后立即清空。 */
   private pendingAnomalyForcedSymbols = new Set<string>();
+  /** 观察笔记价位直连触发唤醒缓存的标的（单轮消费，同时并入 forcedSymbols 展开三周期 K 线）。 */
+  private pendingNoteTriggeredSymbols = new Set<string>();
   /**
    * **各标的的基准价**（`symbol → 价格`）—— 上次评估时记下的。
    *
@@ -2226,6 +2246,7 @@ export class AutoTrader {
       this.anomalyWatchTimer = null;
     }
     this.pendingAnomalyForcedSymbols.clear();
+    this.pendingNoteTriggeredSymbols.clear();
     this.persistAnomalyCooldowns();
     this.persistAtr15m();
   }
@@ -2276,6 +2297,13 @@ export class AutoTrader {
         /* 校准读取异常不阻断异动扫描 */
       }
 
+      let activeNotes: readonly ManagedNote[] = [];
+      try {
+        activeNotes = managedNotesStore.listActive(traderId);
+      } catch {
+        /* 笔记读取异常不阻断异动扫描 */
+      }
+
       const trigger = await scanManagedAnomaly({
         config: this.effectiveConfig(),
         marketData: this.deps.marketData,
@@ -2283,6 +2311,7 @@ export class AutoTrader {
         heldSymbols,
         pendingSymbols,
         cooldownUntilBySymbol: this.anomalyCooldownBySymbol,
+        activeNotes,
         calibration,
         nowMs: Date.now(),
       });
@@ -2305,6 +2334,9 @@ export class AutoTrader {
     const triggerSym = normalizeSymbol(trigger.symbol);
     this.anomalyCooldownBySymbol.set(triggerSym, now + ANOMALY_SYMBOL_COOLDOWN_MS);
     this.pendingAnomalyForcedSymbols.add(triggerSym);
+    if (trigger.kind === 'note_price_trigger') {
+      this.pendingNoteTriggeredSymbols.add(triggerSym);
+    }
     this.persistAnomalyCooldowns();
 
     if (this.timer) {
@@ -4184,6 +4216,7 @@ export class AutoTrader {
 
     let managedRadar: ManagedCycleResult | null = null;
     let managedForcedSymbols: string[] = [];
+    let managedNoteTriggeredSymbols = new Set<string>();
     let managedCalibration:
       | { weights?: Partial<Ai500DimensionScores>; strongThreshold?: number; watchThreshold?: number }
       | undefined;
@@ -4200,7 +4233,17 @@ export class AutoTrader {
       } catch {
         /* 校准读取异常不阻断雷达主循环 */
       }
-      const forcedSymbols = Array.from(this.pendingAnomalyForcedSymbols);
+      let activeNotesForCycle: readonly ManagedNote[] = [];
+      try {
+        activeNotesForCycle = managedNotesStore.listActive(traderId);
+      } catch {
+        /* 笔记读取异常不阻断雷达主循环 */
+      }
+      const wakeNoteSymbols = Array.from(this.pendingNoteTriggeredSymbols);
+      this.pendingNoteTriggeredSymbols.clear();
+      const forcedSymbols = Array.from(
+        new Set([...this.pendingAnomalyForcedSymbols, ...wakeNoteSymbols]),
+      );
       managedForcedSymbols = forcedSymbols;
       this.pendingAnomalyForcedSymbols.clear();
       managedRadar = await runManagedRadarCycle({
@@ -4216,6 +4259,8 @@ export class AutoTrader {
         existingSnapshots: snapshots,
         leverageCaps: this.leverageCapCache,
         calibration: managedCalibration,
+        activeNotes: activeNotesForCycle,
+        noteTriggeredSymbols: wakeNoteSymbols,
       });
       if (managedRadar.snapshots.length > 0) {
         snapshots = managedRadar.snapshots;
@@ -4229,6 +4274,53 @@ export class AutoTrader {
       }
       this.emit('info', managedRadar.radarSummaryLine);
 
+      // 常规周期纯内存笔记价位触达检测（合并异动唤醒单轮消费标的与雷达周期实时触达标的）
+      managedNoteTriggeredSymbols = new Set<string>([
+        ...wakeNoteSymbols,
+        ...managedRadar.noteTriggeredSymbols,
+      ]);
+      if (activeNotesForCycle.length > 0) {
+        const priceBySym = new Map<string, NoteTriggerPriceSnapshot>();
+        for (const s of snapshots) {
+          const lastBar = s.primary.klines[s.primary.klines.length - 1];
+          if (Number.isFinite(s.price) && s.price > 0) {
+            priceBySym.set(s.symbol, {
+              price: s.price,
+              barHigh: lastBar?.high,
+              barLow: lastBar?.low,
+            });
+          }
+        }
+        for (const d of managedRadar.dossiers) {
+          const last15 = d.klines['15m'][d.klines['15m'].length - 1];
+          const p = d.radar.metrics.price;
+          if (Number.isFinite(p) && p > 0) {
+            priceBySym.set(d.symbol, {
+              price: p,
+              barHigh: last15?.high ?? priceBySym.get(d.symbol)?.barHigh,
+              barLow: last15?.low ?? priceBySym.get(d.symbol)?.barLow,
+            });
+          }
+        }
+        for (const c of managedRadar.radarLeaderboard) {
+          if (!priceBySym.has(c.symbol) && Number.isFinite(c.metrics.price) && c.metrics.price > 0) {
+            priceBySym.set(c.symbol, { price: c.metrics.price });
+          }
+        }
+        const liveMatches = evaluateNotePriceTriggers({
+          notes: activeNotesForCycle,
+          priceBySymbol: priceBySym,
+          heldSymbols: new Set(held),
+          pendingSymbols: new Set(pendingSymbolsPre),
+          cooldownUntilBySymbol: new Map(),
+          nowMs: Date.now(),
+        });
+        for (const m of liveMatches) {
+          const norm = normalizeSymbol(m.note.symbol);
+          if (norm) managedNoteTriggeredSymbols.add(norm);
+        }
+      }
+
       // M3：同步雷达快照、反例笔记过期清理与活跃持仓默认论点绑定
       try {
         const dossierBySym = new Map(managedRadar.dossiers.map((d) => [d.symbol, d]));
@@ -4240,6 +4332,11 @@ export class AutoTrader {
             dimensions: Ai500DimensionScores;
             oiUsd: number | null;
             takerBuyRatio1h: number;
+            archetype?: Ai500Archetype;
+            archetypeScore?: number;
+            headroomToWallAtr?: number | null;
+            wallBlocked?: boolean;
+            qualified?: boolean;
           }
         >();
         const hasAnyKlineData = managedRadar.dossiers.some(
@@ -4253,6 +4350,11 @@ export class AutoTrader {
               dimensions: d.radar.dimensions,
               oiUsd: d.radar.metrics.openInterestUsd,
               takerBuyRatio1h: d.radar.metrics.takerBuyRatio1h,
+              archetype: d.radar.archetype,
+              archetypeScore: d.radar.archetypeScore,
+              headroomToWallAtr: d.radar.headroomToWallAtr ?? null,
+              wallBlocked: d.radar.wallBlocked ?? false,
+              qualified: d.radar.qualified ?? false,
             });
             if (Number.isFinite(d.radar.metrics.atr15mPct) && d.radar.metrics.atr15mPct > 0) {
               this.lastAtr15mBySymbol.set(d.symbol, d.radar.metrics.atr15mPct);
@@ -4265,6 +4367,11 @@ export class AutoTrader {
               dimensions: c.dimensions,
               oiUsd: c.metrics.openInterestUsd,
               takerBuyRatio1h: c.metrics.takerBuyRatio1h,
+              archetype: c.archetype,
+              archetypeScore: c.archetypeScore,
+              headroomToWallAtr: c.headroomToWallAtr ?? null,
+              wallBlocked: c.wallBlocked ?? false,
+              qualified: c.qualified ?? false,
             });
             if (Number.isFinite(c.metrics.atr15mPct) && c.metrics.atr15mPct > 0) {
               this.lastAtr15mBySymbol.set(c.symbol, c.metrics.atr15mPct);
@@ -4291,12 +4398,19 @@ export class AutoTrader {
               vpSummary: d?.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : null,
               deltaState: d?.delta.state ?? null,
               scoreDelta: d?.delta.scoreDelta ?? null,
+              archetype: c.archetype,
+              archetypeScore: c.archetypeScore,
+              crossSectionPercentile: c.crossSectionPercentile,
+              headroomToWallAtr: c.headroomToWallAtr ?? null,
+              wallBlocked: c.wallBlocked ?? false,
+              qualified: c.qualified ?? false,
             };
           }),
         });
         const activePool = new Set<string>([
           ...held,
           ...managedRadar.radarLeaderboard.map((c) => c.symbol),
+          ...managedNoteTriggeredSymbols,
         ]);
         managedNotesStore.syncPoolAndPrune(traderId, activePool);
         managedThesisStore.closeMissingPositions(traderId, new Set(held));
@@ -4322,7 +4436,7 @@ export class AutoTrader {
         /* 持久化观测辅助失败不阻断交易主循环 */
       }
 
-      // 开关 C：事件驱动 LLM 降本门控 —— 空仓、无挂单、非异动唤醒且雷达最高分 < 70 时跳过本轮 LLM，
+      // 开关 C：事件驱动 LLM 降本门控 —— 空仓、无挂单、非异动唤醒、无笔记触发、无原型达标且雷达最高分 < 70 时跳过本轮 LLM，
       // 保留 60 分钟保底心跳，砍掉 ~70% 无效空转 token 开销。
       const pendingCountNow = positionStore.pending(traderId).length;
       const topRadarScore = managedRadar.radarLeaderboard.reduce(
@@ -4334,13 +4448,15 @@ export class AutoTrader {
         pendingEntriesCount: pendingCountNow,
         isAnomalyWake: managedForcedSymbols.length > 0,
         topRadarScore,
+        qualifiedRadarCount: managedRadar.qualifiedCount,
+        noteTriggeredCount: managedNoteTriggeredSymbols.size,
         lastLlmAtMs: this.lastManagedLlmAtMs,
         nowMs: Date.now(),
       });
       if (!llmGate.runLlm) {
         const nextHbMin = Math.max(1, Math.ceil(llmGate.nextHeartbeatInMs / 60_000));
         const skipDetail =
-          `[事件驱动跳过] 空仓无挂单、无异动唤醒且全市场雷达最高分 ${topRadarScore} < 70，` +
+          `[事件驱动跳过] 空仓无挂单、无异动/笔记触发、无原型达标且全市场雷达最高分 ${topRadarScore} < 70，` +
           `本轮跳过 LLM 推理以节省算力（距下次 60 分钟保底心跳约 ${nextHbMin} 分钟）。`;
         this.emit('info', skipDetail);
         await this.recordEquity(account, livePositions);
@@ -4886,6 +5002,7 @@ export class AutoTrader {
         dynamicRiskThrottle: managedDynamicThrottle,
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
         forcedSymbols: managedForcedSymbols,
+        noteTriggeredSymbols: managedNoteTriggeredSymbols,
       });
       systemPrompt = managedBundle.systemPrompt;
       stablePrompt = managedBundle.stablePrompt;
@@ -5667,7 +5784,8 @@ export class AutoTrader {
           ? {
               radarBySymbol: this.lastManagedRadarBySymbol,
               strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
-              /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截 watch(<75) */
+              noteTriggeredSymbols: managedNoteTriggeredSymbols,
+              /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截未达标 watch/skip */
               maxDirectionalRiskPercent:
                 MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
               ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999

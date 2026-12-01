@@ -23,6 +23,7 @@ import { env } from '../env.js';
 import { MarketDataService } from '../market/service.js';
 import { paperAccountState, paperPositionTotals } from '../binance/paperWallet.js';
 import { LlmClient } from '../llm/client.js';
+import type { ChatResult } from '../llm/types.js';
 import { discoverModels } from '../llm/discovery.js';
 import { aiModels, equity, exchanges, positions, runtimeLogs, settings, strategies, trades as tradeStore, traders } from '../store/repositories.js';
 import { eventBus } from '../events.js';
@@ -56,6 +57,33 @@ const log = createLogger('manager');
 
 /** 持久化机器人本次连续运行的起始时刻（ISO），仅在操作员主动启停时更新，跨服务重启保留。 */
 const TRADER_STARTED_AT_PREFIX = 'trader_started_at:';
+
+/**
+ * 将 `LlmClient.chat()` 返回的 `ChatResult` 适配为 `DecisionModel.chat()` 返回形态，
+ * 原样透传 `toolCalls` / `reasoningContent` / `thinkingBlocks` 等多轮工具调用必需字段。
+ */
+export function adaptClientChatResult(result: ChatResult) {
+  return {
+    text: result.text,
+    latencyMs: result.latencyMs,
+    ...(typeof result.ttftMs === 'number' && Number.isFinite(result.ttftMs)
+      ? { ttftMs: result.ttftMs }
+      : {}),
+    usage: {
+      promptTokens: result.usage.promptTokens,
+      completionTokens: result.usage.completionTokens,
+      cachedTokens: result.usage.cachedTokens,
+      reasoningTokens: result.usage.reasoningTokens,
+    },
+    ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
+    ...(result.reasoningContent !== undefined
+      ? { reasoningContent: result.reasoningContent }
+      : {}),
+    ...(result.thinkingBlocks !== undefined
+      ? { thinkingBlocks: result.thinkingBlocks }
+      : {}),
+  };
+}
 
 /**
  * ══════════════════════════════════════════════════════════════════════════════
@@ -3790,20 +3818,7 @@ export class TraderManager {
           ? {
               chat: async (messages, options) => {
                 const result = await client.chat(messages, options);
-                return {
-                  text: result.text,
-                  latencyMs: result.latencyMs,
-                  ...(typeof result.ttftMs === 'number' && Number.isFinite(result.ttftMs)
-                    ? { ttftMs: result.ttftMs }
-                    : {}),
-                  usage: {
-                    promptTokens: result.usage.promptTokens,
-                    completionTokens: result.usage.completionTokens,
-                    cachedTokens: result.usage.cachedTokens,
-                    reasoningTokens: result.usage.reasoningTokens,
-                  },
-                  ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
-                };
+                return adaptClientChatResult(result);
               },
             }
           : {}),

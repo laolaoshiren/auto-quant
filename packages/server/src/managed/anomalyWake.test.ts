@@ -344,3 +344,144 @@ test('★ scanManagedAnomaly：统一 Vol≥20M/OI≥8M + 非加密过滤，且�
   assert.ok(!fetchedSyms.includes('NVDAUSDT'), '美股永续应被过滤');
   assert.ok(!fetchedSyms.includes('LOWOIUSDT'), 'OI < $8M 山寨应被过滤');
 });
+
+test('★ Stage 2 笔记价位直连唤醒：优先级 position_shock > btc_shock > note_price_trigger > breakout_ignition，且剔除 wallBlocked 贴墙标的', async () => {
+  const now = Date.UTC(2026, 11, 1, 12, 0, 0);
+  const shockedBar: BarShockResult = {
+    shocked: true,
+    multiple: 2.8,
+    movePct: -2.4,
+    rangePct: 2.9,
+    direction: 'down',
+  };
+  const noteObj = {
+    id: 101,
+    traderId: 21,
+    symbol: 'SUIUSDT',
+    note: '回踩价值区下沿企稳看多',
+    triggerCondition: '回踩 3.10-3.20 企稳低吸',
+    bias: 'long' as const,
+    confidence: 84,
+    counterexamples: 0,
+    effectiveWeight: 1,
+    lastSeenInPoolAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 86_400_000).toISOString(),
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+  const noteMatch = {
+    note: noteObj,
+    trigger: { kind: 'zone' as const, low: 3.1, high: 3.2, label: '回踩区间 3.10-3.20' },
+    currentPrice: 3.15,
+    barLow: 3.12,
+    barHigh: 3.19,
+    reason: '观察笔记触发：SUIUSDT 触达回踩区间 3.1-3.2（现价 3.15）',
+  };
+
+  // 1) wallBlocked === true 的高分起爆标的必须被剔除，不得触发 breakout_ignition
+  const blockedBreakout = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'WALLUSDT', score: 90, wallBlocked: true, headroomToWallAtr: 0.4 })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(blockedBreakout, null, 'wallBlocked 贴墙标的即使 90 分也不得触发 breakout_ignition');
+
+  // 2) note_price_trigger 优先于 breakout_ignition
+  const noteOverBreakout = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 88, wallBlocked: false })],
+    shockBySymbol: new Map(),
+    noteMatches: [noteMatch],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(
+    noteOverBreakout && noteOverBreakout.kind === 'note_price_trigger' && noteOverBreakout.symbol === 'SUIUSDT',
+    'note_price_trigger 优先级必须高于 breakout_ignition',
+  );
+
+  // 3) btc_shock 优先于 note_price_trigger
+  const btcOverNote = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 88 })],
+    shockBySymbol: new Map([['BTCUSDT', shockedBar]]),
+    noteMatches: [noteMatch],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(btcOverNote && btcOverNote.kind === 'btc_shock', 'btc_shock 优先级必须高于 note_price_trigger');
+
+  // 4) position_shock 优先于 btc_shock 与 note_price_trigger
+  const posOverAll = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 88 })],
+    shockBySymbol: new Map([
+      ['BTCUSDT', shockedBar],
+      ['ETHUSDT', shockedBar],
+    ]),
+    noteMatches: [noteMatch],
+    heldSymbols: new Set(['ETHUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(posOverAll && posOverAll.kind === 'position_shock' && posOverAll.symbol === 'ETHUSDT');
+
+  // 5) scanManagedAnomaly 端到端：自动将有价位条件的观察笔记标的并入轻量扫描池并触发 note_price_trigger，且不发多余 OI 请求
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  const btcFlat = makeFlatBars(80, 95_000, 0.003);
+  const suiBars = makeFlatBars(20, 3.16, 0.01);
+  // 构造 15 个高成交额标的占据 Top 12 初筛位，验证 SUIUSDT 即使排在末尾也会被笔记监控自动补拉 15m K 线
+  const fillers: RadarUniverseRow[] = Array.from({ length: 14 }, (_, i) => ({
+    symbol: `FILL${i}USDT`,
+    price: 10 + i,
+    quoteVolume24h: 500_000_000 - i * 10_000_000,
+    changePercent24h: 1.5,
+    high24h: (10 + i) * 1.02,
+    low24h: (10 + i) * 0.98,
+    fundingRate: 0.0001,
+    openInterestUsd: 100_000_000,
+  }));
+  const universe: RadarUniverseRow[] = [
+    { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+    ...fillers,
+    { symbol: 'SUIUSDT', price: 3.16, quoteVolume24h: 25_000_000, changePercent24h: 0.5, high24h: 3.3, low24h: 3.05, fundingRate: 0.0001, openInterestUsd: 12_000_000 },
+  ];
+
+  const klineCalls: Array<{ sym: string; tf: string }> = [];
+  let oiHistCalls = 0;
+  const wake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => universe,
+      getKlines: async (sym: string, tf: string) => {
+        klineCalls.push({ sym, tf });
+        if (sym === 'BTCUSDT') return btcFlat;
+        if (sym === 'SUIUSDT') return suiBars;
+        return makeFlatBars(80, 10, 0.003);
+      },
+    } as unknown as MarketDataService,
+    market: {
+      openInterestHist: async () => {
+        oiHistCalls += 1;
+        return [];
+      },
+    } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [noteObj],
+    nowMs: now,
+  });
+
+  assert.ok(wake && wake.kind === 'note_price_trigger' && wake.symbol === 'SUIUSDT', '应自动补拉笔记标的 15m K 线并触发 note_price_trigger');
+  assert.equal(wake.bias, 'long');
+  assert.match(wake.reason, /观察笔记触发.*SUIUSDT/);
+  assert.ok(klineCalls.some((c) => c.sym === 'SUIUSDT' && c.tf === '15m'), '必须为未入 Top 12 初筛的笔记标的补拉 15m K 线');
+  assert.equal(oiHistCalls, 0, '命中 note_price_trigger 应立即短路返回，不浪费山寨 OI REST 请求');
+});

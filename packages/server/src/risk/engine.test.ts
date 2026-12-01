@@ -3537,6 +3537,93 @@ test('★★★ Switch D 方向性校验：BTC 4h 空头趋势 blockCounterMacro
   assert.equal(flatVerdict.approved.length, 1, flatVerdict.rejected[0]?.reason ?? '');
 });
 
+test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间硬拦截（独立于 enforceWatchTierGuard）+ noteTriggeredSymbols', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([
+    ['WALLUSDT', snapshot('WALLUSDT', 100)],
+    ['PBUSDT', snapshot('PBUSDT', 50)],
+    ['NOTEUSDT', snapshot('NOTEUSDT', 20)],
+    ['ZOMBIEUSDT', snapshot('ZOMBIEUSDT', 10)],
+  ]);
+  const radar = new Map([
+    ['WALLUSDT', { score: 85, tier: 'strong' as const, headroomToWallAtr: 0.45, wallBlocked: true, qualified: false }],
+    ['PBUSDT', { score: 69, tier: 'watch' as const, archetype: 'pullback' as const, archetypeScore: 79, headroomToWallAtr: 2.2, wallBlocked: false, qualified: true }],
+    ['NOTEUSDT', { score: 56, tier: 'skip' as const, wallBlocked: false, qualified: false }],
+    ['ZOMBIEUSDT', { score: 54, tier: 'skip' as const, wallBlocked: false, qualified: false }],
+  ]);
+
+  // 1) wallBlocked === true 即使 strong(85) 且显式 enforceWatchTierGuard=false 也必须硬拦截
+  const wallRes = engine.review(
+    [
+      openDecision({
+        symbol: 'WALLUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 100,
+        stopLoss: 98,
+        takeProfit: 106,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, enforceWatchTierGuard: false },
+    }),
+  );
+  assert.equal(wallRes.approved.length, 0);
+  assert.match(wallRes.rejected[0]?.reason ?? '', /顺向贴墙无空间/);
+
+  // 2) qualified=true (69 分回踩原型) 与 noteTriggeredSymbols + score>=55 均在默认 block 模式下放行；score<55 僵尸盘拦截
+  const softRes = engine.review(
+    [
+      openDecision({
+        symbol: 'PBUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 50,
+        stopLoss: 49,
+        takeProfit: 53,
+      }),
+      openDecision({
+        symbol: 'NOTEUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 50,
+        stopLoss: 19.6,
+        takeProfit: 21.2,
+      }),
+      openDecision({
+        symbol: 'ZOMBIEUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 50,
+        stopLoss: 9.8,
+        takeProfit: 10.6,
+      }),
+    ],
+    environment({
+      config: { ...cfg, throttle: { ...cfg.throttle, maxEntriesPerCycle: 5, maxEntriesPerHour: 10 } },
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: radar,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['NOTEUSDT', 'ZOMBIEUSDT']),
+      },
+    }),
+  );
+  assert.deepEqual(
+    softRes.approved.map((d) => d.symbol),
+    ['PBUSDT', 'NOTEUSDT'],
+    `qualified 与 noteTriggered(>=55) 均应放行，拒绝: ${JSON.stringify(softRes.rejected)}`,
+  );
+  assert.equal(softRes.rejected.length, 1);
+  assert.equal(softRes.rejected[0]!.decision.symbol, 'ZOMBIEUSDT');
+});
+
 
 
 

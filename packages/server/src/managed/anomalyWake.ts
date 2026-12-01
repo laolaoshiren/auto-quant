@@ -14,6 +14,7 @@ import {
   CORE_MAJOR_SYMBOL_SET,
   isNonCryptoAsset,
   isStableBaseAsset,
+  normalizeSymbol,
   type Kline,
   type StrategyConfig,
 } from '@aq/shared';
@@ -26,18 +27,27 @@ import {
   AI500_DEFAULTS,
   computeReturnPct,
   filterRadarUniverse,
-  scoreAi500Symbol,
   selectPrescreenSymbols,
   type Ai500Candidate,
   type Ai500Weights,
 } from '../radar/ai500.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
+import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
 import {
   ALT_SCAN_MIN_OI_USD,
   ALT_SCAN_MIN_QUOTE_VOLUME_24H,
   PULSE_MIN_OI_USD,
   PULSE_MIN_QUOTE_VOLUME_24H,
+  scoreAi500WithVolumeProfile,
 } from './cycle.js';
+import { classifyBtcMacroRegime } from './eventGate.js';
+import type { ManagedNote } from './notes.js';
+import {
+  evaluateNotePriceTriggers,
+  extractNoteWatchedSymbolsWithTriggers,
+  type NoteTriggerMatch,
+  type NoteTriggerPriceSnapshot,
+} from './noteTrigger.js';
 
 const log = createLogger('managed:anomaly');
 
@@ -56,7 +66,7 @@ export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
 export const ANOMALY_STRONG_BREAKOUT_MIN_SCORE = 84;
 export const ANOMALY_STRONG_BREAKOUT_MIN_VOL_RATIO = 1.8;
 const ANOMALY_EARLY_IGNITION_TAGS = ['早期放量起爆', '蓄势放量突破', '突破回踩确认'] as const;
-const ANOMALY_DISQUALIFYING_WARNING_RE = /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离/;
+const ANOMALY_DISQUALIFYING_WARNING_RE = /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离|贴墙无空间/;
 
 export const ANOMALY_SHOCK_ATR_MULTIPLE = 2.0;
 export const ANOMALY_BTC_MIN_SHOCK_PCT = 1.2;
@@ -77,7 +87,11 @@ export interface BarShockResult {
   direction: 'up' | 'down';
 }
 
-export type ManagedAnomalyKind = 'position_shock' | 'btc_shock' | 'breakout_ignition';
+export type ManagedAnomalyKind =
+  | 'position_shock'
+  | 'btc_shock'
+  | 'note_price_trigger'
+  | 'breakout_ignition';
 
 export interface ManagedAnomalyTrigger {
   kind: ManagedAnomalyKind;
@@ -106,6 +120,8 @@ export interface ManagedAnomalyScanInput {
   heldSymbols: readonly string[];
   pendingSymbols: readonly string[];
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
+  /** 可选活跃观察笔记：用于提取结构价位条件并在 3 分钟扫描中零 Token 触发直连唤醒。 */
+  activeNotes?: readonly ManagedNote[];
   calibration?: {
     weights?: Partial<Ai500Weights>;
     strongThreshold?: number;
@@ -189,11 +205,14 @@ export function detectBarShock(
 }
 
 /**
- * 按优先级评估本轮轻量扫描结果：持仓剧变 > BTC 剧变 > 全市场新起爆机会。
+ * 按严格优先级评估本轮轻量扫描结果：
+ *   `position_shock > btc_shock > note_price_trigger > breakout_ignition`
+ * （且 `breakout_ignition` 剔除 `wallBlocked === true` 的顺向贴墙标的）。
  */
 export function evaluateAnomalyCandidates(input: {
   candidates: readonly Ai500Candidate[];
   shockBySymbol: ReadonlyMap<string, BarShockResult>;
+  noteMatches?: readonly NoteTriggerMatch[];
   heldSymbols: ReadonlySet<string>;
   pendingSymbols: ReadonlySet<string>;
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
@@ -231,13 +250,29 @@ export function evaluateAnomalyCandidates(input: {
     }
   }
 
-  // 3) 全市场新突发起爆机会（仅从未持仓、未挂单、非冷却、非非加密资产、无高危透支警示标的里挑选最高分）
+  // 3) 第三优先级：LLM 观察笔记结构价位直连触达（零 Token 守株待兔，高于常规全市场新起爆）
+  for (const match of input.noteMatches ?? []) {
+    const sym = normalizeSymbol(match.note.symbol);
+    if (!sym) continue;
+    if (input.heldSymbols.has(sym) || input.pendingSymbols.has(sym)) continue;
+    if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
+    if (isCooling(sym)) continue;
+    return {
+      kind: 'note_price_trigger',
+      symbol: sym,
+      bias: match.note.bias,
+      reason: match.reason,
+    };
+  }
+
+  // 4) 全市场新突发起爆机会（剔除持仓/挂单/冷却/非加密/贴墙 wallBlocked/高危透支警示标的）
   let best: Ai500Candidate | null = null;
   for (const c of input.candidates) {
     if (input.heldSymbols.has(c.symbol) || input.pendingSymbols.has(c.symbol)) continue;
     if (isNonCryptoAsset(c.symbol) || isStableBaseAsset(c.symbol)) continue;
     if (isCooling(c.symbol)) continue;
     if (c.bias === 'neutral') continue;
+    if (c.wallBlocked === true) continue;
     if (c.tags.some((t) => ANOMALY_DISQUALIFYING_WARNING_RE.test(t))) continue;
     const isEarlyIgnition =
       c.score >= ANOMALY_BREAKOUT_MIN_SCORE &&
@@ -384,7 +419,7 @@ export async function scanManagedAnomaly(
     if (shock) shockBySymbol.set(sym, shock);
   }
 
-  // 最高优先级立即短路：一旦命中「持仓异动」或「BTC 极端急跌/急拉保护」，零延迟立刻唤醒，不再等待山寨打分与 OI 补拉
+  // 最高优先级立即短路：一旦命中「持仓异动」或「BTC 极端急跌/急拉保护」，零延迟立刻唤醒，不再等待笔记补拉或山寨打分
   const urgentProtection = evaluateAnomalyCandidates({
     candidates: [],
     shockBySymbol,
@@ -397,6 +432,87 @@ export async function scanManagedAnomaly(
     return urgentProtection;
   }
 
+  // 第三优先级：观察笔记价位直连触发（高于全市场新起爆，零额外复杂依赖，仅为未入初筛的笔记标的补拉 15m K 线）
+  const activeNotes = input.activeNotes ?? [];
+  const noteWatchedSymbols = extractNoteWatchedSymbolsWithTriggers(activeNotes, nowMs);
+  if (activeNotes.length > 0 && noteWatchedSymbols.size > 0) {
+    const isCooling = (sym: string): boolean => {
+      const until = input.cooldownUntilBySymbol.get(sym);
+      return until !== undefined && until > nowMs;
+    };
+    const extraNoteSymbols: string[] = [];
+    for (const sym of noteWatchedSymbols) {
+      if (fetched.has(sym)) continue;
+      if (heldSet.has(sym) || pendingSet.has(sym)) continue;
+      if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
+      if (isCooling(sym)) continue;
+      extraNoteSymbols.push(sym);
+    }
+
+    const extraNoteKlines = new Map<string, Kline[]>();
+    if (extraNoteSymbols.length > 0) {
+      await mapConcurrent(extraNoteSymbols, ANOMALY_CONCURRENCY, async (sym) => {
+        const k15 = await input.marketData.getKlines(sym, '15m', 16).catch(() => [] as Kline[]);
+        if (k15.length > 0) extraNoteKlines.set(sym, k15);
+      });
+    }
+
+    const priceBySymbol = new Map<string, NoteTriggerPriceSnapshot>();
+    for (const [sym, item] of fetched) {
+      const last15 = item.klines15m[item.klines15m.length - 1];
+      const price =
+        Number.isFinite(item.row.price) && item.row.price > 0
+          ? item.row.price
+          : (last15?.close ?? 0);
+      if (price > 0) {
+        priceBySymbol.set(sym, {
+          price,
+          barHigh: last15?.high,
+          barLow: last15?.low,
+        });
+      }
+    }
+    for (const sym of extraNoteSymbols) {
+      const k15 = extraNoteKlines.get(sym);
+      const last15 = k15?.[k15.length - 1];
+      const row = rawRowBySym.get(sym);
+      const price =
+        row && Number.isFinite(row.price) && row.price > 0
+          ? row.price
+          : (last15?.close ?? 0);
+      if (price > 0) {
+        priceBySymbol.set(sym, {
+          price,
+          barHigh: last15?.high,
+          barLow: last15?.low,
+        });
+      }
+    }
+
+    const noteMatches = evaluateNotePriceTriggers({
+      notes: activeNotes,
+      priceBySymbol,
+      heldSymbols: heldSet,
+      pendingSymbols: pendingSet,
+      cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+      nowMs,
+    });
+    if (noteMatches.length > 0) {
+      const noteTrigger = evaluateAnomalyCandidates({
+        candidates: [],
+        shockBySymbol,
+        noteMatches,
+        heldSymbols: heldSet,
+        pendingSymbols: pendingSet,
+        cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+        nowMs,
+      });
+      if (noteTrigger) {
+        return noteTrigger;
+      }
+    }
+  }
+
   const btcEntry = fetched.get('BTCUSDT');
   const btcReturn1hPct = btcEntry ? computeReturnPct(btcEntry.klines15m, 4) : null;
   const btcReturn4hPct = btcEntry
@@ -404,6 +520,10 @@ export async function scanManagedAnomaly(
       ? computeReturnPct(btcEntry.klines15m, 16)
       : computeReturnPct(btcEntry.klines4h, 1)
     : null;
+  const btcMacroRegime =
+    btcEntry && btcEntry.klines4h.length > 0
+      ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
+      : null;
 
   const scoreOpts = {
     strongThreshold: input.calibration?.strongThreshold,
@@ -411,6 +531,7 @@ export async function scanManagedAnomaly(
     weights: input.calibration?.weights,
   };
 
+  const vpBySym = new Map<string, VolumeProfileResult | null>();
   const candidates: Ai500Candidate[] = [];
   for (const [sym, item] of fetched) {
     if (!heldSet.has(sym) && !CORE_MAJOR_SYMBOL_SET.has(sym)) {
@@ -425,8 +546,11 @@ export async function scanManagedAnomaly(
         continue;
       }
     }
+    const vpKlines = item.klines15m.length >= 3 ? item.klines15m : item.klines4h;
+    const volumeProfile = computeVolumeProfile(vpKlines, item.row.price);
+    vpBySym.set(sym, volumeProfile);
     candidates.push(
-      scoreAi500Symbol(
+      scoreAi500WithVolumeProfile(
         {
           symbol: sym,
           price: item.row.price,
@@ -440,6 +564,8 @@ export async function scanManagedAnomaly(
           oiChange4hPct: null,
           btcReturn1hPct,
           btcReturn4hPct,
+          btcRegime: btcMacroRegime?.regime ?? null,
+          volumeProfile,
         },
         scoreOpts,
       ),
@@ -456,7 +582,7 @@ export async function scanManagedAnomaly(
     const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
     const provisionalFloor = Math.max(66, strongThr - 10);
     const topNeedsOi = [...candidates]
-      .filter((c) => c.symbol !== 'BTCUSDT' && c.score >= provisionalFloor)
+      .filter((c) => c.symbol !== 'BTCUSDT' && c.wallBlocked !== true && c.score >= provisionalFloor)
       .sort((a, b) => b.score - a.score)
       .slice(0, 6);
 
@@ -490,7 +616,7 @@ export async function scanManagedAnomaly(
         const oi = oiBySym.get(cur.symbol);
         const item = fetched.get(cur.symbol);
         if (!oi || !item || (oi.ch1h === null && oi.ch4h === null)) continue;
-        candidates[i] = scoreAi500Symbol(
+        candidates[i] = scoreAi500WithVolumeProfile(
           {
             symbol: cur.symbol,
             price: item.row.price,
@@ -504,6 +630,8 @@ export async function scanManagedAnomaly(
             oiChange4hPct: oi.ch4h,
             btcReturn1hPct,
             btcReturn4hPct,
+            btcRegime: btcMacroRegime?.regime ?? null,
+            volumeProfile: vpBySym.get(cur.symbol) ?? null,
           },
           scoreOpts,
         );

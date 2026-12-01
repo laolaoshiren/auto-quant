@@ -26,6 +26,8 @@ import {
   trades as tradeStore,
 } from '../store/repositories.js';
 import { AgentRuntime } from '../trader/agent/runtime.js';
+import { adaptClientChatResult } from '../trader/manager.js';
+import { runManagedAgenticLoop } from './engine.js';
 import { managedNotesStore } from './notes.js';
 import { buildManagedSystemPrompt } from './prompt.js';
 import { evaluateTraderManagedReadiness } from './readiness.js';
@@ -732,5 +734,106 @@ test('★ P1-9 回归：timeStopHours 锚定开仓时间杜绝无限续命 + MAE
     wideSlBtc.maxAdverseExcursionPct,
     7.5,
     '6% SL 时手动传 4.0% MAE 必须钳至 6% × 1.25 = 7.5%',
+  );
+});
+
+test('★ Stage 2 Track 1 生产链路闭环：manager.ts 透传 reasoningContent / thinkingBlocks 到 managed/engine.ts 多轮重放', async () => {
+  const { trader } = createManagedTrader('stage2-llm-passthrough');
+
+  // 1) adaptClientChatResult 原样透传 reasoningContent、thinkingBlocks、toolCalls(含 thoughtSignature)、ttftMs
+  const adapted = adaptClientChatResult({
+    text: '',
+    finishReason: 'tool_calls',
+    model: 'deepseek-reasoner',
+    latencyMs: 320,
+    ttftMs: 95,
+    raw: {},
+    usage: {
+      promptTokens: 1200,
+      completionTokens: 280,
+      totalTokens: 1480,
+      cachedTokens: 800,
+      reasoningTokens: 180,
+    },
+    toolCalls: [
+      { id: 'call_plan_1', name: 'plan', arguments: '{"market_regime":"多头"}', thoughtSignature: 'sig_gem_1' },
+    ],
+    reasoningContent: 'DeepSeek 多轮思考草稿：先看 BTC 4h 趋势再查 SOL 结构',
+    thinkingBlocks: [{ type: 'thinking', thinking: 'Anthropic signed block', signature: 'sig_anth_1' }],
+  });
+
+  assert.equal(adapted.reasoningContent, 'DeepSeek 多轮思考草稿：先看 BTC 4h 趋势再查 SOL 结构');
+  assert.deepEqual(adapted.thinkingBlocks, [
+    { type: 'thinking', thinking: 'Anthropic signed block', signature: 'sig_anth_1' },
+  ]);
+  assert.equal(adapted.toolCalls?.[0]?.thoughtSignature, 'sig_gem_1');
+  assert.equal(adapted.ttftMs, 95);
+
+  // 2) 源码不变量：manager.ts chat 包装走 adaptClientChatResult，autoTrader.ts DecisionModel.chat 声明 reasoningContent / thinkingBlocks / ToolChoice
+  const managerSrc = readFileSync(new URL('../trader/manager.ts', import.meta.url), 'utf8');
+  const autoTraderSrc = readFileSync(new URL('../trader/autoTrader.ts', import.meta.url), 'utf8');
+  assert.match(managerSrc, /return adaptClientChatResult\(result\);/);
+  assert.match(autoTraderSrc, /reasoningContent\?: string;/);
+  assert.match(autoTraderSrc, /thinkingBlocks\?: unknown\[\];/);
+  assert.match(autoTraderSrc, /toolChoice\?: ToolChoice;/);
+
+  // 3) 多轮工具调用闭环验证：Round 1 返回 reasoningContent + thinkingBlocks，Round 2 收到的 messages 原样回传
+  let callNum = 0;
+  let capturedRound2Messages: Array<Record<string, unknown>> = [];
+  const res = await runManagedAgenticLoop({
+    traderId: trader.id,
+    model: {
+      chat: async (messages) => {
+        callNum += 1;
+        if (callNum === 1) {
+          return adaptClientChatResult({
+            text: '',
+            finishReason: 'tool_calls',
+            model: 'deepseek-reasoner',
+            latencyMs: 50,
+            raw: {},
+            usage: { promptTokens: 500, completionTokens: 100, totalTokens: 600, cachedTokens: 300, reasoningTokens: 60 },
+            toolCalls: [{ id: 'tc_1', name: 'plan', arguments: '{"market_regime":"震荡偏多"}' }],
+            reasoningContent: '第1轮深度推理内容',
+            thinkingBlocks: [{ type: 'thinking', thinking: 'block-1', signature: 'sig-1' }],
+          });
+        }
+        capturedRound2Messages = messages.map((m) => ({ ...m }));
+        return adaptClientChatResult({
+          text: '',
+          finishReason: 'tool_calls',
+          model: 'deepseek-reasoner',
+          latencyMs: 40,
+          raw: {},
+          usage: { promptTokens: 650, completionTokens: 80, totalTokens: 730, cachedTokens: 450, reasoningTokens: 40 },
+          toolCalls: [
+            {
+              id: 'tc_2',
+              name: 'finalize',
+              arguments: JSON.stringify({
+                summary: '观望',
+                decisions: [{ symbol: 'SOLUSDT', action: 'wait', confidence: 70, reasoning: '等待确认' }],
+              }),
+            },
+          ],
+        });
+      },
+    },
+    baseMessages: [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'snapshot' },
+    ],
+    openPositions: [],
+    candidateSymbols: ['SOLUSDT'],
+  });
+
+  assert.equal(res.usedFinalizeTool, true);
+  const assistantTurn = capturedRound2Messages.find((m) => m['role'] === 'assistant');
+  assert.ok(assistantTurn, '第 2 轮必须包含第 1 轮 assistant 工具消息');
+  assert.equal(assistantTurn['reasoningContent'], '第1轮深度推理内容', 'reasoningContent 必须原样透传回第 2 轮');
+  assert.deepEqual(
+    assistantTurn['thinkingBlocks'],
+    [{ type: 'thinking', thinking: 'block-1', signature: 'sig-1' }],
+    'thinkingBlocks 必须原样透传回第 2 轮',
   );
 });

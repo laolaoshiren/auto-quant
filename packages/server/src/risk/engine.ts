@@ -169,11 +169,23 @@ export interface DirectionalRiskSummary {
   shortCount: number;
 }
 
+export interface ManagedRadarGuardEntry {
+  score: number;
+  tier: 'strong' | 'watch' | 'skip';
+  archetype?: 'ignition' | 'pullback' | 'squeeze' | 'compression' | 'none';
+  archetypeScore?: number;
+  headroomToWallAtr?: number | null;
+  wallBlocked?: boolean;
+  qualified?: boolean;
+}
+
 export interface ManagedEntryGuardContext {
-  /** 本轮 AI500 雷达各标的评分与分级（symbol → { score, tier }）。不在 map 内不误拦。 */
-  radarBySymbol: ReadonlyMap<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>;
+  /** 本轮 AI500 雷达各标的评分、原型与空间状态（symbol → ManagedRadarGuardEntry）。不在 map 内不误拦。 */
+  radarBySymbol: ReadonlyMap<string, ManagedRadarGuardEntry>;
   /** 强关注准入红线（默认 75，与当前校准阈值同步）。在 `enforceWatchTierGuard` 启用时生效。 */
   strongThreshold: number;
+  /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 55 允许软分层放行）。 */
+  noteTriggeredSymbols?: ReadonlySet<string>;
   /**
    * 是否对 `< strongThreshold` 观察/弱势档启用强制硬护栏。
    * 默认 `true`（Switch B）：精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 近价 LIMIT。
@@ -1567,12 +1579,32 @@ export class RiskEngine {
       };
     }
 
+    const radarEntry = !options.isAdd ? managedGuard?.radarBySymbol.get(symbol) : undefined;
+    if (radarEntry?.wallBlocked === true) {
+      const roomText =
+        radarEntry.headroomToWallAtr !== undefined &&
+        radarEntry.headroomToWallAtr !== null &&
+        Number.isFinite(radarEntry.headroomToWallAtr)
+          ? `${radarEntry.headroomToWallAtr.toFixed(1)}×ATR`
+          : '< 0.8×ATR';
+      return {
+        ok: false,
+        reason:
+          `顺向贴墙无空间（空间硬护栏）：${symbol} 顺向距最近筹码墙仅 ${roomText}（< 0.8×ATR），` +
+          `顺向盈亏比空间不足，禁止新开仓；请等待有效突破站稳或回踩拉开空间后再评估。`,
+      };
+    }
+
     const enforceWatchGuard =
       !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
     const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
-    const radarEntry = enforceWatchGuard ? managedGuard?.radarBySymbol.get(symbol) : undefined;
     const strongThr = managedGuard?.strongThreshold ?? 75;
-    const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && radarEntry.score < strongThr;
+    const isSoftQualified =
+      radarEntry !== undefined &&
+      (radarEntry.score >= strongThr ||
+        radarEntry.qualified === true ||
+        (managedGuard?.noteTriggeredSymbols?.has(symbol) === true && radarEntry.score >= 55));
+    const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && !isSoftQualified;
     if (isWatchOrWeak) {
       const tierText = radarEntry.tier === 'watch' ? '观察档(watch)' : '偏弱档(skip)';
       if (watchTierMode === 'block') {
@@ -1580,8 +1612,9 @@ export class RiskEngine {
           ok: false,
           reason:
             `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}` +
-            `（${tierText}，属负期望区），禁止新开仓；仅放行强关注 strong ≥ ${strongThr} 标的` +
-            `（保留 strong 档的近价 Maker LIMIT 挂单与突破市价入场）。`,
+            `（${tierText}，未命中四原型达标亦未触发观察笔记价位），禁止新开仓；仅放行强关注 strong ≥ ${strongThr}` +
+            `、AI500 v3 原型达标(qualified) 或笔记触发且评分 ≥ 55 的标的` +
+            `（保留达标标的的近价 Maker LIMIT 挂单与突破市价入场）。`,
         };
       }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;

@@ -608,9 +608,12 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
     enableAgenticProtocol: true,
   });
 
-  // System prompt 必须对齐新规则：强关注 ≥ 75 门禁（保留近价 GTX 限价）、强平距 ≥ 2.5×SL、Maker 止盈、市价滑点门禁与 BTC 4h Regime
+  // System prompt 必须对齐 AI500 v3 新规则：双轨选币池 + 多原型软分层 + 贴墙空间硬护栏 + 观察笔记直连触发 + 强平距 ≥ 2.5×SL + Maker 止盈 + 市价滑点门禁
   assert.doesNotMatch(bundle.systemPrompt, /观察档（< 75 分）防追单与半风险护栏/);
-  assert.match(bundle.systemPrompt, /默认仅放行强关注档（`strong ≥ 75`）/);
+  assert.match(bundle.systemPrompt, /AI500 v3 多原型软分层/);
+  assert.match(bundle.systemPrompt, /贴墙空间硬护栏/);
+  assert.match(bundle.systemPrompt, /观察笔记价位直连触发/);
+  assert.match(bundle.systemPrompt, /强关注档（`strong ≥ 75`）/);
   assert.match(bundle.systemPrompt, /GTX/);
   assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);
   assert.match(bundle.systemPrompt, /LIMIT reduceOnly/);
@@ -644,4 +647,157 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   });
   assert.match(conservativeBundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/5\.0% · 空头 0\.10%\/5\.0%\(含主流·新同向山寨半风险\)/);
   assert.match(conservativeBundle.volatilePrompt, /合约约束\(最小额 \$12\.00, 最大杠杆 5x\)/);
+});
+
+test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteTriggeredSymbols 放行 + Switch D 不可绕过', () => {
+  const engine = new RiskEngine();
+  const radarBySymbol = new Map([
+    ['SOLUSDT', { score: 84, tier: 'strong' as const, archetype: 'ignition' as const, archetypeScore: 86, headroomToWallAtr: 0.4, wallBlocked: true, qualified: false }],
+    ['NEARUSDT', { score: 70, tier: 'watch' as const, archetype: 'pullback' as const, archetypeScore: 81, headroomToWallAtr: 2.4, wallBlocked: false, qualified: true }],
+    ['SSVUSDT', { score: 58, tier: 'skip' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.1, wallBlocked: false, qualified: false }],
+    ['ZECUSDT', { score: 52, tier: 'skip' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.5, wallBlocked: false, qualified: false }],
+    ['BTCUSDT', { score: 71, tier: 'watch' as const }], // 旧夹具形态：无 qualified / wallBlocked
+  ]);
+
+  // 1) wallBlocked === true 即使 84 分 strong 且命中笔记触发，仍必须被空间硬护栏拦截
+  const wallBlockedVerdict = engine.review(
+    [
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 147,
+        takeProfit: 160,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['SOLUSDT']),
+      },
+    }),
+  );
+  assert.equal(wallBlockedVerdict.approved.length, 0, 'wallBlocked 贴墙标的必须硬拦截');
+  assert.match(wallBlockedVerdict.rejected[0]?.reason ?? '', /顺向贴墙无空间/);
+
+  // 2) 四原型达标 qualified === true（70 分 watch 档趋势回踩）在默认 block 模式下应顺利放行
+  const qualifiedPullback = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 2.9784,
+        takeProfit: 2.75,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: { radarBySymbol, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(
+    qualifiedPullback.approved.length,
+    1,
+    `qualified 原型达标应放行：${qualifiedPullback.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 3) 笔记触发标的：score >= 55（SSV 58 分）放行；score < 55（ZEC 52 分僵尸死盘）仍拦截
+  const noteAllowed = engine.review(
+    [
+      makeDecision({
+        symbol: 'SSVUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 2.744,
+        takeProfit: 2.95,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['SSVUSDT', 'ZECUSDT']),
+      },
+    }),
+  );
+  assert.equal(
+    noteAllowed.approved.length,
+    1,
+    `笔记触发且 score>=55 应放行：${noteAllowed.rejected[0]?.reason ?? ''}`,
+  );
+
+  const noteZombieBlocked = engine.review(
+    [
+      makeDecision({
+        symbol: 'ZECUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 700,
+        takeProfit: 750,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['SSVUSDT', 'ZECUSDT']),
+      },
+    }),
+  );
+  assert.equal(noteZombieBlocked.approved.length, 0, '笔记触发但 score<55 僵尸盘仍须拦截');
+
+  // 4) 普通未达标 watch 夹具（无 qualified、无笔记触发）仍维持原有拦截行为（向后兼容）
+  const plainWatchBlocked = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 15,
+        positionSizeUsd: 150,
+        stopLoss: 59590,
+        takeProfit: 57500,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: { radarBySymbol, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(plainWatchBlocked.approved.length, 0, '普通未达标 watch(<75) 仍应默认硬拦截');
+
+  // 5) 开关 D 硬底线绝不可被 qualified 或笔记触发绕过（空头趋势严禁逆势开多）
+  const counterMacroBlocked = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 2.86,
+        takeProfit: 3.1,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['NEARUSDT']),
+        macroTrendDirection: 'down',
+        macroRegimeLabel: 'BTC 4h 空头趋势',
+        blockCounterMacroRegime: true,
+      },
+    }),
+  );
+  assert.equal(counterMacroBlocked.approved.length, 0, '开关 D 逆势硬护栏不可被原型/笔记触发绕过');
+  assert.match(counterMacroBlocked.rejected[0]?.reason ?? '', /BTC 4h 宏观 Regime 逆势拦截/);
 });

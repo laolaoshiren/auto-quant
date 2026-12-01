@@ -26,6 +26,10 @@ export interface ManagedLlmGateInput {
   isAnomalyWake: boolean;
   /** 本轮 AI500 全市场雷达最高分（无有效标的时可传 0/null/undefined）。 */
   topRadarScore: number | null | undefined;
+  /** 本轮 AI500 v3 达标候选数（四原型达标或强关注且非贴墙）；> 0 时放行唤醒 LLM。 */
+  qualifiedRadarCount?: number;
+  /** 本轮已触达观察笔记结构价位的标的数；> 0 时放行唤醒 LLM。 */
+  noteTriggeredCount?: number;
   /** 上一次实际调用 LLM 的时间戳（毫秒；<= 0 表示尚未调用过）。 */
   lastLlmAtMs: number;
   /** 当前时间戳（毫秒）。 */
@@ -40,8 +44,10 @@ export type ManagedLlmGateReason =
   | 'open_positions'
   | 'pending_entries'
   | 'anomaly_wake'
+  | 'note_triggered'
   | 'first_cycle'
   | 'high_radar_score'
+  | 'qualified_archetype'
   | 'heartbeat_due'
   | 'idle_low_radar';
 
@@ -77,6 +83,13 @@ export function evaluateManagedLlmGate(input: ManagedLlmGateInput): ManagedLlmGa
   if (input.isAnomalyWake) {
     return { runLlm: true, reason: 'anomaly_wake', nextHeartbeatInMs: 0 };
   }
+  const noteTriggeredCount =
+    input.noteTriggeredCount !== undefined && Number.isFinite(input.noteTriggeredCount)
+      ? input.noteTriggeredCount
+      : 0;
+  if (noteTriggeredCount > 0) {
+    return { runLlm: true, reason: 'note_triggered', nextHeartbeatInMs: 0 };
+  }
   if (!Number.isFinite(input.lastLlmAtMs) || input.lastLlmAtMs <= 0) {
     return { runLlm: true, reason: 'first_cycle', nextHeartbeatInMs: 0 };
   }
@@ -89,6 +102,14 @@ export function evaluateManagedLlmGate(input: ManagedLlmGateInput): ManagedLlmGa
       : 0;
   if (topScore >= minRadarScore) {
     return { runLlm: true, reason: 'high_radar_score', nextHeartbeatInMs: 0 };
+  }
+
+  const qualifiedCount =
+    input.qualifiedRadarCount !== undefined && Number.isFinite(input.qualifiedRadarCount)
+      ? input.qualifiedRadarCount
+      : 0;
+  if (qualifiedCount > 0) {
+    return { runLlm: true, reason: 'qualified_archetype', nextHeartbeatInMs: 0 };
   }
 
   const elapsedMs = Math.max(0, input.nowMs - input.lastLlmAtMs);

@@ -88,6 +88,38 @@ test('★ 开关 C：evaluateManagedLlmGate 精准在空仓低分期跳过 LLM�
   assert.equal(customSkip.runLlm, false);
   assert.equal(customSkip.reason, 'idle_low_radar');
   assert.equal(customSkip.nextHeartbeatInMs, 30 * 60_000);
+
+  // 9) Stage 2：AI500 v3 原型达标（qualifiedRadarCount > 0）即使最高分 < 70 也必须放行唤醒 LLM
+  const byQualified = evaluateManagedLlmGate({
+    ...idleBase,
+    topRadarScore: 66,
+    qualifiedRadarCount: 1,
+    noteTriggeredCount: 0,
+  });
+  assert.equal(byQualified.runLlm, true);
+  assert.equal(byQualified.reason, 'qualified_archetype');
+  assert.equal(byQualified.nextHeartbeatInMs, 0);
+
+  // 10) Stage 2：观察笔记结构价位触达（noteTriggeredCount > 0）即使最高分 < 70 也必须放行唤醒 LLM
+  const byNote = evaluateManagedLlmGate({
+    ...idleBase,
+    topRadarScore: 60,
+    qualifiedRadarCount: 0,
+    noteTriggeredCount: 1,
+  });
+  assert.equal(byNote.runLlm, true);
+  assert.equal(byNote.reason, 'note_triggered');
+  assert.equal(byNote.nextHeartbeatInMs, 0);
+
+  // 11) qualifiedRadarCount=0 且 noteTriggeredCount=0 且最高分 < 70 仍跳过
+  const zeroBoth = evaluateManagedLlmGate({
+    ...idleBase,
+    topRadarScore: 66,
+    qualifiedRadarCount: 0,
+    noteTriggeredCount: 0,
+  });
+  assert.equal(zeroBoth.runLlm, false);
+  assert.equal(zeroBoth.reason, 'idle_low_radar');
 });
 
 test('★ 开关 D：classifyBtcMacroRegime 精准识别多头趋势 / 空头趋势 / 震荡拉锯，严格零前视过滤未收盘 K 线', () => {

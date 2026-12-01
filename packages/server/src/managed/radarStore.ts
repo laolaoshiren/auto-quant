@@ -21,6 +21,18 @@ export interface PersistedRadarItem {
   vpSummary: string | null;
   deltaState: DeltaMomentumState | null;
   scoreDelta: number | null;
+  /** AI500 v3 主导机会原型（向后兼容旧记录可缺省）。 */
+  archetype?: Ai500Candidate['archetype'];
+  /** AI500 v3 原型专属契合分（0–100）。 */
+  archetypeScore?: number;
+  /** AI500 v3 全扫描池横截面百分位（0–100）。 */
+  crossSectionPercentile?: number;
+  /** AI500 v3 顺向距最近筹码墙空间（ATR15m 倍数）。 */
+  headroomToWallAtr?: number | null;
+  /** AI500 v3 是否贴墙无空间（< 0.8×ATR）。 */
+  wallBlocked?: boolean;
+  /** AI500 v3 是否满足强关注或四原型达标准入（且非贴墙）。 */
+  qualified?: boolean;
 }
 
 export interface PersistedRadarSnapshot {

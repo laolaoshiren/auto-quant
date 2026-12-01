@@ -27,8 +27,10 @@ import {
 } from '@aq/shared';
 
 import {
+  AI500_ARCHETYPE_LABELS,
   AI500_DEFAULTS,
   DEFAULT_AI500_WEIGHTS,
+  type Ai500Archetype,
   type Ai500Candidate,
   type Ai500Weights,
 } from '../radar/ai500.js';
@@ -79,6 +81,8 @@ export interface ManagedSymbolDossier {
   isPending?: boolean;
   /** 是否为异动唤醒强制展开标的（压缩分级时必须保护）。 */
   isForced?: boolean;
+  /** 是否为本轮观察笔记价位直连触发标的（压缩分级时必须保护并在档案头标注）。 */
+  isNoteTriggered?: boolean;
   /** 是否为双轨核心主流保底标的（压缩分级时至少保护 2 个核心主流币）。 */
   isCoreMajor?: boolean;
   /** AI500 六维评分结果。 */
@@ -118,6 +122,8 @@ export interface ManagedPromptContext {
   macroRegimeSummary?: string | null;
   /** 异动唤醒强制展开标的列表（可选，与 dossier.isForced 共同确保压缩分级不被裁掉）。 */
   forcedSymbols?: readonly string[];
+  /** 本轮观察笔记价位已触达标的集合（可选，与 dossier.isNoteTriggered 共同保护压缩并在档案头标注）。 */
+  noteTriggeredSymbols?: ReadonlySet<string> | readonly string[];
   cycleIntervalMinutes: number;
   roundTripCostPercent?: number | null;
   idleCycles?: number;
@@ -249,13 +255,13 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     '',
     '## 一、核心交易原则（8 条）',
     '1. **高观望纪律（宁缺毋滥）**：没有清晰结构与资金流优势时，输出 `wait`/`skip` 是最优决策；绝不因空仓焦虑而强行找单开仓。',
-    `2. **双轨选币池与 AI500 强关注门禁**：每轮由「6 大核心主流常驻池（BTC/ETH/SOL/BNB/XRP/DOGE）+ 山寨起爆池」双轨供票。AI500 评分（当前门槛：强关注 ≥ ${strongThr} / 观察 ${watchThr}–${strongThr - 1}）是新开仓硬准入筛选——**默认仅放行强关注档（\`strong ≥ ${strongThr}\`），低于 ${strongThr} 分的 \`watch/skip\` 标的将被风控默认拦截（请直接 \`wait\`/\`skip\`，勿试探提交）；强关注档支持顺势市价切入与近价 \`GTX\` Maker 限价挂单（保留近价 \`GTX\` 挂单优势）**，再结合 4h/15m/1m 三周期结构、筹码墙、OI、Taker 与衍生品强平/大户流做综合优势裁决。`,
+    `2. **双轨选币池 · AI500 v3 多原型软分层 · 贴墙空间硬护栏 · 观察笔记价位直连触发**：每轮由「6 大核心主流常驻池（BTC/ETH/SOL/BNB/XRP/DOGE）+ 山寨起爆池」双轨供票，并按四条正交机会原型多轨选票——三条可执行原型（\`早期起爆 ignition\` / \`趋势回踩 pullback\` / \`挤压回收 squeeze\`）+ 一条蓄势预警原型（\`波动压缩 compression\`：**蓄势预警，优先记观察笔记，等放量破位再入，不单独作为直接开仓通行证**）。AI500 评分（当前门槛：强关注 ≥ ${strongThr} / 观察 ${watchThr}–${strongThr - 1}）采用**多原型软分层准入**——满足以下**任一条件**即允许开仓评估：(a) 强关注档（\`strong ≥ ${strongThr}\`）；(b) 命中可执行原型达标（\`qualified\`）；(c) 观察笔记结构价位直连触发（\`★笔记触发已到位\` 且评分 ≥ 55）；其余未达标低分标的将被风控默认拦截（请直接 \`wait\`/\`skip\`，勿试探提交）。同时强制执行**贴墙空间硬护栏**：顺向距最近真实筹码墙 \`< 0.8×ATR\`（\`⚠贴墙\`）禁止新开仓；观察笔记中的结构价位条件由后台每 3 分钟零 Token 监控，触达即提前唤醒并强制展开三周期 K 线。达标标的均支持顺势市价切入与近价 \`GTX\` Maker 限价挂单，再结合 4h/15m/1m 三周期结构、筹码墙、OI、Taker 与衍生品强平/大户流做综合优势裁决。`,
     `3. **Half-Kelly 档位 Sizing、正常态单笔硬上限与强平距硬校验（当前：${riskProfile.label}档）**：单笔风险预算为账户权益的 **${rc.riskPerTradePercent}%**（进取档标准 3.5% / 同向 9.0%，正常态与降档态均强制执行单笔风险硬上限，超限由风控自动缩仓），同方向相关性总风险上限 **${maxDirRiskPct.toFixed(1)}%**；遇到高确定性顺势机会时用足预算博弈主浪，拒绝无意义老鼠仓。每笔 \`leverage\` 在护栏与交易所上限内按「止损距离 + ATR 波动率 + 确定性」自主决定，**风控硬校验强平距 ≥ 2.5×SL**（按逐仓保守强平距 \`(100 / leverage) - 0.5% ≥ 2.5 × 止损距离%\` 自动降杠杆或拒单）；高波动山寨优先 \`isolated\` 逐仓。`,
     '4. **BTC 4h 宏观 Regime、波段持仓与反恐慌割肉纪律**：优先顺应 BTC 4h 宏观 Regime（依据已收盘 4h `EMA20/EMA50`、效率比 ER 与 ATR 波动率判定 `bull_trend` / `bear_trend` / `range_chop`；逆明确 4h 趋势默认风控降权至 `0.5×`）与 15m 结构共振，止损放在真实结构失效位之外（避开整数位与清算扫荡区；限价反抽入场留足 `1.8–2.0×ATR15m` 缓冲）。**严禁仅因指标短线抖动或浮亏尚未跌破结构失效位就用 `model_decision` 市价割肉**；真正主动离场须见「15m 放量反向吞没（量比 > 1.5x）+ 顺向资金流反转或结构破位」。',
     `5. **顺势金字塔滚仓与 Maker 止盈**：盈利达 **≥ ${pyramidMinR}R** 且持仓战术面板示 \`★可无风险加仓\` 时，若放量突破确认，主动用 \`add_to_position\`（仅限市价单）加仓 \`35%–50%\`、同步将 \`stop_loss\` 移至合并保本位并将 \`take_profit\` 顺延拓展至 **4h/日线级前高前低**、清算磁吸区或 2.0R–3.0R 趋势延伸位（止盈单默认优先挂 **Maker \`LIMIT reduceOnly\`** 降低手续费约 60%；**严禁拿正在突破的最近 15m 前高/前低当止盈天花板**）。单笔持仓**最多分 2 批止盈**（首减 \`30%–35%\` 锁底仓，留主力博弈大波段），尾仓或步长不可拆分仓位严禁碎片连切；严禁亏损摊平。`,
     '6. **入场执行（市价滑点漂移门禁 · 近价 `GTX` Maker 限价 · 严禁远价幻想挂单）**：\n' +
       '   - **顺势真突破刚确认且未极端过伸（距 15m EMA20 < 2.2×ATR）**：**优先直接 `market` 市价切入**（全仓，或先用 **`50% 计划仓位`** 市价上底仓、留 50% 待回踩或 +1R 确认后滚仓；下单前系统执行**市价滑点漂移门禁**，若实时标的价格较快照已剧烈漂移则自动拦截防追高吃滑点），绝不因抠 2–3% 差价而死挂远价限价全程踏空；\n' +
-      `   - **仅在贴近阻力墙/需等小幅回踩确认时才用 \`limit\` 限价（默认走近价 \`GTX\` Post-Only Maker 挂单省手续费，仅限 \`strong ≥ ${strongThr}\` 标的），且挂单价偏离现价严守硬上限：主流币 \`≤ 1.2%\`、山寨币 \`≤ 1.8%\`（建议 \`0.3%–1.2%\` 真实可成交区）**——超限会被风控直接拦截；若觉得必须回调 \`2.5%–4%\` 才值得买，直接 \`wait\` 记观察笔记等价格真回来再出手，勿挂无法成交的死单；\n` +
+      `   - **仅在贴近阻力墙/需等小幅回踩确认时才用 \`limit\` 限价（默认走近价 \`GTX\` Post-Only Maker 挂单省手续费，仅限 \`strong ≥ ${strongThr}\` / 四原型达标 / 笔记触发标的），且挂单价偏离现价严守硬上限：主流币 \`≤ 1.2%\`、山寨币 \`≤ 1.8%\`（建议 \`0.3%–1.2%\` 真实可成交区）**——超限会被风控直接拦截；若觉得必须回调 \`2.5%–4%\` 才值得买，直接 \`wait\` 记观察笔记等价格真回来再出手，勿挂无法成交的死单；\n` +
       '   - **挂单跟踪与改单**：已有未成交限价单若行情顺势拉离 > 2.0%，果断同轮 `cancel_pending` + `market`/近价切入或撤单观望，**严禁撤掉远价限价单后在原远价位原地重挂**；**急拉山寨禁盲挂接飞刀**（偏离 15m EMA20 ≥ 2.2×ATR 须待 15m 缩量止跌或二次放量确认后再介入）。',
     `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
     `   - 最大同时持仓 ${rc.maxPositions} 笔 · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
@@ -419,6 +425,14 @@ function renderPositionsSection(ctx: ManagedPromptContext): string {
   return lines.join('\n');
 }
 
+const LEADERBOARD_ARCHETYPE_SHORT: Readonly<Record<Ai500Archetype, string>> = {
+  ignition: '起爆',
+  pullback: '回踩',
+  squeeze: '挤压',
+  compression: '压缩',
+  none: '',
+};
+
 function renderDossierBlock(
   d: ManagedSymbolDossier,
   bars: { '4h': number; '15m': number; '1m': number },
@@ -431,6 +445,7 @@ function renderDossierBlock(
   },
   calibration?: ManagedPromptContext['calibration'],
   derivativesFlow?: SymbolDerivativesFlow | null,
+  isNoteTriggered = false,
 ): string {
   const r = d.radar;
   const m = r.metrics;
@@ -478,6 +493,12 @@ function renderDossierBlock(
   let entryGuardNote = '';
   if (!d.isHeld) {
     const notes: string[] = [];
+    if (r.wallBlocked === true) {
+      notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
+    }
+    if (r.archetype === 'compression') {
+      notes.push('[波动压缩蓄势预警: 优先记观察笔记，等放量破位再入，勿在箱体边缘提前博弈假突破]');
+    }
     if (!isMajorSymbol(d.symbol) && (m.distEma20Atr >= 2.2 || r.tags.some((t) => t.includes('追单风险')))) {
       notes.push(
         `[急拉过伸 ${m.distEma20Atr}×ATR: 禁盲挂静态回踩限价接飞刀，须待15m缩量止跌或二次放量确认]`,
@@ -494,8 +515,37 @@ function renderDossierBlock(
       : `RS(vs BTC 4h) ${fmtSignedPct(m.rsAlpha4hPct, 1)}`;
   const derivLine = formatDerivativesFlowLine(derivativesFlow);
 
+  const headerMeta: string[] = [tierLabel(r.tier, strongThr, watchThr), biasLabel(r.bias)];
+  if (r.archetype && r.archetype !== 'none') {
+    const archLabel = AI500_ARCHETYPE_LABELS[r.archetype];
+    const archScorePart =
+      typeof r.archetypeScore === 'number' && Number.isFinite(r.archetypeScore) && r.archetypeScore > 0
+        ? `(${Math.round(r.archetypeScore)})`
+        : '';
+    headerMeta.push(`原型:${archLabel}${archScorePart}`);
+  }
+  if (typeof r.crossSectionPercentile === 'number' && Number.isFinite(r.crossSectionPercentile)) {
+    headerMeta.push(`P${Math.round(r.crossSectionPercentile)}`);
+  }
+  if (r.wallBlocked === true) {
+    const wallAtr =
+      r.headroomToWallAtr !== undefined &&
+      r.headroomToWallAtr !== null &&
+      Number.isFinite(r.headroomToWallAtr)
+        ? `(${r.headroomToWallAtr.toFixed(1)}×ATR)`
+        : '';
+    headerMeta.push(`⚠贴墙${wallAtr}`);
+  } else if (
+    r.headroomToWallAtr !== undefined &&
+    r.headroomToWallAtr !== null &&
+    Number.isFinite(r.headroomToWallAtr)
+  ) {
+    headerMeta.push(`空间 ${r.headroomToWallAtr.toFixed(1)}×ATR`);
+  }
+  const noteBadge = isNoteTriggered ? ' · ★笔记触发已到位' : '';
+
   const header = [
-    `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${tierLabel(r.tier, strongThr, watchThr)} · ${biasLabel(r.bias)})`,
+    `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${headerMeta.join(' · ')})${noteBadge}`,
     `- 维度拆解：趋势 ${dim.trend}/${w.trend} · 突破量能 ${dim.breakout}/${w.breakout} · OI流 ${dim.oiFlow}/${w.oiFlow} · Taker ${dim.takerFlow}/${w.takerFlow} · 费率 ${dim.funding}/${w.funding} · Alpha/位置 ${dim.alphaPosition}/${w.alphaPosition}`,
     `- 预计算指标：现价 ${formatCompactPrice(m.price)} · 1h ${fmtSignedPct(m.change1hPct, 1)} / 4h ${fmtSignedPct(m.change4hPct, 1)} / 24h ${fmtSignedPct(m.change24hPct, 1)} · ${rsLabel} · 24h额 ${fmtUsd(m.quoteVolume24h)} · 15m量比 ${m.volRatio15m}x · 实体比 ${Math.round(m.bodyRatio15m * 100)}% · ATR15m ${m.atr15mPct}% · 距EMA20 ${m.distEma20Atr}×ATR`,
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
@@ -586,10 +636,21 @@ function renderVolatileSection(
     parts.push(`- BTC 4h 宏观 Regime：${ctx.macroRegimeSummary.trim()}`);
   }
 
+  const noteTriggeredSet = new Set(
+    Array.from(ctx.noteTriggeredSymbols ?? [])
+      .map((s) => normalizeSymbol(s))
+      .filter(Boolean),
+  );
+
   if (ctx.radarLeaderboard.length > 0) {
     const board = ctx.radarLeaderboard
       .slice(0, 10)
-      .map((c) => `${c.symbol}:${c.score}(${c.bias === 'long' ? '多' : c.bias === 'short' ? '空' : '中'})`)
+      .map((c) => {
+        const dirCn = c.bias === 'long' ? '多' : c.bias === 'short' ? '空' : '中';
+        const archShort = c.archetype ? LEADERBOARD_ARCHETYPE_SHORT[c.archetype] : '';
+        const wallMark = c.wallBlocked === true ? '·⚠墙' : '';
+        return `${c.symbol}:${c.score}(${dirCn}${archShort ? `·${archShort}` : ''}${wallMark})`;
+      })
       .join(' · ');
     parts.push(`- 全市场 AI500 雷达榜 Top${Math.min(10, ctx.radarLeaderboard.length)}：${board}`);
   }
@@ -614,6 +675,7 @@ function renderVolatileSection(
           sizingCtx,
           ctx.calibration,
           ctx.derivativesFlowBySymbol?.get(d.symbol) ?? null,
+          d.isNoteTriggered === true || noteTriggeredSet.has(normalizeSymbol(d.symbol)),
         ),
       ),
     );
@@ -642,6 +704,11 @@ function selectDossiersForCompaction(
 ): ManagedSymbolDossier[] {
   const pendingSet = new Set(ctx.pendingEntries.map((pe) => normalizeSymbol(pe.symbol)));
   const forcedSet = new Set((ctx.forcedSymbols ?? []).map((s) => normalizeSymbol(s)).filter(Boolean));
+  const noteTriggeredSet = new Set(
+    Array.from(ctx.noteTriggeredSymbols ?? [])
+      .map((s) => normalizeSymbol(s))
+      .filter(Boolean),
+  );
   const isMajorDossier = (d: ManagedSymbolDossier): boolean =>
     d.isCoreMajor === true || CORE_MAJOR_SYMBOL_SET.has(normalizeSymbol(d.symbol));
 
@@ -656,7 +723,12 @@ function selectDossiersForCompaction(
       held.push(d);
     } else if (d.isPending === true || pendingSet.has(sym)) {
       pending.push(d);
-    } else if (d.isForced === true || forcedSet.has(sym)) {
+    } else if (
+      d.isForced === true ||
+      forcedSet.has(sym) ||
+      d.isNoteTriggered === true ||
+      noteTriggeredSet.has(sym)
+    ) {
       forced.push(d);
     } else {
       restNonHeld.push(d);
