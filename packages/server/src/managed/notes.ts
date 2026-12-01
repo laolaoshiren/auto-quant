@@ -13,6 +13,10 @@ import { normalizeSymbol } from '@aq/shared';
 
 import { getDb } from '../db/index.js';
 import type { RadarBias } from '../radar/ai500.js';
+import {
+  parseNotePriceTriggers,
+  type ParsedNotePriceTrigger,
+} from './noteTrigger.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Constants & Public Types                                                   */
@@ -21,6 +25,8 @@ import type { RadarBias } from '../radar/ai500.js';
 export const NOTE_DEFAULT_TTL_MS = 7 * 24 * 3600_000; // 7 天自动过期
 export const NOTE_OUT_OF_POOL_TTL_MS = 24 * 3600_000; // 标的离池 24h 后自动退休
 export const NOTE_MAX_COUNTEREXAMPLES = 3; // ≥ 3 次反例自动退休
+export const NOTE_BODY_MAX_LENGTH = 240;
+export const NOTE_TRIGGER_MAX_LENGTH = 240; // 放宽至 240 字符，避免 A/B 双方案截断 B 方案价位
 
 export interface ManagedNote {
   id: number;
@@ -33,6 +39,10 @@ export interface ManagedNote {
   counterexamples: number;
   /** 有效权重（0–1）：`1 / (1 + counterexamples)`，越低排越靠后。 */
   effectiveWeight: number;
+  /** 派生综合优先级：`effectiveWeight * confidence`（纯计算字段，无需 DB 迁移）。 */
+  priorityScore?: number;
+  /** 派生结构化价位触发器（从 `triggerCondition` 实时解析，无需 DB 迁移）。 */
+  parsedTriggers?: ParsedNotePriceTrigger[];
   lastSeenInPoolAt: string;
   expiresAt: string;
   createdAt: string;
@@ -74,6 +84,33 @@ export function noteEffectiveWeight(counterexamples: number): number {
   return Math.round((1 / (1 + counterexamples)) * 100) / 100;
 }
 
+/** 计算笔记综合优先级分数：`effectiveWeight * confidence`。 */
+export function notePriorityScore(
+  note: Pick<ManagedNote, 'effectiveWeight' | 'confidence'>,
+): number {
+  const weight = Number.isFinite(note.effectiveWeight) ? Math.max(0, note.effectiveWeight) : 0;
+  const confidence = Number.isFinite(note.confidence) ? Math.max(0, note.confidence) : 0;
+  return Math.round(weight * confidence * 100) / 100;
+}
+
+/**
+ * 提取笔记的结构化价位触发器（纯计算，零 DB 依赖）：
+ *   - 传入 `referencePrice > 0` 时基于现价重解析并过滤 > 35% 异常偏离；
+ *   - 未传 `referencePrice` 时优先复用派生字段 `note.parsedTriggers`。
+ */
+export function getNotePriceTriggers(
+  note: Pick<ManagedNote, 'triggerCondition' | 'parsedTriggers'>,
+  referencePrice?: number | null,
+): ParsedNotePriceTrigger[] {
+  if (
+    (referencePrice === null || referencePrice === undefined) &&
+    Array.isArray(note.parsedTriggers)
+  ) {
+    return note.parsedTriggers;
+  }
+  return parseNotePriceTriggers(note.triggerCondition, referencePrice);
+}
+
 /* -------------------------------------------------------------------------- */
 /*  SQLite Repository                                                          */
 /* -------------------------------------------------------------------------- */
@@ -94,6 +131,8 @@ interface NoteRow {
 }
 
 function toNote(row: NoteRow): ManagedNote {
+  const effectiveWeight = noteEffectiveWeight(row.counterexamples);
+  const confidence = row.confidence;
   return {
     id: row.id,
     traderId: row.trader_id,
@@ -101,9 +140,11 @@ function toNote(row: NoteRow): ManagedNote {
     note: row.note,
     triggerCondition: row.trigger_condition,
     bias: row.bias === 'long' || row.bias === 'short' ? row.bias : 'neutral',
-    confidence: row.confidence,
+    confidence,
     counterexamples: row.counterexamples,
-    effectiveWeight: noteEffectiveWeight(row.counterexamples),
+    effectiveWeight,
+    priorityScore: notePriorityScore({ effectiveWeight, confidence }),
+    parsedTriggers: parseNotePriceTriggers(row.trigger_condition),
     lastSeenInPoolAt: row.last_seen_in_pool_at,
     expiresAt: row.expires_at,
     createdAt: row.created_at,
@@ -119,13 +160,13 @@ export const managedNotesStore = {
   upsertNote(input: UpsertNoteInput): { ok: true; note: ManagedNote } | { ok: false; reason: string } {
     const norm = normalizeSymbol(input.symbol);
     if (!norm) return { ok: false, reason: '标的名称无效。' };
-    const cleanNote = input.note.replace(/\s+/g, ' ').trim().slice(0, 240);
+    const cleanNote = input.note.replace(/\s+/g, ' ').trim().slice(0, NOTE_BODY_MAX_LENGTH);
     let rawTrigger = input.triggerCondition.replace(/\s+/g, ' ').trim();
     // 剥离模型偶发误抄的提示词展示前缀 `触发[...]`，避免渲染成 `触发[触发[...]]`
     while (/^触发\[.*\]$/.test(rawTrigger)) {
       rawTrigger = rawTrigger.slice(3, -1).trim();
     }
-    const cleanTrigger = rawTrigger.slice(0, 160);
+    const cleanTrigger = rawTrigger.slice(0, NOTE_TRIGGER_MAX_LENGTH);
     if (cleanNote.length < 4) return { ok: false, reason: '笔记正文过短，请写清关键结构判断。' };
     if (!hasVerifiableTrigger(cleanTrigger)) {
       return {
@@ -206,7 +247,7 @@ export const managedNotesStore = {
     }
 
     const suffix = reason ? ` [反例#${nextCount}: ${reason.replace(/\s+/g, ' ').trim().slice(0, 60)}]` : '';
-    const updatedNote = `${existing.note}${suffix}`.slice(0, 240);
+    const updatedNote = `${existing.note}${suffix}`.slice(0, NOTE_BODY_MAX_LENGTH);
     db.run(
       `UPDATE managed_notes SET counterexamples = ?, note = ?, updated_at = ? WHERE id = ?`,
       nextCount,
@@ -261,21 +302,30 @@ export const managedNotesStore = {
     return { pruned: Number(res.changes) };
   },
 
-  /** 列出机器人全部有效笔记（按反例权重降序、更新时间降序）。 */
+  /** 列出机器人全部有效笔记（过滤过期/退休笔记，按 `effectiveWeight * confidence` 降序、更新时间降序）。 */
   listActive(traderId: number, nowMs = Date.now(), limit = 10): ManagedNote[] {
     const db = getDb();
-    const nowIso = new Date(nowMs).toISOString();
     const rows = db.all<NoteRow>(
       `SELECT * FROM managed_notes
-       WHERE trader_id = ? AND expires_at > ? AND counterexamples < ?
-       ORDER BY counterexamples ASC, updated_at DESC
-       LIMIT ?`,
+       WHERE trader_id = ? AND counterexamples < ?`,
       traderId,
-      nowIso,
       NOTE_MAX_COUNTEREXAMPLES,
-      limit,
     );
-    return rows.map(toNote);
+    const active = rows
+      .map(toNote)
+      .filter((n) => {
+        if (n.effectiveWeight <= 0) return false;
+        const expiresAtMs = Date.parse(n.expiresAt);
+        return Number.isFinite(expiresAtMs) && expiresAtMs > nowMs;
+      })
+      .sort((a, b) => {
+        const scoreDiff = b.effectiveWeight * b.confidence - a.effectiveWeight * a.confidence;
+        if (scoreDiff !== 0) return scoreDiff;
+        const updDiff = (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+        if (updDiff !== 0) return updDiff;
+        return b.id - a.id;
+      });
+    return limit >= 0 ? active.slice(0, limit) : active;
   },
 };
 
