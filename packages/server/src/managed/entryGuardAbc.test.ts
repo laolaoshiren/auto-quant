@@ -892,3 +892,232 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
   assert.equal(compressionBlocked.approved.length, 0, 'compression 观察原型绝不得借 qualified 豁免 Switch B');
   assert.match(compressionBlocked.rejected[0]?.reason ?? '', /三类交易原型（起爆\/回踩\/挤压）达标/);
 });
+
+test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动回踩限价单，放行 market、笔记触发限价与 pullback 近价限价', () => {
+  const engine = new RiskEngine();
+  const radarBySymbol = new Map([
+    [
+      'SOLUSDT',
+      {
+        score: 82,
+        tier: 'strong' as const,
+        bias: 'long' as const,
+        archetype: 'ignition' as const,
+        archetypeScore: 84,
+        headroomToWallAtr: 2.8,
+        wallBlocked: false,
+        qualified: true,
+      },
+    ],
+    [
+      'NEARUSDT',
+      {
+        score: 76,
+        tier: 'strong' as const,
+        bias: 'short' as const,
+        archetype: 'squeeze' as const,
+        archetypeScore: 80,
+        headroomToWallAtr: 2.2,
+        wallBlocked: false,
+        qualified: true,
+      },
+    ],
+    [
+      'SSVUSDT',
+      {
+        score: 72,
+        tier: 'watch' as const,
+        bias: 'long' as const,
+        archetype: 'pullback' as const,
+        archetypeScore: 79,
+        headroomToWallAtr: 2.5,
+        wallBlocked: false,
+        qualified: true,
+      },
+    ],
+  ]);
+
+  // 1) ignition 多单挂被动回踩限价（149.1 < 150.0，仅 -0.6%）→ 硬拦截
+  const ignitionPassive = engine.review(
+    [
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 149.1,
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 146.5,
+        takeProfit: 160,
+      }),
+    ],
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+  );
+  assert.equal(ignitionPassive.approved.length, 0, 'ignition 动量信号被动回踩限价必须被拦截');
+  assert.match(ignitionPassive.rejected[0]?.reason ?? '', /动量原型禁被动限价拦截.*早期起爆\(ignition\)/);
+
+  // 2) squeeze 空单挂被动反抽限价（2.94 > 2.92，仅 +0.68%）→ 硬拦截
+  const squeezePassive = engine.review(
+    [
+      makeDecision({
+        symbol: 'NEARUSDT',
+        action: 'open_short',
+        entryType: 'limit',
+        limitPrice: 2.94,
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 2.995,
+        takeProfit: 2.75,
+      }),
+    ],
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+  );
+  assert.equal(squeezePassive.approved.length, 0, 'squeeze 挤压回收信号被动回踩限价必须被拦截');
+  assert.match(squeezePassive.rejected[0]?.reason ?? '', /动量原型禁被动限价拦截.*挤压回收\(squeeze\)/);
+
+  // 3) ignition 直接 market 切入 → 正常放行
+  const ignitionMarket = engine.review(
+    [
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 147,
+        takeProfit: 160,
+      }),
+    ],
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+  );
+  assert.equal(
+    ignitionMarket.approved.length,
+    1,
+    `ignition 市价切入必须放行：${ignitionMarket.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 4) ignition 命中观察笔记价位直连触发（noteTriggeredSymbols）挂近价限价 → 放行
+  const ignitionNoteLimit = engine.review(
+    [
+      makeDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 149.1,
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 146.5,
+        takeProfit: 160,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['SOLUSDT']),
+      },
+    }),
+  );
+  assert.equal(
+    ignitionNoteLimit.approved.length,
+    1,
+    `笔记价位触达后的近价限价应放行：${ignitionNoteLimit.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 5) pullback 趋势缩量回踩挂近价被动限价（2.78 vs 2.80 = -0.71%）→ 正常放行
+  const pullbackPassive = engine.review(
+    [
+      makeDecision({
+        symbol: 'SSVUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 2.78,
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 2.72,
+        takeProfit: 2.98,
+      }),
+    ],
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+  );
+  assert.equal(
+    pullbackPassive.approved.length,
+    1,
+    `pullback 原型近价限价应正常放行：${pullbackPassive.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 6) Prompt 同步对齐：系统规则含反逆向选择纪律，且 ignition 标的档案展示动量切入提醒
+  const base = Date.UTC(2026, 11, 1, 0, 0, 0);
+  const k15: Kline[] = Array.from({ length: 40 }, (_, i) => ({
+    openTime: base + i * 15 * 60_000,
+    closeTime: base + (i + 1) * 15 * 60_000 - 1,
+    open: 148 + i * 0.05,
+    high: 148.4 + i * 0.05,
+    low: 147.8 + i * 0.05,
+    close: 148.2 + i * 0.05,
+    volume: 100_000,
+    quoteVolume: 15_000_000,
+    trades: 200,
+    takerBuyBase: 60_000,
+    takerBuyQuote: 9_000_000,
+  }));
+  const baseRadar = scoreAi500Symbol({
+    symbol: 'SOLUSDT',
+    price: 150,
+    quoteVolume24h: 800_000_000,
+    changePercent24h: 5.5,
+    fundingRate: 0.0001,
+    klines15m: k15,
+    klines4h: k15,
+    openInterestUsd: 300_000_000,
+    oiChange1hPct: 2.5,
+    oiChange4hPct: 4.5,
+  });
+  const ignitionDossier: ManagedSymbolDossier = {
+    symbol: 'SOLUSDT',
+    isHeld: false,
+    radar: {
+      ...baseRadar,
+      score: 82,
+      tier: 'strong',
+      archetype: 'ignition',
+      archetypeScore: 84,
+      wallBlocked: false,
+      qualified: true,
+    },
+    volumeProfile: computeVolumeProfile(k15, 150),
+    delta: computeRadarDelta(null, {
+      symbol: 'SOLUSDT',
+      timestampMs: base,
+      score: 82,
+      bias: 'long',
+      price: 150,
+      openInterestUsd: 300_000_000,
+      takerBuyRatio1h: 0.6,
+      pocOffsetPct: 0,
+    }),
+    klines: { '4h': k15.slice(-15), '15m': k15.slice(-15), '1m': k15.slice(-15) },
+    minNotionalUsd: 5,
+    maxLeverage: 15,
+  };
+  const promptBundle = buildManagedPrompts({
+    traderName: '印钞机',
+    cycleNumber: 710,
+    now: new Date('2026-12-01T16:00:00Z'),
+    config: unboundedAiManagedConfig('aggressive'),
+    account: { equity: 50, availableBalance: 50, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [ignitionDossier],
+    radarLeaderboard: [ignitionDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+  assert.match(promptBundle.systemPrompt, /反逆向选择纪律/);
+  assert.match(promptBundle.systemPrompt, /`ignition`\/`squeeze` 动量信号严禁挂被动回踩限价单/);
+  assert.match(
+    promptBundle.volatilePrompt,
+    /\[动量切入: 禁挂被动回踩限价，确认直接 market 或 wait 记观察笔记\]/,
+  );
+});

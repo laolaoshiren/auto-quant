@@ -1655,13 +1655,14 @@ export class RiskEngine {
       }
     }
 
-    /* --- 0c. 智能托管远价限价上限（防「幻想远价挂单」白占名额与风险额度） --- */
+    /* --- 0c. 智能托管限价反逆向选择 + 远价限价上限 --- */
     /*
-     * 实盘统计：偏离现价 >2% 的回踩限价单成交率几乎为 0%，却白白锁住仓位名额与同向风险额度
-     * 长达 45 分钟；而 ≤1% 近价限价与破位市价切入成交高效且能吃到主浪。
-     * 因此对被动限价单（多单挂低于市价、空单挂高于市价）执行距离上限：
-     *   - 核心主流币 ≤ 1.2%
-     *   - 山寨币     ≤ 1.8%
+     * 实盘 + 30d 三折 OOS 交叉验证：
+     *   1) 动量起爆(ignition) / 挤压回收(squeeze) 信号挂被动回踩限价存在严重逆向选择：
+     *      真趋势几乎不回头导致踏空，假突破必回头导致 100% 成交接飞刀（实盘 LIMIT PF=0.39 vs MARKET PF=1.16，
+     *      30d OOS 市价切入跑赢被动限价 +4.05pp ~ +15.57pp）。仅当命中观察笔记价位直连触发时允许限价切入；
+     *   2) 其余场景（pullback / 笔记触发 / 常规强关注）允许近价 GTX Maker 限价，但严格限制偏离上限
+     *      （核心主流币 ≤ 1.2% / 山寨币 ≤ 1.8%），防远价幻想挂单白占名额与同向风险额度。
      */
     if (
       managedGuard !== undefined &&
@@ -1671,6 +1672,20 @@ export class RiskEngine {
     ) {
       const isPassiveLimit = isLong ? entryPrice < price : entryPrice > price;
       if (isPassiveLimit) {
+        const isMomentumArchetype =
+          radarEntry?.archetype === 'ignition' || radarEntry?.archetype === 'squeeze';
+        const isNoteTriggered = managedGuard.noteTriggeredSymbols?.has(symbol) === true;
+        if (isMomentumArchetype && !isNoteTriggered) {
+          const archetypeCn =
+            radarEntry.archetype === 'ignition' ? '早期起爆(ignition)' : '挤压回收(squeeze)';
+          return {
+            ok: false,
+            reason:
+              `动量原型禁被动限价拦截（防逆向选择硬护栏）：${symbol} 当前命中 ${archetypeCn} 动量信号，` +
+              `挂被动回踩限价单（${entryPrice} vs 现价 ${price}）存在严重逆向选择（真主浪不回头全踏空、假突破回头全成交接飞刀）。` +
+              `若顺势突破已确认且未极端过伸，请直接用 market（全仓或 50% 底仓）切入；若认为当前位置偏高需等结构回踩，请直接 wait 记观察笔记等 3 分钟价位触发后再出手。`,
+          };
+        }
         const limitOffsetPct = (Math.abs(price - entryPrice) / price) * 100;
         const maxLimitOffsetPct = isMajorSymbol(symbol) ? 1.2 : 1.8;
         if (limitOffsetPct > maxLimitOffsetPct) {

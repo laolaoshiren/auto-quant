@@ -539,10 +539,10 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
         const frac = i / Math.max(1, count - 1);
         const startPx = endPrice * 1.35;
         const close = isLast ? endPrice : startPx - (startPx - endPrice * 1.02) * frac;
-        const open = isLast ? endPrice * 1.025 : close * 1.006;
+        const open = isLast ? endPrice * 1.008 : close * 1.006;
         const high = Math.max(open, close) * 1.002;
         const low = Math.min(open, close) * 0.998;
-        const volume = isLast ? 4000 : 1000;
+        const volume = isLast ? 1400 : 1000;
         const takerBuyBase = volume * 0.2;
         out.push({
           openTime: t,
@@ -566,7 +566,7 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
         snap.priceChangePercent24h = -12;
         if (snap.derivatives) {
           snap.derivatives.openInterestChangePercent = { '1h': 10, '4h': 20 };
-          snap.derivatives.fundingRate = 0.0004;
+          snap.derivatives.fundingRate = 0.0001;
         }
         return [snap];
       },
@@ -587,7 +587,7 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
         return [];
       },
       async getFundingRate() {
-        return 0.0004;
+        return 0.0001;
       },
       async markPricesOf() {
         return new Map([['SOLUSDT', 157]]);
