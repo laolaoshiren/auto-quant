@@ -669,4 +669,31 @@ test('★ 线上回归（SKYUSDT 27分 / 1000PEPE 52分 / ARIA 贴墙）：僵�
     nowMs: now,
   });
   assert.equal(skyWake, null, '下跌中继的 SKYUSDT 过时多头笔记触价时必须静默过滤，绝不唤醒 LLM');
+
+  // 3) 线上回归（TAGUSDT $7.5M 薄盘小币）：即便价格触达笔记区且 K 线走强，Vol < $20M / OI < $8M 绝不可触发唤醒
+  const thinNote = {
+    ...skyNote,
+    id: 203,
+    symbol: 'TAGUSDT',
+    note: '旧薄盘多头观察',
+    triggerCondition: '回踩 0.000580-0.000600 企稳低吸',
+    bias: 'long' as const,
+  };
+  const thinWake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        { symbol: 'TAGUSDT', price: 0.00059, quoteVolume24h: 7_500_000, changePercent24h: 5.5, high24h: 0.00061, low24h: 0.00055, fundingRate: 0.0001, openInterestUsd: 3_500_000 },
+      ],
+      getKlines: async (sym: string) => (sym === 'BTCUSDT' ? btcFlat : makeFlatBars(80, 0.00059, 0.005)),
+    } as unknown as MarketDataService,
+    market: { openInterestHist: async () => [] } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [thinNote],
+    nowMs: now,
+  });
+  assert.equal(thinWake, null, '24h 成交额仅 $7.5M (< $20M 门槛) 的薄盘小币绝不得借观察笔记触发唤醒');
 });

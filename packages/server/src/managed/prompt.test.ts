@@ -1125,7 +1125,7 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
     ...unboundedAiManagedConfig(),
     coinSource: { ...unboundedAiManagedConfig().coinSource, sourceType: 'coinpool' },
   };
-  const syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'WALLUSDT', 'NOTEUSDT'];
+  const syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'WALLUSDT', 'NOTEUSDT', 'THINUSDT', 'DEADNOTEUSDT'];
   const registry = makeRegistry(syms);
 
   const btc15 = makeSeries(96, 68000, 0.0001, 15 * 60_000, 10_000_000, 0.51);
@@ -1175,16 +1175,25 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
     });
   }
   const wall4h = makeSeries(60, 88, 0.002, 4 * 3600_000, 20_000_000, 0.56);
-  const note15 = makeSeries(96, 5.0, 0.0001, 15 * 60_000, 2_000_000, 0.51);
-  const note4h = makeSeries(60, 4.9, 0.0002, 4 * 3600_000, 15_000_000, 0.51);
+  const note15 = makeSeries(96, 5.0, 0.0005, 15 * 60_000, 2_000_000, 0.56);
+  const note4h = makeSeries(60, 4.5, 0.002, 4 * 3600_000, 15_000_000, 0.56);
   const notePrice = note15[note15.length - 1]!.close;
+  // 复现线上 TAGUSDT ($7.5M 薄盘小币绕过 $20M 流动性门槛) 与 XRPUSDT (48分僵尸盘仍贴 ★笔记触发 标签)
+  const thin15 = makeSeries(96, 0.00055, 0.0008, 15 * 60_000, 100_000, 0.6);
+  const thin4h = makeSeries(60, 0.0005, 0.002, 4 * 3600_000, 800_000, 0.58);
+  const thinPrice = thin15[thin15.length - 1]!.close;
+  const dead15 = makeSeries(96, 1.0, -0.0008, 15 * 60_000, 2_000_000, 0.35);
+  const dead4h = makeSeries(60, 1.15, -0.002, 4 * 3600_000, 15_000_000, 0.35);
+  const deadPrice = dead15[dead15.length - 1]!.close;
 
   const universe: RadarUniverseRow[] = [
     { symbol: 'BTCUSDT', price: btc15[btc15.length - 1]!.close, quoteVolume24h: 8_000_000_000, changePercent24h: 1.5, high24h: 70000, low24h: 67000, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
     { symbol: 'ETHUSDT', price: eth15[eth15.length - 1]!.close, quoteVolume24h: 4_000_000_000, changePercent24h: 2.5, high24h: 3300, low24h: 3050, fundingRate: 0.0001, openInterestUsd: 2_000_000_000 },
     { symbol: 'SOLUSDT', price: sol15[sol15.length - 1]!.close, quoteVolume24h: 1_200_000_000, changePercent24h: 7.2, high24h: 155, low24h: 135, fundingRate: -0.0001, openInterestUsd: 400_000_000 },
     { symbol: 'WALLUSDT', price: 100.0, quoteVolume24h: 300_000_000, changePercent24h: 5.0, high24h: 101.0, low24h: 95.0, fundingRate: 0.0001, openInterestUsd: 80_000_000 },
-    { symbol: 'NOTEUSDT', price: notePrice, quoteVolume24h: 50_000_000, changePercent24h: 0.6, high24h: notePrice * 1.02, low24h: notePrice * 0.98, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
+    { symbol: 'NOTEUSDT', price: notePrice, quoteVolume24h: 50_000_000, changePercent24h: 3.6, high24h: notePrice * 1.02, low24h: notePrice * 0.96, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
+    { symbol: 'THINUSDT', price: thinPrice, quoteVolume24h: 7_500_000, changePercent24h: 5.2, high24h: thinPrice * 1.02, low24h: thinPrice * 0.95, fundingRate: 0.0001, openInterestUsd: 4_000_000 },
+    { symbol: 'DEADNOTEUSDT', price: deadPrice, quoteVolume24h: 60_000_000, changePercent24h: -6.0, high24h: deadPrice * 1.08, low24h: deadPrice * 0.99, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
   ];
   const kMap: Record<string, { '15m': Kline[]; '4h': Kline[]; '1m': Kline[] }> = {
     BTCUSDT: { '15m': btc15, '4h': btc4h, '1m': btc15.slice(-30) },
@@ -1192,6 +1201,8 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
     SOLUSDT: { '15m': sol15, '4h': sol4h, '1m': sol15.slice(-30) },
     WALLUSDT: { '15m': wall15, '4h': wall4h, '1m': wall15.slice(-30) },
     NOTEUSDT: { '15m': note15, '4h': note4h, '1m': note15.slice(-30) },
+    THINUSDT: { '15m': thin15, '4h': thin4h, '1m': thin15.slice(-30) },
+    DEADNOTEUSDT: { '15m': dead15, '4h': dead4h, '1m': dead15.slice(-30) },
   };
 
   const trader = traders.create({
@@ -1214,12 +1225,31 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
     confidence: 80,
     nowMs,
   });
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'THINUSDT',
+    note: '陈旧薄盘小币笔记（24h Vol 仅 $7.5M < $20M 门槛）',
+    triggerCondition: `回踩 ${(thinPrice * 0.995).toFixed(6)}-${(thinPrice * 1.005).toFixed(6)} 低吸`,
+    bias: 'long',
+    confidence: 75,
+    nowMs,
+  });
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'DEADNOTEUSDT',
+    note: '已转弱反向僵尸盘多头笔记',
+    triggerCondition: `回踩 ${(deadPrice * 0.995).toFixed(4)}-${(deadPrice * 1.005).toFixed(4)} 低吸`,
+    bias: 'long',
+    confidence: 75,
+    nowMs,
+  });
   const activeNotes = managedNotesStore.listActive(trader.id);
 
   const cycleRes = await runManagedRadarCycle({
     config: cfg,
     market: {
-      openInterest: async () => 500_000,
+      openInterest: async (sym: string) =>
+        sym === 'NOTEUSDT' ? 2_500_000 : sym === 'DEADNOTEUSDT' ? 15_000_000 : 500_000,
       openInterestHist: async () => [
         { sumOpenInterest: '450000' },
         { sumOpenInterest: '465000' },
@@ -1245,7 +1275,10 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
   const wallRanked = cycleRes.radarLeaderboard.find((c) => c.symbol === 'WALLUSDT');
   assert.ok(wallRanked, 'WALLUSDT 应在雷达榜中');
   assert.equal(wallRanked.wallBlocked, true, '厚重阻力墙正下方 WALLUSDT 必须被空间前置标记 wallBlocked=true');
-  assert.ok(cycleRes.noteTriggeredSymbols.includes('NOTEUSDT'), '常规周期应纯内存检测到 NOTEUSDT 笔记价位触达');
+  assert.ok(cycleRes.noteTriggeredSymbols.includes('NOTEUSDT'), '常规周期应纯内存检测到高流动性达标 NOTEUSDT 笔记价位触达');
+  assert.ok(!cycleRes.noteTriggeredSymbols.includes('THINUSDT'), '流动性 <$20M/$8M 的薄盘小币(如 TAGUSDT)绝不能借观察笔记绕过门槛');
+  assert.ok(!cycleRes.dossiers.some((d) => d.symbol === 'THINUSDT'), '薄盘小币不得混入展开 dossiers');
+  assert.ok(!cycleRes.noteTriggeredSymbols.includes('DEADNOTEUSDT'), '方向反转/低分僵尸盘绝不能保留在 noteTriggeredSymbols 贴 ★笔记触发 标签');
   const noteDossier = cycleRes.dossiers.find((d) => d.symbol === 'NOTEUSDT');
   assert.ok(noteDossier && noteDossier.isNoteTriggered === true, '触达笔记标的应展开并标记 isNoteTriggered=true');
   assert.match(cycleRes.radarSummaryLine, /原型达标 \d+/, 'radarSummaryLine 必须包含 原型达标 统计');

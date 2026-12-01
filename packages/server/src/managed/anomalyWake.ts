@@ -45,6 +45,8 @@ import type { ManagedNote } from './notes.js';
 import {
   evaluateNotePriceTriggers,
   extractNoteWatchedSymbolsWithTriggers,
+  isNoteTriggerCandidateEligible,
+  NOTE_TRIGGER_MIN_AI500_SCORE,
   type NoteTriggerMatch,
   type NoteTriggerPriceSnapshot,
 } from './noteTrigger.js';
@@ -66,7 +68,7 @@ export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
 export const ANOMALY_STRONG_BREAKOUT_MIN_SCORE = 84;
 export const ANOMALY_STRONG_BREAKOUT_MIN_VOL_RATIO = 1.8;
 /** 观察笔记价位触发唤醒最低 AI500 总分门禁（与 RiskEngine `score >= 55` 1:1 对齐，防僵尸盘空耗 LLM 唤醒）。 */
-export const ANOMALY_NOTE_TRIGGER_MIN_SCORE = 55;
+export const ANOMALY_NOTE_TRIGGER_MIN_SCORE = NOTE_TRIGGER_MIN_AI500_SCORE;
 const ANOMALY_EARLY_IGNITION_TAGS = ['早期放量起爆', '蓄势放量突破', '突破回踩确认'] as const;
 const ANOMALY_DISQUALIFYING_WARNING_RE =
   /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离|贴墙无空间|逆势诱多|逆势诱空/;
@@ -267,17 +269,8 @@ export function evaluateAnomalyCandidates(input: {
     if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
     if (isCooling(sym)) continue;
     const cand = candidateBySymbol.get(sym);
-    if (cand) {
-      if (cand.score < ANOMALY_NOTE_TRIGGER_MIN_SCORE) continue;
-      if (cand.wallBlocked === true) continue;
-      if (cand.counterMacro === true) continue;
-      if (
-        match.note.bias !== 'neutral' &&
-        cand.bias !== 'neutral' &&
-        cand.bias !== match.note.bias
-      ) {
-        continue;
-      }
+    if (cand && !isNoteTriggerCandidateEligible(cand, match.note.bias)) {
+      continue;
     }
     return {
       kind: 'note_price_trigger',
@@ -484,11 +477,29 @@ export async function scanManagedAnomaly(
       const until = input.cooldownUntilBySymbol.get(sym);
       return until !== undefined && until > nowMs;
     };
+    const isLiquidNoteSymbol = (sym: string): boolean => {
+      if (CORE_MAJOR_SYMBOL_SET.has(sym) || pulseEligibleSet.has(sym)) return true;
+      const row = rawRowBySym.get(sym);
+      if (!row || !Number.isFinite(row.price) || row.price <= 0) return false;
+      if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < ALT_SCAN_MIN_QUOTE_VOLUME_24H) {
+        return false;
+      }
+      if (
+        row.openInterestUsd !== undefined &&
+        row.openInterestUsd !== null &&
+        Number.isFinite(row.openInterestUsd) &&
+        row.openInterestUsd < ALT_SCAN_MIN_OI_USD
+      ) {
+        return false;
+      }
+      return true;
+    };
     const extraNoteSymbols: string[] = [];
     for (const sym of noteWatchedSymbols) {
       if (fetched.has(sym)) continue;
       if (heldSet.has(sym) || pendingSet.has(sym)) continue;
       if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
+      if (!isLiquidNoteSymbol(sym)) continue;
       if (isCooling(sym)) continue;
       extraNoteSymbols.push(sym);
     }

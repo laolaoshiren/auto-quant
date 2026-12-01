@@ -37,6 +37,40 @@ const NOTE_TRIGGER_MAX_ZONE_SPAN_RATIO = 1.35;
 /** 退休反例阈值（与 `notes.ts` 的 `NOTE_MAX_COUNTEREXAMPLES` 保持一致）。 */
 const NOTE_RETIRED_COUNTEREXAMPLES = 3;
 
+/** 观察笔记价位直连触发允许生效的最低 AI500 总分门禁（与 RiskEngine `score >= 55` 1:1 对齐）。 */
+export const NOTE_TRIGGER_MIN_AI500_SCORE = 55;
+
+/**
+ * 统一校验触达观察笔记价位的候选标的是否满足与 `RiskEngine` 同口径的实时准入条件：
+ *   - AI500 总分 ≥ 55（拒绝 27–52 分僵尸盘）
+ *   - 非顺向贴墙（`wallBlocked !== true`）
+ *   - 非逆 BTC 4h 宏观格局（`counterMacro !== true`）
+ *   - 若笔记带明确方向（long/short），须与标的实时趋势方向不相反
+ */
+export function isNoteTriggerCandidateEligible(
+  cand: {
+    score: number;
+    bias?: 'long' | 'short' | 'neutral';
+    wallBlocked?: boolean;
+    counterMacro?: boolean;
+  },
+  noteBias?: 'long' | 'short' | 'neutral',
+): boolean {
+  if (cand.score < NOTE_TRIGGER_MIN_AI500_SCORE) return false;
+  if (cand.wallBlocked === true) return false;
+  if (cand.counterMacro === true) return false;
+  if (
+    noteBias !== undefined &&
+    noteBias !== 'neutral' &&
+    cand.bias !== undefined &&
+    cand.bias !== 'neutral' &&
+    cand.bias !== noteBias
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export type NoteTriggerKind = 'zone' | 'break_above' | 'break_below';
 
 export interface ParsedNotePriceTrigger {

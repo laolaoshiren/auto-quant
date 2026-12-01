@@ -251,6 +251,7 @@ import {
 import { managedNotesStore, type ManagedNote } from '../managed/notes.js';
 import {
   evaluateNotePriceTriggers,
+  isNoteTriggerCandidateEligible,
   type NoteTriggerPriceSnapshot,
 } from '../managed/noteTrigger.js';
 import { buildManagedPrompts } from '../managed/prompt.js';
@@ -4276,14 +4277,31 @@ export class AutoTrader {
       }
       this.emit('info', managedRadar.radarSummaryLine);
 
-      // 常规周期纯内存笔记价位触达检测（合并异动唤醒单轮消费标的与雷达周期实时触达标的）
-      managedNoteTriggeredSymbols = new Set<string>([
-        ...wakeNoteSymbols,
-        ...managedRadar.noteTriggeredSymbols,
-      ]);
-      if (activeNotesForCycle.length > 0) {
+      // 常规周期纯内存笔记价位触达检测（严格复用本轮雷达流动性 + AI500 ≥ 55 / 非贴墙 / 非逆宏观 / 同向准入过滤）
+      const radarCandBySym = new Map<string, (typeof managedRadar.radarLeaderboard)[number]>();
+      for (const c of managedRadar.radarLeaderboard) {
+        radarCandBySym.set(c.symbol, c);
+      }
+      for (const d of managedRadar.dossiers) {
+        radarCandBySym.set(d.symbol, d.radar);
+      }
+      const noteBiasBySym = new Map<string, ManagedNote['bias']>();
+      for (const n of activeNotesForCycle) {
+        const norm = normalizeSymbol(n.symbol);
+        if (norm && !noteBiasBySym.has(norm)) noteBiasBySym.set(norm, n.bias);
+      }
+      managedNoteTriggeredSymbols = new Set<string>(managedRadar.noteTriggeredSymbols);
+      for (const sym of wakeNoteSymbols) {
+        const norm = normalizeSymbol(sym);
+        const cand = norm ? radarCandBySym.get(norm) : undefined;
+        if (norm && cand && isNoteTriggerCandidateEligible(cand, noteBiasBySym.get(norm))) {
+          managedNoteTriggeredSymbols.add(norm);
+        }
+      }
+      if (activeNotesForCycle.length > 0 && radarCandBySym.size > 0) {
         const priceBySym = new Map<string, NoteTriggerPriceSnapshot>();
         for (const s of snapshots) {
+          if (!radarCandBySym.has(s.symbol)) continue;
           const lastBar = s.primary.klines[s.primary.klines.length - 1];
           if (Number.isFinite(s.price) && s.price > 0) {
             priceBySym.set(s.symbol, {
@@ -4319,7 +4337,10 @@ export class AutoTrader {
         });
         for (const m of liveMatches) {
           const norm = normalizeSymbol(m.note.symbol);
-          if (norm) managedNoteTriggeredSymbols.add(norm);
+          const cand = norm ? radarCandBySym.get(norm) : undefined;
+          if (norm && cand && isNoteTriggerCandidateEligible(cand, m.note.bias)) {
+            managedNoteTriggeredSymbols.add(norm);
+          }
         }
       }
 

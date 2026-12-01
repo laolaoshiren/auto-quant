@@ -60,6 +60,7 @@ import type { ManagedNote } from './notes.js';
 import {
   evaluateNotePriceTriggers,
   extractNoteWatchedSymbolsWithTriggers,
+  isNoteTriggerCandidateEligible,
   type NoteTriggerPriceSnapshot,
 } from './noteTrigger.js';
 import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
@@ -334,21 +335,20 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const heldSet = new Set(heldList);
   const pendingSet = new Set(pendingList);
   const forcedSet = new Set([...forcedList, ...preNoteTriggeredList]);
-  // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 笔记监控/触发 + 观察名单 永远无条件进初筛并打分
+  // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 观察名单 永远无条件进初筛并打分；
+  // 观察笔记标的（noteWatchedSet / preNoteTriggeredList）在全市场扫描时必须仍过山寨流动性硬底线（Vol ≥ $20M 且 OI ≥ $8M，或 WS 脉冲达标），
+  // 严防陈旧笔记将 $7M 级别薄盘小币走后门带入实盘扫描与交易池。
   const alwaysSet = new Set<string>([
     ...heldList,
     ...pendingList,
     ...forcedList,
-    ...preNoteTriggeredList,
-    ...noteWatchedSet,
     ...watchedList,
     ...CORE_MAJOR_SYMBOLS,
   ]);
   const exemptOiSet = new Set<string>([
     ...heldList,
     ...pendingList,
-    ...forcedList,
-    ...preNoteTriggeredList,
+    ...forcedList.filter((sym) => !preNoteTriggeredList.includes(sym)),
     ...CORE_MAJOR_SYMBOLS,
   ]);
 
@@ -475,6 +475,30 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       pulseSymbols.push(sym);
     }
 
+    // 仅将满足流动性硬底线的活跃笔记标的并入 alwaysSet（防止陈旧薄盘小币如 $7.5M 绕过 $20M/$8M 门槛）
+    for (const sym of new Set([...noteWatchedSet, ...preNoteTriggeredList])) {
+      if (alwaysSet.has(sym) || pulseEligibleSet.has(sym)) {
+        alwaysSet.add(sym);
+        continue;
+      }
+      const row = rawRowBySym.get(sym);
+      if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
+      if (excludeStables && isStableBaseAsset(sym)) continue;
+      if (isNonCryptoAsset(sym)) continue;
+      if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < ALT_SCAN_MIN_QUOTE_VOLUME_24H) {
+        continue;
+      }
+      if (
+        row.openInterestUsd !== undefined &&
+        row.openInterestUsd !== null &&
+        Number.isFinite(row.openInterestUsd) &&
+        row.openInterestUsd < ALT_SCAN_MIN_OI_USD
+      ) {
+        continue;
+      }
+      alwaysSet.add(sym);
+    }
+
     const liquid = filterRadarUniverse(universeRows, {
       minQuoteVolume24h: ALT_SCAN_MIN_QUOTE_VOLUME_24H,
       minOpenInterestUsd: ALT_SCAN_MIN_OI_USD,
@@ -555,8 +579,15 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       : null;
   const macroRegimeSummary = btcMacroRegime?.summary ?? null;
 
-  // 2.5) 常规周期零成本纯内存检测观察笔记价位触达（前置执行：触发标的自动豁免 OI 过滤，确保必进评分与 dossiers 展开）
-  const noteTriggeredSet = new Set<string>(preNoteTriggeredList);
+  // 2.5) 常规周期零成本纯内存检测观察笔记价位触达（不豁免 OI 流动性硬门槛，评分后再按 ≥55/非贴墙/非逆宏观/同向过滤）
+  const rawNoteTriggeredSet = new Set<string>(preNoteTriggeredList);
+  const matchedNoteBiasBySym = new Map<string, ManagedNote['bias']>();
+  for (const n of input.activeNotes ?? []) {
+    const norm = normalizeSymbol(n.symbol);
+    if (norm && !matchedNoteBiasBySym.has(norm)) {
+      matchedNoteBiasBySym.set(norm, n.bias);
+    }
+  }
   if (input.activeNotes && input.activeNotes.length > 0) {
     const priceBySymbol = new Map<string, NoteTriggerPriceSnapshot>();
     for (const [sym, item] of rawInputs) {
@@ -584,8 +615,8 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     for (const m of inCycleNoteMatches) {
       const norm = normalizeSymbol(m.note.symbol);
       if (norm) {
-        noteTriggeredSet.add(norm);
-        exemptOiSet.add(norm);
+        rawNoteTriggeredSet.add(norm);
+        matchedNoteBiasBySym.set(norm, m.note.bias);
       }
     }
   }
@@ -675,6 +706,16 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   });
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
   const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
+
+  // 仅保留通过与 RiskEngine 1:1 同口径准入过滤（AI500 ≥ 55 / 非贴墙 / 非逆宏观 / 方向一致）的笔记触发标的，
+  // 杜绝 27–52 分僵尸盘在常规周期持续贴 ★笔记触发 标签、抢占展开名额并触发无效事件门禁
+  const noteTriggeredSet = new Set<string>();
+  for (const sym of rawNoteTriggeredSet) {
+    const cand = scoreBySym.get(sym);
+    if (cand && isNoteTriggerCandidateEligible(cand, matchedNoteBiasBySym.get(sym))) {
+      noteTriggeredSet.add(sym);
+    }
+  }
 
   // 排除已被 forced / held / pending / noteTriggered 锁定展开的非核心主流标的，避免去重后雷达 Top 6 配额缩水
   const excludePreExpanded = new Set<string>();
