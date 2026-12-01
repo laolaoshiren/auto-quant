@@ -27,7 +27,12 @@ import {
 import type { ChatMessage, ToolCall, ToolSpec } from '../llm/types.js';
 import type { RadarBias } from '../radar/ai500.js';
 import { managedNotesStore } from './notes.js';
-import { managedThesisStore } from './thesis.js';
+import {
+  clampThesisMaePct,
+  managedThesisStore,
+  resolveThesisTimeStopAt,
+  type PositionThesis,
+} from './thesis.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Public Types                                                               */
@@ -42,6 +47,32 @@ export interface PendingThesisPlan {
   timeStopHours?: number;
   minProgressR?: number;
   maxAdverseExcursionPct?: number;
+}
+
+/**
+ * 同轮 `update_thesis` 产生的暂存论点修订：
+ * 若模型同轮在 `finalize` 对该标的发起 `reduce_position` / `add_to_position` / `close_*`，
+ * 该更新不会在风控审单前提前落库（防止拒单造成论点脏写），而是随 `ManagedEngineResult.pendingThesisUpdates`
+ * 返回，供调用方在真实成交确认后调用 `applyPendingThesisUpdate` 落地。
+ */
+export interface PendingThesisUpdate {
+  traderId: number;
+  symbol: string;
+  side: 'long' | 'short';
+  entryPrice: number;
+  initialStopLoss: number;
+  entryBasis?: string;
+  addTrigger?: string;
+  reduceTarget?: string;
+  invalidation?: string;
+  timeStopHours?: number;
+  minProgressR?: number;
+  maxAdverseExcursionPct?: number;
+  nowMs: number;
+}
+
+export function applyPendingThesisUpdate(update: PendingThesisUpdate): PositionThesis {
+  return managedThesisStore.upsertActive(update);
 }
 
 export interface ManagedChatModel {
@@ -106,6 +137,8 @@ export interface ManagedEngineResult {
   };
   /** 模型在 `finalize` 中为新开仓标的附带的初始论点，待成交后由 AutoTrader 落库。 */
   pendingThesisPlans: Map<string, PendingThesisPlan>;
+  /** 同轮涉及 `reduce_position`/`add_to_position`/`close_*` 标的的暂存 `update_thesis` 更新（防拒单脏写，成交后由调用方按需落地）。 */
+  pendingThesisUpdates: Map<string, PendingThesisUpdate>;
   /** 审计轨迹（例如 `plan`, `note:SOLUSDT`, `thesis:ETHUSDT`, `finalize(4)`）。 */
   stageTrace: string[];
   /** 结构化步骤明细（大盘定调、笔记正文与触发条件、论点更新、提前复查等）。 */
@@ -186,25 +219,25 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'update_thesis',
     description:
-      '【第 2 步·可选】更新当前已持有仓位的结构化论点（加仓条件、减仓目标、结构失效位、时间止损小时数 time_stop_hours、最低进展 min_progress_r、最大不利偏移硬线 max_adverse_excursion_pct）。',
+      '【第 2 步·可选】更新当前已持有仓位的结构化论点（加仓条件、减仓目标、结构失效位、时间止损小时数 time_stop_hours、最低进展 min_progress_r、最大不利偏移硬线 max_adverse_excursion_pct）。严禁提前将本轮尚未成交的减仓/加仓/移损写成“已减仓/已加仓/已移损”的既成事实——只写未来触发条件与结构目标，已执行状态由系统在真实成交后自动同步。',
     parameters: {
       type: 'object',
       properties: {
         symbol: { type: 'string', description: '已持仓标的（如 SOLUSDT）。' },
         entry_basis: { type: 'string', description: '开仓核心依据。' },
         add_trigger: { type: 'string', description: '无风险金字塔加仓触发条件（如“盈利≥1R且突破156.2放量”）。' },
-        reduce_target: { type: 'string', description: '分批减仓/止盈目标（如“到2R/阻力墙162.5减半锁利”）。' },
+        reduce_target: { type: 'string', description: '分批减仓/止盈目标（仅写未来计划目标，切勿提前宣称未成交减仓已完成）。' },
         invalidation: { type: 'string', description: '结构失效条件。' },
         time_stop_hours: {
           type: 'number',
           description:
-            '【可选·建议留空用默认 20h(山寨)/36h(主流)】相对当前时间多少小时后触发无进展时间止损（1-72）；常规波段单切勿手动压短至 4-8h。',
+            '【可选·建议留空用默认 20h(山寨)/36h(主流)】自开仓时间起算的无进展时间止损小时数（山寨上限 24h / 主流上限 48h，锚定开仓时刻且只允许收紧，不可通过反复调用延后既有截止时间）。',
         },
         min_progress_r: { type: 'number', description: '到期要求的最低 R 进展（默认 0.3）。' },
         max_adverse_excursion_pct: {
           type: 'number',
           description:
-            '【可选·灾难兜底线·建议留空用默认 max(1.5×SL, 8%)】仅防交易所止损失效/极端插针的价格口径灾难硬线 %（须显著大于止损距离，切勿贴近 SL 以免提前抢跑止损）。',
+            '【可选·灾难兜底线·建议留空用默认 max(1.5×SL, 8%)】仅防交易所止损失效/极端插针的价格口径灾难硬线 %（系统强制下限 max(1.25×SL, 5.0%)，严禁设紧抢跑止损）。',
         },
       },
       required: ['symbol'],
@@ -238,7 +271,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
         next_check_in_minutes: {
           type: 'number',
           description:
-            '可选：动态指定下次看盘间隔（范围 3-15 分钟；常规默认 15 分钟，仅在临近突破口/有待成交挂单/持仓贴近关键位时可提速至 3-10 分钟，超过 15 分钟会被系统自动钳回 15 分钟）。',
+            '可选：动态指定下次看盘间隔（范围 3-15 分钟；常规默认 15 分钟，仅在临近突破口或持仓贴近关键位时可提速至 5-10 分钟；仅存在普通未成交限价挂单时请保持默认 15 分钟节拍，超过 15 分钟会被系统自动钳回 15 分钟）。',
         },
         decisions: {
           type: 'array',
@@ -358,6 +391,36 @@ function formatKlinesBrief(symbol: string, timeframe: string, klines: readonly K
   return `${symbol} ${timeframe} (UTC+8 最近${tail.length}根 t,O,H,L,C,qV,tb%):\n${rows.join('\n')}`;
 }
 
+const POSITION_MUTATING_ACTIONS = new Set([
+  'reduce_position',
+  'add_to_position',
+  'close_long',
+  'close_short',
+]);
+
+function extractMutatingSymbolsFromDecisionText(text: string): Set<string> {
+  const out = new Set<string>();
+  const match = /<decision>([\s\S]*?)<\/decision>/i.exec(text);
+  if (!match?.[1]) return out;
+  try {
+    const parsed = JSON.parse(match[1]) as { decisions?: unknown };
+    if (!Array.isArray(parsed.decisions)) return out;
+    for (const item of parsed.decisions) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const sym = normalizeSymbol(String(rec['symbol'] ?? ''));
+      const rawAction = String(rec['action'] ?? '').trim();
+      const action = rawAction === 'add_position' ? 'add_to_position' : rawAction;
+      if (sym && POSITION_MUTATING_ACTIONS.has(action)) {
+        out.add(sym);
+      }
+    }
+  } catch {
+    /* ignore malformed JSON */
+  }
+  return out;
+}
+
 /**
  * 将 `finalize` 工具调用参数归一化为标准 `<reasoning>` + `<decision>` 文本，
  * 并强制补全任何遗漏持仓的 `hold` 与遗漏展开候选的 `wait`（永不空决策）。
@@ -370,6 +433,7 @@ export function normalizeFinalizePayload(
 ): {
   text: string;
   pendingThesisPlans: Map<string, PendingThesisPlan>;
+  mutatingSymbols: Set<string>;
   decisionCount: number;
 } {
   const summary = asText(args['summary']) ?? '完成本轮三段式评估。';
@@ -377,6 +441,7 @@ export function normalizeFinalizePayload(
   const rawList = Array.isArray(args['decisions']) ? args['decisions'] : [];
 
   const pendingThesisPlans = new Map<string, PendingThesisPlan>();
+  const mutatingSymbols = new Set<string>();
   const normalizedDecisions: Array<Record<string, unknown>> = [];
   const coveredSymbols = new Set<string>();
   const openSymbolSet = new Set(openPositions.map((p) => normalizeSymbol(p.symbol)));
@@ -410,6 +475,9 @@ export function normalizeFinalizePayload(
     }
 
     coveredSymbols.add(sym);
+    if (POSITION_MUTATING_ACTIONS.has(action)) {
+      mutatingSymbols.add(sym);
+    }
 
     // 剥离并暂存新开仓附带的初始论点字段
     if (action === 'open_long' || action === 'open_short') {
@@ -497,7 +565,7 @@ export function normalizeFinalizePayload(
 
   const safeSummary = summary.replace(/<\/?(?:decision|reasoning|tool)\b[^>]*>/gi, '');
   const text = `<reasoning>${safeSummary}</reasoning>\n<decision>${JSON.stringify(payload)}</decision>`;
-  return { text, pendingThesisPlans, decisionCount: normalizedDecisions.length };
+  return { text, pendingThesisPlans, mutatingSymbols, decisionCount: normalizedDecisions.length };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -540,6 +608,20 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
 
   const stageTrace: string[] = [];
   const stageSteps: ManagedStageStep[] = [];
+  const stagedThesisUpdates = new Map<string, PendingThesisUpdate>();
+  const flushStagedThesisUpdates = (
+    mutatingSymbols: ReadonlySet<string>,
+  ): Map<string, PendingThesisUpdate> => {
+    const deferred = new Map<string, PendingThesisUpdate>();
+    for (const [sym, update] of stagedThesisUpdates) {
+      if (mutatingSymbols.has(sym)) {
+        deferred.set(sym, update);
+      } else {
+        managedThesisStore.upsertActive(update);
+      }
+    }
+    return deferred;
+  };
   const shortSym = (sym: string): string => sym.replace(/USDT$/i, '');
   const biasText = (bias: RadarBias): string =>
     bias === 'long' ? '偏多' : bias === 'short' ? '偏空' : '中性';
@@ -576,6 +658,9 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     // 兼容分支：模型直接输出了 `<decision>...</decision>` 正文且未走工具调用 → 无缝接受
     if (calls.length === 0) {
       if (/<decision>[\s\S]*<\/decision>/i.test(res.text)) {
+        const pendingThesisUpdates = flushStagedThesisUpdates(
+          extractMutatingSymbolsFromDecisionText(res.text),
+        );
         return {
           text: res.text,
           latencyMs: totalLatencyMs,
@@ -588,6 +673,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
             reasoningTokens: totalReasoning,
           },
           pendingThesisPlans: new Map(),
+          pendingThesisUpdates,
           stageTrace: [...stageTrace, 'direct_decision'],
           stageSteps,
           usedFinalizeTool: false,
@@ -612,6 +698,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     let finalized: {
       text: string;
       pendingThesisPlans: Map<string, PendingThesisPlan>;
+      mutatingSymbols: Set<string>;
       decisionCount: number;
     } | null = null;
 
@@ -775,29 +862,51 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
           const timeStopHours = asFiniteNumber(args['time_stop_hours']);
           const minProgressR = asFiniteNumber(args['min_progress_r']);
           const maePct = asFiniteNumber(args['max_adverse_excursion_pct']);
-          const updated = managedThesisStore.upsertActive({
+          const existingThesis = managedThesisStore.getActive(input.traderId, sym);
+          const prevStaged = stagedThesisUpdates.get(sym);
+          const mergedUpdate: PendingThesisUpdate = {
             traderId: input.traderId,
             symbol: sym,
             side: pos.side,
             entryPrice: pos.entryPrice,
             initialStopLoss: pos.stopLoss ?? pos.entryPrice,
-            entryBasis,
-            addTrigger,
-            reduceTarget,
-            invalidation,
-            timeStopHours,
-            minProgressR,
-            maxAdverseExcursionPct: maePct,
+            entryBasis: entryBasis ?? prevStaged?.entryBasis,
+            addTrigger: addTrigger ?? prevStaged?.addTrigger,
+            reduceTarget: reduceTarget ?? prevStaged?.reduceTarget,
+            invalidation: invalidation ?? prevStaged?.invalidation,
+            timeStopHours: timeStopHours ?? prevStaged?.timeStopHours,
+            minProgressR: minProgressR ?? prevStaged?.minProgressR,
+            maxAdverseExcursionPct: maePct ?? prevStaged?.maxAdverseExcursionPct,
             nowMs,
-          });
+          };
+          stagedThesisUpdates.set(sym, mergedUpdate);
+
+          const previewTimeStopAt =
+            resolveThesisTimeStopAt({
+              symbol: sym,
+              existing: existingThesis,
+              timeStopHours: mergedUpdate.timeStopHours,
+              nowMs,
+            }) ?? existingThesis?.timeStopAt ?? null;
+          const refEntry = existingThesis ? existingThesis.entryPrice : pos.entryPrice;
+          const refSl = existingThesis ? existingThesis.initialStopLoss : (pos.stopLoss ?? pos.entryPrice);
+          const previewMae =
+            clampThesisMaePct(mergedUpdate.maxAdverseExcursionPct, refEntry, refSl) ??
+            existingThesis?.maxAdverseExcursionPct ??
+            null;
+          const previewMinR =
+            mergedUpdate.minProgressR !== undefined
+              ? Math.round(Math.max(-0.5, Math.min(3.0, mergedUpdate.minProgressR)) * 100) / 100
+              : (existingThesis?.minProgressR ?? 0.3);
+
           stageTrace.push(`thesis:${sym}`);
           const thesisMeta: Array<{ label: string; value: string }> = [];
           if (addTrigger) thesisMeta.push({ label: '加仓条件', value: addTrigger.slice(0, 160) });
           if (reduceTarget) thesisMeta.push({ label: '减仓目标', value: reduceTarget.slice(0, 160) });
           if (invalidation) thesisMeta.push({ label: '失效条件', value: invalidation.slice(0, 160) });
           if (timeStopHours !== undefined) thesisMeta.push({ label: '时间止损', value: `${timeStopHours}h` });
-          if (updated.maxAdverseExcursionPct != null) {
-            thesisMeta.push({ label: 'MAE 硬线', value: `${updated.maxAdverseExcursionPct}%` });
+          if (previewMae != null) {
+            thesisMeta.push({ label: 'MAE 硬线', value: `${previewMae}%` });
           }
           stageSteps.push({
             kind: 'thesis',
@@ -809,14 +918,16 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
           });
           input.onStageEvent?.(
             'update_thesis',
-            `阶段2[更新论点] ${sym} 时间止损=${updated.timeStopAt ? fmtBeijingTime(updated.timeStopAt, 'minute') : '无'} MAE=${updated.maxAdverseExcursionPct ?? '无'}%`,
+            `阶段2[更新论点] ${sym} 时间止损=${previewTimeStopAt ? fmtBeijingTime(previewTimeStopAt, 'minute') : '无'} MAE=${previewMae ?? '无'}%`,
           );
           toolOut = {
             ok: true,
-            symbol: updated.symbol,
-            timeStopAt: updated.timeStopAt,
-            minProgressR: updated.minProgressR,
-            maxAdverseExcursionPct: updated.maxAdverseExcursionPct,
+            staged: true,
+            symbol: sym,
+            timeStopAt: previewTimeStopAt,
+            minProgressR: previewMinR,
+            maxAdverseExcursionPct: previewMae,
+            note: '论点已暂存：若本轮 finalize 对本标的为 hold/adjust_protection 将直接生效；若提交 reduce_position/add_to_position/close 将延后至成交确认后落地以防拒单脏写。',
           };
         }
         messages.push({
@@ -944,6 +1055,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     }
 
     if (finalized) {
+      const pendingThesisUpdates = flushStagedThesisUpdates(finalized.mutatingSymbols);
       return {
         text: finalized.text,
         latencyMs: totalLatencyMs,
@@ -956,6 +1068,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
           reasoningTokens: totalReasoning,
         },
         pendingThesisPlans: finalized.pendingThesisPlans,
+        pendingThesisUpdates,
         stageTrace,
         stageSteps,
         usedFinalizeTool: true,
@@ -973,6 +1086,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     input.candidateSymbols,
     input.pendingSymbols,
   );
+  const pendingThesisUpdates = flushStagedThesisUpdates(new Set());
   stageTrace.push('fallback_hold_wait');
   stageSteps.push({
     kind: 'fallback',
@@ -992,6 +1106,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       reasoningTokens: totalReasoning,
     },
     pendingThesisPlans: fallback.pendingThesisPlans,
+    pendingThesisUpdates,
     stageTrace,
     stageSteps,
     usedFinalizeTool: false,

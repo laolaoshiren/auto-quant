@@ -47,6 +47,8 @@ interface PositionRow {
    * 一个附属统计字段绝不该让平仓失败。
    */
   intel_keys: string;
+  /** 部分减仓已分摊计入 `trades.entry_fee` 的开仓手续费累计（见 `M25_POSITION_BOOKED_ENTRY_FEE`）。 */
+  booked_partial_entry_fee?: number;
 }
 
 /**
@@ -449,6 +451,8 @@ export const positions = {
       addRealizedPartialPnl?: number;
       /** 部分平仓累计已记的数量（只增不减）。 */
       addBookedPartialQty?: number;
+      /** 部分平仓累计已分摊的开仓手续费（只增不减）。 */
+      addBookedPartialEntryFee?: number;
     },
   ): void {
     const row = this.getOpenBySymbol(traderId, symbol);
@@ -457,21 +461,63 @@ export const positions = {
       `UPDATE positions
          SET quantity = ?, entry_price = ?, margin_used = ?,
              realized_partial_pnl = realized_partial_pnl + ?,
-             booked_partial_qty = booked_partial_qty + ?
+             booked_partial_qty = booked_partial_qty + ?,
+             booked_partial_entry_fee = booked_partial_entry_fee + ?
        WHERE id = ?`,
       input.quantity,
       input.entryPrice,
       input.marginUsed,
       input.addRealizedPartialPnl ?? 0,
       input.addBookedPartialQty ?? 0,
+      input.addBookedPartialEntryFee ?? 0,
       row.id,
     );
   },
 
+  /** 单独累加某当前持仓的已分摊开仓手续费（`booked_partial_entry_fee`）。 */
+  addBookedPartialEntryFee(traderId: number, symbol: string, amount: number): void {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    const row = this.getOpenBySymbol(traderId, symbol);
+    if (!row) return;
+    getDb().run(
+      'UPDATE positions SET booked_partial_entry_fee = booked_partial_entry_fee + ? WHERE id = ?',
+      amount,
+      row.id,
+    );
+  },
+
+  /** 汇总某持仓自 `opened_at` 以来全部 `purpose='entry'` 成交单（含初始开仓与全部加仓单）的手续费总额。 */
+  sumEntryFeesForPosition(
+    traderId: number,
+    symbol: string,
+    openedAt: string,
+    entryOrderId: string | null,
+  ): number {
+    const entryId = entryOrderId && entryOrderId.length > 0 ? entryOrderId : null;
+    const row = getDb().get<{ total: number | null }>(
+      `SELECT SUM(COALESCE(fee, 0)) AS total
+         FROM orders
+        WHERE trader_id = ?
+          AND symbol = ?
+          AND purpose = 'entry'
+          AND status = 'FILLED'
+          AND (
+                (? IS NOT NULL AND exchange_order_id = ?)
+             OR created_at >= ?
+          )`,
+      traderId,
+      symbol,
+      entryId,
+      entryId,
+      openedAt,
+    );
+    return Number(row?.total ?? 0);
+  },
+
   /**
-   * 部分平仓已经记了多少（**毛**盈亏 + 数量）。
+   * 部分平仓已经记了多少（**毛**盈亏 + 数量 + 已分摊开仓费）。
    *
-   * 最终平仓时要把它从交易所重建的整段往返里**减掉** —— 见迁移 M8 的说明：
+   * 最终平仓时要把它从交易所重建的整段往返里**减掉** —— 见迁移 M8/M25 的说明：
    * 重复记账会让账面比账户好看，而那正是 §2.5 禁止的方向。
    *
    * ⚠️ **`gross` 是毛盈亏**（2026-10-03 起）。这个函数曾经叫 `.pnl` 并返回净额，
@@ -479,14 +525,18 @@ export const positions = {
    * （`G − (g − xf)` 而不是 `G − g`，毛被高估 `xf`）。改名成 `gross` 就是为了
    * 让调用点一眼看出它该配 `grossRaw`。
    */
-  partialBooked(traderId: number, symbol: string): { gross: number; qty: number } {
+  partialBooked(traderId: number, symbol: string): { gross: number; qty: number; entryFee: number } {
     const row = this.getOpenBySymbol(traderId, symbol);
-    if (!row) return { gross: 0, qty: 0 };
+    if (!row) return { gross: 0, qty: 0, entryFee: 0 };
     const r = getDb().get(
-      'SELECT realized_partial_pnl AS gross, booked_partial_qty AS qty FROM positions WHERE id = ?',
+      'SELECT realized_partial_pnl AS gross, booked_partial_qty AS qty, booked_partial_entry_fee AS entryFee FROM positions WHERE id = ?',
       row.id,
-    ) as { gross: number | null; qty: number | null } | undefined;
-    return { gross: Number(r?.gross) || 0, qty: Number(r?.qty) || 0 };
+    ) as { gross: number | null; qty: number | null; entryFee: number | null } | undefined;
+    return {
+      gross: Number(r?.gross) || 0,
+      qty: Number(r?.qty) || 0,
+      entryFee: Number(r?.entryFee) || 0,
+    };
   },
   close(id: number): void {
     getDb().run("UPDATE positions SET status = 'closed' WHERE id = ?", id);

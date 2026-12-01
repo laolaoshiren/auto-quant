@@ -1542,7 +1542,24 @@ export const trades = {
      *
      * 所以数量不可信时，**金额与价位一并不覆盖**。
      */
-    const local = getDb().get<{ quantity: number }>('SELECT quantity FROM trades WHERE id = ?', input.id);
+    const local = getDb().get<{
+      pnl: number;
+      entry_fee: number;
+      fee: number;
+      funding_fee: number;
+      net_pnl: number;
+      pnl_percent: number;
+      entry_price: number;
+      exit_price: number;
+      quantity: number;
+      entry_order_id: string | null;
+      exit_order_id: string | null;
+    }>(
+      `SELECT pnl, entry_fee, fee, funding_fee, net_pnl, pnl_percent,
+              entry_price, exit_price, quantity, entry_order_id, exit_order_id
+         FROM trades WHERE id = ?`,
+      input.id,
+    );
     const keepLocalQuantity =
       local !== undefined && !shouldTrustReconciledQuantity(local.quantity, input.quantity);
     const quantity = keepLocalQuantity ? local.quantity : input.quantity;
@@ -1586,6 +1603,7 @@ export const trades = {
      */
 
     const margin = marginOf(input.entryPrice, quantity, input.leverage);
+    const pnlPercent = margin > 0 ? (netPnl / margin) * 100 : 0;
     /*
      * `quantity` 与 `pnl_percent` 都由交易所在**同一笔成交记录**里给出，所以要一起写。
      *
@@ -1602,42 +1620,69 @@ export const trades = {
      * 它们是判重身份，边界存疑时必须照常回填。
      */
     const keep = keepLocalQuantity ? 1 : 0;
-    getDb().run(
-      `UPDATE trades
-          SET pnl = CASE WHEN ? THEN pnl ELSE ? END,
-              entry_fee = CASE WHEN ? THEN entry_fee ELSE ? END,
-              fee = CASE WHEN ? THEN fee ELSE ? END,
-              funding_fee = CASE WHEN ? THEN funding_fee ELSE ? END,
-              net_pnl = CASE WHEN ? THEN net_pnl ELSE ? END,
-              pnl_percent = CASE WHEN ? THEN pnl_percent ELSE ? END,
-              entry_price = CASE WHEN ? THEN entry_price ELSE ? END,
-              exit_price = CASE WHEN ? THEN exit_price ELSE ? END,
-              quantity = ?,
-              entry_order_id = COALESCE(NULLIF(entry_order_id, ''), ?),
-              exit_order_id = COALESCE(NULLIF(exit_order_id, ''), ?)
-        WHERE id = ?`,
-      /* pnl */
-      keep, input.grossPnl,
-      /* entry_fee */
-      keep, input.entryFee,
-      /* fee */
-      keep, fee,
-      /* funding_fee */
-      keep, input.fundingFee,
-      /* net_pnl */
-      keep, netPnl,
-      /* pnl_percent */
-      keep, margin > 0 ? (netPnl / margin) * 100 : 0,
-      /* entry_price */
-      keep, input.entryPrice,
-      /* exit_price */
-      keep, input.exitPrice,
-      /* ⚠️ 用上面判定过的那个值：重建数量与本地差得太远时保留本地。 */
-      quantity,
-      input.entryOrderId,
-      input.exitOrderId,
-      input.id,
-    );
+    const numChanged = (a: number, b: number): boolean =>
+      Math.abs((Number(a) || 0) - (Number(b) || 0)) > 1e-9;
+    const nextEntryOrderId =
+      local?.entry_order_id && local.entry_order_id.length > 0
+        ? local.entry_order_id
+        : input.entryOrderId;
+    const nextExitOrderId =
+      local?.exit_order_id && local.exit_order_id.length > 0
+        ? local.exit_order_id
+        : input.exitOrderId;
+    const hasSubstantiveChange =
+      local === undefined ||
+      (!keepLocalQuantity &&
+        (numChanged(local.pnl, input.grossPnl) ||
+          numChanged(local.entry_fee, input.entryFee) ||
+          numChanged(local.fee, fee) ||
+          numChanged(local.funding_fee, input.fundingFee) ||
+          numChanged(local.net_pnl, netPnl) ||
+          numChanged(local.pnl_percent, pnlPercent) ||
+          numChanged(local.entry_price, input.entryPrice) ||
+          numChanged(local.exit_price, input.exitPrice) ||
+          numChanged(local.quantity, quantity))) ||
+      (local.entry_order_id ?? null) !== (nextEntryOrderId ?? null) ||
+      (local.exit_order_id ?? null) !== (nextExitOrderId ?? null);
+
+    if (hasSubstantiveChange) {
+      getDb().run(
+        `UPDATE trades
+            SET pnl = CASE WHEN ? THEN pnl ELSE ? END,
+                entry_fee = CASE WHEN ? THEN entry_fee ELSE ? END,
+                fee = CASE WHEN ? THEN fee ELSE ? END,
+                funding_fee = CASE WHEN ? THEN funding_fee ELSE ? END,
+                net_pnl = CASE WHEN ? THEN net_pnl ELSE ? END,
+                pnl_percent = CASE WHEN ? THEN pnl_percent ELSE ? END,
+                entry_price = CASE WHEN ? THEN entry_price ELSE ? END,
+                exit_price = CASE WHEN ? THEN exit_price ELSE ? END,
+                quantity = ?,
+                entry_order_id = COALESCE(NULLIF(entry_order_id, ''), ?),
+                exit_order_id = COALESCE(NULLIF(exit_order_id, ''), ?)
+          WHERE id = ?`,
+        /* pnl */
+        keep, input.grossPnl,
+        /* entry_fee */
+        keep, input.entryFee,
+        /* fee */
+        keep, fee,
+        /* funding_fee */
+        keep, input.fundingFee,
+        /* net_pnl */
+        keep, netPnl,
+        /* pnl_percent */
+        keep, pnlPercent,
+        /* entry_price */
+        keep, input.entryPrice,
+        /* exit_price */
+        keep, input.exitPrice,
+        /* ⚠️ 用上面判定过的那个值：重建数量与本地差得太远时保留本地。 */
+        quantity,
+        input.entryOrderId,
+        input.exitOrderId,
+        input.id,
+      );
+    }
 
     /*
      * ⚠️ 这条返回语句**必须在 UPDATE 之后**（不能再写成早退）——
@@ -1645,11 +1690,11 @@ export const trades = {
      * 而后者是 `findDuplicate()` 唯一的确定性判重身份。早退会让那两行永不可达，
      * 于是"边界存疑"的行永久失去身份 ⇒ 去重失效（见方法头那段 P0 回归的说明）。
      *
-     * 计数语义：`applied` 回答的是"**这一轮有没有被拒掉**"，不是"字节有没有变" ——
-     * 写进去的值刚好与原来逐字段相同时也算生效（账本确实被写成了交易所口径）。
+     * P2-3：仅在至少一个字段发生实质变更（数值差 > 1e-9 或单号字符串变化）且未因边界保留本地时
+     * 返回 `applied: true`，彻底消除启动/对账重复计数与 38% 假 WARN。
      */
     if (keepLocalQuantity) return { applied: false, keptLocalQuantity: quantity };
-    return { applied: true, keptLocalQuantity: 0 };
+    return { applied: hasSubstantiveChange, keptLocalQuantity: 0 };
   },
 
   /**

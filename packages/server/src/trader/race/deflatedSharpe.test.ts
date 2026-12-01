@@ -64,3 +64,45 @@ test('★ trials < 1 视为非法输入 → null（不静默当 1）', () => {
   const r = Array.from({ length: 50 }, (_, i) => (i % 4 === 0 ? -0.01 : 0.012));
   assert.equal(deflatedSharpe({ returns: r, trials: 0 }), null);
 });
+
+test('★★★ Bailey & López de Prado (2014) 数学精确核验：禁止对已除 (N-1) 的 varSr 重复乘 √(N-1)', () => {
+  /*
+   * 构造 N=100、均值微正的对称序列（偏度=0，峰度=1，SR ≈ 0.15）：
+   *   varSr = (1 - 0 + 0) / 99 = 1/99
+   *   seSr  = 1 / √99 ≈ 0.1005
+   *   K = 1 时 SR0 = 0，真 z = SR / seSr ≈ 0.15 * √99 ≈ 1.4925 → 真 DSR = Φ(1.4925) ≈ 0.9322 < 0.95。
+   * 旧 BUG 重复乘 √99 导致 z ≈ 14.85 → 误报 DSR = 1.0000（虚高通过）。
+   */
+  const returns = Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? 0.0115 : -0.0085));
+  const res1 = deflatedSharpe({ returns, trials: 1 });
+  assert.ok(res1 !== null);
+  const expectedVarSr =
+    (1 - res1.skew * res1.sharpe + ((res1.kurtosis - 1) / 4) * res1.sharpe ** 2) / (returns.length - 1);
+  const expectedSeSr = Math.sqrt(expectedVarSr);
+  const expectedDsr1 = normalCdf(res1.sharpe / expectedSeSr);
+
+  assert.ok(
+    Math.abs(res1.dsr - expectedDsr1) < 1e-9,
+    `K=1 时 DSR 必须精确等于 Φ(SR / seSr)=${expectedDsr1}，实得 ${res1.dsr}`,
+  );
+  assert.ok(
+    res1.dsr > 0.90 && res1.dsr < 0.95,
+    `边缘信号 z≈1.49 在 K=1 时 DSR 应落于 (0.90, 0.95)，绝不可因重复乘 √(N-1) 饱和至 1.0（实得 ${res1.dsr}）`,
+  );
+
+  // K = 20 多重比较时，z = (SR - SR0) / seSr，且与显式传入跨试验方差的口径一致
+  const res20 = deflatedSharpe({ returns, trials: 20 });
+  assert.ok(res20 !== null);
+  const expectedDsr20 = normalCdf((res20.sharpe - res20.sharpeThreshold) / expectedSeSr);
+  assert.ok(
+    Math.abs(res20.dsr - expectedDsr20) < 1e-9,
+    `K=20 时 DSR 必须精确等于 Φ((SR - SR0) / seSr)=${expectedDsr20}，实得 ${res20.dsr}`,
+  );
+  assert.ok(res20.dsr < 0.5, `SR≈0.15 在 20 次试验中应显著低于 0.5（实得 ${res20.dsr}）`);
+
+  // 显式提供更大的跨试验方差 trialSharpeVariance → 门槛更高、DSR 更低
+  const widerVar = deflatedSharpe({ returns, trials: 20, trialSharpeVariance: expectedVarSr * 4 });
+  assert.ok(widerVar !== null);
+  assert.ok(Math.abs(widerVar.sharpeThreshold - res20.sharpeThreshold * 2) < 1e-9);
+  assert.ok(widerVar.dsr < res20.dsr);
+});

@@ -545,3 +545,36 @@ test('★ M22 追加高频查询复合索引：幂等可重复执行且消除热
     }
   }
 });
+
+test('★ M25 迁移幂等且为 positions 增加 booked_partial_entry_fee（默认 0）', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aq-mig25-'));
+  const file = path.join(dir, 'mig25.sqlite');
+  let db: Db | null = null;
+  try {
+    const raw = new DatabaseSync(file);
+    pushTo(raw, 24);
+    raw.close();
+
+    db = new Db(file);
+    db.migrate();
+    const cols = db
+      .all<{ name: string }>('PRAGMA table_info(positions)')
+      .map((c) => c.name);
+    assert.ok(cols.includes('booked_partial_entry_fee'), 'M25 必须添加 booked_partial_entry_fee 列');
+
+    const latestVersion = MIGRATIONS[MIGRATIONS.length - 1]!.version;
+    assert.equal(db.get<{ user_version: number }>('PRAGMA user_version')!.user_version, latestVersion);
+    assert.doesNotThrow(() => db!.migrate(), '重复 migrate() 对 M25 必须幂等');
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+});

@@ -1128,6 +1128,16 @@ const M24_DECISION_TTFT = /* sql */ `
 ALTER TABLE decision_records ADD COLUMN ai_ttft_ms INTEGER;
 `;
 
+/**
+ * Migration 25: 部分减仓已分摊的开仓手续费累计。
+ *
+ * 解决加仓+多次减仓后 `executeReduce` 与 `openEntryCostsForAccount` / `closeBooking`
+ * 对开仓手续费双计/按比例漂移导致的 `ledger_check gap`（如 -0.017427）。
+ */
+const M25_POSITION_BOOKED_ENTRY_FEE = /* sql */ `
+ALTER TABLE positions ADD COLUMN booked_partial_entry_fee REAL NOT NULL DEFAULT 0;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1165,4 +1175,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 22, name: 'hot-query-indexes', sql: M22_HOT_QUERY_INDEXES },
   { version: 23, name: 'order-cancel-source', sql: M23_ORDER_CANCEL_SOURCE },
   { version: 24, name: 'decision-ttft', sql: M24_DECISION_TTFT },
+  { version: 25, name: 'position-booked-entry-fee', sql: M25_POSITION_BOOKED_ENTRY_FEE },
 ];

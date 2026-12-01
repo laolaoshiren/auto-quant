@@ -323,8 +323,8 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
 
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
   assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
-  assert.match(bundle.systemPrompt, /5\.5%/);
-  assert.match(bundle.systemPrompt, /14\.0%/);
+  assert.match(bundle.systemPrompt, /3\.5%/);
+  assert.match(bundle.systemPrompt, /9\.0%/);
   assert.match(bundle.systemPrompt, /≥ 0\.85R/);
   assert.match(bundle.systemPrompt, /model_decision/);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
@@ -797,9 +797,165 @@ test('★ Prompt 同步渲染三段式阶梯锁利规则 + 深度防御 CPPI 动
   assert.match(bundle.systemPrompt, /\+2\.5R/);
   assert.match(bundle.systemPrompt, /动态 CPPI 降档/);
 
-  // Volatile User Prompt 同步展示深度防御降档横幅，并把同向总上限从 14.0% 同步缩容显示为 6.3%
+  // Volatile User Prompt 同步展示深度防御降档横幅，并把同向总上限从 9.0% 同步缩容显示为 4.0%
   assert.match(bundle.userPrompt, /动态回撤降档\[深度防御 · 45%\]/);
-  assert.match(bundle.userPrompt, /有效预算 2\.48%/);
-  assert.match(bundle.userPrompt, /多头 0\.00%\/6\.3%/);
+  assert.match(bundle.userPrompt, /有效预算 1\.57%/);
+  assert.match(bundle.userPrompt, /多头 0\.00%\/4\.0%/);
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
+});
+
+test('★ 跨轮前缀缓存提速：managed_notes 迁至 volatilePrompt 顶部，跨轮改写笔记时 stablePrompt 逐字节不变 + 渲染 BTC 4h Regime', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dossier = makeDossier('SOLUSDT', 150, false);
+  const sharedMemory = {
+    performance: {
+      windowHours: 168,
+      totalTrades: 6,
+      wins: 4,
+      losses: 2,
+      grossPnl: 14,
+      totalFees: 1.4,
+      totalFunding: 0,
+      netPnl: 12.6,
+      avgWin: 4.5,
+      avgLoss: 2.0,
+      realizedPayoffRatio: 2.25,
+      roundTripFeeRate: 0.001,
+      byCloseReason: [],
+      idleCycles: 0,
+    },
+    recentCloses: [],
+    throttle: { entriesThisHour: 0, maxEntriesPerHour: 10, minutesSinceLastExit: null, reentryCooldownMinutes: 0 },
+    recentRejections: [{ symbol: 'ADAUSDT', positionSizeUsd: 40, reason: '评分 69 < 75 拦截' }],
+    lessons: [{ symbol: 'SOLUSDT', closeReason: 'take_profit', netPnl: 5.5, lesson: '顺 4h 趋势回踩确认胜率更高' }],
+  };
+
+  const b1 = buildManagedPrompts({
+    traderName: 'cache-check',
+    cycleNumber: 101,
+    now: new Date('2026-12-01T08:00:00Z'),
+    config: cfg,
+    account: { equity: 100, availableBalance: 100, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [dossier],
+    radarLeaderboard: [dossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95000 · 1h +0.5% · 4h +1.8%',
+    macroRegimeSummary: '多头趋势(bull_trend · EMA20 94200 > EMA50 91800, +2.61%, 收盘 95000, ER=0.72, ATR4h=1.40%) · 顺多 1.0× / 逆空 0.5×',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+    memory: sharedMemory,
+    managedNotes: [
+      {
+        id: 1,
+        traderId: 21,
+        symbol: 'SOLUSDT',
+        note: '第一轮观察笔记',
+        triggerCondition: '15m 站稳 152.0 且量比 > 1.8x',
+        bias: 'long',
+        confidence: 76,
+        counterexamples: 0,
+        effectiveWeight: 1,
+        lastSeenInPoolAt: '2026-12-01T08:00:00Z',
+        expiresAt: '2026-12-08T08:00:00Z',
+        createdAt: '2026-12-01T08:00:00Z',
+        updatedAt: '2026-12-01T08:00:00Z',
+      },
+    ],
+  });
+
+  const b2 = buildManagedPrompts({
+    traderName: 'cache-check',
+    cycleNumber: 102,
+    now: new Date('2026-12-01T08:15:00Z'),
+    config: cfg,
+    account: { equity: 100, availableBalance: 100, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [dossier],
+    radarLeaderboard: [dossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95300 · 1h +0.6% · 4h +2.0%',
+    macroRegimeSummary: '多头趋势(bull_trend · EMA20 94400 > EMA50 91900, +2.72%, 收盘 95300, ER=0.75, ATR4h=1.38%) · 顺多 1.0× / 逆空 0.5×',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+    memory: sharedMemory,
+    managedNotes: [
+      {
+        id: 2,
+        traderId: 21,
+        symbol: 'ETHUSDT',
+        note: '第二轮彻底改写的笔记内容',
+        triggerCondition: '15m 突破 3450 且量比 > 2.0x',
+        bias: 'long',
+        confidence: 82,
+        counterexamples: 1,
+        effectiveWeight: 0.5,
+        lastSeenInPoolAt: '2026-12-01T08:15:00Z',
+        expiresAt: '2026-12-08T08:15:00Z',
+        createdAt: '2026-12-01T08:15:00Z',
+        updatedAt: '2026-12-01T08:15:00Z',
+      },
+    ],
+  });
+
+  assert.equal(b1.systemPrompt, b2.systemPrompt, '跨轮 systemPrompt 必须逐字节稳定');
+  assert.equal(b1.stablePrompt, b2.stablePrompt, '改写 managed_notes 后 stablePrompt 必须逐字节稳定，杜绝前缀缓存抖动');
+  assert.doesNotMatch(b1.stablePrompt, /跨轮观察笔记/, 'managed_notes 不得再出现在 stablePrompt');
+  assert.ok(b1.volatilePrompt.startsWith('# 跨轮观察笔记'), 'managed_notes 必须位于 volatilePrompt 顶部');
+  assert.match(b1.volatilePrompt, /- BTC 4h 宏观 Regime：多头趋势\(bull_trend/);
+});
+
+test('★ P2-2 压缩保护：高压触发 Lv4/Lv5 压缩时仍必须完整保留 held / pending / forcedSymbols 与至少 2 个核心主流币', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const heldAlts = Array.from({ length: 8 }, (_, i) => makeDossier(`HELD${i}USDT`, 10 + i, true));
+  const pendingAlt: ManagedSymbolDossier = { ...makeDossier('PENDUSDT', 5.2, false), isPending: true };
+  const forcedAlt: ManagedSymbolDossier = { ...makeDossier('WAKEUSDT', 1.8, false), isForced: true };
+  const coreBtc: ManagedSymbolDossier = { ...makeDossier('BTCUSDT', 95000, false), isCoreMajor: true };
+  const coreEth: ManagedSymbolDossier = { ...makeDossier('ETHUSDT', 3400, false), isCoreMajor: true };
+  const extraAlts = [
+    makeDossier('ALT1USDT', 2.1, false),
+    makeDossier('ALT2USDT', 3.2, false),
+    makeDossier('ALT3USDT', 4.3, false),
+    makeDossier('ALT4USDT', 5.4, false),
+  ];
+
+  // 把 extraAlts 刻意放在前面，验证即使触发 Lv4/Lv5 (maxNonHeld <= 4/2)，受保护标的也绝不会被 slice 裁掉
+  const dossiers = [...heldAlts, ...extraAlts, pendingAlt, forcedAlt, coreBtc, coreEth];
+
+  const bundle = buildManagedPrompts({
+    traderName: 'p2-2-compaction',
+    cycleNumber: 610,
+    now: new Date('2026-12-01T10:00:00Z'),
+    config: cfg,
+    account: { equity: 5000, availableBalance: 1500, unrealizedPnl: 120, marginUsed: 3500, positionCount: 8 },
+    positions: [],
+    pendingEntries: [
+      {
+        symbol: 'PENDUSDT',
+        side: 'long',
+        limitPrice: 5.15,
+        quantity: 20,
+        stopLoss: 4.95,
+        takeProfit: 5.65,
+        waitingMinutes: 12,
+        waitMinutes: 60,
+        reasoning: 'pullback',
+      },
+    ],
+    forcedSymbols: ['WAKEUSDT'],
+    dossiers,
+    radarLeaderboard: dossiers.map((d) => d.radar),
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+  });
+
+  assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT, `压缩后必须 ≤ 30,000，实际 ${bundle.userPrompt.length}`);
+  assert.ok(bundle.stats.compactionLevel >= 4, `16 标的应触发高压压缩 Lv4+，实际 Lv${bundle.stats.compactionLevel}`);
+  for (let i = 0; i < 8; i += 1) {
+    assert.match(bundle.volatilePrompt, new RegExp(`## HELD${i}USDT`), `持仓 HELD${i}USDT 不得被裁掉`);
+  }
+  assert.match(bundle.volatilePrompt, /## PENDUSDT —/, '待成交挂单 PENDUSDT 不得被裁掉');
+  assert.match(bundle.volatilePrompt, /## WAKEUSDT —/, '异动唤醒 WAKEUSDT 不得被裁掉');
+  assert.match(bundle.volatilePrompt, /## BTCUSDT —/, '核心主流保底 BTCUSDT 不得被裁掉');
+  assert.match(bundle.volatilePrompt, /## ETHUSDT —/, '核心主流保底 ETHUSDT 不得被裁掉');
 });

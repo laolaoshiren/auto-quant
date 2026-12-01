@@ -68,7 +68,7 @@ export interface PlaceOrderRequest {
    * `stopPrice` survives only in order *responses*.
    */
   triggerPrice?: number;
-  timeInForce?: 'GTC' | 'IOC' | 'FOK';
+  timeInForce?: 'GTC' | 'IOC' | 'FOK' | 'GTX';
   reduceOnly?: boolean;
   /**
    * `closePosition` makes the order close whatever the position size is at
@@ -101,6 +101,10 @@ export interface PlacedOrder {
   status: string;
   avgPrice: number;
   executedQty: number;
+  /** 交易所实际取整并确认的条件单触发价（条件单适用）。 */
+  triggerPrice?: number;
+  /** 交易所实际取整并确认的限价委托价（限价单适用）。 */
+  price?: number;
   /** True once the order can no longer change state. */
   terminal: boolean;
   raw: BinanceOrderResponse | BinanceAlgoOrderResponse;
@@ -164,7 +168,8 @@ interface SimulatedRestingOrder {
   side: 'BUY' | 'SELL';
   quantity: number;
   limitPrice: number;
-  timeInForce: 'GTC' | 'IOC' | 'FOK';
+  timeInForce: 'GTC' | 'IOC' | 'FOK' | 'GTX';
+  reduceOnly: boolean;
   status: 'NEW' | 'FILLED' | 'CANCELED';
   filledQty: number;
   avgPrice: number;
@@ -817,7 +822,11 @@ export class BinanceBroker {
       qty: response.origQty,
       avgPrice: response.avgPrice,
     });
-    return normalizeStandard(response);
+    const normalized = normalizeStandard(response);
+    if (normalized.price === undefined && typeof request.price === 'number' && request.price > 0) {
+      normalized.price = request.price;
+    }
+    return normalized;
   }
 
   /**
@@ -860,7 +869,15 @@ export class BinanceBroker {
       `algo ${request.type} ${request.side} ${request.symbol} trigger=${response.triggerPrice} → ${response.algoStatus}`,
       { algoId: response.algoId, closePosition: response.closePosition },
     );
-    return normalizeAlgo(response);
+    const normalized = normalizeAlgo(response);
+    if (
+      normalized.triggerPrice === undefined &&
+      typeof request.triggerPrice === 'number' &&
+      request.triggerPrice > 0
+    ) {
+      normalized.triggerPrice = request.triggerPrice;
+    }
+    return normalized;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1258,15 +1275,26 @@ export class BinanceBroker {
     return normalizeStandard(response);
   }
 
-  /** 模拟盘的 LIMIT 单：价格已经穿过就成交，否则挂进本地模拟账。 */
+  /** 模拟盘的 LIMIT 单：价格已经穿过就成交，否则挂进本地模拟账；GTX 穿过即拒单 (-5022)。 */
   private async simulateLimit(request: PlaceOrderRequest & { symbol: string }): Promise<PlacedOrder> {
     this.pruneSimulatedOrders();
     const at = Date.now();
     const quantity = request.quantity ?? 0;
     const limitPrice = request.price ?? 0;
     const markPrice = (await this.getMarkPrice(request.symbol)) || 0;
+    const tif = request.timeInForce ?? 'GTC';
     const touched =
       markPrice > 0 && (request.side === 'BUY' ? limitPrice >= markPrice : limitPrice <= markPrice);
+
+    if (tif === 'GTX' && touched) {
+      throw new BinanceApiError(
+        -5022,
+        `Post Only order will be rejected because it would immediately match (limit=${limitPrice}, mark=${markPrice})`,
+        400,
+        null,
+        '/fapi/v1/order',
+      );
+    }
 
     const order: SimulatedRestingOrder = {
       /*
@@ -1280,7 +1308,8 @@ export class BinanceBroker {
       side: request.side,
       quantity,
       limitPrice,
-      timeInForce: request.timeInForce ?? 'GTC',
+      timeInForce: tif,
+      reduceOnly: request.reduceOnly ?? false,
       status: touched ? 'FILLED' : 'NEW',
       filledQty: touched ? quantity : 0,
       /* 成交价用**委托价**：不假设限价单会以更优的价格成交（保守口径）。 */
@@ -1290,7 +1319,7 @@ export class BinanceBroker {
     this.simulatedRestingOrders.set(order.orderId, order);
 
     log.info(
-      `[dry-run] LIMIT ${request.side} ${request.symbol} qty=${quantity} limit=${limitPrice} ` +
+      `[dry-run] LIMIT ${request.side} ${request.symbol} qty=${quantity} limit=${limitPrice} tif=${tif} ` +
         `mark=${markPrice} → ${touched ? `FILLED @ ${limitPrice}` : 'NEW（挂单等待）'}`,
     );
     return normalizeStandard(this.simulatedResponse(order));
@@ -1331,7 +1360,7 @@ export class BinanceBroker {
       avgPrice: String(order.avgPrice),
       origQty: String(order.quantity),
       price: String(order.limitPrice),
-      reduceOnly: false,
+      reduceOnly: order.reduceOnly,
       side: order.side,
       positionSide: 'BOTH',
       status: order.status,
@@ -1444,6 +1473,8 @@ export function normalizeStandard(response: BinanceOrderResponse): PlacedOrder {
    * 与 `autoTrader` 里 `fullyExecuted` 的判据保持同一个口径。
    */
   const fullyExecuted = executed > 0 && original > 0 && executed >= original * (1 - 1e-9);
+  const priceNum = Number(response.price);
+  const stopPriceNum = Number(response.stopPrice);
   return {
     kind: 'order',
     id: String(response.orderId),
@@ -1454,12 +1485,16 @@ export function normalizeStandard(response: BinanceOrderResponse): PlacedOrder {
     status: response.status,
     avgPrice: Number(response.avgPrice) || 0,
     executedQty: executed,
+    ...(Number.isFinite(priceNum) && priceNum > 0 ? { price: priceNum } : {}),
+    ...(Number.isFinite(stopPriceNum) && stopPriceNum > 0 ? { triggerPrice: stopPriceNum } : {}),
     terminal: TERMINAL_ORDER_STATUSES.has(response.status) || fullyExecuted,
     raw: response,
   };
 }
 
 export function normalizeAlgo(response: BinanceAlgoOrderResponse): PlacedOrder {
+  const triggerNum = Number(response.triggerPrice);
+  const priceNum = Number(response.price);
   return {
     kind: 'algo',
     id: String(response.algoId),
@@ -1471,6 +1506,8 @@ export function normalizeAlgo(response: BinanceAlgoOrderResponse): PlacedOrder {
     // An untriggered algo order has no fill; `actualPrice` appears once it fires.
     avgPrice: Number(response.actualPrice ?? 0) || 0,
     executedQty: Number(response.actualQty ?? 0) || 0,
+    ...(Number.isFinite(triggerNum) && triggerNum > 0 ? { triggerPrice: triggerNum } : {}),
+    ...(Number.isFinite(priceNum) && priceNum > 0 ? { price: priceNum } : {}),
     terminal: TERMINAL_ALGO_STATUSES.has(response.algoStatus),
     raw: response,
   };

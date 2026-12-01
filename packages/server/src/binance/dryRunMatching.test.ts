@@ -368,3 +368,43 @@ test('★ M1.4 模拟盘市价单施加可配置不利方向滑点（默认 0.03
     else process.env.AQ_PAPER_SLIPPAGE_RATE = prev;
   }
 });
+
+test('★★★ Switch B & P1-1：模拟盘支持 GTX Post-Only 拒绝（-5022）与 PlacedOrder 取整 price/triggerPrice 回传', async () => {
+  const { broker } = dryRunSetup(100_000);
+
+  // 触价时 GTX Post-Only 立即吃单，必须抛 -5022
+  await assert.rejects(
+    () =>
+      broker.placeOrder({
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        type: 'LIMIT',
+        quantity: 0.01,
+        price: 100_100,
+        timeInForce: 'GTX',
+      }),
+    /-5022|Post Only/i,
+  );
+
+  // 非触价被动单正常挂出，并回传取整后 price
+  const resting = await broker.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    quantity: 0.01,
+    price: 99_500.09,
+    timeInForce: 'GTX',
+  });
+  assert.equal(resting.status, 'NEW');
+  assert.equal(resting.price, 99_500);
+
+  // 止损条件单同样回传权威取整后 triggerPrice
+  const algo = await broker.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'SELL',
+    type: 'STOP_MARKET',
+    triggerPrice: 98_000.06,
+    closePosition: true,
+  });
+  assert.equal(algo.triggerPrice, 98_000.1);
+});

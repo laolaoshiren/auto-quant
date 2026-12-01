@@ -544,3 +544,48 @@ test('★★★ 安全 P1 #4：权重软限速休眠期间不占并发槽，高�
   assert.deepEqual(tradeRes, { orderId: '999' });
   assert.equal(rest.inFlightCount, 0, '全部请求结束后并发槽位必须归零');
 });
+
+test('★★★ P2-4：syncTime 单飞锁去重并发校时、30 分钟自动重校、且签名时间戳留 200ms 安全裕量', async () => {
+  const rest = makeSignedRest(2400, 10);
+  const nowBefore = Date.now();
+  const serverTime = nowBefore + 1_500;
+
+  // 并发调用 5 次 syncTime：只会发出 1 次 /fapi/v1/time 请求
+  const p1 = rest.syncTime();
+  const p2 = rest.syncTime();
+  const p3 = rest.syncTime();
+  await settle();
+
+  const timeCalls = urls.filter((u) => u.includes('/fapi/v1/time'));
+  assert.equal(timeCalls.length, 1, '并发 syncTime 必须通过单飞 Promise 锁去重为 1 次 HTTP 请求');
+  assert.equal(pending.length, 1);
+  pending.shift()?.resolve(jsonResponse({ serverTime }));
+  await Promise.all([p1, p2, p3]);
+
+  // 签名时间戳带 -200ms 安全裕量（<= Date.now() + offset - 200）
+  weightHeader = null;
+  const orderReq = rest.signedRequest('GET', '/fapi/v1/account');
+  await settle();
+  const accountUrl = new URL(urls.find((u) => u.includes('/fapi/v1/account'))!);
+  const sentTs = Number(accountUrl.searchParams.get('timestamp'));
+  const offset = (rest as unknown as { timeOffset: number }).timeOffset;
+  const maxExpectedTs = Date.now() + offset - 150;
+  assert.ok(sentTs <= maxExpectedTs, `签名时间戳 ${sentTs} 必须含 -200ms 安全裕量（上限参考 ${maxExpectedTs}）`);
+  pending.shift()?.resolve(jsonResponse({ ok: true }));
+  await orderReq;
+
+  // 模拟距上次校时已超 30 分钟：下一次签名请求自动触发单次重校后再发业务请求
+  (rest as unknown as { lastTimeSyncAt: number }).lastTimeSyncAt = Date.now() - 31 * 60_000;
+  const urlsBeforeResync = urls.length;
+  const resyncReq = rest.signedRequest('GET', '/fapi/v1/balance');
+  await settle();
+  assert.ok(
+    urls.slice(urlsBeforeResync).some((u) => u.includes('/fapi/v1/time')),
+    '超过 30 分钟周期后签名请求必须自动触发重校 /fapi/v1/time',
+  );
+  pending.shift()?.resolve(jsonResponse({ serverTime: Date.now() + 1_500 }));
+  await settle();
+  assert.ok(urls.some((u) => u.includes('/fapi/v1/balance')));
+  pending.shift()?.resolve(jsonResponse([]));
+  await resyncReq;
+});

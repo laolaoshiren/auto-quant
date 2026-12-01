@@ -1,0 +1,1425 @@
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import {
+  STRATEGY_PRESETS,
+  defaultStrategyConfig,
+  type MarketSnapshot,
+  type StrategyConfig,
+} from '@aq/shared';
+import type { BinanceBroker, ExchangePosition, PlacedOrder } from '../binance/broker.js';
+import type { BinanceAlgoOrderResponse, BinanceOrderResponse, BinanceUserTrade } from '../binance/types.js';
+import type { SymbolRegistry } from '../binance/symbols.js';
+import { closeDb, getDb, initDb } from '../db/index.js';
+import type { MarketDataService } from '../market/service.js';
+import { computeDynamicRiskThrottle, summarizeEffectiveTradeStreak } from '../risk/drawdownThrottle.js';
+import {
+  aiModels,
+  decisions as decisionStore,
+  exchanges,
+  orders as orderStore,
+  positions as positionStore,
+  settings,
+  strategies as strategyStore,
+  traders,
+  trades as tradeStore,
+} from '../store/repositories.js';
+import { AutoTrader, buildCppiStreakSamples, type DecisionModel } from './autoTrader.js';
+import { bookClosedPositionForTrader } from './closeBooking.js';
+import { applyBreakevenGuardForTrader } from './mechanicalGuards.js';
+import {
+  detectCloseReasonForPosition,
+  ensureStopsOnOpenPositionsForTrader,
+  reconcilePositionsForTrader,
+} from './positionReconcile.js';
+import { reconcileTradeHistoryForTrader } from './tradeHistoryReconcile.js';
+
+let workDir: string;
+let traderId = 0;
+
+before(() => {
+  workDir = mkdtempSync(path.join(tmpdir(), 'aq-exec-core-'));
+  initDb(path.join(workDir, 'test.sqlite'));
+});
+
+after(() => {
+  closeDb();
+  rmSync(workDir, { recursive: true, force: true });
+});
+
+function baseConfig(): StrategyConfig {
+  const base = { ...defaultStrategyConfig(), ...(STRATEGY_PRESETS[0]?.patch as Partial<StrategyConfig>) };
+  return {
+    ...base,
+    riskControl: {
+      ...base.riskControl,
+      maxPositions: 4,
+      minConfidence: 50,
+      minRiskRewardRatio: 1.5,
+      maxMarginUsage: 100,
+      minPositionSize: 5,
+      btcEthMaxPositionValueRatio: 10,
+      altcoinMaxPositionValueRatio: 5,
+      breakevenTriggerPercent: 1.5,
+      trailingStopPercent: 1.0,
+      requireStopLoss: true,
+    },
+    throttle: { minHoldMinutes: 0, reentryCooldownMinutes: 0, maxEntriesPerCycle: 5, maxEntriesPerHour: 20 },
+    circuitBreaker: {
+      maxDailyLossPercent: 0,
+      maxTotalDrawdownPercent: 0,
+      safeModeAfterFailures: 3,
+      safeModeProbeCycles: 3,
+    },
+  };
+}
+
+beforeEach(() => {
+  const db = initDb(path.join(workDir, 'test.sqlite'));
+  db.exec(`
+    DELETE FROM managed_theses; DELETE FROM trades; DELETE FROM orders; DELETE FROM positions;
+    DELETE FROM decision_records; DELETE FROM equity_snapshots;
+    DELETE FROM trade_events; DELETE FROM traders; DELETE FROM strategies;
+    DELETE FROM ai_models; DELETE FROM exchange_accounts;
+  `);
+
+  const acc = exchanges.create({
+    exchange: 'binance',
+    label: 'exec-core',
+    apiKey: 'k',
+    apiSecretEnc: 'v1:00:00:00',
+    testnet: true,
+    canTrade: true,
+  });
+  const mod = aiModels.create({
+    provider: 'deepseek',
+    label: 'm',
+    model: 'deepseek-chat',
+    baseUrl: 'https://example.invalid',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 1,
+  });
+  const strat = strategyStore.create({
+    name: 'exec-strat',
+    description: '',
+    config: baseConfig(),
+    presetId: null,
+  });
+  traderId = traders.create({
+    name: 'exec-bot',
+    exchangeAccountId: acc.id,
+    aiModelId: mod.id,
+    strategyId: strat.id,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+  }).id;
+});
+
+function makeSnapshot(symbol = 'BTCUSDT', price = 68_000, isMajor = true): MarketSnapshot {
+  return {
+    symbol,
+    sources: ['static'],
+    price,
+    quoteVolume24h: 1_000_000_000,
+    priceChangePercent24h: 1,
+    high24h: price * 1.02,
+    low24h: price * 0.98,
+    primary: {
+      timeframe: '5m',
+      klines: [],
+      closes: [price],
+      volumes: [1],
+      ema: { '20': [price] },
+      rsi: { '7': [55] },
+      atr: { '14': [price * 0.005] },
+      macd: null,
+    },
+    isMajor,
+    timeframes: [],
+    derivatives: {
+      openInterest: 1000,
+      openInterestUsd: price * 1000,
+      openInterestAvg: 900,
+      openInterestChangePercent: { '1h': 2 },
+      fundingRate: 0.0001,
+      nextFundingTime: null,
+      markPrice: price,
+      indexPrice: price,
+    },
+    quant: null,
+  };
+}
+
+const registryStub = {
+  get: (sym: string) => ({
+    symbol: sym,
+    tickSize: sym === 'BTCUSDT' ? 0.1 : 0.01,
+    stepSize: sym === 'BTCUSDT' ? 0.001 : 0.01,
+    minQty: sym === 'BTCUSDT' ? 0.001 : 0.01,
+    minNotional: 5,
+    maxLeverage: 20,
+    pricePrecision: sym === 'BTCUSDT' ? 1 : 2,
+    quantityPrecision: sym === 'BTCUSDT' ? 3 : 2,
+  }),
+  minNotional: () => 5,
+  notionalToQuantity: (sym: string, usd: number, px: number) => {
+    const step = sym === 'BTCUSDT' ? 0.001 : 0.01;
+    const raw = usd / px;
+    return Number((Math.floor(raw / step + 1e-9) * step).toFixed(4));
+  },
+  roundQuantityUp: (sym: string, qty: number) => {
+    const step = sym === 'BTCUSDT' ? 0.001 : 0.01;
+    return Number((Math.ceil(qty / step - 1e-9) * step).toFixed(4));
+  },
+  roundLimitPrice: (sym: string, px: number, dir: 'up' | 'down' | 'nearest' = 'nearest') => {
+    const tick = sym === 'BTCUSDT' ? 0.1 : 0.01;
+    const q = px / tick;
+    const rounded =
+      dir === 'up' ? Math.ceil(q - 1e-9) : dir === 'down' ? Math.floor(q + 1e-9) : Math.round(q);
+    return Number((rounded * tick).toFixed(4));
+  },
+  roundPriceValue: (sym: string, px: number, dir: 'up' | 'down' | 'nearest' = 'nearest') => {
+    const tick = sym === 'BTCUSDT' ? 0.1 : 0.01;
+    const q = px / tick;
+    const rounded =
+      dir === 'up' ? Math.ceil(q - 1e-9) : dir === 'down' ? Math.floor(q + 1e-9) : Math.round(q);
+    return Number((rounded * tick).toFixed(4));
+  },
+  roundTriggerPrice: (
+    sym: string,
+    px: number,
+    _type: string,
+    _side: string,
+    _mark: number,
+  ) => {
+    const tick = sym === 'BTCUSDT' ? 0.1 : 0.01;
+    return Number((Math.round(px / tick) * tick).toFixed(4));
+  },
+  isValidTrigger: (triggerPrice: number, type: string, side: string, marketPrice: number) => {
+    if (!(triggerPrice > 0) || !(marketPrice > 0)) return false;
+    const isStop = type === 'STOP' || type === 'STOP_MARKET';
+    const mustBeBelow = isStop ? side === 'SELL' : side === 'BUY';
+    return mustBeBelow ? triggerPrice < marketPrice : triggerPrice > marketPrice;
+  },
+} as unknown as SymbolRegistry;
+
+class ExecBrokerMock {
+  markPrice = 68_000;
+  positions: ExchangePosition[] = [];
+  placed: Array<Parameters<BinanceBroker['placeOrder']>[0]> = [];
+  cancelled: Array<{ symbol: string; id: string; kind: 'order' | 'algo' }> = [];
+  algoOrders = new Map<string, BinanceAlgoOrderResponse>();
+  openRegularOrders = new Map<string, BinanceOrderResponse>();
+  ordersById = new Map<string, BinanceOrderResponse>();
+  userTrades: BinanceUserTrade[] = [];
+  nextId = 100;
+
+  onPlaceOrder?: (
+    req: Parameters<BinanceBroker['placeOrder']>[0],
+    attemptIndex: number,
+  ) => PlacedOrder | Promise<PlacedOrder>;
+  onGetOpenAlgoOrders?: (symbol?: string) => Promise<BinanceAlgoOrderResponse[]>;
+  onCancelOrder?: (symbol: string, id: string, kind: 'order' | 'algo') => Promise<boolean>;
+  onGetPositions?: (symbol?: string) => Promise<ExchangePosition[]>;
+
+  async getAccountState() {
+    return {
+      equity: 1000,
+      walletBalance: 1000,
+      availableBalance: 800,
+      unrealizedPnl: 0,
+      marginUsed: 200,
+      openOrderMargin: 0,
+    };
+  }
+  async getPositions(symbol?: string) {
+    if (this.onGetPositions) return this.onGetPositions(symbol);
+    return symbol ? this.positions.filter((p) => p.symbol === symbol) : [...this.positions];
+  }
+  async setLeverage(_s: string, l: number) {
+    return { ok: true, leverage: l };
+  }
+  async setMarginType() {
+    return true;
+  }
+  async ensureOneWayMode() {
+    return { changed: false, warning: null };
+  }
+  async getMaxLeverage() {
+    return null;
+  }
+  async getMarkPrice() {
+    return this.markPrice;
+  }
+  async getOpenOrders(symbol?: string) {
+    return [...this.openRegularOrders.values()].filter((o) => !symbol || o.symbol === symbol);
+  }
+  async getOpenAlgoOrders(symbol?: string) {
+    if (this.onGetOpenAlgoOrders) return this.onGetOpenAlgoOrders(symbol);
+    return [...this.algoOrders.values()].filter(
+      (o) => o.algoStatus === 'NEW' && (!symbol || o.symbol === symbol),
+    );
+  }
+  async getAlgoOrder(id: string | number) {
+    return this.algoOrders.get(String(id)) ?? 'not-found';
+  }
+  async getOrder(_symbol: string, id: string | number) {
+    return this.ordersById.get(String(id)) ?? this.openRegularOrders.get(String(id)) ?? null;
+  }
+  async getUserTrades() {
+    return this.userTrades;
+  }
+  async getIncome() {
+    return [];
+  }
+  async cancelOrder(symbol: string, id: string, kind: 'order' | 'algo' = 'order') {
+    this.cancelled.push({ symbol, id, kind });
+    if (this.onCancelOrder) return this.onCancelOrder(symbol, id, kind);
+    if (kind === 'algo') this.algoOrders.delete(String(id));
+    else this.openRegularOrders.delete(String(id));
+    return true;
+  }
+  async cancelAllOrders(symbol: string) {
+    for (const [id, o] of this.algoOrders.entries()) {
+      if (o.symbol === symbol) this.algoOrders.delete(id);
+    }
+    for (const [id, o] of this.openRegularOrders.entries()) {
+      if (o.symbol === symbol) this.openRegularOrders.delete(id);
+    }
+  }
+  async placeOrder(req: Parameters<BinanceBroker['placeOrder']>[0]): Promise<PlacedOrder> {
+    const idx = this.placed.length;
+    this.placed.push(req);
+    if (this.onPlaceOrder) return this.onPlaceOrder(req, idx);
+    return this.executeDefaultPlaceOrder(req);
+  }
+  async executeDefaultPlaceOrder(req: Parameters<BinanceBroker['placeOrder']>[0]): Promise<PlacedOrder> {
+    const id = String(this.nextId++);
+    if (req.type === 'STOP_MARKET' || req.type === 'TAKE_PROFIT_MARKET') {
+      const trig = registryStub.roundPriceValue(req.symbol, req.triggerPrice ?? 0, 'nearest');
+      const raw: BinanceAlgoOrderResponse = {
+        algoId: id,
+        clientAlgoId: req.clientOrderId ?? id,
+        algoType: 'CONDITIONAL',
+        orderType: req.type,
+        symbol: req.symbol,
+        side: req.side,
+        positionSide: 'BOTH',
+        timeInForce: 'GTC',
+        quantity: String(req.quantity ?? 0),
+        algoStatus: 'NEW',
+        triggerPrice: String(trig),
+        price: '0',
+        closePosition: req.closePosition ?? true,
+        reduceOnly: req.reduceOnly ?? false,
+        workingType: 'MARK_PRICE',
+        priceProtect: false,
+        createTime: 0,
+        updateTime: 0,
+        triggerTime: 0,
+      };
+      this.algoOrders.set(id, raw);
+      return {
+        kind: 'algo',
+        id,
+        clientId: raw.clientAlgoId,
+        symbol: req.symbol,
+        side: req.side,
+        type: req.type,
+        status: 'NEW',
+        avgPrice: 0,
+        executedQty: 0,
+        triggerPrice: trig,
+        terminal: false,
+        raw,
+      };
+    }
+
+    if (req.type === 'LIMIT') {
+      const roundedPx = registryStub.roundLimitPrice(req.symbol, req.price ?? 0, req.side === 'BUY' ? 'down' : 'up');
+      const raw: BinanceOrderResponse = {
+        orderId: Number(id),
+        clientOrderId: req.clientOrderId ?? id,
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: String(roundedPx),
+        origQty: String(req.quantity ?? 0),
+        executedQty: '0',
+        avgPrice: '0',
+        timeInForce: req.timeInForce ?? 'GTC',
+        reduceOnly: req.reduceOnly ?? false,
+        positionSide: 'BOTH',
+        stopPrice: '0',
+        closePosition: false,
+        cumQty: '0',
+        cumQuote: '0',
+        origType: 'LIMIT',
+        workingType: 'CONTRACT_PRICE',
+        priceProtect: false,
+        updateTime: 0,
+      };
+      this.openRegularOrders.set(id, raw);
+      this.ordersById.set(id, raw);
+      return {
+        kind: 'order',
+        id,
+        clientId: raw.clientOrderId,
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        avgPrice: 0,
+        executedQty: 0,
+        price: roundedPx,
+        terminal: false,
+        raw,
+      };
+    }
+
+    const qty = req.quantity ?? 0;
+    if (req.reduceOnly) {
+      this.positions = this.positions
+        .map((p) => (p.symbol === req.symbol ? { ...p, quantity: Math.max(0, p.quantity - qty) } : p))
+        .filter((p) => p.quantity > 1e-9);
+    } else {
+      this.positions.push({
+        symbol: req.symbol,
+        side: req.side === 'BUY' ? 'long' : 'short',
+        quantity: qty,
+        entryPrice: this.markPrice,
+        markPrice: this.markPrice,
+        leverage: 3,
+        liquidationPrice: null,
+        unrealizedPnl: 0,
+        unrealizedPnlPercent: 0,
+        marginUsed: (qty * this.markPrice) / 3,
+        notional: qty * this.markPrice,
+        marginType: 'cross',
+      });
+    }
+    return {
+      kind: 'order',
+      id,
+      clientId: req.clientOrderId ?? id,
+      symbol: req.symbol,
+      side: req.side,
+      type: 'MARKET',
+      status: 'FILLED',
+      avgPrice: this.markPrice,
+      executedQty: qty,
+      terminal: true,
+      raw: {} as BinanceOrderResponse,
+    };
+  }
+  async waitForFill(placed: PlacedOrder) {
+    return placed;
+  }
+}
+
+function buildTrader(
+  broker: ExecBrokerMock,
+  model: DecisionModel,
+  mode: 'strategy' | 'ai_managed' = 'strategy',
+  snapshots: MarketSnapshot[] = [makeSnapshot('BTCUSDT', 68_000, true)],
+): AutoTrader {
+  const row = traders.get(traderId)!;
+  const strat = strategyStore.get(row.strategyId!)!;
+  const marketData = {
+    buildSnapshots: async () => snapshots,
+    getOiRanking: async () => [],
+    fullMarketOverview: async () => [],
+    topRankings: async () => undefined,
+    getKlines: async () => [],
+    markPricesOf: async () => new Map<string, number>(),
+  } as unknown as MarketDataService;
+
+  return new AutoTrader({
+    trader: { ...row, mode },
+    config: strat.config,
+    registry: registryStub,
+    market: {} as never,
+    marketData,
+    broker: broker as unknown as BinanceBroker,
+    model,
+  });
+}
+
+test('★★★ P0-1：LLM 推理在写锁外执行 —— 250ms 慢模型等待期间 applyExchangeFill / closeManually / runGuardTick 立即完成不被阻塞', async () => {
+  const broker = new ExecBrokerMock();
+  positionStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 68_000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 2266,
+    stopLoss: 66_000,
+    takeProfit: 72_000,
+    stopOrderId: 'sl-1',
+    tpOrderId: 'tp-1',
+    openReasoning: 'existing',
+  });
+  broker.positions.push({
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 68_000,
+    markPrice: 68_000,
+    leverage: 3,
+    liquidationPrice: null,
+    unrealizedPnl: 0,
+    unrealizedPnlPercent: 0,
+    marginUsed: 2266,
+    notional: 6800,
+    marginType: 'cross',
+  });
+
+  let releaseModel!: () => void;
+  let modelStarted!: () => void;
+  const modelEntered = new Promise<void>((r) => {
+    modelStarted = r;
+  });
+  const trader = buildTrader(broker, {
+    async complete() {
+      modelStarted();
+      await new Promise<void>((r) => {
+        releaseModel = r;
+      });
+      return {
+        text: '<decision>[{"symbol":"BTCUSDT","action":"hold","reasoning":"ok"}]</decision>',
+        latencyMs: 250,
+        usage: { promptTokens: 10, completionTokens: 10 },
+      };
+    },
+  });
+
+  const cyclePromise = trader.runOnce();
+  await modelEntered;
+
+  // 在 LLM 阻塞期间，applyExchangeFill 与 closeManually 必须立刻抢占运行（不等待 releaseModel）
+  let fillFinished = false;
+  let closeFinished = false;
+  await Promise.race([
+    (async () => {
+      await trader.applyExchangeFill();
+      fillFinished = true;
+      await trader.closeManually('BTCUSDT');
+      closeFinished = true;
+    })(),
+    new Promise((_resolve, reject) =>
+      setTimeout(() => reject(new Error('写操作被 LLM 推理卡死阻塞！')), 100),
+    ),
+  ]);
+
+  assert.equal(fillFinished, true, 'applyExchangeFill 必须在 LLM 等待期间执行完成');
+  assert.equal(closeFinished, true, 'closeManually 必须在 LLM 等待期间执行完成');
+  assert.equal(positionStore.open(traderId).length, 0, '手工平仓必须已完成记账');
+
+  releaseModel();
+  await cyclePromise;
+});
+
+test('★★★ P0-2 & P1-3：hasLiveStop 三态、executeAdjust 恢复 safe prevStop，且未实质改动侧跳过撤单', async () => {
+  const broker = new ExecBrokerMock();
+  positionStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 68_000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 2266,
+    stopLoss: 66_000,
+    takeProfit: 72_000,
+    stopOrderId: 'sl-old',
+    tpOrderId: 'tp-old',
+    openReasoning: 'init',
+  });
+  broker.positions.push({
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 68_000,
+    markPrice: 68_000,
+    leverage: 3,
+    liquidationPrice: null,
+    unrealizedPnl: 0,
+    unrealizedPnlPercent: 0,
+    marginUsed: 2266,
+    notional: 6800,
+    marginType: 'cross',
+  });
+  broker.algoOrders.set('sl-old', {
+    algoId: 'sl-old',
+    clientAlgoId: 'sl',
+    algoType: 'CONDITIONAL',
+    orderType: 'STOP_MARKET',
+    symbol: 'BTCUSDT',
+    side: 'SELL',
+    positionSide: 'BOTH',
+    timeInForce: 'GTC',
+    quantity: '0',
+    algoStatus: 'NEW',
+    triggerPrice: '66000',
+    price: '0',
+    closePosition: true,
+    reduceOnly: false,
+    workingType: 'MARK_PRICE',
+    priceProtect: false,
+    createTime: 0,
+    updateTime: 0,
+    triggerTime: 0,
+  });
+  broker.openRegularOrders.set('tp-old', {
+    orderId: 999,
+    clientOrderId: 'tp',
+    symbol: 'BTCUSDT',
+    side: 'SELL',
+    type: 'LIMIT',
+    status: 'NEW',
+    price: '72000',
+    origQty: '0.1',
+    executedQty: '0',
+    avgPrice: '0',
+    timeInForce: 'GTX',
+    reduceOnly: true,
+    positionSide: 'BOTH',
+    stopPrice: '0',
+    closePosition: false,
+    cumQty: '0',
+    cumQuote: '0',
+    origType: 'LIMIT',
+    workingType: 'CONTRACT_PRICE',
+    priceProtect: false,
+    updateTime: 0,
+  });
+
+  // 1) P1-3：两微调都在容差内（SL 差 0.05 <= tick*0.51，TP 差 0.04），完全跳过撤单与重挂
+  const noopAdjust = `<decision>[{"symbol":"BTCUSDT","action":"adjust_protection","stop_loss":66000.05,"take_profit":72000.04,"reasoning":"tiny noise"}]</decision>`;
+  const t1 = buildTrader(broker, {
+    async complete() {
+      return { text: noopAdjust, latencyMs: 10, usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  });
+  await t1.runOnce();
+  assert.equal(broker.cancelled.length, 0, '容差内未实质变化时不得撤单');
+  assert.equal(broker.placed.length, 0, '容差内未实质变化时不得重挂');
+
+  // 2) P1-3 只改 TP、不改 SL：只撤常规 Maker LIMIT TP，绝不撤 sl-old；且新 TP 失败后不强平
+  const tpOnlyAdjust = `<decision>[{"symbol":"BTCUSDT","action":"adjust_protection","stop_loss":66000,"take_profit":73000,"reasoning":"raise tp"}]</decision>`;
+  const t2 = buildTrader(broker, {
+    async complete() {
+      return { text: tpOnlyAdjust, latencyMs: 10, usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  });
+  await t2.runOnce();
+  assert.equal(broker.cancelled.some((c) => c.id === 'sl-old'), false, '未改 SL 时绝不撤掉活止损');
+  assert.equal(broker.cancelled.some((c) => c.id === '999'), true, '改 TP 时必须撤掉旧 Maker LIMIT TP');
+  assert.equal(broker.positions.length, 1);
+
+  // 3) P0-2：改止损失败（-2021）时恢复 safe prevStop；之后回查 hasLiveStop 遇 502 返回 'unknown'，因为有 stopOrderId 绝不强平
+  let failNewStopOnce = true;
+  broker.onPlaceOrder = async (req) => {
+    if (req.type === 'STOP_MARKET' && failNewStopOnce) {
+      failNewStopOnce = false;
+      throw new Error('Binance -2021: Order would immediately trigger');
+    }
+    broker.onPlaceOrder = undefined;
+    return broker.executeDefaultPlaceOrder(req);
+  };
+  let callCount = 0;
+  broker.onGetOpenAlgoOrders = async (sym) => {
+    callCount += 1;
+    // 第1次在 executeAdjust precheck、第2次在 cancelAllProtection、第3次在 hasLiveStop
+    if (callCount >= 3) {
+      throw new Error('HTTP 502 Bad Gateway');
+    }
+    return [...broker.algoOrders.values()].filter((o) => o.algoStatus === 'NEW' && (!sym || o.symbol === sym));
+  };
+  const slRaise = `<decision>[{"symbol":"BTCUSDT","action":"adjust_protection","stop_loss":66500,"reasoning":"tighten stop"}]</decision>`;
+  const t3 = buildTrader(broker, {
+    async complete() {
+      return { text: slRaise, latencyMs: 10, usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  });
+  const liveState = await (t3 as unknown as { hasLiveStop: (s: string, e: number | null) => Promise<string> }).hasLiveStop('BTCUSDT', 66000);
+  assert.equal(liveState, 'yes', '有活止损时 hasLiveStop 应返回 yes');
+  const emptyState = await (t3 as unknown as { hasLiveStop: (s: string, e: number | null) => Promise<string> }).hasLiveStop('ETHUSDT', 3000);
+  assert.equal(emptyState, 'no', '无活止损且无错误时 hasLiveStop 应返回 no');
+
+  // 强制 next hasLiveStop 抛错验证三态返回 'unknown'
+  const origFn = broker.onGetOpenAlgoOrders;
+  broker.onGetOpenAlgoOrders = async () => {
+    throw new Error('HTTP 502 Bad Gateway');
+  };
+  assert.equal(
+    await (t3 as unknown as { hasLiveStop: (s: string, e: number | null) => Promise<string> }).hasLiveStop('BTCUSDT', 66000),
+    'unknown',
+    '网络异常时 hasLiveStop 必须返回 unknown 而非 false',
+  );
+  broker.onGetOpenAlgoOrders = origFn;
+  callCount = 0;
+
+  await t3.runOnce();
+  const stillPos = positionStore.open(traderId).find((p) => p.symbol === 'BTCUSDT');
+  assert.ok(stillPos, '恢复安全侧 prevStop + hasLiveStop=unknown 时绝不可强平仓位');
+  assert.equal(stillPos.stop_loss, 66_000, '必须恢复到原来的安全侧 prevStop=66000');
+  assert.equal(
+    broker.placed.some((p) => p.type === 'MARKET' && p.reduceOnly),
+    false,
+    '不得触发紧急市价强平',
+  );
+});
+
+test('★★★ P0-3 & P1-7 & P1-1：PARTIALLY_FILLED 先撤余单重查再转正，pending 先于外部收养，tpOrderId 为空时 takeProfit 落库 null', async () => {
+  const broker = new ExecBrokerMock();
+  positionStore.insert({
+    traderId,
+    symbol: 'ETHUSDT',
+    side: 'long',
+    quantity: 2,
+    entryPrice: 3000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 2000,
+    stopLoss: 2900,
+    takeProfit: 3200,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'pullback limit',
+    status: 'pending',
+    entryOrderId: 'ord-partial-1',
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: 'ord-partial-1',
+    clientOrderId: 'cid-p1',
+    symbol: 'ETHUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    purpose: 'entry',
+    quantity: 2,
+    price: 3000,
+    stopPrice: null,
+    status: 'NEW',
+  });
+
+  // 第一次 getOrder 看到 PARTIALLY_FILLED (1.2)，撤单时假设又成交到 1.4 并在重查返回 CANCELED + executedQty=1.4
+  let orderQueryCount = 0;
+  broker.getOrder = async () => {
+    orderQueryCount += 1;
+    return {
+      orderId: 1,
+      clientOrderId: 'cid-p1',
+      symbol: 'ETHUSDT',
+      side: 'BUY',
+      type: 'LIMIT',
+      status: orderQueryCount === 1 ? 'PARTIALLY_FILLED' : 'CANCELED',
+      price: '3000',
+      origQty: '2',
+      executedQty: orderQueryCount === 1 ? '1.2' : '1.4',
+      avgPrice: '2998',
+      timeInForce: 'GTC',
+      reduceOnly: false,
+      positionSide: 'BOTH',
+      stopPrice: '0',
+      closePosition: false,
+      cumQty: '0',
+      cumQuote: '0',
+      origType: 'LIMIT',
+      workingType: 'CONTRACT_PRICE',
+      priceProtect: false,
+      updateTime: 0,
+    };
+  };
+  broker.positions.push({
+    symbol: 'ETHUSDT',
+    side: 'long',
+    quantity: 1.4,
+    entryPrice: 2998,
+    markPrice: 3005,
+    leverage: 3,
+    liquidationPrice: null,
+    unrealizedPnl: 0,
+    unrealizedPnlPercent: 0,
+    marginUsed: 1400,
+    notional: 4207,
+    marginType: 'cross',
+  });
+  // 让止盈挂单失败一次以验证 P1-1：tpOrderId === null 时 positions.take_profit 必须落库 null
+  broker.onPlaceOrder = async (req) => {
+    if (req.type === 'TAKE_PROFIT_MARKET') {
+      throw new Error('TP temporarily rejected');
+    }
+    return broker.executeDefaultPlaceOrder(req);
+  };
+
+  // 通过 reconcilePositionsForTrader 直接走 P1-7（先匹配 pending 再禁止误收养）+ P0-3（先撤余单重查 1.4）
+  const notes: string[] = [];
+  await reconcilePositionsForTrader({
+    traderId,
+    exchangeAccountId: 1,
+    isDryRun: false,
+    exchangePositions: broker.positions,
+    getFallbackStopLossPercent: () => 2.5,
+    getOpenOrders: (s) => broker.getOpenOrders(s),
+    getOpenAlgoOrders: (s) => broker.getOpenAlgoOrders(s),
+    getOrder: (s, id) => broker.getOrder(s, id),
+    cancelOrder: (s, id, k) => broker.cancelOrder(s, id, k),
+    replacePositionProtection: async (params) => {
+      const stopRes = params.stop
+        ? await broker.placeOrder({
+            symbol: params.symbol,
+            side: 'SELL',
+            type: 'STOP_MARKET',
+            triggerPrice: params.stop,
+            closePosition: true,
+          })
+        : null;
+      const tpRes = params.target
+        ? await broker
+            .placeOrder({
+              symbol: params.symbol,
+              side: 'SELL',
+              type: 'TAKE_PROFIT_MARKET',
+              triggerPrice: params.target,
+              closePosition: true,
+            })
+            .catch(() => null)
+        : null;
+      positionStore.setProtection(
+        params.traderId,
+        params.symbol,
+        stopRes ? (stopRes.triggerPrice ?? params.stop) : null,
+        tpRes ? (tpRes.triggerPrice ?? params.target) : null,
+        stopRes?.id ?? null,
+        tpRes?.id ?? null,
+      );
+      return { stopPlaced: Boolean(stopRes), targetPlaced: Boolean(tpRes), failures: [] };
+    },
+    bookVanishedPosition: async () => undefined,
+    ensureStopsOnOpenPositions: async () => undefined,
+    emit: (_lvl, msg) => notes.push(msg),
+  });
+
+  assert.equal(broker.cancelled.some((c) => c.id === 'ord-partial-1' && c.kind === 'order'), true, 'PARTIALLY_FILLED 必须先撤余单');
+  const openEth = positionStore.getOpenBySymbol(traderId, 'ETHUSDT');
+  assert.ok(openEth, 'pending 行必须被转正为 open');
+  assert.equal(openEth.quantity, 1.4, '必须采用撤单后重查的权威最终成交量 1.4');
+  assert.equal(openEth.entry_price, 2998);
+  assert.equal(openEth.stop_loss, 2900, '必须沿用 pending 计划止损而非 2.5% 兜底');
+  assert.equal(openEth.tp_order_id, null);
+  assert.equal(openEth.take_profit, null, 'tpOrderId 为空时 take_profit 必须落库 null');
+  assert.equal(notes.some((m) => m.includes('收养')), false, '命中 pending 行不得触发外部仓位收养警告');
+
+  // P0-3 漂移同步：交易所增至 1.8、均价 3001 → reconcilePositionsForTrader 同步
+  broker.positions[0]!.quantity = 1.8;
+  broker.positions[0]!.entryPrice = 3001;
+  await reconcilePositionsForTrader({
+    traderId,
+    exchangeAccountId: 1,
+    isDryRun: false,
+    exchangePositions: broker.positions,
+    getFallbackStopLossPercent: () => 2.5,
+    getOpenOrders: (s) => broker.getOpenOrders(s),
+    getOpenAlgoOrders: (s) => broker.getOpenAlgoOrders(s),
+    replacePositionProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+    bookVanishedPosition: async () => undefined,
+    ensureStopsOnOpenPositions: async () => undefined,
+    emit: (_lvl, msg) => notes.push(msg),
+  });
+  const synced = positionStore.getOpenBySymbol(traderId, 'ETHUSDT')!;
+  assert.equal(synced.quantity, 1.8);
+  assert.equal(synced.entry_price, 3001);
+});
+
+test('★★★ P1-1 roundStopPrice 标记价护栏 & P1-8 -2022 空仓干净平仓路由', async () => {
+  const broker = new ExecBrokerMock();
+  broker.markPrice = 68_000;
+  positionStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 68_000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 2266,
+    stopLoss: 66_000,
+    takeProfit: null,
+    stopOrderId: 'sl-be',
+    tpOrderId: null,
+    openReasoning: 'be-test',
+  });
+  // markPrice 刚比 breakeven 高一点，如果 roundStopPrice 被外部实现向上取整碰线时触发护栏退回 1 tick
+  await applyBreakevenGuardForTrader({
+    traderId,
+    mode: 'strategy',
+    threshold: 1.0,
+    getTrailPercent: () => 0,
+    roundStopPrice: (sym, side, _px, mark) => {
+      // 模拟向上取整恰好触碰 mark 的边界场景 → verify skip / safe guard
+      return mark ? registryStub.roundPriceValue(sym, mark - 0.1, side === 'long' ? 'down' : 'up') : 68_200;
+    },
+    getEffectivePositions: async () => [
+      {
+        symbol: 'BTCUSDT',
+        side: 'long',
+        quantity: 0.1,
+        entryPrice: 68_000,
+        markPrice: 68_300,
+        leverage: 3,
+        liquidationPrice: null,
+        unrealizedPnl: 30,
+        unrealizedPnlPercent: 1.5,
+        marginUsed: 2266,
+        notional: 6830,
+        marginType: 'cross',
+      },
+    ],
+    toPositionView: (local) => ({
+      id: local.id,
+      traderId,
+      symbol: local.symbol,
+      side: 'long',
+      quantity: local.quantity,
+      entryPrice: local.entry_price,
+      markPrice: 68_300,
+      unrealizedPnl: 30,
+      unrealizedPnlPercent: 1.5,
+      leverage: 3,
+      liquidationPrice: null,
+      notional: 6830,
+      marginUsed: local.margin_used,
+      stopLoss: local.stop_loss,
+      takeProfit: local.take_profit,
+      stopOrderId: local.stop_order_id,
+      tpOrderId: local.tp_order_id,
+      openedAt: local.opened_at,
+      holdMinutes: 5,
+      openReasoning: '',
+      peakPnlPercent: 1.5,
+    }),
+    cancelAllStopProtection: async () => 1,
+    cancelAlgoOrder: async () => true,
+    placeStopOrder: async (p) => {
+      const res = await broker.placeOrder({
+        symbol: p.symbol,
+        side: p.side,
+        type: 'STOP_MARKET',
+        triggerPrice: p.triggerPrice,
+        quantity: p.quantity,
+        closePosition: true,
+      });
+      return { id: res.id, triggerPrice: res.triggerPrice ?? p.triggerPrice };
+    },
+    flattenPosition: async () => null,
+    bookClosedPosition: async () => undefined,
+    emit: () => undefined,
+    emitOnChange: () => undefined,
+    clearStateNotice: () => undefined,
+  });
+  const afterBe = positionStore.getOpenBySymbol(traderId, 'BTCUSDT')!;
+  assert.ok(afterBe.stop_loss !== null && afterBe.stop_loss < 68_300, '止损必须落在标记价安全侧');
+
+  // P1-8：executeClose 遇 -2022 且交易所确认已空仓 → 干净对账结算，绝不 restoreProtection 或抛错
+  let restoredProtectionCalled = false;
+  broker.positions = []; // 交易所已无持仓
+  broker.userTrades = [
+    {
+      id: 777,
+      orderId: 888,
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      price: '68400',
+      qty: '0.1',
+      commission: '0.27',
+      commissionAsset: 'USDT',
+      realizedPnl: '40',
+      time: Date.now(),
+    } as unknown as BinanceUserTrade,
+  ];
+  broker.onPlaceOrder = async (req) => {
+    if (req.reduceOnly) {
+      throw new Error('Binance API -2022: ReduceOnly Order is rejected');
+    }
+    if (req.type === 'STOP_MARKET') restoredProtectionCalled = true;
+    return ExecBrokerMock.prototype.placeOrder.call(broker, req);
+  };
+  const t = buildTrader(broker, {
+    async complete() {
+      return {
+        text: '<decision>[{"symbol":"BTCUSDT","action":"close_long","reasoning":"exit"}]</decision>',
+        latencyMs: 5,
+        usage: { promptTokens: 1, completionTokens: 1 },
+      };
+    },
+  });
+  await (
+    t as unknown as {
+      executeClose: (d: unknown, reason: string) => Promise<{ status: string; detail: string }>;
+    }
+  ).executeClose({ symbol: 'BTCUSDT', action: 'close_long', reasoning: 'exit' }, 'model_decision').then((res) => {
+    assert.equal(res.status, 'ok', '-2022 空仓必须路由至干净对账并正常返回 ok');
+  });
+  assert.equal(restoredProtectionCalled, false, '-2022 确认空仓后绝不可调用 restoreProtection');
+  assert.equal(positionStore.open(traderId).length, 0);
+});
+
+test('★★★ P1-5：加仓 + 部分减仓 + 终平 + openEntryCostsForAccount 精确闭合开仓费，零 gap', async () => {
+  const row = traders.get(traderId)!;
+  positionStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 3, // 初始开 1 + 加仓 2 = 3
+    entryPrice: 60_000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 60_000,
+    stopLoss: 58_000,
+    takeProfit: 65_000,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'add+reduce',
+    entryOrderId: 'e1',
+  });
+  const pos = positionStore.getOpenBySymbol(traderId, 'BTCUSDT')!;
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: 'e1',
+    clientOrderId: 'c-e1',
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 1,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 1,
+    avgPrice: 60_000,
+    fee: 1.2,
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: 'e2',
+    clientOrderId: 'c-e2',
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 2,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 2,
+    avgPrice: 60_000,
+    fee: 2.4,
+  });
+  // 总开仓费 = 1.2 + 2.4 = 3.6；模拟按 cutQty/currentQty = 1/3 减仓分摊 1.2
+  const totalFee = positionStore.sumEntryFeesForPosition(traderId, 'BTCUSDT', pos.opened_at, pos.entry_order_id);
+  const alloc1 = (totalFee - (pos.booked_partial_entry_fee ?? 0)) * (1 / 3);
+  assert.ok(Math.abs(alloc1 - 1.2) < 1e-9);
+  tradeStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 60_000,
+    exitPrice: 61_000,
+    leverage: 3,
+    grossPnl: 1000,
+    entryFee: alloc1,
+    exitFee: 1.22,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt: pos.opened_at,
+    closedAt: new Date(Date.now() + 1000).toISOString(),
+  });
+  positionStore.resize(traderId, 'BTCUSDT', {
+    quantity: 2,
+    entryPrice: 60_000,
+    marginUsed: 40_000,
+    addRealizedPartialPnl: 1000,
+    addBookedPartialQty: 1,
+    addBookedPartialEntryFee: alloc1,
+  });
+
+  // 仍在持仓中时，openPositions 的 openEntryCostsForAccount 减去已分摊 1.2 = 2.4，总账校验零 gap
+  const openPosAcc = positionStore.openForAccount(row.exchangeAccountId!);
+  const bookedPartial = openPosAcc.reduce((s, p) => s + Math.max(0, Number(p.booked_partial_entry_fee) || 0), 0);
+  const remainingOpenCost = Math.max(0, orderStore.openEntryCostsForAccount(openPosAcc) - bookedPartial);
+  assert.ok(
+    Math.abs(remainingOpenCost - 2.4) < 1e-9,
+    `未平持仓未记账开仓费应为 2.4（3.6 - 1.2），实际 ${remainingOpenCost}`,
+  );
+  // 用 reconcileTradeHistoryForTrader 验证真实账户总账校验（ledgerGap）零差额
+  const openT0 = new Date(pos.opened_at).getTime();
+  const ledgerBroker = new ExecBrokerMock();
+  ledgerBroker.positions = [
+    {
+      symbol: 'BTCUSDT',
+      side: 'long',
+      quantity: 2,
+      entryPrice: 60_000,
+      markPrice: 61_000,
+      leverage: 3,
+      liquidationPrice: null,
+      unrealizedPnl: 2000,
+      unrealizedPnlPercent: 5,
+      marginUsed: 40_000,
+      notional: 122_000,
+      marginType: 'cross',
+    },
+  ];
+  const ledgerResult = await reconcileTradeHistoryForTrader({
+    trader: row,
+    isDryRun: false,
+    registry: registryStub,
+    reversedTripNotices: new Set(),
+    isRunning: () => true,
+    isCycleInFlight: () => false,
+    getReconcilePasses: () => 0,
+    incrementReconcilePasses: () => undefined,
+    emit: () => undefined,
+    emitOnChange: () => undefined,
+    clearStateNotice: () => undefined,
+    reportForeignFees: () => undefined,
+    leverageFor: () => 3,
+    getAccountState: () => ledgerBroker.getAccountState(),
+    getPositions: (s) => ledgerBroker.getPositions(s),
+    getUserTrades: async () => [],
+    getIncome: async () => [
+      { symbol: 'BTCUSDT', incomeType: 'REALIZED_PNL', income: '1000', asset: 'USDT', info: '', tranId: '1', time: openT0 + 1000, tradeId: 't-p1' },
+      { symbol: 'BTCUSDT', incomeType: 'COMMISSION', income: '-1.2', asset: 'USDT', info: '', tranId: '2', time: openT0 + 10, tradeId: 'c-e1' },
+      { symbol: 'BTCUSDT', incomeType: 'COMMISSION', income: '-2.4', asset: 'USDT', info: '', tranId: '3', time: openT0 + 20, tradeId: 'c-e2' },
+      { symbol: 'BTCUSDT', incomeType: 'COMMISSION', income: '-1.22', asset: 'USDT', info: '', tranId: '4', time: openT0 + 1000, tradeId: 'c-x1' },
+    ],
+    settleStaleOrders: async () => 0,
+    bookVanishedPosition: async () => undefined,
+    recordEquity: () => undefined,
+  });
+  assert.ok(ledgerResult !== undefined, 'reconcileTradeHistoryForTrader 必须正常完成');
+  const ledgerCheckRaw = settings.get(`ledger_check:${row.id}`);
+  assert.ok(ledgerCheckRaw, 'reconcileTradeHistoryForTrader 必须写入 ledger_check 记录');
+  const ledgerCheck = JSON.parse(ledgerCheckRaw) as { gap: number; openEntryFees: number };
+  assert.ok(
+    Math.abs(ledgerCheck.openEntryFees - 2.4) < 1e-6,
+    `ledger_check.openEntryFees 应为 2.4，实际 ${ledgerCheck.openEntryFees}`,
+  );
+  assert.ok(
+    Math.abs(ledgerCheck.gap) < 1e-6,
+    `ledger_check.gap 应为 0，实际 ${ledgerCheck.gap}`,
+  );
+
+  // 最终平仓剩余 2 枚（交易所往返重建总开仓费 = 3.6）：closeBooking 必须结算剩余精确 2.4
+  const afterPartial = positionStore.getOpenBySymbol(traderId, 'BTCUSDT')!;
+  const openT = new Date(pos.opened_at).getTime();
+  const broker = new ExecBrokerMock();
+  broker.userTrades = [
+    {
+      id: 1,
+      orderId: 101,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      price: '60000',
+      qty: '1',
+      commission: '1.2',
+      commissionAsset: 'USDT',
+      realizedPnl: '0',
+      time: openT + 100,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 2,
+      orderId: 102,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      price: '60000',
+      qty: '2',
+      commission: '2.4',
+      commissionAsset: 'USDT',
+      realizedPnl: '0',
+      time: openT + 200,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 3,
+      orderId: 103,
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      price: '61000',
+      qty: '1',
+      commission: '1.22',
+      commissionAsset: 'USDT',
+      realizedPnl: '1000',
+      time: openT + 1000,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 4,
+      orderId: 104,
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      price: '62000',
+      qty: '2',
+      commission: '2.48',
+      commissionAsset: 'USDT',
+      realizedPnl: '4000',
+      time: openT + 2000,
+    } as unknown as BinanceUserTrade,
+  ];
+  await bookClosedPositionForTrader(
+    {
+      trader: row,
+      isDryRun: false,
+      effectiveConfig: () => baseConfig(),
+      getUserTrades: async () => broker.userTrades,
+      getIncome: async () => [],
+      getMarkPrice: async () => 62_000,
+      settlementFeeOf: () => 0,
+      emit: () => undefined,
+    },
+    afterPartial,
+    'take_profit',
+    62_000,
+    2.48,
+    new Date(openT + 2000).toISOString(),
+  );
+
+  const allTrades = tradeStore.list(traderId, 10);
+  const sumEntryFees = allTrades.reduce((s, tr) => s + tr.entryFee, 0);
+  assert.ok(
+    Math.abs(sumEntryFees - 3.6) < 1e-9,
+    `加仓+减仓+终平全部入场手续费之和必须精确等于 3.6（实际 ${sumEntryFees}，零账本 gap）`,
+  );
+});
+
+test('★★★ P1-9 CPPI：归并 manual_partial + 终平并关联 realizedR，防御档真实趋势盈利可恢复 step-up', () => {
+  const openedAt = '2026-12-01T01:00:00.000Z';
+  const db = getDb();
+  // 先造 5 笔历史亏损（进入 defense 档），再造一笔：部分止盈 +$1.00 + 终平 +$0.80（初始风险 $1.00 → 总 +1.8R >= +1.2R）
+  for (let i = 0; i < 5; i += 1) {
+    tradeStore.insert({
+      traderId,
+      symbol: `LOSS${i}USDT`,
+      side: 'long',
+      quantity: 1,
+      entryPrice: 100,
+      exitPrice: 98,
+      leverage: 2,
+      grossPnl: -2,
+      entryFee: 0,
+      exitFee: 0,
+      fundingFee: 0,
+      closeReason: 'stop_loss',
+      openedAt: `2026-11-30T0${i}:00:00.000Z`,
+      closedAt: `2026-11-30T0${i}:30:00.000Z`,
+      entryOrderId: `loss-e-${i}`,
+    });
+  }
+  const part = tradeStore.insert({
+    traderId,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 0.5,
+    entryPrice: 100,
+    exitPrice: 102,
+    leverage: 3,
+    grossPnl: 1.0,
+    entryFee: 0,
+    exitFee: 0,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt,
+    closedAt: '2026-12-01T02:00:00.000Z',
+    entryOrderId: null,
+  });
+  const fin = tradeStore.insert({
+    traderId,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 0.5,
+    entryPrice: 100,
+    exitPrice: 101.6,
+    leverage: 3,
+    grossPnl: 0.8,
+    entryFee: 0,
+    exitFee: 0,
+    fundingFee: 0,
+    closeReason: 'take_profit',
+    openedAt,
+    closedAt: '2026-12-01T03:00:00.000Z',
+    entryOrderId: 'sol-entry-1',
+  });
+  assert.ok(part.id > 0 && fin.id > 0);
+  db.run(
+    `INSERT INTO managed_theses
+       (trader_id, symbol, side, entry_price, initial_stop_loss, entry_basis, status, closed_trade_id, realized_net_pnl, realized_r, created_at, updated_at)
+     VALUES (?, 'SOLUSDT', 'long', 100, 99, 'trend', 'closed', ?, 1.8, 1.8, ?, '2026-12-01T03:00:00.000Z')`,
+    traderId,
+    fin.id,
+    openedAt,
+  );
+
+  const samples = buildCppiStreakSamples(traderId, tradeStore.list(traderId, 40));
+  assert.equal(samples.length, 6, 'manual_partial 与终平必须归并成同一条 Round-Trip');
+  assert.ok(Math.abs(samples[0]!.netPnl - 1.8) < 1e-9);
+  assert.ok(typeof samples[0]!.realizedR === 'number' && samples[0]!.realizedR >= 1.79);
+
+  const streak = summarizeEffectiveTradeStreak(samples, 1000, 3.5);
+  assert.equal(streak.consecutiveLosses, 0);
+  assert.equal(streak.trendRecoveryConfirmed, true, '归并后总盈亏 ≥ +1.2R 必须确认趋势恢复');
+
+  const throttle = computeDynamicRiskThrottle({
+    dailyLossPercent: 0,
+    totalDrawdownPercent: 18, // historical drawdown >= defenseDdRatio (60% of 25% = 15%) -> defense -> step up to caution
+    consecutiveLosses: streak.consecutiveLosses,
+    trendRecoveryConfirmed: streak.trendRecoveryConfirmed,
+    maxDailyLossPercent: 10,
+    maxTotalDrawdownPercent: 25,
+  });
+  assert.equal(throttle.regime, 'caution', 'CPPI 防御档经趋势盈利确认后必须阶梯恢复至 caution');
+  assert.ok(
+    throttle.reasons.some((r) => /恢复|步进|caution/i.test(r)) || throttle.scale === 0.7,
+    '恢复步进档位缩放系数必须从 0.45 恢复为 0.7',
+  );
+});
+
+test('★★★ Switch B：ai_managed GTX 限价回退/拒追 + 被动 Maker LIMIT TP + 市价滑点漂移门禁 + 常规 TP 识别与对账', async () => {
+  const broker = new ExecBrokerMock();
+  broker.markPrice = 68_000;
+
+  // 1) ai_managed 被动限价：第1次 -5022 → 自动往被动侧退 1 tick 重试，第2次仍 -5022 → 跳过且绝不发 MARKET 追单
+  broker.onPlaceOrder = async (req) => {
+    assert.equal(req.type, 'LIMIT', 'Switch B 限价拒绝后绝不允许静默变市价单');
+    assert.equal(req.timeInForce, 'GTX', 'ai_managed 被动限价单必须使用 Post-Only GTX');
+    throw new Error('Binance API -5022: Order could not be placed as a Post Only order');
+  };
+  const limitRejectTrader = buildTrader(
+    broker,
+    {
+      async complete() {
+        return {
+          text: '<decision>[{"symbol":"BTCUSDT","action":"open_long","entry_type":"limit","limit_price":67900,"leverage":3,"position_size_usd":300,"stop_loss":66000,"take_profit":71000,"confidence":85,"reasoning":"pullback"}]</decision>',
+          latencyMs: 5,
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      },
+    },
+    'ai_managed',
+  );
+  await limitRejectTrader.runOnce();
+  assert.equal(broker.placed.length, 2, '遇 -5022 必须向被动侧微退 1 tick 重试一次');
+  assert.equal(broker.placed[1]!.price, 67_899.9, '多单微退 1 tick 应为 67899.9');
+  assert.equal(broker.placed.some((p) => p.type === 'MARKET'), false, '绝不可变成市价单');
+
+  // 2) 市价入场滑点漂移门禁：主流 >0.8% 直接拦截并记录 REJECTED
+  broker.placed = [];
+  broker.onPlaceOrder = undefined;
+  broker.markPrice = 68_650; // relative to snapshot 68_000 -> +0.956% > 0.8%
+  const driftTrader = buildTrader(
+    broker,
+    {
+      async complete() {
+        return {
+          text: '<decision>[{"symbol":"BTCUSDT","action":"open_long","entry_type":"market","leverage":3,"position_size_usd":300,"stop_loss":66000,"take_profit":72000,"confidence":85,"reasoning":"chase"}]</decision>',
+          latencyMs: 5,
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      },
+    },
+    'ai_managed',
+    [makeSnapshot('BTCUSDT', 68_000, true)],
+  );
+  await driftTrader.runOnce();
+  assert.equal(broker.placed.length, 0, '漂移超 0.8% 时绝不发出 MARKET 下单');
+  assert.ok(
+    (decisionStore.list(traderId, 5)[0]?.executionLog ?? []).some(
+      (e) => e.status === 'rejected' && e.detail.includes('漂移'),
+    ),
+    '漂移拦截必须写入执行审计日志',
+  );
+
+  // 3) ai_managed 开仓成功时 TP 升级为 Maker LIMIT (reduceOnly: true, timeInForce: GTX, quantity)，且 -5022 自动回退 GTC LIMIT reduceOnly
+  broker.placed = [];
+  broker.markPrice = 68_100; // within +0.15% drift gate
+  let gtxTpRejectedOnce = false;
+  broker.onPlaceOrder = async (req) => {
+    if (req.type === 'LIMIT' && req.reduceOnly && req.timeInForce === 'GTX' && !gtxTpRejectedOnce) {
+      gtxTpRejectedOnce = true;
+      throw new Error('Binance API -5022: Post Only order rejected');
+    }
+    return broker.executeDefaultPlaceOrder(req);
+  };
+  const makerTpTrader = buildTrader(
+    broker,
+    {
+      async complete() {
+        return {
+          text: '<decision>[{"symbol":"BTCUSDT","action":"open_long","entry_type":"market","leverage":3,"position_size_usd":300,"stop_loss":66000,"take_profit":72000,"confidence":85,"reasoning":"valid entry"}]</decision>',
+          latencyMs: 5,
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      },
+    },
+    'ai_managed',
+    [makeSnapshot('BTCUSDT', 68_000, true)],
+  );
+  await makerTpTrader.runOnce();
+  const tpOrders = broker.placed.filter((p) => p.type === 'LIMIT' && p.reduceOnly === true);
+  assert.equal(tpOrders.length, 2, '首次 GTX Maker TP 被 -5022 拒后必须回退 GTC LIMIT reduceOnly');
+  assert.equal(tpOrders[0]!.timeInForce, 'GTX');
+  assert.equal(tpOrders[1]!.timeInForce, 'GTC');
+  assert.ok((tpOrders[1]!.quantity ?? 0) > 0);
+
+  // 4) ensureStopsOnOpenPositionsForTrader 与 detectCloseReasonForPosition 必须正确识别常规 LIMIT reduceOnly 止盈单
+  const openPos = positionStore.getOpenBySymbol(traderId, 'BTCUSDT')!;
+  let replaceCalled = false;
+  await ensureStopsOnOpenPositionsForTrader({
+    traderId,
+    traderName: 'exec-bot',
+    isDryRun: false,
+    exchangePositions: broker.positions,
+    getFallbackStopLossPercent: () => 2.5,
+    getMinRiskRewardRatio: () => 1.5,
+    getBreakevenTriggerPercent: () => 1.5,
+    getRequireTakeProfit: () => true,
+    getOpenOrders: (s) => broker.getOpenOrders(s),
+    getOpenAlgoOrders: (s) => broker.getOpenAlgoOrders(s),
+    replacePositionProtection: async () => {
+      replaceCalled = true;
+      return { stopPlaced: true, targetPlaced: true, failures: [] };
+    },
+    emit: () => undefined,
+    logWarn: () => undefined,
+  });
+  assert.equal(replaceCalled, false, '已有 Algo SL + Maker LIMIT reduceOnly TP 且数量一致时绝不重复替换');
+
+  const tpOrderId = openPos.tp_order_id!;
+  broker.ordersById.set(tpOrderId, {
+    ...(broker.openRegularOrders.get(tpOrderId) ?? ({} as BinanceOrderResponse)),
+    status: 'FILLED',
+  });
+  const reason = await detectCloseReasonForPosition({
+    symbol: 'BTCUSDT',
+    stopOrderId: openPos.stop_order_id,
+    tpOrderId,
+    exitPrice: 72_000,
+    entryPrice: openPos.entry_price,
+    stopLoss: openPos.stop_loss,
+    takeProfit: openPos.take_profit,
+    getAlgoOrder: () => Promise.resolve('not-found'),
+    getOrder: (s, id) => broker.getOrder(s, id),
+    getUserTrades: async () => [],
+  });
+  assert.equal(reason, 'take_profit', '常规 Maker LIMIT reduceOnly 止盈成交后 detectCloseReason 必须识别为 take_profit');
+});

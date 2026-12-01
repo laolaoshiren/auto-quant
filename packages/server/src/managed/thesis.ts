@@ -198,6 +198,94 @@ export function evaluateThesisHardCheck(
   };
 }
 
+export const THESIS_MAX_TIME_STOP_HOURS_MAJOR = 48;
+export const THESIS_MAX_TIME_STOP_HOURS_ALT = 24;
+export const THESIS_MIN_MAE_PCT = 5.0;
+export const THESIS_MAE_SL_MULTIPLIER = 1.25;
+
+/**
+ * 计算论点 MAE 的硬下限：`max(slDistPct * 1.25, 5.0)`，杜绝手动设紧抢跑交易所止损。
+ */
+export function computeThesisMaeFloor(entryPrice: number, initialStopLoss: number): number {
+  const slDistPct =
+    Number.isFinite(entryPrice) &&
+    entryPrice > 0 &&
+    Number.isFinite(initialStopLoss) &&
+    initialStopLoss > 0
+      ? (Math.abs(entryPrice - initialStopLoss) / entryPrice) * 100
+      : 0;
+  return round2(Math.max(slDistPct * THESIS_MAE_SL_MULTIPLIER, THESIS_MIN_MAE_PCT));
+}
+
+export function clampThesisMaePct(
+  requested: number | null | undefined,
+  entryPrice: number,
+  initialStopLoss: number,
+): number | null | undefined {
+  if (requested === undefined) return undefined;
+  if (requested === null) return null;
+  if (!Number.isFinite(requested) || requested <= 0) return undefined;
+  const floor = computeThesisMaeFloor(entryPrice, initialStopLoss);
+  const cap = Math.max(15, floor);
+  return round2(Math.max(floor, Math.min(cap, requested)));
+}
+
+export function resolveThesisTimeStopAt(params: {
+  symbol: string;
+  existing?: Pick<PositionThesis, 'createdAt' | 'timeStopAt'> | null;
+  timeStopAt?: string | null;
+  timeStopHours?: number | null;
+  nowMs: number;
+}): string | null | undefined {
+  const maxHours = isMajorSymbol(params.symbol)
+    ? THESIS_MAX_TIME_STOP_HOURS_MAJOR
+    : THESIS_MAX_TIME_STOP_HOURS_ALT;
+
+  if (params.existing) {
+    const createdMs = Date.parse(params.existing.createdAt);
+    const anchorMs = Number.isFinite(createdMs) ? createdMs : params.nowMs;
+    const maxCeilingMs = anchorMs + maxHours * 3600_000;
+    const existingMs = params.existing.timeStopAt ? Date.parse(params.existing.timeStopAt) : Number.NaN;
+    // 若已有截止时间，只允许收紧/锚定，绝不允许通过反复调用 update_thesis 无限续命
+    const capMs = Number.isFinite(existingMs) ? Math.min(existingMs, maxCeilingMs) : maxCeilingMs;
+
+    if (params.timeStopAt !== undefined) {
+      if (params.timeStopAt === null) return null;
+      const parsed = Date.parse(params.timeStopAt);
+      if (!Number.isFinite(parsed)) return params.existing.timeStopAt;
+      return new Date(Math.min(parsed, capMs)).toISOString();
+    }
+    if (
+      params.timeStopHours !== undefined &&
+      params.timeStopHours !== null &&
+      Number.isFinite(params.timeStopHours)
+    ) {
+      const clampedHours = Math.max(1, Math.min(maxHours, params.timeStopHours));
+      const anchoredMs = anchorMs + clampedHours * 3600_000;
+      return new Date(Math.min(anchoredMs, capMs)).toISOString();
+    }
+    return undefined;
+  }
+
+  const maxCeilingMs = params.nowMs + maxHours * 3600_000;
+  if (params.timeStopAt !== undefined) {
+    if (params.timeStopAt === null) return null;
+    const parsed = Date.parse(params.timeStopAt);
+    if (!Number.isFinite(parsed)) return null;
+    return new Date(Math.min(parsed, maxCeilingMs)).toISOString();
+  }
+  if (
+    params.timeStopHours !== undefined &&
+    params.timeStopHours !== null &&
+    Number.isFinite(params.timeStopHours) &&
+    params.timeStopHours > 0
+  ) {
+    const clampedHours = Math.max(1, Math.min(maxHours, params.timeStopHours));
+    return new Date(params.nowMs + clampedHours * 3600_000).toISOString();
+  }
+  return undefined;
+}
+
 /**
  * 为新开仓位生成合理的默认论点参数（当模型未显式传入 `time_stop_hours`/`mae` 时兜底）：
  *   - 主流币（BTC/ETH）默认时间止损 36h，山寨币默认 20h（给趋势波段留足展开时间）；
@@ -357,33 +445,25 @@ export const managedThesisStore = {
     const nowIso = new Date(nowMs).toISOString();
     const db = getDb();
 
-    let resolvedTimeStopAt: string | null | undefined = input.timeStopAt;
-    if (
-      resolvedTimeStopAt === undefined &&
-      input.timeStopHours !== undefined &&
-      input.timeStopHours !== null &&
-      Number.isFinite(input.timeStopHours)
-    ) {
-      const clampedHours = Math.max(1, Math.min(72, input.timeStopHours));
-      resolvedTimeStopAt = new Date(nowMs + clampedHours * 3600_000).toISOString();
-    }
+    const existing = this.getActive(input.traderId, norm);
 
-    const clampedMae =
-      input.maxAdverseExcursionPct !== undefined &&
-      input.maxAdverseExcursionPct !== null &&
-      Number.isFinite(input.maxAdverseExcursionPct) &&
-      input.maxAdverseExcursionPct > 0
-        ? round2(Math.max(0.4, Math.min(15, input.maxAdverseExcursionPct)))
-        : input.maxAdverseExcursionPct === null
-          ? null
-          : undefined;
+    const resolvedTimeStopAt = resolveThesisTimeStopAt({
+      symbol: norm,
+      existing,
+      timeStopAt: input.timeStopAt,
+      timeStopHours: input.timeStopHours,
+      nowMs,
+    });
+
+    const refEntry = existing ? existing.entryPrice : input.entryPrice;
+    const refSl = existing ? existing.initialStopLoss : input.initialStopLoss;
+    const clampedMae = clampThesisMaePct(input.maxAdverseExcursionPct, refEntry, refSl);
 
     const clampedMinR =
       input.minProgressR !== undefined && Number.isFinite(input.minProgressR)
         ? round2(Math.max(-0.5, Math.min(3.0, input.minProgressR)))
         : undefined;
 
-    const existing = this.getActive(input.traderId, norm);
     if (existing) {
       db.run(
         `UPDATE managed_theses
@@ -459,26 +539,17 @@ export const managedThesisStore = {
     const nowMs = input.nowMs ?? Date.now();
     const nowIso = new Date(nowMs).toISOString();
 
-    let resolvedTimeStopAt: string | null = null;
-    if (input.timeStopAt !== undefined) {
-      resolvedTimeStopAt = input.timeStopAt;
-    } else if (
-      input.timeStopHours !== undefined &&
-      input.timeStopHours !== null &&
-      Number.isFinite(input.timeStopHours) &&
-      input.timeStopHours > 0
-    ) {
-      const clampedH = Math.max(0.5, Math.min(72, input.timeStopHours));
-      resolvedTimeStopAt = new Date(nowMs + clampedH * 3_600_000).toISOString();
-    }
+    const resolvedTimeStopAt =
+      resolveThesisTimeStopAt({
+        symbol: norm,
+        existing: null,
+        timeStopAt: input.timeStopAt,
+        timeStopHours: input.timeStopHours,
+        nowMs,
+      }) ?? null;
 
     const clampedMae =
-      input.maxAdverseExcursionPct !== undefined &&
-      input.maxAdverseExcursionPct !== null &&
-      Number.isFinite(input.maxAdverseExcursionPct) &&
-      input.maxAdverseExcursionPct > 0
-        ? round2(Math.max(0.4, Math.min(15, input.maxAdverseExcursionPct)))
-        : null;
+      clampThesisMaePct(input.maxAdverseExcursionPct, input.entryPrice, input.initialStopLoss) ?? null;
 
     const clampedMinR =
       input.minProgressR !== undefined && Number.isFinite(input.minProgressR)
@@ -552,10 +623,11 @@ export const managedThesisStore = {
   },
 
   /**
-   * 加仓后同步更新活跃论点的加权入场均价与基准风险单元（避免 R 倍数分母失真）：
-   * - 若传入 `newStopLoss` 且位于合并均价的风险侧（距离 ≥ 0.2%），同步更新 `initial_stop_loss` 为新止损；
-   * - 若传入 `newStopLoss` 已位于合并均价的保本/盈利侧（零风险金字塔加仓），将原 1R 风险单元平移锚定到新均价，
-   *   防止 `|entry - sl|` 塌缩为 0 或 0.12% 费率缓冲导致 R 倍数失真放大；
+   * 加仓后同步更新活跃论点的加权入场均价与基准风险单元（避免 R 倍数分母失真 / ADA #106 1R 塌缩 4× BUG）：
+   * - 严禁把新风险单元 `|newEntry - nextInitialStop|` 缩小至低于原风险单元 `origRisk = |oldEntry - oldInitialStop|`；
+   * - 若传入 `newStopLoss` 位于合并均价的风险侧（距离 ≥ 0.2%），取 `nextRisk = Math.max(origRisk, candidateRisk)`，
+   *   按 `newEntry - nextRisk`（多单）/ `newEntry + nextRisk`（空单）锚定 `initial_stop_loss`；
+   * - 若传入 `newStopLoss` 已位于合并均价的保本/盈利侧（或距均价 < 0.2%），保持将原 `origRisk` 平移锚定到新均价；
    * - 未传 `newStopLoss` 时保持仅更新 `entry_price`（完全向后兼容）。
    */
   updateOnAdd(
@@ -571,19 +643,25 @@ export const managedThesisStore = {
     const active = this.getActive(traderId, norm);
     if (!active) return;
 
+    const origRisk = Math.abs(active.entryPrice - active.initialStopLoss);
     let nextInitialStop = active.initialStopLoss;
     if (newStopLoss !== undefined && newStopLoss !== null && Number.isFinite(newStopLoss) && newStopLoss > 0) {
       const onRiskSide =
         active.side === 'long' ? newStopLoss < newEntryPrice : newStopLoss > newEntryPrice;
-      const distPct = Math.abs(newEntryPrice - newStopLoss) / newEntryPrice;
+      const candidateRisk = onRiskSide ? Math.abs(newEntryPrice - newStopLoss) : 0;
+      const distPct = candidateRisk / newEntryPrice;
       if (onRiskSide && distPct >= 0.002) {
-        nextInitialStop = newStopLoss;
-      } else {
-        const origRisk = Math.abs(active.entryPrice - active.initialStopLoss);
-        if (origRisk > 0) {
-          const shifted = active.side === 'long' ? newEntryPrice - origRisk : newEntryPrice + origRisk;
-          if (shifted > 0) nextInitialStop = shifted;
+        const nextRisk = Math.max(origRisk, candidateRisk);
+        if (candidateRisk >= origRisk) {
+          nextInitialStop = newStopLoss;
+        } else if (nextRisk > 0) {
+          const anchored =
+            active.side === 'long' ? newEntryPrice - nextRisk : newEntryPrice + nextRisk;
+          if (anchored > 0) nextInitialStop = anchored;
         }
+      } else if (origRisk > 0) {
+        const shifted = active.side === 'long' ? newEntryPrice - origRisk : newEntryPrice + origRisk;
+        if (shifted > 0) nextInitialStop = shifted;
       }
     }
 

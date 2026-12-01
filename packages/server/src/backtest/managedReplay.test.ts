@@ -20,10 +20,15 @@ import {
   FIFTEEN_MIN_MS,
   aggregate15mTo4hClosed,
   buildDefaultReplayProfiles,
+  classifyBtc4hMacroRegime,
   compareReplayProfiles,
+  computeDeflatedSharpeRatio,
   formatReplayComparisonTable,
   runManagedReplay,
+  runWalkForwardReplay,
   type ReplayDataset,
+  type ReplayFundingPoint,
+  type ReplayOiPoint,
   type ReplayProfileConfig,
 } from './managedReplay.js';
 
@@ -787,4 +792,564 @@ test('compareReplayProfiles 并排对比多套参数并正确输出 AI500 分档
   assert.ok(table.includes('strong (≥75)'));
   assert.ok(table.includes('watch (65–74)'));
   assert.ok(table.includes('skip (<65)'));
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 7: Historical OI Series (Zero Look-Ahead) & 8h Funding Cashflows      */
+/* -------------------------------------------------------------------------- */
+
+test('历史 OI 时序零前视注入与真实 8h 资金费多空现金流精确对平', () => {
+  const bars = 260;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const sol = buildBullTrendSeries(bars, 100);
+  const xmr = buildBearTrendSeries(bars, 200);
+
+  // 构造持续增仓的真实 OI 时序（每 15m 观测一次，每小时约 +4% 增仓，显著推高 OI 共振分）
+  const makeRisingOi = (klines: readonly Kline[], startOi: number): ReplayOiPoint[] =>
+    klines.map((k, idx) => ({
+      timestamp: k.closeTime,
+      openInterestUsd: startOi * Math.pow(1.01, idx),
+    }));
+
+  // 构造每 8h 结算一次的强正资金费率（+0.001 = +0.10% / 8h，便于清晰检验多付空收）
+  const makeFundingSeries = (klines: readonly Kline[], rate: number): ReplayFundingPoint[] => {
+    const out: ReplayFundingPoint[] = [];
+    const firstMs = klines[0]!.openTime;
+    const lastMs = klines[klines.length - 1]!.closeTime;
+    const eightHours = 8 * 3_600_000;
+    const firstSettle = Math.ceil(firstMs / eightHours) * eightHours;
+    for (let ts = firstSettle; ts <= lastMs; ts += eightHours) {
+      out.push({ fundingTime: ts, fundingRate: rate });
+    }
+    return out;
+  };
+
+  const solOiA = makeRisingOi(sol, 50_000_000);
+  const cutoffBar = 180;
+  const cutoffTime = sol[cutoffBar]!.closeTime;
+  // 篡改 cutoff 之后的未来 OI（暴跌 99%）
+  const solOiB = solOiA.map((p) =>
+    p.timestamp <= cutoffTime ? { ...p } : { ...p, openInterestUsd: p.openInterestUsd * 0.01 },
+  );
+
+  const solFunding = makeFundingSeries(sol, 0.001);
+  const xmrFunding = makeFundingSeries(xmr, 0.001);
+
+  const profile = makeTestProfile({
+    recordTrace: true,
+    minScoreThreshold: 70,
+    allowWatchTier: true,
+    entryMode: 'market',
+    takeProfitRMultiple: 6.0,
+    breakevenTriggerR: 0,
+    timeStopHours: 0,
+  });
+
+  const repNoOi = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: sol },
+      ],
+    },
+    profile,
+  );
+  const repOiA = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: sol, oiSeries: solOiA, fundingSeries: solFunding },
+        { symbol: 'XMRUSDT', klines15m: xmr, oiSeries: makeRisingOi(xmr, 40_000_000), fundingSeries: xmrFunding },
+      ],
+    },
+    profile,
+  );
+  const repOiB = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: sol, oiSeries: solOiB, fundingSeries: solFunding },
+        { symbol: 'XMRUSDT', klines15m: xmr, oiSeries: makeRisingOi(xmr, 40_000_000), fundingSeries: xmrFunding },
+      ],
+    },
+    profile,
+  );
+
+  // 1) 真实增仓 OI 注入后，SOLUSDT 评分均值应高于缺 OI（恒中性 9 分）版本
+  const avgScoreNoOi =
+    repNoOi.trace!.filter((t) => t.symbol === 'SOLUSDT').reduce((s, t) => s + t.score, 0) /
+    Math.max(1, repNoOi.trace!.filter((t) => t.symbol === 'SOLUSDT').length);
+  const avgScoreWithOi =
+    repOiA.trace!.filter((t) => t.symbol === 'SOLUSDT').reduce((s, t) => s + t.score, 0) /
+    Math.max(1, repOiA.trace!.filter((t) => t.symbol === 'SOLUSDT').length);
+  assert.ok(
+    avgScoreWithOi > avgScoreNoOi + 1.0,
+    `真实增仓 OI 注入应显著抬升 AI500 评分（无OI=${avgScoreNoOi.toFixed(2)}, 有OI=${avgScoreWithOi.toFixed(2)}）`,
+  );
+
+  // 2) 零前视校验：篡改 cutoff 之后未来 OI 绝不影响 cutoff 及之前的评分轨迹
+  const tracePrefixA = repOiA.trace!.filter((t) => t.barIndex <= cutoffBar);
+  const tracePrefixB = repOiB.trace!.filter((t) => t.barIndex <= cutoffBar);
+  assert.deepEqual(tracePrefixA, tracePrefixB, '未来 OI 变动绝不得污染历史 bar 评分与决策');
+
+  // 3) 真实 8h 资金费现金流符号校验：正费率下多单付负费、空单收正费，且严格资金闭环
+  const longWithFunding = repOiA.trades.filter((t) => t.side === 'long' && t.fundingFee !== 0);
+  const shortWithFunding = repOiA.trades.filter((t) => t.side === 'short' && t.fundingFee !== 0);
+  assert.ok(longWithFunding.length >= 1, '应有跨过 8h 结算点的多单结算资金费');
+  assert.ok(shortWithFunding.length >= 1, '应有跨过 8h 结算点的空单结算资金费');
+  assert.ok(
+    longWithFunding.every((t) => t.fundingFee < 0),
+    '正资金费率下多单必须支付资金费（fundingFee < 0）',
+  );
+  assert.ok(
+    shortWithFunding.every((t) => t.fundingFee > 0),
+    '正资金费率下空单必须收取资金费（fundingFee > 0）',
+  );
+
+  let sumNet = 0;
+  let sumFunding = 0;
+  for (const t of repOiA.trades) {
+    assert.ok(
+      Math.abs(t.netPnl - (t.grossPnl - t.fee + t.fundingFee)) < 1e-9,
+      '含资金费交易必须严格满足 netPnl === grossPnl - fee + fundingFee',
+    );
+    sumNet += t.netPnl;
+    sumFunding += t.fundingFee;
+  }
+  assert.ok(Math.abs(repOiA.totalFundingFee - sumFunding) < 1e-9);
+  assert.ok(
+    Math.abs(repOiA.finalEquity - (repOiA.initialEquity + sumNet)) < 1e-9,
+    '含资金费回放必须严格满足 finalEquity === initialEquity + sum(netPnl)',
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 8: Maker TP (2bps vs 5bps), Isolated Liquidation & Circuit Breaker    */
+/* -------------------------------------------------------------------------- */
+
+test('Maker TP 2bps 降摩擦、逐仓强平线模拟与日亏/总回撤熔断校验', () => {
+  const bars = 210;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const bull = buildBullTrendSeries(bars, 100);
+
+  // --- 8a) Maker TP 2bps vs Taker TP 5bps ---
+  const baseTpProfile = makeTestProfile({
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+    slippageBps: 0,
+    breakevenTriggerR: 0,
+    timeStopHours: 0,
+    maeMultipleOfSl: 0,
+    roundTripFeeRate: 0.001, // 5bps/side
+    takeProfitRMultiple: 2.0,
+  });
+
+  const probe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: bull },
+      ],
+    },
+    baseTpProfile,
+  );
+  const firstLong = probe.trades.find((t) => t.symbol === 'SOLUSDT' && t.side === 'long');
+  assert.ok(firstLong && firstLong.takeProfit !== null);
+
+  // 让首笔多单在下一根直达 TP
+  const tpIdx = firstLong.entryBarIndex + 1;
+  const tpScenario = bull.map((k, idx) =>
+    idx === tpIdx
+      ? {
+          ...k,
+          open: firstLong.entryPrice,
+          low: firstLong.entryPrice,
+          high: firstLong.takeProfit! * 1.02,
+          close: firstLong.takeProfit! * 1.01,
+        }
+      : { ...k },
+  );
+
+  const takerRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: tpScenario },
+      ],
+    },
+    { ...baseTpProfile, makerTakeProfit: false },
+  );
+  const makerRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: tpScenario },
+      ],
+    },
+    { ...baseTpProfile, makerTakeProfit: true, makerFeeRate: 0.0002 },
+  );
+
+  const takerT = takerRep.trades.find((t) => t.entryBarIndex === firstLong.entryBarIndex)!;
+  const makerT = makerRep.trades.find((t) => t.entryBarIndex === firstLong.entryBarIndex)!;
+  assert.equal(takerT.closeReason, 'take_profit');
+  assert.equal(makerT.closeReason, 'take_profit');
+  assert.ok(makerT.fee < takerT.fee, 'Maker TP (2bps) 手续费必须严格低于 Taker TP (5bps)');
+  const expectedSaved = makerT.exitPrice * makerT.quantity * (0.0005 - 0.0002);
+  assert.ok(Math.abs((takerT.fee - makerT.fee) - expectedSaved) < 1e-9);
+  assert.ok(makerT.netPnl > takerT.netPnl);
+
+  // --- 8b) 逐仓保守强平线模拟（高杠杆导致强平线比 SL 更近时触发 liquidation） ---
+  const highLevProfile = makeTestProfile({
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+    slippageBps: 0,
+    breakevenTriggerR: 0,
+    timeStopHours: 0,
+    maeMultipleOfSl: 0,
+    stopLossAtrMultiple: 5.0, // 宽止损 (~5%)
+    maxLeverage: 50, // 50x 逐仓强平距仅 ~1.5%，比 5% SL 更近！
+    simulateLiquidation: true,
+  });
+
+  const liqProbe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: bull },
+      ],
+    },
+    highLevProfile,
+  );
+  const liqFirst = liqProbe.trades.find((t) => t.symbol === 'SOLUSDT');
+  assert.ok(liqFirst, '高杠杆测试应有首笔开仓');
+
+  // 构造下根暴跌 -2.5%（已穿 50x 强平线 ~1.5%，但未穿 ~5% SL）
+  const crashIdx = liqFirst.entryBarIndex + 1;
+  const crashScenario = bull.map((k, idx) =>
+    idx === crashIdx
+      ? {
+          ...k,
+          open: liqFirst.entryPrice,
+          high: liqFirst.entryPrice,
+          low: liqFirst.entryPrice * 0.975,
+          close: liqFirst.entryPrice * 0.99,
+        }
+      : { ...k },
+  );
+
+  const liqRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: crashScenario },
+      ],
+    },
+    highLevProfile,
+  );
+  const liqTrade = liqRep.trades.find((t) => t.entryBarIndex === liqFirst.entryBarIndex)!;
+  assert.equal(liqTrade.closeReason, 'liquidation', '强平线比 SL 更近且被跌穿时必须按 liquidation 结算');
+  assert.ok(liqRep.liquidationCount >= 1);
+
+  // 开启 Switch A 强平距 ≥ 2.5×SL 护栏后，杠杆被自动钳制至安全档，同一暴跌不再触发强平
+  const safeLevRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: crashScenario },
+      ],
+    },
+    { ...highLevProfile, minLiqToSlMultiple: 2.5 },
+  );
+  const safeTrade = safeLevRep.trades.find((t) => t.entryBarIndex === liqFirst.entryBarIndex);
+  assert.ok(safeTrade);
+  assert.notEqual(safeTrade.closeReason, 'liquidation', '启用 2.5×SL 强平距护栏后应自动降杠杆避免强平');
+  assert.ok(safeTrade.leverage < liqTrade.leverage);
+
+  // --- 8c) 日亏 / 总回撤硬熔断模拟 ---
+  const cbScenario = bull.map((k, idx) =>
+    idx === firstLong.entryBarIndex + 1
+      ? {
+          ...k,
+          open: firstLong.entryPrice * 0.85,
+          high: firstLong.entryPrice * 0.86,
+          low: firstLong.entryPrice * 0.84,
+          close: firstLong.entryPrice * 0.85,
+        }
+      : { ...k },
+  );
+  const cbRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: cbScenario },
+      ],
+    },
+    makeTestProfile({
+      minScoreThreshold: 75,
+      allowWatchTier: false,
+      entryMode: 'market',
+      riskPerTradePercent: 6.0,
+      enableCircuitBreaker: true,
+      maxDailyLossPercent: 4.0,
+      maxTotalDrawdownPercent: 5.0,
+      recordTrace: true,
+    }),
+  );
+  assert.ok(
+    cbRep.totalDrawdownHalted || cbRep.circuitBreakerTriggeredDays >= 1,
+    '触发回撤阈值后必须激活日亏或总回撤硬熔断',
+  );
+  assert.ok(
+    cbRep.trace!.some(
+      (t) =>
+        t.reason === 'total_dd_circuit_breaker' || t.reason === 'daily_circuit_breaker',
+    ),
+    '熔断激活后必须阻断后续新开仓并记录熔断跳过原因',
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 9: BTC 4h Macro Regime (off / half_risk / block_counter) & Lock       */
+/* -------------------------------------------------------------------------- */
+
+test('BTC 4h 宏观 Regime 门控（off vs half_risk vs block_counter）与震荡自适应锁利', () => {
+  const bars = 320;
+  // BTC 强势单边 4h 牛市；XMR 走独立熊市给出空单信号（逆 BTC 宏观趋势）
+  const btcBull = buildBullTrendSeries(bars, 60_000);
+  const xmrBear = buildBearTrendSeries(bars, 200);
+
+  const btc4h = aggregate15mTo4hClosed(btcBull);
+  const regime = classifyBtc4hMacroRegime(btc4h);
+  assert.equal(regime.regime, 'bull_trend', 'BTC 阶梯牛市 4h 序列必须识别为 bull_trend');
+  assert.equal(regime.trendDirection, 'up');
+
+  const btcRange4h = aggregate15mTo4hClosed(buildRangeBoxSeries(bars, 60_000));
+  const rangeRegime = classifyBtc4hMacroRegime(btcRange4h);
+  assert.equal(rangeRegime.regime, 'range_chop', 'BTC 箱体震荡 4h 序列必须识别为 range_chop');
+
+  const dataset: ReplayDataset = {
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btcBull },
+      { symbol: 'XMRUSDT', klines15m: xmrBear },
+    ],
+  };
+
+  const baseProfile = makeTestProfile({
+    minScoreThreshold: 70,
+    allowWatchTier: true,
+    entryMode: 'market',
+    riskPerTradePercent: 4.0,
+    maxDirectionalRiskPercent: 12.0,
+    warmupBars15m: 192, // 确保 BTC 已有 ≥12 根已收盘 4h 形成明确 bull_trend
+    recordTrace: true,
+  });
+
+  const repOff = runManagedReplay(dataset, { ...baseProfile, btcMacroRegimeMode: 'off' });
+  const repHalf = runManagedReplay(dataset, { ...baseProfile, btcMacroRegimeMode: 'half_risk' });
+  const repBlock = runManagedReplay(dataset, { ...baseProfile, btcMacroRegimeMode: 'block_counter' });
+
+  const offShorts = repOff.trades.filter((t) => t.symbol === 'XMRUSDT' && t.side === 'short');
+  const halfShorts = repHalf.trades.filter((t) => t.symbol === 'XMRUSDT' && t.side === 'short');
+  const blockShorts = repBlock.trades.filter((t) => t.symbol === 'XMRUSDT' && t.side === 'short');
+
+  assert.ok(offShorts.length >= 1, 'off 模式应允许开出 XMRUSDT 逆势空单');
+  assert.ok(halfShorts.length >= 1, 'half_risk 模式应允许开出减半仓位的逆势空单');
+  assert.equal(blockShorts.length, 0, 'block_counter 模式必须硬拦截 BTC 牛市下的逆势空单');
+  assert.ok(
+    repBlock.trace!.some((t) => t.symbol === 'XMRUSDT' && t.reason === 'counter_btc_macro_regime'),
+    'block_counter 拦截必须记录 counter_btc_macro_regime',
+  );
+  // 同一根首笔空单，half_risk 名义仓位应接近 off 的 50%
+  assert.ok(
+    halfShorts[0]!.notionalUsd < offShorts[0]!.notionalUsd * 0.65,
+    `half_risk 逆势仓位应约减半：off=${offShorts[0]!.notionalUsd}, half=${halfShorts[0]!.notionalUsd}`,
+  );
+
+  // 震荡自适应锁利：在 BTC range_chop 下，浮盈达到 +1.62R（>=1.55R 但 <1.80R）即锁定 +0.45R 利润位
+  const rangeBtc = buildRangeBoxSeries(bars, 60_000);
+  const solBull = buildBullTrendSeries(bars, 100);
+  const lockProbeProfile = makeTestProfile({
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+    slippageBps: 0,
+    maeMultipleOfSl: 2.0,
+    breakevenTriggerR: 1.5,
+    minBreakevenPriceMovePct: 1.5,
+    breakevenFeeBufferPct: 0.12,
+    profitLockTriggerR: 1.8,
+    profitLockFloorR: 0.6,
+    trailingStartR: 2.5,
+    takeProfitRMultiple: 5.0,
+    timeStopHours: 0,
+    warmupBars15m: 192,
+  });
+  const lockProbe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: rangeBtc },
+        { symbol: 'SOLUSDT', klines15m: solBull },
+      ],
+    },
+    lockProbeProfile,
+  );
+  const lockLong = lockProbe.trades.find((t) => t.symbol === 'SOLUSDT' && t.side === 'long');
+  assert.ok(lockLong, '应产出 SOLUSDT 多单用于震荡自适应锁利测试');
+
+  const slDist = lockLong.entryPrice - lockLong.initialStopLoss;
+  const target162R = lockLong.entryPrice + slDist * 1.62;
+  const lockScenario = solBull.map((k, idx) => {
+    if (idx === lockLong.entryBarIndex + 1) {
+      return {
+        ...k,
+        open: lockLong.entryPrice,
+        low: lockLong.entryPrice * 0.999,
+        high: target162R * 1.002,
+        close: target162R,
+      };
+    }
+    if (idx === lockLong.entryBarIndex + 2) {
+      return {
+        ...k,
+        open: target162R,
+        high: target162R,
+        low: lockLong.entryPrice * 0.995,
+        close: lockLong.entryPrice * 0.998,
+      };
+    }
+    return { ...k };
+  });
+
+  const staticLockRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: rangeBtc },
+        { symbol: 'SOLUSDT', klines15m: lockScenario },
+      ],
+    },
+    { ...lockProbeProfile, regimeAdaptiveProfitLock: false },
+  );
+  const adaptLockRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: rangeBtc },
+        { symbol: 'SOLUSDT', klines15m: lockScenario },
+      ],
+    },
+    { ...lockProbeProfile, regimeAdaptiveProfitLock: true },
+  );
+
+  const staticT = staticLockRep.trades.find((t) => t.entryBarIndex === lockLong.entryBarIndex)!;
+  const adaptT = adaptLockRep.trades.find((t) => t.entryBarIndex === lockLong.entryBarIndex)!;
+  assert.ok(
+    adaptT.finalStopLoss > staticT.finalStopLoss + slDist * 0.2,
+    `震荡市开启 regimeAdaptiveProfitLock 应在 +1.62R 锁定 +0.45R 地板（static=${staticT.finalStopLoss}, adapt=${adaptT.finalStopLoss}）`,
+  );
+  assert.ok(adaptT.netPnl > staticT.netPnl, '震荡自适应锁利回撤离场时净盈亏必须严格高于仅保本位');
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 10: Bailey & López de Prado (2014) DSR Formula & Multi-Fold WFO       */
+/* -------------------------------------------------------------------------- */
+
+test('Bailey & López de Prado 2014 DSR 公式精度校验（绝无重复乘 sqrt(n-1)）与多折 WFO', () => {
+  // 1) 构造均值=0.002、标准差≈0.01（单期 SR≈0.20，近似正态）的 N=100 收益序列
+  const makeDeterministicReturns = (n: number): number[] => {
+    const out: number[] = [];
+    // 对称无偏循环样本，均值 0.002、标准差 0.01
+    const unit = [-1.5, -1.0, -0.5, 0, 0.5, 1.0, 1.5, -0.8, 0.8, 0];
+    const meanU = unit.reduce((a, b) => a + b, 0) / unit.length;
+    const sdU = Math.sqrt(unit.reduce((a, b) => a + (b - meanU) ** 2, 0) / unit.length);
+    for (let i = 0; i < n; i += 1) {
+      const z = (unit[i % unit.length]! - meanU) / sdU;
+      out.push(0.002 + 0.01 * z);
+    }
+    return out;
+  };
+
+  const r100 = makeDeterministicReturns(100);
+  const dsr1 = computeDeflatedSharpeRatio(r100, 1);
+  const dsr6 = computeDeflatedSharpeRatio(r100, 6);
+  const dsr50 = computeDeflatedSharpeRatio(r100, 50);
+
+  // 若错误重复乘 √(n-1)，zScore 会虚高至 ~19.6、DSR=1.0；正确公式 zScore 应在 ~1.98 附近！
+  assert.ok(
+    dsr1.zScore > 1.5 && dsr1.zScore < 2.5,
+    `K=1 时 zScore 应在 ~2.0 附近（严禁重复乘 √(n-1)），实际 ${dsr1.zScore}`,
+  );
+  assert.equal(dsr1.thresholdSharpePerPeriod, 0, 'K=1 时零多重比较惩罚，SR0 必须为 0');
+  assert.ok(dsr1.dsr > 0.93 && dsr1.dsr < 0.99, `K=1 时 DSR 应在 ~0.97 附近，实际 ${dsr1.dsr}`);
+  assert.ok(dsr6.dsr < dsr1.dsr, '试验数 K=6 时 DSR 必须严格低于 K=1');
+  assert.ok(dsr50.dsr < dsr6.dsr, '试验数 K=50 时 DSR 必须严格低于 K=6');
+
+  // 样本量翻 4 倍（100 -> 400），zScore 应按 √4 = 2 倍缩放（而非 4 倍！）
+  const r400 = makeDeterministicReturns(400);
+  const dsr400 = computeDeflatedSharpeRatio(r400, 1);
+  const ratio = dsr400.zScore / dsr1.zScore;
+  assert.ok(
+    ratio > 1.85 && ratio < 2.15,
+    `样本量×4 时 zScore 应按 √4≈2 倍缩放（证明未重复乘 √(n-1)），实际倍率=${ratio.toFixed(3)}`,
+  );
+
+  // 2) 多折 WFO 端到端校验（含跨折严格因果零前视验证）
+  const bars = 420;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const sol = buildBullTrendSeries(bars, 100);
+  const xmr = buildBearTrendSeries(bars, 200);
+
+  const wfoDatasetA: ReplayDataset = {
+    label: 'Synthetic WFO A',
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btc },
+      { symbol: 'SOLUSDT', klines15m: sol },
+      { symbol: 'XMRUSDT', klines15m: xmr },
+    ],
+  };
+
+  const wfoProfile = makeTestProfile({
+    minScoreThreshold: 70,
+    allowWatchTier: true,
+    entryMode: 'market',
+    simulateLiquidation: true,
+    enableCircuitBreaker: true,
+    makerTakeProfit: true,
+  });
+
+  const wfoA = runWalkForwardReplay(wfoDatasetA, wfoProfile, { folds: 3, trials: 6 });
+  assert.equal(wfoA.folds.length, 3, '必须输出 3 个非重叠 OOS 折');
+  assert.equal(wfoA.trials, 6);
+  assert.ok(wfoA.folds[0]!.endTime < wfoA.folds[1]!.startTime);
+  assert.ok(wfoA.folds[1]!.endTime < wfoA.folds[2]!.startTime);
+  assert.ok(wfoA.totalTrades >= 1);
+  assert.ok(Number.isFinite(wfoA.dsr) && wfoA.dsr >= 0 && wfoA.dsr <= 1);
+  assert.ok(Number.isFinite(wfoA.tStat));
+  assert.ok(Number.isFinite(wfoA.sharpe));
+
+  // 篡改 Fold 3 区间的数据，绝不得改变 Fold 1 与 Fold 2 的任何指标与交易
+  const fold2End = wfoA.folds[1]!.endTime;
+  const mutateAfterFold2 = (ks: readonly Kline[]): Kline[] =>
+    ks.map((k) =>
+      k.closeTime <= fold2End
+        ? { ...k }
+        : { ...k, open: k.open * 0.2, high: k.high * 0.25, low: k.low * 0.15, close: k.close * 0.2 },
+    );
+  const wfoB = runWalkForwardReplay(
+    {
+      label: 'Synthetic WFO B (fold 3 mutated)',
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: mutateAfterFold2(btc) },
+        { symbol: 'SOLUSDT', klines15m: mutateAfterFold2(sol) },
+        { symbol: 'XMRUSDT', klines15m: mutateAfterFold2(xmr) },
+      ],
+    },
+    wfoProfile,
+    { folds: 3, trials: 6 },
+  );
+
+  assert.equal(wfoA.folds[0]!.totalReturnPct, wfoB.folds[0]!.totalReturnPct);
+  assert.equal(wfoA.folds[1]!.totalReturnPct, wfoB.folds[1]!.totalReturnPct);
+  assert.deepEqual(wfoA.folds[0]!.report.trades, wfoB.folds[0]!.report.trades);
+  assert.deepEqual(wfoA.folds[1]!.report.trades, wfoB.folds[1]!.report.trades);
 });

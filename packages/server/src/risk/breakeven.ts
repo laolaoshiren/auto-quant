@@ -237,6 +237,36 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
 
   const R_EPS = 1e-9;
 
+  /*
+   * 提前解析 Stage 1.5（阶梯锁利）与 Stage 2（自适应宽追踪）的 R 门槛：
+   * P2-1 修复：`minBreakevenPriceMovePct`（默认 1.5%）闸门仅门控 Stage 1（纯保本），
+   * 绝不连坐阻塞已达标 `currentR >= profitLockTriggerR` 的 Stage 1.5 阶梯锁利
+   * 或 `currentR >= trailingStartR` 的 Stage 2 宽追踪（如窄止损主流 BTC 0.7% SL 涨至 +1.85R = +1.30% < 1.5%）。
+   */
+  const effectiveProfitLockTriggerR =
+    input.profitLockTriggerR !== undefined && Number.isFinite(input.profitLockTriggerR)
+      ? input.profitLockTriggerR
+      : 0;
+  const effectiveProfitLockFloorR =
+    input.profitLockFloorR !== undefined && Number.isFinite(input.profitLockFloorR)
+      ? input.profitLockFloorR
+      : 0;
+  const reqTrailR =
+    input.trailTriggerR !== undefined && Number.isFinite(input.trailTriggerR) && input.trailTriggerR > 0
+      ? input.trailTriggerR
+      : (profileSpec?.trailingStartR ?? 1.5);
+
+  const stage15Unlocked =
+    useRAdaptive &&
+    currentR !== null &&
+    initialRiskDist > 0 &&
+    effectiveProfitLockTriggerR > 0 &&
+    effectiveProfitLockFloorR > 0 &&
+    currentR + R_EPS >= effectiveProfitLockTriggerR;
+  const stage2Unlocked =
+    useRAdaptive &&
+    (currentR !== null ? currentR + R_EPS >= reqTrailR : priceMovePct + R_EPS >= 2.5);
+
   if (useRAdaptive) {
     const reqR = effectiveBreakevenTriggerR!;
     const reqMovePct =
@@ -247,7 +277,8 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
         : 1.5;
     const hitR = currentR !== null ? currentR + R_EPS >= reqR : true;
     const hitMove = priceMovePct + R_EPS >= reqMovePct;
-    if (!hitR || !hitMove) {
+    const stage1Unlocked = hitR && hitMove;
+    if (!stage1Unlocked && !stage15Unlocked && !stage2Unlocked) {
       const rTxt = currentR !== null ? `${currentR.toFixed(2)}R / 需 ≥${reqR}R` : '无初始R基准';
       return {
         move: false,
@@ -288,29 +319,13 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
   /*
    * Stage 1.5 盈利阶梯锁利棘轮（消除 +1.5R 到 +2.5R 之间 95% 浮盈全回吐死区）：
    * - 仅当传入或配置了合法 `profitLockTriggerR > 0` 与 `profitLockFloorR > 0`，
-   *   且 `currentR >= profitLockTriggerR` 时生效；
+   *   且 `currentR >= profitLockTriggerR` 时生效（不受 Stage 1 的 `minBreakevenPriceMovePct` 阻塞）；
    * - 把硬地板从「保本位」单向抬升至 `entry ± profitLockFloorR × 1R`（如 +0.5R），
    *   仍留足 ≥1.25R 趋势呼吸空间不洗飞主浪，同时杜绝 +1.8R 赢家遇 V 反退回 $0.05。
    */
-  const effectiveProfitLockTriggerR =
-    input.profitLockTriggerR !== undefined && Number.isFinite(input.profitLockTriggerR)
-      ? input.profitLockTriggerR
-      : 0;
-  const effectiveProfitLockFloorR =
-    input.profitLockFloorR !== undefined && Number.isFinite(input.profitLockFloorR)
-      ? input.profitLockFloorR
-      : 0;
-
   let floorStop = breakeven;
   let profitLocked = false;
-  if (
-    useRAdaptive &&
-    currentR !== null &&
-    initialRiskDist > 0 &&
-    effectiveProfitLockTriggerR > 0 &&
-    effectiveProfitLockFloorR > 0 &&
-    currentR + R_EPS >= effectiveProfitLockTriggerR
-  ) {
+  if (stage15Unlocked) {
     const lockedStop =
       input.side === 'long'
         ? input.entryPrice + initialRiskDist * effectiveProfitLockFloorR
@@ -341,12 +356,7 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
       : rawTrail;
   let trail = baseTrail;
   if (useRAdaptive) {
-    const reqTrailR =
-      input.trailTriggerR !== undefined && Number.isFinite(input.trailTriggerR) && input.trailTriggerR > 0
-        ? input.trailTriggerR
-        : (profileSpec?.trailingStartR ?? 1.5);
-    const trailUnlocked = currentR !== null ? currentR + R_EPS >= reqTrailR : priceMovePct + R_EPS >= 2.5;
-    if (!trailUnlocked) {
+    if (!stage2Unlocked) {
       trail = 0;
     } else {
       const atrMult =

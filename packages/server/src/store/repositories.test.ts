@@ -656,3 +656,112 @@ test('★ orders 撤销来源（M23）准确记录模型/系统/手动，并透�
   assert.equal(byEx.get('ex-manual-tp')?.cancelSource, 'manual');
   assert.equal(guardSlId > 0 && manualTpId > 0, true);
 });
+
+test('★ P2-3 & P1-5：applyExchangeFigures 仅在实质变更时返回 applied:true；positions 精确累加分摊开仓费与汇总入场费', () => {
+  const acc = seedAccount('p23-p15-acc');
+  const tid = seedTrader(acc, 'p23-p15-bot');
+
+  const inserted = trades.insert({
+    traderId: tid,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.1,
+    entryPrice: 60_000,
+    exitPrice: 61_000,
+    leverage: 3,
+    grossPnl: 100,
+    entryFee: 1.2,
+    exitFee: 1.22,
+    fundingFee: -0.05,
+    closeReason: 'take_profit',
+    openedAt: '2026-12-01T00:00:00.000Z',
+    closedAt: '2026-12-01T01:00:00.000Z',
+    entryOrderId: 'e1',
+    exitOrderId: 'x1',
+  });
+
+  const noop = trades.applyExchangeFigures({
+    id: inserted.id,
+    grossPnl: 100,
+    entryFee: 1.2,
+    exitFee: 1.22,
+    fundingFee: -0.05,
+    entryPrice: 60_000,
+    exitPrice: 61_000,
+    quantity: 0.1,
+    leverage: 3,
+    entryOrderId: 'e1',
+    exitOrderId: 'x1',
+  });
+  assert.equal(noop.applied, false);
+  assert.equal(noop.keptLocalQuantity, 0);
+
+  const changed = trades.applyExchangeFigures({
+    id: inserted.id,
+    grossPnl: 100,
+    entryFee: 1.25,
+    exitFee: 1.22,
+    fundingFee: -0.05,
+    entryPrice: 60_000,
+    exitPrice: 61_000,
+    quantity: 0.1,
+    leverage: 3,
+    entryOrderId: 'e1',
+    exitOrderId: 'x1',
+  });
+  assert.equal(changed.applied, true);
+
+  positions.insert({
+    traderId: tid,
+    symbol: 'ETHUSDT',
+    side: 'long',
+    quantity: 2,
+    entryPrice: 3000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 2000,
+    stopLoss: 2900,
+    takeProfit: 3200,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'test',
+    entryOrderId: 'eth-e1',
+  });
+  const openPos = positions.getOpenBySymbol(tid, 'ETHUSDT')!;
+  orders.insert({
+    traderId: tid,
+    exchangeOrderId: 'eth-e1',
+    clientOrderId: 'c1',
+    symbol: 'ETHUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 1,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 1,
+    avgPrice: 3000,
+    fee: 1.5,
+  });
+  orders.insert({
+    traderId: tid,
+    exchangeOrderId: 'eth-e2',
+    clientOrderId: 'c2',
+    symbol: 'ETHUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 1,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 1,
+    avgPrice: 3000,
+    fee: 1.8,
+  });
+  const totalEntryFee = positions.sumEntryFeesForPosition(tid, 'ETHUSDT', openPos.opened_at, 'eth-e1');
+  assert.ok(Math.abs(totalEntryFee - 3.3) < 1e-9);
+  positions.addBookedPartialEntryFee(tid, 'ETHUSDT', 1.1);
+  assert.ok(Math.abs(positions.partialBooked(tid, 'ETHUSDT').entryFee - 1.1) < 1e-9);
+});

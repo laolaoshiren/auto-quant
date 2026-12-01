@@ -7,9 +7,12 @@ import type { MarketPort } from '../market/port.js';
 import type { MarketDataService } from '../market/service.js';
 import type { Ai500Candidate, RadarUniverseRow } from '../radar/ai500.js';
 import {
+  ANOMALY_BREAKOUT_MIN_SCORE,
   ANOMALY_GLOBAL_COOLDOWN_MS,
   ANOMALY_MIN_SINCE_CYCLE_MS,
   ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS,
+  ANOMALY_STRONG_BREAKOUT_MIN_SCORE,
+  ANOMALY_SYMBOL_COOLDOWN_MS,
   detectBarShock,
   evaluateAnomalyCandidates,
   scanManagedAnomaly,
@@ -150,9 +153,24 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
     direction: 'down',
   };
 
-  // 1) 新起爆标的正常命中
-  const trig1 = evaluateAnomalyCandidates({
+  // 0) 常量护栏核验：冷却 35m、起爆阈值 80 / 强突破 84
+  assert.equal(ANOMALY_SYMBOL_COOLDOWN_MS, 35 * 60_000, '同标的异动冷却必须提升至 35 分钟');
+  assert.equal(ANOMALY_BREAKOUT_MIN_SCORE, 80, '早期起爆唤醒门槛必须提升至 80');
+  assert.equal(ANOMALY_STRONG_BREAKOUT_MIN_SCORE, 84, '强突破无早期标签唤醒门槛必须提升至 84');
+
+  // 1) 新起爆标的：79 分被提纯拦截，80 分正常命中
+  const trigBelow80 = evaluateAnomalyCandidates({
     candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 79 })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigBelow80, null, '79 分低于新门槛 80 不得唤醒');
+
+  const trig1 = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 80 })],
     shockBySymbol: new Map(),
     heldSymbols: new Set(),
     pendingSymbols: new Set(),
@@ -161,13 +179,34 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
   });
   assert.ok(trig1 && trig1.kind === 'breakout_ignition' && trig1.symbol === 'MMTUSDT');
 
-  // 2) 同标的在 15m 冷却期内或已挂单 → 不重复唤醒
+  // 无早期标签仅靠强突破量比：83 分不唤醒，84 分正常唤醒
+  const trigNoTag83 = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'STRONGUSDT', score: 83, tags: ['三周期多头共振'] })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigNoTag83, null, '无早期标签 83 分低于 84 不得唤醒');
+
+  const trigNoTag84 = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'STRONGUSDT', score: 84, tags: ['三周期多头共振'] })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(trigNoTag84 && trigNoTag84.kind === 'breakout_ignition' && trigNoTag84.symbol === 'STRONGUSDT');
+
+  // 2) 同标的在 35m 冷却期内或已挂单 → 不重复唤醒
   const trigCooling = evaluateAnomalyCandidates({
     candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 85 })],
     shockBySymbol: new Map(),
     heldSymbols: new Set(),
     pendingSymbols: new Set(),
-    cooldownUntilBySymbol: new Map([['MMTUSDT', now + 5 * 60_000]]),
+    cooldownUntilBySymbol: new Map([['MMTUSDT', now + 20 * 60_000]]),
     nowMs: now,
   });
   assert.equal(trigCooling, null);
@@ -196,12 +235,12 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
   });
   assert.ok(trigPriority && trigPriority.kind === 'position_shock' && trigPriority.symbol === 'SOLUSDT');
 
-  // 4) 新 AI500 2.0 标签（蓄势放量突破 / 突破回踩确认）触发起爆唤醒，而带高波动/反砸警示的标的被拦截
+  // 4) 新 AI500 2.0 标签（蓄势放量突破 / 突破回踩确认）触发起爆唤醒，而带高波动/反砸/OI背离警示的标的被拦截
   const trigSqueeze = evaluateAnomalyCandidates({
     candidates: [
       makeCandidate({
         symbol: 'SQUEEZEUSDT',
-        score: 79,
+        score: 80,
         tags: ['蓄势放量突破', '1h强势领涨(+3.5%)'],
       }),
     ],
@@ -228,6 +267,22 @@ test('★ evaluateAnomalyCandidates：优先级 持仓剧变 > BTC剧变 > 新�
     nowMs: now,
   });
   assert.equal(trigWarnBlocked, null, '带高波动/反砸警示的标的绝不触发异动唤醒');
+
+  const trigOiDivBlocked = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({
+        symbol: 'EMPTYUSDT',
+        score: 88,
+        tags: ['OI背离(空心波动)', '早期放量起爆'],
+      }),
+    ],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(trigOiDivBlocked, null, '带 OI背离 标签的空心波动标的绝不触发异动唤醒');
 
   // 5) 非加密永续（美股/黄金）绝不触发 breakout_ignition 唤醒
   const trigNonCrypto = evaluateAnomalyCandidates({

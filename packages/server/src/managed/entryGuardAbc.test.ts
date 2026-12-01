@@ -121,7 +121,7 @@ function makeBaseEnv(overrides: Partial<RiskEnvironment> = {}): RiskEnvironment 
   };
 }
 
-test('★ 方案 A1：观察档(<75)护栏默认关闭（解绑坏尺子不误杀市价单），显式开启 enforceWatchTierGuard=true 时拦截市价与穿价限价', () => {
+test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显式关闭 enforceWatchTierGuard=false 放行；half_risk 模式拦截市价与穿价限价', () => {
   const engine = new RiskEngine();
   const radarBySymbol = new Map<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>([
     ['BTCUSDT', { score: 69, tier: 'watch' }],
@@ -129,11 +129,11 @@ test('★ 方案 A1：观察档(<75)护栏默认关闭（解绑坏尺子不误�
     ['SOLUSDT', { score: 80, tier: 'strong' }],
   ]);
 
-  // 0. 默认 enforceWatchTierGuard=false：观察档 BTC/NEAR 市价与限价单正常放行，不再被坏尺子误杀
+  // 0a. Switch B 新默认（enforceWatchTierGuard=true, watchTierMode='block'）：观察档 BTC/NEAR 新开仓直接硬拦截
   const defaultEnv = makeBaseEnv({
     managedGuard: { radarBySymbol, strongThreshold: 75 },
   });
-  const btcDefaultMarket = engine.review(
+  const btcDefaultBlocked = engine.review(
     [
       makeDecision({
         symbol: 'BTCUSDT',
@@ -147,12 +147,33 @@ test('★ 方案 A1：观察档(<75)护栏默认关闭（解绑坏尺子不误�
     ],
     defaultEnv,
   );
-  assert.equal(btcDefaultMarket.approved.length, 1, `默认关闭观察档护栏时应放行: ${btcDefaultMarket.rejected[0]?.reason}`);
-  assert.equal(btcDefaultMarket.approved[0]!.leverage, 20, '默认关闭观察档护栏时不得把主流杠杆压死到 10x');
+  assert.equal(btcDefaultBlocked.approved.length, 0, 'Switch B 默认应硬拦截观察档 (<75) 新开仓');
+  assert.equal(btcDefaultBlocked.rejected.length, 1);
 
-  // 以下验证显式开启 enforceWatchTierGuard=true 时的可选硬护栏行为
+  // 0b. 显式关闭 enforceWatchTierGuard=false：观察档 BTC 市价单正常放行
+  const offEnv = makeBaseEnv({
+    managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: false },
+  });
+  const btcOffMarket = engine.review(
+    [
+      makeDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 20,
+        positionSizeUsd: 180,
+        stopLoss: 59355,
+        takeProfit: 58150,
+      }),
+    ],
+    offEnv,
+  );
+  assert.equal(btcOffMarket.approved.length, 1, `显式关闭观察档护栏时应放行: ${btcOffMarket.rejected[0]?.reason}`);
+  assert.equal(btcOffMarket.approved[0]!.leverage, 20, '显式关闭观察档护栏时不得把主流杠杆压死到 10x');
+
+  // 以下验证显式开启 enforceWatchTierGuard=true + watchTierMode='half_risk' 时的兼容行为
   const strictEnv = makeBaseEnv({
-    managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
+    managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true, watchTierMode: 'half_risk' },
   });
 
   // 1. 显式开启时：BTC (69分) 市价追空 → 拒绝
@@ -239,7 +260,7 @@ test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker
       ],
       makeBaseEnv({
         account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
-        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
+        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true, watchTierMode: 'half_risk' },
       }),
     );
     assert.equal(nearMaker.rejected.length, 0, `不应误拒: ${nearMaker.rejected[0]?.reason}`);
@@ -265,7 +286,7 @@ test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker
       ],
       makeBaseEnv({
         account: { equity: 47, availableBalance: 47, marginUsed: 0, positionCount: 0 },
-        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true },
+        managedGuard: { radarBySymbol, strongThreshold: 75, enforceWatchTierGuard: true, watchTierMode: 'half_risk' },
       }),
     );
     assert.equal(smallAcctBtc.approved.length, 0);
@@ -322,7 +343,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   const zecConsRisk = conservativeBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
   assert.ok(zecConsRisk <= 1.01, `稳健档已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecConsRisk.toFixed(2)}U`);
 
-  // 2) 进取档（aggressive）：maxDirectionalRiskPercent=14% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓
+  // 2) 进取档（aggressive）：Switch A 下修单笔硬封顶 3.5%、同向 9% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓，精确封顶至 3.5% ($3.50)
   const aggressiveBatch = engine.review(
     [
       makeDecision({
@@ -331,7 +352,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 354,
-        stopLoss: 59590, // 1.0% SL → $3.54
+        stopLoss: 59590, // 1.0% SL → clamped to 3.5% ($3.50)
         takeProfit: 57500,
       }),
       makeDecision({
@@ -340,7 +361,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 10,
         positionSizeUsd: 200,
-        stopLoss: 729.3, // 2.0% SL → $4.00（不再被强制半风险压成 $1！）
+        stopLoss: 729.3, // 2.0% SL → requested $4.00, clamped by 3.5% normal single-trade hard cap to ~$3.50 (NOT halved to $1!)
         takeProfit: 680,
       }),
     ],
@@ -351,7 +372,10 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   );
   assert.equal(aggressiveBatch.approved.length, 2);
   const zecAggRisk = aggressiveBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
-  assert.ok(zecAggRisk >= 3.8, `进取档同向山寨不应被强制半风险削减，预期 ~$4.00，实际 ${zecAggRisk.toFixed(2)}U`);
+  assert.ok(
+    zecAggRisk >= 3.3 && zecAggRisk <= 3.55,
+    `进取档同向山寨不受半风险削减，但须严格受正常态 3.5% 单笔硬上限封顶（预期 ~$3.50，实际 ${zecAggRisk.toFixed(2)}U）`,
+  );
 
   // 3) 同向总风险满额（显式 3.0% 或档位上限）：BTC + ZEC 吃满额度，第 3 笔同向 NEAR 被拒，反向 SOL 正常放行
   const batch = engine.review(
@@ -584,15 +608,19 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
     enableAgenticProtocol: true,
   });
 
-  // System prompt 必须瘦身并移除过时观察档禁令，同时保留同向相关性上限与急拉接飞刀纪律
+  // System prompt 必须对齐新规则：强关注 ≥ 75 门禁（保留近价 GTX 限价）、强平距 ≥ 2.5×SL、Maker 止盈、市价滑点门禁与 BTC 4h Regime
   assert.doesNotMatch(bundle.systemPrompt, /观察档（< 75 分）防追单与半风险护栏/);
-  assert.match(bundle.systemPrompt, /不再因评分 < 75 禁市价/);
+  assert.match(bundle.systemPrompt, /默认仅放行强关注档（`strong ≥ 75`）/);
+  assert.match(bundle.systemPrompt, /GTX/);
+  assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);
+  assert.match(bundle.systemPrompt, /LIMIT reduceOnly/);
+  assert.match(bundle.systemPrompt, /市价滑点漂移门禁/);
   assert.match(bundle.systemPrompt, /同方向相关性总风险上限/);
   assert.match(bundle.systemPrompt, /急拉山寨禁盲挂接飞刀/);
   assert.match(bundle.systemPrompt, /model_decision/);
 
-  // Volatile prompt 进取档使用 14.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
-  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/14\.0% · 空头 1\.07%\/14\.0%\(含主流\)/);
+  // Volatile prompt 进取档使用 9.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
+  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/9\.0% · 空头 1\.07%\/9\.0%\(含主流\)/);
 
   // 标的档案移除旧观察档干扰标签，保留急拉过伸警示；小资金 (<$300) 与 RiskEngine 同口径展示真实 exchangeMin ($5) 与档位杠杆上限 (15x)
   assert.doesNotMatch(bundle.volatilePrompt, /\[观察档<75:/);

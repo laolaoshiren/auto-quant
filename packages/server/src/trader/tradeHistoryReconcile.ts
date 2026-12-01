@@ -640,7 +640,6 @@ export async function reconcileTradeHistoryForTrader(
         if (finalRows.length === 1) {
           const finalRow = finalRows[0]!;
           if (remQty > Math.max(1e-8, trip.quantity * 1e-4)) {
-            correctedAttempted += 1;
             /*
              * BUG-3A 修复：分批平仓回合的尾仓行只覆盖剩余数量 `remQty` 与剩余毛利 `remGross`，
              * 不能把整腿（含历史部分平仓）的加权均价 `trip.exitPrice` 覆写进尾仓行导致 exit_price 与 pnl 矛盾；
@@ -670,8 +669,13 @@ export async function reconcileTradeHistoryForTrader(
               entryOrderId: trip.entryOrderId || null,
               exitOrderId: trip.exitOrderId || null,
             });
-            if (figureWrite.applied) corrected += 1;
-            else keptForBoundary += 1;
+            if (figureWrite.applied) {
+              correctedAttempted += 1;
+              corrected += 1;
+            } else if (figureWrite.keptLocalQuantity > 0) {
+              correctedAttempted += 1;
+              keptForBoundary += 1;
+            }
           }
           byKey.set(key, finalRow.id);
           continue;
@@ -772,7 +776,6 @@ export async function reconcileTradeHistoryForTrader(
          * 保留本地"的。后者不是失败，而是**必须上报的第三种结果** ——
          * 操作员要知道"有多少笔是判不出来的"。
          */
-        correctedAttempted += 1;
         const figureWrite = tradeStore.applyExchangeFigures({
           id: existingId,
           grossPnl: trip.grossPnl,
@@ -786,8 +789,13 @@ export async function reconcileTradeHistoryForTrader(
           entryOrderId: trip.entryOrderId || null,
           exitOrderId: trip.exitOrderId || null,
         });
-        if (figureWrite.applied) corrected += 1;
-        else keptForBoundary += 1;
+        if (figureWrite.applied) {
+          correctedAttempted += 1;
+          corrected += 1;
+        } else if (figureWrite.keptLocalQuantity > 0) {
+          correctedAttempted += 1;
+          keptForBoundary += 1;
+        }
         /*
          * The row now owns this entry order, so it moves out of the
          * description-only index — otherwise a later identical-looking
@@ -953,14 +961,20 @@ export async function reconcileTradeHistoryForTrader(
          * **只有真的覆盖了才算"生效"**。这一条的日志原来固定说"只修正不重复插入"，
          * 而在"边界存疑"时它其实一个字都没改 —— 一句话把两种完全不同的结果说成了一种。
          */
-        correctedAttempted += 1;
-        if (figureWrite.applied) corrected += 1;
-        else keptForBoundary += 1;
+        if (figureWrite.applied) {
+          correctedAttempted += 1;
+          corrected += 1;
+        } else if (figureWrite.keptLocalQuantity > 0) {
+          correctedAttempted += 1;
+          keptForBoundary += 1;
+        }
         log.debug(
           `[${ctx.trader.name}] 对账发现 ${symbol} 的这一回合已在账上（第 #${booked.id} 笔）：` +
             (figureWrite.applied
               ? '已按交易所口径修正，不重复插入。'
-              : `重建出的腿边界不可信（重建 ${trip.quantity} vs 本地 ${figureWrite.keptLocalQuantity}）—— 本轮未覆盖它，继续保留本地口径。`),
+              : figureWrite.keptLocalQuantity > 0
+                ? `重建出的腿边界不可信（重建 ${trip.quantity} vs 本地 ${figureWrite.keptLocalQuantity}）—— 本轮未覆盖它，继续保留本地口径。`
+                : '账目字段已与交易所完全一致，无需修正。'),
         );
         continue;
       }
@@ -1303,8 +1317,16 @@ export async function reconcileTradeHistoryForTrader(
         (sum, p) => sum + fundingSince(incomeEvents, p.symbol, p.opened_at),
         0,
       );
+      const bookedPartialEntryFees = openPositions.reduce(
+        (sum, p) => sum + Math.max(0, Number(p.booked_partial_entry_fee) || 0),
+        0,
+      );
       return {
-        entryFees: orderStore.openEntryCostsForAccount(openPositions),
+        /* 扣除部分减仓已计入 `trades.entry_fee` 的开仓费，消除 `platformSelf` 与 `openEntryFees` 双重扣减。 */
+        entryFees: Math.max(
+          0,
+          orderStore.openEntryCostsForAccount(openPositions) - bookedPartialEntryFees,
+        ),
         funding,
       };
     } catch {

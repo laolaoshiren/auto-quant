@@ -29,7 +29,7 @@ import {
 } from '@aq/shared';
 
 import { netPnlOf } from '../binance/income.js';
-import { atr, computeTimeframeIndicators, last } from '../market/indicators.js';
+import { atr, computeTimeframeIndicators, ema, last } from '../market/indicators.js';
 import {
   AI500_DEFAULTS,
   computeReturnPct,
@@ -54,6 +54,31 @@ import {
 /*  Public Types                                                               */
 /* -------------------------------------------------------------------------- */
 
+export interface ReplayOiPoint {
+  /** OI 观测时间戳（ms，严格零前视：仅在 `timestamp <= barCloseTime` 时可见）。 */
+  timestamp: number;
+  /** 合约总持仓名义价值（USDT）。 */
+  openInterestUsd: number;
+}
+
+export interface ReplayFundingPoint {
+  /** 资金费结算时间戳（ms，通常为 00:00 / 08:00 / 16:00 UTC）。 */
+  fundingTime: number;
+  /** 当期已结算资金费率（小数，例如 `0.0001` = `+0.01%`）。 */
+  fundingRate: number;
+}
+
+export type BtcMacroRegimeMode = 'off' | 'half_risk' | 'block_counter';
+
+export interface BtcMacroRegimeState {
+  regime: 'bull_trend' | 'bear_trend' | 'range_chop';
+  trendDirection: 'up' | 'down' | 'flat';
+  ema20: number | null;
+  ema50: number | null;
+  close: number | null;
+  efficiencyRatio: number;
+}
+
 export interface ReplaySymbolSeries {
   symbol: string;
   /** 已收盘 15m K 线（按 openTime 升序）。 */
@@ -66,6 +91,10 @@ export interface ReplaySymbolSeries {
   stepSize?: number;
   /** 可选静态资金费率（小数，例如 0.0001 = 0.01%）。 */
   fundingRate?: number | null;
+  /** 可选历史 OI 时序（按 timestamp 升序；逐 bar 零前视喂给 `scoreAi500Symbol`）。 */
+  oiSeries?: readonly ReplayOiPoint[];
+  /** 可选真实 8h 资金费率历史时序（逐 bar 喂给 `scoreAi500Symbol`，且跨结算点精确结算多空现金流）。 */
+  fundingSeries?: readonly ReplayFundingPoint[];
 }
 
 export interface ReplayDataset {
@@ -139,6 +168,28 @@ export interface ReplayProfileConfig {
   minNotionalOverride?: number;
   /** 是否在结果中记录逐 bar 评分与决策轨迹（默认 false，单元测试可开启做前视偏差逐 bar 校验）。 */
   recordTrace?: boolean;
+  /** 可选：启用逐仓保守强平线模拟（维持保证金缓冲 0.5%；默认 false 保持旧测试 100% 兼容）。 */
+  simulateLiquidation?: boolean;
+  /** 可选：Switch A 强平距相对初始止损距最小倍数护栏（如 2.5 表示 liqDist ≥ 2.5×SL，自动降杠杆；默认关闭）。 */
+  minLiqToSlMultiple?: number;
+  /** 可选：启用日亏 / 总回撤硬熔断模拟（默认 false 保持旧测试兼容）。 */
+  enableCircuitBreaker?: boolean;
+  /** 可选：启用熔断时的日亏熔断上限 %（缺省取 `MANAGED_RISK_PROFILES[baseProfile].maxDailyLossPercent`）。 */
+  maxDailyLossPercent?: number;
+  /** 可选：启用熔断时的总回撤熔断上限 %（缺省取 `MANAGED_RISK_PROFILES[baseProfile].maxTotalDrawdownPercent`）。 */
+  maxTotalDrawdownPercent?: number;
+  /** 可选：止盈 TP 改按 Maker 挂单费率（默认 2bps）结算以对比 Taker 5bps 真实摩擦（默认 false）。 */
+  makerTakeProfit?: boolean;
+  /** 可选：单边 Maker 费率（小数，默认 0.0002 = 2bps；仅 `makerTakeProfit` 启用时对 TP 出场生效）。 */
+  makerFeeRate?: number;
+  /** 可选：BTC 4h 宏观 Regime 门控（严格零前视按已收盘 BTC 4h EMA20/EMA50 判别；默认 `'off'`）。 */
+  btcMacroRegimeMode?: BtcMacroRegimeMode;
+  /** 可选：按 BTC 4h Regime 自适应切换 Stage 1.5 阶梯锁利（震荡市 1.55R→0.45R，趋势市保留 1.80R→0.60R；默认 false）。 */
+  regimeAdaptiveProfitLock?: boolean;
+  /** 可选：因果预热起点之后才开始开仓与记账的评测起始时间（ms，供 WFO 各折零冷启动使用）。 */
+  evaluationStartTime?: number;
+  /** 可选：评测截止时间（ms，严格截断未来数据）。 */
+  evaluationEndTime?: number;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -149,6 +200,7 @@ export type ReplayCloseReason =
   | 'take_profit'
   | 'mae_stop'
   | 'time_stop'
+  | 'liquidation'
   | 'end_of_data';
 
 export interface ReplayTrade {
@@ -173,7 +225,9 @@ export interface ReplayTrade {
   grossPnl: number;
   /** 双边手续费合计（entryFee + exitFee）。 */
   fee: number;
-  /** 净盈亏（严格等于 `grossPnl - fee`）。 */
+  /** 持仓期间跨 8h 结算点累计资金费（交易所口径：支出为负、收入为正；未传 fundingSeries 时为 0）。 */
+  fundingFee: number;
+  /** 净盈亏（严格等于 `grossPnl - fee + fundingFee`）。 */
   netPnl: number;
   /** 净 R 倍数（`netPnl / initialRiskUsd`）。 */
   rMultiple: number;
@@ -199,6 +253,10 @@ export interface ReplayBarTraceEntry {
   bias: Ai500Candidate['bias'];
   action: 'entered_market' | 'placed_limit' | 'skipped' | 'rejected';
   reason?: string;
+  oiChange1hPct?: number | null;
+  oiChange4hPct?: number | null;
+  fundingRate?: number | null;
+  btcMacroRegime?: BtcMacroRegimeState['regime'];
 }
 
 export interface TierAuditBucket {
@@ -234,6 +292,8 @@ export interface ReplayReport {
   grossProfit: number;
   grossLoss: number;
   totalFees: number;
+  /** 全周期资金费净现金流合计（交易所口径：支出为负、收入为正）。 */
+  totalFundingFee: number;
   /** 手续费占总毛利比例（`grossProfit > 0 ? totalFees / grossProfit : 0`）。 */
   feeToGrossProfitRatio: number;
   totalNetPnl: number;
@@ -241,11 +301,98 @@ export interface ReplayReport {
   profitFactor: number;
   avgR: number;
   avgHoldingHours: number;
+  /** 逐仓强平触发次数（仅 `simulateLiquidation: true` 时可能 > 0）。 */
+  liquidationCount: number;
+  /** 日亏熔断触发的 UTC 天数。 */
+  circuitBreakerTriggeredDays: number;
+  /** 是否触发了总回撤硬熔断停机。 */
+  totalDrawdownHalted: boolean;
   closeReasonCounts: Record<ReplayCloseReason, number>;
   tierAudit: Ai500MonotonicityAudit;
   trades: ReplayTrade[];
   equityCurve: ReplayEquityPoint[];
   trace?: ReplayBarTraceEntry[];
+}
+
+export interface DeflatedSharpeStats {
+  /** 观测到的单期（未年化）Sharpe。 */
+  sharpePerPeriod: number;
+  /** 多重比较零假设下 K 次试验期望最大单期 Sharpe 门槛 SR0。 */
+  thresholdSharpePerPeriod: number;
+  /** 有效收益样本数 N。 */
+  samples: number;
+  /** 多重比较试验变体数 K。 */
+  trials: number;
+  /** 收益分布偏度 γ3。 */
+  skew: number;
+  /** 收益分布峰度 γ4（正态分布 = 3）。 */
+  kurtosis: number;
+  /** 单期 Sharpe 标准误 SE(SR)（已含 1/√(N-1)）。 */
+  seSharpe: number;
+  /** 标准化检验统计量 z = (SR - SR0) / SE(SR)。 */
+  zScore: number;
+  /** Bailey & López de Prado (2014) Deflated Sharpe Ratio（0–1 概率，≥0.95 显著）。 */
+  dsr: number;
+}
+
+export interface WalkForwardOptions {
+  /** 滚动 OOS 折数（默认 3 折）。 */
+  folds?: number;
+  /** 多重比较校正的试验变体总数 K（默认 1）。 */
+  trials?: number;
+  /** 可选显式指定 OOS 评测起点时间戳（ms；缺省在初始 warmup 后启动）。 */
+  oosStartTime?: number;
+  /** 可选显式指定 OOS 评测终点时间戳（ms；缺省取末根 bar）。 */
+  oosEndTime?: number;
+}
+
+export interface WalkForwardFoldReport {
+  foldIndex: number;
+  startTime: number;
+  endTime: number;
+  days: number;
+  totalReturnPct: number;
+  annualizedReturnPct: number;
+  maxDrawdownPct: number;
+  calmar: number;
+  sharpe: number;
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  avgR: number;
+  tStat: number;
+  totalFees: number;
+  totalFundingFee: number;
+  liquidationCount: number;
+  dailyReturns: number[];
+  report: ReplayReport;
+}
+
+export interface WalkForwardReplayResult {
+  profileId: string;
+  profileName: string;
+  config: ReplayProfileConfig;
+  trials: number;
+  folds: WalkForwardFoldReport[];
+  totalDays: number;
+  compoundedReturnPct: number;
+  meanFoldReturnPct: number;
+  positiveFolds: number;
+  annualizedReturnPct: number;
+  stitchedMaxDrawdownPct: number;
+  worstFoldMaxDrawdownPct: number;
+  calmar: number;
+  sharpe: number;
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  avgR: number;
+  tStat: number;
+  dsr: number;
+  dsrDetails: DeflatedSharpeStats;
+  totalFees: number;
+  totalFundingFee: number;
+  liquidationCount: number;
 }
 
 export interface ReplayComparisonResult {
@@ -277,11 +424,14 @@ interface OpenSimPosition {
   takeProfit: number | null;
   stopStage: 'initial' | 'breakeven' | 'trailing';
   maePrice: number | null;
+  liquidationPrice: number | null;
   quantity: number;
   leverage: number;
   notionalUsd: number;
   marginUsed: number;
   entryFee: number;
+  accumulatedFundingFee: number;
+  nextFundingIdx: number;
   entryScore: number;
   entryTier: RadarTier;
   peakPnlPercent: number;
@@ -310,7 +460,11 @@ interface PendingLimitOrder {
 const FIFTEEN_MIN_MS = 15 * 60_000;
 const LOOKBACK_15M = 96;
 const LOOKBACK_4H = 60;
+const LOOKBACK_4H_MACRO = 80;
 const PENDING_LIMIT_TIMEOUT_MS = 45 * 60_000;
+const ISOLATED_MMR = 0.005;
+const DEFAULT_MAKER_FEE_RATE = 0.0002;
+const EULER_GAMMA = 0.5772156649015329;
 
 /**
  * 构建默认对比参数组：覆盖「旧保守 2% / 紧保本 / 0.95×SL MAE」vs
@@ -616,7 +770,7 @@ function toPositionView(pos: OpenSimPosition, markPrice: number): PositionView {
     entryPrice: pos.entryPrice,
     markPrice,
     leverage: pos.leverage,
-    liquidationPrice: null,
+    liquidationPrice: pos.liquidationPrice,
     unrealizedPnl: grossUnrealized,
     unrealizedPnlPercent: roePct,
     peakPnlPercent: Math.max(pos.peakPnlPercent, roePct),
@@ -697,8 +851,164 @@ function computeMaePrice(
 }
 
 /**
+ * 逐仓保守强平价计算（维持保证金缓冲 0.5%，并纳入已结算累计资金费对逐仓保证金的影响）。
+ */
+function computeIsolatedLiquidationPrice(
+  pos: Pick<OpenSimPosition, 'side' | 'entryPrice' | 'leverage' | 'notionalUsd' | 'marginUsed' | 'accumulatedFundingFee'>,
+): number {
+  const effectiveMargin = Math.max(0, pos.marginUsed + pos.accumulatedFundingFee);
+  const marginRatio =
+    pos.notionalUsd > 0 ? effectiveMargin / pos.notionalUsd : 1 / Math.max(1, pos.leverage);
+  const liqDist = Math.max(0.002, marginRatio - ISOLATED_MMR);
+  return pos.side === 'long'
+    ? Math.max(1e-12, pos.entryPrice * (1 - liqDist))
+    : pos.entryPrice * (1 + liqDist);
+}
+
+/**
+ * 严格零前视 BTC 4h 宏观 Regime 分类器（基于已收盘 BTC 4h K 线的 EMA20 / EMA50 与 Kaufman 效率比 ER）。
+ *   - 样本 ≥ 50 根 4h 时严格采用 `EMA20 / EMA50`；
+ *   - 样本在 [12, 49] 时自适应缩短慢快周期以兼容短窗口单测；
+ *   - 样本 < 12 返回中性 `range_chop`。
+ */
+export function classifyBtc4hMacroRegime(closedBtc4h: readonly Kline[]): BtcMacroRegimeState {
+  const n = closedBtc4h.length;
+  if (n < 12) {
+    return {
+      regime: 'range_chop',
+      trendDirection: 'flat',
+      ema20: null,
+      ema50: null,
+      close: n > 0 ? closedBtc4h[n - 1]!.close : null,
+      efficiencyRatio: 0,
+    };
+  }
+
+  const closes = closedBtc4h.map((k) => k.close);
+  const close = closes[n - 1]!;
+  const slowPeriod = n >= 50 ? 50 : n;
+  const fastPeriod = n >= 50 ? 20 : Math.max(4, Math.floor(slowPeriod * 0.4));
+
+  const ema20 = last(ema(closes, fastPeriod));
+  const ema50 = last(ema(closes, slowPeriod));
+
+  const erWindow = Math.min(12, n - 1);
+  const netMove = Math.abs(closes[n - 1]! - closes[n - 1 - erWindow]!);
+  let pathLen = 0;
+  for (let i = n - erWindow; i < n; i += 1) {
+    pathLen += Math.abs(closes[i]! - closes[i - 1]!);
+  }
+  const efficiencyRatio = pathLen > 0 ? clamp(netMove / pathLen, 0, 1) : 0;
+
+  if (ema20 === null || ema50 === null || !(ema50 > 0)) {
+    return {
+      regime: 'range_chop',
+      trendDirection: 'flat',
+      ema20,
+      ema50,
+      close,
+      efficiencyRatio: round4(efficiencyRatio),
+    };
+  }
+
+  const spreadPct = ((ema20 - ema50) / ema50) * 100;
+  const isBull =
+    ema20 > ema50 &&
+    close > ema50 &&
+    (close >= ema20 * 0.995 || spreadPct >= 0.8) &&
+    (efficiencyRatio >= 0.22 || spreadPct >= 1.2);
+  const isBear =
+    ema20 < ema50 &&
+    close < ema50 &&
+    (close <= ema20 * 1.005 || spreadPct <= -0.8) &&
+    (efficiencyRatio >= 0.22 || spreadPct <= -1.2);
+
+  if (isBull) {
+    return {
+      regime: 'bull_trend',
+      trendDirection: 'up',
+      ema20,
+      ema50,
+      close,
+      efficiencyRatio: round4(efficiencyRatio),
+    };
+  }
+  if (isBear) {
+    return {
+      regime: 'bear_trend',
+      trendDirection: 'down',
+      ema20,
+      ema50,
+      close,
+      efficiencyRatio: round4(efficiencyRatio),
+    };
+  }
+  return {
+    regime: 'range_chop',
+    trendDirection: 'flat',
+    ema20,
+    ema50,
+    close,
+    efficiencyRatio: round4(efficiencyRatio),
+  };
+}
+
+/**
+ * 严格零前视查询 barCloseTime 时刻可见的最新 OI 及 1h / 4h OI 变化率（%）。
+ * 仅读取 `0 .. lastSeenOiIdx`（全部满足 `timestamp <= barCloseTime`）。
+ */
+function resolveOiMetricsAt(
+  oiSeries: readonly ReplayOiPoint[] | null,
+  lastSeenOiIdx: number,
+  barCloseTime: number,
+): { openInterestUsd: number | null; oiChange1hPct: number | null; oiChange4hPct: number | null } {
+  if (!oiSeries || lastSeenOiIdx < 0) {
+    return { openInterestUsd: null, oiChange1hPct: null, oiChange4hPct: null };
+  }
+  const latest = oiSeries[lastSeenOiIdx]!;
+  // 若最新 OI 观测早于当前 bar 超过 4 小时（例如 90d 前 60 天未覆盖 OI 窗口），视作缺失不造假
+  if (
+    !Number.isFinite(latest.openInterestUsd) ||
+    latest.openInterestUsd <= 0 ||
+    barCloseTime - latest.timestamp > 4 * 3_600_000
+  ) {
+    return { openInterestUsd: null, oiChange1hPct: null, oiChange4hPct: null };
+  }
+
+  const findRef = (targetOffsetMs: number, minOffsetMs: number, maxOffsetMs: number): number | null => {
+    const targetTs = latest.timestamp - targetOffsetMs;
+    const earliestTs = latest.timestamp - maxOffsetMs;
+    const latestTs = latest.timestamp - minOffsetMs;
+    let bestVal: number | null = null;
+    let bestDiff = Infinity;
+    for (let j = lastSeenOiIdx - 1; j >= 0; j -= 1) {
+      const pt = oiSeries[j]!;
+      if (pt.timestamp < earliestTs) break;
+      if (pt.timestamp > latestTs) continue;
+      if (!Number.isFinite(pt.openInterestUsd) || pt.openInterestUsd <= 0) continue;
+      const diff = Math.abs(pt.timestamp - targetTs);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestVal = pt.openInterestUsd;
+      }
+    }
+    return bestVal;
+  };
+
+  const ref1h = findRef(3_600_000, 45 * 60_000, 2 * 3_600_000);
+  const ref4h = findRef(4 * 3_600_000, 3.5 * 3_600_000, 5 * 3_600_000);
+
+  return {
+    openInterestUsd: latest.openInterestUsd,
+    oiChange1hPct: ref1h !== null ? ((latest.openInterestUsd - ref1h) / ref1h) * 100 : null,
+    oiChange4hPct: ref4h !== null ? ((latest.openInterestUsd - ref4h) / ref4h) * 100 : null,
+  };
+}
+
+/**
  * 保守撮合检查单根 15m K 线对持仓的触发顺序：
- *   1. 先判逆向保护（SL / 保本 / 追踪 / MAE），同根既穿 SL 又穿 TP 一律按止损结算；
+ *   0. 若启用 `simulateLiquidation`，先判逐仓保守强平线（跳空直穿或强平线比 SL/MAE 更紧时优先触发强平）；
+ *   1. 再判逆向保护（SL / 保本 / 追踪 / MAE），同根既穿 SL 又穿 TP 一律按止损结算；
  *   2. 若 MAE 比 SL 更紧（如旧参数 `0.95×SL`），价格下行/上行先触 MAE 则按 MAE 结算；
  *   3. 再判止盈 TP；
  *   4. 最后判时间止损（收盘价）。
@@ -719,6 +1029,21 @@ function checkBarExitForPosition(
         : 'stop_loss';
 
   if (isLong) {
+    // 0) 逐仓保守强平线模拟
+    if (profile.simulateLiquidation) {
+      const liqPrice = computeIsolatedLiquidationPrice(pos);
+      const effectiveNearestStop =
+        pos.maePrice !== null && pos.stopStage === 'initial'
+          ? Math.max(pos.stopLoss, pos.maePrice)
+          : pos.stopLoss;
+      const liqBeforeStop = liqPrice >= effectiveNearestStop;
+      if (bar.open <= liqPrice || (liqBeforeStop && bar.low <= liqPrice)) {
+        const bankruptcy = Math.max(1e-12, pos.entryPrice * (1 - 1 / Math.max(1, pos.leverage)));
+        const rawFill = Math.min(bar.open, liqPrice) * (1 - slip);
+        return { reason: 'liquidation', exitPrice: Math.max(bankruptcy, rawFill) };
+      }
+    }
+
     // 1) 逆向保护：比较 stopLoss 与 maePrice 谁离入场更近（更高价先被跌穿）
     const maeTriggersBeforeSl =
       pos.maePrice !== null && pos.stopStage === 'initial' && pos.maePrice > pos.stopLoss;
@@ -740,6 +1065,21 @@ function checkBarExitForPosition(
       return { reason: 'take_profit', exitPrice: rawFill };
     }
   } else {
+    // 0) 逐仓保守强平线模拟（空头逆向上涨）
+    if (profile.simulateLiquidation) {
+      const liqPrice = computeIsolatedLiquidationPrice(pos);
+      const effectiveNearestStop =
+        pos.maePrice !== null && pos.stopStage === 'initial'
+          ? Math.min(pos.stopLoss, pos.maePrice)
+          : pos.stopLoss;
+      const liqBeforeStop = liqPrice <= effectiveNearestStop;
+      if (bar.open >= liqPrice || (liqBeforeStop && bar.high >= liqPrice)) {
+        const bankruptcy = pos.entryPrice * (1 + 1 / Math.max(1, pos.leverage));
+        const rawFill = Math.max(bar.open, liqPrice) * (1 + slip);
+        return { reason: 'liquidation', exitPrice: Math.min(bankruptcy, rawFill) };
+      }
+    }
+
     // Short: 逆向上涨，更低价的逆向线先被涨穿
     const maeTriggersBeforeSl =
       pos.maePrice !== null && pos.stopStage === 'initial' && pos.maePrice < pos.stopLoss;
@@ -869,26 +1209,36 @@ export function runManagedReplay(
 ): ReplayReport {
   const initialEquity = profile.initialEquity;
   const oneWayFeeRate = Math.max(0, profile.roundTripFeeRate) / 2;
+  const makerOneWayFeeRate = Math.max(0, profile.makerFeeRate ?? DEFAULT_MAKER_FEE_RATE);
   const slip = Math.max(0, profile.slippageBps ?? 3) / 10_000;
   const warmupBars = Math.max(20, profile.warmupBars15m ?? 64);
   const cooldownBars = Math.max(0, profile.reentryCooldownBars ?? 4);
   const entryMode = profile.entryMode ?? 'auto';
+  const btcMacroMode: BtcMacroRegimeMode = profile.btcMacroRegimeMode ?? 'off';
   const effectiveMinScore = profile.allowWatchTier
     ? profile.minScoreThreshold
     : Math.max(profile.minScoreThreshold, AI500_DEFAULTS.strongThreshold);
 
+  const baseSpec = MANAGED_RISK_PROFILES[profile.baseProfile ?? 'balanced'];
+  const cbMaxDailyLossPct = profile.maxDailyLossPercent ?? baseSpec.maxDailyLossPercent;
+  const cbMaxTotalDdPct = profile.maxTotalDrawdownPercent ?? baseSpec.maxTotalDrawdownPercent;
+
   const strategyConfig = buildStrategyConfigForProfile(profile);
   const riskEngine = new RiskEngine();
 
-  // 为每个币种建立独立游标与时间索引（严格仅向右推进）
+  // 为每个币种建立独立游标与时间索引（严格仅向右推进，零前视）
   interface SymbolCursor {
     series: ReplaySymbolSeries;
     klines15m: readonly Kline[];
     klines4h: readonly Kline[] | null;
+    oiSeries: readonly ReplayOiPoint[] | null;
+    fundingSeries: readonly ReplayFundingPoint[] | null;
     derived4h: Kline[];
     indexByCloseTime: Map<number, number>;
     lastSeen15Idx: number;
     lastSeen4hIdx: number;
+    lastSeenOiIdx: number;
+    lastSeenFundingIdx: number;
   }
 
   const cursors: SymbolCursor[] = [];
@@ -897,6 +1247,14 @@ export function runManagedReplay(
   for (const s of dataset.symbols) {
     const sorted15 = [...s.klines15m].sort((a, b) => a.openTime - b.openTime);
     const sorted4h = s.klines4h ? [...s.klines4h].sort((a, b) => a.openTime - b.openTime) : null;
+    const sortedOi =
+      s.oiSeries && s.oiSeries.length > 0
+        ? [...s.oiSeries].sort((a, b) => a.timestamp - b.timestamp)
+        : null;
+    const sortedFunding =
+      s.fundingSeries && s.fundingSeries.length > 0
+        ? [...s.fundingSeries].sort((a, b) => a.fundingTime - b.fundingTime)
+        : null;
     const indexByCloseTime = new Map<number, number>();
     for (let i = 0; i < sorted15.length; i += 1) {
       const ct = sorted15[i]!.closeTime;
@@ -907,10 +1265,14 @@ export function runManagedReplay(
       series: s,
       klines15m: sorted15,
       klines4h: sorted4h,
+      oiSeries: sortedOi,
+      fundingSeries: sortedFunding,
       derived4h: [],
       indexByCloseTime,
       lastSeen15Idx: -1,
       lastSeen4hIdx: -1,
+      lastSeenOiIdx: -1,
+      lastSeenFundingIdx: -1,
     });
   }
 
@@ -934,6 +1296,11 @@ export function runManagedReplay(
   let maxDrawdownPct = 0;
   let currentUtcDay = -1;
   let dayStartEquity = initialEquity;
+  let dailyBreakerTrippedUtcDay = -1;
+  let circuitBreakerTriggeredDays = 0;
+  let totalDrawdownHalted = false;
+  let lastEvaluatedTime = 0;
+  let lastEvaluatedBarIdx = 0;
 
   const closePosition = (
     pos: OpenSimPosition,
@@ -943,13 +1310,16 @@ export function runManagedReplay(
     reason: ReplayCloseReason,
   ): void => {
     const exitNotional = pos.quantity * exitPrice;
-    const exitFee = exitNotional * oneWayFeeRate;
+    const exitFeeRate =
+      profile.makerTakeProfit && reason === 'take_profit' ? makerOneWayFeeRate : oneWayFeeRate;
+    const exitFee = exitNotional * exitFeeRate;
     const totalFee = pos.entryFee + exitFee;
     const grossPnl =
       pos.side === 'long'
         ? (exitPrice - pos.entryPrice) * pos.quantity
         : (pos.entryPrice - exitPrice) * pos.quantity;
-    const netPnl = netPnlOf({ grossPnl, fee: totalFee, fundingFee: 0 });
+    const fundingFee = pos.accumulatedFundingFee;
+    const netPnl = netPnlOf({ grossPnl, fee: totalFee, fundingFee });
     const initialRiskUsd = Math.abs(pos.entryPrice - pos.initialStopLoss) * pos.quantity;
     const rMultiple = initialRiskUsd > 0 ? netPnl / initialRiskUsd : 0;
     const holdingHours = Math.max(0, (exitTime - pos.entryTime) / 3_600_000);
@@ -978,6 +1348,7 @@ export function runManagedReplay(
       notionalUsd: round4(pos.notionalUsd),
       grossPnl,
       fee: totalFee,
+      fundingFee,
       netPnl,
       rMultiple,
       entryScore: pos.entryScore,
@@ -994,7 +1365,7 @@ export function runManagedReplay(
         pos.side === 'long'
           ? (mark - pos.entryPrice) * pos.quantity
           : (pos.entryPrice - mark) * pos.quantity;
-      eq += unreal - pos.entryFee;
+      eq += unreal - pos.entryFee + pos.accumulatedFundingFee;
     }
     return eq;
   };
@@ -1006,12 +1377,26 @@ export function runManagedReplay(
     return used;
   };
 
+  const resolveLatestFundingRate = (cursor: SymbolCursor, barCloseTime: number): number | null => {
+    if (cursor.fundingSeries && cursor.lastSeenFundingIdx >= 0) {
+      const latest = cursor.fundingSeries[cursor.lastSeenFundingIdx]!;
+      if (
+        Number.isFinite(latest.fundingRate) &&
+        barCloseTime - latest.fundingTime <= 24 * 3_600_000
+      ) {
+        return latest.fundingRate;
+      }
+    }
+    return cursor.series.fundingRate ?? null;
+  };
+
   const latestPrices = new Map<string, number>();
 
   for (let barStep = 0; barStep < timeline.length; barStep += 1) {
     const T = timeline[barStep]!;
+    if (profile.evaluationEndTime !== undefined && T > profile.evaluationEndTime) break;
 
-    // 0) 推进各币种游标到当前时间点 T（严格只读 closeTime <= T）
+    // 0) 推进各币种游标到当前时间点 T（严格只读 closeTime / timestamp / fundingTime <= T）
     const activeBarsThisStep = new Map<string, { cursor: SymbolCursor; bar: Kline; idx15: number }>();
     for (const c of cursors) {
       const idx15 = c.indexByCloseTime.get(T);
@@ -1020,6 +1405,19 @@ export function runManagedReplay(
         const bar = c.klines15m[idx15]!;
         latestPrices.set(c.series.symbol, bar.close);
         activeBarsThisStep.set(c.series.symbol, { cursor: c, bar, idx15 });
+
+        if (!c.klines4h) {
+          // 增量追加已满 16 根的 4h K 线块，与 aggregate15mTo4hClosed(klines15m.slice(0, idx15 + 1)) 严格等价且 O(1)
+          const targetChunks = Math.floor((idx15 + 1) / 16);
+          while (c.derived4h.length < targetChunks) {
+            const chunkIdx = c.derived4h.length;
+            const chunk = aggregate15mTo4hClosed(
+              c.klines15m.slice(chunkIdx * 16, chunkIdx * 16 + 16),
+            );
+            if (chunk[0]) c.derived4h.push(chunk[0]);
+            else break;
+          }
+        }
       }
       if (c.klines4h) {
         while (
@@ -1029,7 +1427,30 @@ export function runManagedReplay(
           c.lastSeen4hIdx += 1;
         }
       }
+      if (c.oiSeries) {
+        while (
+          c.lastSeenOiIdx + 1 < c.oiSeries.length &&
+          c.oiSeries[c.lastSeenOiIdx + 1]!.timestamp <= T
+        ) {
+          c.lastSeenOiIdx += 1;
+        }
+      }
+      if (c.fundingSeries) {
+        while (
+          c.lastSeenFundingIdx + 1 < c.fundingSeries.length &&
+          c.fundingSeries[c.lastSeenFundingIdx + 1]!.fundingTime <= T
+        ) {
+          c.lastSeenFundingIdx += 1;
+        }
+      }
     }
+
+    // 因果预热前缀：仅推进历史游标与 4h EMA50，不交易不记账
+    if (profile.evaluationStartTime !== undefined && T < profile.evaluationStartTime) {
+      continue;
+    }
+    lastEvaluatedTime = T;
+    lastEvaluatedBarIdx = barStep;
 
     const stepUtcDay = Math.floor(T / 86_400_000);
     if (stepUtcDay !== currentUtcDay) {
@@ -1037,11 +1458,26 @@ export function runManagedReplay(
       dayStartEquity = computeMarkToMarketEquity(latestPrices);
     }
 
+    // 计算当前 bar 严格零前视 BTC 4h 宏观 Regime（仅在需要时计算）
+    let btcRegime: BtcMacroRegimeState | null = null;
+    if (
+      btcCursor &&
+      (btcMacroMode !== 'off' || profile.regimeAdaptiveProfitLock || profile.recordTrace)
+    ) {
+      const btc4hVisible = btcCursor.klines4h
+        ? btcCursor.klines4h.slice(
+            Math.max(0, btcCursor.lastSeen4hIdx + 1 - LOOKBACK_4H_MACRO),
+            btcCursor.lastSeen4hIdx + 1,
+          )
+        : btcCursor.derived4h.slice(-LOOKBACK_4H_MACRO);
+      btcRegime = classifyBtc4hMacroRegime(btc4hVisible);
+    }
+
     // 1) 先撮合已有待成交 Maker 限价挂单（在上一根或更早挂出，检查本根 bar 是否触价成交）
     for (const [symbol, pend] of [...pendingLimits.entries()]) {
       const active = activeBarsThisStep.get(symbol);
       if (!active) continue;
-      const { bar } = active;
+      const { cursor, bar } = active;
       if (T > pend.expiresAtTime) {
         pendingLimits.delete(symbol);
         continue;
@@ -1069,38 +1505,66 @@ export function runManagedReplay(
         takeProfit: pend.takeProfit,
         stopStage: 'initial',
         maePrice: computeMaePrice(pend.side, fillPrice, pend.stopLoss, profile.maeMultipleOfSl),
+        liquidationPrice: null,
         quantity: pend.quantity,
         leverage: pend.leverage,
         notionalUsd: fillNotional,
         marginUsed: fillNotional / pend.leverage,
         entryFee,
+        accumulatedFundingFee: 0,
+        nextFundingIdx: cursor.lastSeenFundingIdx + 1,
         entryScore: pend.entryScore,
         entryTier: pend.entryTier,
         peakPnlPercent: 0,
       };
+      if (profile.simulateLiquidation) {
+        newPos.liquidationPrice = computeIsolatedLiquidationPrice(newPos);
+      }
       openPositions.set(symbol, newPos);
 
-      // 保守处理：若成交当根 K 线同时打穿止损/MAE，按止损结算（绝不假定先涨后跌）
+      // 保守处理：若成交当根 K 线同时打穿止损/MAE/强平，按逆向保护结算（绝不假定先涨后跌）
       const sameBarExit = checkBarExitForPosition(newPos, bar, profile);
       if (sameBarExit && sameBarExit.reason !== 'take_profit') {
         closePosition(newPos, sameBarExit.exitPrice, bar.closeTime, barStep, sameBarExit.reason);
       }
     }
 
-    // 2) 对本根之前已持有的仓位执行保守出场撮合（SL/MAE > TP > 时间止损）与收盘后保本/追踪移损
+    // 2) 对本根之前已持有的仓位：先按真实 8h 资金费结算点结算现金流，再执行保守出场撮合与收盘后保本/追踪移损
     for (const [symbol, pos] of [...openPositions.entries()]) {
       if (pos.entryBarIndex === barStep) continue; // 本根刚成交的限价单已在上面保守核验
       const active = activeBarsThisStep.get(symbol);
       if (!active) continue;
       const { cursor, bar, idx15 } = active;
 
+      // 2a) 跨过真实 8h 资金费结算点（pos.entryTime < f.fundingTime <= bar.closeTime）：
+      //     多头付正费率（负现金流）、空头收正费率（正现金流），严格与 netPnl / finalEquity 对平
+      if (cursor.fundingSeries && cursor.lastSeenFundingIdx >= 0) {
+        while (pos.nextFundingIdx <= cursor.lastSeenFundingIdx) {
+          const f = cursor.fundingSeries[pos.nextFundingIdx]!;
+          pos.nextFundingIdx += 1;
+          if (f.fundingTime <= pos.entryTime) continue;
+          if (!Number.isFinite(f.fundingRate) || f.fundingRate === 0) continue;
+          const refPrice = f.fundingTime <= bar.openTime + 60_000 ? bar.open : bar.close;
+          const settleNotional = pos.quantity * refPrice;
+          const cashflow =
+            pos.side === 'long'
+              ? -settleNotional * f.fundingRate
+              : settleNotional * f.fundingRate;
+          pos.accumulatedFundingFee += cashflow;
+        }
+        if (profile.simulateLiquidation) {
+          pos.liquidationPrice = computeIsolatedLiquidationPrice(pos);
+        }
+      }
+
+      // 2b) 保守出场撮合（强平 > SL/MAE > TP > 时间止损）
       const exit = checkBarExitForPosition(pos, bar, profile);
       if (exit) {
         closePosition(pos, exit.exitPrice, bar.closeTime, barStep, exit.reason);
         continue;
       }
 
-      // 存活过本根后，更新峰值浮盈并用收盘价调用生产 `shouldMoveStopToBreakeven` 棘轮移损（下一根生效）
+      // 2c) 存活过本根后，更新峰值浮盈并用收盘价调用生产 `shouldMoveStopToBreakeven` 棘轮移损（下一根生效）
       const closeUnreal =
         pos.side === 'long'
           ? (bar.close - pos.entryPrice) * pos.quantity
@@ -1114,6 +1578,19 @@ export function runManagedReplay(
         const atrVal = last(atr([...visible15m], Math.min(14, Math.max(3, visible15m.length - 1))));
         const atr15mPct = atrVal !== null && bar.close > 0 ? (atrVal / bar.close) * 100 : null;
 
+        // 震荡自适应 Stage 1.5 锁利：震荡市切 1.55R→0.45R，趋势市保留 1.80R→0.60R（或配置值）
+        let effProfitLockTriggerR = profile.profitLockTriggerR;
+        let effProfitLockFloorR = profile.profitLockFloorR;
+        if (profile.regimeAdaptiveProfitLock && btcRegime !== null) {
+          if (btcRegime.regime === 'range_chop') {
+            effProfitLockTriggerR = 1.55;
+            effProfitLockFloorR = 0.45;
+          } else {
+            effProfitLockTriggerR = profile.profitLockTriggerR ?? 1.8;
+            effProfitLockFloorR = profile.profitLockFloorR ?? 0.6;
+          }
+        }
+
         const verdict = shouldMoveStopToBreakeven({
           side: pos.side,
           entryPrice: pos.entryPrice,
@@ -1126,8 +1603,8 @@ export function runManagedReplay(
           breakevenTriggerR: profile.breakevenTriggerR,
           minBreakevenPriceMovePct: profile.minBreakevenPriceMovePct ?? 1.5,
           breakevenFeeBufferPct: profile.breakevenFeeBufferPct ?? 0.12,
-          profitLockTriggerR: profile.profitLockTriggerR,
-          profitLockFloorR: profile.profitLockFloorR,
+          profitLockTriggerR: effProfitLockTriggerR,
+          profitLockFloorR: effProfitLockFloorR,
           trailTriggerR: profile.trailingStartR,
           initialStopLoss: pos.initialStopLoss,
           atr15mPct,
@@ -1150,7 +1627,31 @@ export function runManagedReplay(
       }
     }
 
-    // 3) 评估本根收盘后的新开仓信号（严格仅读取 0..idx15 及已收盘 4h）
+    // 2.5) 检查日亏/总回撤硬熔断（启用时仅阻断新开仓并撤挂单，现有持仓止损保护继续运作）
+    if (profile.enableCircuitBreaker) {
+      const eqCheck = computeMarkToMarketEquity(latestPrices);
+      const dailyLossPct =
+        dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - eqCheck) / dayStartEquity) * 100) : 0;
+      const totalDdPct =
+        highWaterEquity > 0
+          ? Math.max(0, ((highWaterEquity - eqCheck) / highWaterEquity) * 100)
+          : 0;
+      if (!totalDrawdownHalted && cbMaxTotalDdPct > 0 && totalDdPct >= cbMaxTotalDdPct) {
+        totalDrawdownHalted = true;
+        pendingLimits.clear();
+      }
+      if (
+        cbMaxDailyLossPct > 0 &&
+        dailyLossPct >= cbMaxDailyLossPct &&
+        dailyBreakerTrippedUtcDay !== stepUtcDay
+      ) {
+        dailyBreakerTrippedUtcDay = stepUtcDay;
+        circuitBreakerTriggeredDays += 1;
+        pendingLimits.clear();
+      }
+    }
+
+    // 3) 评估本根收盘后的新开仓信号（严格仅读取 0..idx15、已收盘 4h、<= T 的历史 OI 与资金费率）
     let btcRet1h: number | null = null;
     let btcRet4h: number | null = null;
     if (btcCursor && btcCursor.lastSeen15Idx >= 16) {
@@ -1166,6 +1667,9 @@ export function runManagedReplay(
       bar: Kline;
       visible15m: readonly Kline[];
       candidate: Ai500Candidate;
+      oiChange1hPct: number | null;
+      oiChange4hPct: number | null;
+      fundingRate: number | null;
     }
 
     const opportunities: ScoredOpportunity[] = [];
@@ -1179,81 +1683,98 @@ export function runManagedReplay(
       const winStart = Math.max(0, idx15 + 1 - LOOKBACK_15M);
       const visible15m = cursor.klines15m.slice(winStart, idx15 + 1);
 
-      let visible4h: readonly Kline[];
-      if (cursor.klines4h) {
-        visible4h = cursor.klines4h.slice(
-          Math.max(0, cursor.lastSeen4hIdx + 1 - LOOKBACK_4H),
-          cursor.lastSeen4hIdx + 1,
-        );
-      } else {
-        // 增量追加已满 16 根的 4h K 线块，与 aggregate15mTo4hClosed(klines15m.slice(0, idx15 + 1)) 严格等价且 O(1)
-        const targetChunks = Math.floor((idx15 + 1) / 16);
-        while (cursor.derived4h.length < targetChunks) {
-          const chunkIdx = cursor.derived4h.length;
-          const chunk = aggregate15mTo4hClosed(
-            cursor.klines15m.slice(chunkIdx * 16, chunkIdx * 16 + 16),
-          );
-          if (chunk[0]) cursor.derived4h.push(chunk[0]);
-          else break;
-        }
-        visible4h = cursor.derived4h.slice(-LOOKBACK_4H);
-      }
+      const visible4h: readonly Kline[] = cursor.klines4h
+        ? cursor.klines4h.slice(
+            Math.max(0, cursor.lastSeen4hIdx + 1 - LOOKBACK_4H),
+            cursor.lastSeen4hIdx + 1,
+          )
+        : cursor.derived4h.slice(-LOOKBACK_4H);
 
       const quoteVolume24h = visible15m.reduce((s, k) => s + k.quoteVolume, 0);
       const changePercent24h = computeReturnPct(
         visible15m,
         Math.min(96, Math.max(1, visible15m.length - 1)),
       );
+      const oiSnap = resolveOiMetricsAt(cursor.oiSeries, cursor.lastSeenOiIdx, T);
+      const latestFunding = resolveLatestFundingRate(cursor, T);
 
       const candidate = scoreAi500Symbol({
         symbol,
         price: bar.close,
         quoteVolume24h: quoteVolume24h > 0 ? quoteVolume24h : 50_000_000,
         changePercent24h,
-        fundingRate: cursor.series.fundingRate ?? null,
+        fundingRate: latestFunding,
         klines15m: visible15m,
         klines4h: visible4h,
+        openInterestUsd: oiSnap.openInterestUsd,
+        oiChange1hPct: oiSnap.oiChange1hPct,
+        oiChange4hPct: oiSnap.oiChange4hPct,
         btcReturn1hPct: symbol.toUpperCase() === 'BTCUSDT' ? null : btcRet1h,
         btcReturn4hPct: symbol.toUpperCase() === 'BTCUSDT' ? null : btcRet4h,
       });
 
       radarBySymbol.set(symbol, { score: candidate.score, tier: candidate.tier });
-      opportunities.push({ symbol, cursor, bar, visible15m, candidate });
+      opportunities.push({
+        symbol,
+        cursor,
+        bar,
+        visible15m,
+        candidate,
+        oiChange1hPct: oiSnap.oiChange1hPct,
+        oiChange4hPct: oiSnap.oiChange4hPct,
+        fundingRate: latestFunding,
+      });
     }
 
     // 按 AI500 评分降序择优开仓
     opportunities.sort((a, b) => b.candidate.score - a.candidate.score);
 
+    const breakerActive =
+      profile.enableCircuitBreaker === true &&
+      (totalDrawdownHalted || dailyBreakerTrippedUtcDay === stepUtcDay);
+
     for (const opp of opportunities) {
       const { symbol, cursor, bar, visible15m, candidate } = opp;
       if (openPositions.has(symbol) || pendingLimits.has(symbol)) continue;
 
-      const coolUntil = cooldownUntilBar.get(symbol) ?? -1;
-      if (barStep < coolUntil) {
-        trace?.push({
+      const pushTrace = (
+        action: ReplayBarTraceEntry['action'],
+        reason?: string,
+      ): void => {
+        if (!trace) return;
+        trace.push({
           barIndex: barStep,
           time: T,
           symbol,
           score: candidate.score,
           tier: candidate.tier,
           bias: candidate.bias,
-          action: 'skipped',
-          reason: 'cooldown',
+          action,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(cursor.oiSeries
+            ? { oiChange1hPct: opp.oiChange1hPct, oiChange4hPct: opp.oiChange4hPct }
+            : {}),
+          ...(cursor.fundingSeries ? { fundingRate: opp.fundingRate } : {}),
+          ...(btcRegime !== null ? { btcMacroRegime: btcRegime.regime } : {}),
         });
+      };
+
+      if (breakerActive) {
+        pushTrace(
+          'skipped',
+          totalDrawdownHalted ? 'total_dd_circuit_breaker' : 'daily_circuit_breaker',
+        );
+        continue;
+      }
+
+      const coolUntil = cooldownUntilBar.get(symbol) ?? -1;
+      if (barStep < coolUntil) {
+        pushTrace('skipped', 'cooldown');
         continue;
       }
 
       if (candidate.bias === 'neutral' || candidate.score < effectiveMinScore) {
-        trace?.push({
-          barIndex: barStep,
-          time: T,
-          symbol,
-          score: candidate.score,
-          tier: candidate.tier,
-          bias: candidate.bias,
-          action: 'skipped',
-          reason: candidate.bias === 'neutral' ? 'neutral_bias' : 'below_min_score',
-        });
+        pushTrace('skipped', candidate.bias === 'neutral' ? 'neutral_bias' : 'below_min_score');
         continue;
       }
 
@@ -1262,6 +1783,24 @@ export function runManagedReplay(
 
       const side: PositionSide = candidate.bias;
       const isLong = side === 'long';
+
+      // BTC 4h 宏观 Regime 逆势门控（off / half_risk / block_counter）
+      let macroRiskScale = 1.0;
+      if (btcMacroMode !== 'off' && btcRegime !== null) {
+        const isCounterMacro =
+          (btcRegime.regime === 'bull_trend' && side === 'short') ||
+          (btcRegime.regime === 'bear_trend' && side === 'long');
+        if (isCounterMacro) {
+          if (btcMacroMode === 'block_counter') {
+            pushTrace('skipped', 'counter_btc_macro_regime');
+            continue;
+          }
+          if (btcMacroMode === 'half_risk') {
+            macroRiskScale = 0.5;
+          }
+        }
+      }
+
       const atrVal =
         last(atr([...visible15m], Math.min(14, Math.max(3, visible15m.length - 1)))) ??
         bar.close * 0.015;
@@ -1304,28 +1843,45 @@ export function runManagedReplay(
           equityNow,
           profile.riskPerTradePercent,
         );
-        const profileSpec = MANAGED_RISK_PROFILES[profile.baseProfile ?? 'balanced'];
         const throttle = computeDynamicRiskThrottle({
           dailyLossPercent: dailyLossPct,
           totalDrawdownPercent: totalDdPct,
           consecutiveLosses: streakSummary.consecutiveLosses,
           trendRecoveryConfirmed: streakSummary.trendRecoveryConfirmed,
-          maxDailyLossPercent: profileSpec.maxDailyLossPercent,
-          maxTotalDrawdownPercent: profileSpec.maxTotalDrawdownPercent,
+          maxDailyLossPercent: cbMaxDailyLossPct,
+          maxTotalDrawdownPercent: cbMaxTotalDdPct,
           tiers: profile.dynamicRiskTiers,
         });
         effectiveRiskPct = profile.riskPerTradePercent * throttle.scale;
         effectiveMaxDirPct = profile.maxDirectionalRiskPercent * throttle.scale;
       }
 
+      // 叠加 BTC 4h 宏观 Regime 逆势半风险缩放
+      if (macroRiskScale < 1) {
+        effectiveRiskPct *= macroRiskScale;
+        effectiveMaxDirPct *= macroRiskScale;
+      }
+
       const riskUsd = (equityNow * effectiveRiskPct) / 100;
       const slDist = Math.abs(plannedEntry - stopLoss);
       const targetNotional = slDist > 0 ? (riskUsd / slDist) * plannedEntry : equityNow * 0.5;
 
+      // 可选 Switch A 强平距 ≥ N×SL 硬约束自动降杠杆
+      let plannedLeverage = strategyConfig.riskControl.altcoinMaxLeverage;
+      if (profile.minLiqToSlMultiple && profile.minLiqToSlMultiple > 0 && plannedEntry > 0) {
+        const stopDistPct = (slDist / plannedEntry) * 100;
+        const maxSafeLev = Math.floor(100 / (stopDistPct * profile.minLiqToSlMultiple + 0.5));
+        if (maxSafeLev < 1) {
+          pushTrace('rejected', 'liq_distance_too_tight');
+          continue;
+        }
+        plannedLeverage = Math.min(plannedLeverage, maxSafeLev);
+      }
+
       const decision: Decision = {
         symbol,
         action: isLong ? 'open_long' : 'open_short',
-        leverage: strategyConfig.riskControl.altcoinMaxLeverage,
+        leverage: plannedLeverage,
         positionSizeUsd: targetNotional,
         entryType: useLimitEntry ? 'limit' : 'market',
         limitPrice: useLimitEntry ? plannedEntry : null,
@@ -1379,9 +1935,11 @@ export function runManagedReplay(
         entriesThisCycle: 0,
         entriesLastHour: 0,
         roundTripFeeRate: profile.roundTripFeeRate,
+        minLiquidationToStopMultiple: profile.minLiqToSlMultiple ?? 0,
         managedGuard: {
           radarBySymbol,
           strongThreshold: entryMode === 'market' ? effectiveMinScore : AI500_DEFAULTS.strongThreshold,
+          enforceWatchTierGuard: false,
           watchMaxRiskPercent: Math.max(0.5, profile.riskPerTradePercent * 0.5),
           watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
           watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
@@ -1393,16 +1951,7 @@ export function runManagedReplay(
       const verdict = riskEngine.review([decision], riskEnv);
       const approved = verdict.approved[0];
       if (!approved || !approved.quantity || approved.quantity <= 0 || approved.stopLoss === null) {
-        trace?.push({
-          barIndex: barStep,
-          time: T,
-          symbol,
-          score: candidate.score,
-          tier: candidate.tier,
-          bias: candidate.bias,
-          action: 'rejected',
-          reason: verdict.rejected[0]?.reason ?? 'risk_rejected',
-        });
+        pushTrace('rejected', verdict.rejected[0]?.reason ?? 'risk_rejected');
         continue;
       }
 
@@ -1424,15 +1973,7 @@ export function runManagedReplay(
           placedBarIndex: barStep,
           expiresAtTime: T + PENDING_LIMIT_TIMEOUT_MS,
         });
-        trace?.push({
-          barIndex: barStep,
-          time: T,
-          symbol,
-          score: candidate.score,
-          tier: candidate.tier,
-          bias: candidate.bias,
-          action: 'placed_limit',
-        });
+        pushTrace('placed_limit');
       } else {
         const fillPrice = isLong ? bar.close * (1 + slip) : bar.close * (1 - slip);
         const fillNotional = approved.quantity * fillPrice;
@@ -1449,7 +1990,7 @@ export function runManagedReplay(
               : Math.min(approved.takeProfit, fillPrice * 0.999)
             : null;
 
-        openPositions.set(symbol, {
+        const openedPos: OpenSimPosition = {
           id: nextPositionId++,
           symbol,
           side,
@@ -1462,24 +2003,23 @@ export function runManagedReplay(
           takeProfit: safeTp,
           stopStage: 'initial',
           maePrice: computeMaePrice(side, fillPrice, safeSl, profile.maeMultipleOfSl),
+          liquidationPrice: null,
           quantity: approved.quantity,
           leverage: approved.leverage,
           notionalUsd: fillNotional,
           marginUsed: fillNotional / Math.max(1, approved.leverage),
           entryFee,
+          accumulatedFundingFee: 0,
+          nextFundingIdx: cursor.lastSeenFundingIdx + 1,
           entryScore: candidate.score,
           entryTier: candidate.tier,
           peakPnlPercent: 0,
-        });
-        trace?.push({
-          barIndex: barStep,
-          time: T,
-          symbol,
-          score: candidate.score,
-          tier: candidate.tier,
-          bias: candidate.bias,
-          action: 'entered_market',
-        });
+        };
+        if (profile.simulateLiquidation) {
+          openedPos.liquidationPrice = computeIsolatedLiquidationPrice(openedPos);
+        }
+        openPositions.set(symbol, openedPos);
+        pushTrace('entered_market');
       }
     }
 
@@ -1496,8 +2036,13 @@ export function runManagedReplay(
   }
 
   // 5) 回测结束强制按末根收盘价平掉所有未结持仓，确保净值闭环：`finalEquity === initialEquity + sum(netPnl)`
-  const lastTime = timeline.length > 0 ? timeline[timeline.length - 1]! : 0;
-  const lastBarIdx = Math.max(0, timeline.length - 1);
+  const lastTime =
+    lastEvaluatedTime > 0
+      ? lastEvaluatedTime
+      : timeline.length > 0
+        ? timeline[timeline.length - 1]!
+        : 0;
+  const lastBarIdx = lastEvaluatedTime > 0 ? lastEvaluatedBarIdx : Math.max(0, timeline.length - 1);
   for (const pos of [...openPositions.values()]) {
     const px = latestPrices.get(pos.symbol) ?? pos.entryPrice;
     const exitPrice = pos.side === 'long' ? Math.max(1e-12, px * (1 - slip)) : px * (1 + slip);
@@ -1528,6 +2073,7 @@ export function runManagedReplay(
   let netWinSum = 0;
   let netLossSum = 0;
   let totalFees = 0;
+  let totalFundingFee = 0;
   let totalNetPnl = 0;
   let sumR = 0;
   let sumHoldHours = 0;
@@ -1539,6 +2085,7 @@ export function runManagedReplay(
     take_profit: 0,
     mae_stop: 0,
     time_stop: 0,
+    liquidation: 0,
     end_of_data: 0,
   };
 
@@ -1550,6 +2097,7 @@ export function runManagedReplay(
     else if (t.netPnl < 0) netLossSum += Math.abs(t.netPnl);
 
     totalFees += t.fee;
+    totalFundingFee += t.fundingFee;
     totalNetPnl += t.netPnl;
     sumR += t.rMultiple;
     sumHoldHours += t.holdingHours;
@@ -1579,11 +2127,15 @@ export function runManagedReplay(
     grossProfit,
     grossLoss,
     totalFees,
+    totalFundingFee,
     feeToGrossProfitRatio: round4(feeToGrossProfitRatio),
     totalNetPnl,
     profitFactor: Number.isFinite(profitFactor) ? round2(profitFactor) : profitFactor,
     avgR: round4(avgR),
     avgHoldingHours: round2(avgHoldingHours),
+    liquidationCount: closeReasonCounts.liquidation,
+    circuitBreakerTriggeredDays,
+    totalDrawdownHalted,
     closeReasonCounts,
     tierAudit: buildTierAudit(trades),
     trades,
@@ -1702,12 +2254,12 @@ export function formatReplayComparisonTable(comparison: ReplayComparisonResult):
   lines.push('');
 
   lines.push('【二、平仓原因分布】');
-  lines.push('| 策略配置 | 止损SL | 保本BE | 追踪Trail | 止盈TP | MAE硬线 | 时间止损 | 期末结算 |');
-  lines.push('|---|---:|---:|---:|---:|---:|---:|---:|');
+  lines.push('| 策略配置 | 止损SL | 保本BE | 追踪Trail | 止盈TP | MAE硬线 | 时间止损 | 强平Liq | 期末结算 |');
+  lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
   for (const r of comparison.reports) {
     const c = r.closeReasonCounts;
     lines.push(
-      `| ${r.profileName} | ${c.stop_loss} | ${c.breakeven_stop} | ${c.trailing_stop} | ${c.take_profit} | ${c.mae_stop} | ${c.time_stop} | ${c.end_of_data} |`,
+      `| ${r.profileName} | ${c.stop_loss} | ${c.breakeven_stop} | ${c.trailing_stop} | ${c.take_profit} | ${c.mae_stop} | ${c.time_stop} | ${c.liquidation} | ${c.end_of_data} |`,
     );
   }
   lines.push('');
@@ -1730,6 +2282,396 @@ export function formatReplayComparisonTable(comparison: ReplayComparisonResult):
     `综合领先：最高收益=[${comparison.bestByReturn ?? 'N/A'}] · 最高PF=[${comparison.bestByProfitFactor ?? 'N/A'}] · 最低回撤=[${comparison.lowestDrawdown ?? 'N/A'}]`,
   );
   return lines.join('\n');
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Institutional Statistics: Deflated Sharpe Ratio (2014) & Walk-Forward WFO  */
+/* -------------------------------------------------------------------------- */
+
+/** 标准正态分布 CDF（Abramowitz & Stegun 7.1.26，精度 ~1e-7）。 */
+function normalCdf(x: number): number {
+  const t = 1 / (1 + (0.3275911 * Math.abs(x)) / Math.SQRT2);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) *
+      t) *
+      Math.exp(-((x / Math.SQRT2) ** 2));
+  const erf = x >= 0 ? y : -y;
+  return 0.5 * (1 + erf);
+}
+
+/** 标准正态分布分位数函数 Φ⁻¹(p)（Acklam 近似，精度 ~1e-9）。 */
+function normalInv(p: number): number {
+  const clampedP = Math.max(1e-12, Math.min(1 - 1e-12, p));
+  const a = [
+    -3.969683028665376e1, 2.209460984245205e2, -2.759285104469687e2, 1.38357751867269e2,
+    -3.066479806614716e1, 2.506628277459239,
+  ];
+  const b = [
+    -5.447609879822406e1, 1.615858368580409e2, -1.556989798598866e2, 6.680131188771972e1,
+    -1.328068155288572e1,
+  ];
+  const c = [
+    -7.784894002430293e-3, -3.223964580411365e-1, -2.400758277161838, -2.549732539343734,
+    4.374664141464968, 2.938163982698783,
+  ];
+  const d = [7.784695709041462e-3, 3.224671290700398e-1, 2.445134137142996, 3.754408661907416];
+  const pl = 0.02425;
+  if (clampedP < pl) {
+    const q = Math.sqrt(-2 * Math.log(clampedP));
+    return (
+      (((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
+      ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1)
+    );
+  }
+  if (clampedP > 1 - pl) {
+    const q = Math.sqrt(-2 * Math.log(1 - clampedP));
+    return -(
+      (((((c[0]! * q + c[1]!) * q + c[2]!) * q + c[3]!) * q + c[4]!) * q + c[5]!) /
+      ((((d[0]! * q + d[1]!) * q + d[2]!) * q + d[3]!) * q + 1)
+    );
+  }
+  const q = clampedP - 0.5;
+  const r = q * q;
+  return (
+    ((((((a[0]! * r + a[1]!) * r + a[2]!) * r + a[3]!) * r + a[4]!) * r + a[5]!) * q) /
+    (((((b[0]! * r + b[1]!) * r + b[2]!) * r + b[3]!) * r + b[4]!) * r + 1)
+  );
+}
+
+/**
+ * Bailey & López de Prado (2014) Deflated Sharpe Ratio（DSR，严格无重复 `√(N-1)` 缩放）：
+ *
+ *   Var(SR) = (1 - γ3·SR + ((γ4 - 1) / 4)·SR²) / (N - 1)
+ *   SE(SR)  = √Var(SR)                              // 已含 1 / √(N - 1)
+ *   SR0     = SE(SR) · [ (1 - γ)·Φ⁻¹(1 - 1/K) + γ·Φ⁻¹(1 - 1/(K·e)) ]
+ *   z       = (SR - SR0) / SE(SR)                   // 严禁再乘 √(N - 1)！
+ *   DSR     = Φ(z)
+ */
+export function computeDeflatedSharpeRatio(
+  returns: readonly number[],
+  trials = 1,
+): DeflatedSharpeStats {
+  const k = Math.max(1, Math.round(Number.isFinite(trials) ? trials : 1));
+  const clean = returns.filter((r) => Number.isFinite(r));
+  const n = clean.length;
+  if (n < 4) {
+    return {
+      sharpePerPeriod: 0,
+      thresholdSharpePerPeriod: 0,
+      samples: n,
+      trials: k,
+      skew: 0,
+      kurtosis: 3,
+      seSharpe: 0,
+      zScore: 0,
+      dsr: 0,
+    };
+  }
+
+  const mean = clean.reduce((s, r) => s + r, 0) / n;
+  let sumSq = 0;
+  for (const r of clean) sumSq += (r - mean) ** 2;
+  const sampleVar = sumSq / (n - 1);
+  const sampleSd = Math.sqrt(sampleVar);
+  const popSd = Math.sqrt(sumSq / n);
+  if (!(sampleSd > 1e-12) || !(popSd > 1e-12)) {
+    return {
+      sharpePerPeriod: 0,
+      thresholdSharpePerPeriod: 0,
+      samples: n,
+      trials: k,
+      skew: 0,
+      kurtosis: 3,
+      seSharpe: 0,
+      zScore: 0,
+      dsr: 0,
+    };
+  }
+
+  const sharpePerPeriod = mean / sampleSd;
+  let m3 = 0;
+  let m4 = 0;
+  for (const r of clean) {
+    const z = (r - mean) / popSd;
+    const z2 = z * z;
+    m3 += z2 * z;
+    m4 += z2 * z2;
+  }
+  const skew = m3 / n;
+  const kurtosis = m4 / n;
+
+  // Bailey & López de Prado (2014) Eq. (2): varSr 已除以 (n - 1)，seSharpe 直接为标准误
+  const rawVarSr =
+    (1 - skew * sharpePerPeriod + ((kurtosis - 1) / 4) * sharpePerPeriod ** 2) / (n - 1);
+  const varSr = Number.isFinite(rawVarSr) && rawVarSr > 1e-12 ? rawVarSr : 1 / (n - 1);
+  const seSharpe = Math.sqrt(varSr);
+
+  const expectedMaxMultiplier =
+    k < 2
+      ? 0
+      : (1 - EULER_GAMMA) * normalInv(1 - 1 / k) + EULER_GAMMA * normalInv(1 - 1 / (k * Math.E));
+  const thresholdSharpePerPeriod = seSharpe * expectedMaxMultiplier;
+  const zScore = (sharpePerPeriod - thresholdSharpePerPeriod) / seSharpe;
+  const dsr = normalCdf(zScore);
+
+  return {
+    sharpePerPeriod: round4(sharpePerPeriod),
+    thresholdSharpePerPeriod: round4(thresholdSharpePerPeriod),
+    samples: n,
+    trials: k,
+    skew: round4(skew),
+    kurtosis: round4(kurtosis),
+    seSharpe: round4(seSharpe),
+    zScore: round4(zScore),
+    dsr: round4(dsr),
+  };
+}
+
+function extractUtcDailyReturns(
+  equityCurve: readonly ReplayEquityPoint[],
+  initialEquity: number,
+): number[] {
+  if (equityCurve.length === 0 || !(initialEquity > 0)) return [];
+  const dayLastEquity = new Map<number, number>();
+  for (const pt of equityCurve) {
+    const utcDay = Math.floor(pt.time / 86_400_000);
+    dayLastEquity.set(utcDay, pt.equity);
+  }
+  const daysSorted = [...dayLastEquity.keys()].sort((a, b) => a - b);
+  const dailyReturns: number[] = [];
+  let prev = initialEquity;
+  for (const day of daysSorted) {
+    const eq = dayLastEquity.get(day)!;
+    const ret = prev > 0 ? (eq - prev) / prev : 0;
+    dailyReturns.push(ret);
+    prev = eq;
+  }
+  return dailyReturns;
+}
+
+function computeAnnualizedSharpe(dailyReturns: readonly number[]): number {
+  const n = dailyReturns.length;
+  if (n < 2) return 0;
+  const mean = dailyReturns.reduce((s, r) => s + r, 0) / n;
+  let sumSq = 0;
+  for (const r of dailyReturns) sumSq += (r - mean) ** 2;
+  const sd = Math.sqrt(sumSq / (n - 1));
+  if (!(sd > 1e-12)) return 0;
+  return (mean / sd) * Math.sqrt(365);
+}
+
+function computeRMultipleTStat(trades: readonly ReplayTrade[]): number {
+  const n = trades.length;
+  if (n < 2) return 0;
+  const mean = trades.reduce((s, t) => s + t.rMultiple, 0) / n;
+  let sumSq = 0;
+  for (const t of trades) sumSq += (t.rMultiple - mean) ** 2;
+  const sd = Math.sqrt(sumSq / (n - 1));
+  if (!(sd > 1e-12)) return 0;
+  return mean / (sd / Math.sqrt(n));
+}
+
+function computeAnnualizedReturnPct(equityMultiple: number, days: number): number {
+  if (!(days > 0)) return 0;
+  if (!(equityMultiple > 0)) return -100;
+  const raw = (Math.pow(equityMultiple, 365 / days) - 1) * 100;
+  return Number.isFinite(raw) ? raw : equityMultiple >= 1 ? 999_999 : -100;
+}
+
+function computeCalmarRatio(annualizedReturnPct: number, maxDrawdownPct: number): number {
+  if (maxDrawdownPct > 1e-9) {
+    return annualizedReturnPct / maxDrawdownPct;
+  }
+  if (annualizedReturnPct > 0) return Number.POSITIVE_INFINITY;
+  if (annualizedReturnPct < 0) return Number.NEGATIVE_INFINITY;
+  return 0;
+}
+
+/**
+ * 机构级滚动多折 Walk-Forward Out-of-Sample（WFO）回放验证：
+ *   - 将 OOS 区间切分为 `folds` 个互不重叠的连续样本外窗口；
+ *   - 每一折严格截断未来数据（仅喂入 `<= foldEnd` 的 K 线 / OI / 资金费率），
+ *     并以 `evaluationStartTime = foldStart` 利用历史前缀完成 15m/4h EMA50 零前视预热；
+ *   - 输出各折 OOS 收益、MaxDD、Calmar、年化 Sharpe、均 R、`t`-stat，
+ *     并在跨折拼接的完整 OOS 收益曲线上用 Bailey & López de Prado (2014) 公式计算多重比较校正 DSR。
+ */
+export function runWalkForwardReplay(
+  dataset: ReplayDataset,
+  profile: ReplayProfileConfig,
+  options: WalkForwardOptions = {},
+): WalkForwardReplayResult {
+  const requestedFolds = Math.max(1, Math.round(options.folds ?? 3));
+  const trials = Math.max(1, Math.round(options.trials ?? 1));
+  const warmupBars = Math.max(20, profile.warmupBars15m ?? 64);
+
+  const allCloseTimes = new Set<number>();
+  for (const s of dataset.symbols) {
+    for (const k of s.klines15m) allCloseTimes.add(k.closeTime);
+  }
+  const timeline = [...allCloseTimes].sort((a, b) => a - b);
+
+  const defaultOosStart =
+    timeline.length > 0
+      ? timeline[Math.min(warmupBars, Math.max(0, timeline.length - 1))]!
+      : 0;
+  const oosStart = options.oosStartTime ?? defaultOosStart;
+  const oosEnd = options.oosEndTime ?? (timeline.length > 0 ? timeline[timeline.length - 1]! : 0);
+  const oosTimeline = timeline.filter((t) => t >= oosStart && t <= oosEnd);
+
+  const effectiveFolds = Math.min(requestedFolds, Math.max(1, oosTimeline.length));
+  const foldReports: WalkForwardFoldReport[] = [];
+
+  for (let f = 0; f < effectiveFolds; f += 1) {
+    const startIdx = Math.floor((f * oosTimeline.length) / effectiveFolds);
+    const endIdx = Math.max(
+      startIdx,
+      Math.floor(((f + 1) * oosTimeline.length) / effectiveFolds) - 1,
+    );
+    const foldStart = oosTimeline[startIdx] ?? oosStart;
+    const foldEnd = oosTimeline[endIdx] ?? oosEnd;
+
+    // 严格因果截断：只传入 <= foldEnd 的 K 线、OI 与资金费率，物理杜绝跨折前视泄漏
+    const foldDataset: ReplayDataset = {
+      label: `${dataset.label ?? 'WFO'} [Fold ${f + 1}/${effectiveFolds}]`,
+      symbols: dataset.symbols.map((s) => ({
+        ...s,
+        klines15m: s.klines15m.filter((k) => k.closeTime <= foldEnd),
+        ...(s.klines4h ? { klines4h: s.klines4h.filter((k) => k.closeTime <= foldEnd) } : {}),
+        ...(s.oiSeries ? { oiSeries: s.oiSeries.filter((p) => p.timestamp <= foldEnd) } : {}),
+        ...(s.fundingSeries
+          ? { fundingSeries: s.fundingSeries.filter((p) => p.fundingTime <= foldEnd) }
+          : {}),
+      })),
+    };
+
+    const report = runManagedReplay(foldDataset, {
+      ...profile,
+      evaluationStartTime: foldStart,
+      evaluationEndTime: foldEnd,
+    });
+
+    const spanDays = Math.max(1 / 24, (foldEnd - foldStart + FIFTEEN_MIN_MS) / 86_400_000);
+    const eqMult = report.initialEquity > 0 ? report.finalEquity / report.initialEquity : 1;
+    const annRet = computeAnnualizedReturnPct(eqMult, spanDays);
+    const calmar = computeCalmarRatio(annRet, report.maxDrawdownPct);
+    const dailyReturns = extractUtcDailyReturns(report.equityCurve, report.initialEquity);
+    const sharpe = computeAnnualizedSharpe(dailyReturns);
+    const tStat = computeRMultipleTStat(report.trades);
+
+    foldReports.push({
+      foldIndex: f + 1,
+      startTime: foldStart,
+      endTime: foldEnd,
+      days: round2(spanDays),
+      totalReturnPct: report.totalReturnPct,
+      annualizedReturnPct: round2(annRet),
+      maxDrawdownPct: report.maxDrawdownPct,
+      calmar: Number.isFinite(calmar) ? round2(calmar) : calmar,
+      sharpe: round2(sharpe),
+      totalTrades: report.totalTrades,
+      winRatePct: report.winRatePct,
+      profitFactor: report.profitFactor,
+      avgR: report.avgR,
+      tStat: round2(tStat),
+      totalFees: report.totalFees,
+      totalFundingFee: report.totalFundingFee,
+      liquidationCount: report.liquidationCount,
+      dailyReturns,
+      report,
+    });
+  }
+
+  // 拼接所有 OOS 折的复利净值曲线与逐日收益
+  let compoundedScale = 1.0;
+  let stitchedPeak = 1.0;
+  let stitchedMaxDrawdownPct = 0;
+  let worstFoldMaxDrawdownPct = 0;
+  let totalDays = 0;
+  let positiveFolds = 0;
+  let sumFoldReturnPct = 0;
+  const allDailyReturns: number[] = [];
+  const allTrades: ReplayTrade[] = [];
+
+  for (const fr of foldReports) {
+    const foldBaseEq = fr.report.initialEquity > 0 ? fr.report.initialEquity : 1;
+    for (const pt of fr.report.equityCurve) {
+      const stitchedEq = compoundedScale * (pt.equity / foldBaseEq);
+      if (stitchedEq > stitchedPeak) stitchedPeak = stitchedEq;
+      const dd = stitchedPeak > 0 ? ((stitchedPeak - stitchedEq) / stitchedPeak) * 100 : 0;
+      if (dd > stitchedMaxDrawdownPct) stitchedMaxDrawdownPct = dd;
+    }
+    const foldMult = fr.report.finalEquity / foldBaseEq;
+    compoundedScale = Math.max(0, compoundedScale * foldMult);
+    if (compoundedScale > stitchedPeak) stitchedPeak = compoundedScale;
+    const endDd = stitchedPeak > 0 ? ((stitchedPeak - compoundedScale) / stitchedPeak) * 100 : 0;
+    if (endDd > stitchedMaxDrawdownPct) stitchedMaxDrawdownPct = endDd;
+
+    if (fr.maxDrawdownPct > worstFoldMaxDrawdownPct) worstFoldMaxDrawdownPct = fr.maxDrawdownPct;
+    totalDays += fr.days;
+    if (fr.totalReturnPct > 0) positiveFolds += 1;
+    sumFoldReturnPct += fr.totalReturnPct;
+    allDailyReturns.push(...fr.dailyReturns);
+    allTrades.push(...fr.report.trades);
+  }
+
+  const compoundedReturnPct = (compoundedScale - 1) * 100;
+  const meanFoldReturnPct = foldReports.length > 0 ? sumFoldReturnPct / foldReports.length : 0;
+  const annualizedReturnPct = computeAnnualizedReturnPct(compoundedScale, Math.max(1 / 24, totalDays));
+  const calmar = computeCalmarRatio(annualizedReturnPct, stitchedMaxDrawdownPct);
+  const sharpe = computeAnnualizedSharpe(allDailyReturns);
+
+  const totalTrades = allTrades.length;
+  const wins = allTrades.filter((t) => t.netPnl > 0).length;
+  const winRatePct = totalTrades > 0 ? round2((wins / totalTrades) * 100) : 0;
+  let netWin = 0;
+  let netLoss = 0;
+  let totalFees = 0;
+  let totalFundingFee = 0;
+  let liquidationCount = 0;
+  let sumR = 0;
+  for (const t of allTrades) {
+    if (t.netPnl > 0) netWin += t.netPnl;
+    else if (t.netPnl < 0) netLoss += Math.abs(t.netPnl);
+    totalFees += t.fee;
+    totalFundingFee += t.fundingFee;
+    if (t.closeReason === 'liquidation') liquidationCount += 1;
+    sumR += t.rMultiple;
+  }
+  const profitFactor =
+    netLoss > 0 ? netWin / netLoss : netWin > 0 ? Number.POSITIVE_INFINITY : 0;
+  const avgR = totalTrades > 0 ? sumR / totalTrades : 0;
+  const tStat = computeRMultipleTStat(allTrades);
+
+  const dsrSeries = allDailyReturns.length >= 4 ? allDailyReturns : allTrades.map((t) => t.rMultiple);
+  const dsrDetails = computeDeflatedSharpeRatio(dsrSeries, trials);
+
+  return {
+    profileId: profile.id,
+    profileName: profile.name,
+    config: profile,
+    trials,
+    folds: foldReports,
+    totalDays: round2(totalDays),
+    compoundedReturnPct: round2(compoundedReturnPct),
+    meanFoldReturnPct: round2(meanFoldReturnPct),
+    positiveFolds,
+    annualizedReturnPct: round2(annualizedReturnPct),
+    stitchedMaxDrawdownPct: round2(stitchedMaxDrawdownPct),
+    worstFoldMaxDrawdownPct: round2(worstFoldMaxDrawdownPct),
+    calmar: Number.isFinite(calmar) ? round2(calmar) : calmar,
+    sharpe: round2(sharpe),
+    totalTrades,
+    winRatePct,
+    profitFactor: Number.isFinite(profitFactor) ? round2(profitFactor) : profitFactor,
+    avgR: round4(avgR),
+    tStat: round2(tStat),
+    dsr: dsrDetails.dsr,
+    dsrDetails,
+    totalFees,
+    totalFundingFee,
+    liquidationCount,
+  };
 }
 
 export { FIFTEEN_MIN_MS };

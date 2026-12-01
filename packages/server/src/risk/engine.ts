@@ -123,17 +123,29 @@ export interface RiskEnvironment {
    */
   exchangeMaxLeverageOf?(symbol: string): number | null;
   /**
+   * 交易所价格最小变动单位（tickSize）。
+   * 供 `reviewAdjust` / `followupStopProblem` 按 `max(tick * 0.51, refStop * 5e-5)` 计算舍入容差，
+   * 消除低精度币种（TRUMP / ADA / PUMP）1-tick 尾差误拒。省略或返回 null 时回退 `refStop * 5e-5`。
+   */
+  tickSizeOf?(symbol: string): number | null;
+  /**
+   * 开关 A：逐仓保守强平距相对初始止损距的最小倍数（默认 `2.5`，即 `liqDistPct ≥ 2.5×SL`）。
+   * 设为 `0` 可在离线回测对照组中显式关闭以验证未装护栏时的强平模拟；实盘/默认始终启用 `2.5`。
+   */
+  minLiquidationToStopMultiple?: number;
+  /**
    * §9b 单笔风险预算下限比例（默认 `0.5` = 50%）。
    * 智能托管 2.0 允许 50% 计划底仓市价试仓（经步长取整可能落到 48%–49.9%），传入 `0.35` 避免误拒。
    */
   minRiskBudgetRatio?: number;
   /**
    * 智能托管 2.0 策略风格护栏层（仅 `ai_managed` 传入；固定策略 `strategy` 不传，逐字节不受影响）：
-   *   - 与「物理安全硬底线层」（杠杆/保证金/止损/交易所最小额/防重入）严格解耦；
-   *   - 同方向相关性总初始止损风险上限按当前配置档位驱动（稳健 5% / 平衡 8% / 进取 14%），
+   *   - 与「物理安全硬底线层」（杠杆/保证金/止损/交易所最小额/防重入/强平距 ≥ 2.5×SL）严格解耦；
+   *   - 正常态与 CPPI 回撤期均强制对单笔初始止损风险执行硬封顶（`riskPerTradePercent × min(1, dynamicRiskScale)`）；
+   *   - 同方向相关性总初始止损风险上限按当前配置档位驱动（稳健 5% / 平衡 8% / 进取 9%），
    *     同向主流关联山寨半风险仅在稳健档（`allowMajorAltHalving === true`）生效；
-   *   - 观察/弱势档（`< strongThreshold`）禁市价/半风险/杠杆封顶降级为可选开关 `enforceWatchTierGuard`（默认 `false`），
-   *     避免在未校准或倒挂的雷达分数上误杀优质顺势单与制造老鼠仓。
+   *   - 观察/弱势档（`< strongThreshold`）默认开启硬护栏（`enforceWatchTierGuard = true`, `watchTierMode = 'block'`），
+   *     精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 的近价 `LIMIT` 与市价入场。
    */
   managedGuard?: ManagedEntryGuardContext;
 }
@@ -160,20 +172,27 @@ export interface DirectionalRiskSummary {
 export interface ManagedEntryGuardContext {
   /** 本轮 AI500 雷达各标的评分与分级（symbol → { score, tier }）。不在 map 内不误拦。 */
   radarBySymbol: ReadonlyMap<string, { score: number; tier: 'strong' | 'watch' | 'skip' }>;
-  /** 强关注准入红线（默认 75，与当前校准阈值同步）。仅在 `enforceWatchTierGuard === true` 时触发硬拦截。 */
+  /** 强关注准入红线（默认 75，与当前校准阈值同步）。在 `enforceWatchTierGuard` 启用时生效。 */
   strongThreshold: number;
   /**
-   * 是否对 `< strongThreshold` 观察/弱势档启用强制硬护栏（禁市价追单 / 杠杆封顶 / 半风险 1%）。
-   * 默认 `false`：解绑坏尺子，防止误杀优质单与压出极小老鼠仓。
+   * 是否对 `< strongThreshold` 观察/弱势档启用强制硬护栏。
+   * 默认 `true`（Switch B）：精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 近价 LIMIT。
+   * 显式传 `false` 可关闭观察档拦截。
    */
   enforceWatchTierGuard?: boolean;
-  /** 观察档单笔最大初始止损风险占比（% 权益，默认 1.0%，与 riskPerTradePercent/2 取小；仅开关启用时生效）。 */
+  /**
+   * 观察/弱势档（`< strongThreshold`）护栏处理模式（默认 `'block'`）：
+   * - `'block'`：直接硬拦截新开仓（仅放行 `strong ≥ strongThreshold`，不封杀 `strong` 档近价 LIMIT）；
+   * - `'half_risk'`：保留原有禁市价追单/禁穿价限价 + 杠杆封顶 + 半仓风险限制，供显式配置使用。
+   */
+  watchTierMode?: 'block' | 'half_risk';
+  /** 观察档单笔最大初始止损风险占比（% 权益，默认 1.0%，与 riskPerTradePercent/2 取小；仅 half_risk 模式生效）。 */
   watchMaxRiskPercent?: number;
-  /** 观察档最大杠杆封顶：主流 BTC/ETH（默认 10x；仅开关启用时生效）。 */
+  /** 观察档最大杠杆封顶：主流 BTC/ETH（默认 10x；仅 half_risk 模式生效）。 */
   watchMaxLeverageMajor?: number;
-  /** 观察档最大杠杆封顶：山寨（默认 8x；仅开关启用时生效）。 */
+  /** 观察档最大杠杆封顶：山寨（默认 8x；仅 half_risk 模式生效）。 */
   watchMaxLeverageAlt?: number;
-  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 8% / 14%）。 */
+  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 8% / 9%）。 */
   maxDirectionalRiskPercent?: number;
   /**
    * 机构级动态回撤/连亏风险缩放系数（CPPI，默认 `1.0`；警戒档 `0.70` / 防御档 `0.45`）。
@@ -182,12 +201,29 @@ export interface ManagedEntryGuardContext {
   dynamicRiskScale?: number;
   /** 可选动态降档中文标签（如 `深度防御 45%`），用于调整/拒单日志可读性。 */
   dynamicRiskLabel?: string;
+  /**
+   * 开关 D（BTC 4h Macro Regime）逆势单笔风险缩放乘数（位于 `(0, 1)` 时作用于单笔风险上限 `activeRiskCapUsd`）。
+   * 省略或 `>= 1` 表示顺势/中性不降险。
+   */
+  macroRegimeRiskMultiplier?: number;
+  /** 开关 D 宏观状态中文标签（如 `BTC 4h 空头趋势`），用于调整/拒单日志可读性。 */
+  macroRegimeLabel?: string;
+  /**
+   * 开关 D 宏观趋势方向（`'up'` = 多头趋势，`'down'` = 空头趋势，`'flat'` = 震荡中性）。
+   * 当提供此字段时，`blockCounterMacroRegime` 与 `macroRegimeRiskMultiplier` 仅对逆势方向生效
+   * （例如 `'down'` 时仅作用于 `open_long`、放行顺势 `open_short`；`'flat'` 时多空均放行）。
+   * 省略时保持向后兼容：按调用方已预判定为逆势处理。
+   */
+  macroTrendDirection?: 'up' | 'down' | 'flat';
+  /** 开关 D 逆势硬拦截开关：为 `true` 且非加仓（`!options.isAdd`）时硬拒绝逆势新开仓。 */
+  blockCounterMacroRegime?: boolean;
   /** 当前待成交限价挂单（及同批次刚放行新仓）的风险敞口明细。 */
   pendingExposures?: readonly DirectionalExposureItem[];
 }
 
 export const MANAGED_GUARD_DEFAULTS = {
-  enforceWatchTierGuard: false,
+  enforceWatchTierGuard: true,
+  watchTierMode: 'block',
   watchMaxRiskPercent: 1.0,
   watchMaxLeverageMajor: 10,
   watchMaxLeverageAlt: 8,
@@ -206,6 +242,7 @@ export function resolveManagedStyleGuardSpec(
   dynamicRiskScale: number;
   allowMajorAltHalving: boolean;
   enforceWatchTierGuard: boolean;
+  watchTierMode: 'block' | 'half_risk';
 } {
   const profileId = inferManagedRiskProfile(config);
   const spec = MANAGED_RISK_PROFILES[profileId];
@@ -219,12 +256,17 @@ export function resolveManagedStyleGuardSpec(
     rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0 && rawScale < 1
       ? rawScale
       : 1;
+  const enforceWatchTierGuard =
+    managedGuard?.enforceWatchTierGuard ?? MANAGED_GUARD_DEFAULTS.enforceWatchTierGuard;
+  const watchTierMode: 'block' | 'half_risk' =
+    managedGuard?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
   return {
     profileId,
     maxDirectionalRiskPercent: baseMaxDirectionalRiskPercent * dynamicRiskScale,
     dynamicRiskScale,
     allowMajorAltHalving: spec.allowMajorAltHalving,
-    enforceWatchTierGuard: managedGuard?.enforceWatchTierGuard === true,
+    enforceWatchTierGuard,
+    watchTierMode,
   };
 }
 
@@ -309,6 +351,34 @@ export interface RiskVerdict {
   rejected: RiskRejection[];
 }
 
+/**
+ * `adjust_protection` 经风控审核放行后的扩展决策形态（100% 向后兼容 `Decision`）：
+ * - `stopLoss` / `takeProfit` 保留回填后的完整保护位供既有消费方读取；
+ * - `stopChanged` / `targetChanged` 严格按 `tickSize` 容差标明哪一侧发生实质变更，
+ *   供执行层跳过未改动侧撤单，杜绝无意义双边强撤与保护空窗。
+ */
+export interface ApprovedAdjust extends Decision {
+  action: 'adjust_protection';
+  stopChanged: boolean;
+  targetChanged: boolean;
+}
+
+export function isApprovedAdjust(decision: Decision): decision is ApprovedAdjust {
+  return (
+    decision.action === 'adjust_protection' &&
+    typeof (decision as Partial<ApprovedAdjust>).stopChanged === 'boolean' &&
+    typeof (decision as Partial<ApprovedAdjust>).targetChanged === 'boolean'
+  );
+}
+
+/** 统一保护位 tick 容差：消除低精度币种（TRUMP / ADA / PUMP）半 tick 舍入尾差误拒，同时严拒 ≥1 tick 真实放宽。 */
+export function priceTickTolerance(refPrice: number, tickSize: number | null | undefined): number {
+  const safeTick =
+    typeof tickSize === 'number' && Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0;
+  const safeRef = Number.isFinite(refPrice) && refPrice > 0 ? refPrice : 0;
+  return Math.max(safeTick * 0.51, safeRef * 5e-5);
+}
+
 /** Symbols treated as BTC/ETH-class for the looser leverage and size caps. */
 
 function num(value: number | null | undefined, fallback = 0): number {
@@ -359,6 +429,14 @@ export class RiskEngine {
     const position = env.positions.get(decision.symbol);
     if (!position) {
       return { ok: false, reason: `${decision.symbol} 没有持仓，不能加仓（要新开请用 open_long/open_short）。` };
+    }
+
+    /* P1-6：加仓执行层仅支持市价单；若模型提限价加仓必须显式拒单，杜绝静默变市价。 */
+    if (decision.entryType === 'limit') {
+      return {
+        ok: false,
+        reason: `${decision.symbol} 加仓当前仅支持市价单，禁止限价加仓（避免限价指令被执行层静默转为市价成交）。`,
+      };
     }
 
     /*
@@ -456,10 +534,8 @@ export class RiskEngine {
         : []),
     ];
 
-    const addEntryPrice =
-      decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0
-        ? (decision.limitPrice as number)
-        : price;
+    /* P1-6 已在入口拦截 limit 加仓，此处加仓成交参考价恒为市价 price。 */
+    const addEntryPrice = price;
     const oldStopForRisk = position.stopLoss;
     const oldStopValidForRisk =
       oldStopForRisk !== null &&
@@ -643,20 +719,35 @@ export class RiskEngine {
     }
 
     /*
-     * 减完之后不能小于交易所的最小下单量。
-     *
-     * 否则会出现"减完剩下的这半份根本挂不出去"的局面 —— 保护单下不了、
-     * 想再减也下不了，那个残仓只能靠全部平掉来收拾。
-     * 与其让操作员事后发现，不如当场拒绝并说清。
+     * P1-4：按交易所实际步长（stepSize）量化真实可减数量 `actualCutQty`，
+     * 并在风控层拦截 `actualCutQty <= 0`（如 BTC 0.002 × 30% → 0）或 `actualCutQty >= position.quantity`
+     * 以及减完后低于最小下单量的残仓，避免放行后执行层静默跳过或留下无法保护的碎片残仓。
      */
-    const remaining = position.quantity * (1 - fraction);
     const cutQty = position.quantity * fraction;
-    const minQty = env.quantityFor(decision.symbol, env.minNotionalOf(decision.symbol), price);
-    if (minQty > 0 && cutQty < minQty) {
+    const actualCutQty = env.quantityFor(decision.symbol, cutQty * price, price);
+    if (!(actualCutQty > 0)) {
       return {
         ok: false,
         reason:
-          `本次减仓 ${(fraction * 100).toFixed(0)}%（数量 ${cutQty}）低于该标的最小下单量 ${minQty} —— ` +
+          `本次减仓 ${(fraction * 100).toFixed(0)}%（理论数量 ${cutQty}）按交易所步长（stepSize）向下取整后实际可减数量为 0 —— ` +
+          '持仓过小或减仓比例过低，无法按最小变动单位拆分；请调大减仓比例、直接全部平仓（close_long / close_short）或继续持有。',
+      };
+    }
+    if (actualCutQty >= position.quantity - 1e-12) {
+      return {
+        ok: false,
+        reason:
+          `按交易所步长取整后的实际减仓数量 ${actualCutQty} 已达到或超过当前持仓 ${position.quantity} —— ` +
+          '部分减仓等同全平，请改用 close_long / close_short 全部平仓。',
+      };
+    }
+    const remaining = position.quantity - actualCutQty;
+    const minQty = env.quantityFor(decision.symbol, env.minNotionalOf(decision.symbol), price);
+    if (minQty > 0 && actualCutQty < minQty) {
+      return {
+        ok: false,
+        reason:
+          `本次减仓 ${(fraction * 100).toFixed(0)}%（实际取整数量 ${actualCutQty}）低于该标的最小下单量 ${minQty} —— ` +
           '避免碎片化微幅切仓；请调大减仓比例、直接全部平仓（close_long / close_short）或继续持有守 TP/移动止损。',
       };
     }
@@ -664,7 +755,7 @@ export class RiskEngine {
       return {
         ok: false,
         reason:
-          `减 ${(fraction * 100).toFixed(0)}% 之后只剩 ${remaining}，低于该标的的最小下单量 ${minQty} —— ` +
+          `减仓 ${actualCutQty}（约 ${(fraction * 100).toFixed(0)}%）之后只剩 ${remaining}，低于该标的的最小下单量 ${minQty} —— ` +
           '那样剩下的残仓既挂不了保护单也减不动。要么少减一点，要么直接全部平掉。',
       };
     }
@@ -687,6 +778,12 @@ export class RiskEngine {
       if (problem) {
         protectAdjustments.push(`减仓附带的止损 ${stopLoss} 未采用（${problem}），沿用持仓原止损。`);
         stopLoss = null;
+      } else if (position.stopLoss !== null && position.stopLoss > 0) {
+        /* 落在 tick 舍入容差内的微小反向尾差自动吸附到原止损，不放宽保护。 */
+        const isLong = position.side === 'long';
+        if ((isLong && stopLoss < position.stopLoss) || (!isLong && stopLoss > position.stopLoss)) {
+          stopLoss = position.stopLoss;
+        }
       }
     }
     let takeProfit = decision.takeProfit;
@@ -707,8 +804,9 @@ export class RiskEngine {
         ...decision,
         stopLoss,
         takeProfit,
-        /* 执行层按这个换算数量：要减掉的那部分的名义价值。 */
-        positionSizeUsd: position.quantity * fraction * price,
+        /* 执行层按实际量化后的可减数量与名义下单，与滚动持仓口径严格一致。 */
+        quantity: actualCutQty,
+        positionSizeUsd: actualCutQty * price,
         leverage: position.leverage,
         adjustments: [...decision.adjustments, ...protectAdjustments],
       },
@@ -717,13 +815,13 @@ export class RiskEngine {
 
   /**
    * 对"已有持仓上的新止损"做与 `reviewAdjust` 相同的三条判断：
-   * 在保护一侧、距离盖过往返成本的若干倍、只能朝有利方向移（棘轮）。
+   * 在保护一侧、距离盖过往返成本的若干倍、只能朝有利方向移（棘轮，含统一 tickSize 容差）。
    * 合格返回 null，不合格返回原因。
    */
   private followupStopProblem(
     stop: number,
     price: number,
-    position: { side: string; stopLoss: number | null },
+    position: { symbol?: string; side: string; stopLoss: number | null },
     env: RiskEnvironment,
   ): string | null {
     const isLong = position.side === 'long';
@@ -746,8 +844,10 @@ export class RiskEngine {
 
     const old = position.stopLoss;
     if (old !== null && old > 0) {
-      if (isLong && stop < old) return `多头止损只能往上移（当前 ${old}）`;
-      if (!isLong && stop > old) return `空头止损只能往下移（当前 ${old}）`;
+      const tick = position.symbol ? (env.tickSizeOf?.(position.symbol) ?? null) : null;
+      const tol = priceTickTolerance(old, tick);
+      if (isLong && stop < old - tol) return `多头止损只能往上移（当前 ${old}）`;
+      if (!isLong && stop > old + tol) return `空头止损只能往下移（当前 ${old}）`;
     }
     return null;
   }
@@ -778,7 +878,7 @@ export class RiskEngine {
   private reviewAdjust(
     decision: Decision,
     env: RiskEnvironment,
-  ): { ok: true; decision: Decision } | { ok: false; reason: string } {
+  ): { ok: true; decision: ApprovedAdjust } | { ok: false; reason: string } {
     const position = env.positions.get(decision.symbol);
     if (!position) {
       return { ok: false, reason: `${decision.symbol} 没有持仓，无法调整保护位。` };
@@ -854,55 +954,88 @@ export class RiskEngine {
     }
 
     /*
-     * **移动方向必须对仓位有利。**
+     * **移动方向必须对仓位有利，且仅当至少一侧发生实质变更时才放行。**
      *
-     * 多头把止损往上移是收紧保护；往下移是放松保护 ——
-     * 后者在一笔已有浮盈的仓位上是**主动扩大风险**。
-     * 允许它意味着模型可以把一个已经移到保本的止损再挪回去，
-     * 而那正是"浮盈回吐"的成因。
-     *
-     * 没有旧止损时放行：那是在给一个裸仓位补保护，方向问题不存在。
+     * P1-1：使用统一容差 `tol = Math.max((tick ?? 0) * 0.51, ref * 5e-5)`，
+     * 消除低精度币种（TRUMP / ADA / PUMP）1-tick 舍入尾差误拒，同时严拒真实放宽。
+     * P1-3：严格按 `tol` 标明 `stopChanged` / `targetChanged`，避免把未改动的 null 侧
+     * 伪装成已改动导致无意义撤挂；若两侧均无实质变更则直接拒单。
      */
+    const tick = env.tickSizeOf?.(decision.symbol) ?? null;
+
     let effectiveStop = stop;
-    if (effectiveStop !== null && position.stopLoss !== null && position.stopLoss > 0) {
-      /*
-       * 容忍极微小的 tick 舍入尾差（≤ 5e-5 = 0.005%，如旧库 0.00281008 vs 交易所 tick 0.00281）：
-       * 实盘 #636/#637 PUMPUSDT 中模型只调止盈并按界面/交易所 tick 传回原止损，却因 8e-8 尾差被误拒。
-       * 落在 0.005% 以内的微小尾差自动吸附到原止损（不放宽风险），超出该容差则严格拒单。
-       */
-      const tickDustTol = position.stopLoss * 5e-5;
-      if (isLong && effectiveStop < position.stopLoss) {
-        if (position.stopLoss - effectiveStop <= tickDustTol) {
-          effectiveStop = position.stopLoss;
-        } else {
-          return {
-            ok: false,
-            reason:
-              `多头止损只能往上移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
-              '—— 往下移是主动扩大风险。',
-          };
+    let stopChanged = false;
+    if (effectiveStop !== null) {
+      if (position.stopLoss !== null && position.stopLoss > 0) {
+        const tolStop = priceTickTolerance(position.stopLoss, tick);
+        if (isLong && effectiveStop < position.stopLoss) {
+          if (position.stopLoss - effectiveStop <= tolStop) {
+            effectiveStop = position.stopLoss;
+          } else {
+            return {
+              ok: false,
+              reason:
+                `多头止损只能往上移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
+                '—— 往下移是主动扩大风险。',
+            };
+          }
+        } else if (!isLong && effectiveStop > position.stopLoss) {
+          if (effectiveStop - position.stopLoss <= tolStop) {
+            effectiveStop = position.stopLoss;
+          } else {
+            return {
+              ok: false,
+              reason:
+                `空头止损只能往下移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
+                '—— 往上移是主动扩大风险。',
+            };
+          }
         }
-      }
-      if (!isLong && effectiveStop > position.stopLoss) {
-        if (effectiveStop - position.stopLoss <= tickDustTol) {
+        if (Math.abs(effectiveStop - position.stopLoss) <= tolStop) {
           effectiveStop = position.stopLoss;
+          stopChanged = false;
         } else {
-          return {
-            ok: false,
-            reason:
-              `空头止损只能往下移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
-              '—— 往上移是主动扩大风险。',
-          };
+          stopChanged = true;
         }
+      } else {
+        stopChanged = true;
       }
+    }
+
+    let effectiveTarget = target;
+    let targetChanged = false;
+    if (effectiveTarget !== null) {
+      if (position.takeProfit !== null && position.takeProfit > 0) {
+        const tolTarget = priceTickTolerance(position.takeProfit, tick);
+        if (Math.abs(effectiveTarget - position.takeProfit) <= tolTarget) {
+          effectiveTarget = position.takeProfit;
+          targetChanged = false;
+        } else {
+          targetChanged = true;
+        }
+      } else {
+        targetChanged = true;
+      }
+    }
+
+    if (!stopChanged && !targetChanged) {
+      return {
+        ok: false,
+        reason:
+          `止损与止盈均无实质变更（当前止损 ${position.stopLoss ?? '无'} / 止盈 ${position.takeProfit ?? '无'}，` +
+          '请求差异均在 tick 容差内），拒绝无意义撤挂保护单。',
+      };
     }
 
     return {
       ok: true,
       decision: {
         ...decision,
+        action: 'adjust_protection',
         stopLoss: effectiveStop ?? position.stopLoss,
-        takeProfit: target ?? position.takeProfit,
+        takeProfit: effectiveTarget ?? position.takeProfit,
+        stopChanged,
+        targetChanged,
         /* 调保护不动数量与杠杆 —— 固定成持仓的真实值，免得下游误读。 */
         positionSizeUsd: position.notional,
         leverage: position.leverage,
@@ -1409,19 +1542,49 @@ export class RiskEngine {
         ? (decision.limitPrice as number)
         : price;
 
-    /* --- 0c. 智能托管策略风格层：可选观察档防市价追单护栏（默认关闭，仅显式开启生效） --- */
+    /* --- 0c. 智能托管策略风格层：Switch D 宏观逆势拦截 + Switch B 观察/弱势档(<75)护栏 --- */
     const managedGuard = env.managedGuard;
     const managedStyleSpec = managedGuard
       ? resolveManagedStyleGuardSpec(config, managedGuard)
       : null;
+
+    const isCounterMacroRegime =
+      managedGuard?.macroTrendDirection === undefined
+        ? true
+        : managedGuard.macroTrendDirection === 'up'
+          ? !isLong
+          : managedGuard.macroTrendDirection === 'down'
+            ? isLong
+            : false;
+
+    if (managedGuard?.blockCounterMacroRegime === true && isCounterMacroRegime && !options.isAdd) {
+      const macroLabel = managedGuard.macroRegimeLabel ?? 'BTC 4h 反向趋势';
+      return {
+        ok: false,
+        reason:
+          `BTC 4h 宏观 Regime 逆势拦截（硬护栏）：当前宏观状态为 ${macroLabel}，` +
+          `禁止逆势新开${isLong ? '多' : '空'}单（${symbol}）；请顺应 4h 宏观方向交易或等待宏观状态切换。`,
+      };
+    }
+
     const enforceWatchGuard =
       !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
+    const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
     const radarEntry = enforceWatchGuard ? managedGuard?.radarBySymbol.get(symbol) : undefined;
     const strongThr = managedGuard?.strongThreshold ?? 75;
     const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && radarEntry.score < strongThr;
     if (isWatchOrWeak) {
+      const tierText = radarEntry.tier === 'watch' ? '观察档(watch)' : '偏弱档(skip)';
+      if (watchTierMode === 'block') {
+        return {
+          ok: false,
+          reason:
+            `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}` +
+            `（${tierText}，属负期望区），禁止新开仓；仅放行强关注 strong ≥ ${strongThr} 标的` +
+            `（保留 strong 档的近价 Maker LIMIT 挂单与突破市价入场）。`,
+        };
+      }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;
-      const tierText = radarEntry.tier === 'watch' ? '观察档' : '偏弱档';
       if (!isLimitOrder) {
         return {
           ok: false,
@@ -1719,6 +1882,35 @@ export class RiskEngine {
       );
     }
 
+    /* --- 6c. 逐仓保守强平距硬校验（liqDistPct ≥ 2.5 × SL） --------------- */
+    const minLiqMultiple =
+      env.minLiquidationToStopMultiple !== undefined &&
+      Number.isFinite(env.minLiquidationToStopMultiple)
+        ? env.minLiquidationToStopMultiple
+        : 2.5;
+    if (minLiqMultiple > 0 && stopDistancePercent > 0 && leverage > 0) {
+      const requiredLiqDistPct = stopDistancePercent * minLiqMultiple;
+      const liqDistPct = 100 / leverage - 0.5;
+      if (liqDistPct + 1e-9 < requiredLiqDistPct) {
+        const maxSafeLev = Math.floor(100 / (requiredLiqDistPct + 0.5));
+        if (maxSafeLev < 1) {
+          return {
+            ok: false,
+            reason:
+              `止损距离 ${stopDistancePercent.toFixed(2)}% 过宽，即使 1x 杠杆逐仓保守强平距（99.50%）` +
+              `也无法满足 ≥ ${minLiqMultiple}×SL（需 ≥ ${requiredLiqDistPct.toFixed(2)}%）硬约束，拒绝开仓。`,
+          };
+        }
+        if (maxSafeLev < leverage) {
+          adjustments.push(
+            `为满足强平距 ≥ ${minLiqMultiple}×SL 硬约束已降杠杆：杠杆由 ${leverage}x 降至 ${maxSafeLev}x` +
+              `（原逐仓保守强平距 ${liqDistPct.toFixed(2)}% < ${minLiqMultiple}×SL ${requiredLiqDistPct.toFixed(2)}%）。`,
+          );
+          leverage = maxSafeLev;
+        }
+      }
+    }
+
     /* --- 7. Reward:risk -------------------------------------------------- */
     /*
      * ⚠️ **分子分母都按 `entryPrice`** —— 与上面 `riskDistance` 同一口径。
@@ -1838,28 +2030,52 @@ export class RiskEngine {
       marginClamped = true;
     }
 
-    /* --- 9a. 智能托管策略风格层：同向相关性总风险上限（按档位 5%/8%/14%）+ 动态 CPPI 回撤降档 + 可选观察档/稳健档关联半风险 --- */
+    /* --- 9a. 智能托管策略风格层：正常态/CPPI 单笔风险硬封顶 + Switch D 宏观缩放 + 同向相关性上限（稳健 5%/平衡 8%/进取 9%） --- */
     let activeRiskCapUsd: number | null = null;
     const riskCapLabels: string[] = [];
     if (managedGuard && managedStyleSpec && stopDistancePercent > 0) {
-      // 机构级动态回撤/连亏降档（CPPI）：处于警戒/防御期时硬性压低单笔初始止损风险上限（零风险滚仓豁免）
-      if (!options.skipDirectionalRiskGuard && managedStyleSpec.dynamicRiskScale < 0.999) {
-        const dynamicSingleRiskPct = risk.riskPerTradePercent * managedStyleSpec.dynamicRiskScale;
-        const dynamicSingleCapUsd = (account.equity * dynamicSingleRiskPct) / 100;
-        if (dynamicSingleCapUsd > 0) {
+      // 正常态 + 动态回撤/连亏降档（CPPI）单笔风险硬封顶（零风险滚仓豁免）：
+      // 无论 dynamicRiskScale 是否 < 1，始终强制约束单笔初始止损风险 ≤ riskPerTradePercent × min(1, dynamicRiskScale)，
+      // 彻底消灭正常态（scale=1）单笔超额冒 6% 权益风险的漏洞。
+      if (!options.skipDirectionalRiskGuard) {
+        const clampedScale = Math.min(1, managedStyleSpec.dynamicRiskScale);
+        const effectiveSingleRiskPct = risk.riskPerTradePercent * clampedScale;
+        const singleCapUsd = (account.equity * effectiveSingleRiskPct) / 100;
+        if (singleCapUsd > 0) {
           activeRiskCapUsd =
-            activeRiskCapUsd === null
-              ? dynamicSingleCapUsd
-              : Math.min(activeRiskCapUsd, dynamicSingleCapUsd);
-          const scaleLabel =
-            managedGuard.dynamicRiskLabel ?? `${Math.round(managedStyleSpec.dynamicRiskScale * 100)}%`;
+            activeRiskCapUsd === null ? singleCapUsd : Math.min(activeRiskCapUsd, singleCapUsd);
+          if (clampedScale < 0.999) {
+            const scaleLabel =
+              managedGuard.dynamicRiskLabel ?? `${Math.round(clampedScale * 100)}%`;
+            riskCapLabels.push(
+              `动态回撤降档(${scaleLabel})单笔风险上限 ${effectiveSingleRiskPct.toFixed(2)}%`,
+            );
+          } else {
+            riskCapLabels.push(`单笔风险硬上限 ${effectiveSingleRiskPct.toFixed(2)}%`);
+          }
+        }
+
+        // Switch D（BTC 4h Macro Regime）逆势风险乘数：仅逆势时作用于单笔风险上限 activeRiskCapUsd
+        const rawMacroMult = managedGuard.macroRegimeRiskMultiplier;
+        if (
+          isCounterMacroRegime &&
+          typeof rawMacroMult === 'number' &&
+          Number.isFinite(rawMacroMult) &&
+          rawMacroMult > 0 &&
+          rawMacroMult < 1 &&
+          activeRiskCapUsd !== null &&
+          activeRiskCapUsd > 0
+        ) {
+          activeRiskCapUsd = activeRiskCapUsd * rawMacroMult;
+          const macroCapPct = (activeRiskCapUsd / account.equity) * 100;
+          const macroLabel = managedGuard.macroRegimeLabel ?? 'BTC 4h 逆势';
           riskCapLabels.push(
-            `动态回撤降档(${scaleLabel})单笔风险上限 ${dynamicSingleRiskPct.toFixed(2)}%`,
+            `宏观Regime(${macroLabel})乘数×${rawMacroMult}（单笔上限 ${macroCapPct.toFixed(2)}%）`,
           );
         }
       }
 
-      // 可选观察档护栏（仅 enforceWatchTierGuard === true 时生效；默认关闭避免坏尺子制造老鼠仓）
+      // 观察档半仓风险限制（仅 watchTierMode === 'half_risk' 时会走到此处）
       if (isWatchOrWeak && radarEntry) {
         const watchRiskCapPct = Math.min(
           risk.riskPerTradePercent * 0.5,
@@ -1872,7 +2088,7 @@ export class RiskEngine {
         }
       }
 
-      // 同方向所有持仓+挂单合计初始止损风险上限（按档位：稳健 5% / 平衡 8% / 进取 14%）；
+      // 同方向所有持仓+挂单合计初始止损风险上限（按档位：稳健 5% / 平衡 8% / 进取 9%）；
       // 零风险加仓（原仓位或合并止损已到保本/盈利侧）不占用新增同向风险额度。
       if (!options.skipDirectionalRiskGuard) {
         const dirSummary = computeDirectionalRiskSummary(

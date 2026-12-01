@@ -41,7 +41,25 @@ import {
 } from '../radar/derivativesFlow.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import { computeVolumeProfile, formatCompactPrice } from '../radar/volumeProfile.js';
+import {
+  classifyBtcMacroRegime,
+  type BtcMacroRegimeResult,
+} from './eventGate.js';
 import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
+
+export {
+  classifyBtcMacroRegime,
+  DEFAULT_LLM_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_MIN_RADAR_SCORE_TO_WAKE,
+  evaluateManagedLlmGate,
+  type BtcMacroRegime,
+  type BtcMacroRegimeOptions,
+  type BtcMacroRegimeResult,
+  type BtcMacroTrendDirection,
+  type ManagedLlmGateInput,
+  type ManagedLlmGateReason,
+  type ManagedLlmGateResult,
+} from './eventGate.js';
 
 const log = createLogger('managed:cycle');
 
@@ -100,6 +118,10 @@ export interface ManagedCycleResult {
   derivativesFlowBySymbol: Map<string, SymbolDerivativesFlow>;
   /** BTC 市场基准单行摘要。 */
   btcBenchmarkLine: string | null;
+  /** 开关 D：基于已收盘 BTC 4h K 线的宏观 Regime 判定结果。 */
+  btcMacroRegime?: BtcMacroRegimeResult | null;
+  /** 开关 D：可直接传入 Prompt 的 BTC 4h 宏观 Regime 单行摘要。 */
+  macroRegimeSummary?: string | null;
   /** 写入运行日志与审计摘要的一句话雷达战报。 */
   radarSummaryLine: string;
 }
@@ -362,6 +384,11 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const btcBenchmarkLine = btcEntry
     ? `BTCUSDT ${formatCompactPrice(btcEntry.row.price)} · 1h ${btcReturn1hPct !== null ? `${btcReturn1hPct >= 0 ? '+' : ''}${btcReturn1hPct.toFixed(1)}%` : 'N/A'} · 4h ${btcReturn4hPct !== null ? `${btcReturn4hPct >= 0 ? '+' : ''}${btcReturn4hPct.toFixed(1)}%` : 'N/A'} · 24h ${btcEntry.row.changePercent24h >= 0 ? '+' : ''}${btcEntry.row.changePercent24h.toFixed(1)}%`
     : null;
+  const btcMacroRegime =
+    btcEntry && btcEntry.klines4h.length > 0
+      ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
+      : null;
+  const macroRegimeSummary = btcMacroRegime?.summary ?? null;
 
   // 3) 执行六维 AI500 评分并排序
   const scored: Ai500Candidate[] = [];
@@ -511,6 +538,9 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     const dossier: ManagedSymbolDossier = {
       symbol: sym,
       isHeld: heldSet.has(sym),
+      isPending: pendingSet.has(sym),
+      isForced: forcedSet.has(sym),
+      isCoreMajor: coreMajorSet.has(sym),
       radar,
       volumeProfile,
       delta,
@@ -520,6 +550,8 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
         '1m': k1m.slice(-MANAGED_KLINE_BARS),
       },
       minNotionalUsd: symInfo?.minNotional,
+      stepSize: symInfo?.stepSize,
+      minQty: symInfo?.minQty,
       maxLeverage: input.leverageCaps?.get(sym),
     };
     return dossier;
@@ -557,6 +589,8 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     snapshots: finalSnapshots,
     derivativesFlowBySymbol,
     btcBenchmarkLine,
+    btcMacroRegime,
+    macroRegimeSummary,
     radarSummaryLine,
   };
 }

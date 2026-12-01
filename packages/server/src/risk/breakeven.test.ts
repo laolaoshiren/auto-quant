@@ -537,3 +537,110 @@ test('★ Stage 1.5 阶梯锁利棘轮：三档参数映射 + 实盘 TRUMPUSDT +
   assert.equal(longTrail.move, true);
   assert.ok(Math.abs(longTrail.newStop! - 107 * 0.965) < 1e-6);
 });
+
+test('★★★ P2-1：minBreakevenPriceMovePct(1.5%) 仅门控 Stage 1 纯保本，绝不阻塞窄止损主流币的 Stage 1.5 锁利与 Stage 2 宽追踪', () => {
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  // BTC 多单：entry=100,000，窄止损 0.7% (initialStopLoss=99,300 → 1R = 700)
+  // 1) +1.60R (mark=101,120, 走幅 +1.12% < 1.5%)：仅达 Stage 1 保本 R 门槛但未达 1.5% 价格走幅且未达 Stage 1.5 (1.8R) → 仍门控不动
+  const stage1Gated = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100_000,
+      initialStopLoss: 99_300,
+      currentStop: 99_300,
+      markPrice: 101_120, // +1.60R, +1.12% < 1.5%
+      unrealizedPnlPercent: 22.4,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct, // 1.5%
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR, // 1.8R
+      profitLockFloorR: agg.profitLockFloorR, // 0.6R
+      trailTriggerR: agg.trailTriggerR, // 2.5R
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 0.8,
+    }),
+  );
+  assert.equal(stage1Gated.move, false, 'Stage 1 纯保本仍应受 minBreakevenPriceMovePct=1.5% 门控');
+
+  // 2) +1.85R (mark=101,295, 走幅 +1.295% < 1.5%)：已达 Stage 1.5 (1.8R)，绝不可被 1.5% 闸门阻塞 → 正常触发阶梯锁利至 +0.60R (100,420)
+  const stage15Triggered = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100_000,
+      initialStopLoss: 99_300,
+      currentStop: 99_300,
+      markPrice: 101_295, // +1.85R, +1.295% < 1.5%
+      unrealizedPnlPercent: 25.9,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 0.8,
+    }),
+  );
+  assert.equal(stage15Triggered.move, true, '窄止损主流币 +1.85R (+1.30% < 1.5%) 必须正常触发 Stage 1.5 锁利');
+  assert.ok(
+    Math.abs(stage15Triggered.newStop! - 100_420) < 1e-6,
+    `预期锁利位 +0.60R = 100,420，实得 ${stage15Triggered.newStop}`,
+  );
+  assert.match(stage15Triggered.reason, /阶梯锁利/);
+
+  // 3) 空头镜像：ETH 0.7% 窄止损空单跌至 +1.85R (-1.295%) → 正常下压止损至 +0.60R 锁利位
+  const shortStage15 = shouldMoveStopToBreakeven(
+    base({
+      side: 'short',
+      entryPrice: 3_000,
+      initialStopLoss: 3_021, // 0.7% SL, 1R = 21
+      currentStop: 3_021,
+      markPrice: 2_961.15, // +1.85R, +1.295% < 1.5%
+      unrealizedPnlPercent: 25.9,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 0.8,
+    }),
+  );
+  assert.equal(shortStage15.move, true, '空头窄止损达 +1.85R 时同样不得被 1.5% 阻塞');
+  assert.ok(
+    Math.abs(shortStage15.newStop! - (3_000 - 21 * 0.6)) < 1e-6,
+    `预期空头锁利位 2987.4，实得 ${shortStage15.newStop}`,
+  );
+
+  // 4) 未配 Stage 1.5 时，窄止损 0.5% 涨至 +2.60R (+1.30% < 1.5%) 达 Stage 2 (2.5R) → 不得被 1.5% 阻塞
+  const stage2Unlocked = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100_000,
+      initialStopLoss: 99_500, // 0.5% SL, 1R = 500
+      currentStop: 99_500,
+      markPrice: 101_300, // +2.60R, +1.30% < 1.5%
+      unrealizedPnlPercent: 26,
+      triggerPercent: 5,
+      trailPercent: 0.8,
+      breakevenTriggerR: 1.5,
+      minBreakevenPriceMovePct: 1.5,
+      breakevenFeeBufferPct: 0.12,
+      trailTriggerR: 2.5,
+      trailAtrMultiplier: 1.0,
+      atr15mPct: 0.6,
+    }),
+  );
+  assert.equal(stage2Unlocked.move, true, '达 Stage 2 (≥2.5R) 时即使价格走幅 <1.5% 也必须解锁宽追踪/保护');
+  assert.ok(
+    Math.abs(stage2Unlocked.newStop! - 101_300 * (1 - 0.008)) < 1e-6,
+    `预期 Stage 2 追踪止损位 ${101_300 * 0.992}，实得 ${stage2Unlocked.newStop}`,
+  );
+});

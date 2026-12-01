@@ -134,6 +134,15 @@ export function isTradingPriorityRequest(method: HttpMethod, path: string): bool
 /** Binance resets `X-MBX-USED-WEIGHT-1M` on its own one-minute boundary. */
 export const WEIGHT_WINDOW_MS = 60_000;
 
+/** 定时自动重校服务器时间周期（30 分钟），防止主机时钟慢漂导致集中 `-1021`。 */
+export const TIME_SYNC_INTERVAL_MS = 30 * 60_000;
+
+/**
+ * 签名时间戳安全裕量（-200ms）：币安对「超前服务器时间（> +1000ms）」极度敏感，
+ * 对略微落后则有 `recvWindow`（5000ms）兜底；主动向安全侧回退 200ms 消除本地时钟抖动撞线。
+ */
+export const TIMESTAMP_SAFETY_BUFFER_MS = 200;
+
 /**
  * 收到一条新的 `x-mbx-used-weight-1m` 读数时，本地窗口锚点该怎么走。
  *
@@ -237,6 +246,8 @@ export class BinanceRest {
   /** `serverTime - localTime`, in milliseconds. */
   private timeOffset = 0;
   private lastTimeSyncAt = 0;
+  /** 单飞校时 Promise 锁：并发 `-1021` 或定时重校时共用同一个 `/fapi/v1/time` 探针。 */
+  private syncTimeInFlight: Promise<number> | null = null;
 
   /** Most recent weight reading, surfaced on the dashboard. */
   usedWeight1m = 0;
@@ -296,40 +307,55 @@ export class BinanceRest {
 
   /**
    * Pin our clock to Binance's. A drift beyond `recvWindow` produces `-1021`
-   * on every signed call, so this runs once at startup and again on demand.
+   * on every signed call, so this runs once at startup, periodically every
+   * 30 minutes, and on demand (single-flight locked to prevent `-1021` storms).
    */
   async syncTime(force = false): Promise<number> {
+    if (this.syncTimeInFlight) {
+      return this.syncTimeInFlight;
+    }
     const now = Date.now();
     if (!force && this.lastTimeSyncAt > 0 && now - this.lastTimeSyncAt < 60_000) {
       return this.timeOffset;
     }
-    const before = Date.now();
-    /*
-     * `skipSlot: true` —— 它必须在**不占并发槽位**的前提下发出。
-     *
-     * 这个探针是在 `-1021` 的重试分支里被调用的，而那一刻调用方**正握着槽位**。
-     * 六个在途签名请求同时被时钟跳变打成 `-1021` 时，如果探针也要排队等槽位，
-     * 就会出现"六个都持槽等第七个槽位、而槽位要等它们自己返回才释放"的闭环 ——
-     * 整个 REST 客户端（交易、对账、撤单、挂保护单）永久卡死。
-     * 探针权重只有 1，不占槽位不会影响限流。
-     */
-    const { serverTime } = await this.request<{ serverTime: number }>('GET', '/fapi/v1/time', {}, {
-      retries: 2,
-      skipWeightGate: true,
-      skipSlot: true,
-    });
-    const rtt = Date.now() - before;
-    // Assume the response was generated roughly halfway through the round trip.
-    this.timeOffset = serverTime + Math.floor(rtt / 2) - Date.now();
-    this.lastTimeSyncAt = Date.now();
-    if (Math.abs(this.timeOffset) > 1000) {
-      log.warn(`检测到时钟偏移 ${this.timeOffset}ms —— 本次请求已按校正后的时间戳签名`);
+    const task = (async (): Promise<number> => {
+      const before = Date.now();
+      /*
+       * `skipSlot: true` —— 它必须在**不占并发槽位**的前提下发出。
+       *
+       * 这个探针是在 `-1021` 的重试分支里被调用的，而那一刻调用方**正握着槽位**。
+       * 六个在途签名请求同时被时钟跳变打成 `-1021` 时，如果探针也要排队等槽位，
+       * 就会出现"六个都持槽等第七个槽位、而槽位要等它们自己返回才释放"的闭环 ——
+       * 整个 REST 客户端（交易、对账、撤单、挂保护单）永久卡死。
+       * 探针权重只有 1，不占槽位不会影响限流。
+       */
+      const { serverTime } = await this.request<{ serverTime: number }>('GET', '/fapi/v1/time', {}, {
+        retries: 2,
+        skipWeightGate: true,
+        skipSlot: true,
+      });
+      const after = Date.now();
+      const rtt = after - before;
+      // Assume the response was generated roughly halfway through the round trip.
+      this.timeOffset = serverTime + Math.floor(rtt / 2) - after;
+      this.lastTimeSyncAt = after;
+      if (Math.abs(this.timeOffset) > 1000) {
+        log.warn(`检测到时钟偏移 ${this.timeOffset}ms —— 本次请求已按校正后的时间戳签名`);
+      }
+      return this.timeOffset;
+    })();
+    this.syncTimeInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.syncTimeInFlight === task) {
+        this.syncTimeInFlight = null;
+      }
     }
-    return this.timeOffset;
   }
 
   private timestamp(): number {
-    return Date.now() + this.timeOffset;
+    return Date.now() + this.timeOffset - TIMESTAMP_SAFETY_BUFFER_MS;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -402,17 +428,30 @@ export class BinanceRest {
         await this.respectWeightBudget();
       }
       try {
+        // 每 30 分钟自动无感重校一次服务器时钟（仅当已校过时且非探针自身），预防主机慢漂集中触发 -1021。
+        if (
+          options.signed === true &&
+          path !== '/fapi/v1/time' &&
+          this.lastTimeSyncAt > 0 &&
+          Date.now() - this.lastTimeSyncAt >= TIME_SYNC_INTERVAL_MS
+        ) {
+          await this.syncTime(false).catch((syncErr) => {
+            log.debug(`定期自动校时失败（沿用现有偏移继续请求）：${(syncErr as Error).message}`);
+          });
+        }
+        const syncedBeforeAttempt = this.lastTimeSyncAt;
         try {
           return await this.attempt<T>(method, path, params, options.signed === true);
         } catch (error) {
           lastError = error;
 
           if (error instanceof BinanceApiError) {
-            // Clock drift: re-sync and retry immediately — the request itself was fine.
+            // Clock drift: re-sync (single-flight) and retry immediately — the request itself was fine.
             if (error.isTimestampError && attempt < retries) {
               log.warn(`签名时间戳被 ${path} 拒绝；重新校时后重试`);
-              this.lastTimeSyncAt = 0;
-              await this.syncTime(true);
+              if (this.lastTimeSyncAt <= syncedBeforeAttempt) {
+                await this.syncTime(true);
+              }
               continue;
             }
 

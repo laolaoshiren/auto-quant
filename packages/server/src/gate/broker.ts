@@ -242,6 +242,7 @@ export function gateOrderToBinanceResponse(
   const left = Math.abs(order.left);
   const filledSize = Math.max(0, size - left);
   const isMarket = num(order.price) === 0;
+  const rawTif = (order as GateFuturesOrder & { tif?: string }).tif;
   return {
     clientOrderId: order.text ?? '',
     cumQty: String(filledSize * multiplier),
@@ -259,7 +260,15 @@ export function gateOrderToBinanceResponse(
     stopPrice: order.trigger ? order.trigger.price : '0',
     closePosition: order.is_close === true,
     symbol: gateContractToSymbol(order.contract),
-    timeInForce: isMarket ? 'IOC' : 'GTC',
+    timeInForce: isMarket
+      ? 'IOC'
+      : rawTif === 'poc'
+        ? 'GTX'
+        : rawTif === 'ioc'
+          ? 'IOC'
+          : rawTif === 'fok'
+            ? 'FOK'
+            : 'GTC',
     type: (isMarket ? 'MARKET' : 'LIMIT') as BinanceOrderResponse['type'],
     origType: (isMarket ? 'MARKET' : 'LIMIT') as BinanceOrderResponse['origType'],
     /* Gate 不给以下三个字段 —— 给安全默认值（交易循环不依赖它们做判断）。 */
@@ -534,12 +543,30 @@ export class GateBroker {
       throw new Error(`Gate 下单数量换算为 0 张（quantity=${request.quantity}，合约=${contractName}）。`);
     }
 
+    const roundedPrice =
+      request.type === 'MARKET'
+        ? { value: 0, text: '0' }
+        : roundGatePrice(
+            request.price ?? 0,
+            contract,
+            request.side === 'BUY' ? 'down' : 'up',
+          );
+    const gateTif =
+      request.type === 'MARKET'
+        ? 'ioc'
+        : request.timeInForce === 'GTX'
+          ? 'poc'
+          : request.timeInForce === 'IOC'
+            ? 'ioc'
+            : request.timeInForce === 'FOK'
+              ? 'fok'
+              : 'gtc';
     const body: Record<string, unknown> = {
       contract: contractName,
       size: closeAllMarket ? 0 : signedSize(request.side, size),
-      /* Gate：price=0 即市价单，且 tif 必须是 ioc。 */
-      price: request.type === 'MARKET' ? '0' : formatGatePrice(request.price ?? 0, contract),
-      tif: request.type === 'MARKET' ? 'ioc' : 'gtc',
+      /* Gate：price=0 即市价单，且 tif 必须是 ioc；GTX 映射 Gate `poc` (PendingOrCancel Post-Only)。 */
+      price: roundedPrice.text,
+      tif: gateTif,
     };
     if (closeAllMarket) {
       body.close = true;
@@ -553,6 +580,7 @@ export class GateBroker {
       `[gate] 下单 ${request.symbol} ${request.side} ${closeAllMarket ? '全平' : `${size} 张`} → #${order.id}`,
     );
     const raw = gateOrderToBinanceResponse(order, contract);
+    const returnedPrice = num(raw.price);
     return {
       kind: 'order',
       id: String(order.id),
@@ -563,6 +591,9 @@ export class GateBroker {
       status: raw.status,
       avgPrice: num(raw.avgPrice),
       executedQty: num(raw.executedQty),
+      ...(request.type !== 'MARKET'
+        ? { price: returnedPrice > 0 ? returnedPrice : roundedPrice.value }
+        : {}),
       terminal: raw.status === 'FILLED' || raw.status === 'CANCELED' || raw.status === 'EXPIRED',
       raw,
     };
@@ -651,6 +682,7 @@ export class GateBroker {
     log.info(`[gate] 条件单 ${request.symbol} ${request.type} 触发 ${triggerText} → #${order.id}`);
     /* 必须把 `kind` 传进去，否则刚挂出的止盈单 `raw.orderType` 会被错标成 STOP_MARKET。 */
     const raw = gatePriceOrderToAlgoResponse(order, contract, kind);
+    const returnedTrigger = num(raw.triggerPrice);
     return {
       kind: 'algo',
       id: String(order.id),
@@ -661,6 +693,7 @@ export class GateBroker {
       status: raw.algoStatus,
       avgPrice: 0,
       executedQty: 0,
+      triggerPrice: returnedTrigger > 0 ? returnedTrigger : trigger.value,
       terminal: false,
       raw,
     };

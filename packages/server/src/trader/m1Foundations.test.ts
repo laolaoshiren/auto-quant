@@ -214,7 +214,7 @@ function makeFakeBroker(options: {
   restingOrder?: { id: string; symbol: string; avgPrice: number; qty: number; filled: boolean };
 }) {
   let seq = 1000;
-  const placed: Array<{ symbol: string; type: string; side: string; price?: number; triggerPrice?: number }> = [];
+  const placed: Array<{ symbol: string; type: string; side: string; price?: number; triggerPrice?: number; reduceOnly?: boolean }> = [];
   const broker = {
     isDryRun: options.dryRun ?? true,
     async ensureOneWayMode() {
@@ -245,7 +245,7 @@ function makeFakeBroker(options: {
     async setMarginType() {
       return { ok: true };
     },
-    async placeOrder(req: { symbol: string; type: string; side: string; quantity?: number; price?: number; triggerPrice?: number }) {
+    async placeOrder(req: { symbol: string; type: string; side: string; quantity?: number; price?: number; triggerPrice?: number; reduceOnly?: boolean }) {
       seq += 1;
       placed.push({
         symbol: req.symbol,
@@ -253,6 +253,7 @@ function makeFakeBroker(options: {
         side: req.side,
         price: req.price,
         triggerPrice: req.triggerPrice,
+        reduceOnly: req.reduceOnly,
       });
       const mark = options.marks[req.symbol] ?? 100;
       const isAlgo = req.type === 'STOP_MARKET' || req.type === 'TAKE_PROFIT_MARKET';
@@ -529,9 +530,45 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
       dryRun: true,
       marks: { SOLUSDT: 157 },
     });
+    const makeStrongBearishKlines = (count: number, stepMs: number, endPrice: number): Kline[] => {
+      const now = Date.now();
+      const out: Kline[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const isLast = i === count - 1;
+        const t = now - (count - i) * stepMs;
+        const frac = i / Math.max(1, count - 1);
+        const startPx = endPrice * 1.35;
+        const close = isLast ? endPrice : startPx - (startPx - endPrice * 1.02) * frac;
+        const open = isLast ? endPrice * 1.025 : close * 1.006;
+        const high = Math.max(open, close) * 1.002;
+        const low = Math.min(open, close) * 0.998;
+        const volume = isLast ? 4000 : 1000;
+        const takerBuyBase = volume * 0.2;
+        out.push({
+          openTime: t,
+          closeTime: t + stepMs - 1,
+          open,
+          high,
+          low,
+          close,
+          volume,
+          quoteVolume: volume * close,
+          trades: 50,
+          takerBuyBase,
+          takerBuyQuote: takerBuyBase * close,
+        });
+      }
+      return out;
+    };
     const marketDataA = {
       async buildSnapshots() {
-        return [makeSnapshot('SOLUSDT', 150, 250_000_000)];
+        const snap = makeSnapshot('SOLUSDT', 150, 250_000_000);
+        snap.priceChangePercent24h = -12;
+        if (snap.derivatives) {
+          snap.derivatives.openInterestChangePercent = { '1h': 10, '4h': 20 };
+          snap.derivatives.fundingRate = 0.0004;
+        }
+        return [snap];
       },
       async getOiRanking() {
         return [];
@@ -542,11 +579,15 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
       async topRankings() {
         return undefined;
       },
-      async getKlines() {
+      async getKlines(symbol: string, timeframe: string) {
+        if (symbol === 'SOLUSDT') {
+          const stepMs = timeframe === '4h' ? 4 * 3600_000 : timeframe === '1h' ? 3600_000 : 15 * 60_000;
+          return makeStrongBearishKlines(60, stepMs, 150);
+        }
         return [];
       },
       async getFundingRate() {
-        return 0.0001;
+        return 0.0004;
       },
       async markPricesOf() {
         return new Map([['SOLUSDT', 157]]);
@@ -622,8 +663,12 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
       '转正同时应立即挂上止损单',
     );
     assert.ok(
-      placedB.some((p) => p.type === 'TAKE_PROFIT_MARKET' && p.triggerPrice === 138),
-      '转正同时应立即挂上止盈单',
+      placedB.some(
+        (p) =>
+          (p.type === 'LIMIT' && p.reduceOnly === true && p.price === 138) ||
+          (p.type === 'TAKE_PROFIT_MARKET' && p.triggerPrice === 138),
+      ),
+      '转正同时应立即挂上止盈单（ai_managed 默认 Maker LIMIT reduceOnly）',
     );
   } finally {
     if (prevBudget === undefined) delete process.env.AQ_ENFORCE_RISK_BUDGET;

@@ -6,8 +6,8 @@
  *   - 仅在捕捉到三类高价值重大异动时提前唤醒 LLM 决策：
  *       1. **当前持仓剧烈异动**（最新 15m K 线实体位移或振幅 ≥ 2.0×ATR15m 且达最低幅度底线）
  *       2. **大盘 BTC 剧烈异动**（最新 15m K 线实体位移或振幅 ≥ 2.0×ATR15m 且 ≥ 1.2%）
- *       3. **全市场新突发起爆机会**（未持仓、未挂单、非冷却标的，AI500 评分 ≥ 78 且带 `早期放量起爆`，或 ≥ 82 且 15m 量比 ≥ 1.8x）
- *   - 内置四道防刷屏护栏：距上轮完成 ≥ 3m、全局唤醒冷却 ≥ 5m、原定周期 ≤ 90s 时不重复唤醒、同标的 15m 冷却。
+ *       3. **全市场新突发起爆机会**（未持仓、未挂单、非冷却标的，AI500 评分 ≥ 80 且带 `早期放量起爆`，或 ≥ 84 且 15m 量比 ≥ 1.8x，剔除高波动/反砸/追单/OI背离）
+ *   - 内置四道防刷屏护栏：距上轮完成 ≥ 3m、全局唤醒冷却 ≥ 5m、原定周期 ≤ 90s 时不重复唤醒、同标的 35m 冷却。
  */
 
 import {
@@ -48,15 +48,15 @@ const log = createLogger('managed:anomaly');
 export const ANOMALY_WATCH_DEFAULT_SECONDS = 180;
 export const ANOMALY_MIN_SINCE_CYCLE_MS = 3 * 60_000;
 export const ANOMALY_GLOBAL_COOLDOWN_MS = 5 * 60_000;
-export const ANOMALY_SYMBOL_COOLDOWN_MS = 15 * 60_000;
+export const ANOMALY_SYMBOL_COOLDOWN_MS = 35 * 60_000;
 export const ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 90_000;
 export const ANOMALY_WAKE_DELAY_MS = 5_000;
 
-export const ANOMALY_BREAKOUT_MIN_SCORE = 78;
-export const ANOMALY_STRONG_BREAKOUT_MIN_SCORE = 82;
+export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
+export const ANOMALY_STRONG_BREAKOUT_MIN_SCORE = 84;
 export const ANOMALY_STRONG_BREAKOUT_MIN_VOL_RATIO = 1.8;
 const ANOMALY_EARLY_IGNITION_TAGS = ['早期放量起爆', '蓄势放量突破', '突破回踩确认'] as const;
-const ANOMALY_DISQUALIFYING_WARNING_RE = /高波动警示|日内透支警示|放量反砸警惕|追单风险/;
+const ANOMALY_DISQUALIFYING_WARNING_RE = /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离/;
 
 export const ANOMALY_SHOCK_ATR_MULTIPLE = 2.0;
 export const ANOMALY_BTC_MIN_SHOCK_PCT = 1.2;

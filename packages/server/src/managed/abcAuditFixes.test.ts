@@ -29,7 +29,11 @@ import { AgentRuntime } from '../trader/agent/runtime.js';
 import { managedNotesStore } from './notes.js';
 import { buildManagedSystemPrompt } from './prompt.js';
 import { evaluateTraderManagedReadiness } from './readiness.js';
-import { buildDefaultThesisBounds, managedThesisStore } from './thesis.js';
+import {
+  buildDefaultThesisBounds,
+  evaluateThesisHardCheck,
+  managedThesisStore,
+} from './thesis.js';
 import { computePositionTactics, formatPositionTacticsLines } from './tactics.js';
 import type { Ai500Candidate } from '../radar/ai500.js';
 import type { PositionView } from '@aq/shared';
@@ -290,8 +294,8 @@ test('★ BUG-8B/8C：Prompt 动态展示校准阈值 + 归因小样本补余不
   });
   assert.match(sysPrompt, /强关注 ≥ 78 \/ 观察 67–77/);
   assert.match(sysPrompt, /\+1\.50?R 且价格走幅 ≥ 1\.5%/, '进取档 Prompt 必须如实披露 +1.5R 保本守卫');
-  assert.match(sysPrompt, /5\.5%/, '进取档 Prompt 必须披露 5.5% 单笔风险预算');
-  assert.match(sysPrompt, /14\.0%/, '进取档 Prompt 必须披露 14.0% 同向相关性上限');
+  assert.match(sysPrompt, /3\.5%/, '进取档 Prompt 必须披露 3.5% 单笔风险预算');
+  assert.match(sysPrompt, /9\.0%/, '进取档 Prompt 必须披露 9.0% 同向相关性上限');
   assert.match(sysPrompt, /仅存在普通未成交限价挂单时请保持默认 15 分钟节拍/);
 
   // 构造 breakout 明显负相关的达标样本（52 笔 ≥ 50），验证 breakout 权重确实下调而不是被补余抵消成 0
@@ -496,7 +500,7 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
   assert.equal((Date.parse(altBounds.timeStopAt) - t0) / 3600_000, 20, '山寨默认时间止损应为 20h');
   assert.equal(altBounds.maxAdverseExcursionPct, 9.0, '6% SL 时默认 MAE 应为 6% * 1.5 = 9.0%');
 
-  // 2) thesis.updateOnAdd：风险侧新止损同步更新基准风险；保本侧新止损平移保留原 1R 避免分母塌缩
+  // 2) thesis.updateOnAdd：严禁把新 1R 缩小至低于原 origRisk；加宽风险侧同步更新，收紧或保本侧保持平移原 origRisk
   const { trader } = createManagedTrader('lifecycle-add');
   managedThesisStore.upsertActive({
     traderId: trader.id,
@@ -506,16 +510,22 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
     initialStopLoss: 96, // origRisk = 4
     entryBasis: '突破',
   });
+  // 加仓后新止损 99 虽在风险侧（candidateRisk=3），但严禁小于 origRisk=4 → 锚定 102 - 4 = 98
   managedThesisStore.updateOnAdd(trader.id, 'SOLUSDT', 102, 99);
   let active = managedThesisStore.getActive(trader.id, 'SOLUSDT')!;
   assert.equal(active.entryPrice, 102);
-  assert.equal(active.initialStopLoss, 99, '风险侧合并止损应同步更新 initialStopLoss');
+  assert.equal(active.initialStopLoss, 98, '风险侧合并止损不得把 1R 从 4 缩小为 3，必须锚定 102 - 4 = 98');
 
-  // 再次零风险金字塔加仓并移损至保本盈利侧（104.2 > 均价 104）→ 应保留当前 1R=3 基准，平移至 101 避免 R 分母塌缩
+  // 若新止损在风险侧且更宽（candidateRisk=5 > origRisk=4），按 max(4, 5)=5 更新为 97
+  managedThesisStore.updateOnAdd(trader.id, 'SOLUSDT', 102, 97);
+  active = managedThesisStore.getActive(trader.id, 'SOLUSDT')!;
+  assert.equal(active.initialStopLoss, 97, '风险侧更宽止损应同步扩大 1R 至 5');
+
+  // 再次零风险金字塔加仓并移损至保本盈利侧（104.2 > 均价 104）→ 保留当前 1R=5 基准，平移至 99 避免 R 分母塌缩
   managedThesisStore.updateOnAdd(trader.id, 'SOLUSDT', 104, 104.2);
   active = managedThesisStore.getActive(trader.id, 'SOLUSDT')!;
   assert.equal(active.entryPrice, 104);
-  assert.equal(active.initialStopLoss, 101, '保本侧止损应平移原 1R 风险单元，避免 |entry-sl| 塌缩至 0.2');
+  assert.equal(active.initialStopLoss, 99, '保本侧止损应平移原 1R=5 风险单元，避免 |entry-sl| 塌缩至 0.2');
 
   // 3) tactics：AI500 评分暴跌 -22（防追高扣分）但资金流健康 → isFading 必须为 false！
   const smallPos: PositionView = {
@@ -600,4 +610,127 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
   });
   assert.equal(fadingByOi.decay.isFading, true, 'OI 显著净流出 -7% 必须触发真实衰减');
   assert.equal(fadingByOi.pyramid50.canZeroRiskPyramid, false);
+});
+
+test('★ P1-2 回归（ADAUSDT #106）：updateOnAdd 绝不把 1R 塌缩 4×（entry 0.148→0.149378, SL 0.1461→0.1489）', () => {
+  const { trader } = createManagedTrader('p1-2-ada-106');
+  managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'ADAUSDT',
+    side: 'long',
+    entryPrice: 0.148,
+    initialStopLoss: 0.1461, // origRisk = 0.0019 (1.28%)
+    entryBasis: 'ADA 突破起爆',
+  });
+
+  // 精确复现线上 #106：加仓后均价升至 0.149378，合并止损微落均价下方 0.32%（0.1489，≥ 0.2%）
+  managedThesisStore.updateOnAdd(trader.id, 'ADAUSDT', 0.149378, 0.1489);
+  const afterAdd = managedThesisStore.getActive(trader.id, 'ADAUSDT')!;
+  const riskUnit = Math.abs(afterAdd.entryPrice - afterAdd.initialStopLoss);
+  assert.ok(
+    riskUnit >= 0.0019 - 1e-9,
+    `加仓后 1R 必须 ≥ 原风险单元 0.0019，实际 ${riskUnit.toFixed(6)}`,
+  );
+
+  // 价格较新均价上涨 +1.93% → currentR 应为 ~1.52R，绝不可因分母塌缩虚高至 6.0R
+  const markPlus193 = afterAdd.entryPrice * 1.0193;
+  const verdict = evaluateThesisHardCheck(afterAdd, { markPrice: markPlus193 });
+  assert.ok(
+    verdict.currentR >= 1.4 && verdict.currentR <= 1.65,
+    `涨 +1.93% 时 currentR 应保持 ~1.5R，实际 ${verdict.currentR}R`,
+  );
+
+  // 对称验证空单：origRisk=0.0020，加仓后新止损微落均价上方 0.35% → 1R 同样不得塌缩
+  managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'DOGEUSDT',
+    side: 'short',
+    entryPrice: 0.2,
+    initialStopLoss: 0.202,
+    entryBasis: '空头顺势',
+  });
+  managedThesisStore.updateOnAdd(trader.id, 'DOGEUSDT', 0.198, 0.1987);
+  const shortAfter = managedThesisStore.getActive(trader.id, 'DOGEUSDT')!;
+  const shortRisk = Math.abs(shortAfter.initialStopLoss - shortAfter.entryPrice);
+  assert.ok(shortRisk >= 0.002 - 1e-9, `空单加仓后 1R 不得塌缩，实际 ${shortRisk}`);
+});
+
+test('★ P1-9 回归：timeStopHours 锚定开仓时间杜绝无限续命 + MAE 强制下限 max(1.25×SL, 5.0%)', () => {
+  const { trader } = createManagedTrader('p1-9-thesis-bounds');
+  const openMs = Date.UTC(2026, 11, 1, 0, 0, 0);
+
+  // 1) 山寨币开仓：默认 20h 时间止损（open + 20h）与 8% MAE（SL 2%）
+  const createdAlt = managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    entryPrice: 150,
+    initialStopLoss: 147, // slDistPct = 2.0% → maeFloor = max(2.5%, 5.0%) = 5.0%
+    entryBasis: '山寨突破',
+    nowMs: openMs,
+  });
+  const origDeadlineMs = Date.parse(createdAlt.timeStopAt!);
+  assert.equal(origDeadlineMs, openMs + 20 * 3600_000);
+
+  // 2) 开仓 15 小时后，模型反复调用 update_thesis(time_stop_hours=20 / 24) 试图从 nowMs 续命，
+  //    并试图把 MAE 手动设紧到 0.4% 抢跑止损
+  const laterMs = openMs + 15 * 3600_000;
+  const renewed = managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    entryPrice: 150,
+    initialStopLoss: 147,
+    timeStopHours: 24,
+    maxAdverseExcursionPct: 0.4,
+    nowMs: laterMs,
+  });
+  assert.equal(
+    Date.parse(renewed.timeStopAt!),
+    origDeadlineMs,
+    '反复传 time_stop_hours 不得延后既有截止时间（绝不可按 nowMs + 24h 续命）',
+  );
+  assert.equal(
+    renewed.maxAdverseExcursionPct,
+    5.0,
+    '手动传 0.4% MAE 必须强制钳至下限 max(1.25×2%, 5.0%) = 5.0%',
+  );
+
+  // 3) 仅允许收紧：传 time_stop_hours=12（锚定开仓 openMs + 12h < 原 20h）允许收紧
+  const tightened = managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    entryPrice: 150,
+    initialStopLoss: 147,
+    timeStopHours: 12,
+    nowMs: laterMs,
+  });
+  assert.equal(
+    Date.parse(tightened.timeStopAt!),
+    openMs + 12 * 3600_000,
+    '锚定开仓时间的收紧操作（12h < 20h）应正常生效',
+  );
+
+  // 4) 宽止损场景（SL 6%）→ MAE 下限为 6% × 1.25 = 7.5%；主流币无既有截止时间上限 48h
+  const wideSlBtc = managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    entryPrice: 100_000,
+    initialStopLoss: 94_000, // slDistPct = 6.0% → floor = 7.5%
+    timeStopHours: 72, // 超过主流 48h 上限 → 钳回 48h
+    maxAdverseExcursionPct: 4.0, // 低于 7.5% 下限 → 钳至 7.5%
+    nowMs: openMs,
+  });
+  assert.equal(
+    Date.parse(wideSlBtc.timeStopAt!),
+    openMs + 48 * 3600_000,
+    '主流币时间止损上限必须钳制在 48h',
+  );
+  assert.equal(
+    wideSlBtc.maxAdverseExcursionPct,
+    7.5,
+    '6% SL 时手动传 4.0% MAE 必须钳至 6% × 1.25 = 7.5%',
+  );
 });

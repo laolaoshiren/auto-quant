@@ -276,8 +276,8 @@ export async function applyBreakevenGuardForTrader(input: {
   getEffectiveConfig?: () => StrategyConfig;
   /** 智能托管 2.0：按标的返回最新 15m ATR%（用于按档位自适应宽追踪）。 */
   getAtr15mPct?: (symbol: string) => number | null;
-  /** 可选：将算出的止损价按交易所 tickSize 取整（防未取整长小数写库导致模型下轮调止盈被风控误拒）。 */
-  roundStopPrice?: (symbol: string, side: 'long' | 'short', price: number) => number;
+  /** 可选：将算出的止损价按交易所 tickSize 取整（防未取整长小数写库导致模型下轮调止盈被风控误拒），并做标记价安全侧护栏。 */
+  roundStopPrice?: (symbol: string, side: 'long' | 'short', price: number, markPrice?: number) => number;
   getEffectivePositions: () => Promise<ExchangePosition[]>;
   toPositionView: (local: PositionRow) => PositionView;
   cancelAllStopProtection: (symbol: string) => Promise<number>;
@@ -288,7 +288,7 @@ export async function applyBreakevenGuardForTrader(input: {
     triggerPrice: number;
     traderId: number;
     quantity: number;
-  }) => Promise<string | null>;
+  }) => Promise<string | { id: string; triggerPrice?: number | null; price?: number | null } | null>;
   flattenPosition: (
     symbol: string,
     quantity: number,
@@ -365,10 +365,18 @@ export async function applyBreakevenGuardForTrader(input: {
 
     const rawStop = verdict.newStop;
     const roundedStop = input.roundStopPrice
-      ? input.roundStopPrice(local.symbol, view.side, rawStop)
+      ? input.roundStopPrice(local.symbol, view.side, rawStop, view.markPrice)
       : rawStop;
     const effectiveStop =
       Number.isFinite(roundedStop) && roundedStop > 0 ? roundedStop : rawStop;
+
+    /* P1-1 标记价安全侧护栏：取整后若仍触及或越过当前标记价，跳过移动，防止撤旧后吃 -2021。 */
+    if (
+      view.markPrice > 0 &&
+      !(view.side === 'long' ? effectiveStop < view.markPrice : effectiveStop > view.markPrice)
+    ) {
+      continue;
+    }
 
     /*
      * ⚠️ **最后一道闸：只接受"比旧止损更靠近当前价"的值**。
@@ -424,7 +432,7 @@ export async function applyBreakevenGuardForTrader(input: {
       );
     }
 
-    const newStopId = await input
+    const placedStop = await input
       .placeStopOrder({
         symbol: local.symbol,
         side: local.side === 'long' ? 'SELL' : 'BUY',
@@ -433,6 +441,14 @@ export async function applyBreakevenGuardForTrader(input: {
         quantity: local.quantity,
       })
       .catch(() => null);
+    const newStopId = typeof placedStop === 'string' ? placedStop : placedStop?.id ?? null;
+    const storedEffectiveStop =
+      typeof placedStop === 'object' &&
+      placedStop !== null &&
+      typeof placedStop.triggerPrice === 'number' &&
+      placedStop.triggerPrice > 0
+        ? placedStop.triggerPrice
+        : effectiveStop;
 
     if (!newStopId) {
       /*
@@ -446,7 +462,7 @@ export async function applyBreakevenGuardForTrader(input: {
         live.markPrice > 0 &&
         (local.side === 'long' ? prevStop < live.markPrice : prevStop > live.markPrice);
       if (prevStopSafe && prevStop !== null) {
-        const restoredId = await input
+        const restored = await input
           .placeStopOrder({
             symbol: local.symbol,
             side: local.side === 'long' ? 'SELL' : 'BUY',
@@ -455,18 +471,26 @@ export async function applyBreakevenGuardForTrader(input: {
             quantity: local.quantity,
           })
           .catch(() => null);
+        const restoredId = typeof restored === 'string' ? restored : restored?.id ?? null;
+        const storedPrevStop =
+          typeof restored === 'object' &&
+          restored !== null &&
+          typeof restored.triggerPrice === 'number' &&
+          restored.triggerPrice > 0
+            ? restored.triggerPrice
+            : prevStop;
         if (restoredId) {
           positionStore.setProtection(
             traderId,
             local.symbol,
-            prevStop,
+            storedPrevStop,
             local.take_profit,
             restoredId,
             local.tp_order_id,
           );
           input.emit(
             'warn',
-            `${local.symbol} 移动止损至 ${effectiveStop} 未挂上，已立即恢复原止损 ${prevStop}（仓位保持受保护，不强平）。`,
+            `${local.symbol} 移动止损至 ${effectiveStop} 未挂上，已立即恢复原止损 ${storedPrevStop}（仓位保持受保护，不强平）。`,
           );
           continue;
         }
@@ -509,12 +533,12 @@ export async function applyBreakevenGuardForTrader(input: {
     }
 
     /*
-     * 本地记录必须与交易所一致：把 `stop_loss` 也更新成刚挂上去的保本价。
+     * 本地记录必须与交易所一致：把 `stop_loss` 也更新成刚挂上去的权威取整保本价。
      */
     positionStore.setProtection(
       traderId,
       local.symbol,
-      effectiveStop,
+      storedEffectiveStop,
       local.take_profit,
       String(newStopId),
       local.tp_order_id,

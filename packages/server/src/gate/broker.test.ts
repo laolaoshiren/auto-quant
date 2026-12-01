@@ -631,3 +631,34 @@ test('★★★ P1 #16：getAlgoOrder 不把 INVALID_SIGNATURE/TIMESTAMP 误判�
   assert.equal(rows.length, 1, '客户端按精确毫秒窗口过滤，只保留 [500ms, 900ms] 内记录');
   assert.equal(rows[0]!.income, '5.5');
 });
+
+test('★★★ Switch B & P1-1：GateBroker 将 GTX 映射为 poc，并回传取整后的 authoritative price/triggerPrice', async () => {
+  const { rest, calls } = fakeRest();
+  const broker = new GateBroker(rest, fakeContracts());
+
+  const lim = await broker.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    quantity: 0.01,
+    price: 70_000.09,
+    timeInForce: 'GTX',
+    reduceOnly: true,
+    clientOrderId: 'gtx-1',
+  });
+  const limBody = calls[0]!.body as Record<string, unknown>;
+  assert.equal(limBody.tif, 'poc', 'GTX 必须映射为 Gate Post-Only 枚举 poc');
+  assert.equal(limBody.price, '70000', 'BUY 限价必须向下取整到 0.1 tick');
+  assert.equal(limBody.reduce_only, true);
+  assert.equal(lim.price, 70_000, 'PlacedOrder 必须回传权威取整后的 price');
+
+  const trig = await broker.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'SELL',
+    type: 'STOP_MARKET',
+    quantity: 0.01,
+    triggerPrice: 73_650.04,
+    closePosition: true,
+  });
+  assert.equal(trig.triggerPrice, 73_650, 'PlacedOrder 必须回传权威取整后的 triggerPrice');
+});

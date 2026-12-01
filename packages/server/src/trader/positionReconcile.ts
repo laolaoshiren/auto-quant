@@ -9,6 +9,7 @@ import type { CloseReason } from '@aq/shared';
 
 import type { ExchangePosition } from '../binance/broker.js';
 import type { BinanceAlgoOrderResponse, BinanceUserTrade } from '../binance/types.js';
+import { getDb } from '../db/index.js';
 import { positions as positionStore } from '../store/repositories.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
@@ -55,7 +56,11 @@ export async function reconcilePositionsForTrader(input: {
   isDryRun: boolean;
   exchangePositions: ExchangePosition[];
   getFallbackStopLossPercent: () => number;
+  getOpenOrders?: (symbol: string) => Promise<unknown[]>;
   getOpenAlgoOrders: (symbol: string) => Promise<BinanceAlgoOrderResponse[]>;
+  getOrder?: (symbol: string, orderId: string) => Promise<{ status?: string; executedQty?: string | number; avgPrice?: string | number } | null>;
+  cancelOrder?: (symbol: string, orderId: string, kind?: 'order' | 'algo') => Promise<boolean>;
+  promotePendingEntry?: (row: PositionRow, executedQty: number, avgPrice: number) => Promise<void>;
   replacePositionProtection: (params: ReplaceProtectionParams) => Promise<ReplaceProtectionOutcome>;
   bookVanishedPosition: (local: PositionRow) => Promise<void>;
   ensureStopsOnOpenPositions: (exchangePositions: ExchangePosition[]) => Promise<void>;
@@ -70,6 +75,42 @@ export async function reconcilePositionsForTrader(input: {
     if (live) {
       // Still open: ratchet the peak profit used by the drawdown guard.
       positionStore.updatePeak(traderId, local.symbol, live.unrealizedPnlPercent);
+      /* P0-3：检测并同步交易所实际持仓数量 / 入场均价漂移至本地 positions（若有未结清 PARTIALLY_FILLED 平仓尝试，保留局部数量待历史对账核销，避免丢腿）。 */
+      const hasUnbookedPartialExit =
+        getDb().get<{ id: number }>(
+          `SELECT id FROM orders
+           WHERE trader_id = ? AND symbol = ? AND purpose = 'exit'
+             AND status = 'PARTIALLY_FILLED'
+             AND julianday(created_at) >= julianday(?) - 0.0001
+           LIMIT 1`,
+          traderId,
+          local.symbol,
+          local.opened_at,
+        ) !== undefined;
+      const qtyDrifted =
+        !hasUnbookedPartialExit &&
+        live.quantity > 0 &&
+        Math.abs(live.quantity - local.quantity) > Math.max(1e-8, local.quantity * 1e-4);
+      const nextEntry = live.entryPrice > 0 ? live.entryPrice : local.entry_price;
+      const entryDrifted =
+        live.entryPrice > 0 &&
+        Math.abs(live.entryPrice - local.entry_price) > Math.max(1e-9, local.entry_price * 1e-4);
+      if (live.side === local.side && (qtyDrifted || entryDrifted)) {
+        const nextQty = qtyDrifted ? live.quantity : local.quantity;
+        const nextMargin =
+          live.marginUsed > 0 && qtyDrifted
+            ? live.marginUsed
+            : (nextQty * nextEntry) / Math.max(1, local.leverage);
+        positionStore.resize(traderId, local.symbol, {
+          quantity: nextQty,
+          entryPrice: nextEntry,
+          marginUsed: nextMargin,
+        });
+        input.emit(
+          'warn',
+          `${local.symbol} 持仓数量/均价漂移已同步至交易所真实值：数量 ${local.quantity} → ${nextQty}，均价 ${local.entry_price} → ${nextEntry}。`,
+        );
+      }
       continue;
     }
 
@@ -90,11 +131,67 @@ export async function reconcilePositionsForTrader(input: {
     if (localOpen.some((p) => p.symbol === live.symbol)) continue;
     if (otherTraderOpenSymbols.has(live.symbol)) continue;
 
+    /*
+     * P1-7：收养未知交易所仓位前先查本地 pending 行，命中同标的同方向限价挂单时
+     * 直接按该 pending 行的预设 SL/TP 转正并挂保护单，避免被当成外部手工仓位挂错 2.5% 兜底止损。
+     */
+    const pendingMatch = positionStore
+      .pending(traderId)
+      .find((p) => p.symbol === live.symbol && p.side === live.side);
+    if (pendingMatch) {
+      let finalQty = live.quantity;
+      let actualEntry = live.entryPrice > 0 ? live.entryPrice : pendingMatch.entry_price;
+      if (pendingMatch.entry_order_id && input.getOrder) {
+        const ord = await input.getOrder(live.symbol, String(pendingMatch.entry_order_id)).catch(() => null);
+        if (ord?.status === 'PARTIALLY_FILLED') {
+          await input.cancelOrder?.(live.symbol, String(pendingMatch.entry_order_id), 'order').catch(() => false);
+          const finalOrd = await input.getOrder(live.symbol, String(pendingMatch.entry_order_id)).catch(() => null);
+          if (finalOrd && Number(finalOrd.executedQty) > 0) {
+            finalQty = Number(finalOrd.executedQty);
+            actualEntry = Number(finalOrd.avgPrice) || actualEntry;
+          }
+        } else if (ord && Number(ord.executedQty) > 0) {
+          finalQty = Number(ord.executedQty);
+          actualEntry = Number(ord.avgPrice) || actualEntry;
+        }
+      }
+      if (input.promotePendingEntry) {
+        await input.promotePendingEntry(pendingMatch, finalQty, actualEntry);
+      } else {
+        const actualMargin =
+          live.marginUsed > 0
+            ? live.marginUsed
+            : (finalQty * actualEntry) / Math.max(1, pendingMatch.leverage);
+        positionStore.promote(
+          traderId,
+          live.symbol,
+          { quantity: finalQty, entryPrice: actualEntry, marginUsed: actualMargin },
+          pendingMatch.id,
+        );
+        input.emit(
+          'info',
+          `仓位对账命中本地待成交限价单 ${live.symbol}，已按预设保护位（止损 ${pendingMatch.stop_loss ?? '无'} / 止盈 ${pendingMatch.take_profit ?? '无'}）转正并挂单。`,
+        );
+        await input.replacePositionProtection({
+          symbol: live.symbol,
+          side: live.side,
+          quantity: finalQty,
+          stop: pendingMatch.stop_loss,
+          target: pendingMatch.take_profit,
+          traderId,
+        });
+      }
+      continue;
+    }
+
     let existingStop: { price: number; orderId: string } | null = null;
     let existingTarget: { price: number; orderId: string } | null = null;
     if (!input.isDryRun) {
       try {
-        const openAlgos = await input.getOpenAlgoOrders(live.symbol);
+        const [openAlgos, openRegular] = await Promise.all([
+          input.getOpenAlgoOrders(live.symbol),
+          input.getOpenOrders ? input.getOpenOrders(live.symbol).catch(() => []) : Promise.resolve([]),
+        ]);
         for (const o of openAlgos) {
           const kind = String((o as { orderType?: string }).orderType ?? '');
           const trigger = Number((o as { triggerPrice?: string | number }).triggerPrice ?? 0);
@@ -103,6 +200,25 @@ export async function reconcilePositionsForTrader(input: {
           if (!existingStop && kind.includes('STOP')) existingStop = { price: trigger, orderId: id };
           if (!existingTarget && kind.includes('TAKE_PROFIT')) {
             existingTarget = { price: trigger, orderId: id };
+          }
+        }
+        if (!existingTarget) {
+          const expectedExitSide = live.side === 'long' ? 'SELL' : 'BUY';
+          for (const o of openRegular) {
+            const type = String((o as { type?: unknown }).type ?? '');
+            const reduceOnly = (o as { reduceOnly?: unknown }).reduceOnly === true;
+            const side = String((o as { side?: unknown }).side ?? '');
+            const price = Number((o as { price?: unknown }).price ?? 0);
+            const id = String((o as { orderId?: string | number }).orderId ?? '');
+            if (
+              type === 'LIMIT' &&
+              reduceOnly &&
+              price > 0 &&
+              (side === '' || side === expectedExitSide)
+            ) {
+              existingTarget = { price, orderId: id };
+              break;
+            }
           }
         }
       } catch {
@@ -217,13 +333,36 @@ export async function ensureStopsOnOpenPositionsForTrader(input: {
     // 仓位已经不在交易所 —— 那是 `reconcilePositions()` 上面那一遍的事。
     if (!live) continue;
 
-    let orderTypes: string[];
+    let orderTypes: string[] = [];
     let liveStopPrice: number | null = null;
+    let hasMakerTarget = false;
+    let makerTargetQtyDrifted = false;
+    const expectedExitSide = local.side === 'long' ? 'SELL' : 'BUY';
     try {
       const [regular, algo] = await Promise.all([
         input.getOpenOrders(local.symbol),
         input.getOpenAlgoOrders(local.symbol),
       ]);
+      for (const order of regular) {
+        const typeStr = String((order as { type?: unknown }).type ?? '');
+        const reduceOnly = (order as { reduceOnly?: unknown }).reduceOnly === true;
+        const side = String((order as { side?: unknown }).side ?? '');
+        if (
+          typeStr === 'LIMIT' &&
+          reduceOnly &&
+          (side === '' || side === expectedExitSide)
+        ) {
+          hasMakerTarget = true;
+          const origQty = Number((order as { origQty?: unknown }).origQty ?? 0);
+          if (
+            origQty > 0 &&
+            live.quantity > 0 &&
+            Math.abs(origQty - live.quantity) > Math.max(1e-8, live.quantity * 1e-4)
+          ) {
+            makerTargetQtyDrifted = true;
+          }
+        }
+      }
       const combined = [...regular, ...algo];
       orderTypes = combined.map((order) => {
         /*
@@ -250,10 +389,15 @@ export async function ensureStopsOnOpenPositionsForTrader(input: {
     }
 
     const hasStop = orderTypes.some((type) => STOP_TYPES.has(type));
-    const hasTarget = orderTypes.some((type) => TARGET_TYPES.has(type));
-
+    const hasAlgoTarget = orderTypes.some((type) => TARGET_TYPES.has(type));
     const isLong = local.side === 'long';
     const mark = live.markPrice > 0 ? live.markPrice : live.entryPrice;
+    const recordedTargetOkForQtyCheck =
+      local.take_profit !== null &&
+      local.take_profit > 0 &&
+      (isLong ? local.take_profit > mark : local.take_profit < mark);
+    const hasTarget =
+      hasAlgoTarget || (hasMakerTarget && (!makerTargetQtyDrifted || !recordedTargetOkForQtyCheck));
 
     /* 本地记录的保护位优先（那是模型/系统当初认定的失效位）。 */
     const recordedOk =
@@ -478,6 +622,7 @@ export async function detectCloseReasonForPosition(input: {
   stopLoss: number | null;
   takeProfit: number | null;
   getAlgoOrder: (algoId: string) => Promise<BinanceAlgoOrderResponse | null | 'not-found'>;
+  getOrder?: (symbol: string, orderId: string) => Promise<{ status?: string } | null>;
   getUserTrades: (symbol: string, limit: number) => Promise<BinanceUserTrade[]>;
 }): Promise<CloseReason> {
   const { symbol, stopOrderId, tpOrderId, exitPrice, stopLoss, takeProfit } = input;
@@ -488,23 +633,29 @@ export async function detectCloseReasonForPosition(input: {
     ]);
 
     const fired = (status: string | undefined): boolean =>
-      status === 'FINISHED' || status === 'TRIGGERED';
+      status === 'FINISHED' || status === 'TRIGGERED' || status === 'FILLED';
     const dead = (status: string | undefined): boolean =>
       status === 'CANCELED' || status === 'EXPIRED' || status === 'REJECTED';
 
     /*
      * ⚠️ **先把状态抽出来再判**（`getAlgoOrder` 可能返回 `'not-found'`）：
      * `'not-found'` 映射成 `undefined`（落空），不拿分不清的答案猜止损或止盈。
+     * 若止盈是 Switch B 的 Maker LIMIT reduceOnly 常规单，补充回查 `getOrder`。
      */
     const statusOf = (o: typeof stopOrder): string | undefined =>
       o === null || o === 'not-found' ? undefined : o.algoStatus;
+    let tpStatus = statusOf(tpOrder);
+    if (tpStatus === undefined && tpOrderId && input.getOrder) {
+      const regTp = await input.getOrder(symbol, tpOrderId).catch(() => null);
+      if (regTp?.status) tpStatus = regTp.status;
+    }
 
     if (fired(statusOf(stopOrder))) return 'stop_loss';
-    if (fired(statusOf(tpOrder))) return 'take_profit';
+    if (fired(tpStatus)) return 'take_profit';
 
     // Both cancelled: the position was closed some other way, so the levels
     // themselves are the tiebreaker.
-    if (dead(statusOf(stopOrder)) && dead(statusOf(tpOrder))) {
+    if (dead(statusOf(stopOrder)) && dead(tpStatus)) {
       const byPrice = reasonFromPrice(exitPrice, stopLoss, takeProfit);
       if (byPrice) return byPrice;
     }

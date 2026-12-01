@@ -74,6 +74,11 @@ export interface DsrInput {
    * 少报 K 会让 DSR 虚高 —— 那正是这个函数要防的事。
    */
   trials: number;
+  /**
+   * 可选：跨 K 个独立试验观测到的 Sharpe 方差 `V[{SR_k}]`（Bailey & López de Prado 2014 Eq. 8）。
+   * 未传入（仅有获胜单条收益序列）时，按零假设下各试验同分布抽样方差 `varSr`（即 `seSr = √varSr`）近似。
+   */
+  trialSharpeVariance?: number;
 }
 
 export interface DsrResult {
@@ -97,11 +102,16 @@ export interface DsrResult {
  * 公式（Bailey & López de Prado 2014）：
  *
  * ```
- *   SR0 = √Var(SR) · [ (1-γ)·Φ⁻¹(1 - 1/K) + γ·Φ⁻¹(1 - 1/(K·e)) ]
- *   DSR = Φ[ (SR - SR0)·√(N-1) / √(1 - γ3·SR + (γ4-1)/4·SR²) ]
+ *   Var(SR) = (1 - γ3·SR + (γ4 - 1)/4·SR²) / (N - 1)
+ *   SE(SR)  = √Var(SR)
+ *   SR0     = √V_trials · [ (1-γ)·Φ⁻¹(1 - 1/K) + γ·Φ⁻¹(1 - 1/(K·e)) ]
+ *             （未显式提供跨试验方差 V_trials 时，使用同口径抽样标准误 SE(SR)）
+ *   z       = (SR - SR0) / SE(SR)
+ *           = (SR - SR0)·√(N - 1) / √(1 - γ3·SR + (γ4 - 1)/4·SR²)
+ *   DSR     = Φ(z)
  * ```
  *
- * 其中 `γ3` = 偏度、`γ4` = 峰度、`N` = 样本数、`K` = 试验次数。
+ * 其中 `γ3` = 偏度、`γ4` = 峰度（正态为 3）、`N` = 样本数、`K` = 试验次数。
  */
 export function deflatedSharpe(input: DsrInput): DsrResult | null {
   const r = input.returns;
@@ -121,32 +131,36 @@ export function deflatedSharpe(input: DsrInput): DsrResult | null {
   const kurtosis = r.reduce((a, b) => a + (b - mean) ** 4, 0) / n / sd ** 4;
 
   /*
-   * `Var(SR)` 的估计 —— Bailey 原文用 `(1 - γ3·SR + (γ4-1)/4·SR²) / (N-1)`。
-   * 这与下面 DSR 的分母是**同一个量**，所以先算出来复用（少一次重复计算，
-   * 也保证两处用的是同一个数）。
+   * `Var(SR)` 与标准误 `SE(SR)`（Bailey & López de Prado 2014 Eq. 5 & 7）：
+   *   varSr = (1 - γ3·SR + (γ4 - 1)/4·SR²) / (N - 1)
+   *   seSr  = √varSr
+   * 注意 `varSr` 已包含分母 `(N - 1)`，故下方 z 统计量直接除以 `seSr`，严禁再重复乘 `√(N - 1)`。
    */
   const varSr = (1 - skew * sharpe + ((kurtosis - 1) / 4) * sharpe ** 2) / (n - 1);
   if (!(varSr > 0)) return null;
+  const seSr = Math.sqrt(varSr);
 
   const k = Math.max(1, input.trials);
   /*
-   * 期望最大 Sharpe 上限。
-   *
-   * ## ⚠️ `K = 1` 是**退化情形**，必须单独处理（我自己的测试当场抓到的）
-   *
-   * 公式里第一项是 `Φ⁻¹(1 - 1/K)` —— 当 `K = 1` 时那是 `Φ⁻¹(0)`，
-   * **数学上是 -∞**，而数值实现会**抛错**（`normalInv` 要求 `0 < p < 1`）。
-   *
-   * 正确的语义是：**只试了一次就没有多重比较，也就没有通缩** →
-   * 门槛应当恰好为 **0**。所以这里显式短路，而不是去凑一个近似值。
+   * 期望最大 Sharpe 基准 `SR0`（Bailey & López de Prado 2014 Eq. 8）：
+   * - 显式传入跨试验方差 `trialSharpeVariance > 0` 时用 `√trialSharpeVariance`；
+   * - 未传入时按零假设下同分布单序列抽样标准误 `seSr` 约定，与分母保持同一量纲。
+   * - `K < 2`（仅试一次）无多重比较通缩，显式短路为 `0`（避免 `normalInv(0)` 奇点）。
    */
+  const thresholdStd =
+    typeof input.trialSharpeVariance === 'number' &&
+    Number.isFinite(input.trialSharpeVariance) &&
+    input.trialSharpeVariance > 0
+      ? Math.sqrt(input.trialSharpeVariance)
+      : seSr;
   const sharpeThreshold = k < 2
     ? 0
-    : Math.sqrt(varSr) * (
+    : thresholdStd * (
       (1 - EULER_GAMMA) * normalInv(1 - 1 / k) + EULER_GAMMA * normalInv(1 - 1 / (k * Math.E))
     );
 
-  const dsr = normalCdf((sharpe - sharpeThreshold) * Math.sqrt(n - 1) / Math.sqrt(varSr));
+  const z = (sharpe - sharpeThreshold) / seSr;
+  const dsr = normalCdf(z);
 
   const verdict = dsr >= 0.95
     ? `通过（DSR ${dsr.toFixed(3)} ≥ 0.95）—— 试了 ${k} 个变体后仍然显著`

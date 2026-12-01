@@ -220,7 +220,7 @@ class FakeBroker {
   private readonly algoOrders = new Map<string, BinanceAlgoOrderResponse>();
   /** 算法单号只在自己标的下唯一（币安如此），所以查挂单要带上标的。 */
   private readonly algoSymbol = new Map<string, string>();
-  private positions: ExchangePosition[] = [];
+  positions: ExchangePosition[] = [];
   private nextId = 1000;
 
   async getAccountState() {
@@ -499,12 +499,13 @@ class FakeBroker {
          */
         const quantity = request.quantity ?? 0;
         const closing = this.positions.find((p) => p.symbol === request.symbol);
-        const filled = closing ? Math.min(quantity, closing.quantity) : 0;
+        const requestedFill = quantity * (ratio ?? 1);
+        const filled = closing ? Math.min(requestedFill, closing.quantity) : 0;
         if (closing && filled > 0) {
           const direction = closing.side === 'long' ? 1 : -1;
           this.walletBalance += (this.markPrice - closing.entryPrice) * filled * direction;
         }
-        const remainder = quantity * (1 - (ratio ?? 1));
+        const remainder = closing ? Math.max(0, closing.quantity - filled) : 0;
         if (remainder <= 1e-12) {
           this.positions = this.positions.filter((p) => p.symbol !== request.symbol);
         } else {
@@ -725,8 +726,8 @@ class FakeBroker {
           side: r.side,
           price: String(price),
           qty: String(qty),
-          /* 币安把佣金报成负数（支出）。 */
-          commission: String(-(qty * price * this.commissionRate)),
+          /* 币安 /fapi/v1/userTrades 报正数手续费。 */
+          commission: String(qty * price * this.commissionRate),
           commissionAsset: 'USDT',
           time: Date.now(),
         } as unknown as BinanceUserTrade;
@@ -6181,6 +6182,9 @@ test('★ 减仓后最终平仓走回退路径时，本腿的手续费也不能�
 
   /* 减半：剩余量 ≠ 交易所重建的整段量 → `findRoundTrip()` 匹配不上 → 走回退。 */
   const half = opened.quantity / 2;
+  broker.positions = broker.positions.map((p) =>
+    p.symbol === SYMBOL ? { ...p, quantity: half, marginUsed: (half * p.entryPrice) / p.leverage } : p,
+  );
   positionStore.resize(traderId, SYMBOL, {
     quantity: half,
     entryPrice: opened.entry_price,

@@ -36,14 +36,22 @@ import {
 } from '../store/repositories.js';
 import { AutoTrader, type DecisionModel } from '../trader/autoTrader.js';
 import type { BrokerPort } from '../trader/brokerPort.js';
-import { runManagedAgenticLoop } from './engine.js';
+import {
+  applyPendingThesisUpdate,
+  MANAGED_AGENT_TOOLS,
+  runManagedAgenticLoop,
+} from './engine.js';
 import {
   hasVerifiableTrigger,
   managedNotesStore,
   noteEffectiveWeight,
 } from './notes.js';
 import { managedRadarStore } from './radarStore.js';
-import { computePositionTactics, formatPositionTacticsLines } from './tactics.js';
+import {
+  computePositionTactics,
+  evaluatePositionTactics,
+  formatPositionTacticsLines,
+} from './tactics.js';
 import { evaluateThesisHardCheck, managedThesisStore } from './thesis.js';
 
 let workDir: string;
@@ -597,7 +605,7 @@ test('★ M3.4 三段式原生 function calling（plan → update_notes/update_t
                   invalidation: '跌破142前低',
                   time_stop_hours: 6,
                   min_progress_r: 0.4,
-                  max_adverse_excursion_pct: 2.0,
+                  max_adverse_excursion_pct: 7.0,
                 },
               ],
             }),
@@ -632,7 +640,7 @@ test('★ M3.4 三段式原生 function calling（plan → update_notes/update_t
     assert.equal(savedNotes[0]!.symbol, 'AVAXUSDT');
     const savedThesis = managedThesisStore.getActive(trader.id, 'SOLUSDT');
     assert.ok(savedThesis, '开仓成交后必须立即绑定结构化持仓论点');
-    assert.equal(savedThesis.maxAdverseExcursionPct, 2.0);
+    assert.equal(savedThesis.maxAdverseExcursionPct, 7.0);
     assert.equal(savedThesis.minProgressR, 0.4);
     assert.equal(savedThesis.addTrigger, '盈利≥1R且突破155放量');
 
@@ -640,8 +648,8 @@ test('★ M3.4 三段式原生 function calling（plan → update_notes/update_t
     const rec = decisionStore.list(trader.id, 1)[0]!;
     assert.ok(rec.decisions.some((d) => d.symbol === 'AVAXUSDT' && d.action === 'wait'));
 
-    // 3) 模拟价格逆向跌破 2.0% MAE 硬线（150 → 146.5 = -2.33%），30s 守卫必须机器自动平仓并记 thesis_mae_stop！
-    currentMarks['SOLUSDT'] = 146.5;
+    // 3) 模拟极端插针跌破 7.0% 灾难 MAE 硬线（150 → 139.0 = -7.33%），30s 守卫必须机器自动平仓并记 thesis_mae_stop！
+    currentMarks['SOLUSDT'] = 139.0;
     const internals = at as unknown as { running: boolean; runGuardTick: () => Promise<void> };
     internals.running = true;
     await internals.runGuardTick();
@@ -664,8 +672,8 @@ test('★ M3.4 直接单元验证 runManagedAgenticLoop：支持 update_thesis �
     symbol: 'ETHUSDT',
     side: 'long',
     entryPrice: 3000,
-    initialStopLoss: 2900,
-    maxAdverseExcursionPct: 3.0,
+    initialStopLoss: 2900, // slDistPct = 3.33% → MAE 下限 5.0%
+    maxAdverseExcursionPct: 8.0,
   });
 
   let turn = 0;
@@ -711,7 +719,7 @@ test('★ M3.4 直接单元验证 runManagedAgenticLoop：支持 update_thesis �
                 arguments: JSON.stringify({
                   symbol: 'ETHUSDT',
                   reduce_target: '到达 3250 阻力墙减半锁利',
-                  max_adverse_excursion_pct: 1.8,
+                  max_adverse_excursion_pct: 6.5,
                 }),
               },
             ],
@@ -740,8 +748,9 @@ test('★ M3.4 直接单元验证 runManagedAgenticLoop：支持 update_thesis �
 
   assert.equal(res.usedFinalizeTool, true);
   assert.equal(res.usage.promptTokens, 1100);
+  assert.equal(res.pendingThesisUpdates.size, 0, '非执行动作（hold）的 update_thesis 应即时落地');
   const updated = managedThesisStore.getActive(trader.id, 'ETHUSDT')!;
-  assert.equal(updated.maxAdverseExcursionPct, 1.8);
+  assert.equal(updated.maxAdverseExcursionPct, 6.5);
   assert.equal(updated.reduceTarget, '到达 3250 阻力墙减半锁利');
   assert.match(res.text, /"symbol":"ETHUSDT","action":"hold"/);
   assert.match(res.text, /"symbol":"SOLUSDT","action":"wait"/);
@@ -1131,4 +1140,139 @@ test('★ runManagedAgenticLoop 记录结构化 stageSteps（大盘定调、笔�
 
   assert.equal(res.stageSteps[2]?.kind, 'finalize');
   assert.ok(res.stageSteps[2]?.meta?.some((m) => m.label === '下次复查' && m.value === '提前 6 分钟'));
+});
+
+test('★ P1-4 回归：tactics stepSize 不可拆分校验 + engine schema 清理 + reduce_position 拒单防论点脏写', async () => {
+  // 1) tactics stepSize 校验：BTC 0.002 × 30% = 0.0006 → floor(stepSize=0.001) = 0 不可拆分，
+  //    即便名义 $240 >= 2.2 × $100，也必须置 canPartialReduce = false 并提示不可拆分
+  const btcSmallQty: PositionView = {
+    id: 99,
+    traderId: 1,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.002,
+    entryPrice: 115_000,
+    markPrice: 120_000, // +2.5R (SL=113,000 → 1R=2,000)
+    leverage: 10,
+    liquidationPrice: 104_000,
+    unrealizedPnl: 10,
+    unrealizedPnlPercent: 43.5,
+    peakPnlPercent: 43.5,
+    marginUsed: 24,
+    notional: 240,
+    stopLoss: 113_000,
+    takeProfit: 126_000,
+    openedAt: '2026-12-01T00:00:00.000Z',
+    openReasoning: 'btc breakout',
+  };
+  const btcUnsplittable = evaluatePositionTactics({
+    position: btcSmallQty,
+    thesis: null,
+    radar: null,
+    minNotionalUsd: 100,
+    stepSize: 0.001,
+    minQty: 0.001,
+    partialCloseCount: 0,
+  });
+  assert.equal(btcUnsplittable.canPartialReduce, false, 'BTC 0.002 × 30% 取整为 0 必须禁止分批减仓');
+  assert.equal(btcUnsplittable.stage, 'runner_hold');
+  assert.match(btcUnsplittable.guidance, /不可拆分/);
+
+  // 当数量足够（0.004 × 30% → 0.001 ≥ 0.001 且余仓 0.003 × 120k = $360 ≥ $100）→ 允许分批减仓
+  const btcSplittable = evaluatePositionTactics({
+    position: { ...btcSmallQty, quantity: 0.004, notional: 480 },
+    thesis: null,
+    radar: null,
+    minNotionalUsd: 100,
+    stepSize: 0.001,
+    minQty: 0.001,
+    partialCloseCount: 0,
+  });
+  assert.equal(btcSplittable.canPartialReduce, true);
+  assert.equal(btcSplittable.stage, 'scale_out_lock');
+
+  // 2) engine.ts schema 清理：next_check_in_minutes 移除“有待成交挂单可提速”矛盾文案，对齐 prompt.ts:258
+  const finalizeTool = MANAGED_AGENT_TOOLS.find((t) => t.name === 'finalize')!;
+  const nextCheckDesc = String(
+    (finalizeTool.parameters as { properties: { next_check_in_minutes: { description: string } } }).properties
+      .next_check_in_minutes.description,
+  );
+  assert.doesNotMatch(nextCheckDesc, /有待成交挂单.*提速/);
+  assert.match(nextCheckDesc, /仅存在普通未成交限价挂单时请保持默认 15 分钟节拍/);
+
+  const updateThesisTool = MANAGED_AGENT_TOOLS.find((t) => t.name === 'update_thesis')!;
+  assert.match(updateThesisTool.description, /严禁提前.*尚未成交/);
+
+  // 3) 防脏写：同轮 update_thesis + finalize(reduce_position) 不得提前写库，须返回 pendingThesisUpdates
+  const trader = createPaperTrader('p1-4-dirty-write');
+  managedThesisStore.upsertActive({
+    traderId: trader.id,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    entryPrice: 115_000,
+    initialStopLoss: 113_000,
+    reduceTarget: '原计划：到达 122000 评估锁利',
+  });
+  let turn = 0;
+  const loopRes = await runManagedAgenticLoop({
+    traderId: trader.id,
+    baseMessages: [{ role: 'user', content: 'check btc' }],
+    openPositions: [{ ...btcSmallQty, traderId: trader.id }],
+    candidateSymbols: [],
+    model: {
+      async chat() {
+        turn += 1;
+        if (turn === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'ut1',
+                name: 'update_thesis',
+                arguments: JSON.stringify({
+                  symbol: 'BTCUSDT',
+                  reduce_target: '已减仓30%，剩余持有看 126000',
+                }),
+              },
+            ],
+            latencyMs: 5,
+            usage: { promptTokens: 200, completionTokens: 40 },
+          };
+        }
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'fin1',
+              name: 'finalize',
+              arguments: JSON.stringify({
+                summary: '尝试减仓 BTC 30%',
+                decisions: [
+                  {
+                    symbol: 'BTCUSDT',
+                    action: 'reduce_position',
+                    reduce_percent: 30,
+                    confidence: 80,
+                    reasoning: '2.5R 锁利',
+                  },
+                ],
+              }),
+            },
+          ],
+          latencyMs: 5,
+          usage: { promptTokens: 250, completionTokens: 50 },
+        };
+      },
+    },
+  });
+
+  // 风控可能拒单：此时 DB 中论点必须仍保持原始干净文本，不能被提前脏写！
+  const beforeFill = managedThesisStore.getActive(trader.id, 'BTCUSDT')!;
+  assert.equal(beforeFill.reduceTarget, '原计划：到达 122000 评估锁利', 'reduce_position 尚未成交确认前绝不可脏写论点');
+  assert.equal(loopRes.pendingThesisUpdates.has('BTCUSDT'), true, '应把暂存论点更新放入 pendingThesisUpdates 供成交后落地');
+
+  // 若订单真实成交，调用 applyPendingThesisUpdate 后才落库
+  applyPendingThesisUpdate(loopRes.pendingThesisUpdates.get('BTCUSDT')!);
+  const afterFill = managedThesisStore.getActive(trader.id, 'BTCUSDT')!;
+  assert.equal(afterFill.reduceTarget, '已减仓30%，剩余持有看 126000');
 });

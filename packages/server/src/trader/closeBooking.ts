@@ -229,6 +229,7 @@ export async function bookClosedPositionForTrader(
   const partialBooked = positionStore.partialBooked(traderId, local.symbol);
   const partialGross = partialBooked.gross;
   const partialQty = partialBooked.qty;
+  const partialEntryFee = partialBooked.entryFee;
 
   const grossRaw =
     authoritative?.grossPnl ??
@@ -287,7 +288,14 @@ export async function bookClosedPositionForTrader(
       : 0;
   const entryFeeRaw = authoritative?.entryFee ?? extra?.entryFeeFallback ?? 0;
   const exitFeeRaw = authoritative?.exitFee ?? exitFeeInput;
-  const entryFee = entryFeeRaw * (1 - partialShare);
+  /*
+   * P1-5：最终平仓精确结算剩余未记账开仓费 `max(0, totalEntryFee - booked_partial_entry_fee)`，
+   * 兼容加仓 + 多次部分减仓后的不同费率与数量变化（不再用近似数量比例漏记/超记）；
+   * 回退路径（`authoritative == null`）传入的 `extra.entryFeeFallback` 仅对应剩余仓位，不减。
+   */
+  const entryFee = authoritative
+    ? Math.max(0, entryFeeRaw - partialEntryFee)
+    : entryFeeRaw;
   /*
    * 回退路径（`authoritative == null`）**原样**采用 `exitFeeInput`：
    * 那是剩余腿自己那一笔的费用，不参与分摊。
@@ -388,7 +396,7 @@ export async function bookClosedPositionForTrader(
        * 上面已经算好了扣减已记部分后的 `grossPnl`/`entryFee`/`exitFee` 与剩余量 `local.quantity`，
        * 必须写扣减后口径，绝不可用整腿原始 `authoritative.*` 覆盖，否则已减仓盈亏会被重复计账。
        */
-      if (partialQty > 0 || partialGross !== 0) {
+      if (partialQty > 0 || partialGross !== 0 || partialEntryFee > 0) {
         figuresToApply = {
           grossPnl,
           entryFee,
@@ -804,16 +812,29 @@ export async function findRoundTripForPosition(ctx: CloseBookingContext, local: 
    * figures**, not a key for overwriting another row: the strict key is written
    * onto the trade row, and it is the trade row that reconciliation matches on.
    */
-  const wanted = roundTripQueryKey({
+  const partialQty = Math.max(0, positionStore.partialBooked(ctx.trader.id, local.symbol).qty);
+  const wantedTotal = roundTripQueryKey({
     symbol: local.symbol,
-    quantity: local.quantity,
+    quantity: local.quantity + partialQty,
     entryPrice: local.entry_price,
   });
-  const matches = completed.filter(
+  let matches = completed.filter(
     (t) =>
       roundTripQueryKey({ symbol: t.symbol, quantity: t.quantity, entryPrice: t.entryPrice }) ===
-      wanted,
+      wantedTotal,
   );
+  if (matches.length === 0 && partialQty > 0) {
+    const wantedRemaining = roundTripQueryKey({
+      symbol: local.symbol,
+      quantity: local.quantity,
+      entryPrice: local.entry_price,
+    });
+    matches = completed.filter(
+      (t) =>
+        roundTripQueryKey({ symbol: t.symbol, quantity: t.quantity, entryPrice: t.entryPrice }) ===
+        wantedRemaining,
+    );
+  }
   if (matches.length === 0) return null;
   if (matches.length === 1) return matches[0]!;
 

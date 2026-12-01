@@ -84,6 +84,10 @@ export interface TacticsInput {
   roundTripFeeRate?: number;
   /** 该标的最小下单名义额（用于判定是否已缩至不可继续拆分的尾仓，默认 12）。 */
   minNotionalUsd?: number;
+  /** 交易所数量最小步长（用于校验 30% 分批减仓是否可下单且余仓仍可交易）。 */
+  stepSize?: number | null;
+  /** 交易所最小下单数量（与 `stepSize` 共同校验最小可拆分持仓）。 */
+  minQty?: number | null;
   /** 本笔持仓已发生过的部分减仓次数（默认 0）。 */
   partialCloseCount?: number;
   /** 智能托管风险档位（进取档放宽无风险金字塔加仓起点至 R ≥ 0.85）。 */
@@ -207,14 +211,46 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const partialCloseCount = Math.max(0, Math.floor(input.partialCloseCount ?? 0));
   const remainingNotional = pos.notional > 0 ? pos.notional : pos.quantity * mark;
   const effectiveMinNotional = Math.max(input.minNotionalUsd ?? 12, 5);
+  const stepSize =
+    input.stepSize !== undefined &&
+    input.stepSize !== null &&
+    Number.isFinite(input.stepSize) &&
+    input.stepSize > 0
+      ? input.stepSize
+      : null;
+  const minQty =
+    input.minQty !== undefined &&
+    input.minQty !== null &&
+    Number.isFinite(input.minQty) &&
+    input.minQty > 0
+      ? input.minQty
+      : 0;
+  /*
+   * P1-4 修复：校验 30% 分批减仓按交易所 `stepSize` 向下取整后是否 ≥ `max(stepSize, minQty)`，
+   * 且分批后余仓仍满足最小下单数量与最小名义额（阻止 BTC 0.002 × 30% → 0 的不可拆分减仓循环）。
+   */
+  let cannotSplitByStepSize = false;
+  if (stepSize !== null && Number.isFinite(pos.quantity) && pos.quantity > 0) {
+    const minTradableQty = Math.max(stepSize, minQty);
+    const cut30Qty = Math.floor((pos.quantity * 0.3) / stepSize + 1e-9) * stepSize;
+    const remainAfter30Qty = pos.quantity - cut30Qty;
+    if (
+      cut30Qty < minTradableQty - 1e-12 ||
+      remainAfter30Qty < minTradableQty - 1e-12 ||
+      (mark > 0 && remainAfter30Qty * mark < effectiveMinNotional - 1e-9)
+    ) {
+      cannotSplitByStepSize = true;
+    }
+  }
+  const notionalTooSmallToSplit =
+    remainingNotional > 0 && remainingNotional < effectiveMinNotional * 2.2;
   /*
    * `isTailRunner` 与 `canZeroRiskPyramid`（加仓）彻底解耦：
-   * `remainingNotional < 2.2 * minNotional` 仅限制碎片化减仓（`canPartialReduce = false`），
+   * `remainingNotional < 2.2 * minNotional` 或 `cannotSplitByStepSize` 仅限制碎片化减仓（`canPartialReduce = false`），
    * 绝不封杀小资金底仓的顺势无风险加仓（`add_to_position`）！
    */
   const canPartialReduce =
-    partialCloseCount < 2 &&
-    !(remainingNotional > 0 && remainingNotional < effectiveMinNotional * 2.2);
+    partialCloseCount < 2 && !notionalTooSmallToSplit && !cannotSplitByStepSize;
   const isTailRunner = !canPartialReduce;
 
   const isAggressiveProfile = input.riskProfile === 'aggressive';
@@ -242,16 +278,26 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       adversePct > 0 && thesis?.maxAdverseExcursionPct
         ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，核对结构失效位与时间止损，破位即果断离场。`
         : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，守住原定结构止损，逻辑否定即果断平仓。`;
+    if (cannotSplitByStepSize) {
+      guidance += `（当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分，禁 reduce_position，如需离场请一次性全平。）`;
+    }
   } else if (canZeroRiskPyramid && currentR < 2.2 && partialCloseCount === 0) {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，优先用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
       `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并将 take_profit 顺延拓展至 ${formatCompactPrice(suggestedExtendedTp)}（勿被旧 TP 剩余 RR 束缚）。` +
-      (!canPartialReduce ? '（注：当前余仓偏小仅禁碎片减仓，不影响顺势无风险加仓。）' : '');
+      (!canPartialReduce
+        ? cannotSplitByStepSize
+          ? `（注：当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分减仓，但不影响顺势无风险加仓。）`
+          : '（注：当前余仓偏小仅禁碎片减仓，不影响顺势无风险加仓。）'
+        : '');
   } else if (!canPartialReduce && currentR >= 0.3) {
     stage = 'runner_hold';
+    const tailReason = cannotSplitByStepSize
+      ? `持仓过小不可拆分（当前数量 ${pos.quantity}，stepSize=${stepSize}，30% 分批减仓量不足最小下单单位或余仓不可交易）`
+      : `已分批锁利 ${partialCloseCount} 次或余仓名义仅 $${remainingNotional.toFixed(1)}（尾仓区）`;
     guidance =
-      `已分批锁利 ${partialCloseCount} 次或余仓名义仅 $${remainingNotional.toFixed(1)}（尾仓区）：严禁继续碎片化 reduce_position！` +
+      `${tailReason}：严禁继续碎片化 reduce_position！` +
       '仅在出现「15m 放量反向吞没 + Taker 反转/结构失效」时一次性全平（close），否则交由结构移动止损与 TP 完整博弈大波段。';
   } else if (currentR >= 2.0 || (currentR >= 1.0 && isFading)) {
     stage = 'scale_out_lock';
@@ -267,10 +313,17 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，可用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
-      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并顺延 take_profit 至 ${formatCompactPrice(suggestedExtendedTp)}。`;
+      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并顺延 take_profit 至 ${formatCompactPrice(suggestedExtendedTp)}。` +
+      (cannotSplitByStepSize
+        ? `（注：当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分减仓，但不影响顺势无风险加仓。）`
+        : '');
   } else {
     stage = 'trial';
-    guidance = `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，未破失效位不惊慌砍单，待 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。`;
+    guidance =
+      `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，未破失效位不惊慌砍单，待 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。` +
+      (cannotSplitByStepSize
+        ? `（注：当前持仓过小受步长 stepSize=${stepSize} 约束不可拆分，禁 reduce_position。）`
+        : '');
   }
 
   return {
@@ -303,6 +356,9 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     guidance,
   };
 }
+
+/** `computePositionTactics` 语义别名，便于上层与回归测试调用。 */
+export const evaluatePositionTactics = computePositionTactics;
 
 /**
  * 将单个持仓的论点 + 战术仪表盘格式化为紧凑的 2–3 行文本，直接嵌入 `managed/prompt.ts`。

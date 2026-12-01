@@ -604,7 +604,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     id: 'aggressive',
     label: '进取',
     shortLabel: '进取',
-    tagline: '主流 30x / 山寨 15x · 单笔 5.5%，适合小资金博弈大波段',
+    tagline: '主流 30x / 山寨 15x · 单笔 3.5% · 同向 9%，适合小资金波段复利',
     maxPositions: 10,
     btcEthMaxLeverage: 30,
     altcoinMaxLeverage: 15,
@@ -613,8 +613,8 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 85,
     maxDailyLossPercent: 20,
     maxTotalDrawdownPercent: 40,
-    riskPerTradePercent: 5.5,
-    maxDirectionalRiskPercent: 14,
+    riskPerTradePercent: 3.5,
+    maxDirectionalRiskPercent: 9,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
     trailingAtrMultiple: 2.5,
@@ -867,13 +867,14 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       ? limits.maxTotalDrawdownPercent
       : cb.maxTotalDrawdownPercent;
 
-  // 旧存量进取/平衡档配置若仍落库在历史默认值 2%（或非法非正数），自动升级对齐档位真实风险预算。
+  // 旧存量进取/平衡档配置若仍落库在历史默认值 2%（或非法非正数），自动升级对齐档位真实风险预算；
+  // 同时强制钳制 riskPerTradePercent <= limits.riskPerTradePercent，使线上存量落库 5.5% 的进取档重启即自动收拢至 3.5%（Half-Kelly）。
   const alignedRiskPerTrade =
     !Number.isFinite(rc.riskPerTradePercent) ||
     rc.riskPerTradePercent <= 0 ||
     (limits.riskPerTradePercent > 2 && rc.riskPerTradePercent === 2)
       ? limits.riskPerTradePercent
-      : rc.riskPerTradePercent;
+      : Math.min(rc.riskPerTradePercent, limits.riskPerTradePercent);
 
   // 旧存量配置若停留在历史默认追踪底线 2.5%，同步升级至档位追踪宽度地板（0 = 显式关闭，保持不动）。
   const alignedTrailingStop =
