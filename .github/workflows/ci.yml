@@ -18,13 +18,10 @@
 name: CI
 
 on:
-  # PR 是本文件存在的主要理由：别人的改动必须在这里被验证。
+  # PR 是本文件存在的主要理由：外部协作者的改动必须在这里被验证。
   pull_request:
     branches: [main]
-  # main 也跑一次 —— 合入之后仍要知道它是绿的（发版前提，见 docs/RELEASING.md）。
-  push:
-    branches: [main]
-  # 允许手动重跑（标签补打后想刷新结果时用）。
+  # 允许按需手动触发（日常直接推送 main 仅作代码备份，不每次起 Actions 轰炸通知邮件）。
   workflow_dispatch:
 
 # 同一分支上新的推送取消旧的运行 —— 省额度，也让 PR 上的结果永远是最新那次的。

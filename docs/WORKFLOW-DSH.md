@@ -188,7 +188,7 @@
 
 ## 11. 相关文档
 
-- [`AGENTS.md`](../AGENTS.md)（本地，不入库）：协作偏好与硬红线
+- `AGENTS.md`（根目录，本地不入库）：协作偏好与硬红线
 - [`docs/PROJECT-GOALS.md`](PROJECT-GOALS.md)：**项目目标与优先级（北极星）**
 - [`docs/decisions/`](decisions/README.md)：重要决策记录（ADR）
 - [`docs/AGENTS.md`](AGENTS.md)：工程不变量、验证要求、代码风格

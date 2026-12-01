@@ -114,6 +114,8 @@ function main() {
   const broken = [];
   let checked = 0;
 
+  const resolvedEntries = [];
+
   for (const file of files) {
     const text = readFileSync(file, 'utf8');
 
@@ -146,7 +148,20 @@ function main() {
       const resolved = path.resolve(path.dirname(file), decoded);
       if (!existsSync(resolved)) {
         broken.push({ file: path.relative(REPO_ROOT, file), target });
+      } else {
+        resolvedEntries.push({ file: path.relative(REPO_ROOT, file), target, resolved });
       }
+    }
+  }
+
+  // 同时拦截指向 gitignored 文件的链接（例如本地存在但不入库的 ../AGENTS.md），防止“本地全绿、CI 必红”
+  const ignoredTargets = ignoredByGit([...new Set(resolvedEntries.map((e) => e.resolved))]);
+  for (const entry of resolvedEntries) {
+    if (ignoredTargets.has(entry.resolved)) {
+      broken.push({
+        file: entry.file,
+        target: `${entry.target}（目标在 .gitignore 中，不入库）`,
+      });
     }
   }
 
