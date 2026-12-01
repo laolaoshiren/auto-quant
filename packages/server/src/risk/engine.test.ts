@@ -2847,6 +2847,56 @@ test('★ 机构级动态 CPPI 回撤降档（dynamicRiskScale=0.45）：同步�
   assert.match(dirFull.rejected[0]?.reason ?? '', /同向相关性风险已满/);
 });
 
+test('★ reviewAdjust 实盘回归（#636/#637 PUMPUSDT）：容忍 ≤0.005% 的 tick 舍入尾差并吸附原止损，真实放宽仍严拒', () => {
+  const pos = position({
+    symbol: 'PUMPUSDT',
+    side: 'long',
+    quantity: 10800,
+    entryPrice: 0.002722,
+    markPrice: 0.00291,
+    stopLoss: 0.00281008, // 旧库残留未取整浮点
+    takeProfit: 0.002921,
+    leverage: 10,
+    notional: 31.4,
+    marginUsed: 3.14,
+  });
+  const env = environment({
+    positions: new Map([['PUMPUSDT', pos]]),
+    snapshots: new Map([['PUMPUSDT', snapshot('PUMPUSDT', 0.00291)]]),
+  });
+
+  // 1) 模型只提止盈并按交易所 tick 传回 0.00281（差 0.0028% ≤ 0.005%）→ 放行并吸附到 0.00281008，不放宽风险
+  const dustOk = engine.review(
+    [
+      openDecision({
+        symbol: 'PUMPUSDT',
+        action: 'adjust_protection',
+        stopLoss: 0.00281,
+        takeProfit: 0.0031,
+      }),
+    ],
+    env,
+  );
+  assert.equal(dustOk.approved.length, 1, `微小 tick 尾差不应误拒：${dustOk.rejected[0]?.reason ?? ''}`);
+  assert.equal(dustOk.approved[0]!.stopLoss, 0.00281008);
+  assert.equal(dustOk.approved[0]!.takeProfit, 0.0031);
+
+  // 2) 真实放宽止损（0.00280，差 0.36% > 0.005%）→ 必须严拒
+  const realLoosen = engine.review(
+    [
+      openDecision({
+        symbol: 'PUMPUSDT',
+        action: 'adjust_protection',
+        stopLoss: 0.0028,
+        takeProfit: 0.0031,
+      }),
+    ],
+    env,
+  );
+  assert.equal(realLoosen.approved.length, 0);
+  assert.match(realLoosen.rejected[0]?.reason ?? '', /多头止损只能往上移/);
+});
+
 
 
 

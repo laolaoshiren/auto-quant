@@ -276,6 +276,8 @@ export async function applyBreakevenGuardForTrader(input: {
   getEffectiveConfig?: () => StrategyConfig;
   /** 智能托管 2.0：按标的返回最新 15m ATR%（用于按档位自适应宽追踪）。 */
   getAtr15mPct?: (symbol: string) => number | null;
+  /** 可选：将算出的止损价按交易所 tickSize 取整（防未取整长小数写库导致模型下轮调止盈被风控误拒）。 */
+  roundStopPrice?: (symbol: string, side: 'long' | 'short', price: number) => number;
   getEffectivePositions: () => Promise<ExchangePosition[]>;
   toPositionView: (local: PositionRow) => PositionView;
   cancelAllStopProtection: (symbol: string) => Promise<number>;
@@ -361,13 +363,26 @@ export async function applyBreakevenGuardForTrader(input: {
 
     if (!verdict.move || verdict.newStop === null) continue;
 
-    const effectiveStop = verdict.newStop;
+    const rawStop = verdict.newStop;
+    const roundedStop = input.roundStopPrice
+      ? input.roundStopPrice(local.symbol, view.side, rawStop)
+      : rawStop;
+    const effectiveStop =
+      Number.isFinite(roundedStop) && roundedStop > 0 ? roundedStop : rawStop;
 
     /*
      * ⚠️ **最后一道闸：只接受"比旧止损更靠近当前价"的值**。
      * 放宽止损等于增加风险，绝不信任上游会算对。
      */
     if (!isStopTighter(view.side, view.stopLoss ?? null, effectiveStop, view.markPrice)) {
+      /* 若取整后恰好与当前已落库止损相等（例如同 tick 抖动），静默跳过不刷假告警。 */
+      if (
+        view.stopLoss !== null &&
+        view.stopLoss > 0 &&
+        Math.abs(effectiveStop - view.stopLoss) <= Math.max(view.stopLoss * 1e-9, 1e-12)
+      ) {
+        continue;
+      }
       input.emitOnChange(
         `stop-not-tighter:${local.id}`,
         'warn',

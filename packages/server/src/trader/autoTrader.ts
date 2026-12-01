@@ -3812,8 +3812,8 @@ export class AutoTrader {
      */
     this.lastBreakerInput = { equity: account.equity, highWater };
     if (breaker.blocked) {
-      // 每轮都成立的**状态**，只在进入时记一次（详见 emitOnChange 的说明）。
-      this.emitOnChange('circuit-breaker', 'warn', breaker.reason);
+      // 每轮都成立的**状态**，按 breaker.kind 去重（避免浮盈每跳 0.01% 重复刷屏同一条熔断告警）。
+      this.emitOnChange('circuit-breaker', 'warn', breaker.reason, breaker.kind);
     } else {
       // 解除：先记一条"恢复"，再清掉状态，这样"什么时候恢复的"也有记录。
       if (this.stateNotices.has('circuit-breaker')) {
@@ -6207,9 +6207,13 @@ export class AutoTrader {
       return 0;
     }
 
+    const isStopKind = (kind: string): boolean => kind.includes('STOP');
+    const isTargetKind = (kind: string): boolean => kind.includes('TAKE_PROFIT');
     const wanted = (kind: string): boolean =>
-      (kinds.stop && kind.includes('STOP')) || (kinds.target && kind.includes('TAKE_PROFIT'));
+      (kinds.stop && isStopKind(kind)) || (kinds.target && isTargetKind(kind));
     let cancelled = 0;
+    let cancelledStop = 0;
+    let cancelledTarget = 0;
     try {
       const [regular, algo] = await Promise.all([
         this.deps.broker.getOpenOrders(symbol),
@@ -6228,6 +6232,8 @@ export class AutoTrader {
         });
         if (ok) {
           cancelled += 1;
+          if (isStopKind(kind)) cancelledStop += 1;
+          if (isTargetKind(kind)) cancelledTarget += 1;
         } else if (throwOnError) {
           throw new Error(`撤销旧保护单 #${id} 失败`);
         }
@@ -6245,6 +6251,8 @@ export class AutoTrader {
         });
         if (ok) {
           cancelled += 1;
+          if (isStopKind(kind)) cancelledStop += 1;
+          if (isTargetKind(kind)) cancelledTarget += 1;
         } else if (throwOnError) {
           throw new Error(`撤销旧保护单 #${id} 失败`);
         }
@@ -6257,11 +6265,19 @@ export class AutoTrader {
       /* 实盘撤掉旧保护单后立即同步本地 orders 表状态，避免旧 STOP/TP 行停在 NEW 等 30 分钟对账才清理。 */
       orderStore.cancelOpenProtectionBySymbol(this.deps.trader.id, symbol, kinds, cancelSource);
     }
-    if (cancelled > 1) {
+    /*
+     * ⚠️ 必须按止损/止盈分别计数，绝不可拿 `cancelled > 1` 判定“同类重复”：
+     * 正常 `adjust_protection` 同时更新 1 张止损 + 1 张止盈时 `cancelled === 2`，
+     * 并非重复保护单（实盘 2026-12-01 PUMP/ADA/TRUMP 均因此触发假告警）。
+     */
+    const dupeParts: string[] = [];
+    if (cancelledStop > 1) dupeParts.push(`${cancelledStop} 张止损单`);
+    if (cancelledTarget > 1) dupeParts.push(`${cancelledTarget} 张止盈单`);
+    if (dupeParts.length > 0) {
       this.emitOnChange(
         `protection-dupes:${symbol}`,
         'warn',
-        `${symbol} 上原本有 ${cancelled} 张同类保护单同时存活，已一并撤掉后重挂 —— ` +
+        `${symbol} 上原本有 ${dupeParts.join('、')}同时存活，已一并撤掉后重挂 —— ` +
           '重复会让"止损上移"实际不生效（更差的那张可能先被触发）。',
       );
     }
@@ -7552,6 +7568,13 @@ export class AutoTrader {
       getEffectiveConfig: () => this.effectiveConfig(),
       getTrailPercent: () => this.effectiveConfig().riskControl.trailingStopPercent,
       getAtr15mPct: (sym) => this.lastAtr15mBySymbol.get(normalizeSymbol(sym)) ?? null,
+      roundStopPrice: (sym, side, price) => {
+        try {
+          return this.deps.registry.roundPriceValue(sym, price, side === 'long' ? 'up' : 'down');
+        } catch {
+          return price;
+        }
+      },
       getEffectivePositions: () => this.effectivePositions(),
       toPositionView: (local) => this.toPositionView(local, new Map()),
       cancelAllStopProtection: (symbol) =>
@@ -10544,11 +10567,21 @@ export class AutoTrader {
      * 模拟盘的保护就是本地 `stop_loss` 价位：`settleDryRunPositions()` 每轮按它
      * 触发，所以"调整完还有止损价位"= 仍然受保护。
      */
-    const stillProtected = this.isDryRun
+    let stillProtected = this.isDryRun
       ? survivingStop !== null && survivingStop > 0
       : survivingStop !== null
         ? await this.hasLiveStop(decision.symbol, survivingStop)
         : await this.hasLiveStop(decision.symbol, null);
+
+    /*
+     * 币安 Algo 条件单接口在刚返回 200 OK 后偶发 100–250ms 最终一致性可见延迟；
+     * 若本轮新止损已拿到真实单号（stopOrderId !== null）但首次复查未读到，等待 250ms 再查一次，
+     * 避免把刚刚成功挂上的盈利仓误判为“无保护”而强行市价平仓。
+     */
+    if (!stillProtected && !this.isDryRun && newStop !== null && stopOrderId !== null) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      stillProtected = await this.hasLiveStop(decision.symbol, survivingStop);
+    }
 
     if (!stillProtected) {
       this.emit(
@@ -10679,20 +10712,28 @@ export class AutoTrader {
           if (!(trigger > 0)) return false;
           if (expectedStop === null) return true;
           /*
-           * ⚠️ **容差不能用 1e-9。**
+           * ⚠️ **必须按标的 tickSize 对齐后再比对，绝不可用写死的 5e-5 窄容差。**
            *
-           * 下单时 `broker` 会把触发价**按 tickSize 取整** —— 传进去的
-           * 75829.784 挂上去是 75829.78。所以"精确相等"永远匹配不上，
-           * 而匹配不上就会被当成"没有止损"，进而把仓位平掉。
+           * 实测真事故（2026-12-01 10:32:51 TRUMPUSDT）：
+           *   - 标的 tickSize=0.001，模型给拟设止损 0.7796，交易所取整后挂成 0.779/0.780（差 0.0004–0.0006）；
+           *   - 旧代码注释写万分之五却错写成 `5e-5`（0.000039），差 15 倍 → 误判“没有止损”强平了盈利中的 TRUMPUSDT！
            *
-           * 实测是在模拟回放里发现的：
-           *   拟设止损=75829.784、止盈=91202.564；没有挂单尝试
-           * 两个挂单都成功了，但这个比较说不匹配。
-           *
-           * 用相对容差（万分之五）而不是绝对容差：价格是 7 万还是 0.5，
-           * tickSize 造成的那点偏差相对量级是一样的。
+           * 修复：先通过 `registry` 取标的 `tickSize` 与取整后的预期触发价，
+           * 允许 `max(tickSize * 1.5, expectedStop * 5e-4, 1e-9)` 覆盖 1 个 tick 舍入与安全侧步进，绝不再误杀活止损。
            */
-          return Math.abs(trigger - expectedStop) <= Math.max(expectedStop * 5e-5, 1e-9);
+          const symInfo =
+            typeof this.deps.registry?.get === 'function' ? this.deps.registry.get(symbol) : undefined;
+          const tick = symInfo && Number.isFinite(symInfo.tickSize) && symInfo.tickSize > 0 ? symInfo.tickSize : 0;
+          let targetStop = expectedStop;
+          if (tick > 0 && typeof this.deps.registry?.roundPriceValue === 'function') {
+            try {
+              targetStop = this.deps.registry.roundPriceValue(symbol, expectedStop, 'nearest');
+            } catch {
+              targetStop = expectedStop;
+            }
+          }
+          const tol = Math.max(tick * 1.5, expectedStop * 5e-4, 1e-9);
+          return Math.abs(trigger - targetStop) <= tol || Math.abs(trigger - expectedStop) <= tol;
         }),
       )
       .catch(() => false);

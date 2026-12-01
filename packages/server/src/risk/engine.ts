@@ -863,22 +863,37 @@ export class RiskEngine {
      *
      * 没有旧止损时放行：那是在给一个裸仓位补保护，方向问题不存在。
      */
-    if (stop !== null && position.stopLoss !== null && position.stopLoss > 0) {
-      if (isLong && stop < position.stopLoss) {
-        return {
-          ok: false,
-          reason:
-            `多头止损只能往上移（当前 ${position.stopLoss}，你给的是 ${stop}）` +
-            '—— 往下移是主动扩大风险。',
-        };
+    let effectiveStop = stop;
+    if (effectiveStop !== null && position.stopLoss !== null && position.stopLoss > 0) {
+      /*
+       * 容忍极微小的 tick 舍入尾差（≤ 5e-5 = 0.005%，如旧库 0.00281008 vs 交易所 tick 0.00281）：
+       * 实盘 #636/#637 PUMPUSDT 中模型只调止盈并按界面/交易所 tick 传回原止损，却因 8e-8 尾差被误拒。
+       * 落在 0.005% 以内的微小尾差自动吸附到原止损（不放宽风险），超出该容差则严格拒单。
+       */
+      const tickDustTol = position.stopLoss * 5e-5;
+      if (isLong && effectiveStop < position.stopLoss) {
+        if (position.stopLoss - effectiveStop <= tickDustTol) {
+          effectiveStop = position.stopLoss;
+        } else {
+          return {
+            ok: false,
+            reason:
+              `多头止损只能往上移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
+              '—— 往下移是主动扩大风险。',
+          };
+        }
       }
-      if (!isLong && stop > position.stopLoss) {
-        return {
-          ok: false,
-          reason:
-            `空头止损只能往下移（当前 ${position.stopLoss}，你给的是 ${stop}）` +
-            '—— 往上移是主动扩大风险。',
-        };
+      if (!isLong && effectiveStop > position.stopLoss) {
+        if (effectiveStop - position.stopLoss <= tickDustTol) {
+          effectiveStop = position.stopLoss;
+        } else {
+          return {
+            ok: false,
+            reason:
+              `空头止损只能往下移（当前 ${position.stopLoss}，你给的是 ${effectiveStop}）` +
+              '—— 往上移是主动扩大风险。',
+          };
+        }
       }
     }
 
@@ -886,7 +901,7 @@ export class RiskEngine {
       ok: true,
       decision: {
         ...decision,
-        stopLoss: stop ?? position.stopLoss,
+        stopLoss: effectiveStop ?? position.stopLoss,
         takeProfit: target ?? position.takeProfit,
         /* 调保护不动数量与杠杆 —— 固定成持仓的真实值，免得下游误读。 */
         positionSizeUsd: position.notional,
