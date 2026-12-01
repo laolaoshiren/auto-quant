@@ -65,6 +65,8 @@ export const ANOMALY_WAKE_DELAY_MS = 5_000;
 export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
 export const ANOMALY_STRONG_BREAKOUT_MIN_SCORE = 84;
 export const ANOMALY_STRONG_BREAKOUT_MIN_VOL_RATIO = 1.8;
+/** 观察笔记价位触发唤醒最低 AI500 总分门禁（与 RiskEngine `score >= 55` 1:1 对齐，防僵尸盘空耗 LLM 唤醒）。 */
+export const ANOMALY_NOTE_TRIGGER_MIN_SCORE = 55;
 const ANOMALY_EARLY_IGNITION_TAGS = ['早期放量起爆', '蓄势放量突破', '突破回踩确认'] as const;
 const ANOMALY_DISQUALIFYING_WARNING_RE =
   /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离|贴墙无空间|逆势诱多|逆势诱空/;
@@ -252,17 +254,37 @@ export function evaluateAnomalyCandidates(input: {
   }
 
   // 3) 第三优先级：LLM 观察笔记结构价位直连触达（零 Token 守株待兔，高于常规全市场新起爆）
+  //    与 RiskEngine 准入硬门禁 1:1 对齐：若已给出实时 AI500 评分，则拦截 <55 僵尸盘、贴墙 wallBlocked、
+  //    逆宏观 counterMacro 与方向已反转的过时笔记，避免空耗 LLM 唤醒并防死笔记抢占全局冷却。
+  const candidateBySymbol = new Map<string, Ai500Candidate>();
+  for (const c of input.candidates) {
+    candidateBySymbol.set(normalizeSymbol(c.symbol), c);
+  }
   for (const match of input.noteMatches ?? []) {
     const sym = normalizeSymbol(match.note.symbol);
     if (!sym) continue;
     if (input.heldSymbols.has(sym) || input.pendingSymbols.has(sym)) continue;
     if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
     if (isCooling(sym)) continue;
+    const cand = candidateBySymbol.get(sym);
+    if (cand) {
+      if (cand.score < ANOMALY_NOTE_TRIGGER_MIN_SCORE) continue;
+      if (cand.wallBlocked === true) continue;
+      if (cand.counterMacro === true) continue;
+      if (
+        match.note.bias !== 'neutral' &&
+        cand.bias !== 'neutral' &&
+        cand.bias !== match.note.bias
+      ) {
+        continue;
+      }
+    }
     return {
       kind: 'note_price_trigger',
       symbol: sym,
+      ...(cand ? { score: cand.score } : {}),
       bias: match.note.bias,
-      reason: match.reason,
+      reason: cand ? `${match.reason}（AI500 ${cand.score}分）` : match.reason,
     };
   }
 
@@ -434,7 +456,27 @@ export async function scanManagedAnomaly(
     return urgentProtection;
   }
 
-  // 第三优先级：观察笔记价位直连触发（高于全市场新起爆，零额外复杂依赖，仅为未入初筛的笔记标的补拉 15m K 线）
+  const btcEntry = fetched.get('BTCUSDT');
+  const btcReturn1hPct = btcEntry ? computeReturnPct(btcEntry.klines15m, 4) : null;
+  const btcReturn4hPct = btcEntry
+    ? btcEntry.klines15m.length >= 17
+      ? computeReturnPct(btcEntry.klines15m, 16)
+      : computeReturnPct(btcEntry.klines4h, 1)
+    : null;
+  const btcMacroRegime =
+    btcEntry && btcEntry.klines4h.length > 0
+      ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
+      : null;
+
+  const scoreOpts = {
+    strongThreshold: input.calibration?.strongThreshold,
+    watchThreshold: input.calibration?.watchThreshold,
+    weights: input.calibration?.weights,
+  };
+
+  // 第三优先级：观察笔记价位直连触发（高于全市场新起爆，仅为未入初筛的笔记标的补拉 15m K 线，
+  // 且对真正触价的笔记标的执行与 RiskEngine 同口径的 AI500 >= 55 / 非贴墙 / 非逆宏观 / 同向准入校验，
+  // 杜绝 27–52 分僵尸盘或贴墙笔记反复空唤醒 LLM）
   const activeNotes = input.activeNotes ?? [];
   const noteWatchedSymbols = extractNoteWatchedSymbolsWithTriggers(activeNotes, nowMs);
   if (activeNotes.length > 0 && noteWatchedSymbols.size > 0) {
@@ -500,8 +542,92 @@ export async function scanManagedAnomaly(
       nowMs,
     });
     if (noteMatches.length > 0) {
+      const matchedSyms = [...new Set(noteMatches.map((m) => normalizeSymbol(m.note.symbol)).filter(Boolean))];
+      const noteCandidates: Ai500Candidate[] = [];
+      await mapConcurrent(matchedSyms, ANOMALY_CONCURRENCY, async (sym) => {
+        const fetchedItem = fetched.get(sym);
+        const row = fetchedItem?.row ?? rawRowBySym.get(sym);
+        if (!row) return;
+        let klines15m = fetchedItem?.klines15m ?? extraNoteKlines.get(sym) ?? [];
+        let klines4h = fetchedItem?.klines4h ?? [];
+        if (!fetchedItem) {
+          const [full15, full4h] = await Promise.all([
+            input.marketData.getKlines(sym, '15m', 96).catch(() => klines15m),
+            input.marketData.getKlines(sym, '4h', 60).catch(() => [] as Kline[]),
+          ]);
+          if (full15.length > 0) klines15m = full15;
+          if (full4h.length > 0) klines4h = full4h;
+        }
+        if (klines15m.length === 0) return;
+        const vpKlines = klines15m.length >= 3 ? klines15m : klines4h;
+        const volumeProfile = computeVolumeProfile(vpKlines, row.price);
+        let cand = scoreAi500WithVolumeProfile(
+          {
+            symbol: sym,
+            price: row.price,
+            quoteVolume24h: row.quoteVolume24h,
+            changePercent24h: row.changePercent24h,
+            fundingRate: row.fundingRate,
+            klines15m,
+            klines4h,
+            openInterestUsd: row.openInterestUsd ?? null,
+            oiChange1hPct: null,
+            oiChange4hPct: null,
+            btcReturn1hPct,
+            btcReturn4hPct,
+            btcRegime: btcMacroRegime?.regime ?? null,
+            volumeProfile,
+          },
+          scoreOpts,
+        );
+        // 仅在临界分区间（49–63）补拉 1 次真实 OI 历史，防止空心减仓盘凭中性 OI 虚高踩线误唤醒，
+        // 同时保持明显达标(≥64)与明显僵尸(<49)零额外 OI 请求极速短路。
+        if (
+          typeof input.market?.openInterestHist === 'function' &&
+          cand.wallBlocked !== true &&
+          cand.counterMacro !== true &&
+          cand.score >= ANOMALY_NOTE_TRIGGER_MIN_SCORE - 6 &&
+          cand.score <= ANOMALY_NOTE_TRIGGER_MIN_SCORE + 8
+        ) {
+          try {
+            const hist = await input.market.openInterestHist(sym, '1h', 6).catch(() => []);
+            const vals = hist
+              .map((h) => Number(h.sumOpenInterest))
+              .filter((v) => Number.isFinite(v) && v > 0);
+            if (vals.length >= 2) {
+              const latest = vals[vals.length - 1]!;
+              const prev1 = vals[vals.length - 2]!;
+              const ch1h = ((latest - prev1) / prev1) * 100;
+              const ch4h = vals.length >= 5 ? ((latest - vals[vals.length - 5]!) / vals[vals.length - 5]!) * 100 : null;
+              cand = scoreAi500WithVolumeProfile(
+                {
+                  symbol: sym,
+                  price: row.price,
+                  quoteVolume24h: row.quoteVolume24h,
+                  changePercent24h: row.changePercent24h,
+                  fundingRate: row.fundingRate,
+                  klines15m,
+                  klines4h,
+                  openInterestUsd: row.openInterestUsd ?? null,
+                  oiChange1hPct: ch1h,
+                  oiChange4hPct: ch4h,
+                  btcReturn1hPct,
+                  btcReturn4hPct,
+                  btcRegime: btcMacroRegime?.regime ?? null,
+                  volumeProfile,
+                },
+                scoreOpts,
+              );
+            }
+          } catch {
+            /* 忽略 OI 补拉异常，沿用初筛分 */
+          }
+        }
+        noteCandidates.push(cand);
+      });
+
       const noteTrigger = evaluateAnomalyCandidates({
-        candidates: [],
+        candidates: noteCandidates,
         shockBySymbol,
         noteMatches,
         heldSymbols: heldSet,
@@ -512,26 +638,11 @@ export async function scanManagedAnomaly(
       if (noteTrigger) {
         return noteTrigger;
       }
+      log.debug(
+        `观察笔记触价标的均未通过准入门禁（≥${ANOMALY_NOTE_TRIGGER_MIN_SCORE}分/非贴墙/同向），跳过无效唤醒：${noteCandidates.map((c) => `${c.symbol}=${c.score}分(${c.bias}${c.wallBlocked ? ',贴墙' : ''})`).join(', ')}`,
+      );
     }
   }
-
-  const btcEntry = fetched.get('BTCUSDT');
-  const btcReturn1hPct = btcEntry ? computeReturnPct(btcEntry.klines15m, 4) : null;
-  const btcReturn4hPct = btcEntry
-    ? btcEntry.klines15m.length >= 17
-      ? computeReturnPct(btcEntry.klines15m, 16)
-      : computeReturnPct(btcEntry.klines4h, 1)
-    : null;
-  const btcMacroRegime =
-    btcEntry && btcEntry.klines4h.length > 0
-      ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
-      : null;
-
-  const scoreOpts = {
-    strongThreshold: input.calibration?.strongThreshold,
-    watchThreshold: input.calibration?.watchThreshold,
-    weights: input.calibration?.weights,
-  };
 
   const vpBySym = new Map<string, VolumeProfileResult | null>();
   const candidates: Ai500Candidate[] = [];

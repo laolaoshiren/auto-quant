@@ -471,12 +471,41 @@ test('★ Stage 2 笔记价位直连唤醒：优先级 position_shock > btc_shoc
   });
   assert.ok(posOverAll && posOverAll.kind === 'position_shock' && posOverAll.symbol === 'ETHUSDT');
 
-  // 5) scanManagedAnomaly 端到端：自动将有价位条件的观察笔记标的并入轻量扫描池并触发 note_price_trigger，且不发多余 OI 请求
+  // 5) scanManagedAnomaly 端到端：自动将有价位条件的达标观察笔记标的并入轻量扫描池并触发 note_price_trigger，且不发多余 OI 请求
   const cfg = defaultStrategyConfig();
   cfg.coinSource.sourceType = 'coinpool';
   const btcFlat = makeFlatBars(80, 95_000, 0.003);
-  const suiBars = makeFlatBars(20, 3.16, 0.01);
-  // 构造 15 个高成交额标的占据 Top 12 初筛位，验证 SUIUSDT 即使排在末尾也会被笔记监控自动补拉 15m K 线
+  const makeBullishTrendBars = (count: number, endPrice: number, stepMs: number): Kline[] => {
+    const out: Kline[] = [];
+    const startPrice = endPrice * 0.88;
+    for (let i = 0; i < count; i += 1) {
+      const frac = i / Math.max(1, count - 1);
+      const isLast = i === count - 1;
+      const open = isLast ? endPrice * 0.992 : startPrice + (endPrice * 0.995 - startPrice) * frac;
+      const close = isLast ? endPrice : open * 1.0025;
+      const high = Math.max(open, close) * 1.003;
+      const low = Math.min(open, close) * 0.997;
+      const volume = isLast ? 2400 : 1000;
+      const t = now - (count - i) * stepMs;
+      out.push({
+        openTime: t,
+        closeTime: t + stepMs - 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        quoteVolume: volume * close,
+        trades: 60,
+        takerBuyBase: volume * 0.64,
+        takerBuyQuote: volume * close * 0.64,
+      });
+    }
+    return out;
+  };
+  const suiBars15 = makeBullishTrendBars(80, 3.16, 15 * 60_000);
+  const suiBars4h = makeBullishTrendBars(40, 3.16, 4 * 3600_000);
+  // 构造 15 个高成交额标的占据 Top 12 初筛位，验证 SUIUSDT 即使排在末尾也会被笔记监控自动补拉 K 线
   const fillers: RadarUniverseRow[] = Array.from({ length: 14 }, (_, i) => ({
     symbol: `FILL${i}USDT`,
     price: 10 + i,
@@ -490,7 +519,7 @@ test('★ Stage 2 笔记价位直连唤醒：优先级 position_shock > btc_shoc
   const universe: RadarUniverseRow[] = [
     { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
     ...fillers,
-    { symbol: 'SUIUSDT', price: 3.16, quoteVolume24h: 25_000_000, changePercent24h: 0.5, high24h: 3.3, low24h: 3.05, fundingRate: 0.0001, openInterestUsd: 12_000_000 },
+    { symbol: 'SUIUSDT', price: 3.16, quoteVolume24h: 120_000_000, changePercent24h: 8.5, high24h: 3.2, low24h: 2.85, fundingRate: -0.0001, openInterestUsd: 40_000_000 },
   ];
 
   const klineCalls: Array<{ sym: string; tf: string }> = [];
@@ -502,7 +531,7 @@ test('★ Stage 2 笔记价位直连唤醒：优先级 position_shock > btc_shoc
       getKlines: async (sym: string, tf: string) => {
         klineCalls.push({ sym, tf });
         if (sym === 'BTCUSDT') return btcFlat;
-        if (sym === 'SUIUSDT') return suiBars;
+        if (sym === 'SUIUSDT') return tf === '4h' ? suiBars4h : suiBars15;
         return makeFlatBars(80, 10, 0.003);
       },
     } as unknown as MarketDataService,
@@ -519,9 +548,125 @@ test('★ Stage 2 笔记价位直连唤醒：优先级 position_shock > btc_shoc
     nowMs: now,
   });
 
-  assert.ok(wake && wake.kind === 'note_price_trigger' && wake.symbol === 'SUIUSDT', '应自动补拉笔记标的 15m K 线并触发 note_price_trigger');
+  assert.ok(wake && wake.kind === 'note_price_trigger' && wake.symbol === 'SUIUSDT', '应自动补拉达标笔记标的 K 线并触发 note_price_trigger');
   assert.equal(wake.bias, 'long');
-  assert.match(wake.reason, /观察笔记触发.*SUIUSDT/);
+  assert.match(wake.reason, /观察笔记触发.*SUIUSDT.*AI500 \d+分/);
   assert.ok(klineCalls.some((c) => c.sym === 'SUIUSDT' && c.tf === '15m'), '必须为未入 Top 12 初筛的笔记标的补拉 15m K 线');
-  assert.equal(oiHistCalls, 0, '命中 note_price_trigger 应立即短路返回，不浪费山寨 OI REST 请求');
+  assert.equal(oiHistCalls, 0, '明显达标(≥64分)的 note_price_trigger 应零 OI 请求极速短路返回');
+});
+
+test('★ 线上回归（SKYUSDT 27分 / 1000PEPE 52分 / ARIA 贴墙）：僵尸盘、贴墙、逆宏观与反向笔记绝不触发无效 note_price_trigger', async () => {
+  const now = Date.UTC(2026, 11, 2, 0, 45, 0);
+  const makeNoteMatch = (symbol: string, bias: 'long' | 'short' | 'neutral') => ({
+    note: {
+      id: 201,
+      traderId: 21,
+      symbol,
+      note: '测试笔记',
+      triggerCondition: '回踩区间触发',
+      bias,
+      confidence: 70,
+      counterexamples: 0,
+      effectiveWeight: 1,
+      lastSeenInPoolAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 86_400_000).toISOString(),
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+    },
+    trigger: { kind: 'zone' as const, low: 1.0, high: 1.05, label: '回踩区间 1.0-1.05' },
+    currentPrice: 1.02,
+    barLow: 1.01,
+    barHigh: 1.04,
+    reason: `观察笔记触发：${symbol} 触达回踩区间 1.0-1.05（现价 1.02）`,
+  });
+
+  // 1) 52分僵尸盘 + 贴墙 + 逆宏观 + 反向笔记全被静默拦截，且不阻断真正的 84 分新起爆唤醒
+  const fallbackToBreakout = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: '1000PEPEUSDT', score: 52, bias: 'short', wallBlocked: false }),
+      makeCandidate({ symbol: 'ARIAUSDT', score: 66, bias: 'short', wallBlocked: true }),
+      makeCandidate({ symbol: 'CTRMACROUSDT', score: 70, bias: 'long', counterMacro: true }),
+      makeCandidate({ symbol: 'SKYUSDT', score: 68, bias: 'short', wallBlocked: false }),
+      makeCandidate({ symbol: 'MMTUSDT', score: 84, bias: 'long', wallBlocked: false }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [
+      makeNoteMatch('1000PEPEUSDT', 'short'), // 52 < 55 硬拦
+      makeNoteMatch('ARIAUSDT', 'short'), // wallBlocked 硬拦
+      makeNoteMatch('CTRMACROUSDT', 'long'), // counterMacro 硬拦
+      makeNoteMatch('SKYUSDT', 'long'), // 笔记看多但标的已转空，方向反向硬拦
+    ],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(
+    fallbackToBreakout && fallbackToBreakout.kind === 'breakout_ignition' && fallbackToBreakout.symbol === 'MMTUSDT',
+    `死笔记不得触发唤醒且不得抢占真正起爆，实际=${JSON.stringify(fallbackToBreakout)}`,
+  );
+
+  // 2) scanManagedAnomaly 端到端：下跌中继 SKYUSDT（多头笔记）触达回踩价时必须静默过滤返回 null，不空耗 LLM
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  const btcFlat = makeFlatBars(80, 95_000, 0.003);
+  const makeBearishCrashBars = (count: number, endPrice: number, stepMs: number): Kline[] => {
+    const out: Kline[] = [];
+    const startPrice = endPrice * 1.12;
+    for (let i = 0; i < count; i += 1) {
+      const frac = i / Math.max(1, count - 1);
+      const open = startPrice - (startPrice - endPrice * 1.005) * frac;
+      const close = i === count - 1 ? endPrice : open * 0.998;
+      const t = now - (count - i) * stepMs;
+      out.push({
+        openTime: t,
+        closeTime: t + stepMs - 1,
+        open,
+        high: open * 1.002,
+        low: close * 0.998,
+        close,
+        volume: 1000,
+        quoteVolume: 1000 * close,
+        trades: 40,
+        takerBuyBase: 250,
+        takerBuyQuote: 250 * close,
+      });
+    }
+    return out;
+  };
+  const skyNote = {
+    id: 202,
+    traderId: 21,
+    symbol: 'SKYUSDT',
+    note: '旧多头观察',
+    triggerCondition: '回踩 0.0512-0.0522 企稳低吸',
+    bias: 'long' as const,
+    confidence: 70,
+    counterexamples: 0,
+    effectiveWeight: 1,
+    lastSeenInPoolAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 86_400_000).toISOString(),
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+  const skyWake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        { symbol: 'SKYUSDT', price: 0.052, quoteVolume24h: 35_000_000, changePercent24h: -5.4, high24h: 0.058, low24h: 0.0515, fundingRate: 0.0001, openInterestUsd: 12_000_000 },
+      ],
+      getKlines: async (sym: string, tf: string) => {
+        if (sym === 'BTCUSDT') return btcFlat;
+        return makeBearishCrashBars(tf === '4h' ? 40 : 80, 0.052, tf === '4h' ? 4 * 3600_000 : 15 * 60_000);
+      },
+    } as unknown as MarketDataService,
+    market: { openInterestHist: async () => [] } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [skyNote],
+    nowMs: now,
+  });
+  assert.equal(skyWake, null, '下跌中继的 SKYUSDT 过时多头笔记触价时必须静默过滤，绝不唤醒 LLM');
 });
