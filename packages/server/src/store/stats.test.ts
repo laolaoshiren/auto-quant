@@ -242,6 +242,30 @@ test('the drawdown watermark ignores unrealised profit', () => {
   // breaker, only stop it counting money that was never booked.
   snapshot(1050, 0);
   assert.equal(equityStore.realizedHighWaterMark(traderId), 1050);
+
+  // 指定校准起点 watermarkResetAt 后，仅统计该时刻之后的新水位，且完整保留历史快照曲线
+  const resetIso = new Date(Date.now() + 10_000).toISOString();
+  equityStore.insert({
+    traderId,
+    timestamp: new Date(Date.now() + 15_000).toISOString(),
+    equity: 820,
+    availableBalance: 820,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+    openPositions: 0,
+    accountEquity: 820,
+    accountUnrealizedPnl: 0,
+  });
+  assert.equal(
+    equityStore.realizedHighWaterMark(traderId, resetIso),
+    820,
+    '传入 watermarkResetAt 后必须忽略起点之前的旧高水位',
+  );
+  assert.equal(
+    equityStore.realizedHighWaterMark(traderId),
+    1050,
+    '未传起点时仍应保留完整历史最高已实现水位',
+  );
 });
 
 /* -------------------------------------------------------------------------- */

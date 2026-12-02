@@ -65,7 +65,7 @@ test('★ M2.2 POC 精准落在最大成交额价格带，且 VA 包含 POC 并�
   assert.match(line, /VA\[/);
   assert.match(line, /上阻力墙/);
   assert.match(line, /下支撑墙/);
-  assert.match(line, /磁吸/);
+  assert.match(line, /清算磁吸\(强平燃料·非阻力墙\)/);
 
   // 弱阻力/弱支撑（volumeShare < 5%）不得渲染成“上阻力墙/下支撑墙”，防止 LLM 自行手算贴墙而踏空主浪
   const weakLine = formatVolumeProfileLine({

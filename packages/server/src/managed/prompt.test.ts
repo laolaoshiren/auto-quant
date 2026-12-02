@@ -243,6 +243,9 @@ test('★ ai_managed 2.0 屏蔽旧 1.0 遗留 entryStandards 注入，并内置�
   assert.match(bundle.systemPrompt, /50% 计划仓位/);
   assert.match(bundle.systemPrompt, /严禁撤掉远价限价单后在原远价位原地重挂/);
   assert.match(bundle.systemPrompt, /4h\/日线级前高前低/);
+  assert.match(bundle.systemPrompt, /平衡档标准 2% \/ 同向 5\.5%/);
+  assert.match(bundle.systemPrompt, /自动平滑缩容单笔与同向预算至 80%\/65%/);
+  assert.match(bundle.systemPrompt, /严禁在反抽\/回踩 K 线上同时叠加 3–4 重苛刻条件/);
 });
 
 test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省单行渲染且严守 ≤ 30,000 字符', () => {

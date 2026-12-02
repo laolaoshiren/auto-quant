@@ -3980,7 +3980,10 @@ export class AutoTrader {
      * the account bleed through a single losing position. What must not inflate
      * the peak is unrealised *profit*.
      */
-    const highWater = equityStore.realizedHighWaterMark(traderId);
+    const highWater = equityStore.realizedHighWaterMark(
+      traderId,
+      config.circuitBreaker.watermarkResetAt,
+    );
     const dailyRealizedPnl = tradeStore.realizedPnlToday(traderId);
     const breaker = checkCircuitBreakers(config, account.equity, {
       dailyRealizedPnl,
@@ -4003,7 +4006,7 @@ export class AutoTrader {
     }
 
     // 机构级动态回撤与连亏自适应降档风控（CPPI，仅 ai_managed 生效）：
-    // 禁止满风险一路撞向日亏/总回撤硬熔断墙，按 35%/60% 熔断线或 3/5 连亏平滑缩容至 70%/45%。
+    // 禁止满风险一路撞向日亏/总回撤硬熔断墙，按 35%/60% 熔断线或 3/5 连亏平滑缩容至 80%/65%。
     let managedDynamicThrottle: DynamicRiskThrottleResult | null = null;
     if (this.deps.trader.mode === 'ai_managed') {
       const dailyLossPercent =

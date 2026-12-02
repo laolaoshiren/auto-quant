@@ -1292,8 +1292,8 @@ test('★★★ P1-9 CPPI：归并 manual_partial + 终平并关联 realizedR，
   });
   assert.equal(throttle.regime, 'caution', 'CPPI 防御档经趋势盈利确认后必须阶梯恢复至 caution');
   assert.ok(
-    throttle.reasons.some((r) => /恢复|步进|caution/i.test(r)) || throttle.scale === 0.7,
-    '恢复步进档位缩放系数必须从 0.45 恢复为 0.7',
+    throttle.reasons.some((r) => /恢复|步进|caution/i.test(r)) || throttle.scale === 0.8,
+    '恢复步进档位缩放系数必须从 0.65 恢复为 0.8',
   );
 });
 

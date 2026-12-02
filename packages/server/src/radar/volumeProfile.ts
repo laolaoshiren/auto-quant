@@ -710,7 +710,7 @@ export function formatVolumeProfileLine(vp: VolumeProfileResult): string {
       `下${formatCompactPrice(vp.nearestLongLiq.price)}(${fmtSignedPct(vp.nearestLongLiq.offsetPct)},${vp.nearestLongLiq.leverageLabel})`,
     );
   }
-  if (liqParts.length > 0) parts.push(`磁吸 ${liqParts.join(' / ')}`);
+  if (liqParts.length > 0) parts.push(`清算磁吸(强平燃料·非阻力墙) ${liqParts.join(' / ')}`);
 
   return parts.join(' · ');
 }

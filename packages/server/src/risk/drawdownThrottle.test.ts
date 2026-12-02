@@ -23,7 +23,7 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
     assert.equal(formatDynamicRiskThrottleNote(res, 5.5, 12.0), null);
   });
 
-  test('警戒档（35% 熔断线或 3 连亏）→ 70%，防御档（60% 熔断线或 5 连亏）→ 45%', () => {
+  test('警戒档（35% 熔断线或 3 连亏）→ 80%，防御档（60% 熔断线或 5 连亏）→ 65%', () => {
     const cautionByDd = computeDynamicRiskThrottle({
       dailyLossPercent: 7.2, // 7.2 / 20 = 36% >= 35%
       totalDrawdownPercent: 8.0,
@@ -43,7 +43,7 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
       maxTotalDrawdownPercent: 40,
     });
     assert.equal(cautionByStreak.regime, 'caution');
-    assert.equal(cautionByStreak.scale, 0.7);
+    assert.equal(cautionByStreak.scale, 0.8);
     assert.ok(cautionByStreak.reasons.some((r) => r.includes('连续有效亏损 3 笔')));
 
     const defenseByDd = computeDynamicRiskThrottle({
@@ -56,14 +56,14 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
     assert.equal(defenseByDd.regime, 'defense');
     assert.equal(defenseByDd.scale, DEFAULT_DYNAMIC_RISK_TIERS.defenseScale);
 
-    const note = formatDynamicRiskThrottleNote(defenseByDd, 5.5, 12.0);
+    const note = formatDynamicRiskThrottleNote(defenseByDd, 3.5, 9.0);
     assert.ok(note !== null);
-    assert.ok(note.includes('深度防御 · 45%'));
-    assert.ok(note.includes('2.48%'));
-    assert.ok(note.includes('5.4%'));
+    assert.ok(note.includes('深度防御 · 65%'));
+    assert.ok(note.includes('2.27%') || note.includes('2.28%'));
+    assert.ok(note.includes('5.9%') || note.includes('5.8%'));
   });
 
-  test('★ 实盘回放（#21 印钞机 5 连亏 + TRUMP +$0.05 保本刮擦）：微利刮擦绝不假重置连亏，立即进入深度防御 45%', () => {
+  test('★ 实盘回放（#21 印钞机 5 连亏 + TRUMP +$0.05 保本刮擦）：微利刮擦绝不假重置连亏，立即进入深度防御 65%', () => {
     // 时间从新到旧：最新一笔是 +$0.05 保本刮擦，前 5 笔是实质止损
     const recentTradesNewestFirst = [
       { netPnl: 0.05 }, // TRUMPUSDT 保本扫出（+$0.05 ≈ +0.02R，中性刮擦）
@@ -89,7 +89,7 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
       maxTotalDrawdownPercent: 40,
     });
     assert.equal(throttle.regime, 'defense');
-    assert.equal(throttle.scale, 0.45);
+    assert.equal(throttle.scale, 0.65);
   });
 
   test('★ 机构两速恢复步进：单笔 +0.6R 震荡锁利终止连亏但不盲目解封；真趋势单（≥+1.2R）或 2 连胜才步进升档', () => {
@@ -112,9 +112,9 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
       maxTotalDrawdownPercent: 40,
     });
     assert.equal(stayDefense.regime, 'defense');
-    assert.equal(stayDefense.scale, 0.45);
+    assert.equal(stayDefense.scale, 0.65);
 
-    // 2) 单笔真趋势盈利 +1.8R 且当日健康：从 defense 步进至 caution (70%)，避免陷入高水位永久半仓陷阱
+    // 2) 单笔真趋势盈利 +1.8R 且当日健康：从 defense 步进至 caution (80%)，避免陷入高水位永久减仓陷阱
     const trendWin = summarizeEffectiveTradeStreak(
       [{ netPnl: 4.0, realizedR: 1.8 }, { netPnl: -2.0, realizedR: -1.0 }],
       42,
@@ -131,7 +131,7 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
       maxTotalDrawdownPercent: 40,
     });
     assert.equal(steppedUpFromDefense.regime, 'caution');
-    assert.equal(steppedUpFromDefense.scale, 0.7);
+    assert.equal(steppedUpFromDefense.scale, 0.8);
     assert.ok(steppedUpFromDefense.reasons.some((r) => r.includes('步进一档')));
 
     // 3) 若当日仍在活跃流血（日亏 ≥ 35% 日熔断），绝不允许恢复步进
@@ -144,7 +144,7 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
       maxTotalDrawdownPercent: 40,
     });
     assert.equal(blockedByDailyBleed.regime, 'defense');
-    assert.equal(blockedByDailyBleed.scale, 0.45);
+    assert.equal(blockedByDailyBleed.scale, 0.65);
 
     // 4) 连续 2 笔 +0.6R 锁利单也构成趋势确认（2 连胜），可把纯历史 caution 步进回 normal (100%)
     const twoWins = summarizeEffectiveTradeStreak(

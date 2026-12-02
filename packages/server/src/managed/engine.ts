@@ -213,7 +213,8 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
         note: { type: 'string', description: 'upsert 时必填：简明结构判断（≤240字）。' },
         trigger_condition: {
           type: 'string',
-          description: 'upsert 时必填：必须含具体数字的可验证触发条件（如“15m放量站稳152.4且量比>1.8x”）。',
+          description:
+            'upsert 时必填：简洁可执行的「数字价位 + 1 项直观确认」条件（如“反抽 2.86–2.88 滞涨或 1m 跌回 2.845 → 空”或“15m 放量收破 152.4”）；严禁堆砌 3–4 重极难同时成立的子条件（如强求长上影+tb<40%+缩量+连续3根1m），也勿在价格逼近时不断外移触发区。',
         },
         bias: { type: 'string', enum: ['long', 'short', 'neutral'] },
         confidence: { type: 'number', description: '0-100 信心度。' },

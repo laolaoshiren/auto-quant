@@ -151,7 +151,15 @@ export const equity = {
    * 这一列必须用 `account_*`：`equity` 自 M4 起是**本机器人归属**口径，拿它当
    * 账户高水位会让风控的输入跟着单个机器人的账本走（§4.2，风控输入不变）。
    */
-  realizedHighWaterMark(traderId: number): number {
+  realizedHighWaterMark(traderId: number, sinceIso?: string | null): number {
+    if (typeof sinceIso === 'string' && sinceIso.trim().length > 0) {
+      const row = getDb().get<{ peak: number | null }>(
+        'SELECT MAX(account_equity - account_unrealized_pnl) AS peak FROM equity_snapshots WHERE trader_id = ? AND timestamp >= ?',
+        traderId,
+        sinceIso.trim(),
+      );
+      return row?.peak ?? 0;
+    }
     const row = getDb().get<{ peak: number | null }>(
       'SELECT MAX(account_equity - account_unrealized_pnl) AS peak FROM equity_snapshots WHERE trader_id = ?',
       traderId,

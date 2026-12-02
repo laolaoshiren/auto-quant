@@ -504,6 +504,12 @@ export const CircuitBreakerConfigSchema = z.object({
    * 更严重。要让它真的生效，需要在 `AutoTrader` 里加"安全模式下的探测节流"。
    */
   safeModeProbeCycles: z.number().int().min(1).max(100).default(3),
+  /**
+   * 可选：总回撤高水位校准起点（ISO-8601 UTC 时间戳）。
+   * 设值后，总回撤熔断与 CPPI 动态降档仅计算 `timestamp >= watermarkResetAt` 的已实现高水位，
+   * 不删除任何历史 `equity_snapshots` 曲线数据。
+   */
+  watermarkResetAt: z.string().datetime().nullable().optional(),
 });
 
 /* -------------------------------------------------------------------------- */
@@ -583,7 +589,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     id: 'balanced',
     label: '平衡',
     shortLabel: '平衡',
-    tagline: '主流 20x / 山寨 10x · 单笔 3.5%，推荐默认档',
+    tagline: '主流 20x / 山寨 10x · 单笔 2% · 同向 5.5%，推荐默认档',
     maxPositions: 8,
     btcEthMaxLeverage: 20,
     altcoinMaxLeverage: 10,
@@ -592,8 +598,8 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 80,
     maxDailyLossPercent: 12,
     maxTotalDrawdownPercent: 30,
-    riskPerTradePercent: 3.5,
-    maxDirectionalRiskPercent: 8,
+    riskPerTradePercent: 2,
+    maxDirectionalRiskPercent: 5.5,
     breakevenTriggerR: 1.25,
     trailingStartR: 2.0,
     trailingAtrMultiple: 2.2,

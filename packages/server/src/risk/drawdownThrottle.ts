@@ -4,8 +4,8 @@
  * 设计原理（对标专业 CTA / 量化自营交易台）：
  *   1. 禁止「满杠杆一路撞向硬熔断墙（0 → 19.9% 全速 → 20% 骤停）」的悬崖式风险曲线；
  *   2. 加密市场震荡洗盘具有显著波动率聚集与自相关性：当账户进入早期回撤或连亏区间时，
- *      自动将单笔风险预算与同向相关性上限平滑缩容至 `70%`（警戒档）→ `45%`（防御档），
- *      既大幅拉长距硬熔断墙的生存跑道、避免被双向 V 反洗盘打穿，又不至于缩成无意义的老鼠仓；
+ *      自动将单笔风险预算与同向相关性上限平滑缩容至 `80%`（警戒档）→ `65%`（防御档），
+ *      既大幅拉长距硬熔断墙的生存跑道、避免被双向 V 反洗盘打穿，又保留足够回血动能，绝不把小资金压成无意义的 $1 老鼠仓；
  *   3. 拒绝「假重置陷阱」：仅当出现实质盈利单（`≥ +0.35R` 或净利达到有效盈利阈值）才重置连亏计数，
  *      `+$0.05` 这类保本微利刮擦单视作中性（不重置连亏、也不算亏损）；
  *   4. 自动满血恢复：一旦吃出一笔真趋势盈利波段且回撤修复至安全区，风险预算自动恢复 `100%` 满档复利；
@@ -23,9 +23,9 @@ export interface DynamicRiskThrottleTiers {
   cautionLossStreak: number;
   /** 防御档连续有效亏损笔数阈值（默认 4 笔）。 */
   defenseLossStreak: number;
-  /** 警戒档风险缩放系数（默认 0.70）。 */
+  /** 警戒档风险缩放系数（默认 0.80）。 */
   cautionScale: number;
-  /** 防御档风险缩放系数（默认 0.45）。 */
+  /** 防御档风险缩放系数（默认 0.65）。 */
   defenseScale: number;
   /**
    * 机构两速恢复步进（Hysteresis Recovery Step-Up）：
@@ -41,8 +41,8 @@ export const DEFAULT_DYNAMIC_RISK_TIERS: DynamicRiskThrottleTiers = {
   defenseDdRatio: 0.6,
   cautionLossStreak: 3,
   defenseLossStreak: 5,
-  cautionScale: 0.7,
-  defenseScale: 0.45,
+  cautionScale: 0.8,
+  defenseScale: 0.65,
   enableRecoveryStepUp: true,
 };
 

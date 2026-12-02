@@ -401,16 +401,16 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   const defaultSpec = MANAGED_RISK_PROFILES.balanced;
   assert.equal(cfg.drawdownGuard.enabled, false, '智能托管默认关闭早期机械回撤守卫');
   assert.equal(rc.breakevenTriggerPercent, 5, '智能托管默认开启 5% 浮盈保本总开关');
-  assert.equal(rc.riskPerTradePercent, defaultSpec.riskPerTradePercent, '默认平衡档单笔风险预算必须同步为 3.5%');
+  assert.equal(rc.riskPerTradePercent, defaultSpec.riskPerTradePercent, '默认平衡档单笔风险预算必须同步为 2%');
   assert.equal(rc.trailingStopPercent, defaultSpec.trailingFloorPct, '默认平衡档追踪止损底线必须同步为 3.0%');
 
-  /* 历史旧配置（125x / 100% / 熔断关闭 / 旧默认 2% 风险）过 clampAiManagedHardLimits 后必须全部按回硬底线并自动升级对齐风险预算。 */
+  /* 历史旧配置（125x / 100% / 熔断关闭 / 旧平衡档 3.5% 风险）过 clampAiManagedHardLimits 后必须全部按回硬底线并收拢对齐。 */
   const clamped = clampAiManagedHardLimits({
     ...cfg,
     riskControl: {
       ...rc,
       requireStopLoss: false,
-      riskPerTradePercent: 2,
+      riskPerTradePercent: 3.5,
       trailingStopPercent: 2.5,
       maxPositions: 20,
       btcEthMaxLeverage: 125,
@@ -423,7 +423,7 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
       maxTotalDrawdownPercent: 0,
     },
   });
-  /* 默认 balanced 档：必须按 balanced 档上限钳制，且旧 2% 风险自动升级对齐 3.5%、2.5% 追踪对齐 3.0%。 */
+  /* 默认 balanced 档：必须按 balanced 档上限钳制，旧 3.5% 风险收拢回 2%、2.5% 追踪对齐 3.0%。 */
   const bal = MANAGED_RISK_PROFILES.balanced;
   assert.equal(clamped.riskControl.requireStopLoss, true);
   assert.equal(clamped.riskControl.riskPerTradePercent, bal.riskPerTradePercent);
@@ -533,7 +533,8 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
   assert.equal(def.managedRiskProfile, 'balanced');
   assert.equal(def.riskControl.btcEthMaxLeverage, 20);
   assert.equal(def.riskControl.altcoinMaxLeverage, 10);
-  assert.equal(def.riskControl.riskPerTradePercent, 3.5);
+  assert.equal(def.riskControl.riskPerTradePercent, 2);
+  assert.equal(def.circuitBreaker.watermarkResetAt ?? null, null);
 
   assert.deepEqual(
     {
@@ -557,7 +558,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       floor: MANAGED_RISK_PROFILES.balanced.trailingFloorPct,
       halve: MANAGED_RISK_PROFILES.balanced.allowMajorAltHalving,
     },
-    { risk: 3.5, dir: 8, beR: 1.25, trR: 2.0, atrM: 2.2, floor: 3.0, halve: false },
+    { risk: 2, dir: 5.5, beR: 1.25, trR: 2.0, atrM: 2.2, floor: 3.0, halve: false },
   );
   assert.deepEqual(
     {

@@ -583,10 +583,16 @@ export function makeAgentPorts(deps: AgentPortDeps): OrchestratorPorts {
          * 配置取 `readConfig()`（AI 托管下是 `agent_config_json`），
          * 与交易循环用的必须是**同一份** —— 否则会出现"审视说没熔断、交易循环却在跳过"。
          */
-        breakerBlocked: checkCircuitBreakers(readConfig(), latest?.accountEquity ?? 0, {
-          dailyRealizedPnl: trades.realizedPnlToday(traderId),
-          highWaterEquity: equity.realizedHighWaterMark(traderId),
-        }).blocked,
+        breakerBlocked: (() => {
+          const cfg = readConfig();
+          return checkCircuitBreakers(cfg, latest?.accountEquity ?? 0, {
+            dailyRealizedPnl: trades.realizedPnlToday(traderId),
+            highWaterEquity: equity.realizedHighWaterMark(
+              traderId,
+              cfg.circuitBreaker.watermarkResetAt,
+            ),
+          }).blocked;
+        })(),
       };
     },
 

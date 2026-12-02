@@ -205,14 +205,14 @@ export interface ManagedEntryGuardContext {
   watchMaxLeverageMajor?: number;
   /** 观察档最大杠杆封顶：山寨（默认 8x；仅 half_risk 模式生效）。 */
   watchMaxLeverageAlt?: number;
-  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 8% / 9%）。 */
+  /** 同方向所有持仓+挂单合计初始止损风险上限（% 权益；缺省自动按配置档位读取 5% / 5.5% / 9%）。 */
   maxDirectionalRiskPercent?: number;
   /**
-   * 机构级动态回撤/连亏风险缩放系数（CPPI，默认 `1.0`；警戒档 `0.70` / 防御档 `0.45`）。
+   * 机构级动态回撤/连亏风险缩放系数（CPPI，默认 `1.0`；警戒档 `0.80` / 防御档 `0.65`）。
    * 处于 `(0, 1)` 时自动同步缩容单笔最大止损风险预算与同方向总风险上限，防止满仓直撞熔断墙。
    */
   dynamicRiskScale?: number;
-  /** 可选动态降档中文标签（如 `深度防御 45%`），用于调整/拒单日志可读性。 */
+  /** 可选动态降档中文标签（如 `深度防御 65%`），用于调整/拒单日志可读性。 */
   dynamicRiskLabel?: string;
   /**
    * 开关 D（BTC 4h Macro Regime）逆势单笔风险缩放乘数（位于 `(0, 1)` 时作用于单笔风险上限 `activeRiskCapUsd`）。
