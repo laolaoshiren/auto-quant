@@ -40,6 +40,7 @@ import {
   type Ai500Archetype,
   type Ai500Candidate,
   type Ai500ScoredCandidate,
+  type Ai500Weights,
   type RadarTier,
 } from '../radar/ai500.js';
 import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
@@ -199,6 +200,24 @@ export interface ReplayProfileConfig {
   enableAi500V3?: boolean;
   /** 可选：启用 AI500 v3 时的筹码墙最小成交额占比门槛（默认 `AI500_MIN_WALL_VOLUME_SHARE` = 0.05，与生产对齐；传 `0` 可做消融）。 */
   minWallVolumeShare?: number;
+  /** 可选（止血 B 回放开关）：硬拦截 `archetype === 'none' | 'compression'` 纯高分追高入场（默认 false 保持旧单测逐字节兼容）。 */
+  blockNonTradableArchetypes?: boolean;
+  /** 可选：仅在 BTC `range_chop` 震荡态下硬拦截 `none`/`compression`，趋势态放行强动量延续（用于消融对照）。 */
+  blockNonTradableInChopOnly?: boolean;
+  /** 可选：启用 AI500 v3 时仍要求 `score >= effectiveMinScore`（不放行 `<75` 观察档原型，用于消融对照）。 */
+  requireMinScoreEvenIfQualified?: boolean;
+  /** 可选：自定义 AI500 6 维因子权重（用于前瞻 Rank-IC 权重消融）。 */
+  ai500Weights?: Partial<Ai500Weights>;
+  /** 可选：BTC 4h `range_chop` 震荡态下的风险预算缩放（如 0.5 / 0.6；默认 1.0）。 */
+  chopRiskScale?: number;
+  /** 可选：BTC 4h `range_chop` 震荡态下的最大并发持仓数上限（如 1；缺省沿用 maxPositions）。 */
+  chopMaxPositions?: number;
+  /** 可选：BTC 4h `range_chop` 震荡态下的止盈 R 倍数覆盖（如 2.2；缺省沿用 takeProfitRMultiple）。 */
+  chopTakeProfitRMultiple?: number;
+  /** 可选：同方向（全部多头或全部空头）最大并发持仓数上限（如 1 表示最多 1 多 + 1 空，彻底杜绝同向高相关山寨堆叠）。 */
+  maxSameSidePositions?: number;
+  /** 可选（P0-3 验证）：保本/阶梯锁利新止损距现价的最小 ATR15m 呼吸空间（如 1.2；默认关闭）。 */
+  minBreakevenBreathingAtr?: number;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -1645,17 +1664,25 @@ export function runManagedReplay(
         });
 
         if (verdict.move && verdict.newStop !== null) {
-          const feeBuf = (profile.breakevenFeeBufferPct ?? 0.12) / 100;
-          const beRef =
-            pos.side === 'long'
-              ? pos.entryPrice * (1 + feeBuf)
-              : pos.entryPrice * (1 - feeBuf);
-          const pastBe =
-            pos.side === 'long'
-              ? verdict.newStop > beRef * 1.0002
-              : verdict.newStop < beRef * 0.9998;
-          pos.stopLoss = verdict.newStop;
-          pos.stopStage = pastBe ? 'trailing' : 'breakeven';
+          const minBeAtr = profile.minBreakevenBreathingAtr ?? 0;
+          const breathingBlocked =
+            minBeAtr > 0 &&
+            atrVal !== null &&
+            atrVal > 0 &&
+            Math.abs(bar.close - verdict.newStop) < minBeAtr * atrVal;
+          if (!breathingBlocked) {
+            const feeBuf = (profile.breakevenFeeBufferPct ?? 0.12) / 100;
+            const beRef =
+              pos.side === 'long'
+                ? pos.entryPrice * (1 + feeBuf)
+                : pos.entryPrice * (1 - feeBuf);
+            const pastBe =
+              pos.side === 'long'
+                ? verdict.newStop > beRef * 1.0002
+                : verdict.newStop < beRef * 0.9998;
+            pos.stopLoss = verdict.newStop;
+            pos.stopStage = pastBe ? 'trailing' : 'breakeven';
+          }
         }
       }
     }
@@ -1749,10 +1776,11 @@ export function runManagedReplay(
         btcReturn4hPct: symbol.toUpperCase() === 'BTCUSDT' ? null : btcRet4h,
       };
 
+      const scoreOpts = profile.ai500Weights ? { weights: profile.ai500Weights } : undefined;
       let candidate: Ai500ScoredCandidate;
       let precomputedVp: VolumeProfileResult | null = null;
       if (useAi500V3) {
-        const probe = scoreAi500Symbol(baseScoreInput);
+        const probe = scoreAi500Symbol(baseScoreInput, scoreOpts);
         precomputedVp = computeVolumeProfile(visible15m, bar.close);
         const rawWall =
           probe.bias === 'long'
@@ -1766,17 +1794,20 @@ export function runManagedReplay(
           headroomToWallPct !== null && probe.metrics.atr15mPct > 0
             ? headroomToWallPct / probe.metrics.atr15mPct
             : null;
-        candidate = scoreAi500Symbol({
-          ...baseScoreInput,
-          btcRegime: btcRegime?.regime ?? null,
-          headroomToWallPct,
-          headroomToWallAtr,
-          ...(minWallShare >= AI500_MIN_WALL_VOLUME_SHARE && wall !== null
-            ? { wallVolumeShare: wall.volumeShare }
-            : {}),
-        });
+        candidate = scoreAi500Symbol(
+          {
+            ...baseScoreInput,
+            btcRegime: btcRegime?.regime ?? null,
+            headroomToWallPct,
+            headroomToWallAtr,
+            ...(minWallShare >= AI500_MIN_WALL_VOLUME_SHARE && wall !== null
+              ? { wallVolumeShare: wall.volumeShare }
+              : {}),
+          },
+          scoreOpts,
+        );
       } else {
-        candidate = scoreAi500Symbol(baseScoreInput);
+        candidate = scoreAi500Symbol(baseScoreInput, scoreOpts);
       }
 
       radarBySymbol.set(symbol, { score: candidate.score, tier: candidate.tier });
@@ -1887,6 +1918,24 @@ export function runManagedReplay(
           pushTrace('skipped', 'wall_blocked');
           continue;
         }
+        const isNonTradableArch =
+          candidate.archetype === 'none' || candidate.archetype === 'compression';
+        if (profile.blockNonTradableArchetypes && isNonTradableArch) {
+          pushTrace('skipped', 'non_tradable_archetype');
+          continue;
+        }
+        if (
+          profile.blockNonTradableInChopOnly &&
+          btcRegime?.regime === 'range_chop' &&
+          isNonTradableArch
+        ) {
+          pushTrace('skipped', 'chop_non_tradable_archetype');
+          continue;
+        }
+        if (profile.requireMinScoreEvenIfQualified && candidate.score < effectiveMinScore) {
+          pushTrace('skipped', 'below_min_score');
+          continue;
+        }
         if (!candidate.qualified && candidate.score < effectiveMinScore) {
           pushTrace('skipped', 'below_min_score');
           continue;
@@ -1896,11 +1945,35 @@ export function runManagedReplay(
         continue;
       }
 
+      if (
+        profile.chopMaxPositions !== undefined &&
+        profile.chopMaxPositions > 0 &&
+        btcRegime?.regime === 'range_chop' &&
+        openPositions.size + pendingLimits.size >= profile.chopMaxPositions
+      ) {
+        pushTrace('skipped', 'chop_max_positions');
+        continue;
+      }
+
       const equityNow = computeMarkToMarketEquity(latestPrices);
       if (!(equityNow > 0)) break;
 
       const side: PositionSide = candidate.bias;
       const isLong = side === 'long';
+
+      if (profile.maxSameSidePositions !== undefined && profile.maxSameSidePositions > 0) {
+        let sameSideCount = 0;
+        for (const p of openPositions.values()) {
+          if (p.side === side) sameSideCount += 1;
+        }
+        for (const l of pendingLimits.values()) {
+          if (l.side === side) sameSideCount += 1;
+        }
+        if (sameSideCount >= profile.maxSameSidePositions) {
+          pushTrace('skipped', 'max_same_side_positions');
+          continue;
+        }
+      }
 
       // BTC 4h 宏观 Regime 逆势门控（off / half_risk / block_counter）
       let macroRiskScale = 1.0;
@@ -1935,16 +2008,31 @@ export function runManagedReplay(
           : bar.close + pullback;
       }
 
+      const effectiveProfileForLevels =
+        profile.chopTakeProfitRMultiple !== undefined &&
+        profile.chopTakeProfitRMultiple > 0 &&
+        btcRegime?.regime === 'range_chop'
+          ? { ...profile, takeProfitRMultiple: profile.chopTakeProfitRMultiple }
+          : profile;
       const { stopLoss, takeProfit } = deriveStructuralLevels({
         side,
         entryPrice: plannedEntry,
         atr15m: atrVal,
         volumeProfile: vp,
-        profile,
+        profile: effectiveProfileForLevels,
       });
 
       let effectiveRiskPct = profile.riskPerTradePercent;
       let effectiveMaxDirPct = profile.maxDirectionalRiskPercent;
+      if (
+        profile.chopRiskScale !== undefined &&
+        profile.chopRiskScale > 0 &&
+        profile.chopRiskScale < 1 &&
+        btcRegime?.regime === 'range_chop'
+      ) {
+        effectiveRiskPct *= profile.chopRiskScale;
+        effectiveMaxDirPct *= profile.chopRiskScale;
+      }
       if (profile.enableDynamicDrawdownThrottle) {
         const dailyLossPct =
           dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - equityNow) / dayStartEquity) * 100) : 0;

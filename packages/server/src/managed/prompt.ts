@@ -479,15 +479,14 @@ function renderDossierBlock(
   if (!d.isHeld && sizingCtx && sizingCtx.equity > 0 && m.atr15mPct > 0) {
     const minNotional = effectiveMinNotional;
     const minLegalStopPct = Math.max(1.5 * m.atr15mPct, 0.35);
-    const riskTolerancePct = Math.max(2.5, sizingCtx.riskPerTradePercent);
-    const riskBudgetUsd = (sizingCtx.equity * sizingCtx.riskPerTradePercent) / 100;
+    // sizingCtx.riskPerTradePercent 已乘入当前 CPPI 动态缩放系数，严格与 RiskEngine 预算上限 1:1 对齐
+    const riskTolerancePct = sizingCtx.riskPerTradePercent;
+    const riskBudgetUsd = (sizingCtx.equity * riskTolerancePct) / 100;
     const maxNotionalAtBudget = riskBudgetUsd / (minLegalStopPct / 100);
     if (maxNotionalAtBudget < minNotional) {
       const minRiskPct = ((minNotional * (minLegalStopPct / 100)) / sizingCtx.equity) * 100;
-      if (minRiskPct <= riskTolerancePct && r.score >= 78) {
-        tradabilityNote = ` · [小仓容错可开: 最小额 ${fmtUsd(minNotional)} 风险约 ${minRiskPct.toFixed(2)}% ≤ ${riskTolerancePct.toFixed(1)}%]`;
-      } else if (minRiskPct > riskTolerancePct) {
-        tradabilityNote = ` · [当前资金物理不可开: 1.5×ATR止损最小风险 ${minRiskPct.toFixed(1)}% > ${riskTolerancePct.toFixed(1)}%，建议直接 skip]`;
+      if (minRiskPct > riskTolerancePct) {
+        tradabilityNote = ` · [当前资金物理不可开: 1.5×ATR止损最小风险 ${minRiskPct.toFixed(1)}% > 有效单笔预算 ${riskTolerancePct.toFixed(2)}%，建议直接 skip]`;
       }
     }
   }
@@ -498,7 +497,7 @@ function renderDossierBlock(
     if (r.wallBlocked === true) {
       notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
     }
-    if (r.archetype === 'compression') {
+    if (r.archetype === 'compression' && !d.isNoteTriggered) {
       notes.push('[波动压缩蓄势预警: 仅蓄势预警，风控硬拦截直接开仓，请记观察笔记等放量破位再入]');
     }
     if (r.archetype === 'none' && !d.isNoteTriggered) {
@@ -764,10 +763,17 @@ function selectDossiersForCompaction(
     }
   }
 
-  // 保护 Top 2 全市场强关注/原型达标龙头，严防被动笔记触发标的挤掉头号 80+ 分龙头（如 BTWUSDT 82分）
+  // 保护 Top 2 全市场可交易强关注/原型达标龙头（剔除贴墙/逆宏观/none/compression 被硬拦标的），严防挤掉真机会
   const regularPool = restNonHeld.filter((d) => !protectedMajorSet.has(normalizeSymbol(d.symbol)));
   const topQualifiedLeaders = regularPool
-    .filter((d) => d.radar.tier === 'strong' || d.radar.qualified === true)
+    .filter(
+      (d) =>
+        d.radar.wallBlocked !== true &&
+        d.radar.counterMacro !== true &&
+        d.radar.archetype !== 'none' &&
+        d.radar.archetype !== 'compression' &&
+        (d.radar.tier === 'strong' || d.radar.qualified === true),
+    )
     .slice(0, 2);
   const leaderSet = new Set(topQualifiedLeaders.map((d) => normalizeSymbol(d.symbol)));
   const remainingRegular = regularPool.filter((d) => !leaderSet.has(normalizeSymbol(d.symbol)));

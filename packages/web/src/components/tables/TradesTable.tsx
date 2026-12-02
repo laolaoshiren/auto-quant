@@ -149,11 +149,8 @@ export function TradesTable({
         <table className="w-full border-collapse">
           <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
             <tr>
-              <th className="th" title="这笔仓位从开仓到平仓持续了多久。">
-                持仓时长
-              </th>
-              <th className="th" title="这笔仓位被平掉的时间。">
-                平仓时间
+              <th className="th" title="平仓时间与从开仓到平仓的持仓时长。">
+                平仓时间 / 时长
               </th>
               <th className="th">交易对</th>
               <th className="th">方向 / 杠杆</th>
@@ -162,7 +159,7 @@ export function TradesTable({
                 {BALANCE_LABEL.marginUsed}
               </th>
               <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
-                保证金模式
+                模式
               </th>
               <th className="th text-right">开仓价</th>
               <th className="th text-right">平仓价</th>
@@ -183,11 +180,9 @@ export function TradesTable({
                   className="row-hover"
                   data-row-id={trade.id}
                 >
-                  <td className="td whitespace-nowrap num text-ink-mid">
-                    {fmtDuration(trade.holdMinutes)}
-                  </td>
-                  <td className="td whitespace-nowrap text-ink-faint">
-                    {fmtDateTime(trade.closedAt)}
+                  <td className="td whitespace-nowrap num">
+                    <div className="text-ink-faint">{fmtDateTime(trade.closedAt)}</div>
+                    <div className="text-xs text-ink-mid">持仓 {fmtDuration(trade.holdMinutes)}</div>
                   </td>
                   <td className="td font-semibold text-ink-hi">
                     <div className="flex items-center gap-1.5">

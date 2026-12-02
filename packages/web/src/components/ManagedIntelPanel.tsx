@@ -33,7 +33,34 @@ function formatRemaining(iso: string | null): string {
   return `剩 ${mins}m`;
 }
 
+const AI500_BASE_MAX = {
+  trend: 18,
+  breakout: 18,
+  oiFlow: 18,
+  takerFlow: 15,
+  funding: 13,
+  alphaPosition: 18,
+} as const;
+
+function archetypeBadgeMeta(
+  archetype?: ManagedRadarItemView['archetype'],
+): { label: string; tone: 'up' | 'accent' | 'warn' | 'muted' } | null {
+  switch (archetype) {
+    case 'ignition':
+      return { label: '起爆', tone: 'up' };
+    case 'pullback':
+      return { label: '回踩', tone: 'accent' };
+    case 'squeeze':
+      return { label: '挤压', tone: 'warn' };
+    case 'compression':
+      return { label: '压缩', tone: 'muted' };
+    default:
+      return null;
+  }
+}
+
 function radarBadgeTone(item: ManagedRadarItemView): 'up' | 'down' | 'warn' | 'muted' {
+  if (item.wallBlocked) return 'muted';
   if (item.tier === 'strong') return item.bias === 'short' ? 'down' : 'up';
   if (item.tier === 'watch') return 'warn';
   return 'muted';
@@ -120,15 +147,24 @@ export function ManagedIntelPanel({ traderId, onSelectSymbol, fillHeight = false
                 item.scoreDelta !== null && item.scoreDelta !== 0
                   ? `${item.scoreDelta > 0 ? '+' : ''}${item.scoreDelta}`
                   : '';
-              const activeWeights =
-                attribution?.applied && attribution.weights
-                  ? attribution.weights
-                  : { trend: 20, breakout: 20, oiFlow: 15, takerFlow: 15, funding: 15, alphaPosition: 15 };
+              const archetypeMeta = archetypeBadgeMeta(item.archetype);
+              const calibratedWeights =
+                attribution?.applied && attribution.weights ? attribution.weights : null;
+              const headroomTxt =
+                typeof item.headroomToWallAtr === 'number' && Number.isFinite(item.headroomToWallAtr)
+                  ? `${item.headroomToWallAtr.toFixed(1)}×ATR${item.wallBlocked ? '（贴墙阻断）' : ''}`
+                  : item.wallBlocked
+                    ? '贴墙阻断'
+                    : '';
               const tip = [
-                `${item.symbol} AI500：${item.score}/100（${dirCn}）`,
-                `· 趋势 / 突破：${item.dimensions.trend}/${activeWeights.trend} · ${item.dimensions.breakout}/${activeWeights.breakout}`,
-                `· OI / Taker：${item.dimensions.oiFlow}/${activeWeights.oiFlow} · ${item.dimensions.takerFlow}/${activeWeights.takerFlow}`,
-                `· 费率 / Alpha：${item.dimensions.funding}/${activeWeights.funding} · ${item.dimensions.alphaPosition}/${activeWeights.alphaPosition}`,
+                `${item.symbol} AI500：${item.score}/100（${dirCn}${archetypeMeta ? ` · ${archetypeMeta.label}` : ''}${typeof item.crossSectionPercentile === 'number' ? ` · P${Math.round(item.crossSectionPercentile)}` : ''}）`,
+                `· 趋势 / 突破：${item.dimensions.trend}/${AI500_BASE_MAX.trend} · ${item.dimensions.breakout}/${AI500_BASE_MAX.breakout}`,
+                `· OI / Taker：${item.dimensions.oiFlow}/${AI500_BASE_MAX.oiFlow} · ${item.dimensions.takerFlow}/${AI500_BASE_MAX.takerFlow}`,
+                `· 费率 / Alpha：${item.dimensions.funding}/${AI500_BASE_MAX.funding} · ${item.dimensions.alphaPosition}/${AI500_BASE_MAX.alphaPosition}`,
+                calibratedWeights
+                  ? `· 校准权重：趋势${calibratedWeights.trend} / 突破${calibratedWeights.breakout} / OI${calibratedWeights.oiFlow} / Taker${calibratedWeights.takerFlow} / 费率${calibratedWeights.funding} / Alpha${calibratedWeights.alphaPosition}`
+                  : '',
+                headroomTxt ? `· 顺向空间：${headroomTxt}` : '',
                 item.vpSummary ? `· 筹码：${item.vpSummary}` : '',
                 item.tags.length > 0 ? `· 标签：${item.tags.join(' | ')}` : '',
               ]
@@ -148,7 +184,11 @@ export function ManagedIntelPanel({ traderId, onSelectSymbol, fillHeight = false
                     {item.score}·{dirCn}
                     {deltaTxt ? `(${deltaTxt})` : ''}
                   </Badge>
-                  {item.tags[0] && (
+                  {archetypeMeta && (
+                    <Badge tone={archetypeMeta.tone}>{archetypeMeta.label}</Badge>
+                  )}
+                  {item.wallBlocked && <Badge tone="warn">贴墙</Badge>}
+                  {!archetypeMeta && !item.wallBlocked && item.tags[0] && (
                     <span className="hidden max-w-[9rem] truncate text-ink-faint md:inline">
                       {item.tags[0]}
                     </span>

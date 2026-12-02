@@ -41,6 +41,8 @@ export async function runMechanicalGuardTick(input: {
   traderId: number;
   mode: Trader['mode'];
   settlePendingEntries: () => Promise<void>;
+  /** 模拟盘（dry-run）实时结算止损/止盈触发：与实盘交易所条件单看齐（≤30s），避免等待下个完整周期。 */
+  settleDryRunPositions?: () => Promise<void>;
   applyDrawdownGuard: () => Promise<number>;
   applyThesisHardGuard: () => Promise<number>;
   applyBreakevenGuard: () => Promise<number>;
@@ -58,6 +60,9 @@ export async function runMechanicalGuardTick(input: {
   if (input.mode === 'ai_managed') {
     const thesisClosed = await input.applyThesisHardGuard();
     if (thesisClosed > 0) input.emit('info', `持仓论点硬检查（实时守卫）平仓 ${thesisClosed} 笔`);
+  }
+  if (input.settleDryRunPositions && positionStore.open(input.traderId).length > 0) {
+    await input.settleDryRunPositions().catch(() => undefined);
   }
   await input.applyBreakevenGuard().catch(() => undefined);
 }

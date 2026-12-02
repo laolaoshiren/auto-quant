@@ -135,7 +135,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
         : null;
 
   const distToStop = currentSl > 0 ? Math.abs(mark - currentSl) : null;
-  const distToTp = tp > 0 ? Math.abs(tp - mark) : null;
+  const distToTp = tp > 0 ? (tp - mark) * dir : null;
   const distToStopAtr = distToStop !== null && atrVal ? round2(distToStop / atrVal) : null;
   const distToTpAtr = distToTp !== null && atrVal ? round2(distToTp / atrVal) : null;
   const remainingRr =
@@ -156,7 +156,15 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const feeBuffer = Math.max(feeRate * 1.2, 0.0012);
   const zeroRiskBreakevenStop =
     pos.side === 'long' ? mergedEntryPrice * (1 + feeBuffer) : mergedEntryPrice * (1 - feeBuffer);
-  const breakevenGap = (mark - zeroRiskBreakevenStop) * dir; // >0 说明现价已在保本止损有利一侧
+  // 严格与 RiskEngine 止损只紧不松棘轮对齐：若现有止损已比合并保本位更紧，滚仓后实际生效止损是 currentSl 而非 zeroRiskBreakevenStop
+  const currentSlValidSide =
+    currentSl > 0 && (pos.side === 'long' ? currentSl < mark : currentSl > mark);
+  const effectiveAddStop = currentSlValidSide
+    ? pos.side === 'long'
+      ? Math.max(currentSl, zeroRiskBreakevenStop)
+      : Math.min(currentSl, zeroRiskBreakevenStop)
+    : zeroRiskBreakevenStop;
+  const breakevenGap = (mark - effectiveAddStop) * dir; // >0 说明现价已在有效合并止损有利一侧
   const breakevenBufferAtr = atrVal && atrVal > 0 ? round2(breakevenGap / atrVal) : null;
   // 顺势金字塔加仓时的动态顺延止盈目标：在现价基础上再外推 max(1.8×初始风险, 3.2×ATR15m)，且优于原 TP
   const tpExtension = Math.max(initialRisk * 1.8, (atrVal ?? mark * 0.012) * 3.2);
@@ -290,7 +298,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，优先用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
-      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并将 take_profit 顺延拓展至 ${formatCompactPrice(suggestedExtendedTp)}（勿被旧 TP 剩余 RR 束缚）。` +
+      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(effectiveAddStop)} 并将 take_profit 顺延拓展至 ${formatCompactPrice(suggestedExtendedTp)}（勿被旧 TP 剩余 RR 束缚）。` +
       (!canPartialReduce
         ? cannotSplitByStepSize
           ? `（注：当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分减仓，但不影响顺势无风险加仓。）`

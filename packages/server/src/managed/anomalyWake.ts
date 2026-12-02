@@ -290,6 +290,8 @@ export function evaluateAnomalyCandidates(input: {
     if (c.bias === 'neutral') continue;
     if (c.wallBlocked === true) continue;
     if (c.counterMacro === true) continue;
+    // 止血 B 上游同步：无匹配交易原型(none)与纯蓄势预警(compression)已被风控硬拦截，禁止白白唤醒 LLM 空转
+    if (c.archetype === 'none' || c.archetype === 'compression') continue;
     if (c.tags.some((t) => ANOMALY_DISQUALIFYING_WARNING_RE.test(t))) continue;
     const isEarlyIgnition =
       c.score >= ANOMALY_BREAKOUT_MIN_SCORE &&

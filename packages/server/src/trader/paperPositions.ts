@@ -4,7 +4,11 @@
 import { normalizeSymbol, type CloseReason, type PositionSide } from '@aq/shared';
 
 import type { ExchangePosition } from '../binance/broker.js';
-import { positions as positionStore } from '../store/repositories.js';
+import {
+  normalizeMarginMode,
+  orders as orderStore,
+  positions as positionStore,
+} from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
@@ -31,6 +35,13 @@ export async function buildDryRunExchangePositions(input: {
     .filter((p) => input.symbol === undefined || p.symbol === normalizeSymbol(input.symbol));
   if (open.length === 0) return [];
 
+  let marginBySymbol = new Map<string, string>();
+  try {
+    marginBySymbol = orderStore.latestMarginTypeBySymbol(input.traderId);
+  } catch {
+    /* 读不到就回落全仓 */
+  }
+
   const out: ExchangePosition[] = [];
   for (const local of open) {
     let mark = 0;
@@ -46,6 +57,7 @@ export async function buildDryRunExchangePositions(input: {
       local.margin_used > 0
         ? local.margin_used
         : (local.entry_price * local.quantity) / Math.max(1, local.leverage);
+    const resolvedMarginType = normalizeMarginMode(marginBySymbol.get(local.symbol)) ?? 'cross';
 
     out.push({
       symbol: local.symbol,
@@ -59,7 +71,7 @@ export async function buildDryRunExchangePositions(input: {
       unrealizedPnlPercent: margin > 0 ? (pnl / margin) * 100 : 0,
       marginUsed: margin,
       notional: price * local.quantity,
-      marginType: 'cross',
+      marginType: resolvedMarginType,
     });
   }
   return out;

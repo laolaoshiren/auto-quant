@@ -3797,6 +3797,115 @@ test('★★★ 止血 B（90d 3 折 OOS 实证）：硬拦截 archetype=none/co
   assert.equal(noteRes.approved.length, 1, `观察笔记价位直连触发应放行：${noteRes.rejected[0]?.reason ?? ''}`);
 });
 
+test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 fail-closed、异向笔记禁豁免、加仓回落原止损须复查 1.2×ATR', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([
+    ['UNRATEDUSDT', snapshot('UNRATEDUSDT', 100)],
+    ['NOTEUSDT', snapshot('NOTEUSDT', 100)],
+    ['ADDUSDT', snapshot('ADDUSDT', 105)],
+  ]);
+
+  // 1) P0-1: requireRadarEntryForOpen=true 时，radarBySymbol 缺失该标的必须 fail-closed 拦截
+  const unratedRes = engine.review(
+    [
+      openDecision({
+        symbol: 'UNRATEDUSDT',
+        action: 'open_long',
+        leverage: 10,
+        positionSizeUsd: 60,
+        stopLoss: 98,
+        takeProfit: 106,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map(),
+        strongThreshold: 75,
+        requireRadarEntryForOpen: true,
+      },
+    }),
+  );
+  assert.equal(unratedRes.approved.length, 0, '未入池未评分标的不得放行');
+  assert.match(unratedRes.rejected[0]?.reason ?? '', /未评级标的硬拦截/);
+
+  // 2) P1-8: 偏多笔记（bias='long'）不可豁免反向开空（open_short）
+  const wrongSideNoteRes = engine.review(
+    [
+      openDecision({
+        symbol: 'NOTEUSDT',
+        action: 'open_short',
+        leverage: 10,
+        positionSizeUsd: 60,
+        stopLoss: 102,
+        takeProfit: 94,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['NOTEUSDT', { score: 62, tier: 'watch' as const, bias: 'short' as const, archetype: 'none' as const, qualified: false }],
+        ]),
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['NOTEUSDT']),
+        noteTriggeredBiasBySymbol: new Map([['NOTEUSDT', 'long']]),
+      },
+    }),
+  );
+  assert.equal(wrongSideNoteRes.approved.length, 0, '偏多笔记绝不可豁免反向开空');
+
+  // 3) P1-5: add_to_position 传 stopLoss=null 回落使用原仓紧止损（距现价 0.5×ATR < 1.2×ATR）时必须硬拦截
+  const addFallbackTight = engine.review(
+    [
+      addDecision({
+        symbol: 'ADDUSDT',
+        positionSizeUsd: 20,
+        stopLoss: null,
+        takeProfit: 118,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([
+        [
+          'ADDUSDT',
+          position({
+            symbol: 'ADDUSDT',
+            side: 'long',
+            quantity: 0.5,
+            entryPrice: 100,
+            markPrice: 105,
+            leverage: 10,
+            notional: 52.5,
+            marginUsed: 5.25,
+            stopLoss: 104.4, // 距现价 105 仅 0.6 (< 1.2 × ATR=1.0)
+            takeProfit: 118,
+          }),
+        ],
+      ]),
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['ADDUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'ignition' as const, qualified: true }],
+        ]),
+        strongThreshold: 75,
+        atr15mBySymbol: new Map([['ADDUSDT', 1.0]]),
+      },
+    }),
+  );
+  assert.equal(addFallbackTight.approved.length, 0, '回落原紧止损 < 1.2×ATR15m 必须被拦截');
+  assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
+});
+
 
 
 

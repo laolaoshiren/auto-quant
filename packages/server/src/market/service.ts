@@ -197,6 +197,14 @@ export class MarketDataService {
     // A candle closes at most once per timeframe; 15s is safely within that.
     if (cached && now - cached.at < 15_000) return cached.klines;
 
+    // 复用同一标的同一周期已缓存的更长 K 线切片（例如雷达刚拉过 15m:96，buildSnapshot 要 15m:60 时直接零网络切片复用）
+    const prefix = `${symbol}:${timeframe}:`;
+    for (const [k, entry] of this.klineCache) {
+      if (k.startsWith(prefix) && now - entry.at < 15_000 && entry.klines.length >= count) {
+        return entry.klines.slice(-count);
+      }
+    }
+
     const existing = this.klineInFlight.get(key);
     if (existing) return existing;
 

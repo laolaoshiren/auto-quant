@@ -634,6 +634,24 @@ export class DerivativesFlowRestClient {
     }
   }
 
+  peekCachedRestMetrics(
+    symbol: string,
+    nowMs = this.nowFn(),
+  ): {
+    topTraderPositionRatio: TopTraderPositionRatio | null;
+    takerLongShortRatio: TakerLongShortRatio | null;
+    fetchedAtMs: number;
+  } | null {
+    const norm = normalizeSymbol(symbol);
+    const cached = this.cache.get(norm);
+    if (!cached || cached.expiresAtMs <= nowMs) return null;
+    return {
+      topTraderPositionRatio: cached.topTraderPositionRatio,
+      takerLongShortRatio: cached.takerLongShortRatio,
+      fetchedAtMs: cached.fetchedAtMs,
+    };
+  }
+
   clearCache(): void {
     this.cache.clear();
   }
@@ -668,13 +686,17 @@ export class DerivativesFlowService implements DerivativesFlowProvider {
     const norm = normalizeSymbol(symbol);
     const liquidations = this.forceOrderStream.getSnapshot(norm, nowMs);
     if (options.skipRest) {
-      if (!liquidations) return null;
+      // 只读未过期的 5 分钟内存缓存、绝不发 REST 请求，避免初筛阶段浪费权重同时让已缓存的大户比/主动买卖比进入 AI500 评分
+      const cachedRest = this.restClient.peekCachedRestMetrics(norm, nowMs);
+      const topRatio = cachedRest?.topTraderPositionRatio ?? null;
+      const takerRatio = cachedRest?.takerLongShortRatio ?? null;
+      if (!liquidations && !topRatio && !takerRatio) return null;
       return {
         symbol: norm,
         liquidations,
-        topTraderPositionRatio: null,
-        takerLongShortRatio: null,
-        fetchedAtMs: nowMs,
+        topTraderPositionRatio: topRatio,
+        takerLongShortRatio: takerRatio,
+        fetchedAtMs: cachedRest?.fetchedAtMs ?? nowMs,
       };
     }
 

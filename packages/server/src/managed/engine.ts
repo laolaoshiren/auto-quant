@@ -233,7 +233,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
       properties: {
         symbol: { type: 'string', description: '已持仓标的（如 SOLUSDT）。' },
         entry_basis: { type: 'string', description: '开仓核心依据。' },
-        add_trigger: { type: 'string', description: '无风险金字塔加仓触发条件（如“盈利≥1R且突破156.2放量”）。' },
+        add_trigger: { type: 'string', description: '无风险金字塔加仓触发条件（如“盈利≥1.5R且合并止损留足≥1.2×ATR空间并放量突破156.2”）。' },
         reduce_target: { type: 'string', description: '分批减仓/止盈目标（仅写未来计划目标，切勿提前宣称未成交减仓已完成）。' },
         invalidation: { type: 'string', description: '结构失效条件。' },
         time_stop_hours: {

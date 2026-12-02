@@ -226,8 +226,11 @@ const REAL_PATH_MUST_REACH_BOOKING: ReadonlyMap<string, string> = new Map([
   ['reconcileTradeHistory', '停机期间的成交只能靠流水重建 → 真实通路也必须能入账。'],
 ]);
 
-/** 模拟盘专用通路（判"真实通路"时要避开它）。 */
-const DRY_RUN_ONLY: ReadonlySet<string> = new Set(['settleDryRunPositions']);
+/** 模拟盘专用与非“消失平仓”辅助通路（判“实盘消失平仓通路”时避开它们，防止 Mutation E 被非消失路径救活）。 */
+const DRY_RUN_ONLY: ReadonlySet<string> = new Set([
+  'settleDryRunPositions',
+  'promotePendingEntry',
+]);
 
 /** 跑一遍全部判据，返回问题清单（`行号：说明`）。 */
 function ledgerProblems(code: string): string[] {

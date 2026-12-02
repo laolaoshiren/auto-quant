@@ -66,6 +66,22 @@ export interface UpsertNoteInput {
 /* -------------------------------------------------------------------------- */
 
 /**
+ * 判断笔记是否属于「仅在持仓期间有效」的持仓管理/加减仓笔记（不含空仓观察/重新入场计划）。
+ * 仓位全平后自动清理此类幽灵笔记，避免已平仓标的继续因旧加仓价位反复触发零转化唤醒。
+ */
+export function isHoldingManagementNote(
+  note: Pick<ManagedNote, 'note' | 'triggerCondition'>,
+): boolean {
+  const text = `${note.note} ${note.triggerCondition}`;
+  const hasHoldingCue = /(?:持仓中|多单持有|空单持有|已持有|浮盈|浮亏|加仓|减仓|推保本|移动止损|追踪止损|分批止盈)/.test(
+    text,
+  );
+  if (!hasHoldingCue) return false;
+  const hasPostCloseCue = /(?:平仓后|空仓|重新观察|二次入场|止损后|离场后)/.test(text);
+  return !hasPostCloseCue;
+}
+
+/**
  * 校验触发条件是否“可验证”：
  * 必须包含至少一个具体数字（价位 / 百分比 / 量比 / ATR / RSI / 评分等），
  * 或明确的结构锚点词 + 数值，拒绝纯主观空话（如“等合适时机”“谨慎做多”）。
@@ -263,6 +279,28 @@ export const managedNotesStore = {
     const norm = normalizeSymbol(symbol);
     const db = getDb();
     const res = db.run(`DELETE FROM managed_notes WHERE trader_id = ? AND symbol = ?`, traderId, norm);
+    return Number(res.changes) > 0;
+  },
+
+  /** 若该标的现存笔记仅用于旧持仓管理/加减仓，平仓后自动清理以防幽灵唤醒。 */
+  retireHoldingNoteOnClose(traderId: number, symbol: string): boolean {
+    const norm = normalizeSymbol(symbol);
+    const db = getDb();
+    const existing = db.get<NoteRow>(
+      `SELECT * FROM managed_notes WHERE trader_id = ? AND symbol = ?`,
+      traderId,
+      norm,
+    );
+    if (!existing) return false;
+    if (
+      !isHoldingManagementNote({
+        note: existing.note,
+        triggerCondition: existing.trigger_condition,
+      })
+    ) {
+      return false;
+    }
+    const res = db.run(`DELETE FROM managed_notes WHERE id = ?`, existing.id);
     return Number(res.changes) > 0;
   },
 

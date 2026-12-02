@@ -146,6 +146,7 @@ export function OrdersTable({
 }) {
   const all: OrderRecord[] = paging.rows;
   const orders = onlyOpen ? all.filter(isOpenOrder) : all;
+  const showErrorCol = !onlyOpen || orders.some((o) => Boolean(o.error));
   const symbolTones = useSymbolTones(orders.map((o) => o.symbol));
 
   // 当前委托表需要实时刷新「已挂时长」；无活跃挂单时不跑定时器。
@@ -213,24 +214,25 @@ export function OrdersTable({
               )}
               <th className="th">交易对</th>
               <th className="th">用途</th>
-              <th className="th">方向</th>
+              <th className="th" title="开仓/加仓显示做多/做空与当前杠杆；保护单不显示方向与杠杆。">
+                方向 / 杠杆
+              </th>
               <th className="th">类型</th>
               <th className="th text-right">数量</th>
               <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
                 {BALANCE_LABEL.marginUsed}
               </th>
-              <th className="th text-right" title="该标的当前的杠杆倍数（来自当前持仓读数，不是下单当时的快照）">
-                杠杆
-              </th>
               <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
-                保证金模式
+                模式
               </th>
-              <th className="th text-right">价格</th>
-              <th className="th text-right">触发价</th>
-              <th className="th text-right">已成交</th>
-              <th className="th text-right">均价</th>
+              <th className="th text-right" title="委托价（条件单下方附触发价）。">
+                价格 / 触发价
+              </th>
+              <th className="th text-right" title="已成交数量与成交均价。">
+                成交 / 均价
+              </th>
               <th className="th">状态</th>
-              <th className="th">错误</th>
+              {showErrorCol && <th className="th">错误</th>}
             </tr>
           </thead>
           <tbody>
@@ -277,22 +279,36 @@ export function OrdersTable({
                   <td className="td">
                     <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
                   </td>
-                  <td className="td font-semibold">
+                  <td className="td whitespace-nowrap font-semibold">
                     <OrderSideCell order={order} />
+                    {(order.purpose === 'entry' || order.purpose === 'adjustment') && (
+                      <span className="num ml-1 font-normal text-ink-faint">
+                        <LeverageCell order={order} />
+                      </span>
+                    )}
                   </td>
                   <td className="td text-ink-lo">{orderTypeLabel(order.type)}</td>
                   <td className="td num text-right">{fmtQty(order.quantity)}</td>
                   <td className="td num text-right">{fmtUsd(order.marginUsed, 2)}</td>
-                  <td className="td num text-right">
-                    <LeverageCell order={order} />
-                  </td>
                   <td className="td">
                     <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
                   </td>
-                  <td className="td num text-right">{order.price ? fmtPrice(order.price) : '市价'}</td>
-                  <td className="td num text-right text-ink-lo">{order.stopPrice ? fmtPrice(order.stopPrice) : '—'}</td>
-                  <td className="td num text-right">{fmtQty(order.filledQty)}</td>
-                  <td className="td num text-right">{order.avgPrice ? fmtPrice(order.avgPrice) : '—'}</td>
+                  <td className="td num text-right">
+                    <div>{order.price ? fmtPrice(order.price) : '市价'}</div>
+                    {order.stopPrice ? (
+                      <div className="text-xs text-ink-faint" title={`触发价 ${fmtPrice(order.stopPrice)}`}>
+                        触发 {fmtPrice(order.stopPrice)}
+                      </div>
+                    ) : null}
+                  </td>
+                  <td className="td num text-right">
+                    <div>{fmtQty(order.filledQty)}</div>
+                    {order.avgPrice ? (
+                      <div className="text-xs text-ink-faint" title={`成交均价 ${fmtPrice(order.avgPrice)}`}>
+                        @{fmtPrice(order.avgPrice)}
+                      </div>
+                    ) : null}
+                  </td>
                   <td className="td">
                     {(() => {
                       const isCanceled = !fullyFilled && /cancel/i.test(order.status);
@@ -345,9 +361,11 @@ export function OrdersTable({
                       );
                     })()}
                   </td>
-                  <td className="td max-w-[240px] truncate text-down" title={order.error ?? undefined}>
-                    {order.error ? exchangeErrorLabel(order.error) : ''}
-                  </td>
+                  {showErrorCol && (
+                    <td className="td max-w-[240px] truncate text-down" title={order.error ?? undefined}>
+                      {order.error ? exchangeErrorLabel(order.error) : ''}
+                    </td>
+                  )}
                 </tr>
               );
             })}

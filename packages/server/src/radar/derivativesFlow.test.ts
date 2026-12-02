@@ -385,3 +385,50 @@ test('★ Track 2 双轨 cycle 编排：脱离旧 100M 门槛、6 主流常驻�
   assert.equal(result.derivativesFlowBySymbol.size, dossierSyms.length, '每个展开标的都应挂出衍生品流数据');
   assert.equal(result.derivativesFlowBySymbol.get('WAKEUSDT')?.topTraderPositionRatio?.ratio, 1.45);
 });
+
+test('★ P1-6 skipRest=true 命中 5m 内存 REST 缓存且零网络请求，过期后安全返回 null', async () => {
+  let calls = 0;
+  let fakeNow = BASE_MS;
+  const svc = new DerivativesFlowService({
+    fetchImpl: async (url) => {
+      calls += 1;
+      if (url.includes('topLongShortPositionRatio')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ symbol: 'ETHUSDT', longShortRatio: '1.35', longAccount: '0.57', shortAccount: '0.43', timestamp: fakeNow }];
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return [{ buySellRatio: '1.22', buyVol: '100', sellVol: '82', timestamp: fakeNow }];
+        },
+      };
+    },
+    now: () => fakeNow,
+    ttlMs: 5 * 60_000,
+  });
+
+  // 首次全量拉取预热缓存
+  const warm = await svc.getSymbolFlow('ETHUSDT', fakeNow);
+  assert.equal(calls, 2);
+  assert.equal(warm?.topTraderPositionRatio?.ratio, 1.35);
+
+  // 2m 后 skipRest=true 应零 I/O 直接读出缓存
+  fakeNow += 2 * 60_000;
+  const cached = await svc.getSymbolFlow('ETHUSDT', fakeNow, { skipRest: true });
+  assert.equal(calls, 2, 'skipRest=true 绝不可触发网络请求');
+  assert.equal(cached?.topTraderPositionRatio?.ratio, 1.35);
+  assert.equal(cached?.takerLongShortRatio?.buySellRatio, 1.22);
+
+  // 6m 后缓存过期，skipRest=true 仍不发网络请求，安全返回 null
+  fakeNow += 4 * 60_000;
+  const expired = await svc.getSymbolFlow('ETHUSDT', fakeNow, { skipRest: true });
+  assert.equal(calls, 2);
+  assert.equal(expired?.topTraderPositionRatio ?? null, null);
+  assert.equal(expired?.takerLongShortRatio ?? null, null);
+});

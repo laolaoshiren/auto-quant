@@ -698,6 +698,15 @@ export function evaluateNotePriceTriggers(input: EvaluateNotePriceTriggersInput)
     const barHigh = Math.max(rawLow, rawHigh);
 
     const triggers = parseNotePriceTriggers(note.triggerCondition, currentPrice);
+    // 先检查失效/作废价位（仅以现价判定，防单根插针误判失效）：一旦现价已穿破结构失效位，整条观察笔记作废不再触发唤醒
+    const invalidated = triggers.some((trigger) => {
+      if (!trigger.isInvalidation) return false;
+      if (trigger.kind === 'break_above') return currentPrice >= trigger.low;
+      if (trigger.kind === 'break_below') return currentPrice <= trigger.high;
+      return currentPrice >= trigger.low && currentPrice <= trigger.high;
+    });
+    if (invalidated) continue;
+
     let chosen: { trigger: ParsedNotePriceTrigger; hitByCurrentPrice: boolean } | null = null;
 
     for (const trigger of triggers) {

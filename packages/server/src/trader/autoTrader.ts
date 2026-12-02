@@ -55,6 +55,7 @@ import {
   isApprovedAdjust,
   RiskEngine,
   type CircuitBreakerVerdict,
+  type ManagedEntryGuardContext,
 } from '../risk/engine.js';
 import { selectCandidates } from '../strategy/coins.js';
 import { parseDecisionResponse, hasDecisionBlock, sortDecisions } from '../strategy/parser.js';
@@ -227,7 +228,7 @@ import {
 import { managedAttributionStore } from '../radar/attribution.js';
 import { RadarDeltaTracker } from '../radar/deltaTracker.js';
 import { getSharedForceOrderStream } from '../radar/derivativesFlow.js';
-import { formatVolumeProfileLine } from '../radar/volumeProfile.js';
+import { computeVolumeProfile, formatVolumeProfileLine } from '../radar/volumeProfile.js';
 import {
   ANOMALY_SYMBOL_COOLDOWN_MS,
   ANOMALY_WAKE_DELAY_MS,
@@ -237,9 +238,11 @@ import {
   type ManagedAnomalyTrigger,
 } from '../managed/anomalyWake.js';
 import {
+  ALT_SCAN_MIN_OI_USD,
   ALT_SCAN_MIN_QUOTE_VOLUME_24H,
   evaluateManagedLlmGate,
   runManagedRadarCycle,
+  scoreAi500WithVolumeProfile,
   type ManagedCycleResult,
 } from '../managed/cycle.js';
 import {
@@ -2380,6 +2383,7 @@ export class AutoTrader {
           traderId: this.deps.trader.id,
           mode: this.deps.trader.mode,
           settlePendingEntries: () => this.settlePendingEntries(),
+          settleDryRunPositions: this.isDryRun ? () => this.settleDryRunPositions() : undefined,
           applyDrawdownGuard: () => this.applyDrawdownGuard(),
           applyThesisHardGuard: () => this.applyThesisHardGuard(),
           applyBreakevenGuard: () => this.applyBreakevenGuard(),
@@ -3951,7 +3955,14 @@ export class AutoTrader {
       await this.reconcileAgainstExchange(exchangePositions);
 
       /* --- 3. Mechanical protections --------------------------------------- */
-      const nextClosedByGuard = await this.applyDrawdownGuard();
+      let nextClosedByGuard = await this.applyDrawdownGuard();
+      if (this.deps.trader.mode === 'ai_managed') {
+        const thesisClosed = await this.applyThesisHardGuard().catch((error) => {
+          log.warn(`[${this.deps.trader.name}] 持仓论点硬检查失败（不影响本周期交易）：${(error as Error).message}`);
+          return 0;
+        });
+        nextClosedByGuard += thesisClosed;
+      }
       await this.applyBreakevenGuard().catch((error) => {
         // 机械保护失败不该让整个周期失败 —— 既有的止损单仍然有效。
         log.warn(`[${this.deps.trader.name}] 保本止损检查失败（不影响本周期交易）：${(error as Error).message}`);
@@ -4224,6 +4235,7 @@ export class AutoTrader {
     let managedRadar: ManagedCycleResult | null = null;
     let managedForcedSymbols: string[] = [];
     let managedNoteTriggeredSymbols = new Set<string>();
+    const managedNoteBiasBySymbol = new Map<string, ManagedNote['bias']>();
     let managedCalibration:
       | { weights?: Partial<Ai500DimensionScores>; strongThreshold?: number; watchThreshold?: number }
       | undefined;
@@ -4289,7 +4301,7 @@ export class AutoTrader {
       for (const d of managedRadar.dossiers) {
         radarCandBySym.set(d.symbol, d.radar);
       }
-      const noteBiasBySym = new Map<string, ManagedNote['bias']>();
+      const noteBiasBySym = managedNoteBiasBySymbol;
       for (const n of activeNotesForCycle) {
         const norm = normalizeSymbol(n.symbol);
         if (norm && !noteBiasBySym.has(norm)) noteBiasBySym.set(norm, n.bias);
@@ -4442,6 +4454,8 @@ export class AutoTrader {
         });
         const activePool = new Set<string>([
           ...held,
+          ...pendingSymbolsPre,
+          ...managedRadar.dossiers.map((d) => d.symbol),
           ...managedRadar.radarLeaderboard.map((c) => c.symbol),
           ...managedNoteTriggeredSymbols,
         ]);
@@ -4469,19 +4483,28 @@ export class AutoTrader {
         /* 持久化观测辅助失败不阻断交易主循环 */
       }
 
-      // 开关 C：事件驱动 LLM 降本门控 —— 空仓、无挂单、非异动唤醒、无笔记触发、无原型达标且雷达最高分 < 70 时跳过本轮 LLM，
-      // 保留 60 分钟保底心跳，砍掉 ~70% 无效空转 token 开销。
+      // 开关 C：事件驱动 LLM 降本门控 —— 空仓、无挂单、非异动唤醒、无笔记触发、无可执行原型达标且有效可交易雷达最高分 < 70 时跳过本轮 LLM，
+      // 保留 60 分钟保底心跳，砍掉无效空转 token 开销（与止血 B 同步：剔除 wallBlocked / counterMacro / none / compression）。
       const pendingCountNow = positionStore.pending(traderId).length;
-      const topRadarScore = managedRadar.radarLeaderboard.reduce(
-        (max, item) => (Number.isFinite(item.score) && item.score > max ? item.score : max),
-        0,
-      );
+      const topRadarScore = managedRadar.radarLeaderboard.reduce((max, item) => {
+        if (item.wallBlocked === true || item.counterMacro === true) return max;
+        if (item.archetype === 'none' || item.archetype === 'compression') return max;
+        return Number.isFinite(item.score) && item.score > max ? item.score : max;
+      }, 0);
+      const tradableQualifiedCount = managedRadar.radarLeaderboard.filter(
+        (item) =>
+          item.qualified === true &&
+          item.wallBlocked !== true &&
+          item.counterMacro !== true &&
+          item.archetype !== 'none' &&
+          item.archetype !== 'compression',
+      ).length;
       const llmGate = evaluateManagedLlmGate({
         openPositionsCount: livePositions.length + localPositions.length,
         pendingEntriesCount: pendingCountNow,
         isAnomalyWake: managedForcedSymbols.length > 0,
         topRadarScore,
-        qualifiedRadarCount: managedRadar.qualifiedCount,
+        qualifiedRadarCount: tradableQualifiedCount,
         noteTriggeredCount: managedNoteTriggeredSymbols.size,
         lastLlmAtMs: this.lastManagedLlmAtMs,
         nowMs: Date.now(),
@@ -4657,9 +4680,12 @@ export class AutoTrader {
 
     /* --- 7. Ask the model ------------------------------------------------ */
     const promptPositions = this.buildPromptPositions(localPositions, snapshotBySymbol);
-    const oiRanking = config.indicators.enableOiRanking
-      ? await this.deps.marketData.getOiRanking(15).catch(() => [])
-      : [];
+    const isManagedMode = this.deps.trader.mode === 'ai_managed';
+    // 智能托管 2.0 提示词不消费 oiRanking 与传统撤单回溯 5×500 K 线，直接跳过省掉每轮 6 次串行 REST 延迟
+    const oiRanking =
+      !isManagedMode && config.indicators.enableOiRanking
+        ? await this.deps.marketData.getOiRanking(15).catch(() => [])
+        : [];
 
     /*
      * ⚠️ 第 0 层「全景」与第 1 层「聚焦」的取数**已经在前面（6.0）做完了** ——
@@ -4739,44 +4765,35 @@ export class AutoTrader {
      * 也好过让这一轮因为一个附加统计而失败。
      */
     const canceledChecks: Array<{ wouldFill: boolean }> = [];
-    for (const order of orderStore
-      .list(traderId, 300)
-      .filter(
-        (o) =>
-          o.purpose === 'entry' &&
-          String(o.type).toUpperCase() === 'LIMIT' &&
-          String(o.status).toUpperCase() === 'CANCELED' &&
-          typeof o.price === 'number' &&
-          o.price > 0 &&
-          o.updatedAt,
-      )
-      .slice(0, 5)) {
-      try {
-        const since = Date.parse(String(order.updatedAt));
-        /*
-         * 拉最近 500 根 15m（≈ 5 天），再**按时间过滤出撤单之后**的那些 ——
-         * `getKlines` 不接受起始时间，过滤必须自己做。
-         *
-         * ⚠️ **窗口为什么要 5 天而不是 1 天**：第一版只拉 96 根（24 小时），
-         * 实测线上"检查了最近 **1** 张" —— 因为那 63 张撤单大多发生在更早，
-         * 一根都没进窗口。**一个样本的统计等于没有统计**，而它会把
-         * "0%" 当成事实读进去（那比不显示更糟）。
-         *
-         * 500 根是一次请求（币安单次上限 1500 根），权重代价可以忽略。
-         */
-        const candles = await this.deps.marketData.getKlines(
-          String(order.symbol),
-          '15m' as Timeframe,
-          500,
-        );
-        const after = candles.filter((k) => Number(k.closeTime) >= since);
-        if (after.length === 0) continue;
-        const limitPrice = Number(order.price);
-        canceledChecks.push({
-          wouldFill: after.some((k) => limitPrice >= k.low && limitPrice <= k.high),
-        });
-      } catch {
-        /* 读不到就少一个样本 —— 不让一个附加统计影响这一轮。 */
+    if (!isManagedMode) {
+      for (const order of orderStore
+        .list(traderId, 300)
+        .filter(
+          (o) =>
+            o.purpose === 'entry' &&
+            String(o.type).toUpperCase() === 'LIMIT' &&
+            String(o.status).toUpperCase() === 'CANCELED' &&
+            typeof o.price === 'number' &&
+            o.price > 0 &&
+            o.updatedAt,
+        )
+        .slice(0, 5)) {
+        try {
+          const since = Date.parse(String(order.updatedAt));
+          const candles = await this.deps.marketData.getKlines(
+            String(order.symbol),
+            '15m' as Timeframe,
+            500,
+          );
+          const after = candles.filter((k) => Number(k.closeTime) >= since);
+          if (after.length === 0) continue;
+          const limitPrice = Number(order.price);
+          canceledChecks.push({
+            wouldFill: after.some((k) => limitPrice >= k.low && limitPrice <= k.high),
+          });
+        } catch {
+          /* 读不到就少一个样本 —— 不让一个附加统计影响这一轮。 */
+        }
       }
     }
     const entryStats = entryFillStats(entryOrders, canceledChecks);
@@ -5550,7 +5567,10 @@ export class AutoTrader {
               [
                 { role: 'system', content: systemPrompt },
                 ...(stablePrompt.length > 0
-                  ? [{ role: 'user' as const, content: stablePrompt }]
+                  ? [
+                      { role: 'user' as const, content: stablePrompt },
+                      { role: 'assistant' as const, content: '（已读取当前状态与历史。）' },
+                    ]
                   : []),
                 { role: 'user', content: volatilePrompt },
                 { role: 'assistant', content: response.text || '（上一条回复为空。）' },
@@ -5622,6 +5642,65 @@ export class AutoTrader {
             `AI 自选标的 ${sym} 的 24h 成交额 $${(snap.quoteVolume24h / 1e6).toFixed(1)}M 低于门槛 $${(minVol / 1e6).toFixed(0)}M，未加入本轮可执行池。`,
           );
           continue;
+        }
+        // P0-1 防绕过护栏：热加池外标的必须同步核验 OI ≥ $8M（非主流）并计算完整 AI500 评分写入 lastManagedRadarBySymbol，
+        // 严防无原型/贴墙/薄盘标的借 get_klines 逃脱止血 B / Switch B / 呼吸空间硬门禁。
+        const oiUsd =
+          snap.derivatives.openInterestUsd !== null && snap.derivatives.openInterestUsd > 0
+            ? snap.derivatives.openInterestUsd
+            : snap.derivatives.openInterest !== null &&
+                snap.derivatives.openInterest > 0 &&
+                snap.price > 0
+              ? snap.derivatives.openInterest * snap.price
+              : null;
+        const minOi = CORE_MAJOR_SYMBOL_SET.has(sym) ? 0 : ALT_SCAN_MIN_OI_USD;
+        if (minOi > 0 && oiUsd !== null && oiUsd < minOi) {
+          this.emit(
+            'info',
+            `AI 自选标的 ${sym} 的 OI $${(oiUsd / 1e6).toFixed(1)}M 低于门槛 $${(minOi / 1e6).toFixed(0)}M，未加入本轮可执行池。`,
+          );
+          continue;
+        }
+        const [k15Hot, k4hHot] = await Promise.all([
+          this.deps.marketData.getKlines(sym, '15m', 96).catch(() => snap.primary.klines),
+          this.deps.marketData.getKlines(sym, '4h', 60).catch(() => []),
+        ]);
+        if (k15Hot.length >= 20 && snap.price > 0) {
+          const vpHot = computeVolumeProfile(k15Hot, snap.price);
+          const hotScored = scoreAi500WithVolumeProfile(
+            {
+              symbol: sym,
+              price: snap.price,
+              quoteVolume24h: snap.quoteVolume24h,
+              changePercent24h: snap.priceChangePercent24h,
+              fundingRate: snap.derivatives.fundingRate,
+              klines15m: k15Hot,
+              klines4h: k4hHot,
+              openInterestUsd: oiUsd,
+              oiChange1hPct: snap.derivatives.openInterestChangePercent['1h'] ?? null,
+              oiChange4hPct: snap.derivatives.openInterestChangePercent['4h'] ?? null,
+              btcRegime: managedRadar?.btcMacroRegime?.regime ?? null,
+              volumeProfile: vpHot,
+            },
+            managedCalibration ?? {},
+          );
+          this.lastManagedRadarBySymbol.set(sym, {
+            score: hotScored.score,
+            tier: hotScored.tier,
+            bias: hotScored.bias,
+            dimensions: hotScored.dimensions,
+            oiUsd: hotScored.metrics.openInterestUsd,
+            takerBuyRatio1h: hotScored.metrics.takerBuyRatio1h,
+            archetype: hotScored.archetype,
+            archetypeScore: hotScored.archetypeScore,
+            headroomToWallAtr: hotScored.headroomToWallAtr ?? null,
+            wallBlocked: hotScored.wallBlocked ?? false,
+            qualified: hotScored.qualified ?? false,
+            atr15mPct: Number.isFinite(hotScored.metrics.atr15mPct) ? hotScored.metrics.atr15mPct : null,
+          });
+          if (Number.isFinite(hotScored.metrics.atr15mPct) && hotScored.metrics.atr15mPct > 0) {
+            this.lastAtr15mBySymbol.set(sym, hotScored.metrics.atr15mPct);
+          }
         }
         snapshots.push(snap);
         snapshotBySymbol.set(snap.symbol, snap);
@@ -5773,6 +5852,42 @@ export class AutoTrader {
      */
     const pendingRows = positionStore.pending(traderId);
 
+    const managedGuard: ManagedEntryGuardContext | undefined =
+      this.deps.trader.mode === 'ai_managed'
+        ? {
+            radarBySymbol: this.lastManagedRadarBySymbol,
+            atr15mBySymbol: this.lastAtr15mBySymbol,
+            strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
+            noteTriggeredSymbols: managedNoteTriggeredSymbols,
+            noteTriggeredBiasBySymbol: managedNoteBiasBySymbol,
+            requireRadarEntryForOpen: this.lastManagedRadarBySymbol.size > 0,
+            /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截未达标 watch/skip */
+            maxDirectionalRiskPercent:
+              MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
+            ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999
+              ? {
+                  dynamicRiskScale: managedDynamicThrottle.scale,
+                  dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
+                }
+              : {}),
+            /* 开关 D（90d 3 折 WFO + 29.31d 全真实 OI 实证 #1）：硬拦截逆 BTC 4h 趋势新开仓 */
+            ...(managedRadar?.btcMacroRegime
+              ? {
+                  macroTrendDirection: managedRadar.btcMacroRegime.trendDirection,
+                  macroRegimeLabel: managedRadar.btcMacroRegime.summary,
+                  blockCounterMacroRegime: true,
+                }
+              : {}),
+            pendingExposures: pendingRows.map((p) => ({
+              symbol: p.symbol,
+              side: p.side === 'long' ? ('long' as const) : ('short' as const),
+              entryPrice: p.entry_price,
+              stopLoss: p.stop_loss,
+              quantity: p.quantity,
+            })),
+          }
+        : undefined;
+
     const verdict = this.risk.review(gatedDecisions, {
       config,
       account: {
@@ -5814,39 +5929,7 @@ export class AutoTrader {
        */
       roundTripFeeRate: memory.performance.roundTripFeeRate,
       minRiskBudgetRatio: this.deps.trader.mode === 'ai_managed' ? 0.35 : 0.5,
-      managedGuard:
-        this.deps.trader.mode === 'ai_managed'
-          ? {
-              radarBySymbol: this.lastManagedRadarBySymbol,
-              atr15mBySymbol: this.lastAtr15mBySymbol,
-              strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
-              noteTriggeredSymbols: managedNoteTriggeredSymbols,
-              /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截未达标 watch/skip */
-              maxDirectionalRiskPercent:
-                MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
-              ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999
-                ? {
-                    dynamicRiskScale: managedDynamicThrottle.scale,
-                    dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
-                  }
-                : {}),
-              /* 开关 D（90d 3 折 WFO + 29.31d 全真实 OI 实证 #1）：硬拦截逆 BTC 4h 趋势新开仓 */
-              ...(managedRadar?.btcMacroRegime
-                ? {
-                    macroTrendDirection: managedRadar.btcMacroRegime.trendDirection,
-                    macroRegimeLabel: managedRadar.btcMacroRegime.summary,
-                    blockCounterMacroRegime: true,
-                  }
-                : {}),
-              pendingExposures: pendingRows.map((p) => ({
-                symbol: p.symbol,
-                side: p.side === 'long' ? ('long' as const) : ('short' as const),
-                entryPrice: p.entry_price,
-                stopLoss: p.stop_loss,
-                quantity: p.quantity,
-              })),
-            }
-          : undefined,
+      managedGuard,
       /*
        * ⚠️ **交易所实际允许的杠杆上限** —— 与配置里那个取小。
        *
@@ -6311,6 +6394,7 @@ export class AutoTrader {
         availableBalance: account.availableBalance,
         marginUsed: account.marginUsed,
       },
+      managedGuard,
     }).catch((error) => {
       log.warn(`[${this.deps.trader.name}] 执行回执失败（不影响已完成的下单）：${(error as Error).message}`);
       return [] as ExecutionLogEntry[];
@@ -7345,6 +7429,8 @@ export class AutoTrader {
       bookVanishedPosition: async (local) => {
         await this.bookVanishedPosition(local);
       },
+      promotePendingEntry: (row, executedQty, avgPrice) =>
+        this.promotePendingEntry(row, executedQty, avgPrice),
       ensureStopsOnOpenPositions: (positions) => this.ensureStopsOnOpenPositions(positions),
       emit: (level, message) => this.emit(level, message),
     });
@@ -8907,6 +8993,8 @@ export class AutoTrader {
      * 重拉会多一次网络请求，也可能与刚才执行时用的读数不一致。
      */
     account: { equity: number; availableBalance: number; marginUsed: number };
+    /** 智能托管 2.0 风控上下文（确保回执轮 adjust_protection 同步走 1.2×ATR 呼吸空间硬护栏）。 */
+    managedGuard?: ManagedEntryGuardContext;
     /** 周期取消信号：手动停止或硬超时时同步中止执行回执的在途模型请求。 */
     signal?: AbortSignal;
   }): Promise<ExecutionLogEntry[]> {
@@ -8943,6 +9031,18 @@ export class AutoTrader {
       return false;
     });
     if (happened.length === 0) return [];
+
+    /*
+     * P0-2 降本提速（仅智能托管 2.0 生效，保持固定策略既有追问契约不变）：
+     * 执行回执轮白名单仅允许 `adjust_protection` / `cancel_pending`。
+     * 当智能托管当前既无任何持仓也无任何挂单时（例如空仓新开仓被止血 B 或 Switch B 风控拒单），
+     * 模型在这一轮物理上什么都做不了，直接跳过避免白耗 30–120s 延迟与全价输入 Token。
+     */
+    if (this.deps.trader.mode === 'ai_managed') {
+      const openNow = positionStore.open(traderId);
+      const pendingNow = positionStore.pending(traderId);
+      if (openNow.length === 0 && pendingNow.length === 0) return [];
+    }
 
     const summary = happened
       .map((entry) => {
@@ -9198,6 +9298,7 @@ export class AutoTrader {
             entriesLastHour: 0,
             /* 回执不涉及"入场"这一类判据，费率给 null 走引擎的兜底。 */
             roundTripFeeRate: null,
+            managedGuard: input.managedGuard,
           })
         : { approved: [], rejected: [] };
 
@@ -10125,11 +10226,15 @@ export class AutoTrader {
       };
     }
 
-    const addQty = this.deps.registry.notionalToQuantity(
-      decision.symbol,
-      decision.positionSizeUsd,
-      price,
-    );
+    // P1-2：优先采用 RiskEngine 按交易所 stepSize 精确核准的 decision.quantity，避免市价微抖重算造成超额加仓或跳单
+    const addQty =
+      typeof decision.quantity === 'number' && Number.isFinite(decision.quantity) && decision.quantity > 0
+        ? decision.quantity
+        : this.deps.registry.notionalToQuantity(
+            decision.symbol,
+            decision.positionSizeUsd,
+            price,
+          );
     if (!(addQty > 0)) {
       return {
         action: decision.action,
@@ -10403,11 +10508,18 @@ export class AutoTrader {
     const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
     const refPrice = mark > 0 ? mark : local.entry_price;
 
-    const reduceQty = this.deps.registry.notionalToQuantity(
-      decision.symbol,
-      decision.positionSizeUsd,
-      refPrice > 0 ? refPrice : local.entry_price,
-    );
+    // P1-2：优先采用 RiskEngine.reviewReduce 按 stepSize 与余仓 minQty 精确核准的 decision.quantity，防粉尘残仓或静默跳单
+    const reduceQty =
+      typeof decision.quantity === 'number' &&
+      Number.isFinite(decision.quantity) &&
+      decision.quantity > 0 &&
+      decision.quantity < local.quantity
+        ? decision.quantity
+        : this.deps.registry.notionalToQuantity(
+            decision.symbol,
+            decision.positionSizeUsd,
+            refPrice > 0 ? refPrice : local.entry_price,
+          );
     if (!(reduceQty > 0) || reduceQty >= local.quantity) {
       const detail =
         `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行，当前持仓数量 100% 未变（仍持有 ${local.quantity}）` +
@@ -11432,6 +11544,25 @@ export class AutoTrader {
           }
           const estimate = this.dryRunRoundTripFee(mark, local.quantity);
           flatten = { avgPrice: mark, fee: estimate.exitFee, entryFee: estimate.entryFee };
+          // AQ-2008：模拟盘手工平仓同步写 exit 订单行，确保 orders 表与 trades.fee 总账一致
+          const paperManualId = `paper-manual-exit-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+          this.recordOrder({
+            traderId,
+            exchangeOrderId: paperManualId,
+            clientOrderId: paperManualId,
+            symbol,
+            side: exitSide,
+            type: 'MARKET',
+            purpose: 'exit',
+            quantity: local.quantity,
+            price: mark,
+            triggerPrice: null,
+            status: 'FILLED',
+            avgPrice: mark,
+            filledQty: local.quantity,
+            fee: estimate.exitFee,
+            raw: { dryRun: true, manualClose: true, avgPrice: mark },
+          });
         } else {
           flatten = await this.emergencyFlatten(symbol, local.quantity, exitSide, traderId, 'manual');
           if (!flatten) {

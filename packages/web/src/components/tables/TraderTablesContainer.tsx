@@ -538,8 +538,8 @@ export function TraderTables({
           dockCollapsed
             ? 'max-h-0 overflow-hidden'
             : hasManualHeight
-              ? 'flex min-h-0 flex-col overflow-hidden'
-              : undefined
+              ? 'flex min-h-0 min-w-0 flex-col overflow-hidden'
+              : 'min-w-0'
         }
         aria-hidden={dockCollapsed || undefined}
       >

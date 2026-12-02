@@ -191,6 +191,10 @@ export interface ManagedEntryGuardContext {
   strongThreshold: number;
   /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 55 允许软分层放行）。 */
   noteTriggeredSymbols?: ReadonlySet<string>;
+  /** 可选观察笔记方向映射（symbol → long/short/neutral），防多头观察笔记豁免反向开空。 */
+  noteTriggeredBiasBySymbol?: ReadonlyMap<string, 'long' | 'short' | 'neutral'>;
+  /** 可选：为 true 时若标的不在 `radarBySymbol` 中直接 fail-closed 硬拦截新开仓（防 get_klines 池外热加绕过 AI500 护栏）。 */
+  requireRadarEntryForOpen?: boolean;
   /**
    * 是否允许智能托管 2.0 挂被动 `LIMIT` 限价单新开仓（默认 `false`，全面禁用限价接飞刀）。
    * 实盘 70 回合验证 LIMIT PF=0.50（净亏 -$14.30）且 30d 三折 OOS 市价大幅跑赢被动限价；
@@ -680,6 +684,35 @@ export class RiskEngine {
           `加仓不放松止损：新止损 ${addStop} 比现有止损 ${oldStop} 更宽，已保留现有止损。`,
         );
         addStop = oldStop;
+      }
+    }
+    /*
+     * 止血 A 兜底闭环：若模型未给 stopLoss 而由 reviewOpen 兜底生成了更紧的 fallback 止损，
+     * 或棘轮取整后与前检值不同，在最终 addStop 上再核验一次 ≥ 1.2×ATR15m 呼吸空间，杜绝绕过。
+     */
+    if (
+      env.managedGuard !== undefined &&
+      addStop !== null &&
+      addStop > 0 &&
+      addStop !== effectiveAddStopForRisk &&
+      addEntryPrice > 0
+    ) {
+      const atr15mPct =
+        env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
+        env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
+        null;
+      if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
+        const finalDistPct = (Math.abs(addEntryPrice - addStop) / addEntryPrice) * 100;
+        const finalDistAtr = finalDistPct / atr15mPct;
+        if (finalDistAtr + 1e-9 < 1.2) {
+          return {
+            ok: false,
+            reason:
+              `滚仓防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 最终生效止损 ${addStop} ` +
+              `距现价 ${addEntryPrice} 仅 ${finalDistAtr.toFixed(2)}×ATR15m（${finalDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
+              `禁止贴脸滚仓。`,
+          };
+        }
       }
     }
     let addTarget = verdict.decision.takeProfit;
@@ -1647,6 +1680,24 @@ export class RiskEngine {
     }
 
     const radarEntry = !options.isAdd ? managedGuard?.radarBySymbol.get(symbol) : undefined;
+    const enforceWatchGuard =
+      !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
+    const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
+
+    if (
+      enforceWatchGuard &&
+      watchTierMode === 'block' &&
+      managedGuard?.requireRadarEntryForOpen === true &&
+      radarEntry === undefined
+    ) {
+      return {
+        ok: false,
+        reason:
+          `未评级标的硬拦截（AI500 准入底线）：${symbol} 缺少本轮 AI500 雷达评分与原型数据，` +
+          `禁止未经过雷达/流动性/贴墙评估的标的直接开仓（请待其进入完整 AI500 评分池后再决策）。`,
+      };
+    }
+
     if (radarEntry?.wallBlocked === true) {
       const roomText =
         radarEntry.headroomToWallAtr !== undefined &&
@@ -1662,9 +1713,6 @@ export class RiskEngine {
       };
     }
 
-    const enforceWatchGuard =
-      !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
-    const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
     const strongThr = managedGuard?.strongThreshold ?? 75;
     const orderSide: 'long' | 'short' = isLong ? 'long' : 'short';
     const isOppositeRadarBias =
@@ -1677,10 +1725,16 @@ export class RiskEngine {
       radarEntry?.archetype === 'squeeze';
     const isNonTradableArchetype =
       radarEntry?.archetype === 'none' || radarEntry?.archetype === 'compression';
+    const triggeredNoteBias = managedGuard?.noteTriggeredBiasBySymbol?.get(symbol);
+    const isOppositeNoteBias =
+      triggeredNoteBias !== undefined &&
+      triggeredNoteBias !== 'neutral' &&
+      triggeredNoteBias !== orderSide;
     const isNoteTriggeredQualified =
       radarEntry !== undefined &&
       managedGuard?.noteTriggeredSymbols?.has(symbol) === true &&
-      radarEntry.score >= 55;
+      radarEntry.score >= 55 &&
+      !isOppositeNoteBias;
     const hasTradableArchetypeQualified =
       radarEntry !== undefined &&
       radarEntry.qualified === true &&

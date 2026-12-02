@@ -20,6 +20,7 @@ import { closeDb, getDb, initDb } from '../db/index.js';
 import { aiModels, traders } from '../store/repositories.js';
 import {
   getNotePriceTriggers,
+  isHoldingManagementNote,
   managedNotesStore,
   NOTE_TRIGGER_MAX_LENGTH,
   notePriorityScore,
@@ -643,5 +644,54 @@ test('★ 实盘热修回归：隔离平仓/持仓管理笔记、回踩次根站
     matches.map((m) => m.note.symbol),
     ['ARIAUSDT'],
     '仅真正当根穿破 0.2299 的 ARIAUSDT 应命中，陈旧 ENA / 未进区 DOGE / 平仓笔记 ADA 全部拦截',
+  );
+});
+
+test('★ P1-8 与持仓笔记清理：已触达失效条件的笔记绝不触发唤醒，平仓自动清理仅限持仓期加减仓笔记', () => {
+  const nowMs = Date.parse('2026-12-01T14:30:00.000Z');
+
+  // 1) 空头笔记同时有回踩区 0.2936-0.2950 与失效句「若放量收回 0.2963 上方则删除」：
+  //    现价已涨至 0.2970（触达失效），即使本根影线扫过 0.2945 也绝不得唤醒！
+  const invalidatedMatches = evaluateNotePriceTriggers({
+    notes: [
+      makeNote({
+        id: 301,
+        symbol: 'INVUSDT',
+        bias: 'short',
+        triggerCondition: 'A) 反抽 0.2936-0.2950 挂 limit 空；若放量收回 0.2963 上方则删除',
+        confidence: 85,
+      }),
+    ],
+    priceBySymbol: new Map([
+      ['INVUSDT', { price: 0.297, barLow: 0.294, barHigh: 0.298 }],
+    ]),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs,
+  });
+  assert.equal(invalidatedMatches.length, 0, '已触发失效价 0.2963 的空头笔记绝不可再唤醒');
+
+  // 2) isHoldingManagementNote 精确区分持仓管理笔记与空仓观察笔记
+  assert.equal(
+    isHoldingManagementNote({
+      note: '多单持有中，若突破前高加仓 50%',
+      triggerCondition: '15m 突破 1.2500 加仓',
+    }),
+    true,
+  );
+  assert.equal(
+    isHoldingManagementNote({
+      note: '平仓后若回踩 1.1800 企稳重新观察',
+      triggerCondition: '回踩 1.1800 企稳低吸',
+    }),
+    false,
+  );
+  assert.equal(
+    isHoldingManagementNote({
+      note: '4h 多头结构，等待回踩价值区上沿',
+      triggerCondition: '回踩 0.0512-0.0522 企稳低吸',
+    }),
+    false,
   );
 });

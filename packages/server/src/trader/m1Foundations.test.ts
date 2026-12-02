@@ -322,9 +322,77 @@ test('★ M1.2 智能托管通过 get_klines 查验过的池外高流动性标�
     const registry = makeRegistry();
     const baseSnapshots = [makeSnapshot('BTCUSDT', 68_000, 5_000_000_000)];
     const extraSnapshots: Record<string, MarketSnapshot> = {
-      SOLUSDT: makeSnapshot('SOLUSDT', 150, 250_000_000), // 高于 100M 门槛 → 应热加入
-      ILLIQUSDT: makeSnapshot('ILLIQUSDT', 1, 5_000_000), // 低于 100M 门槛 → 拒绝热加入
+      SOLUSDT: {
+        ...makeSnapshot('SOLUSDT', 150, 250_000_000),
+        priceChangePercent24h: 8.0,
+        derivatives: {
+          ...makeSnapshot('SOLUSDT', 150, 250_000_000).derivatives,
+          openInterestChangePercent: { '1h': 3.2, '4h': 6.0 },
+        },
+      }, // 高于门槛且具备有效原型结构 → 应热加入并开仓
+      ILLIQUSDT: makeSnapshot('ILLIQUSDT', 1, 5_000_000), // 低于门槛 → 拒绝热加入
     };
+
+    const makeIgnition15m = (): Kline[] => {
+      const out: Kline[] = [];
+      const now = Date.now();
+      let p = 135;
+      for (let i = 0; i < 96; i += 1) {
+        const isLast = i === 95;
+        const inBox = i >= 80 && i < 95;
+        const open = p;
+        const close = isLast
+          ? 150
+          : inBox
+            ? 148.2 + ((i % 2 === 0 ? 1 : -1) * 0.15)
+            : open * 1.0012;
+        const quoteVol = isLast ? 11_000_000 : inBox ? 3_200_000 : 4_000_000;
+        const vol = quoteVol / close;
+        out.push({
+          openTime: now - (96 - i) * 15 * 60_000,
+          closeTime: now - (95 - i) * 15 * 60_000 - 1,
+          open,
+          high: isLast ? close * 1.001 : Math.max(open, close) * 1.0025,
+          low: isLast ? open * 0.999 : Math.min(open, close) * 0.9975,
+          close,
+          volume: vol,
+          quoteVolume: quoteVol,
+          trades: 80,
+          takerBuyBase: vol * (isLast ? 0.68 : 0.58),
+          takerBuyQuote: quoteVol * (isLast ? 0.68 : 0.58),
+        });
+        p = close;
+      }
+      return out;
+    };
+    const makeBull4h = (): Kline[] => {
+      const out: Kline[] = [];
+      const now = Date.now();
+      let p = 118;
+      for (let i = 0; i < 45; i += 1) {
+        const open = p;
+        const close = i === 44 ? 150 : open * 1.0055;
+        const quoteVol = 35_000_000;
+        const vol = quoteVol / close;
+        out.push({
+          openTime: now - (45 - i) * 4 * 3600_000,
+          closeTime: now - (44 - i) * 4 * 3600_000 - 1,
+          open,
+          high: Math.max(open, close) * 1.003,
+          low: Math.min(open, close) * 0.997,
+          close,
+          volume: vol,
+          quoteVolume: quoteVol,
+          trades: 80,
+          takerBuyBase: vol * 0.62,
+          takerBuyQuote: quoteVol * 0.62,
+        });
+        p = close;
+      }
+      return out;
+    };
+    const solKlines15m = makeIgnition15m();
+    const solKlines4h = makeBull4h();
 
     const marketData = {
       async buildSnapshots() {
@@ -342,7 +410,10 @@ test('★ M1.2 智能托管通过 get_klines 查验过的池外高流动性标�
       async topRankings() {
         return undefined;
       },
-      async getKlines(symbol: string) {
+      async getKlines(symbol: string, timeframe?: string) {
+        if (symbol === 'SOLUSDT') {
+          return timeframe === '4h' ? solKlines4h : solKlines15m;
+        }
         const snap = extraSnapshots[symbol] ?? baseSnapshots[0]!;
         return snap.primary.klines;
       },
@@ -420,15 +491,15 @@ test('★ M1.2 智能托管通过 get_klines 查验过的池外高流动性标�
     });
     await at1.runOnce();
 
+    const rec1 = decisionStore.list(managedTrader.id, 1)[0]!;
     assert.ok(
       placed1.some((p) => p.symbol === 'SOLUSDT' && p.type === 'MARKET'),
-      'SOLUSDT 通过 get_klines 且满足流动性门槛，应热加入并成功开仓',
+      `SOLUSDT 通过 get_klines 且满足流动性门槛，应热加入并成功开仓；执行日志=${JSON.stringify(rec1.executionLog)}`,
     );
     assert.ok(
       !placed1.some((p) => p.symbol === 'ILLIQUSDT'),
       'ILLIQUSDT 低于流动性门槛，绝不可热加入开仓',
     );
-    const rec1 = decisionStore.list(managedTrader.id, 1)[0]!;
     assert.ok(rec1.candidateSymbols.includes('SOLUSDT'), '审计记录候选池应包含热加入的 SOLUSDT');
     assert.ok(!rec1.candidateSymbols.includes('ILLIQUSDT'));
 

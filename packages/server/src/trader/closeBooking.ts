@@ -466,12 +466,30 @@ export async function bookClosedPositionForTrader(
           roundTrades.length > 0
             ? roundTrades.reduce((sum, t) => sum + t.netPnl, 0)
             : (existing?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee }));
+        let roundRealizedR: number | null = null;
+        if (roundTrades.length > 1) {
+          const activeThesis = managedThesisStore.getActive(traderId, local.symbol);
+          const totalRoundQty = roundTrades.reduce((sum, t) => sum + t.quantity, 0);
+          if (activeThesis && totalRoundQty > 0) {
+            const initialRiskPerUnit = Math.abs(
+              activeThesis.entryPrice - activeThesis.initialStopLoss,
+            );
+            const totalInitialRiskUsd = initialRiskPerUnit * totalRoundQty;
+            if (totalInitialRiskUsd > 0) {
+              roundRealizedR = roundNetPnl / totalInitialRiskUsd;
+            }
+          }
+        }
         managedThesisStore.markClosedWithOutcome(traderId, local.symbol, {
           tradeId: alreadyBooked,
           netPnl: roundNetPnl,
           exitPrice: existing?.exitPrice ?? exitPrice,
           closeReason: existing?.closeReason ?? reason,
+          realizedR: roundRealizedR,
         });
+        if (!managedNotesStore.retireHoldingNoteOnClose(traderId, local.symbol) && roundNetPnl < 0) {
+          managedNotesStore.recordCounterexample(traderId, local.symbol);
+        }
         managedAttributionStore.recompute(traderId);
       } catch {
         /* 归因更新失败不阻断平仓主流程 */
@@ -569,8 +587,8 @@ export async function bookClosedPositionForTrader(
         closeReason: record?.closeReason ?? reason,
         realizedR: roundRealizedR,
       });
-      /* BUG-9A 修复：亏损平仓自动给同标的活跃观察笔记记 1 次反例，打通反例衰减闭环。 */
-      if (roundNetPnl < 0) {
+      /* BUG-9A 修复：平仓自动清理仅限持仓期的旧加减仓笔记；其余观察笔记若亏损平仓则记 1 次反例，打通衰减闭环。 */
+      if (!managedNotesStore.retireHoldingNoteOnClose(traderId, local.symbol) && roundNetPnl < 0) {
         managedNotesStore.recordCounterexample(traderId, local.symbol);
       }
       managedAttributionStore.recompute(traderId);

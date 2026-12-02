@@ -1550,8 +1550,11 @@ export function TraderPage() {
             {liveUnavailable ? '—' : fmtInt(openPositionCount)}
           </span>
           {!liveUnavailable && openOrderTotal > 0 && (
-            <span className="whitespace-nowrap text-[11px] font-medium text-accent">
-              +{fmtInt(openOrderTotal)} 挂单
+            <span
+              className="cursor-help whitespace-nowrap text-[11px] font-medium text-accent"
+              data-aq-tip={`交易所当前有 ${openOrderTotal} 笔活跃限价挂单（不含止盈/止损条件单）；下方「当前委托」包含全部限价单与止盈/止损保护单（共 ${openOrders.length} 笔）。`}
+            >
+              +{fmtInt(openOrderTotal)} 限价单
             </span>
           )}
         </div>

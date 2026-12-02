@@ -211,3 +211,33 @@ test('★★★ P1 #15：K 线缺乏主动买量（如 Gate 全为 0）时 quant
   assert.ok(Math.abs(binanceSnap.quant.takerBuyRatio1h - 0.6) < 1e-6);
   assert.ok(binanceSnap.quant.netflow1h > 0);
 });
+
+test('★ P0-4 getKlines 复切未过期大缓存：先拉 80 根再拉 40 根命中内存切片、零重复请求', async () => {
+  let klineCalls = 0;
+  const market: MarketPort = {
+    ticker24h: async () => [],
+    premiumIndex: async () => [],
+    klines: async (_s, _tf, limit) => {
+      klineCalls += 1;
+      return makeKlines(limit ?? 30, 0.55);
+    },
+    fetchClosedKlines: async (_s, _tf, limit) => {
+      klineCalls += 1;
+      return makeKlines(limit ?? 30, 0.55);
+    },
+    openInterest: async () => null,
+    openInterestHist: async () => [],
+    takerBuySellVolume: async () => [],
+    longShortRatio: async () => [],
+  };
+
+  const service = new MarketDataService(market, makeRegistry(['BTCUSDT']));
+  const bars80 = await service.getKlines('BTCUSDT', '15m', 80);
+  assert.equal(bars80.length, 80);
+  assert.equal(klineCalls, 1);
+
+  const bars40 = await service.getKlines('BTCUSDT', '15m', 40);
+  assert.equal(bars40.length, 40);
+  assert.equal(klineCalls, 1, '15s 内请求更小 limit 必须切片复用大缓存');
+  assert.equal(bars40[0]!.openTime, bars80[40]!.openTime, '切片必须取尾部最新 40 根');
+});
