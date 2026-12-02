@@ -892,6 +892,11 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
   // 稳健/平衡档与固定策略均保持原有值不受影响。
   const alignedMarginBasedLimit = resolvedProfile === 'aggressive' ? true : rc.marginBasedLimit;
 
+  // 智能托管 2.0 常规周期为 15 分钟，历史 schema 默认 10 分钟再入场冷却形同虚设；
+  // 存量停留在 10 分钟时自动对齐 4 切分 OOS 验证的 60 分钟基线（显式设 0 关闭者保持不变）。
+  const alignedReentryCooldownMinutes =
+    config.throttle.reentryCooldownMinutes === 10 ? 60 : config.throttle.reentryCooldownMinutes;
+
   return {
     ...config,
     riskControl: {
@@ -912,6 +917,10 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
         limits.altcoinMaxPositionValueRatio,
       ),
       maxMarginUsage: Math.min(rc.maxMarginUsage, limits.maxMarginUsage),
+    },
+    throttle: {
+      ...config.throttle,
+      reentryCooldownMinutes: alignedReentryCooldownMinutes,
     },
     circuitBreaker: {
       ...cb,
@@ -956,6 +965,9 @@ export function unboundedAiManagedConfig(
     },
     drawdownGuard: {
       enabled: false,
+    },
+    throttle: {
+      reentryCooldownMinutes: 60,
     },
     circuitBreaker: {
       maxDailyLossPercent: spec.maxDailyLossPercent,

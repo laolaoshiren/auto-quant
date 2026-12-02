@@ -13,7 +13,6 @@ import {
   type PnlCosts,
 } from '../PnlBreakdown';
 import {
-  BALANCE_LABEL,
   fmtDateTime,
   fmtDuration,
   fmtPercent,
@@ -154,9 +153,8 @@ export function TradesTable({
               </th>
               <th className="th">交易对</th>
               <th className="th">方向 / 杠杆</th>
-              <th className="th text-right">数量</th>
               <th className="th text-right" title={MARGIN_USED_TITLE}>
-                {BALANCE_LABEL.marginUsed}
+                数量 / 保证金
               </th>
               <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
                 模式
@@ -196,8 +194,10 @@ export function TradesTable({
                     <SideBadge side={trade.side} />
                     <span className="num ml-1 text-ink-faint">{trade.leverage}x</span>
                   </td>
-                  <td className="td num text-right">{fmtQty(trade.quantity)}</td>
-                  <td className="td num text-right">{fmtUsd(marginUsed, 2)}</td>
+                  <td className="td num text-right whitespace-nowrap" title={MARGIN_USED_TITLE}>
+                    <div>{fmtQty(trade.quantity)}</div>
+                    <div className="text-xs text-ink-mid">{fmtUsd(marginUsed, 2)}</div>
+                  </td>
                   <td className="td">
                     <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
                   </td>

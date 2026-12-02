@@ -2058,8 +2058,8 @@ export function runManagedReplay(
           maxTotalDrawdownPercent: cbMaxTotalDdPct,
           tiers: profile.dynamicRiskTiers,
         });
-        effectiveRiskPct = profile.riskPerTradePercent * throttle.scale;
-        effectiveMaxDirPct = profile.maxDirectionalRiskPercent * throttle.scale;
+        effectiveRiskPct *= throttle.scale;
+        effectiveMaxDirPct *= throttle.scale;
       }
 
       // 叠加 BTC 4h 宏观 Regime 逆势半风险缩放

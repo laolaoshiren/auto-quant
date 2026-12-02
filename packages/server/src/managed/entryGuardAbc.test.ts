@@ -662,8 +662,8 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
   const radarBySymbol = new Map([
     ['SOLUSDT', { score: 84, tier: 'strong' as const, archetype: 'ignition' as const, archetypeScore: 86, headroomToWallAtr: 0.4, wallBlocked: true, qualified: false }],
     ['NEARUSDT', { score: 70, tier: 'watch' as const, archetype: 'pullback' as const, archetypeScore: 81, headroomToWallAtr: 2.4, wallBlocked: false, qualified: true }],
-    ['SSVUSDT', { score: 58, tier: 'skip' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.1, wallBlocked: false, qualified: false }],
-    ['ZECUSDT', { score: 52, tier: 'skip' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.5, wallBlocked: false, qualified: false }],
+    ['SSVUSDT', { score: 66, tier: 'watch' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.1, wallBlocked: false, qualified: false }],
+    ['ZECUSDT', { score: 58, tier: 'skip' as const, archetype: 'none' as const, archetypeScore: 0, headroomToWallAtr: 2.5, wallBlocked: false, qualified: false }],
     ['BTCUSDT', { score: 71, tier: 'watch' as const }], // 旧夹具形态：无 qualified / wallBlocked
   ]);
 
@@ -714,7 +714,7 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
     `qualified 原型达标应放行：${qualifiedPullback.rejected[0]?.reason ?? ''}`,
   );
 
-  // 3) 笔记触发标的：score >= 55（SSV 58 分）放行；score < 55（ZEC 52 分僵尸死盘）仍拦截
+  // 3) 笔记触发标的：score >= 65（SSV 66 分观察档）放行；score < 65（ZEC 58 分偏弱/僵尸盘）仍拦截
   const noteAllowed = engine.review(
     [
       makeDecision({
@@ -738,7 +738,7 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
   assert.equal(
     noteAllowed.approved.length,
     1,
-    `笔记触发且 score>=55 应放行：${noteAllowed.rejected[0]?.reason ?? ''}`,
+    `笔记触发且 score>=65 应放行：${noteAllowed.rejected[0]?.reason ?? ''}`,
   );
 
   const noteZombieBlocked = engine.review(
@@ -761,7 +761,7 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
       },
     }),
   );
-  assert.equal(noteZombieBlocked.approved.length, 0, '笔记触发但 score<55 僵尸盘仍须拦截');
+  assert.equal(noteZombieBlocked.approved.length, 0, '笔记触发但 score<65 偏弱/僵尸盘仍须拦截');
 
   // 4) 普通未达标 watch 夹具（无 qualified、无笔记触发）仍维持原有拦截行为（向后兼容）
   const plainWatchBlocked = engine.review(

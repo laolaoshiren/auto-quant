@@ -5028,6 +5028,12 @@ export class AutoTrader {
         ).length;
         if (count > 0) partialCloseCountBySymbol.set(sym, count);
       }
+      const cooldownSymbols = new Set<string>();
+      for (const d of managedRadar.dossiers) {
+        if (!d.isHeld && this.isInCooldown(d.symbol)) {
+          cooldownSymbols.add(d.symbol);
+        }
+      }
       const managedBundle = buildManagedPrompts({
         traderName: promptContext.traderName,
         cycleNumber: promptContext.cycleNumber,
@@ -5053,6 +5059,7 @@ export class AutoTrader {
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
         forcedSymbols: managedForcedSymbols,
         noteTriggeredSymbols: managedNoteTriggeredSymbols,
+        cooldownSymbols,
       });
       systemPrompt = managedBundle.systemPrompt;
       stablePrompt = managedBundle.stablePrompt;
@@ -5821,7 +5828,10 @@ export class AutoTrader {
      * 同一轮里"按需取数"那条通知走的就是这条路。
      */
     if (parsed.nextCheckInMinutes !== undefined) {
-      const currentMode = traderStore.get(traderId)?.mode ?? this.deps.trader.mode;
+      const latestTraderRow = traderStore.get(traderId);
+      const currentMode = latestTraderRow?.mode ?? this.deps.trader.mode;
+      const configuredInterval =
+        latestTraderRow?.cycleIntervalMinutes ?? this.deps.trader.cycleIntervalMinutes;
       const clamped = clampNextCheckMinutes(
         parsed.nextCheckInMinutes,
         nextCheckBoundsForMode(currentMode),
@@ -5830,7 +5840,7 @@ export class AutoTrader {
         'info',
         `它自己定了下一轮的观察时间：${parsed.nextCheckInMinutes} 分钟后` +
           (clamped !== parsed.nextCheckInMinutes ? `（已钳到 ${clamped} 分钟）` : '') +
-          ' —— 没有等配置的周期。',
+          (clamped === configuredInterval ? '（与常规周期一致）。' : ' —— 没有等配置的周期。'),
       );
     }
 

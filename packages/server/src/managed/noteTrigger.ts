@@ -37,12 +37,12 @@ const NOTE_TRIGGER_MAX_ZONE_SPAN_RATIO = 1.35;
 /** 退休反例阈值（与 `notes.ts` 的 `NOTE_MAX_COUNTEREXAMPLES` 保持一致）。 */
 const NOTE_RETIRED_COUNTEREXAMPLES = 3;
 
-/** 观察笔记价位直连触发允许生效的最低 AI500 总分门禁（与 RiskEngine `score >= 55` 1:1 对齐）。 */
-export const NOTE_TRIGGER_MIN_AI500_SCORE = 55;
+/** 观察笔记价位直连触发允许生效的最低 AI500 总分门禁（对齐 watchThreshold=65 与 RiskEngine `score >= 65`，拦截 <65 弱势/僵尸盘）。 */
+export const NOTE_TRIGGER_MIN_AI500_SCORE = 65;
 
 /**
  * 统一校验触达观察笔记价位的候选标的是否满足与 `RiskEngine` 同口径的实时准入条件：
- *   - AI500 总分 ≥ 55（拒绝 27–52 分僵尸盘）
+ *   - AI500 总分 ≥ 65（达到观察档门槛，拒绝 <65 偏弱/僵尸盘）
  *   - 非顺向贴墙（`wallBlocked !== true`）
  *   - 非逆 BTC 4h 宏观格局（`counterMacro !== true`）
  *   - 若笔记带明确方向（long/short），须与标的实时趋势方向不相反

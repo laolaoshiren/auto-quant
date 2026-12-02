@@ -3572,8 +3572,8 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   const radar = new Map([
     ['WALLUSDT', { score: 85, tier: 'strong' as const, headroomToWallAtr: 0.45, wallBlocked: true, qualified: false }],
     ['PBUSDT', { score: 69, tier: 'watch' as const, archetype: 'pullback' as const, archetypeScore: 79, headroomToWallAtr: 2.2, wallBlocked: false, qualified: true }],
-    ['NOTEUSDT', { score: 56, tier: 'skip' as const, wallBlocked: false, qualified: false }],
-    ['ZOMBIEUSDT', { score: 54, tier: 'skip' as const, wallBlocked: false, qualified: false }],
+    ['NOTEUSDT', { score: 66, tier: 'watch' as const, wallBlocked: false, qualified: false }],
+    ['ZOMBIEUSDT', { score: 62, tier: 'skip' as const, wallBlocked: false, qualified: false }],
   ]);
 
   // 1) wallBlocked === true 即使 strong(85) 且显式 enforceWatchTierGuard=false 也必须硬拦截
@@ -3599,7 +3599,7 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   assert.equal(wallRes.approved.length, 0);
   assert.match(wallRes.rejected[0]?.reason ?? '', /顺向贴墙无空间/);
 
-  // 2) qualified=true (69 分回踩原型) 与 noteTriggeredSymbols + score>=55 均在默认 block 模式下放行；score<55 僵尸盘拦截
+  // 2) qualified=true (69 分回踩原型) 与 noteTriggeredSymbols + score>=65 均在默认 block 模式下放行；score<65 偏弱/僵尸盘拦截
   const softRes = engine.review(
     [
       openDecision({
@@ -3642,7 +3642,7 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   assert.deepEqual(
     softRes.approved.map((d) => d.symbol),
     ['PBUSDT', 'NOTEUSDT'],
-    `qualified 与 noteTriggered(>=55) 均应放行，拒绝: ${JSON.stringify(softRes.rejected)}`,
+    `qualified 与 noteTriggered(>=65) 均应放行，拒绝: ${JSON.stringify(softRes.rejected)}`,
   );
   assert.equal(softRes.rejected.length, 1);
   assert.equal(softRes.rejected[0]!.decision.symbol, 'ZOMBIEUSDT');
@@ -3915,6 +3915,126 @@ test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 
   );
   assert.equal(addFallbackTight.approved.length, 0, '回落原紧止损 < 1.2×ATR15m 必须被拦截');
   assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
+});
+
+test('★★★ 实盘止漏回归：1.0×ATR15m 初始止损噪声底线（不误杀低波主流）+ 笔记直连触发门槛升至 watch=65', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([
+    ['HYPEUSDT', snapshot('HYPEUSDT', 67.05)],
+    ['BTCUSDT', snapshot('BTCUSDT', 90_000)],
+  ]);
+
+  // 1) 山寨 ATR15m=1.0%，模型给 0.748% (<1.0×ATR) 贴脸止损 → 硬拦截防 12m 秒扫与 3 倍手续费磨损
+  const tightAlt = engine.review(
+    [
+      openDecision({
+        symbol: 'HYPEUSDT',
+        action: 'open_short',
+        leverage: 10,
+        positionSizeUsd: 120,
+        stopLoss: 67.55, // 0.746% < 1.0×ATR(1.0%)
+        takeProfit: 65.1,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['HYPEUSDT', { score: 80, tier: 'strong' as const, bias: 'short' as const, archetype: 'pullback' as const, qualified: true, atr15mPct: 1.0 }],
+        ]),
+        strongThreshold: 75,
+      },
+    }),
+  );
+  assert.equal(tightAlt.approved.length, 0, '初始止损 < 1.0×ATR15m 必须拦截');
+  assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截/);
+
+  // 2) 低波主流 BTC ATR15m=0.4%，止损 0.55% (=1.38×ATR ≥ 1.0×ATR) → 正常放行，绝不以固定百分比误杀低波币
+  const calmBtc = engine.review(
+    [
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        leverage: 15,
+        positionSizeUsd: 300,
+        stopLoss: 89_505, // 0.55% >= 1.0×0.4%
+        takeProfit: 92_000,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 50,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['BTCUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'pullback' as const, qualified: true, atr15mPct: 0.4 }],
+        ]),
+        strongThreshold: 75,
+      },
+    }),
+  );
+  assert.equal(calmBtc.approved.length, 1, `低波主流 ≥ 1.0×ATR 应正常放行：${calmBtc.rejected[0]?.reason ?? ''}`);
+
+  // 3) 笔记直连触发：56 分偏弱档（< 65）必须拦截，66 分观察档（≥ 65）且止损 ≥ 1.0×ATR 放行
+  const weakNote = engine.review(
+    [
+      openDecision({
+        symbol: 'HYPEUSDT',
+        action: 'open_short',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 68.1, // 1.57% >= 1.0×ATR
+        takeProfit: 63.0,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['HYPEUSDT', { score: 56, tier: 'skip' as const, bias: 'short' as const, archetype: 'none' as const, qualified: false, atr15mPct: 1.0 }],
+        ]),
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['HYPEUSDT']),
+        noteTriggeredBiasBySymbol: new Map([['HYPEUSDT', 'short']]),
+      },
+    }),
+  );
+  assert.equal(weakNote.approved.length, 0, '笔记触发但评分 56 (<65 观察档门槛) 必须拦截');
+
+  const watchNote = engine.review(
+    [
+      openDecision({
+        symbol: 'HYPEUSDT',
+        action: 'open_short',
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 68.1,
+        takeProfit: 63.0,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['HYPEUSDT', { score: 66, tier: 'watch' as const, bias: 'short' as const, archetype: 'none' as const, qualified: false, atr15mPct: 1.0 }],
+        ]),
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['HYPEUSDT']),
+        noteTriggeredBiasBySymbol: new Map([['HYPEUSDT', 'short']]),
+      },
+    }),
+  );
+  assert.equal(watchNote.approved.length, 1, `笔记触发且 66 分达观察档应放行：${watchNote.rejected[0]?.reason ?? ''}`);
 });
 
 

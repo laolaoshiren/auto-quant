@@ -472,6 +472,17 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(agg.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.balanced.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.conservative.maxPositions, 2);
+  assert.equal(unboundedAiManagedConfig('aggressive').throttle.reentryCooldownMinutes, 60);
+  const legacyCooldown = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('aggressive'),
+    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 10 },
+  });
+  assert.equal(clampAiManagedHardLimits(legacyCooldown).throttle.reentryCooldownMinutes, 60, '旧存量默认 10m 冷却须自动升级至 60m');
+  const explicitZeroCooldown = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('aggressive'),
+    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 0 },
+  });
+  assert.equal(clampAiManagedHardLimits(explicitZeroCooldown).throttle.reentryCooldownMinutes, 0, '显式设为 0 关闭冷却应保持不动');
   assert.equal(clampedAgg.riskControl.btcEthMaxLeverage, AI_MANAGED_HARD_LIMITS.btcEthMaxLeverage);
   assert.equal(clampedAgg.riskControl.altcoinMaxLeverage, AI_MANAGED_HARD_LIMITS.altcoinMaxLeverage);
   assert.equal(clampedAgg.riskControl.maxMarginUsage, AI_MANAGED_HARD_LIMITS.maxMarginUsage);

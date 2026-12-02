@@ -189,7 +189,7 @@ export interface ManagedEntryGuardContext {
   atr15mBySymbol?: ReadonlyMap<string, number>;
   /** 强关注准入红线（默认 75，与当前校准阈值同步）。在 `enforceWatchTierGuard` 启用时生效。 */
   strongThreshold: number;
-  /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 55 允许软分层放行）。 */
+  /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 65 允许软分层放行）。 */
   noteTriggeredSymbols?: ReadonlySet<string>;
   /** 可选观察笔记方向映射（symbol → long/short/neutral），防多头观察笔记豁免反向开空。 */
   noteTriggeredBiasBySymbol?: ReadonlyMap<string, 'long' | 'short' | 'neutral'>;
@@ -1732,7 +1732,7 @@ export class RiskEngine {
     const isNoteTriggeredQualified =
       radarEntry !== undefined &&
       managedGuard?.noteTriggeredSymbols?.has(symbol) === true &&
-      radarEntry.score >= 55 &&
+      radarEntry.score >= 65 &&
       !isOppositeNoteBias;
     const hasTradableArchetypeQualified =
       radarEntry !== undefined &&
@@ -1783,7 +1783,7 @@ export class RiskEngine {
           ok: false,
           reason:
             `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score}${radarEntry.score < strongThr ? ` < ${strongThr}` : `（门槛 ${strongThr}）`}` +
-            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向强关注(≥${strongThr} 且非波动压缩)、同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的。`,
+            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向强关注(≥${strongThr} 且非波动压缩)、同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 65 的标的。`,
         };
       }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;
@@ -2110,6 +2110,29 @@ export class RiskEngine {
       adjustments.push(
         `止损距离 ${stopDistancePercent.toFixed(3)}% ≥ 往返成本 ${(roundTripFeeRate * 100).toFixed(4)}% 的 ${feeMultiple} 倍。`,
       );
+    }
+
+    /*
+     * 初始止损 ATR 噪声底线（仅 ai_managed 新开仓，按标的实时 ATR15m 自适应，不误伤低波主流币）：
+     * 实盘 80 笔归因显示初始止损 <1.0% 的贴脸窄止损（如 HYPE 0.75% / ADA 0.32%）PF 仅 0.30、
+     * 单独吃掉 35% 全账户手续费且 12 分钟内即被正常波动扫出；同时 4 切分 OOS 验证低波币 2×ATR (<1.2%)
+     * PF 高达 1.44，故以波动率自适应的 1.0×ATR15m 为硬下限（绝不用固定百分比误杀低波 BTC/ETH）。
+     */
+    if (managedGuard !== undefined && !options.isAdd) {
+      const entryAtr15mPct =
+        radarEntry?.atr15mPct ?? managedGuard.atr15mBySymbol?.get(symbol) ?? null;
+      if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
+        const stopDistAtr = stopDistancePercent / entryAtr15mPct;
+        if (stopDistAtr + 1e-9 < 1.0) {
+          return {
+            ok: false,
+            reason:
+              `初始止损过窄拦截（1.0×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
+              `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< 1.0×ATR15m=${entryAtr15mPct.toFixed(2)}%）。` +
+              `窄于 1×ATR 的贴脸止损会显著放大手续费磨损并在正常 15m 波动中被秒扫，请把止损放在真实结构失效位之外（建议 1.5–2.0×ATR15m）或直接观望。`,
+          };
+        }
+      }
     }
 
     /* --- 6c. 逐仓保守强平距硬校验（liqDistPct ≥ 2.5 × SL） --------------- */

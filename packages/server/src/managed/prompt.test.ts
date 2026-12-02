@@ -1323,3 +1323,24 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
   assert.equal(typeof savedWall.crossSectionPercentile, 'number');
   assert.equal(typeof savedWall.qualified, 'boolean');
 });
+
+test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [再入冷却中] 防模型徒劳提交', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const d1 = makeDossier('WLFIUSDT', 0.015, false);
+  const bundle = buildManagedPrompts({
+    traderName: 'cooldown-check',
+    cycleNumber: 301,
+    now: new Date('2026-12-02T05:00:00Z'),
+    config: cfg,
+    account: { equity: 50, availableBalance: 50, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [d1],
+    radarLeaderboard: [d1.radar],
+    btcBenchmarkLine: 'BTCUSDT 60000',
+    cooldownSymbols: new Set(['WLFIUSDT']),
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+  assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
+});
