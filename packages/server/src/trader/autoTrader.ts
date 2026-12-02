@@ -1351,6 +1351,7 @@ export class AutoTrader {
       headroomToWallAtr?: number | null;
       wallBlocked?: boolean;
       qualified?: boolean;
+      atr15mPct?: number | null;
     }
   >();
   /** 智能托管 2.0：按标的缓存最新 15m ATR%（供 30s 守卫计算 max(2.0×ATR15m, 2.5%) 自适应追踪距）。 */
@@ -4364,6 +4365,7 @@ export class AutoTrader {
             headroomToWallAtr?: number | null;
             wallBlocked?: boolean;
             qualified?: boolean;
+            atr15mPct?: number | null;
           }
         >();
         const hasAnyKlineData = managedRadar.dossiers.some(
@@ -4383,6 +4385,7 @@ export class AutoTrader {
               headroomToWallAtr: d.radar.headroomToWallAtr ?? null,
               wallBlocked: d.radar.wallBlocked ?? false,
               qualified: d.radar.qualified ?? false,
+              atr15mPct: Number.isFinite(d.radar.metrics.atr15mPct) ? d.radar.metrics.atr15mPct : null,
             });
             if (Number.isFinite(d.radar.metrics.atr15mPct) && d.radar.metrics.atr15mPct > 0) {
               this.lastAtr15mBySymbol.set(d.symbol, d.radar.metrics.atr15mPct);
@@ -4401,6 +4404,7 @@ export class AutoTrader {
               headroomToWallAtr: c.headroomToWallAtr ?? null,
               wallBlocked: c.wallBlocked ?? false,
               qualified: c.qualified ?? false,
+              atr15mPct: Number.isFinite(c.metrics.atr15mPct) ? c.metrics.atr15mPct : null,
             });
             if (Number.isFinite(c.metrics.atr15mPct) && c.metrics.atr15mPct > 0) {
               this.lastAtr15mBySymbol.set(c.symbol, c.metrics.atr15mPct);
@@ -5814,6 +5818,7 @@ export class AutoTrader {
         this.deps.trader.mode === 'ai_managed'
           ? {
               radarBySymbol: this.lastManagedRadarBySymbol,
+              atr15mBySymbol: this.lastAtr15mBySymbol,
               strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
               noteTriggeredSymbols: managedNoteTriggeredSymbols,
               /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截未达标 watch/skip */

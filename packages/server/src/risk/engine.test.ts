@@ -2650,7 +2650,7 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
       account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, allowPassiveLimitEntry: true },
     }),
   );
   assert.equal(farAlt.approved.length, 0);
@@ -2675,7 +2675,7 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
       account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, allowPassiveLimitEntry: true },
     }),
   );
   assert.equal(nearAlt.approved.length, 1, `近价山寨限价应放行，实际拒绝：${nearAlt.rejected[0]?.reason ?? ''}`);
@@ -2699,7 +2699,7 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
       account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, allowPassiveLimitEntry: true },
     }),
   );
   assert.equal(farMajor.approved.length, 0);
@@ -2724,7 +2724,7 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
       account: { equity: 50, availableBalance: 50, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, allowPassiveLimitEntry: true },
     }),
   );
   assert.equal(nearMajor.approved.length, 1, `近价主流限价应放行，实际拒绝：${nearMajor.rejected[0]?.reason ?? ''}`);
@@ -3212,7 +3212,31 @@ test('★★★ Switch B：默认开启观察档硬拦截（watch<75 市价与�
   );
   assert.equal(watchPassiveLimit.approved.length, 0, '默认 block 模式下 watch(<75) 限价单也必须硬拦截');
 
-  // 2) strong(≥75) 近价被动 LIMIT（-1.0% ≤ 1.8% 山寨上限）必须正常放行！
+  // 2) strong(≥75) 显式 allowPassiveLimitEntry=true 时近价被动 LIMIT 放行；默认 ai_managed 2.0 全面硬拦限价接刀
+  const strongDefaultLimitBlocked = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 99.0,
+        leverage: 10,
+        positionSizeUsd: 100,
+        stopLoss: 97.0,
+        takeProfit: 106.0,
+      }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(strongDefaultLimitBlocked.approved.length, 0, '止血 A 默认 ai_managed 2.0 必须硬拦 strong 档被动 LIMIT');
+  assert.match(strongDefaultLimitBlocked.rejected[0]?.reason ?? '', /智能托管 2\.0 禁限价接刀/);
+
   const strongNearLimit = engine.review(
     [
       openDecision({
@@ -3231,10 +3255,10 @@ test('★★★ Switch B：默认开启观察档硬拦截（watch<75 市价与�
       account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, allowPassiveLimitEntry: true },
     }),
   );
-  assert.equal(strongNearLimit.approved.length, 1, `strong(≥75) 近价 LIMIT 必须放行：${strongNearLimit.rejected[0]?.reason ?? ''}`);
+  assert.equal(strongNearLimit.approved.length, 1, `显式 allowPassiveLimitEntry=true 时 strong(≥75) 近价 LIMIT 应放行：${strongNearLimit.rejected[0]?.reason ?? ''}`);
 
   // 3) 显式 watchTierMode='half_risk'：保留观察档被动 Maker 限价半仓风险 + 杠杆封顶，同时仍拦截市价
   const halfRiskLimit = engine.review(
@@ -3622,6 +3646,102 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   );
   assert.equal(softRes.rejected.length, 1);
   assert.equal(softRes.rejected[0]!.decision.symbol, 'ZOMBIEUSDT');
+});
+
+test('★★★ 止血 A 呼吸空间护栏（HYPE #116 / MANTRA #112 实盘回归）：滚仓与保本上移止损必须距现价 ≥ 1.2×ATR15m', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([['HYPEUSDT', snapshot('HYPEUSDT', 70.54)]]);
+  const positions = new Map([
+    [
+      'HYPEUSDT',
+      {
+        id: 116,
+        traderId: 21,
+        symbol: 'HYPEUSDT',
+        side: 'long' as const,
+        quantity: 1.0,
+        entryPrice: 69.74,
+        markPrice: 70.54,
+        leverage: 15,
+        liquidationPrice: 65.0,
+        unrealizedPnl: 0.8,
+        unrealizedPnlPercent: 17.2,
+        peakPnlPercent: 17.2,
+        marginUsed: 4.65,
+        notional: 70.54,
+        stopLoss: 68.9,
+        takeProfit: 71.8,
+        openedAt: new Date().toISOString(),
+        openReasoning: 'breakout',
+      },
+    ],
+  ]);
+  // atr15mPct = 1.0% → 1.2×ATR15m = 1.2% = 0.8465（70.54 下方至少要留到 69.69 以下）
+  const managedGuard = {
+    radarBySymbol: new Map([['HYPEUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }]]),
+    strongThreshold: 75,
+  };
+  const env = environment({
+    config: cfg,
+    account: { equity: 50, availableBalance: 45, marginUsed: 5, positionCount: 1 },
+    positions,
+    snapshots: snaps,
+    minNotionalOf: () => 5,
+    managedGuard,
+  });
+
+  // 1) 精确复现 HYPE #116：在 70.54 加仓并把合并止损塞到 70.08（距现价仅 0.65% = 0.65×ATR < 1.2×ATR）→ 硬拦截
+  const tightAdd = engine.review(
+    [
+      addDecision({
+        symbol: 'HYPEUSDT',
+        entryType: 'market',
+        positionSizeUsd: 25,
+        stopLoss: 70.08,
+        takeProfit: 72.5,
+      }),
+    ],
+    env,
+  );
+  assert.equal(tightAdd.approved.length, 0, '合并止损距现价 < 1.2×ATR15m 的追高加仓必须硬拦截');
+  assert.match(tightAdd.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
+
+  // 2) adjust_protection 将止损移到保本/盈利侧 70.08（距现价 0.65×ATR < 1.2×ATR）→ 硬拦截
+  const tightAdjust = engine.review(
+    [
+      {
+        ...openDecision({ symbol: 'HYPEUSDT' }),
+        action: 'adjust_protection' as const,
+        stopLoss: 70.08,
+        takeProfit: 72.5,
+      },
+    ],
+    env,
+  );
+  assert.equal(tightAdjust.approved.length, 0, '保本/盈利侧贴脸移止损 < 1.2×ATR15m 必须硬拦截');
+  assert.match(tightAdjust.rejected[0]?.reason ?? '', /防贴脸扫损拦截/);
+
+  // 3) 留足 ≥ 1.2×ATR15m 呼吸空间（现价涨到 71.20，移保本止损到 69.90 → 距 1.83% = 1.83×ATR ≥ 1.2×ATR）→ 正常放行
+  const wideEnv = environment({
+    config: cfg,
+    account: { equity: 50, availableBalance: 45, marginUsed: 5, positionCount: 1 },
+    positions: new Map([['HYPEUSDT', { ...positions.get('HYPEUSDT')!, markPrice: 71.2 }]]),
+    snapshots: new Map([['HYPEUSDT', snapshot('HYPEUSDT', 71.2)]]),
+    minNotionalOf: () => 5,
+    managedGuard,
+  });
+  const wideAdjust = engine.review(
+    [
+      {
+        ...openDecision({ symbol: 'HYPEUSDT' }),
+        action: 'adjust_protection' as const,
+        stopLoss: 69.9,
+        takeProfit: 73.5,
+      },
+    ],
+    wideEnv,
+  );
+  assert.equal(wideAdjust.approved.length, 1, `留足 ≥ 1.2×ATR15m 的保本上移应放行：${wideAdjust.rejected[0]?.reason ?? ''}`);
 });
 
 

@@ -311,12 +311,12 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
                 type: 'string',
                 enum: ['market', 'limit'],
                 description:
-                  '入场类型：顺势放量突破刚确认且未极端过伸(<2.2×ATR)时优先用 market 直接切入（全仓或先 50% 仓位市价上底仓，避免挂限价全程踏空）；仅在贴阻力墙需小幅回踩时才用 limit；急拉过伸山寨(≥2.2×ATR)严禁盲挂接飞刀，严禁撤单后在原远价位原地重挂。',
+                  '入场类型：智能托管 2.0 全面禁止挂被动 limit 单接飞刀（风控已硬拦截），所有新开仓一律用 market 按 100% 单笔风险预算直接切入（严禁自行砍半成 50% 底仓）；若需等回调/反抽请直接 wait 并用 update_notes 记触发价位，待后台触达确认后再用 market 切入。',
               },
               limit_price: {
                 type: 'number',
                 description:
-                  '限价入场价（entry_type=limit 时必填）。严守距现价硬上限：主流币 ≤1.2%、山寨币 ≤1.8%（建议 0.3%–1.2% 真实可成交区），超限会被风控直接拦截；想等 3%+ 大回调请直接 wait 记笔记勿挂死单。',
+                  '限价入场价（仅兼容保留字段；智能托管 2.0 新开仓全面禁用 limit 挂单，请勿填写）。',
               },
               wait_minutes: {
                 type: 'number',

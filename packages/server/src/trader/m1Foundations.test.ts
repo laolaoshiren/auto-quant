@@ -511,7 +511,7 @@ test('★ M1.3 限价单挂出前若实时标记价已穿止损则直接拦下 +
       cycleIntervalMinutes: 15,
       initialEquity: 1000,
       paperStartingBalance: 1000,
-      mode: 'ai_managed',
+      mode: 'strategy',
       dryRun: true,
     });
     const cfg: StrategyConfig = {

@@ -1301,11 +1301,9 @@ test('★★★ Switch B：ai_managed GTX 限价回退/拒追 + 被动 Maker LIM
   const broker = new ExecBrokerMock();
   broker.markPrice = 68_000;
 
-  // 1) ai_managed 被动限价：第1次 -5022 → 自动往被动侧退 1 tick 重试，第2次仍 -5022 → 跳过且绝不发 MARKET 追单
-  broker.onPlaceOrder = async (req) => {
-    assert.equal(req.type, 'LIMIT', 'Switch B 限价拒绝后绝不允许静默变市价单');
-    assert.equal(req.timeInForce, 'GTX', 'ai_managed 被动限价单必须使用 Post-Only GTX');
-    throw new Error('Binance API -5022: Order could not be placed as a Post Only order');
+  // 1) 止血 A：ai_managed 2.0 全面禁止被动限价接飞刀（风控前置硬拦，绝不发单也不会静默变市价）
+  broker.onPlaceOrder = async () => {
+    throw new Error('不应发出限价或市价订单');
   };
   const limitRejectTrader = buildTrader(
     broker,
@@ -1321,9 +1319,13 @@ test('★★★ Switch B：ai_managed GTX 限价回退/拒追 + 被动 Maker LIM
     'ai_managed',
   );
   await limitRejectTrader.runOnce();
-  assert.equal(broker.placed.length, 2, '遇 -5022 必须向被动侧微退 1 tick 重试一次');
-  assert.equal(broker.placed[1]!.price, 67_899.9, '多单微退 1 tick 应为 67899.9');
-  assert.equal(broker.placed.some((p) => p.type === 'MARKET'), false, '绝不可变成市价单');
+  assert.equal(broker.placed.length, 0, '止血 A：ai_managed 被动限价新开仓必须在风控层硬拦截，不发单');
+  assert.ok(
+    (decisionStore.list(traderId, 5)[0]?.executionLog ?? []).some(
+      (e) => e.status === 'rejected' && e.detail.includes('禁限价接刀'),
+    ),
+    '禁限价接刀拦截必须写入执行审计日志',
+  );
 
   // 2) 市价入场滑点漂移门禁：主流 >0.8% 直接拦截并记录 REJECTED
   broker.placed = [];

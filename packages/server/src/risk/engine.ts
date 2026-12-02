@@ -178,15 +178,25 @@ export interface ManagedRadarGuardEntry {
   headroomToWallAtr?: number | null;
   wallBlocked?: boolean;
   qualified?: boolean;
+  /** 可选 15m ATR%（如 1.8 = 1.8%），供加仓与调保护的 1.2×ATR 呼吸空间护栏使用。 */
+  atr15mPct?: number | null;
 }
 
 export interface ManagedEntryGuardContext {
   /** 本轮 AI500 雷达各标的评分、原型与空间状态（symbol → ManagedRadarGuardEntry）。不在 map 内不误拦。 */
   radarBySymbol: ReadonlyMap<string, ManagedRadarGuardEntry>;
+  /** 可选按标的缓存的 15m ATR%（覆盖已掉出雷达榜的持仓标的），用于 1.2×ATR 防贴脸扫损护栏。 */
+  atr15mBySymbol?: ReadonlyMap<string, number>;
   /** 强关注准入红线（默认 75，与当前校准阈值同步）。在 `enforceWatchTierGuard` 启用时生效。 */
   strongThreshold: number;
   /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 55 允许软分层放行）。 */
   noteTriggeredSymbols?: ReadonlySet<string>;
+  /**
+   * 是否允许智能托管 2.0 挂被动 `LIMIT` 限价单新开仓（默认 `false`，全面禁用限价接飞刀）。
+   * 实盘 70 回合验证 LIMIT PF=0.50（净亏 -$14.30）且 30d 三折 OOS 市价大幅跑赢被动限价；
+   * 仅当显式传入 `true`（或 `watchTierMode === 'half_risk'` 兼容模式）时放行近价被动限价。
+   */
+  allowPassiveLimitEntry?: boolean;
   /**
    * 是否对 `< strongThreshold` 观察/弱势档启用强制硬护栏。
    * 默认 `true`（Switch B）：精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 近价 LIMIT。
@@ -587,6 +597,32 @@ export class RiskEngine {
         ? effectiveAddStopForRisk >= prospectiveMergedEntry - 1e-9
         : effectiveAddStopForRisk <= prospectiveMergedEntry + 1e-9);
     const isZeroRiskAdd = mergedAtBreakeven;
+
+    /*
+     * 止血 A（防贴脸扫损呼吸空间护栏）：
+     * 实盘取证（HYPEUSDT #116 / MANTRAUSDT #112）：在 +0.9R 1m 尖顶追买滚仓并将合并止损贴到现价下方
+     * 0.04–0.5×ATR 噪音区，导致 30 分钟内正常回踩一口扫光整单仅赚 +$0.03（倒交手续费）。
+     * 智能托管模式下强制校验加仓后合并止损距现价 ≥ 1.2×ATR15m，从物理层杜绝高位追买锁死在噪音区。
+     */
+    if (env.managedGuard !== undefined && effectiveAddStopForRisk !== null && addEntryPrice > 0) {
+      const atr15mPct =
+        env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
+        env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
+        null;
+      if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
+        const addStopDistPct = (Math.abs(addEntryPrice - effectiveAddStopForRisk) / addEntryPrice) * 100;
+        const addStopDistAtr = addStopDistPct / atr15mPct;
+        if (addStopDistAtr + 1e-9 < 1.2) {
+          return {
+            ok: false,
+            reason:
+              `滚仓防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 加仓后合并止损 ${effectiveAddStopForRisk} ` +
+              `距现价 ${addEntryPrice} 仅 ${addStopDistAtr.toFixed(2)}×ATR15m（${addStopDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
+              `高位追买加仓会把整单锁进正常波动扫损区。请待浮盈 ≥ +1.5R 且合并止损留足 ≥ 1.2×ATR15m 空间后再滚仓。`,
+          };
+        }
+      }
+    }
 
     const verdict = this.reviewOpen(
       {
@@ -1038,6 +1074,36 @@ export class RiskEngine {
           `止损与止盈均无实质变更（当前止损 ${position.stopLoss ?? '无'} / 止盈 ${position.takeProfit ?? '无'}，` +
           '请求差异均在 tick 容差内），拒绝无意义撤挂保护单。',
       };
+    }
+
+    /*
+     * 止血 A（防贴脸扫损呼吸空间护栏）：
+     * 智能托管模式下，模型通过 adjust_protection 将止损移至保本/盈利侧时，
+     * 必须距当前现价保留 ≥ 1.2×ATR15m 呼吸空间，杜绝将 +1R~+1.5R 赢家止损塞进 0.04–0.5×ATR 噪音区秒扫成微利。
+     */
+    if (env.managedGuard !== undefined && stopChanged && effectiveStop !== null && price > 0) {
+      const movingIntoBreakevenOrProfit = isLong
+        ? effectiveStop >= position.entryPrice * 0.999
+        : effectiveStop <= position.entryPrice * 1.001;
+      if (movingIntoBreakevenOrProfit) {
+        const atr15mPct =
+          env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
+          env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
+          null;
+        if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
+          const stopDistPct = (Math.abs(price - effectiveStop) / price) * 100;
+          const stopDistAtr = stopDistPct / atr15mPct;
+          if (stopDistAtr + 1e-9 < 1.2) {
+            return {
+              ok: false,
+              reason:
+                `防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 拟移止损 ${effectiveStop} ` +
+                `距现价 ${price} 仅 ${stopDistAtr.toFixed(2)}×ATR15m（${stopDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
+                `极易被 15m 正常噪音秒扫成微利保本。请留足 ≥ 1.2×ATR15m 呼吸空间后再上移止损。`,
+            };
+          }
+        }
+      }
     }
 
     return {
@@ -1655,14 +1721,14 @@ export class RiskEngine {
       }
     }
 
-    /* --- 0c. 智能托管限价反逆向选择 + 远价限价上限 --- */
+    /* --- 0c. 智能托管限价反逆向选择（止血 A：全面禁被动 LIMIT 接飞刀 + 兼容远价上限） --- */
     /*
-     * 实盘 + 30d 三折 OOS 交叉验证：
-     *   1) 动量起爆(ignition) / 挤压回收(squeeze) 信号挂被动回踩限价存在严重逆向选择：
-     *      真趋势几乎不回头导致踏空，假突破必回头导致 100% 成交接飞刀（实盘 LIMIT PF=0.39 vs MARKET PF=1.16，
-     *      30d OOS 市价切入跑赢被动限价 +4.05pp ~ +15.57pp）。仅当命中观察笔记价位直连触发时允许限价切入；
-     *   2) 其余场景（pullback / 笔记触发 / 常规强关注）允许近价 GTX Maker 限价，但严格限制偏离上限
-     *      （核心主流币 ≤ 1.2% / 山寨币 ≤ 1.8%），防远价幻想挂单白占名额与同向风险额度。
+     * 实盘 70 回合 + 30d 三折 OOS 交叉实证：
+     *   - 实盘 LIMIT 43 笔 PF=0.50（净亏 -$14.30）vs MARKET 19 笔毛利为正；
+     *   - 30d OOS 市价切入全程跑赢被动限价 +4.05pp ~ +15.57pp；
+     *   - 默认 ai_managed 2.0（watchTierMode === 'block' 且未显式开启 allowPassiveLimitEntry）
+     *     全面禁止新开仓挂被动 LIMIT 单，改用「观察笔记后台 3 分钟价位唤醒 + 确认后 market 按完整预算切入」。
+     *   - 固定策略模式（managedGuard === undefined）与 Maker LIMIT reduceOnly 止盈单不受任何影响。
      */
     if (
       managedGuard !== undefined &&
@@ -1670,6 +1736,19 @@ export class RiskEngine {
       (decision.limitPrice ?? 0) > 0 &&
       price > 0
     ) {
+      const effectiveWatchMode = managedGuard.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
+      const allowPassiveLimit =
+        effectiveWatchMode !== 'block' || managedGuard.allowPassiveLimitEntry === true;
+      if (!allowPassiveLimit) {
+        return {
+          ok: false,
+          reason:
+            `智能托管 2.0 禁限价接刀（防逆向选择硬护栏）：${symbol} 禁止挂限价单（${entryPrice} vs 现价 ${price}）新开仓` +
+            `（实盘 LIMIT PF=0.50 存在严重逆向选择：真主浪不回头全踏空、假突破砸穿必接满扫损）。` +
+            `若当前结构与价位已到位，请直接用 market 按 100% 单笔预算切入；若认为当前价位偏高需等回调/反抽，` +
+            `请直接 wait 并用 update_notes 写明触发价位，待后台 3 分钟触达确认后再用 market 切入。`,
+        };
+      }
       const isPassiveLimit = isLong ? entryPrice < price : entryPrice > price;
       if (isPassiveLimit) {
         const isMomentumArchetype =
@@ -1683,7 +1762,7 @@ export class RiskEngine {
             reason:
               `动量原型禁被动限价拦截（防逆向选择硬护栏）：${symbol} 当前命中 ${archetypeCn} 动量信号，` +
               `挂被动回踩限价单（${entryPrice} vs 现价 ${price}）存在严重逆向选择（真主浪不回头全踏空、假突破回头全成交接飞刀）。` +
-              `若顺势突破已确认且未极端过伸，请直接用 market（全仓或 50% 底仓）切入；若认为当前位置偏高需等结构回踩，请直接 wait 记观察笔记等 3 分钟价位触发后再出手。`,
+              `若顺势突破已确认且未极端过伸，请直接用 market 按完整预算切入；若认为当前位置偏高需等结构回踩，请直接 wait 记观察笔记等 3 分钟价位触发后再出手。`,
           };
         }
         const limitOffsetPct = (Math.abs(price - entryPrice) / price) * 100;
@@ -1695,7 +1774,7 @@ export class RiskEngine {
               `远价限价拦截（防踏空硬护栏）：${symbol} 挂单价 ${entryPrice} 偏离当前市价 ${price} 达 ${limitOffsetPct.toFixed(2)}%` +
               `（超过${isMajorSymbol(symbol) ? '主流' : '山寨'}上限 ${maxLimitOffsetPct.toFixed(1)}%）。` +
               `实盘偏离 >2% 的远价挂单极难成交却白占仓位名额与同向风险额度：` +
-              `若顺势突破已确认，请直接用 market（全仓或 50% 底仓）切入；若等小幅回踩，请将挂单价收近至偏离 ≤ ${maxLimitOffsetPct.toFixed(1)}%；` +
+              `若顺势突破已确认，请直接用 market 按完整预算切入；若等小幅回踩，请将挂单价收近至偏离 ≤ ${maxLimitOffsetPct.toFixed(1)}%；` +
               `若认为必须大回调 3%+ 才敢接，请直接 wait 记观察笔记等价格真的回落再出手。`,
           };
         }

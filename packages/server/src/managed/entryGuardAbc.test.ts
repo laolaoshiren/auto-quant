@@ -614,12 +614,13 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /贴墙空间硬护栏/);
   assert.match(bundle.systemPrompt, /观察笔记价位直连触发/);
   assert.match(bundle.systemPrompt, /强关注档（`strong ≥ 75`）/);
-  assert.match(bundle.systemPrompt, /GTX/);
+  assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
+  assert.match(bundle.systemPrompt, /按 100% 单笔风险预算一次打齐/);
   assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);
   assert.match(bundle.systemPrompt, /LIMIT reduceOnly/);
   assert.match(bundle.systemPrompt, /市价滑点漂移门禁/);
   assert.match(bundle.systemPrompt, /同方向相关性总风险上限/);
-  assert.match(bundle.systemPrompt, /急拉山寨禁盲挂接飞刀/);
+  assert.match(bundle.systemPrompt, /偏离 15m EMA20 ≥ 2\.2×ATR 急拉过伸/);
   assert.match(bundle.systemPrompt, /model_decision/);
 
   // Volatile prompt 进取档使用 9.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
@@ -937,7 +938,26 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
     ],
   ]);
 
-  // 1) ignition 多单挂被动回踩限价（149.1 < 150.0，仅 -0.6%）→ 硬拦截
+  // 1) 止血 A 默认模式：智能托管 2.0 全面禁止被动 LIMIT 接刀（ignition / squeeze / pullback / noteTriggered 均硬拦截）
+  const defaultBlocked = engine.review(
+    [
+      makeDecision({
+        symbol: 'SSVUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 2.78,
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 2.72,
+        takeProfit: 2.98,
+      }),
+    ],
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+  );
+  assert.equal(defaultBlocked.approved.length, 0, '止血 A 默认 ai_managed 2.0 必须全面拦截被动限价单');
+  assert.match(defaultBlocked.rejected[0]?.reason ?? '', /智能托管 2\.0 禁限价接刀/);
+
+  // 显式 allowPassiveLimitEntry=true 兼容分支：仍严守 ignition/squeeze 禁被动限价，放行 pullback 与笔记触发近价限价
   const ignitionPassive = engine.review(
     [
       makeDecision({
@@ -951,7 +971,7 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
         takeProfit: 160,
       }),
     ],
-    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75, allowPassiveLimitEntry: true } }),
   );
   assert.equal(ignitionPassive.approved.length, 0, 'ignition 动量信号被动回踩限价必须被拦截');
   assert.match(ignitionPassive.rejected[0]?.reason ?? '', /动量原型禁被动限价拦截.*早期起爆\(ignition\)/);
@@ -970,7 +990,7 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
         takeProfit: 2.75,
       }),
     ],
-    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75, allowPassiveLimitEntry: true } }),
   );
   assert.equal(squeezePassive.approved.length, 0, 'squeeze 挤压回收信号被动回踩限价必须被拦截');
   assert.match(squeezePassive.rejected[0]?.reason ?? '', /动量原型禁被动限价拦截.*挤压回收\(squeeze\)/);
@@ -996,7 +1016,7 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
     `ignition 市价切入必须放行：${ignitionMarket.rejected[0]?.reason ?? ''}`,
   );
 
-  // 4) ignition 命中观察笔记价位直连触发（noteTriggeredSymbols）挂近价限价 → 放行
+  // 4) 兼容模式下 ignition 命中观察笔记价位直连触发（noteTriggeredSymbols）挂近价限价 → 放行
   const ignitionNoteLimit = engine.review(
     [
       makeDecision({
@@ -1015,16 +1035,17 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
         radarBySymbol,
         strongThreshold: 75,
         noteTriggeredSymbols: new Set(['SOLUSDT']),
+        allowPassiveLimitEntry: true,
       },
     }),
   );
   assert.equal(
     ignitionNoteLimit.approved.length,
     1,
-    `笔记价位触达后的近价限价应放行：${ignitionNoteLimit.rejected[0]?.reason ?? ''}`,
+    `兼容模式下笔记价位触达后的近价限价应放行：${ignitionNoteLimit.rejected[0]?.reason ?? ''}`,
   );
 
-  // 5) pullback 趋势缩量回踩挂近价被动限价（2.78 vs 2.80 = -0.71%）→ 正常放行
+  // 5) 兼容模式下 pullback 趋势缩量回踩挂近价被动限价（2.78 vs 2.80 = -0.71%）→ 正常放行
   const pullbackPassive = engine.review(
     [
       makeDecision({
@@ -1038,12 +1059,12 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
         takeProfit: 2.98,
       }),
     ],
-    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75 } }),
+    makeBaseEnv({ managedGuard: { radarBySymbol, strongThreshold: 75, allowPassiveLimitEntry: true } }),
   );
   assert.equal(
     pullbackPassive.approved.length,
     1,
-    `pullback 原型近价限价应正常放行：${pullbackPassive.rejected[0]?.reason ?? ''}`,
+    `兼容模式下 pullback 原型近价限价应正常放行：${pullbackPassive.rejected[0]?.reason ?? ''}`,
   );
 
   // 6) Prompt 同步对齐：系统规则含反逆向选择纪律，且 ignition 标的档案展示动量切入提醒
@@ -1114,8 +1135,8 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
     cycleIntervalMinutes: 15,
     enableAgenticProtocol: true,
   });
-  assert.match(promptBundle.systemPrompt, /反逆向选择纪律/);
-  assert.match(promptBundle.systemPrompt, /`ignition`\/`squeeze` 动量信号严禁挂被动回踩限价单/);
+  assert.match(promptBundle.systemPrompt, /全面禁被动 `LIMIT` 接飞刀/);
+  assert.match(promptBundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
   assert.match(
     promptBundle.volatilePrompt,
     /\[动量切入: 禁挂被动回踩限价，确认直接 market 或 wait 记观察笔记\]/,

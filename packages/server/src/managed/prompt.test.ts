@@ -240,7 +240,10 @@ test('★ ai_managed 2.0 屏蔽旧 1.0 遗留 entryStandards 注入，并内置�
   assert.doesNotMatch(bundle.systemPrompt, /不许把入场平移到现价/);
   assert.doesNotMatch(bundle.systemPrompt, /绝不许提交半额单/);
   assert.doesNotMatch(bundle.systemPrompt, /策略补充备忘/);
-  assert.match(bundle.systemPrompt, /50% 计划仓位/);
+  assert.match(bundle.systemPrompt, /按 100% 单笔风险预算一次打齐/);
+  assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
+  assert.match(bundle.systemPrompt, /盈利达 \*\*≥ 1\.5R\*\*/);
+  assert.match(bundle.systemPrompt, /保留 ≥ 1\.2×ATR15m 呼吸空间/);
   assert.match(bundle.systemPrompt, /严禁撤掉远价限价单后在原远价位原地重挂/);
   assert.match(bundle.systemPrompt, /4h\/日线级前高前低/);
   assert.match(bundle.systemPrompt, /平衡档标准 2% \/ 同向 5\.5%/);
@@ -335,7 +338,7 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
   assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
   assert.match(bundle.systemPrompt, /3\.5%/);
   assert.match(bundle.systemPrompt, /9\.0%/);
-  assert.match(bundle.systemPrompt, /≥ 0\.85R/);
+  assert.match(bundle.systemPrompt, /≥ 1\.5R/);
   assert.match(bundle.systemPrompt, /model_decision/);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
   assert.match(bundle.stablePrompt, /胜率 40%（4胜6负） · 盈亏比 3\.00 \/ PF 2\.00/);

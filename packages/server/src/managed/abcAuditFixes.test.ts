@@ -581,7 +581,8 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
     entryTakerBuyRatio: 0.58,
   };
 
-  const aggTactics = computePositionTactics({
+  // 止血 A：+0.875R（< 1.5R）不得过早触发无风险加仓，避免在 1m 尖顶追买把止损塞进噪音区
+  const earlyTactics = computePositionTactics({
     position: smallPos,
     thesis: thesisSnap,
     radar: healthyRadar,
@@ -590,13 +591,38 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
     partialCloseCount: 0,
     riskProfile: 'aggressive',
   });
-  assert.equal(aggTactics.decay.radarScoreDelta, -22);
-  assert.equal(aggTactics.decay.isFading, false, 'radarScoreDelta <= -15 不得再触发 isFading');
-  assert.equal(aggTactics.canPartialReduce, false, '小仓 < 2.2*minNotional 仍限制碎片减仓');
-  assert.equal(aggTactics.isTailRunner, true);
-  assert.equal(aggTactics.pyramid50.canZeroRiskPyramid, true, 'isTailRunner 绝不能封杀加仓，进取档 0.875R 必须允许无风险加仓');
+  assert.equal(earlyTactics.decay.radarScoreDelta, -22);
+  assert.equal(earlyTactics.decay.isFading, false, 'radarScoreDelta <= -15 不得再触发 isFading');
+  assert.equal(earlyTactics.canPartialReduce, false, '小仓 < 2.2*minNotional 仍限制碎片减仓');
+  assert.equal(earlyTactics.isTailRunner, true);
+  assert.equal(earlyTactics.pyramid50.canZeroRiskPyramid, false, '未达 +1.5R 前不得亮出可无风险加仓');
+
+  // 达到 +1.6R 且合并止损缓冲 ≥ 1.2×ATR15m 时，isTailRunner 仍不封杀顺势加仓
+  const strongPos = { ...smallPos, markPrice: 106.4 }; // +1.6R → mergedEntry≈102.13, buffer≈4.14 (3.45×ATR >= 1.2)
+  const aggTactics = computePositionTactics({
+    position: strongPos,
+    thesis: thesisSnap,
+    radar: healthyRadar,
+    atr15m: 1.2,
+    minNotionalUsd: 12,
+    partialCloseCount: 0,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(aggTactics.pyramid50.canZeroRiskPyramid, true, 'isTailRunner 绝不能封杀加仓，+1.6R 且缓冲 ≥ 1.2×ATR 必须允许无风险加仓');
   assert.equal(aggTactics.stage, 'pyramid_ready');
   assert.match(formatPositionTacticsLines(aggTactics, thesisSnap).join('\n'), /★可无风险加仓/);
+
+  // 即使 +1.6R，若 ATR 过大导致合并止损缓冲 < 1.2×ATR15m，也必须拦截加仓
+  const tightAtrTactics = computePositionTactics({
+    position: strongPos,
+    thesis: thesisSnap,
+    radar: healthyRadar,
+    atr15m: 4.0, // buffer ≈ 4.14 / 4.0 = 1.03×ATR < 1.2
+    minNotionalUsd: 12,
+    partialCloseCount: 0,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(tightAtrTactics.pyramid50.canZeroRiskPyramid, false, '合并保本止损缓冲 < 1.2×ATR15m 时必须禁止无风险加仓');
 
   // 4) 真实资金流反转（OI 流出 -6% 或顺向 Taker 骤降 -16pp）必须触发 isFading
   const oiOutflowRadar = {
@@ -604,7 +630,7 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
     metrics: { ...healthyRadar.metrics, openInterestUsd: 93_000_000 },
   } as unknown as Ai500Candidate;
   const fadingByOi = computePositionTactics({
-    position: smallPos,
+    position: strongPos,
     thesis: thesisSnap,
     radar: oiOutflowRadar,
     atr15m: 1.2,

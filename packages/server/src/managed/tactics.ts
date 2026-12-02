@@ -253,10 +253,15 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     partialCloseCount < 2 && !notionalTooSmallToSplit && !cannotSplitByStepSize;
   const isTailRunner = !canPartialReduce;
 
+  /*
+   * 止血 A（防高位追买贴脸扫损）：
+   * 统一将顺势金字塔加仓门槛抬升至 ≥ +1.5R，并要求合并保本止损距现价 ≥ 1.2×ATR15m（无 ATR 时 ≥ 1.2%），
+   * 杜绝此前进取档 +0.85R / 0.5×ATR 在 1m 冲高尖顶追买并把止损塞进噪音区被 30m 正常回踩扫成 +$0.03（HYPE #116）。
+   */
   const isAggressiveProfile = input.riskProfile === 'aggressive';
-  const pyramidMinR = isAggressiveProfile ? 0.85 : 1.0;
-  const minBufferAtr = isAggressiveProfile ? 0.5 : 0.7;
-  const minBufferPct = isAggressiveProfile ? 0.005 : 0.007;
+  const pyramidMinR = 1.5;
+  const minBufferAtr = 1.2;
+  const minBufferPct = 0.012;
 
   const canZeroRiskPyramid =
     currentR >= pyramidMinR &&
