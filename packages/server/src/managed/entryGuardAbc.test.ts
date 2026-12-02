@@ -419,6 +419,11 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
       }),
     ],
     makeBaseEnv({
+      config: {
+        ...unboundedAiManagedConfig('aggressive'),
+        riskControl: { ...unboundedAiManagedConfig('aggressive').riskControl, maxPositions: 5 },
+        throttle: { ...unboundedAiManagedConfig('aggressive').throttle, maxEntriesPerCycle: 5, maxEntriesPerHour: 10 },
+      },
       account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 0 },
       managedGuard: { radarBySymbol, strongThreshold: 75, maxDirectionalRiskPercent: 3.0 },
     }),
@@ -613,7 +618,9 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /AI500 v3 多原型软分层/);
   assert.match(bundle.systemPrompt, /贴墙空间硬护栏/);
   assert.match(bundle.systemPrompt, /观察笔记价位直连触发/);
-  assert.match(bundle.systemPrompt, /多原型硬门禁准入（止血 B）/);
+  assert.match(bundle.systemPrompt, /精选准入硬护栏/);
+  assert.match(bundle.systemPrompt, /最多 2 仓/);
+  assert.match(bundle.systemPrompt, /4\.0R–5\.0R/);
   assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
   assert.match(bundle.systemPrompt, /按 100% 单笔风险预算一次打齐/);
   assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);
@@ -891,7 +898,7 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
     }),
   );
   assert.equal(compressionBlocked.approved.length, 0, 'compression 观察原型绝不得借 qualified 豁免');
-  assert.match(compressionBlocked.rejected[0]?.reason ?? '', /无原型纯高分追高拦截.*波动压缩/);
+  assert.match(compressionBlocked.rejected[0]?.reason ?? '', /波动压缩蓄势预警拦截.*波动压缩/);
 });
 
 test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动回踩限价单，放行 market、笔记触发限价与 pullback 近价限价', () => {

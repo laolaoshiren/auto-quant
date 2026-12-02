@@ -644,3 +644,85 @@ test('★★★ P2-1：minBreakevenPriceMovePct(1.5%) 仅门控 Stage 1 纯保�
     `预期 Stage 2 追踪止损位 ${101_300 * 0.992}，实得 ${stage2Unlocked.newStop}`,
   );
 });
+
+test('★★★ P0-3：minBreakevenBreathingAtr(1.2×ATR15m) 阻止 Stage 1/1.5 把止损塞进 15m 噪声区秒扫', () => {
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  assert.equal(agg.minBreakevenBreathingAtr, 1.2);
+
+  // 窄初始止损（1%）：entry=100, initialSL=99, mark=101.6 (+1.6R, +1.6% ≥ 1.5%)
+  // 若当前 15m ATR = 2.0%，保本位 100.12 距现价 101.6 仅 1.46% = 0.73×ATR < 1.2×ATR → 必须暂缓
+  const blocked = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 99,
+      currentStop: 99,
+      markPrice: 101.6,
+      unrealizedPnlPercent: 16,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      minBreakevenBreathingAtr: agg.minBreakevenBreathingAtr,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 2.0,
+    }),
+  );
+  assert.equal(blocked.move, false, '候选保本位距现价 < 1.2×ATR15m 时必须暂缓移损');
+  assert.match(blocked.reason, /ATR15m/);
+
+  // 价格行至 103.0 (+3.0R)：Stage 1.5 锁利位 100.6 距现价 1.16×ATR < 1.2×ATR，
+  // 应自动优雅降级移至保本位 100.12（距现价 1.40×ATR ≥ 1.2×ATR），而非继续裸露在亏损止损 99
+  const fallbackBe = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 99,
+      currentStop: 99,
+      markPrice: 103.0,
+      unrealizedPnlPercent: 30,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      minBreakevenBreathingAtr: agg.minBreakevenBreathingAtr,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 2.0,
+    }),
+  );
+  assert.equal(fallbackBe.move, true, 'Stage 1.5 贴脸时应先降级移至满足 1.2×ATR 呼吸空间的保本位');
+  assert.ok(Math.abs(fallbackBe.newStop! - 100.12) < 1e-6);
+
+  // 价格继续顺行至 103.5 (+3.5R, 锁利位 100.6 距现价 2.80% = 1.40×ATR ≥ 1.2×ATR) → 正常晋升 Stage 1.5 锁利位
+  const allowedLock = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 99,
+      currentStop: 100.12,
+      markPrice: 103.5,
+      unrealizedPnlPercent: 35,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      minBreakevenBreathingAtr: agg.minBreakevenBreathingAtr,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 2.0,
+    }),
+  );
+  assert.equal(allowedLock.move, true, '拉开 ≥ 1.2×ATR15m 呼吸空间后必须正常晋升 Stage 1.5 锁利');
+  assert.ok(Math.abs(allowedLock.newStop! - 100.6) < 1e-6);
+});

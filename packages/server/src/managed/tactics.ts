@@ -166,8 +166,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     : zeroRiskBreakevenStop;
   const breakevenGap = (mark - effectiveAddStop) * dir; // >0 说明现价已在有效合并止损有利一侧
   const breakevenBufferAtr = atrVal && atrVal > 0 ? round2(breakevenGap / atrVal) : null;
-  // 顺势金字塔加仓时的动态顺延止盈目标：在现价基础上再外推 max(1.8×初始风险, 3.2×ATR15m)，且优于原 TP
-  const tpExtension = Math.max(initialRisk * 1.8, (atrVal ?? mark * 0.012) * 3.2);
+  // 顺势金字塔加仓时的动态顺延止盈目标：在现价基础上再外推 max(2.5×初始风险, 4.0×ATR15m) 指向 4.0R–5.0R+ 右尾延伸，且优于原 TP
+  const tpExtension = Math.max(initialRisk * 2.5, (atrVal ?? mark * 0.012) * 4.0);
   const rawExtendedTp = mark + dir * tpExtension;
   const suggestedExtendedTp =
     tp > 0 && (pos.side === 'long' ? tp > rawExtendedTp : tp < rawExtendedTp)
@@ -317,7 +317,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     if (partialCloseCount === 0) {
       guidance = isFading
         ? `已达 ${currentR.toFixed(2)}R 且出现动能衰减，建议执行第 1 批（30%-35%）reduce_position 锁利，保留 65%-70% 主力仓位并将止损沿 15m 结构位移至锁盈侧。`
-        : `已达 ${currentR.toFixed(2)}R 大波段盈利区：建议执行第 1 批（30%-35%）reduce_position 锁利，保留 65%-70% 主力仓位顺延博弈更远目标，止损沿 15m 结构位上移（避开整数位）。`;
+        : `已达 ${currentR.toFixed(2)}R 波段盈利区且动能未衰减：优先让三段式锁利/宽追踪保护利润并保留主力仓位直指 4.0R–5.0R 远端 Maker TP；若正碰 4h 强墙也可执行第 1 批（30%-35%）reduce_position 锁底仓，切勿过早全平截断大主浪。`;
     } else {
       guidance =
         `已达 ${currentR.toFixed(2)}R（已锁利 1 批）：仅在确有「15m 放量反向吞没/结构破位」时执行最后 1 批减仓或全平，切忌频繁对半切碎大赢家；否则沿结构移损持有看 TP。`;
@@ -326,7 +326,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，可用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
-      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(zeroRiskBreakevenStop)} 并顺延 take_profit 至 ${formatCompactPrice(suggestedExtendedTp)}。` +
+      `同步将 stop_loss 移至零风险保本位 ${formatCompactPrice(effectiveAddStop)} 并顺延 take_profit 至 ${formatCompactPrice(suggestedExtendedTp)}。` +
       (cannotSplitByStepSize
         ? `（注：当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分减仓，但不影响顺势无风险加仓。）`
         : '');

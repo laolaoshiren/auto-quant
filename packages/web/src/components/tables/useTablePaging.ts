@@ -276,7 +276,15 @@ export function useTablePaging<T extends { id: number; traderId: number }>(
       setDeeperFull(page.length > PAGE_SIZE);
       setMoreState(page.length > PAGE_SIZE ? 'idle' : 'done');
     } catch (error) {
-      if (controller.signal.aborted) return;
+      const err = error as { name?: unknown; message?: unknown } | null;
+      const isAborted =
+        controller.signal.aborted ||
+        err?.name === 'AbortError' ||
+        (typeof err?.message === 'string' && /\baborted\b/i.test(err.message));
+      if (isAborted) {
+        if (moreAbortRef.current === controller) setMoreState('idle');
+        return;
+      }
       setMoreError((error as Error).message);
       setMoreState('error');
     }

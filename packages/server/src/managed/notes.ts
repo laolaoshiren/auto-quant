@@ -308,12 +308,14 @@ export const managedNotesStore = {
    * 刷新当前在池标的的 `last_seen_in_pool_at`，并自动退休：
    *   1) 已超过 7 天过期时间（`expires_at <= now`）的笔记；
    *   2) 离开雷达池超过 24 小时（`last_seen_in_pool_at <= now - 24h`）且不在当前持仓中的笔记；
-   *   3) 反例计数 ≥ 3 的笔记。
+   *   3) 反例计数 ≥ 3 的笔记；
+   *   4) 传入 `heldSymbols` 时，清理“仅在持仓期间有效”但对应标的已无持仓的历史幽灵笔记。
    */
   syncPoolAndPrune(
     traderId: number,
     activePoolSymbols: ReadonlySet<string>,
     nowMs = Date.now(),
+    heldSymbols?: ReadonlySet<string>,
   ): { pruned: number } {
     const db = getDb();
     const nowIso = new Date(nowMs).toISOString();
@@ -337,7 +339,24 @@ export const managedNotesStore = {
       outOfPoolCutoff,
       NOTE_MAX_COUNTEREXAMPLES,
     );
-    return { pruned: Number(res.changes) };
+    let pruned = Number(res.changes);
+
+    if (heldSymbols) {
+      const normalizedHeld = new Set([...heldSymbols].map((s) => normalizeSymbol(s)));
+      const remaining = db.all<Pick<NoteRow, 'id' | 'symbol' | 'note' | 'trigger_condition'>>(
+        `SELECT id, symbol, note, trigger_condition FROM managed_notes WHERE trader_id = ?`,
+        traderId,
+      );
+      for (const row of remaining) {
+        if (normalizedHeld.has(normalizeSymbol(row.symbol))) continue;
+        if (isHoldingManagementNote({ note: row.note, triggerCondition: row.trigger_condition })) {
+          const del = db.run(`DELETE FROM managed_notes WHERE id = ?`, row.id);
+          pruned += Number(del.changes);
+        }
+      }
+    }
+
+    return { pruned };
   },
 
   /** 列出机器人全部有效笔记（过滤过期/退休笔记，按 `effectiveWeight * confidence` 降序、更新时间降序）。 */

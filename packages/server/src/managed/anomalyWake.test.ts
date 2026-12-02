@@ -698,20 +698,23 @@ test('★ 线上回归（SKYUSDT 27分 / 1000PEPE 52分 / ARIA 贴墙）：僵�
   assert.equal(thinWake, null, '24h 成交额仅 $7.5M (< $20M 门槛) 的薄盘小币绝不得借观察笔记触发唤醒');
 });
 
-test('★ P1-1 上游同步止血 B：archetype=none/compression 即使评分 ≥ 84 也不触发 breakout_ignition 唤醒', () => {
+test('★ 上游准入同步：compression 蓄势预警跳过唤醒；strong≥84 主趋势(none)与 ignition 可正常唤醒', () => {
   const now = 30_000_000;
-  const skippedNone = evaluateAnomalyCandidates({
-    candidates: [makeCandidate({ symbol: 'NONEUSDT', score: 88, archetype: 'none', qualified: true })],
+  const okStrongNone = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'NONEUSDT', score: 88, archetype: 'none', qualified: false })],
     shockBySymbol: new Map(),
     heldSymbols: new Set(),
     pendingSymbols: new Set(),
     cooldownUntilBySymbol: new Map(),
     nowMs: now,
   });
-  assert.equal(skippedNone, null, 'archetype=none 必须跳过异动唤醒');
+  assert.ok(
+    okStrongNone && okStrongNone.kind === 'breakout_ignition' && okStrongNone.symbol === 'NONEUSDT',
+    'strong≥84 主趋势(none)满足高分放量起爆时应允许唤醒',
+  );
 
   const skippedComp = evaluateAnomalyCandidates({
-    candidates: [makeCandidate({ symbol: 'COMPUSDT', score: 86, archetype: 'compression', qualified: true })],
+    candidates: [makeCandidate({ symbol: 'COMPUSDT', score: 86, archetype: 'compression', qualified: false })],
     shockBySymbol: new Map(),
     heldSymbols: new Set(),
     pendingSymbols: new Set(),

@@ -3744,24 +3744,30 @@ test('★★★ 止血 A 呼吸空间护栏（HYPE #116 / MANTRA #112 实盘回�
   assert.equal(wideAdjust.approved.length, 1, `留足 ≥ 1.2×ATR15m 的保本上移应放行：${wideAdjust.rejected[0]?.reason ?? ''}`);
 });
 
-test('★★★ 止血 B（90d 3 折 OOS 实证）：硬拦截 archetype=none/compression 的纯高分追高，仅放行命中可执行原型或笔记直连触发', () => {
+test('★★★ AI500 精选准入（4 切分 OOS 验证）：compression 蓄势预警硬拦截，同向 strong≥75 顺滑主趋势(none)放行，逆向或低分 none 仍拦截', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const snaps = new Map([
     ['NONEUSDT', snapshot('NONEUSDT', 100)],
+    ['OPPUSDT', snapshot('OPPUSDT', 100)],
+    ['WNONEUSDT', snapshot('WNONEUSDT', 100)],
     ['COMPUSDT', snapshot('COMPUSDT', 50)],
     ['IGNUSDT', snapshot('IGNUSDT', 20)],
   ]);
   const radar = new Map([
-    ['NONEUSDT', { score: 86, tier: 'strong' as const, bias: 'long' as const, archetype: 'none' as const, qualified: true }],
-    ['COMPUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'compression' as const, qualified: true }],
+    ['NONEUSDT', { score: 86, tier: 'strong' as const, bias: 'long' as const, archetype: 'none' as const, qualified: false }],
+    ['OPPUSDT', { score: 86, tier: 'strong' as const, bias: 'long' as const, archetype: 'none' as const, qualified: false }],
+    ['WNONEUSDT', { score: 70, tier: 'watch' as const, bias: 'long' as const, archetype: 'none' as const, qualified: false }],
+    ['COMPUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'compression' as const, qualified: false }],
     ['IGNUSDT', { score: 71, tier: 'watch' as const, bias: 'long' as const, archetype: 'ignition' as const, qualified: true }],
   ]);
 
-  // 1) score=86 但 archetype='none' + score=82 但 archetype='compression' → 全部硬拦截；score=71 但 ignition qualified → 放行
+  // 1) 同向 strong=86 none + ignition qualified → 放行（占满 2 槽）；compression / 逆向 strong / 低分 watch none → 全拦
   const res = engine.review(
     [
-      openDecision({ symbol: 'NONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
       openDecision({ symbol: 'COMPUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 49, takeProfit: 53 }),
+      openDecision({ symbol: 'OPPUSDT', action: 'open_short', leverage: 10, positionSizeUsd: 60, stopLoss: 102, takeProfit: 94 }),
+      openDecision({ symbol: 'WNONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
+      openDecision({ symbol: 'NONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
       openDecision({ symbol: 'IGNUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 19.6, takeProfit: 21.2 }),
     ],
     environment({
@@ -3772,15 +3778,20 @@ test('★★★ 止血 B（90d 3 折 OOS 实证）：硬拦截 archetype=none/co
       managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
     }),
   );
-  assert.deepEqual(res.approved.map((d) => d.symbol), ['IGNUSDT'], `仅可执行原型达标应放行，拒绝: ${JSON.stringify(res.rejected)}`);
-  assert.equal(res.rejected.length, 2);
-  assert.match(res.rejected[0]?.reason ?? '', /无原型纯高分追高拦截/);
-  assert.match(res.rejected[1]?.reason ?? '', /无原型纯高分追高拦截.*波动压缩/);
+  assert.deepEqual(
+    res.approved.map((d) => d.symbol),
+    ['NONEUSDT', 'IGNUSDT'],
+    `同向 strong none 与可执行原型达标应放行，拒绝: ${JSON.stringify(res.rejected)}`,
+  );
+  assert.equal(res.rejected.length, 3);
+  assert.match(res.rejected[0]?.reason ?? '', /波动压缩蓄势预警拦截/);
+  assert.match(res.rejected[1]?.reason ?? '', /低分观察\/弱势档硬拦截.*方向相反/);
+  assert.match(res.rejected[2]?.reason ?? '', /低分观察\/弱势档硬拦截/);
 
-  // 2) archetype='none' 若命中观察笔记价位直连触发且评分 ≥ 55 → 允许放行评估
+  // 2) archetype='compression' 若命中观察笔记价位直连触发且评分 ≥ 55 → 允许放行评估
   const noteRes = engine.review(
     [
-      openDecision({ symbol: 'NONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
+      openDecision({ symbol: 'COMPUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 49, takeProfit: 53 }),
     ],
     environment({
       config: cfg,
@@ -3790,7 +3801,7 @@ test('★★★ 止血 B（90d 3 折 OOS 实证）：硬拦截 archetype=none/co
       managedGuard: {
         radarBySymbol: radar,
         strongThreshold: 75,
-        noteTriggeredSymbols: new Set(['NONEUSDT']),
+        noteTriggeredSymbols: new Set(['COMPUSDT']),
       },
     }),
   );

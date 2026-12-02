@@ -4459,7 +4459,7 @@ export class AutoTrader {
           ...managedRadar.radarLeaderboard.map((c) => c.symbol),
           ...managedNoteTriggeredSymbols,
         ]);
-        managedNotesStore.syncPoolAndPrune(traderId, activePool);
+        managedNotesStore.syncPoolAndPrune(traderId, activePool, Date.now(), new Set(held));
         managedThesisStore.closeMissingPositions(traderId, new Set(held));
         for (const pos of localPositions) {
           if (!managedThesisStore.getActive(traderId, pos.symbol)) {
@@ -4484,11 +4484,11 @@ export class AutoTrader {
       }
 
       // 开关 C：事件驱动 LLM 降本门控 —— 空仓、无挂单、非异动唤醒、无笔记触发、无可执行原型达标且有效可交易雷达最高分 < 70 时跳过本轮 LLM，
-      // 保留 60 分钟保底心跳，砍掉无效空转 token 开销（与止血 B 同步：剔除 wallBlocked / counterMacro / none / compression）。
+      // 保留 60 分钟保底心跳，砍掉无效空转 token 开销（与风控准入同步：剔除 wallBlocked / counterMacro / compression）。
       const pendingCountNow = positionStore.pending(traderId).length;
       const topRadarScore = managedRadar.radarLeaderboard.reduce((max, item) => {
         if (item.wallBlocked === true || item.counterMacro === true) return max;
-        if (item.archetype === 'none' || item.archetype === 'compression') return max;
+        if (item.archetype === 'compression') return max;
         return Number.isFinite(item.score) && item.score > max ? item.score : max;
       }, 0);
       const tradableQualifiedCount = managedRadar.radarLeaderboard.filter(
@@ -4496,7 +4496,6 @@ export class AutoTrader {
           item.qualified === true &&
           item.wallBlocked !== true &&
           item.counterMacro !== true &&
-          item.archetype !== 'none' &&
           item.archetype !== 'compression',
       ).length;
       const llmGate = evaluateManagedLlmGate({

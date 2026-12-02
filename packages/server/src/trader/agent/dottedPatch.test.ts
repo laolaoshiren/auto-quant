@@ -53,10 +53,10 @@ test('★★★ 两种写法混用时都要生效（合并，不互相覆盖）'
   const current = defaultStrategyConfig();
   const r = applyAgentPatch(current, {
     'riskControl.minPositionSize': 5,
-    riskControl: { maxPositions: 7 },
+    riskControl: { maxPositions: 2 },
   });
   assert.equal(r.config.riskControl.minPositionSize, 5, '★ 点号那个要生效');
-  assert.equal(r.config.riskControl.maxPositions, 7, '★ 嵌套那个也要生效');
+  assert.equal(r.config.riskControl.maxPositions, 2, '★ 嵌套那个也要生效');
 });
 
 test('★★★ 多层的点号路径也要能写（`promptSections.entryStandards`）', () => {
@@ -86,9 +86,9 @@ test('★★★ 未知字段仍然被丢弃（展开不放宽安全性）', () =
 
 test('★ 坏输入（空段）被跳过，而不是整条拒绝', () => {
   const current = defaultStrategyConfig();
-  const r = applyAgentPatch(current, { 'riskControl..minPositionSize': 5, 'riskControl.maxPositions': 7 });
+  const r = applyAgentPatch(current, { 'riskControl..minPositionSize': 5, 'riskControl.maxPositions': 2 });
   assert.equal(r.rejected, null, '★ 不该整条拒绝');
-  assert.equal(r.config.riskControl.maxPositions, 7, '★ 好的那个键仍要生效');
+  assert.equal(r.config.riskControl.maxPositions, 2, '★ 好的那个键仍要生效');
 });
 
 /*

@@ -393,6 +393,45 @@ test('★ M3.3 反例衰减笔记：拒绝空话、按标的替换、反例权�
   );
   assert.equal(pruned.pruned, 1);
   assert.equal(managedNotesStore.listActive(trader.id, t0 + 25 * 3600_000).length, 0);
+
+  // 5) 传入 heldSymbols 时自动清理已无持仓的历史幽灵持仓管理笔记（不误删在持仓笔记与空仓观察笔记）
+  const t1 = t0 + 26 * 3600_000;
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'ACEUSDT',
+    note: '多单持有：浮盈 0.5R 跟踪',
+    triggerCondition: 'A) 加仓：15m 收上 0.0902 放量',
+    bias: 'long',
+    nowMs: t1,
+  });
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'WLFIUSDT',
+    note: '多单持有：跟踪突破加仓',
+    triggerCondition: 'A) 加仓：15m 收上 0.0152',
+    bias: 'long',
+    nowMs: t1,
+  });
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'VANAUSDT',
+    note: '空仓观察缩量回踩支撑',
+    triggerCondition: 'A) 15m 回踩 0.820 企稳 → market 多 SL 0.795',
+    bias: 'long',
+    nowMs: t1,
+  });
+  const ghostPrune = managedNotesStore.syncPoolAndPrune(
+    trader.id,
+    new Set(['ACEUSDT', 'WLFIUSDT', 'VANAUSDT']),
+    t1 + 60_000,
+    new Set(['WLFIUSDT']),
+  );
+  assert.equal(ghostPrune.pruned, 1, '已平仓 ACEUSDT 的持仓加仓幽灵笔记必须自动清理');
+  const keptSymbols = managedNotesStore
+    .listActive(trader.id, t1 + 60_000, 10)
+    .map((n) => n.symbol)
+    .sort();
+  assert.deepEqual(keptSymbols, ['VANAUSDT', 'WLFIUSDT']);
 });
 
 /* -------------------------------------------------------------------------- */

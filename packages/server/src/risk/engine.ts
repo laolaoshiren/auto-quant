@@ -1723,8 +1723,7 @@ export class RiskEngine {
       radarEntry?.archetype === 'ignition' ||
       radarEntry?.archetype === 'pullback' ||
       radarEntry?.archetype === 'squeeze';
-    const isNonTradableArchetype =
-      radarEntry?.archetype === 'none' || radarEntry?.archetype === 'compression';
+    const isCompressionOnly = radarEntry?.archetype === 'compression';
     const triggeredNoteBias = managedGuard?.noteTriggeredBiasBySymbol?.get(symbol);
     const isOppositeNoteBias =
       triggeredNoteBias !== undefined &&
@@ -1742,51 +1741,49 @@ export class RiskEngine {
       !isOppositeRadarBias;
 
     /*
-     * 止血 B（90d 12 币 3 折 WFO + 实盘双重验证）：
-     * `archetype === 'none'`（未命中起爆/回踩/挤压三大交易原型、纯靠 strong ≥ 75 混入）与 `compression`（仅蓄势预警）
-     * 在 90 天牛/震/熊三折 OOS 中 111 笔三折全负（-$15.70 / PF 0.84），且对应实盘 36% 入场即死（DOA）。
-     * 默认 block 模式下硬拦截无原型纯高分追高（仅当命中观察笔记价位直连触发且评分 ≥ 55 时允许评估）。
+     * 波动压缩预警硬拦截（24 币 4 切分 90d WFO + 28d 真实 OI 交叉验证）：
+     * - `compression` 仅属窄幅箱体蓄势预警，尚未放量破位，默认 block 模式下禁止直接开仓（除非命中笔记触发）；
+     * - 在 `maxPositions = 2` 精选组合下，4 切分（含 12 个全新未见山寨 Set B）一致证明：
+     *   `score ≥ strongThr(75)` 且同向的顺滑主趋势（即便未命中单棒起爆原型、archetype='none'）具备显著正期望（PF 1.18–1.34），
+     *   故放行同向 `strong ≥ 75`（`!isCompressionOnly && !isOppositeRadarBias`），而低分 `< 75` 无原型标的仍由下方 Switch B 拦截。
      */
     if (
       enforceWatchGuard &&
       watchTierMode === 'block' &&
       radarEntry !== undefined &&
-      isNonTradableArchetype &&
+      isCompressionOnly &&
       !isNoteTriggeredQualified
     ) {
-      const archText =
-        radarEntry.archetype === 'compression'
-          ? '波动压缩(compression·仅蓄势预警)'
-          : '无匹配原型(none)';
       return {
         ok: false,
         reason:
-          `无原型纯高分追高拦截（止血 B 硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score}，但原型为 ${archText}` +
-          `（未命中起爆/回踩/挤压三大可执行原型，亦未触发观察笔记价位）。` +
-          `90d 多格局三折 OOS 与实盘均验证无原型纯高分追高长期负期望，禁止新开仓；请直接 wait 或用 update_notes 记下结构触发价位，待原型成立或触达笔记价位后再入场。`,
+          `波动压缩蓄势预警拦截（AI500 准入护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score}，原型为 波动压缩(compression·仅蓄势预警)` +
+          `（尚未放量突破箱体，亦未触发观察笔记价位）。` +
+          `请直接 wait 或用 update_notes 记下箱体上下沿放量突破价位，待突破确认或触达笔记价位后再入场。`,
       };
     }
 
     const isSoftQualified =
       radarEntry !== undefined &&
-      ((radarEntry.score >= strongThr && !isNonTradableArchetype) ||
+      ((radarEntry.score >= strongThr && !isCompressionOnly && !isOppositeRadarBias) ||
         hasTradableArchetypeQualified ||
         isNoteTriggeredQualified);
     const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && !isSoftQualified;
     if (isWatchOrWeak) {
       const tierText = radarEntry.tier === 'watch' ? '观察档(watch)' : '偏弱档(skip)';
-      const oppositeBiasNote =
-        radarEntry.qualified === true &&
-        isTradableArchetype &&
-        isOppositeRadarBias
+      const oppositeBiasNote = isOppositeRadarBias
+        ? radarEntry.qualified === true && isTradableArchetype
           ? `，雷达原型达标方向为${radarEntry.bias === 'long' ? '做多(long)' : '做空(short)'}与当前开${isLong ? '多' : '空'}方向相反，不能借反向 qualified 豁免准入`
-          : '';
+          : radarEntry.score >= strongThr
+            ? `，雷达方向为${radarEntry.bias === 'long' ? '做多(long)' : '做空(short)'}与当前开${isLong ? '多' : '空'}方向相反，不能借反向强关注评分豁免准入`
+            : ''
+        : '';
       if (watchTierMode === 'block') {
         return {
           ok: false,
           reason:
-            `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}` +
-            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的。`,
+            `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score}${radarEntry.score < strongThr ? ` < ${strongThr}` : `（门槛 ${strongThr}）`}` +
+            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向强关注(≥${strongThr} 且非波动压缩)、同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的。`,
         };
       }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;

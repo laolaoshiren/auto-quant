@@ -468,7 +468,10 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(clampedAgg.riskControl.marginBasedLimit, true, '旧生产进取档 marginBasedLimit=false 重启后必须自动升级为 true');
   assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 3.5%');
   assert.equal(clampedAgg.riskControl.trailingStopPercent, agg.trailingFloorPct, '旧存量进取档 2.5% 追踪必须升级对齐 3.5%');
-  assert.equal(clampedAgg.riskControl.maxPositions, AI_MANAGED_HARD_LIMITS.maxPositions);
+  assert.equal(clampedAgg.riskControl.maxPositions, agg.maxPositions, '进取档持仓数上限须收拢至 4 切分 OOS 验证的精选 2 仓');
+  assert.equal(agg.maxPositions, 2);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.maxPositions, 2);
+  assert.equal(MANAGED_RISK_PROFILES.conservative.maxPositions, 2);
   assert.equal(clampedAgg.riskControl.btcEthMaxLeverage, AI_MANAGED_HARD_LIMITS.btcEthMaxLeverage);
   assert.equal(clampedAgg.riskControl.altcoinMaxLeverage, AI_MANAGED_HARD_LIMITS.altcoinMaxLeverage);
   assert.equal(clampedAgg.riskControl.maxMarginUsage, AI_MANAGED_HARD_LIMITS.maxMarginUsage);

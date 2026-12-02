@@ -37,6 +37,8 @@ export interface ManagedBreakevenParams {
   breakevenTriggerR: number;
   minBreakevenPriceMovePct: number;
   breakevenFeeBufferPct: number;
+  /** 移至保本/锁利位后距现价至少保留的 15m ATR 呼吸空间倍数（与风控 adjust_protection 1.2×ATR 对齐）。 */
+  minBreakevenBreathingAtr: number;
   profitLockTriggerR: number;
   profitLockFloorR: number;
   trailTriggerR: number;
@@ -71,6 +73,7 @@ export function resolveManagedBreakevenParams(
     breakevenTriggerR: spec.breakevenTriggerR,
     minBreakevenPriceMovePct: 1.5,
     breakevenFeeBufferPct: 0.12,
+    minBreakevenBreathingAtr: 1.2,
     profitLockTriggerR: defaultProfitLock.triggerR,
     profitLockFloorR: defaultProfitLock.floorR,
     trailTriggerR: spec.trailingStartR,
@@ -139,6 +142,8 @@ export interface BreakevenInput {
   breakevenTriggerR?: number;
   minBreakevenPriceMovePct?: number;
   breakevenFeeBufferPct?: number;
+  /** 可选 Stage 1/1.5 保本或锁利后的最小 15m ATR 呼吸距离（例如 `1.2` = 距现价 ≥ 1.2×ATR15m，防窄止损单在正常噪音里被秒扫）。 */
+  minBreakevenBreathingAtr?: number;
   /** 可选 Stage 1.5 阶梯锁利触发 R（例如 1.75 表示浮盈达 +1.75R 时将硬地板抬升至 +profitLockFloorR）。 */
   profitLockTriggerR?: number;
   /** 可选 Stage 1.5 阶梯锁利地板 R（例如 0.50 表示锁定 +0.50R 实质利润，留足 ≥1.25R 呼吸空间）。 */
@@ -458,20 +463,66 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
 
   const usedTrailStop = trailed !== null && candidate === trailed && candidate !== floorStop;
 
+  /*
+   * P0-3 呼吸空间硬底线（与 RiskEngine adjust_protection / add_to_position 的 1.2×ATR15m 口径对齐）：
+   * Stage 1（纯保本）与 Stage 1.5（阶梯锁利）将止损抬升至成本/盈利侧时，
+   * 若已知当前 15m ATR% 且新止损距现价 < minBreakevenBreathingAtr × ATR15m：
+   *   - 若是 Stage 1.5 锁利位太贴脸，优先降级尝试 Stage 1 纯保本位（避免把已走远的仓位仍留在亏损止损侧）；
+   *   - 若连保本位也 < minBreakevenBreathingAtr × ATR15m，则暂缓移动防 15m 正常噪声秒扫出场。
+   */
+  let finalCandidate = candidate;
+  let finalProfitLocked = profitLocked;
+  const minBreathingAtr =
+    input.minBreakevenBreathingAtr !== undefined &&
+    Number.isFinite(input.minBreakevenBreathingAtr) &&
+    input.minBreakevenBreathingAtr > 0
+      ? input.minBreakevenBreathingAtr
+      : 0;
+  if (
+    !usedTrailStop &&
+    minBreathingAtr > 0 &&
+    input.atr15mPct !== undefined &&
+    input.atr15mPct !== null &&
+    Number.isFinite(input.atr15mPct) &&
+    input.atr15mPct > 0
+  ) {
+    const gapAtrOf = (stopPx: number): number =>
+      ((Math.abs(input.markPrice - stopPx) / input.markPrice) * 100) / input.atr15mPct!;
+    const candGapAtr = gapAtrOf(finalCandidate);
+    if (candGapAtr + R_EPS < minBreathingAtr) {
+      const beImproves =
+        input.side === 'long' ? breakeven > input.currentStop : breakeven < input.currentStop;
+      const beOnSafeSide =
+        input.side === 'long' ? breakeven < input.markPrice : breakeven > input.markPrice;
+      if (finalProfitLocked && beImproves && beOnSafeSide && gapAtrOf(breakeven) + R_EPS >= minBreathingAtr) {
+        finalCandidate = breakeven;
+        finalProfitLocked = false;
+      } else {
+        return {
+          move: false,
+          newStop: null,
+          reason:
+            `候选${finalProfitLocked ? '锁利位' : '保本位'} ${finalCandidate.toFixed(6)} 距现价仅 ${candGapAtr.toFixed(2)}×ATR15m` +
+            `（需 ≥ ${minBreathingAtr.toFixed(1)}×ATR15m 呼吸空间），暂缓移损防正常波动秒扫。`,
+        };
+      }
+    }
+  }
+
   return {
     move: true,
-    newStop: candidate,
+    newStop: finalCandidate,
     reason: useRAdaptive
       ? `进展 ${currentR !== null ? `${currentR.toFixed(2)}R` : `${priceMovePct.toFixed(2)}%`}（价格 ${priceMovePct >= 0 ? '+' : ''}${priceMovePct.toFixed(2)}%），` +
         (usedTrailStop
-          ? `启动自适应宽追踪（回撤距 ${trail.toFixed(2)}%），把止损从 ${input.currentStop} 移到 ${candidate.toFixed(6)}`
-          : profitLocked
+          ? `启动自适应宽追踪（回撤距 ${trail.toFixed(2)}%），把止损从 ${input.currentStop} 移到 ${finalCandidate.toFixed(6)}`
+          : finalProfitLocked
             ? `触发阶梯锁利，将止损抬升至 +${effectiveProfitLockFloorR.toFixed(2).replace(/\.00$/, '')}R 利润位 ${floorStop.toFixed(6)}（原止损 ${input.currentStop}）`
             : `移至含费率缓冲保本位 ${breakeven.toFixed(6)}（原止损 ${input.currentStop}）`) +
         '（只往有利方向移，不再退回）。'
       : `浮盈 ${input.unrealizedPnlPercent.toFixed(2)}% 已达保本阈值 ${input.triggerPercent}%，` +
         (trail > 0
-          ? `按价格回撤 ${trail}% 追踪，把止损从 ${input.currentStop} 移到 ${candidate.toFixed(6)}`
+          ? `按价格回撤 ${trail}% 追踪，把止损从 ${input.currentStop} 移到 ${finalCandidate.toFixed(6)}`
           : `把止损从 ${input.currentStop} 移到开仓价 ${breakeven}`) +
         '（只往有利方向移，不再退回）。',
   };

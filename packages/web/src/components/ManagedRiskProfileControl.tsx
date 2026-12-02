@@ -38,7 +38,7 @@ const PROFILE_SEGMENT_ACTIVE: Record<ManagedRiskProfileId, string> = {
 export function managedRiskProfileTitle(profile: ManagedRiskProfileId): string {
   const spec = MANAGED_RISK_PROFILES[profile];
   return (
-    `风险护栏 · ${spec.label}档：单笔风险 ${spec.riskPerTradePercent}% · 同向 ≤ ${spec.maxDirectionalRiskPercent}% · ` +
+    `风险护栏 · ${spec.label}档：最多 ${spec.maxPositions} 仓 · 单笔风险 ${spec.riskPerTradePercent}% · 同向 ≤ ${spec.maxDirectionalRiskPercent}% · ` +
     `BTC/ETH ≤ ${spec.btcEthMaxLeverage}x · 山寨 ≤ ${spec.altcoinMaxLeverage}x · ` +
     `保证金 ≤ ${spec.maxMarginUsage}% · 日亏熔断 ${spec.maxDailyLossPercent}% / 总回撤 ${spec.maxTotalDrawdownPercent}%。` +
     '每单具体杠杆由模型在护栏与交易所真实上限内自主决策。'
@@ -236,7 +236,7 @@ export function ManagedRiskProfileCards({
               </span>
             </span>
             <span className="num text-xs font-medium text-ink-mid">
-              单笔 {spec.riskPerTradePercent}% · 主流 ≤ {spec.btcEthMaxLeverage}x · 山寨 ≤ {spec.altcoinMaxLeverage}x
+              最多 {spec.maxPositions} 仓 · 单笔 {spec.riskPerTradePercent}% · {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
             </span>
             <span className="num text-[11px] text-ink-faint">
               同向 ≤ {spec.maxDirectionalRiskPercent}% · 保证金 ≤ {spec.maxMarginUsage}% · 日亏 {spec.maxDailyLossPercent}%
