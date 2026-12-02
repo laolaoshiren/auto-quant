@@ -1343,4 +1343,9 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
     enableAgenticProtocol: true,
   });
   assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
+  assert.match(
+    bundle.systemPrompt,
+    /1\.2×ATR15m 噪声底线.*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
+    'systemPrompt 规则 6 须与规则 2/5 保持同口径（明示 1.2×ATR 止损底线与 take_profit 为 100% 全仓止盈，避免 1.8R–2.1R 提前截断 +2.5R 宽追踪）',
+  );
 });

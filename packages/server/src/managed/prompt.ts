@@ -270,7 +270,7 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
     `   - 最大同时持仓 ${rc.maxPositions} 笔 · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
     `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
-    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费）与合理 \`take_profit\`（建议盈亏比 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1）；`,
+    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费且 ≥ 1.2×ATR15m 噪声底线、推荐 2.0–2.5×ATR15m）与远端 Maker \`take_profit\`（风控底线 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
     breakevenEnabled
       ? `   - **30 秒三段式保本/锁利/追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${fmtR(beParams.breakevenTriggerR)}R 且价格走幅 ≥ ${beParams.minBreakevenPriceMovePct}%** 自动移至含 +${beParams.breakevenFeeBufferPct}% 费率缓冲的保本位；浮盈达 **+${fmtR(beParams.profitLockTriggerR)}R** 自动阶梯锁利将止损抬升至 **+${fmtR(beParams.profitLockFloorR)}R** 实质利润位（防 V 反归零）；浮盈达 **+${fmtR(beParams.trailTriggerR)}R** 自动启动 **max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)** 宽幅追踪。`
       : '   - **30 秒机械保本守卫**：当前关闭，止损移动由你通过 `adjust_protection` 管理（只允许更紧、禁止放宽）。',
