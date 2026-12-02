@@ -26,7 +26,7 @@ export const NOTE_DEFAULT_TTL_MS = 7 * 24 * 3600_000; // 7 天自动过期
 export const NOTE_OUT_OF_POOL_TTL_MS = 24 * 3600_000; // 标的离池 24h 后自动退休
 export const NOTE_MAX_COUNTEREXAMPLES = 3; // ≥ 3 次反例自动退休
 export const NOTE_BODY_MAX_LENGTH = 240;
-export const NOTE_TRIGGER_MAX_LENGTH = 240; // 放宽至 240 字符，避免 A/B 双方案截断 B 方案价位
+export const NOTE_TRIGGER_MAX_LENGTH = 320; // 放宽至 320 字符，完整保留 A/B 双方案与 C 反例失效价位，防截断丢失失效词
 
 export interface ManagedNote {
   id: number;

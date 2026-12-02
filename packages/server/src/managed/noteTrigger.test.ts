@@ -478,8 +478,8 @@ function createTrader(name: string): number {
   }).id;
 }
 
-test('★ notes.ts 增强：放宽触发条件上限至 240 字符防截断 B 方案、派生 parsedTriggers/priorityScore、listActive 按 effectiveWeight×confidence 排序并过滤过期', () => {
-  assert.equal(NOTE_TRIGGER_MAX_LENGTH, 240);
+test('★ notes.ts 增强：放宽触发条件上限至 320 字符防截断 A/B/C 反例、派生 parsedTriggers/priorityScore、listActive 按 effectiveWeight×confidence 排序并过滤过期', () => {
+  assert.equal(NOTE_TRIGGER_MAX_LENGTH, 320);
   const traderId = createTrader('note-trigger-bot');
   const t0 = Date.UTC(2026, 11, 1, 10, 0, 0);
 
@@ -694,4 +694,77 @@ test('★ P1-8 与持仓笔记清理：已触达失效条件的笔记绝不触�
     }),
     false,
   );
+});
+
+test('★ 线上真实笔记回归（FIGHT/DOGE/HANA/ZEC/BTC）：反例/假破位/突破失败判失效 + 方向反向突破绝不误唤醒', () => {
+  const nowMs = Date.parse('2026-12-02T06:00:00.000Z');
+
+  // 1) `C) 反例：...` 即使尾部「→ 放弃」被截断，也必须识别为失效条件
+  const fight = parseNotePriceTriggers(
+    'A) 15m 缩量(<1.2x) 回踩 0.0255-0.0262 收长下影 → market 多；B) 15m 收上 0.0285 → market 多；C) 反例：15m 实体收破 0.0248',
+    0.0265,
+  );
+  const fightBreak = fight.find((t) => t.kind === 'break_below');
+  assert.ok(fightBreak && fightBreak.isInvalidation === true, 'C) 反例：收破 0.0248 必须标为失效');
+
+  // 2) `假破位 / 全离场` 与 `突破失败，转观望不抄底` 必须标为失效
+  const zec = parseNotePriceTriggers(
+    'A) 收破 794 → 空单持有；C) 反例：15m 实体收上 818 → 假破位，减仓至上破 822 全离场。',
+    800,
+  );
+  assert.ok(
+    zec.filter((t) => t.kind === 'break_above').every((t) => t.isInvalidation === true),
+    'ZEC 818/822 假破位与全离场必须全部标为失效',
+  );
+  const btc = parseNotePriceTriggers(
+    'A) 15m 实体收上 59640 → market 多；B) 15m 放量实体收破 58927 → 突破失败，转观望不抄底。',
+    59300,
+  );
+  assert.equal(
+    btc.find((t) => t.kind === 'break_below')?.isInvalidation,
+    true,
+    '突破失败转观望必须标为失效',
+  );
+
+  // 3) 历史 240 字符截断丢掉「反例」词的 HANAUSDT [long] 笔记：
+  //    多头笔记的 break_below 0.0220 绝不得作为多头开仓唤醒，且现价跌破 0.0220 时作废整条笔记！
+  const hanaNote = makeNote({
+    id: 401,
+    symbol: 'HANAUSDT',
+    bias: 'long',
+    triggerCondition:
+      'A) 15m 回踩 0.0228-0.0232 → market 多；B) 15m 收上 0.0238 → market 多；C) 15m 放量实体收破 0.022',
+    confidence: 80,
+  });
+  const brokenMatches = evaluateNotePriceTriggers({
+    notes: [hanaNote],
+    priceBySymbol: new Map([['HANAUSDT', { price: 0.0219, barLow: 0.0218, barHigh: 0.0229 }]]),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs,
+  });
+  assert.equal(
+    brokenMatches.length,
+    0,
+    '多头笔记现价跌破反向突破位 0.022 时必须判定失效，绝不可误触发多头唤醒',
+  );
+
+  // 4) 空头笔记中的 break_above 0.0592 触达时同样判定失效、绝不唤醒做空
+  const dogeNote = makeNote({
+    id: 402,
+    symbol: 'DOGEUSDT',
+    bias: 'short',
+    triggerCondition: 'A) 反抽 0.0589-0.0591 → market 空；C) 反例：15m 实体收上 0.0592 站稳',
+    confidence: 80,
+  });
+  const dogeInvalid = evaluateNotePriceTriggers({
+    notes: [dogeNote],
+    priceBySymbol: new Map([['DOGEUSDT', { price: 0.0593, barLow: 0.0589, barHigh: 0.0595 }]]),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    nowMs,
+  });
+  assert.equal(dogeInvalid.length, 0, '空头笔记现价站上反例位 0.0592 时必须静默作废');
 });

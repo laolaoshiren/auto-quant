@@ -2114,22 +2114,24 @@ export class RiskEngine {
 
     /*
      * 初始止损 ATR 噪声底线（仅 ai_managed 新开仓，按标的实时 ATR15m 自适应，不误伤低波主流币）：
-     * 实盘 80 笔归因显示初始止损 <1.0% 的贴脸窄止损（如 HYPE 0.75% / ADA 0.32%）PF 仅 0.30、
-     * 单独吃掉 35% 全账户手续费且 12 分钟内即被正常波动扫出；同时 4 切分 OOS 验证低波币 2×ATR (<1.2%)
-     * PF 高达 1.44，故以波动率自适应的 1.0×ATR15m 为硬下限（绝不用固定百分比误杀低波 BTC/ETH）。
+     * - 实盘 80 笔归因显示初始止损 <1.0% 的贴脸窄止损（如 HYPE 0.75% / ADA 0.32%）PF 仅 0.30、
+     *   单独吃掉 35% 全账户手续费且 12 分钟内即被正常波动扫出；
+     * - 4 切分 OOS（Full-24 / Set A / Set B / 28d OI）进一步证伪过紧止损：1.5×ATR15m 在 Full-24 亏 -67.8%、
+     *   在全新 Set B 亏 -79.5%（PF 0.79），而 2.0–2.5×ATR15m 为全正高原（峰值 2.0×ATR 均 PF 1.26 / 均 Sharpe 2.39）。
+     * - 硬底线与保本/追踪呼吸空间统一对齐为 1.2×ATR15m（兼顾结构极紧回踩与低波主流），Prompt 锚定 2.0–2.5×ATR15m。
      */
     if (managedGuard !== undefined && !options.isAdd) {
       const entryAtr15mPct =
         radarEntry?.atr15mPct ?? managedGuard.atr15mBySymbol?.get(symbol) ?? null;
       if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
         const stopDistAtr = stopDistancePercent / entryAtr15mPct;
-        if (stopDistAtr + 1e-9 < 1.0) {
+        if (stopDistAtr + 1e-9 < 1.2) {
           return {
             ok: false,
             reason:
-              `初始止损过窄拦截（1.0×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
-              `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< 1.0×ATR15m=${entryAtr15mPct.toFixed(2)}%）。` +
-              `窄于 1×ATR 的贴脸止损会显著放大手续费磨损并在正常 15m 波动中被秒扫，请把止损放在真实结构失效位之外（建议 1.5–2.0×ATR15m）或直接观望。`,
+              `初始止损过窄拦截（1.2×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
+              `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< 1.2×ATR15m=${entryAtr15mPct.toFixed(2)}%）。` +
+              `窄于 1.2×ATR 的贴脸止损极易在正常 15m 影线波动中被秒扫并放大手续费磨损，请把止损放在真实结构失效位之外（推荐 2.0–2.5×ATR15m）或直接观望。`,
           };
         }
       }
@@ -2250,7 +2252,9 @@ export class RiskEngine {
 
     if (notional > maxNotionalByRatio) {
       adjustments.push(
-        `名义价值已从 $${notional.toFixed(2)} 降至 $${maxNotionalByRatio.toFixed(2)}（上限为权益的 ${maxRatio} 倍）。`,
+        useMarginLimit
+          ? `名义价值已从 $${notional.toFixed(2)} 降至 $${maxNotionalByRatio.toFixed(2)}（以可用保证金 × ${leverageCap}x 为上限）。`
+          : `名义价值已从 $${notional.toFixed(2)} 降至 $${maxNotionalByRatio.toFixed(2)}（上限为权益的 ${maxRatio} 倍）。`,
       );
       notional = maxNotionalByRatio;
     }

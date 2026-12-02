@@ -112,17 +112,17 @@ export interface EvaluateNotePriceTriggersInput {
 /* -------------------------------------------------------------------------- */
 
 const INVALIDATION_RE =
-  /(?:(?:则|即|就|直接|立即)?(?:删除|作废|失效|证伪|撤销|取消|放弃|废弃|移除|清掉|淘汰)|(?:失效|证伪)(?:条件|位|价|线)?\s*[:：]?|\b(?:invalidat(?:e|ed|ion)|invalid|delete|cancel|discard|void|abandon)\b)/i;
+  /(?:(?:则|即|就|直接|立即)?(?:删除|作废|失效|证伪|撤销|取消|放弃|废弃|移除|清掉|淘汰)|(?:失效|证伪|反例)(?:条件|位|价|线)?\s*[:：]?|假破位|假突破|突破失败|跌破失败|转观望|不抄底|不摸顶|\b(?:invalidat(?:e|ed|ion)|invalid|delete|cancel|discard|void|abandon)\b)/i;
 
 /** 纯持仓退出/止盈/维持观察子句（无新开仓意图时标记为非开仓触发，避免平仓后的旧持仓笔记误唤醒开新单）。 */
 const EXIT_OR_HOLD_ACTION_RE =
-  /(?:余仓全平|全部平仓|全部离场|平仓离场|清仓|全平|余仓减|仅\s*TP|TP\s*顺延|原限价.*持有|继续持有|撤单观望|不加仓)/i;
+  /(?:余仓全平|全部平仓|全部离场|全离场|平仓离场|清仓|全平|余仓减|仅\s*TP|TP\s*顺延|原限价.*持有|继续持有|撤单观望|不加仓)/i;
 
 const ENTRY_ACTION_RE =
   /(?:market|limit|开多|开空|做多|做空|入场|进场|进多|进空|追多|追空|买多|卖空|挂(?:多|空|单)|(?:市价|限价|半仓)[^；;。\n]{0,6}(?:多|空)|多半仓|空半仓)/i;
 
 const CONDITION_OPENER_RE =
-  /(?:若|如果|如|一旦|失效(?:条件|位|价|线)?\s*[:：]|证伪(?:条件|位|价|线)?\s*[:：]|invalidation\s*[:：]|invalidate\b|delete\s+if\b|cancel\s+if\b)/i;
+  /(?:若|如果|如|一旦|(?:失效|证伪|反例)(?:条件|位|价|线)?\s*[:：]|invalidation\s*[:：]|invalidate\b|delete\s+if\b|cancel\s+if\b)/i;
 
 const PRICE_TOKEN_SRC = String.raw`(?:\$\s*)?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)`;
 const PRICE_LOOKBEHIND = String.raw`(?<![A-Za-z0-9_+-]|\d\.)`;
@@ -698,9 +698,15 @@ export function evaluateNotePriceTriggers(input: EvaluateNotePriceTriggersInput)
     const barHigh = Math.max(rawLow, rawHigh);
 
     const triggers = parseNotePriceTriggers(note.triggerCondition, currentPrice);
+    // 方向反向突破安全兜底：多头笔记中的 `break_below` 或空头笔记中的 `break_above`
+    // （常见于文本截断丢掉尾部「→ 放弃」的反例子句）绝不可作为开仓触发，一律视作结构失效位。
+    const isOppositeBreakoutForBias = (trigger: ParsedNotePriceTrigger): boolean =>
+      (note.bias === 'long' && trigger.kind === 'break_below') ||
+      (note.bias === 'short' && trigger.kind === 'break_above');
+
     // 先检查失效/作废价位（仅以现价判定，防单根插针误判失效）：一旦现价已穿破结构失效位，整条观察笔记作废不再触发唤醒
     const invalidated = triggers.some((trigger) => {
-      if (!trigger.isInvalidation) return false;
+      if (!trigger.isInvalidation && !isOppositeBreakoutForBias(trigger)) return false;
       if (trigger.kind === 'break_above') return currentPrice >= trigger.low;
       if (trigger.kind === 'break_below') return currentPrice <= trigger.high;
       return currentPrice >= trigger.low && currentPrice <= trigger.high;
@@ -710,7 +716,7 @@ export function evaluateNotePriceTriggers(input: EvaluateNotePriceTriggersInput)
     let chosen: { trigger: ParsedNotePriceTrigger; hitByCurrentPrice: boolean } | null = null;
 
     for (const trigger of triggers) {
-      if (trigger.isInvalidation) continue;
+      if (trigger.isInvalidation || isOppositeBreakoutForBias(trigger)) continue;
 
       let hitByCurrentPrice = false;
       let hitByBar = false;
@@ -807,7 +813,13 @@ export function extractNoteWatchedSymbolsWithTriggers(
   for (const note of notes) {
     if (isNoteExpiredOrRetired(note, nowMs)) continue;
     const triggers = parseNotePriceTriggers(note.triggerCondition);
-    if (triggers.some((t) => !t.isInvalidation)) {
+    const hasEntryTrigger = triggers.some(
+      (t) =>
+        !t.isInvalidation &&
+        !(note.bias === 'long' && t.kind === 'break_below') &&
+        !(note.bias === 'short' && t.kind === 'break_above'),
+    );
+    if (hasEntryTrigger) {
       const sym = normalizeSymbolKey(note.symbol);
       if (sym) watched.add(sym);
     }

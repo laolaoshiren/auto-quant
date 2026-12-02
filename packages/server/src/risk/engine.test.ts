@@ -3917,14 +3917,14 @@ test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 
   assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
 });
 
-test('★★★ 实盘止漏回归：1.0×ATR15m 初始止损噪声底线（不误杀低波主流）+ 笔记直连触发门槛升至 watch=65', () => {
+test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不误杀低波主流）+ 笔记直连触发门槛升至 watch=65', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const snaps = new Map([
     ['HYPEUSDT', snapshot('HYPEUSDT', 67.05)],
     ['BTCUSDT', snapshot('BTCUSDT', 90_000)],
   ]);
 
-  // 1) 山寨 ATR15m=1.0%，模型给 0.748% (<1.0×ATR) 贴脸止损 → 硬拦截防 12m 秒扫与 3 倍手续费磨损
+  // 1) 山寨 ATR15m=1.0%，模型给 1.12% (<1.2×ATR) 贴脸止损 → 硬拦截防 15m 影线秒扫与手续费磨损
   const tightAlt = engine.review(
     [
       openDecision({
@@ -3932,8 +3932,8 @@ test('★★★ 实盘止漏回归：1.0×ATR15m 初始止损噪声底线（不�
         action: 'open_short',
         leverage: 10,
         positionSizeUsd: 120,
-        stopLoss: 67.55, // 0.746% < 1.0×ATR(1.0%)
-        takeProfit: 65.1,
+        stopLoss: 67.8, // 1.12% < 1.2×ATR(1.0%)
+        takeProfit: 64.5,
       }),
     ],
     environment({
@@ -3949,10 +3949,10 @@ test('★★★ 实盘止漏回归：1.0×ATR15m 初始止损噪声底线（不�
       },
     }),
   );
-  assert.equal(tightAlt.approved.length, 0, '初始止损 < 1.0×ATR15m 必须拦截');
+  assert.equal(tightAlt.approved.length, 0, '初始止损 < 1.2×ATR15m 必须拦截');
   assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截/);
 
-  // 2) 低波主流 BTC ATR15m=0.4%，止损 0.55% (=1.38×ATR ≥ 1.0×ATR) → 正常放行，绝不以固定百分比误杀低波币
+  // 2) 低波主流 BTC ATR15m=0.4%，止损 0.55% (=1.38×ATR ≥ 1.2×ATR) → 正常放行，绝不以固定百分比误杀低波币
   const calmBtc = engine.review(
     [
       openDecision({

@@ -27,8 +27,8 @@
    - 保留 `compression`（箱体蓄势预警）与 `< 75` 无原型低分票、以及雷达方向相反（`isOppositeRadarBias`）标的硬拦截。
 4. **工程与微结构护栏补全**：
    - 机械保本/锁利（`breakeven.ts`）对齐 `1.2×ATR15m` 呼吸空间地板（Stage 1.5 贴脸时优雅降级先移 Stage 1 保本）；
-   - 新开仓风控（`risk/engine.ts`）补齐波动率自适应 `1.0×ATR15m` 初始止损噪声底线（不以固定百分比误杀低波主流币）；
-   - 观察笔记直连触发门槛由 `55` 提升并统一至 `watchThreshold = 65`（`NOTE_TRIGGER_MIN_AI500_SCORE = 65`）；
+   - 新开仓风控（`risk/engine.ts`）补齐波动率自适应 `1.2×ATR15m` 初始止损噪声底线（与保本/追踪呼吸地板 1:1 统一，不以固定百分比误杀低波主流币），Prompt 与风控拒单引导同步锚定 `2.0–2.5×ATR15m`（4 切分 OOS 验证 `1.5×ATR` 在 Full-24 `-67.8%` / Set B `-79.5%`、`1.75×ATR` 仍为负，而 `2.0–2.5×ATR` 为全正高原）；
+   - 观察笔记直连触发门槛由 `55` 提升并统一至 `watchThreshold = 65`（`NOTE_TRIGGER_MIN_AI500_SCORE = 65`）；同步修复线上笔记解析器（`noteTrigger.ts` + `notes.ts`）：将 `反例 / 假破位 / 突破失败 / 转观望 / 全离场` 纳入失效词库、放宽触发文本长度上限至 `320` 字符防截断 C 反例子句，并在 `evaluateNotePriceTriggers` 增加方向反向突破兜底（多头笔记的 `break_below` 与空头笔记的 `break_above` 均视作结构失效位，杜绝作废笔记反向唤醒）；
    - 平仓后再入场冷却由形同虚设的旧默认值 `10 分钟`（短于 15 分钟周期）升级对齐至 4 切分 OOS 基线 **`60 分钟`**（`60m–240m` 宽高原均 4/4 全正，以 `60m` 综合夏普 `2.39` 与 PF `1.26` 最优），并在 Prompt 标的档案显式标注 `[再入冷却中]` 避免模型徒劳提交；异动雷达（`anomalyWake.ts`）同步补齐满仓短路（`occupiedSlots >= maxPositions` 时仅查持仓与 BTC 急变保护，零冗余全市场请求）与再入冷却对齐。
 5. **稳健 / 平衡 / 进取三档统一右尾凸性宽呼吸基线（`BE 1.5R / Lock 1.8R→0.6R / Trail 2.5R / max(2.5×ATR15m, 3.5%)`）**：
    - 标的 15m 市场噪声并不会因用户选择「稳健/平衡」而缩小；原有 `conservative (1.0R/1.5R)` 与 `balanced (1.25R/2.0R)` 过早保本窒息了正常波段赢家，反而在 4 切分 OOS 中**拉低期望并放大最大回撤**。
@@ -47,7 +47,10 @@
 - `chopRiskScale = 0.70 / 0.55`（虽仍 4/4 为正，但未降低震荡折最大回撤反而显著拉低 Full-24 与 Set B 复利收益）；
 - `blockIgnitionInChop = true`（在 BTC 震荡态下封杀山寨 `ignition` 原型，4 切分从 4/4 崩塌至 2/4：Full-24 `-35.0%`、Set A `-28.7%`，错失与大盘脱钩的强势山寨主浪）；
 - `maxAtr15mPct = 1.75%` 硬上限（典型单宇宙过拟合陷阱：Set B 看似涨至 `+177.4%`，但 Full-24 从 `+127.7%` 暴跌至 `+30.9%`、WorstDD 从 `45.3%` 恶化至 `61.0%`）；
-- 无固定 TP 纯追踪（`takeProfitRMultiple = 99`）与过短时间止损（`12h/16h`）；
+- `stopLossAtrMultiple = 1.5× / 1.75× ATR15m` 窄初始止损（4 切分均仅 2/4 正：Full-24 `-67.8% / -10.1%`、Set B `-79.5% / -19.6%`）；
+- `enableDynamicDrawdownThrottle = false` 关闭 CPPI（Full-24 直接崩塌至 `-67.2%` / `DD 76.7%`，证实 `0.80 / 0.65` 动态降档为核心生存防线）；
+- `requireMinScoreEvenIfQualified = true` 强行要求已达标原型再过 `70/75/78` 总分门槛（在 Full-24 / Set A / Set B 全面腰斩：Full-24 `+127.7% → +19.6%`、Set B `+100.1% → +28.7%`，错失启动初期高赔率回踩与挤压入场点）；
+- 无固定 TP 纯追踪（`takeProfitRMultiple = 99`）与偏离 `24h` 的时间止损（`8h/12h/16h/36h/关闭` 在 4 切分中无一全正，唯 `24h` 为清晰倒 U 峰值）；
 - `entryMode = 'auto'` 被动限价单（实盘与 OOS 均验证严重逆向选择）。
 
 ## 影响与权衡
