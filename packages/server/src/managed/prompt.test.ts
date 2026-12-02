@@ -1065,7 +1065,7 @@ test('★ Stage 2 Prompt 渲染：展示四原型标签、截面百分位、顺�
   assert.match(b1.volatilePrompt, /## TRAPUSDT — AI500 \*\*68\/100\*\*.*P61.*⚠贴墙\(0\.5×ATR\)/);
   assert.match(b1.volatilePrompt, /顺向贴墙无空间: 距墙 < 0\.8×ATR/);
   assert.match(b1.volatilePrompt, /## COMPUSDT — AI500 \*\*66\/100\*\*.*原型:波动压缩\(76\)/);
-  assert.match(b1.volatilePrompt, /波动压缩蓄势预警: 优先记观察笔记，等放量破位再入/);
+  assert.match(b1.volatilePrompt, /波动压缩蓄势预警: 仅蓄势预警，风控硬拦截直接开仓/);
   assert.equal(b1.systemPrompt, b2.systemPrompt, 'v3 systemPrompt 跨轮必须逐字节稳定');
   assert.equal(b1.stablePrompt, b2.stablePrompt, '变更 noteTriggeredSymbols 与原型信息不得污染 stablePrompt 前缀缓存');
 });

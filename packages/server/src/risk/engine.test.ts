@@ -3187,7 +3187,7 @@ test('★★★ Switch B：默认开启观察档硬拦截（watch<75 市价与�
     }),
   );
   assert.equal(watchMarket.approved.length, 0);
-  assert.match(watchMarket.rejected[0]?.reason ?? '', /低分观察\/弱势档硬拦截.*strong ≥ 75/);
+  assert.match(watchMarket.rejected[0]?.reason ?? '', /低分观察\/弱势档硬拦截.*三类可执行原型/);
 
   const watchPassiveLimit = engine.review(
     [
@@ -3742,6 +3742,59 @@ test('★★★ 止血 A 呼吸空间护栏（HYPE #116 / MANTRA #112 实盘回�
     wideEnv,
   );
   assert.equal(wideAdjust.approved.length, 1, `留足 ≥ 1.2×ATR15m 的保本上移应放行：${wideAdjust.rejected[0]?.reason ?? ''}`);
+});
+
+test('★★★ 止血 B（90d 3 折 OOS 实证）：硬拦截 archetype=none/compression 的纯高分追高，仅放行命中可执行原型或笔记直连触发', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const snaps = new Map([
+    ['NONEUSDT', snapshot('NONEUSDT', 100)],
+    ['COMPUSDT', snapshot('COMPUSDT', 50)],
+    ['IGNUSDT', snapshot('IGNUSDT', 20)],
+  ]);
+  const radar = new Map([
+    ['NONEUSDT', { score: 86, tier: 'strong' as const, bias: 'long' as const, archetype: 'none' as const, qualified: true }],
+    ['COMPUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'compression' as const, qualified: true }],
+    ['IGNUSDT', { score: 71, tier: 'watch' as const, bias: 'long' as const, archetype: 'ignition' as const, qualified: true }],
+  ]);
+
+  // 1) score=86 但 archetype='none' + score=82 但 archetype='compression' → 全部硬拦截；score=71 但 ignition qualified → 放行
+  const res = engine.review(
+    [
+      openDecision({ symbol: 'NONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
+      openDecision({ symbol: 'COMPUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 49, takeProfit: 53 }),
+      openDecision({ symbol: 'IGNUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 19.6, takeProfit: 21.2 }),
+    ],
+    environment({
+      config: { ...cfg, throttle: { ...cfg.throttle, maxEntriesPerCycle: 5, maxEntriesPerHour: 10 } },
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.deepEqual(res.approved.map((d) => d.symbol), ['IGNUSDT'], `仅可执行原型达标应放行，拒绝: ${JSON.stringify(res.rejected)}`);
+  assert.equal(res.rejected.length, 2);
+  assert.match(res.rejected[0]?.reason ?? '', /无原型纯高分追高拦截/);
+  assert.match(res.rejected[1]?.reason ?? '', /无原型纯高分追高拦截.*波动压缩/);
+
+  // 2) archetype='none' 若命中观察笔记价位直连触发且评分 ≥ 55 → 允许放行评估
+  const noteRes = engine.review(
+    [
+      openDecision({ symbol: 'NONEUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 60, stopLoss: 98, takeProfit: 106 }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: radar,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['NONEUSDT']),
+      },
+    }),
+  );
+  assert.equal(noteRes.approved.length, 1, `观察笔记价位直连触发应放行：${noteRes.rejected[0]?.reason ?? ''}`);
 });
 
 

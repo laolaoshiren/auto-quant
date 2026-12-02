@@ -1671,22 +1671,59 @@ export class RiskEngine {
       radarEntry?.bias !== undefined &&
       radarEntry.bias !== 'neutral' &&
       radarEntry.bias !== orderSide;
+    const isTradableArchetype =
+      radarEntry?.archetype === 'ignition' ||
+      radarEntry?.archetype === 'pullback' ||
+      radarEntry?.archetype === 'squeeze';
+    const isNonTradableArchetype =
+      radarEntry?.archetype === 'none' || radarEntry?.archetype === 'compression';
+    const isNoteTriggeredQualified =
+      radarEntry !== undefined &&
+      managedGuard?.noteTriggeredSymbols?.has(symbol) === true &&
+      radarEntry.score >= 55;
     const hasTradableArchetypeQualified =
       radarEntry !== undefined &&
       radarEntry.qualified === true &&
-      radarEntry.archetype !== 'compression' &&
+      isTradableArchetype &&
       !isOppositeRadarBias;
+
+    /*
+     * 止血 B（90d 12 币 3 折 WFO + 实盘双重验证）：
+     * `archetype === 'none'`（未命中起爆/回踩/挤压三大交易原型、纯靠 strong ≥ 75 混入）与 `compression`（仅蓄势预警）
+     * 在 90 天牛/震/熊三折 OOS 中 111 笔三折全负（-$15.70 / PF 0.84），且对应实盘 36% 入场即死（DOA）。
+     * 默认 block 模式下硬拦截无原型纯高分追高（仅当命中观察笔记价位直连触发且评分 ≥ 55 时允许评估）。
+     */
+    if (
+      enforceWatchGuard &&
+      watchTierMode === 'block' &&
+      radarEntry !== undefined &&
+      isNonTradableArchetype &&
+      !isNoteTriggeredQualified
+    ) {
+      const archText =
+        radarEntry.archetype === 'compression'
+          ? '波动压缩(compression·仅蓄势预警)'
+          : '无匹配原型(none)';
+      return {
+        ok: false,
+        reason:
+          `无原型纯高分追高拦截（止血 B 硬护栏）：${symbol} 当前 AI500 评分 ${radarEntry.score}，但原型为 ${archText}` +
+          `（未命中起爆/回踩/挤压三大可执行原型，亦未触发观察笔记价位）。` +
+          `90d 多格局三折 OOS 与实盘均验证无原型纯高分追高长期负期望，禁止新开仓；请直接 wait 或用 update_notes 记下结构触发价位，待原型成立或触达笔记价位后再入场。`,
+      };
+    }
+
     const isSoftQualified =
       radarEntry !== undefined &&
-      (radarEntry.score >= strongThr ||
+      ((radarEntry.score >= strongThr && !isNonTradableArchetype) ||
         hasTradableArchetypeQualified ||
-        (managedGuard?.noteTriggeredSymbols?.has(symbol) === true && radarEntry.score >= 55));
+        isNoteTriggeredQualified);
     const isWatchOrWeak = enforceWatchGuard && radarEntry !== undefined && !isSoftQualified;
     if (isWatchOrWeak) {
       const tierText = radarEntry.tier === 'watch' ? '观察档(watch)' : '偏弱档(skip)';
       const oppositeBiasNote =
         radarEntry.qualified === true &&
-        radarEntry.archetype !== 'compression' &&
+        isTradableArchetype &&
         isOppositeRadarBias
           ? `，雷达原型达标方向为${radarEntry.bias === 'long' ? '做多(long)' : '做空(short)'}与当前开${isLong ? '多' : '空'}方向相反，不能借反向 qualified 豁免准入`
           : '';
@@ -1695,9 +1732,7 @@ export class RiskEngine {
           ok: false,
           reason:
             `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score} < ${strongThr}` +
-            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行强关注 strong ≥ ${strongThr}` +
-            `、同向 AI500 v3 三类交易原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的` +
-            `（保留达标标的的近价 Maker LIMIT 挂单与突破市价入场）。`,
+            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 55 的标的。`,
         };
       }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;
