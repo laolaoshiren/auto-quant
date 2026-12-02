@@ -133,7 +133,7 @@
 | fastq | 1.20.3 | ISC | Matteo Collina <hello@matteocollina.com> |
 | find-my-way | 9.10.0 | MIT | Tomas Della Vedova - @delvedor (http://delved.org) |
 | get-nonce | 1.0.1 | MIT | Anton Korzunov <thekashey@gmail.com> |
-| glob | 14.0.4 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> (https://blog.izs.me/) |
+| glob | 14.0.7 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> (https://blog.izs.me/) |
 | http-errors | 2.0.1 | MIT | Jonathan Ong <me@jongleberry.com> (http://jongleberry.com) |
 | inherits | 2.0.4 | ISC | — |
 | internmap | 2.0.3 | ISC | Mike Bostock |
@@ -148,7 +148,7 @@
 | lru-cache | 11.5.3 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> |
 | lucide-react | 1.47.0 | ISC | Eric Fennis |
 | mime | 3.0.0 | MIT | Robert Kieffer |
-| minimatch | 11.0.5 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> (http://blog.izs.me) |
+| minimatch | 11.0.10 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> (http://blog.izs.me) |
 | minipass | 7.1.3 | BlueOak-1.0.0 | Isaac Z. Schlueter <i@izs.me> (http://blog.izs.me/) |
 | object-assign | 4.1.1 | MIT | Sindre Sorhus |
 | on-exit-leak-free | 2.1.2 | MIT | Matteo Collina <hello@matteocollina.com> |
@@ -167,8 +167,8 @@
 | react-is | 18.3.1 | MIT | — |
 | react-remove-scroll | 2.7.2 | MIT | Anton Korzunov <thekashey@gmail.com> |
 | react-remove-scroll-bar | 2.3.8 | MIT | Anton Korzunov <thekashey@gmail.com> |
-| react-router | 7.18.4 | MIT | Remix Software <hello@remix.run> |
-| react-router-dom | 7.18.4 | MIT | Remix Software <hello@remix.run> |
+| react-router | 7.18.7 | MIT | Remix Software <hello@remix.run> |
+| react-router-dom | 7.18.7 | MIT | Remix Software <hello@remix.run> |
 | react-smooth | 4.0.4 | MIT | JasonHzq |
 | react-style-singleton | 2.2.3 | MIT | Anton Korzunov (thekashey@gmail.com) |
 | react-transition-group | 4.4.5 | BSD-3-Clause | — |
@@ -207,7 +207,7 @@
 | util-deprecate | 1.0.2 | MIT | Nathan Rajlich <nathan@tootallnate.net> (http://n8.io/) |
 | victory-vendor | 36.9.2 | MIT AND ISC | Formidable |
 | wrappy | 1.0.2 | ISC | Isaac Z. Schlueter <i@izs.me> (http://blog.izs.me/) |
-| ws | 8.21.3 | MIT | Einar Otto Stangvik <einaros@gmail.com> (http://2x.io) |
+| ws | 8.23.1 | MIT | Einar Otto Stangvik <einaros@gmail.com> (http://2x.io) |
 | zod | 4.6.7 | MIT | Colin McDonnell <zod@colinhacks.com> |
 | zustand | 5.0.15 | MIT | Paul Henschel |
 

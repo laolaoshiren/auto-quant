@@ -35,7 +35,12 @@
    - 在**不增加任何风险预算与杠杆**的前提下仅统一宽呼吸保护基线：
      - `conservative`（`R=2%, 10/5x, 熔断 8%/25%`）：从 **2/4 正**（`+7.1% / -22.6% / +4.1% / -6.6%`，均 PF `0.99`、WorstDD `54.5%`）跃升为 **4/4 全正**（**`+70.4% / +25.2% / +92.8% / +8.1%`**，均 PF **`1.20`**、均 Sharpe **`1.93`**、WorstDD 降至 **`47.9%`**）；
      - `balanced`（系统默认档，`R=2%, 20/10x, 熔断 12%/30%`）：从 **3/4 正**（`+6.8% / -17.8% / +33.9% / +22.1%`，均 PF `1.11`、WorstDD `58.4%`）跃升为 **4/4 全正**（**`+65.7% / +14.7% / +54.0% / +21.6%`**，均 PF **`1.21`**、均 Sharpe **`1.87`**、WorstDD 降至 **`50.1%`**）。
-   - 三档风险分层严格归位于单笔风险%、杠杆上限、保证金上限与日/总回撤熔断，同时减少冗余魔数自由度。
+    - 三档风险分层严格归位于单笔风险%、杠杆上限、保证金上限与日/总回撤熔断，同时减少冗余魔数自由度。
+6. **AI500 信号引擎观察态与可交易态口径 1:1 闭环（Milestone 7 + Round 10 复验）**：
+   - 修复 `ai500.ts` 两处信号层隐蔽漏洞：
+     - 当窄幅压缩盘口（`compression`）放出达标主动触发（`ignition` / `squeeze ≥ 74`）时，旧排序按纯分数降序会让高分 `compression(87)` 劫持并覆盖真实 `ignition(78)`，导致 `RiskEngine` 硬拦截刚起爆的真突破；修法为存在达标主动触发时先剔除观察态 `compression` 再全序排序（同时保留纯横盘箱体下 `compression > pullback` 的防误触发）；
+     - 同步在 `scoreAi500Symbol`、`rankAi500Candidates`、`selectMultiArchetypeCandidates` 第 3 步与 `managedReplay` v3 强制 `archetype !== 'compression'`，杜绝高分 `compression` 虚标 `qualified = true` 或在选票器中挤占可交易强关注席位。
+   - Round 10 四切分跨宇宙复验：修复后三档现行配置仍全线 **4/4 全正**（`aggressive` `+127.7% / +37.5% / +100.1% / +51.3%`、`balanced` `+49.1% / +2.5% / +98.8% / +23.8%`、`conservative` `+45.6% / +19.4% / +101.3% / +11.1%`），与实盘 `RiskEngine` 100% 同口径。
 
 ## 证伪清单（严禁回流）
 
@@ -43,7 +48,10 @@
 
 - `minWallVolumeShare = 0.15`（与 `TP=5.0R` 组合后在 Full-24 与 Set B 全面跑输默认 `0.05`）；
 - `maxSameSidePositions = 1`（与逆宏观拦截叠加后退化为单槽，错失趋势主浪）；
-- `chopMaxPositions = 1` / `chopTakeProfitRMultiple = 3.5`（在 Full-24 与 Set A 之间严重分化）；
+- `chopMaxPositions = 1`（Round 11 证伪：4 切分仅 1/4 正，Full-24 `-47.2%`、Set A `-30.5%`、Set B `-4.9%`）；
+- `chopTakeProfitRMultiple = 3.5`（Round 11 证伪：虽 4/4 为正但 Full-24 从 `+127.7%` 暴跌至 `+5.9%`，均 Calmar 从 `1.59` 跌至 `0.80`）；
+- `blockNonTradableInChopOnly = true`（Round 11 证伪：仅在震荡态封杀 `none` 仍崩塌至 2/4 正，Set A `-10.3%`、Set B `-10.2%`，Full-24 仅 `+3.6%`）；
+- `regimeAdaptiveProfitLock = true`（Round 11 证伪：相对默认统一宽呼吸基线 Full-24 回落 `-26.8pp`、均 Calmar `1.60 vs 1.59` 属统计持平，不值得增加额外状态分支自由度）；
 - `chopRiskScale = 0.70 / 0.55`（虽仍 4/4 为正，但未降低震荡折最大回撤反而显著拉低 Full-24 与 Set B 复利收益）；
 - `blockIgnitionInChop = true`（在 BTC 震荡态下封杀山寨 `ignition` 原型，4 切分从 4/4 崩塌至 2/4：Full-24 `-35.0%`、Set A `-28.7%`，错失与大盘脱钩的强势山寨主浪）；
 - `maxAtr15mPct = 1.75%` 硬上限（典型单宇宙过拟合陷阱：Set B 看似涨至 `+177.4%`，但 Full-24 从 `+127.7%` 暴跌至 `+30.9%`、WorstDD 从 `45.3%` 恶化至 `61.0%`）；
