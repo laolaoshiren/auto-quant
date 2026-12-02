@@ -125,6 +125,8 @@ export interface ManagedAnomalyScanInput {
   heldSymbols: readonly string[];
   pendingSymbols: readonly string[];
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
+  /** 可选：平仓后再入场冷却截止时间（仅屏蔽新开仓类唤醒 note_price_trigger / breakout_ignition，不影响持仓与 BTC 急变保护）。 */
+  reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 可选活跃观察笔记：用于提取结构价位条件并在 3 分钟扫描中零 Token 触发直连唤醒。 */
   activeNotes?: readonly ManagedNote[];
   calibration?: {
@@ -221,11 +223,20 @@ export function evaluateAnomalyCandidates(input: {
   heldSymbols: ReadonlySet<string>;
   pendingSymbols: ReadonlySet<string>;
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
+  /** 可选：平仓后再入场冷却截止时间（仅作用于新开仓类唤醒，不拦截持仓/BTC 急变保护）。 */
+  reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
+  /** 可选：仓位槽已满（持仓 + 挂单 >= maxPositions），此时仅保留持仓/BTC 急变保护，跳过新开仓类唤醒。 */
+  slotsFull?: boolean;
   nowMs: number;
 }): ManagedAnomalyTrigger | null {
   const isCooling = (symbol: string): boolean => {
     const until = input.cooldownUntilBySymbol.get(symbol);
     return until !== undefined && until > input.nowMs;
+  };
+  const isEntryCooling = (symbol: string): boolean => {
+    if (isCooling(symbol)) return true;
+    const reentryUntil = input.reentryCooldownUntilBySymbol?.get(symbol);
+    return reentryUntil !== undefined && reentryUntil > input.nowMs;
   };
 
   // 1) 最高优先级：当前持仓标的突发急拉/急砸（第一时间锁利或风控止损）
@@ -255,8 +266,13 @@ export function evaluateAnomalyCandidates(input: {
     }
   }
 
+  // 满仓保护：持仓/挂单已达 maxPositions 上限时，新开仓必被风控硬拒，无需提前唤醒 LLM（常规 15m 周期仍会正常看盘）
+  if (input.slotsFull === true) {
+    return null;
+  }
+
   // 3) 第三优先级：LLM 观察笔记结构价位直连触达（零 Token 守株待兔，高于常规全市场新起爆）
-  //    与 RiskEngine 准入硬门禁 1:1 对齐：若已给出实时 AI500 评分，则拦截 <55 僵尸盘、贴墙 wallBlocked、
+  //    与 RiskEngine 准入硬门禁 1:1 对齐：若已给出实时 AI500 评分，则拦截 <65 弱/僵尸盘、贴墙 wallBlocked、
   //    逆宏观 counterMacro 与方向已反转的过时笔记，避免空耗 LLM 唤醒并防死笔记抢占全局冷却。
   const candidateBySymbol = new Map<string, Ai500Candidate>();
   for (const c of input.candidates) {
@@ -267,7 +283,7 @@ export function evaluateAnomalyCandidates(input: {
     if (!sym) continue;
     if (input.heldSymbols.has(sym) || input.pendingSymbols.has(sym)) continue;
     if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
-    if (isCooling(sym)) continue;
+    if (isEntryCooling(sym)) continue;
     const cand = candidateBySymbol.get(sym);
     if (cand && !isNoteTriggerCandidateEligible(cand, match.note.bias)) {
       continue;
@@ -286,7 +302,7 @@ export function evaluateAnomalyCandidates(input: {
   for (const c of input.candidates) {
     if (input.heldSymbols.has(c.symbol) || input.pendingSymbols.has(c.symbol)) continue;
     if (isNonCryptoAsset(c.symbol) || isStableBaseAsset(c.symbol)) continue;
-    if (isCooling(c.symbol)) continue;
+    if (isEntryCooling(c.symbol)) continue;
     if (c.bias === 'neutral') continue;
     if (c.wallBlocked === true) continue;
     if (c.counterMacro === true) continue;
@@ -359,6 +375,32 @@ export async function scanManagedAnomaly(
   const heldSet = new Set(input.heldSymbols);
   const pendingSet = new Set(input.pendingSymbols);
   const alwaysSet = new Set<string>(['BTCUSDT', ...input.heldSymbols]);
+  const occupiedSlots = new Set([...heldSet, ...pendingSet]).size;
+  const maxPositions = input.config.riskControl.maxPositions;
+  const slotsFull =
+    Number.isFinite(maxPositions) && maxPositions > 0 && occupiedSlots >= maxPositions;
+
+  // 满仓短路优化：持仓 + 挂单已达 maxPositions 上限时，只查持仓与 BTC 的 15m 急变保护，
+  // 跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询（零无效 REST 权重、零被风控拒单的无效提前唤醒）。
+  if (slotsFull) {
+    const shockBySymbol = new Map<string, BarShockResult>();
+    await mapConcurrent([...alwaysSet], ANOMALY_CONCURRENCY, async (sym) => {
+      const k15 = await input.marketData.getKlines(sym, '15m', 96).catch(() => [] as Kline[]);
+      if (k15.length === 0) return;
+      const shock = detectBarShock(k15, sym);
+      if (shock) shockBySymbol.set(sym, shock);
+    });
+    return evaluateAnomalyCandidates({
+      candidates: [],
+      shockBySymbol,
+      heldSymbols: heldSet,
+      pendingSymbols: pendingSet,
+      cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+      reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
+      slotsFull: true,
+      nowMs,
+    });
+  }
 
   const universeRows = await input.marketData.getUniverseOverview().catch((err) => {
     log.debug(`异动雷达全市场快照拉取跳过：${(err as Error).message}`);
@@ -470,14 +512,16 @@ export async function scanManagedAnomaly(
   };
 
   // 第三优先级：观察笔记价位直连触发（高于全市场新起爆，仅为未入初筛的笔记标的补拉 15m K 线，
-  // 且对真正触价的笔记标的执行与 RiskEngine 同口径的 AI500 >= 55 / 非贴墙 / 非逆宏观 / 同向准入校验，
-  // 杜绝 27–52 分僵尸盘或贴墙笔记反复空唤醒 LLM）
+  // 且对真正触价的笔记标的执行与 RiskEngine 同口径的 AI500 >= 65 / 非贴墙 / 非逆宏观 / 同向准入校验，
+  // 杜绝 <65 弱/僵尸盘或贴墙笔记反复空唤醒 LLM）
   const activeNotes = input.activeNotes ?? [];
   const noteWatchedSymbols = extractNoteWatchedSymbolsWithTriggers(activeNotes, nowMs);
   if (activeNotes.length > 0 && noteWatchedSymbols.size > 0) {
-    const isCooling = (sym: string): boolean => {
+    const isEntryCooling = (sym: string): boolean => {
       const until = input.cooldownUntilBySymbol.get(sym);
-      return until !== undefined && until > nowMs;
+      if (until !== undefined && until > nowMs) return true;
+      const reentryUntil = input.reentryCooldownUntilBySymbol?.get(sym);
+      return reentryUntil !== undefined && reentryUntil > nowMs;
     };
     const isLiquidNoteSymbol = (sym: string): boolean => {
       if (CORE_MAJOR_SYMBOL_SET.has(sym) || pulseEligibleSet.has(sym)) return true;
@@ -502,7 +546,7 @@ export async function scanManagedAnomaly(
       if (heldSet.has(sym) || pendingSet.has(sym)) continue;
       if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
       if (!isLiquidNoteSymbol(sym)) continue;
-      if (isCooling(sym)) continue;
+      if (isEntryCooling(sym)) continue;
       extraNoteSymbols.push(sym);
     }
 
@@ -546,12 +590,19 @@ export async function scanManagedAnomaly(
       }
     }
 
+    const mergedNoteCooldowns = new Map<string, number>(input.cooldownUntilBySymbol);
+    if (input.reentryCooldownUntilBySymbol) {
+      for (const [sym, until] of input.reentryCooldownUntilBySymbol) {
+        const prev = mergedNoteCooldowns.get(sym) ?? 0;
+        if (until > prev) mergedNoteCooldowns.set(sym, until);
+      }
+    }
     const noteMatches = evaluateNotePriceTriggers({
       notes: activeNotes,
       priceBySymbol,
       heldSymbols: heldSet,
       pendingSymbols: pendingSet,
-      cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+      cooldownUntilBySymbol: mergedNoteCooldowns,
       nowMs,
     });
     if (noteMatches.length > 0) {
@@ -646,6 +697,7 @@ export async function scanManagedAnomaly(
         heldSymbols: heldSet,
         pendingSymbols: pendingSet,
         cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+        reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
         nowMs,
       });
       if (noteTrigger) {
@@ -771,6 +823,7 @@ export async function scanManagedAnomaly(
     heldSymbols: heldSet,
     pendingSymbols: pendingSet,
     cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+    reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
     nowMs,
   });
 }

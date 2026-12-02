@@ -312,46 +312,28 @@ test('追踪防抖：已在盈利侧时微幅改善（<0.15%）不撤换保护�
 /*  智能托管 2.0 三档风格驱动保本与宽追踪                                       */
 /* -------------------------------------------------------------------------- */
 
-test('★ 智能托管三档参数映射：稳健(1.0R/1.5R/2.0×ATR/2.5%) · 平衡(1.25R/2.0R/2.2×ATR/3.0%) · 进取(1.5R/2.5R/2.5×ATR/3.5%)', () => {
-  const cons = resolveManagedBreakevenParams(unboundedAiManagedConfig('conservative'));
-  assert.deepEqual(
-    {
-      be: cons.breakevenTriggerR,
-      tr: cons.trailTriggerR,
-      atr: cons.trailAtrMultiplier,
-      floor: cons.trailFloorPct,
-    },
-    { be: 1.0, tr: 1.5, atr: 2.0, floor: 2.5 },
-  );
-
-  const bal = resolveManagedBreakevenParams(unboundedAiManagedConfig('balanced'));
-  assert.deepEqual(
-    {
-      be: bal.breakevenTriggerR,
-      tr: bal.trailTriggerR,
-      atr: bal.trailAtrMultiplier,
-      floor: bal.trailFloorPct,
-    },
-    { be: 1.25, tr: 2.0, atr: 2.2, floor: 3.0 },
-  );
-
-  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
-  assert.deepEqual(
-    {
-      be: agg.breakevenTriggerR,
-      tr: agg.trailTriggerR,
-      atr: agg.trailAtrMultiplier,
-      floor: agg.trailFloorPct,
-    },
-    { be: 1.5, tr: 2.5, atr: 2.5, floor: 3.5 },
-  );
+test('★ 智能托管三档参数映射：三档统一右尾凸性宽呼吸基线 (1.5R/2.5R/2.5×ATR/3.5%)', () => {
+  const expected = { be: 1.5, tr: 2.5, atr: 2.5, floor: 3.5 };
+  for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
+    const p = resolveManagedBreakevenParams(unboundedAiManagedConfig(id));
+    assert.deepEqual(
+      {
+        be: p.breakevenTriggerR,
+        tr: p.trailTriggerR,
+        atr: p.trailAtrMultiplier,
+        floor: p.trailFloorPct,
+      },
+      expected,
+      `${id} 档应统一采用右尾凸性宽呼吸保护基线`,
+    );
+  }
 });
 
-test('★ 进取档保本/追踪门槛：1.2R 暂不移保本、1.6R 移含费率缓冲保本但不追踪、2.6R 启 2.5×ATR/3.5% 宽追踪', () => {
+test('★ 统一宽呼吸保本/追踪门槛：1.2R 全档位均不早移保本、1.6R 移含费率缓冲保本但不追踪、2.6R 启 2.5×ATR/3.5% 宽追踪', () => {
   const aggCfg = unboundedAiManagedConfig('aggressive');
   // entry=100, SL=96 → 1R = 4
 
-  // 1) +1.2R (mark=104.8, +4.8%)：低于进取档 1.5R，严禁过早移保本；同价位稳健档(1.0R)则会移
+  // 1) +1.2R (mark=104.8, +4.8%)：低于统一 1.5R 门槛，进取档与稳健档均不得过早移保本窒息趋势赢家
   const agg12 = shouldMoveStopToBreakeven(
     base({
       entryPrice: 100,
@@ -375,12 +357,12 @@ test('★ 进取档保本/追踪门槛：1.2R 暂不移保本、1.6R 移含费�
       markPrice: 104.8,
       unrealizedPnlPercent: 48,
       triggerPercent: 5,
-      trailPercent: 2.5,
+      trailPercent: 3.5,
       atr15mPct: 2.0,
       managedConfig: unboundedAiManagedConfig('conservative'),
     }),
   );
-  assert.equal(cons12.move, true, '稳健档在 1.2R (≥1.0R) 应触发保本');
+  assert.equal(cons12.move, false, '稳健档统一右尾宽呼吸基线后，在 1.2R (<1.5R) 亦不得过早移保本');
 
   // 2) +2.0R (mark=108)：进取档 ≥1.5R 但 <2.5R → 移至含 +0.12% 费率缓冲保本位 (100.12)，暂不追踪
   const agg20 = shouldMoveStopToBreakeven(
@@ -431,8 +413,8 @@ test('★ Stage 1.5 阶梯锁利棘轮：三档参数映射 + 实盘 TRUMPUSDT +
       agg: [agg.profitLockTriggerR, agg.profitLockFloorR],
     },
     {
-      cons: [1.25, 0.35],
-      bal: [1.55, 0.45],
+      cons: [1.8, 0.6],
+      bal: [1.8, 0.6],
       agg: [1.8, 0.6],
     },
   );

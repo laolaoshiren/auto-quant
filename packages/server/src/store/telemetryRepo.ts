@@ -262,6 +262,21 @@ export const tradeEvents = {
   },
 
   /**
+   * 窗口内发生过平仓的标的及其最近一次平仓时间 —— 供异动雷达提前剔除仍在再入场冷却期的标的，
+   * 避免提前唤醒 LLM 后再被 RiskEngine 硬拒绝。
+   */
+  recentExitsSince(
+    traderId: number,
+    sinceIso: string,
+  ): Array<{ symbol: string; created_at: string }> {
+    return getDb().all<{ symbol: string; created_at: string }>(
+      "SELECT symbol, MAX(created_at) AS created_at FROM trade_events WHERE trader_id = ? AND kind = 'exit' AND created_at >= ? GROUP BY symbol",
+      traderId,
+      sinceIso,
+    );
+  },
+
+  /**
    * 这个机器人最后一次平仓是什么时候（任意标的）。
    *
    * 提示词的「本周期约束」区块要告诉模型它离再入场冷却还有多远。冷却本身是**按标的**

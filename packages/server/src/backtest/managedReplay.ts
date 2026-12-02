@@ -218,6 +218,10 @@ export interface ReplayProfileConfig {
   maxSameSidePositions?: number;
   /** 可选（P0-3 验证）：保本/阶梯锁利新止损距现价的最小 ATR15m 呼吸空间（如 1.2；默认关闭）。 */
   minBreakevenBreathingAtr?: number;
+  /** 可选：单标的 15m ATR% 上限（例如 2.0 / 2.5，过滤极端失控暴动币；默认关闭）。 */
+  maxAtr15mPct?: number;
+  /** 可选：BTC 4h `range_chop` 震荡态下跳过 `ignition` 放量追破原型（防假突破套牢；默认 false）。 */
+  blockIgnitionInChop?: boolean;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -1661,28 +1665,21 @@ export function runManagedReplay(
           initialStopLoss: pos.initialStopLoss,
           atr15mPct,
           trailAtrMultiplier: profile.trailingAtrMultiple,
+          minBreakevenBreathingAtr: profile.minBreakevenBreathingAtr,
         });
 
         if (verdict.move && verdict.newStop !== null) {
-          const minBeAtr = profile.minBreakevenBreathingAtr ?? 0;
-          const breathingBlocked =
-            minBeAtr > 0 &&
-            atrVal !== null &&
-            atrVal > 0 &&
-            Math.abs(bar.close - verdict.newStop) < minBeAtr * atrVal;
-          if (!breathingBlocked) {
-            const feeBuf = (profile.breakevenFeeBufferPct ?? 0.12) / 100;
-            const beRef =
-              pos.side === 'long'
-                ? pos.entryPrice * (1 + feeBuf)
-                : pos.entryPrice * (1 - feeBuf);
-            const pastBe =
-              pos.side === 'long'
-                ? verdict.newStop > beRef * 1.0002
-                : verdict.newStop < beRef * 0.9998;
-            pos.stopLoss = verdict.newStop;
-            pos.stopStage = pastBe ? 'trailing' : 'breakeven';
-          }
+          const feeBuf = (profile.breakevenFeeBufferPct ?? 0.12) / 100;
+          const beRef =
+            pos.side === 'long'
+              ? pos.entryPrice * (1 + feeBuf)
+              : pos.entryPrice * (1 - feeBuf);
+          const pastBe =
+            pos.side === 'long'
+              ? verdict.newStop > beRef * 1.0002
+              : verdict.newStop < beRef * 0.9998;
+          pos.stopLoss = verdict.newStop;
+          pos.stopStage = pastBe ? 'trailing' : 'breakeven';
         }
       }
     }
@@ -1992,9 +1989,27 @@ export function runManagedReplay(
         }
       }
 
+      if (
+        profile.blockIgnitionInChop &&
+        btcRegime?.regime === 'range_chop' &&
+        candidate.archetype === 'ignition'
+      ) {
+        pushTrace('skipped', 'chop_ignition_blocked');
+        continue;
+      }
+
       const atrVal =
         last(atr([...visible15m], Math.min(14, Math.max(3, visible15m.length - 1)))) ??
         bar.close * 0.015;
+      if (
+        profile.maxAtr15mPct !== undefined &&
+        profile.maxAtr15mPct > 0 &&
+        bar.close > 0 &&
+        (atrVal / bar.close) * 100 > profile.maxAtr15mPct
+      ) {
+        pushTrace('skipped', 'atr15m_too_high');
+        continue;
+      }
       const vp = opp.volumeProfile ?? computeVolumeProfile(visible15m, bar.close);
 
       // 观察/偏弱档在 auto 模式下走回踩 Maker 限价单（满足风控硬护栏），强关注或 market 模式走市价

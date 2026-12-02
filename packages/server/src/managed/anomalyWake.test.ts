@@ -733,3 +733,91 @@ test('★ 上游准入同步：compression 蓄势预警跳过唤醒；strong≥8
   });
   assert.ok(okIgnition && okIgnition.kind === 'breakout_ignition' && okIgnition.symbol === 'IGNUSDT');
 });
+
+test('★ 满仓短路 & 再入场冷却对齐：满仓仅保持仓/BTC急变，再入场冷却只拦新开仓不拦BTC急变', async () => {
+  const now = 40_000_000;
+  const shockedBar: BarShockResult = {
+    shocked: true,
+    multiple: 2.8,
+    movePct: -2.4,
+    rangePct: 2.9,
+    direction: 'down',
+  };
+
+  // 1) slotsFull=true 时，新起爆被静默屏蔽，但持仓急变与 BTC 急变仍第一时间唤醒
+  const suppressedWhenFull = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 88, archetype: 'ignition', qualified: true })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(['SOLUSDT', 'ZECUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    slotsFull: true,
+    nowMs: now,
+  });
+  assert.equal(suppressedWhenFull, null, '满仓时新起爆不得唤醒 LLM');
+
+  const btcStillWakesWhenFull = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'MMTUSDT', score: 88 })],
+    shockBySymbol: new Map([['BTCUSDT', shockedBar]]),
+    heldSymbols: new Set(['SOLUSDT', 'ZECUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    slotsFull: true,
+    nowMs: now,
+  });
+  assert.equal(btcStillWakesWhenFull?.kind, 'btc_shock', '满仓时大盘 BTC 急变仍必须立即唤醒保护持仓');
+
+  // 2) reentryCooldownUntilBySymbol 仅屏蔽新开仓，绝不屏蔽 BTC 急变保护
+  const blockedByReentry = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'HYPEUSDT', score: 88, archetype: 'ignition', qualified: true })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    reentryCooldownUntilBySymbol: new Map([['HYPEUSDT', now + 45 * 60_000]]),
+    nowMs: now,
+  });
+  assert.equal(blockedByReentry, null, '处于 60m 平仓再入冷却的标的不得触发 breakout_ignition 唤醒');
+
+  const btcShockIgnoresReentry = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([['BTCUSDT', shockedBar]]),
+    heldSymbols: new Set(['ZECUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    reentryCooldownUntilBySymbol: new Map([['BTCUSDT', now + 45 * 60_000]]),
+    nowMs: now,
+  });
+  assert.equal(btcShockIgnoresReentry?.kind, 'btc_shock', 'BTC 近期平仓冷却绝不得屏蔽大盘 BTC 急变保护');
+
+  // 3) scanManagedAnomaly 端到端满仓短路：不调用 getUniverseOverview，只查 BTC + 持仓 15m K 线
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.riskControl.maxPositions = 2;
+  let universeCalls = 0;
+  const klineSyms: string[] = [];
+  const fullQuiet = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => {
+        universeCalls += 1;
+        return [];
+      },
+      getKlines: async (sym: string) => {
+        klineSyms.push(sym);
+        return makeFlatBars(30, 100, 0.004);
+      },
+    } as unknown as MarketDataService,
+    heldSymbols: ['ZECUSDT', 'STRKUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(fullQuiet, null);
+  assert.equal(universeCalls, 0, '满仓短路必须跳过全市场 getUniverseOverview 请求');
+  assert.deepEqual(
+    [...new Set(klineSyms)].sort(),
+    ['BTCUSDT', 'STRKUSDT', 'ZECUSDT'],
+    '满仓短路只允许查询 BTC 与当前持仓的 15m K 线',
+  );
+});

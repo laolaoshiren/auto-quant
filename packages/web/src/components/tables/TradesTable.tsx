@@ -226,8 +226,8 @@ export function TradesTable({
                     className={`td num text-right whitespace-nowrap font-semibold ${pnlColor(trade.netPnl)}`}
                     title={feeBreakdownTitle}
                   >
-                    {fmtUsdSigned(trade.netPnl, 2)}
-                    <span className="font-normal opacity-70"> · {fmtPercent(trade.pnlPercent)}</span>
+                    <div>{fmtUsdSigned(trade.netPnl, 2)}</div>
+                    <div className="text-xs font-normal opacity-75">{fmtPercent(trade.pnlPercent)}</div>
                   </td>
                   <td className="td whitespace-nowrap" title={reconciled ? RECONCILED_TITLE : undefined}>
                     <span className="text-ink-lo">

@@ -48,9 +48,10 @@ export interface ManagedBreakevenParams {
 
 /**
  * 智能托管 2.0：根据当前策略配置的风险档位解析三段式保护参数（保本 → 阶梯锁利 → 自适应宽追踪）。
- * - `conservative`（稳健）：+1.0R 保本 / +1.25R 锁 +0.35R / +1.5R 启追 / max(2.0×ATR15m, 2.5%)
- * - `balanced`（平衡）：+1.25R 保本 / +1.55R 锁 +0.45R / +2.0R 启追 / max(2.2×ATR15m, 3.0%)
- * - `aggressive`（进取）：+1.5R 保本 / +1.80R 锁 +0.60R / +2.5R 启追 / max(2.5×ATR15m, 3.5%)
+ * 经 4 切分跨宇宙 OOS 验证（见 ADR-0006），标的微结构噪声不随风险偏好缩小：
+ * 三档（`conservative` / `balanced` / `aggressive`）统一采用右尾凸性宽呼吸基线
+ * **+1.5R 保本 / +1.80R 锁 +0.60R / +2.5R 启追 / max(2.5×ATR15m, 3.5%)**，
+ * 避免过紧 1.0R/1.25R 保本扼杀加密波段赢家；风险分层由单笔风险%、杠杆上限、保证金上限与熔断线承载。
  */
 export function resolveManagedBreakevenParams(
   config?: StrategyConfig | null,
@@ -62,20 +63,14 @@ export function resolveManagedBreakevenParams(
     Number.isFinite(configuredTrailPercent) && configuredTrailPercent > 0
       ? configuredTrailPercent
       : 0;
-  const defaultProfitLock =
-    profileId === 'aggressive'
-      ? { triggerR: 1.8, floorR: 0.6 }
-      : profileId === 'balanced'
-        ? { triggerR: 1.55, floorR: 0.45 }
-        : { triggerR: 1.25, floorR: 0.35 };
   return {
     profileId,
     breakevenTriggerR: spec.breakevenTriggerR,
     minBreakevenPriceMovePct: 1.5,
     breakevenFeeBufferPct: 0.12,
     minBreakevenBreathingAtr: 1.2,
-    profitLockTriggerR: defaultProfitLock.triggerR,
-    profitLockFloorR: defaultProfitLock.floorR,
+    profitLockTriggerR: 1.8,
+    profitLockFloorR: 0.6,
     trailTriggerR: spec.trailingStartR,
     trailAtrMultiplier: spec.trailingAtrMultiple,
     trailFloorPct: Math.max(spec.trailingFloorPct, safeConfigured),

@@ -560,7 +560,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       floor: MANAGED_RISK_PROFILES.conservative.trailingFloorPct,
       halve: MANAGED_RISK_PROFILES.conservative.allowMajorAltHalving,
     },
-    { risk: 2, dir: 5, beR: 1.0, trR: 1.5, atrM: 2.0, floor: 2.5, halve: true },
+    { risk: 2, dir: 5, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: true },
   );
   assert.deepEqual(
     {
@@ -572,7 +572,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       floor: MANAGED_RISK_PROFILES.balanced.trailingFloorPct,
       halve: MANAGED_RISK_PROFILES.balanced.allowMajorAltHalving,
     },
-    { risk: 2, dir: 5.5, beR: 1.25, trR: 2.0, atrM: 2.2, floor: 3.0, halve: false },
+    { risk: 2, dir: 5.5, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: false },
   );
   assert.deepEqual(
     {

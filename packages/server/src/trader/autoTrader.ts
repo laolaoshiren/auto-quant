@@ -2311,16 +2311,37 @@ export class AutoTrader {
         /* 笔记读取异常不阻断异动扫描 */
       }
 
+      const scanNowMs = Date.now();
+      const effectiveCfg = this.effectiveConfig();
+      const reentryCooldownUntilBySymbol = new Map<string, number>();
+      const reentryMinutes = effectiveCfg.throttle.reentryCooldownMinutes;
+      if (reentryMinutes > 0) {
+        try {
+          const windowMs = reentryMinutes * 60_000;
+          const sinceIso = new Date(scanNowMs - windowMs).toISOString();
+          for (const row of tradeEvents.recentExitsSince(traderId, sinceIso)) {
+            const exitMs = new Date(row.created_at).getTime();
+            const untilMs = exitMs + windowMs;
+            if (Number.isFinite(untilMs) && untilMs > scanNowMs) {
+              reentryCooldownUntilBySymbol.set(normalizeSymbol(row.symbol), untilMs);
+            }
+          }
+        } catch {
+          /* 再入冷却读取异常不阻断异动扫描 */
+        }
+      }
+
       const trigger = await scanManagedAnomaly({
-        config: this.effectiveConfig(),
+        config: effectiveCfg,
         marketData: this.deps.marketData,
         market: this.deps.market,
         heldSymbols,
         pendingSymbols,
         cooldownUntilBySymbol: this.anomalyCooldownBySymbol,
+        reentryCooldownUntilBySymbol,
         activeNotes,
         calibration,
-        nowMs: Date.now(),
+        nowMs: scanNowMs,
       });
       if (!trigger) return;
       if (!this.running || this.cycleInFlight) return;

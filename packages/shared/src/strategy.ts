@@ -579,10 +579,10 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxTotalDrawdownPercent: 25,
     riskPerTradePercent: 2,
     maxDirectionalRiskPercent: 5,
-    breakevenTriggerR: 1.0,
-    trailingStartR: 1.5,
-    trailingAtrMultiple: 2.0,
-    trailingFloorPct: 2.5,
+    breakevenTriggerR: 1.5,
+    trailingStartR: 2.5,
+    trailingAtrMultiple: 2.5,
+    trailingFloorPct: 3.5,
     allowMajorAltHalving: true,
   },
   balanced: {
@@ -600,10 +600,10 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxTotalDrawdownPercent: 30,
     riskPerTradePercent: 2,
     maxDirectionalRiskPercent: 5.5,
-    breakevenTriggerR: 1.25,
-    trailingStartR: 2.0,
-    trailingAtrMultiple: 2.2,
-    trailingFloorPct: 3.0,
+    breakevenTriggerR: 1.5,
+    trailingStartR: 2.5,
+    trailingAtrMultiple: 2.5,
+    trailingFloorPct: 3.5,
     allowMajorAltHalving: false,
   },
   aggressive: {
@@ -882,9 +882,11 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       ? limits.riskPerTradePercent
       : Math.min(rc.riskPerTradePercent, limits.riskPerTradePercent);
 
-  // 旧存量配置若停留在历史默认追踪底线 2.5%，同步升级至档位追踪宽度地板（0 = 显式关闭，保持不动）。
+  // 旧存量配置若停留在历史默认追踪底线 2.5% / 3.0%，同步升级至档位统一宽追踪地板（0 = 显式关闭，保持不动）。
   const alignedTrailingStop =
-    rc.trailingStopPercent > 0 && limits.trailingFloorPct > 2.5 && rc.trailingStopPercent === 2.5
+    rc.trailingStopPercent > 0 &&
+    limits.trailingFloorPct > rc.trailingStopPercent &&
+    (rc.trailingStopPercent === 2.5 || rc.trailingStopPercent === 3.0)
       ? limits.trailingFloorPct
       : rc.trailingStopPercent;
 
@@ -954,11 +956,10 @@ export function unboundedAiManagedConfig(
       requireTakeProfit: false,
       requireStopLoss: true,
       /*
-       * 智能托管 2.0（档位驱动的 R 倍数 + ATR 自适应保护基线）：
-       * 关闭会在早期小回吐时砍死波段赢家的机械回撤守卫，改为按档位驱动：
-       * - 稳健：+1.0R 保本 / +1.5R 启追 / max(2.0×ATR15m, 2.5%)；
-       * - 平衡：+1.25R 保本 / +2.0R 启追 / max(2.2×ATR15m, 3.0%)；
-       * - 进取：+1.5R 保本 / +2.5R 启追 / max(2.5×ATR15m, 3.5%)。
+       * 智能托管 2.0（全档位统一加密右尾凸性保护基线，见 ADR-0006）：
+       * 标的波动噪声不随用户风险偏好缩小；稳健/平衡/进取三档通过风险预算、杠杆上限、
+       * 保证金占比与熔断线区分风控强度，而统一采用 4 切分 OOS 验证的宽呼吸三段棘轮：
+       * +1.5R 保本 / +1.8R 锁 +0.6R / +2.5R 启追 / max(2.5×ATR15m, 3.5%)。
        */
       breakevenTriggerPercent: 5,
       trailingStopPercent: spec.trailingFloorPct,

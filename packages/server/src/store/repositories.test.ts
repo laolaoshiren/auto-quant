@@ -322,6 +322,50 @@ test('★ tradeEvents.record() 按写入计数周期性触发裁剪（解决 cou
   );
 });
 
+test('★ tradeEvents.recentExitsSince 仅返回窗口内各标的最近一次平仓时间', () => {
+  const acc = seedAccount();
+  const tid = seedTrader(acc, 't-recent-exits');
+  const db = getDb();
+  const now = Date.now();
+  const oldIso = new Date(now - 90 * 60_000).toISOString();
+  const olderSameIso = new Date(now - 40 * 60_000).toISOString();
+  const latestSameIso = new Date(now - 10 * 60_000).toISOString();
+  const entryIso = new Date(now - 5 * 60_000).toISOString();
+
+  db.run(
+    'INSERT INTO trade_events (trader_id, symbol, kind, created_at) VALUES (?, ?, ?, ?)',
+    tid,
+    'OLDEXIT',
+    'exit',
+    oldIso,
+  );
+  db.run(
+    'INSERT INTO trade_events (trader_id, symbol, kind, created_at) VALUES (?, ?, ?, ?)',
+    tid,
+    'HYPEUSDT',
+    'exit',
+    olderSameIso,
+  );
+  db.run(
+    'INSERT INTO trade_events (trader_id, symbol, kind, created_at) VALUES (?, ?, ?, ?)',
+    tid,
+    'HYPEUSDT',
+    'exit',
+    latestSameIso,
+  );
+  db.run(
+    'INSERT INTO trade_events (trader_id, symbol, kind, created_at) VALUES (?, ?, ?, ?)',
+    tid,
+    'ONLYENTRY',
+    'entry',
+    entryIso,
+  );
+
+  const sinceIso = new Date(now - 60 * 60_000).toISOString();
+  const rows = tradeEvents.recentExitsSince(tid, sinceIso).map((r) => ({ ...r }));
+  assert.deepEqual(rows, [{ symbol: 'HYPEUSDT', created_at: latestSameIso }]);
+});
+
 test('★ openEntryCostsForAccount 按账户汇总多机器人持仓及加仓订单手续费', () => {
   const acc = seedAccount();
   const t1 = seedTrader(acc, 'cost-1');
