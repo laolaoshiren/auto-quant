@@ -142,15 +142,15 @@ export function tierForRole(role: string): ModelTier {
  */
 const T1_LADDER: readonly string[] = [
   /*
-   * 实测最快的一档（3 次 1.22 / 1.06 / 0.83s），且**三项测验全通过**
-   *（规则算术 3/3、JSON 数组契约 3/3）。它是"体力活"的第一选择。
+   * 免费 + 524K；小 prompt 1.15–1.37s、2.2 万字符材料 1.54–2.50s；三项测验全通过。
+   * （2026-12-02 移除网关已下线的 `opencode-zen-free/beam-free`，消除启动网关契约 404 WARN。）
    */
-  'opencode-zen-free/beam-free',
-  /* 免费 + 524K；小 prompt 1.15–1.37s、2.2 万字符材料 1.54–2.50s；三项测验全通过。 */
   'opencode-zen-free/space-bunny-free',
+  /* 免费 + 200K（T1 体力活材料短，不涉及全量长上下文），线上实测 1.82–2.07s、规则/契约 3/3。 */
+  'opencode-zen-free/deepseek-v4.1-flash-free',
   /*
    * 原来的体力活兜底组：线上实测 1.19–1.39s（三项测验只测了契约，通过）。
-   * 保留它是因为它自带网关级跨供应商故障转移 —— 那是我这三条免费模型没有的能力。
+   * 保留它是因为它自带网关级跨供应商故障转移 —— 那是我这几条免费模型没有的能力。
    * （2026-11-24 已移除线上网关不再存在的 `group/auto-space-bunny`。）
    */
   'group/team-grunt',
