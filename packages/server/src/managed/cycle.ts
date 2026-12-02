@@ -334,7 +334,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
 
   const heldSet = new Set(heldList);
   const pendingSet = new Set(pendingList);
-  const forcedSet = new Set([...forcedList, ...preNoteTriggeredList]);
+  const forcedSet = new Set(forcedList);
   // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 观察名单 永远无条件进初筛并打分；
   // 观察笔记标的（noteWatchedSet / preNoteTriggeredList）在全市场扫描时必须仍过山寨流动性硬底线（Vol ≥ $20M 且 OI ≥ $8M，或 WS 脉冲达标），
   // 严防陈旧笔记将 $7M 级别薄盘小币走后门带入实盘扫描与交易池。
@@ -579,7 +579,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       : null;
   const macroRegimeSummary = btcMacroRegime?.summary ?? null;
 
-  // 2.5) 常规周期零成本纯内存检测观察笔记价位触达（不豁免 OI 流动性硬门槛，评分后再按 ≥55/非贴墙/非逆宏观/同向过滤）
+  // 2.5) 常规周期零成本纯内存检测观察笔记价位触达（不豁免 OI 流动性硬门槛，评分后再按 ≥65/非贴墙/非逆宏观/同向过滤）
   const rawNoteTriggeredSet = new Set<string>(preNoteTriggeredList);
   const matchedNoteBiasBySym = new Map<string, ManagedNote['bias']>();
   for (const n of input.activeNotes ?? []) {
@@ -707,7 +707,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
   const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
 
-  // 仅保留通过与 RiskEngine 1:1 同口径准入过滤（AI500 ≥ 55 / 非贴墙 / 非逆宏观 / 方向一致）的笔记触发标的，
+  // 仅保留通过与 RiskEngine 1:1 同口径准入过滤（AI500 ≥ 65 / 非贴墙 / 非逆宏观 / 方向一致）的笔记触发标的，
   // 杜绝 27–52 分僵尸盘在常规周期持续贴 ★笔记触发 标签、抢占展开名额并触发无效事件门禁
   const noteTriggeredSet = new Set<string>();
   for (const sym of rawNoteTriggeredSet) {

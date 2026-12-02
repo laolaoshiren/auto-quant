@@ -183,7 +183,7 @@ export interface Ai500Candidate {
   headroomToWallAtr?: number | null;
   /** 顺向净空间 < 0.8×ATR（且非弱噪点墙）时为 true */
   wallBlocked?: boolean;
-  /** 满足可交易原型准入条件（非 compression、非逆宏观且 archetypeScore >= 74）或 score >= strongThreshold，且未 wallBlocked、非 counterMacro */
+  /** 满足可交易准入条件：非 compression、未 wallBlocked、非 counterMacro，且 (score >= strongThreshold 或 archetypeQualifies) */
   qualified?: boolean;
   /** 标的顺势方向是否与明确 BTC 4h 宏观趋势相反（bear_trend 做多 / bull_trend 做空） */
   counterMacro?: boolean;
@@ -1513,16 +1513,26 @@ export function scoreAi500Symbol(
     }
   }
 
-  // 主原型裁决：按 archetypeScore 降序，平手优先级 ignition > pullback > squeeze > compression
+  // 主原型裁决：若已出现达标主动触发原型（ignition / squeeze，score >= AI500_ARCHETYPE_QUALIFY_THRESHOLD），
+  // 说明盘口已结束纯蓄势阶段，剔除观察态 compression 防止窄幅箱体起爆瞬间被高分 compression 劫持导致风控硬拦截；
+  // 同层内按 archetypeScore 降序，平手优先级 ignition > pullback > squeeze > compression（严格全序无环）。
   let archetype: Ai500Archetype = 'none';
   let archetypeScore = 0;
   let archetypeReason: string | undefined;
   if (archetypeMatches.length > 0) {
-    archetypeMatches.sort((a, b) => {
+    const hasQualifiedActiveTrigger = archetypeMatches.some(
+      (m) =>
+        (m.archetype === 'ignition' || m.archetype === 'squeeze') &&
+        m.score >= AI500_ARCHETYPE_QUALIFY_THRESHOLD,
+    );
+    const eligibleMatches = hasQualifiedActiveTrigger
+      ? archetypeMatches.filter((m) => m.archetype !== 'compression')
+      : archetypeMatches;
+    eligibleMatches.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return ARCHETYPE_PRIORITY[b.archetype] - ARCHETYPE_PRIORITY[a.archetype];
     });
-    const bestMatch = archetypeMatches[0]!;
+    const bestMatch = eligibleMatches[0]!;
     archetype = bestMatch.archetype;
     archetypeScore = bestMatch.score;
     archetypeReason = bestMatch.reason;
@@ -1698,7 +1708,10 @@ export function scoreAi500Symbol(
     archetype !== 'compression' &&
     archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
   const qualified =
-    !wallBlocked && !isCounterMacro && (score >= strongThreshold || archetypeQualifies);
+    !wallBlocked &&
+    !isCounterMacro &&
+    archetype !== 'compression' &&
+    (score >= strongThreshold || archetypeQualifies);
 
   // 风险警示标签排在最前，原型标签紧随其后，确保警示与原型绝不会被截断
   const isWarning = (t: string): boolean => /风险|警惕|警示|背离|拥挤|贴墙|点差/.test(t);
@@ -1828,7 +1841,10 @@ export function rankAi500Candidates(
       archetype !== 'compression' &&
       archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD;
     const qualified =
-      !wallBlocked && !isCounterMacro && (c.score >= strongThreshold || archetypeQualifies);
+      !wallBlocked &&
+      !isCounterMacro &&
+      archetype !== 'compression' &&
+      (c.score >= strongThreshold || archetypeQualifies);
 
     return {
       ...c,
@@ -1950,7 +1966,11 @@ export function selectMultiArchetypeCandidates(
   // 3) 优先排入所有剩余 qualified / strong 非贴墙标的，确保观察原型绝不挤占可交易席位
   for (const c of cleanPool) {
     if (totalPicked() >= topN) break;
-    if (!pickedSymbols.has(c.symbol) && (c.qualified === true || c.tier === 'strong')) {
+    if (
+      !pickedSymbols.has(c.symbol) &&
+      c.archetype !== 'compression' &&
+      (c.qualified === true || c.tier === 'strong')
+    ) {
       otherCleanPicks.push(c);
       pickedSymbols.add(c.symbol);
     }

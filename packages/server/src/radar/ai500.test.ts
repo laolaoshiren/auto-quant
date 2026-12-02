@@ -1762,3 +1762,177 @@ test('★ 实盘热修回归：42 分低分 squeeze 不得置 qualified，51 分
   assert.ok(!picked.includes('XMRUSDT'), '51 分低分主动买卖背离不得插队进 Top 6');
   assert.ok(picked.includes('CLEAN1USDT') && picked.includes('CLEAN2USDT'));
 });
+
+test('★ M7 回归：窄幅压缩盘口起爆时达标 ignition 严禁被高分 compression 劫持，且高分(≥75) compression 恒 qualified=false 绝不挤占可交易席位', () => {
+  const bull4h = makeTrendKlines({
+    count: 45,
+    startPrice: 16,
+    stepPct: 0.0055,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 28_000_000,
+    takerBuyRatio: 0.61,
+  });
+
+  // 1) 压缩箱体起爆瞬间：前段高波(±1.5%)，近 15 根窄幅收敛(±0.3%)，最后一根放量实体贴上沿起爆 ->
+  //    同时命中高分 compression(~89) 与达标 ignition(>=74)，必须判为 ignition + qualified=true！
+  const breakout15 = makeTrendKlines({
+    count: 80,
+    startPrice: 20,
+    stepPct: 0.0002,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 1_500_000,
+    takerBuyRatio: 0.54,
+  });
+  for (let i = 30; i < 64; i += 1) {
+    const k = breakout15[i]!;
+    k.high = k.close * 1.015;
+    k.low = k.close * 0.985;
+  }
+  const boxAnchor = breakout15[63]!.close;
+  for (let i = 64; i < 79; i += 1) {
+    const k = breakout15[i]!;
+    k.open = boxAnchor * (1 + (i % 2 === 0 ? -0.0008 : 0.0008));
+    k.close = boxAnchor * (1 + (i % 2 === 0 ? 0.0008 : -0.0008));
+    k.high = boxAnchor * 1.0028;
+    k.low = boxAnchor * 0.9972;
+    k.quoteVolume = 1_100_000;
+    k.takerBuyQuote = 1_100_000 * 0.56;
+  }
+  const boLast = breakout15[79]!;
+  boLast.open = boxAnchor * 1.0005;
+  boLast.close = boxAnchor * 1.0075;
+  boLast.high = boxAnchor * 1.008;
+  boLast.low = boxAnchor * 1.0;
+  boLast.quoteVolume = 3_400_000;
+  boLast.takerBuyQuote = 3_400_000 * 0.64;
+
+  const boRes = scoreAi500Symbol({
+    symbol: 'BOXIGNUSDT',
+    price: boLast.close,
+    quoteVolume24h: 260_000_000,
+    changePercent24h: 6.2,
+    fundingRate: -0.00018,
+    klines15m: breakout15,
+    klines4h: bull4h,
+    openInterestUsd: 110_000_000,
+    oiChange1hPct: 2.9,
+    oiChange4hPct: 5.8,
+    btcReturn1hPct: 0.1,
+    btcReturn4hPct: 0.3,
+    btcRegime: 'bull_trend',
+    headroomToWallAtr: 3.1,
+  });
+  assert.equal(boRes.bias, 'long');
+  assert.equal(
+    boRes.archetype,
+    'ignition',
+    `压缩箱体放量起爆时达标 ignition 绝不可被 compression 劫持，实际 archetype=${boRes.archetype}(${boRes.archetypeScore})`,
+  );
+  assert.ok(boRes.archetypeScore >= AI500_ARCHETYPE_QUALIFY_THRESHOLD);
+  assert.equal(boRes.qualified, true, '压缩盘口真实起爆应正常 qualified=true');
+
+  // 2) 纯压缩未起爆但综合分 ≥ strongThreshold（tier=strong）：scoreAi500Symbol 与 rankAi500Candidates 必须恒保持 qualified=false
+  const pureComp15 = breakout15.map((k) => ({ ...k }));
+  const pcLast = pureComp15[79]!;
+  pcLast.open = boxAnchor * 1.001;
+  pcLast.close = boxAnchor * 1.0026;
+  pcLast.high = boxAnchor * 1.0028;
+  pcLast.low = boxAnchor * 0.999;
+  pcLast.quoteVolume = 1_350_000;
+  pcLast.takerBuyQuote = 1_350_000 * 0.54;
+  const mild4h = makeTrendKlines({
+    count: 45,
+    startPrice: 19.5,
+    stepPct: 0.0005,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 15_000_000,
+    takerBuyRatio: 0.52,
+  });
+
+  const highScoreComp = scoreAi500Symbol(
+    {
+      symbol: 'HIGHCOMPUSDT',
+      price: pcLast.close,
+      quoteVolume24h: 320_000_000,
+      changePercent24h: 2.5,
+      fundingRate: -0.00018,
+      klines15m: pureComp15,
+      klines4h: mild4h,
+      openInterestUsd: 140_000_000,
+      oiChange1hPct: 2.5,
+      oiChange4hPct: 5.5,
+      btcReturn1hPct: -0.5,
+      btcReturn4hPct: -1.0,
+      btcRegime: 'bull_trend',
+      headroomToWallAtr: 3.2,
+    },
+    { strongThreshold: 60, watchThreshold: 50 },
+  );
+  assert.equal(highScoreComp.archetype, 'compression');
+  assert.equal(highScoreComp.tier, 'strong', `测试样本应达 strong 档以验证高分拦截，实际 ${highScoreComp.score}`);
+  assert.equal(highScoreComp.qualified, false, '即使 score>=strongThreshold，纯 compression 也绝不可置 qualified=true');
+
+  const rankedHighComp = rankAi500Candidates([highScoreComp], { strongThreshold: 60, watchThreshold: 50 });
+  assert.equal(
+    rankedHighComp.ranked[0]!.qualified,
+    false,
+    'rankAi500Candidates 不得把 strong 档 compression 翻转为 qualified=true',
+  );
+
+  // 3) selectMultiArchetypeCandidates：82 分 strong compression 绝不可在第 3 步挤占 77 分可交易 strong/none 席位
+  const mk = (symbol: string, score: number, extra: Partial<Ai500Candidate> = {}): Ai500Candidate => ({
+    symbol,
+    score,
+    tier: score >= 75 ? 'strong' : score >= 65 ? 'watch' : 'skip',
+    bias: 'long',
+    archetype: 'none',
+    archetypeScore: 0,
+    wallBlocked: false,
+    qualified: score >= 75,
+    dimensions: { trend: 15, breakout: 14, oiFlow: 14, takerFlow: 11, funding: 10, alphaPosition: 14 },
+    metrics: {
+      price: 10,
+      quoteVolume24h: 120_000_000,
+      change1hPct: 1.5,
+      change4hPct: 4.0,
+      change24hPct: 7.0,
+      rsAlpha4hPct: 2.0,
+      volRatio15m: 1.6,
+      bodyRatio15m: 0.7,
+      atr15mPct: 1.4,
+      distEma20Atr: 1.1,
+      takerBuyRatio1h: 0.58,
+      takerBuyRatio4h: 0.56,
+      cvdTrend: 'rising',
+      openInterestUsd: 50_000_000,
+      oiChange1hPct: 2.0,
+      oiChange4hPct: 4.0,
+      fundingRatePct: 0.005,
+    },
+    tags: [],
+    ...extra,
+  });
+  const rankedSel = rankAi500Candidates(
+    [
+      mk('BTCUSDT', 76),
+      mk('ETHUSDT', 75),
+      mk('IGN1USDT', 84, { archetype: 'ignition', archetypeScore: 86 }),
+      mk('STRONGCOMPUSDT', 82, { archetype: 'compression', archetypeScore: 88, qualified: true }),
+      mk('TREND1USDT', 78, { archetype: 'none' }),
+      mk('TREND2USDT', 77, { archetype: 'none' }),
+      mk('TREND3USDT', 76, { archetype: 'none' }),
+    ],
+    { topN: 6 },
+  ).ranked;
+  assert.equal(
+    rankedSel.find((c) => c.symbol === 'STRONGCOMPUSDT')!.qualified,
+    false,
+    'rankAi500Candidates 必须把 STRONGCOMPUSDT 归一为 qualified=false',
+  );
+  const pickedSel = selectMultiArchetypeCandidates(rankedSel, { topN: 6 }).map((c) => c.symbol);
+  assert.ok(!pickedSel.includes('STRONGCOMPUSDT'), '6 个席位全由可交易 strong 占满时，82 分 compression 绝不挤占可交易席位');
+  assert.ok(
+    pickedSel.includes('TREND1USDT') && pickedSel.includes('TREND2USDT') && pickedSel.includes('TREND3USDT'),
+    '所有可交易 strong 标的均应优先入选',
+  );
+});

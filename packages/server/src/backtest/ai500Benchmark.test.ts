@@ -245,10 +245,14 @@ test('多行情三格局 + 五大典型结构头对头基准：全量指标、�
     '熊市格局下 v3 Rank-IC 应显著优于 v2',
   );
 
-  // 3) 空窗率与选票指标
+  // 3) 空窗率与选票指标（v3 严格过滤贴墙/逆宏观/纯观察 compression 后，三类可交易原型仍须显著降低空窗率并保持低空窗）
   assert.ok(
-    report.drought.v3EmptyQualifiedRatePct <= report.drought.v2EmptyStrongRatePct,
-    `v3 空窗率(${report.drought.v3EmptyQualifiedRatePct}%) 不应高于 v2(${report.drought.v2EmptyStrongRatePct}%)`,
+    report.drought.v3EmptyQualifiedRatePct <= report.drought.v3EmptyCleanStrongRatePct,
+    `v3 原型达标空窗率(${report.drought.v3EmptyQualifiedRatePct}%) 不应高于纯 clean strong 空窗率(${report.drought.v3EmptyCleanStrongRatePct}%)`,
+  );
+  assert.ok(
+    report.drought.v3EmptyQualifiedRatePct <= 10,
+    `v3 空窗率(${report.drought.v3EmptyQualifiedRatePct}%) 应保持在低位(≤10%)`,
   );
   assert.ok(report.selectionPerformance.v2Strong.count > 0);
   assert.ok(report.selectionPerformance.v3Qualified.count > 0);

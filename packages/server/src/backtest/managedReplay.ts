@@ -1915,8 +1915,11 @@ export function runManagedReplay(
           pushTrace('skipped', 'wall_blocked');
           continue;
         }
-        const isNonTradableArch =
-          candidate.archetype === 'none' || candidate.archetype === 'compression';
+        if (candidate.archetype === 'compression') {
+          pushTrace('skipped', 'compression_only');
+          continue;
+        }
+        const isNonTradableArch = candidate.archetype === 'none';
         if (profile.blockNonTradableArchetypes && isNonTradableArch) {
           pushTrace('skipped', 'non_tradable_archetype');
           continue;

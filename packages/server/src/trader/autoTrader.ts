@@ -4314,7 +4314,7 @@ export class AutoTrader {
       }
       this.emit('info', managedRadar.radarSummaryLine);
 
-      // 常规周期纯内存笔记价位触达检测（严格复用本轮雷达流动性 + AI500 ≥ 55 / 非贴墙 / 非逆宏观 / 同向准入过滤）
+      // 常规周期纯内存笔记价位触达检测（严格复用本轮雷达流动性 + AI500 ≥ 65 / 非贴墙 / 非逆宏观 / 同向准入过滤）
       const radarCandBySym = new Map<string, (typeof managedRadar.radarLeaderboard)[number]>();
       for (const c of managedRadar.radarLeaderboard) {
         radarCandBySym.set(c.symbol, c);
@@ -4377,6 +4377,7 @@ export class AutoTrader {
           const cand = norm ? radarCandBySym.get(norm) : undefined;
           if (norm && cand && isNoteTriggerCandidateEligible(cand, m.note.bias)) {
             managedNoteTriggeredSymbols.add(norm);
+            noteBiasBySym.set(norm, m.note.bias);
           }
         }
       }
