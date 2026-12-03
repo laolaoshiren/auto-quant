@@ -63,59 +63,80 @@ function confidenceChipClass(confidence: number): string {
 const REASONING_HIGHLIGHT_RE =
   /([+-]\d+(?:\.\d+)?%|\b\d{2,3}\s*分(?!钟)|(?:\d+(?:\.\d+)?×ATR)|(?:ATR15m\s*\d+(?:\.\d+)?%)|(?:净?RR\s*[≈<>≤≥]=?\s*\d+(?:\.\d+)?(?::\d+(?:\.\d+)?)?)|(?:量比\s*(?:仅|约)?\s*\d+(?:\.\d+)?x))/g;
 
-function FormattedReasoning({ text }: { text: string }) {
+function FormattedReasoning({ text, compact = false }: { text: string; compact?: boolean }) {
+  const [expanded, setExpanded] = useState(false);
   const cleaned = plainText(text);
   const parts = cleaned.split(REASONING_HIGHLIGHT_RE);
+  const canClamp = compact && cleaned.length > 68;
+
   return (
-    <p className="mt-1.5 min-w-0 break-words text-[12.5px] leading-[1.68] tracking-[0.005em] text-ink-mid">
-      {parts.map((part, idx) => {
-        if (!part) return null;
-        if (/^\+\d+(?:\.\d+)?%$/.test(part)) {
-          return (
-            <span key={idx} className="num font-medium text-up">
-              {part}
-            </span>
-          );
-        }
-        if (/^-\d+(?:\.\d+)?%$/.test(part)) {
-          return (
-            <span key={idx} className="num font-medium text-down">
-              {part}
-            </span>
-          );
-        }
-        if (/^\d{2,3}\s*分$/.test(part)) {
-          const score = Number.parseInt(part, 10);
-          const tone =
-            score >= 75
-              ? 'bg-up/12 text-up'
-              : score >= 65
-                ? 'bg-warn/12 text-warn'
-                : 'bg-base-800 text-ink-hi';
-          return (
-            <span
-              key={idx}
-              className={cn('num mx-0.5 inline-block rounded px-1 py-px text-[11.5px] font-semibold leading-tight', tone)}
-            >
-              {part}
-            </span>
-          );
-        }
-        if (
-          /×ATR$/.test(part) ||
-          /^ATR15m/.test(part) ||
-          /^净?RR/.test(part) ||
-          /^量比/.test(part)
-        ) {
-          return (
-            <span key={idx} className="num font-medium text-ink-hi/95">
-              {part}
-            </span>
-          );
-        }
-        return <span key={idx}>{part}</span>;
-      })}
-    </p>
+    <div className="mt-1.5 min-w-0">
+      <p
+        onClick={canClamp ? () => setExpanded((v) => !v) : undefined}
+        className={cn(
+          'min-w-0 break-words text-[12.5px] leading-[1.68] tracking-[0.005em] text-ink-mid',
+          canClamp && !expanded && 'line-clamp-2',
+          canClamp && 'cursor-pointer',
+        )}
+      >
+        {parts.map((part, idx) => {
+          if (!part) return null;
+          if (/^\+\d+(?:\.\d+)?%$/.test(part)) {
+            return (
+              <span key={idx} className="num font-medium text-up">
+                {part}
+              </span>
+            );
+          }
+          if (/^-\d+(?:\.\d+)?%$/.test(part)) {
+            return (
+              <span key={idx} className="num font-medium text-down">
+                {part}
+              </span>
+            );
+          }
+          if (/^\d{2,3}\s*分$/.test(part)) {
+            const score = Number.parseInt(part, 10);
+            const tone =
+              score >= 75
+                ? 'bg-up/12 text-up'
+                : score >= 65
+                  ? 'bg-warn/12 text-warn'
+                  : 'bg-base-800 text-ink-hi';
+            return (
+              <span
+                key={idx}
+                className={cn('num mx-0.5 inline-block rounded px-1 py-px text-[11.5px] font-semibold leading-tight', tone)}
+              >
+                {part}
+              </span>
+            );
+          }
+          if (
+            /×ATR$/.test(part) ||
+            /^ATR15m/.test(part) ||
+            /^净?RR/.test(part) ||
+            /^量比/.test(part)
+          ) {
+            return (
+              <span key={idx} className="num font-medium text-ink-hi/95">
+                {part}
+              </span>
+            );
+          }
+          return <span key={idx}>{part}</span>;
+        })}
+      </p>
+      {canClamp && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-1 py-0.5 text-[11.5px] font-medium text-accent hover:underline"
+        >
+          {expanded ? '收起' : '展开全文'}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -125,6 +146,7 @@ export function DecisionRow({
   outcome,
   figureContext,
   duplicate,
+  compact = false,
   onSelectSymbol,
 }: {
   decision: Decision;
@@ -132,6 +154,7 @@ export function DecisionRow({
   outcome: ExecutionLogEntry | null;
   figureContext?: FigureContext | null;
   duplicate?: { nth: number; total: number };
+  compact?: boolean;
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const figures = figureParts(decision, price, figureContext);
@@ -209,7 +232,7 @@ export function DecisionRow({
         <ActionBadge action={decision.action} reasoning={decision.reasoning} className="ml-auto shrink-0" />
       </div>
 
-      {decision.reasoning && <FormattedReasoning text={decision.reasoning} />}
+      {decision.reasoning && <FormattedReasoning text={decision.reasoning} compact={compact} />}
 
       {figures.length > 0 && (
         <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs leading-relaxed text-ink-lo">

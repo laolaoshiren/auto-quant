@@ -24,6 +24,7 @@ import {
 import type { MarketSymbol } from '../../lib/api';
 import { resolveFigureContext } from '../../lib/decisionFigures';
 import { fmtInt, fmtLatency, timeAgo } from '../../lib/format';
+import { plainText } from '../../lib/plainText';
 import { actionLabel, isPendingOrderWaitDecision } from '../DecisionAudit';
 import { isManagedTrajectoryEntry, resolveManagedStageChips } from '../PowerlineTrajectory';
 import { cn } from '../ui';
@@ -163,20 +164,20 @@ export function isMeaninglessIdleReasoning(reasoning?: string | null): boolean {
   return BOILERPLATE_IDLE_REASONING_RE.test(text);
 }
 
-export type DecisionDisplayTier = 'primary' | 'candidate' | 'filler';
+export type DecisionDisplayTier = 'primary' | 'watch' | 'skip' | 'filler';
 
 /**
- * 决策流三层信息分级（全站唯一、确定性规则，彻底消除折叠/展开错乱）：
+ * 决策流四层信息分级（全站唯一、确定性规则，彻底消除「全堆文字墙」与「全折盲条」两个极端）：
  *
  * 1. **`primary`（实盘焦点 · 永远展开）**：
  *    - 真实交易动作（开平/加减/调保护/撤单）、任何有执行/拦截/报错结果的提案、
  *      在途持仓 `hold`、在途限价挂单 `待成交`（`isPendingOrderWaitDecision`）。
- * 2. **`candidate`（候选盘面分析 · 统一归入「候选分析」区块）**：
- *    - 模型写了实质盘面分析（点位/结构/量价/触发条件）的 `wait` / `skip`；
- *    - **最新一轮默认展开**（进页面直接看清 AI 最新思路），**历史轮次默认收为 1 行芯片栏**（随时点开）。
- * 3. **`filler`（系统兜底空话 · 永远不占正文）**：
- *    - 后端缺省补齐（`本轮未满足入场综合优势条件…`）或纯空话套话；
- *    - 有候选分析时并入其底部一行灰字脚注（绝不单独另起突兀盒子），全轮仅兜底时默认收起为一行灰条。
+ * 2. **`watch`（有效等待 · 设具体点位或结构触发）**：
+ *    - 有实质盘面分析的 `wait`；最新空仓轮直接精选前 2 条紧凑预览，其余折起，历史轮收进摘要卡。
+ * 3. **`skip`（否定跳过 · 不具备交易价值）**：
+ *    - 所有非填充 `skip`，**即使最新轮也默认收进单行「已跳过」芯片栏**，消除大段跳过理由墙。
+ * 4. **`filler`（系统兜底空话 · 永远不占正文）**：
+ *    - 后端缺省补齐（`本轮未满足入场综合优势条件…`）或纯空话套话；仅作脚注或单行灰条。
  */
 export function classifyDecisionTier(
   decision: Pick<Decision, 'action' | 'reasoning'>,
@@ -197,7 +198,10 @@ export function classifyDecisionTier(
   if (decision.action === 'wait' && isPendingOrderWaitDecision(decision.action, decision.reasoning)) {
     return 'primary';
   }
-  return isMeaninglessIdleReasoning(decision.reasoning) ? 'filler' : 'candidate';
+  if (isMeaninglessIdleReasoning(decision.reasoning)) {
+    return 'filler';
+  }
+  return decision.action === 'wait' ? 'watch' : 'skip';
 }
 
 /** 便捷断言：给定某条决策与所在轮次是否为最新轮，判断其默认是否应处于折叠态。 */
@@ -208,8 +212,8 @@ export function isFoldableIdleDecision(
 ): boolean {
   const tier = classifyDecisionTier(decision, outcome);
   if (tier === 'primary') return false;
-  if (tier === 'filler') return true;
-  return !isLatest;
+  if (tier === 'watch') return !isLatest;
+  return true;
 }
 
 export function CycleBlock({
@@ -224,11 +228,11 @@ export function CycleBlock({
   symbols: MarketSymbol[];
   mode?: TraderMode;
   pricing?: TokenPricingPerMillion | null;
-  /** 是否为当前决策流最新一轮（第 1 条）：最新一轮默认展开「候选分析」，历史轮次默认收起。 */
+  /** 是否为当前决策流最新一轮（第 1 条）：最新空仓轮展示前 2 条紧凑 wait，skip 永远折叠。 */
   isLatest?: boolean;
   onSelectSymbol?: (symbol: string) => void;
 }) {
-  const [candidatesOpen, setCandidatesOpen] = useState(isLatest);
+  const [candidatesOpen, setCandidatesOpen] = useState(false);
   const [fillerOnlyOpen, setFillerOnlyOpen] = useState(false);
   /*
    * ⚠️ **这两个字段要在这里兜一次底，不能假设它们一定存在。**
@@ -260,7 +264,7 @@ export function CycleBlock({
   const failed = plan.counts.failed;
 
   /*
-   * ── 三层统一分组（primary / candidate / filler）──────────────────────────────
+   * ── 四层统一分组（primary / watch / skip / filler）──────────────────────────────
    * ⚠️ **必须带着原下标一起分组**：`plan.outcomes` 按 `record.decisions` 下标对齐。
    */
   const indexed = decisions.map((decision, index) => ({
@@ -269,10 +273,8 @@ export function CycleBlock({
     tier: classifyDecisionTier(decision, plan.outcomes[index] ?? null),
   }));
   const primaryItems = indexed.filter((item) => item.tier === 'primary');
-  const candidateRows = [
-    ...indexed.filter((item) => item.tier === 'candidate' && item.decision.action === 'wait'),
-    ...indexed.filter((item) => item.tier === 'candidate' && item.decision.action !== 'wait'),
-  ];
+  const watchItems = indexed.filter((item) => item.tier === 'watch');
+  const skipItems = indexed.filter((item) => item.tier === 'skip');
   const fillerRows = indexed.filter((item) => item.tier === 'filler');
 
   /*
@@ -289,15 +291,25 @@ export function CycleBlock({
     return { decision, index, nth, total: totalBySymbol.get(decision.symbol) ?? 1 };
   });
 
-  const candidateWaitCount = candidateRows.filter(({ decision }) => decision.action === 'wait').length;
-  const candidateSkipCount = candidateRows.length - candidateWaitCount;
-  const candidateCountText =
-    candidateWaitCount > 0 && candidateSkipCount > 0
-      ? `${candidateWaitCount} 等待 · ${candidateSkipCount} 跳过`
-      : candidateWaitCount > 0
-        ? `${candidateWaitCount} 等待`
-        : `${candidateSkipCount} 跳过`;
-  const topCandidateScore = candidateRows.reduce<number | null>(
+  /* 最新空仓轮：直接展示前 2 条 watch（紧凑 2 行 + 可展开全文）；其余 watch + 全部 skip 收进折叠抽屉。 */
+  const promoteWatch = isLatest && primaryRows.length === 0;
+  const promotedWatchRows = promoteWatch ? watchItems.slice(0, 2) : [];
+  const foldedWatchRows = promoteWatch ? watchItems.slice(2) : watchItems;
+  const foldedCandidates = [...foldedWatchRows, ...skipItems];
+
+  const foldedTitle =
+    foldedWatchRows.length > 0 && skipItems.length > 0
+      ? '候补与跳过'
+      : foldedWatchRows.length > 0
+        ? '更多等待'
+        : '已跳过';
+  const foldedCountText =
+    foldedWatchRows.length > 0 && skipItems.length > 0
+      ? `${foldedWatchRows.length} 等 · ${skipItems.length} 跳`
+      : foldedWatchRows.length > 0
+        ? `${foldedWatchRows.length} 等待`
+        : `${skipItems.length} 个`;
+  const topCandidateScore = foldedCandidates.reduce<number | null>(
     (best, { decision }) =>
       typeof decision.setupScore === 'number' && (best === null || decision.setupScore > best)
         ? decision.setupScore
@@ -318,32 +330,75 @@ export function CycleBlock({
     !hasNonQuietLog;
   const [quietExpanded, setQuietExpanded] = useState(isLatest);
 
-  const holdCount = decisions.filter((d) => d.action === 'hold').length;
-  const waitCount = decisions.filter((d) => d.action === 'wait').length;
-  const skipCount = decisions.filter((d) => d.action === 'skip').length;
+  if (!isLatest && isQuietCycle && !quietExpanded) {
+    const previewItem = primaryItems[0] ?? watchItems[0] ?? null;
+    const previewRaw = previewItem ? plainText(previewItem.decision.reasoning) : '';
+    const previewText =
+      previewItem && previewRaw && !isMeaninglessIdleReasoning(previewRaw) ? previewRaw : '';
+    const previewSym = previewItem ? previewItem.decision.symbol.replace(/USDT$/, '') : '';
 
-  if (isQuietCycle && !quietExpanded) {
-    const summaryParts: string[] = [];
-    if (holdCount > 0) summaryParts.push(`持仓 ${holdCount}`);
-    if (waitCount > 0) summaryParts.push(`观望 ${waitCount}`);
-    if (skipCount > 0) summaryParts.push(`跳过 ${skipCount}`);
     return (
       <article className="min-w-0" data-record-id={record.id}>
         <button
           type="button"
           aria-expanded={false}
           onClick={() => setQuietExpanded(true)}
-          className="flex w-full items-center gap-2 rounded-lg border border-base-750 bg-base-850/60 px-3 py-1.5 text-left text-xs text-ink-lo transition-colors hover:border-base-600 hover:bg-base-850 hover:text-ink-hi"
+          className="w-full rounded-xl border border-base-750 bg-base-850/65 px-3 py-2.5 text-left transition-colors hover:border-base-600 hover:bg-base-850"
         >
-          <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-          <span className="num shrink-0 font-mono text-[11px] font-medium text-ink-mid">
-            #{fmtInt(record.cycleNumber)}
-          </span>
-          <span className="shrink-0 text-[11px] text-ink-faint">{timeAgo(record.timestamp)}</span>
-          <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-lo">
-            {summaryParts.length > 0 ? summaryParts.join(' · ') : '安静巡航周期'}
-          </span>
-          <span className="shrink-0 text-[11px] text-accent">展开</span>
+          <div className="flex w-full flex-wrap items-center gap-1.5 text-xs">
+            <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+            <span className="num shrink-0 font-mono text-[11px] font-semibold text-accent">
+              #{fmtInt(record.cycleNumber)}
+            </span>
+            <span className="shrink-0 text-[11px] text-ink-faint">{timeAgo(record.timestamp)}</span>
+
+            {primaryItems.map(({ decision }, i) => {
+              const shortSym = decision.symbol.replace(/USDT$/, '');
+              const isHold = decision.action === 'hold';
+              return (
+                <span
+                  key={`qh-${decision.symbol}-${i}`}
+                  className={cn(
+                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-medium',
+                    isHold
+                      ? "bg-sky-500/14 text-sky-300 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800"
+                      : 'bg-accent/14 text-accent',
+                  )}
+                >
+                  {isHold ? '持有' : '挂单'} {shortSym}
+                </span>
+              );
+            })}
+
+            {watchItems.slice(0, 3).map(({ decision }, i) => (
+              <span
+                key={`qw-${decision.symbol}-${i}`}
+                className="inline-flex shrink-0 items-center rounded bg-violet-500/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-violet-300 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
+              >
+                等 {decision.symbol.replace(/USDT$/, '')}
+              </span>
+            ))}
+
+            {watchItems.length > 3 && (
+              <span className="num text-[11px] text-ink-faint">+{watchItems.length - 3}</span>
+            )}
+
+            {skipItems.length > 0 && (
+              <span className="num text-[11px] text-ink-faint">跳过 {skipItems.length}</span>
+            )}
+
+            {primaryItems.length === 0 && watchItems.length === 0 && fillerRows.length > 0 && (
+              <span className="num text-[11px] text-ink-faint">观望 {fillerRows.length}</span>
+            )}
+
+            <span className="ml-auto shrink-0 text-[11px] font-medium text-accent">展开</span>
+          </div>
+
+          {previewText && (
+            <div className="mt-1 w-full truncate pl-5 text-[11.5px] leading-snug text-ink-lo">
+              <span className="font-mono font-semibold text-ink-mid">{previewSym}:</span> {previewText}
+            </div>
+          )}
         </button>
       </article>
     );
@@ -357,7 +412,11 @@ export function CycleBlock({
      * 不要用它写 CSS。
      */
     <article className="min-w-0" data-record-id={record.id}>
-      <CycleMeta record={record} pricing={pricing} />
+      <CycleMeta
+        record={record}
+        pricing={pricing}
+        onCollapse={!isLatest && isQuietCycle ? () => setQuietExpanded(false) : undefined}
+      />
 
       {/*
         ══════════════════════════════════════════════════════════════════════
@@ -431,23 +490,39 @@ export function CycleBlock({
               );
             })}
 
-            {candidateRows.length > 0 && (
+            {promotedWatchRows.map(({ decision, index }) => {
+              const rowOutcome = plan.outcomes[index] ?? null;
+              return (
+                <div key={`watch-${decision.symbol}-${index}`} className="py-2.5 first:pt-0 last:pb-0">
+                  <DecisionRow
+                    decision={decision}
+                    price={priceOf(symbols, decision.symbol)}
+                    outcome={rowOutcome}
+                    figureContext={resolveFigureContext(record.userPrompt, decision.symbol, rowOutcome)}
+                    compact
+                    onSelectSymbol={onSelectSymbol}
+                  />
+                </div>
+              );
+            })}
+
+            {foldedCandidates.length > 0 && (
               <div className="pt-2.5 first:pt-0">
                 <div className="rounded-lg border border-base-750/90 bg-base-900/50 transition-colors hover:border-base-600/70">
                   <button
                     type="button"
                     aria-expanded={candidatesOpen}
                     onClick={() => setCandidatesOpen((prev) => !prev)}
-                    className="flex w-full cursor-pointer select-none flex-wrap items-center gap-1.5 px-2.5 py-2 text-left text-xs text-ink-lo"
+                    className="flex min-h-[34px] w-full cursor-pointer select-none flex-wrap items-center gap-1.5 px-2.5 py-2 text-left text-xs text-ink-lo"
                   >
                     {candidatesOpen ? (
                       <ChevronDown aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                     ) : (
                       <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                     )}
-                    <span className="shrink-0 font-medium text-ink-mid">候选分析</span>
+                    <span className="shrink-0 font-medium text-ink-mid">{foldedTitle}</span>
                     <span className="num shrink-0 rounded bg-base-800/90 px-1.5 py-0.5 text-[11px] text-ink-lo">
-                      {candidateCountText}
+                      {foldedCountText}
                     </span>
                     {topCandidateScore !== null && (
                       <span className="num shrink-0 rounded bg-base-800/90 px-1.5 py-0.5 text-[11px] text-ink-lo">
@@ -456,7 +531,7 @@ export function CycleBlock({
                     )}
                     {!candidatesOpen && (
                       <span className="flex flex-wrap items-center gap-1">
-                        {candidateRows.slice(0, 7).map(({ decision }, i) => (
+                        {foldedCandidates.slice(0, 6).map(({ decision }, i) => (
                           <span
                             key={`${decision.symbol}-${i}`}
                             className={cn(
@@ -469,9 +544,9 @@ export function CycleBlock({
                             {decision.symbol.replace(/USDT$/, '')}
                           </span>
                         ))}
-                        {candidateRows.length > 7 && (
+                        {foldedCandidates.length > 6 && (
                           <span className="text-[11px] text-ink-faint">
-                            +{candidateRows.length - 7}
+                            +{foldedCandidates.length - 6}
                           </span>
                         )}
                         {fillerRows.length > 0 && (
@@ -488,7 +563,7 @@ export function CycleBlock({
 
                   {candidatesOpen && (
                     <div className="divide-y divide-base-750/70 border-t border-base-750/70 px-2.5 pb-2.5 pt-2">
-                      {candidateRows.map(({ decision, index }) => {
+                      {foldedCandidates.map(({ decision, index }) => {
                         const rowOutcome = plan.outcomes[index] ?? null;
                         return (
                           <div key={`cand-${decision.symbol}-${index}`} className="py-2 first:pt-0 last:pb-0">
@@ -514,7 +589,7 @@ export function CycleBlock({
               </div>
             )}
 
-            {candidateRows.length === 0 && fillerRows.length > 0 && (
+            {foldedCandidates.length === 0 && fillerRows.length > 0 && (
               <div className="pt-2.5 first:pt-0">
                 <div className="rounded-lg border border-base-750/80 bg-base-900/45">
                   <button
@@ -873,9 +948,11 @@ export function TokenBillingSummaryStrip({
 function CycleMeta({
   record,
   pricing = null,
+  onCollapse,
 }: {
   record: DecisionRecord;
   pricing?: TokenPricingPerMillion | null;
+  onCollapse?: () => void;
 }) {
   /*
    * token 数与耗时**各自独立**显示。
@@ -1045,6 +1122,17 @@ function CycleMeta({
             <span className="min-w-0 truncate">失败{failureCategory(record.error)}</span>
           </span>
         )
+      )}
+
+      {onCollapse && (
+        <button
+          type="button"
+          onClick={onCollapse}
+          aria-expanded
+          className="ml-auto shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-base-800 hover:underline"
+        >
+          收起
+        </button>
       )}
     </div>
   );

@@ -351,7 +351,7 @@ test('★ 调整保护位必须完整展示从多少到多少、增减量与百�
   assert.equal(lowerTp?.sub, '(-0.64%)');
 });
 
-test('★ 决策流三层分级：primary 永远展开 · candidate 仅最新轮展开/历史轮收起 · filler 永不占正文，并兼容 #654 在途限价待成交', () => {
+test('★ 决策流四层分级：primary 永远展开 · watch 最新轮展示 · skip/filler 永折叠，并兼容 #654 在途限价待成交', () => {
   // 1) filler（系统兜底 / 空理由 / 纯套话）→ 任何轮次均不展开正文
   const backfill = {
     action: 'wait' as const,
@@ -365,7 +365,7 @@ test('★ 决策流三层分级：primary 永远展开 · candidate 仅最新轮
   assert.equal(classifyDecisionTier({ action: 'skip', reasoning: '无明确信号' }, null), 'filler');
   assert.equal(classifyDecisionTier({ action: 'skip', reasoning: '跳过' }, null), 'filler');
 
-  // 2) candidate（带具体盘面分析的 wait / skip）→ 最新轮默认展开，历史轮默认收进「候选分析」一行芯片栏
+  // 2) watch / skip（带具体盘面分析）：wait 仅最新轮可直出预览，skip 即使最新轮也默认折叠
   const richWait = {
     action: 'wait' as const,
     reasoning:
@@ -376,12 +376,12 @@ test('★ 决策流三层分级：primary 永远展开 · candidate 仅最新轮
     reasoning:
       '59分，15m量比0.5x、Taker 49%、OI flat，上阻力60578(+0.62%)未破；无趋势动能，本轮跳过。',
   };
-  assert.equal(classifyDecisionTier(richWait, null), 'candidate');
-  assert.equal(classifyDecisionTier(richSkip, null), 'candidate');
+  assert.equal(classifyDecisionTier(richWait, null), 'watch');
+  assert.equal(classifyDecisionTier(richSkip, null), 'skip');
   assert.equal(isFoldableIdleDecision(richWait, null, true), false, '最新轮有分析的等待应默认展开');
-  assert.equal(isFoldableIdleDecision(richSkip, null, true), false, '最新轮有分析的跳过应默认展开');
-  assert.equal(isFoldableIdleDecision(richWait, null, false), true, '历史轮候选分析应默认收起');
-  assert.equal(isFoldableIdleDecision(richSkip, null, false), true, '历史轮候选分析应默认收起');
+  assert.equal(isFoldableIdleDecision(richSkip, null, true), true, '最新轮跳过也应默认折叠');
+  assert.equal(isFoldableIdleDecision(richWait, null, false), true, '历史轮等待应默认收起');
+  assert.equal(isFoldableIdleDecision(richSkip, null, false), true, '历史轮跳过应默认收起');
 
   // 3) primary（在途限价挂单待成交 wait，含 #654 MMTUSDT 实盘长文案回归）→ 任何轮次永远展开
   const mmtPending = {

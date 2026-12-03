@@ -1560,13 +1560,13 @@ export function TraderPage() {
     : AI_MANAGED_PRESET_MODEL;
 
   const secondaryFacts = (
-    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 px-1 text-xs text-ink-lo lg:flex-nowrap">
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-1 text-xs text-ink-lo sm:gap-x-1.5 sm:gap-y-1 lg:flex-nowrap">
       <span className="flex shrink-0 items-center gap-1">
         <ModeBadge mode={trader.mode} />
         <MoneyBadge dryRun={ownPaper} title={paperFactTitle} />
       </span>
 
-      <span aria-hidden className="shrink-0 text-base-700">
+      <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
         |
       </span>
 
@@ -1581,7 +1581,7 @@ export function TraderPage() {
         <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
         <span className="text-ink-faint">/轮</span>
       </span>
-      <span aria-hidden className="shrink-0 text-base-700">
+      <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
         |
       </span>
 
@@ -1592,7 +1592,7 @@ export function TraderPage() {
         <span className="text-ink-faint">最近</span>
         <span className="text-ink-mid">{timeAgo(trader.lastCycleAt)}</span>
       </span>
-      <span aria-hidden className="shrink-0 text-base-700">
+      <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
         |
       </span>
 
@@ -1637,7 +1637,7 @@ export function TraderPage() {
       )}
       {trader.mode === 'strategy' && strategy && (
         <>
-          <span aria-hidden className="text-base-700">
+          <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
             |
           </span>
           <Link
@@ -1652,7 +1652,7 @@ export function TraderPage() {
       )}
       {trader.mode === 'ai_managed' && (
         <>
-          <span aria-hidden className="shrink-0 text-base-700">
+          <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
             |
           </span>
           <ManagedRiskInlineSwitcher
@@ -1773,7 +1773,7 @@ export function TraderPage() {
                 </Badge>
               )}
 
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 whitespace-nowrap">
+              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 whitespace-nowrap">
                 {status === 'running' || status === 'safe_mode' ? (
                   <Button variant="danger" busy={busy} onClick={() => setStopConfirmOpen(true)}>
                     <CircleStop aria-hidden className="h-3.5 w-3.5" />
@@ -1867,7 +1867,14 @@ export function TraderPage() {
                   options={[
                     {
                       value: 'equity',
-                      label: curveMetric === 'account' ? '账户权益曲线' : '归属权益曲线',
+                      label: (
+                        <>
+                          <span className="sm:hidden">权益曲线</span>
+                          <span className="hidden sm:inline">
+                            {curveMetric === 'account' ? '账户权益曲线' : '归属权益曲线'}
+                          </span>
+                        </>
+                      ),
                     },
                     {
                       value: 'candles',
@@ -2068,12 +2075,25 @@ export function TraderPage() {
                   size="xs"
                   value={rightTab}
                   onChange={setRightTab}
-                  className="w-full border-0 bg-transparent p-0 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5"
+                  className="w-full border-0 bg-transparent p-0 [&>button]:h-8 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5 sm:[&>button]:h-6"
                   options={[
-                    { value: 'feed', label: 'AI 决策流' },
+                    {
+                      value: 'feed',
+                      label: (
+                        <>
+                          <span className="sm:hidden">决策流</span>
+                          <span className="hidden sm:inline">AI 决策流</span>
+                        </>
+                      ),
+                    },
                     {
                       value: 'radar_notes',
-                      label: 'AI500 雷达 & 笔记',
+                      label: (
+                        <>
+                          <span className="sm:hidden">雷达 &amp; 笔记</span>
+                          <span className="hidden sm:inline">AI500 雷达 &amp; 笔记</span>
+                        </>
+                      ),
                       badge:
                         (managedIntelQuery.data?.radar?.items.length ?? 0) > 0 ? (
                           <span className="rounded-full bg-accent/15 px-1.5 py-px text-[10px] font-semibold text-accent">

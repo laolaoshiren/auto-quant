@@ -143,7 +143,7 @@ export function ManagedRiskInlineSwitcher({
             }}
             className={cn(
               inline
-                ? 'inline-flex h-5 items-center gap-1 whitespace-nowrap rounded border px-1.5 text-[11px] font-medium leading-none transition'
+                ? 'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-[11px] font-medium leading-none transition sm:h-5 sm:px-1.5'
                 : 'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-xs font-medium transition',
               active
                 ? PROFILE_SEGMENT_ACTIVE[id]

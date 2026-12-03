@@ -616,6 +616,7 @@ export function OverviewPage() {
             <Button
               variant={isFullscreen ? 'success' : 'ghost'}
               size="sm"
+              className="hidden sm:inline-flex"
               onClick={toggleFullscreen}
               title={isFullscreen ? '退出全屏大屏模式（Esc）' : '进入纯净全屏大屏模式（隐藏系统边栏与浏览器界面）'}
               aria-label={isFullscreen ? '退出全屏' : '全屏显示大屏'}
@@ -846,7 +847,7 @@ export function OverviewPage() {
               />
             </div>
 
-            <div className="relative h-[300px] sm:h-[330px] xl:h-auto xl:min-h-[280px] xl:flex-1">
+            <div className="relative h-[280px] sm:h-[330px] xl:h-auto xl:min-h-[280px] xl:flex-1">
               {stageMode === 'radar' ? (
                 <PolarAlphaRadarCanvas symbols={marketSymbols} radarItems={radarItems} />
               ) : (
@@ -860,21 +861,6 @@ export function OverviewPage() {
                 />
               )}
 
-              <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap items-center gap-2 rounded-lg border border-base-700 bg-base-900/95 px-2.5 py-1 text-[10.5px] text-ink-mid">
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-warn" />
-                  AI500 雷达焦点 ({radarItems.length})
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-up" />
-                  上涨 ({marketStats.upCount})
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-down" />
-                  下跌 ({marketStats.downCount})
-                </span>
-              </div>
-
               <div className="pointer-events-none absolute bottom-2 right-3 hidden items-center gap-2 rounded-lg border border-base-700 bg-base-900/95 px-2.5 py-1 text-[10.5px] sm:flex">
                 <span className="text-ink-lo">多头广度</span>
                 <div className="flex h-1.5 w-16 overflow-hidden rounded-full bg-down/35">
@@ -887,6 +873,21 @@ export function OverviewPage() {
                   {marketStats.bullPct}%
                 </span>
               </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-base-750 bg-base-900/95 px-2.5 py-1.5 text-[10.5px] text-ink-mid sm:pointer-events-none sm:absolute sm:bottom-2 sm:left-3 sm:rounded-lg sm:border sm:border-base-700 sm:py-1">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-warn" />
+                AI500 雷达焦点 ({radarItems.length})
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-up" />
+                上涨 ({marketStats.upCount})
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-down" />
+                下跌 ({marketStats.downCount})
+              </span>
             </div>
           </section>
 
@@ -1075,7 +1076,7 @@ export function OverviewPage() {
                       title={`${sym.symbol} · ${fmtPriceUsd(sym.price)} · 24h ${fmtPercent(pct)} · 成交额 ${fmtCompactAmount(sym.quoteVolume24h, 'USDT')}`}
                       style={{ backgroundColor: bg, borderColor: border }}
                       className={cn(
-                        'flex flex-col items-center justify-center rounded-lg border px-1 py-1.5 text-center font-mono transition hover:scale-[1.04]',
+                        'flex min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border px-1 py-1.5 text-center font-mono transition hover:scale-[1.04]',
                         isLightSkin ? 'hover:brightness-95' : 'hover:brightness-110',
                       )}
                     >

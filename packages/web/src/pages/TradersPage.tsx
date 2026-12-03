@@ -385,15 +385,15 @@ export function TradersPage() {
       />
 
       {/* 顶部 4 卡 KPI 栏 */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 xl:grid-cols-4">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span className="cursor-help" data-aq-tip={fleetEquityTooltip}>
               账户总权益
             </span>
             <Wallet aria-hidden className="h-3.5 w-3.5 text-accent" />
           </div>
-          <div className="num mt-1.5 text-2xl font-bold tracking-tight text-ink-strong">
+          <div className="num mt-1.5 truncate text-lg font-bold tracking-tight text-ink-strong sm:text-2xl">
             {fmtUsd(paperOnlyFleet ? fleetTotal.paper.equity : totalEquity, 2)}
           </div>
           <div className="num mt-1 truncate text-xs text-ink-faint">
@@ -405,7 +405,7 @@ export function TradersPage() {
           </div>
         </div>
 
-        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span>舰队浮盈</span>
             <Layers
@@ -418,7 +418,7 @@ export function TradersPage() {
           </div>
           <div
             className={cn(
-              'num mt-1.5 text-2xl font-bold tracking-tight',
+              'num mt-1.5 truncate text-lg font-bold tracking-tight sm:text-2xl',
               totalUnrealized > 0 ? 'text-up' : totalUnrealized < 0 ? 'text-down' : 'text-ink-strong',
             )}
           >
@@ -429,7 +429,7 @@ export function TradersPage() {
           </div>
         </div>
 
-        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span className="cursor-help" data-aq-tip={`${NET_PNL_FORMULA}。此处为所有机器人已平仓成交的净盈亏合计。`}>
               已实现净盈亏
@@ -444,7 +444,7 @@ export function TradersPage() {
           </div>
           <div
             className={cn(
-              'num mt-1.5 text-2xl font-bold tracking-tight',
+              'num mt-1.5 truncate text-lg font-bold tracking-tight sm:text-2xl',
               totalRealized > 0 ? 'text-up' : totalRealized < 0 ? 'text-down' : 'text-ink-strong',
             )}
           >
@@ -455,18 +455,18 @@ export function TradersPage() {
           </div>
         </div>
 
-        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span>运行中机器人</span>
             <Activity aria-hidden className={cn('h-3.5 w-3.5', runningCount > 0 ? 'text-up' : 'text-ink-faint')} />
           </div>
-          <div className="num mt-1.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold tracking-tight text-ink-strong">{runningCount}</span>
+          <div className="num mt-1.5 flex items-baseline gap-1.5 truncate">
+            <span className="text-lg font-bold tracking-tight text-ink-strong sm:text-2xl">{runningCount}</span>
             <span className="text-sm font-medium text-ink-lo">/ {traders.length}</span>
           </div>
           <div className="mt-1 flex items-center gap-2 text-xs text-ink-faint">
             <span className={cn('inline-block h-1.5 w-1.5 rounded-full', runningCount > 0 ? 'bg-up' : 'bg-base-600')} />
-            <span className="num">
+            <span className="num truncate">
               {runningCount} 运行中 · {stoppedCount} 已停止
             </span>
           </div>
@@ -478,18 +478,19 @@ export function TradersPage() {
       {/* 筛选栏：5 档快捷胶囊 + 名称筛选 */}
       {traders.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SegmentedControl
-            value={filter}
-            onChange={setFilter}
-            className="max-w-full flex-wrap"
-            options={[
-              { value: 'all', label: '全部', badge: traders.length },
-              { value: 'running', label: '运行中', badge: runningCount },
-              { value: 'stopped', label: '已停止', badge: stoppedCount },
-              { value: 'live', label: '实盘', badge: liveCount },
-              { value: 'paper', label: '模拟盘', badge: paperCount },
-            ]}
-          />
+          <div className="max-w-full overflow-x-auto">
+            <SegmentedControl
+              value={filter}
+              onChange={setFilter}
+              options={[
+                { value: 'all', label: '全部', badge: traders.length },
+                { value: 'running', label: '运行中', badge: runningCount },
+                { value: 'stopped', label: '已停止', badge: stoppedCount },
+                { value: 'live', label: '实盘', badge: liveCount },
+                { value: 'paper', label: '模拟盘', badge: paperCount },
+              ]}
+            />
+          </div>
 
           <div className="relative w-full sm:w-56">
             <Search
@@ -554,17 +555,19 @@ export function TradersPage() {
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
             <div className="scroll-x">
-              <table className="w-full min-w-[820px] border-collapse">
+              <table className="w-full min-w-[820px] border-collapse xl:min-w-[1040px]">
                 <thead className="border-b border-base-750 bg-base-850/70">
                   <tr>
-                    <th scope="col" className="th">机器人 / 账户</th>
-                    <th scope="col" className="th">状态</th>
-                    <th scope="col" className="th text-right">归属权益</th>
-                    <th scope="col" className="th text-right">已实现净盈亏</th>
-                    <th scope="col" className="th text-right">持仓 / 浮盈</th>
-                    <th scope="col" className="th hidden text-right lg:table-cell">胜率 / PF</th>
-                    <th scope="col" className="th hidden text-right xl:table-cell">权益趋势 / 周期</th>
-                    <th scope="col" className="th col-action-sticky">操作</th>
+                    <th scope="col" className="th whitespace-nowrap">机器人</th>
+                    <th scope="col" className="th whitespace-nowrap">模式 / 档位</th>
+                    <th scope="col" className="th whitespace-nowrap">交易所 / 账户</th>
+                    <th scope="col" className="th whitespace-nowrap">状态</th>
+                    <th scope="col" className="th whitespace-nowrap text-right">归属权益</th>
+                    <th scope="col" className="th whitespace-nowrap text-right">已实现净盈亏</th>
+                    <th scope="col" className="th whitespace-nowrap text-right">持仓 / 浮盈</th>
+                    <th scope="col" className="th hidden whitespace-nowrap text-right lg:table-cell">胜率 / PF</th>
+                    <th scope="col" className="th hidden whitespace-nowrap text-right xl:table-cell">权益趋势 / 周期</th>
+                    <th scope="col" className="th col-action-sticky whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -598,33 +601,35 @@ export function TradersPage() {
                               onClick={(e) => e.stopPropagation()}
                               className="shrink-0"
                             >
-                              <TraderAvatar id={trader.id} size={30} className="rounded-lg" />
+                              <TraderAvatar id={trader.id} size={28} className="rounded-lg" />
                             </Link>
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Link
-                                  to={target}
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="max-w-[180px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
-                                  title={trader.name}
-                                >
-                                  {trader.name}
-                                </Link>
-                                <MoneyBadge dryRun={trader.dryRun} />
-                              </div>
-                              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-                                <ExchangeAccountChip account={account} />
-                                <span aria-hidden className="text-base-600">·</span>
-                                <ModeBadge mode={trader.mode} variant="inline" />
-                                {trader.mode === 'ai_managed' && (
-                                  <>
-                                    <span aria-hidden className="text-base-600">·</span>
-                                    <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
-                                  </>
-                                )}
-                              </div>
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <Link
+                                to={target}
+                                onClick={(e) => e.stopPropagation()}
+                                className="max-w-[180px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
+                                title={trader.name}
+                              >
+                                {trader.name}
+                              </Link>
+                              <MoneyBadge dryRun={trader.dryRun} />
                             </div>
                           </div>
+                        </td>
+                        <td className="td">
+                          <div className="flex flex-col gap-0.5">
+                            <ModeBadge mode={trader.mode} variant="inline" />
+                            {trader.mode === 'ai_managed' ? (
+                              <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                            ) : (
+                              <span className="num text-[11px] text-ink-faint">
+                                {fmtInt(trader.cycleIntervalMinutes)}m / 轮
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="td">
+                          <ExchangeAccountChip account={account} />
                         </td>
                         <td className="td">
                           <TraderStatusBadge status={status} live={isLiveRunning} />
@@ -798,33 +803,20 @@ export function TradersPage() {
                 >
                   <div className={cn('h-[2px] w-full', topStripeTone)} />
 
-                  <div className="flex items-start justify-between gap-2.5 border-b border-base-750 px-3.5 py-3">
-                    <div className="flex min-w-0 items-start gap-2.5">
+                  <div className="flex items-center justify-between gap-2.5 border-b border-base-750 px-3.5 py-2.5">
+                    <div className="flex min-w-0 items-center gap-2.5">
                       <Link to={`/traders/${trader.id}`} className="shrink-0">
-                        <TraderAvatar id={trader.id} size={34} className="rounded-lg" />
+                        <TraderAvatar id={trader.id} size={32} className="rounded-lg" />
                       </Link>
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Link
-                            to={`/traders/${trader.id}`}
-                            className="truncate text-base font-semibold text-ink-strong hover:text-accent"
-                          >
-                            {trader.name}
-                          </Link>
-                          <MoneyBadge dryRun={trader.dryRun} />
-                          <TraderStatusBadge status={status} live={isLiveRunning} />
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-                          <ExchangeAccountChip account={account} />
-                          <span aria-hidden className="text-base-600">·</span>
-                          <ModeBadge mode={trader.mode} variant="inline" />
-                          {trader.mode === 'ai_managed' && (
-                            <>
-                              <span aria-hidden className="text-base-600">·</span>
-                              <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
-                            </>
-                          )}
-                        </div>
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <Link
+                          to={`/traders/${trader.id}`}
+                          className="truncate text-base font-semibold text-ink-strong hover:text-accent"
+                        >
+                          {trader.name}
+                        </Link>
+                        <MoneyBadge dryRun={trader.dryRun} />
+                        <TraderStatusBadge status={status} live={isLiveRunning} />
                       </div>
                     </div>
 
@@ -834,6 +826,29 @@ export function TradersPage() {
                       onEdit={() => setEditTarget(trader)}
                       onDelete={() => setPending({ kind: 'delete', trader })}
                     />
+                  </div>
+
+                  {/* 移动端 2 列结构化元信息条（与桌面端拆列一致） */}
+                  <div className="grid grid-cols-2 divide-x divide-base-750 border-b border-base-750 bg-base-850/40">
+                    <div className="min-w-0 px-3.5 py-2">
+                      <div className="text-[10.5px] text-ink-faint">模式 / 档位</div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                        <ModeBadge mode={trader.mode} variant="inline" />
+                        {trader.mode === 'ai_managed' ? (
+                          <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                        ) : (
+                          <span className="num text-[11px] text-ink-faint">
+                            {fmtInt(trader.cycleIntervalMinutes)}m / 轮
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="min-w-0 px-3.5 py-2">
+                      <div className="text-[10.5px] text-ink-faint">交易所 / 账户</div>
+                      <div className="mt-0.5 min-w-0">
+                        <ExchangeAccountChip account={account} className="max-w-full" />
+                      </div>
+                    </div>
                   </div>
 
                   {(trader.consecutiveFailures > 0 || summaryErrors[trader.id]) && (
@@ -921,12 +936,12 @@ export function TradersPage() {
                   </div>
 
                   <div className="flex items-center gap-2 border-t border-base-750 px-3.5 py-2.5">
-                    <Link to={`/traders/${trader.id}`} className="btn btn-ghost btn-xs flex-1">
+                    <Link to={`/traders/${trader.id}`} className="btn btn-ghost btn-xs min-h-[36px] flex-1">
                       进入面板
                       <ArrowUpRight aria-hidden className="h-3.5 w-3.5" />
                     </Link>
                     {starting ? (
-                      <Button size="sm" variant="success" className="btn-row-success flex-1" disabled>
+                      <Button size="sm" variant="success" className="btn-row-success min-h-[36px] flex-1" disabled>
                         <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
                         启动中
                       </Button>
@@ -934,7 +949,7 @@ export function TradersPage() {
                       <Button
                         size="sm"
                         variant="danger"
-                        className="btn-row-danger flex-1"
+                        className="btn-row-danger min-h-[36px] flex-1"
                         busy={rowBusy && pending?.kind !== 'delete'}
                         onClick={() => setPending({ kind: 'stop', trader })}
                       >
@@ -945,7 +960,7 @@ export function TradersPage() {
                       <Button
                         size="sm"
                         variant="success"
-                        className="btn-row-success flex-1"
+                        className="btn-row-success min-h-[36px] flex-1"
                         busy={rowBusy}
                         onClick={() => void startNow(trader)}
                       >

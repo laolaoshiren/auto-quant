@@ -145,100 +145,171 @@ export function TradesTable({
         ref={paging.scrollerRef}
         className={`scroll-x ${fillHeight ? 'min-h-0 flex-1' : collapsed ? COLLAPSED_MAX_H : EXPANDED_MAX_H} overflow-y-auto`}
       >
-        <table className="w-full border-collapse">
-          <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
-            <tr>
-              <th className="th" title="平仓时间与从开仓到平仓的持仓时长。">
-                平仓时间 / 时长
-              </th>
-              <th className="th">交易对</th>
-              <th className="th">方向 / 杠杆</th>
-              <th className="th text-right" title={MARGIN_USED_TITLE}>
-                数量 / 保证金
-              </th>
-              <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
-                模式
-              </th>
-              <th className="th text-right" title="开仓均价与平仓均价（按两行紧凑展示）">
-                开 / 平仓价
-              </th>
-              <th className="th text-right" title="毛盈亏与双边手续费/资金费（悬停查看完整开/平/资金费拆解）">
-                毛盈亏 / 费用
-              </th>
-              <th className="th text-right">净盈亏 / %</th>
-              <th className="th">平仓原因</th>
-            </tr>
-          </thead>
-          <tbody>
-            {trades.map((trade) => {
-              const costs = tradeCosts(trade);
-              const reconciled = trade.source === 'reconciled' || trade.closeReason === 'reconciled';
-              const marginUsed = tradeMarginUsed(trade);
-              const feeBreakdownTitle = `${pnlFormulaText(costs)}（开仓费 ${fmtSigned(-trade.entryFee, 4)} · 平仓费 ${fmtSigned(-trade.exitFee, 4)}${trade.fundingFee !== 0 ? ` · 资金费 ${fmtSigned(trade.fundingFee, 4)}` : ''}）`;
-              return (
-                <tr
-                  key={trade.id}
-                  className="row-hover"
-                  data-row-id={trade.id}
-                >
-                  <td className="td whitespace-nowrap num">
-                    <div className="text-ink-faint">{fmtDateTime(trade.closedAt)}</div>
-                    <div className="text-xs text-ink-mid">持仓 {fmtDuration(trade.holdMinutes)}</div>
-                  </td>
-                  <td className="td font-semibold text-ink-hi">
-                    <div className="flex items-center gap-1.5">
-                      <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
-                    </div>
-                  </td>
-                  <td className="td whitespace-nowrap">
-                    <SideBadge side={trade.side} />
-                    <span className="num ml-1 text-ink-faint">{trade.leverage}x</span>
-                  </td>
-                  <td className="td num text-right whitespace-nowrap" title={MARGIN_USED_TITLE}>
-                    <div>{fmtQty(trade.quantity)}</div>
-                    <div className="text-xs text-ink-mid">{fmtUsd(marginUsed, 2)}</div>
-                  </td>
-                  <td className="td">
+        <div className="hidden md:block">
+          <table className="w-full border-collapse">
+            <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
+              <tr>
+                <th className="th" title="平仓时间与从开仓到平仓的持仓时长。">
+                  平仓时间 / 时长
+                </th>
+                <th className="th">交易对</th>
+                <th className="th">方向 / 杠杆</th>
+                <th className="th text-right" title={MARGIN_USED_TITLE}>
+                  数量 / 保证金
+                </th>
+                <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
+                  模式
+                </th>
+                <th className="th text-right" title="开仓均价与平仓均价（按两行紧凑展示）">
+                  开 / 平仓价
+                </th>
+                <th className="th text-right" title="毛盈亏与双边手续费/资金费（悬停查看完整开/平/资金费拆解）">
+                  毛盈亏 / 费用
+                </th>
+                <th className="th text-right">净盈亏 / %</th>
+                <th className="th">平仓原因</th>
+              </tr>
+            </thead>
+            <tbody>
+              {trades.map((trade) => {
+                const costs = tradeCosts(trade);
+                const reconciled = trade.source === 'reconciled' || trade.closeReason === 'reconciled';
+                const marginUsed = tradeMarginUsed(trade);
+                const feeBreakdownTitle = `${pnlFormulaText(costs)}（开仓费 ${fmtSigned(-trade.entryFee, 4)} · 平仓费 ${fmtSigned(-trade.exitFee, 4)}${trade.fundingFee !== 0 ? ` · 资金费 ${fmtSigned(trade.fundingFee, 4)}` : ''}）`;
+                return (
+                  <tr
+                    key={trade.id}
+                    className="row-hover"
+                    data-row-id={trade.id}
+                  >
+                    <td className="td whitespace-nowrap num">
+                      <div className="text-ink-faint">{fmtDateTime(trade.closedAt)}</div>
+                      <div className="text-xs text-ink-mid">持仓 {fmtDuration(trade.holdMinutes)}</div>
+                    </td>
+                    <td className="td font-semibold text-ink-hi">
+                      <div className="flex items-center gap-1.5">
+                        <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
+                      </div>
+                    </td>
+                    <td className="td whitespace-nowrap">
+                      <SideBadge side={trade.side} />
+                      <span className="num ml-1 text-ink-faint">{trade.leverage}x</span>
+                    </td>
+                    <td className="td num text-right whitespace-nowrap" title={MARGIN_USED_TITLE}>
+                      <div>{fmtQty(trade.quantity)}</div>
+                      <div className="text-xs text-ink-mid">{fmtUsd(marginUsed, 2)}</div>
+                    </td>
+                    <td className="td">
+                      <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
+                    </td>
+                    <td className="td num text-right whitespace-nowrap">
+                      <div>
+                        <span className="text-ink-faint">开 </span>
+                        {fmtPrice(trade.entryPrice)}
+                      </div>
+                      <div className="text-xs text-ink-mid">
+                        <span className="text-ink-faint">平 </span>
+                        {fmtPrice(trade.exitPrice)}
+                      </div>
+                    </td>
+                    <td className="td num text-right whitespace-nowrap" title={feeBreakdownTitle}>
+                      <div className="text-ink-lo">{fmtUsdSigned(trade.pnl, 2)}</div>
+                      <div className="text-xs text-warn">
+                        费 {fmtSigned(-trade.fee, 4)}
+                        {trade.fundingFee !== 0 && (
+                          <span className={`ml-1 ${pnlColor(trade.fundingFee)}`}>
+                            · 资 {fmtSigned(trade.fundingFee, 4)}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td
+                      className={`td num text-right whitespace-nowrap font-semibold ${pnlColor(trade.netPnl)}`}
+                      title={feeBreakdownTitle}
+                    >
+                      <div>{fmtUsdSigned(trade.netPnl, 2)}</div>
+                      <div className="text-xs font-normal opacity-75">{fmtPercent(trade.pnlPercent)}</div>
+                    </td>
+                    <td className="td whitespace-nowrap" title={reconciled ? RECONCILED_TITLE : undefined}>
+                      <span className="text-ink-lo">
+                        {closeReasonLabel(trade.closeReason, trade.netPnl)}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* 移动端（< md）：历史成交卡片列表 */}
+        <div className="space-y-2 p-2.5 md:hidden">
+          {trades.map((trade) => {
+            const costs = tradeCosts(trade);
+            const reconciled = trade.source === 'reconciled' || trade.closeReason === 'reconciled';
+            const marginUsed = tradeMarginUsed(trade);
+            const feeBreakdownTitle = `${pnlFormulaText(costs)}（开仓费 ${fmtSigned(-trade.entryFee, 4)} · 平仓费 ${fmtSigned(-trade.exitFee, 4)}${trade.fundingFee !== 0 ? ` · 资金费 ${fmtSigned(trade.fundingFee, 4)}` : ''}）`;
+            return (
+              <div
+                key={`m-${trade.id}`}
+                className="rounded-lg border border-base-700 bg-base-850/75 p-3"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
+                  <SideBadge side={trade.side} />
+                  <span className="num text-xs text-ink-faint">{trade.leverage}x</span>
+                  <div className={`num ml-auto text-right font-semibold ${pnlColor(trade.netPnl)}`} title={feeBreakdownTitle}>
+                    <span className="text-sm">{fmtUsdSigned(trade.netPnl, 2)}</span>
+                    <span className="ml-1 text-xs font-normal opacity-80">{fmtPercent(trade.pnlPercent)}</span>
+                  </div>
+                </div>
+
+                <div className="num mt-1 flex flex-wrap items-center justify-between gap-2 border-b border-base-750 pb-2 text-[11px] text-ink-faint">
+                  <span>
+                    {fmtDateTime(trade.closedAt)} · 持仓 {fmtDuration(trade.holdMinutes)}
+                  </span>
+                  <span className="text-ink-mid" title={reconciled ? RECONCILED_TITLE : undefined}>
+                    {closeReasonLabel(trade.closeReason, trade.netPnl)}
+                  </span>
+                </div>
+
+                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">开仓</span>
+                    <span className="text-ink-mid">{fmtPrice(trade.entryPrice)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">平仓</span>
+                    <span className="text-ink-hi">{fmtPrice(trade.exitPrice)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">量 / 保</span>
+                    <span className="text-ink-mid">
+                      {fmtQty(trade.quantity)} · {fmtUsd(marginUsed, 2)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">模式</span>
                     <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
-                  </td>
-                  <td className="td num text-right whitespace-nowrap">
-                    <div>
-                      <span className="text-ink-faint">开 </span>
-                      {fmtPrice(trade.entryPrice)}
-                    </div>
-                    <div className="text-xs text-ink-mid">
-                      <span className="text-ink-faint">平 </span>
-                      {fmtPrice(trade.exitPrice)}
-                    </div>
-                  </td>
-                  <td className="td num text-right whitespace-nowrap" title={feeBreakdownTitle}>
-                    <div className="text-ink-lo">{fmtUsdSigned(trade.pnl, 2)}</div>
-                    <div className="text-xs text-warn">
-                      费 {fmtSigned(-trade.fee, 4)}
+                  </div>
+                  <div className="col-span-2 flex items-center justify-between gap-2" title={feeBreakdownTitle}>
+                    <span className="text-ink-faint">毛盈亏 / 费用</span>
+                    <span className="text-ink-mid">
+                      {fmtUsdSigned(trade.pnl, 2)} ·{' '}
+                      <span className="text-warn">费 {fmtSigned(-trade.fee, 4)}</span>
                       {trade.fundingFee !== 0 && (
                         <span className={`ml-1 ${pnlColor(trade.fundingFee)}`}>
                           · 资 {fmtSigned(trade.fundingFee, 4)}
                         </span>
                       )}
-                    </div>
-                  </td>
-                  <td
-                    className={`td num text-right whitespace-nowrap font-semibold ${pnlColor(trade.netPnl)}`}
-                    title={feeBreakdownTitle}
-                  >
-                    <div>{fmtUsdSigned(trade.netPnl, 2)}</div>
-                    <div className="text-xs font-normal opacity-75">{fmtPercent(trade.pnlPercent)}</div>
-                  </td>
-                  <td className="td whitespace-nowrap" title={reconciled ? RECONCILED_TITLE : undefined}>
-                    <span className="text-ink-lo">
-                      {closeReasonLabel(trade.closeReason, trade.netPnl)}
                     </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
         <PageTail
           sentinelRef={paging.sentinelRef}
           hasMore={paging.hasMore}

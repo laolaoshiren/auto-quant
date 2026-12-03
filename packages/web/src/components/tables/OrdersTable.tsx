@@ -119,6 +119,66 @@ function purposeTone(purpose: string): 'accent' | 'neutral' | 'down' | 'up' | 'w
   }
 }
 
+/** 委托状态及撤单来源标注，供桌面表格与移动端卡片复用。 */
+function OrderStatusCell({
+  order,
+  fullyFilled,
+  pendingReconcile,
+}: {
+  order: OrderRecord;
+  fullyFilled: boolean;
+  pendingReconcile: boolean;
+}) {
+  const isCanceled = !fullyFilled && /cancel/i.test(order.status);
+  const cancelMeta = isCanceled ? orderCancelSourceMeta(order.cancelSource) : null;
+  const actorPillClass =
+    cancelMeta?.actor === 'model'
+      ? "border-violet-400/40 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/35 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
+      : cancelMeta?.actor === 'system'
+        ? "border-sky-400/40 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800"
+        : cancelMeta?.actor === 'manual'
+          ? "border-amber-400/40 bg-amber-500/12 text-amber-300 [[data-skin='light']_&]:border-amber-700/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800"
+          : 'border-base-700 bg-base-850/90 text-ink-faint';
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5 whitespace-nowrap">
+      <span
+        title={
+          pendingReconcile
+            ? reconcileNoteTitle(order.status)
+            : fullyFilled
+              ? `成交数量 ${fmtQty(order.filledQty)} 已等于下单数量 ${fmtQty(order.quantity)}，所以这一单实质已成交 —— 尽管交易所那一刻返回的状态是 ${order.status}。`
+              : cancelMeta
+                ? `${order.status} · ${cancelMeta.detail}`
+                : order.status
+        }
+        className={
+          pendingReconcile
+            ? 'text-warn'
+            : isOpenOrder(order)
+              ? 'text-up'
+              : /cancel|reject|expired/i.test(order.status)
+                ? 'text-warn'
+                : 'text-ink-mid'
+        }
+      >
+        {fullyFilled ? '已成交' : orderStatusLabel(order.status)}
+      </span>
+      {isCanceled && (
+        <span
+          className={`inline-flex items-center rounded border px-1.5 py-0 text-[10px] font-medium leading-4 ${actorPillClass}`}
+          title={
+            cancelMeta
+              ? cancelMeta.detail
+              : '历史撤单记录（升级前生成，未采集操作来源；此后新撤单将明确标注模型 / 系统 / 手动）'
+          }
+        >
+          {cancelMeta ? cancelMeta.label : '历史未记'}
+        </span>
+      )}
+    </span>
+  );
+}
+
 export function OrdersTable({
   paging,
   onlyOpen,
@@ -201,176 +261,235 @@ export function OrdersTable({
         ref={paging.scrollerRef}
         className={`scroll-x ${fillHeight ? 'min-h-0 flex-1' : collapsed ? COLLAPSED_MAX_H : EXPANDED_MAX_H} overflow-y-auto`}
       >
-        <table className="w-full border-collapse">
-          <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
-            <tr>
-              <th className="th" title="这笔委托被创建的时间。">
-                下单时间
-              </th>
-              {onlyOpen && (
-                <th className="th" title="该挂单自创建至今持续等待成交的时长（实时更新）。">
-                  已挂时长
+        <div className="hidden md:block">
+          <table className="w-full border-collapse">
+            <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
+              <tr>
+                <th className="th" title="这笔委托被创建的时间。">
+                  下单时间
                 </th>
-              )}
-              <th className="th">交易对</th>
-              <th className="th">用途</th>
-              <th className="th" title="开仓/加仓显示做多/做空与当前杠杆；保护单不显示方向与杠杆。">
-                方向 / 杠杆
-              </th>
-              <th className="th">类型</th>
-              <th className="th text-right">数量</th>
-              <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
-                {BALANCE_LABEL.marginUsed}
-              </th>
-              <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
-                模式
-              </th>
-              <th className="th text-right" title="委托价（条件单下方附触发价）。">
-                价格 / 触发价
-              </th>
-              <th className="th text-right" title="已成交数量与成交均价。">
-                成交 / 均价
-              </th>
-              <th className="th">状态</th>
-              {showErrorCol && <th className="th">错误</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {orders.map((order) => {
-              const pendingReconcile = needsReconcileFlag({
-                onlyOpen,
-                stillOpen: isOpenOrder(order),
-                purpose: order.purpose,
-                positionCount,
-                paper,
-              });
+                {onlyOpen && (
+                  <th className="th" title="该挂单自创建至今持续等待成交的时长（实时更新）。">
+                    已挂时长
+                  </th>
+                )}
+                <th className="th">交易对</th>
+                <th className="th">用途</th>
+                <th className="th" title="开仓/加仓显示做多/做空与当前杠杆；保护单不显示方向与杠杆。">
+                  方向 / 杠杆
+                </th>
+                <th className="th">类型</th>
+                <th className="th text-right">数量</th>
+                <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
+                  {BALANCE_LABEL.marginUsed}
+                </th>
+                <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
+                  模式
+                </th>
+                <th className="th text-right" title="委托价（条件单下方附触发价）。">
+                  价格 / 触发价
+                </th>
+                <th className="th text-right" title="已成交数量与成交均价。">
+                  成交 / 均价
+                </th>
+                <th className="th">状态</th>
+                {showErrorCol && <th className="th">错误</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {orders.map((order) => {
+                const pendingReconcile = needsReconcileFlag({
+                  onlyOpen,
+                  stillOpen: isOpenOrder(order),
+                  purpose: order.purpose,
+                  positionCount,
+                  paper,
+                });
 
-              const fullyFilled =
-                order.quantity > 0 &&
-                order.filledQty >= order.quantity * (1 - 1e-9) &&
-                !/cancel|reject|expired/i.test(order.status);
+                const fullyFilled =
+                  order.quantity > 0 &&
+                  order.filledQty >= order.quantity * (1 - 1e-9) &&
+                  !/cancel|reject|expired/i.test(order.status);
 
-              const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
-              const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
+                const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
+                const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
 
-              return (
-                <tr key={order.id} className="row-hover" data-row-id={order.id}>
-                  <td className="td num text-ink-faint">{fmtDateTime(order.createdAt)}</td>
-                  {onlyOpen && (
-                    <td
-                      className={`td num whitespace-nowrap ${
-                        pendingMins !== null && pendingMins >= 60
-                          ? 'font-semibold text-warn'
-                          : pendingMins !== null && pendingMins >= 30
-                            ? 'text-warn'
-                            : 'text-ink-mid'
-                      }`}
-                      title={`已持续挂单 ${pendingText ?? '—'}（下单时间 ${fmtDateTime(order.createdAt)}）`}
-                    >
-                      <span className="inline-flex items-center gap-1">
-                        <Clock aria-hidden className="h-3 w-3 shrink-0 opacity-70" />
-                        {pendingText}
-                      </span>
+                return (
+                  <tr key={order.id} className="row-hover" data-row-id={order.id}>
+                    <td className="td num text-ink-faint">{fmtDateTime(order.createdAt)}</td>
+                    {onlyOpen && (
+                      <td
+                        className={`td num whitespace-nowrap ${
+                          pendingMins !== null && pendingMins >= 60
+                            ? 'font-semibold text-warn'
+                            : pendingMins !== null && pendingMins >= 30
+                              ? 'text-warn'
+                              : 'text-ink-mid'
+                        }`}
+                        title={`已持续挂单 ${pendingText ?? '—'}（下单时间 ${fmtDateTime(order.createdAt)}）`}
+                      >
+                        <span className="inline-flex items-center gap-1">
+                          <Clock aria-hidden className="h-3 w-3 shrink-0 opacity-70" />
+                          {pendingText}
+                        </span>
+                      </td>
+                    )}
+                    <td className="td font-semibold">
+                      <SymbolCell symbol={order.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(order.symbol)} />
                     </td>
-                  )}
-                  <td className="td font-semibold">
-                    <SymbolCell symbol={order.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(order.symbol)} />
-                  </td>
-                  <td className="td">
-                    <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
-                  </td>
-                  <td className="td whitespace-nowrap font-semibold">
+                    <td className="td">
+                      <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
+                    </td>
+                    <td className="td whitespace-nowrap font-semibold">
+                      <OrderSideCell order={order} />
+                      {(order.purpose === 'entry' || order.purpose === 'adjustment') && (
+                        <span className="num ml-1 font-normal text-ink-faint">
+                          <LeverageCell order={order} />
+                        </span>
+                      )}
+                    </td>
+                    <td className="td text-ink-lo">{orderTypeLabel(order.type)}</td>
+                    <td className="td num text-right">{fmtQty(order.quantity)}</td>
+                    <td className="td num text-right">{fmtUsd(order.marginUsed, 2)}</td>
+                    <td className="td">
+                      <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
+                    </td>
+                    <td className="td num text-right">
+                      <div>{order.price ? fmtPrice(order.price) : '市价'}</div>
+                      {order.stopPrice ? (
+                        <div className="text-xs text-ink-faint" title={`触发价 ${fmtPrice(order.stopPrice)}`}>
+                          触发 {fmtPrice(order.stopPrice)}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="td num text-right">
+                      <div>{fmtQty(order.filledQty)}</div>
+                      {order.avgPrice ? (
+                        <div className="text-xs text-ink-faint" title={`成交均价 ${fmtPrice(order.avgPrice)}`}>
+                          @{fmtPrice(order.avgPrice)}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="td">
+                      <OrderStatusCell
+                        order={order}
+                        fullyFilled={fullyFilled}
+                        pendingReconcile={pendingReconcile}
+                      />
+                    </td>
+                    {showErrorCol && (
+                      <td className="td max-w-[240px] truncate text-down" title={order.error ?? undefined}>
+                        {order.error ? exchangeErrorLabel(order.error) : ''}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {/* 移动端（< md）：委托与订单卡片列表 */}
+        <div className="space-y-2 p-2.5 md:hidden">
+          {orders.map((order) => {
+            const pendingReconcile = needsReconcileFlag({
+              onlyOpen,
+              stillOpen: isOpenOrder(order),
+              purpose: order.purpose,
+              positionCount,
+              paper,
+            });
+            const fullyFilled =
+              order.quantity > 0 &&
+              order.filledQty >= order.quantity * (1 - 1e-9) &&
+              !/cancel|reject|expired/i.test(order.status);
+            const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
+            const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
+
+            return (
+              <div
+                key={`m-${order.id}`}
+                className="rounded-lg border border-base-700 bg-base-850/75 p-3"
+              >
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <SymbolCell symbol={order.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(order.symbol)} />
+                  <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
+                  <span className="text-xs font-semibold">
                     <OrderSideCell order={order} />
                     {(order.purpose === 'entry' || order.purpose === 'adjustment') && (
                       <span className="num ml-1 font-normal text-ink-faint">
                         <LeverageCell order={order} />
                       </span>
                     )}
-                  </td>
-                  <td className="td text-ink-lo">{orderTypeLabel(order.type)}</td>
-                  <td className="td num text-right">{fmtQty(order.quantity)}</td>
-                  <td className="td num text-right">{fmtUsd(order.marginUsed, 2)}</td>
-                  <td className="td">
-                    <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
-                  </td>
-                  <td className="td num text-right">
-                    <div>{order.price ? fmtPrice(order.price) : '市价'}</div>
-                    {order.stopPrice ? (
-                      <div className="text-xs text-ink-faint" title={`触发价 ${fmtPrice(order.stopPrice)}`}>
-                        触发 {fmtPrice(order.stopPrice)}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td className="td num text-right">
-                    <div>{fmtQty(order.filledQty)}</div>
-                    {order.avgPrice ? (
-                      <div className="text-xs text-ink-faint" title={`成交均价 ${fmtPrice(order.avgPrice)}`}>
-                        @{fmtPrice(order.avgPrice)}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td className="td">
-                    {(() => {
-                      const isCanceled = !fullyFilled && /cancel/i.test(order.status);
-                      const cancelMeta = isCanceled ? orderCancelSourceMeta(order.cancelSource) : null;
-                      const actorPillClass =
-                        cancelMeta?.actor === 'model'
-                          ? "border-violet-400/40 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/35 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
-                          : cancelMeta?.actor === 'system'
-                            ? "border-sky-400/40 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800"
-                            : cancelMeta?.actor === 'manual'
-                              ? "border-amber-400/40 bg-amber-500/12 text-amber-300 [[data-skin='light']_&]:border-amber-700/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800"
-                              : 'border-base-700 bg-base-850/90 text-ink-faint';
-                      return (
-                        <span className="inline-flex flex-wrap items-center gap-1.5 whitespace-nowrap">
-                          <span
-                            title={
-                              pendingReconcile
-                                ? reconcileNoteTitle(order.status)
-                                : fullyFilled
-                                  ? `成交数量 ${fmtQty(order.filledQty)} 已等于下单数量 ${fmtQty(order.quantity)}，所以这一单实质已成交 —— 尽管交易所那一刻返回的状态是 ${order.status}。`
-                                  : cancelMeta
-                                    ? `${order.status} · ${cancelMeta.detail}`
-                                    : order.status
-                            }
-                            className={
-                              pendingReconcile
-                                ? 'text-warn'
-                                : isOpenOrder(order)
-                                  ? 'text-up'
-                                  : /cancel|reject|expired/i.test(order.status)
-                                    ? 'text-warn'
-                                    : 'text-ink-mid'
-                            }
-                          >
-                            {fullyFilled ? '已成交' : orderStatusLabel(order.status)}
-                          </span>
-                          {isCanceled && (
-                            <span
-                              className={`inline-flex items-center rounded border px-1.5 py-0 text-[10px] font-medium leading-4 ${actorPillClass}`}
-                              title={
-                                cancelMeta
-                                  ? cancelMeta.detail
-                                  : '历史撤单记录（升级前生成，未采集操作来源；此后新撤单将明确标注模型 / 系统 / 手动）'
-                              }
-                            >
-                              {cancelMeta ? cancelMeta.label : '历史未记'}
-                            </span>
-                          )}
-                        </span>
-                      );
-                    })()}
-                  </td>
-                  {showErrorCol && (
-                    <td className="td max-w-[240px] truncate text-down" title={order.error ?? undefined}>
-                      {order.error ? exchangeErrorLabel(order.error) : ''}
-                    </td>
+                  </span>
+                  <div className="ml-auto text-right text-xs">
+                    <OrderStatusCell
+                      order={order}
+                      fullyFilled={fullyFilled}
+                      pendingReconcile={pendingReconcile}
+                    />
+                  </div>
+                </div>
+
+                <div className="num mt-1 flex flex-wrap items-center justify-between gap-2 border-b border-base-750 pb-2 text-[11px] text-ink-faint">
+                  <span>{fmtDateTime(order.createdAt)}</span>
+                  {onlyOpen ? (
+                    <span
+                      className={`inline-flex items-center gap-1 ${
+                        pendingMins !== null && pendingMins >= 30 ? 'font-medium text-warn' : 'text-ink-mid'
+                      }`}
+                    >
+                      <Clock aria-hidden className="h-3 w-3 shrink-0 opacity-70" />
+                      已挂 {pendingText}
+                    </span>
+                  ) : (
+                    <span>{orderTypeLabel(order.type)}</span>
                   )}
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                </div>
+
+                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">类型 / 模式</span>
+                    <span className="inline-flex items-center gap-1 text-ink-mid">
+                      <span>{orderTypeLabel(order.type)}</span>
+                      <span aria-hidden className="text-base-600">·</span>
+                      <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">量 / 保</span>
+                    <span className="text-ink-mid">
+                      {fmtQty(order.quantity)} · {fmtUsd(order.marginUsed, 2)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">委托 / 触发</span>
+                    <span className="text-ink-hi">
+                      {order.price ? fmtPrice(order.price) : '市价'}
+                      {order.stopPrice ? (
+                        <span className="ml-1 text-ink-faint">触 {fmtPrice(order.stopPrice)}</span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-ink-faint">成交 / 均价</span>
+                    <span className="text-ink-mid">
+                      {fmtQty(order.filledQty)}
+                      {order.avgPrice ? ` @${fmtPrice(order.avgPrice)}` : ''}
+                    </span>
+                  </div>
+                </div>
+
+                {order.error && (
+                  <div className="mt-2 break-words rounded border border-down/30 bg-down/10 px-2 py-1 text-[11px] text-down">
+                    {exchangeErrorLabel(order.error)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
         <PageTail
           sentinelRef={paging.sentinelRef}
           hasMore={paging.hasMore}

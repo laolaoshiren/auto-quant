@@ -461,7 +461,7 @@ export function AppShell() {
       {/* Main Content Area — single authoritative scroll container */}
       <main
         id={MAIN_SCROLL_ID}
-        className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-14 md:pb-0"
+        className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden pb-[calc(3.5rem+env(safe-area-inset-bottom))] md:pb-0"
       >
         <Outlet />
       </main>
@@ -637,7 +637,7 @@ export function AppShell() {
       {/* Mobile Fixed Bottom 4-Tab Bar (< 768px) */}
       <nav
         aria-label="移动端底部导航"
-        className="fixed inset-x-0 bottom-0 z-30 flex h-14 items-center justify-around border-t border-base-700 bg-base-900 px-1 md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 flex min-h-[3.5rem] items-center justify-around border-t border-base-700 bg-base-900 px-1 pb-[env(safe-area-inset-bottom)] md:hidden"
       >
         {MOBILE_TABS.map((item) => {
           const Icon = item.icon;

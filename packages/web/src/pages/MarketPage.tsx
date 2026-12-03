@@ -330,7 +330,7 @@ export function MarketPage() {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
           {/* 快捷筛选胶囊 */}
           <div
             role="group"
@@ -364,8 +364,8 @@ export function MarketPage() {
             })}
           </div>
 
-          {/* 严格固定 w-44 紧凑搜索框，绝不铺满拉宽 */}
-          <div className="relative w-44 shrink-0">
+          {/* 桌面端严格固定 w-44 紧凑搜索框，移动端全宽易输入 */}
+          <div className="relative w-full shrink-0 sm:w-44">
             <Search
               aria-hidden
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
@@ -602,7 +602,7 @@ export function MarketPage() {
 
         {/* 右侧 TradingView 风格图表工作区 */}
         <div className="order-first flex min-h-0 min-w-0 flex-col gap-2.5 xl:order-last">
-          <Panel className="flex h-[360px] min-h-0 flex-col sm:h-[420px] xl:h-auto xl:flex-1" bodyClassName="flex min-h-0 flex-1 flex-col p-0" padded={false}>
+          <Panel className="flex min-h-[380px] flex-col sm:min-h-[440px] xl:min-h-0 xl:flex-1" bodyClassName="flex min-h-0 flex-1 flex-col p-0" padded={false}>
             {/* 紧凑行情 Ticker 条 */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-base-750 bg-base-900 px-3.5 py-2">
               <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
@@ -670,7 +670,7 @@ export function MarketPage() {
             </div>
 
             {/* 主 K 线画布 */}
-            <div className="min-h-0 flex-1 p-1.5">
+            <div className="min-h-[240px] flex-1 p-1.5 xl:min-h-0">
               {klinesQuery.error ? (
                 <div className="p-3">
                   <ErrorNote>读取 K 线失败：{klinesQuery.error}</ErrorNote>

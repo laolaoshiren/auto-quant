@@ -398,7 +398,7 @@ export function TraderTables({
             resetDockHeight();
           }
         }}
-        className={`group relative z-20 flex h-3.5 cursor-row-resize touch-none select-none items-center justify-center transition-colors ${
+        className={`group relative z-20 hidden cursor-row-resize touch-none select-none items-center justify-center transition-colors xl:flex xl:h-3.5 ${
           resizingDock ? 'bg-accent/15' : 'bg-base-900 hover:bg-base-850'
         }`}
       >
@@ -412,12 +412,12 @@ export function TraderTables({
 
       <div
         ref={toolbarRef}
-        className={`flex flex-wrap items-center gap-2 bg-base-900 px-3 pb-2 pt-0.5 ${dockCollapsed ? '' : 'border-b border-base-800'}`}
+        className={`flex flex-wrap items-center gap-2 bg-base-900 px-3 pb-2 pt-2 xl:pt-0.5 ${dockCollapsed ? '' : 'border-b border-base-800'}`}
       >
         <div
           role="tablist"
           aria-label="机器人数据表"
-          className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-base-750 bg-base-950 p-0.5"
+          className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-lg border border-base-750 bg-base-950 p-0.5"
         >
           {tabs.map((item) => {
             const active = tab === item.id;
@@ -445,8 +445,8 @@ export function TraderTables({
                 }}
                 className={
                   active
-                    ? 'inline-flex h-7 items-center gap-1.5 rounded-md bg-base-800 px-2.5 text-xs font-semibold text-ink-strong shadow-sm transition'
-                    : 'inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi'
+                    ? 'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-base-800 px-2.5 text-xs font-semibold text-ink-strong shadow-sm transition'
+                    : 'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi'
                 }
               >
                 <span className={active ? 'text-accent' : 'text-ink-faint'}>{item.icon}</span>
