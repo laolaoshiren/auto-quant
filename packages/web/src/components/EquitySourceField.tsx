@@ -229,7 +229,7 @@ export function EquitySourceField({
             onValueChange={setValue}
             step={100}
             disabled={disabled || !manual}
-            title={manual ? undefined : '关闭“手动指定”后可自行填写'}
+            title={manual ? undefined : '开启“手动指定”后可自行填写'}
           />
         )}
       </Field>

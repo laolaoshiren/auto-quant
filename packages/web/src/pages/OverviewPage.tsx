@@ -9,11 +9,13 @@
  *    左右外围锚位标牌零重叠），支持一键切换「实时信号神经流」；
  * 5. 100% 真实数据驱动，严守 `lib/fleetTotals.ts` 口径，零虚构数据，切后台自动停帧零性能负担。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Activity,
   ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   Flame,
   GitBranch,
@@ -49,7 +51,7 @@ import { Button, ErrorNote, SegmentedControl, cn } from '../components/ui';
 import { CoinIcon } from '../components/CoinIcon';
 import { NewTraderModal } from '../components/TraderModals';
 import { mergeEquityCurves } from '../components/equityCurve';
-import { isPendingOrderWaitDecision } from '../components/DecisionAudit';
+import { actionLabel, isPendingOrderWaitDecision } from '../components/DecisionAudit';
 import { isPendingDecisionRecord } from '../lib/decisionPending';
 import {
   HeatclockCanvas,
@@ -81,34 +83,42 @@ const ACTION_TAG: Record<string, { label: string; color: string }> = {
   open_short: { label: '开空', color: 'text-down' },
   add_long: { label: '加多', color: 'text-up' },
   add_short: { label: '加空', color: 'text-down' },
+  add_to_position: { label: '加仓', color: 'text-up' },
   close_long: { label: '平多', color: 'text-warn' },
   close_short: { label: '平空', color: 'text-warn' },
   reduce_long: { label: '减多', color: 'text-warn' },
   reduce_short: { label: '减空', color: 'text-warn' },
+  reduce_position: { label: '减仓', color: 'text-warn' },
+  adjust_protection: { label: '调保护', color: 'text-accent-hi' },
   update_sl_tp: { label: '调保护', color: 'text-accent-hi' },
   cancel_pending: { label: '撤挂单', color: 'text-warn' },
   hold: { label: '持仓', color: 'text-accent-hi' },
   wait: { label: '观望', color: 'text-ink-lo' },
   skip: { label: '跳过', color: 'text-ink-faint' },
+  skip_cycle: { label: '跳过本轮', color: 'text-ink-faint' },
 };
 
-function useHighFreqClock(): string {
-  const [text, setText] = useState(() => {
-    const d = new Date();
-    return `${d.toLocaleTimeString('zh-CN', { hour12: false })}.${String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0')}`;
-  });
+function formatHighFreqClock(d: Date): string {
+  return `${d.toLocaleTimeString('zh-CN', { hour12: false })}.${String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0')}`;
+}
+
+/** 独立叶子高频走时组件：直接更新文本节点，彻底消除 10Hz 全页 React 重渲染。 */
+const HighFreqClock = memo(function HighFreqClock() {
+  const ref = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
-    const id = window.setInterval(() => {
-      if (document.hidden) return;
-      const d = new Date();
-      setText(
-        `${d.toLocaleTimeString('zh-CN', { hour12: false })}.${String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0')}`,
-      );
-    }, 100);
+    const tick = () => {
+      if (document.hidden || !ref.current) return;
+      ref.current.textContent = formatHighFreqClock(new Date());
+    };
+    const id = window.setInterval(tick, 100);
     return () => window.clearInterval(id);
   }, []);
-  return text;
-}
+  return (
+    <span ref={ref} className="num font-bold tracking-wider text-ink-strong">
+      {formatHighFreqClock(new Date())}
+    </span>
+  );
+});
 
 interface WireEntry {
   key: string;
@@ -128,12 +138,12 @@ export function OverviewPage() {
   const setTraders = useApp((s) => s.setTraders);
   const socketOpen = useEvents((s) => s.status) === 'open';
   const liveByTrader = useEvents((s) => s.byTrader);
-  const highFreqClock = useHighFreqClock();
   const isLightSkin = useIsLightSkin();
 
   const [newOpen, setNewOpen] = useState(false);
   const [stageMode, setStageMode] = useState<'radar' | 'pipeline'>('radar');
   const [wireOffset, setWireOffset] = useState(0);
+  const [wireExpanded, setWireExpanded] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const nativeFsRef = useRef(false);
 
@@ -252,49 +262,66 @@ export function OverviewPage() {
   );
 
   /* --- 严守 fleetTotals 单一账户口径 ---------------------------------------- */
-  const equitySnapshots: Record<number, EquitySnapshot[]> = {};
-  for (const trader of traders) {
-    equitySnapshots[trader.id] = [
-      ...(equityQuery.data?.[trader.id] ?? []),
-      ...(liveByTrader[trader.id]?.equity ?? []),
-    ];
-  }
+  const equitySnapshots = useMemo(() => {
+    const out: Record<number, EquitySnapshot[]> = {};
+    for (const trader of traders) {
+      out[trader.id] = [
+        ...(equityQuery.data?.[trader.id] ?? []),
+        ...(liveByTrader[trader.id]?.equity ?? []),
+      ];
+    }
+    return out;
+  }, [traders, equityQuery.data, liveByTrader]);
 
-  const dryRunById: Record<number, boolean> = Object.fromEntries(
-    traders.map((t) => [
-      t.id,
-      isPaperView({
-        runtimeDryRun: statsMap[t.id]?.dryRun,
-        persistedDryRun: t.dryRun,
-        processDryRun: system?.dryRun,
-      }),
-    ]),
+  const dryRunById = useMemo<Record<number, boolean>>(
+    () =>
+      Object.fromEntries(
+        traders.map((t) => [
+          t.id,
+          isPaperView({
+            runtimeDryRun: statsMap[t.id]?.dryRun,
+            persistedDryRun: t.dryRun,
+            processDryRun: system?.dryRun,
+          }),
+        ]),
+      ),
+    [traders, statsMap, system?.dryRun],
   );
   const dryRunOf = (id: number): boolean | null | undefined => dryRunById[id];
 
   const equityOf = (trader: TraderRow): number =>
     attributedEquityOf(trader, statsMap[trader.id], dryRunOf(trader.id));
 
-  const runningCount = traders.filter((t) => {
-    const liveStatusNow = liveByTrader[t.id]?.status;
-    return liveStatusNow ? liveStatusNow === 'running' || liveStatusNow === 'safe_mode' : t.isRunning;
-  }).length;
+  const runningCount = useMemo(
+    () =>
+      traders.filter((t) => {
+        const liveStatusNow = liveByTrader[t.id]?.status;
+        return liveStatusNow ? liveStatusNow === 'running' || liveStatusNow === 'safe_mode' : t.isRunning;
+      }).length,
+    [traders, liveByTrader],
+  );
 
-  const fleet = fleetTotals({
-    traders,
-    stats: statsMap,
-    snapshots: equitySnapshots,
-    dryRun: dryRunById,
-  });
+  const fleet = useMemo(
+    () =>
+      fleetTotals({
+        traders,
+        stats: statsMap,
+        snapshots: equitySnapshots,
+        dryRun: dryRunById,
+      }),
+    [traders, statsMap, equitySnapshots, dryRunById],
+  );
 
   const paperOnlyFleet = fleet.accounts.length === 0 && fleet.paper.traderCount > 0;
-  const merged = mergeEquityCurves([
-    paperOnlyFleet
-      ? paperEquityContributor(traders, equitySnapshots, dryRunById)
-      : accountEquityContributor(traders, equitySnapshots, dryRunById),
-  ]);
-  const firstReading = merged.findIndex((point) => point.equity > 0);
-  const curve = firstReading === -1 ? [] : merged.slice(firstReading);
+  const curve = useMemo(() => {
+    const merged = mergeEquityCurves([
+      paperOnlyFleet
+        ? paperEquityContributor(traders, equitySnapshots, dryRunById)
+        : accountEquityContributor(traders, equitySnapshots, dryRunById),
+    ]);
+    const firstReading = merged.findIndex((point) => point.equity > 0);
+    return firstReading === -1 ? [] : merged.slice(firstReading);
+  }, [paperOnlyFleet, traders, equitySnapshots, dryRunById]);
 
   const accountEquity = paperOnlyFleet ? fleet.paper.equity : fleet.accountEquityFleet;
   const committedCapital = paperOnlyFleet ? fleet.paper.capital : fleet.committedCapitalFleet;
@@ -421,7 +448,7 @@ export function OverviewPage() {
       const act = top
         ? isPendingOrderWaitDecision(top.action, top.reasoning)
           ? { label: '待成交', color: 'text-warn' }
-          : (ACTION_TAG[top.action] ?? { label: top.action, color: 'text-ink-mid' })
+          : (ACTION_TAG[top.action] ?? { label: actionLabel(top.action), color: 'text-ink-mid' })
         : { label: '观望', color: 'text-ink-lo' };
       entries.push({
         key: `cycle-${rec.id}`,
@@ -450,7 +477,7 @@ export function OverviewPage() {
         body: `${s.baseAsset} ${fmtPriceUsd(s.price)}`,
         metric: fmtPercent(s.changePercent24h),
         metricCls: up ? 'text-up' : 'text-down',
-        to: '/market',
+        to: `/market?symbol=${encodeURIComponent(s.symbol)}`,
       });
     }
 
@@ -562,7 +589,14 @@ export function OverviewPage() {
                     )}
                   />
                   <span className="font-semibold text-ink-strong">{trader.name}</span>
-                  <span className="num font-mono text-[11px] text-up">{fmtUsd(eq, 2)}</span>
+                  <span
+                    className={cn(
+                      'num font-mono text-[11px]',
+                      trader.initialEquity > 0 ? pnlColor(eq - trader.initialEquity) : 'text-ink-hi',
+                    )}
+                  >
+                    {fmtUsd(eq, 2)}
+                  </span>
                   <ArrowUpRight className="h-3 w-3 text-ink-lo" aria-hidden />
                 </Link>
               );
@@ -573,7 +607,7 @@ export function OverviewPage() {
             {[marketStats.btc, marketStats.eth, marketStats.sol].filter(Boolean).map((m) => (
               <Link
                 key={m!.symbol}
-                to="/market"
+                to={`/market?symbol=${encodeURIComponent(m!.symbol)}`}
                 className="inline-flex items-center gap-1.5 text-ink-mid transition hover:text-ink-strong"
               >
                 <CoinIcon symbol={m!.symbol} className="h-3.5 w-3.5" />
@@ -603,7 +637,7 @@ export function OverviewPage() {
                   <span className="text-base-600">|</span>
                 </>
               )}
-              <span className="num font-bold tracking-wider text-ink-strong">{highFreqClock}</span>
+              <HighFreqClock />
             </div>
 
             {!isFullscreen && (
@@ -666,7 +700,10 @@ export function OverviewPage() {
           aria-label="实时永续合约行情条"
         >
           <div className="z-10 flex h-full shrink-0 items-center gap-1.5 border-r border-base-700 bg-base-900 px-2.5 text-[11px] font-semibold text-up">
-            <span className="h-1.5 w-1.5 rounded-full bg-up animate-ping" />
+            <span className="relative flex h-1.5 w-1.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-up opacity-75" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-up" />
+            </span>
             实时行情
           </div>
           <div className="relative flex-1 overflow-hidden">
@@ -676,7 +713,7 @@ export function OverviewPage() {
                 return (
                   <Link
                     key={`${sym.symbol}-${idx}`}
-                    to="/market"
+                    to={`/market?symbol=${encodeURIComponent(sym.symbol)}`}
                     className="inline-flex shrink-0 items-center gap-1.5 rounded border border-base-750 bg-base-850/70 px-2 py-0.5 font-mono text-[11px] transition hover:border-accent/50 hover:bg-base-800"
                   >
                     <CoinIcon symbol={sym.symbol} className="h-3.5 w-3.5" />
@@ -691,11 +728,11 @@ export function OverviewPage() {
             </div>
             <div
               aria-hidden
-              className="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-base-950 to-transparent"
+              className="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-base-900 to-transparent"
             />
             <div
               aria-hidden
-              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-base-950 to-transparent"
+              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-base-900 to-transparent"
             />
           </div>
         </div>
@@ -755,20 +792,26 @@ export function OverviewPage() {
           </section>
 
           {/* L2: 实时战况终端流 */}
-          <section className="aq-obs-card flex min-h-[220px] flex-1 flex-col overflow-hidden rounded-xl border border-base-700">
+          <section className="aq-obs-card flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-base-700 xl:min-h-[220px]">
             <div className="flex shrink-0 items-center justify-between border-b border-base-750 px-3 py-2">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-up">
                 <Terminal className="h-3.5 w-3.5" aria-hidden />
                 实时战况终端流
               </div>
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-ink-lo">
+              <span className="num inline-flex items-center gap-1 font-mono text-[10px] text-ink-lo">
                 <span className="h-1.5 w-1.5 rounded-full bg-up animate-pulse" />
                 {wirePool.length} 条实时
               </span>
             </div>
 
             <div className="relative min-h-0 flex-1 overflow-hidden">
-              <div className="h-full divide-y divide-base-750/70 overflow-hidden px-2.5 py-1 font-mono text-[11px]">
+              <div
+                className={cn(
+                  'h-full divide-y divide-base-750/70 overflow-hidden px-2.5 py-1 font-mono text-[11px]',
+                  !wireExpanded && 'max-h-[196px] xl:max-h-none',
+                  wireExpanded && 'max-h-[380px] overflow-y-auto xl:max-h-none xl:overflow-hidden',
+                )}
+              >
                 {visibleWire.length === 0 ? (
                   <div className="py-10 text-center font-sans text-xs text-ink-faint">正在接入实时量化数据流…</div>
                 ) : (
@@ -779,10 +822,12 @@ export function OverviewPage() {
                       className={cn(
                         'flex items-center justify-between gap-2 py-1.5 transition hover:bg-base-850/70',
                         idx === 0 && 'bg-up/10',
+                        !wireExpanded && idx >= 6 && 'hidden xl:flex',
+                        wireExpanded && idx >= 14 && 'hidden xl:flex',
                       )}
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 text-[10px] text-ink-faint">{item.time}</span>
+                        <span className="num shrink-0 text-[10px] text-ink-faint">{item.time}</span>
                         <span className={cn('shrink-0 rounded border px-1 py-px font-sans text-[10px] font-semibold', item.tagCls)}>
                           {item.tag}
                         </span>
@@ -797,9 +842,29 @@ export function OverviewPage() {
               </div>
               <div
                 aria-hidden
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-base-950 to-transparent"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-base-900 to-transparent"
               />
             </div>
+
+            {visibleWire.length > 6 && (
+              <button
+                type="button"
+                onClick={() => setWireExpanded((prev) => !prev)}
+                className="flex min-h-[34px] shrink-0 items-center justify-center gap-1 border-t border-base-750 bg-base-850/40 px-3 py-1.5 text-xs font-medium text-ink-lo transition hover:bg-base-850 hover:text-ink-hi xl:hidden"
+              >
+                {wireExpanded ? (
+                  <>
+                    <ChevronUp className="h-3.5 w-3.5" aria-hidden />
+                    收起终端流
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+                    展开更多（共 <span className="num">{wirePool.length}</span> 条）
+                  </>
+                )}
+              </button>
+            )}
           </section>
         </div>
 
@@ -875,28 +940,55 @@ export function OverviewPage() {
               </div>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-base-750 bg-base-900/95 px-2.5 py-1.5 text-[10.5px] text-ink-mid sm:pointer-events-none sm:absolute sm:bottom-2 sm:left-3 sm:rounded-lg sm:border sm:border-base-700 sm:py-1">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-warn" />
-                AI500 雷达焦点 ({radarItems.length})
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-up" />
-                上涨 ({marketStats.upCount})
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-down" />
-                下跌 ({marketStats.downCount})
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-t border-base-750 bg-base-900/95 px-2.5 py-1.5 text-[10.5px] text-ink-mid sm:pointer-events-none sm:absolute sm:bottom-2 sm:left-3 sm:rounded-lg sm:border sm:border-base-700 sm:py-1">
+              {stageMode === 'radar' ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-warn" />
+                    AI500 雷达焦点 (<span className="num">{radarItems.length}</span>)
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-up" />
+                    上涨 (<span className="num">{marketStats.upCount}</span>)
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-down" />
+                    下跌 (<span className="num">{marketStats.downCount}</span>)
+                  </span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-up" />
+                    上涨行情流
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-down" />
+                    下跌行情流
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-accent" />
+                    神经调度 (<span className="num">{radarItems.length}</span> 焦点)
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-warn" />
+                    风控持仓 (<span className="num">{totalOpen}</span>)
+                  </span>
+                </div>
+              )}
+              <span className="inline-flex items-center gap-1.5 sm:hidden">
+                <span className="text-ink-lo">多头广度</span>
+                <span className="num font-mono font-bold text-up">{marketStats.bullPct}%</span>
               </span>
             </div>
           </section>
 
-          {/* C2: 全市场 522 币种收益分布频谱 */}
+          {/* C2: 全市场币种收益分布频谱 */}
           <section className="aq-obs-card flex min-h-0 flex-col overflow-hidden rounded-xl border border-base-700 xl:min-h-[185px] xl:flex-1">
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-750 px-3.5 py-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-ink-hi">
                 <Activity className="h-3.5 w-3.5 text-accent" aria-hidden />
-                全市场 522 币种收益分布频谱
+                全市场 <span className="num">{fmtInt(marketSymbols.length || system?.tradableSymbols)}</span> 币种收益分布频谱
               </div>
               <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10.5px]">
                 <span className="font-sans text-ink-lo">
@@ -911,10 +1003,10 @@ export function OverviewPage() {
                     {fmtPercent(marketStats.medianPct)}
                   </strong>
                 </span>
-                <span className="rounded bg-up/15 px-1.5 py-px font-semibold text-up">
+                <span className="num rounded bg-up/15 px-1.5 py-px font-semibold text-up">
                   暴涨(&gt;10%) {marketStats.surgeCount}币
                 </span>
-                <span className="rounded bg-down/15 px-1.5 py-px font-semibold text-down">
+                <span className="num rounded bg-down/15 px-1.5 py-px font-semibold text-down">
                   暴跌(&lt;-10%) {marketStats.crashCount}币
                 </span>
               </div>
@@ -1022,7 +1114,7 @@ export function OverviewPage() {
               <div className="flex items-center justify-between gap-2 py-2">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-ink-strong">硬风控闸门</div>
-                  <div className="truncate text-[10.5px] text-ink-lo">
+                  <div className="num truncate text-[10.5px] text-ink-lo">
                     {totalOpen} 活跃持仓 · 浮盈 {fmtUsdSigned(unrealized, 2)}
                   </div>
                 </div>
@@ -1045,7 +1137,7 @@ export function OverviewPage() {
               </Link>
             </div>
 
-            <div className="grid min-h-0 flex-1 grid-cols-4 gap-1.5 p-2.5">
+            <div className="grid min-h-0 flex-1 grid-cols-4 content-center gap-1.5 p-2.5">
               {marketStats.heatTiles.length === 0 ? (
                 <div className="col-span-4 flex items-center justify-center text-xs text-ink-faint">
                   正在接入全市场热力矩阵…
@@ -1072,11 +1164,11 @@ export function OverviewPage() {
                   return (
                     <Link
                       key={sym.symbol}
-                      to="/market"
+                      to={`/market?symbol=${encodeURIComponent(sym.symbol)}`}
                       title={`${sym.symbol} · ${fmtPriceUsd(sym.price)} · 24h ${fmtPercent(pct)} · 成交额 ${fmtCompactAmount(sym.quoteVolume24h, 'USDT')}`}
                       style={{ backgroundColor: bg, borderColor: border }}
                       className={cn(
-                        'flex min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border px-1 py-1.5 text-center font-mono transition hover:scale-[1.04]',
+                        'flex min-h-[48px] max-h-[80px] min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border px-1 py-1.5 text-center font-mono transition hover:scale-[1.04]',
                         isLightSkin ? 'hover:brightness-95' : 'hover:brightness-110',
                       )}
                     >

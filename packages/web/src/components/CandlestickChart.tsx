@@ -153,7 +153,7 @@ export function CandlestickChart({
       },
       rightPriceScale: {
         borderColor: ink.grid,
-        scaleMargins: { top: 0.08, bottom: 0.08 },
+        scaleMargins: { top: 0.12, bottom: 0.12 },
       },
       timeScale: {
         borderColor: ink.grid,
@@ -171,7 +171,7 @@ export function CandlestickChart({
         vertLine: { color: ink.rule, labelBackgroundColor: ink.track, width: 1 },
         horzLine: { color: ink.rule, labelBackgroundColor: ink.track, width: 1 },
       },
-      handleScale: { axisPressedMouseMove: { time: true, price: false } },
+      handleScale: { axisPressedMouseMove: { time: true, price: true } },
       localization: {
         priceFormatter: formatCandlePrice,
         timeFormatter: formatBeijingCrosshairTime,

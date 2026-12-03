@@ -36,7 +36,7 @@ import {
   TextInput,
   cn,
 } from '../components/ui';
-import { SectionHeading, TraderStatusBadge } from '../components/Badges';
+import { TraderStatusBadge } from '../components/Badges';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
 import { ModeBadge } from '../components/TeamRoster';
 import { ManagedRiskBadge } from '../components/ManagedRiskProfileControl';
@@ -373,16 +373,18 @@ export function TradersPage() {
 
   return (
     <div className="page-pad flex w-full flex-col gap-4">
-      <SectionHeading
-        title="机器人舰队控制台"
-        sub="统一监控实盘与模拟盘自动化实例，实时校准账户权益、持仓浮盈与净已实现盈亏。"
-        right={
+      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h1 className="truncate text-xl font-semibold tracking-tight text-ink-hi">机器人舰队控制台</h1>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button variant="primary" size="sm" onClick={() => setNewOpen(true)}>
             <Plus aria-hidden className="h-3.5 w-3.5" />
             新建机器人
           </Button>
-        }
-      />
+        </div>
+        <p className="w-full text-xs text-ink-lo">
+          统一监控实盘与模拟盘自动化实例，实时校准账户权益、持仓浮盈与净已实现盈亏。
+        </p>
+      </div>
 
       {/* 顶部 4 卡 KPI 栏 */}
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 xl:grid-cols-4">
@@ -451,7 +453,22 @@ export function TradersPage() {
             {fmtUsdSigned(totalRealized, 2)}
           </div>
           <div className="mt-1 truncate text-xs text-ink-faint">
-            {fleet.known ? <PnlBreakdown costs={fleet.costs} /> : '所有机器人合计'}
+            {fleet.known ? (
+              <>
+                <span
+                  className="num inline-block max-w-full cursor-help truncate sm:hidden"
+                  data-aq-tip={pnlFormulaText(fleet.costs)}
+                  aria-label={pnlFormulaText(fleet.costs)}
+                >
+                  毛 {fmtUsdSigned(fleet.costs.gross, 2)} · 费 {fmtUsd(fleet.costs.fees, 2)}
+                </span>
+                <span className="hidden sm:inline">
+                  <PnlBreakdown costs={fleet.costs} />
+                </span>
+              </>
+            ) : (
+              '所有机器人合计'
+            )}
           </div>
         </div>
 
@@ -478,7 +495,7 @@ export function TradersPage() {
       {/* 筛选栏：5 档快捷胶囊 + 名称筛选 */}
       {traders.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="max-w-full overflow-x-auto">
+          <div className="max-w-full overflow-x-auto [&_button]:min-h-[34px] sm:[&_button]:min-h-0">
             <SegmentedControl
               value={filter}
               onChange={setFilter}
@@ -502,14 +519,14 @@ export function TradersPage() {
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索机器人或账户…"
               aria-label="搜索机器人"
-              className="h-8 pl-8 pr-7 text-xs"
+              className="h-9 pl-8 pr-8 text-xs sm:h-8"
             />
             {search && (
               <button
                 type="button"
                 aria-label="清空搜索"
                 onClick={() => setSearch('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink-hi"
+                className="absolute right-1 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint hover:text-ink-hi sm:right-2 sm:h-auto sm:w-auto"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -713,7 +730,10 @@ export function TradersPage() {
                             <>
                               <div className="font-medium text-ink-hi">
                                 {stats.winRatePercent.toFixed(1)}%
-                                <span className="ml-1.5 text-xs font-normal text-ink-faint">
+                                <span
+                                  className="ml-1.5 cursor-help text-xs font-normal text-ink-faint"
+                                  data-aq-tip="盈亏比因子（Profit Factor = 总盈利 ÷ 总亏损），大于 1 表示整体盈利。"
+                                >
                                   PF {fmtProfitFactor(stats.profitFactor)}
                                 </span>
                               </div>
@@ -1140,7 +1160,13 @@ function TraderRowMenu({
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
       <PopoverPrimitive.Trigger asChild>
-        <Button size="icon" variant="ghost" title="更多操作" aria-label={`${trader.name} 的更多操作`}>
+        <Button
+          size="icon"
+          variant="ghost"
+          title="更多操作"
+          aria-label={`${trader.name} 的更多操作`}
+          className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0"
+        >
           <MoreHorizontal aria-hidden className="h-3.5 w-3.5" />
         </Button>
       </PopoverPrimitive.Trigger>
@@ -1150,7 +1176,7 @@ function TraderRowMenu({
           sideOffset={4}
           role="menu"
           aria-label={`${trader.name} 的操作`}
-          className="z-50 w-44 overflow-hidden rounded-md border border-base-600 bg-base-900 py-1 shadow-overlay"
+          className="aq-popover animate-fade-in z-50 w-44 overflow-hidden rounded-md border border-base-600 bg-base-900 py-1 shadow-overlay"
         >
           <RowMenuItem icon={<ArrowUpRight aria-hidden className="h-3.5 w-3.5" />} label="打开面板" onClick={run(onOpen)} />
           <RowMenuItem

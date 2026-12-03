@@ -284,7 +284,7 @@ export function NewTraderModal({
   const [discovered, setDiscovered] = useState<Record<string, DiscoverModelsResult>>({});
   const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
   const [strategyId, setStrategyId] = useState<number | ''>('');
-  const [mode, setMode] = useState<TraderMode>('strategy');
+  const [mode, setMode] = useState<TraderMode>('ai_managed');
   const [managedRiskProfile, setManagedRiskProfile] = useState<ManagedRiskProfileId>(
     DEFAULT_MANAGED_RISK_PROFILE,
   );
@@ -312,6 +312,11 @@ export function NewTraderModal({
     setError(null);
     setBaselineWarning(null);
     setCreatedPending(null);
+    setName('');
+    setMode('ai_managed');
+    setManagedRiskProfile(DEFAULT_MANAGED_RISK_PROFILE);
+    setPaperBalance('1000');
+    setCycleIntervalMinutes(15);
     createdModelsRef.current = {};
     void Promise.all([api.exchangeAccounts(), api.aiModels(), api.strategies(), api.catalog()])
       .then(([accountRows, modelRows, strategyRows, catalogData]) => {
@@ -423,6 +428,9 @@ export function NewTraderModal({
     if (!name.trim()) return setError('请为机器人起个名字。');
     if (usesModelPicker && modelChoice === '') return setError('请选择 AI 模型。');
     if (!isAiDriven(mode) && strategyId === '') return setError('请选择策略。');
+    if (!Number.isFinite(cycleIntervalMinutes) || cycleIntervalMinutes < 1 || cycleIntervalMinutes > 1440) {
+      return setError('决策周期必须在 1 至 1440 分钟之间。');
+    }
     if (!dryRun && exchangeAccountId === '') {
       return setError('实盘模式必须绑定交易所账户。没有账户的机器人只能以模拟盘运行。');
     }
@@ -538,22 +546,7 @@ export function NewTraderModal({
 
       {loadError && <ErrorNote>{loadError}</ErrorNote>}
 
-      {ready && missing.length > 0 && (
-        <div className="mb-3 rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-sm text-warn">
-          创建机器人前，需要先添加{missing.join('、')}。
-          {accounts && accounts.length === 0 && (
-            <>
-              {' '}
-              <Link to="/exchanges" className="font-semibold underline">
-                前往交易所页添加凭证
-              </Link>
-              。
-            </>
-          )}
-        </div>
-      )}
-
-      {ready && missing.length === 0 && (
+      {ready && (
         <div className="space-y-5">
           {/* ① 基础与运行模式 */}
           <section className="space-y-3">
@@ -709,6 +702,15 @@ export function NewTraderModal({
                   </option>
                 ))}
               </Select>
+              {accounts && accounts.length === 0 && (
+                <p className="mt-1 text-xs text-ink-lo">
+                  当前未绑定交易所凭证，可直接创建纯模拟盘；如需实盘交易，请先
+                  <Link to="/exchanges" onClick={onClose} className="ml-1 font-semibold text-accent underline">
+                    前往交易所页添加凭证
+                  </Link>
+                  。
+                </p>
+              )}
             </Field>
 
             {mode === 'ai_managed' && (
@@ -738,8 +740,38 @@ export function NewTraderModal({
 
             {!isAiDriven(mode) && (
               <div className="space-y-3 rounded-lg border border-base-750 bg-base-850/40 p-3">
+                {missing.length > 0 && (
+                  <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-xs leading-relaxed text-warn">
+                    <span>
+                      「固定策略」模式需要先添加{missing.join('、')}（或切回上方「智能托管」直接开箱使用）：
+                    </span>
+                    <span className="mt-1 flex flex-wrap items-center gap-3">
+                      {usesModelPicker && models && models.length === 0 && (
+                        <Link to="/models" onClick={onClose} className="font-semibold underline">
+                          前往 AI 模型页添加模型 →
+                        </Link>
+                      )}
+                      {strategyList && strategyList.length === 0 && (
+                        <Link to="/strategy" onClick={onClose} className="font-semibold underline">
+                          前往策略工作室创建策略 →
+                        </Link>
+                      )}
+                      {accounts && accounts.length === 0 && (
+                        <Link to="/exchanges" onClick={onClose} className="font-semibold underline">
+                          前往交易所页添加凭证 →
+                        </Link>
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 <Field label="交易策略">
-                  <Select value={strategyId} onChange={(e) => setStrategyId(Number(e.target.value))}>
+                  <Select
+                    value={strategyId}
+                    disabled={!strategyList || strategyList.length === 0}
+                    onChange={(e) => setStrategyId(e.target.value === '' ? '' : Number(e.target.value))}
+                  >
+                    {(!strategyList || strategyList.length === 0) && <option value="">暂无可用策略</option>}
                     {strategyList?.map((strategy) => (
                       <option key={strategy.id} value={strategy.id}>
                         {strategy.name}
@@ -749,62 +781,33 @@ export function NewTraderModal({
                 </Field>
 
                 {usesModelPicker && (
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <Field label="模型厂商">
-                      <Select
-                        value={providerId}
-                        onChange={(e) => {
-                          setProviderId(e.target.value);
-                          setModelChoice('');
-                          setModelQuery('');
-                          setAiModelId('');
-                        }}
-                      >
-                        <option value="">请选择厂商</option>
-                        {providers.map((provider) => (
-                          <option key={provider.id} value={provider.id}>
-                            {provider.label}
-                            {(() => {
-                              const n = (models ?? []).filter((m) => m.provider === provider.id).length;
-                              return n > 0 ? `（已配 ${n} 个）` : '';
-                            })()}
-                          </option>
-                        ))}
-                      </Select>
-                      {providers.length === 0 && (
-                        <p className="mt-1 text-xs text-warn">
-                          还没有 AI 模型，请先到「AI 模型」页面添加。
-                        </p>
-                      )}
-                    </Field>
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
+                      <Field label="模型厂商">
+                        <Select
+                          value={providerId}
+                          disabled={providers.length === 0}
+                          onChange={(e) => {
+                            setProviderId(e.target.value);
+                            setModelChoice('');
+                            setModelQuery('');
+                            setAiModelId('');
+                          }}
+                        >
+                          <option value="">{providers.length === 0 ? '暂无已配厂商' : '请选择厂商'}</option>
+                          {providers.map((provider) => (
+                            <option key={provider.id} value={provider.id}>
+                              {provider.label}
+                              {(() => {
+                                const n = (models ?? []).filter((m) => m.provider === provider.id).length;
+                                return n > 0 ? `（已配 ${n} 个）` : '';
+                              })()}
+                            </option>
+                          ))}
+                        </Select>
+                      </Field>
 
-                    <Field
-                      label="模型"
-                      hint={
-                        !providerId
-                          ? '先选模型厂商'
-                          : discovering
-                            ? '正在读取可用模型…'
-                            : availableModels.live
-                              ? '已配置在前，厂商可用在后（选后者自动建记录）'
-                              : undefined
-                      }
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <TextInput
-                            value={modelQuery}
-                            onChange={(event) => setModelQuery(event.target.value)}
-                            placeholder={providerId ? '快速筛选模型…' : '先选厂商'}
-                            disabled={!providerId}
-                            aria-label="搜索模型"
-                          />
-                          {modelQuery && (
-                            <Button size="sm" onClick={() => setModelQuery('')}>
-                              清空
-                            </Button>
-                          )}
-                        </div>
+                      <Field label="模型">
                         <Select
                           value={modelChoice}
                           disabled={!providerId}
@@ -814,7 +817,7 @@ export function NewTraderModal({
                             setAiModelId(value.startsWith('new:') ? '' : Number(value));
                           }}
                         >
-                          <option value="">请选择模型</option>
+                          <option value="">{providerId ? '请选择模型' : '先选模型厂商'}</option>
                           {shownConfigured.length > 0 && (
                             <optgroup label="已配置">
                               {shownConfigured.map((model) => (
@@ -834,19 +837,41 @@ export function NewTraderModal({
                             </optgroup>
                           )}
                         </Select>
+                      </Field>
+                    </div>
+
+                    {providerId && (
+                      <div className="flex items-center gap-1.5">
+                        <TextInput
+                          value={modelQuery}
+                          onChange={(event) => setModelQuery(event.target.value)}
+                          placeholder="快速筛选当前厂商模型…"
+                          aria-label="搜索模型"
+                          className="h-8 text-xs"
+                        />
+                        {modelQuery && (
+                          <Button size="sm" onClick={() => setModelQuery('')}>
+                            清空
+                          </Button>
+                        )}
                       </div>
-                      {modelQuery && shownConfigured.length === 0 && shownAvailable.length === 0 && (
-                        <p className="mt-1 text-xs text-ink-faint">没有匹配「{modelQuery}」的模型。</p>
-                      )}
-                      {providerId && !discovering && providerDiscovery && !providerDiscovery.ok && (
-                        <p className="mt-1 text-xs text-warn">{providerDiscovery.message}</p>
-                      )}
-                      {providerId && !discovering && !providerDiscovery && !canDiscover && (
-                        <p className="mt-1 text-xs text-ink-faint">
-                          该厂商尚未配置密钥，无法拉取实时模型列表。
-                        </p>
-                      )}
-                    </Field>
+                    )}
+
+                    {discovering && <p className="text-xs text-ink-faint">正在读取可用模型…</p>}
+                    {!discovering && providerId && availableModels.live && (
+                      <p className="text-xs text-ink-faint">已配置模型在前，厂商可用模型在后（选择后者将自动建记录）。</p>
+                    )}
+                    {modelQuery && shownConfigured.length === 0 && shownAvailable.length === 0 && (
+                      <p className="text-xs text-ink-faint">没有匹配「{modelQuery}」的模型。</p>
+                    )}
+                    {providerId && !discovering && providerDiscovery && !providerDiscovery.ok && (
+                      <p className="text-xs text-warn">{providerDiscovery.message}</p>
+                    )}
+                    {providerId && !discovering && !providerDiscovery && !canDiscover && (
+                      <p className="text-xs text-ink-faint">
+                        该厂商尚未配置密钥，无法拉取实时模型列表。
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

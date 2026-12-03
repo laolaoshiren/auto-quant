@@ -2,15 +2,19 @@
  * 总览页 60fps 全中文量化观测台 Canvas 视觉引擎集合（100% 真实数据驱动，零虚构数值）。
  *
  * 四套高性能 2D Canvas 实时渲染器：
- * 1. `HeatclockCanvas`       —— 24 小时量子精密表盘（映射真实周期、真实权益曲线与实时走时）；
- * 2. `PolarAlphaRadarCanvas` —— 全市场 522 永续 360° 极坐标态势雷达（4 象限清晰语义 + 旋转余辉扫描束 +
- *                               外围固定锚位全息标注与折线引线，彻底杜绝杂乱堆叠与文字遮挡）；
+ * 1. `HeatclockCanvas`       —— 24 小时量子精密表盘（映射真实周期、真实权益曲线与实时走时，外圈刻度+自适应中心字号零重叠）；
+ * 2. `PolarAlphaRadarCanvas` —— 全市场永续 360° 极坐标态势雷达（4 象限清晰语义 + 旋转余辉扫描束 +
+ *                               桌面左右外围引线标牌 / 手机端底部 Top 3 紧凑标牌，零重叠）；
  * 3. `NeuralPipelineCanvas`  —— 实盘量化信号神经网络流图（实时行情 → AI 核心中枢 → 四大引擎子系统）；
- * 4. `QuantumRidgeCanvas`    —— 522 币种分层流动性 24h 收益密度霓虹脊线频谱。
+ * 4. `QuantumRidgeCanvas`    —— 全市场分层流动性 24h 收益密度霓虹脊线频谱。
  *
- * 深/浅双主题适配：订阅 `APPEARANCE_EVENT` 与 `html[data-skin]` 变化，实时切换高对比度双色板。
+ * 性能与无障碍保障：
+ * - 统一以 `ResizeObserver` 缓存逻辑尺寸与 DPR，彻底消灭 `rAF` 内每帧 `getBoundingClientRect()` 强制回流；
+ * - 接入 `IntersectionObserver`，离开视口自动停帧零空耗；
+ * - 静态排序、极坐标位置、直方图与渐变均按数据/尺寸/主题缓存，消除 60fps 帧级 GC 抖动；
+ * - `prefers-reduced-motion: reduce` 下在数据/主题/尺寸变化时主动触发单帧静绘，杜绝异步数据晚到后的空画布。
  */
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react';
 import type { DecisionRecord } from '@aq/shared';
 import type { ManagedRadarItemView, MarketSymbol } from '../../lib/api';
 import type { EquityPoint } from '../equityCurve';
@@ -43,26 +47,6 @@ function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function setupHiDpiCanvas(canvas: HTMLCanvasElement): {
-  ctx: CanvasRenderingContext2D;
-  w: number;
-  h: number;
-} | null {
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width < 10 || rect.height < 10) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const w = Math.round(rect.width);
-  const h = Math.round(rect.height);
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return { ctx, w, h };
-}
-
 function hashOf(s: string): number {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -72,9 +56,176 @@ function hashOf(s: string): number {
   return (h >>> 0) / 4294967295;
 }
 
+interface CanvasFrameInfo {
+  ctx: CanvasRenderingContext2D;
+  w: number;
+  h: number;
+  ts: number;
+  reduced: boolean;
+}
+
+/**
+ * 统一管理 2D Canvas 的 HiDPI 尺寸缓存（ResizeObserver）、视口可见性暂停（IntersectionObserver）、
+ * 页签切后台停帧，以及 `prefers-reduced-motion` 下数据/主题/尺寸变更单帧静绘。
+ */
+function useCanvasRunner(
+  canvasRef: RefObject<HTMLCanvasElement | null>,
+  drawFrame: (frame: CanvasFrameInfo) => void,
+  redrawDeps: readonly unknown[],
+) {
+  const drawRef = useRef(drawFrame);
+  drawRef.current = drawFrame;
+  const triggerRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let raf = 0;
+    let w = 0;
+    let h = 0;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let inView = true;
+    let reduced = prefersReducedMotion();
+
+    const syncSize = (nextW: number, nextH: number) => {
+      const rw = Math.round(nextW);
+      const rh = Math.round(nextH);
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (rw < 10 || rh < 10) return false;
+      if (rw !== w || rh !== h || nextDpr !== dpr) {
+        w = rw;
+        h = rh;
+        dpr = nextDpr;
+        const targetW = Math.round(w * dpr);
+        const targetH = Math.round(h * dpr);
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+      }
+      return true;
+    };
+
+    const scheduleFrame = () => {
+      if (raf !== 0) return;
+      raf = requestAnimationFrame(loop);
+    };
+
+    const stopLoop = () => {
+      if (raf !== 0) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+
+    const loop = (ts: number) => {
+      raf = 0;
+      if (w < 10 || h < 10) {
+        if (!syncSize(canvas.clientWidth, canvas.clientHeight)) return;
+      }
+      if (!inView || document.hidden) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      drawRef.current({ ctx, w, h, ts, reduced });
+      if (!reduced && inView && !document.hidden) {
+        raf = requestAnimationFrame(loop);
+      }
+    };
+
+    const requestRedraw = () => {
+      if (w < 10 || h < 10) {
+        syncSize(canvas.clientWidth, canvas.clientHeight);
+      }
+      if (!inView || document.hidden) return;
+      stopLoop();
+      scheduleFrame();
+    };
+
+    triggerRef.current = requestRedraw;
+
+    syncSize(canvas.clientWidth, canvas.clientHeight);
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            const entry = entries[0];
+            if (!entry) return;
+            const cr = entry.contentRect;
+            if (syncSize(cr.width, cr.height)) {
+              requestRedraw();
+            }
+          })
+        : null;
+    ro?.observe(canvas);
+
+    const io =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries[0];
+              if (!entry) return;
+              const nextInView = entry.isIntersecting;
+              if (nextInView === inView) return;
+              inView = nextInView;
+              if (inView && !document.hidden) {
+                requestRedraw();
+              } else {
+                stopLoop();
+              }
+            },
+            { threshold: 0.01 },
+          )
+        : null;
+    io?.observe(canvas);
+
+    const onVis = () => {
+      if (!document.hidden && inView) {
+        requestRedraw();
+      } else {
+        stopLoop();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+    const onMotionChange = (e: MediaQueryListEvent) => {
+      reduced = e.matches;
+      requestRedraw();
+    };
+    mq?.addEventListener?.('change', onMotionChange);
+
+    requestRedraw();
+
+    return () => {
+      triggerRef.current = null;
+      stopLoop();
+      ro?.disconnect();
+      io?.disconnect();
+      document.removeEventListener('visibilitychange', onVis);
+      mq?.removeEventListener?.('change', onMotionChange);
+    };
+  }, [canvasRef]);
+
+  useEffect(() => {
+    triggerRef.current?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, redrawDeps);
+}
+
 /* ==========================================================================
- *  1. 24 小时量子精密表盘（全中文中心全息读数）
+ *  1. 24 小时量子精密表盘（外圈刻度 + 自适应中心全息读数，窄容器零重叠）
  * ========================================================================== */
+
+interface HeatclockPrecomputed {
+  buckets: Float32Array;
+  bucketSign: Int8Array;
+  curveSlice: EquityPoint[];
+  minEq: number;
+  spanEq: number;
+  stars: ReadonlyArray<{ angleOffset: number; mag: number; up: boolean }>;
+}
 
 export function HeatclockCanvas({
   accountEquity,
@@ -103,7 +254,47 @@ export function HeatclockCanvas({
   const isLight = useIsLightSkin();
   const lightRef = useRef(isLight);
   lightRef.current = isLight;
-  const redrawRef = useRef<(() => void) | null>(null);
+
+  const precomputed = useMemo<HeatclockPrecomputed>(() => {
+    const buckets = new Float32Array(96);
+    const bucketSign = new Int8Array(96);
+    for (const p of curve) {
+      const dt = new Date(p.t);
+      const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
+      buckets[slot] = Math.min(1, buckets[slot]! + 0.25);
+    }
+    for (const rec of decisions) {
+      const dt = new Date(rec.timestamp);
+      if (Number.isNaN(dt.getTime())) continue;
+      const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
+      buckets[slot] = Math.min(1, buckets[slot]! + 0.55);
+      if (rec.decisions.some((x) => x.action !== 'wait' && x.action !== 'skip')) {
+        bucketSign[slot] = 1;
+      }
+    }
+
+    let minEq = Infinity;
+    let maxEq = -Infinity;
+    for (const pt of curve) {
+      if (pt.equity < minEq) minEq = pt.equity;
+      if (pt.equity > maxEq) maxEq = pt.equity;
+    }
+    const spanEq = Number.isFinite(minEq) && Number.isFinite(maxEq) ? Math.max(0.01, maxEq - minEq) : 1;
+    const curveSlice = curve.slice(-48);
+
+    const starCount = Math.min(64, symbols.length);
+    const stars: Array<{ angleOffset: number; mag: number; up: boolean }> = [];
+    for (let i = 0; i < starCount; i++) {
+      const s = symbols[i]!;
+      stars.push({
+        angleOffset: (i / Math.max(1, starCount)) * Math.PI * 2 - Math.PI / 2,
+        mag: Math.min(1, Math.abs(s.changePercent24h) / 25),
+        up: s.changePercent24h >= 0,
+      });
+    }
+
+    return { buckets, bucketSign, curveSlice, minEq, spanEq, stars };
+  }, [curve, decisions, symbols]);
 
   const dataRef = useRef({
     accountEquity,
@@ -112,10 +303,9 @@ export function HeatclockCanvas({
     winRatePct,
     wins,
     losses,
-    curve,
-    decisions,
     symbols,
     paperOnly,
+    precomputed,
   });
   dataRef.current = {
     accountEquity,
@@ -124,62 +314,44 @@ export function HeatclockCanvas({
     winRatePct,
     wins,
     losses,
-    curve,
-    decisions,
     symbols,
     paperOnly,
+    precomputed,
   };
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let raf = 0;
-    const reduced = prefersReducedMotion();
+  const gradCacheRef = useRef<{ key: string; bg: CanvasGradient } | null>(null);
 
-    const draw = (ts: number) => {
-      const setup = setupHiDpiCanvas(canvas);
-      if (!setup) {
-        if (!reduced) raf = requestAnimationFrame(draw);
-        return;
-      }
-      const { ctx, w, h } = setup;
+  useCanvasRunner(
+    canvasRef,
+    ({ ctx, w, h, ts, reduced }) => {
       const d = dataRef.current;
+      const pre = d.precomputed;
       const light = lightRef.current;
       const cx = w / 2;
       const cy = h / 2;
-      const maxR = Math.min(w, h) * 0.45;
+      // 预留外圈 24h 刻度安全边距，彻底避免刻度进入内圈撞击中心权益与胜率文字
+      const maxR = Math.min(w, h) * 0.415;
+      const innerR = maxR * 0.63;
 
       ctx.clearRect(0, 0, w, h);
 
-      const bgGrad = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.15);
-      if (light) {
-        bgGrad.addColorStop(0, 'rgba(5, 150, 105, 0.09)');
-        bgGrad.addColorStop(0.55, 'rgba(37, 99, 235, 0.05)');
-        bgGrad.addColorStop(1, 'rgba(243, 245, 248, 0)');
-      } else {
-        bgGrad.addColorStop(0, 'rgba(14, 203, 129, 0.10)');
-        bgGrad.addColorStop(0.55, 'rgba(59, 130, 246, 0.06)');
-        bgGrad.addColorStop(1, 'rgba(11, 14, 17, 0)');
+      const gradKey = `${w}x${h}:${light ? 1 : 0}`;
+      let bgGrad = gradCacheRef.current?.key === gradKey ? gradCacheRef.current.bg : null;
+      if (!bgGrad) {
+        bgGrad = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.18);
+        if (light) {
+          bgGrad.addColorStop(0, 'rgba(5, 150, 105, 0.09)');
+          bgGrad.addColorStop(0.55, 'rgba(37, 99, 235, 0.05)');
+          bgGrad.addColorStop(1, 'rgba(243, 245, 248, 0)');
+        } else {
+          bgGrad.addColorStop(0, 'rgba(14, 203, 129, 0.10)');
+          bgGrad.addColorStop(0.55, 'rgba(59, 130, 246, 0.06)');
+          bgGrad.addColorStop(1, 'rgba(11, 14, 17, 0)');
+        }
+        gradCacheRef.current = { key: gradKey, bg: bgGrad };
       }
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
-
-      const buckets = new Float32Array(96);
-      const bucketSign = new Int8Array(96);
-      for (const p of d.curve) {
-        const dt = new Date(p.t);
-        const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
-        buckets[slot] = Math.min(1, buckets[slot]! + 0.25);
-      }
-      for (const rec of d.decisions) {
-        const dt = new Date(rec.timestamp);
-        if (Number.isNaN(dt.getTime())) continue;
-        const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
-        buckets[slot] = Math.min(1, buckets[slot]! + 0.55);
-        if (rec.decisions.some((x) => x.action !== 'wait' && x.action !== 'skip')) {
-          bucketSign[slot] = 1;
-        }
-      }
 
       const now = new Date();
       const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds() + now.getMilliseconds() / 1000;
@@ -187,14 +359,14 @@ export function HeatclockCanvas({
 
       // 旋转激光尾迹
       const sweepSpan = 0.68;
-      const steps = 24;
+      const steps = 20;
       for (let i = 0; i < steps; i++) {
         const a0 = nowAngle - (sweepSpan * (i + 1)) / steps;
         const a1 = nowAngle - (sweepSpan * i) / steps;
         const alpha = (1 - i / steps) * (light ? 0.13 : 0.17);
         ctx.beginPath();
         ctx.moveTo(cx, cy);
-        ctx.arc(cx, cy, maxR * 0.99, a0, a1);
+        ctx.arc(cx, cy, maxR * 0.97, a0, a1);
         ctx.closePath();
         ctx.fillStyle = light
           ? `rgba(5, 150, 105, ${alpha.toFixed(3)})`
@@ -203,9 +375,10 @@ export function HeatclockCanvas({
       }
 
       // 同心精密仪表环
-      [0.98, 0.84, 0.68, 0.50].forEach((ratio, idx) => {
+      const rings = [0.97, 0.85, 0.64];
+      for (let idx = 0; idx < rings.length; idx++) {
         ctx.beginPath();
-        ctx.arc(cx, cy, maxR * ratio, 0, Math.PI * 2);
+        ctx.arc(cx, cy, maxR * rings[idx]!, 0, Math.PI * 2);
         ctx.strokeStyle = light
           ? idx === 0
             ? 'rgba(17, 24, 39, 0.18)'
@@ -213,32 +386,33 @@ export function HeatclockCanvas({
           : idx === 0
             ? 'rgba(148, 161, 181, 0.18)'
             : 'rgba(148, 161, 181, 0.10)';
-        ctx.lineWidth = idx === 3 ? 1.2 : 0.8;
+        ctx.lineWidth = idx === 2 ? 1.15 : 0.8;
         ctx.stroke();
-      });
+      }
 
-      // 96 档时段热力环
+      // 96 档时段热力环（0.67..0.83 * maxR）
       const symCount = d.symbols.length;
+      const ringStep = maxR * 0.03;
+      const ringThick = maxR * 0.02;
       for (let s = 0; s < 96; s++) {
         const angle = (s / 96) * Math.PI * 2 - Math.PI / 2;
-        const inner = maxR * 0.69;
+        const inner = maxR * 0.675;
         const sym = symCount > 0 ? d.symbols[s % symCount] : null;
         const symAmp = sym ? Math.min(1, Math.abs(sym.changePercent24h) / 14) : 0.12;
         const symUp = sym ? sym.changePercent24h >= 0 : true;
-        const activity = Math.max(buckets[s]!, symAmp * 0.55);
+        const activity = Math.max(pre.buckets[s]!, symAmp * 0.55);
 
         const segs = Math.max(1, Math.round(activity * 5));
         for (let k = 0; k < segs; k++) {
-          const r0 = inner + k * (maxR * 0.027);
-          const r1 = r0 + maxR * 0.019;
+          const rMid = inner + k * ringStep + ringThick * 0.5;
           ctx.beginPath();
-          ctx.arc(cx, cy, (r0 + r1) / 2, angle - 0.02, angle + 0.02);
-          ctx.lineWidth = maxR * 0.018;
-          if (bucketSign[s] === 1) {
+          ctx.arc(cx, cy, rMid, angle - 0.02, angle + 0.02);
+          ctx.lineWidth = ringThick;
+          if (pre.bucketSign[s] === 1) {
             ctx.strokeStyle = light
               ? `rgba(5, 150, 105, ${0.55 + k * 0.10})`
               : `rgba(14, 203, 129, ${0.44 + k * 0.12})`;
-          } else if (buckets[s]! > 0.2) {
+          } else if (pre.buckets[s]! > 0.2) {
             ctx.strokeStyle = light
               ? `rgba(37, 99, 235, ${0.42 + k * 0.11})`
               : `rgba(96, 165, 250, ${0.34 + k * 0.11})`;
@@ -256,62 +430,55 @@ export function HeatclockCanvas({
       }
 
       // 外圈星尘粒子
-      const pulsePhase = ts * 0.00045;
-      const starCount = Math.min(64, d.symbols.length);
-      for (let i = 0; i < starCount; i++) {
-        const s = d.symbols[i]!;
-        const a = (i / Math.max(1, starCount)) * Math.PI * 2 - Math.PI / 2 + pulsePhase * 0.1;
-        const mag = Math.min(1, Math.abs(s.changePercent24h) / 25);
-        const r = maxR * (0.86 + mag * 0.11);
+      const pulsePhase = reduced ? 0 : ts * 0.00045;
+      for (let i = 0; i < pre.stars.length; i++) {
+        const st = pre.stars[i]!;
+        const a = st.angleOffset + pulsePhase * 0.1;
+        const r = maxR * (0.865 + st.mag * 0.095);
         const px = cx + Math.cos(a) * r;
         const py = cy + Math.sin(a) * r;
-        const twinkle = 0.55 + 0.45 * Math.sin(ts * 0.004 + i * 1.7);
+        const twinkle = reduced ? 0.85 : 0.55 + 0.45 * Math.sin(ts * 0.004 + i * 1.7);
         ctx.beginPath();
-        ctx.arc(px, py, 1.1 + mag * 1.4, 0, Math.PI * 2);
+        ctx.arc(px, py, 1.05 + st.mag * 1.3, 0, Math.PI * 2);
         ctx.fillStyle = light
-          ? s.changePercent24h >= 0
+          ? st.up
             ? `rgba(5, 150, 105, ${(0.45 + 0.45 * twinkle).toFixed(2)})`
             : `rgba(220, 38, 38, ${(0.45 + 0.45 * twinkle).toFixed(2)})`
-          : s.changePercent24h >= 0
+          : st.up
             ? `rgba(14, 203, 129, ${(0.35 + 0.55 * twinkle).toFixed(2)})`
             : `rgba(246, 70, 93, ${(0.35 + 0.55 * twinkle).toFixed(2)})`;
         ctx.fill();
       }
 
-      // 24 小时刻度
-      ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+      // 24 小时刻度：置于外圈表盘外沿（maxR * 1.11），按半径自适应步长与字号，永不侵入中心读数区
+      const tickStep = maxR < 86 ? 6 : 3;
+      const tickFontSize = maxR < 90 ? 9 : 10;
+      const tickRadius = maxR * 1.105;
+      ctx.font = `600 ${tickFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = light ? 'rgba(75, 85, 99, 0.85)' : 'rgba(148, 161, 181, 0.72)';
-      for (let hr = 0; hr < 24; hr += 3) {
+      ctx.fillStyle = light ? 'rgba(75, 85, 99, 0.88)' : 'rgba(148, 161, 181, 0.78)';
+      for (let hr = 0; hr < 24; hr += tickStep) {
         const a = (hr / 24) * Math.PI * 2 - Math.PI / 2;
-        ctx.fillText(
-          `${String(hr).padStart(2, '0')}时`,
-          cx + Math.cos(a) * (maxR * 0.65),
-          cy + Math.sin(a) * (maxR * 0.65),
-        );
+        const tx = Math.max(16, Math.min(w - 16, cx + Math.cos(a) * tickRadius));
+        const ty = Math.max(8, Math.min(h - 8, cy + Math.sin(a) * tickRadius));
+        ctx.fillText(`${String(hr).padStart(2, '0')}时`, tx, ty);
       }
 
-      // 中心真实权益微弧线
-      if (d.curve.length >= 2) {
-        let minEq = Infinity;
-        let maxEq = -Infinity;
-        for (const pt of d.curve) {
-          if (pt.equity < minEq) minEq = pt.equity;
-          if (pt.equity > maxEq) maxEq = pt.equity;
-        }
-        const span = Math.max(0.01, maxEq - minEq);
+      // 中心真实权益微弧线（贴着内圈顶部边缘，不遮挡中心文字）
+      if (pre.curveSlice.length >= 2) {
         ctx.beginPath();
-        const slice = d.curve.slice(-48);
-        slice.forEach((pt, idx) => {
-          const a = -Math.PI * 0.78 + (idx / Math.max(1, slice.length - 1)) * (Math.PI * 0.56);
-          const norm = (pt.equity - minEq) / span;
-          const rr = maxR * (0.37 + norm * 0.08);
+        const len = pre.curveSlice.length;
+        for (let idx = 0; idx < len; idx++) {
+          const pt = pre.curveSlice[idx]!;
+          const a = -Math.PI * 0.76 + (idx / Math.max(1, len - 1)) * (Math.PI * 0.52);
+          const norm = (pt.equity - pre.minEq) / pre.spanEq;
+          const rr = maxR * (0.50 + norm * 0.08);
           const x = cx + Math.cos(a) * rr;
           const y = cy + Math.sin(a) * rr;
           if (idx === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
-        });
+        }
         ctx.strokeStyle = light
           ? d.realizedPnl >= 0
             ? 'rgba(5, 150, 105, 0.90)'
@@ -319,15 +486,15 @@ export function HeatclockCanvas({
           : d.realizedPnl >= 0
             ? 'rgba(14, 203, 129, 0.88)'
             : 'rgba(246, 70, 93, 0.88)';
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.5;
         ctx.stroke();
       }
 
-      // 实时激光走时指针
-      const tipX = cx + Math.cos(nowAngle) * (maxR * 0.99);
-      const tipY = cy + Math.sin(nowAngle) * (maxR * 0.99);
-      const baseX = cx + Math.cos(nowAngle) * (maxR * 0.50);
-      const baseY = cy + Math.sin(nowAngle) * (maxR * 0.50);
+      // 实时激光走时指针（无 shadowBlur，改用双层透明光晕圈）
+      const tipX = cx + Math.cos(nowAngle) * (maxR * 0.97);
+      const tipY = cy + Math.sin(nowAngle) * (maxR * 0.97);
+      const baseX = cx + Math.cos(nowAngle) * (maxR * 0.64);
+      const baseY = cy + Math.sin(nowAngle) * (maxR * 0.64);
       ctx.beginPath();
       ctx.moveTo(baseX, baseY);
       ctx.lineTo(tipX, tipY);
@@ -336,22 +503,37 @@ export function HeatclockCanvas({
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.arc(tipX, tipY, 3, 0, Math.PI * 2);
-      ctx.fillStyle = light ? '#059669' : '#0ecb81';
-      ctx.shadowColor = light ? 'rgba(5, 150, 105, 0.55)' : '#0ecb81';
-      ctx.shadowBlur = light ? 6 : 10;
+      ctx.arc(tipX, tipY, 6, 0, Math.PI * 2);
+      ctx.fillStyle = light ? 'rgba(5, 150, 105, 0.22)' : 'rgba(14, 203, 129, 0.28)';
       ctx.fill();
-      ctx.shadowBlur = 0;
 
-      // 中心全中文全息读数
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = light ? '#059669' : '#0ecb81';
+      ctx.fill();
+
+      // 中心全中文全息读数：按半径等比缩放字号、行距与最大宽度，确保 1280×800 / 390×844 清晰零重叠
+      const scale = Math.max(0.76, Math.min(1.12, maxR / 96));
+      const labelFs = Math.max(9.5, Math.round(10 * scale));
+      const equityFs = Math.max(15, Math.round(20 * scale));
+      const pnlFs = Math.max(10, Math.round(11.5 * scale));
+      const wrFs = Math.max(9.5, Math.round(10 * scale));
+
       ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+
       ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.85)';
-      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
-      ctx.fillText(d.paperOnly ? '模拟账户权益' : '实盘账户权益', cx, cy - 26);
+      ctx.font = `600 ${labelFs}px system-ui, -apple-system, sans-serif`;
+      ctx.fillText(d.paperOnly ? '模拟账户权益' : '实盘账户权益', cx, cy - 23 * scale, innerR * 1.48);
 
       ctx.fillStyle = light ? '#090d14' : '#ffffff';
-      ctx.font = '700 21px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(fmtAsset(d.accountEquity, 'USDT', 2).replace(' USDT', ''), cx, cy - 5);
+      ctx.font = `700 ${equityFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillText(
+        fmtAsset(d.accountEquity, 'USDT', 2).replace(' USDT', ''),
+        cx,
+        cy - 3 * scale,
+        innerR * 1.82,
+      );
 
       ctx.fillStyle = light
         ? d.realizedPnl >= 0
@@ -360,43 +542,24 @@ export function HeatclockCanvas({
         : d.realizedPnl >= 0
           ? '#0ecb81'
           : '#f6465d';
-      ctx.font = '700 12px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(`${fmtUsdSigned(d.realizedPnl, 2)} (${fmtPercent(d.returnPct)})`, cx, cy + 15);
+      ctx.font = `700 ${pnlFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.fillText(
+        `${fmtUsdSigned(d.realizedPnl, 2)} (${fmtPercent(d.returnPct)})`,
+        cx,
+        cy + 14 * scale,
+        innerR * 1.72,
+      );
 
       ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.82)';
-      ctx.font = '600 10px system-ui, -apple-system, sans-serif';
+      ctx.font = `600 ${wrFs}px system-ui, -apple-system, sans-serif`;
       const wrText =
         d.winRatePct !== null
           ? `胜率 ${d.winRatePct.toFixed(0)}% · ${d.wins}盈/${d.losses}亏`
           : now.toLocaleTimeString('zh-CN', { hour12: false });
-      ctx.fillText(wrText, cx, cy + 32);
-
-      if (!reduced && !document.hidden) raf = requestAnimationFrame(draw);
-    };
-
-    redrawRef.current = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(draw);
-    };
-
-    const onVis = () => {
-      if (!document.hidden && !reduced) {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(draw);
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    raf = requestAnimationFrame(draw);
-    return () => {
-      redrawRef.current = null;
-      cancelAnimationFrame(raf);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
-  useEffect(() => {
-    redrawRef.current?.();
-  }, [isLight]);
+      ctx.fillText(wrText, cx, cy + 29 * scale, innerR * 1.46);
+    },
+    [isLight, accountEquity, realizedPnl, returnPct, winRatePct, wins, losses, paperOnly, precomputed],
+  );
 
   return (
     <div className="relative h-full w-full">
@@ -406,17 +569,39 @@ export function HeatclockCanvas({
 }
 
 /* ==========================================================================
- *  2. 全市场 522 永续 360° 极坐标态势雷达（清晰 4 象限 + 余辉扫描 + 零重叠外围引线标牌）
+ *  2. 全市场永续 360° 极坐标态势雷达（缓存极坐标 + 桌面 6 翼标牌 + 手机 Top 3 紧凑标牌）
  * ========================================================================== */
 
-interface RadarPoint {
+interface RadarBasePoint {
   sym: MarketSymbol;
+  angle: number;
+  cos: number;
+  sin: number;
+  normR: number;
+  dotR: number;
+  up: boolean;
+  radar: ManagedRadarItemView | null;
+}
+
+interface RadarLayoutPoint {
+  base: RadarBasePoint;
   x: number;
   y: number;
-  angle: number;
-  radius: number;
-  dotR: number;
-  radar: ManagedRadarItemView | null;
+}
+
+interface RadarSceneCache {
+  key: string;
+  bgGlow: CanvasGradient;
+  cx: number;
+  cy: number;
+  maxR: number;
+  topReserve: number;
+  bottomReserve: number;
+  availH: number;
+  points: RadarLayoutPoint[];
+  featured: RadarLayoutPoint[];
+  leftList: RadarLayoutPoint[];
+  rightList: RadarLayoutPoint[];
 }
 
 export function PolarAlphaRadarCanvas({
@@ -430,50 +615,147 @@ export function PolarAlphaRadarCanvas({
   const isLight = useIsLightSkin();
   const lightRef = useRef(isLight);
   lightRef.current = isLight;
-  const redrawRef = useRef<(() => void) | null>(null);
 
-  const dataRef = useRef({ symbols, radarItems });
-  dataRef.current = { symbols, radarItems };
+  // 仅在 symbols / radarItems 变更时执行 FNV 哈希、极坐标映射与焦点排序（零每帧排序）
+  const baseData = useMemo(() => {
+    const radarMap = new Map<string, ManagedRadarItemView>();
+    for (const r of radarItems) radarMap.set(r.symbol, r);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let raf = 0;
-    const reduced = prefersReducedMotion();
+    const points: RadarBasePoint[] = new Array(symbols.length);
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i]!;
+      const pct = sym.changePercent24h;
+      const up = pct >= 0;
+      const highVol = sym.quoteVolume24h >= 20_000_000;
+      const h1 = hashOf(sym.symbol);
+      const localFrac = 0.07 + h1 * 0.86;
+      let angle: number;
+      if (up && highVol) angle = -Math.PI * 0.5 + localFrac * (Math.PI * 0.5);
+      else if (up && !highVol) angle = localFrac * (Math.PI * 0.5);
+      else if (!up && highVol) angle = -Math.PI + localFrac * (Math.PI * 0.5);
+      else angle = Math.PI * 0.5 + localFrac * (Math.PI * 0.5);
 
-    const draw = (ts: number) => {
-      const setup = setupHiDpiCanvas(canvas);
-      if (!setup) {
-        if (!reduced) raf = requestAnimationFrame(draw);
-        return;
-      }
-      const { ctx, w, h } = setup;
-      const { symbols: syms, radarItems: radars } = dataRef.current;
+      const absPct = Math.abs(pct);
+      const normR = Math.min(0.96, 0.16 + (Math.log1p(absPct) / Math.log1p(55)) * 0.80);
+      const volLog = Math.log10(Math.max(100_000, sym.quoteVolume24h));
+      const radar = radarMap.get(sym.symbol) ?? null;
+      const dotR = radar ? 4.4 : Math.max(1.6, Math.min(3.6, (volLog - 4.8) * 0.65));
+
+      points[i] = {
+        sym,
+        angle,
+        cos: Math.cos(angle),
+        sin: Math.sin(angle),
+        normR,
+        dotR,
+        up,
+        radar,
+      };
+    }
+
+    const featuredIdx: number[] = [];
+    const picked = new Set<string>();
+    const pushIdx = (idx: number) => {
+      if (idx < 0 || featuredIdx.length >= 6) return;
+      const s = points[idx]!.sym.symbol;
+      if (picked.has(s)) return;
+      picked.add(s);
+      featuredIdx.push(idx);
+    };
+
+    const radarIndices: number[] = [];
+    const moverIndices: number[] = [];
+    let btcIdx = -1;
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i]!;
+      if (p.radar !== null) radarIndices.push(i);
+      if (p.sym.symbol === 'BTCUSDT') btcIdx = i;
+      if (p.sym.quoteVolume24h >= 15_000_000) moverIndices.push(i);
+    }
+    radarIndices.sort((a, b) => (points[b]!.radar?.score ?? 0) - (points[a]!.radar?.score ?? 0));
+    for (let i = 0; i < Math.min(4, radarIndices.length); i++) pushIdx(radarIndices[i]!);
+    pushIdx(btcIdx);
+    moverIndices.sort((a, b) => Math.abs(points[b]!.sym.changePercent24h) - Math.abs(points[a]!.sym.changePercent24h));
+    for (let i = 0; i < moverIndices.length && featuredIdx.length < 6; i++) pushIdx(moverIndices[i]!);
+
+    return { points, featuredIdx };
+  }, [symbols, radarItems]);
+
+  const baseRef = useRef(baseData);
+  baseRef.current = baseData;
+  const sceneCacheRef = useRef<RadarSceneCache | null>(null);
+
+  useCanvasRunner(
+    canvasRef,
+    ({ ctx, w, h, ts, reduced }) => {
+      const data = baseRef.current;
       const light = lightRef.current;
+      const isCompact = w < 520;
+
+      const cacheKey = `${w}x${h}:${light ? 1 : 0}:${data.points.length}:${data.featuredIdx.join(',')}`;
+      let scene = sceneCacheRef.current?.key === cacheKey ? sceneCacheRef.current : null;
+      if (!scene) {
+        const topReserve = isCompact ? 10 : 12;
+        const bottomReserve = isCompact ? 50 : 38;
+        const availH = Math.max(120, h - topReserve - bottomReserve);
+        const cx = w * 0.5;
+        const cy = topReserve + availH * 0.5;
+        const maxR = Math.min(availH * 0.42, !isCompact ? w * 0.27 : w * 0.34);
+
+        const bgGlow = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.45);
+        if (light) {
+          bgGlow.addColorStop(0, 'rgba(37, 99, 235, 0.08)');
+          bgGlow.addColorStop(0.55, 'rgba(5, 150, 105, 0.04)');
+          bgGlow.addColorStop(1, 'rgba(243, 245, 248, 0)');
+        } else {
+          bgGlow.addColorStop(0, 'rgba(59, 130, 246, 0.14)');
+          bgGlow.addColorStop(0.55, 'rgba(14, 203, 129, 0.06)');
+          bgGlow.addColorStop(1, 'rgba(11, 14, 17, 0)');
+        }
+
+        const layoutPts: RadarLayoutPoint[] = new Array(data.points.length);
+        for (let i = 0; i < data.points.length; i++) {
+          const base = data.points[i]!;
+          const radius = base.normR * maxR;
+          layoutPts[i] = {
+            base,
+            x: cx + base.cos * radius,
+            y: cy + base.sin * radius,
+          };
+        }
+
+        const featured = data.featuredIdx.map((idx) => layoutPts[idx]!).filter(Boolean);
+        const leftList: RadarLayoutPoint[] = [];
+        const rightList: RadarLayoutPoint[] = [];
+        for (const fp of featured) {
+          if (fp.x < cx && leftList.length < 3) leftList.push(fp);
+          else if (rightList.length < 3) rightList.push(fp);
+          else leftList.push(fp);
+        }
+        leftList.sort((a, b) => a.y - b.y);
+        rightList.sort((a, b) => a.y - b.y);
+
+        scene = {
+          key: cacheKey,
+          bgGlow,
+          cx,
+          cy,
+          maxR,
+          topReserve,
+          bottomReserve,
+          availH,
+          points: layoutPts,
+          featured,
+          leftList,
+          rightList,
+        };
+        sceneCacheRef.current = scene;
+      }
+
+      const { cx, cy, maxR, topReserve, bottomReserve, availH, points, featured, leftList, rightList } = scene;
 
       ctx.clearRect(0, 0, w, h);
-
-      // 为底部浮层图例与四角象限标签预留明确安全区，确保 1366×768 / 1920×1080 / 390×844 / 844×390 全视口零裁切
-      const topReserve = 12;
-      const bottomReserve = w < 440 ? 50 : 38;
-      const availH = Math.max(120, h - topReserve - bottomReserve);
-      const cx = w * 0.5;
-      const cy = topReserve + availH * 0.5;
-      // 为左右外围全息标牌留出充裕呼吸区，让圆盘和标牌永远井然有序
-      const maxR = Math.min(availH * 0.42, w >= 520 ? w * 0.27 : w * 0.34);
-
-      // 柔和环境光晕
-      const bgGlow = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.45);
-      if (light) {
-        bgGlow.addColorStop(0, 'rgba(37, 99, 235, 0.08)');
-        bgGlow.addColorStop(0.55, 'rgba(5, 150, 105, 0.04)');
-        bgGlow.addColorStop(1, 'rgba(243, 245, 248, 0)');
-      } else {
-        bgGlow.addColorStop(0, 'rgba(59, 130, 246, 0.14)');
-        bgGlow.addColorStop(0.55, 'rgba(14, 203, 129, 0.06)');
-        bgGlow.addColorStop(1, 'rgba(11, 14, 17, 0)');
-      }
-      ctx.fillStyle = bgGlow;
+      ctx.fillStyle = scene.bgGlow;
       ctx.fillRect(0, 0, w, h);
 
       // 1. 4 个同心轨道环（对应真实 24h 涨跌振幅：3% / 10% / 20% / 40%+）
@@ -483,6 +765,9 @@ export function PolarAlphaRadarCanvas({
         { frac: 0.76, label: '20%' },
         { frac: 1.0, label: '40%+' },
       ];
+      ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       for (const ring of ringDefs) {
         const rr = maxR * ring.frac;
         ctx.beginPath();
@@ -497,10 +782,6 @@ export function PolarAlphaRadarCanvas({
         ctx.lineWidth = ring.frac === 1 ? 1.2 : 0.8;
         ctx.stroke();
 
-        // 轨道刻度标在正上方
-        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
         ctx.fillStyle = light ? 'rgba(75, 85, 99, 0.82)' : 'rgba(148, 161, 181, 0.55)';
         ctx.fillText(ring.label, cx, cy - rr + 8);
       }
@@ -526,7 +807,7 @@ export function PolarAlphaRadarCanvas({
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // 4 象限清晰中文说明标签（锚定在安全区内，既不遮挡星点也不与外围标牌/底部图例重叠）
+      // 4 象限清晰中文说明标签
       const qTopY = Math.max(topReserve + 8, cy - maxR * 0.90);
       const qBotY = Math.min(h - bottomReserve - 8, cy + maxR * 0.90);
       const compactLabels = w < 460;
@@ -552,10 +833,10 @@ export function PolarAlphaRadarCanvas({
       ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.65)';
       ctx.fillText('弱势休整区 ↙', leftLabelX, qBotY);
 
-      // 3. 实时旋转翡翠雷达扫描束（每 5.5 秒完整扫过全市场 522 合约，附余辉高亮）
+      // 3. 实时旋转翡翠雷达扫描束
       const sweepAngle = reduced ? -Math.PI * 0.25 : ((ts * 0.00115) % (Math.PI * 2)) - Math.PI;
       const trailSpan = 0.72;
-      const trailSteps = 24;
+      const trailSteps = 20;
       for (let i = 0; i < trailSteps; i++) {
         const a0 = sweepAngle - (trailSpan * (i + 1)) / trailSteps;
         const a1 = sweepAngle - (trailSpan * i) / trailSteps;
@@ -576,109 +857,53 @@ export function PolarAlphaRadarCanvas({
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // 4. 将全部 522 个真实永续合约映射到清晰的 4 象限极坐标
-      const radarMap = new Map<string, ManagedRadarItemView>();
-      for (const r of radars) radarMap.set(r.symbol, r);
-
-      const points: RadarPoint[] = [];
-      for (let i = 0; i < syms.length; i++) {
-        const sym = syms[i]!;
-        const pct = sym.changePercent24h;
-        const up = pct >= 0;
-        const highVol = sym.quoteVolume24h >= 20_000_000;
-        const h1 = hashOf(sym.symbol);
-        const localFrac = 0.07 + h1 * 0.86;
-        let angle: number;
-        if (up && highVol) angle = -Math.PI * 0.5 + localFrac * (Math.PI * 0.5);
-        else if (up && !highVol) angle = localFrac * (Math.PI * 0.5);
-        else if (!up && highVol) angle = -Math.PI + localFrac * (Math.PI * 0.5);
-        else angle = Math.PI * 0.5 + localFrac * (Math.PI * 0.5);
-
-        const absPct = Math.abs(pct);
-        const normR = Math.min(0.96, 0.16 + (Math.log1p(absPct) / Math.log1p(55)) * 0.80);
-        const radius = normR * maxR;
-        const x = cx + Math.cos(angle) * radius;
-        const y = cy + Math.sin(angle) * radius;
-        const volLog = Math.log10(Math.max(100_000, sym.quoteVolume24h));
-        const radar = radarMap.get(sym.symbol) ?? null;
-        const dotR = radar ? 4.4 : Math.max(1.6, Math.min(3.6, (volLog - 4.8) * 0.65));
-
-        points.push({ sym, x, y, angle, radius, dotR, radar });
-      }
-
-      // 5. 绘制 522 个真实合约光点（雷达束刚扫过时触发余辉闪烁！）
-      for (const p of points) {
-        let diff = sweepAngle - p.angle;
-        while (diff < 0) diff += Math.PI * 2;
-        while (diff >= Math.PI * 2) diff -= Math.PI * 2;
+      // 4. 绘制全部合约光点（使用无 GC 透明光晕圈替代每点 createRadialGradient）
+      const twoPi = Math.PI * 2;
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i]!;
+        const b = p.base;
+        let diff = sweepAngle - b.angle;
+        if (diff < 0) diff += twoPi;
+        else if (diff >= twoPi) diff -= twoPi;
         const ping = diff < 0.85 ? 1 - diff / 0.85 : 0;
-        const up = p.sym.changePercent24h >= 0;
 
-        if (p.radar || ping > 0.35) {
-          const haloR = p.dotR * (p.radar ? 3.2 : 2.3);
-          const halo = ctx.createRadialGradient(p.x, p.y, 0.5, p.x, p.y, haloR);
-          if (p.radar) {
-            halo.addColorStop(0, light ? 'rgba(217, 119, 6, 0.48)' : 'rgba(245, 158, 11, 0.70)');
-            halo.addColorStop(1, light ? 'rgba(217, 119, 6, 0)' : 'rgba(245, 158, 11, 0)');
-          } else if (up) {
-            halo.addColorStop(0, light ? `rgba(5, 150, 105, ${(0.45 * ping).toFixed(2)})` : `rgba(14, 203, 129, ${(0.55 * ping).toFixed(2)})`);
-            halo.addColorStop(1, light ? 'rgba(5, 150, 105, 0)' : 'rgba(14, 203, 129, 0)');
-          } else {
-            halo.addColorStop(0, light ? `rgba(220, 38, 38, ${(0.45 * ping).toFixed(2)})` : `rgba(246, 70, 93, ${(0.55 * ping).toFixed(2)})`);
-            halo.addColorStop(1, light ? 'rgba(220, 38, 38, 0)' : 'rgba(246, 70, 93, 0)');
-          }
+        if (b.radar || ping > 0.35) {
+          const haloR = b.dotR * (b.radar ? 2.8 : 2.1);
           ctx.beginPath();
-          ctx.arc(p.x, p.y, haloR, 0, Math.PI * 2);
-          ctx.fillStyle = halo;
+          ctx.arc(p.x, p.y, haloR, 0, twoPi);
+          if (b.radar) {
+            ctx.fillStyle = light ? 'rgba(217, 119, 6, 0.22)' : 'rgba(245, 158, 11, 0.28)';
+          } else if (b.up) {
+            ctx.fillStyle = light
+              ? `rgba(5, 150, 105, ${(0.20 * ping).toFixed(2)})`
+              : `rgba(14, 203, 129, ${(0.24 * ping).toFixed(2)})`;
+          } else {
+            ctx.fillStyle = light
+              ? `rgba(220, 38, 38, ${(0.20 * ping).toFixed(2)})`
+              : `rgba(246, 70, 93, ${(0.24 * ping).toFixed(2)})`;
+          }
           ctx.fill();
         }
 
         ctx.beginPath();
-        ctx.arc(p.x, p.y, p.dotR + ping * 0.8, 0, Math.PI * 2);
-        ctx.fillStyle = p.radar
+        ctx.arc(p.x, p.y, b.dotR + ping * 0.8, 0, twoPi);
+        ctx.fillStyle = b.radar
           ? light
             ? '#d97706'
             : '#f59e0b'
           : light
-            ? up
+            ? b.up
               ? `rgba(5, 150, 105, ${(0.62 + ping * 0.38).toFixed(2)})`
               : `rgba(220, 38, 38, ${(0.62 + ping * 0.38).toFixed(2)})`
-            : up
+            : b.up
               ? `rgba(14, 203, 129, ${(0.52 + ping * 0.48).toFixed(2)})`
               : `rgba(246, 70, 93, ${(0.52 + ping * 0.48).toFixed(2)})`;
         ctx.fill();
       }
 
-      // 6. 挑选最多 6 个焦点标的，按左右侧自动分配至固定外围标牌槽（彻底 0 重叠！）
-      const featured: RadarPoint[] = [];
-      const picked = new Set<string>();
-      const pushFeat = (pt: RadarPoint | undefined) => {
-        if (!pt || picked.has(pt.sym.symbol) || featured.length >= 6) return;
-        picked.add(pt.sym.symbol);
-        featured.push(pt);
-      };
-      const radarPoints = points
-        .filter((p) => p.radar !== null)
-        .sort((a, b) => (b.radar?.score ?? 0) - (a.radar?.score ?? 0));
-      for (const rp of radarPoints.slice(0, 4)) pushFeat(rp);
-      pushFeat(points.find((p) => p.sym.symbol === 'BTCUSDT'));
-      const sortedMovers = [...points]
-        .filter((p) => p.sym.quoteVolume24h >= 15_000_000)
-        .sort((a, b) => Math.abs(b.sym.changePercent24h) - Math.abs(a.sym.changePercent24h));
-      for (const mp of sortedMovers) pushFeat(mp);
-
-      if (w >= 520 && featured.length > 0) {
-        const leftList: RadarPoint[] = [];
-        const rightList: RadarPoint[] = [];
-        for (const fp of featured) {
-          if (fp.x < cx && leftList.length < 3) leftList.push(fp);
-          else if (rightList.length < 3) rightList.push(fp);
-          else leftList.push(fp);
-        }
-        leftList.sort((a, b) => a.y - b.y);
-        rightList.sort((a, b) => a.y - b.y);
-
-        const drawCalloutWing = (list: RadarPoint[], side: 'left' | 'right') => {
+      // 5. 焦点标牌：桌面端（>=520px）左右 3+3 外围引线标牌；手机端（<520px）保留底部 Top 3 紧凑标牌
+      if (!isCompact && featured.length > 0) {
+        const drawCalloutWing = (list: RadarLayoutPoint[], side: 'left' | 'right') => {
           const cardW = Math.min(144, Math.max(114, Math.floor((w - maxR * 2) * 0.40)));
           const cardH = 38;
           const slotStep = Math.min(62, (availH - 16) / Math.max(1, list.length));
@@ -692,8 +917,8 @@ export function PolarAlphaRadarCanvas({
             const anchorY = boxY + cardH / 2;
             const kneeX = side === 'left' ? anchorX + 16 : anchorX - 16;
 
-            const isRadar = pt.radar !== null;
-            const up = pt.sym.changePercent24h >= 0;
+            const isRadar = pt.base.radar !== null;
+            const up = pt.base.up;
             const accentColor = light
               ? isRadar
                 ? '#d97706'
@@ -717,7 +942,6 @@ export function PolarAlphaRadarCanvas({
                   ? 'rgba(14, 203, 129, 0.45)'
                   : 'rgba(246, 70, 93, 0.45)';
 
-            // 中心 → 目标脉冲射线 + 目标 → 外围标牌折线引线
             ctx.beginPath();
             ctx.moveTo(cx, cy);
             ctx.lineTo(pt.x, pt.y);
@@ -739,23 +963,22 @@ export function PolarAlphaRadarCanvas({
             ctx.lineWidth = 1.1;
             ctx.stroke();
 
-            // 沿折线流动的微光粒子
-            const phase = (ts * 0.0007 + idx * 0.31) % 1;
-            const lx = pt.x + (kneeX - pt.x) * phase;
-            const ly = pt.y + (anchorY - pt.y) * phase;
-            ctx.beginPath();
-            ctx.arc(lx, ly, 2, 0, Math.PI * 2);
-            ctx.fillStyle = accentColor;
-            ctx.fill();
+            if (!reduced) {
+              const phase = (ts * 0.0007 + idx * 0.31) % 1;
+              const lx = pt.x + (kneeX - pt.x) * phase;
+              const ly = pt.y + (anchorY - pt.y) * phase;
+              ctx.beginPath();
+              ctx.arc(lx, ly, 2, 0, twoPi);
+              ctx.fillStyle = accentColor;
+              ctx.fill();
+            }
 
-            // 目标准星圆环
             ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 7.5, 0, Math.PI * 2);
+            ctx.arc(pt.x, pt.y, 7.5, 0, twoPi);
             ctx.strokeStyle = strokeAlpha;
             ctx.lineWidth = 1.1;
             ctx.stroke();
 
-            // 标牌卡片
             ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.92)';
             ctx.strokeStyle = strokeAlpha;
             ctx.lineWidth = 1;
@@ -764,35 +987,32 @@ export function PolarAlphaRadarCanvas({
             ctx.fill();
             ctx.stroke();
 
-            // 左侧色条
             ctx.fillStyle = accentColor;
             ctx.beginPath();
             ctx.roundRect(boxX, boxY + 6, 2.5, cardH - 12, 2);
             ctx.fill();
 
-            // 第一行：币种名 + 雷达评分/基准标记
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
             ctx.fillStyle = light ? '#090d14' : '#ffffff';
             ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
-            ctx.fillText(pt.sym.baseAsset.slice(0, 8), boxX + 9, boxY + 13);
+            ctx.fillText(pt.base.sym.baseAsset.slice(0, 8), boxX + 9, boxY + 13);
 
             ctx.textAlign = 'right';
             ctx.fillStyle = accentColor;
             ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
             ctx.fillText(
-              pt.radar ? `${Math.round(pt.radar.score)}分` : fmtPercent(pt.sym.changePercent24h),
+              pt.base.radar ? `${Math.round(pt.base.radar.score)}分` : fmtPercent(pt.base.sym.changePercent24h),
               boxX + cardW - 8,
               boxY + 13,
             );
 
-            // 第二行：价格 + 24h 涨跌
             ctx.textAlign = 'left';
             ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.85)';
             ctx.font = '500 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-            ctx.fillText(fmtPriceUsd(pt.sym.price), boxX + 9, boxY + 27);
+            ctx.fillText(fmtPriceUsd(pt.base.sym.price), boxX + 9, boxY + 27);
 
-            if (pt.radar) {
+            if (pt.base.radar) {
               ctx.textAlign = 'right';
               ctx.fillStyle = light
                 ? up
@@ -801,34 +1021,109 @@ export function PolarAlphaRadarCanvas({
                 : up
                   ? '#0ecb81'
                   : '#f6465d';
-              ctx.fillText(fmtPercent(pt.sym.changePercent24h), boxX + cardW - 8, boxY + 27);
+              ctx.fillText(fmtPercent(pt.base.sym.changePercent24h), boxX + cardW - 8, boxY + 27);
             }
           });
         };
 
         drawCalloutWing(leftList, 'left');
         drawCalloutWing(rightList, 'right');
+      } else if (isCompact && featured.length > 0) {
+        // 手机窄屏保留 Top 3 紧凑标牌，沿底边三列排布并与对应光点建立瞄准环 + 细引线
+        const top3 = featured.slice(0, 3);
+        const padX = 8;
+        const gap = 6;
+        const cardH = 34;
+        const cardW = Math.floor((w - padX * 2 - gap * (top3.length - 1)) / top3.length);
+        const boxY = h - cardH - 6;
+
+        top3.forEach((pt, idx) => {
+          const boxX = padX + idx * (cardW + gap);
+          const isRadar = pt.base.radar !== null;
+          const up = pt.base.up;
+          const accentColor = light
+            ? isRadar
+              ? '#d97706'
+              : up
+                ? '#059669'
+                : '#dc2626'
+            : isRadar
+              ? '#f59e0b'
+              : up
+                ? '#0ecb81'
+                : '#f6465d';
+          const strokeAlpha = light
+            ? isRadar
+              ? 'rgba(217, 119, 6, 0.48)'
+              : up
+                ? 'rgba(5, 150, 105, 0.42)'
+                : 'rgba(220, 38, 38, 0.42)'
+            : isRadar
+              ? 'rgba(245, 158, 11, 0.50)'
+              : up
+                ? 'rgba(14, 203, 129, 0.42)'
+                : 'rgba(246, 70, 93, 0.42)';
+
+          // 目标瞄准圈 + 轻引线
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, 6.5, 0, twoPi);
+          ctx.strokeStyle = strokeAlpha;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.moveTo(pt.x, pt.y);
+          ctx.lineTo(boxX + cardW * 0.5, boxY);
+          ctx.strokeStyle = light ? 'rgba(17, 24, 39, 0.14)' : 'rgba(148, 161, 181, 0.20)';
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+
+          // 紧凑标牌卡
+          ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.92)';
+          ctx.strokeStyle = strokeAlpha;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(boxX, boxY, cardW, cardH, 6);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = accentColor;
+          ctx.beginPath();
+          ctx.roundRect(boxX, boxY + 5, 2.5, cardH - 10, 2);
+          ctx.fill();
+
+          ctx.textBaseline = 'middle';
+          ctx.textAlign = 'left';
+          ctx.fillStyle = light ? '#090d14' : '#ffffff';
+          ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(pt.base.sym.baseAsset.slice(0, 6), boxX + 7, boxY + 11.5, cardW * 0.52);
+
+          ctx.textAlign = 'right';
+          ctx.fillStyle = accentColor;
+          ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(
+            pt.base.radar ? `${Math.round(pt.base.radar.score)}分` : fmtPercent(pt.base.sym.changePercent24h),
+            boxX + cardW - 6,
+            boxY + 11.5,
+            cardW * 0.45,
+          );
+
+          ctx.textAlign = 'left';
+          ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.85)';
+          ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(fmtPriceUsd(pt.base.sym.price), boxX + 7, boxY + 24.5, cardW - 14);
+        });
       }
 
-      // 7. 中心 AI500 雷达中枢核心
-      const pulse = 1 + 0.1 * Math.sin(ts * 0.004);
-      const coreGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, 28 * pulse);
-      if (light) {
-        coreGlow.addColorStop(0, 'rgba(37, 99, 235, 0.28)');
-        coreGlow.addColorStop(0.5, 'rgba(5, 150, 105, 0.12)');
-        coreGlow.addColorStop(1, 'rgba(37, 99, 235, 0)');
-      } else {
-        coreGlow.addColorStop(0, 'rgba(59, 130, 246, 0.56)');
-        coreGlow.addColorStop(0.5, 'rgba(14, 203, 129, 0.22)');
-        coreGlow.addColorStop(1, 'rgba(59, 130, 246, 0)');
-      }
+      // 6. 中心 AI500 雷达中枢核心
+      const pulse = reduced ? 1 : 1 + 0.1 * Math.sin(ts * 0.004);
       ctx.beginPath();
-      ctx.arc(cx, cy, 28 * pulse, 0, Math.PI * 2);
-      ctx.fillStyle = coreGlow;
+      ctx.arc(cx, cy, 26 * pulse, 0, twoPi);
+      ctx.fillStyle = light ? 'rgba(37, 99, 235, 0.12)' : 'rgba(59, 130, 246, 0.22)';
       ctx.fill();
 
       ctx.beginPath();
-      ctx.arc(cx, cy, 17, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 17, 0, twoPi);
       ctx.fillStyle = light ? '#ffffff' : '#131720';
       ctx.strokeStyle = light ? '#2563eb' : 'rgba(96, 165, 250, 0.90)';
       ctx.lineWidth = 1.6;
@@ -841,45 +1136,21 @@ export function PolarAlphaRadarCanvas({
       ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText('AI500', cx, cy - 3);
       ctx.fillStyle = light ? '#059669' : '#0ecb81';
-      ctx.font = '600 8px system-ui, -apple-system, sans-serif';
-      ctx.fillText('雷达中枢', cx, cy + 7);
-
-      if (!reduced && !document.hidden) raf = requestAnimationFrame(draw);
-    };
-
-    redrawRef.current = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(draw);
-    };
-
-    const onVis = () => {
-      if (!document.hidden && !reduced) {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(draw);
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    raf = requestAnimationFrame(draw);
-    return () => {
-      redrawRef.current = null;
-      cancelAnimationFrame(raf);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
-  useEffect(() => {
-    redrawRef.current?.();
-  }, [isLight]);
+      ctx.font = '600 8.5px system-ui, -apple-system, sans-serif';
+      ctx.fillText('雷达中枢', cx, cy + 7.5);
+    },
+    [isLight, baseData],
+  );
 
   return (
     <div className="relative h-full w-full">
-      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-label="全市场522永续360度极坐标态势雷达" />
+      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-label="全市场永续360度极坐标态势雷达" />
     </div>
   );
 }
 
 /* ==========================================================================
- *  3. 实时信号神经网络流（全中文节点）
+ *  3. 实时信号神经网络流（全中文节点，无 shadowBlur 高性能绘制）
  * ========================================================================== */
 
 export function NeuralPipelineCanvas({
@@ -901,24 +1172,13 @@ export function NeuralPipelineCanvas({
   const isLight = useIsLightSkin();
   const lightRef = useRef(isLight);
   lightRef.current = isLight;
-  const redrawRef = useRef<(() => void) | null>(null);
 
   const dataRef = useRef({ symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions });
   dataRef.current = { symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions };
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let raf = 0;
-    const reduced = prefersReducedMotion();
-
-    const draw = (ts: number) => {
-      const setup = setupHiDpiCanvas(canvas);
-      if (!setup) {
-        if (!reduced) raf = requestAnimationFrame(draw);
-        return;
-      }
-      const { ctx, w, h } = setup;
+  useCanvasRunner(
+    canvasRef,
+    ({ ctx, w, h, ts, reduced }) => {
       const d = dataRef.current;
       const light = lightRef.current;
 
@@ -935,18 +1195,19 @@ export function NeuralPipelineCanvas({
       const leftX = Math.max(leftHalf + 10, w * 0.14);
       const centerX = w * 0.5;
       const rightX = Math.min(w - rightHalf - 10, w * 0.84);
-      const bottomReserve = compact ? 46 : 34;
+      const bottomReserve = compact ? 22 : 34;
       const usableH = Math.max(140, h - bottomReserve);
       const midY = usableH * 0.5;
 
       const rightNodes = [
-        { title: 'AI500 六维引擎', sub: `${d.radarItems.length} 个焦点标的`, color: light ? '#2563eb' : '#60a5fa' },
-        { title: 'LLM 三段式大脑', sub: d.latestCycle ? `周期 #${d.latestCycle}` : '待命中', color: light ? '#1d4ed8' : '#3b82f6' },
-        { title: '硬风控闸门', sub: `持仓 ${d.openPositions} · 强校验`, color: light ? '#d97706' : '#f59e0b' },
-        { title: '交易所执行器', sub: d.runningCount > 0 ? '实盘在线' : '待机中', color: light ? '#059669' : '#0ecb81' },
+        { title: 'AI500 六维引擎', sub: `${d.radarItems.length} 个焦点标的`, color: light ? '#2563eb' : '#60a5fa', halo: light ? 'rgba(37, 99, 235, 0.22)' : 'rgba(96, 165, 250, 0.28)' },
+        { title: 'LLM 三段式大脑', sub: d.latestCycle ? `周期 #${d.latestCycle}` : '待命中', color: light ? '#1d4ed8' : '#3b82f6', halo: light ? 'rgba(29, 78, 216, 0.22)' : 'rgba(59, 130, 246, 0.28)' },
+        { title: '硬风控闸门', sub: `持仓 ${d.openPositions} · 强校验`, color: light ? '#d97706' : '#f59e0b', halo: light ? 'rgba(217, 119, 6, 0.22)' : 'rgba(245, 158, 11, 0.28)' },
+        { title: '交易所执行器', sub: d.runningCount > 0 ? '实盘在线' : '待机中', color: light ? '#059669' : '#0ecb81', halo: light ? 'rgba(5, 150, 105, 0.22)' : 'rgba(14, 203, 129, 0.28)' },
       ];
 
       const rowY = (idx: number, total: number) => usableH * 0.16 + (idx / Math.max(1, total - 1)) * (usableH * 0.68);
+      const twoPi = Math.PI * 2;
 
       inputs.forEach((sym, i) => {
         const y = rowY(i, 4);
@@ -965,7 +1226,7 @@ export function NeuralPipelineCanvas({
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
-        const t = (ts * 0.00065 + i * 0.25) % 1;
+        const t = reduced ? 0.5 : (ts * 0.00065 + i * 0.25) % 1;
         const inv = 1 - t;
         const px =
           inv * inv * inv * (leftX + leftHalf) +
@@ -978,13 +1239,21 @@ export function NeuralPipelineCanvas({
           3 * inv * t * t * midY +
           t * t * t * midY;
         const dotColor = light ? (up ? '#059669' : '#dc2626') : up ? '#0ecb81' : '#f6465d';
+        const haloColor = light
+          ? up
+            ? 'rgba(5, 150, 105, 0.24)'
+            : 'rgba(220, 38, 38, 0.24)'
+          : up
+            ? 'rgba(14, 203, 129, 0.30)'
+            : 'rgba(246, 70, 93, 0.30)';
         ctx.beginPath();
-        ctx.arc(px, py, 3, 0, Math.PI * 2);
-        ctx.fillStyle = dotColor;
-        ctx.shadowColor = dotColor;
-        ctx.shadowBlur = light ? 6 : 10;
+        ctx.arc(px, py, 6.2, 0, twoPi);
+        ctx.fillStyle = haloColor;
         ctx.fill();
-        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, twoPi);
+        ctx.fillStyle = dotColor;
+        ctx.fill();
 
         ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.94)';
         ctx.strokeStyle = light
@@ -1007,7 +1276,7 @@ export function NeuralPipelineCanvas({
           ? '700 10px ui-monospace, SFMono-Regular, Menlo, monospace'
           : '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(sym.baseAsset.slice(0, 6), leftX - leftHalf + 8, y - 6);
-        ctx.fillStyle = light ? (up ? '#059669' : '#dc2626') : up ? '#0ecb81' : '#f6465d';
+        ctx.fillStyle = dotColor;
         ctx.font = compact
           ? '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace'
           : '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1026,7 +1295,7 @@ export function NeuralPipelineCanvas({
         ctx.lineWidth = 1.6;
         ctx.stroke();
 
-        const t = (ts * 0.00058 + i * 0.23 + 0.12) % 1;
+        const t = reduced ? 0.5 : (ts * 0.00058 + i * 0.23 + 0.12) % 1;
         const inv = 1 - t;
         const px =
           inv * inv * inv * (centerX + hubR) +
@@ -1039,12 +1308,13 @@ export function NeuralPipelineCanvas({
           3 * inv * t * t * y +
           t * t * t * y;
         ctx.beginPath();
-        ctx.arc(px, py, 3.2, 0, Math.PI * 2);
-        ctx.fillStyle = rn.color;
-        ctx.shadowColor = rn.color;
-        ctx.shadowBlur = light ? 6 : 10;
+        ctx.arc(px, py, 6.5, 0, twoPi);
+        ctx.fillStyle = rn.halo;
         ctx.fill();
-        ctx.shadowBlur = 0;
+        ctx.beginPath();
+        ctx.arc(px, py, 3.2, 0, twoPi);
+        ctx.fillStyle = rn.color;
+        ctx.fill();
 
         ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.94)';
         ctx.strokeStyle = `${rn.color}70`;
@@ -1068,24 +1338,14 @@ export function NeuralPipelineCanvas({
         ctx.fillText(rn.sub, rightX - rightHalf + 8, y + 9);
       });
 
-      const pulse = 1 + 0.12 * Math.sin(ts * 0.0045);
-      const glow = ctx.createRadialGradient(centerX, midY, 6, centerX, midY, (hubR + 20) * pulse);
-      if (light) {
-        glow.addColorStop(0, 'rgba(37, 99, 235, 0.26)');
-        glow.addColorStop(0.55, 'rgba(5, 150, 105, 0.10)');
-        glow.addColorStop(1, 'rgba(37, 99, 235, 0)');
-      } else {
-        glow.addColorStop(0, 'rgba(59, 130, 246, 0.56)');
-        glow.addColorStop(0.55, 'rgba(14, 203, 129, 0.18)');
-        glow.addColorStop(1, 'rgba(59, 130, 246, 0)');
-      }
+      const pulse = reduced ? 1 : 1 + 0.12 * Math.sin(ts * 0.0045);
       ctx.beginPath();
-      ctx.arc(centerX, midY, (hubR + 20) * pulse, 0, Math.PI * 2);
-      ctx.fillStyle = glow;
+      ctx.arc(centerX, midY, (hubR + 18) * pulse, 0, twoPi);
+      ctx.fillStyle = light ? 'rgba(37, 99, 235, 0.10)' : 'rgba(59, 130, 246, 0.22)';
       ctx.fill();
 
       ctx.beginPath();
-      ctx.arc(centerX, midY, hubR, 0, Math.PI * 2);
+      ctx.arc(centerX, midY, hubR, 0, twoPi);
       ctx.fillStyle = light ? '#ffffff' : '#131720';
       ctx.strokeStyle = light ? '#2563eb' : '#3b82f6';
       ctx.lineWidth = 2;
@@ -1104,33 +1364,9 @@ export function NeuralPipelineCanvas({
         ? '600 9px ui-monospace, SFMono-Regular, Menlo, monospace'
         : '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(`${d.totalSymbols || d.symbols.length} 永续`, centerX, midY + 9);
-
-      if (!reduced && !document.hidden) raf = requestAnimationFrame(draw);
-    };
-
-    redrawRef.current = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(draw);
-    };
-
-    const onVis = () => {
-      if (!document.hidden && !reduced) {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(draw);
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    raf = requestAnimationFrame(draw);
-    return () => {
-      redrawRef.current = null;
-      cancelAnimationFrame(raf);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
-  useEffect(() => {
-    redrawRef.current?.();
-  }, [isLight]);
+    },
+    [isLight, symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions],
+  );
 
   return (
     <div className="relative h-full w-full">
@@ -1140,45 +1376,118 @@ export function NeuralPipelineCanvas({
 }
 
 /* ==========================================================================
- *  4. 全市场 522 币种分层流动性 24h 收益分布霓虹脊线频谱
+ *  4. 全市场分层流动性 24h 收益分布霓虹脊线频谱（缓存排序、直方图与渐变）
  * ========================================================================== */
+
+const RIDGE_LAYERS = 7;
+const RIDGE_BINS = 40;
+
+interface RidgeLayerData {
+  normBins: Float32Array;
+}
+
+interface RidgeGradCache {
+  key: string;
+  fills: CanvasGradient[];
+  strokes: CanvasGradient[];
+}
 
 export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const isLight = useIsLightSkin();
   const lightRef = useRef(isLight);
   lightRef.current = isLight;
-  const redrawRef = useRef<(() => void) | null>(null);
 
-  const symRef = useRef(symbols);
-  symRef.current = symbols;
+  // 仅在 symbols 变化时执行 522 币排序与 7 层直方图平滑
+  const layersData = useMemo<RidgeLayerData[]>(() => {
+    const sorted = [...symbols].sort((a, b) => b.quoteVolume24h - a.quoteVolume24h);
+    const chunkSize = Math.max(1, Math.ceil(sorted.length / RIDGE_LAYERS));
+    const out: RidgeLayerData[] = [];
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    let raf = 0;
-    const reduced = prefersReducedMotion();
-
-    const draw = (ts: number) => {
-      const setup = setupHiDpiCanvas(canvas);
-      if (!setup) {
-        if (!reduced) raf = requestAnimationFrame(draw);
-        return;
+    for (let l = 0; l < RIDGE_LAYERS; l++) {
+      const start = l * chunkSize;
+      const end = Math.min(sorted.length, start + chunkSize);
+      const hist = new Float32Array(RIDGE_BINS);
+      for (let i = start; i < end; i++) {
+        const s = sorted[i]!;
+        const clamped = Math.max(-16, Math.min(16, s.changePercent24h));
+        const b = Math.min(RIDGE_BINS - 1, Math.max(0, Math.floor(((clamped + 16) / 32) * RIDGE_BINS)));
+        for (let k = -2; k <= 2; k++) {
+          const idx = b + k;
+          if (idx >= 0 && idx < RIDGE_BINS) {
+            const weight = k === 0 ? 1 : Math.abs(k) === 1 ? 0.55 : 0.2;
+            hist[idx] = hist[idx]! + weight;
+          }
+        }
       }
-      const { ctx, w, h } = setup;
-      const syms = symRef.current;
+      let maxVal = 0.01;
+      for (let b = 0; b < RIDGE_BINS; b++) {
+        if (hist[b]! > maxVal) maxVal = hist[b]!;
+      }
+      const normBins = new Float32Array(RIDGE_BINS);
+      for (let b = 0; b < RIDGE_BINS; b++) {
+        normBins[b] = hist[b]! / maxVal;
+      }
+      out.push({ normBins });
+    }
+    return out;
+  }, [symbols]);
+
+  const layersRef = useRef(layersData);
+  layersRef.current = layersData;
+  const gradCacheRef = useRef<RidgeGradCache | null>(null);
+
+  useCanvasRunner(
+    canvasRef,
+    ({ ctx, w, h, ts, reduced }) => {
+      const layers = layersRef.current;
       const light = lightRef.current;
       ctx.clearRect(0, 0, w, h);
-
-      const layers = 7;
-      const bins = 40;
-      const sorted = [...syms].sort((a, b) => b.quoteVolume24h - a.quoteVolume24h);
-      const chunkSize = Math.max(1, Math.ceil(sorted.length / layers));
 
       const padX = 18;
       const plotW = w - padX * 2;
       const topY = 24;
       const botY = h - 22;
+      const amp = (botY - topY) * 0.34;
+
+      const gradKey = `${w}x${h}:${light ? 1 : 0}`;
+      let grads = gradCacheRef.current?.key === gradKey ? gradCacheRef.current : null;
+      if (!grads) {
+        const fills: CanvasGradient[] = [];
+        const strokes: CanvasGradient[] = [];
+        for (let l = 0; l < RIDGE_LAYERS; l++) {
+          const baseY = topY + (l / Math.max(1, RIDGE_LAYERS - 1)) * (botY - topY);
+          const fillGrad = ctx.createLinearGradient(padX, baseY - amp, padX + plotW, baseY);
+          if (light) {
+            fillGrad.addColorStop(0, 'rgba(220, 38, 38, 0.16)');
+            fillGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.20)');
+            fillGrad.addColorStop(0.75, 'rgba(29, 78, 216, 0.14)');
+            fillGrad.addColorStop(1, 'rgba(5, 150, 105, 0.22)');
+          } else {
+            fillGrad.addColorStop(0, 'rgba(246, 70, 93, 0.26)');
+            fillGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.32)');
+            fillGrad.addColorStop(0.75, 'rgba(96, 165, 250, 0.26)');
+            fillGrad.addColorStop(1, 'rgba(14, 203, 129, 0.34)');
+          }
+          fills.push(fillGrad);
+
+          const strokeGrad = ctx.createLinearGradient(padX, baseY, padX + plotW, baseY);
+          if (light) {
+            strokeGrad.addColorStop(0, 'rgba(220, 38, 38, 0.85)');
+            strokeGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.90)');
+            strokeGrad.addColorStop(0.78, 'rgba(29, 78, 216, 0.84)');
+            strokeGrad.addColorStop(1, 'rgba(5, 150, 105, 0.92)');
+          } else {
+            strokeGrad.addColorStop(0, 'rgba(246, 70, 93, 0.78)');
+            strokeGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.92)');
+            strokeGrad.addColorStop(0.78, 'rgba(96, 165, 250, 0.85)');
+            strokeGrad.addColorStop(1, 'rgba(14, 203, 129, 0.92)');
+          }
+          strokes.push(strokeGrad);
+        }
+        grads = { key: gradKey, fills, strokes };
+        gradCacheRef.current = grads;
+      }
 
       const zeroX = padX + plotW * 0.5;
       ctx.setLineDash([3, 3]);
@@ -1190,70 +1499,28 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      for (let l = 0; l < layers; l++) {
-        const slice = sorted.slice(l * chunkSize, (l + 1) * chunkSize);
-        const hist = new Float32Array(bins);
-        for (const s of slice) {
-          const clamped = Math.max(-16, Math.min(16, s.changePercent24h));
-          const b = Math.min(bins - 1, Math.max(0, Math.floor(((clamped + 16) / 32) * bins)));
-          for (let k = -2; k <= 2; k++) {
-            const idx = b + k;
-            if (idx >= 0 && idx < bins) {
-              const weight = k === 0 ? 1 : Math.abs(k) === 1 ? 0.55 : 0.2;
-              hist[idx] = hist[idx]! + weight;
-            }
-          }
-        }
-        let maxVal = 0.01;
-        for (let b = 0; b < bins; b++) {
-          if (hist[b]! > maxVal) maxVal = hist[b]!;
-        }
-
-        const baseY = topY + (l / Math.max(1, layers - 1)) * (botY - topY);
-        const amp = (botY - topY) * 0.34;
+      for (let l = 0; l < RIDGE_LAYERS; l++) {
+        const layer = layers[l]!;
+        const baseY = topY + (l / Math.max(1, RIDGE_LAYERS - 1)) * (botY - topY);
         const breathe = reduced ? 1 : 0.92 + 0.08 * Math.sin(ts * 0.0022 + l * 0.85);
 
         ctx.beginPath();
         ctx.moveTo(padX, baseY);
-        for (let b = 0; b < bins; b++) {
-          const x = padX + (b / (bins - 1)) * plotW;
+        for (let b = 0; b < RIDGE_BINS; b++) {
+          const x = padX + (b / (RIDGE_BINS - 1)) * plotW;
           const shimmer = reduced ? 0 : Math.sin(ts * 0.003 + b * 0.35 + l) * 1.4;
-          const val = (hist[b]! / maxVal) * amp * breathe;
+          const val = layer.normBins[b]! * amp * breathe;
           const y = baseY - val + shimmer * (val > 2 ? 1 : 0.2);
           ctx.lineTo(x, y);
         }
         ctx.lineTo(padX + plotW, baseY);
         ctx.closePath();
 
-        const fillGrad = ctx.createLinearGradient(padX, baseY - amp, padX + plotW, baseY);
-        if (light) {
-          fillGrad.addColorStop(0, 'rgba(220, 38, 38, 0.16)');
-          fillGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.20)');
-          fillGrad.addColorStop(0.75, 'rgba(29, 78, 216, 0.14)');
-          fillGrad.addColorStop(1, 'rgba(5, 150, 105, 0.22)');
-        } else {
-          fillGrad.addColorStop(0, 'rgba(246, 70, 93, 0.26)');
-          fillGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.32)');
-          fillGrad.addColorStop(0.75, 'rgba(96, 165, 250, 0.26)');
-          fillGrad.addColorStop(1, 'rgba(14, 203, 129, 0.34)');
-        }
-        ctx.fillStyle = fillGrad;
+        ctx.fillStyle = grads.fills[l]!;
         ctx.fill();
 
-        const strokeGrad = ctx.createLinearGradient(padX, baseY, padX + plotW, baseY);
-        if (light) {
-          strokeGrad.addColorStop(0, 'rgba(220, 38, 38, 0.85)');
-          strokeGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.90)');
-          strokeGrad.addColorStop(0.78, 'rgba(29, 78, 216, 0.84)');
-          strokeGrad.addColorStop(1, 'rgba(5, 150, 105, 0.92)');
-        } else {
-          strokeGrad.addColorStop(0, 'rgba(246, 70, 93, 0.78)');
-          strokeGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.92)');
-          strokeGrad.addColorStop(0.78, 'rgba(96, 165, 250, 0.85)');
-          strokeGrad.addColorStop(1, 'rgba(14, 203, 129, 0.92)');
-        }
-        ctx.strokeStyle = strokeGrad;
-        ctx.lineWidth = l === layers - 1 ? 1.8 : 1.15;
+        ctx.strokeStyle = grads.strokes[l]!;
+        ctx.lineWidth = l === RIDGE_LAYERS - 1 ? 1.8 : 1.15;
         ctx.stroke();
       }
 
@@ -1266,37 +1533,13 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
       ctx.fillText('0% 多空平衡轴', zeroX, h - 6);
       ctx.textAlign = 'right';
       ctx.fillText('+16% 右尾暴涨', padX + plotW, h - 6);
-
-      if (!reduced && !document.hidden) raf = requestAnimationFrame(draw);
-    };
-
-    redrawRef.current = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(draw);
-    };
-
-    const onVis = () => {
-      if (!document.hidden && !reduced) {
-        cancelAnimationFrame(raf);
-        raf = requestAnimationFrame(draw);
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
-    raf = requestAnimationFrame(draw);
-    return () => {
-      redrawRef.current = null;
-      cancelAnimationFrame(raf);
-      document.removeEventListener('visibilitychange', onVis);
-    };
-  }, []);
-
-  useEffect(() => {
-    redrawRef.current?.();
-  }, [isLight]);
+    },
+    [isLight, layersData],
+  );
 
   return (
     <div className="relative h-full w-full">
-      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-label="全市场522币种收益密度霓虹脊线频谱" />
+      <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" aria-label="全市场币种收益密度霓虹脊线频谱" />
     </div>
   );
 }

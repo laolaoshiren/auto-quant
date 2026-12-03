@@ -111,6 +111,14 @@ export function TraderConfigModal({
   const save = async () => {
     setError(null);
     setBaselineWarning(null);
+    if (!name.trim()) {
+      setError('机器人名称不能为空。');
+      return;
+    }
+    if (!Number.isFinite(cycleIntervalMinutes) || cycleIntervalMinutes < 1 || cycleIntervalMinutes > 1440) {
+      setError('周期间隔必须在 1 至 1440 分钟之间。');
+      return;
+    }
     if (!isAiDriven(trader.mode) && strategyId === null) {
       setError('固定策略模式必须选择一个策略。');
       return;
@@ -165,7 +173,7 @@ export function TraderConfigModal({
           ? '运行中修改配置将在下一轮决策在线热生效，不会中断持仓与挂单。'
           : '修改配置保存后立即生效，不会自动启动机器人。'
       }
-      width="max-w-xl"
+      width="max-w-2xl"
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>

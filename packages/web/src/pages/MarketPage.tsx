@@ -6,8 +6,20 @@
  * - 数字一律 `.num` + 右对齐，避免实时刷新引起列宽抖动；
  * - 交易对清单按可视高度动态分页，不在 DOM 一次渲染上千行。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, RefreshCw, Search, Sparkles, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type { ExchangeId } from '@aq/shared';
 import { api, type ManagedIntelView, type ManagedRadarItemView, type MarketSymbol } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
@@ -63,13 +75,13 @@ function archetypeBadgeMeta(
 ): { label: string; tone: Tone } | null {
   switch (archetype) {
     case 'ignition':
-      return { label: '起爆', tone: 'up' };
+      return { label: '启动', tone: 'up' };
     case 'pullback':
       return { label: '回踩', tone: 'accent' };
     case 'squeeze':
       return { label: '挤压', tone: 'warn' };
     case 'compression':
-      return { label: '压缩', tone: 'muted' };
+      return { label: '收敛', tone: 'muted' };
     default:
       return null;
   }
@@ -86,16 +98,40 @@ export function MarketPage() {
   useDocumentTitle('行情');
   const socketOpen = useEvents((s) => s.status) === 'open';
   const traders = useApp((s) => s.traders);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const paramSymbol = searchParams.get('symbol')?.trim().toUpperCase() || '';
 
   const [exchange, setExchange] = useState<ExchangeId>('binance');
   const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
-  const [selected, setSelected] = useState<string>('BTCUSDT');
+  const [selected, setSelected] = useState<string>(() => paramSymbol || 'BTCUSDT');
   const [interval, setKlineInterval] = useState<Interval>('15m');
   const [search, setSearch] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('volume');
   const [sortDir, setSortDir] = useState<SortDir>(DEFAULT_DIR.volume);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(14);
+  const [chartCollapsed, setChartCollapsed] = useState(false);
+
+  const selectSymbol = useCallback(
+    (sym: string) => {
+      setSelected(sym);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.set('symbol', sym);
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  // 跨页深链（/market?symbol=ETHUSDT）变化时同步选中目标交易对
+  useEffect(() => {
+    if (!paramSymbol) return;
+    setSelected((prev) => (prev === paramSymbol ? prev : paramSymbol));
+  }, [paramSymbol]);
 
   const tableBoxRef = useRef<HTMLDivElement | null>(null);
   const theadRef = useRef<HTMLTableSectionElement | null>(null);
@@ -346,7 +382,7 @@ export function MarketPage() {
                   aria-pressed={isSelected}
                   onClick={() => applyQuickFilter(pill.id)}
                   className={cn(
-                    'inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors',
+                    'inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors sm:h-7 sm:min-h-0',
                     isSelected
                       ? 'border-accent/50 bg-accent/15 text-accent'
                       : 'border-base-700 bg-base-850 text-ink-lo hover:border-base-600 hover:text-ink-hi',
@@ -362,6 +398,26 @@ export function MarketPage() {
                 </button>
               );
             })}
+
+            {/* 移动端折叠/展开 K 线快捷开关，方便单手速扫全市场交易对列表 */}
+            <button
+              type="button"
+              aria-pressed={chartCollapsed}
+              onClick={() => setChartCollapsed((prev) => !prev)}
+              className={cn(
+                'inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 text-xs font-medium transition-colors xl:hidden',
+                chartCollapsed
+                  ? 'border-accent/50 bg-accent/15 text-accent'
+                  : 'border-base-700 bg-base-850 text-ink-lo hover:border-base-600 hover:text-ink-hi',
+              )}
+            >
+              {chartCollapsed ? (
+                <ChevronDown aria-hidden className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronUp aria-hidden className="h-3.5 w-3.5" />
+              )}
+              <span>{chartCollapsed ? '展开 K 线' : '折叠 K 线'}</span>
+            </button>
           </div>
 
           {/* 桌面端严格固定 w-44 紧凑搜索框，移动端全宽易输入 */}
@@ -371,7 +427,7 @@ export function MarketPage() {
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
             />
             <TextInput
-              className="h-8 !pl-8 !pr-7 text-xs"
+              className="h-9 !pl-8 !pr-8 text-xs sm:h-8"
               placeholder="搜索 BTC / ETH…"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
@@ -382,7 +438,7 @@ export function MarketPage() {
                 type="button"
                 onClick={() => setSearch('')}
                 aria-label="清空搜索"
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+                className="absolute right-1 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded p-0.5 text-ink-faint hover:text-ink-hi sm:right-2 sm:h-auto sm:w-auto"
               >
                 <X aria-hidden className="h-3.5 w-3.5" />
               </button>
@@ -506,15 +562,15 @@ export function MarketPage() {
                           key={row.symbol}
                           tabIndex={0}
                           aria-current={isActive ? 'true' : undefined}
-                          onClick={() => setSelected(row.symbol)}
+                          onClick={() => selectSymbol(row.symbol)}
                           onKeyDown={(event) => {
                             if (event.key === 'Enter' || event.key === ' ') {
                               event.preventDefault();
-                              setSelected(row.symbol);
+                              selectSymbol(row.symbol);
                             }
                           }}
                           className={cn(
-                            'h-8 cursor-pointer border-b border-base-800/70 transition-colors hover:bg-base-850/70',
+                            'h-10 cursor-pointer border-b border-base-800/70 transition-colors hover:bg-base-850/70 xl:h-8',
                             isActive && 'bg-accent/12',
                           )}
                         >
@@ -569,11 +625,11 @@ export function MarketPage() {
                   <span className="num">
                     第 {safePage} / {totalPages} 页 · 每页 {pageSize}
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5 sm:gap-1">
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="!h-6 !px-1.5 text-xs"
+                      className="!h-auto min-h-[34px] !px-2.5 text-xs sm:!h-6 sm:min-h-0 sm:!px-1.5"
                       disabled={safePage <= 1}
                       onClick={() => setPage((p) => Math.max(1, p - 1))}
                       aria-label="上一页"
@@ -584,7 +640,7 @@ export function MarketPage() {
                     <Button
                       size="sm"
                       variant="ghost"
-                      className="!h-6 !px-1.5 text-xs"
+                      className="!h-auto min-h-[34px] !px-2.5 text-xs sm:!h-6 sm:min-h-0 sm:!px-1.5"
                       disabled={safePage >= totalPages}
                       onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                       aria-label="下一页"
@@ -602,7 +658,14 @@ export function MarketPage() {
 
         {/* 右侧 TradingView 风格图表工作区 */}
         <div className="order-first flex min-h-0 min-w-0 flex-col gap-2.5 xl:order-last">
-          <Panel className="flex min-h-[380px] flex-col sm:min-h-[440px] xl:min-h-0 xl:flex-1" bodyClassName="flex min-h-0 flex-1 flex-col p-0" padded={false}>
+          <Panel
+            className={cn(
+              'flex flex-col xl:min-h-0 xl:flex-1',
+              chartCollapsed ? 'min-h-0' : 'min-h-[380px] sm:min-h-[440px]',
+            )}
+            bodyClassName="flex min-h-0 flex-1 flex-col p-0"
+            padded={false}
+          >
             {/* 紧凑行情 Ticker 条 */}
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-base-750 bg-base-900 px-3.5 py-2">
               <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5">
@@ -664,13 +727,34 @@ export function MarketPage() {
                 )}
               </div>
 
-              <div className="shrink-0">
-                <SegmentedControl size="xs" value={interval} onChange={setKlineInterval} options={intervalOptions} />
+              <div className="flex shrink-0 items-center gap-1.5">
+                <div className={cn(chartCollapsed && 'hidden xl:block')}>
+                  <SegmentedControl size="xs" value={interval} onChange={setKlineInterval} options={intervalOptions} />
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="!h-auto min-h-[34px] !px-2 text-xs xl:hidden"
+                  onClick={() => setChartCollapsed((prev) => !prev)}
+                  aria-label={chartCollapsed ? '展开 K 线图' : '折叠 K 线图'}
+                >
+                  {chartCollapsed ? (
+                    <>
+                      <ChevronDown aria-hidden className="h-3.5 w-3.5" />
+                      展开
+                    </>
+                  ) : (
+                    <>
+                      <ChevronUp aria-hidden className="h-3.5 w-3.5" />
+                      收起
+                    </>
+                  )}
+                </Button>
               </div>
             </div>
 
             {/* 主 K 线画布 */}
-            <div className="min-h-[240px] flex-1 p-1.5 xl:min-h-0">
+            <div className={cn('min-h-[240px] flex-1 p-1.5 xl:min-h-0', chartCollapsed && 'hidden xl:block')}>
               {klinesQuery.error ? (
                 <div className="p-3">
                   <ErrorNote>读取 K 线失败：{klinesQuery.error}</ErrorNote>
@@ -692,7 +776,12 @@ export function MarketPage() {
 
             {/* 底部最新 K 线 OHLCV 精简遥测条 */}
             {last && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-base-800 bg-base-900/90 px-3.5 py-2 text-xs">
+              <div
+                className={cn(
+                  'flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-base-800 bg-base-900/90 px-3.5 py-2 text-xs',
+                  chartCollapsed && 'hidden xl:flex',
+                )}
+              >
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
                   <CandleStat label="开" value={fmtPriceUsd(last.open)} />
                   <CandleStat label="高" value={fmtPriceUsd(last.high)} tone="text-up" />
