@@ -100,6 +100,10 @@ export function mapPosition(position: GateFuturesPosition, contract: GateFutures
   const rateRaw = position.unrealised_pnl_rate;
   const unrealizedPnlPercent =
     rateRaw === undefined || rateRaw === '' ? (marginUsed > 0 ? (unrealizedPnl / marginUsed) * 100 : 0) : num(rateRaw);
+  const rawRealisedPnl = position.realised_pnl;
+  const parsedRealisedPnl =
+    rawRealisedPnl !== undefined && rawRealisedPnl !== '' ? Number(rawRealisedPnl) : NaN;
+  const realizedPnl = Number.isFinite(parsedRealisedPnl) ? parsedRealisedPnl : undefined;
   const liq = position.liq_price === undefined || position.liq_price === '' ? 0 : num(position.liq_price);
   const marginType: 'cross' | 'isolated' =
     position.pos_margin_mode === 'isolated'
@@ -122,6 +126,7 @@ export function mapPosition(position: GateFuturesPosition, contract: GateFutures
     marginUsed,
     notional,
     marginType,
+    ...(realizedPnl !== undefined ? { realizedPnl } : {}),
   };
 }
 

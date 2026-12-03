@@ -460,6 +460,14 @@ export interface PositionView {
   openedAt: string;
   /** Free-form reason captured at entry, from the model. */
   openReasoning: string;
+  /** 该持仓截至此刻的已实现盈亏（USDT；交易所直报优先，其次按分批减仓净盈亏 − 未分摊开仓费核算）。 */
+  realizedPnl?: number | null;
+  /** 单持仓已实现盈亏明细（供界面悬停公式核对口径）。 */
+  realizedPnlBreakdown?: {
+    source: 'exchange' | 'ledger';
+    partialNetPnl: number;
+    entryFee: number;
+  };
 }
 
 /**

@@ -24,7 +24,6 @@ import {
 import type { MarketSymbol } from '../../lib/api';
 import { resolveFigureContext } from '../../lib/decisionFigures';
 import { fmtInt, fmtLatency, timeAgo } from '../../lib/format';
-import { plainText } from '../../lib/plainText';
 import { actionLabel, isPendingOrderWaitDecision } from '../DecisionAudit';
 import { isManagedTrajectoryEntry, resolveManagedStageChips } from '../PowerlineTrajectory';
 import { cn } from '../ui';
@@ -341,74 +340,57 @@ export function CycleBlock({
   const [quietExpanded, setQuietExpanded] = useState(isLatest);
 
   if (!isLatest && isQuietCycle && !quietExpanded) {
-    const previewItem = primaryItems[0] ?? watchItems[0] ?? null;
-    const previewRaw = previewItem ? plainText(previewItem.decision.reasoning) : '';
-    const previewText =
-      previewItem && previewRaw && !isMeaninglessIdleReasoning(previewRaw) ? previewRaw : '';
-    const previewSym = previewItem ? previewItem.decision.symbol.replace(/USDT$/, '') : '';
-
     return (
       <article className="min-w-0" data-record-id={record.id}>
+        <CycleMeta record={record} pricing={pricing} />
         <button
           type="button"
           aria-expanded={false}
           onClick={() => setQuietExpanded(true)}
-          className="block w-full min-w-0 overflow-hidden rounded-xl border border-base-750 bg-base-850/65 px-3 py-2.5 text-left transition-colors hover:border-base-600 hover:bg-base-850"
+          className="flex min-h-[38px] w-full min-w-0 cursor-pointer flex-wrap items-center gap-1.5 rounded-xl border border-base-750 bg-base-850/65 px-3 py-2 text-left text-xs transition-colors hover:border-base-600 hover:bg-base-850"
         >
-          <div className="flex w-full flex-wrap items-center gap-1.5 text-xs">
-            <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
-            <span className="num shrink-0 font-mono text-[11px] font-semibold text-accent">
-              #{fmtInt(record.cycleNumber)}
-            </span>
-            <span className="shrink-0 text-[11px] text-ink-faint">{timeAgo(record.timestamp)}</span>
+          <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
 
-            {primaryItems.map(({ decision }, i) => {
-              const shortSym = decision.symbol.replace(/USDT$/, '');
-              const isHold = decision.action === 'hold';
-              return (
-                <span
-                  key={`qh-${decision.symbol}-${i}`}
-                  className={cn(
-                    'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-medium',
-                    isHold
-                      ? "bg-sky-500/14 text-sky-300 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800"
-                      : 'bg-accent/14 text-accent',
-                  )}
-                >
-                  {isHold ? '持有' : '挂单'} {shortSym}
-                </span>
-              );
-            })}
-
-            {watchItems.slice(0, 3).map(({ decision }, i) => (
+          {primaryItems.map(({ decision }, i) => {
+            const shortSym = decision.symbol.replace(/USDT$/, '');
+            const isHold = decision.action === 'hold';
+            return (
               <span
-                key={`qw-${decision.symbol}-${i}`}
-                className="inline-flex shrink-0 items-center rounded bg-violet-500/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-violet-300 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
+                key={`qh-${decision.symbol}-${i}`}
+                className={cn(
+                  'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-medium',
+                  isHold
+                    ? "bg-sky-500/14 text-sky-300 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800"
+                    : 'bg-accent/14 text-accent',
+                )}
               >
-                等 {decision.symbol.replace(/USDT$/, '')}
+                {isHold ? '持有' : '挂单'} {shortSym}
               </span>
-            ))}
+            );
+          })}
 
-            {watchItems.length > 3 && (
-              <span className="num text-[11px] text-ink-faint">+{watchItems.length - 3}</span>
-            )}
+          {watchItems.slice(0, 3).map(({ decision }, i) => (
+            <span
+              key={`qw-${decision.symbol}-${i}`}
+              className="inline-flex shrink-0 items-center rounded bg-violet-500/12 px-1.5 py-0.5 font-mono text-[11px] font-medium text-violet-300 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800"
+            >
+              等 {decision.symbol.replace(/USDT$/, '')}
+            </span>
+          ))}
 
-            {skipItems.length > 0 && (
-              <span className="num text-[11px] text-ink-faint">跳过 {skipItems.length}</span>
-            )}
-
-            {primaryItems.length === 0 && watchItems.length === 0 && fillerRows.length > 0 && (
-              <span className="num text-[11px] text-ink-faint">观望 {fillerRows.length}</span>
-            )}
-
-            <span className="ml-auto shrink-0 text-[11px] font-medium text-accent">展开</span>
-          </div>
-
-          {previewText && (
-            <div className="mt-1 w-full truncate pl-5 text-[11.5px] leading-snug text-ink-lo">
-              <span className="font-mono font-semibold text-ink-mid">{previewSym}:</span> {previewText}
-            </div>
+          {watchItems.length > 3 && (
+            <span className="num text-[11px] text-ink-faint">+{watchItems.length - 3}</span>
           )}
+
+          {skipItems.length > 0 && (
+            <span className="num text-[11px] text-ink-faint">跳过 {skipItems.length}</span>
+          )}
+
+          {primaryItems.length === 0 && watchItems.length === 0 && fillerRows.length > 0 && (
+            <span className="num text-[11px] text-ink-faint">观望 {fillerRows.length}</span>
+          )}
+
+          <span className="ml-auto shrink-0 text-[11px] font-medium text-accent">展开</span>
         </button>
       </article>
     );

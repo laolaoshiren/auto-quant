@@ -42,6 +42,8 @@ export interface ExchangePosition {
   marginUsed: number;
   notional: number;
   marginType: 'cross' | 'isolated';
+  /** 交易所持仓接口若直接返回截至目前的已实现盈亏（例如 Gate），在此带出。 */
+  realizedPnl?: number;
 }
 
 /** The order types that must be sent to the Algo Order API. */

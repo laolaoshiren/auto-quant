@@ -538,6 +538,44 @@ export const positions = {
       entryFee: Number(r?.entryFee) || 0,
     };
   },
+
+  /**
+   * 计算仍处于持仓状态的一笔仓位截至此刻的「已实现盈亏」与构成明细：
+   *   `realizedPnl = partialNetPnl − unbookedEntryFee`
+   * 其中 `partialNetPnl` 为本仓 `manual_partial` 分批减仓累计净盈亏，
+   * `unbookedEntryFee` 为开仓/加仓总手续费扣除已分摊至分批减仓部分后的余仓开仓费（绝不双重扣减）。
+   */
+  openRealizedPnl(
+    traderId: number,
+    row: Pick<PositionRow, 'symbol' | 'opened_at' | 'entry_order_id' | 'booked_partial_entry_fee'>,
+  ): { realizedPnl: number; partialNetPnl: number; entryFee: number } {
+    const partialRow = getDb().get<{ total: number | null }>(
+      `SELECT COALESCE(SUM(net_pnl), 0) AS total
+         FROM trades
+        WHERE trader_id = ?
+          AND symbol = ?
+          AND opened_at = ?
+          AND close_reason = 'manual_partial'`,
+      traderId,
+      row.symbol,
+      row.opened_at,
+    );
+    const partialNetPnl = Number(partialRow?.total) || 0;
+    const totalEntryFee = this.sumEntryFeesForPosition(
+      traderId,
+      row.symbol,
+      row.opened_at,
+      row.entry_order_id,
+    );
+    const booked = Math.max(0, Number(row.booked_partial_entry_fee) || 0);
+    const entryFee = Math.max(0, totalEntryFee - booked);
+    return {
+      realizedPnl: partialNetPnl - entryFee,
+      partialNetPnl,
+      entryFee,
+    };
+  },
+
   close(id: number): void {
     getDb().run("UPDATE positions SET status = 'closed' WHERE id = ?", id);
   },

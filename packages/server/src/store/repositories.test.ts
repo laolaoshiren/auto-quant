@@ -809,3 +809,82 @@ test('★ P2-3 & P1-5：applyExchangeFigures 仅在实质变更时返回 applied
   positions.addBookedPartialEntryFee(tid, 'ETHUSDT', 1.1);
   assert.ok(Math.abs(positions.partialBooked(tid, 'ETHUSDT').entryFee - 1.1) < 1e-9);
 });
+
+test('★ openRealizedPnl：纯新开仓返回负开仓费，发生 manual_partial 后不重复扣除已分摊开仓费', () => {
+  const acc = seedAccount('open-realized-acc');
+  const tid = seedTrader(acc, 'open-realized-bot');
+
+  positions.insert({
+    traderId: tid,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 100,
+    entryPrice: 0.92,
+    leverage: 10,
+    liquidationPrice: null,
+    marginUsed: 9.2,
+    stopLoss: 0.94,
+    takeProfit: 0.88,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'test open realized',
+    entryOrderId: 'xrp-e1',
+  });
+  const openPos = positions.getOpenBySymbol(tid, 'XRPUSDT')!;
+  orders.insert({
+    traderId: tid,
+    exchangeOrderId: 'xrp-e1',
+    clientOrderId: 'xrp-c1',
+    symbol: 'XRPUSDT',
+    side: 'SELL',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 100,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 100,
+    avgPrice: 0.92,
+    fee: 0.045,
+  });
+
+  // 1) 刚开仓尚未分批减仓：已实现盈亏 = 0 - 0.045 = -0.045
+  const initial = positions.openRealizedPnl(tid, openPos);
+  assert.equal(initial.partialNetPnl, 0);
+  assert.ok(Math.abs(initial.entryFee - 0.045) < 1e-9);
+  assert.ok(Math.abs(initial.realizedPnl - -0.045) < 1e-9);
+
+  // 2) 分批减仓一半（已分摊入场费 0.0225，出场费 0.02，毛赚 1.0 → netPnl = 0.9575）
+  trades.insert({
+    traderId: tid,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 50,
+    entryPrice: 0.92,
+    exitPrice: 0.9,
+    leverage: 10,
+    grossPnl: 1.0,
+    entryFee: 0.0225,
+    exitFee: 0.02,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt: openPos.opened_at,
+    closedAt: new Date().toISOString(),
+    entryOrderId: 'xrp-e1',
+    exitOrderId: 'xrp-x1',
+  });
+  positions.resize(tid, 'XRPUSDT', {
+    quantity: 50,
+    entryPrice: 0.92,
+    marginUsed: 4.6,
+    addRealizedPartialPnl: 1.0,
+    addBookedPartialQty: 50,
+    addBookedPartialEntryFee: 0.0225,
+  });
+
+  const updated = positions.getOpenBySymbol(tid, 'XRPUSDT')!;
+  const afterPartial = positions.openRealizedPnl(tid, updated);
+  assert.ok(Math.abs(afterPartial.partialNetPnl - 0.9575) < 1e-9);
+  assert.ok(Math.abs(afterPartial.entryFee - 0.0225) < 1e-9);
+  assert.ok(Math.abs(afterPartial.realizedPnl - (0.9575 - 0.0225)) < 1e-9);
+});

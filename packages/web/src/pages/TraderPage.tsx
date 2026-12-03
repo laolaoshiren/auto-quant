@@ -1313,8 +1313,8 @@ export function TraderPage() {
       <MetricCard
         title={
           ledgerSuspect
-            ? `已平仓净额（交易所校准 ${fmtUsdSigned(ledger!.exchangeNet, 2)}）+ 本机器人当前浮盈。`
-            : '总盈亏 = 已平仓净盈亏 + 当前持仓浮动盈亏。'
+            ? `已实现净盈亏（交易所校准 ${fmtUsdSigned(ledger!.exchangeNet, 2)}）+ 本机器人当前浮盈。`
+            : '总盈亏 = 已实现净盈亏 + 当前持仓浮动盈亏。'
         }
       >
         <div className="flex items-center justify-between gap-1">
@@ -1322,6 +1322,11 @@ export function TraderPage() {
             <TrendingUp aria-hidden className="h-3 w-3 shrink-0 text-up" />
             <span className="whitespace-nowrap">交易盈亏</span>
           </span>
+          {stats && (
+            <span className={cn('num shrink-0 text-[10px] font-semibold', pnlColor(cardReturnPercent))}>
+              {fmtPercent(cardReturnPercent)}
+            </span>
+          )}
         </div>
 
         <div
@@ -1336,13 +1341,24 @@ export function TraderPage() {
         <div className="num mt-2 space-y-0.5 border-t border-base-800/80 pt-1.5 text-[11px] text-ink-faint">
           {stats ? (
             <>
+              <div
+                className={cn('flex items-center justify-between gap-1', statsCost && 'cursor-help')}
+                data-aq-tip={statsCost ? pnlFormulaText(statsCost) : undefined}
+              >
+                <span
+                  className={cn(
+                    statsCost && 'underline decoration-dotted decoration-ink-faint/50 underline-offset-2',
+                  )}
+                >
+                  已实现
+                </span>
+                <span className={cn('font-medium', pnlColor(realized))}>
+                  {fmtUsdSigned(realized, 2)}
+                </span>
+              </div>
               <div className="flex items-center justify-between gap-1">
                 <span>今日</span>
                 <span className={pnlColor(todayPnl)}>{fmtUsdSigned(todayPnl, 2)}</span>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <span>收益率</span>
-                <span className={pnlColor(cardReturnPercent)}>{fmtPercent(cardReturnPercent)}</span>
               </div>
             </>
           ) : (
@@ -1770,13 +1786,6 @@ export function TraderPage() {
                   account={exchangeAccount}
                   className="shrink-0 whitespace-nowrap [&>*]:shrink-0 [&>*]:whitespace-nowrap"
                 />
-              </span>
-              <span
-                className={cn('flex shrink-0 items-center gap-1 whitespace-nowrap text-xs', statsCost && 'cursor-help')}
-                data-aq-tip={statsCost ? pnlFormulaText(statsCost) : undefined}
-              >
-                <span className="text-ink-faint">净盈亏</span>
-                <span className={cn('num font-semibold', pnlColor(realized))}>{fmtUsdSigned(realized, 2)}</span>
               </span>
               {trader.consecutiveFailures > 0 && (
                 <Badge

@@ -219,6 +219,33 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     }
   };
 
+  const resolveOpenRealized = (
+    traderId: number,
+    row: ReturnType<typeof positionStore.open>[number] | undefined,
+    exchangeRealizedPnl?: number,
+  ): Pick<PositionView, 'realizedPnl' | 'realizedPnlBreakdown'> => {
+    if (typeof exchangeRealizedPnl === 'number' && Number.isFinite(exchangeRealizedPnl)) {
+      return {
+        realizedPnl: exchangeRealizedPnl,
+        realizedPnlBreakdown: { source: 'exchange', partialNetPnl: 0, entryFee: 0 },
+      };
+    }
+    if (!row) return {};
+    try {
+      const summary = positionStore.openRealizedPnl(traderId, row);
+      return {
+        realizedPnl: summary.realizedPnl,
+        realizedPnlBreakdown: {
+          source: 'ledger',
+          partialNetPnl: summary.partialNetPnl,
+          entryFee: summary.entryFee,
+        },
+      };
+    } catch {
+      return {};
+    }
+  };
+
   const localPositionsFor = (
     traderId: number,
     markPriceOf?: ReadonlyMap<string, number>,
@@ -227,6 +254,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     return positionStore.open(traderId).map((row) => {
       const mark = markPriceOf?.get(row.symbol);
       const hasMark = typeof mark === 'number' && Number.isFinite(mark) && mark > 0;
+      const openRealized = resolveOpenRealized(traderId, row);
       /*
        * ⚠️ **不给标记价时，这里必须与改动前的 `/positions` 回退分支逐字段一致**
        * （`markPrice = entry_price`、浮盈 0、`marginUsed = row.margin_used`、
@@ -261,6 +289,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           takeProfit: row.take_profit,
           openedAt: row.opened_at,
           openReasoning: row.open_reasoning,
+          ...openRealized,
         };
       }
       const markPrice = mark as number;
@@ -302,6 +331,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         protectionPending: protectionPendingOf(traderId, row),
         openedAt: row.opened_at,
         openReasoning: row.open_reasoning,
+        ...openRealized,
       };
     });
   };
@@ -473,6 +503,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         takeProfit: record?.take_profit ?? null,
         openedAt: record?.opened_at ?? new Date().toISOString(),
         openReasoning: record?.open_reasoning ?? '',
+        ...resolveOpenRealized(traderId, record, live.realizedPnl),
       };
     });
   };
