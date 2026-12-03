@@ -9,6 +9,14 @@ import { clampPageLimit, cursorOf, normalizeMarginMode } from './ordersRepo.js';
 const log = createLogger('store');
 const now = (): string => new Date().toISOString();
 
+const MAX_KEEP_LOCAL_QTY_WARNED = 500;
+const keepLocalQtyWarned = new Set<string>();
+
+/** 单测专用：清空 `applyExchangeFigures` 边界存疑数量告警的进程内去重集合。 */
+export function resetKeepLocalQuantityWarnDedupForTest(): void {
+  keepLocalQtyWarned.clear();
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Trades                                                                     */
 /* -------------------------------------------------------------------------- */
@@ -1564,11 +1572,20 @@ export const trades = {
       local !== undefined && !shouldTrustReconciledQuantity(local.quantity, input.quantity);
     const quantity = keepLocalQuantity ? local.quantity : input.quantity;
     if (keepLocalQuantity) {
-      log.warn(
+      const warnKey = `${input.id}:${Number(input.quantity).toFixed(6)}:${Number(local.quantity).toFixed(6)}`;
+      const msg =
         `对账算出的成交量（${input.quantity}）与本地记录（${local.quantity}）差得太远 —— ` +
-          '已保留本地数量**与本地金额**（重建那个腿的边界是错的，它的金额可能是多个回合的合计）。' +
-          '这通常意味着成交历史的窗口起点落在持仓中间，重建把开/平判反了，整条序列因此错位。',
-      );
+        '已保留本地数量**与本地金额**（重建那个腿的边界是错的，它的金额可能是多个回合的合计）。' +
+        '这通常意味着成交历史的窗口起点落在持仓中间，重建把开/平判反了，整条序列因此错位。';
+      if (keepLocalQtyWarned.has(warnKey)) {
+        log.debug(msg);
+      } else {
+        if (keepLocalQtyWarned.size >= MAX_KEEP_LOCAL_QTY_WARNED) {
+          keepLocalQtyWarned.clear();
+        }
+        keepLocalQtyWarned.add(warnKey);
+        log.warn(msg);
+      }
     }
 
     /*

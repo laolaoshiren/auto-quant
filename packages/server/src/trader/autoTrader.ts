@@ -1408,6 +1408,7 @@ export class AutoTrader {
   private lastCycleFinishedAtMs = 0;
   private lastManagedLlmAtMs = 0;
   private lastAnomalyWakeAtMs = 0;
+  private lastEntryAnomalyWakeAtMs = 0;
   private anomalyCooldownBySymbol = new Map<string, number>();
   /** 异动雷达触发唤醒时缓存的标的，下一轮雷达扫描强制展开（防吞标的 BUG），用后立即清空。 */
   private pendingAnomalyForcedSymbols = new Set<string>();
@@ -1552,6 +1553,8 @@ export class AutoTrader {
    * 所以：**同一个键只 WARN 一次**，之后降为 debug。
    */
   private reversedTripNotices = new Set<string>();
+  /** 已经告警过的"重建腿边界存疑"（键 = `trade#<id>:<entry>→<exit>`），同一历史单后续对账降为 debug。 */
+  private boundaryKeptNotices = new Set<string>();
 
   /**
    * 交易所允许的最大杠杆（symbol → 值）。**本进程缓存**，由周期开头预取。
@@ -2343,6 +2346,8 @@ export class AutoTrader {
         reentryCooldownUntilBySymbol,
         activeNotes,
         calibration,
+        lastEntryWakeAtMs: this.lastEntryAnomalyWakeAtMs,
+        nextCycleAtMs: this.nextCycleAt,
         nowMs: scanNowMs,
       });
       if (!trigger) return;
@@ -2361,6 +2366,9 @@ export class AutoTrader {
       if (until <= now) this.anomalyCooldownBySymbol.delete(sym);
     }
     this.lastAnomalyWakeAtMs = now;
+    if (trigger.kind === 'note_price_trigger' || trigger.kind === 'breakout_ignition') {
+      this.lastEntryAnomalyWakeAtMs = now;
+    }
     const triggerSym = normalizeSymbol(trigger.symbol);
     this.anomalyCooldownBySymbol.set(triggerSym, now + ANOMALY_SYMBOL_COOLDOWN_MS);
     this.pendingAnomalyForcedSymbols.add(triggerSym);
@@ -7887,6 +7895,7 @@ export class AutoTrader {
         isDryRun: this.isDryRun,
         registry: this.deps.registry,
         reversedTripNotices: this.reversedTripNotices,
+        boundaryKeptNotices: this.boundaryKeptNotices,
         isRunning: () => this.running,
         isCycleInFlight: () => this.cycleInFlight,
         getReconcilePasses: () => this.reconcilePasses,

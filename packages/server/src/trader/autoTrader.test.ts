@@ -46,6 +46,7 @@ import {
   selectPromptLessons,
   type DecisionModel,
 } from './autoTrader.js';
+import { isLegacyPrematureExitLesson } from './promptBuilders.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Harness                                                                    */
@@ -8648,4 +8649,59 @@ test('★★★ 按需取数多轮对话保留前序工具结果且透传 AbortS
       );
     }
   }
+});
+
+test('★ selectPromptLessons 过滤历史早保本/短打毒教训并保留合法复盘教训', () => {
+  const mixed = [
+    {
+      symbol: 'USELESSUSDT',
+      closeReason: 'stop_loss',
+      netPnl: -1.22,
+      lesson: '15m 放量脉冲上沿追多未等回踩，最大浮盈 ≈0.25R（远未触及+1.5R保本线）即回落打损。',
+    },
+    {
+      symbol: 'SOLUSDT',
+      closeReason: 'model_decision',
+      netPnl: -0.67,
+      lesson: '在卖墙下方追多后回落 —— 这种入场即遇阻的突破单必须在浮盈出现时移保本或部分减仓，而不是等回吐离场。',
+    },
+    {
+      symbol: 'WLFIUSDT',
+      closeReason: 'model_decision',
+      netPnl: -0.62,
+      lesson: '同一形态下次应把止盈放在第一道阻力之前，并在浮盈 ≥1×ATR 后把止损移到保本。',
+    },
+    {
+      symbol: 'ACEUSDT',
+      closeReason: 'stop_loss',
+      netPnl: -0.81,
+      lesson: '这类短周期挤压动量单应当短打快出（0.5R 左右就推保本或移动止损），而不是挂远目标。',
+    },
+    {
+      symbol: 'ETHUSDT',
+      closeReason: 'model_decision',
+      netPnl: -0.77,
+      lesson: '持仓 705 分钟里浮盈最高只有 0.72R，随后全程未在 ≥0.5R 时部分止盈或把止损上移。',
+    },
+    {
+      symbol: 'ARBUSDT',
+      closeReason: 'take_profit',
+      netPnl: 3.0,
+      lesson: '等回踩确认后再入场、止损留足 2×ATR15m 缓冲并用远端 Maker TP 拿住完整波段。',
+    },
+  ];
+
+  assert.equal(isLegacyPrematureExitLesson(mixed[0]!.lesson), false, '提及“远未触及+1.5R保本线”的合法教训不得误杀');
+  assert.equal(isLegacyPrematureExitLesson(mixed[1]!.lesson), true);
+  assert.equal(isLegacyPrematureExitLesson(mixed[2]!.lesson), true);
+  assert.equal(isLegacyPrematureExitLesson(mixed[3]!.lesson), true);
+  assert.equal(isLegacyPrematureExitLesson(mixed[4]!.lesson), true);
+  assert.equal(isLegacyPrematureExitLesson(mixed[5]!.lesson), false);
+
+  const picked = selectPromptLessons(mixed, 8);
+  assert.deepEqual(
+    picked.map((x) => x.symbol),
+    ['USELESSUSDT', 'ARBUSDT'],
+    '注入提示词前必须滤掉所有旧毒教训并完整保留合法教训',
+  );
 });

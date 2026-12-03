@@ -25,6 +25,21 @@ import {
 /** 提示词里给模型看多少条自己复盘出来的教训（按时间倒序取最新 N 条）。 */
 export const PROMPT_LESSON_LIMIT = 8;
 
+const LEGACY_PREMATURE_EXIT_PATTERNS: readonly RegExp[] = [
+  /(?:必须|应|应当|建议|并在|须)在?\s*浮盈(?:出现|达|≥)?(?:时|后)?[^。；;\n]{0,20}(?:移保本|推保本|上移[^。；;\n]{0,6}保本|移至保本|移到保本|部分减仓|部分止盈)/,
+  /(?:未在|没有在|全程未在)\s*≥?\s*0\.[2-9]\d?\s*R[^。；;\n]{0,18}(?:部分止盈|部分减仓|移保本|上移|止损)/,
+  /(?:0\.[2-9]\d?\s*R|1×?ATR)[^。；;\n]{0,14}(?:就推保本|推保本|移保本|移到保本|移至保本|把止损移到保本)/,
+  /短打快出[^。；;\n]{0,20}(?:保本|移动止损)/,
+  /把止盈放在第一道阻力之前/,
+];
+
+/** 判定复盘教训是否属于与 ADR-0006 宽呼吸/右尾凸性冲突的早期早保本/短打遗留教训。 */
+export function isLegacyPrematureExitLesson(lesson: string): boolean {
+  const normalized = lesson.replace(/\s+/g, ' ').trim();
+  if (!normalized) return false;
+  return LEGACY_PREMATURE_EXIT_PATTERNS.some((re) => re.test(normalized));
+}
+
 /** 提示词里"你自己复盘出来的教训"的一条。 */
 export interface PromptLessonLike {
   symbol: string;
@@ -33,22 +48,28 @@ export interface PromptLessonLike {
   lesson: string;
 }
 
-/** 从 `agent_memory` 的按时间倒序快照里挑要进提示词的最新教训。 */
+/** 从 `agent_memory` 的按时间倒序快照里挑要进提示词的最新教训（自动过滤历史早保本/短打毒教训）。 */
 export function selectPromptLessons(
   recent: readonly PromptLessonLike[],
   limit: number = PROMPT_LESSON_LIMIT,
 ): PromptLessonLike[] {
-  return recent.slice(0, Math.max(0, limit)).map((m) => ({
-    symbol: m.symbol,
-    closeReason: m.closeReason,
-    netPnl: m.netPnl,
-    lesson: m.lesson,
-  }));
+  return recent
+    .filter((m) => !isLegacyPrematureExitLesson(m.lesson))
+    .slice(0, Math.max(0, limit))
+    .map((m) => ({
+      symbol: m.symbol,
+      closeReason: m.closeReason,
+      netPnl: m.netPnl,
+      lesson: m.lesson,
+    }));
 }
 
-/** 取最近 N 条按时间倒序的复盘教训。 */
+/** 取最近 N 条按时间倒序的复盘教训（过采样后再过滤，尽量补足上限条数）。 */
 export function buildPromptLessons(traderId: number): PromptLesson[] {
-  return selectPromptLessons(agentMemory.recent(traderId, PROMPT_LESSON_LIMIT));
+  return selectPromptLessons(
+    agentMemory.recent(traderId, PROMPT_LESSON_LIMIT * 3),
+    PROMPT_LESSON_LIMIT,
+  );
 }
 
 /** 取最近被风控拒绝的提议（不含系统执行异常 `failed`），最多 3 条。 */

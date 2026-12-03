@@ -13,6 +13,7 @@ import type { BinanceBroker, ExchangePosition, PlacedOrder } from '../binance/br
 import type { BinanceAlgoOrderResponse, BinanceOrderResponse, BinanceUserTrade } from '../binance/types.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
 import { closeDb, getDb, initDb } from '../db/index.js';
+import { setLogSink } from '../logger.js';
 import type { MarketDataService } from '../market/service.js';
 import { computeDynamicRiskThrottle, summarizeEffectiveTradeStreak } from '../risk/drawdownThrottle.js';
 import {
@@ -21,6 +22,7 @@ import {
   exchanges,
   orders as orderStore,
   positions as positionStore,
+  resetKeepLocalQuantityWarnDedupForTest,
   settings,
   strategies as strategyStore,
   traders,
@@ -1716,4 +1718,200 @@ test('★★★ 2026-12-03 回归：Switch B 市价入场反向逼近止损门�
     cleanBroker.placed.some((p) => p.symbol === 'PIEVERSEUSDT' && p.type === 'MARKET' && p.side === 'SELL'),
     '温和有利回踩（未触发塌缩与漂移上限）必须正常放行市价开空',
   );
+});
+
+test('★ 2026-12-03 回归：历史边界存疑同一笔不再每轮重复 WARN 刷屏，新撞边界仍立即告警', async () => {
+  resetKeepLocalQuantityWarnDedupForTest();
+  const row = traders.get(traderId)!;
+  const nowMs = Date.now();
+  const tOpen = nowMs + 10_000;
+  const tClose = nowMs + 20_000;
+
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: '9001',
+    clientOrderId: 'c-9001',
+    symbol: 'SSVUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 16.6,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 16.6,
+    avgPrice: 2.71,
+    fee: 0.01,
+  });
+
+  tradeStore.insert({
+    traderId,
+    symbol: 'SSVUSDT',
+    side: 'long',
+    quantity: 16.6,
+    entryPrice: 2.71,
+    exitPrice: 2.72,
+    leverage: 10,
+    grossPnl: 0.166,
+    entryFee: 0.01,
+    exitFee: 0.01,
+    fundingFee: 0,
+    closeReason: 'stop_loss',
+    openedAt: new Date(tOpen).toISOString(),
+    closedAt: new Date(tClose).toISOString(),
+    source: 'bot',
+    entryOrderId: '9001',
+    exitOrderId: '9002',
+  });
+
+  const userTrades: BinanceUserTrade[] = [
+    {
+      id: 90001,
+      orderId: 9001,
+      symbol: 'SSVUSDT',
+      side: 'BUY',
+      price: '2.71',
+      qty: '2.96',
+      commission: '0.005',
+      commissionAsset: 'USDT',
+      realizedPnl: '0',
+      time: tOpen,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 90002,
+      orderId: 9002,
+      symbol: 'SSVUSDT',
+      side: 'SELL',
+      price: '2.72',
+      qty: '2.96',
+      commission: '0.005',
+      commissionAsset: 'USDT',
+      realizedPnl: '0.0296',
+      time: tClose,
+    } as unknown as BinanceUserTrade,
+  ];
+
+  const broker = new ExecBrokerMock();
+  const warns: string[] = [];
+  const reversedTripNotices = new Set<string>();
+  const boundaryKeptNotices = new Set<string>();
+  const runPass = () =>
+    reconcileTradeHistoryForTrader({
+      trader: row,
+      isDryRun: false,
+      registry: registryStub,
+      reversedTripNotices,
+      boundaryKeptNotices,
+      isRunning: () => true,
+      isCycleInFlight: () => false,
+      getReconcilePasses: () => 0,
+      incrementReconcilePasses: () => undefined,
+      emit: () => undefined,
+      emitOnChange: () => undefined,
+      clearStateNotice: () => undefined,
+      reportForeignFees: () => undefined,
+      leverageFor: () => 10,
+      getAccountState: () => broker.getAccountState(),
+      getPositions: (s) => broker.getPositions(s),
+      getUserTrades: async (sym) => userTrades.filter((t) => t.symbol === sym),
+      getIncome: async () => [],
+      settleStaleOrders: async () => 0,
+      bookVanishedPosition: async () => undefined,
+      recordEquity: () => undefined,
+    });
+
+  setLogSink((level, _scope, msg) => {
+    if (level === 'warn') warns.push(msg);
+  });
+  try {
+    const r1 = await runPass();
+    assert.equal(r1.correctedKept, 1);
+    assert.equal(r1.corrected, 0);
+    assert.ok(warns.some((w) => w.includes('对账算出的成交量')), '首次命中边界存疑必须 WARN');
+    assert.ok(warns.some((w) => w.includes('本轮对账尝试修正')), '首次全保留必须 WARN');
+
+    warns.length = 0;
+    const r2 = await runPass();
+    assert.equal(r2.correctedKept, 1);
+    assert.equal(r2.corrected, 0);
+    assert.equal(warns.length, 0, '同一历史边界存疑单后续轮次不得重复 WARN 刷屏');
+
+    // 新增另一笔不同的边界存疑回合时，仍必须立刻 WARN
+    orderStore.insert({
+      traderId,
+      exchangeOrderId: '9101',
+      clientOrderId: 'c-9101',
+      symbol: 'STRKUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      purpose: 'entry',
+      quantity: 500,
+      price: null,
+      stopPrice: null,
+      status: 'FILLED',
+      filledQty: 500,
+      avgPrice: 0.1,
+      fee: 0.01,
+    });
+    tradeStore.insert({
+      traderId,
+      symbol: 'STRKUSDT',
+      side: 'long',
+      quantity: 500,
+      entryPrice: 0.1,
+      exitPrice: 0.11,
+      leverage: 10,
+      grossPnl: 5,
+      entryFee: 0.01,
+      exitFee: 0.01,
+      fundingFee: 0,
+      closeReason: 'stop_loss',
+      openedAt: new Date(tOpen + 60_000).toISOString(),
+      closedAt: new Date(tClose + 60_000).toISOString(),
+      source: 'bot',
+      entryOrderId: '9101',
+      exitOrderId: '9102',
+    });
+    userTrades.push(
+      {
+        id: 91001,
+        orderId: 9101,
+        symbol: 'STRKUSDT',
+        side: 'BUY',
+        price: '0.1',
+        qty: '100',
+        commission: '0.005',
+        commissionAsset: 'USDT',
+        realizedPnl: '0',
+        time: tOpen + 60_000,
+      } as unknown as BinanceUserTrade,
+      {
+        id: 91002,
+        orderId: 9102,
+        symbol: 'STRKUSDT',
+        side: 'SELL',
+        price: '0.11',
+        qty: '100',
+        commission: '0.005',
+        commissionAsset: 'USDT',
+        realizedPnl: '1',
+        time: tClose + 60_000,
+      } as unknown as BinanceUserTrade,
+    );
+
+    warns.length = 0;
+    const r3 = await runPass();
+    assert.equal(r3.correctedKept, 2);
+    assert.ok(
+      warns.some((w) => w.includes('（100）') && w.includes('（500）')),
+      '新撞边界存疑回合仍须 WARN',
+    );
+    assert.ok(warns.some((w) => w.includes('本轮对账尝试修正')), '有新边界存疑时汇总告警仍须触发');
+    assert.ok(
+      !warns.some((w) => w.includes('（2.96）') || w.includes('（16.6）')),
+      '已静默的旧边界单不得再产生 WARN',
+    );
+  } finally {
+    setLogSink(null);
+  }
 });

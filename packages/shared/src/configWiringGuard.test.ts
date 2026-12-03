@@ -185,14 +185,17 @@ function stripComments(text: string): string {
 
 function usageFiles(fields: readonly string[]): Map<string, string[]> {
   const schemaFile = join(PACKAGES, 'shared', 'src', 'strategy.ts');
+  const webFieldLabelsFile = join(PACKAGES, 'web', 'src', 'lib', 'strategy.ts');
   const files = [join(PACKAGES, 'server', 'src'), join(PACKAGES, 'shared', 'src'), join(PACKAGES, 'web', 'src')]
     .flatMap((dir) => walk(dir))
     /*
-     * ⚠️ **排除测试文件**（2026-11-09 修）：上面那段注释一直写着"非测试源码"，
-     * 而实现把 `*.test.ts` 也扫进去了 —— 于是"测试里引用了字段名"会被误当成
-     * "生产代码有读取点"。测试只证明字段名拼得对，不证明功能被接线。
+     * ⚠️ **排除测试文件与纯校验标签字典**（2026-11-09 / 2026-12-03 修）：
+     * - `*.test.ts(x)` 只证明字段名拼得对，不证明生产代码有读取点；
+     * - `packages/web/src/lib/strategy.ts` 仅含 `FIELD_LABELS` 中文校验报错映射与
+     *   Zod 错误格式化工具，不含任何运行时配置消费，扫进去会把所有 schema 字段都误判为
+     *   "已接线"并触发 `KNOWN_UNWIRED` 反向守卫误报。
      */
-    .filter((f) => f !== schemaFile && !/\.test\.(ts|tsx)$/.test(f));
+    .filter((f) => f !== schemaFile && f !== webFieldLabelsFile && !/\.test\.(ts|tsx)$/.test(f));
 
   const out = new Map<string, string[]>(fields.map((f) => [f, []]));
   for (const file of files) {

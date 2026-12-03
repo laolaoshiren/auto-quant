@@ -62,6 +62,7 @@ export interface TradeHistoryReconcileContext {
   isDryRun: boolean;
   registry: SymbolRegistry;
   reversedTripNotices: Set<string>;
+  boundaryKeptNotices?: Set<string>;
   isRunning: () => boolean;
   isCycleInFlight: () => boolean;
   getReconcilePasses: () => number;
@@ -302,6 +303,23 @@ export async function reconcileTradeHistoryForTrader(
    */
   let correctedAttempted = 0;
   let keptForBoundary = 0;
+  let newBoundaryKept = 0;
+  const markBoundaryKept = (
+    tradeId: number,
+    entryOrderId: string | null,
+    exitOrderId: string | null,
+  ): void => {
+    keptForBoundary += 1;
+    if (!ctx.boundaryKeptNotices) {
+      newBoundaryKept += 1;
+      return;
+    }
+    const key = `trade#${tradeId}:${entryOrderId ?? ''}->${exitOrderId ?? ''}`;
+    if (!ctx.boundaryKeptNotices.has(key)) {
+      ctx.boundaryKeptNotices.add(key);
+      newBoundaryKept += 1;
+    }
+  };
   let fundingTotal = 0;
   /*
    * 诊断计数器 —— 定位"外部净额"与交易所流水那 0.2 差额到底丢在哪一步。
@@ -678,7 +696,7 @@ export async function reconcileTradeHistoryForTrader(
               correctedTradeIds.add(finalRow.id);
             } else if (figureWrite.keptLocalQuantity > 0) {
               correctedAttempted += 1;
-              keptForBoundary += 1;
+              markBoundaryKept(finalRow.id, trip.entryOrderId || null, trip.exitOrderId || null);
             }
           }
           byKey.set(key, finalRow.id);
@@ -760,11 +778,16 @@ export async function reconcileTradeHistoryForTrader(
           ? { entryFee: trip.entryFee, exitFee: trip.exitFee }
           : commissionsInWindow(incomeEvents, symbol, trip.openedAt, trip.closedAt);
         if (!trustQuantity) {
-          log.warn(
+          const trustKey = `trade#${existingId}:${trip.entryOrderId || ''}->${trip.exitOrderId || ''}`;
+          const msg =
             `[${ctx.trader.name}] ${symbol} 的重建成交量（${trip.quantity}）与本地（${localQuantity}）差得太远 —— ` +
-              `本回合的手续费改用交易所流水（${(fees.entryFee + fees.exitFee).toFixed(6)}，` +
-              `重建算的是 ${(trip.entryFee + trip.exitFee).toFixed(6)}）。`,
-          );
+            `本回合的手续费改用交易所流水（${(fees.entryFee + fees.exitFee).toFixed(6)}，` +
+            `重建算的是 ${(trip.entryFee + trip.exitFee).toFixed(6)}）。`;
+          if (ctx.boundaryKeptNotices?.has(trustKey)) {
+            log.debug(msg);
+          } else {
+            log.warn(msg);
+          }
         }
 
         /*
@@ -799,7 +822,7 @@ export async function reconcileTradeHistoryForTrader(
           correctedTradeIds.add(existingId);
         } else if (figureWrite.keptLocalQuantity > 0) {
           correctedAttempted += 1;
-          keptForBoundary += 1;
+          markBoundaryKept(existingId, trip.entryOrderId || null, trip.exitOrderId || null);
         }
         /*
          * The row now owns this entry order, so it moves out of the
@@ -972,7 +995,7 @@ export async function reconcileTradeHistoryForTrader(
           correctedTradeIds.add(booked.id);
         } else if (figureWrite.keptLocalQuantity > 0) {
           correctedAttempted += 1;
-          keptForBoundary += 1;
+          markBoundaryKept(booked.id, trip.entryOrderId || null, trip.exitOrderId || null);
         }
         log.debug(
           `[${ctx.trader.name}] 对账发现 ${symbol} 的这一回合已在账上（第 #${booked.id} 笔）：` +
@@ -1164,12 +1187,16 @@ export async function reconcileTradeHistoryForTrader(
      * 全军覆没才升级成 warn：这一轮**号称在修正、实际一笔都没改**。
      * 只报 info 会让它混在正常的"修正 N 笔"里看不出异常（那正是这次要修的病灶）。
      */
-    log.warn(
+    const summaryMsg =
       `[${ctx.trader.name}] 本轮对账尝试修正 ${correctedAttempted} 笔，` +
-        `但**一笔都没真的生效** —— 全部因"重建腿边界存疑"保留本地口径。` +
-        '这通常意味着成交历史的窗口起点落在持仓中间（重建把开/平判反、整条序列错位），' +
-        '或是这些行本来就是对的而重建是错的。请对照交易所成交明细核查，不要当它已经修好了。',
-    );
+      `但**一笔都没真的生效** —— 全部因"重建腿边界存疑"保留本地口径。` +
+      '这通常意味着成交历史的窗口起点落在持仓中间（重建把开/平判反、整条序列错位），' +
+      '或是这些行本来就是对的而重建是错的。请对照交易所成交明细核查，不要当它已经修好了。';
+    if (ctx.boundaryKeptNotices && newBoundaryKept === 0) {
+      log.debug(summaryMsg);
+    } else {
+      log.warn(summaryMsg);
+    }
   }
 
   /*

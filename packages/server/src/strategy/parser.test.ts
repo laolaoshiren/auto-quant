@@ -314,6 +314,22 @@ test('rejects a symbol outside the candidate universe', () => {
   assert.match(parsed.rejected[0]!.reason, /不在本周期的候选池中/);
 });
 
+test('★ 无待成交限价挂单时发出 cancel_pending 返回精准提示，不再误报「不在本周期的候选池中」', () => {
+  const raw = '<decision>[{"symbol":"FILUSDT","action":"cancel_pending","reasoning":"清理旧条件"}]</decision>';
+  const parsed = parseDecisionResponse(
+    raw,
+    context({
+      candidateSymbols: new Set(['BTCUSDT', 'ETHUSDT']),
+      pendingSymbols: new Set(['ETHUSDT']),
+    }),
+  );
+  assert.equal(parsed.decisions.length, 0);
+  assert.equal(parsed.rejected.length, 1);
+  assert.match(parsed.rejected[0]!.reason, /当前没有待成交限价挂单/);
+  assert.match(parsed.rejected[0]!.reason, /update_notes/);
+  assert.doesNotMatch(parsed.rejected[0]!.reason, /不在本周期的候选池中/);
+});
+
 test('allows hold/wait on an unlisted symbol that is currently held or has a pending limit order', () => {
   const raw =
     '<decision>[{"symbol":"DOGEUSDT","action":"hold","reasoning":"继续等限价单成交"},{"symbol":"SOLUSDT","action":"wait","reasoning":"继续持仓观察"}]</decision>';

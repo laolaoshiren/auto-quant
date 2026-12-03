@@ -1318,3 +1318,144 @@ test('★ P1-4 回归：tactics stepSize 不可拆分校验 + engine schema 清�
   const afterFill = managedThesisStore.getActive(trader.id, 'BTCUSDT')!;
   assert.equal(afterFill.reduceTarget, '已减仓30%，剩余持有看 126000');
 });
+
+test('★ 持仓战术面板隐藏 AI500 评分回落且防恐吓指引明确禁据此平推/割肉；finalize 并行兜底先落 plan/notes 再终结', async () => {
+  const trader = createPaperTrader('m3-tactics-parallel');
+  const pos: PositionView = {
+    id: 101,
+    traderId: trader.id,
+    symbol: 'VVVUSDT',
+    side: 'short',
+    quantity: 10,
+    entryPrice: 23.3,
+    markPrice: 23.4,
+    leverage: 10,
+    liquidationPrice: null,
+    unrealizedPnl: -0.1,
+    unrealizedPnlPercent: -4.2,
+    peakPnlPercent: 0,
+    marginUsed: 23.3,
+    notional: 233,
+    stopLoss: 23.88,
+    takeProfit: 21.8,
+    openedAt: '2026-12-03T00:00:00.000Z',
+    openReasoning: 'vvv short',
+  };
+  const thesis = {
+    id: 1,
+    traderId: trader.id,
+    symbol: 'VVVUSDT',
+    side: 'short' as const,
+    entryPrice: 23.3,
+    initialStopLoss: 23.88,
+    entryBasis: '空头共振',
+    addTrigger: '',
+    reduceTarget: '',
+    invalidation: '15m 实体收上 23.88',
+    timeStopAt: null,
+    minProgressR: 0.3,
+    maxAdverseExcursionPct: 3.5,
+    peakR: 0.2,
+    worstAdversePct: 0.5,
+    entryRadarScore: 75,
+    entryOiUsd: 10_000_000,
+    entryTakerBuyRatio: 0.42,
+    status: 'active' as const,
+    createdAt: '2026-12-03T00:00:00.000Z',
+    updatedAt: '2026-12-03T00:00:00.000Z',
+  };
+  const lowScoreRadar = {
+    symbol: 'VVVUSDT',
+    score: 45,
+    bias: 'short' as const,
+    tier: 'skip' as const,
+    dimensions: { trend: 10, breakout: 8, oiFlow: 8, takerFlow: 7, funding: 6, alphaPosition: 6 },
+    tags: [],
+    metrics: {
+      price: 23.4,
+      change1hPct: -0.2,
+      change4hPct: -1.1,
+      change24hPct: -3.0,
+      rsAlpha1hPct: -0.1,
+      rsAlpha4hPct: -0.5,
+      quoteVolume24h: 30_000_000,
+      openInterestUsd: 10_000_000,
+      oiChange1hPct: 0.2,
+      oiChange4hPct: 0.5,
+      volRatio15m: 0.8,
+      bodyRatio15m: 0.4,
+      atr15mPct: 1.5,
+      distEma20Atr: 0.4,
+      takerBuyRatio1h: 0.43,
+      takerBuyRatio4h: 0.44,
+      cvdTrend: 'flat' as const,
+      fundingRatePct: 0.01,
+    },
+  };
+
+  const tDefense = computePositionTactics({
+    position: pos,
+    thesis,
+    radar: lowScoreRadar,
+    atr15m: 0.35,
+  });
+  assert.equal(tDefense.decay.isFading, false);
+  const tacticsLines = formatPositionTacticsLines(tDefense, thesis).join('\n');
+  assert.doesNotMatch(tacticsLines, /AI500 -30/, '持仓战术面板不得把 AI500 防追高回落标示进“入场至今变化”诱发误砍');
+  assert.match(tacticsLines, /严禁因 AI500 评分回落/);
+
+  // 单轮同时收到顺序颠倒的 [finalize, plan, update_notes] 时，engine 必须重排为先落 plan/update_notes 再执行 finalize
+  let chatCalls = 0;
+  const loopRes = await runManagedAgenticLoop({
+    traderId: trader.id,
+    maxRounds: 3,
+    baseMessages: [{ role: 'user', content: 'parallel test' }],
+    openPositions: [{ ...pos, traderId: trader.id }],
+    candidateSymbols: ['BTCUSDT'],
+    model: {
+      async chat() {
+        chatCalls += 1;
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'fin_first',
+              name: 'finalize',
+              arguments: JSON.stringify({
+                summary: '单轮并行决策完成',
+                decisions: [{ symbol: 'VVVUSDT', action: 'hold', confidence: 75, reasoning: '未破失效位继续持有' }],
+              }),
+            },
+            {
+              id: 'plan_second',
+              name: 'plan',
+              arguments: JSON.stringify({ market_regime: 'BTC 4h bear_trend' }),
+            },
+            {
+              id: 'note_third',
+              name: 'update_notes',
+              arguments: JSON.stringify({
+                op: 'upsert',
+                symbol: 'BTCUSDT',
+                bias: 'short',
+                confidence: 66,
+                note: '等待反抽阻力区',
+                trigger_condition: '15m 反抽 55500-56000 滞涨 → 空',
+              }),
+            },
+          ],
+          latencyMs: 12,
+          usage: { promptTokens: 300, completionTokens: 60 },
+        };
+      },
+    },
+  });
+
+  assert.equal(chatCalls, 1, '单轮并行提交应在 1 次模型往返内结束');
+  assert.equal(loopRes.usedFinalizeTool, true);
+  assert.deepEqual(loopRes.stageTrace, ['plan', 'note:BTCUSDT', 'finalize(2)']);
+  assert.ok(
+    managedNotesStore.listActive(trader.id).some((n) => n.symbol === 'BTCUSDT'),
+    '同轮并行时 update_notes 必须在 finalize 结束前先落库',
+  );
+});

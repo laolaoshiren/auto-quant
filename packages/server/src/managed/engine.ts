@@ -157,7 +157,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'plan',
     description:
-      '【第 1 步】声明本轮交易计划：大盘状态、当前持仓的逐一检查结论，以及本轮重点评估的 AI500 高分候选。常规轮次应先调用 plan（可与 update_notes / update_thesis 同轮并行）。',
+      '【第 1 步】声明本轮交易计划：大盘状态、当前持仓的逐一检查结论，以及本轮重点评估的 AI500 高分候选。常规轮次需调用 plan；当无需查 `get_klines` 时可与 update_notes / update_thesis / finalize 在同一轮并行调用单轮拍板。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -269,7 +269,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'finalize',
     description:
-      '【第 3 步·必选终结】提交本轮最终交易决策。严禁空决策：必须对每个已成交的真实持仓给出 hold 或战术动作（close/reduce/add/adjust_protection）；对未成交的待成交限价挂单，继续保留等待成交必须用 wait（切勿用 hold），需撤单时用 cancel_pending；对每个重点候选给出 wait/skip 或开仓动作（open_long/open_short）。执行 add_to_position 顺势滚仓时，请同步传入 position_size_usd、合并保本 stop_loss 以及顺延拓展后的新 take_profit。调用此工具后本轮决策立即结束。',
+      '【第 3 步·必选终结】提交本轮最终交易决策。当无需额外调用 get_klines 时，强烈建议在同一轮回复中与 plan / update_notes / update_thesis 一并并行调用本工具单轮拍板（系统会自动确保在 plan 与笔记落库后再执行 finalize）。严禁空决策：必须对每个已成交的真实持仓给出 hold 或战术动作（close/reduce/add/adjust_protection）；对未成交的待成交限价挂单，继续保留等待成交必须用 wait（切勿用 hold），需撤单时用 cancel_pending；对每个重点候选给出 wait/skip 或开仓动作（open_long/open_short）。执行 add_to_position 顺势滚仓时，请同步传入 position_size_usd、合并保本 stop_loss 以及顺延拓展后的新 take_profit。调用此工具后本轮决策立即结束。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -819,7 +819,12 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       decisionCount: number;
     } | null = null;
 
-    for (const call of calls) {
+    // 单轮并行提速保障：同轮同时返回 plan/update_notes/update_thesis 与 finalize 时，强制把 finalize 排到最后执行
+    const orderedCalls = [...calls].sort(
+      (a, b) => (a.name === 'finalize' ? 1 : 0) - (b.name === 'finalize' ? 1 : 0),
+    );
+
+    for (const call of orderedCalls) {
       const parsedArgs = safeParseArgs(call.arguments);
       if (!parsedArgs.ok) {
         stageTrace.push(`args_err:${call.name}`);

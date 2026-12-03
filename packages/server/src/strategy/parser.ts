@@ -952,6 +952,19 @@ export function parseDecisionResponse(raw: string, ctx: ParseContext): ParsedDec
     const isPendingCancel =
       isCancelPendingAction(action) && Boolean(ctx.pendingSymbols?.has(coerced.symbol));
     /*
+     * ⚠️ 无对应待成交限价挂单时发出 `cancel_pending`，返回精准业务提示而非误导成「不在候选池中」
+     * （线上模型误把观察笔记当挂单发 `cancel_pending FILUSDT`）。
+     */
+    if (isCancelPendingAction(action) && !ctx.pendingSymbols?.has(coerced.symbol)) {
+      rejected.push({
+        symbol: coerced.symbol,
+        action,
+        reason: `无法撤单：${coerced.symbol} 当前没有待成交限价挂单（如需清理观察笔记请用 update_notes op="delete"）。`,
+      });
+      continue;
+    }
+
+    /*
      * 已有持仓或挂单的标的即使本轮掉出候选池，模型明确输出 `hold` / `wait`
      * （继续持有或继续等待挂单成交）也应放行，避免每轮在界面上误报「不在本周期候选池中」。
      */

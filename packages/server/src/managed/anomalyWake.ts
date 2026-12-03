@@ -62,6 +62,8 @@ export const ANOMALY_MIN_SINCE_CYCLE_MS = 3 * 60_000;
 export const ANOMALY_GLOBAL_COOLDOWN_MS = 5 * 60_000;
 export const ANOMALY_SYMBOL_COOLDOWN_MS = 35 * 60_000;
 export const ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 90_000;
+export const ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS = 10 * 60_000;
+export const ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 4 * 60_000;
 export const ANOMALY_WAKE_DELAY_MS = 5_000;
 
 export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
@@ -134,6 +136,10 @@ export interface ManagedAnomalyScanInput {
     strongThreshold?: number;
     watchThreshold?: number;
   };
+  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）上次触发时间戳（ms），用于 10 分钟节流防空转。 */
+  lastEntryWakeAtMs?: number;
+  /** 可选：下次常规 15m 决策周期时间戳（ms），距今 ≤ 4 分钟时抑制非紧急开仓类唤醒。 */
+  nextCycleAtMs?: number | null;
   nowMs?: number;
 }
 
@@ -227,6 +233,8 @@ export function evaluateAnomalyCandidates(input: {
   reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 可选：仓位槽已满（持仓 + 挂单 >= maxPositions），此时仅保留持仓/BTC 急变保护，跳过新开仓类唤醒。 */
   slotsFull?: boolean;
+  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）受 10m 冷却或临近常规周期抑制。 */
+  entryWakeSuppressed?: boolean;
   nowMs: number;
 }): ManagedAnomalyTrigger | null {
   const isCooling = (symbol: string): boolean => {
@@ -266,8 +274,8 @@ export function evaluateAnomalyCandidates(input: {
     }
   }
 
-  // 满仓保护：持仓/挂单已达 maxPositions 上限时，新开仓必被风控硬拒，无需提前唤醒 LLM（常规 15m 周期仍会正常看盘）
-  if (input.slotsFull === true) {
+  // 满仓/节流保护：持仓+挂单已满或非紧急开仓类唤醒处于冷却/临近常规周期时，仅保留持仓与 BTC 急变保护
+  if (input.slotsFull === true || input.entryWakeSuppressed === true) {
     return null;
   }
 
@@ -379,10 +387,20 @@ export async function scanManagedAnomaly(
   const maxPositions = input.config.riskControl.maxPositions;
   const slotsFull =
     Number.isFinite(maxPositions) && maxPositions > 0 && occupiedSlots >= maxPositions;
+  const entryWakeCooling =
+    input.lastEntryWakeAtMs !== undefined &&
+    input.lastEntryWakeAtMs > 0 &&
+    nowMs - input.lastEntryWakeAtMs < ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS;
+  const entryWakeNearCycle =
+    input.nextCycleAtMs !== undefined &&
+    input.nextCycleAtMs !== null &&
+    input.nextCycleAtMs > nowMs &&
+    input.nextCycleAtMs - nowMs <= ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS;
+  const suppressEntryWakes = slotsFull || entryWakeCooling || entryWakeNearCycle;
 
-  // 满仓短路优化：持仓 + 挂单已达 maxPositions 上限时，只查持仓与 BTC 的 15m 急变保护，
-  // 跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询（零无效 REST 权重、零被风控拒单的无效提前唤醒）。
-  if (slotsFull) {
+  // 满仓/节流短路优化：持仓+挂单已满、开仓类唤醒 10m 节流中、或距下次常规周期 ≤ 4m 时，
+  // 只查持仓与 BTC 的 15m 急变保护，跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询（零无效 REST 权重与空唤醒）。
+  if (suppressEntryWakes) {
     const shockBySymbol = new Map<string, BarShockResult>();
     await mapConcurrent([...alwaysSet], ANOMALY_CONCURRENCY, async (sym) => {
       const k15 = await input.marketData.getKlines(sym, '15m', 96).catch(() => [] as Kline[]);
@@ -397,7 +415,8 @@ export async function scanManagedAnomaly(
       pendingSymbols: pendingSet,
       cooldownUntilBySymbol: input.cooldownUntilBySymbol,
       reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
-      slotsFull: true,
+      slotsFull,
+      entryWakeSuppressed: suppressEntryWakes,
       nowMs,
     });
   }

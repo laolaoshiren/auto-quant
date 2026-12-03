@@ -8,6 +8,8 @@ import type { MarketDataService } from '../market/service.js';
 import type { Ai500Candidate, RadarUniverseRow } from '../radar/ai500.js';
 import {
   ANOMALY_BREAKOUT_MIN_SCORE,
+  ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS,
+  ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS,
   ANOMALY_GLOBAL_COOLDOWN_MS,
   ANOMALY_MIN_SINCE_CYCLE_MS,
   ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS,
@@ -820,4 +822,95 @@ test('★ 满仓短路 & 再入场冷却对齐：满仓仅保持仓/BTC急变，
     ['BTCUSDT', 'STRKUSDT', 'ZECUSDT'],
     '满仓短路只允许查询 BTC 与当前持仓的 15m K 线',
   );
+});
+
+test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 ≤4m 短路抑制，且绝不延误持仓/BTC 急变保护', async () => {
+  const now = Date.UTC(2026, 11, 3, 11, 20, 0);
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.riskControl.maxPositions = 2;
+
+  let universeCalls = 0;
+  let shockedBtc = false;
+  const makeShockedBtc = (): Kline[] => {
+    const bars = makeFlatBars(30, 60_000, 0.002);
+    const prev = bars[bars.length - 1]!;
+    bars[bars.length - 1] = {
+      ...prev,
+      close: prev.open * 0.975,
+      high: prev.open * 1.001,
+      low: prev.open * 0.974,
+    };
+    return bars;
+  };
+  const marketDataStub = {
+    getUniverseOverview: async () => {
+      universeCalls += 1;
+      return [
+        { symbol: 'BTCUSDT', price: 60_000, quoteVolume24h: 1_000_000_000, openInterestUsd: 500_000_000, changePercent24h: 0 },
+        { symbol: 'ALTUSDT', price: 1.5, quoteVolume24h: 80_000_000, openInterestUsd: 30_000_000, changePercent24h: 6 },
+      ] as unknown as RadarUniverseRow[];
+    },
+    getKlines: async (sym: string) => {
+      if (sym === 'BTCUSDT' && shockedBtc) return makeShockedBtc();
+      return makeFlatBars(30, 100, 0.004);
+    },
+  } as unknown as MarketDataService;
+
+  // 1) 10 分钟开仓类节流内（例如 6 分钟前刚唤醒过 note/breakout）→ 跳过 getUniverseOverview，仅查持仓与 BTC
+  const throttled = await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['XRPUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    lastEntryWakeAtMs: now - (ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS - 4 * 60_000),
+    nextCycleAtMs: now + 10 * 60_000,
+    nowMs: now,
+  });
+  assert.equal(throttled, null);
+  assert.equal(universeCalls, 0, '10m 开仓唤醒节流内必须短路跳过全市场快照');
+
+  // 2) 距常规周期 ≤4m 时同样短路跳过非紧急开仓类扫描
+  const nearCycle = await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['XRPUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    lastEntryWakeAtMs: now - ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS - 60_000,
+    nextCycleAtMs: now + ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS - 30_000,
+    nowMs: now,
+  });
+  assert.equal(nearCycle, null);
+  assert.equal(universeCalls, 0, '距下次常规周期 ≤4m 时必须短路跳过全市场快照');
+
+  // 3) 即使处于开仓类 10m 节流或临近常规周期，BTC 剧烈异动仍必须毫秒级放行唤醒
+  shockedBtc = true;
+  const btcWake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['XRPUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    lastEntryWakeAtMs: now - 6 * 60_000,
+    nextCycleAtMs: now + 2 * 60_000,
+    nowMs: now,
+  });
+  assert.equal(btcWake?.kind, 'btc_shock', '节流不得影响大盘 BTC 急变保护唤醒');
+  assert.equal(universeCalls, 0);
+
+  // 4) 窗口外正常恢复全市场扫描
+  shockedBtc = false;
+  await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['XRPUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    lastEntryWakeAtMs: now - ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS - 10_000,
+    nextCycleAtMs: now + ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS + 120_000,
+    nowMs: now,
+  });
+  assert.equal(universeCalls, 1, '超出 10m 与 4m 节流窗口后必须正常恢复全市场扫描');
 });

@@ -1350,3 +1350,67 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
     'systemPrompt 规则 6 须与规则 2/5 保持同口径（明示 1.2×ATR 止损底线与 take_profit 为 100% 全仓止盈，避免 1.8R–2.1R 提前截断 +2.5R 宽追踪）',
   );
 });
+
+test('★ 持仓标的档案屏蔽 ⚠贴墙 与 偏弱 标签并明示 AI500 评分回落禁据此平仓；非持仓仍保留 ⚠贴墙 且协议含单轮并行指引', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const heldBase = makeDossier('VVVUSDT', 23.3, true);
+  const heldDossier: ManagedSymbolDossier = {
+    ...heldBase,
+    radar: {
+      ...heldBase.radar,
+      score: 45,
+      tier: 'skip',
+      bias: 'short',
+      headroomToWallAtr: 0.5,
+      wallBlocked: true,
+      qualified: false,
+    },
+  };
+  const nonHeldBase = makeDossier('TRAPUSDT', 12.5, false);
+  const nonHeldDossier: ManagedSymbolDossier = {
+    ...nonHeldBase,
+    radar: {
+      ...nonHeldBase.radar,
+      score: 68,
+      tier: 'watch',
+      bias: 'long',
+      headroomToWallAtr: 0.5,
+      wallBlocked: true,
+      qualified: false,
+    },
+  };
+
+  const bundle = buildManagedPrompts({
+    traderName: 'held-no-scare-check',
+    cycleNumber: 302,
+    now: new Date('2026-12-03T11:20:00Z'),
+    config: cfg,
+    account: { equity: 50, availableBalance: 40, unrealizedPnl: 2, marginUsed: 10, positionCount: 1 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [heldDossier, nonHeldDossier],
+    radarLeaderboard: [nonHeldDossier.radar, heldDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 60000',
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+
+  assert.match(bundle.systemPrompt, /绝不构成平仓依据/);
+  assert.match(bundle.systemPrompt, /强烈建议在同一轮回复中并行一并调用/);
+
+  const vvvHeader =
+    bundle.volatilePrompt
+      .split('\n')
+      .find((line) => line.startsWith('## VVVUSDT [持仓中]')) ?? '';
+  assert.ok(vvvHeader.length > 0, '必须包含 VVVUSDT 持仓中标题');
+  assert.match(vvvHeader, /已持仓·AI500仅选币参考\(回落禁据此平仓\)/);
+  assert.match(vvvHeader, /近端筹码 0\.5×ATR\(非平仓依据\)/);
+  assert.doesNotMatch(vvvHeader, /⚠贴墙/);
+  assert.doesNotMatch(vvvHeader, /偏弱|跳过/);
+
+  const trapHeader =
+    bundle.volatilePrompt
+      .split('\n')
+      .find((line) => line.startsWith('## TRAPUSDT —')) ?? '';
+  assert.match(trapHeader, /⚠贴墙\(0\.5×ATR\)/, '非持仓开仓候选仍必须保留 ⚠贴墙 硬拦截标记');
+});
