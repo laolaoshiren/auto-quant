@@ -85,8 +85,6 @@ export interface GateFuturesPosition {
   pos_margin_mode?: string;
   /** 未实现盈亏收益率（Gate 给的百分比字符串）。 */
   unrealised_pnl_rate?: string;
-  /** 该持仓期累计已实现盈亏（含已实现资金费、手续费与分批减仓净额）。 */
-  realised_pnl?: string;
 }
 
 /** 委托（`GET /futures/usdt/orders`）。 */

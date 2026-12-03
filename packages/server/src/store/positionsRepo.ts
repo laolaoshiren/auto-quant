@@ -1,4 +1,4 @@
-import type { PositionView } from '@aq/shared';
+import type { PositionPartialClose, PositionView } from '@aq/shared';
 import { getDb } from '../db/index.js';
 
 const now = (): string => new Date().toISOString();
@@ -540,39 +540,48 @@ export const positions = {
   },
 
   /**
-   * 计算仍处于持仓状态的一笔仓位截至此刻的「已实现盈亏」与构成明细：
-   *   `realizedPnl = partialNetPnl − unbookedEntryFee`
-   * 其中 `partialNetPnl` 为本仓 `manual_partial` 分批减仓累计净盈亏，
-   * `unbookedEntryFee` 为开仓/加仓总手续费扣除已分摊至分批减仓部分后的余仓开仓费（绝不双重扣减）。
+   * 汇总仍处于持仓状态的一笔仓位截至此刻发生的「部分平仓（`manual_partial`）」记录与累计净盈亏。
+   * 未发生部分平仓时返回 `null`（界面直接显示 `—`，绝不把未平仓开仓手续费渲染为已实现盈亏）。
    */
-  openRealizedPnl(
+  partialCloseSummary(
     traderId: number,
-    row: Pick<PositionRow, 'symbol' | 'opened_at' | 'entry_order_id' | 'booked_partial_entry_fee'>,
-  ): { realizedPnl: number; partialNetPnl: number; entryFee: number } {
-    const partialRow = getDb().get<{ total: number | null }>(
-      `SELECT COALESCE(SUM(net_pnl), 0) AS total
+    row: Pick<PositionRow, 'symbol' | 'opened_at'>,
+  ): {
+    realizedPnl: number;
+    partialClosedQty: number;
+    partialCloses: PositionPartialClose[];
+  } | null {
+    const partialCloses = getDb().all<PositionPartialClose>(
+      `SELECT id,
+              quantity,
+              exit_price  AS exitPrice,
+              pnl         AS grossPnl,
+              fee,
+              funding_fee AS fundingFee,
+              net_pnl     AS netPnl,
+              pnl_percent AS pnlPercent,
+              closed_at   AS closedAt,
+              hold_minutes AS holdMinutes
          FROM trades
         WHERE trader_id = ?
           AND symbol = ?
           AND opened_at = ?
-          AND close_reason = 'manual_partial'`,
+          AND close_reason = 'manual_partial'
+        ORDER BY closed_at DESC, id DESC`,
       traderId,
       row.symbol,
       row.opened_at,
     );
-    const partialNetPnl = Number(partialRow?.total) || 0;
-    const totalEntryFee = this.sumEntryFeesForPosition(
-      traderId,
-      row.symbol,
-      row.opened_at,
-      row.entry_order_id,
+    if (partialCloses.length === 0) return null;
+    const realizedPnl = partialCloses.reduce((sum, item) => sum + (Number(item.netPnl) || 0), 0);
+    const partialClosedQty = partialCloses.reduce(
+      (sum, item) => sum + (Number(item.quantity) || 0),
+      0,
     );
-    const booked = Math.max(0, Number(row.booked_partial_entry_fee) || 0);
-    const entryFee = Math.max(0, totalEntryFee - booked);
     return {
-      realizedPnl: partialNetPnl - entryFee,
-      partialNetPnl,
-      entryFee,
+      realizedPnl,
+      partialClosedQty,
+      partialCloses,
     };
   },
 

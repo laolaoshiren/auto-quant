@@ -222,24 +222,15 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
   const resolveOpenRealized = (
     traderId: number,
     row: ReturnType<typeof positionStore.open>[number] | undefined,
-    exchangeRealizedPnl?: number,
-  ): Pick<PositionView, 'realizedPnl' | 'realizedPnlBreakdown'> => {
-    if (typeof exchangeRealizedPnl === 'number' && Number.isFinite(exchangeRealizedPnl)) {
-      return {
-        realizedPnl: exchangeRealizedPnl,
-        realizedPnlBreakdown: { source: 'exchange', partialNetPnl: 0, entryFee: 0 },
-      };
-    }
+  ): Pick<PositionView, 'realizedPnl' | 'partialClosedQty' | 'partialCloses'> => {
     if (!row) return {};
     try {
-      const summary = positionStore.openRealizedPnl(traderId, row);
+      const summary = positionStore.partialCloseSummary(traderId, row);
+      if (!summary) return {};
       return {
         realizedPnl: summary.realizedPnl,
-        realizedPnlBreakdown: {
-          source: 'ledger',
-          partialNetPnl: summary.partialNetPnl,
-          entryFee: summary.entryFee,
-        },
+        partialClosedQty: summary.partialClosedQty,
+        partialCloses: summary.partialCloses,
       };
     } catch {
       return {};
@@ -503,7 +494,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         takeProfit: record?.take_profit ?? null,
         openedAt: record?.opened_at ?? new Date().toISOString(),
         openReasoning: record?.open_reasoning ?? '',
-        ...resolveOpenRealized(traderId, record, live.realizedPnl),
+        ...resolveOpenRealized(traderId, record),
       };
     });
   };

@@ -378,6 +378,19 @@ export type PositionSide = 'long' | 'short';
  */
 export type MarginMode = 'cross' | 'isolated';
 
+export interface PositionPartialClose {
+  id: number;
+  quantity: number;
+  exitPrice: number;
+  grossPnl: number;
+  fee: number;
+  fundingFee: number;
+  netPnl: number;
+  pnlPercent: number;
+  closedAt: string;
+  holdMinutes: number;
+}
+
 export interface PositionView {
   id: number;
   traderId: number;
@@ -460,14 +473,12 @@ export interface PositionView {
   openedAt: string;
   /** Free-form reason captured at entry, from the model. */
   openReasoning: string;
-  /** 该持仓截至此刻的已实现盈亏（USDT；交易所直报优先，其次按分批减仓净盈亏 − 未分摊开仓费核算）。 */
+  /** 本持仓已发生部分平仓累计落袋净盈亏（USDT；仅实际发生过部分平仓时返回）。 */
   realizedPnl?: number | null;
-  /** 单持仓已实现盈亏明细（供界面悬停公式核对口径）。 */
-  realizedPnlBreakdown?: {
-    source: 'exchange' | 'ledger';
-    partialNetPnl: number;
-    entryFee: number;
-  };
+  /** 本持仓已部分平仓累计数量（供持仓表对照当前剩余数量与原仓位总量）。 */
+  partialClosedQty?: number;
+  /** 本持仓关联的全部部分平仓（`manual_partial`）明细记录，按平仓时间倒序。 */
+  partialCloses?: PositionPartialClose[];
 }
 
 /**

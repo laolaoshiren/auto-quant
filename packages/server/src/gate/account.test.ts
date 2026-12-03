@@ -131,52 +131,6 @@ test('收益率：优先 Gate 的 unrealised_pnl_rate，缺失时用 盈亏/保�
   assert.equal(noRate?.unrealizedPnlPercent, -10);
 });
 
-test('已实现盈亏：映射 Gate realised_pnl 且缺失/空串时省略', () => {
-  const withRealised = mapPosition(
-    {
-      contract: 'BTC_USDT',
-      size: '1',
-      entry_price: '100',
-      mark_price: '101',
-      leverage: '10',
-      unrealised_pnl: '1',
-      margin: '10',
-      realised_pnl: '-0.0425',
-    },
-    BTC,
-  );
-  assert.equal(withRealised?.realizedPnl, -0.0425);
-
-  const emptyRealised = mapPosition(
-    {
-      contract: 'BTC_USDT',
-      size: '1',
-      entry_price: '100',
-      mark_price: '101',
-      leverage: '10',
-      unrealised_pnl: '1',
-      margin: '10',
-      realised_pnl: '',
-    },
-    BTC,
-  );
-  assert.equal(emptyRealised?.realizedPnl, undefined);
-
-  const missingRealised = mapPosition(
-    {
-      contract: 'BTC_USDT',
-      size: '1',
-      entry_price: '100',
-      mark_price: '101',
-      leverage: '10',
-      unrealised_pnl: '1',
-      margin: '10',
-    },
-    BTC,
-  );
-  assert.equal(missingRealised?.realizedPnl, undefined);
-});
-
 test('数量换算：币数 → 张数（向下取整到 step，过小返回 0）', async () => {
   const registry = new GateContractRegistry(
     { publicGet: async () => [BTC] } as unknown as ConstructorParameters<typeof GateContractRegistry>[0],

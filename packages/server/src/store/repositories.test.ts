@@ -810,9 +810,29 @@ test('★ P2-3 & P1-5：applyExchangeFigures 仅在实质变更时返回 applied
   assert.ok(Math.abs(positions.partialBooked(tid, 'ETHUSDT').entryFee - 1.1) < 1e-9);
 });
 
-test('★ openRealizedPnl：纯新开仓返回负开仓费，发生 manual_partial 后不重复扣除已分摊开仓费', () => {
-  const acc = seedAccount('open-realized-acc');
-  const tid = seedTrader(acc, 'open-realized-bot');
+test('★ partialCloseSummary：未发生部分平仓返回 null，发生多次 manual_partial 后按时间倒序汇总且不串入旧仓位', () => {
+  const acc = seedAccount('partial-summary-acc');
+  const tid = seedTrader(acc, 'partial-summary-bot');
+
+  // 插入一笔同标的已平仓旧回合的 manual_partial，验证不会串到新持仓
+  trades.insert({
+    traderId: tid,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 30,
+    entryPrice: 0.95,
+    exitPrice: 0.94,
+    leverage: 10,
+    grossPnl: 0.3,
+    entryFee: 0.01,
+    exitFee: 0.01,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt: '2026-12-01T00:00:00.000Z',
+    closedAt: '2026-12-01T01:00:00.000Z',
+    entryOrderId: 'old-e1',
+    exitOrderId: 'old-x1',
+  });
 
   positions.insert({
     traderId: tid,
@@ -827,7 +847,7 @@ test('★ openRealizedPnl：纯新开仓返回负开仓费，发生 manual_parti
     takeProfit: 0.88,
     stopOrderId: null,
     tpOrderId: null,
-    openReasoning: 'test open realized',
+    openReasoning: 'test partial close summary',
     entryOrderId: 'xrp-e1',
   });
   const openPos = positions.getOpenBySymbol(tid, 'XRPUSDT')!;
@@ -848,43 +868,58 @@ test('★ openRealizedPnl：纯新开仓返回负开仓费，发生 manual_parti
     fee: 0.045,
   });
 
-  // 1) 刚开仓尚未分批减仓：已实现盈亏 = 0 - 0.045 = -0.045
-  const initial = positions.openRealizedPnl(tid, openPos);
-  assert.equal(initial.partialNetPnl, 0);
-  assert.ok(Math.abs(initial.entryFee - 0.045) < 1e-9);
-  assert.ok(Math.abs(initial.realizedPnl - -0.045) < 1e-9);
+  // 1) 未发生部分平仓：返回 null，绝不把开仓费当作已实现盈亏
+  assert.equal(positions.partialCloseSummary(tid, openPos), null);
 
-  // 2) 分批减仓一半（已分摊入场费 0.0225，出场费 0.02，毛赚 1.0 → netPnl = 0.9575）
+  // 2) 连续发生 2 笔分批减仓（时间递增）
+  const t1 = '2026-12-03T06:00:00.000Z';
+  const t2 = '2026-12-03T07:00:00.000Z';
   trades.insert({
     traderId: tid,
     symbol: 'XRPUSDT',
     side: 'short',
-    quantity: 50,
+    quantity: 30,
     entryPrice: 0.92,
     exitPrice: 0.9,
     leverage: 10,
-    grossPnl: 1.0,
-    entryFee: 0.0225,
-    exitFee: 0.02,
+    grossPnl: 0.6,
+    entryFee: 0.0135,
+    exitFee: 0.01,
     fundingFee: 0,
     closeReason: 'manual_partial',
     openedAt: openPos.opened_at,
-    closedAt: new Date().toISOString(),
+    closedAt: t1,
     entryOrderId: 'xrp-e1',
     exitOrderId: 'xrp-x1',
   });
-  positions.resize(tid, 'XRPUSDT', {
-    quantity: 50,
+  trades.insert({
+    traderId: tid,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 20,
     entryPrice: 0.92,
-    marginUsed: 4.6,
-    addRealizedPartialPnl: 1.0,
-    addBookedPartialQty: 50,
-    addBookedPartialEntryFee: 0.0225,
+    exitPrice: 0.89,
+    leverage: 10,
+    grossPnl: 0.6,
+    entryFee: 0.009,
+    exitFee: 0.008,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt: openPos.opened_at,
+    closedAt: t2,
+    entryOrderId: 'xrp-e1',
+    exitOrderId: 'xrp-x2',
   });
 
-  const updated = positions.getOpenBySymbol(tid, 'XRPUSDT')!;
-  const afterPartial = positions.openRealizedPnl(tid, updated);
-  assert.ok(Math.abs(afterPartial.partialNetPnl - 0.9575) < 1e-9);
-  assert.ok(Math.abs(afterPartial.entryFee - 0.0225) < 1e-9);
-  assert.ok(Math.abs(afterPartial.realizedPnl - (0.9575 - 0.0225)) < 1e-9);
+  const summary = positions.partialCloseSummary(tid, openPos);
+  assert.ok(summary);
+  assert.equal(summary.partialClosedQty, 50);
+  assert.equal(summary.partialCloses.length, 2);
+  // 倒序排列：最新减仓在前
+  assert.equal(summary.partialCloses[0]!.closedAt, t2);
+  assert.equal(summary.partialCloses[0]!.quantity, 20);
+  assert.equal(summary.partialCloses[1]!.closedAt, t1);
+  assert.equal(summary.partialCloses[1]!.quantity, 30);
+  const expectedNet = (0.6 - 0.0135 - 0.01) + (0.6 - 0.009 - 0.008);
+  assert.ok(Math.abs(summary.realizedPnl - expectedNet) < 1e-9);
 });

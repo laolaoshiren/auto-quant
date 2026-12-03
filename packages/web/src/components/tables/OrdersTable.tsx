@@ -119,6 +119,32 @@ function purposeTone(purpose: string): 'accent' | 'neutral' | 'down' | 'up' | 'w
   }
 }
 
+function isPartialExitOrder(order: OrderRecord): boolean {
+  return order.purpose === 'exit' && order.clientOrderId.startsWith('reduce-');
+}
+
+function isAddOrder(order: OrderRecord): boolean {
+  return order.purpose === 'entry' && order.clientOrderId.startsWith('add-');
+}
+
+function OrderPurposeBadge({ order }: { order: OrderRecord }) {
+  if (isPartialExitOrder(order)) {
+    return (
+      <Badge tone="warn" title="部分平仓（减仓）订单 —— 仅平掉部分持仓，余仓仍保留保护">
+        部分平仓
+      </Badge>
+    );
+  }
+  if (isAddOrder(order)) {
+    return (
+      <Badge tone="accent" title="加仓订单 —— 同方向追加当前持仓">
+        加仓
+      </Badge>
+    );
+  }
+  return <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>;
+}
+
 /** 委托状态及撤单来源标注，供桌面表格与移动端卡片复用。 */
 function OrderStatusCell({
   order,
@@ -338,7 +364,7 @@ export function OrdersTable({
                       <SymbolCell symbol={order.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(order.symbol)} />
                     </td>
                     <td className="td">
-                      <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
+                      <OrderPurposeBadge order={order} />
                     </td>
                     <td className="td whitespace-nowrap font-semibold">
                       <OrderSideCell order={order} />
@@ -413,7 +439,7 @@ export function OrdersTable({
               >
                 <div className="flex flex-wrap items-center gap-1.5">
                   <SymbolCell symbol={order.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(order.symbol)} />
-                  <Badge tone={purposeTone(order.purpose)}>{orderPurposeLabel(order.purpose)}</Badge>
+                  <OrderPurposeBadge order={order} />
                   <span className="text-xs font-semibold">
                     <OrderSideCell order={order} />
                     {(order.purpose === 'entry' || order.purpose === 'adjustment') && (

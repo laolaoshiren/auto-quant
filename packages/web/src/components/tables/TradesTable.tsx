@@ -2,7 +2,7 @@ import type { MarginMode, TradeRecord } from '@aq/shared';
 import { api } from '../../lib/api';
 import { useEvents } from '../../lib/store';
 import { usePolled } from '../../lib/hooks';
-import { ErrorNote, Spinner3 } from '../ui';
+import { Badge, ErrorNote, Spinner3 } from '../ui';
 import { SideBadge } from '../Badges';
 import { closeReasonLabel } from '../../lib/summaries';
 import {
@@ -22,6 +22,7 @@ import {
   fmtUsd,
   fmtUsdSigned,
   pnlColor,
+  timeAgo,
 } from '../../lib/format';
 import { PAGE_LIMIT, useDelayedSpinner, useTablePaging, type TablePaging } from './useTablePaging';
 import {
@@ -182,7 +183,7 @@ export function TradesTable({
                     className="row-hover"
                     data-row-id={trade.id}
                   >
-                    <td className="td whitespace-nowrap num">
+                    <td className="td whitespace-nowrap num" title={`平于 ${fmtDateTime(trade.closedAt)}（${timeAgo(trade.closedAt)}）`}>
                       <div className="text-ink-faint">{fmtDateTime(trade.closedAt)}</div>
                       <div className="text-xs text-ink-mid">持仓 {fmtDuration(trade.holdMinutes)}</div>
                     </td>
@@ -230,10 +231,23 @@ export function TradesTable({
                       <div>{fmtUsdSigned(trade.netPnl, 2)}</div>
                       <div className="text-xs font-normal opacity-75">{fmtPercent(trade.pnlPercent)}</div>
                     </td>
-                    <td className="td whitespace-nowrap" title={reconciled ? RECONCILED_TITLE : undefined}>
-                      <span className="text-ink-lo">
-                        {closeReasonLabel(trade.closeReason, trade.netPnl)}
-                      </span>
+                    <td
+                      className="td whitespace-nowrap"
+                      title={
+                        trade.closeReason === 'manual_partial'
+                          ? `减仓（部分平仓）· 平于 ${timeAgo(trade.closedAt)} · 开仓至此次减仓持仓 ${fmtDuration(trade.holdMinutes)}`
+                          : reconciled
+                            ? RECONCILED_TITLE
+                            : undefined
+                      }
+                    >
+                      {trade.closeReason === 'manual_partial' ? (
+                        <Badge tone="warn">部分平仓</Badge>
+                      ) : (
+                        <span className="text-ink-lo">
+                          {closeReasonLabel(trade.closeReason, trade.netPnl)}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 );
@@ -266,11 +280,16 @@ export function TradesTable({
 
                 <div className="num mt-1 flex flex-wrap items-center justify-between gap-2 border-b border-base-750 pb-2 text-[11px] text-ink-faint">
                   <span>
-                    {fmtDateTime(trade.closedAt)} · 持仓 {fmtDuration(trade.holdMinutes)}
+                    {fmtDateTime(trade.closedAt)} ({timeAgo(trade.closedAt)}) · 持仓{' '}
+                    {fmtDuration(trade.holdMinutes)}
                   </span>
-                  <span className="text-ink-mid" title={reconciled ? RECONCILED_TITLE : undefined}>
-                    {closeReasonLabel(trade.closeReason, trade.netPnl)}
-                  </span>
+                  {trade.closeReason === 'manual_partial' ? (
+                    <Badge tone="warn">部分平仓</Badge>
+                  ) : (
+                    <span className="text-ink-mid" title={reconciled ? RECONCILED_TITLE : undefined}>
+                      {closeReasonLabel(trade.closeReason, trade.netPnl)}
+                    </span>
+                  )}
                 </div>
 
                 <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">

@@ -526,6 +526,10 @@ export function TraderTables({
             fillHeight={hasManualHeight}
             openOrderCount={openOrders.length}
             onOpenOrdersTab={() => onChange('orders')}
+            onOpenTradesForSymbol={(symbol) => {
+              setSymbolFilter(symbol);
+              onChange('trades');
+            }}
             theses={theses}
           />
         )}
