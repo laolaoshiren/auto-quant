@@ -246,7 +246,7 @@ export function PositionsTable({
               <th className="th whitespace-nowrap">保护状态</th>
               <th className="th whitespace-nowrap">持仓时长</th>
               <th className="th whitespace-nowrap text-right">数量</th>
-              <th className="th whitespace-nowrap text-right">名义 / 保证金</th>
+              <th className="th whitespace-nowrap text-right">保证金 / 名义</th>
               <th className="th whitespace-nowrap text-right">开仓价</th>
               <th className="th whitespace-nowrap text-right">标记价</th>
               <th className="th whitespace-nowrap text-right" title="止盈价及相对当前标记价的幅度">
@@ -347,10 +347,10 @@ export function PositionsTable({
 
                     <td
                       className="td num whitespace-nowrap text-right"
-                      title="上行为持仓名义价值，下行为占用保证金（名义价值 ÷ 杠杆）。"
+                      title="上行为占用保证金（名义价值 ÷ 杠杆），下行为持仓名义价值。"
                     >
-                      <div className="text-ink-hi">{fmtUsd(position.notional, 2)}</div>
-                      <div className="text-xs text-ink-lo">保证金 {fmtUsd(position.marginUsed, 2)}</div>
+                      <div className="text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
+                      <div className="text-xs text-ink-lo">名义 {fmtUsd(position.notional, 2)}</div>
                     </td>
 
                     <td className="td num whitespace-nowrap text-right text-ink-mid">{fmtPrice(position.entryPrice)}</td>
@@ -664,24 +664,25 @@ export function PositionsTable({
                   </span>
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  <span className="text-[11px] text-ink-lo">数量 / 名义价值</span>
+                  <span className="text-[11px] text-ink-lo">保证金 / 名义</span>
+                  <span className="text-[13px] font-semibold leading-tight text-ink-hi">
+                    {fmtUsd(position.marginUsed, 2)}
+                  </span>
+                  <span className="text-[11px] text-ink-lo">名义 {fmtUsd(position.notional, 2)}</span>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">数量 / 强平价</span>
                   <span className="font-medium text-ink-mid">
-                    {fmtQty(position.quantity)} · {fmtUsd(position.notional, 2)}
+                    {fmtQty(position.quantity)} /{' '}
+                    <span className={position.liquidationPrice ? 'text-warn' : 'text-ink-lo'}>
+                      {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
+                    </span>
                   </span>
                   {partialQty > 0 && (
                     <span className="text-[11px] text-ink-lo">
                       已平 {fmtQty(partialQty)} / 原 {fmtQty(origQty)}
                     </span>
                   )}
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11px] text-ink-lo">保证金 / 强平价</span>
-                  <span className="font-medium text-ink-mid">
-                    {fmtUsd(position.marginUsed, 2)} /{' '}
-                    <span className={position.liquidationPrice ? 'text-warn' : 'text-ink-lo'}>
-                      {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
-                    </span>
-                  </span>
                 </div>
               </div>
 
