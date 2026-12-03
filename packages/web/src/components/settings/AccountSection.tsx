@@ -11,6 +11,8 @@ import {
   CheckCircle2,
   Clock,
   Database,
+  Eye,
+  EyeOff,
   GitBranch,
   KeyRound,
   Lock,
@@ -46,7 +48,7 @@ function StatusRow({
       <div className="min-w-0 text-right">
         <div className="text-sm font-medium text-ink-hi">{value}</div>
         {sub && (
-          <div className="mt-0.5 truncate text-xs text-ink-faint" title={sub}>
+          <div className="mt-0.5 break-words text-xs text-ink-faint sm:truncate" title={sub}>
             {sub}
           </div>
         )}
@@ -65,6 +67,9 @@ export function AccountSection() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirm, setConfirm] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
@@ -202,24 +207,32 @@ export function AccountSection() {
               event.preventDefault();
               void submit();
             }}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') reset();
-            }}
           >
             {/* 第一步：身份验证 */}
-            <div className="rounded-lg border border-base-750 bg-base-850/40 p-3.5">
+            <div className="rounded-lg border border-base-750 bg-base-850/40 p-3.5 [[data-skin='light']_&]:bg-base-950/70">
               <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-ink-mid">
                 <Lock aria-hidden className="h-3.5 w-3.5 text-accent" />
                 安全验证（必填）
               </div>
               <Field label="当前密码" hint="提交任意修改前必须验证当前密码，修改后会自动签发新会话令牌。">
-                <TextInput
-                  type="password"
-                  value={currentPassword}
-                  onChange={(event) => setCurrentPassword(event.target.value)}
-                  autoComplete="current-password"
-                  placeholder="请输入当前登录密码"
-                />
+                <div className="relative">
+                  <TextInput
+                    type={showCurrentPw ? 'text' : 'password'}
+                    value={currentPassword}
+                    onChange={(event) => setCurrentPassword(event.target.value)}
+                    autoComplete="current-password"
+                    placeholder="请输入当前登录密码"
+                    className="pr-9 [[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentPw((v) => !v)}
+                    aria-label={showCurrentPw ? '隐藏当前密码' : '显示当前密码'}
+                    className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint transition hover:text-ink-hi"
+                  >
+                    {showCurrentPw ? <EyeOff aria-hidden className="h-3.5 w-3.5" /> : <Eye aria-hidden className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </Field>
             </div>
 
@@ -231,18 +244,42 @@ export function AccountSection() {
                   onChange={(event) => setNewUsername(event.target.value)}
                   autoComplete="username"
                   placeholder={user?.username ? `当前：${user.username}` : '留空则不修改'}
+                  className="[[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
                 />
               </Field>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Field label="新密码（可选）" hint="至少 8 位字符，留空不修改。">
-                  <TextInput
-                    type="password"
-                    value={newPassword}
-                    onChange={(event) => setNewPassword(event.target.value)}
-                    autoComplete="new-password"
-                    placeholder="输入新密码"
-                  />
+                <Field
+                  label="新密码（可选）"
+                  hint={
+                    newPassword.length > 0 && newPassword.length < 8
+                      ? undefined
+                      : '至少 8 位字符，留空不修改。'
+                  }
+                  error={
+                    newPassword.length > 0 && newPassword.length < 8
+                      ? `新密码至少需要 8 位字符（当前 ${newPassword.length} 位）`
+                      : null
+                  }
+                >
+                  <div className="relative">
+                    <TextInput
+                      type={showNewPw ? 'text' : 'password'}
+                      value={newPassword}
+                      onChange={(event) => setNewPassword(event.target.value)}
+                      autoComplete="new-password"
+                      placeholder="输入新密码"
+                      className="pr-9 [[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPw((v) => !v)}
+                      aria-label={showNewPw ? '隐藏新密码' : '显示新密码'}
+                      className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint transition hover:text-ink-hi"
+                    >
+                      {showNewPw ? <EyeOff aria-hidden className="h-3.5 w-3.5" /> : <Eye aria-hidden className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
                 </Field>
 
                 <Field
@@ -254,13 +291,24 @@ export function AccountSection() {
                   }
                   error={confirm && newPassword && confirm !== newPassword ? '两次输入的新密码不一致' : null}
                 >
-                  <TextInput
-                    type="password"
-                    value={confirm}
-                    onChange={(event) => setConfirm(event.target.value)}
-                    autoComplete="new-password"
-                    placeholder="再次输入新密码"
-                  />
+                  <div className="relative">
+                    <TextInput
+                      type={showConfirmPw ? 'text' : 'password'}
+                      value={confirm}
+                      onChange={(event) => setConfirm(event.target.value)}
+                      autoComplete="new-password"
+                      placeholder="再次输入新密码"
+                      className="pr-9 [[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPw((v) => !v)}
+                      aria-label={showConfirmPw ? '隐藏确认密码' : '显示确认密码'}
+                      className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint transition hover:text-ink-hi"
+                    >
+                      {showConfirmPw ? <EyeOff aria-hidden className="h-3.5 w-3.5" /> : <Eye aria-hidden className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
                 </Field>
               </div>
             </div>

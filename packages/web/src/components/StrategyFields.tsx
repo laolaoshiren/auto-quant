@@ -57,10 +57,12 @@ function parseCoins(text: string): string[] {
  */
 function CoinListField({
   coins,
+  isStatic,
   onChange,
   error,
 }: {
   coins: string[];
+  isStatic: boolean;
   onChange: (next: string[]) => void;
   error?: string;
 }) {
@@ -72,7 +74,11 @@ function CoinListField({
     <div className="min-w-0">
       <Field
         label={`静态币种列表（${coins.length} 个）`}
-        hint="逗号分隔，统一转为大写 — 例如 BTCUSDT、ETHUSDT、SOLUSDT。"
+        hint={
+          isStatic
+            ? '逗号分隔，统一转为大写 — 例如 BTCUSDT、ETHUSDT、SOLUSDT。'
+            : '当前已启用动态币种池，静态列表可留空；若填写则会作为额外候选一并纳入。'
+        }
       >
         <TextInput
           className="num"
@@ -98,9 +104,13 @@ function CoinListField({
           ))}
           {overflow > 0 && <span className="num text-xs text-ink-faint">+{overflow}</span>}
         </div>
-      ) : (
+      ) : isStatic ? (
         <p className="mt-1.5 text-xs text-warn">
           列表为空 —— 静态模式下没有任何标的可交易。至少填一个交易对，或改用动态币种池。
+        </p>
+      ) : (
+        <p className="mt-1.5 text-xs text-ink-faint">
+          静态列表为空（动态模式将自动从全市场榜单拉取候选标的）。
         </p>
       )}
 
@@ -169,6 +179,7 @@ export function CoinSourceSection({
       <div className="md:col-span-2 xl:col-span-3">
         <CoinListField
           coins={source.staticCoins}
+          isStatic={isStatic}
           onChange={(next) => onChange({ ...source, staticCoins: next })}
           error={errors['coinSource.staticCoins']}
         />
@@ -389,6 +400,7 @@ export function IndicatorsSection({
                 values={indicators.emaPeriods}
                 onChange={(values) => onChange({ ...indicators, emaPeriods: values })}
                 hint="逗号分隔，例如 20, 50"
+                error={errors['indicators.emaPeriods']}
               />
             </IndicatorBlock>
 
@@ -434,6 +446,7 @@ export function IndicatorsSection({
                 values={indicators.rsiPeriods}
                 onChange={(values) => onChange({ ...indicators, rsiPeriods: values })}
                 hint="逗号分隔，例如 7, 14"
+                error={errors['indicators.rsiPeriods']}
               />
             </IndicatorBlock>
 
@@ -448,6 +461,7 @@ export function IndicatorsSection({
                 values={indicators.atrPeriods}
                 onChange={(values) => onChange({ ...indicators, atrPeriods: values })}
                 hint="逗号分隔，例如 14"
+                error={errors['indicators.atrPeriods']}
               />
             </IndicatorBlock>
           </div>

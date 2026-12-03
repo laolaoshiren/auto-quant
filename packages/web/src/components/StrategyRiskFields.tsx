@@ -62,7 +62,7 @@ export function RiskSection({
           1600px（100em）上就铺成 4 列，而不是等到 120em：核心风控是这一屏
           最该"不滚动就能看完"的一组数字（LAYOUT.md §2 的判断标准）。
         */}
-        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4 [&_input]:py-2.5 [&_input]:text-lg">
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-4 [&_input]:!h-10 [&_input]:py-1.5 [&_input]:leading-normal [&_input]:text-lg">
           <RiskCell title="杠杆上限（倍）" hint="模型想要更高杠杆时会被压到这里，而不是拒绝整笔交易。">
             <NumField
               label="默认杠杆（倍）"
@@ -340,11 +340,40 @@ export function ProtectionSection({
 /*  Prompts — the strategy itself                                              */
 /* -------------------------------------------------------------------------- */
 
-const PROMPT_FIELDS: Array<{ key: keyof StrategyConfig['promptSections']; label: string; hint: string }> = [
-  { key: 'roleDefinition', label: '角色定义', hint: '模型是谁，以及它优化的目标。' },
-  { key: 'tradingFrequency', label: '交易频率', hint: '它该多频繁出手，以及空仓等待是否可接受。' },
-  { key: 'entryStandards', label: '入场标准', hint: '一个机会必须满足什么条件才可以交易。' },
-  { key: 'decisionProcess', label: '决策流程', hint: '模型每个周期必须遵循的分步方法。' },
+const PROMPT_FIELDS: Array<{
+  key: keyof StrategyConfig['promptSections'];
+  label: string;
+  hint: string;
+  placeholder: string;
+}> = [
+  {
+    key: 'roleDefinition',
+    label: '角色定义',
+    hint: '模型是谁，以及它优化的目标。',
+    placeholder:
+      '例如：你是专注趋势延续与结构回踩的永续合约量化交易员，以控制最大回撤和提升风险调整后净收益为首要目标，宁可空仓也不做低赔率交易。',
+  },
+  {
+    key: 'tradingFrequency',
+    label: '交易频率',
+    hint: '它该多频繁出手，以及空仓等待是否可接受。',
+    placeholder:
+      '例如：以 15m/1h 结构为主节奏，单日新开仓不超过 4 笔；盘面处于窄幅震荡或信号冲突时优先空仓观望，绝不为凑交易次数强行下单。',
+  },
+  {
+    key: 'entryStandards',
+    label: '入场标准',
+    hint: '一个机会必须满足什么条件才可以交易。',
+    placeholder:
+      '例如：仅在 1h 趋势方向与 15m EMA20/50 排列一致、价格回踩关键支撑/阻力且量能配合时入场；止损设在结构失效位外侧，预期盈亏比不低于 1:2.5。',
+  },
+  {
+    key: 'decisionProcess',
+    label: '决策流程',
+    hint: '模型每个周期必须遵循的分步方法。',
+    placeholder:
+      '例如：1) 先检查已有持仓的止损与浮盈状态；2) 评估大周期趋势与波动率；3) 筛选满足入场标准的候选标的；4) 计算止损位、止盈位与盈亏比；5) 输出严格满足风控上限的决策。',
+  },
 ];
 
 /** 字符数越接近上限越刺眼 —— 提交时会因为超长直接被 schema 拒掉。 */
@@ -393,7 +422,7 @@ export function PromptSection({
                   onChange={(event) =>
                     onChange({ promptSections: { ...promptSections, [field.key]: event.target.value } })
                   }
-                  placeholder={`描述${field.label}…`}
+                  placeholder={field.placeholder}
                 />
               </Field>
               <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">

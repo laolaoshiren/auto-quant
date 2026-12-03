@@ -20,6 +20,7 @@ import {
   Button,
   Empty,
   ErrorNote,
+  Modal,
   Panel,
   Spinner3,
   TextInput,
@@ -41,7 +42,10 @@ export function AiModelsSection() {
   const [draft, setDraft] = useState<ModelDraft>(() => emptyDraft('deepseek', '', ''));
   const [busy, setBusy] = useState(false);
   const [removingId, setRemovingId] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<AiModelRow | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<number, ModelTestSnapshot>>({});
   const [testingId, setTestingId] = useState<number | null>(null);
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(null);
@@ -98,6 +102,7 @@ export function AiModelsSection() {
     const builtin = first?.models[0] ?? '';
     setDraft({ ...emptyDraft(first?.id ?? 'deepseek', first?.label ?? '', first?.baseUrl ?? ''), model: builtin });
     setError(null);
+    setSubmitError(null);
     setDiscovery(null);
     setDraftTest(null);
     setCreating(true);
@@ -113,6 +118,7 @@ export function AiModelsSection() {
       apiKey: '',
     });
     setError(null);
+    setSubmitError(null);
     setDiscovery(null);
     setDraftTest(null);
     setEditing(row);
@@ -121,6 +127,7 @@ export function AiModelsSection() {
   const close = () => {
     setCreating(false);
     setEditing(null);
+    setSubmitError(null);
     setDiscovery(null);
     setDraftTest(null);
   };
@@ -139,6 +146,7 @@ export function AiModelsSection() {
     });
     setDiscovery(null);
     setDraftTest(null);
+    setSubmitError(null);
     setError(null);
   };
 
@@ -208,6 +216,7 @@ export function AiModelsSection() {
 
   const submit = async () => {
     setBusy(true);
+    setSubmitError(null);
     setError(null);
     try {
       const payload = buildPayload();
@@ -221,7 +230,7 @@ export function AiModelsSection() {
       close();
       reload();
     } catch (err) {
-      setError((err as Error).message);
+      setSubmitError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -238,25 +247,26 @@ export function AiModelsSection() {
     }
   }, []);
 
-  const remove = useCallback(
-    async (row: AiModelRow) => {
-      const confirmed = window.confirm(
-        `删除模型“${row.label}”？\n\n引用它的机器人将无法启动（预检会直接失败），历史决策记录不受影响。此操作不可撤销。`,
-      );
-      if (!confirmed) return;
-      setRemovingId(row.id);
-      setError(null);
-      try {
-        await api.deleteAiModel(row.id);
-        reload();
-      } catch (err) {
-        setError((err as Error).message);
-      } finally {
-        setRemovingId(null);
-      }
-    },
-    [reload],
-  );
+  const requestRemove = useCallback((row: AiModelRow) => {
+    setDeleteError(null);
+    setDeleteTarget(row);
+  }, []);
+
+  const confirmRemove = useCallback(async () => {
+    if (!deleteTarget) return;
+    setRemovingId(deleteTarget.id);
+    setDeleteError(null);
+    setError(null);
+    try {
+      await api.deleteAiModel(deleteTarget.id);
+      setDeleteTarget(null);
+      reload();
+    } catch (err) {
+      setDeleteError((err as Error).message);
+    } finally {
+      setRemovingId(null);
+    }
+  }, [deleteTarget, reload]);
 
   /* --- single & batch connectivity tests --------------------------------- */
 
@@ -283,7 +293,7 @@ export function AiModelsSection() {
   }, [recordTestResult]);
 
   const onTest = useCallback((row: AiModelRow) => void test(row), [test]);
-  const onRemove = useCallback((row: AiModelRow) => void remove(row), [remove]);
+  const onRemove = useCallback((row: AiModelRow) => requestRemove(row), [requestRemove]);
 
   /** 一键测试全部模型（并发 4，带进度与汇总；单个失败不中断整批）。 */
   const testAll = useCallback(async () => {
@@ -390,7 +400,7 @@ export function AiModelsSection() {
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-2 border-b border-base-800 px-2 py-1.5">
-              <div className="relative w-72 max-w-full">
+              <div className="relative w-full sm:w-72">
                 <Search
                   aria-hidden
                   className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
@@ -495,7 +505,7 @@ export function AiModelsSection() {
 
       {models.length > 0 && (
         <p className="text-xs leading-relaxed text-ink-faint">
-          「测试」会发一次最小补全请求并报告延迟；密钥列只是服务端掩码，无法取出明文。
+          「测试」会发一次最小补全请求并报告延迟；已保存的 API 密钥在服务端静态加密且界面仅展示掩码，无法取出明文。
           {newestUpdate && <> 最近更新 {fmtDateTime(newestUpdate)}。</>}
         </p>
       )}
@@ -511,9 +521,13 @@ export function AiModelsSection() {
         draftTest={draftTest}
         testingDraft={testingDraft}
         busy={busy}
+        submitError={submitError}
         onClose={close}
         onApplyProvider={applyProvider}
-        onChangeDraft={setDraft}
+        onChangeDraft={(updater) => {
+          setSubmitError(null);
+          setDraft(updater);
+        }}
         onClearDiscoveryAndTest={() => {
           setDiscovery(null);
           setDraftTest(null);
@@ -523,6 +537,33 @@ export function AiModelsSection() {
         onTestDraft={() => void runDraftTest()}
         onSubmit={() => void submit()}
       />
+
+      <Modal
+        open={deleteTarget !== null}
+        onClose={() => (removingId === null ? setDeleteTarget(null) : undefined)}
+        title={`删除模型“${deleteTarget?.label ?? ''}”`}
+        width="max-w-md"
+        footer={
+          <>
+            <Button onClick={() => setDeleteTarget(null)} disabled={removingId !== null}>
+              取消
+            </Button>
+            <Button variant="danger" busy={removingId !== null} onClick={() => void confirmRemove()}>
+              确认删除
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-2.5">
+          <div className="rounded-md border border-down/50 bg-down/10 px-3 py-2 text-sm font-semibold text-down">
+            此操作不可撤销。
+          </div>
+          <p className="text-sm leading-relaxed text-ink-mid">
+            引用该模型的固定策略机器人将无法启动（预检会直接拦截），历史决策审计记录不受影响。
+          </p>
+          {deleteError && <ErrorNote>{deleteError}</ErrorNote>}
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -13,9 +13,10 @@ function ModelsContent({ showSummaryStrip }: { showSummaryStrip: boolean }) {
   return (
     <div className="space-y-3">
       {showSummaryStrip && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-base-750 bg-base-900 px-3.5 py-2 text-xs text-ink-lo">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-base-750 bg-base-900 px-3.5 py-2.5 text-xs leading-relaxed text-ink-lo">
           <span>
-            添加模型 → 点击「测试」确认密钥 / 端点 / 模型 ID 联通 → 在固定策略机器人中选用（密钥仅以掩码显示）。
+            <span className="font-semibold text-ink-hi">使用指引：</span>
+            添加模型 → 点击「测试」确认密钥 / 端点 / 模型 ID 联通 → 在「固定策略」机器人中选用（智能托管模式默认使用系统预设网关，无需额外配置）。
             {system ? ` 当前环境：${system.environmentLabel}。` : ''}
           </span>
           <Link to="/faq" className="shrink-0 font-medium text-accent hover:underline">
@@ -53,5 +54,5 @@ function ModelsStandalone() {
 }
 
 export function ModelsPage({ embedded = false }: { embedded?: boolean }) {
-  return embedded ? <ModelsContent showSummaryStrip={false} /> : <ModelsStandalone />;
+  return embedded ? <ModelsContent showSummaryStrip /> : <ModelsStandalone />;
 }

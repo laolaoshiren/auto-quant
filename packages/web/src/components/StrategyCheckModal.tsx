@@ -10,7 +10,9 @@
  * 所以下面既有单一结论横幅，也有一条「模型侧 / 风控侧」的双轴读数。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Ban, Bot, Check, Info, LoaderCircle, Minus, ShieldAlert, ShieldCheck, WifiOff, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Ban, Bot, Check, Info, LoaderCircle, Minus, ShieldAlert, ShieldCheck, TriangleAlert, WifiOff, X } from 'lucide-react';
+import type { StrategyConfig } from '@aq/shared';
 import { api, type StrategyCheckResult, type StrategyCheckSample } from '../lib/api';
 import { Badge, Button, Collapsible, Empty, ErrorNote, Field, Modal, Select, Spinner, TextInput, cn } from './ui';
 import { SectionLabel } from './shell';
@@ -40,6 +42,8 @@ interface AiModelOption {
 export interface StrategyCheckTarget {
   id: number;
   name: string;
+  /** 可选：用于体检前检测静态币池或提示词是否为空，提前给用户明确提醒。 */
+  config?: StrategyConfig;
   /** Called first when the editor has unsaved changes. */
   saveFirst?: (() => Promise<void>) | undefined;
   dirty?: boolean;
@@ -354,6 +358,36 @@ export function StrategyCheckModal({
     }
   };
 
+  const preflightWarnings = useMemo(() => {
+    const cfg = target?.config;
+    if (!cfg) return [];
+    const warnings: string[] = [];
+    if (cfg.coinSource.sourceType === 'static' && cfg.coinSource.staticCoins.length === 0 && !symbol.trim()) {
+      warnings.push(
+        '静态币种列表为空：不填写右侧「限定标的」直接运行，会在「选出候选标的」阶段失败。请先补充静态币种或切换动态币种池。',
+      );
+    }
+    const promptKeys: Array<keyof StrategyConfig['promptSections']> = [
+      'roleDefinition',
+      'tradingFrequency',
+      'entryStandards',
+      'decisionProcess',
+    ];
+    const emptyPromptCount = promptKeys.filter((key) => !cfg.promptSections[key]?.trim()).length;
+    if (emptyPromptCount === promptKeys.length) {
+      warnings.push(
+        '4 个提示词段落目前全部为空：模型将缺少明确的交易策略指令，体检结果可能偏向观望或不稳定，建议先在编辑器「提示词」分区补充规则。',
+      );
+    } else if (emptyPromptCount > 0) {
+      warnings.push(
+        `有 ${emptyPromptCount} / ${promptKeys.length} 个提示词段落为空：模型在这些维度上不会收到具体规则指引。`,
+      );
+    }
+    return warnings;
+  }, [target?.config, symbol]);
+
+  const modalTitle = target?.name?.trim() ? `策略体检 · ${target.name.trim()}` : '策略体检';
+
   return (
     <Modal
       open={open}
@@ -362,7 +396,7 @@ export function StrategyCheckModal({
         // closes through the explicit buttons while a check is in flight.
         if (!busy && !saving) onClose();
       }}
-      title={target ? `策略体检 · ${target.name}` : '策略体检'}
+      title={modalTitle}
       description="全程使用模拟账户：只做决策与风控复核，绝不下单，也不接触任何交易所凭证。"
       width="max-w-4xl"
       footer={
@@ -386,9 +420,26 @@ export function StrategyCheckModal({
     >
       <div className="space-y-3">
         {target?.dirty && (
-          <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-base text-warn">
+          <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-sm text-warn">
             编辑器中有未保存的修改。体检读取的是已保存的策略，因此会<span className="font-semibold">先自动保存</span>
             再运行。
+          </div>
+        )}
+
+        {preflightWarnings.length > 0 && !result && (
+          <div
+            role="status"
+            className="space-y-1.5 rounded-md border border-warn/50 bg-warn/10 px-3 py-2.5 text-xs leading-relaxed text-warn"
+          >
+            <div className="flex items-center gap-1.5 font-semibold">
+              <TriangleAlert aria-hidden className="h-3.5 w-3.5 shrink-0" />
+              <span>体检前置提醒</span>
+            </div>
+            <ul className="list-disc space-y-1 pl-4">
+              {preflightWarnings.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
           </div>
         )}
 
@@ -407,8 +458,16 @@ export function StrategyCheckModal({
                 正在加载模型…
               </div>
             ) : models.length === 0 ? (
-              <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-base text-warn">
-                还没有配置任何 AI 模型。请先到「AI 模型」页面添加一个。
+              <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-sm leading-relaxed text-warn">
+                还没有配置任何 AI 模型。请先前往{' '}
+                <Link
+                  to="/models"
+                  onClick={onClose}
+                  className="font-semibold underline underline-offset-2 hover:opacity-85"
+                >
+                  系统设置 · AI 模型
+                </Link>{' '}
+                添加一个模型后再执行体检。
               </div>
             ) : (
               <Select value={modelId} onChange={(event) => setModelId(Number(event.target.value))} disabled={busy}>

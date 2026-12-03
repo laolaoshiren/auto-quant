@@ -9,7 +9,7 @@ import type {
   DiscoverModelsResult,
   ModelTestResult,
 } from '../../lib/api';
-import { Badge, Button, Field, Modal, Select, TextInput, cn } from '../ui';
+import { Badge, Button, ErrorNote, Field, Modal, Select, TextInput, cn } from '../ui';
 import { fmtInt, fmtLatency } from '../../lib/format';
 import { SecretChip } from './AiModelRow';
 
@@ -47,6 +47,7 @@ export function AiModelModal({
   draftTest,
   testingDraft,
   busy,
+  submitError,
   onClose,
   onApplyProvider,
   onChangeDraft,
@@ -66,6 +67,7 @@ export function AiModelModal({
   draftTest: ModelTestResult | null;
   testingDraft: boolean;
   busy: boolean;
+  submitError?: string | null;
   onClose: () => void;
   onApplyProvider: (providerId: string) => void;
   onChangeDraft: (updater: (current: ModelDraft) => ModelDraft) => void;
@@ -101,7 +103,13 @@ export function AiModelModal({
         <div className="grid grid-cols-1 items-start gap-3 md:grid-cols-2">
           <Field
             label="供应商"
-            hint={descriptor ? (descriptor.openAiCompatible ? 'OpenAI 兼容 API' : `原生 ${descriptor.authStyle} 鉴权`) : undefined}
+            hint={
+              descriptor
+                ? descriptor.openAiCompatible
+                  ? 'OpenAI 兼容 API'
+                  : `原生 ${authStyleLabel(descriptor.authStyle)} 鉴权`
+                : undefined
+            }
           >
             <Select value={draft.provider} onChange={(event) => onApplyProvider(event.target.value)}>
               {providers.map((provider) => (
@@ -241,6 +249,8 @@ export function AiModelModal({
             )}
           </div>
         )}
+
+        {submitError && <ErrorNote>{submitError}</ErrorNote>}
       </div>
     </Modal>
   );
@@ -332,7 +342,7 @@ function ModelField({
             <PopoverPrimitive.Content
               align="start"
               sideOffset={4}
-              className="z-50 w-[min(30rem,90vw)] overflow-hidden rounded-md border border-base-600 bg-base-900 shadow-overlay"
+              className="z-[60] w-[min(30rem,90vw)] overflow-hidden rounded-md border border-base-600 bg-base-900 shadow-overlay"
             >
               <div className="flex items-center gap-2 border-b border-base-800 px-2 py-1.5">
                 <TextInput

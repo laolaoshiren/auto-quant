@@ -51,10 +51,19 @@ export function LoginPage() {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    const trimmedUsername = username.trim();
+    if (!trimmedUsername) {
+      setError('请输入有效的管理员用户名。');
+      return;
+    }
+    if (!password) {
+      setError('请输入登录密码。');
+      return;
+    }
     setError(null);
     setBusy(true);
     try {
-      await login(username.trim(), password);
+      await login(trimmedUsername, password);
       navigate('/', { replace: true });
     } catch (err) {
       setError((err as Error).message);
@@ -139,8 +148,8 @@ export function LoginPage() {
       </aside>
 
       {/* 右侧终端登录面板 */}
-      <main className="flex flex-1 items-center justify-center px-5 py-10 sm:px-8">
-        <div className="w-full max-w-md rounded-xl border border-base-700 bg-base-900 p-6 shadow-overlay sm:p-7">
+      <main className="flex flex-1 items-center justify-center px-4 py-8 pb-[calc(2rem+env(safe-area-inset-bottom))] sm:px-8 sm:py-10">
+        <div className="w-full max-w-md rounded-xl border border-base-700 bg-base-900 p-5 shadow-overlay sm:p-7">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 className="text-xl font-semibold tracking-tight text-ink-strong">登录控制台</h2>
@@ -185,6 +194,7 @@ export function LoginPage() {
                 autoComplete="username"
                 autoFocus
                 placeholder="请输入管理员用户名"
+                className="[[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
                 required
               />
             </Field>
@@ -197,14 +207,14 @@ export function LoginPage() {
                   onChange={(e) => setPassword(e.target.value)}
                   autoComplete="current-password"
                   placeholder="请输入登录密码"
-                  className="pr-9"
+                  className="pr-10 [[data-skin='light']_&]:border-base-600 [[data-skin='light']_&]:bg-base-900"
                   required
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
                   aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint transition hover:text-ink-hi"
+                  className="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded text-ink-faint transition hover:text-ink-hi"
                 >
                   {showPassword ? <EyeOff aria-hidden className="h-3.5 w-3.5" /> : <Eye aria-hidden className="h-3.5 w-3.5" />}
                 </button>

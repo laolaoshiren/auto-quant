@@ -174,29 +174,46 @@ const DENSITY_ROW_PX: Record<Density, string> = {
   cozy: '36px',
 };
 
+function readLiveSkin(): Skin {
+  const domSkin = typeof document !== 'undefined' ? document.documentElement.dataset.skin : undefined;
+  if (domSkin === 'dark' || domSkin === 'light') return domSkin;
+  return getSkin();
+}
+
+function readLiveDensity(): Density {
+  const domDensity = typeof document !== 'undefined' ? document.documentElement.dataset.density : undefined;
+  if (domDensity === 'compact' || domDensity === 'normal' || domDensity === 'cozy') return domDensity;
+  return getDensity();
+}
+
 function AppearancePanel() {
-  const [skin, setSkinState] = useState<Skin>(() => getSkin());
-  const [density, setDensityState] = useState<Density>(() => getDensity());
+  const [skin, setSkinState] = useState<Skin>(() => readLiveSkin());
+  const [density, setDensityState] = useState<Density>(() => readLiveDensity());
   const liveToastsEnabled = useEvents((s) => s.liveToastsEnabled);
   const setLiveToastsEnabled = useEvents((s) => s.setLiveToastsEnabled);
 
   useEffect(() => {
     const sync = () => {
-      setSkinState(getSkin());
-      setDensityState(getDensity());
+      setSkinState(readLiveSkin());
+      setDensityState(readLiveDensity());
     };
+    sync();
     window.addEventListener(APPEARANCE_EVENT, sync);
-    return () => window.removeEventListener(APPEARANCE_EVENT, sync);
+    window.addEventListener('storage', sync);
+    return () => {
+      window.removeEventListener(APPEARANCE_EVENT, sync);
+      window.removeEventListener('storage', sync);
+    };
   }, []);
 
   const chooseSkin = (next: Skin) => {
     setSkin(next);
-    setSkinState(next);
+    setSkinState(readLiveSkin());
   };
 
   const chooseDensity = (next: Density) => {
     setDensity(next);
-    setDensityState(next);
+    setDensityState(readLiveDensity());
   };
 
   return (
@@ -342,7 +359,7 @@ function AppearancePanel() {
           checked={liveToastsEnabled}
           onChange={setLiveToastsEnabled}
           label="开启实时成交与风控弹窗通知"
-          hint="当机器人完成开仓、平仓或触发风控守卫时在页面右下角弹出提示（也可在顶栏铃铛图标一键切换）。"
+          hint="当机器人完成开仓、平仓或触发风控守卫时在页面右上角弹出提示（也可在顶栏铃铛图标一键切换）。"
         />
       </Panel>
     </div>

@@ -16,6 +16,7 @@ export function ExchangeAccountFormModal({
   draftChecks,
   draftTestedAt,
   draftError,
+  submitError,
   testingDraft,
   busy,
   onClose,
@@ -31,6 +32,7 @@ export function ExchangeAccountFormModal({
   draftChecks: PreflightCheck[] | null;
   draftTestedAt: number | null;
   draftError: string | null;
+  submitError?: string | null;
   testingDraft: boolean;
   busy: boolean;
   onClose: () => void;
@@ -38,6 +40,7 @@ export function ExchangeAccountFormModal({
   onTestDraft: () => void;
   onSubmit: () => void;
 }) {
+  const testingStoredKey = editing !== null && !draft.apiKey.trim() && !draft.apiSecret;
   return (
     <Modal
       open={open}
@@ -46,15 +49,26 @@ export function ExchangeAccountFormModal({
       width="max-w-xl"
       footer={
         <>
-          <Button variant="ghost" busy={testingDraft} onClick={onTestDraft}>
-            测试连接
+          <Button
+            variant="ghost"
+            busy={testingDraft}
+            onClick={onTestDraft}
+            title={
+              testingStoredKey
+                ? '使用服务端已保存的加密密钥直接探测交易所连通性'
+                : '使用当前输入的 API Key 与 Secret 探测交易所连通性'
+            }
+          >
+            {testingStoredKey ? '测试已存密钥' : '测试连接'}
           </Button>
           <span className="mr-auto text-xs text-ink-faint">
             {draftChecks
               ? `${checksPassed(draftChecks) ? '检查通过' : '存在阻断项'}${
                   draftTestedAt ? ` · 测试于 ${fmtTime(new Date(draftTestedAt).toISOString())}` : ''
                 }`
-              : '保存前建议先测一次。'}
+              : testingStoredKey
+                ? '留空密钥可直接测试已存凭证。'
+                : '保存前建议先测一次。'}
           </span>
           <Button onClick={onClose}>取消</Button>
           <Button variant="primary" busy={busy} onClick={onSubmit}>
@@ -101,8 +115,8 @@ export function ExchangeAccountFormModal({
           label="名称"
           hint={
             draft.exchange === 'gate'
-              ? '便于识别的名称 — 例如“Gate 测试网”“主账户”。'
-              : '便于识别的名称 — 例如“币安模拟盘”“主账户”。'
+              ? '便于识别的名称 — 例如“Gate 测试网”“Gate 主网子账号”。'
+              : '便于识别的名称 — 例如“币安测试网”“币安主网子账号”。'
           }
         >
           <TextInput value={draft.label} onChange={(event) => onChangeDraft({ ...draft, label: event.target.value })} />
@@ -213,6 +227,8 @@ export function ExchangeAccountFormModal({
           请使用已开启合约交易、但<span className="font-semibold">已禁用提现</span>的密钥。
           如果交易所支持，再按 IP 限制。
         </div>
+
+        {submitError && <ErrorNote>{submitError}</ErrorNote>}
       </div>
     </Modal>
   );
@@ -222,12 +238,14 @@ export function DeleteExchangeAccountModal({
   removing,
   exchangeLabel,
   busy,
+  submitError,
   onClose,
   onConfirm,
 }: {
   removing: ExchangeAccountRow | null;
   exchangeLabel: string;
   busy: boolean;
+  submitError?: string | null;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -268,6 +286,7 @@ export function DeleteExchangeAccountModal({
             交易所可能出于安全策略自动禁用被泄露的密钥；本操作不会在交易所侧撤销该密钥的权限，
             如需彻底失效请同时到交易所后台删除该 API Key。
           </div>
+          {submitError && <ErrorNote>{submitError}</ErrorNote>}
         </div>
       )}
     </Modal>

@@ -41,6 +41,8 @@ export function ExchangeAccountsSection() {
   const [draft, setDraft] = useState<AccountDraft>(EMPTY_ACCOUNT);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [tests, setTests] = useState<Record<number, TestOutcome>>({});
   const [openTests, setOpenTests] = useState<Record<number, boolean>>({});
   const [testingId, setTestingId] = useState<number | null>(null);
@@ -92,6 +94,7 @@ export function ExchangeAccountsSection() {
     return a >= b ? liveTotals.readAt : testnetTotals.readAt;
   }, [liveTotals.readAt, testnetTotals.readAt]);
   const failedReads = liveTotals.failed + testnetTotals.failed;
+  const skippedAssets = liveTotals.skippedAsset + testnetTotals.skippedAsset;
 
   const refreshOne = useCallback(async (id: number) => {
     setRefreshingId(id);
@@ -137,6 +140,7 @@ export function ExchangeAccountsSection() {
     const usable = picked ?? exchanges.find((row) => row.available) ?? exchanges[0];
     setDraft({ ...EMPTY_ACCOUNT, exchange: usable?.id ?? 'binance' });
     setError(null);
+    setSubmitError(null);
     setDraftChecks(null);
     setDraftTestedAt(null);
     setDraftError(null);
@@ -153,6 +157,7 @@ export function ExchangeAccountsSection() {
       canTrade: row.canTrade,
     });
     setError(null);
+    setSubmitError(null);
     setDraftChecks(null);
     setDraftTestedAt(null);
     setDraftError(null);
@@ -162,6 +167,7 @@ export function ExchangeAccountsSection() {
   const close = () => {
     setCreating(false);
     setEditing(null);
+    setSubmitError(null);
     setDraftChecks(null);
     setDraftTestedAt(null);
     setDraftError(null);
@@ -172,12 +178,42 @@ export function ExchangeAccountsSection() {
 
   const runDraftTest = async () => {
     setDraftError(null);
+    setSubmitError(null);
     setDraftChecks(null);
     setDraftTestedAt(null);
-    if (!draft.apiKey.trim() || !draft.apiSecret) {
-      setDraftError('请先填写 API Key 与 API Secret，然后再测试。');
+
+    const hasKey = draft.apiKey.trim().length > 0;
+    const hasSecret = draft.apiSecret.length > 0;
+
+    if (editing && !hasKey && !hasSecret) {
+      if (editing.exchange === 'gate' && draft.testnet !== editing.testnet) {
+        setDraftError('你切换了 Gate 交易环境；测试新环境请重新填写对应的 API Key 与 API Secret，或先保存后再测。');
+        return;
+      }
+      setTestingDraft(true);
+      try {
+        const result = await api.testExchangeAccount(editing.id);
+        setDraftChecks(result.checks ?? []);
+      } catch (err) {
+        const payload = (err as Error & { payload?: { checks?: PreflightCheck[] } }).payload;
+        setDraftChecks(payload?.checks ?? []);
+        setDraftError((err as Error).message);
+      } finally {
+        setDraftTestedAt(Date.now());
+        setTestingDraft(false);
+      }
       return;
     }
+
+    if (!hasKey || !hasSecret) {
+      setDraftError(
+        editing
+          ? '更换密钥并测试时请同时填写新的 API Key 与 API Secret；若要直接测试已存密钥，请保持两项均留空。'
+          : '请先填写 API Key 与 API Secret，然后再测试。',
+      );
+      return;
+    }
+
     setTestingDraft(true);
     try {
       const result = await api.testExchangeDraft(buildPayload());
@@ -194,9 +230,13 @@ export function ExchangeAccountsSection() {
 
   const submit = async () => {
     setBusy(true);
+    setSubmitError(null);
     setError(null);
     try {
       if (editing) {
+        if (!draft.label.trim()) {
+          throw new Error('凭证名称不能为空。');
+        }
         await api.updateExchangeAccount(editing.id, buildExchangeAccountUpdatePayload(draft, envTestnet));
       } else {
         if (!draft.label.trim() || !draft.apiKey.trim() || !draft.apiSecret) {
@@ -207,7 +247,7 @@ export function ExchangeAccountsSection() {
       close();
       query.reload();
     } catch (err) {
-      setError((err as Error).message);
+      setSubmitError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -216,13 +256,14 @@ export function ExchangeAccountsSection() {
   const remove = async () => {
     if (!removing) return;
     setBusy(true);
+    setDeleteError(null);
     setError(null);
     try {
       await api.deleteExchangeAccount(removing.id);
       setRemoving(null);
       query.reload();
     } catch (err) {
-      setError((err as Error).message);
+      setDeleteError((err as Error).message);
     } finally {
       setBusy(false);
     }
@@ -280,12 +321,23 @@ export function ExchangeAccountsSection() {
               <span className="text-xs font-medium text-ink-lo">{liveTotals.asset}</span>
             </div>
             <div className="num mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-lo">
-              <span>钱包 <strong className="text-ink-mid">{fmtAmount(liveTotals.wallet)}</strong></span>
-              <span>可用 <strong className="text-ink-mid">{fmtAmount(liveTotals.available)}</strong></span>
-              {liveTotals.unrealized !== 0 && (
+              <span>
+                钱包{' '}
+                <strong className="text-ink-mid">
+                  {liveTotals.counted > 0 ? fmtAmount(liveTotals.wallet) : '—'}
+                </strong>
+              </span>
+              <span>
+                可用{' '}
+                <strong className="text-ink-mid">
+                  {liveTotals.counted > 0 ? fmtAmount(liveTotals.available) : '—'}
+                </strong>
+              </span>
+              {liveTotals.counted > 0 && liveTotals.unrealized !== 0 && (
                 <span>
                   浮盈{' '}
                   <strong className={liveTotals.unrealized > 0 ? 'text-up' : 'text-down'}>
+                    {liveTotals.unrealized > 0 ? '+' : ''}
                     {fmtAsset(liveTotals.unrealized, liveTotals.asset)}
                   </strong>
                 </span>
@@ -311,8 +363,18 @@ export function ExchangeAccountsSection() {
               <span className="text-xs font-medium text-ink-lo">{testnetTotals.asset}</span>
             </div>
             <div className="num mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-ink-faint">
-              <span>钱包 <strong className="text-ink-lo">{fmtAmount(testnetTotals.wallet)}</strong></span>
-              <span>可用 <strong className="text-ink-lo">{fmtAmount(testnetTotals.available)}</strong></span>
+              <span>
+                钱包{' '}
+                <strong className="text-ink-lo">
+                  {testnetTotals.counted > 0 ? fmtAmount(testnetTotals.wallet) : '—'}
+                </strong>
+              </span>
+              <span>
+                可用{' '}
+                <strong className="text-ink-lo">
+                  {testnetTotals.counted > 0 ? fmtAmount(testnetTotals.available) : '—'}
+                </strong>
+              </span>
               <span>不计入实盘</span>
             </div>
           </div>
@@ -356,13 +418,15 @@ export function ExchangeAccountsSection() {
                   title={`快捷添加 ${ex.label} 凭证`}
                 >
                   <Plus className="h-3 w-3" />
-                  {ex.id === 'binance' ? '币安' : 'Gate.io'}
+                  {ex.label.replace(/ USDT 本位合约/, '')}
                 </button>
               ))}
             </div>
             <div className="mt-1.5 text-[11px] text-ink-faint">
               {failedReads > 0 ? (
                 <span className="text-warn">⚠ {failedReads} 个凭证余额读取失败，未计入合计</span>
+              ) : skippedAssets > 0 ? (
+                <span className="text-warn">⚠ {skippedAssets} 个凭证以其他币种计价，未混币累加</span>
               ) : (
                 <span>读取于 {latestReadAt ? timeAgo(latestReadAt) : '—'} · 共享钱包按凭证回报独立展示</span>
               )}
@@ -441,7 +505,10 @@ export function ExchangeAccountsSection() {
                 refreshing={refreshingId === row.id}
                 onTest={() => void test(row)}
                 onEdit={() => openEdit(row)}
-                onRemove={() => setRemoving(row)}
+                onRemove={() => {
+                  setDeleteError(null);
+                  setRemoving(row);
+                }}
                 onRefresh={() => void refreshOne(row.id)}
                 onToggleTest={(next) => setOpenTests((current) => ({ ...current, [row.id]: next }))}
               />
@@ -459,10 +526,14 @@ export function ExchangeAccountsSection() {
         draftChecks={draftChecks}
         draftTestedAt={draftTestedAt}
         draftError={draftError}
+        submitError={submitError}
         testingDraft={testingDraft}
         busy={busy}
         onClose={close}
-        onChangeDraft={setDraft}
+        onChangeDraft={(next) => {
+          setSubmitError(null);
+          setDraft(next);
+        }}
         onTestDraft={() => void runDraftTest()}
         onSubmit={() => void submit()}
       />
@@ -471,7 +542,11 @@ export function ExchangeAccountsSection() {
         removing={removing}
         exchangeLabel={removing ? exchangeLabel(removing.exchange) : ''}
         busy={busy}
-        onClose={() => setRemoving(null)}
+        submitError={deleteError}
+        onClose={() => {
+          setDeleteError(null);
+          setRemoving(null);
+        }}
         onConfirm={() => void remove()}
       />
     </div>

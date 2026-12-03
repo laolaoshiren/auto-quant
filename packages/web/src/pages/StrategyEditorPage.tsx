@@ -29,7 +29,7 @@ import { STRATEGY_PRESETS, resolvePreset } from '@aq/shared';
 import { api } from '../lib/api';
 import { useApp } from '../lib/store';
 import { useCopy, useDocumentTitle, usePolled } from '../lib/hooks';
-import { activePreset, cloneConfig, presetById, validateStrategy } from '../lib/strategy';
+import { activePreset, cloneConfig, fieldLabelForPath, presetById, validateStrategy } from '../lib/strategy';
 import { PAGE_LABEL, presetLabel } from '../lib/glossary';
 import { Badge, Button, CopyButton, ErrorNote, Modal, Panel, Select, Spinner3, cn } from '../components/ui';
 import { CoinSourceSection, IndicatorsSection } from '../components/StrategyFields';
@@ -49,6 +49,11 @@ const TABS = [
   { id: 'protection', label: '保护与限流', icon: ShieldCheck },
   { id: 'prompt', label: '提示词', icon: FileText },
 ] as const;
+
+const SAVE_SHORTCUT =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+    ? '⌘S'
+    : 'Ctrl+S';
 
 type TabId = (typeof TABS)[number]['id'];
 
@@ -206,7 +211,11 @@ export function StrategyEditorPage() {
         name: record.name,
         description: record.description,
         presetId: record.presetId,
-        config: cloneConfig(record.config),
+        config: {
+          ...cloneConfig(record.config),
+          name: record.name,
+          description: record.description,
+        },
       });
       setDirty(false);
     } else if (recordQuery.error) {
@@ -482,9 +491,19 @@ export function StrategyEditorPage() {
               </Badge>
             )}
             {errorCount > 0 && (
-              <Badge tone={validation?.ok ? 'muted' : 'down'} title="点击下方任意分区查看具体字段">
-                {errorCount} 处校验问题
-              </Badge>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowErrors(true);
+                  const firstPath = Object.keys(validation?.errors ?? {})[0];
+                  if (firstPath) selectTab(tabForPath(firstPath));
+                }}
+                title="点击展开校验问题并定位到首个异常字段"
+                className="inline-flex items-center gap-1 rounded border border-down/50 bg-down/15 px-2 py-0.5 text-xs font-semibold text-down transition hover:bg-down/25"
+              >
+                <TriangleAlert aria-hidden className="h-3 w-3 shrink-0" />
+                <span>{errorCount} 处校验问题</span>
+              </button>
             )}
           </div>
 
@@ -543,13 +562,13 @@ export function StrategyEditorPage() {
           className="flex flex-wrap items-center gap-1 rounded-lg border border-base-750 bg-base-900 p-1"
         >
           {TABS.map((item) => {
-            const count = showErrors ? tabErrors[item.id] : 0;
+            const count = tabErrors[item.id];
             return (
               <TabsPrimitive.Trigger
                 key={item.id}
                 value={item.id}
                 className={cn(
-                  'inline-flex h-8 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition',
+                  'inline-flex h-9 items-center gap-1.5 rounded-md border px-3 text-xs font-medium transition sm:h-8',
                   'border-transparent text-ink-lo hover:bg-base-850 hover:text-ink-hi',
                   'data-[state=active]:border-base-600 data-[state=active]:bg-base-800 data-[state=active]:text-ink-strong',
                 )}
@@ -604,8 +623,10 @@ export function StrategyEditorPage() {
           <Panel title={`校验问题（${errorCount}）`} bodyClassName="p-3">
             <ul className="space-y-1.5">
               {Object.entries(validation?.errors ?? {}).map(([path, message]) => (
-                <li key={path} className="flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs">
-                  <span className="num shrink-0 text-down">{path}</span>
+                <li key={path} className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                  <span className="shrink-0 font-semibold text-down" title={path}>
+                    {fieldLabelForPath(path)}
+                  </span>
                   <span className="min-w-0 text-ink-lo">{message}</span>
                   <Button
                     size="sm"
@@ -638,8 +659,8 @@ export function StrategyEditorPage() {
         )}
       </div>
 
-      {/* 吸底保存操作条 */}
-      <footer className="sticky bottom-0 z-20 -mx-3 mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-base-700 bg-base-900 px-3 py-2.5 sm:-mx-4 sm:px-4 lg:-mx-5 lg:px-5 2xl:-mx-6 2xl:px-6">
+      {/* 吸底保存操作条（移动端自动避让底部 4-Tab 栏，避免被遮挡或横向溢出） */}
+      <footer className="sticky bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-20 mt-4 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-raised md:bottom-0 md:-mx-4 md:rounded-none md:border-x-0 md:border-b-0 md:px-4 md:shadow-none lg:-mx-5 lg:px-5 2xl:-mx-6 2xl:px-6">
         <div className="flex flex-wrap items-center gap-2.5 text-xs">
           <SaveState saving={saving} dirty={dirty} isNew={isNew && state.id === 0} />
           {errorCount > 0 && (
@@ -657,7 +678,11 @@ export function StrategyEditorPage() {
           )}
           {!errorCount && (
             <span className="hidden text-ink-faint sm:inline">
-              快捷键 <kbd className="num rounded border border-base-700 bg-base-850 px-1 py-0.5 text-[10px]">⌘S</kbd> 保存草稿
+              快捷键{' '}
+              <kbd className="num rounded border border-base-700 bg-base-850 px-1 py-0.5 text-[10px]">
+                {SAVE_SHORTCUT}
+              </kbd>{' '}
+              保存草稿
             </span>
           )}
         </div>
@@ -672,7 +697,6 @@ export function StrategyEditorPage() {
             }
             onClick={() => {
               if (state.id === 0) return;
-              if (dirty && !window.confirm('体检会先保存当前修改，然后运行一次真实模型调用。继续？')) return;
               setCheckOpen(true);
             }}
           />
@@ -680,7 +704,7 @@ export function StrategyEditorPage() {
             variant="primary"
             onClick={() => void save().catch(() => undefined)}
             busy={saving}
-            title="保存修改（⌘S / Ctrl+S）"
+            title={`保存修改（${SAVE_SHORTCUT}）`}
             disabled={!dirty && state.id > 0}
           >
             {!saving && <Save aria-hidden className="h-3.5 w-3.5" />}
@@ -724,6 +748,7 @@ export function StrategyEditorPage() {
             ? {
                 id: state.id,
                 name: state.name,
+                config: state.config,
                 dirty,
                 saveFirst: async () => {
                   const id = await save();
@@ -756,7 +781,7 @@ const SaveState = memo(function SaveState({
   }
   if (dirty) {
     return (
-      <Badge tone="warn" title="修改只存在于这个页面，按 ⌘S 或点「保存修改」写入服务端">
+      <Badge tone="warn" title={`修改只存在于这个页面，按 ${SAVE_SHORTCUT} 或点「保存修改」写入服务端`}>
         <TriangleAlert aria-hidden className="h-3 w-3" />
         有未保存的修改
       </Badge>

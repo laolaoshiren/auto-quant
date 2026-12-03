@@ -5,6 +5,7 @@
  * 用户主动清空实时缓冲后，轮询不得将历史日志重新灌回。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Activity,
   ArrowDownToLine,
@@ -30,7 +31,6 @@ import { useDocumentTitle, usePolled, useTicker } from '../lib/hooks';
 import {
   Badge,
   Button,
-  CopyButton,
   Dot,
   ErrorNote,
   Panel,
@@ -140,7 +140,12 @@ const SCOPE_TONE: Record<string, string> = {
 
 function highlightNumbers(text: string): ReactNode[] {
   const parts: ReactNode[] = [];
-  const re = /([+-]\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)(?=\s?(?:USDT|U|ms|%|x(?![a-z])))/g;
+  /*
+   * 仅匹配独立的有符号数值或带单位数值，避免误伤 ISO 日期（如 2026-12-03）、
+   * 模型标识（如 deepseek-v3）或时区偏移（UTC+8）。
+   */
+  const re =
+    /(?<![A-Za-z0-9_-])([+-]\d+(?:\.\d+)?)(?=(?:\s|$|[,;)\]}]|%|USDT|U\b|ms\b|s\b|R\b|x(?![A-Za-z])))|(?<![A-Za-z0-9_-])(\d+(?:\.\d+)?)(?=\s?(?:USDT|U\b|ms\b|%|x(?![A-Za-z])))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -308,6 +313,7 @@ export function DataPage() {
     }${line.scope ? `[${line.scope}] ` : ''}${line.message}`;
 
   const copyBuffer = async () => {
+    if (shown.length === 0) return;
     const text = shown.map(formatLineText).join('\n');
     try {
       await navigator.clipboard.writeText(text);
@@ -355,6 +361,8 @@ export function DataPage() {
   };
   const hasLines = shown.length > 0;
 
+  const rawVersion = system?.version ?? health?.version;
+  const formattedVersion = rawVersion ? `v${rawVersion.replace(/^v/i, '')}` : '—';
   const weightUsed = system?.weightUsed ?? 0;
   const weightLimit = system?.weightLimit ?? 0;
   const weightPct = weightLimit > 0 ? Math.min(100, Math.round((weightUsed / weightLimit) * 100)) : 0;
@@ -440,14 +448,12 @@ export function DataPage() {
           </div>
           <div className="num mt-1 flex items-baseline justify-between gap-2 text-lg font-semibold">
             <UptimeReadout baseSeconds={health?.uptimeSeconds ?? null} loadedAt={healthLoadedAt} />
-            <span className="text-xs font-normal text-ink-faint">
-              v{system?.version ?? health?.version ?? '—'}
-            </span>
+            <span className="text-xs font-normal text-ink-faint">{formattedVersion}</span>
           </div>
         </div>
 
         <div className="flex flex-col justify-between rounded-lg border border-base-700 bg-base-900 px-3.5 py-2.5">
-          <div className="flex items-center justify-between text-xs text-ink-lo">
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span>日志归档与导出</span>
             <span className="num text-[11px] text-ink-faint">当前 {fmtInt(matched.length)} 条</span>
           </div>
@@ -472,7 +478,19 @@ export function DataPage() {
               <FileJson aria-hidden className="h-3.5 w-3.5" />
               JSON
             </Button>
-            <CopyButton onCopy={() => void copyBuffer()} copied={copied} />
+            <Button
+              size="sm"
+              variant={copied ? 'success' : 'ghost'}
+              disabled={matched.length === 0}
+              onClick={() => void copyBuffer()}
+              title={matched.length === 0 ? '当前没有可复制的日志' : '复制当前显示的日志到剪贴板'}
+            >
+              {copied ? <Check aria-hidden className="h-3.5 w-3.5" /> : <Copy aria-hidden className="h-3.5 w-3.5" />}
+              {copied ? '已复制' : '复制'}
+            </Button>
+            <Link to="/traders" className="ml-auto text-[11px] text-accent hover:underline">
+              成交/订单审计 →
+            </Link>
           </div>
         </div>
       </div>
@@ -579,8 +597,8 @@ export function DataPage() {
           </div>
 
           {/* 第二行：搜索 + 模块筛选 + 对象筛选 */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-64 max-w-full shrink-0">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="relative w-full sm:w-64 sm:shrink-0">
               <Search
                 aria-hidden
                 className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
@@ -591,50 +609,52 @@ export function DataPage() {
                 onChange={(event) => setSearch(event.target.value)}
                 placeholder="搜索日志内容、币种、错误码…"
                 aria-label="过滤日志消息"
-                className="input num !h-8 w-full !pl-8 !pr-7 text-xs"
+                className="input num !h-9 w-full !pl-8 !pr-8 text-xs sm:!h-8"
               />
               {search && (
                 <button
                   type="button"
                   onClick={() => setSearch('')}
                   aria-label="清空搜索词"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+                  className="absolute right-1.5 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint hover:text-ink-hi sm:h-6 sm:w-6"
                 >
                   <X aria-hidden className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
 
-            <div className="w-40">
-              <Select
-                aria-label="按模块过滤"
-                className="h-8 text-xs leading-[30px]"
-                value={scopeKind}
-                onChange={(event) => setScopeKind(event.target.value as ScopeKind)}
-              >
-                {SCOPE_CATEGORIES.map((cat) => (
-                  <option key={cat.id} value={cat.id}>
-                    {cat.label}
-                  </option>
-                ))}
-              </Select>
-            </div>
+            <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:items-center">
+              <div className="min-w-0 sm:w-40">
+                <Select
+                  aria-label="按模块过滤"
+                  className="h-9 text-xs leading-[34px] sm:h-8 sm:leading-[30px]"
+                  value={scopeKind}
+                  onChange={(event) => setScopeKind(event.target.value as ScopeKind)}
+                >
+                  {SCOPE_CATEGORIES.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.label}
+                    </option>
+                  ))}
+                </Select>
+              </div>
 
-            <div className="w-44">
-              <Select
-                aria-label="按机器人或系统过滤"
-                className="h-8 text-xs leading-[30px]"
-                value={traderFilter}
-                onChange={(event) => setTraderFilter(event.target.value)}
-              >
-                <option value="all">全部对象</option>
-                <option value="system">仅系统级日志</option>
-                {traderOptions.map((id) => (
-                  <option key={id} value={String(id)}>
-                    #{id} {traderNameMap.get(id) ?? `机器人 ${id}`}
-                  </option>
-                ))}
-              </Select>
+              <div className="min-w-0 sm:w-44">
+                <Select
+                  aria-label="按机器人或系统过滤"
+                  className="h-9 text-xs leading-[34px] sm:h-8 sm:leading-[30px]"
+                  value={traderFilter}
+                  onChange={(event) => setTraderFilter(event.target.value)}
+                >
+                  <option value="all">全部对象</option>
+                  <option value="system">仅系统级日志</option>
+                  {traderOptions.map((id) => (
+                    <option key={id} value={String(id)}>
+                      #{id} {traderNameMap.get(id) ?? `机器人 ${id}`}
+                    </option>
+                  ))}
+                </Select>
+              </div>
             </div>
 
             {filtering && (
@@ -666,8 +686,8 @@ export function DataPage() {
           className={cn(
             'overflow-y-auto overflow-x-hidden bg-base-950 font-mono text-[12.5px] leading-relaxed',
             hasLines
-              ? 'min-h-[260px] max-h-[62dvh] flex-1 lg:min-h-0 lg:max-h-none'
-              : 'min-h-[160px] flex-1',
+              ? 'min-h-[380px] max-h-[72dvh] flex-1 lg:min-h-0 lg:max-h-none'
+              : 'min-h-[180px] flex-1',
           )}
         >
           {source === 'rest' && restQuery.loading && shown.length === 0 ? (
@@ -684,15 +704,21 @@ export function DataPage() {
               <span className="font-sans text-sm text-ink-lo">
                 {filtering
                   ? '没有匹配当前筛选条件的日志 —— 请放宽级别、模块或关键词。'
-                  : '暂无日志记录，服务运行后将自动推送写入。'}
+                  : source === 'rest'
+                    ? '服务端暂无已持久化的日志记录，服务运行后会自动落库。'
+                    : '暂无实时日志记录，服务运行后将自动推送写入。'}
               </span>
               {filtering ? (
                 <Button size="sm" onClick={resetFilters}>
                   清除全部筛选
                 </Button>
-              ) : (
+              ) : source === 'socket' ? (
                 <Button size="sm" onClick={() => setSource('rest')}>
                   查看持久化日志
+                </Button>
+              ) : (
+                <Button size="sm" busy={restQuery.loading} onClick={() => void restQuery.reload()}>
+                  重新拉取
                 </Button>
               )}
             </div>
@@ -761,7 +787,7 @@ export function DataPage() {
                         onClick={() => void copySingleLine(rowKey, line)}
                         title="复制此行日志"
                         aria-label="复制此行日志"
-                        className="ml-auto inline-flex h-6 w-6 items-center justify-center rounded text-ink-faint transition hover:bg-base-800 hover:text-ink-hi md:hidden"
+                        className="ml-auto inline-flex h-8 w-8 items-center justify-center rounded text-ink-faint transition hover:bg-base-800 hover:text-ink-hi md:hidden"
                       >
                         {isCopied ? (
                           <Check aria-hidden className="h-3.5 w-3.5 text-up" />
@@ -780,7 +806,7 @@ export function DataPage() {
                       onClick={() => void copySingleLine(rowKey, line)}
                       title="复制此行日志"
                       aria-label="复制此行日志"
-                      className="hidden h-6 w-6 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-base-800 hover:text-ink-hi group-hover:opacity-100 md:inline-flex"
+                      className="hidden h-6 w-6 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-base-800 hover:text-ink-hi focus-visible:opacity-100 group-hover:opacity-100 md:inline-flex"
                     >
                       {isCopied ? (
                         <Check aria-hidden className="h-3.5 w-3.5 text-up" />

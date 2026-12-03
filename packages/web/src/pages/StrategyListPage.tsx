@@ -15,7 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { StrategyRecord } from '@aq/shared';
+import type { StrategyConfig, StrategyRecord } from '@aq/shared';
 import { STRATEGY_PRESETS, coinSourceTypeLabel, resolvePreset } from '@aq/shared';
 import { api } from '../lib/api';
 import { useApp } from '../lib/store';
@@ -50,7 +50,7 @@ export function StrategyListPage() {
   const [busy, setBusy] = useState<{ kind: 'create' | 'row'; id: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [presetOpen, setPresetOpen] = useState(false);
-  const [checkTarget, setCheckTarget] = useState<{ id: number; name: string } | null>(null);
+  const [checkTarget, setCheckTarget] = useState<{ id: number; name: string; config: StrategyConfig } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<StrategyRecord | null>(null);
   const [filter, setFilter] = useState('');
   const [modeFilter, setModeFilter] = useState<string>('all');
@@ -195,14 +195,14 @@ export function StrategyListPage() {
 
       {/* 筛选条：预设风格胶囊 + 紧凑搜索 */}
       {strategies.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-base-750 bg-base-900 px-3 py-2">
+        <div className="flex flex-col gap-2 rounded-lg border border-base-750 bg-base-900 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:py-2">
           <div role="group" aria-label="按预设风格筛选" className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               aria-pressed={modeFilter === 'all'}
               onClick={() => setModeFilter('all')}
               className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors',
+                'inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors sm:h-7 sm:px-2.5',
                 modeFilter === 'all'
                   ? 'border-accent/50 bg-accent/15 text-accent'
                   : 'border-base-700 bg-base-850 text-ink-lo hover:border-base-600 hover:text-ink-hi',
@@ -220,7 +220,7 @@ export function StrategyListPage() {
                   aria-pressed={active}
                   onClick={() => setModeFilter(preset.id)}
                   className={cn(
-                    'inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors',
+                    'inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors sm:h-7 sm:px-2.5',
                     active
                       ? 'border-accent/50 bg-accent/15 text-accent'
                       : 'border-base-700 bg-base-850 text-ink-lo hover:border-base-600 hover:text-ink-hi',
@@ -233,13 +233,13 @@ export function StrategyListPage() {
             })}
           </div>
 
-          <div className="relative w-56 shrink-0">
+          <div className="relative w-full sm:w-56 sm:shrink-0">
             <Search
               aria-hidden
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
             />
             <TextInput
-              className="h-8 !pl-8 !pr-7 text-xs"
+              className="h-9 !pl-8 !pr-8 text-xs sm:h-8"
               value={filter}
               onChange={(event) => setFilter(event.target.value)}
               placeholder="搜索策略名、描述或风格…"
@@ -250,7 +250,7 @@ export function StrategyListPage() {
                 type="button"
                 onClick={() => setFilter('')}
                 aria-label="清空搜索"
-                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+                className="absolute right-1.5 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded text-ink-faint hover:text-ink-hi sm:h-6 sm:w-6"
               >
                 <X aria-hidden className="h-3.5 w-3.5" />
               </button>
@@ -340,7 +340,7 @@ export function StrategyListPage() {
                       <div className="shrink-0" onClick={(event) => event.stopPropagation()}>
                         <StrategyRowMenu
                           busy={isBusy}
-                          onCheck={() => setCheckTarget({ id: record.id, name: record.name })}
+                          onCheck={() => setCheckTarget({ id: record.id, name: record.name, config: record.config })}
                           onDuplicate={() => void duplicate(record)}
                           onDelete={() => setDeleteTarget(record)}
                         />
@@ -375,7 +375,7 @@ export function StrategyListPage() {
                             risk.requireStopLoss ? 'text-up' : 'text-down',
                           )}
                         >
-                          {risk.requireStopLoss ? `强制 · 1:${risk.minRiskRewardRatio}` : `无强止 · 1:${risk.minRiskRewardRatio}`}
+                          {risk.requireStopLoss ? `强制 · 1:${risk.minRiskRewardRatio}` : `未设强止损 · 1:${risk.minRiskRewardRatio}`}
                         </div>
                       </div>
                     </div>
@@ -393,13 +393,19 @@ export function StrategyListPage() {
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={() => setCheckTarget({ id: record.id, name: record.name })}
+                        className="min-h-[36px] sm:min-h-0"
+                        onClick={() => setCheckTarget({ id: record.id, name: record.name, config: record.config })}
                         title="用真实模型跑一遍完整决策链路，验证策略是否能正常工作（不会下单）"
                       >
                         <ShieldCheck aria-hidden className="h-3.5 w-3.5 text-accent" />
                         体检
                       </Button>
-                      <Button size="sm" variant="ghost" onClick={() => navigate(`/strategy/${record.id}`)}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="min-h-[36px] sm:min-h-0"
+                        onClick={() => navigate(`/strategy/${record.id}`)}
+                      >
                         <Pencil aria-hidden className="h-3.5 w-3.5" />
                         编辑
                       </Button>
@@ -462,8 +468,8 @@ export function StrategyListPage() {
             }}
             className="w-full rounded-lg border border-base-700 bg-base-850 px-3.5 py-2.5 text-left transition hover:border-accent/60 hover:bg-base-800"
           >
-            <div className="text-base font-semibold text-ink-strong">空白（服务端默认值）</div>
-            <div className="mt-1 text-xs text-ink-lo">每个字段都取 Schema 默认值，适合完全从零编写规则。</div>
+            <div className="text-base font-semibold text-ink-strong">空白（系统默认参数）</div>
+            <div className="mt-1 text-xs text-ink-lo">每个字段都取系统默认参数，适合完全从零编写规则。</div>
           </button>
         </div>
       </Modal>
