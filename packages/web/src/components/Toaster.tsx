@@ -62,13 +62,15 @@ export function Toaster() {
               type="button"
               onClick={() => dismiss(toast.id)}
               aria-label="关闭通知"
-              className="ml-auto rounded p-0.5 text-ink-faint transition hover:bg-base-800 hover:text-ink-hi"
+              className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-ink-faint transition hover:bg-base-800 hover:text-ink-hi"
             >
-              <X aria-hidden className="h-3 w-3" />
+              <X aria-hidden className="h-3.5 w-3.5" />
             </button>
           </div>
-          <div className="mt-1 truncate text-xs font-medium text-ink-hi">{toast.title}</div>
-          {toast.body && <div className="mt-0.5 truncate text-[11.5px] text-ink-lo">{toast.body}</div>}
+          <div className="mt-1 break-words text-xs font-medium text-ink-hi">{toast.title}</div>
+          {toast.body && (
+            <div className="mt-0.5 line-clamp-2 break-words text-[11.5px] text-ink-lo">{toast.body}</div>
+          )}
         </div>
       ))}
     </div>

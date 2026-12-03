@@ -69,10 +69,11 @@ export function CoinIcon({
   className?: string;
 }) {
   const base = extractCoinBase(symbol);
-  const canTryRealIcon = KNOWN_COIN_ICONS.has(base) && !failedIconBases.has(base);
-  const [imgFailed, setImgFailed] = useState(!canTryRealIcon);
+  const [failedBase, setFailedBase] = useState<string | null>(null);
+  const canTryRealIcon =
+    KNOWN_COIN_ICONS.has(base) && !failedIconBases.has(base) && failedBase !== base;
 
-  if (canTryRealIcon && !imgFailed) {
+  if (canTryRealIcon) {
     return (
       <img
         src={`https://assets.coincap.io/assets/icons/${base}@2x.png`}
@@ -83,10 +84,10 @@ export function CoinIcon({
         referrerPolicy="no-referrer"
         onError={() => {
           failedIconBases.add(base);
-          setImgFailed(true);
+          setFailedBase(base);
         }}
         className={cn(
-          'h-5 w-5 shrink-0 rounded-full bg-base-800 object-cover ring-1 ring-white/10',
+          'h-5 w-5 shrink-0 rounded-full bg-base-800 object-cover ring-1 ring-ink-hi/10',
           className,
         )}
       />
@@ -100,7 +101,7 @@ export function CoinIcon({
       aria-hidden
       style={style}
       className={cn(
-        'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold leading-none text-white/95 ring-1 ring-white/10',
+        'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold leading-none text-white/95 ring-1 ring-ink-hi/10',
         className,
       )}
     >

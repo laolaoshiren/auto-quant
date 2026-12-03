@@ -4,7 +4,7 @@ import { Layout } from './components/Layout';
 import { FeedErrorBoundary } from './components/FeedErrorBoundary';
 import { GlobalTooltipLayer } from './components/GlobalTooltip';
 import { StaleTraderBanner } from './components/StaleTraderBanner';
-import { Button, Spinner, Spinner3 } from './components/ui';
+import { Button, Spinner, Spinner3, TooltipProvider } from './components/ui';
 import { useApp } from './lib/store';
 import { boundaryKeyFor } from './lib/routeBoundary';
 
@@ -56,7 +56,7 @@ export function App() {
   }
 
   return (
-    <>
+    <TooltipProvider>
       {/* 全局停摆横幅：放在 <Routes> 外层，所有路由下均可见。 */}
       <StaleTraderBanner />
       <GlobalTooltipLayer />
@@ -168,7 +168,7 @@ export function App() {
               </Lazy>
             }
           />
-          <Route path="/appearance" element={<Navigate to="/settings" replace />} />
+          <Route path="/appearance" element={<Navigate to="/settings?tab=appearance" replace />} />
           <Route
             path="/data"
             element={
@@ -195,7 +195,7 @@ export function App() {
           />
         </Route>
       </Routes>
-    </>
+    </TooltipProvider>
   );
 }
 
@@ -223,7 +223,7 @@ function RouteCrashFallback() {
         最可能的原因是某条数据不完整（页面内容一部分来自模型输出解析，字段缺失是常态）。
         <br />
         <strong className="font-semibold text-ink-mid">
-          顶栏与侧栏仍然可用 —— 点别的页面即可继续操作
+          顶部导航仍然可用 —— 点别的页面即可继续操作
         </strong>
         ，不需要重启服务。
       </div>

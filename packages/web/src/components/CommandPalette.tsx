@@ -31,6 +31,7 @@ import { api, type PreflightCheck, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { usePolled } from '../lib/hooks';
 import { useRunOnce } from '../lib/actions';
+import { isPaperView } from '../lib/glossary';
 import type { StrategyRecord } from '@aq/shared';
 import { NAV_ITEMS } from './nav';
 import { StopConsequence } from './ConfirmStopTrader';
@@ -39,6 +40,7 @@ import { Badge, Button, Dot, cn } from './ui';
 /** 选中一个需要确认的动作后，面板会切成这个状态。 */
 type Pending =
   | { kind: 'run-once'; trader: TraderRow }
+  | { kind: 'start'; trader: TraderRow }
   /*
    * ⚠️ `stop` 也走这个 `pending` 流程（外部 issue #121）。
    *
@@ -254,6 +256,15 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   const starting = traders.filter((trader) => !trader.isRunning && trader.status === 'starting');
   const stopped = traders.filter((trader) => !trader.isRunning && trader.status !== 'starting');
   const runningCount = system?.runningTraders.length ?? running.length;
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/i.test(navigator.platform || '');
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
+  const isTraderPaper = (trader: TraderRow) =>
+    isPaperView({
+      runtimeDryRun: null,
+      persistedDryRun: trader.dryRun,
+      processDryRun: system?.dryRun,
+    });
 
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -270,8 +281,10 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                 pending={pending}
                 busy={busy}
                 onCancel={() => setPending(null)}
+                onOpenTrader={() => go(`/traders/${pending.trader.id}`)}
                 onConfirm={() => {
                   if (pending.kind === 'stop') void stopBot(pending.trader);
+                  else if (pending.kind === 'start') void startBot(pending.trader);
                   else void runCycle(pending.trader);
                 }}
               />
@@ -294,9 +307,19 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                     onValueChange={setQuery}
                     placeholder="搜索页面、机器人、操作…"
                     style={{ outline: 'none' }}
-                    className="h-11 w-full bg-transparent text-md text-ink-hi placeholder:text-ink-faint"
+                    className="h-11 w-full bg-transparent text-[16px] text-ink-hi placeholder:text-ink-faint sm:text-md"
                   />
-                  <kbd className={KBD}>Esc</kbd>
+                  <kbd className={cn(KBD, 'hidden sm:inline-flex')}>Esc</kbd>
+                  <DialogPrimitive.Close asChild>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      aria-label="关闭命令面板"
+                      className="h-9 w-9 shrink-0 sm:hidden"
+                    >
+                      <X aria-hidden className="h-4 w-4" />
+                    </Button>
+                  </DialogPrimitive.Close>
                 </div>
 
                 <Command.List className="min-h-0 flex-1 overflow-y-auto p-1.5">
@@ -318,90 +341,115 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                         {item.to === '/traders' && runningCount > 0 && <Badge tone="up">{runningCount} 运行中</Badge>}
                       </Command.Item>
                     ))}
-                    {/* 旧链接仍然可达，所以命令面板里也给一条。 */}
-                    <Command.Item value="设置 settings" className={ITEM_CLASS} onSelect={() => go('/settings')}>
+                    <Command.Item value="系统设置 外观 settings appearance" className={ITEM_CLASS} onSelect={() => go('/settings')}>
                       <KeyRound aria-hidden className="h-4 w-4 shrink-0 text-ink-faint" />
-                      <span className="min-w-0 flex-1 truncate">设置</span>
-                      <span className="text-xs text-ink-faint">旧入口</span>
+                      <span className="min-w-0 flex-1 truncate">系统设置</span>
+                      <span className="text-xs text-ink-faint">模型 / 交易所 / 外观</span>
                     </Command.Item>
                   </Command.Group>
 
                   {traders.length > 0 && (
                     <Command.Group heading="切换机器人" className={GROUP_CLASS}>
-                      {traders.map((trader) => (
-                        <Command.Item
-                          key={trader.id}
-                          value={`机器人 ${trader.name} trader ${trader.id}`}
-                          className={ITEM_CLASS}
-                          onSelect={() => go(`/traders/${trader.id}`)}
-                        >
-                          <Bot aria-hidden className="h-4 w-4 shrink-0 text-ink-faint" />
-                          <span className="min-w-0 flex-1 truncate">{trader.name}</span>
-                          <span className="flex shrink-0 items-center gap-1.5 text-xs text-ink-lo">
-                            <Dot
-                              tone={trader.isRunning ? 'up' : trader.status === 'starting' ? 'warn' : 'muted'}
-                              pulse={trader.isRunning || trader.status === 'starting'}
-                            />
-                            {trader.isRunning ? '运行中' : trader.status === 'starting' ? '启动中' : '已停止'}
-                          </span>
-                        </Command.Item>
-                      ))}
+                      {traders.map((trader) => {
+                        const live = !isTraderPaper(trader);
+                        return (
+                          <Command.Item
+                            key={trader.id}
+                            value={`机器人 ${trader.name} ${live ? '实盘' : '模拟'} trader ${trader.id}`}
+                            className={ITEM_CLASS}
+                            onSelect={() => go(`/traders/${trader.id}`)}
+                          >
+                            <Bot aria-hidden className="h-4 w-4 shrink-0 text-ink-faint" />
+                            <span className="min-w-0 flex-1 truncate">{trader.name}</span>
+                            {live && <Badge tone="warn">[实盘]</Badge>}
+                            <span className="flex shrink-0 items-center gap-1.5 text-xs text-ink-lo">
+                              <Dot
+                                tone={trader.isRunning ? 'up' : trader.status === 'starting' ? 'warn' : 'muted'}
+                                pulse={trader.isRunning || trader.status === 'starting'}
+                              />
+                              {trader.isRunning ? '运行中' : trader.status === 'starting' ? '启动中' : '已停止'}
+                            </span>
+                          </Command.Item>
+                        );
+                      })}
                     </Command.Group>
                   )}
 
                   {(running.length > 0 || starting.length > 0 || stopped.length > 0) && (
                     <Command.Group heading="机器人操作" className={GROUP_CLASS}>
-                      {starting.map((trader) => (
-                        <Command.Item
-                          key={`starting-${trader.id}`}
-                          value={`启动中 ${trader.name} starting ${trader.id}`}
-                          disabled
-                          className={ITEM_CLASS}
-                        >
-                          <LoaderCircle aria-hidden className="h-4 w-4 shrink-0 animate-spin text-ink-faint" />
-                          <span className="min-w-0 flex-1 truncate">启动中「{trader.name}」</span>
-                          <span className="shrink-0 text-xs text-ink-faint">正在预检</span>
-                        </Command.Item>
-                      ))}
-                      {running.map((trader) => (
-                        <Command.Item
-                          key={`stop-${trader.id}`}
-                          value={`停止 ${trader.name} stop ${trader.id}`}
-                          disabled={busy || actionBusyId === trader.id}
-                          className={ITEM_CLASS}
-                          onSelect={() => setPending({ kind: 'stop', trader })}
-                        >
-                          <Square aria-hidden className="h-4 w-4 shrink-0 text-down" />
-                          <span className="min-w-0 flex-1 truncate">停止「{trader.name}」</span>
-                          {actionBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
-                        </Command.Item>
-                      ))}
-                      {running.map((trader) => (
-                        <Command.Item
-                          key={`once-${trader.id}`}
-                          value={`立即执行 周期 ${trader.name} run once ${trader.id}`}
-                          disabled={busy || runOnceBusyId === trader.id}
-                          className={ITEM_CLASS}
-                          onSelect={() => setPending({ kind: 'run-once', trader })}
-                        >
-                          <Play aria-hidden className="h-4 w-4 shrink-0 text-accent" />
-                          <span className="min-w-0 flex-1 truncate">立即执行一次周期「{trader.name}」</span>
-                          {runOnceBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
-                        </Command.Item>
-                      ))}
-                      {stopped.map((trader) => (
-                        <Command.Item
-                          key={`start-${trader.id}`}
-                          value={`启动 ${trader.name} start ${trader.id}`}
-                          disabled={busy || actionBusyId === trader.id}
-                          className={ITEM_CLASS}
-                          onSelect={() => void startBot(trader)}
-                        >
-                          <Play aria-hidden className="h-4 w-4 shrink-0 text-up" />
-                          <span className="min-w-0 flex-1 truncate">启动「{trader.name}」</span>
-                          {actionBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
-                        </Command.Item>
-                      ))}
+                      {starting.map((trader) => {
+                        const live = !isTraderPaper(trader);
+                        return (
+                          <Command.Item
+                            key={`starting-${trader.id}`}
+                            value={`启动中 ${trader.name} ${live ? '实盘' : '模拟'} starting ${trader.id}`}
+                            disabled
+                            className={ITEM_CLASS}
+                          >
+                            <LoaderCircle aria-hidden className="h-4 w-4 shrink-0 animate-spin text-ink-faint" />
+                            <span className="min-w-0 flex-1 truncate">启动中「{trader.name}」</span>
+                            {live && <Badge tone="warn">[实盘]</Badge>}
+                            <span className="shrink-0 text-xs text-ink-faint">正在预检</span>
+                          </Command.Item>
+                        );
+                      })}
+                      {running.map((trader) => {
+                        const live = !isTraderPaper(trader);
+                        return (
+                          <Command.Item
+                            key={`stop-${trader.id}`}
+                            value={`停止 ${trader.name} ${live ? '实盘' : '模拟'} stop ${trader.id}`}
+                            disabled={busy || actionBusyId === trader.id}
+                            className={ITEM_CLASS}
+                            onSelect={() => setPending({ kind: 'stop', trader })}
+                          >
+                            <Square aria-hidden className="h-4 w-4 shrink-0 text-down" />
+                            <span className="min-w-0 flex-1 truncate">停止「{trader.name}」</span>
+                            {live && <Badge tone="warn">[实盘]</Badge>}
+                            {actionBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
+                          </Command.Item>
+                        );
+                      })}
+                      {running.map((trader) => {
+                        const live = !isTraderPaper(trader);
+                        return (
+                          <Command.Item
+                            key={`once-${trader.id}`}
+                            value={`立即执行 周期 ${trader.name} ${live ? '实盘' : '模拟'} run once ${trader.id}`}
+                            disabled={busy || runOnceBusyId === trader.id}
+                            className={ITEM_CLASS}
+                            onSelect={() => setPending({ kind: 'run-once', trader })}
+                          >
+                            <Play aria-hidden className="h-4 w-4 shrink-0 text-accent" />
+                            <span className="min-w-0 flex-1 truncate">立即执行一次周期「{trader.name}」</span>
+                            {live && <Badge tone="warn">[实盘]</Badge>}
+                            {runOnceBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
+                          </Command.Item>
+                        );
+                      })}
+                      {stopped.map((trader) => {
+                        const live = !isTraderPaper(trader);
+                        return (
+                          <Command.Item
+                            key={`start-${trader.id}`}
+                            value={`启动 ${trader.name} ${live ? '实盘' : '模拟'} start ${trader.id}`}
+                            disabled={busy || actionBusyId === trader.id}
+                            className={ITEM_CLASS}
+                            onSelect={() => {
+                              if (live) {
+                                setPending({ kind: 'start', trader });
+                              } else {
+                                void startBot(trader);
+                              }
+                            }}
+                          >
+                            <Play aria-hidden className="h-4 w-4 shrink-0 text-up" />
+                            <span className="min-w-0 flex-1 truncate">启动「{trader.name}」</span>
+                            {live ? <Badge tone="warn">[实盘]</Badge> : <Badge tone="accent">模拟</Badge>}
+                            {actionBusyId === trader.id && <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />}
+                          </Command.Item>
+                        );
+                      })}
                     </Command.Group>
                   )}
 
@@ -452,7 +500,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                     <span>执行</span>
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <kbd className={KBD}>⌘K</kbd>
+                    <kbd className={KBD}>{shortcutLabel}</kbd>
                     <span>开关</span>
                     <kbd className={KBD}>/</kbd>
                     <span>打开</span>
@@ -477,23 +525,28 @@ function ConfirmStep({
   pending,
   busy,
   onCancel,
+  onOpenTrader,
   onConfirm,
-
 }: {
   pending: Pending;
   busy: boolean;
   onCancel: () => void;
+  onOpenTrader: () => void;
   onConfirm: () => void;
 }) {
   const trader = pending.trader;
+  const title =
+    pending.kind === 'stop'
+      ? `停止「${trader.name}」`
+      : pending.kind === 'start'
+        ? `启动实盘「${trader.name}」`
+        : `立即执行一次周期「${trader.name}」`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="panel-head shrink-0">
-        <h2 className="min-w-0 truncate text-md font-semibold text-ink-hi">
-          {pending.kind === 'stop' ? `停止「${trader.name}」` : `立即执行一次周期「${trader.name}」`}
-        </h2>
-        <Button size="icon" variant="ghost" aria-label="关闭" onClick={onCancel}>
+        <h2 className="min-w-0 truncate text-md font-semibold text-ink-hi">{title}</h2>
+        <Button size="icon" variant="ghost" aria-label="关闭" className="h-9 w-9 sm:h-7 sm:w-7" onClick={onCancel}>
           <X aria-hidden className="h-4 w-4" />
         </Button>
       </header>
@@ -502,19 +555,33 @@ function ConfirmStep({
         {pending.kind === 'stop' ? (
           /* 后果文案与另外三个入口共用同一份（见 `ConfirmStopTrader.tsx`）。 */
           <StopConsequence name={trader.name} />
+        ) : pending.kind === 'start' ? (
+          <div className="space-y-2.5">
+            <p className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
+              该机器人为 <strong className="font-semibold">[实盘]</strong> 模式 —— 启动后将通过已绑定交易所凭证使用
+              <strong className="font-semibold">真实资金</strong>自动下单。
+            </p>
+            <p className="text-xs leading-relaxed text-ink-lo">
+              建议启动前先核对风控档位与账户可用保证金；也可进入机器人详情页查看完整预检清单。
+            </p>
+          </div>
         ) : (
           <p className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
             会立刻让模型做一次决策并执行 —— 如果该机器人是实盘模式，
             <strong className="font-semibold">这一步会真实下单</strong>，不等下一个周期。
           </p>
         )}
-
       </div>
 
-      <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-base-800 px-4 py-2.5">
+      <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-base-800 px-4 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
         <Button autoFocus onClick={onCancel}>
           取消
         </Button>
+        {pending.kind === 'start' && (
+          <Button variant="ghost" onClick={onOpenTrader}>
+            前往详情页
+          </Button>
+        )}
         {/*
           stop 用 danger（与另外三个入口一致），而不是 primary ——
           这是**停止真实在跑的循环**，不是"继续"。
@@ -524,7 +591,7 @@ function ConfirmStep({
           busy={busy}
           onClick={onConfirm}
         >
-          {pending.kind === 'stop' ? '确认停止' : '立即执行'}
+          {pending.kind === 'stop' ? '确认停止' : pending.kind === 'start' ? '确认启动实盘' : '立即执行'}
         </Button>
       </footer>
     </div>

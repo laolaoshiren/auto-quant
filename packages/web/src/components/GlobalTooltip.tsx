@@ -54,6 +54,7 @@ export type ParsedTooltip =
     };
 
 const OPEN_DELAY_MS = 240;
+const SKIP_DELAY_MS = 250;
 const HIDE_GRACE_MS = 60;
 const EDGE_MARGIN_PX = 12;
 const TARGET_GAP_PX = 9;
@@ -213,6 +214,8 @@ export function GlobalTooltipLayer() {
 
   const tipRef = useRef<HTMLDivElement | null>(null);
   const activeHostRef = useRef<Element | null>(null);
+  const isVisibleRef = useRef(false);
+  const lastVisibleAtRef = useRef(0);
   const openTimerRef = useRef<number | null>(null);
   const hideTimerRef = useRef<number | null>(null);
   const observerRef = useRef<MutationObserver | null>(null);
@@ -239,6 +242,10 @@ export function GlobalTooltipLayer() {
   const hideNow = useCallback(() => {
     clearTimers();
     detachObserver();
+    if (isVisibleRef.current) {
+      lastVisibleAtRef.current = Date.now();
+    }
+    isVisibleRef.current = false;
     activeHostRef.current = null;
     setState(null);
     setPos(null);
@@ -256,6 +263,8 @@ export function GlobalTooltipLayer() {
       }
 
       const isSameHost = activeHostRef.current === host;
+      const wasVisible = isVisibleRef.current;
+      const withinSkipGrace = wasVisible || Date.now() - lastVisibleAtRef.current < SKIP_DELAY_MS;
       activeHostRef.current = host;
 
       // 若悬停期间 React 动态更新 `data-aq-tip`，实时同步内容
@@ -270,24 +279,36 @@ export function GlobalTooltipLayer() {
       observer.observe(host, { attributes: true, attributeFilter: [TIP_ATTR] });
       observerRef.current = observer;
 
-      setState((prev) => {
-        if (prev?.visible && isSameHost) {
-          return { ...prev, text: rawText };
-        }
-        const nextId = ++instanceCounterRef.current;
+      if (wasVisible && isSameHost) {
+        setState((prev) => (prev ? { ...prev, text: rawText } : prev));
+        return;
+      }
 
-        openTimerRef.current = window.setTimeout(() => {
-          openTimerRef.current = null;
-          if (activeHostRef.current !== host || !host.isConnected) return;
-          setState((cur) =>
-            cur && cur.host === host
-              ? { ...cur, visible: true }
-              : { host, text: rawText, visible: true, instanceId: nextId },
-          );
-        }, OPEN_DELAY_MS);
+      const nextId = ++instanceCounterRef.current;
+      if (withinSkipGrace) {
+        isVisibleRef.current = true;
+        lastVisibleAtRef.current = Date.now();
+        setPos(null);
+        setState({ host, text: rawText, visible: true, instanceId: nextId });
+        return;
+      }
 
-        return { host, text: rawText, visible: false, instanceId: nextId };
-      });
+      isVisibleRef.current = false;
+      setPos(null);
+      setState({ host, text: rawText, visible: false, instanceId: nextId });
+
+      // 定时器放在 setState updater 外部，避免 StrictMode 下重复调度与定时器泄漏
+      openTimerRef.current = window.setTimeout(() => {
+        openTimerRef.current = null;
+        if (activeHostRef.current !== host || !host.isConnected) return;
+        isVisibleRef.current = true;
+        lastVisibleAtRef.current = Date.now();
+        setState((cur) =>
+          cur && cur.host === host
+            ? { ...cur, visible: true }
+            : { host, text: rawText, visible: true, instanceId: nextId },
+        );
+      }, OPEN_DELAY_MS);
     },
     [clearTimers, detachObserver, hideNow],
   );

@@ -2,7 +2,7 @@
 <html lang="zh-CN" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark light" />
     <title>AutoQuant · LLM 合约终端</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -12,7 +12,11 @@
         var root = document.documentElement;
         var read = function (key) {
           try {
-            return window.localStorage.getItem(key);
+            var val = window.localStorage.getItem(key);
+            if (val !== null) return val;
+          } catch (e) {}
+          try {
+            return window.sessionStorage.getItem(key);
           } catch (e) {
             return null;
           }

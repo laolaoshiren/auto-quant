@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
+import * as DialogPrimitive from '@radix-ui/react-dialog';
 import {
   Activity,
   Bell,
@@ -100,6 +101,10 @@ export function AppShell() {
   }, [userMenuOpen]);
 
   const settingsActive = SETTINGS_PATHS.some((p) => location.pathname.startsWith(p));
+  const settingsRootActive = location.pathname.startsWith('/settings');
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac|iPod|iPhone|iPad/i.test(navigator.platform || '');
+  const shortcutLabel = isMac ? '⌘K' : 'Ctrl+K';
   const primaryTraderHref = shell.fleetLive.primaryTraderId
     ? `/traders/${shell.fleetLive.primaryTraderId}`
     : '/traders';
@@ -111,12 +116,10 @@ export function AppShell() {
   const toggleSkin = () => {
     const next: Skin = skin === 'dark' ? 'light' : 'dark';
     setSkin(next);
-    setSkinState(next);
   };
 
   const changeDensity = (next: Density) => {
     setDensity(next);
-    setDensityState(next);
   };
 
   const showGlobalDryRun = shell.system !== null && shell.dryRun === true;
@@ -141,7 +144,7 @@ export function AppShell() {
       <header className="sticky top-0 z-30 flex h-12 shrink-0 items-center gap-2 border-b border-base-700 bg-base-900 px-3 sm:px-4">
         <button
           type="button"
-          className="btn btn-ghost btn-icon h-8 w-8 md:hidden"
+          className="btn btn-ghost btn-icon h-9 w-9 md:hidden"
           onClick={() => setMobileOpen(true)}
           aria-label="打开导航菜单"
         >
@@ -239,9 +242,10 @@ export function AppShell() {
           {/* Staleness / Live Socket Indicator */}
           {shell.stale.stale || shell.stale.failed ? (
             <Tooltip content={shell.stale.label ?? '系统状态异常'}>
-              <span className="inline-flex h-8 max-w-[200px] items-center gap-1.5 rounded-md border border-warn/40 bg-warn/10 px-2 text-xs font-medium text-warn">
+              <span className="inline-flex h-8 max-w-[96px] items-center gap-1.5 rounded-md border border-warn/40 bg-warn/10 px-2 text-xs font-medium text-warn sm:max-w-[200px]">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn animate-pulse" />
-                <span className="truncate">{shell.stale.label}</span>
+                <span className="hidden truncate sm:inline">{shell.stale.label}</span>
+                <span className="truncate sm:hidden">{shell.stale.failed ? '已离线' : '已延迟'}</span>
               </span>
             </Tooltip>
           ) : (
@@ -276,12 +280,12 @@ export function AppShell() {
             type="button"
             onClick={openCommandPalette}
             className="hidden h-8 items-center gap-1.5 rounded-md border border-base-700 bg-base-850 px-2 text-xs text-ink-lo transition-colors hover:border-base-600 hover:text-ink-hi sm:inline-flex"
-            title="打开快捷命令面板 (Ctrl/⌘ + K)"
+            title={`打开快捷命令面板 (${shortcutLabel})`}
           >
             <Search className="h-3.5 w-3.5" />
             <span className="hidden xl:inline">搜索</span>
             <kbd className="rounded border border-base-700 bg-base-900 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
-              ⌘K
+              {shortcutLabel}
             </kbd>
           </button>
 
@@ -291,7 +295,7 @@ export function AppShell() {
               type="button"
               onClick={() => setLiveToastsEnabled(!liveToastsEnabled)}
               className={cn(
-                'btn btn-ghost btn-icon h-8 w-8',
+                'btn btn-ghost btn-icon h-9 w-9 sm:h-8 sm:w-8',
                 liveToastsEnabled ? 'text-ink-mid hover:text-ink-hi' : 'text-ink-faint',
               )}
               aria-label={liveToastsEnabled ? '关闭成交通知弹窗' : '开启成交通知弹窗'}
@@ -305,7 +309,7 @@ export function AppShell() {
             <button
               type="button"
               onClick={toggleSkin}
-              className="btn btn-ghost btn-icon h-8 w-8 text-ink-mid hover:text-ink-hi"
+              className="btn btn-ghost btn-icon h-9 w-9 text-ink-mid hover:text-ink-hi sm:h-8 sm:w-8"
               aria-label={skin === 'dark' ? '切换浅色主题' : '切换深色主题'}
             >
               {skin === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -317,7 +321,7 @@ export function AppShell() {
             <Link
               to="/settings"
               className={cn(
-                'btn btn-ghost btn-icon h-8 w-8',
+                'btn btn-ghost btn-icon h-9 w-9 sm:h-8 sm:w-8',
                 settingsActive
                   ? 'border border-base-600 bg-base-800 text-accent'
                   : 'text-ink-mid hover:text-ink-hi',
@@ -333,7 +337,7 @@ export function AppShell() {
             <Link
               to="/faq"
               className={cn(
-                'btn btn-ghost btn-icon hidden h-8 w-8 sm:inline-flex',
+                'btn btn-ghost btn-icon hidden h-9 w-9 sm:inline-flex sm:h-8 sm:w-8',
                 location.pathname.startsWith('/faq')
                   ? 'border border-base-600 bg-base-800 text-accent'
                   : 'text-ink-mid hover:text-ink-hi',
@@ -350,7 +354,7 @@ export function AppShell() {
               type="button"
               onClick={() => setUserMenuOpen((v) => !v)}
               className={cn(
-                'flex h-8 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors',
+                'flex h-9 items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors sm:h-8',
                 userMenuOpen
                   ? 'border-base-600 bg-base-800 text-ink-strong'
                   : 'border-base-700 bg-base-850 text-ink-mid hover:border-base-600 hover:text-ink-hi',
@@ -366,7 +370,7 @@ export function AppShell() {
             </button>
 
             {userMenuOpen && (
-              <div className="absolute right-0 top-10 z-50 w-64 rounded-lg border border-base-600 bg-base-900 p-2 shadow-xl">
+              <div className="aq-popover animate-fade-in absolute right-0 top-10 z-50 w-64 rounded-lg p-2">
                 <div className="border-b border-base-700 px-2 py-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-sm font-medium text-ink-strong">
@@ -466,16 +470,19 @@ export function AppShell() {
         <Outlet />
       </main>
 
-      {/* Mobile Drawer (< 768px) */}
-      {mobileOpen && (
-        <div className="fixed inset-0 z-50 flex md:hidden">
-          <button
-            type="button"
-            aria-label="关闭菜单"
-            onClick={() => setMobileOpen(false)}
-            className="fixed inset-0 bg-black/60"
-          />
-          <aside className="relative z-10 flex w-72 max-w-[85vw] flex-col border-r border-base-700 bg-base-900 p-3">
+      {/* Mobile Drawer (< 768px) — Radix Dialog 提供 role="dialog"、aria-modal、Escape 关闭与焦点陷阱 */}
+      <DialogPrimitive.Root open={mobileOpen} onOpenChange={setMobileOpen}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="fixed inset-0 z-50 animate-fade-in bg-overlay backdrop-blur-sm md:hidden" />
+          <DialogPrimitive.Content
+            aria-label="导航菜单"
+            className="nav-drawer fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col border-r border-base-700 bg-base-900 px-3 pt-3 shadow-overlay outline-none md:hidden"
+          >
+            <DialogPrimitive.Title className="sr-only">导航菜单</DialogPrimitive.Title>
+            <DialogPrimitive.Description className="sr-only">
+              AutoQuant 移动端导航与舰队状态面板
+            </DialogPrimitive.Description>
+
             <div className="flex items-center justify-between border-b border-base-700 pb-2.5">
               <div className="flex items-center gap-2">
                 <span className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/40 bg-accent/15 text-accent">
@@ -488,21 +495,30 @@ export function AppShell() {
                   </div>
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon h-8 w-8"
-                onClick={() => setMobileOpen(false)}
-                aria-label="关闭菜单"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <DialogPrimitive.Close asChild>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon h-9 w-9"
+                  aria-label="关闭菜单"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </DialogPrimitive.Close>
             </div>
 
             <div className="my-2.5 rounded-md border border-base-700 bg-base-850 px-3 py-2 text-xs">
               <div className="flex items-center justify-between text-ink-lo">
-                <span>运行中机器人</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      shell.socketOpen ? 'bg-up' : 'bg-warn animate-pulse',
+                    )}
+                  />
+                  <span>{shell.socketOpen ? '实时在线' : '轮询兜底'}</span>
+                </span>
                 <span className="tabular-nums font-medium text-ink-strong">
-                  {shell.runningCount}/{shell.totalCount}
+                  {shell.runningCount}/{shell.totalCount} 运行
                 </span>
               </div>
               <div className="mt-1 flex items-center justify-between">
@@ -513,6 +529,14 @@ export function AppShell() {
                     : '--'}
                 </span>
               </div>
+              {pnl !== null && (
+                <div className="mt-1 flex items-center justify-between">
+                  <span className="text-ink-lo">舰队浮盈</span>
+                  <span className={cn('tabular-nums font-mono font-medium', pnlTone)}>
+                    {fmtUsdSigned(pnl)}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="flex-1 space-y-4 overflow-y-auto py-1">
@@ -525,6 +549,7 @@ export function AppShell() {
                       key={item.to}
                       to={item.to}
                       end={item.end}
+                      onClick={() => setMobileOpen(false)}
                       className={({ isActive }) =>
                         cn(
                           'flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium',
@@ -545,10 +570,11 @@ export function AppShell() {
                 <div className="px-2 text-[11px] font-medium text-ink-faint">系统配置</div>
                 <NavLink
                   to="/settings"
+                  onClick={() => setMobileOpen(false)}
                   className={({ isActive }) =>
                     cn(
                       'flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium',
-                      isActive || settingsActive
+                      isActive || settingsRootActive
                         ? 'border border-base-600 bg-base-800 text-ink-strong'
                         : 'text-ink-mid hover:bg-base-850 hover:text-ink-hi',
                     )
@@ -563,11 +589,12 @@ export function AppShell() {
                     <NavLink
                       key={item.to}
                       to={item.to}
+                      onClick={() => setMobileOpen(false)}
                       className={({ isActive }) =>
                         cn(
                           'flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium',
                           isActive
-                            ? 'bg-base-800 text-ink-strong'
+                            ? 'border border-base-600 bg-base-800 text-ink-strong'
                             : 'text-ink-mid hover:bg-base-850 hover:text-ink-hi',
                         )
                       }
@@ -579,11 +606,12 @@ export function AppShell() {
                 })}
                 <NavLink
                   to="/faq"
+                  onClick={() => setMobileOpen(false)}
                   className={({ isActive }) =>
                     cn(
                       'flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium',
                       isActive
-                        ? 'bg-base-800 text-ink-strong'
+                        ? 'border border-base-600 bg-base-800 text-ink-strong'
                         : 'text-ink-mid hover:bg-base-850 hover:text-ink-hi',
                     )
                   }
@@ -594,12 +622,12 @@ export function AppShell() {
               </div>
             </div>
 
-            <div className="border-t border-base-700 pt-2.5">
+            <div className="border-t border-base-700 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
               <div className="mb-2 flex items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={toggleSkin}
-                  className="btn btn-ghost h-8 flex-1 text-xs"
+                  className="btn btn-ghost h-9 flex-1 text-xs"
                 >
                   {skin === 'dark' ? (
                     <>
@@ -617,7 +645,7 @@ export function AppShell() {
                     setMobileOpen(false);
                     openCommandPalette();
                   }}
-                  className="btn btn-ghost h-8 flex-1 text-xs"
+                  className="btn btn-ghost h-9 flex-1 text-xs"
                 >
                   <Search className="h-3.5 w-3.5" /> 快捷搜索
                 </button>
@@ -630,9 +658,9 @@ export function AppShell() {
                 <LogOut className="h-3.5 w-3.5" /> 退出登录
               </button>
             </div>
-          </aside>
-        </div>
-      )}
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
 
       {/* Mobile Fixed Bottom 4-Tab Bar (< 768px) */}
       <nav
@@ -648,13 +676,23 @@ export function AppShell() {
               end={item.end}
               className={({ isActive }) =>
                 cn(
-                  'flex flex-1 flex-col items-center justify-center gap-0.5 py-1 text-[11px] font-medium transition-colors',
+                  'relative flex flex-1 flex-col items-center justify-center gap-0.5 py-1.5 text-[11px] font-medium transition-colors active:bg-base-850',
                   isActive ? 'text-accent' : 'text-ink-lo',
                 )
               }
             >
-              <Icon className="h-4 w-4" />
-              <span>{item.label}</span>
+              {({ isActive }) => (
+                <>
+                  {isActive && (
+                    <span
+                      aria-hidden
+                      className="absolute inset-x-4 top-0 h-[2px] rounded-b-full bg-accent"
+                    />
+                  )}
+                  <Icon className="h-4 w-4" />
+                  <span>{item.label}</span>
+                </>
+              )}
             </NavLink>
           );
         })}

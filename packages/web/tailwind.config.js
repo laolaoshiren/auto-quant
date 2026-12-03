@@ -126,10 +126,10 @@ export default {
       },
 
       boxShadow: {
-        /* 深色界面的层次主要靠边框与底色差，阴影只做微妙的分离 */
-        panel: '0 1px 2px 0 rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.02) inset',
-        raised: '0 4px 16px -6px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.03) inset',
-        overlay: '0 24px 64px -16px rgba(0,0,0,0.75)',
+        /* 阴影由 tokens.css CSS 变量按主题驱动：深色低噪微分离，浅色通透柔和 */
+        panel: 'var(--aq-shadow-panel)',
+        raised: 'var(--aq-shadow-raised)',
+        overlay: 'var(--aq-shadow-overlay)',
       },
 
       keyframes: {

@@ -93,7 +93,7 @@ export function SideBadge({ side }: { side: string }) {
  */
 export function CheckList({ checks }: { checks: PreflightCheck[] }) {
   if (checks.length === 0) {
-    return <p className="text-2xs text-ink-faint">未返回任何检查项。</p>;
+    return <p className="text-xs text-ink-faint">未返回任何检查项。</p>;
   }
 
   /** Falls back to `ok` when an older payload omits `severity`. */
@@ -145,13 +145,13 @@ export function CheckList({ checks }: { checks: PreflightCheck[] }) {
                 {failed && !check.blocking && <Badge tone="warn">警告</Badge>}
                 {severity === 'warn' && <Badge tone="warn">请确认</Badge>}
               </div>
-              {check.detail && <div className="mt-0.5 break-words text-2xs text-ink-lo">{check.detail}</div>}
+              {check.detail && <div className="mt-0.5 break-words text-xs text-ink-lo">{check.detail}</div>}
             </div>
           </div>
         );
       })}
       {blockingFailed > 0 && (
-        <p className="pt-1 text-2xs font-semibold text-down">
+        <p className="pt-1 text-xs font-semibold text-down">
           {blockingFailed} 项阻断检查未通过 — 通过之前该循环不会交易。
         </p>
       )}

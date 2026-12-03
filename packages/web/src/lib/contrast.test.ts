@@ -136,3 +136,78 @@ test('★★★ 每一个 ink 层级都有对应断言 —— 防止漏查', () 
   assert.deepEqual(missing, [], `缺少对比度断言的 ink 层级：${missing.join(', ')}`);
   assert.ok(checked >= 6, `至少应校验 6 项辅助文字层级，实际 ${checked}`);
 });
+
+function hexToRgb(hex: string): [number, number, number] {
+  const h = hex.replace('#', '');
+  return [
+    Number.parseInt(h.slice(0, 2), 16),
+    Number.parseInt(h.slice(2, 4), 16),
+    Number.parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  return `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('')}`;
+}
+
+function blendOver(fgHex: string, bgHex: string, alpha: number): string {
+  const [fr, fg, fb] = hexToRgb(fgHex);
+  const [br, bg, bb] = hexToRgb(bgHex);
+  return rgbToHex(fr * alpha + br * (1 - alpha), fg * alpha + bg * (1 - alpha), fb * alpha + bb * (1 - alpha));
+}
+
+test('★★★ 深/浅双主题语义色在主卡底与浅色 15% 柔底微胶囊上满足 WCAG AA (>= 4.5)', () => {
+  const darkPanel = tokenIn(DARK_CSS, 'base-900')!;
+  for (const name of ['up', 'down', 'warn', 'accent'] as const) {
+    const color = tokenIn(DARK_CSS, name)!;
+    assert.ok(color, `Dark 缺少 --aq-${name}`);
+    const ratio = contrast(color, darkPanel);
+    assert.ok(ratio >= 4.5, `Dark --aq-${name} (${color}) on base-900 (${darkPanel}) contrast ${ratio.toFixed(2)} < 4.5`);
+  }
+
+  const lightPanel = tokenIn(LIGHT_CSS, 'base-900')!;
+  const lightPage = tokenIn(LIGHT_CSS, 'base-950')!;
+  for (const name of ['up', 'down', 'warn', 'accent'] as const) {
+    const color = tokenIn(LIGHT_CSS, name)!;
+    assert.ok(color, `Light 缺少 --aq-${name}`);
+    const ratioOnCard = contrast(color, lightPanel);
+    assert.ok(ratioOnCard >= 4.5, `Light --aq-${name} (${color}) on base-900 (${lightPanel}) contrast ${ratioOnCard.toFixed(2)} < 4.5`);
+
+    const softOverCard = blendOver(color, lightPanel, 0.15);
+    const ratioSoftCard = contrast(color, softOverCard);
+    assert.ok(
+      ratioSoftCard >= 4.5,
+      `Light --aq-${name} (${color}) on ${name}/15@base-900 (${softOverCard}) contrast ${ratioSoftCard.toFixed(2)} < 4.5`,
+    );
+
+    const softOverPage = blendOver(color, lightPage, 0.15);
+    const ratioSoftPage = contrast(color, softOverPage);
+    assert.ok(
+      ratioSoftPage >= 4.5,
+      `Light --aq-${name} (${color}) on ${name}/15@base-950 (${softOverPage}) contrast ${ratioSoftPage.toFixed(2)} < 4.5`,
+    );
+  }
+});
+
+test('★★★ 深/浅双主题全部实心按钮文字与背景对比度 >= 4.5 (WCAG AA)', () => {
+  const buttonPairs: Array<[string, string, string]> = [
+    ['btn-primary', 'btn-primary-ink', 'btn-primary-bg'],
+    ['btn-primary:hover', 'btn-primary-ink', 'btn-primary-hover'],
+    ['btn-success', 'btn-success-ink', 'btn-success-bg'],
+    ['btn-warn', 'btn-warn-ink', 'btn-warn-bg'],
+    ['btn-danger', 'btn-danger-ink', 'btn-danger-bg'],
+  ];
+
+  for (const [skin, css] of [
+    ['dark', DARK_CSS],
+    ['light', LIGHT_CSS],
+  ] as const) {
+    for (const [label, inkToken, bgToken] of buttonPairs) {
+      const ink = tokenIn(css, inkToken);
+      const bg = tokenIn(css, bgToken);
+      assert.ok(ink && bg, `${skin} 缺少按钮令牌 --aq-${inkToken} 或 --aq-${bgToken}`);
+      const ratio = contrast(ink, bg);
+      assert.ok(ratio >= 4.5, `${skin} .${label} (${ink} on ${bg}) contrast ${ratio.toFixed(2)} < 4.5`);
+    }
+  }
+});

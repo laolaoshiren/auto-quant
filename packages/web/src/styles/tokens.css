@@ -64,11 +64,34 @@
   --aq-down-soft: rgba(246, 70, 93, 0.14);
   --aq-warn-soft: rgba(245, 158, 11, 0.14);
   --aq-accent-soft: rgba(59, 130, 246, 0.16);
+  --aq-row-hover: #171d28;
+
+  /* 实心按钮高对比令牌（Dark 全部满足 WCAG AA >= 4.5:1） */
+  --aq-btn-primary-bg: #2563eb;
+  --aq-btn-primary-hover: #2f6ee8;
+  --aq-btn-primary-ink: #ffffff;
+  --aq-btn-success-bg: #0ecb81;
+  --aq-btn-success-ink: #04130c;
+  --aq-btn-warn-bg: #f59e0b;
+  --aq-btn-warn-ink: #0b0e11;
+  --aq-btn-danger-bg: #d92646;
+  --aq-btn-danger-ink: #ffffff;
+
+  /* 阴影与浮层令牌 */
   --aq-overlay: 4 6 10;
   --aq-overlay-alpha: 0.76;
   --aq-pop-bg: rgba(22, 27, 38, 0.96);
+  --aq-shadow-panel: 0 1px 2px 0 rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
+  --aq-shadow-raised: 0 4px 16px -6px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
+  --aq-shadow-overlay: 0 24px 64px -16px rgba(0, 0, 0, 0.75);
   --aq-shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+
+  /* 界面信息密度令牌（标准） */
   --aq-row-h: 32px;
+  --aq-cell-py: 0.5rem;
+  --aq-head-py: 0.5rem;
+  --aq-panel-pad: 1rem;
+  --aq-panel-head-py: 0.625rem;
   --aq-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -103,44 +126,59 @@ html[data-skin='light'] {
   --aq-ink-faint: #5b6575;
   --aq-ink-faint-rgb: 91 101 117;
 
-  /* 浅色下保持高对比交易语义 */
-  --aq-up: #059669;
-  --aq-up-rgb: 5 150 105;
-  --aq-down: #dc2626;
-  --aq-down-rgb: 220 38 38;
-  --aq-warn: #d97706;
-  --aq-warn-rgb: 217 119 6;
-  --aq-accent: #2563eb;
-  --aq-accent-rgb: 37 99 235;
-  --aq-accent-hi: #1d4ed8;
-  --aq-accent-hi-rgb: 29 78 216;
+  /* 浅色高对比交易语义（白底与 15% 柔底微胶囊均满足 WCAG AA >= 4.5:1） */
+  --aq-up: #046c4e;
+  --aq-up-rgb: 4 108 78;
+  --aq-down: #b91c1c;
+  --aq-down-rgb: 185 28 28;
+  --aq-warn: #9a4408;
+  --aq-warn-rgb: 154 68 8;
+  --aq-accent: #1d4ed8;
+  --aq-accent-rgb: 29 78 216;
+  --aq-accent-hi: #1e40af;
+  --aq-accent-hi-rgb: 30 64 175;
 
-  --aq-up-soft: rgba(5, 150, 105, 0.12);
-  --aq-down-soft: rgba(220, 38, 38, 0.12);
-  --aq-warn-soft: rgba(217, 119, 6, 0.12);
-  --aq-accent-soft: rgba(37, 99, 235, 0.12);
+  --aq-up-soft: rgba(4, 108, 78, 0.12);
+  --aq-down-soft: rgba(185, 28, 28, 0.12);
+  --aq-warn-soft: rgba(154, 68, 8, 0.12);
+  --aq-accent-soft: rgba(29, 78, 216, 0.12);
+  --aq-row-hover: #f5f7fa;
+
+  /* 浅色实心按钮高对比令牌（全部满足 WCAG AA >= 4.5:1） */
+  --aq-btn-primary-bg: #2563eb;
+  --aq-btn-primary-hover: #1d4ed8;
+  --aq-btn-primary-ink: #ffffff;
+  --aq-btn-success-bg: #046c4e;
+  --aq-btn-success-ink: #ffffff;
+  --aq-btn-warn-bg: #b45309;
+  --aq-btn-warn-ink: #ffffff;
+  --aq-btn-danger-bg: #b91c1c;
+  --aq-btn-danger-ink: #ffffff;
+
+  /* 浅色通透柔和阴影 */
   --aq-overlay: 15 23 42;
   --aq-overlay-alpha: 0.45;
   --aq-pop-bg: rgba(255, 255, 255, 0.98);
-  --aq-shadow-pop: 0 14px 36px -10px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --aq-shadow-panel: 0 1px 2px 0 rgba(15, 23, 42, 0.05), 0 1px 1px 0 rgba(15, 23, 42, 0.03);
+  --aq-shadow-raised: 0 6px 18px -6px rgba(15, 23, 42, 0.12), 0 1px 3px 0 rgba(15, 23, 42, 0.06);
+  --aq-shadow-overlay: 0 22px 48px -12px rgba(15, 23, 42, 0.22), 0 2px 8px -2px rgba(15, 23, 42, 0.08);
+  --aq-shadow-pop: 0 14px 36px -10px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
 }
 
 html[data-density='compact'] {
   --aq-row-h: 26px;
+  --aq-cell-py: 0.275rem;
+  --aq-head-py: 0.325rem;
+  --aq-panel-pad: 0.75rem;
+  --aq-panel-head-py: 0.45rem;
 }
 
 html[data-density='cozy'] {
   --aq-row-h: 36px;
-}
-
-html[data-density='compact'] .td {
-  padding-top: 0.3rem;
-  padding-bottom: 0.3rem;
-}
-
-html[data-density='cozy'] .td {
-  padding-top: 0.65rem;
-  padding-bottom: 0.65rem;
+  --aq-cell-py: 0.6875rem;
+  --aq-head-py: 0.65rem;
+  --aq-panel-pad: 1.25rem;
+  --aq-panel-head-py: 0.8rem;
 }
 
 .btn.btn-icon {
