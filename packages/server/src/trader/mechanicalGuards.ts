@@ -300,6 +300,8 @@ export async function applyBreakevenGuardForTrader(input: {
     exitSide: 'BUY' | 'SELL',
     traderId: number,
   ) => Promise<{ avgPrice: number; fee: number; entryFee?: number } | null>;
+  /** 可选：挂新止损失败时先核实交易所实盘是否已空仓（如触发止盈/止损）；返回 true 则结清本地账本并跳过紧急强平。 */
+  settleIfVanished?: (local: PositionRow) => Promise<boolean>;
   bookClosedPosition: (
     still: PositionRow,
     reason: CloseReason,
@@ -457,6 +459,10 @@ export async function applyBreakevenGuardForTrader(input: {
         : effectiveStop;
 
     if (!newStopId) {
+      if (input.settleIfVanished && (await input.settleIfVanished(local).catch(() => false))) {
+        moved += 1;
+        continue;
+      }
       /*
        * 撤旧成功、挂新失败（常见于往返间微回撤导致新保本价吃 -2021）：
        * 若旧止损价仍在当前标记价的安全侧，先尝试恢复旧止损，避免把健康仓位直接市价强平。
@@ -508,7 +514,7 @@ export async function applyBreakevenGuardForTrader(input: {
        */
       input.emit(
         'error',
-        `为 ${local.symbol} 移动止损时，旧止损已撤但新止损（开仓价 ${effectiveStop}）没挂上。` +
+        `为 ${local.symbol} 移动止损时，旧止损已撤但新止损（止损价 ${effectiveStop}）没挂上。` +
           '为避免留下无保护的敞口，立即平掉该仓位。',
       );
       const exitSide: 'BUY' | 'SELL' = local.side === 'long' ? 'SELL' : 'BUY';

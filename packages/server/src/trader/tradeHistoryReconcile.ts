@@ -4,7 +4,7 @@
  * - 修正已有交易的交易所权威手续费/资金费/净盈亏，并执行归属闸门隔离多机器人/外部手工成交
  * - 汇总总账差额（`ledger_check`）与外部活动（`foreign_activity`）供控制台展示
  */
-import type { Trader } from '@aq/shared';
+import type { CloseReason, Trader } from '@aq/shared';
 import type { ExchangePosition } from '../binance/broker.js';
 import type { AccountState } from '../binance/account.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
@@ -341,6 +341,12 @@ export async function reconcileTradeHistoryForTrader(
    * 把开/平方向搞反。详见 `orders.purposeByExchangeOrderId()` 与下面那段校验。
    */
   const purposeById = orderStore.purposeByExchangeOrderId(traderId);
+  const inferReconciledCloseReason = (exitOrderId: string | null | undefined): CloseReason => {
+    const purpose = exitOrderId ? purposeById.get(exitOrderId) : undefined;
+    if (purpose === 'take_profit') return 'take_profit';
+    if (purpose === 'stop_loss') return 'stop_loss';
+    return 'reconciled';
+  };
 
   /*
    * ⚠️ **本轮对账里"已经被认领过"的成交 id**（2026-10-15 账目差 12.61 的修复）。
@@ -657,26 +663,25 @@ export async function reconcileTradeHistoryForTrader(
         const remEntryFee = Math.max(0, trip.entryFee - partialEntryFee);
         const remExitFee = Math.max(0, trip.exitFee - partialExitFee);
         const remFunding = funding - partialFunding;
+        /*
+         * BUG-3A 修复：分批平仓回合的尾仓行（含补录与修正）只写剩余腿真实出场均价，
+         * 不能把整腿（含历史部分平仓）的加权均价 `trip.exitPrice` 写进尾仓行导致 exit_price 与 pnl 矛盾。
+         */
+        const isShortTrip = trip.side === 'short';
+        const derivedRemExit =
+          trip.entryPrice > 0 && remQty > 0
+            ? isShortTrip
+              ? trip.entryPrice - remGross / remQty
+              : trip.entryPrice + remGross / remQty
+            : trip.exitPrice;
+        const remExitPrice =
+          Number.isFinite(derivedRemExit) && derivedRemExit > 0
+            ? derivedRemExit
+            : trip.exitPrice;
 
         if (finalRows.length === 1) {
           const finalRow = finalRows[0]!;
           if (remQty > Math.max(1e-8, trip.quantity * 1e-4)) {
-            /*
-             * BUG-3A 修复：分批平仓回合的尾仓行只覆盖剩余数量 `remQty` 与剩余毛利 `remGross`，
-             * 不能把整腿（含历史部分平仓）的加权均价 `trip.exitPrice` 覆写进尾仓行导致 exit_price 与 pnl 矛盾；
-             * 按剩余腿毛利反推真实尾仓均价。
-             */
-            const isShortTrip = trip.side === 'short';
-            const derivedRemExit =
-              trip.entryPrice > 0
-                ? isShortTrip
-                  ? trip.entryPrice - remGross / remQty
-                  : trip.entryPrice + remGross / remQty
-                : trip.exitPrice;
-            const remExitPrice =
-              Number.isFinite(derivedRemExit) && derivedRemExit > 0
-                ? derivedRemExit
-                : trip.exitPrice;
             const figureWrite = tradeStore.applyExchangeFigures({
               id: finalRow.id,
               grossPnl: remGross,
@@ -715,13 +720,13 @@ export async function reconcileTradeHistoryForTrader(
             side: trip.side,
             quantity: remQty,
             entryPrice: trip.entryPrice,
-            exitPrice: trip.exitPrice,
+            exitPrice: remExitPrice,
             leverage: ctx.leverageFor(symbol),
             grossPnl: remGross,
             entryFee: remEntryFee,
             exitFee: remExitFee,
             fundingFee: remFunding,
-            closeReason: 'reconciled',
+            closeReason: inferReconciledCloseReason(trip.exitOrderId),
             openedAt: trip.openedAt,
             closedAt: trip.closedAt,
             source: 'reconciled',
@@ -738,7 +743,7 @@ export async function reconcileTradeHistoryForTrader(
           });
           ctx.emit(
             'warn',
-            `对账补录了 ${trip.symbol} 减仓后的剩余平仓：${remQty} @ ${trip.entryPrice} → ${trip.exitPrice}，净 ${remNet >= 0 ? '+' : ''}${remNet.toFixed(4)} USDT。`,
+            `对账补录了 ${trip.symbol} 减仓后的剩余平仓：${remQty} @ ${trip.entryPrice} → ${remExitPrice}，净 ${remNet >= 0 ? '+' : ''}${remNet.toFixed(4)} USDT。`,
           );
         }
         continue;
@@ -931,7 +936,7 @@ export async function reconcileTradeHistoryForTrader(
         entryFee: trip.entryFee,
         exitFee: trip.exitFee,
         fundingFee: funding,
-        closeReason: 'reconciled',
+        closeReason: inferReconciledCloseReason(trip.exitOrderId),
         openedAt: trip.openedAt,
         closedAt: trip.closedAt,
         source: 'reconciled',

@@ -1915,3 +1915,469 @@ test('★ 2026-12-03 回归：历史边界存疑同一笔不再每轮重复 WARN
     setLogSink(null);
   }
 });
+
+test('★ 2026-12-03 回归：减仓后触发止盈且 /userTrades 延迟时，排除已记 manual_partial 并准确记为 take_profit', async () => {
+  const row = traders.get(traderId)!;
+  const openMs = Date.now() - 3600_000;
+  const partialMs = openMs + 1800_000;
+  const closeMs = Date.now() - 5_000;
+  const openedAt = new Date(openMs).toISOString();
+  const partialAt = new Date(partialMs).toISOString();
+
+  positionStore.insert({
+    traderId,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 98.6,
+    entryPrice: 0.9201,
+    leverage: 10,
+    liquidationPrice: null,
+    marginUsed: 9.072186,
+    stopLoss: 0.9315,
+    takeProfit: 0.854,
+    stopOrderId: '4000002239085571',
+    tpOrderId: '170066385078',
+    openReasoning: 'short breakdown',
+    entryOrderId: '170029494766',
+  });
+  // 对齐 opened_at 以便 bookedPartialExitOrderIds 命中同回合容差
+  getDb().run('UPDATE positions SET opened_at = ? WHERE trader_id = ? AND symbol = ?', openedAt, traderId, 'XRPUSDT');
+
+  tradeStore.insert({
+    traderId,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 29.5,
+    entryPrice: 0.9201,
+    exitPrice: 0.8828,
+    leverage: 10,
+    grossPnl: 1.10035,
+    entryFee: 0.013571475,
+    exitFee: 0.0130213,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt,
+    closedAt: partialAt,
+    source: 'bot',
+    entryOrderId: null,
+    exitOrderId: '170064630581',
+    idempotent: false,
+  });
+  positionStore.resize(traderId, 'XRPUSDT', {
+    quantity: 69.1,
+    entryPrice: 0.9201,
+    marginUsed: 6.357891,
+    addRealizedPartialPnl: 1.10035,
+    addBookedPartialQty: 29.5,
+    addBookedPartialEntryFee: 0.013571475,
+  });
+  positionStore.setProtection(traderId, 'XRPUSDT', 0.8905, 0.854, '4000002239085571', '170066385078');
+  const local = positionStore.getOpenBySymbol(traderId, 'XRPUSDT')!;
+
+  // 模拟币安 /userTrades 尚未同步止盈单 170066385078，尾部仍停留在旧的减仓单 170064630581
+  const laggedFills: BinanceUserTrade[] = [
+    {
+      id: 1,
+      orderId: 170029494766,
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      price: '0.9201',
+      qty: '98.6',
+      commission: '-0.04536',
+      commissionAsset: 'USDT',
+      realizedPnl: '0',
+      time: openMs,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 2,
+      orderId: 170064630581,
+      symbol: 'XRPUSDT',
+      side: 'BUY',
+      price: '0.8828',
+      qty: '29.5',
+      commission: '-0.01302',
+      commissionAsset: 'USDT',
+      realizedPnl: '1.10035',
+      time: partialMs,
+    } as unknown as BinanceUserTrade,
+  ];
+  const getUserTrades = async () => laggedFills;
+  const settlementFeeOf = (fills: readonly BinanceUserTrade[]) =>
+    Math.abs(fills.reduce((s, f) => s + Number(f.commission), 0));
+
+  await bookVanishedPositionForTrader({
+    local,
+    lastFillFor: async (symbol, pos) => {
+      const partialIds = pos?.openedAt
+        ? tradeStore.bookedPartialExitOrderIds(traderId, symbol, pos.openedAt)
+        : undefined;
+      return lastFillForSymbol({
+        symbol,
+        ...(pos
+          ? { position: { ...pos, ...(partialIds && partialIds.size > 0 ? { excludeOrderIds: partialIds } : {}) } }
+          : {}),
+        getUserTrades,
+        settlementFeeOf,
+      });
+    },
+    getMarkPrice: async () => 0.854,
+    getAlgoOrder: async () => 'not-found',
+    getOrder: async (_sym, id) =>
+      id === '170066385078'
+        ? { orderId: '170066385078', status: 'FILLED', avgPrice: '0.854', price: '0.854', updateTime: closeMs }
+        : null,
+    detectCloseReason: (sym, stopOrderId, tpOrderId, exitPrice, entryPrice, stopLoss, takeProfit) =>
+      detectCloseReasonForPosition({
+        symbol: sym,
+        stopOrderId,
+        tpOrderId,
+        exitPrice,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        getAlgoOrder: async () => 'not-found',
+        getOrder: async (_s, id) => (id === '170066385078' ? { status: 'FILLED' } : null),
+        getUserTrades,
+      }),
+    bookClosedPosition: async (posRow, reason, exitPrice, fee, closedAt, exitOrderId) => {
+      await bookClosedPositionForTrader(
+        {
+          trader: row,
+          isDryRun: false,
+          effectiveConfig: () => baseConfig(),
+          emit: () => undefined,
+          settlementFeeOf,
+          getUserTrades,
+          getIncome: async () => [],
+          getMarkPrice: async () => 0.854,
+        },
+        posRow,
+        reason,
+        exitPrice,
+        fee,
+        closedAt,
+        exitOrderId ? { exitOrderId } : undefined,
+      );
+    },
+  });
+
+  const rows = tradeStore.list(traderId, 10);
+  assert.equal(rows.length, 2, '止盈终平必须新增一行，绝不可被旧 manual_partial 吞并');
+  const finalTrade = rows.find((t) => t.closeReason !== 'manual_partial');
+  assert.ok(finalTrade, '必须新增最终止盈平仓成交');
+  const finalDbRow = getDb().get<{ exit_order_id: string | null }>(
+    'SELECT exit_order_id FROM trades WHERE id = ?',
+    finalTrade!.id,
+  );
+  assert.equal(finalDbRow?.exit_order_id, '170066385078', '必须保留真实止盈单号 170066385078');
+  assert.equal(finalTrade!.closeReason, 'take_profit');
+  assert.equal(finalTrade!.source, 'bot');
+  assert.equal(finalTrade!.exitPrice, 0.854);
+  assert.equal(finalTrade!.quantity, 69.1);
+  assert.equal(positionStore.open(traderId).length, 0, '本地持仓必须关闭');
+});
+
+test('★ 2026-12-03 回归：findDuplicate(excludePartial: true) 不会被 manual_partial 同单号误判重复', () => {
+  const openedAt = '2026-12-03T05:04:02.671Z';
+  const part = tradeStore.insert({
+    traderId,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 29.5,
+    entryPrice: 0.9201,
+    exitPrice: 0.8828,
+    leverage: 10,
+    grossPnl: 1.1,
+    entryFee: 0.01,
+    exitFee: 0.01,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt,
+    closedAt: '2026-12-03T10:35:36.890Z',
+    source: 'bot',
+    exitOrderId: '170064630581',
+    idempotent: false,
+  });
+
+  assert.equal(
+    tradeStore.findDuplicate({
+      traderId,
+      symbol: 'XRPUSDT',
+      quantity: 69.1,
+      entryPrice: 0.9201,
+      exitPrice: 0.854,
+      openedAt,
+      closedAt: '2026-12-03T12:10:03.242Z',
+      exitOrderId: '170064630581',
+      excludePartial: true,
+    }),
+    null,
+    'excludePartial=true 时不得命中 manual_partial 行',
+  );
+  assert.equal(
+    tradeStore.findDuplicate({
+      traderId,
+      symbol: 'XRPUSDT',
+      quantity: 98.6,
+      entryPrice: 0.9201,
+      exitPrice: 0.8626,
+      openedAt,
+      closedAt: '2026-12-03T12:10:03.242Z',
+      exitOrderIds: ['170064630581', '170066385078'],
+    }),
+    part.id,
+    '对账整腿默认不设 excludePartial 时仍按 exitOrderIds 识别已入账部分',
+  );
+});
+
+test('★ 2026-12-03 回归：历史对账补录减仓剩余尾仓时，识别 orders.purpose 为 take_profit 且写真实尾仓出场价', async () => {
+  const row = traders.get(traderId)!;
+  const baseMs = Date.now() + 10_000;
+  const openIso = new Date(baseMs).toISOString();
+  const partialIso = new Date(baseMs + 30_000).toISOString();
+
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: '170029494766',
+    clientOrderId: 'entry-xrp',
+    symbol: 'XRPUSDT',
+    side: 'SELL',
+    type: 'MARKET',
+    purpose: 'entry',
+    quantity: 98.6,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 98.6,
+    avgPrice: 0.9201,
+    fee: 0.045,
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: '170064630581',
+    clientOrderId: 'reduce-xrp',
+    symbol: 'XRPUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    purpose: 'exit',
+    quantity: 29.5,
+    price: null,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 29.5,
+    avgPrice: 0.8828,
+    fee: 0.013,
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: '170066385078',
+    clientOrderId: 'tp-xrp',
+    symbol: 'XRPUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    purpose: 'take_profit',
+    quantity: 69.1,
+    price: 0.854,
+    stopPrice: null,
+    status: 'FILLED',
+    filledQty: 69.1,
+    avgPrice: 0.854,
+    fee: 0.012,
+  });
+
+  tradeStore.insert({
+    traderId,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 29.5,
+    entryPrice: 0.9201,
+    exitPrice: 0.8828,
+    leverage: 10,
+    grossPnl: 1.10035,
+    entryFee: 0.013571475,
+    exitFee: 0.0130213,
+    fundingFee: 0,
+    closeReason: 'manual_partial',
+    openedAt: openIso,
+    closedAt: partialIso,
+    source: 'bot',
+    entryOrderId: null,
+    exitOrderId: '170064630581',
+    idempotent: false,
+  });
+
+  const userTrades: BinanceUserTrade[] = [
+    {
+      id: 1,
+      orderId: 170029494766,
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      price: '0.9201',
+      qty: '98.6',
+      commission: '-0.04536',
+      commissionAsset: 'USDT',
+      realizedPnl: '0',
+      time: baseMs,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 2,
+      orderId: 170064630581,
+      symbol: 'XRPUSDT',
+      side: 'BUY',
+      price: '0.8828',
+      qty: '29.5',
+      commission: '-0.0130213',
+      commissionAsset: 'USDT',
+      realizedPnl: '1.10035',
+      time: baseMs + 30_000,
+    } as unknown as BinanceUserTrade,
+    {
+      id: 3,
+      orderId: 170066385078,
+      symbol: 'XRPUSDT',
+      side: 'BUY',
+      price: '0.854',
+      qty: '69.1',
+      commission: '-0.0118',
+      commissionAsset: 'USDT',
+      realizedPnl: '4.56751',
+      time: baseMs + 60_000,
+    } as unknown as BinanceUserTrade,
+  ];
+
+  const broker = new ExecBrokerMock();
+  const res = await reconcileTradeHistoryForTrader({
+    trader: row,
+    isDryRun: false,
+    registry: registryStub,
+    reversedTripNotices: new Set<string>(),
+    isRunning: () => true,
+    isCycleInFlight: () => false,
+    getReconcilePasses: () => 0,
+    incrementReconcilePasses: () => undefined,
+    emit: () => undefined,
+    emitOnChange: () => undefined,
+    clearStateNotice: () => undefined,
+    reportForeignFees: () => undefined,
+    leverageFor: () => 10,
+    getAccountState: () => broker.getAccountState(),
+    getPositions: () => Promise.resolve([]),
+    getUserTrades: async (sym) => userTrades.filter((t) => t.symbol === sym),
+    getIncome: async () => [],
+    settleStaleOrders: async () => 0,
+    bookVanishedPosition: async () => undefined,
+    recordEquity: () => undefined,
+  });
+
+  assert.equal(res.recovered, 1);
+  const rem = tradeStore.list(traderId, 10).find((t) => t.closeReason !== 'manual_partial');
+  assert.ok(rem, '必须补录剩余尾仓平仓');
+  const remDbRow = getDb().get<{ exit_order_id: string | null }>(
+    'SELECT exit_order_id FROM trades WHERE id = ?',
+    rem!.id,
+  );
+  assert.equal(remDbRow?.exit_order_id, '170066385078');
+  assert.equal(rem!.closeReason, 'take_profit', 'orders.purpose=take_profit 时补录原因必须准确为 take_profit');
+  assert.equal(rem!.source, 'reconciled');
+  assert.ok(Math.abs(rem!.exitPrice - 0.854) < 1e-4, `尾仓离场价必须为 0.854（实际 ${rem!.exitPrice}）`);
+  assert.ok(Math.abs(rem!.quantity - 69.1) < 1e-6);
+});
+
+test('★ 2026-12-03 回归：移动止损遇仓位刚被平仓（-4509）时，settleIfVanished 结清账本且绝不恢复旧止损或紧急强平', async () => {
+  positionStore.insert({
+    traderId,
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 69.1,
+    entryPrice: 0.9201,
+    leverage: 10,
+    liquidationPrice: null,
+    marginUsed: 6.357891,
+    stopLoss: 0.8905,
+    takeProfit: 0.854,
+    stopOrderId: '4000002239085571',
+    tpOrderId: '170066385078',
+    openReasoning: 'short',
+  });
+
+  let placeCalls = 0;
+  let flattenCalls = 0;
+  let vanishedChecks = 0;
+  const emitted: Array<{ level: string; message: string }> = [];
+
+  await applyBreakevenGuardForTrader({
+    traderId,
+    mode: 'strategy',
+    threshold: 1.0,
+    getTrailPercent: () => 1.0,
+    getEffectivePositions: async () => [
+      {
+        symbol: 'XRPUSDT',
+        side: 'short',
+        quantity: 69.1,
+        entryPrice: 0.9201,
+        markPrice: 0.86,
+        leverage: 10,
+        liquidationPrice: null,
+        unrealizedPnl: 4.15,
+        unrealizedPnlPercent: 65,
+        marginUsed: 6.357891,
+        notional: 59.4,
+        marginType: 'isolated',
+      },
+    ],
+    toPositionView: (local) => ({
+      id: local.id,
+      traderId,
+      symbol: local.symbol,
+      side: 'short',
+      quantity: local.quantity,
+      entryPrice: local.entry_price,
+      markPrice: 0.86,
+      unrealizedPnl: 4.15,
+      unrealizedPnlPercent: 65,
+      leverage: 10,
+      liquidationPrice: null,
+      notional: 59.4,
+      marginUsed: local.margin_used,
+      stopLoss: local.stop_loss,
+      takeProfit: local.take_profit,
+      stopOrderId: local.stop_order_id,
+      tpOrderId: local.tp_order_id,
+      openedAt: local.opened_at,
+      holdMinutes: 60,
+      openReasoning: '',
+      peakPnlPercent: 65,
+    }),
+    cancelAllStopProtection: async () => 1,
+    cancelAlgoOrder: async () => true,
+    placeStopOrder: async () => {
+      placeCalls += 1;
+      return null; // 模拟挂新止损遇 -4509 失败
+    },
+    settleIfVanished: async () => {
+      vanishedChecks += 1;
+      return true;
+    },
+    flattenPosition: async () => {
+      flattenCalls += 1;
+      return null;
+    },
+    bookClosedPosition: async () => undefined,
+    emit: (level, message) => {
+      emitted.push({ level, message });
+    },
+    emitOnChange: (_k, level, message) => {
+      emitted.push({ level, message });
+    },
+    clearStateNotice: () => undefined,
+  });
+
+  assert.equal(placeCalls, 1, '挂新止损失败后命中 settleIfVanished，不得再次尝试挂恢复旧止损');
+  assert.equal(vanishedChecks, 1);
+  assert.equal(flattenCalls, 0, '已平仓时不得触发 emergencyFlatten');
+  assert.ok(
+    emitted.every((e) => e.level !== 'error'),
+    `已触发止盈平仓场景不得报 error，实际：${JSON.stringify(emitted)}`,
+  );
+});

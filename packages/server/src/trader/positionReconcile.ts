@@ -575,6 +575,8 @@ export interface LastFillPositionContext {
   side: 'long' | 'short';
   entryOrderId?: string | null;
   openedAt?: string | null;
+  /** 已经单独入账的部分平仓单号（如 `manual_partial`），`/userTrades` 延迟时绝不拿它当本次终平价。 */
+  excludeOrderIds?: ReadonlySet<string> | readonly string[];
 }
 
 export interface LastFillResult {
@@ -859,11 +861,15 @@ export async function lastFillForSymbol(input: {
     const expectedExitSide = input.position.side === 'long' ? 'SELL' : 'BUY';
     const entryOrderId = input.position.entryOrderId ? String(input.position.entryOrderId) : null;
     const openedAtMs = input.position.openedAt ? Date.parse(input.position.openedAt) : Number.NaN;
+    const excluded = input.position.excludeOrderIds
+      ? new Set(Array.from(input.position.excludeOrderIds, String))
+      : null;
 
     const closingFills = fills.filter((f) => {
       const side = typeof f.side === 'string' ? f.side.toUpperCase() : '';
       if (side && side !== expectedExitSide) return false;
       if (entryOrderId && String(f.orderId) === entryOrderId) return false;
+      if (excluded && f.orderId !== undefined && excluded.has(String(f.orderId))) return false;
       const fillTime = Number(f.time);
       if (Number.isFinite(openedAtMs) && Number.isFinite(fillTime) && fillTime > 0) {
         if (fillTime < openedAtMs - 5_000) return false;

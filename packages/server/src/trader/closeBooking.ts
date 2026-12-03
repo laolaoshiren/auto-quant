@@ -377,6 +377,7 @@ export async function bookClosedPositionForTrader(
      * 被判成两个回合，账上多记一笔 —— 而那一笔让归属权益比钱包高出 0.015。
      */
     exitOrderId: resolvedExitOrderId,
+    excludePartial: reason !== 'manual_partial',
   });
   if (alreadyBooked !== null) {
     let figuresToApply: {

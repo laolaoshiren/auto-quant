@@ -985,6 +985,7 @@ export const trades = {
            * 凭空多出 1.5153 的成因。见 `findDuplicate()`。
            */
           exitOrderIds: input.exitOrderIds,
+          excludePartial: input.closeReason !== 'manual_partial' && input.source !== 'reconciled',
         })
       : null;
     if (alreadyBooked !== null) return { id: alreadyBooked, created: false };
@@ -1133,6 +1134,8 @@ export const trades = {
      * 这也正是对账该有的语义 —— **只修正、不重复插入**。
      */
     exitOrderIds?: readonly string[];
+    /** 运行期最终平仓传 `true`：绝不能被同回合早前记过的 `manual_partial` 单号误命中吞掉。 */
+    excludePartial?: boolean;
   }): number | null {
     /*
      * 只有带交易所身份的（ISO 毫秒时间戳）才参与判定。`closed_at` 缺省时
@@ -1140,6 +1143,8 @@ export const trades = {
      * 也不能拿"看起来差不多"当依据去吞掉一笔真实成交。
      */
     if (!input.closedAt || !/^\d{4}-\d{2}-\d{2}T/.test(input.closedAt)) return null;
+
+    const partialGuard = input.excludePartial ? " AND close_reason <> 'manual_partial'" : '';
 
     /*
      * ── 确定性判据放在最前面：**平仓单号相同就是同一个回合** ──────────────
@@ -1157,7 +1162,7 @@ export const trades = {
      */
     if (input.exitOrderId && input.exitOrderId.length > 0) {
       const exact = getDb().get<{ id: number }>(
-        'SELECT id FROM trades WHERE trader_id = ? AND symbol = ? AND exit_order_id = ? ORDER BY id ASC LIMIT 1',
+        `SELECT id FROM trades WHERE trader_id = ? AND symbol = ? AND exit_order_id = ?${partialGuard} ORDER BY id ASC LIMIT 1`,
         input.traderId,
         input.symbol,
         input.exitOrderId,
@@ -1181,7 +1186,7 @@ export const trades = {
         const hit = getDb().get<{ id: number }>(
           `SELECT id FROM trades WHERE trader_id = ? AND symbol = ? AND exit_order_id IN (${ids
             .map(() => '?')
-            .join(', ')}) ORDER BY id ASC LIMIT 1`,
+            .join(', ')})${partialGuard} ORDER BY id ASC LIMIT 1`,
           input.traderId,
           input.symbol,
           ...ids,
@@ -1332,6 +1337,29 @@ export const trades = {
 
     const row = getDb().get<{ id: number }>(sql, ...params);
     return row?.id ?? null;
+  },
+
+  /** 查出同一开仓回合下已被记为 `manual_partial` 的全部出场单号，防止后续平仓 `/userTrades` 延迟时误拾。 */
+  bookedPartialExitOrderIds(
+    traderId: number,
+    symbol: string,
+    openedAt: string | null | undefined,
+  ): Set<string> {
+    if (!openedAt) return new Set<string>();
+    const rows = getDb().all<{ exit_order_id: string }>(
+      `SELECT exit_order_id
+         FROM trades
+        WHERE trader_id = ?
+          AND symbol = ?
+          AND close_reason = 'manual_partial'
+          AND exit_order_id IS NOT NULL
+          AND exit_order_id <> ''
+          AND ABS(julianday(opened_at) - julianday(?)) * 86400000 <= ${DUPLICATE_OPEN_TOLERANCE_MS}`,
+      traderId,
+      symbol,
+      openedAt,
+    );
+    return new Set(rows.map((r) => String(r.exit_order_id)));
   },
 
   /**

@@ -7736,11 +7736,36 @@ export class AutoTrader {
 
   private async lastFillFor(
     symbol: string,
-    position?: { side: 'long' | 'short'; entryOrderId?: string | null; openedAt?: string | null },
+    position?: {
+      side: 'long' | 'short';
+      entryOrderId?: string | null;
+      openedAt?: string | null;
+      excludeOrderIds?: ReadonlySet<string> | readonly string[];
+    },
   ): Promise<{ price: number; fee: number; orderId?: string | null }> {
+    const partialIds = position?.openedAt
+      ? tradeStore.bookedPartialExitOrderIds(this.deps.trader.id, symbol, position.openedAt)
+      : null;
+    let mergedExcluded: Set<string> | undefined;
+    if (partialIds && partialIds.size > 0) {
+      mergedExcluded = new Set(partialIds);
+    }
+    if (position?.excludeOrderIds) {
+      mergedExcluded ??= new Set<string>();
+      for (const id of position.excludeOrderIds) mergedExcluded.add(String(id));
+    }
     return lastFillForSymbol({
       symbol,
-      ...(position ? { position } : {}),
+      ...(position
+        ? {
+            position: {
+              ...position,
+              ...(mergedExcluded && mergedExcluded.size > 0
+                ? { excludeOrderIds: mergedExcluded }
+                : {}),
+            },
+          }
+        : {}),
       getUserTrades: (sym, limit) => this.deps.broker.getUserTrades(sym, limit),
       settlementFeeOf: (fills, sym) => this.settlementFeeOf(fills, sym),
     });
@@ -8204,6 +8229,23 @@ export class AutoTrader {
         }),
       flattenPosition: (symbol, quantity, exitSide, traderId) =>
         this.emergencyFlatten(symbol, quantity, exitSide, traderId),
+      settleIfVanished: async (local) => {
+        if (this.isDryRun) return false;
+        const livePositions = await this.deps.broker.getPositions(local.symbol).catch(() => null);
+        if (livePositions !== null && livePositions.length === 0) {
+          const stillOpen = positionStore.getOpenBySymbol(this.deps.trader.id, local.symbol);
+          if (stillOpen) {
+            await this.bookVanishedPosition(stillOpen);
+            await this.settleStaleOrders(local.symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+          }
+          this.emit(
+            'info',
+            `${local.symbol} 移动止损期间已在交易所平仓（多为触发止盈/止损），已转入常规平仓记账。`,
+          );
+          return true;
+        }
+        return false;
+      },
       bookClosedPosition: (still, reason, avgPrice, fee, closedAt, entryFee) =>
         this.bookClosedPosition(still, reason, avgPrice, fee, closedAt, this.entryFeeExtra(entryFee)),
       emit: (level, message) => this.emit(level, message),
@@ -10243,9 +10285,11 @@ export class AutoTrader {
       return null;
     } catch (error) {
       const reason = (error as Error).message;
+      const isNoPosition =
+        exchangeErrorCode(reason) === '-4509' || /-4509\b|can only be used with open positions/i.test(reason);
       this.emit(
-        'error',
-        `为 ${input.symbol} 挂 ${input.purpose === 'stop_loss' ? '止损' : '止盈'}（${lastAttemptType === 'LIMIT' ? `限价 ${makerLimitPrice}` : `触发价 ${input.triggerPrice}`}）失败：${reason}`,
+        isNoPosition ? 'warn' : 'error',
+        `为 ${input.symbol} 挂 ${input.purpose === 'stop_loss' ? '止损' : '止盈'}（${lastAttemptType === 'LIMIT' ? `限价 ${makerLimitPrice}` : `触发价 ${input.triggerPrice}`}）失败：${reason}${isNoPosition ? '（交易所仓位可能已触发止盈/止损平仓）' : ''}`,
       );
       input.onFailure?.(reason);
       this.recordOrder({
