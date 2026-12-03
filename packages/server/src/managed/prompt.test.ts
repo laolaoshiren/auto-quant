@@ -244,6 +244,7 @@ test('★ ai_managed 2.0 屏蔽旧 1.0 遗留 entryStandards 注入，并内置�
   assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
   assert.match(bundle.systemPrompt, /盈利达 \*\*≥ 1\.5R\*\*/);
   assert.match(bundle.systemPrompt, /保留 ≥ 1\.2×ATR15m 呼吸空间/);
+  assert.match(bundle.systemPrompt, /进入该宽幅追踪区后由机械守卫接管止损，严禁再用 `adjust_protection` 将止损手动收紧至回撤地板以内/);
   assert.match(bundle.systemPrompt, /严禁撤掉远价限价单后在原远价位原地重挂/);
   assert.match(bundle.systemPrompt, /4h\/日线级前高前低/);
   assert.match(bundle.systemPrompt, /平衡档标准 2% \/ 同向 5\.5%/);

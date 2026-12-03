@@ -56,7 +56,9 @@ import {
   RiskEngine,
   type CircuitBreakerVerdict,
   type ManagedEntryGuardContext,
+  type ManagedWideTrailFloor,
 } from '../risk/engine.js';
+import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
 import { selectCandidates } from '../strategy/coins.js';
 import { parseDecisionResponse, hasDecisionBlock, sortDecisions } from '../strategy/parser.js';
 import {
@@ -5883,11 +5885,58 @@ export class AutoTrader {
      */
     const pendingRows = positionStore.pending(traderId);
 
+    const wideTrailFloorBySymbol = new Map<string, ManagedWideTrailFloor>();
+    if (
+      this.deps.trader.mode === 'ai_managed' &&
+      config.riskControl.breakevenTriggerPercent > 0 &&
+      localPositions.length > 0
+    ) {
+      const beParams = resolveManagedBreakevenParams(config, config.riskControl.trailingStopPercent);
+      const activeThesesBySymbol = new Map(
+        managedThesisStore.listActive(traderId).map((t) => [t.symbol, t]),
+      );
+      for (const localPos of localPositions) {
+        const thesis = activeThesesBySymbol.get(localPos.symbol);
+        const initialSl =
+          thesis && thesis.initialStopLoss > 0 ? thesis.initialStopLoss : localPos.stop_loss;
+        const initialRiskDist =
+          initialSl !== null && initialSl > 0
+            ? Math.abs(localPos.entry_price - initialSl)
+            : 0;
+        const posView = this.toPositionView(localPos, snapshotBySymbol);
+        const mark = posView.markPrice > 0 ? posView.markPrice : localPos.entry_price;
+        const favorableDist =
+          localPos.side === 'long' ? mark - localPos.entry_price : localPos.entry_price - mark;
+        const curR = initialRiskDist > 0 ? favorableDist / initialRiskDist : 0;
+        const peakR = Math.max(thesis?.peakR ?? 0, curR);
+        if (peakR + 1e-9 >= beParams.trailTriggerR) {
+          const atr15mPct =
+            this.lastManagedRadarBySymbol.get(localPos.symbol)?.atr15mPct ??
+            this.lastAtr15mBySymbol.get(localPos.symbol) ??
+            0;
+          const minTrailDistPct = Math.max(
+            Math.max(0, atr15mPct) * beParams.trailAtrMultiplier,
+            beParams.trailFloorPct,
+          );
+          if (minTrailDistPct > 0) {
+            wideTrailFloorBySymbol.set(localPos.symbol, {
+              peakR,
+              trailTriggerR: beParams.trailTriggerR,
+              minTrailDistPct,
+              trailAtrMultiplier: beParams.trailAtrMultiplier,
+              trailFloorPct: beParams.trailFloorPct,
+            });
+          }
+        }
+      }
+    }
+
     const managedGuard: ManagedEntryGuardContext | undefined =
       this.deps.trader.mode === 'ai_managed'
         ? {
             radarBySymbol: this.lastManagedRadarBySymbol,
             atr15mBySymbol: this.lastAtr15mBySymbol,
+            ...(wideTrailFloorBySymbol.size > 0 ? { wideTrailFloorBySymbol } : {}),
             strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
             noteTriggeredSymbols: managedNoteTriggeredSymbols,
             noteTriggeredBiasBySymbol: managedNoteBiasBySymbol,
@@ -9624,6 +9673,27 @@ export class AutoTrader {
       });
     }
 
+    const rejectBeforeMarketPlace = (detail: string) => {
+      this.emit('warn', `${symbol} ${detail}`);
+      this.recordOrder({
+        traderId,
+        exchangeOrderId: null,
+        clientOrderId,
+        symbol,
+        side,
+        type: 'MARKET',
+        purpose: 'entry',
+        quantity,
+        price: null,
+        triggerPrice: null,
+        status: 'REJECTED',
+        avgPrice: null,
+        filledQty: 0,
+        error: detail,
+      });
+      return { action: decision.action, symbol, status: 'rejected' as const, detail };
+    };
+
     const markBefore = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
     if (decision.stopLoss && decision.stopLoss > 0) {
       const exitSide: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
@@ -9631,32 +9701,15 @@ export class AutoTrader {
         markBefore > 0 &&
         !this.deps.registry.isValidTrigger(decision.stopLoss, 'STOP_MARKET', exitSide, markBefore)
       ) {
-        const detail =
+        return rejectBeforeMarketPlace(
           `开仓前止损已失效：触发价 ${decision.stopLoss} 位于当前标记价 ${markBefore} 的错误一侧` +
-          '（挂上去会立即触发），说明这笔的入场论点在执行前已被市场否定，**本次不开仓**。' +
-          '（这样比"开了再立刻平掉"少付一次往返手续费。）';
-        this.emit('warn', `${symbol} ${detail}`);
-        this.recordOrder({
-          traderId,
-          exchangeOrderId: null,
-          clientOrderId,
-          symbol,
-          side,
-          type: 'MARKET',
-          purpose: 'entry',
-          quantity,
-          price: null,
-          triggerPrice: null,
-          status: 'REJECTED',
-          avgPrice: null,
-          filledQty: 0,
-          error: detail,
-        });
-        return { action: decision.action, symbol, status: 'rejected', detail };
+            '（挂上去会立即触发），说明这笔的入场论点在执行前已被市场否定，**本次不开仓**。' +
+            '（这样比"开了再立刻平掉"少付一次往返手续费。）',
+        );
       }
     }
 
-    /* Switch B：市价入场前重查实时标记价，拦截不利滑点漂移过大的过期追单。 */
+    /* Switch B：市价入场前重查实时标记价，拦截不利滑点追单及反向逼近止损导致缓冲塌缩的失真单。 */
     const refPrice = snapshot.price;
     if (markBefore > 0 && refPrice > 0) {
       const adverseDrift = isLong ? markBefore - refPrice : refPrice - markBefore;
@@ -9665,28 +9718,23 @@ export class AutoTrader {
       const stopDist = decision.stopLoss && decision.stopLoss > 0 ? Math.abs(refPrice - decision.stopLoss) : 0;
       const stopEaten = stopDist > 0 && adverseDrift > stopDist * 0.5;
       if (adverseDriftPct > maxDriftPct || stopEaten) {
-        const detail =
+        return rejectBeforeMarketPlace(
           `市价入场滑点漂移门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
-          `不利漂移 ${adverseDriftPct.toFixed(2)}%（阈值 ${maxDriftPct}%` +
-          `${stopDist > 0 ? `，已侵蚀止损距 ${((adverseDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 拒绝追单。`;
-        this.emit('warn', `${symbol} ${detail}`);
-        this.recordOrder({
-          traderId,
-          exchangeOrderId: null,
-          clientOrderId,
-          symbol,
-          side,
-          type: 'MARKET',
-          purpose: 'entry',
-          quantity,
-          price: null,
-          triggerPrice: null,
-          status: 'REJECTED',
-          avgPrice: null,
-          filledQty: 0,
-          error: detail,
-        });
-        return { action: decision.action, symbol, status: 'rejected', detail };
+            `不利漂移 ${adverseDriftPct.toFixed(2)}%（阈值 ${maxDriftPct}%` +
+            `${stopDist > 0 ? `，已侵蚀止损距 ${((adverseDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 拒绝追单。`,
+        );
+      }
+
+      const towardSlDrift = -adverseDrift;
+      const towardSlDriftPct = (towardSlDrift / refPrice) * 100;
+      const maxTowardSlDriftPct = maxDriftPct * 1.5;
+      const slBufferCollapsed = stopDist > 0 && towardSlDrift > stopDist * 0.5;
+      if (towardSlDrift > 0 && (slBufferCollapsed || towardSlDriftPct > maxTowardSlDriftPct)) {
+        return rejectBeforeMarketPlace(
+          `市价入场反向逼近止损门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
+            `向止损方向漂移 ${towardSlDriftPct.toFixed(2)}%（阈值 ${maxTowardSlDriftPct.toFixed(2)}%` +
+            `${stopDist > 0 ? `，已压缩止损缓冲 ${((towardSlDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 入场论点已失真，拒绝发单。`,
+        );
       }
     }
 

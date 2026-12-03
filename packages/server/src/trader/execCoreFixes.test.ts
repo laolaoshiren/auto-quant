@@ -1666,3 +1666,54 @@ test('★★★ 2026-12-02 回归：对账修正已平仓成交后必须同步�
   });
   assert.equal(noop, false);
 });
+
+test('★★★ 2026-12-03 回归：Switch B 市价入场反向逼近止损门禁拦截缓冲塌缩单，同时放行温和有利回踩', async () => {
+  // 1) 复现 PIEVERSEUSDT 场景：决策参考价 2.675、SL 2.79（止损距 4.30%），执行前标的反抽拉爆至 2.748（向 SL 漂移 2.73%、压缩缓冲 63.5% > 50%）→ 必须硬拒且 0 下单
+  const blockedBroker = new ExecBrokerMock();
+  blockedBroker.markPrice = 2.748;
+  const blockedTrader = buildTrader(
+    blockedBroker,
+    {
+      async complete() {
+        return {
+          text: '<decision>[{"symbol":"PIEVERSEUSDT","action":"open_short","entry_type":"market","leverage":8,"position_size_usd":31,"stop_loss":2.79,"take_profit":2.44,"confidence":75,"reasoning":"fade bounce"}]</decision>',
+          latencyMs: 5,
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      },
+    },
+    'ai_managed',
+    [makeSnapshot('PIEVERSEUSDT', 2.675, false)],
+  );
+  await blockedTrader.runOnce();
+  assert.equal(blockedBroker.placed.length, 0, '向止损方向压缩超过 50% 缓冲时绝不发市价单');
+  assert.ok(
+    (decisionStore.list(traderId, 5)[0]?.executionLog ?? []).some(
+      (e) => e.status === 'rejected' && e.detail.includes('逼近止损'),
+    ),
+    '反向逼近止损门禁拦截必须写入执行审计日志 REJECTED',
+  );
+
+  // 2) 温和有利回踩：参考价 2.675、SL 2.79，实时 mark=2.70（向 SL 漂移 +0.93% < 2.25% 且仅压缩 21.7% < 50%）→ 正常放行
+  const cleanBroker = new ExecBrokerMock();
+  cleanBroker.markPrice = 2.7;
+  const okTrader = buildTrader(
+    cleanBroker,
+    {
+      async complete() {
+        return {
+          text: '<decision>[{"symbol":"PIEVERSEUSDT","action":"open_short","entry_type":"market","leverage":8,"position_size_usd":31,"stop_loss":2.79,"take_profit":2.44,"confidence":75,"reasoning":"mild pullback short"}]</decision>',
+          latencyMs: 5,
+          usage: { promptTokens: 1, completionTokens: 1 },
+        };
+      },
+    },
+    'ai_managed',
+    [makeSnapshot('PIEVERSEUSDT', 2.675, false)],
+  );
+  await okTrader.runOnce();
+  assert.ok(
+    cleanBroker.placed.some((p) => p.symbol === 'PIEVERSEUSDT' && p.type === 'MARKET' && p.side === 'SELL'),
+    '温和有利回踩（未触发塌缩与漂移上限）必须正常放行市价开空',
+  );
+});

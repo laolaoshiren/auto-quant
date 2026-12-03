@@ -182,11 +182,21 @@ export interface ManagedRadarGuardEntry {
   atr15mPct?: number | null;
 }
 
+export interface ManagedWideTrailFloor {
+  peakR: number;
+  trailTriggerR: number;
+  minTrailDistPct: number;
+  trailAtrMultiplier: number;
+  trailFloorPct: number;
+}
+
 export interface ManagedEntryGuardContext {
   /** 本轮 AI500 雷达各标的评分、原型与空间状态（symbol → ManagedRadarGuardEntry）。不在 map 内不误拦。 */
   radarBySymbol: ReadonlyMap<string, ManagedRadarGuardEntry>;
   /** 可选按标的缓存的 15m ATR%（覆盖已掉出雷达榜的持仓标的），用于 1.2×ATR 防贴脸扫损护栏。 */
   atr15mBySymbol?: ReadonlyMap<string, number>;
+  /** 已进入 ≥ trailTriggerR 机械宽追踪区的持仓回撤地板，禁止手动 adjust_protection 收紧覆盖 30 秒宽追踪守卫。 */
+  wideTrailFloorBySymbol?: ReadonlyMap<string, ManagedWideTrailFloor>;
   /** 强关注准入红线（默认 75，与当前校准阈值同步）。在 `enforceWatchTierGuard` 启用时生效。 */
   strongThreshold: number;
   /** 本轮已触达观察笔记结构价位的标的集合（配合 radar.score >= 65 允许软分层放行）。 */
@@ -1119,12 +1129,29 @@ export class RiskEngine {
         ? effectiveStop >= position.entryPrice * 0.999
         : effectiveStop <= position.entryPrice * 1.001;
       if (movingIntoBreakevenOrProfit) {
+        const stopDistPct = (Math.abs(price - effectiveStop) / price) * 100;
+        const wideTrailFloor = env.managedGuard.wideTrailFloorBySymbol?.get(decision.symbol);
+        if (
+          wideTrailFloor !== undefined &&
+          Number.isFinite(wideTrailFloor.minTrailDistPct) &&
+          wideTrailFloor.minTrailDistPct > 0 &&
+          stopDistPct + 1e-9 < wideTrailFloor.minTrailDistPct
+        ) {
+          return {
+            ok: false,
+            reason:
+              `宽幅追踪保护拦截：${decision.symbol} 已进入 ≥ ${wideTrailFloor.trailTriggerR}R 机械宽追踪区（峰值 ${wideTrailFloor.peakR.toFixed(2)}R），` +
+              `拟移止损 ${effectiveStop} 距现价 ${price} 仅 ${stopDistPct.toFixed(2)}%` +
+              `（低于宽追踪回撤地板 max(${wideTrailFloor.trailAtrMultiplier.toFixed(1)}×ATR15m, ${wideTrailFloor.trailFloorPct.toFixed(1)}%) = ${wideTrailFloor.minTrailDistPct.toFixed(2)}%）。` +
+              `宽追踪区间禁止手动收紧覆盖 30 秒机械追踪守卫（允许仅拓展 take_profit）。`,
+          };
+        }
+
         const atr15mPct =
           env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
           env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
           null;
         if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
-          const stopDistPct = (Math.abs(price - effectiveStop) / price) * 100;
           const stopDistAtr = stopDistPct / atr15mPct;
           if (stopDistAtr + 1e-9 < 1.2) {
             return {

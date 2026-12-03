@@ -1149,3 +1149,135 @@ test('★ 防逆向选择硬护栏：ignition/squeeze 动量原型禁挂被动�
     /\[动量切入: 禁挂被动回踩限价，确认直接 market 或 wait 记观察笔记\]/,
   );
 });
+
+test('★★★ 2026-12-03 回归：进入 >=2.5R 机械宽追踪区后，禁止 adjust_protection 收紧止损到宽追踪地板以内（仍允许仅拓展 TP）', () => {
+  const engine = new RiskEngine();
+  const snapshots = new Map<string, MarketSnapshot>([['STRKUSDT', makeSnapshot('STRKUSDT', 0.0257)]]);
+  const positions = new Map<string, PositionView>([
+    [
+      'STRKUSDT',
+      {
+        id: 1,
+        traderId: 21,
+        symbol: 'STRKUSDT',
+        side: 'short',
+        quantity: 1113.8,
+        entryPrice: 0.02704,
+        markPrice: 0.0257,
+        leverage: 10,
+        liquidationPrice: null,
+        unrealizedPnl: 1.49,
+        unrealizedPnlPercent: 49.5,
+        peakPnlPercent: 49.5,
+        marginUsed: 2.86,
+        notional: 28.62,
+        stopLoss: 0.026586,
+        takeProfit: 0.0256,
+        openedAt: '2026-12-02T05:25:18.228Z',
+        openReasoning: 'test',
+      },
+    ],
+  ]);
+
+  const wideTrailEnv = makeBaseEnv({
+    snapshots,
+    positions,
+    managedGuard: {
+      radarBySymbol: new Map([
+        [
+          'STRKUSDT',
+          {
+            score: 70,
+            tier: 'watch',
+            bias: 'short',
+            archetype: 'pullback',
+            atr15mPct: 1.06,
+          },
+        ],
+      ]),
+      strongThreshold: 75,
+      wideTrailFloorBySymbol: new Map([
+        [
+          'STRKUSDT',
+          {
+            peakR: 2.65,
+            trailTriggerR: 2.5,
+            minTrailDistPct: 3.5,
+            trailAtrMultiplier: 2.5,
+            trailFloorPct: 3.5,
+          },
+        ],
+      ]),
+    },
+  });
+
+  // 1) 复现 STRKUSDT #863 场景：现价 0.0257 试图将 SL 缩紧到 0.0262（仅 1.95% < 3.5% 宽追踪地板）→ 必须硬拦截
+  const tightenDenied = engine.review(
+    [
+      makeDecision({
+        symbol: 'STRKUSDT',
+        action: 'adjust_protection',
+        stopLoss: 0.0262,
+        takeProfit: 0.0248,
+        reasoning: 'tighten stop after short-term indicator fade',
+      }),
+    ],
+    wideTrailEnv,
+  );
+  assert.equal(tightenDenied.approved.length, 0, '进入 >=2.5R 宽追踪区后禁止手动收紧覆盖宽追踪地板');
+  assert.match(tightenDenied.rejected[0]?.reason ?? '', /宽幅追踪保护拦截/);
+
+  // 2) 仅拓展止盈（SL 维持原 0.026586 距离 3.45% 不动、仅将 TP 从 0.0256 延展至 0.0248）→ 必须放行
+  const tpOnlyAllowed = engine.review(
+    [
+      makeDecision({
+        symbol: 'STRKUSDT',
+        action: 'adjust_protection',
+        stopLoss: null,
+        takeProfit: 0.0248,
+        reasoning: 'extend right-tail TP while letting mechanical wide trail manage SL',
+      }),
+    ],
+    wideTrailEnv,
+  );
+  assert.equal(
+    tpOnlyAllowed.approved.length,
+    1,
+    `仅拓展 take_profit 应正常放行：${tpOnlyAllowed.rejected[0]?.reason ?? ''}`,
+  );
+
+  // 3) 若新止损仍保留 >= 3.5%（且 >= 1.2×ATR）距离（如现价更低至 0.0248，拟收紧到 0.02575 距现价 3.83%）→ 允许棘轮收紧
+  const lowerSnapshots = new Map<string, MarketSnapshot>([
+    ['STRKUSDT', makeSnapshot('STRKUSDT', 0.0248)],
+  ]);
+  const lowerPositions = new Map<string, PositionView>([
+    [
+      'STRKUSDT',
+      {
+        ...positions.get('STRKUSDT')!,
+        markPrice: 0.0248,
+      },
+    ],
+  ]);
+  const wideEnoughAllowed = engine.review(
+    [
+      makeDecision({
+        symbol: 'STRKUSDT',
+        action: 'adjust_protection',
+        stopLoss: 0.02575,
+        takeProfit: 0.0235,
+        reasoning: 'ratchet SL while preserving >=3.5% wide trail buffer',
+      }),
+    ],
+    makeBaseEnv({
+      snapshots: lowerSnapshots,
+      positions: lowerPositions,
+      managedGuard: wideTrailEnv.managedGuard,
+    }),
+  );
+  assert.equal(
+    wideEnoughAllowed.approved.length,
+    1,
+    `满足 >= minTrailDistPct 宽追踪地板时应允许收紧：${wideEnoughAllowed.rejected[0]?.reason ?? ''}`,
+  );
+});
