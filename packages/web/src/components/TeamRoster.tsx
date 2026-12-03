@@ -290,8 +290,27 @@ export const MODE_BADGE: Record<TraderRow['mode'], { text: string; className: st
   strategy: { text: '固定策略', className: 'bg-base-700/80 text-ink-soft' },
 };
 
-export function ModeBadge({ mode }: { mode: TraderRow['mode'] }): React.ReactElement {
+const MODE_INLINE_CLASS: Record<TraderRow['mode'], string> = {
+  ai_team: 'text-accent-hi',
+  ai_managed: 'text-up',
+  strategy: 'text-ink-lo',
+};
+
+export function ModeBadge({
+  mode,
+  variant = 'pill',
+}: {
+  mode: TraderRow['mode'];
+  variant?: 'pill' | 'inline';
+}): React.ReactElement {
   const badge = MODE_BADGE[mode];
+  if (variant === 'inline') {
+    return (
+      <span className={`inline-flex shrink-0 whitespace-nowrap text-xs font-medium ${MODE_INLINE_CLASS[mode]}`}>
+        {badge.text}
+      </span>
+    );
+  }
   return (
     <span className={`inline-flex shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-medium ${badge.className}`}>
       {badge.text}

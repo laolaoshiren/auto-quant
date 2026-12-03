@@ -611,13 +611,17 @@ export function TradersPage() {
                                   {trader.name}
                                 </Link>
                                 <MoneyBadge dryRun={trader.dryRun} />
-                                <ModeBadge mode={trader.mode} />
-                                {trader.mode === 'ai_managed' && (
-                                  <ManagedRiskBadge profile={trader.managedRiskProfile} />
-                                )}
                               </div>
-                              <div className="mt-1">
+                              <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                                 <ExchangeAccountChip account={account} />
+                                <span aria-hidden className="text-base-600">·</span>
+                                <ModeBadge mode={trader.mode} variant="inline" />
+                                {trader.mode === 'ai_managed' && (
+                                  <>
+                                    <span aria-hidden className="text-base-600">·</span>
+                                    <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -807,15 +811,19 @@ export function TradersPage() {
                           >
                             {trader.name}
                           </Link>
+                          <MoneyBadge dryRun={trader.dryRun} />
                           <TraderStatusBadge status={status} live={isLiveRunning} />
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
-                          <MoneyBadge dryRun={trader.dryRun} />
-                          <ModeBadge mode={trader.mode} />
-                          {trader.mode === 'ai_managed' && (
-                            <ManagedRiskBadge profile={trader.managedRiskProfile} />
-                          )}
+                        <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                           <ExchangeAccountChip account={account} />
+                          <span aria-hidden className="text-base-600">·</span>
+                          <ModeBadge mode={trader.mode} variant="inline" />
+                          {trader.mode === 'ai_managed' && (
+                            <>
+                              <span aria-hidden className="text-base-600">·</span>
+                              <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>

@@ -119,14 +119,7 @@ export function AppShell() {
     setDensityState(next);
   };
 
-  const envLabel =
-    shell.system === null ? '同步中' : shell.dryRun ? '模拟盘' : '实盘';
-  const envTone =
-    shell.system === null
-      ? 'border-base-700 bg-base-850 text-ink-lo'
-      : shell.dryRun
-        ? 'border-accent/30 bg-accent/10 text-accent'
-        : 'border-up/35 bg-up/10 text-up';
+  const showGlobalDryRun = shell.system !== null && shell.dryRun === true;
 
   const pnl = shell.fleetLive.unrealizedPnl;
   const pnlTone =
@@ -166,14 +159,14 @@ export function AppShell() {
           <span className="text-[14px] font-semibold tracking-tight text-ink-strong">
             AutoQuant
           </span>
-          <span
-            className={cn(
-              'hidden rounded border px-1.5 py-0.5 text-[10px] font-medium leading-none sm:inline-flex',
-              envTone,
-            )}
-          >
-            {envLabel}
-          </span>
+          {showGlobalDryRun && (
+            <span
+              title="服务端全局模拟沙盒模式已开启（DRY_RUN=true）"
+              className="hidden rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-accent sm:inline-flex"
+            >
+              全局模拟
+            </span>
+          )}
         </Link>
 
         {/* Desktop Single-Row Primary Nav */}
@@ -379,9 +372,11 @@ export function AppShell() {
                     <span className="truncate text-sm font-medium text-ink-strong">
                       {username}
                     </span>
-                    <span className={cn('rounded border px-1.5 py-0.5 text-[10px]', envTone)}>
-                      {envLabel}
-                    </span>
+                    {showGlobalDryRun && (
+                      <span className="rounded border border-accent/30 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                        全局模拟
+                      </span>
+                    )}
                   </div>
                   <div className="mt-1.5">
                     <VersionBadge />
@@ -489,7 +484,7 @@ export function AppShell() {
                 <div>
                   <div className="text-sm font-semibold text-ink-strong">AutoQuant</div>
                   <div className="text-[11px] text-ink-lo">
-                    {username} · {envLabel}
+                    {showGlobalDryRun ? `${username} · 全局模拟` : username}
                   </div>
                 </div>
               </div>

@@ -363,12 +363,12 @@ export function TradersSnapshotTable({
                         「[本地UI] ...」，而这两枚徽章才是"这台机器是什么"的答案）。
                         周期编号不进总览表：它是过程量，用户要的是状态与钱。
                       */}
-                      <div className="mt-1 flex flex-wrap items-center gap-1">
-                        <ModeBadge mode={trader.mode} />
-                        {trader.mode === 'ai_managed' && (
-                          <ManagedRiskBadge profile={trader.managedRiskProfile} />
-                        )}
+                      <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                         <MoneyBadge dryRun={trader.dryRun} />
+                        <ModeBadge mode={trader.mode} variant="inline" />
+                        {trader.mode === 'ai_managed' && (
+                          <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                        )}
                       </div>
                     </td>
                     <td className="td px-2 py-2">

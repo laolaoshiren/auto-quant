@@ -45,17 +45,43 @@ export function managedRiskProfileTitle(profile: ManagedRiskProfileId): string {
   );
 }
 
+const PROFILE_INLINE_TONE: Record<ManagedRiskProfileId, string> = {
+  conservative: 'text-up',
+  balanced: 'text-accent-hi',
+  aggressive: 'text-warn',
+};
+
 /** 列表页 / 总览页行内展示的紧凑风险档位徽章（仅智能托管模式渲染）。 */
 export function ManagedRiskBadge({
   profile,
+  variant = 'pill',
   className,
 }: {
   profile: ManagedRiskProfileId | null | undefined;
+  variant?: 'pill' | 'inline';
   className?: string;
 }) {
   const id = profile ?? DEFAULT_MANAGED_RISK_PROFILE;
   const spec = MANAGED_RISK_PROFILES[id];
   const Icon = PROFILE_ICON[id];
+  if (variant === 'inline') {
+    return (
+      <span
+        title={managedRiskProfileTitle(id)}
+        className={cn(
+          'inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium',
+          PROFILE_INLINE_TONE[id],
+          className,
+        )}
+      >
+        <Icon aria-hidden className="h-3 w-3 shrink-0" />
+        <span>{spec.shortLabel}</span>
+        <span className="num opacity-90">
+          {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
+        </span>
+      </span>
+    );
+  }
   return (
     <span
       title={managedRiskProfileTitle(id)}

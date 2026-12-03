@@ -42,46 +42,46 @@ export interface ExchangeAccountLike {
  */
 export function ExchangeAccountChip({
   account,
+  showMainnet = false,
   className = '',
 }: {
   account?: ExchangeAccountLike | null;
+  showMainnet?: boolean;
   className?: string;
 }) {
   if (!account) {
     return (
-      <Badge tone="muted" className={className} title="没有绑定交易所账户：这台机器人是纯模拟盘，不会向交易所发任何订单。">
-        无账户
-      </Badge>
+      <span
+        className={`inline-flex shrink-0 items-center whitespace-nowrap text-xs text-ink-faint ${className}`}
+        title="没有绑定交易所账户：这台机器人是纯模拟盘，不会向交易所发任何订单。"
+      >
+        纯模拟 · 无账户
+      </span>
     );
   }
   const exchange = account.exchange ?? '';
   const short = exchangeShortLabel(exchange);
   const testnet = account.testnet === true;
-  const exchangeBadgeClass =
-    exchange === 'binance'
-      ? "inline-flex items-center gap-1 border-[#F0B90B]/35 bg-[#F0B90B]/10 text-[#F3C63F] [[data-skin='light']_&]:border-amber-600/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800"
-      : 'inline-flex items-center gap-1';
+  const label = account.label ?? '未命名账户';
   return (
-    <span className={`flex min-w-0 shrink-0 items-center gap-1 whitespace-nowrap ${className}`}>
-      <Badge
-        tone={exchange === 'gate' ? 'accent' : 'neutral'}
-        className={exchangeBadgeClass}
-        title={`交易所：${short}`}
-      >
-        <ExchangeLogo exchange={exchange} className="h-3.5 w-3.5" />
-        <span>{short}</span>
-      </Badge>
-      <span className="min-w-0 max-w-[9rem] truncate text-xs text-ink-mid" title={account.label ?? ''}>
-        {account.label ?? '未命名账户'}
-      </span>
+    <span
+      className={`inline-flex min-w-0 shrink-0 items-center gap-1 whitespace-nowrap text-xs ${className}`}
+      title={
+        testnet
+          ? `${short} / ${label}（测试网 · 模拟交易，不涉及真实资金）`
+          : `${short} / ${label}（主网 · 真实资金环境）`
+      }
+    >
+      <ExchangeLogo exchange={exchange} className="h-3.5 w-3.5 shrink-0" />
+      <span className="font-medium text-ink-mid">{short}</span>
+      <span aria-hidden className="text-ink-faint">/</span>
+      <span className="min-w-0 max-w-[9rem] truncate text-ink-lo">{label}</span>
       {testnet ? (
         <Badge tone="muted" title="测试网 / 模拟交易：假钱、真实撮合，不会造成资金损失。">
           测试网
         </Badge>
       ) : (
-        <Badge tone="warn" title="主网 / 正式环境：真实资金，下单会动真钱。">
-          主网
-        </Badge>
+        showMainnet && <span className="text-[11px] text-ink-faint">· 主网</span>
       )}
     </span>
   );
