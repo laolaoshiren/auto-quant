@@ -165,13 +165,16 @@ test('★ CHART_INK 的每个键都要有一份 CSS 变量映射，且值等于�
    * `getPropertyValue` 返回空串、静默回落到兜底色 —— 同样是"别的都变了、
    * 只有这一个没变"，而这条断言能在 CI 里就把它挡下来。
    */
-  const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+  const tokensRaw = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8');
+  const tokensCss = tokensRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+  const darkBlock = tokensCss.slice(0, tokensCss.indexOf("html[data-skin='light']"));
+  const lightBlock = tokensCss.slice(tokensCss.indexOf("html[data-skin='light']"));
+
   for (const key of keys) {
     const name = CHART_INK_VARS[key];
     assert.ok(
-      new RegExp(`${name}\\s*:`).test(css),
-      `CHART_INK_VARS.${key} 指向 ${name}，而 index.css 里没有这个变量。` +
-        '—— 在浏览器里它读到空串、静默用兜底色，页面上只会"有一个颜色不跟着换"。',
+      new RegExp(`${name}\\s*:`).test(darkBlock),
+      `CHART_INK_VARS.${key} 指向 ${name}，而 tokens.css :root 里没有这个变量。`,
     );
 
     /* 3. 兜底色必须是合法的十六进制 —— canvas 拿到非法值不会报错，只是不画。 */
@@ -182,26 +185,12 @@ test('★ CHART_INK 的每个键都要有一份 CSS 变量映射，且值等于�
     );
   }
 
-  /*
-   * 4. **自带调色板的模板**必须把这些变量全部覆盖。
-   *
-   * 这是"多套模板互不影响"的底线：漏掉一个变量，那个颜色在该模板下
-   * 是原版的色 —— 属于"看起来对、其实没换"，而没有人会去数变量。
-   *
-   * ⚠️ 这张表要跟着内置模板一起长。UI 收敛之后只剩 `quill` 一套；它**确实**
-   * 覆盖了全部 11 个图表配色变量（逐个核对 + 本用例守住）。
-   */
-  const themedTemplates = ['quill'] as const;
-  for (const template of themedTemplates) {
-    const css = readFileSync(new URL(`../templates/${template}/theme.css`, import.meta.url), 'utf8');
-    for (const key of keys) {
-      const name = CHART_INK_VARS[key];
-      assert.ok(
-        new RegExp(`${name}\\s*:`).test(css),
-        `${template} 模板没有覆盖 ${name}（CHART_INK.${key} 用它取色）。` +
-          '—— 漏掉的变量会让那个颜色在换模板时留在原版配色上。',
-      );
-    }
+  for (const key of keys) {
+    const name = CHART_INK_VARS[key];
+    assert.ok(
+      new RegExp(`${name}\\s*:`).test(lightBlock),
+      `tokens.css light 主题没有覆盖 ${name}（CHART_INK.${key} 用它取色）。`,
+    );
   }
 });
 

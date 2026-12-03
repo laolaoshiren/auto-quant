@@ -70,7 +70,7 @@ test('★★★ staleWakeDelayMs：正常轮询期间不每秒唤醒，仅跨过
   assert.equal(staleWakeDelayMs(NOW - 30_001, 10_000, NOW), 0, '已超阈值立即唤醒进入每秒读秒');
 
   const shellDataSrc = codeOnly(
-    readFileSync(new URL('../templates/lib/useShellData.ts', import.meta.url), 'utf8'),
+    readFileSync(new URL('../shell/useShellData.ts', import.meta.url), 'utf8'),
   );
   assert.ok(
     !/useTicker\s*\(\s*1000\s*\)/.test(shellDataSrc),

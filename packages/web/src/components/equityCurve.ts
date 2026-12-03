@@ -36,28 +36,15 @@ import type { EquitySnapshot } from '@aq/shared';
 export const CHART_INK = {
   up: '#0ecb81',
   down: '#f6465d',
-  /** `warn` — the middle stop of the leverage arc and its "getting hot" state. */
   warn: '#f59e0b',
-  accent: '#7060f5',
-  /** Grid — `base-750`. One step off the panel so it separates without competing with the data. */
-  grid: '#282828',
-  /** Axis ticks — `ink-lo`. */
-  axis: '#7d7a8c',
-  /** Reference lines and the crosshair — `base-600`. */
-  rule: '#3d3d3d',
-  /** Track behind a proportional bar — `base-700`. */
-  track: '#2f2f2f',
-  /** Tooltip surface — `base-900`, opaque so the curve does not show through the digits. */
-  surface: '#121212',
-  /** Large value inside an SVG gauge — `ink-hi`. */
-  inkHi: '#eae9f4',
-  /**
-   * 图表内部的次要文字（价格轴标签、提示框里的小字）—— `ink-mid`。
-   *
-   * 与 `axis` 分开是有原因的：`axis` 是**刻度线**的颜色（要淡到不抢数据），
-   * 而这里是**价格本身**，淡到那个程度在 11px 上就读不清了。
-   */
-  inkMid: '#b0aec0',
+  accent: '#3b82f6',
+  grid: '#1e2533',
+  axis: '#94a1b5',
+  rule: '#3b465b',
+  track: '#2a3242',
+  surface: '#131720',
+  inkHi: '#edf1f7',
+  inkMid: '#b8c3d4',
 } as const;
 
 /**

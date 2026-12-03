@@ -3,175 +3,16 @@
 @tailwind utilities;
 
 @layer base {
-  :root {
-    color-scheme: dark;
-  }
-
-  /*
-   * ========================================================================
-   *  调色板 —— 由 CSS 变量驱动，默认值 = 原版外观
-   * ========================================================================
-   *
-   * ## 为什么颜色要改成变量
-   *
-   * 这套界面要支持**多套模板**（见 `src/templates/`）：每套模板是一种完全
-   * 不同的外壳与配色，但它们共用同一批页面组件（`.panel` / `.btn` / `.th` …）。
-   *
-   * 如果颜色写死在 `tailwind.config.js` 的十六进制里，每套模板就得复制一份
-   * 配置并重新编译 —— 那是"多套皮肤"，不是"多套模板"，而且每加一套就要多
-   * 编译一次 CSS。
-   *
-   * 改成变量之后，模板只做一件事：**覆盖这些变量**。页面代码一个字都不用改。
-   *
-   * ## ⚠️ 每个令牌存两份（十六进制 + R G B 三元组），两份必须同步改
-   *
-   * Tailwind 编译透明度修饰符的方式是把它塞进 `rgb(... / <alpha>)`：
-   *
-   *     bg-accent/10   →   rgb(var(--aq-accent-rgb) / 0.1)
-   *
-   * 如果只有十六进制那一份，编译结果就是 `rgb(#7060f5 / 0.1)` ——
-   * **不是合法 CSS，浏览器整条声明丢弃**。这件事危险在于它是**静默**的：
-   * 类名生成了、构建过了、控制台干净，只是那一层底色/边框根本不存在。
-   * 仓库里 `down/10`、`warn/50`、`accent/10` 这类写法有一百多处（徽章底、
-   * 提示条底、选中行底、焦点环），全部会一起失效 —— 界面不会"坏"，只会变得
-   * 寡淡，而没有人会去查一个"看起来还行"的界面。
-   *
-   * 更隐蔽的是它**在 `@apply` 里会直接报错**（"The `border-base-850/70`
-   * class does not exist"）—— 报错只出现在那几行，很容易被当成个别问题修掉，
-   * 而剩下几十处继续静默失效。这条真的发生过。
-   *
-   * ## 这份默认值就是**原版外观**
-   *
-   * 一节都不要改：改这里等于改默认模板。新模板覆盖变量，见 `templates/`。
-   */
-  :root {
-    /* 层级（elevation）。数字越小越靠前。 */
-    --aq-base-950: #0a0a0a;
-    --aq-base-950-rgb: 10 10 10;
-    --aq-base-900: #121212;
-    --aq-base-900-rgb: 18 18 18;
-    --aq-base-850: #1a1a1a;
-    --aq-base-850-rgb: 26 26 26;
-    --aq-base-800: #212121;
-    --aq-base-800-rgb: 33 33 33;
-    --aq-base-750: #282828;
-    --aq-base-750-rgb: 40 40 40;
-    --aq-base-700: #2f2f2f;
-    --aq-base-700-rgb: 47 47 47;
-    --aq-base-600: #3d3d3d;
-    --aq-base-600-rgb: 61 61 61;
-
-    /* 文字四级。 */
-    --aq-ink-strong: #ffffff;
-    --aq-ink-strong-rgb: 255 255 255;
-    --aq-ink: #eae9f4;
-    --aq-ink-rgb: 234 233 244;
-    --aq-ink-mid: #b0aec0;
-    --aq-ink-mid-rgb: 176 174 192;
-    /*
-     * ⚠️ **`ink-lo` 与 `ink-faint` 提到 WCAG AA（外部 issue #172）**。
-     *
-     * 原来的值只按"视觉层级够弱"挑，**没有按对比度下限挑**。实测：
-     *
-     * ```
-     *   ink-faint #57545f : page 2.676 / panel 2.532   ← 远低于 4.5
-     *   ink-lo    #7d7a8c : page 4.746 / panel 4.491   ← panel 上也差一点
-     * ```
-     *
-     * 而全仓 `text-ink-faint` 约 300 处，其中不少是 `text-xs`（11px）的说明文字 ——
-     * 属 WCAG 1.4.3 的**普通文本**（< 18pt）⇒ 硬要求 4.5。
-     *
-     * ## ⚠️ 为什么两级**一起**提亮（而不是只修 faint）
-     *
-     * 只把 `ink-faint` 提到 4.508 需要 `#7e7b84`，而 `ink-lo` 现值 `#7d7a8c`
-     * 的对比度是 **4.491** —— 两者几乎相同，**四级层级会退化成三级**
-     *（faint 与 lo 分不出来）。所以按同一比例提亮、保住间距：
-     *
-     * ```
-     *   ink-lo    #8f8d9c : page 6.088 / panel 5.761
-     *   ink-faint #7e7b84 : page 4.764 / panel 4.508   ← 刚过 4.5
-     * ```
-     *
-     * 用户拍板的口径是"**达标即止、层级顺序不变**" —— 所以只动最弱的两级、
-     * 且恰好提到过线（不去"多提亮一点更安全"，那会压缩层级差）。
-     *
-     * `contrast.test.ts` 钉住三件事：每级在 page/panel 上都 ≥ 4.5、
-     * 四级顺序严格递减、相邻两级间距 ≥ 0.4。
-     */
-    --aq-ink-lo: #8f8d9c;
-    --aq-ink-lo-rgb: 143 141 156;
-    --aq-ink-faint: #7e7b84;
-    --aq-ink-faint-rgb: 126 123 132;
-    /*
-     * `ink-soft` —— **迁移期兼容别名，等于 `ink-mid`**。
-     *
-     * 上游的多智能体分支（`feat/multi-agent-firm`）里有 13 处写着
-     * `text-ink-soft`，而**这个类从来没有被定义过**：Tailwind 对不存在的类
-     * 不报错，只是不生成样式 —— 那些文字于是继承了正文色（最亮的一级），
-     * 次要信息看起来和主要信息一样重。
-     *
-     * 上游自己的注释里写着「四级就是 hi/mid/lo/faint，不要写 ink-soft」，
-     * 所以这里**不新造第五级**，而是把它指向 `ink-mid`（那 13 处想表达的
-     * 就是"次要信息"）。等上游把那批调用点改掉之后，这个别名可以删掉 ——
-     * 与 `fontSize['2xs']` 是同一个做法（见 `tailwind.config.js`）。
-     *
-     * ⚠️ **必须是 `var()` 别名，不能是复制的字面值**（外部 issue #176 / #177）。
-     *
-     * 这里原来是 `--aq-ink-soft: #b0aec0` —— 一份**手工副本**。于是每个主题
-     * 都得记得再复制一遍，而 **console 的 `theme.css` 一处都没写**
-     *（`grep aq-ink-soft` 命中 0）。它于是继承 `:root` 的 **classic 深色紫灰**，
-     * 落到 console **浅色**的浅底上对比度实测 **1.71**（`#b0aec0` on `#e0e5ea`），
-     * 是整个 UI 里最差的一处 —— 13 处 `text-ink-soft` 在 console 浅色下全错。
-     *
-     * 改成 `var()` 之后，**别名自动跟随任何主题对 `ink-mid` 的覆盖**，
-     * 不需要（也不允许）各主题再手工同步。`inkAlias.test.ts` 钉住这两条：
-     * 它是别名、且只有这一处定义。
-     */
-    --aq-ink-soft: var(--aq-ink-mid);
-    --aq-ink-soft-rgb: var(--aq-ink-mid-rgb);
-
-    /* 交易语义色。 */
-    --aq-up: #0ecb81;
-    --aq-up-rgb: 14 203 129;
-    --aq-down: #f6465d;
-    --aq-down-rgb: 246 70 93;
-    --aq-warn: #f59e0b;
-    --aq-warn-rgb: 245 158 11;
-
-    /* 强调色。 */
-    --aq-accent: #7060f5;
-    --aq-accent-rgb: 112 96 245;
-    --aq-accent-hi: #8172ff;
-    --aq-accent-hi-rgb: 129 114 255;
-
-    --aq-overlay: 6 6 6;
-    --aq-overlay-alpha: 0.72;
-  }
-
-
   html,
   body,
   #root {
     height: 100%;
   }
 
-  /*
-   * 正文默认 14px（原来 13px）。
-   *
-   * 这个值决定整个界面的可读性基准 —— 页面里绝大多数文字不写字号，
-   * 直接继承这里。调大它是"人性化"最省力也最有效的一步。
-   */
   body {
     @apply bg-base-950 font-sans text-md text-ink-hi antialiased;
   }
 
-  /*
-   * 滚动条：窄、无按钮、hover 才明显。
-   *
-   * ⚠️ Chromium 121+ 在同时存在标准 `scrollbar-width / scrollbar-color` 与
-   * `::-webkit-scrollbar` 时会优先走标准属性并回退到带 ▲▼ 箭头的 Windows 原生样式。
-   * 因此仅在不支持 `::-webkit-scrollbar` 的引擎（Firefox）里启用标准属性。
-   */
   @supports not selector(::-webkit-scrollbar) {
     * {
       scrollbar-width: thin;
@@ -180,15 +21,15 @@
   }
 
   ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
     background: var(--aq-base-600);
-    border: 2px solid transparent;
+    border: 1.5px solid transparent;
     background-clip: content-box;
     border-radius: 9999px;
   }
@@ -207,7 +48,6 @@
     font: inherit;
   }
 
-  /* 数字输入框去掉步进按钮：交易参数都是直接键入，步进按钮只会误触 */
   input[type='number']::-webkit-outer-spin-button,
   input[type='number']::-webkit-inner-spin-button {
     -webkit-appearance: none;
@@ -218,34 +58,15 @@
   }
 
   ::selection {
-    /*
-     * `color-mix` 而不是 `rgba(...)`：选中态的底色应当是**当前模板的主色**
-     * 的三成，而不是某个写死的蓝。写死的话，换模板后选中文字的背景和主色
-     * 对不上。
-     */
-    background: color-mix(in srgb, var(--aq-accent) 32%, transparent);
+    background: color-mix(in srgb, var(--aq-accent) 28%, transparent);
   }
 
-  /*
-   * 键盘可达性。
-   *
-   * 原界面完全没有焦点样式 —— 纯鼠标操作时看不出问题，但一旦想用键盘
-   * （交易场景里很常见：快速切页、快速提交）就完全不知道焦点在哪。
-   * 这里统一给所有可聚焦元素一个清晰的焦点环。
-   */
   :focus-visible {
-    /*
-     * 用 `var(--aq-accent)` 而不是 `theme('colors.accent')` ——
-     * 后者现在是 `rgb(var(--aq-accent-rgb) / <alpha-value>)`，
-     * 那个 `<alpha-value>` 占位符在 `theme()` 里不会被替换，产出的
-     * 是一条非法声明（焦点环**静默消失**，键盘用户看不出焦点在哪）。
-     */
     outline: 2px solid var(--aq-accent);
     outline-offset: 2px;
     border-radius: 4px;
   }
 
-  /* 尊重系统的"减少动态效果"设置 */
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,
@@ -258,98 +79,15 @@
 }
 
 @layer components {
-  /*
-   * ══════════════════════════════════════════════════════════════════════════
-   *  ⚠️⚠️ **`.sr-only` 必须锚定到包含块左上角**（2026-10-13 实测抓到的真 BUG）
-   * ══════════════════════════════════════════════════════════════════════════
-   *
-   * ## 事故：整页多出一条 87px 的滚动
-   *
-   * 用户报的是「第三套皮肤（静谧/quill）页面错位」。实测（1600×900）：
-   * ```
-   *   classic   html.scrollHeight = 900  ✅ 不可滚
-   *   console   html.scrollHeight = 900  ✅ 不可滚
-   *   quill     html.scrollHeight = **987**  ❌ 能滚 87px
-   * ```
-   * 决定性判据不是 `scrollHeight`（它可能虚报），而是
-   * **`window.scrollTo(0, 99999)` 之后 `scrollY = 87`** —— 页面真的能滚，真 BUG。
-   *
-   * ## 根因：Tailwind 的 `.sr-only` 没有 `top` / `left`
-   *
-   * ```css
-   *   .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; … }
-   *                   ↑ 没有 top / left
-   * ```
-   * 一个"绝对定位但没有 `top`/`left`"的元素会**停留在它在文档流里的静态位置**
-   *（CSS 2.1 §10.3.7 的 static position 规则）。
-   *
-   * 这本来是 `.sr-only` 的**设计意图**（"留在原位、只是看不见"），
-   * 但它有一个前言：**它的包含块得是某个有定位的祖先**。
-   * 本页的 `<h2 class="sr-only">` 祖先链上**没有任何 `position` 非 static 的元素**，
-   * 所以包含块是**初始包含块**（视口大小）——
-   * 而它的静态位置在 quill 的布局下是 `top: 950`（内容被 `q-pad` 的 flex 列推后了），
-   * 于是它把 `html` 的 `scrollHeight` 撑到了 **987**。
-   *
-   * 实测对应关系（`.sr-only` 元素的最大 `bottom` 与 `html.scrollHeight`）：
-   * ```
-   *   classic   sr-only 最靠下 859  → html 900
-   *   console   sr-only 最靠下 876  → html 900
-   *   quill     sr-only 最靠下 987  → html **987**   ← 完全对应
-   * ```
-   *
-   * ## 为什么 `overflow: hidden` 挡不住它
-   *
-   * 实测给 `.q-root` / `body` 加 `overflow: hidden` **完全无效**。
-   * 因为绝对定位元素的包含块是**初始包含块**时，
-   * 它**逃出了所有 overflow 祖先的裁剪** —— 那些祖先根本不是它的包含块。
-   *
-   * ## 修法：`top: 0; left: 0`
-   *
-   * 把它**明确锚定到包含块的左上角**，它就不再"滞留在文档流的某个越界位置"。
-   * 这是各类 CSS reset / a11y 工具库的**标准 `sr-only` 写法**
-   *（Normalize、Bootstrap、GitHub 的 `.sr-only` 都带这两条）。
-   *
-   * ## 为什么不改那一个 `<h2>`
-   *
-   * 因为**这是 `.sr-only` 这个写法本身的缺陷**，不是某一个 `<h2>` 的问题：
-   * 全项目有 10 处在用它。只修一处，下一个用 `sr-only` 的地方会再犯一次 ——
-   * 而"下次是谁踩到"取决于布局把它推到哪，**看不出来、也不会报错**。
-   *
-   * ## 验证（三套皮肤 × 全部路由）
-   * ```
-   *   加 top:0;left:0 后：quill 987→900（可滚 87→0）
-   *                        classic / console 保持 900（无回归）
-   * ```
-   */
   .sr-only {
     top: 0;
     left: 0;
   }
 
-  /*
-   * 页面内边距。
-   *
-   * 原来每个页面各自写 p-4（16px）。在 1448px 宽下就已经**贴到屏幕边缘**，
-   * 在 2192px 的宽屏上更明显 —— 内容顶满两侧，没有呼吸空间。
-   *
-   * 收进一个类，原因有两个：宽屏要逐级加大（窄屏 16px 够用，宽屏需要 40px），
-   * 以及**不会再出现"某个页面忘了加内边距"**。
-   */
   .page-pad {
-    @apply p-4 sm:p-6 lg:p-8 2xl:p-10;
+    @apply p-3 sm:p-4 lg:p-5 2xl:p-6;
   }
 
-  /*
-   * 内容区的**高度链**。
-   *
-   * `xl:h-full` 是刻意的：只有宽屏（两栏布局生效的那一档）才把高度传下去。
-   * 窄屏上内容区是 `overflow-y-auto` 的滚动容器，页面按内容自然生长 ——
-   * 这时给它 `h-full` 反而会把长页面截断。
-   *
-   * 这条规则存在的原因：`/traders` 那张表要"撑满剩余高度、自己内部滚动"，
-   * 而它需要父级有一个**确定的高度**。父级若是 `auto`，`flex-1` 与 `h-full`
-   * 都会退化成按内容算 —— 表格于是把页面顶长，用户白滚一屏。
-   */
   .page-fill {
     @apply flex min-h-0 flex-col;
   }
@@ -365,19 +103,13 @@
   }
 
   .panel-head {
-    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-base-800 px-4 py-2.5;
+    @apply flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-base-750 px-3.5 py-2.5;
   }
 
   .panel-title {
     @apply text-sm font-semibold text-ink-hi;
   }
 
-  /*
-   * 数字与代码用等宽 + tabular-nums。
-   *
-   * tabular-nums 让每个数字占同样宽度，价格、盈亏在表格里才能**逐位对齐**。
-   * 没有它，数字列会随数值变化左右抖动，盯盘时非常难受。
-   */
   .num {
     @apply font-mono tabular-nums;
   }
@@ -389,34 +121,35 @@
   .input,
   .select,
   .textarea {
-    @apply w-full rounded-md border border-base-700 bg-base-850 px-3 py-2 text-md text-ink-hi outline-none transition
+    @apply w-full rounded-md border border-base-700 bg-base-850 px-3 text-md text-ink-hi outline-none transition
       placeholder:text-ink-faint hover:border-base-600
       focus:border-accent focus:ring-2 focus:ring-accent/25
       disabled:cursor-not-allowed disabled:opacity-50;
   }
 
+  .input,
+  .select {
+    @apply h-[34px] py-0 leading-[32px];
+  }
+
   .textarea {
-    @apply font-mono text-base leading-relaxed;
+    @apply py-2 font-mono text-base leading-relaxed;
   }
 
   .select {
-    @apply cursor-pointer appearance-none truncate bg-[length:12px] bg-[right_0.75rem_center] bg-no-repeat pr-9;
-    background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath fill='%2376839a' d='M1 1l5 5 5-5'/%3E%3C/svg%3E");
+    @apply cursor-pointer appearance-none truncate pr-9;
+    background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath fill='%238d99ae' d='M1 1l5 5 5-5'/%3E%3C/svg%3E");
+    background-position: right 0.75rem center;
+    background-repeat: no-repeat;
+    background-size: 12px;
   }
   .select::picker-icon {
     display: none;
   }
 
-  /*
-   * 按钮。
-   *
-   * 尺寸比原来大一档（原来 py-1.5 + text-xs ≈ 28px 高）。交易界面里
-   * 点错按钮的代价可能是真金白银，点击目标不该做得太小。
-   * 统一到 32px 高，鼠标与触屏都够用。
-   */
   .btn {
-    @apply inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-md border
-      px-3.5 py-2 text-base font-medium transition
+    @apply inline-flex h-[34px] select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md border
+      px-3.5 text-base font-medium transition
       active:scale-[0.985] disabled:pointer-events-none disabled:opacity-40;
   }
 
@@ -433,20 +166,19 @@
   }
 
   .btn-success {
-    @apply border-transparent bg-up text-base-950 shadow-sm hover:brightness-110;
+    @apply border-transparent bg-up text-white shadow-sm hover:brightness-110;
   }
 
   .btn-warn {
     @apply border-transparent bg-warn text-base-950 shadow-sm hover:brightness-110;
   }
 
-  /* 小尺寸：密集工具栏、表格行内操作 */
   .btn-xs {
-    @apply gap-1 rounded px-2 py-1 text-xs;
+    @apply h-[28px] gap-1 rounded px-2.5 text-xs;
   }
 
   .chip {
-    @apply inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-px font-mono text-xs;
+    @apply inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-xs font-medium leading-none;
   }
 
   .th {
@@ -454,14 +186,13 @@
   }
 
   .td {
-    @apply whitespace-nowrap px-3 py-2 text-base text-ink-mid;
+    @apply whitespace-nowrap px-3 py-2 text-sm text-ink-mid;
   }
 
   .row-hover {
-    @apply border-b border-base-850/70 transition-colors hover:bg-base-850/50;
+    @apply border-b border-base-750/80 transition-colors hover:bg-base-850/60;
   }
 
-  /* 表格右侧操作列：默认与整行底色、悬停态无缝一致，窄屏横向滚动时贴边吸顶不遮断悬停条 */
   .col-action-sticky {
     position: sticky;
     right: 0;
@@ -477,13 +208,12 @@
 
   .row-hover:hover > .col-action-sticky,
   tbody tr:hover > .col-action-sticky {
-    background-color: rgb(var(--aq-base-850-rgb) / 0.5);
+    background-color: var(--aq-base-850);
   }
 
-  /* 表格行内语义操作按钮：静默态采用柔底描边与左侧徽章视觉统一，悬停时转为实心强调 */
   .btn-row-danger {
-    background-color: color-mix(in srgb, var(--aq-down) 12%, transparent);
-    border-color: color-mix(in srgb, var(--aq-down) 32%, transparent);
+    background-color: var(--aq-down-soft);
+    border-color: color-mix(in srgb, var(--aq-down) 35%, transparent);
     color: var(--aq-down);
     box-shadow: none;
   }
@@ -495,8 +225,8 @@
   }
 
   .btn-row-success {
-    background-color: color-mix(in srgb, var(--aq-up) 12%, transparent);
-    border-color: color-mix(in srgb, var(--aq-up) 32%, transparent);
+    background-color: var(--aq-up-soft);
+    border-color: color-mix(in srgb, var(--aq-up) 35%, transparent);
     color: var(--aq-up);
     box-shadow: none;
   }
@@ -504,21 +234,13 @@
   .btn-row-success:hover {
     background-color: var(--aq-up);
     border-color: transparent;
-    color: var(--aq-base-950);
+    color: #ffffff;
   }
 
   .scroll-x {
     @apply overflow-x-auto;
   }
 
-  /*
-   * 折叠区的高度动画。
-   *
-   * Radix 会把内容区的真实高度写进 `--radix-collapsible-content-height`，
-   * 所以能直接对 height 做动画 —— CSS 没法对 `height: auto` 过渡，
-   * 这也是原来 `<details>` 版本只能"瞬间展开"的原因。
-   * `overflow: hidden` 是必须的：动画期间子元素比容器高，不裁掉会溢出。
-   */
   .collapsible-panel {
     overflow: hidden;
   }
@@ -531,13 +253,6 @@
     animation: aq-collapsible-up 140ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
-  /*
-   * 移动端导航抽屉：从左侧滑出，和内容的淡入分开做，避免整屏一起动。
-   *
-   * 只在 `< lg` 存在 —— 那里导航链接收进汉堡菜单（LAYOUT.md §1）。
-   * 与内容淡入分开的另一个原因：抽屉是位移、遮罩是透明度，混在一条动画里
-   * 会让两者互相将就时长，看起来"黏"。
-   */
   .nav-drawer[data-state='open'] {
     animation: aq-drawer-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
@@ -573,10 +288,6 @@
     transform: translateX(0);
   }
 }
-
-/* ==========================================================================
- *  总览作战大屏（Overview War-Room）动态特效 —— 全部走主题 CSS 变量，深/浅色自适应
- * ========================================================================== */
 
 @keyframes aq-marquee {
   0% {
@@ -696,17 +407,17 @@
     background-size: 100% 100%, 100% 100%, 24px 24px, 24px 24px;
   }
 
-  /* 全景观测台沉浸式背景：多层星云光晕 + 精密坐标网，深/浅主题均具深邃层次感 */
+  /* 全景观测台沉浸式背景：极夜炭黑 + 科技蓝 + 翡翠绿精密坐标网 */
   .aq-observatory-bg {
-    background-color: #060912;
+    background-color: var(--aq-base-950);
     background-image:
-      radial-gradient(900px ellipse at 50% -10%, rgba(112, 96, 245, 0.22), transparent 62%),
-      radial-gradient(700px ellipse at 10% 85%, rgba(14, 203, 129, 0.14), transparent 58%),
-      radial-gradient(680px ellipse at 92% 72%, rgba(56, 189, 248, 0.14), transparent 58%),
+      radial-gradient(900px ellipse at 50% -10%, rgba(59, 130, 246, 0.18), transparent 62%),
+      radial-gradient(700px ellipse at 10% 85%, rgba(14, 203, 129, 0.12), transparent 58%),
+      radial-gradient(680px ellipse at 92% 72%, rgba(56, 189, 248, 0.12), transparent 58%),
       linear-gradient(to right, rgba(148, 163, 184, 0.045) 1px, transparent 1px),
       linear-gradient(to bottom, rgba(148, 163, 184, 0.045) 1px, transparent 1px),
-      linear-gradient(to right, rgba(112, 96, 245, 0.07) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(112, 96, 245, 0.07) 1px, transparent 1px);
+      linear-gradient(to right, rgba(59, 130, 246, 0.06) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(59, 130, 246, 0.06) 1px, transparent 1px);
     background-size:
       100% 100%,
       100% 100%,
@@ -718,15 +429,15 @@
   }
 
   html[data-skin='light'] .aq-observatory-bg {
-    background-color: #f2f4f8;
+    background-color: var(--aq-base-950);
     background-image:
-      radial-gradient(900px ellipse at 50% -10%, rgba(79, 70, 229, 0.09), transparent 62%),
-      radial-gradient(700px ellipse at 10% 85%, rgba(10, 125, 79, 0.07), transparent 58%),
-      radial-gradient(680px ellipse at 92% 72%, rgba(14, 165, 233, 0.075), transparent 58%),
+      radial-gradient(900px ellipse at 50% -10%, rgba(37, 99, 235, 0.08), transparent 62%),
+      radial-gradient(700px ellipse at 10% 85%, rgba(5, 150, 105, 0.07), transparent 58%),
+      radial-gradient(680px ellipse at 92% 72%, rgba(14, 165, 233, 0.07), transparent 58%),
       linear-gradient(to right, rgba(100, 116, 139, 0.075) 1px, transparent 1px),
       linear-gradient(to bottom, rgba(100, 116, 139, 0.075) 1px, transparent 1px),
-      linear-gradient(to right, rgba(79, 70, 229, 0.06) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(79, 70, 229, 0.06) 1px, transparent 1px);
+      linear-gradient(to right, rgba(37, 99, 235, 0.055) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(37, 99, 235, 0.055) 1px, transparent 1px);
     background-size:
       100% 100%,
       100% 100%,
@@ -738,21 +449,19 @@
   }
 
   .aq-obs-card {
-    background: linear-gradient(160deg, rgba(13, 18, 32, 0.84) 0%, rgba(8, 11, 20, 0.90) 100%);
-    backdrop-filter: blur(10px);
+    background: linear-gradient(160deg, rgba(19, 23, 32, 0.94) 0%, rgba(11, 14, 17, 0.96) 100%);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.05),
-      0 10px 30px -18px rgba(0, 0, 0, 0.85);
+      inset 0 1px 0 rgba(255, 255, 255, 0.04),
+      0 10px 28px -18px rgba(0, 0, 0, 0.85);
   }
 
   html[data-skin='light'] .aq-obs-card {
-    background: linear-gradient(160deg, rgba(255, 255, 255, 0.94) 0%, rgba(248, 250, 253, 0.92) 100%);
-    border-color: rgba(148, 163, 184, 0.34);
-    backdrop-filter: blur(10px);
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.98) 0%, rgba(245, 247, 250, 0.96) 100%);
+    border-color: rgba(148, 163, 184, 0.35);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.88),
-      0 8px 24px -12px rgba(20, 32, 56, 0.12),
-      0 1px 3px rgba(20, 32, 56, 0.06);
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      0 8px 24px -12px rgba(15, 23, 42, 0.1),
+      0 1px 3px rgba(15, 23, 42, 0.05);
   }
 
   .aq-no-scrollbar {
@@ -776,9 +485,9 @@
   }
 
   .aq-war-card:hover {
-    border-color: rgb(var(--aq-accent-rgb) / 0.42);
+    border-color: rgb(var(--aq-accent-rgb) / 0.45);
     transform: translateY(-1px);
-    box-shadow: 0 10px 28px -16px rgb(var(--aq-accent-rgb) / 0.35);
+    box-shadow: 0 10px 28px -16px rgb(var(--aq-accent-rgb) / 0.32);
   }
 
   .aq-shimmer-line {
@@ -842,32 +551,20 @@
     animation: aq-chart-tooltip-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  /* 全站磨砂玻璃悬停提示层：复用主题 --aq-pop-bg / --aq-shadow-pop，深浅色自适应 */
   .aq-tooltip-surface {
-    background: var(--aq-pop-bg, rgba(35, 35, 39, 0.96));
-    border: 1px solid rgb(var(--aq-base-600-rgb) / 0.58);
-    backdrop-filter: blur(14px) saturate(145%);
-    -webkit-backdrop-filter: blur(14px) saturate(145%);
-    box-shadow: var(
-      --aq-shadow-pop,
-      0 14px 36px rgba(0, 0, 0, 0.5),
-      0 2px 8px rgba(0, 0, 0, 0.28),
-      0 0 0 0.5px rgba(255, 255, 255, 0.08)
-    );
-  }
-
-  html[data-skin='light'] .aq-tooltip-surface {
-    border-color: rgb(var(--aq-base-600-rgb) / 0.72);
+    background: var(--aq-pop-bg);
+    border: 1px solid rgb(var(--aq-base-600-rgb) / 0.68);
+    box-shadow: var(--aq-shadow-pop);
   }
 
   .aq-tooltip-in-top {
     transform-origin: center bottom;
-    animation: aq-tooltip-enter-top 130ms var(--aq-quill-ease, cubic-bezier(0.2, 0.8, 0.2, 1)) both;
+    animation: aq-tooltip-enter-top 130ms var(--aq-ease, cubic-bezier(0.2, 0.8, 0.2, 1)) both;
   }
 
   .aq-tooltip-in-bottom {
     transform-origin: center top;
-    animation: aq-tooltip-enter-bottom 130ms var(--aq-quill-ease, cubic-bezier(0.2, 0.8, 0.2, 1)) both;
+    animation: aq-tooltip-enter-bottom 130ms var(--aq-ease, cubic-bezier(0.2, 0.8, 0.2, 1)) both;
   }
 
   .aq-tooltip-arrow {
@@ -875,33 +572,23 @@
     width: 8px;
     height: 8px;
     margin-left: -4px;
-    background: var(--aq-pop-bg, rgba(35, 35, 39, 0.96));
+    background: var(--aq-pop-bg);
     transform: rotate(45deg);
     pointer-events: none;
   }
 
   .aq-tooltip-arrow-bottom {
     bottom: -4px;
-    border-right: 1px solid rgb(var(--aq-base-600-rgb) / 0.58);
-    border-bottom: 1px solid rgb(var(--aq-base-600-rgb) / 0.58);
+    border-right: 1px solid rgb(var(--aq-base-600-rgb) / 0.68);
+    border-bottom: 1px solid rgb(var(--aq-base-600-rgb) / 0.68);
     clip-path: polygon(100% 0%, 100% 100%, 0% 100%);
   }
 
   .aq-tooltip-arrow-top {
     top: -4px;
-    border-left: 1px solid rgb(var(--aq-base-600-rgb) / 0.58);
-    border-top: 1px solid rgb(var(--aq-base-600-rgb) / 0.58);
+    border-left: 1px solid rgb(var(--aq-base-600-rgb) / 0.68);
+    border-top: 1px solid rgb(var(--aq-base-600-rgb) / 0.68);
     clip-path: polygon(0% 0%, 100% 0%, 0% 100%);
-  }
-
-  html[data-skin='light'] .aq-tooltip-arrow-bottom {
-    border-right-color: rgb(var(--aq-base-600-rgb) / 0.72);
-    border-bottom-color: rgb(var(--aq-base-600-rgb) / 0.72);
-  }
-
-  html[data-skin='light'] .aq-tooltip-arrow-top {
-    border-left-color: rgb(var(--aq-base-600-rgb) / 0.72);
-    border-top-color: rgb(var(--aq-base-600-rgb) / 0.72);
   }
 
   @media (prefers-reduced-motion: reduce) {

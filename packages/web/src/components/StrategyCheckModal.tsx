@@ -640,21 +640,28 @@ function AxisCard({
   return (
     <div
       className={cn(
-        'min-w-0 rounded-md border px-3 py-2.5',
-        ok === true ? 'border-up/40 bg-up/5' : ok === false ? 'border-down/50 bg-down/10' : 'border-base-750 bg-base-850/50',
+        'min-w-0 rounded-lg border px-3.5 py-3',
+        ok === true
+          ? 'border-up/40 bg-up/5'
+          : ok === false
+            ? 'border-down/50 bg-down/10'
+            : 'border-base-700 bg-base-850/70',
       )}
     >
       <div className="flex items-center gap-1.5">
-        <Icon aria-hidden className={cn('h-3.5 w-3.5 shrink-0', ok === false ? 'text-down' : ok === true ? 'text-up' : 'text-ink-lo')} />
+        <Icon
+          aria-hidden
+          className={cn('h-3.5 w-3.5 shrink-0', ok === false ? 'text-down' : ok === true ? 'text-up' : 'text-ink-lo')}
+        />
         <span className="truncate text-xs font-semibold uppercase tracking-[0.12em] text-ink-lo">{title}</span>
         <Badge tone={tone} className="ml-auto shrink-0">
           {ok === true ? '正常' : ok === false ? '异常' : '未执行'}
         </Badge>
       </div>
-      <div className={cn('num mt-1.5 truncate text-xl leading-tight', ok === false ? 'text-down' : 'text-ink-hi')}>
+      <div className={cn('num mt-1.5 truncate text-xl font-semibold leading-tight', ok === false ? 'text-down' : 'text-ink-strong')}>
         {value}
       </div>
-      <div className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-ink-faint" title={note}>
+      <div className="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-lo" title={note}>
         {note}
       </div>
     </div>
@@ -783,9 +790,11 @@ function SampleReport({ sample }: { sample: StrategyCheckSample }) {
 
 function MiniStat({ label, value, tone }: { label: string; value: string; tone?: string }) {
   return (
-    <div className="min-w-0 rounded-md border border-base-800 bg-base-850/50 px-2.5 py-1.5">
+    <div className="min-w-0 rounded-lg border border-base-700 bg-base-850/70 px-3 py-2">
       <div className="text-xs leading-tight text-ink-faint">{label}</div>
-      <div className={cn('num text-xl leading-tight', tone ?? 'text-ink-hi')}>{value}</div>
+      <div className={cn('num mt-0.5 text-xl font-semibold leading-tight', tone ?? 'text-ink-strong')}>
+        {value}
+      </div>
     </div>
   );
 }

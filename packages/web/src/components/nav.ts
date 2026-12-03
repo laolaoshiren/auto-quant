@@ -33,7 +33,6 @@ import {
   CircleHelp,
   FlaskConical,
   LayoutDashboard,
-  Palette,
   ScrollText,
   Sparkles,
   UserCog,
@@ -102,7 +101,6 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/models', label: 'AI 模型', icon: Sparkles, jump: 'a', group: 'settings' },
       { to: '/exchanges', label: '交易所', icon: ArrowLeftRight, jump: 'e', group: 'settings' },
       { to: '/account', label: '操作员账户', icon: UserCog, jump: 'u', group: 'settings' },
-      { to: '/appearance', label: '外观', icon: Palette, jump: 'p', group: 'settings' },
     ],
   },
   {

@@ -1,209 +1,334 @@
 /**
- * 帮助 / 常见问题。
- *
- * 读者画像：**出事了的人**。所以排版目标是"读得下去"，不是"好看"：
- * - 左栏目录（跳转）+ 右栏问答；正文 14px、行高放宽、行宽 ~72ch；
- * - 高风险提示压成**一行 warn 条**放在内容顶部（不再是一大块红色说明墙）；
- * - 问答用紧凑折叠卡：问题一行（14px 600），展开才是正文；
- * - 操作员清单是纯列表，不再套一层 Panel（空盒子不回答任何问题）。
+ * 帮助与常见问题 —— 左侧吸顶目录（监听 `#main-scroll` 滚动高亮）+ 右侧折叠问答与操作清单。
  */
-import { useMemo, useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronUp, Search, TriangleAlert, X } from 'lucide-react';
 import { useDocumentTitle } from '../lib/hooks';
 import { PAGE_LABEL } from '../lib/glossary';
-import { Button, cn } from '../components/ui';
-import { SectionLabel } from '../components/shell';
+import { MAIN_SCROLL_ID } from '../shell/ids';
+import { Button, TextInput, cn } from '../components/ui';
 
-/**
- * 短标题（目录与折叠头用）+ 完整问答。
- *
- * `id` 是干净的 ASCII：锚点要能在 URL 里出现（`#faq-live-vs-demo`）。
- */
 const FAQ: Array<{ id: string; q: string; short: string; a: string }> = [
   {
     id: 'faq-live-vs-demo',
-    q: '模拟与实盘到底有什么差别？',
-    short: '模拟 vs 实盘',
-    a: '运行模式（模拟盘 / 实盘）在创建机器人时选定并固定，之后每次启动都用它。模拟盘下行情、选币、指标计算、模型调用、风控复核与审计记录都与实盘完全一致 — 只有下单是模拟的，成交按真实价格记录。实盘模式会用你保存的密钥把同样的请求发到交易所，因此每一单都是用真金白银下的真实订单。',
+    q: '模拟盘与实盘到底有什么差别？',
+    short: '模拟盘 vs 实盘',
+    a: '运行模式（模拟盘 / 实盘）在创建机器人时选定并固定，之后每次启动都使用同一模式。模拟盘下行情、选币、指标计算、模型调用、风控复核与审计记录都与实盘完全一致 —— 只有下单是模拟撮合，成交按实时盘口价格记账。实盘模式则会使用绑定交易所账户的 API 密钥向交易所发出真实合约订单。',
   },
   {
     id: 'faq-stop-loss',
-    q: '为什么止损挂在交易所，而不是放在机器人里？',
-    short: '止损为什么挂在交易所',
-    a: '只存在于本进程内的止损会随进程一起消失。如果 VPS 重启、网络中断或模型卡住，本地止损永远不会触发，一笔小亏就会变成无底洞。把止损作为交易所侧的真实挂单，意味着交易所会替我们强制执行。这就是 requireStopLoss 默认为 true 的原因，也是 fallbackStopLossPercent 存在的原因（模型漏给止损时，开仓依然带止损），以及持仓页会给没有止损的持仓打上醒目警告的原因。',
+    q: '为什么止损挂在交易所，而不是只放在机器人进程内？',
+    short: '交易所侧止损原理',
+    a: '只存在于本进程内的软止损会随进程重启、网络中断或模型响应延迟而失效。把止损单直接挂在交易所撮合引擎侧，意味着即使本地服务离线，交易所依然会替你强制平仓止损。因此策略默认开启 requireStopLoss，并在模型遗漏止损价时用 fallbackStopLossPercent 自动补挂。',
   },
   {
     id: 'faq-drawdown-guard',
-    q: '回撤守卫做什么？',
-    short: '回撤守卫',
-    a: '它保护已有浮盈，而不是限制亏损。当一个持仓的峰值浮盈超过 activationPercent 时，守卫启动。如果此后回吐超过该峰值的 givebackRatio（0.5 = 一半），就以市价平仓。一笔曾跑到 +4% 又回到 +2% 的持仓会被平掉，而不是任由它坐一趟过山车变成亏损。',
+    q: '回撤守卫（Drawdown Guard）做什么？',
+    short: '浮盈回吐守卫',
+    a: '它用于保护已产生的浮盈，而不是代替止损。当持仓峰值浮盈超过 activationPercent 后守卫激活；若随后利润从峰值回吐超过 givebackRatio（如 0.5 表示回吐一半），系统会立即市价兑现收益，避免盈利单坐过山车变成亏损单。',
   },
   {
     id: 'faq-circuit-breaker',
-    q: '熔断器做什么？',
-    short: '熔断器',
-    a: '两道独立的急停。maxDailyLossPercent：当日已实现亏损超过权益的这一比例后，当天不再允许新开仓 — 已有持仓仍会被管理与平仓。maxTotalDrawdownPercent：权益从其高水位回撤到该幅度后停止新开仓。safeModeAfterFailures 配合 safeModeProbeCycles 应对模型或交易所故障：连续失败 N 次后循环进入安全模式，只偶尔探测，而不是每个周期都去猛敲一个已经故障的接口。',
+    q: '熔断器（Circuit Breaker）如何触发？',
+    short: '熔断器与安全模式',
+    a: '包含两道资金硬防线与一道接口容错保护：maxDailyLossPercent 达到单日最大亏损比例后当天停止开新仓（已有持仓仍继续管理保护）；maxTotalDrawdownPercent 从净值高水位回撤超限时全局阻断新开仓；safeModeAfterFailures 连续报错达到次数后降频探测，避免高频冲击故障上游。',
   },
   {
     id: 'faq-throttle',
-    q: '限流是干什么用的？',
-    short: '限流与冷却',
-    a: '语言模型总是很热情。maxEntriesPerCycle 和 maxEntriesPerHour 限制仓位累积的速度，reentryCooldownMinutes 让一个交易对平仓后被锁定一段时间，模型无法立刻把同一个想法再买回来，minHoldMinutes 则防止持仓还没来得及跑出结果就被反向平掉。',
+    q: '限流与再入场冷却有什么用？',
+    short: '限流与开仓冷却',
+    a: '防止过度交易与频繁反手。maxEntriesPerCycle 和 maxEntriesPerHour 限制单轮及每小时开仓数量；reentryCooldownMinutes 让标的平仓后进入冷却期，避免模型连续追单；minHoldMinutes 防止刚建仓就被短期噪波洗出。',
   },
   {
     id: 'faq-symbols',
-    q: '币种从哪里来？',
-    short: '币种从哪里来',
-    a: `四种来源，可在${PAGE_LABEL.strategy}中选择：你手写的静态列表、动态排名的币种池（按成交额、涨幅、跌幅、波动率或极端资金费率）、持仓量增长筛选，或以上几者的并集。成交额与持仓量下限始终生效，因此即使某个交易对在你的静态列表里，一旦流动性流失也会被剔除。`,
+    q: '交易币种候选池从哪里来？',
+    short: '币种候选池来源',
+    a: `在「${PAGE_LABEL.strategy}」的「币种来源」分区支持四种模式：手写静态列表、全市场动态榜单（成交额、涨幅榜、跌幅榜、波动率、极端资金费率）、持仓量异动榜或混合模式。24h 最小成交额与最小持仓量下限始终作为流动性安全网生效。`,
   },
   {
     id: 'faq-audit',
-    q: '怎么知道模型在想什么？',
-    short: '模型决策的审计链',
-    a: '每个周期都完整持久化：系统提示词、用户提示词、思维链、原始响应、解析并经风控调整后的决策、候选列表，以及带逐条状态的动作执行日志。在决策标签页打开任意一行即可审计。那份记录就是产品本身 — 没有可复现的凭证链，就不存在持仓。',
+    q: '如何审计 AI 每轮到底在想什么？',
+    short: '决策审计链回溯',
+    a: '每个决策周期都会完整落库：系统提示词、用户提示词、思考链（CoT）、原始模型输出、结构校验与风控拦截理由、以及逐条执行记录。在机器人详情页右侧「决策动态」点击任意一条即可进入完整审计页。',
   },
   {
     id: 'faq-key-permissions',
-    q: 'API 密钥应该给什么权限？',
-    short: 'API 密钥该给什么权限',
-    a: '开启合约交易，禁止提现，最好再限制为服务器 IP。如果要存只读密钥，请关掉“该密钥可以下单”；风控引擎会拒绝用它交易。密钥静态存储时加密，且只会以掩码形式返回浏览器 —— 完整密钥永远不会出现在这个界面上。',
+    q: '交易所 API 密钥应当授予什么权限？',
+    short: 'API 密钥最小权限',
+    a: '只开启合约交易权限，严禁开启提现 / 划转权限，并建议绑定部署服务器公网 IP 白名单。若仅用于观察余额与持仓，可取消勾选「允许下单」；所有密钥在数据库静态加密存储，前端界面永远只显示掩码。',
   },
   {
     id: 'faq-header-strip',
-    q: '页头的图表、时钟偏移和 API 权重是什么？',
-    short: '页头的时钟偏移与权重',
-    a: '时钟偏移是本机与交易所之间的差异；漂移过大会导致签名错误，所以常驻显示。API 权重是当前分钟已消耗的请求额度与交易所上限之比。两者都取自实时连接，而不是缓存。',
+    q: '数据页的时钟偏移和 API 权重代表什么？',
+    short: '时钟偏移与 API 权重',
+    a: '时钟偏移是本地机器与交易所服务器的时间差，过大可能导致请求签名被拒；API 权重展示当前分钟消耗的交易所接口配额，接近上限时需适当放宽决策周期或缩小动态币种池。',
   },
 ];
 
 const CHECKLIST: ReactNode[] = [
   <>
-    在<span className="text-ink-hi">模型</span>页添加一个 AI 模型，反复点<span className="text-ink-hi">测试</span>
-    ，直到它报告延迟并回显模型 id。
+    在 <span className="font-medium text-ink-hi">系统设置 · AI 模型</span> 添加模型，点击{' '}
+    <span className="font-medium text-ink-hi">测试</span> 确认连通与延迟正常（若使用智能托管 2.0 则走系统默认网关）。
   </>,
   <>
-    在<span className="text-ink-hi">交易所</span>页添加凭证 —— 先用测试网那把，开启合约交易、关闭提现。
-    添加后立刻点<span className="text-ink-hi">测试连接</span>，确认余额能读出来。
+    在 <span className="font-medium text-ink-hi">系统设置 · 交易所账户</span> 添加凭证（建议先用测试网子账号），开启合约交易并关闭提现，点击{' '}
+    <span className="font-medium text-ink-hi">测试连接</span> 核验余额读数。
   </>,
   <>
-    在<span className="text-ink-hi">{PAGE_LABEL.strategy}</span>中从预设开始，然后逐段阅读并修改每一个提示词段落。
-    数字约束模型，文字引导模型。
+    在 <span className="font-medium text-ink-hi">{PAGE_LABEL.strategy}</span> 选用预设或自建策略，通读风控上限与提示词段落，并跑一遍{' '}
+    <span className="font-medium text-ink-hi">策略体检</span>（全程模拟、不下单）。
   </>,
   <>
-    创建一个机器人（创建时选<span className="text-ink-hi">模拟盘</span>），然后点「启动」——
-    预检会自动执行；阻断性失败会直接把原因显示在列表/详情页上。
+    创建机器人时先选择 <span className="font-medium text-ink-hi">模拟盘</span> 启动，观察数个周期的净值曲线、手续费占比与决策审计链。
   </>,
-  <>让它跑几天。关注权益曲线、最大回撤和决策审计链，而不只是胜率。</>,
-  <>只有到那时才考虑实盘，且仓位规模要控制在“全亏了也只是麻烦，而不是问题”的范围。</>,
+  <>确认实盘资金与风险承受边界后，再用隔离的子账号开启实盘运行并持续监控回撤与异常告警。</>,
 ];
 
 export function FaqPage() {
   useDocumentTitle('帮助 / 常见问题');
 
-  /** 默认展开第一条：既提示"点标题能展开"，也把最常问的问题直接摊开。 */
   const [open, setOpen] = useState<Record<string, boolean>>({ [FAQ[0]?.id ?? '']: true });
-  const allOpen = FAQ.every((item) => open[item.id]);
+  const [query, setQuery] = useState('');
+  const [activeId, setActiveId] = useState<string>(FAQ[0]?.id ?? 'faq-checklist');
+
+  const filteredFaq = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    if (!term) return FAQ;
+    return FAQ.filter(
+      (item) =>
+        item.q.toLowerCase().includes(term) ||
+        item.short.toLowerCase().includes(term) ||
+        item.a.toLowerCase().includes(term),
+    );
+  }, [query]);
+
+  const allOpen = filteredFaq.length > 0 && filteredFaq.every((item) => open[item.id]);
 
   const entries = useMemo(
-    () => [...FAQ.map((item, index) => ({ id: item.id, label: item.short, num: String(index + 1).padStart(2, '0') })), { id: 'faq-checklist', label: '操作员清单', num: '10' }],
-    [],
+    () => [
+      ...filteredFaq.map((item, index) => ({
+        id: item.id,
+        label: item.short,
+        num: String(index + 1).padStart(2, '0'),
+      })),
+      { id: 'faq-checklist', label: '操作员上线清单', num: String(filteredFaq.length + 1).padStart(2, '0') },
+    ],
+    [filteredFaq],
   );
+
+  // 监听 AppShell 唯一滚动容器 `#main-scroll`，实时更新左侧吸顶目录高亮项。
+  useEffect(() => {
+    const scroller = document.getElementById(MAIN_SCROLL_ID);
+    const target: HTMLElement | Window = scroller ?? window;
+
+    let rafId = 0;
+    const updateActive = () => {
+      const containerTop = scroller ? scroller.getBoundingClientRect().top : 0;
+      const threshold = containerTop + 120;
+      let current = entries[0]?.id ?? 'faq-checklist';
+      for (const entry of entries) {
+        const el = document.getElementById(entry.id);
+        if (!el) continue;
+        if (el.getBoundingClientRect().top <= threshold) {
+          current = entry.id;
+        }
+      }
+      setActiveId(current);
+    };
+
+    const onScroll = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(updateActive);
+    };
+
+    updateActive();
+    target.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      target.removeEventListener('scroll', onScroll);
+    };
+  }, [entries]);
 
   const jump = (id: string) => {
     setOpen((current) => ({ ...current, [id]: true }));
+    setActiveId(id);
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   return (
-    <div className="min-w-0 pb-10">
-      <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h1 className="truncate text-xl font-semibold tracking-tight text-ink-hi">帮助 / 常见问题</h1>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+    <div className="page-pad min-w-0 space-y-4 pb-12">
+      {/* 顶栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-ink-strong">帮助 / 常见问题</h1>
+          <p className="mt-1 text-xs text-ink-lo">
+            机制说明、风控边界与投入实盘前必查的操作员清单。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-52 shrink-0">
+            <Search
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
+            />
+            <TextInput
+              className="h-8 !pl-8 !pr-7 text-xs"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索问题或关键词…"
+              aria-label="搜索帮助内容"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                aria-label="清空搜索"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+              >
+                <X aria-hidden className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
           <Button
             size="sm"
-            onClick={() => setOpen(allOpen ? {} : Object.fromEntries(FAQ.map((item) => [item.id, true])))}
+            variant="ghost"
+            onClick={() =>
+              setOpen(
+                allOpen
+                  ? {}
+                  : Object.fromEntries(filteredFaq.map((item) => [item.id, true])),
+              )
+            }
           >
             {allOpen ? <ChevronUp aria-hidden className="h-3.5 w-3.5" /> : <ChevronDown aria-hidden className="h-3.5 w-3.5" />}
             {allOpen ? '全部折叠' : '全部展开'}
           </Button>
         </div>
-        <p className="w-full text-xs text-ink-lo">在投入真金白银之前，值得先弄清楚的机制要点。</p>
       </div>
 
-      {/* 风险提示：一行 warn 条。详细后果进 title（用户要的是"知道危险"，不是读一堵墙）。 */}
+      {/* 单行高风险提示条 */}
       <div
-        className="mb-3 rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-base text-warn"
-        title="杠杆放大亏损和盈利一样彻底，爆仓可在几秒内吞掉整个持仓与保证金；模型不是理财顾问。模拟盘是默认模式：先跑够久、看清回撤，再考虑真实资金。永远不要用输不起的钱去交易。"
+        className="flex items-start gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3.5 py-2.5 text-xs leading-relaxed text-warn"
+        title="杠杆放大亏损和盈利一样彻底；AI 模型并非绝对可靠，请先用模拟盘充分跑通再投入真实子账号。"
       >
-        <span className="mr-1.5 font-semibold">⚠ 带杠杆交易永续合约</span>
-        亏钱的速度会比你读完这一页还快 —— 先跑模拟盘、看清回撤，再考虑实盘。
-        <span className="ml-1 text-warn/80">（悬停看完整风险说明）</span>
+        <TriangleAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+        <span>
+          <strong className="font-semibold">永续合约风险提示：</strong>
+          杠杆会等倍放大波动与亏损。请务必先在模拟盘验证逻辑并看清回撤，实盘严格使用隔离的子账号与可承受资金。
+        </span>
       </div>
 
-      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-[220px_minmax(0,1fr)]">
-        {/* 目录：xl 以下不显示（跳转靠浏览器滚动即可，省一屏空间） */}
-        <nav aria-label="常见问题目录" className="hidden xl:block xl:sticky xl:top-4">
-          <SectionLabel title="目录" />
-          <ol className="relative space-y-0.5 border-l border-base-750 pl-3">
-            {entries.map((entry) => (
-              <li key={entry.id}>
-                <button
-                  type="button"
-                  onClick={() => jump(entry.id)}
-                  className="flex w-full items-baseline gap-2 rounded px-2 py-1 text-left text-base text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi"
-                >
-                  <span className="num shrink-0 text-xs text-ink-faint">{entry.num}</span>
-                  <span className="min-w-0">{entry.label}</span>
-                </button>
-              </li>
-            ))}
+      {/* 左右分栏：左吸顶目录 / 右问答与清单 */}
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[230px_minmax(0,1fr)]">
+        <nav
+          aria-label="常见问题目录"
+          className="hidden rounded-lg border border-base-700 bg-base-900 p-3 xl:sticky xl:top-5 xl:block"
+        >
+          <div className="mb-2 flex items-center justify-between text-[11px] font-semibold uppercase tracking-[0.14em] text-ink-lo">
+            <span>目录导航</span>
+            <span className="num text-ink-faint">{entries.length}</span>
+          </div>
+          <ol className="space-y-0.5 border-l border-base-750 pl-2">
+            {entries.map((entry) => {
+              const isActive = activeId === entry.id;
+              return (
+                <li key={entry.id}>
+                  <button
+                    type="button"
+                    onClick={() => jump(entry.id)}
+                    aria-current={isActive ? 'location' : undefined}
+                    className={cn(
+                      'flex w-full items-baseline gap-2 rounded px-2 py-1.5 text-left text-xs transition',
+                      isActive
+                        ? 'bg-accent/12 font-semibold text-accent [box-shadow:inset_2px_0_0_var(--aq-accent)]'
+                        : 'text-ink-lo hover:bg-base-850 hover:text-ink-hi',
+                    )}
+                  >
+                    <span className="num shrink-0 text-[11px] opacity-75">{entry.num}</span>
+                    <span className="min-w-0 truncate">{entry.label}</span>
+                  </button>
+                </li>
+              );
+            })}
           </ol>
         </nav>
 
-        <div className="min-w-0 space-y-3">
-          <section>
-            <SectionLabel title="常见问题" count={FAQ.length} />
-            <div className="space-y-1.5">
-              {FAQ.map((item, index) => {
-                const expanded = open[item.id] === true;
-                return (
-                  <div key={item.id} id={item.id} className="scroll-mt-2 rounded-md border border-base-750 bg-base-900">
-                    <h3>
-                      <button
-                        type="button"
-                        aria-expanded={expanded}
-                        aria-controls={`${item.id}-answer`}
-                        onClick={() => setOpen((current) => ({ ...current, [item.id]: !expanded }))}
-                        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition hover:bg-base-850/60"
-                      >
-                        <span className="num shrink-0 text-xs text-ink-faint">{String(index + 1).padStart(2, '0')}</span>
-                        <span className="min-w-0 flex-1 text-base font-semibold text-ink-hi">{item.q}</span>
-                        <ChevronDown
-                          aria-hidden
-                          className={cn('h-4 w-4 shrink-0 text-ink-faint transition-transform', expanded && 'rotate-180')}
-                        />
-                      </button>
-                    </h3>
-                    {expanded && (
-                      <div id={`${item.id}-answer`} className="border-t border-base-800 px-3 py-2.5">
-                        <p className="max-w-[72ch] text-base leading-relaxed text-ink-mid">{item.a}</p>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+        <div className="min-w-0 space-y-5">
+          <section className="space-y-2">
+            <div className="flex items-center gap-3">
+              <h2 className="shrink-0 text-xs font-semibold uppercase tracking-[0.14em] text-ink-lo">
+                常见问题 <span className="num ml-1 text-ink-faint">{filteredFaq.length}</span>
+              </h2>
+              <span aria-hidden className="h-px flex-1 bg-base-800" />
             </div>
+
+            {filteredFaq.length === 0 ? (
+              <div className="rounded-lg border border-base-700 bg-base-900 p-5 text-sm text-ink-lo">
+                没有匹配“{query}”的问题。{' '}
+                <button type="button" onClick={() => setQuery('')} className="text-accent hover:underline">
+                  清空搜索
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {filteredFaq.map((item, index) => {
+                  const expanded = open[item.id] === true;
+                  return (
+                    <div
+                      key={item.id}
+                      id={item.id}
+                      className="scroll-mt-4 overflow-hidden rounded-lg border border-base-700 bg-base-900"
+                    >
+                      <h3>
+                        <button
+                          type="button"
+                          aria-expanded={expanded}
+                          aria-controls={`${item.id}-answer`}
+                          onClick={() => setOpen((current) => ({ ...current, [item.id]: !expanded }))}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left transition hover:bg-base-850/70"
+                        >
+                          <span className="num shrink-0 rounded border border-base-700 bg-base-850 px-1.5 py-0.5 text-[11px] text-ink-lo">
+                            {String(index + 1).padStart(2, '0')}
+                          </span>
+                          <span className="min-w-0 flex-1 text-base font-semibold text-ink-strong">{item.q}</span>
+                          <ChevronDown
+                            aria-hidden
+                            className={cn(
+                              'h-4 w-4 shrink-0 text-ink-faint transition-transform duration-150',
+                              expanded && 'rotate-180 text-accent',
+                            )}
+                          />
+                        </button>
+                      </h3>
+                      {expanded && (
+                        <div id={`${item.id}-answer`} className="border-t border-base-800 bg-base-900/60 px-4 py-3">
+                          <p className="max-w-[74ch] text-sm leading-relaxed text-ink-mid">{item.a}</p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
 
-          <section id="faq-checklist" className="scroll-mt-2">
-            <SectionLabel title="操作员清单" actions={<span className="text-xs text-ink-faint">按顺序做</span>} />
-            <ol className="space-y-2 rounded-md border border-base-750 bg-base-900 px-3 py-2.5">
+          <section id="faq-checklist" className="scroll-mt-4 space-y-2">
+            <div className="flex items-center gap-3">
+              <h2 className="shrink-0 text-xs font-semibold uppercase tracking-[0.14em] text-ink-lo">
+                操作员上线清单
+              </h2>
+              <span aria-hidden className="h-px flex-1 bg-base-800" />
+              <span className="text-xs text-ink-faint">建议按顺序完成</span>
+            </div>
+            <ol className="space-y-2.5 rounded-lg border border-base-700 bg-base-900 p-4">
               {CHECKLIST.map((item, index) => (
-                <li key={index} className="flex gap-2.5">
-                  <span className="num mt-0.5 shrink-0 rounded border border-base-700 bg-base-850 px-1.5 text-xs text-ink-lo">
+                <li key={index} className="flex items-start gap-3">
+                  <span className="num mt-0.5 shrink-0 rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 text-[11px] font-semibold text-accent">
                     {String(index + 1).padStart(2, '0')}
                   </span>
-                  <span className="min-w-0 max-w-[72ch] text-base leading-relaxed text-ink-mid">{item}</span>
+                  <span className="min-w-0 max-w-[74ch] text-sm leading-relaxed text-ink-mid">{item}</span>
                 </li>
               ))}
             </ol>

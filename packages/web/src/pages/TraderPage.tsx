@@ -1,18 +1,13 @@
 import {
-  useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   Brain,
   ChevronLeft,
-  ChevronRight,
   CircleStop,
   Clock,
   Layers,
@@ -29,7 +24,6 @@ import {
   MANAGED_RISK_PROFILES,
   beijingDayStartMs,
   type EquitySnapshot,
-  type ExchangeId,
   type ManagedRiskProfileId,
   type OrderRecord,
 } from '@aq/shared';
@@ -46,41 +40,35 @@ import { displayAvailable, displayMarginUsed } from '../lib/accountDisplay';
  * 于是模拟盘那条新分支（`dryRun === true` → 不校准）只修了共享库、漏了这一页。
  */
 import { isLedgerSuspect } from '../lib/fleetTotals';
-import { Badge, Button, Empty, ErrorNote, Panel, Spinner3, cn } from '../components/ui';
+import { Badge, Button, ErrorNote, Panel, SegmentedControl, Spinner3, cn } from '../components/ui';
 import { TraderStatusBadge } from '../components/Badges';
 import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
 import { ModeBadge } from '../components/TeamRoster';
-import { PageShell } from '../components/shell';
 import { DecisionFeed } from '../components/DecisionFeed';
 import { AgentAuditPanel } from '../components/AgentAuditPanel';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
 import { ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
-import { MODE_HINT, MODE_LABEL, isPaperView } from '../lib/glossary';
-import { NET_PNL_FORMULA, PnlBreakdown, pnlFormulaText, statsCosts } from '../components/PnlBreakdown';
+import { isPaperView } from '../lib/glossary';
+import { pnlFormulaText, statsCosts } from '../components/PnlBreakdown';
 import { DashboardEquityChart, WinLossBar } from '../components/DashboardCharts';
 import {
   EQUITY_RANGES,
   filterByRange,
   type EquityRange,
 } from '../components/equityCurve';
-import { CandlestickChart } from '../components/CandlestickChart';
-import { buildSymbolChartPriceLines, type ChartPriceLine } from '../components/chartPriceLines';
+import { buildSymbolChartPriceLines } from '../components/chartPriceLines';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
 import { TraderConfigModal } from '../components/TraderConfigModal';
-import { TraderAccountStrip, type TraderAccountState } from '../components/BalanceCells';
 import { MoneyBadge } from './overviewParts';
 import {
   DEFAULT_SETTLE_ASSET,
-  fmtAsset,
   fmtDateTime,
   fmtInt,
   fmtNum,
   fmtPendingDuration,
   fmtPercent,
-  fmtPriceUsd,
-  formatCandlePrice,
   fmtProfitFactor,
   fmtUsd,
   fmtUsdSigned,
@@ -89,27 +77,21 @@ import {
 } from '../lib/format';
 
 import {
-  CHART_PANEL_MIN_H,
-  EQUITY_CHART_FALLBACK,
-  EQUITY_CHART_MIN,
-  INTEL_MIN_H,
-  SPLIT_HANDLE_H,
   dismissError,
   dismissedFingerprint,
-  loadSavedIntelHeight,
   num,
-  saveIntelHeight,
   toAccountState,
   useMeasuredHeight,
   type ChartTab,
 } from './trader/traderPageHelpers';
 import {
   CandlesPanel,
-  ChartTabButton,
   EquityMiniStrip,
   EquityWindowLine,
   MetricCard,
 } from './trader/TraderPanels';
+
+type RightRailTab = 'feed' | 'radar_notes' | 'theses';
 
 export function TraderPage() {
   /*
@@ -118,138 +100,7 @@ export function TraderPage() {
    * （指纹不同）就会重新显示出来。
    */
   const [dismissedError, setDismissedError] = useState(dismissedFingerprint);
-  const [intelHeight, setIntelHeight] = useState<number | null>(loadSavedIntelHeight);
-  const [resizingIntel, setResizingIntel] = useState(false);
-  const [splitHostEl, setSplitHostEl] = useState<HTMLDivElement | null>(null);
-  const [splitHostH, setSplitHostH] = useState(0);
-  const [viewport, setViewport] = useState(() => ({
-    width: typeof window !== 'undefined' ? window.innerWidth : 1440,
-    height: typeof window !== 'undefined' ? window.innerHeight : 900,
-  }));
-  const splitHostRef = useRef<HTMLDivElement | null>(null);
-  const intelWrapRef = useRef<HTMLDivElement | null>(null);
-  const setSplitHostNode = useCallback((node: HTMLDivElement | null) => {
-    splitHostRef.current = node;
-    setSplitHostEl(node);
-  }, []);
-  const isCompactSplit = viewport.width < 1280 || viewport.height <= 820;
-
-  useEffect(() => {
-    const onResize = () => {
-      setViewport({ width: window.innerWidth, height: window.innerHeight });
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!splitHostEl) return;
-    const measure = () => {
-      const next = Math.floor(splitHostEl.getBoundingClientRect().height);
-      setSplitHostH((prev) => (prev === next ? prev : next));
-    };
-    measure();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(splitHostEl);
-    return () => observer.disconnect();
-  }, [splitHostEl]);
-
-  const effectiveIntelHeight = useMemo(() => {
-    if (isCompactSplit || intelHeight === null) return null;
-    if (splitHostH > 0) {
-      const maxH = Math.floor(splitHostH - CHART_PANEL_MIN_H - SPLIT_HANDLE_H);
-      if (maxH < INTEL_MIN_H) return null;
-      return Math.max(INTEL_MIN_H, Math.min(maxH, intelHeight));
-    }
-    return intelHeight;
-  }, [isCompactSplit, intelHeight, splitHostH]);
-
-  const intelHeightRef = useRef<number | null>(effectiveIntelHeight);
-  intelHeightRef.current = effectiveIntelHeight;
-
-  const clampIntelHeight = useCallback(
-    (next: number): number => {
-      const hostH = splitHostRef.current?.getBoundingClientRect().height ?? splitHostH;
-      const maxH =
-        hostH > CHART_PANEL_MIN_H + INTEL_MIN_H + SPLIT_HANDLE_H
-          ? Math.floor(hostH - CHART_PANEL_MIN_H - SPLIT_HANDLE_H)
-          : INTEL_MIN_H;
-      return Math.max(INTEL_MIN_H, Math.min(maxH, Math.round(next)));
-    },
-    [splitHostH],
-  );
-
-  const startIntelResize = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
-      event.preventDefault();
-      const handleEl = event.currentTarget;
-      const pointerId = event.pointerId;
-      try {
-        handleEl.setPointerCapture?.(pointerId);
-      } catch {
-        /* 某些虚拟指针环境不支持 capture，退回 window 监听 */
-      }
-      const startY = event.clientY;
-      /* 始终以当前屏幕真实渲染高度为起点，避免从上限往下拖时出现死区或跳变 */
-      const measuredH = Math.round(intelWrapRef.current?.getBoundingClientRect().height ?? 0);
-      const startH = measuredH > 0 ? measuredH : (intelHeightRef.current ?? 112);
-      let latest: number | null = null;
-
-      setResizingIntel(true);
-      const prevCursor = document.body.style.cursor;
-      const prevSelect = document.body.style.userSelect;
-      document.body.style.cursor = 'row-resize';
-      document.body.style.userSelect = 'none';
-
-      const onMove = (moveEvent: PointerEvent) => {
-        const delta = startY - moveEvent.clientY;
-        const clamped = clampIntelHeight(startH + delta);
-        latest = clamped;
-        setIntelHeight(clamped);
-      };
-
-      const finish = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', finish);
-        window.removeEventListener('pointercancel', finish);
-        try {
-          if (handleEl.hasPointerCapture?.(pointerId)) {
-            handleEl.releasePointerCapture(pointerId);
-          }
-        } catch {
-          /* ignore */
-        }
-        document.body.style.cursor = prevCursor;
-        document.body.style.userSelect = prevSelect;
-        setResizingIntel(false);
-        if (latest !== null) saveIntelHeight(latest);
-      };
-
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', finish);
-      window.addEventListener('pointercancel', finish);
-    },
-    [clampIntelHeight],
-  );
-
-  const resetIntelHeight = useCallback(() => {
-    setIntelHeight(null);
-    saveIntelHeight(null);
-  }, []);
-
-  const nudgeIntelHeight = useCallback(
-    (delta: number) => {
-      const base =
-        intelHeightRef.current ??
-        Math.round(intelWrapRef.current?.getBoundingClientRect().height ?? 112);
-      const next = clampIntelHeight(base + delta);
-      setIntelHeight(next);
-      saveIntelHeight(next);
-    },
-    [clampIntelHeight],
-  );
+  const [rightTab, setRightTab] = useState<RightRailTab>('feed');
   const params = useParams();
   const traderId = Number(params.id);
   const navigate = useNavigate();
@@ -402,6 +253,17 @@ export function TraderPage() {
   const settleAsset = typeof rawAsset === 'string' && rawAsset.trim() ? rawAsset.trim() : DEFAULT_SETTLE_ASSET;
 
   const trader: TraderRow | null = tradersQuery.data?.find((row) => row.id === traderId) ?? null;
+  const managedIntelQuery = usePolled(
+    (signal) => api.traderManagedIntel(traderId, signal),
+    {
+      intervalMs: 25_000,
+      enabled: Number.isFinite(traderId) && trader?.mode === 'ai_managed' && tabVisible,
+      deps: [traderId, trader?.mode, tabVisible],
+    },
+  );
+  useEffect(() => {
+    setRightTab('feed');
+  }, [traderId]);
   /*
    * 决策流是否聚焦 —— 见 `feedFocusOverride` 的三态说明。
    *
@@ -1537,7 +1399,7 @@ export function TraderPage() {
       >
         <div className="flex items-center justify-between gap-1">
           <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-ink-lo">
-            <Layers aria-hidden className="h-3 w-3 shrink-0 text-sky-400 [[data-skin='light']_&]:text-sky-600" />
+            <Layers aria-hidden className="h-3 w-3 shrink-0 text-accent" />
             <span className="whitespace-nowrap">持仓</span>
           </span>
           {!liveUnavailable && stats?.maxLeverage ? (
@@ -1588,7 +1450,7 @@ export function TraderPage() {
       >
         <div className="flex items-center justify-between gap-1">
           <span className="flex min-w-0 items-center gap-1 text-[11px] font-medium text-ink-lo">
-            <Target aria-hidden className="h-3 w-3 shrink-0 text-violet-400 [[data-skin='light']_&]:text-violet-600" />
+            <Target aria-hidden className="h-3 w-3 shrink-0 text-accent-hi" />
             <span className="whitespace-nowrap">胜率</span>
           </span>
           {stats && stats.totalTrades > 0 && (
@@ -1822,83 +1684,7 @@ export function TraderPage() {
   );
 
   return (
-    /*
-     * 页面自己负责内边距：外壳（Layout.tsx）刻意不给内容区加 padding，因为右栏要的
-     * 是"可视区 − 顶栏"那份**确定高度**，中间再夹一层边距就说不清那份高度属于谁。
-     *
-     * `h-full` 是那条高度链的起点：
-     * 这里 → `PageShell` 的 `xl:h-full` → 右栏的 `max-h-full` → 决策流的 `h-full`。
-     * 少了它，决策流只能拿到内容高度，"撑满屏高"就没了（LAYOUT.md §2）。
-     *
-     * 也不再设 `max-w`：§2 明确说主内容区不设最大宽度 —— 宽屏上把空间给图表和表格。
-     */
-    /*
-     * 页面纵向切成两块：**上面是两栏（主内容 + 决策流），下面是全宽的表格区**。
-     *
-     * 为什么必须这样切：成交表有 11 列、需要约 1200px，而两栏布局只给它 60%
-     * （1440px 视口下约 807px）。要让两者并存得靠约 2100px 的视口 —— 现实分辨率
-     * 里不存在，所以表格只能脱离那两栏、占满整宽，否则永远要左右拖动。
-     *
-     * `min-h-0` 两个都不能省：flex 子项的默认 `min-height: auto` 会按内容撑高，
-     * 于是 `flex-1` 失效、高度链断掉，决策流拿不到确定高度、内部滚动条随之消失。
-     * 这条链是：这里 → `PageShell` 的 `xl:h-full` → 右栏 `max-h-full` → 决策流 `h-full`。
-     */
-    /*
-     * ══════════════════════════════════════════════════════════════════════
-     *  **合并说明（2026-10-13）** —— 这一处两边各自重写了同一段布局
-     * ══════════════════════════════════════════════════════════════════════
-     *
-     * ## 我做了什么（保留）
-     *
-     * 一个**全屏开关**：点「全屏」时决策流独占整页。
-     * ⚠️ **默认关闭** —— 用户纠正过我一次：
-     * > 「我是让你把右边策略**上下**占满，不是把整个网页占满了！这其他功能怎么展示」
-     *
-     * 所以全屏是**包在外面的一个可选分支**（见下面 `feedFocus`），
-     * 不影响常规视图里的高度分配 —— 两者解决的是两个不同的问题：
-     * ```
-     *   协作者的：常规视图里，垂直空间该给谁（主栏优先）—— 这是默认行为
-     *   我的：    想看团队细节时，临时要更多宽度     —— 这是显式动作
-     * ```
-     *
-     * ## 协作者做了什么（其实测与"主栏优先"的结论采用，落点改在表格区）
-     *
-     * 重新分配**主栏与表格区**的高度。依据是实测 1405x722（内容区 514px）：
-     *
-     *     平分（两边各 `flex-1`）时，主栏 251px，而固定内容
-     *     （页头 62 + 配置摘要 16 + 指标卡 82 + 模型策略 16 + 账户条 37 + 间距）
-     *     就要 213px → 留给图表只剩 38px，图表基本不可读；
-     *     反过来表格那 251px 里有 122px 是空的。
-     *
-     * 主栏是**盯盘要看的东西**（指标、账户、图表），表格是**参考材料**
-     * （11 列成交明细）—— 所以**主栏优先是对的，这个取舍方向采用**。
-     *
-     * ⚠️ 但"主栏优先"的**落点**与协作者不同，两边各自被用户实测纠过一次：
-     *
-     * ```
-     *   协作者：主栏 flex-none（按内容要高度）+ 表格区 flex-1
-     *   最终：  主栏 flex-1 min-h-0（吸收剩余、自己内部滚）
-     *          + 表格区 flex-none + max-h-[30vh]（按内容，行多了才滚）
-     * ```
-     *
-     *   1. 主栏 `flex-none` 会**按内容撑高** → 右侧决策流"无限膨胀"；
-     *   2. 表格区 `flex-1` 与 `max-h-[30vh]` 撞在一起 → 页面底部**空一大截**。
-     *
-     * 两条都是用户实测报上来的。详细论证分别见下面常规视图与表格区两段注释。
-     */
-    <div className="flex h-full min-h-0 flex-col gap-3">
-      {/*
-        ══════════════════════════════════════════════════════════════════════
-         **全屏分支**（可选，默认关闭）—— 决策流临时独占整页
-        ══════════════════════════════════════════════════════════════════════
-
-        ⚠️ **默认永远是 `false`**。用户纠正过我一次：
-        > 「我是让你把右边策略**上下**占满，不是把整个网页占满了！这其他功能怎么展示」
-
-        所以它只是工具栏「全屏」按钮触发的一个**临时视图**，
-        常规视图（下面那个分支）才是默认 —— 而常规视图里
-        "上下占满"由 `PageShell` 的 `fillHeight` + 主栏的高度分配保证。
-      */}
+    <div className="page-fill gap-2.5 p-2.5 sm:p-3 lg:p-3.5">
       {feedFocus ? (
         <div className="flex h-full min-h-0 flex-col">
           <div className="mb-2 flex shrink-0 items-center gap-2">
@@ -1929,784 +1715,424 @@ export function TraderPage() {
           </div>
         </div>
       ) : (
-      <>
-      {/*
-        ══════════════════════════════════════════════════════════════════════
-         **常规视图**（默认）—— 主栏与表格区的高度分配
-        ══════════════════════════════════════════════════════════════════════
+        <div className="flex min-h-0 flex-1 flex-col gap-3 xl:flex-row xl:gap-3.5">
+          {/* 左主工作区：单行页头 + 状态提示 + KPI  strip + 次要事实 + 宽敞图表 + 单一底部工作台 */}
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5 xl:min-h-0 xl:overflow-y-auto xl:pr-0.5">
+            {/* A. 紧凑单行页头 */}
+            <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 2xl:flex-nowrap">
+              <Link
+                to="/traders"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-base text-ink-lo transition hover:text-accent"
+              >
+                <ChevronLeft aria-hidden className="h-4 w-4 shrink-0" />
+                机器人
+              </Link>
 
-        ## 主栏为什么必须是 `flex-1 min-h-0`，而不是 `flex-none`
-        （2026-10-13 用户报"右边无限膨胀"后实测定位）
+              <span className="h-4 w-px shrink-0 bg-base-700" aria-hidden />
 
-        ```
-          MAIN#main-scroll          h= 844  (flex: 1 1 0%)
-            └ shell                 h= 764  (h-full，正确)
-                └ 主栏 div          h=**1328**  (flex: 0 **0** auto)  ← 元凶
-                     └ PageShell    h= 1328  (h-full → 跟父一样)
-                          └ 右栏     h= 1328  (max-h-full → 一样)   ← 用户看到的"无限膨胀"
-        ```
-        右栏跟着主栏一起被拉到 1328px，且 `scrollHeight === clientHeight`
-        → **没有内部滚动**，因为整块已经比视口高了。
+              <TraderAvatar id={trader.id} size={30} className="shrink-0 rounded-md" />
 
-        `flex-none` = `flex: 0 0 auto` → **既不放大也不收缩**，
-        于是它的高度 = **内容高度**。而"主栏按内容要高度"成立的前提是
-        "主栏内容高度是确定的（图表是 `clamp()` 算出的像素值）" ——
-        **那个前提在合并后的结构里不成立**：主栏里还有 `AgentAuditPanel` 等
-        可长可短的内容，`#5` 上主栏内容实测 1328px。
+              <h1
+                className="min-w-[5rem] flex-1 truncate text-xl font-semibold tracking-tight text-ink-strong"
+                title={trader.name}
+              >
+                {trader.name}
+              </h1>
+              <span className="inline-flex shrink-0 whitespace-nowrap">
+                <TraderStatusBadge status={status} live={trader.isRunning} />
+              </span>
+              {running && runtimeStartIso && (
+                <span
+                  className="num inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-base-750 bg-base-850/90 px-2 py-0.5 text-xs text-ink-mid"
+                  title={`本次连续运行时长（自 ${fmtDateTime(runtimeStartIso)} 起，跨服务重启保留）`}
+                >
+                  <Clock aria-hidden className="h-3 w-3 shrink-0 text-up/80" />
+                  <span>已运行 {fmtPendingDuration(runtimeStartIso, runtimeNowMs)}</span>
+                </span>
+              )}
+              <span className="inline-flex shrink-0 items-center whitespace-nowrap">
+                <ExchangeAccountChip
+                  account={exchangeAccount}
+                  className="shrink-0 whitespace-nowrap [&>*]:shrink-0 [&>*]:whitespace-nowrap"
+                />
+              </span>
+              <span
+                className={cn('flex shrink-0 items-center gap-1 whitespace-nowrap text-xs', statsCost && 'cursor-help')}
+                data-aq-tip={statsCost ? pnlFormulaText(statsCost) : undefined}
+              >
+                <span className="text-ink-faint">净盈亏</span>
+                <span className={cn('num font-semibold', pnlColor(realized))}>{fmtUsdSigned(realized, 2)}</span>
+              </span>
+              {trader.consecutiveFailures > 0 && (
+                <Badge
+                  tone="warn"
+                  className="shrink-0 whitespace-nowrap"
+                  title="连续的模型或执行失败次数；超过熔断阈值会进入安全模式。"
+                >
+                  {trader.consecutiveFailures} 次连续失败
+                </Badge>
+              )}
 
-        ## 表格区的分配
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 whitespace-nowrap">
+                {status === 'running' || status === 'safe_mode' ? (
+                  <Button variant="danger" busy={busy} onClick={() => setStopConfirmOpen(true)}>
+                    <CircleStop aria-hidden className="h-3.5 w-3.5" />
+                    停止
+                  </Button>
+                ) : status === 'starting' ? (
+                  <Button variant="success" disabled title="启动中：服务端正在执行预检并拉起循环，状态会自动更新。">
+                    启动中
+                  </Button>
+                ) : (
+                  <Button variant="success" busy={busy} disabled={busy} onClick={() => void startNow()}>
+                    <Play aria-hidden className="h-3.5 w-3.5" />
+                    {busy ? '启动中…' : '启动'}
+                  </Button>
+                )}
+                <Button
+                  onClick={() => setConfigOpen(true)}
+                  disabled={status === 'starting'}
+                  title={
+                    status === 'starting'
+                      ? '启动中，请稍候再编辑配置'
+                      : running
+                        ? '运行中可直接在线修改名称、风险档位、周期等配置（下一轮生效）'
+                        : '编辑机器人配置'
+                  }
+                >
+                  <Settings2 aria-hidden className="h-3.5 w-3.5" />
+                  配置
+                </Button>
+              </div>
+            </header>
 
-        主栏是**盯盘要看的东西**（指标、账户、图表），表格是**参考材料**
-        （11 列的成交明细）。主栏 `flex-1` 参与 flex 分配、超出部分由
-        `xl:overflow-y-auto`（`page-main` 上已有）自己滚；`min-h-0` 不能省 ——
-        flex 子项默认 `min-height: auto` 会按内容撑高。
+            {actionError && <ErrorNote>{actionError}</ErrorNote>}
 
-        ⚠️ 这同时满足用户最早那句「尽量不出现滚动条翻页」的**正确读法**：
-        滚动条出现在**主栏内部**（而不是整页），所以右栏始终钉在视口里。
-
-        ## 表格区最终是 `flex-none`（不是 `flex-1`）—— 见下面表格区那段
-
-        协作者原方案是表格区 `flex-1` 吃剩下的，但那会和 `max-h-[30vh]`
-        撞在一起、留下"底部一大截空白"（见表格区上的事故记录）。
-        现在主栏 `flex-1` 吸收空间、表格区按内容高。
-      */}
-      <div className="min-h-0 flex-1 overflow-y-auto xl:overflow-hidden">
-      <PageShell
-        /*
-         * 主栏区块间距收到 10px（默认 16px）：这一页在主栏里有五个区块，
-         * 五个 16px 就是 80px —— 相当于一整张指标卡。见 `mainClassName` 的说明。
-         */
-        /*
-         * `space-y-2`（8px）+ `flex flex-col`：这一页主栏有五个区块，
-         * 默认的 16px 间距合计 80px —— 在 722 高的窗口下那就是"要不要滚动"
-         * 的全部差距。8px 仍然分得开（区块本身都有边框或底色），
-         * 但省下 40px。
-         *
-         * ⚠️ `flex flex-col` 与 `space-y-2` 并用是有意的：`space-y` 负责
-         * 间距，`flex` 让下面的图表面板能用 `flex-1` 吃掉剩余高度
-         * （`space-y-*` 本身不影响 flex 布局）。
-         */
-        mainClassName="flex flex-col gap-2 space-y-0"
-        aside={
-          <DecisionFeed
-            traderId={traderId}
-            running={running}
-            /*
-             * ⚠️ **把模式传下去** —— 团队模式的看板与另两种根本不同
-             *（用户 2026-10-12 要求"3 种模式进去以后看板 UI 显示内容也应该是要分开的"）。
-             *
-             * 默认值是 `'strategy'`，所以这里即使不传也不改变既有行为；
-             * 传下去是为了让团队模式显示**编制表**而不是线性步骤列表。
-             */
-            mode={trader?.mode ?? 'strategy'}
-            exchange={exchangeAccount?.exchange}
-            /* 下一轮决策的预定时刻 —— 由服务端给出，界面只显示倒计时（见 CycleCountdown）。 */
-            nextCycleAt={trader?.nextCycleAt ?? null}
-            /*
-             * ⚠️ **必须传它**（2026-10-13 实测踩到）：`DecisionFeed` 只在
-             * `onToggleFocus !== undefined` 时渲染「全屏」按钮 ——
-             * 我第一版只在聚焦分支传了它，于是**常规视图里根本没有那个按钮**，
-             * 用户**无法进入全屏**（而"进不去全屏"正是他抱怨的那件事）。
-             */
-            onToggleFocus={() => setFeedFocusOverride(true)}
-            onSelectSymbol={selectChartSymbol}
-            actions={
-              <>
-                {runNowAction}
-                {reviewAction}
-              </>
-            }
-          />
-        }
-      >
-        {/* A. 页头：我是谁 + 什么状态 + 能做什么，常驻一行 --------------- */}
-        {/*
-          ⚠️ 宽屏 `xl:flex-nowrap`：这一行有七个元素（返回链接、标题、#id、
-          状态、账户、两个按钮），在 674px 的主栏里总宽约 707px —— 差 37px
-          就放不下，于是 `flex-wrap` 把「启动 / 配置」推到第二行，
-          页头从 28px 变成 62px。那 34px 在 722 高的窗口下正是"图表还剩多少"
-          的分界（实测图表被压到 61px，基本不可读）。
-
-          该被压缩的是**标题**（它本来就 `truncate`），不是把动作挪到另一行：
-          把 `max-w-[24rem]` 换成 `min-w-0 flex-1` 之后标题自己让位，
-          其余元素各就各位，页头稳定一行。窄屏仍保留换行。
-
-          `gap-x-2`（原来 3）：这一行有七个元素、六个间隙，收 4px 就是 24px
-          —— 正好是"[DEMO] 决策审计示例"被截成"[DEMO] 决策审..."的那点差距
-          （标题需要 191px，收窄前只剩 174px）。8px 的间距在徽章之间仍然清楚。
-        */}
-        <header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 2xl:flex-nowrap">
-          <Link
-            to="/traders"
-            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-base text-ink-lo transition hover:text-accent"
-          >
-            <ChevronLeft aria-hidden className="h-4 w-4 shrink-0" />
-            机器人
-          </Link>
-
-          <span className="h-4 w-px shrink-0 bg-base-700" aria-hidden />
-
-          {/* 头像：与列表/总览同一个确定性像素头像，一眼对上"是同一台机器人"。 */}
-          <TraderAvatar id={trader.id} size={30} className="shrink-0 rounded-md" />
-
-          <h1
-            /*
-             * `text-xl`（20px）—— 与全站页面标题同一档（ui-spec §2：页面标题
-             * 20px 600）。之前这里为了挤进一行降成 `text-lg`；现在页头少了
-             * 两枚重复徽章、动作也紧跟标题，空间够了，**不必再比别的页面小一号**。
-             *
-             * 这一页的标题是**数据驱动的机器人名**（可能是任意长度），
-             * 而它旁边的徽章（状态、净盈亏）都是定长的 —— 该让的是标题，
-             * 但保底 `min-w-[5rem]` 绝不压成 `0px` 或单字省略。
-             */
-            className="min-w-[5rem] flex-1 truncate text-xl font-semibold tracking-tight text-ink-hi"
-            /* 极窄窗口下标题仍可能被截，完整名字必须能从悬停读到。 */
-            title={trader.name}
-          >
-            {trader.name}
-          </h1>
-          <span className="inline-flex shrink-0 whitespace-nowrap">
-            <TraderStatusBadge status={status} live={trader.isRunning} />
-          </span>
-          {running && runtimeStartIso && (
-            <span
-              className="num inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-base-750 bg-base-850/90 px-2 py-0.5 text-xs text-ink-mid"
-              title={`本次连续运行时长（自 ${fmtDateTime(runtimeStartIso)} 起，跨服务重启保留）`}
-            >
-              <Clock aria-hidden className="h-3 w-3 shrink-0 text-up/80" />
-              <span>已运行 {fmtPendingDuration(runtimeStartIso, runtimeNowMs)}</span>
-            </span>
-          )}
-          {/* 交易所 + 钱包 + 测试网/主网（用户 2026-11-11 需求）。 */}
-          <span className="inline-flex shrink-0 items-center whitespace-nowrap">
-            <ExchangeAccountChip
-              account={exchangeAccount}
-              className="shrink-0 whitespace-nowrap [&>*]:shrink-0 [&>*]:whitespace-nowrap"
-            />
-          </span>
-          {/*
-            **净已实现盈亏放在页头**（用户 2026-11-10：从页面底部移上来并精简）。
-            只显示净额；毛 / 手续费 / 资金费的拆解收进 title（日常盯盘不需要）。
-          */}
-          <span
-            className={cn('flex shrink-0 items-center gap-1 whitespace-nowrap text-xs', statsCost && 'cursor-help')}
-            data-aq-tip={statsCost ? pnlFormulaText(statsCost) : undefined}
-          >
-            <span className="text-ink-faint">净盈亏</span>
-            <span className={cn('num font-semibold', pnlColor(realized))}>{fmtUsdSigned(realized, 2)}</span>
-          </span>
-          {/*
-            ⚠️ **「USDT 账户」徽章已删除**（用户 2026-11-10：「去掉没意义」）。
-            
-            纯模拟盘机器人没有交易所账户，兜底显示的「USDT 账户」既不回答
-            "它花的是哪笔钱"（没有账户），也和旁边的「模拟盘」徽章重复。
-            绑定了账户的机器人在页头下方的信息行与配置摘要里都能看到账户名。
-          */}
-          {/*
-            ⚠️ **「模拟盘 / 实盘」徽章从这里删掉了**（2026-11-10 重设计）。
-            
-            它原来在页头挂一个，下面信息行又挂一个 —— 同一屏两枚同名徽章，
-            而两枚的自定义 `className` 覆盖还不一样。现在资金口径**只在信息行**
-            用 `MoneyBadge` 表达一次（带 tone：模拟=蓝 / 实盘=黄），
-            页头只留状态徽章与净盈亏两个信息。
-          */}
-          {trader.consecutiveFailures > 0 && (
-            <Badge
-              tone="warn"
-              className="shrink-0 whitespace-nowrap"
-              title="连续的模型或执行失败次数；超过熔断阈值会进入安全模式。"
-            >
-              {trader.consecutiveFailures} 次连续失败
-            </Badge>
-          )}
-
-          {/*
-            页头只留「启动 / 停止」与「配置」。
-
-            · 「立即分析」搬去了右栏决策流的面板头 —— 它跑出来的那一轮就落在那个面板里，
-              摆在结果旁边比摆在页头更近（见上面 `runNowAction`）。
-            · 「对账」删掉：对账是服务端**自己按周期做**的，不靠人按 —— 运行中的机器人
-              每个决策周期都浅对账最近 30 天，并且每 24 轮做一次覆盖全生命周期的深对账
-              （`autoTrader.ts` 的 `reconcileTradeHistory()` / `FULL_RECONCILE_EVERY_PASSES`），
-              服务启动时再对所有机器人跑一次（`index.ts` 的 `reconcileAllTraders()`）。
-              常驻一个手动按钮反而在暗示"不按就不对账"，那是假的。
-              注意边界：**停止中**的机器人不在周期对账的覆盖范围内，它只在服务启动
-              那一次被对账（或重新启动机器人之后）。接口仍然在
-              （`POST /api/traders/:id/reconcile`），
-              只是控制台不再提供一个按钮。
-          */}
-          {/*
-            动作**紧跟页头信息**，不再 `ml-auto` 推到最右端（规范 §1：动作按钮紧跟标题，
-            不孤零零挂在右边缘）。启动/停止/配置是这台机器人的全部主操作，紧挨名称和状态
-            才是它们该在的位置。
-          */}
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5 whitespace-nowrap">
-            {/*
-              ⚠️ **按钮状态必须跟着 `status`（推送实时）走，不能跟 `trader.isRunning`（REST 滞后）。**
-              （2026-11-10 用户截图：点启动后徽章已经显示「运行中」，按钮却还是「启动」，
-              要过很久才变 —— 因为 REST 的 isRunning 最多滞后 8 秒。）
-              · running / safe_mode → 停止；
-              · starting → 启动中（禁用，等推送）；
-              · 其余 → 启动。
-            */}
-            {status === 'running' || status === 'safe_mode' ? (
-              <Button variant="danger" busy={busy} onClick={() => setStopConfirmOpen(true)}>
-                <CircleStop aria-hidden className="h-3.5 w-3.5" />
-                停止
-              </Button>
-            ) : status === 'starting' ? (
-              <Button variant="success" disabled title="启动中：服务端正在执行预检并拉起循环，状态会自动更新。">
-                启动中
-              </Button>
-            ) : (
-              <Button variant="success" busy={busy} disabled={busy} onClick={() => void startNow()}>
-                <Play aria-hidden className="h-3.5 w-3.5" />
-                {busy ? '启动中…' : '启动'}
-              </Button>
+            {breaker?.blocked && (
+              <div className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
+                <span className="font-semibold">已触发熔断，暂不开新仓。</span> {breaker.reason}
+              </div>
             )}
-            <Button
-              onClick={() => setConfigOpen(true)}
-              disabled={status === 'starting'}
-              title={
-                status === 'starting'
-                  ? '启动中，请稍候再编辑配置'
-                  : running
-                    ? '运行中可直接在线修改名称、风险档位、周期等配置（下一轮生效）'
-                    : '编辑机器人配置'
+
+            {status === 'safe_mode' && (
+              <div className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
+                <span className="font-semibold">已进入安全模式。</span> 连续的模型或执行失败超过了熔断阈值。循环仍在运行，
+                但只会每隔几个周期探测一次模型，直到再次成功。
+              </div>
+            )}
+
+            {status === 'error' && trader.lastError && dismissedError !== trader.lastError && (
+              <div className="flex items-baseline gap-2 px-1 text-xs text-ink-lo">
+                <span className="shrink-0 font-semibold text-down">最近错误</span>
+                <span className="num min-w-0 flex-1 truncate" title={trader.lastError}>
+                  {trader.lastError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissError(trader.lastError!);
+                    setDismissedError(trader.lastError!);
+                  }}
+                  className="shrink-0 rounded px-1 text-ink-faint hover:bg-base-800 hover:text-ink-hi"
+                  title="收起这条提示（新出现的错误仍会显示）"
+                  aria-label="收起这条提示"
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {/* B. KPI strip + 单行次要事实 */}
+            <div className="shrink-0">{metricCards}</div>
+            <div className="shrink-0">{secondaryFacts}</div>
+
+            {/* C. 宽敞图表面板（权益曲线 | 行情图表） */}
+            <Panel
+              padded={false}
+              bodyClassName={
+                curveCollapsed && chartTab === 'equity'
+                  ? 'p-0'
+                  : 'flex min-h-0 flex-1 flex-col overflow-hidden p-0'
               }
-            >
-              <Settings2 aria-hidden className="h-3.5 w-3.5" />
-              配置
-            </Button>
-          </div>
-        </header>
-
-        {/* A2. 配置摘要：次要信息折起来，但永远点得到 -------------------- */}
-
-        {actionError && <ErrorNote>{actionError}</ErrorNote>}
-
-        {/*
-          ⚠️ **熔断提示 —— 它在页面上的唯一一处。**
-          
-          熔断生效时交易循环会**跳过整个决策周期**（连模型都不问），于是操作员
-          看到的是：状态 running、权益一动不动、决策流里一条 `skipped` ——
-          而在此之前，**没有任何一处说"它被熔断了、以及怎么解除"**。
-          实测这件事在生产上静默持续了 15 个周期。
-          
-          **用 warn 而不是 danger**：熔断不是故障，是系统在正常工作（亏到阈值就
-          停手）。用红色会把它渲染成异常 —— 与下面那段注释里"整块红色警示区
-          假设了恶意"是同一类错误。
-          
-          `reason` 由服务端与 `executionLog` **共用同一个函数**生成，
-          所以面板与决策流里说的是同一句话。
-        */}
-        {breaker?.blocked && (
-          <div className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
-            <span className="font-semibold">已触发熔断，暂不开新仓。</span> {breaker.reason}
-          </div>
-        )}
-
-        {status === 'safe_mode' && (
-          <div className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
-            <span className="font-semibold">已进入安全模式。</span> 连续的模型或执行失败超过了熔断阈值。循环仍在运行，
-            但只会每隔几个周期探测一次模型，直到再次成功。
-          </div>
-        )}
-
-        {/*
-          ⚠️ **这里原来是一整块红色警示区，标题「账户上有不属于本平台的交易」，
-          最后一句「请立刻到交易所检查 API Key 与账户安全」。已删除。**
-
-          它假设了恶意。但同一个钱包上「AI 在跑 + 用户自己手动做单」是
-          **完全正当、也很常见**的用法 —— 对这样的用户，那块警示是：
-          每次打开面板都占着一整块、用红色暗示账户出了问题，而他什么都没做错。
-
-          **这个错误我犯过第二次**：之前是 `hold` 被报成「执行失败」——
-          同样是**把正常情况渲染成异常**。一条把正常行为报成问题的提示，
-          会让人不再相信所有提示。
-
-          现在它降级成「交易所账户」那一行里的一句安静说明 ——
-          **放在它解释的那个数字旁边**，而不是抢走整页的注意力。
-        */}
-        {/*
-          ⚠️ **「最近错误」原来是一整条红色大横幅，而且关不掉。**
-
-          正上方那段注释自己写着"**这个错误我犯过第二次**：把正常情况渲染成异常"
-          —— 而紧挨着下面就又是它。「把维护者的仪表装到操作员的界面上」这件事，
-          在这个文件里已经被记过三回了。
-
-          三处改动：
-
-            1. **不再是一整块红色**：降成一行小字，颜色只用在"错误"两个字上 ——
-               它要能看见，但不该抢走整页的注意力；真正的错误详情在日志区里；
-            2. **能关**：右侧一个 ×，关掉之后记在 `sessionStorage`；
-            3. **关了之后新错误仍会出现**：记的是**这条消息的指纹**，不是"关过就不显示"
-               —— 否则关一次就永远看不到新问题了，那是另一种谎。
-
-          它的根因（`error` 状态回不去 `running`）已经在服务端修了：真正健康的一轮
-          跑完，这个区块自己就消失了。这里做的是**兜底** —— 万一它真的粘住了，
-          操作员至少能把它收起来，而不是被一条关不掉的横幅挡着。
-        */}
-        {status === 'error' && trader.lastError && dismissedError !== trader.lastError && (
-          <div className="flex items-baseline gap-2 px-1 text-xs text-ink-lo">
-            <span className="shrink-0 font-semibold text-down">最近错误</span>
-            <span className="num min-w-0 flex-1 truncate" title={trader.lastError}>
-              {trader.lastError}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                dismissError(trader.lastError!);
-                setDismissedError(trader.lastError!);
-              }}
-              className="shrink-0 rounded px-1 text-ink-faint hover:bg-panel hover:text-ink-hi"
-              title="收起这条提示（新出现的错误仍会显示）"
-              aria-label="收起这条提示"
-            >
-              ×
-            </button>
-          </div>
-        )}
-
-        {/* B. 指标行 + 单行合并次要事实与风险护栏（节约垂直空间） --------------------- */}
-        <div className="shrink-0">{metricCards}</div>
-        <div className="shrink-0">{secondaryFacts}</div>
-
-        {/*
-          C. 交易所账户（共享钱包）—— **已整块删除**（用户 2026-11-10：
-          「这个也是多余重复得，账户余额（USDT）实际对应得就是交易所账户余额」）。
-          
-          上面那张「账户余额」指标卡显示的就是交易所账户余额（模拟盘时是本地模拟余额，
-          title 里写明了口径），再单独一行「交易所账户 · 账户权益（共享钱包）」是重复。
-          「刷新余额」那个手动按钮一并去掉：页面本来就按轮询刷新，余额变化会自动出现。
-
-          外账户交易的说明（`foreign`）仍保留在别处（决策流/账户面板），不丢信息。
-        */}
-
-        {/* D + AI500 上下弹性分栏：中间拖拽条可自由上下调整图表与下方雷达面板高度 */}
-        <div
-          ref={setSplitHostNode}
-          className={cn('flex flex-1 flex-col', isCompactSplit ? 'shrink-0' : 'min-h-0')}
-        >
-        <Panel
-          padded={false}
-          bodyClassName={
-            curveCollapsed && chartTab === 'equity'
-              ? 'p-0'
-              : 'flex min-h-0 flex-1 flex-col overflow-hidden p-0'
-          }
-          className={
-            curveCollapsed && chartTab === 'equity'
-              ? 'shrink-0 overflow-hidden'
-              : 'flex min-h-[188px] flex-1 flex-col overflow-hidden'
-          }
-          title={
-            <span className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-lg border border-base-750/80 bg-base-900/75 p-0.5">
-              <ChartTabButton active={chartTab === 'equity'} onClick={() => setChartTab('equity')}>
-                {/* ⚠️ 标签必须与**实际画的口径**一致（2026-10-15 改成按模式选）。
-                    实盘 → 账户权益（共享钱包真实权益，与「账户余额」指标卡同一个数）；
-                    模拟盘 → 归属权益（它的成交不改变真实钱包，账户口径恒为一个值）。 */}
-                {curveMetric === 'account' ? '账户权益曲线' : '归属权益曲线'}
-              </ChartTabButton>
-              <ChartTabButton active={chartTab === 'candles'} onClick={() => setChartTab('candles')}>
-                行情图表
-              </ChartTabButton>
-            </span>
-          }
-          actions={
-            chartTab === 'equity' ? (
-              <span className="flex max-w-full flex-wrap items-center gap-1.5">
-                <span className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-base-750/80 bg-base-900/75 p-0.5">
-                  {EQUITY_RANGES.map((item) => (
-                    /*
-                      ⚠️ **统一用 `Button`（primary/ghost）**，不再手写一套
-                      `border-accent/60 bg-accent/15` 的按钮 —— 总览页的区间选择、
-                      这里的区间选择、下面的 K 线周期原来是三套不同的选中样式，
-                      同一类控件在三个地方长得不一样（"拼凑感"就是这么来的）。
-                    */
-                    <Button
-                      key={item.id}
-                      size="sm"
-                      variant={range === item.id ? 'primary' : 'ghost'}
-                      aria-pressed={range === item.id}
-                      onClick={() => {
-                        setRange(item.id);
-                        // 换区间就重新按数据判断收起与否，别把上一段的展开状态带过来。
+              className={
+                curveCollapsed && chartTab === 'equity'
+                  ? 'shrink-0 overflow-hidden'
+                  : 'flex min-h-[260px] flex-1 flex-col overflow-hidden'
+              }
+              title={
+                <SegmentedControl
+                  size="xs"
+                  value={chartTab}
+                  onChange={setChartTab}
+                  options={[
+                    {
+                      value: 'equity',
+                      label: curveMetric === 'account' ? '账户权益曲线' : '归属权益曲线',
+                    },
+                    {
+                      value: 'candles',
+                      label: '行情图表',
+                    },
+                  ]}
+                />
+              }
+              actions={
+                chartTab === 'equity' ? (
+                  <span className="flex max-w-full flex-wrap items-center gap-1.5">
+                    <SegmentedControl
+                      size="xs"
+                      value={range}
+                      onChange={(next) => {
+                        setRange(next);
                         setChartOverride(null);
                       }}
+                      options={EQUITY_RANGES.map((item) => ({ value: item.id, label: item.label }))}
+                    />
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      aria-expanded={!curveCollapsed}
+                      title={curveCollapsed ? '展开完整权益曲线' : '把曲线收成一行，给数据表让出更多空间'}
+                      onClick={() => setChartOverride(!curveCollapsed)}
                     >
-                      {item.label}
+                      {curveCollapsed ? '展开' : '收起'}
                     </Button>
-                  ))}
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  aria-expanded={!curveCollapsed}
-                  title={curveCollapsed ? '展开完整权益曲线' : '把曲线收成一行，给决策流让出高度'}
-                  onClick={() => setChartOverride(!curveCollapsed)}
-                >
-                  {curveCollapsed ? '展开' : '收起'}
-                </Button>
-              </span>
-            ) : (
-              <span
-                className="inline-flex max-w-[10rem] items-center gap-1.5 truncate rounded-md border border-base-750/70 bg-base-900/60 px-2 py-0.5 text-xs text-ink-lo"
-                title={pickedSymbol ? `已选标的 · ${pickedSymbol}` : '最近持仓标的'}
-              >
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                <span className="min-w-0 truncate">
-                  {pickedSymbol ? `已选标的 · ${pickedSymbol}` : '最近持仓标的'}
-                </span>
-              </span>
-            )
-          }
-        >
-          {chartTab === 'equity' ? (
-            curveCollapsed ? (
-              /*
-                数据太薄时压成一行（`LAYOUT.md` §3：图表只在有数据可看时才占大块）。
-                **不是把曲线藏起来**：这条序列本身仍然画在这里，只是 36px 高、
-                不要坐标轴 —— 一条平线本来就不需要 220px。"展开"始终在工具栏上，
-                所以没有任何数据是拿不到的。
-              */
-              <EquityMiniStrip
-                /*
-                 * ⚠️ **账户口径**（与展开态的曲线、与「账户余额」指标卡三者一致）。
-                 * 见 `windowFirst` 那段说明。
-                 */
-                values={windowed.map((snapshot) =>
-                  curveMetric === 'attributed'
-                    ? snapshot.equity
-                    : snapshot.accountEquity > 0
-                      ? snapshot.accountEquity
-                      : snapshot.equity,
-                )}
-                delta={windowDelta}
-                percent={windowPercent}
-                asset={settleAsset}
-                note={
-                  windowed.length === 0
-                    ? '还没有权益快照，每个决策周期结束时会记录一次'
-                    : windowed.length < 3
-                      ? `仅 ${fmtInt(windowed.length)} 个快照，连不成曲线`
-                      : '这段区间内权益几乎没变化'
-                }
-                onExpand={() => setChartOverride(false)}
-              />
-            ) : (
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 pb-2.5 pt-2">
-                {(() => {
-                  const series = windowed.map((snapshot) =>
-                    curveMetric === 'attributed'
-                      ? snapshot.equity
-                      : snapshot.accountEquity > 0
-                        ? snapshot.accountEquity
-                        : snapshot.equity,
-                  );
-                  if (Number.isFinite(windowLast) && windowLast > 0) series.push(windowLast);
-                  let high: number | undefined;
-                  let low: number | undefined;
-                  let maxDrawdownPct: number | undefined;
-                  if (series.length >= 2) {
-                    high = Math.max(...series);
-                    low = Math.min(...series);
-                    let peak = series[0]!;
-                    let maxDd = 0;
-                    for (const v of series) {
-                      if (v > peak) peak = v;
-                      if (peak > 0) {
-                        const dd = ((peak - v) / peak) * 100;
-                        if (dd > maxDd) maxDd = dd;
-                      }
+                  </span>
+                ) : (
+                  <span
+                    className="inline-flex max-w-[12rem] items-center gap-1.5 truncate rounded-md border border-base-700 bg-base-850 px-2 py-0.5 text-xs text-ink-mid"
+                    title={
+                      pickedSymbol
+                        ? `已选标的 · ${pickedSymbol}`
+                        : chartSymbol
+                          ? `持仓标的 · ${chartSymbol}`
+                          : '暂无标的'
                     }
-                    maxDrawdownPct = maxDd;
-                  }
-                  return (
-                    <EquityWindowLine
-                      equity={windowLast}
-                      delta={windowDelta}
-                      percent={windowPercent}
-                      asset={settleAsset}
-                      high={high}
-                      low={low}
-                      maxDrawdownPct={maxDrawdownPct}
-                      running={running}
-                    />
-                  );
-                })()}
-                <div
-                  ref={setEquityHostEl}
-                  className={cn(
-                    'relative w-full flex-1 overflow-hidden',
-                    isCompactSplit ? 'min-h-[180px]' : 'min-h-[88px]',
-                  )}
-                >
-                  <div className="absolute inset-0">
-                    <DashboardEquityChart
-                      snapshots={snapshots}
-                      range={range}
-                      baseline={trader.initialEquity}
-                      height={equityChartHeight}
-                      metric={curveMetric}
-                      liveEquity={
-                        running
-                          ? curveMetric === 'attributed'
-                            ? calibratedEquity
-                            : (liveAccountEquityForCurve ?? account?.equity)
-                          : undefined
-                      }
-                      liveUnrealizedPnl={running ? unrealized : undefined}
-                      liveOpenPositions={running ? openPositionCount : undefined}
-                    />
-                  </div>
-                </div>
-              </div>
-            )
-          ) : (
-            <CandlesPanel
-              symbol={chartSymbol}
-              exchange={exchangeAccount?.exchange}
-              exchangeReady={
-                trader?.exchangeAccountId == null ||
-                exchangeAccountsQuery.data !== null ||
-                exchangeAccountsQuery.error !== null
-              }
-              priceLines={chartPriceLines}
-            />
-          )}
-        </Panel>
-
-        {/* 智能托管 2.0：图表与 AI500 雷达面板之间的上下可拖拽分割条（双击恢复自动高度） */}
-        {trader.mode === 'ai_managed' && (
-          <>
-            {!isCompactSplit && !(curveCollapsed && chartTab === 'equity') ? (
-              <div
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label="上下拖动调整图表与下方雷达面板高度，双击恢复自动高度"
-                aria-valuenow={effectiveIntelHeight ?? undefined}
-                aria-valuemin={INTEL_MIN_H}
-                tabIndex={0}
-                data-aq-tip="上下拖动调整图表与下方雷达面板高度 · 双击恢复自动"
-                onPointerDown={startIntelResize}
-                onDoubleClick={resetIntelHeight}
-                onKeyDown={(event) => {
-                  if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    nudgeIntelHeight(28);
-                  } else if (event.key === 'ArrowDown') {
-                    event.preventDefault();
-                    nudgeIntelHeight(-28);
-                  } else if (event.key === 'Home') {
-                    event.preventDefault();
-                    resetIntelHeight();
-                  }
-                }}
-                className={`group relative z-20 flex h-3.5 shrink-0 cursor-row-resize touch-none select-none items-center justify-center rounded transition-colors ${
-                  resizingIntel ? 'bg-accent/15' : 'hover:bg-base-850/80'
-                }`}
-              >
-                <span
-                  aria-hidden
-                  className={`h-1 w-12 rounded-full transition-colors ${
-                    resizingIntel ? 'bg-accent' : 'bg-base-700/90 group-hover:bg-accent/80'
-                  }`}
-                />
-              </div>
-            ) : (
-              <div className="h-2 shrink-0" aria-hidden />
-            )}
-            <div
-              ref={intelWrapRef}
-              className={
-                effectiveIntelHeight !== null && !(curveCollapsed && chartTab === 'equity')
-                  ? 'min-h-0 shrink-0 overflow-hidden'
-                  : 'shrink-0'
-              }
-              style={
-                effectiveIntelHeight !== null && !(curveCollapsed && chartTab === 'equity')
-                  ? { height: effectiveIntelHeight }
-                  : undefined
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                    <span className="min-w-0 truncate">
+                      {pickedSymbol
+                        ? `已选 · ${pickedSymbol}`
+                        : chartSymbol
+                          ? `标的 · ${chartSymbol}`
+                          : '暂无标的'}
+                    </span>
+                  </span>
+                )
               }
             >
-              <ManagedIntelPanel
+              {chartTab === 'equity' ? (
+                curveCollapsed ? (
+                  <EquityMiniStrip
+                    values={windowed.map((snapshot) =>
+                      curveMetric === 'attributed'
+                        ? snapshot.equity
+                        : snapshot.accountEquity > 0
+                          ? snapshot.accountEquity
+                          : snapshot.equity,
+                    )}
+                    delta={windowDelta}
+                    percent={windowPercent}
+                    asset={settleAsset}
+                    note={
+                      windowed.length === 0
+                        ? '还没有权益快照，每个决策周期结束时会记录一次'
+                        : windowed.length < 3
+                          ? `仅 ${fmtInt(windowed.length)} 个快照，连不成曲线`
+                          : '这段区间内权益几乎没变化'
+                    }
+                    onExpand={() => setChartOverride(false)}
+                  />
+                ) : (
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 pb-2.5 pt-2">
+                    {(() => {
+                      const series = windowed.map((snapshot) =>
+                        curveMetric === 'attributed'
+                          ? snapshot.equity
+                          : snapshot.accountEquity > 0
+                            ? snapshot.accountEquity
+                            : snapshot.equity,
+                      );
+                      if (Number.isFinite(windowLast) && windowLast > 0) series.push(windowLast);
+                      let high: number | undefined;
+                      let low: number | undefined;
+                      let maxDrawdownPct: number | undefined;
+                      if (series.length >= 2) {
+                        high = Math.max(...series);
+                        low = Math.min(...series);
+                        let peak = series[0]!;
+                        let maxDd = 0;
+                        for (const v of series) {
+                          if (v > peak) peak = v;
+                          if (peak > 0) {
+                            const dd = ((peak - v) / peak) * 100;
+                            if (dd > maxDd) maxDd = dd;
+                          }
+                        }
+                        maxDrawdownPct = maxDd;
+                      }
+                      return (
+                        <EquityWindowLine
+                          equity={windowLast}
+                          delta={windowDelta}
+                          percent={windowPercent}
+                          asset={settleAsset}
+                          high={high}
+                          low={low}
+                          maxDrawdownPct={maxDrawdownPct}
+                          running={running}
+                        />
+                      );
+                    })()}
+                    <div
+                      ref={setEquityHostEl}
+                      className="relative min-h-[160px] w-full flex-1 overflow-hidden"
+                    >
+                      <div className="absolute inset-0">
+                        <DashboardEquityChart
+                          snapshots={snapshots}
+                          range={range}
+                          baseline={trader.initialEquity}
+                          height={equityChartHeight}
+                          metric={curveMetric}
+                          liveEquity={
+                            running
+                              ? curveMetric === 'attributed'
+                                ? calibratedEquity
+                                : (liveAccountEquityForCurve ?? account?.equity)
+                              : undefined
+                          }
+                          liveUnrealizedPnl={running ? unrealized : undefined}
+                          liveOpenPositions={running ? openPositionCount : undefined}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )
+              ) : (
+                <CandlesPanel
+                  symbol={chartSymbol}
+                  exchange={exchangeAccount?.exchange}
+                  exchangeReady={
+                    trader?.exchangeAccountId == null ||
+                    exchangeAccountsQuery.data !== null ||
+                    exchangeAccountsQuery.error !== null
+                  }
+                  priceLines={chartPriceLines}
+                />
+              )}
+            </Panel>
+
+            {trader.mode === 'ai_team' && (
+              <div className="shrink-0">
+                <AgentAuditPanel traderId={traderId} />
+              </div>
+            )}
+
+            {/* D. 单一交易数据表工作区 */}
+            <div className="min-h-0 shrink-0">
+              <TraderTables
                 traderId={traderId}
+                tab={tableTab}
+                onChange={setTableTab}
+                positionCount={openPositionCount}
+                totalTradesCount={stats?.totalTrades}
+                paper={isPaperView({
+                  runtimeDryRun: stats?.dryRun,
+                  persistedDryRun: trader?.dryRun,
+                  processDryRun: system?.dryRun,
+                })}
                 onSelectSymbol={selectChartSymbol}
-                fillHeight={effectiveIntelHeight !== null && !(curveCollapsed && chartTab === 'equity')}
+                positionSymbols={positions.map((p) => p.symbol)}
+                onOpenOrdersChange={setSyncedOpenOrders}
+                positions={positions}
+                theses={trader.mode === 'ai_managed' ? managedIntelQuery.data?.theses : undefined}
+                onPositionsChanged={() => {
+                  void api
+                    .traderPositions(traderId)
+                    .then((rows) => setLivePositions(traderId, rows))
+                    .catch(() => undefined);
+                  void accountQuery.reload();
+                  void fetchStats(traderId);
+                  setPickedSymbol(undefined);
+                }}
               />
             </div>
-          </>
-        )}
+          </div>
+
+          {/* 右侧终端情报轨：ai_managed 模式聚合决策流 / AI500 雷达 & 笔记 / 持仓论点 */}
+          <aside className="flex min-h-0 w-full shrink-0 flex-col gap-2 xl:h-full xl:w-[400px] 2xl:w-[430px]">
+            {trader.mode === 'ai_managed' && (
+              <div className="flex shrink-0 items-center rounded-lg border border-base-700 bg-base-900 p-1 shadow-panel">
+                <SegmentedControl
+                  size="xs"
+                  value={rightTab}
+                  onChange={setRightTab}
+                  className="w-full border-0 bg-transparent p-0 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5"
+                  options={[
+                    { value: 'feed', label: 'AI 决策流' },
+                    {
+                      value: 'radar_notes',
+                      label: 'AI500 雷达 & 笔记',
+                      badge:
+                        (managedIntelQuery.data?.radar?.items.length ?? 0) > 0 ? (
+                          <span className="rounded-full bg-accent/15 px-1.5 py-px text-[10px] font-semibold text-accent">
+                            {managedIntelQuery.data?.radar?.items.length}
+                          </span>
+                        ) : undefined,
+                    },
+                    {
+                      value: 'theses',
+                      label: '持仓论点',
+                      badge:
+                        (managedIntelQuery.data?.theses.length ?? 0) > 0 ? (
+                          <span className="rounded-full bg-up/15 px-1.5 py-px text-[10px] font-semibold text-up">
+                            {managedIntelQuery.data?.theses.length}
+                          </span>
+                        ) : undefined,
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
+            <div className="flex min-h-0 flex-1 flex-col">
+              {trader.mode === 'ai_managed' && rightTab === 'radar_notes' ? (
+                <ManagedIntelPanel
+                  traderId={traderId}
+                  view="radar_notes"
+                  externalData={managedIntelQuery.data}
+                  onSelectSymbol={selectChartSymbol}
+                  fillHeight
+                />
+              ) : trader.mode === 'ai_managed' && rightTab === 'theses' ? (
+                <ManagedIntelPanel
+                  traderId={traderId}
+                  view="theses"
+                  externalData={managedIntelQuery.data}
+                  onSelectSymbol={selectChartSymbol}
+                  fillHeight
+                />
+              ) : (
+                <DecisionFeed
+                  traderId={traderId}
+                  running={running}
+                  mode={trader?.mode ?? 'strategy'}
+                  exchange={exchangeAccount?.exchange}
+                  nextCycleAt={trader?.nextCycleAt ?? null}
+                  onToggleFocus={() => setFeedFocusOverride(true)}
+                  onSelectSymbol={selectChartSymbol}
+                  actions={
+                    <>
+                      {runNowAction}
+                      {reviewAction}
+                    </>
+                  }
+                />
+              )}
+            </div>
+          </aside>
         </div>
-
-        {/*
-          **智能体审计**（用户 2026-10-12 要求的「汇报工作的」那一环）。
-
-          它把三张此前**前端完全不可见**的表呈现出来
-          （`agent_runs` / `agent_experiments` / `agent_memory`）。
-
-          ── ⚠️ 2026-10-13 用户报的问题（**我越界了**）──────────────────────
-          > 「还有你做的这个，为什么会出现在智能托管模式机器人里面（赚大钱）？
-          >  你这次更新不都是只针对团队模式吗？」
-
-          用户说得对。这条硬约束写在需求里：
-          > 「你现在的更新迭代**不要影响我现在实盘跑的机器人**：赚大钱」
-
-          `#10 赚大钱` 是 `ai_managed`，而我**主动**让它显示了新面板 ——
-          代码注释里我甚至写着「不按模式隐藏」，理由是"那三张表 ai_managed 也有"。
-
-          **那个理由混淆了两件事**：
-          ```
-            数据存在      ≠ 用户要在这个模式里看到新界面
-          ```
-          实测那三张表在 `#10` 上确实有数据（runs 280 / experiments 24 /
-          memory 90），**但那是既有 AI 托管的行为**，不是"应该给它加个新面板"的理由。
-
-          所以现在**只对 `ai_team` 显示** —— 与本次大更新的边界一致。
-        */}
-        {trader.mode === 'ai_team' && <AgentAuditPanel traderId={traderId} />}
-
-      </PageShell>
-      </div>
-
-      {/*
-        E. 表格：参考材料，不是盯盘对象。
-
-        放在**两栏之外、占满整宽** —— 成交表 11 列需要约 1200px，而两栏里的主栏
-        只有 60%（1440px 视口下约 807px），放进去就永远要左右拖动。
-
-        这里**不再传 `refreshToken`**。那个令牌原来只服务于「对账」按钮：按一下就在
-        本地把它加一，逼三张表立刻重取，省下等下一次轮询的十几秒。按钮删掉之后令牌
-        就没有生产者了。表格各自照常轮询 —— 持仓 5 秒、委托与成交各 15 秒（见
-        `TraderTables` 里的 `usePolled`），推送在线时还会被 WebSocket 的快照覆盖，
-        所以刷新路径没有丢，只是回到"它自己会更新"。
-      */}
-      {/*
-        表格区**不再无约束地长高**。
-
-        原来它没有任何高度约束，内容多高它就多高 —— 而上面那块是 `flex-1`，
-        **于是被挤到几乎看不见**。用户的描述很准确：「这一块会挡住页面大部分，
-        需要手动点当前持仓才能缩小」。
-
-        表格内部本来就有 `max-h-[34vh] overflow-y-auto`（见 `TraderTables`），
-        所以这里只需给外层一个上限，让整块（标签栏 + 表体 + 净额桥）
-        不超视口的四成半 —— **上面那两块（指标卡与图表）才是盯盘要看的东西。**
-
-        `flex-1` + `min-h-0`：表格区**吃剩下的高度**而不是先占一块
-        （见上面主栏那段的说明）。窗口矮的时候它可以被压得很扁 —— 内部有
-        滚动条，压扁的代价只是"一次少看几行"，而不是"整块消失"。
-
-        `max-h-[30vh]`（原来是 46vh）：主栏优先之后，表格在 722 高的窗口下
-        只剩一百来像素，这个上限只在**高窗口**（≥ 900px）下才起作用 ——
-        那时表格最多占 30vh，多出来的高度留给主栏的图表。
-      */}
-      {/*
-        ⚠️⚠️ **`flex-none`，不是 `flex-1`**（2026-10-13 用户报"页面底部空了一大截"后修）。
-        
-        ## 事故现象（量化）
-        
-        ```
-          视口 723 · shell 603
-            主栏        h=374（flex-1）
-            表格区容器  h=**217**（flex-1 + max-h-[30vh]）
-              其中表格  h= 94
-              盈亏行    h= 39  → 内容合计 149
-              **容器内空 68px**  ← 用户看到的那一截空白
-        ```
-        加上页面自身的 32px 内边距，底部共空约 **100px**。
-        
-        ## 根因：容器「既被要求长高、又被卡住上限」
-        
-        `flex-1`（`flex: 1 1 0%`）让容器**吃掉剩余空间**，
-        而 `max-h-[30vh]` 又把它**卡在 217px**。于是容器是 217、
-        内容只有 149 —— 那 68px 既没被内容占满、也没让给别的区块，
-        就变成了死空白。
-        
-        ⚠️ 这一处是本文件里**唯一**与协作者原取向相反的地方：他写的是
-        "主栏 flex-none（按内容）/ 表格区 flex-1"。
-
-        ## 修法：让**主栏**吸收空间，表格区按内容高度
-        
-        ```
-          主栏     flex-1    → 吸收全部剩余（图表跟着变大，那是"盯盘要看的"）
-          表格区   flex-none + max-h-[30vh] → 按内容高；行数多了才滚动
-        ```
-        这样"盈亏行"就贴到页面底部了（只剩页面自身的内边距）。
-        
-        ⚠️ `max-h-[30vh]` **必须保留**：成交记录可能有几十行，
-        没有上限时它会无限长高、把主栏挤成一条缝。
-        `flex-none` + `max-h` 的组合正好表达"按内容、但有上限"。
-        
-        他的目标是"主栏不被压缩"，而主栏 `flex-1` 同样能达到（甚至更大：
-        它现在会吸收表格省下的空间）。两者真正的差别是**死空白归谁** ——
-        而用户的判定是"底部不该有空白"，所以取 `flex-none`。
-      */}
-      <div className="min-h-0 flex-none">
-        <TraderTables
-          traderId={traderId}
-          tab={tableTab}
-          onChange={setTableTab}
-          positionCount={openPositionCount}
-          totalTradesCount={stats?.totalTrades}
-          /*
-           * **模拟盘判断的唯一入口**（台账 ORD-01）：三个事实源的取值顺序写在
-           * `isPaperView()` 里，与**服务端** `isPaperTrader()` 同一条 ——
-           * 这里不许自己拼一个布尔值（那会是第二份实现，改一处等于没改）。
-           */
-          paper={isPaperView({
-            runtimeDryRun: stats?.dryRun,
-            persistedDryRun: trader?.dryRun,
-            processDryRun: system?.dryRun,
-          })}
-          onSelectSymbol={selectChartSymbol}
-          positionSymbols={positions.map((p) => p.symbol)}
-          onOpenOrdersChange={setSyncedOpenOrders}
-          /*
-           * ⚠️ **必须原样传 `positions`，不要 `.map()` 出一个新数组。**
-           *
-           * `TraderTables` 内部按 `useMemo(..., [positions])` 建两张映射
-           * （「symbol → marginType」与「symbol → leverage」）；这里每次渲染都造一个
-           * 新数组的话，引用每次都变，那两个 memo 就等于没有 —— 每渲染一次重建一次。
-           *
-           * 它们只用于**兜底**：订单行自己落库的 `marginType` 优先（迁移 v14 起写入），
-           * 落库为空（v14 之前的历史行）且该 symbol 现在有持仓时才用实时值顶上，
-           * 并在悬停说明里写明「这是当前账户配置，不是下单那一刻的快照」。
-           * 两者都拿不到 → 显示 `—`，**绝不默认成"全仓"或某个杠杆**。
-           *
-           * 杠杆同理：**委托单本身没有杠杆字段**（它是该标的的持仓设置），
-           * 所以「当前委托」那一列也只能这样按标的取（用户 2026-10-03 的要求）。
-           */
-          positions={positions}
-          /*
-           * 手工平仓成功后**立刻重取持仓并写进 store**。
-           *
-           * 不能只靠 WebSocket 推送：用户实测过「平仓提示成功、持仓里还显示着」——
-           * 于是他会以为没平掉、再按一次。
-           * **操作员按下平仓之后的界面状态，不能依赖推送的到达时间。**
-           */
-          onPositionsChanged={() => {
-            void api
-              .traderPositions(traderId)
-              .then((rows) => setLivePositions(traderId, rows))
-              .catch(() => undefined);
-            void accountQuery.reload();
-            void fetchStats(traderId);
-            // 图表盯着的那个币种可能已经被平掉了 —— 回到"跟随持仓"。
-            setPickedSymbol(undefined);
-          }}
-        />
-
-        {/*
-          ⚠️ **「已实现盈亏（净额）· 毛 / 手续费 / 资金费」那一行已移到页头**
-          （用户 2026-11-10：「把下面这块移动到页面上面这个位置，并且精简一下显示
-          （不要毛利）」）。
-          
-          净额在页头常驻（一眼能看到赚了多少）；毛/手续费/资金费的拆解对日常盯盘
-          没有价值，完整算式放在页头那个数的 title 里。
-        */}
-      </div>
-      </>
       )}
 
       {/*

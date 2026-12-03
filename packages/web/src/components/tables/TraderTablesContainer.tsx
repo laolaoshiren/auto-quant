@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MarginMode, OrderRecord, TradeRecord } from '@aq/shared';
-import { api } from '../../lib/api';
+import { api, type ManagedThesisView } from '../../lib/api';
 import { isOpenOrder } from '../../lib/orderMerge';
 import { useEvents } from '../../lib/store';
 import { usePolled, useTabVisible } from '../../lib/hooks';
@@ -79,6 +79,7 @@ export function TraderTables({
   onPositionsChanged,
   onOpenOrdersChange,
   positions,
+  theses,
 }: {
   traderId: number;
   tab: TraderTabId;
@@ -100,6 +101,8 @@ export function TraderTables({
   onOpenOrdersChange?: (orders: OrderRecord[]) => void;
   /** 当前持仓数组 —— 供两张订单表与成交表作为保证金模式兜底映射。 */
   positions?: ReadonlyArray<{ symbol: string; marginType?: MarginMode | null; leverage?: number | null }>;
+  /** 智能托管 2.0 活跃持仓论点 —— 供持仓表计算 R 倍数与追踪保护状态。 */
+  theses?: ManagedThesisView[];
 }) {
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const [ordersRefreshToken, setOrdersRefreshToken] = useState(0);
@@ -554,6 +557,7 @@ export function TraderTables({
             fillHeight={hasManualHeight}
             openOrderCount={openOrders.length}
             onOpenOrdersTab={() => onChange('orders')}
+            theses={theses}
           />
         )}
         {(tab === 'orders' || tab === 'history') && (

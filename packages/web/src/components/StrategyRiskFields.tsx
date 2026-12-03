@@ -15,13 +15,13 @@ import { FieldError, NumField, Section } from './StrategyFieldKit';
 /*  Risk control                                                               */
 /* -------------------------------------------------------------------------- */
 
-/** 一组风控参数的卡片。底色比 Section 更亮，读起来是"浮在上面"的重点区。 */
+/** 一组风控参数的卡片。底色清晰分隔，读起来是分组聚焦的重点区。 */
 function RiskCell({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
   return (
-    <div className="min-w-0 rounded-md border border-base-700 bg-base-850/80 p-2.5">
-      <div className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-lo">{title}</div>
+    <div className="min-w-0 rounded-lg border border-base-700 bg-base-900 p-3 shadow-panel">
+      <div className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-mid">{title}</div>
       {hint && <p className="mt-0.5 text-xs leading-relaxed text-ink-faint">{hint}</p>}
-      <div className="mt-2 space-y-2">{children}</div>
+      <div className="mt-2.5 space-y-2.5">{children}</div>
     </div>
   );
 }
@@ -385,7 +385,7 @@ export function PromptSection({
         {PROMPT_FIELDS.map((field) => {
           const value = promptSections[field.key];
           return (
-            <div key={field.key} className="min-w-0 rounded-md border border-base-750 bg-base-850/40 p-3">
+            <div key={field.key} className="min-w-0 rounded-lg border border-base-700 bg-base-900 p-3">
               <Field label={field.label} hint={field.hint}>
                 <TextArea
                   rows={7}
@@ -396,7 +396,7 @@ export function PromptSection({
                   placeholder={`描述${field.label}…`}
                 />
               </Field>
-              <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
                 <FieldError message={errors[`promptSections.${field.key}`]} />
                 {!value.trim() && <span className="text-xs text-warn">段落为空</span>}
                 <CharCount used={value.length} max={20_000} />
@@ -406,7 +406,7 @@ export function PromptSection({
         })}
       </div>
 
-      <div className="rounded-md border border-base-750 bg-base-850/40 p-3">
+      <div className="rounded-lg border border-base-700 bg-base-900 p-3">
         <Field label="自定义提示词（原样附加）" hint="你希望在结构化段落之后重复出现的硬性规则。">
           <TextArea
             rows={6}
@@ -429,12 +429,8 @@ export function PromptSection({
 /* -------------------------------------------------------------------------- */
 
 /**
- * 三套模板的中文名**必须来自 `@aq/shared` 的 `STRATEGY_PRESETS[].label`**
- * （2026-10-17 · 台账 UI-10 ④）。
- *
- * 原来这里写死了「保守 / 激进 / 短线」，而列表页、策略编辑器顶部与系统提示词里
- * 用的是共享包那份 **「稳健 / 进取 / 短线」** —— 同一份模板两个名字，
- * 用户会以为"我选的那套模板是不是被换了"（而「三套模板都要正常」是本批硬要求）。
+ * 三套模板的中文名必须来自 `@aq/shared` 的 `STRATEGY_PRESETS[].label`（稳健 / 进取 / 短线），
+ * 避免同一个策略模板在列表、编辑器和系统提示词中出现不同叫法。
  */
 const MODES: Array<{ id: StrategyConfig['tradingMode']; label: string; hint: string }> = [
   { id: 'conservative', label: presetLabel('conservative'), hint: '更少但质量更高的交易' },
@@ -489,10 +485,10 @@ export function StrategyHeaderSection({
                 aria-pressed={active}
                 onClick={() => onChange({ tradingMode: mode.id })}
                 className={cn(
-                  'rounded-md border px-2.5 py-2 text-left transition',
+                  'rounded-lg border px-3 py-2.5 text-left transition',
                   active
-                    ? 'border-accent/70 bg-accent/10 shadow-[inset_2px_0_0_0_theme(colors.accent)]'
-                    : 'border-base-700 bg-base-850 hover:border-base-600 hover:bg-base-800',
+                    ? 'border-accent/60 bg-accent/10 [box-shadow:inset_2px_0_0_var(--aq-accent)]'
+                    : 'border-base-700 bg-base-900 hover:border-base-600 hover:bg-base-850',
                 )}
               >
                 <div className={cn('text-base font-semibold', active ? 'text-accent' : 'text-ink-hi')}>{mode.label}</div>

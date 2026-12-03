@@ -305,6 +305,50 @@ export function CycleBlock({
     null,
   );
 
+  const hasActionDecision = decisions.some(
+    (d) => d.action !== 'hold' && d.action !== 'wait' && d.action !== 'skip',
+  );
+  const hasNonQuietLog = executionLog.some(
+    (e) => e.status !== 'ok' || (e.action !== 'hold' && e.action !== 'wait' && e.action !== 'skip'),
+  );
+  const isQuietCycle =
+    record.error === null &&
+    (decisions.length > 0 || executionLog.length > 0) &&
+    !hasActionDecision &&
+    !hasNonQuietLog;
+  const [quietExpanded, setQuietExpanded] = useState(isLatest);
+
+  const holdCount = decisions.filter((d) => d.action === 'hold').length;
+  const waitCount = decisions.filter((d) => d.action === 'wait').length;
+  const skipCount = decisions.filter((d) => d.action === 'skip').length;
+
+  if (isQuietCycle && !quietExpanded) {
+    const summaryParts: string[] = [];
+    if (holdCount > 0) summaryParts.push(`持仓 ${holdCount}`);
+    if (waitCount > 0) summaryParts.push(`观望 ${waitCount}`);
+    if (skipCount > 0) summaryParts.push(`跳过 ${skipCount}`);
+    return (
+      <article className="min-w-0" data-record-id={record.id}>
+        <button
+          type="button"
+          aria-expanded={false}
+          onClick={() => setQuietExpanded(true)}
+          className="flex w-full items-center gap-2 rounded-lg border border-base-750 bg-base-850/60 px-3 py-1.5 text-left text-xs text-ink-lo transition-colors hover:border-base-600 hover:bg-base-850 hover:text-ink-hi"
+        >
+          <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+          <span className="num shrink-0 font-mono text-[11px] font-medium text-ink-mid">
+            #{fmtInt(record.cycleNumber)}
+          </span>
+          <span className="shrink-0 text-[11px] text-ink-faint">{timeAgo(record.timestamp)}</span>
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-lo">
+            {summaryParts.length > 0 ? summaryParts.join(' · ') : '安静巡航周期'}
+          </span>
+          <span className="shrink-0 text-[11px] text-accent">展开</span>
+        </button>
+      </article>
+    );
+  }
+
   return (
     /*
      * `data-record-id` 是**给滚动锚点用的 DOM 标记**（见 `DecisionFeed` 里那个

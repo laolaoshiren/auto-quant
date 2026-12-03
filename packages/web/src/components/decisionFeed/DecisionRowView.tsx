@@ -175,15 +175,23 @@ export function DecisionRow({
             置信度 未给出
           </span>
         ) : (
-          <span
-            className={cn(
-              'num shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none',
-              confidenceChipClass(decision.confidence),
-            )}
-            title={`模型对本条决策的置信度评估：${decision.confidence}%`}
-          >
-            置信度 {decision.confidence}%
-          </span>
+          (() => {
+            const pct =
+              decision.confidence > 0 && decision.confidence <= 1
+                ? Math.round(decision.confidence * 100)
+                : Math.round(decision.confidence);
+            return (
+              <span
+                className={cn(
+                  'num shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none',
+                  confidenceChipClass(pct),
+                )}
+                title={`模型对本条决策的置信度评估：${pct}%`}
+              >
+                置信度 {pct}%
+              </span>
+            );
+          })()
         )}
 
         {duplicate && duplicate.total > 1 && (

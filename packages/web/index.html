@@ -3,21 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <title>AutoQuant · LLM 合约终端</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <!--
-      ⚠️ **下面这段脚本必须留在样式表之前，而且是同步的。**
-
-      它做的是把用户选的外观（模板 / 深浅 / 密度）在**解析样式表之前**写到
-      `<html>` 上。放到 `<body>` 末尾、或者加 `defer`，效果就是每次刷新都先
-      用默认外观画一帧 —— 深色用户会看到一道白闪，浅色用户会看到一帧黑底。
-
-      键名是**两份代码之间的契约**：这里是纯 JS 字符串，没法 import
-      `templates/store.ts` 与 `templates/lib/appearance.ts`。改那边的键名
-      必须同时改这里 —— 不一致的表现是"设置存下来了，但下次打开又回到默认"，
-      而不会有任何报错。
-    -->
+    <!-- 同步预加载用户深/浅色与行密度，消除首帧白闪（键名需与 lib/appearance.ts 一致） -->
     <script>
       (function () {
         var root = document.documentElement;
@@ -28,34 +17,10 @@
             return null;
           }
         };
-        var template = read('aq.appearance.v1');
-        if (template) {
-          try {
-            if (template.charAt(0) === '{') template = JSON.parse(template).template;
-          } catch (e) {
-            /* 内容损坏：当成没设置过，用默认模板。 */
-          }
-        }
-        /*
-         * 唯一内置模板的根类名 → id 的映射。
-         *
-         * ⚠️ **这里是唯一一处必须手写的模板清单**（纯 JS 字符串没法 import
-         * `registry.ts`）。UI 收敛之后内置模板只剩 `quill` 一套；若将来再加
-         * 一套内置模板，要同时改这一处与 `templates/registry.ts`。漏改的表现是
-         * "刷新时先闪一下 quill"——不是坏掉，只是一帧的抖动，所以很容易被忽略。
-         *
-         * 旧 id（`classic` / `console`）的用户设置会落到下面的兜底分支：
-         * 外观类名挂 `aq-quill`、`dataset.template` 写 `quill`，页面正常渲染。
-         * 这与 `getTemplate()` 的孤儿 id 回落是同一个语义（两侧都必须容忍旧 id）。
-         */
-        var BUILT_IN = { quill: 1 };
-        if (template && BUILT_IN[template]) root.classList.add('aq-' + template);
-        else {
-          root.classList.add('aq-quill');
-          template = 'quill';
-        }
-        root.dataset.template = template;
-        root.dataset.skin = read('aq.skin') === 'light' ? 'light' : 'dark';
+        var skin = read('aq.skin') === 'light' ? 'light' : 'dark';
+        root.dataset.skin = skin;
+        if (skin === 'dark') root.classList.add('dark');
+        else root.classList.remove('dark');
         var density = read('aq.density');
         root.dataset.density =
           density === 'compact' || density === 'cozy' ? density : 'normal';

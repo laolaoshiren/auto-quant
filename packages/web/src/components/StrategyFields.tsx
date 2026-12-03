@@ -150,10 +150,10 @@ export function CoinSourceSection({
                   })
                 }
                 className={cn(
-                  'rounded-md border px-2.5 py-2 text-left transition',
+                  'rounded-lg border px-3 py-2.5 text-left transition',
                   active
-                    ? 'border-accent/70 bg-accent/10 shadow-[inset_2px_0_0_0_theme(colors.accent)]'
-                    : 'border-base-700 bg-base-850 hover:border-base-600 hover:bg-base-800',
+                    ? 'border-accent/60 bg-accent/10 [box-shadow:inset_2px_0_0_var(--aq-accent)]'
+                    : 'border-base-700 bg-base-900 hover:border-base-600 hover:bg-base-850',
                 )}
               >
                 <div className={cn('text-base font-semibold', active ? 'text-accent' : 'text-ink-hi')}>
@@ -277,8 +277,8 @@ function IndicatorBlock({
   return (
     <div
       className={cn(
-        'min-w-0 rounded-md border px-2.5 py-2 transition',
-        enabled ? 'border-base-700 bg-base-850/60' : 'border-base-800 bg-base-850/20',
+        'min-w-0 rounded-lg border px-3 py-2.5 transition',
+        enabled ? 'border-base-700 bg-base-900' : 'border-base-750 bg-base-850/40',
       )}
     >
       <div className="flex items-center gap-2">

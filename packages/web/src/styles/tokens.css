@@ -1,0 +1,179 @@
+/**
+ * AutoQuant 单层设计系统令牌与组件样式补充。
+ *
+ * 视觉体系：现代专业量化交易终端（极夜炭黑 + 科技蓝强调 + 涨绿跌红语义色），
+ * 同步支持高对比清爽浅色模式（`html[data-skin='light']`）。
+ *
+ * 约束清单：
+ * - 每个颜色同时声明 `--aq-<name>` 与 `--aq-<name>-rgb`，供 Tailwind `rgb(var(...) / <alpha-value>)` 消费；
+ * - `--aq-ink-soft` 仅在此文件 `:root` 中定义为 `var(--aq-ink-mid)` 别名，light 块绝不写字面值；
+ * - 全部文字辅助层级满足 WCAG AA（>= 4.5:1）且保持四级严格递减（差值 >= 0.4）；
+ * - 严禁使用 `:has(> svg)` 推断纯图标按钮，统一使用显式 `.btn-icon` 类名；
+ * - 常驻外壳与静态面板禁用 `backdrop-filter`，避免远程桌面或 GPU 合成下页面发虚。
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* 层级表面（极夜炭黑） */
+  --aq-base-950: #0b0e11;
+  --aq-base-950-rgb: 11 14 17;
+  --aq-base-900: #131720;
+  --aq-base-900-rgb: 19 23 32;
+  --aq-base-850: #1a202c;
+  --aq-base-850-rgb: 26 32 44;
+  --aq-base-800: #222938;
+  --aq-base-800-rgb: 34 41 56;
+  --aq-base-750: #1e2533;
+  --aq-base-750-rgb: 30 37 51;
+  --aq-base-700: #2a3242;
+  --aq-base-700-rgb: 42 50 66;
+  --aq-base-600: #3b465b;
+  --aq-base-600-rgb: 59 70 91;
+
+  /* 文字五级（Dark：在 base-900 #131720 下对比度 17.93 / 15.82 / 10.07 / 6.85 / 5.20，全部 >= 4.5） */
+  --aq-ink-strong: #ffffff;
+  --aq-ink-strong-rgb: 255 255 255;
+  --aq-ink: #edf1f7;
+  --aq-ink-rgb: 237 241 247;
+  --aq-ink-mid: #b8c3d4;
+  --aq-ink-mid-rgb: 184 195 212;
+  --aq-ink-lo: #94a1b5;
+  --aq-ink-lo-rgb: 148 161 181;
+  --aq-ink-faint: #7e8ba0;
+  --aq-ink-faint-rgb: 126 139 160;
+
+  /* 迁移期兼容别名：仅在此处指向 ink-mid */
+  --aq-ink-soft: var(--aq-ink-mid);
+  --aq-ink-soft-rgb: var(--aq-ink-mid-rgb);
+
+  /* 交易语义色与科技蓝强调 */
+  --aq-up: #0ecb81;
+  --aq-up-rgb: 14 203 129;
+  --aq-down: #f6465d;
+  --aq-down-rgb: 246 70 93;
+  --aq-warn: #f59e0b;
+  --aq-warn-rgb: 245 158 11;
+  --aq-accent: #3b82f6;
+  --aq-accent-rgb: 59 130 246;
+  --aq-accent-hi: #60a5fa;
+  --aq-accent-hi-rgb: 96 165 250;
+
+  /* 柔底与浮层令牌 */
+  --aq-up-soft: rgba(14, 203, 129, 0.14);
+  --aq-down-soft: rgba(246, 70, 93, 0.14);
+  --aq-warn-soft: rgba(245, 158, 11, 0.14);
+  --aq-accent-soft: rgba(59, 130, 246, 0.16);
+  --aq-overlay: 4 6 10;
+  --aq-overlay-alpha: 0.76;
+  --aq-pop-bg: rgba(22, 27, 38, 0.96);
+  --aq-shadow-pop: 0 16px 40px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --aq-row-h: 32px;
+  --aq-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+html[data-skin='light'] {
+  color-scheme: light;
+
+  /* 浅色表面（冷灰白，避免纯白刺眼） */
+  --aq-base-950: #f3f5f8;
+  --aq-base-950-rgb: 243 245 248;
+  --aq-base-900: #ffffff;
+  --aq-base-900-rgb: 255 255 255;
+  --aq-base-850: #eef1f6;
+  --aq-base-850-rgb: 238 241 246;
+  --aq-base-800: #e4e8f0;
+  --aq-base-800-rgb: 228 232 240;
+  --aq-base-750: #e6eaf0;
+  --aq-base-750-rgb: 230 234 240;
+  --aq-base-700: #d4dbe6;
+  --aq-base-700-rgb: 212 219 230;
+  --aq-base-600: #bcc6d6;
+  --aq-base-600-rgb: 188 198 214;
+
+  /* 文字五级（Light：在最暗底 base-950 #f3f5f8 下对比度 17.82 / 16.24 / 9.44 / 6.92 / 5.40，全部 >= 4.5） */
+  --aq-ink-strong: #090d14;
+  --aq-ink-strong-rgb: 9 13 20;
+  --aq-ink: #111827;
+  --aq-ink-rgb: 17 24 39;
+  --aq-ink-mid: #374151;
+  --aq-ink-mid-rgb: 55 65 81;
+  --aq-ink-lo: #4b5563;
+  --aq-ink-lo-rgb: 75 85 99;
+  --aq-ink-faint: #5b6575;
+  --aq-ink-faint-rgb: 91 101 117;
+
+  /* 浅色下保持高对比交易语义 */
+  --aq-up: #059669;
+  --aq-up-rgb: 5 150 105;
+  --aq-down: #dc2626;
+  --aq-down-rgb: 220 38 38;
+  --aq-warn: #d97706;
+  --aq-warn-rgb: 217 119 6;
+  --aq-accent: #2563eb;
+  --aq-accent-rgb: 37 99 235;
+  --aq-accent-hi: #1d4ed8;
+  --aq-accent-hi-rgb: 29 78 216;
+
+  --aq-up-soft: rgba(5, 150, 105, 0.12);
+  --aq-down-soft: rgba(220, 38, 38, 0.12);
+  --aq-warn-soft: rgba(217, 119, 6, 0.12);
+  --aq-accent-soft: rgba(37, 99, 235, 0.12);
+  --aq-overlay: 15 23 42;
+  --aq-overlay-alpha: 0.45;
+  --aq-pop-bg: rgba(255, 255, 255, 0.98);
+  --aq-shadow-pop: 0 14px 36px -10px rgba(15, 23, 42, 0.18), 0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+html[data-density='compact'] {
+  --aq-row-h: 26px;
+}
+
+html[data-density='cozy'] {
+  --aq-row-h: 36px;
+}
+
+html[data-density='compact'] .td {
+  padding-top: 0.3rem;
+  padding-bottom: 0.3rem;
+}
+
+html[data-density='cozy'] .td {
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+
+.btn.btn-icon {
+  padding-left: 0;
+  padding-right: 0;
+  justify-content: center;
+  min-width: 32px;
+}
+
+.btn.btn-icon > svg {
+  flex-shrink: 0;
+}
+
+.btn.btn-xs.btn-icon {
+  min-width: 28px;
+}
+
+.btn.btn-danger.btn-icon {
+  background-color: transparent;
+  color: var(--aq-down);
+  border-color: var(--aq-base-700);
+  box-shadow: none;
+}
+
+.btn.btn-danger.btn-icon:hover {
+  background-color: var(--aq-down-soft);
+  border-color: color-mix(in srgb, var(--aq-down) 45%, transparent);
+  color: var(--aq-down);
+  filter: none;
+}
+
+.aq-popover {
+  background: var(--aq-pop-bg);
+  border: 1px solid var(--aq-base-600);
+  box-shadow: var(--aq-shadow-pop);
+}

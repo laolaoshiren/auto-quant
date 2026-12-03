@@ -33,7 +33,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import { CHART_INK, readChartInk } from './equityCurve';
-import { APPEARANCE_EVENT } from '../templates/lib/appearance';
+import { APPEARANCE_EVENT } from '../lib/appearance';
 
 let cached: typeof CHART_INK | null = null;
 

@@ -1,8 +1,9 @@
+import { useMemo } from 'react';
 import type { PositionView } from '@aq/shared';
-import { api } from '../../lib/api';
+import { api, type ManagedThesisView } from '../../lib/api';
 import { useEvents } from '../../lib/store';
 import { usePolled, type QueryState } from '../../lib/hooks';
-import { Badge, Button, ErrorNote, Spinner3 } from '../ui';
+import { Badge, Button, ErrorNote, Spinner3, cn, type Tone } from '../ui';
 import { SideBadge } from '../Badges';
 import {
   fmtDuration,
@@ -25,10 +26,82 @@ import {
   useSymbolTones,
 } from './shared';
 
-function distancePercent(entry: number, level: number | null): string | null {
-  if (level === null || entry === 0) return null;
-  const percent = ((level - entry) / entry) * 100;
+function distancePercent(basePrice: number, level: number | null): string | null {
+  if (level === null || !Number.isFinite(basePrice) || basePrice <= 0) return null;
+  const percent = ((level - basePrice) / basePrice) * 100;
   return `${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`;
+}
+
+function fmtRMultiple(value: number): string {
+  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
+  return `${sign}${Math.abs(value).toFixed(1)}R`;
+}
+
+function computeRMultiple(
+  pos: PositionView,
+  thesis: ManagedThesisView | undefined,
+): number | null {
+  if (!thesis || !(thesis.initialStopLoss > 0)) return null;
+  const baseEntry = thesis.entryPrice > 0 ? thesis.entryPrice : pos.entryPrice;
+  const risk = Math.abs(baseEntry - thesis.initialStopLoss);
+  const move = pos.side === 'long' ? pos.markPrice - baseEntry : baseEntry - pos.markPrice;
+  return risk > 0 && pos.markPrice > 0 ? move / risk : null;
+}
+
+function resolveProtectionState(
+  pos: PositionView,
+  rMultiple: number | null,
+): { label: string; tone: Tone; title: string; missingStop: boolean } {
+  if (pos.protectionPending === true) {
+    return {
+      label: '挂单中',
+      tone: 'muted',
+      title: '刚开仓，止损/止盈单正在发往交易所（实测约 2 秒）。这不是「没有保护」，而是还没挂完。',
+      missingStop: false,
+    };
+  }
+  const stopLoss = pos.stopLoss;
+  if (stopLoss === null || stopLoss === undefined || !(stopLoss > 0)) {
+    return {
+      label: '无保护',
+      tone: 'down',
+      title: '该持仓当前在交易所侧没有有效止损单。',
+      missingStop: true,
+    };
+  }
+
+  const isLong = pos.side === 'long';
+  const entry = pos.entryPrice;
+  if (entry > 0 && (isLong ? stopLoss > entry * 1.0015 : stopLoss < entry * 0.9985)) {
+    if (rMultiple !== null && rMultiple >= 2.5) {
+      return {
+        label: '宽追踪 ≥2.5R',
+        tone: 'up',
+        title: '浮盈已达 ≥2.5R 且止损上移至盈利区，当前处于宽追踪保护阶段。',
+        missingStop: false,
+      };
+    }
+    return {
+      label: '盈利锁损',
+      tone: 'up',
+      title: '止损已推进至开仓价盈利侧，已锁定部分利润。',
+      missingStop: false,
+    };
+  }
+  if (entry > 0 && (isLong ? stopLoss >= entry * 0.999 : stopLoss <= entry * 1.001)) {
+    return {
+      label: '已保本',
+      tone: 'accent',
+      title: '止损已上移至开仓成本线附近（保本护盾）。',
+      missingStop: false,
+    };
+  }
+  return {
+    label: '硬止损',
+    tone: 'neutral',
+    title: '交易所侧已挂载硬止损保护单。',
+    missingStop: false,
+  };
 }
 
 export function PositionsTable({
@@ -41,6 +114,7 @@ export function PositionsTable({
   fillHeight = false,
   openOrderCount = 0,
   onOpenOrdersTab,
+  theses,
 }: {
   traderId: number;
   /** 手工平仓等写操作后递增，触发持仓表立即重拉，不等待轮询。 */
@@ -56,6 +130,8 @@ export function PositionsTable({
   /** 当前待成交委托数量：空仓但有挂单时提供直达入口。 */
   openOrderCount?: number;
   onOpenOrdersTab?: () => void;
+  /** 智能托管 2.0 活跃持仓论点：用于计算 R 倍数、峰值 R 与追踪保护状态。 */
+  theses?: ManagedThesisView[];
 }) {
   const live = useEvents((s) => s.byTrader[traderId]?.positions);
   const internalQuery = usePolled((signal) => api.traderPositions(traderId, signal), {
@@ -64,6 +140,14 @@ export function PositionsTable({
     deps: [traderId, refreshToken],
   });
   const query = externalQuery ?? internalQuery;
+
+  const thesisMap = useMemo(() => {
+    const map = new Map<string, ManagedThesisView>();
+    for (const t of theses ?? []) {
+      map.set(`${t.symbol}:${t.side}`, t);
+    }
+    return map;
+  }, [theses]);
 
   // 实时查询优先，WebSocket 镜像只作兜底（与容器角标同源同序）。
   const positions: PositionView[] = pickPositions(query.data, live);
@@ -108,6 +192,11 @@ export function PositionsTable({
   const shown = positions.slice(0, MAX_ROWS);
   const ageSeconds =
     query.updatedAt === null ? null : Math.max(0, Math.round((Date.now() - query.updatedAt) / 1000));
+  const scrollHeightClass = fillHeight
+    ? 'min-h-0 flex-1'
+    : collapsed
+      ? COLLAPSED_MAX_H
+      : EXPANDED_MAX_H;
 
   return (
     <div className={fillHeight ? 'flex min-h-0 flex-1 flex-col' : undefined}>
@@ -116,59 +205,66 @@ export function PositionsTable({
           持仓暂时读不到{ageSeconds === null ? '' : `，下面是 ${ageSeconds} 秒前的读数`}：{query.error}
         </ErrorNote>
       )}
-      <div
-        className={`scroll-x ${fillHeight ? 'min-h-0 flex-1' : collapsed ? COLLAPSED_MAX_H : EXPANDED_MAX_H} overflow-y-auto`}
-      >
+
+      {/* 桌面端紧凑数据表 */}
+      <div className={cn('hidden md:block scroll-x overflow-y-auto', scrollHeightClass)}>
         <table className="w-full border-collapse">
-          <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-900">
+          <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
             <tr>
-              <th className="th">合约 / 方向</th>
+              <th className="th">合约 / 保护</th>
               <th className="th">模式</th>
               <th className="th text-right">数量</th>
-              <th className="th text-right">名义</th>
-              <th className="th text-right">保证金</th>
+              <th className="th text-right">名义 / 保证金</th>
               <th className="th text-right">开仓价</th>
               <th className="th text-right">标记价</th>
-              <th className="th text-right">止盈</th>
-              <th className="th text-right">止损</th>
+              <th className="th text-right" title="止盈价及相对当前标记价的幅度">
+                止盈
+              </th>
+              <th className="th text-right" title="止损价及相对当前标记价的幅度">
+                止损
+              </th>
               <th className="th text-right">强平价</th>
-              <th className="th text-right">浮盈</th>
+              <th className="th text-right">浮盈 / R倍数</th>
               <th className="th col-action-sticky">操作</th>
             </tr>
           </thead>
           <tbody>
             {shown.map((position) => {
+              const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
+              const rMultiple = computeRMultiple(position, thesis);
+              const protection = resolveProtectionState(position, rMultiple);
               const protectionPending = position.protectionPending === true;
-              const missingStop =
-                !protectionPending && (position.stopLoss === null || position.stopLoss === undefined);
-              const stopDistance = position.stopLoss ? distancePercent(position.entryPrice, position.stopLoss) : null;
-              const targetDistance = position.takeProfit ? distancePercent(position.entryPrice, position.takeProfit) : null;
+              const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
+              const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
+              const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
+              const heldText = fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
+              const stopTextColor = protection.missingStop
+                ? 'font-semibold text-down'
+                : protection.tone === 'up'
+                  ? 'text-up'
+                  : protection.tone === 'accent'
+                    ? 'text-accent'
+                    : 'text-down';
 
               return (
                 <tr key={position.id} className="row-hover">
                   <td className="td">
-                    <div className="flex items-center gap-1.5">
-                      <SymbolCell symbol={position.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(position.symbol)} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <SymbolCell
+                        symbol={position.symbol}
+                        onSelect={onSelectSymbol}
+                        tone={symbolTones.get(position.symbol)}
+                      />
                       <SideBadge side={position.side} />
                       <Badge tone="muted" title="该持仓在交易所使用的杠杆倍数。">
                         {position.leverage}x
                       </Badge>
-                      {protectionPending && (
-                        <Badge
-                          tone="muted"
-                          title="刚开仓，止损/止盈单正在发往交易所（实测约 2 秒）。这不是「没有保护」，而是还没挂完。"
-                        >
-                          挂单中
-                        </Badge>
-                      )}
-                      {missingStop && (
-                        <Badge tone="down" title="该持仓已开仓超过 1 分钟，交易所侧仍没有止损单。">
-                          无止损
-                        </Badge>
-                      )}
+                      <Badge tone={protection.tone} title={protection.title}>
+                        {protection.label}
+                      </Badge>
                     </div>
                     <div className="num mt-0.5 text-xs text-ink-faint">
-                      持仓 {fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000)}
+                      持仓 {heldText}
                     </div>
                   </td>
 
@@ -185,20 +281,19 @@ export function PositionsTable({
                     </Badge>
                   </td>
 
-                  <td className="td num text-right">{fmtQty(position.quantity)}</td>
-
-                  <td className="td num text-right">{fmtUsd(position.notional, 2)}</td>
+                  <td className="td num text-right text-ink-hi">{fmtQty(position.quantity)}</td>
 
                   <td
                     className="td num text-right"
-                    title="该仓位占用的保证金（本金）= 名义价值 ÷ 杠杆。"
+                    title="上行为持仓名义价值，下行为占用保证金（名义价值 ÷ 杠杆）。"
                   >
-                    {fmtUsd(position.marginUsed, 2)}
+                    <div className="text-ink-hi">{fmtUsd(position.notional, 2)}</div>
+                    <div className="text-xs text-ink-faint">保 {fmtUsd(position.marginUsed, 2)}</div>
                   </td>
 
-                  <td className="td num text-right">{fmtPrice(position.entryPrice)}</td>
+                  <td className="td num text-right text-ink-mid">{fmtPrice(position.entryPrice)}</td>
 
-                  <td className="td num text-right">{fmtPrice(position.markPrice)}</td>
+                  <td className="td num text-right text-ink-hi">{fmtPrice(position.markPrice)}</td>
 
                   <td className="td num text-right">
                     <div className="text-base text-up">
@@ -209,28 +304,53 @@ export function PositionsTable({
                           : '无'}
                     </div>
                     {targetDistance && (
-                      <div className="text-xs text-ink-faint">{targetDistance}</div>
+                      <div className="text-xs text-ink-faint" title="止盈距当前标记价幅度">
+                        {targetDistance}
+                      </div>
                     )}
                   </td>
 
                   <td className="td num text-right">
-                    <div className={`text-base ${missingStop ? 'font-semibold' : ''} text-down`}>
+                    <div className={cn('text-base', stopTextColor)}>
                       {position.stopLoss
                         ? fmtPrice(position.stopLoss)
                         : protectionPending
                           ? '挂单中'
                           : '无'}
                     </div>
-                    {stopDistance && <div className="text-xs text-ink-faint">{stopDistance}</div>}
+                    {stopDistance && (
+                      <div className="text-xs text-ink-faint" title="止损距当前标记价幅度">
+                        {stopDistance}
+                      </div>
+                    )}
                   </td>
 
-                  <td className={`td num text-right ${position.liquidationPrice ? 'text-warn' : 'text-ink-faint'}`}>
+                  <td className={cn('td num text-right', position.liquidationPrice ? 'text-warn' : 'text-ink-faint')}>
                     {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
                   </td>
 
-                  <td className={`td num text-right ${pnlColor(position.unrealizedPnl)}`}>
-                    {fmtUsdSigned(position.unrealizedPnl, 2)}
-                    <div className="text-xs">{fmtPercent(position.unrealizedPnlPercent)}</div>
+                  <td className="td num text-right">
+                    <div className={cn('font-semibold', pnlColor(position.unrealizedPnl))}>
+                      {fmtUsdSigned(position.unrealizedPnl, 2)}
+                    </div>
+                    <div className="flex items-center justify-end gap-1.5 text-xs">
+                      <span className={pnlColor(position.unrealizedPnl)}>
+                        {fmtPercent(position.unrealizedPnlPercent)}
+                      </span>
+                      {rMultiple !== null && (
+                        <span
+                          className={cn('font-semibold', pnlColor(rMultiple))}
+                          title={`当前风险回报倍数${thesis ? ` · 持仓期间峰值 ${fmtRMultiple(thesis.peakR)}` : ''}`}
+                        >
+                          {fmtRMultiple(rMultiple)}
+                        </span>
+                      )}
+                      {thesis && Number.isFinite(thesis.peakR) && (
+                        <span className="text-ink-faint" title="该持仓论点存续期间达到的峰值 R 倍数">
+                          峰{fmtRMultiple(thesis.peakR)}
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   <td className="td col-action-sticky">
@@ -252,6 +372,118 @@ export function PositionsTable({
           </tbody>
         </table>
       </div>
+
+      {/* 移动端响应式卡片视图 */}
+      <div className={cn('space-y-2 p-2.5 md:hidden overflow-y-auto', scrollHeightClass)}>
+        {shown.map((position) => {
+          const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
+          const rMultiple = computeRMultiple(position, thesis);
+          const protection = resolveProtectionState(position, rMultiple);
+          const protectionPending = position.protectionPending === true;
+          const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
+          const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
+          const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
+          const heldText = fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
+          const stopTextColor = protection.missingStop
+            ? 'font-semibold text-down'
+            : protection.tone === 'up'
+              ? 'text-up'
+              : protection.tone === 'accent'
+                ? 'text-accent'
+                : 'text-down';
+
+          return (
+            <div
+              key={position.id}
+              className="rounded-lg border border-base-700 bg-base-850/75 p-3"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <SymbolCell
+                  symbol={position.symbol}
+                  onSelect={onSelectSymbol}
+                  tone={symbolTones.get(position.symbol)}
+                />
+                <SideBadge side={position.side} />
+                <Badge tone="muted">{position.leverage}x</Badge>
+                <Badge tone={protection.tone} title={protection.title}>
+                  {protection.label}
+                </Badge>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  className="btn-row-danger ml-auto"
+                  onClick={() => onCloseRequest(position.symbol)}
+                >
+                  平仓
+                </Button>
+              </div>
+
+              <div className="num mt-2 flex flex-wrap items-baseline justify-between gap-2 border-b border-base-750 pb-2 text-xs">
+                <div className="flex items-baseline gap-2">
+                  <span className={cn('text-base font-bold', pnlColor(position.unrealizedPnl))}>
+                    {fmtUsdSigned(position.unrealizedPnl, 2)}
+                  </span>
+                  <span className={pnlColor(position.unrealizedPnl)}>
+                    {fmtPercent(position.unrealizedPnlPercent)}
+                  </span>
+                  {rMultiple !== null && (
+                    <span className={cn('font-semibold', pnlColor(rMultiple))}>
+                      {fmtRMultiple(rMultiple)}
+                    </span>
+                  )}
+                  {thesis && Number.isFinite(thesis.peakR) && (
+                    <span className="text-ink-faint">峰{fmtRMultiple(thesis.peakR)}</span>
+                  )}
+                </div>
+                <span className="text-ink-faint">
+                  {position.marginType ? marginModeLabel(position.marginType) : '—'} · 持仓 {heldText}
+                </span>
+              </div>
+
+              <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">开仓</span>
+                  <span className="text-ink-mid">{fmtPrice(position.entryPrice)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">标记</span>
+                  <span className="text-ink-hi">{fmtPrice(position.markPrice)}</span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">止盈</span>
+                  <span className="text-up">
+                    {position.takeProfit ? fmtPrice(position.takeProfit) : protectionPending ? '挂单中' : '无'}
+                    {targetDistance ? <span className="ml-1 text-ink-faint">{targetDistance}</span> : null}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">止损</span>
+                  <span className={stopTextColor}>
+                    {position.stopLoss ? fmtPrice(position.stopLoss) : protectionPending ? '挂单中' : '无'}
+                    {stopDistance ? <span className="ml-1 text-ink-faint">{stopDistance}</span> : null}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">数量 / 名义</span>
+                  <span className="text-ink-mid">
+                    {fmtQty(position.quantity)} · {fmtUsd(position.notional, 2)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-ink-faint">保证金 / 强平</span>
+                  <span className="text-ink-mid">
+                    {fmtUsd(position.marginUsed, 2)} /{' '}
+                    <span className={position.liquidationPrice ? 'text-warn' : 'text-ink-faint'}>
+                      {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
+                    </span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
       <CapNote shown={shown.length} total={positions.length} />
     </div>
   );

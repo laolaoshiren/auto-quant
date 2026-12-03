@@ -1,6 +1,4 @@
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import { ModeBadge } from '../components/TeamRoster';
-import { ManagedRiskBadge } from '../components/ManagedRiskProfileControl';
 import { Link, useNavigate } from 'react-router-dom';
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import {
@@ -8,16 +6,16 @@ import {
   ArrowUpRight,
   CircleStop,
   Layers,
-  LayoutGrid,
-  List,
   Loader2,
   MoreHorizontal,
   Pencil,
   Play,
   Plus,
+  Search,
   Trash2,
   TrendingUp,
   Wallet,
+  X,
 } from 'lucide-react';
 import type { EquitySnapshot, TraderStatus } from '@aq/shared';
 import { api, type TraderRow } from '../lib/api';
@@ -27,9 +25,21 @@ import { useSummaries, type TraderSummary } from '../lib/summaries';
 import { attributedEquityOf, fleetTotals, isLedgerSuspect, realizedPnlOf } from '../lib/fleetTotals';
 import { pairEquityByTrader } from '../lib/equityPairing';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
-import { Button, ErrorNote, Modal, Spinner3, cn } from '../components/ui';
+import {
+  Badge,
+  Button,
+  Empty,
+  ErrorNote,
+  Modal,
+  SegmentedControl,
+  Spinner3,
+  TextInput,
+  cn,
+} from '../components/ui';
 import { SectionHeading, TraderStatusBadge } from '../components/Badges';
-import { MoneyBadge } from './overviewParts';
+import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
+import { ModeBadge } from '../components/TeamRoster';
+import { ManagedRiskBadge } from '../components/ManagedRiskProfileControl';
 import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
 import { NewTraderModal } from '../components/TraderModals';
@@ -46,38 +56,24 @@ import {
   pnlColor,
   timeAgo,
 } from '../lib/format';
+import { MoneyBadge } from './overviewParts';
 
-/**
- * Rows rendered in the fleet console.
- */
+/** 控制台单页最大渲染行数，避免超多机器人拖慢首屏。 */
 const MAX_ROWS = 100;
 
 /** 乐观「启动中」状态的最长兜底时长（30 秒），防止后端静默回落时按钮永久卡死。 */
 const OPTIMISTIC_START_TIMEOUT_MS = 30_000;
 
-type TradersViewMode = 'cards' | 'list';
-type TradersStatusFilter = 'all' | 'running' | 'stopped';
-const VIEW_STORAGE_KEY = 'aq.traders.view';
-
-function loadSavedViewMode(): TradersViewMode {
-  try {
-    const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
-    if (raw === 'list' || raw === 'cards') return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return 'cards';
-}
-
-/** Which destructive action a confirmation dialog is currently guarding. */
+type TradersFilter = 'all' | 'running' | 'stopped' | 'live' | 'paper';
 type PendingAction = { kind: 'stop' | 'delete'; trader: TraderRow } | null;
 
 /**
- * 机器人舰队控制台。
+ * 机器人舰队控制台（Fleet Command Console）。
  *
- * 自然文档流布局（不再套 `page-fill` 空撑整屏导致下半屏出现大块空洞）；
- * 默认采用高信息密度的「舰队指挥卡」视图（含实时权益迷你曲线、核心财务指标、
- * 5 格运行遥测与一键进入面板/启停操作），同时提供「精简列表」切换满足多机对比需求。
+ * - 顶部 4 栏 KPI：账户总权益 / 舰队浮盈 / 已实现净盈亏 / 运行中机器人；
+ * - 快捷筛选胶囊：全部 / 运行中 / 已停止 / 实盘 / 模拟盘 + 名称检索；
+ * - 桌面端（md+）：高密度可扫描数据表（点击行直达详情）；移动端（< md）：触控友好卡片列表；
+ * - 「启动」点击立即发起预检并乐观切「启动中」；「停止」复用共享 `ConfirmStopTrader`。
  */
 export function TradersPage() {
   useDocumentTitle('机器人');
@@ -93,45 +89,13 @@ export function TradersPage() {
   });
   const traders = useMemo(() => tradersQuery.data ?? [], [tradersQuery.data]);
   const reloadTraders = tradersQuery.reload;
-  /*
-   * 用户 2026-11-11：「列表页要能清楚看到机器人使用的是什么交易所什么钱包
-   * （有测试网的也要清楚看到）」。账户信息单独拉一份（慢轮询：它几乎不变）。
-   */
+
   const exchangeAccountsQuery = usePolled((signal) => api.exchangeAccounts(signal), { intervalMs: 20_000 });
 
   const statsMap = useSummaries((s) => s.stats);
-  /*
-   * ⚠️ **`errors` 必须有人消费**（2026-10-17 · 台账 FRD-01 验收 ③）。
-   *
-   * `useSummaries.fetchOne` 失败时一直只写 `errors[id]`，而**全仓没有一处读它** ——
-   * 那意味着"这台机器人的统计读不到"这件事在界面上完全不存在：列表里那一行的
-   * 权益/收益率停在最后一次成功的值上，看起来和"刚更新过"一模一样。
-   *
-   * 现在它在这里消费（列表是"一眼看全舰队"的地方，陈旧读数必须能一眼看出）。
-   */
   const summaryErrors = useSummaries((s) => s.errors);
   const refreshMany = useSummaries((s) => s.refreshMany);
 
-  /*
-   * ══════════════════════════════════════════════════════════════════════════
-   *  ⚠️ **必须把快照喂给 `fleetTotals`，否则它只能"取最大值"兜底**
-   *      （2026-10-14 自查发现我上一轮修得不完整）
-   * ══════════════════════════════════════════════════════════════════════════
-   *
-   * 上一轮我把手算的 `.find()` 换成 `fleetTotals({ traders, stats })` ——
-   * **但没传 `snapshots`**。而 `fleetTotals` 拿不到快照时会走这条兜底：
-   * ```
-   *   const fromStats = group.reduce((max, t) => Math.max(max, stats[t.id]?.accountEquity ?? 0), 0);
-   * ```
-   * 「取组内最大值」在**账户亏损时会把旧的高点当成当前的钱** ——
-   * 正是 `latestAccountReading()` 的注释里点明要避免的那种错。
-   *
-   * 所以这里照搬 `OverviewPage` 的成熟做法（它一直是传快照的）：
-   * 两个来源合并 —— REST 的 `traderEquity` + socket 推来的新点。
-   *
-   * ⚠️ 间隔用 60 秒（不是 `traders` 的 4–8 秒）：快照只在**决策周期结束时**
-   * 写一次（分钟级），按列表的节奏轮询等于每个机器人都多花几倍请求去重画同一条线。
-   */
   const equityQuery = usePolled<Record<number, EquitySnapshot[]>>(
     async (signal) => {
       const ids = traders.map((t) => t.id);
@@ -154,32 +118,12 @@ export function TradersPage() {
   const [editTarget, setEditTarget] = useState<TraderRow | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
-  /**
-   * **点了"启动"之后、服务端确认 running 之前的本地乐观状态**。
-   *
-   * 用户 2026-11-10：「点机器以后，按钮应该马上实时反馈状态（让用户知道是什么状态、
-   * 是否在启动中），防误触、防歧义得做好」。
-   *
-   * 启动是异步的（`POST /start` 返回 200 后服务端才 stopped → starting → running，
-   * 预检/建连接/对账常要 2–10 秒）。这期间按钮若还显示可点的「启动」，操作员会
-   * 以为没点上、再点一次（服务端会拒，但界面看起来像没反应）。
-   * 所以点击的一瞬间就把这一行标记为"启动中"，并轮询到服务端给出结论。
-   */
   const [optimisticStarting, setOptimisticStarting] = useState<
     ReadonlyMap<number, { startedAt: number; sawStarting: boolean }>
   >(() => new Map());
   const [actionError, setActionError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<TradersViewMode>(() => loadSavedViewMode());
-  const [statusFilter, setStatusFilter] = useState<TradersStatusFilter>('all');
-
-  const updateViewMode = (mode: TradersViewMode) => {
-    setViewMode(mode);
-    try {
-      window.localStorage.setItem(VIEW_STORAGE_KEY, mode);
-    } catch {
-      // ignore storage errors
-    }
-  };
+  const [filter, setFilter] = useState<TradersFilter>('all');
+  const [search, setSearch] = useState('');
 
   useEffect(() => {
     if (tradersQuery.data) setTraders(tradersQuery.data);
@@ -195,13 +139,6 @@ export function TradersPage() {
     return () => window.clearInterval(timer);
   }, [traderIds, refreshMany, socketOpen]);
 
-  /**
-   * Run whichever confirmed action the dialog was opened for.
-   *
-   * The dialog stays open while the request is in flight: closing it first would
-   * leave the operator with no feedback on an action that stops a loop trading
-   * real money, and a failure would then have nowhere to report itself.
-   */
   const runPending = async () => {
     if (!pending) return;
     const { kind, trader } = pending;
@@ -221,18 +158,9 @@ export function TradersPage() {
     }
   };
 
-  /**
-   * **启动 = 点击即启动 + 立刻反馈"启动中"**（用户 2026-11-10）。
-   *
-   * 两件事必须同时做到：
-   *  ① 点击后**立刻**把这一行切成"启动中"（不可再点）—— 防误触、防歧义；
-   *  ② 轮询到服务端给出结论（running / error / safe_mode）才交回真实状态。
-   *
-   * 启动是异步的（`stopped → starting → running`），预检/建连接/对账常要 2–10 秒；
-   * 只靠一次 reload 会在中间显示回「启动」，操作员会以为没点上、再点一次。
-   */
+  /** 点击「启动」立即启动（无确认弹窗），同步激活乐观「启动中」防误触状态。 */
   const startNow = async (trader: TraderRow) => {
-    if (optimisticStarting.has(trader.id)) return; /* 防重复点击 */
+    if (optimisticStarting.has(trader.id)) return;
     setOptimisticStarting((prev) => {
       const next = new Map(prev);
       next.set(trader.id, { startedAt: Date.now(), sawStarting: false });
@@ -267,10 +195,6 @@ export function TradersPage() {
     }
   };
 
-  /*
-   * 启动中的行：每 2 秒刷一次列表，直到服务端给出明确结论。
-   * 仅依赖布尔值与稳定的 `reloadTraders` 引用，避免每次重渲染重置 2 秒定时器。
-   */
   const hasOptimisticStarting = optimisticStarting.size > 0;
   useEffect(() => {
     if (!hasOptimisticStarting) return;
@@ -278,10 +202,6 @@ export function TradersPage() {
     return () => window.clearInterval(timer);
   }, [hasOptimisticStarting, reloadTraders]);
 
-  /*
-   * 服务端状态已明确（running / error / safe_mode，或经历 starting 后回落到 stopped），
-   * 或超过 30 秒超时兜底时自动清理乐观标记，防止按钮永久卡死在「启动中」。
-   */
   useEffect(() => {
     if (optimisticStarting.size === 0) return;
     const now = Date.now();
@@ -345,15 +265,6 @@ export function TradersPage() {
     return () => window.clearTimeout(timer);
   }, [traders, liveByTrader, optimisticStarting]);
 
-  const runningCount = traders.filter((t) => {
-    const liveStatus = liveByTrader[t.id]?.status;
-    return liveStatus ? liveStatus === 'running' || liveStatus === 'safe_mode' : t.isRunning;
-  }).length;
-
-  /*
-   * 统一用 `isPaperView()` 三级回落判断模拟盘（运行时 → 持久化 `trader.dryRun` → 进程级 `system.dryRun`），
-   * 避免停机时 `stats.dryRun === null` 把模拟盘历史盈亏静默清零或混入实盘账户统计。
-   */
   const dryRunById: Record<number, boolean> = Object.fromEntries(
     traders.map((t) => [
       t.id,
@@ -369,15 +280,10 @@ export function TradersPage() {
     traders,
     stats: statsMap,
     snapshots: equitySnapshots,
-    /*
-     * ⚠️ `dryRun` 要传进来 —— 模拟盘上 exchangeNet 恒为 0，
-     * 拿它校准会把正确的账本替换成 0（见 `isLedgerSuspect`）。
-     */
     dryRun: dryRunById,
   });
   const totalEquity = fleetTotal.accountEquityFleet;
   const paperOnlyFleet = fleetTotal.accounts.length === 0 && fleetTotal.paper.traderCount > 0;
-  /** 读数已过期的账户（机器人全停了 → 没有新快照）。见上面那个 Metric 的说明。 */
   const staleAccounts = fleetTotal.accounts.filter((a) => a.accountEquityStale);
   const dryRunOf = (id: number): boolean | null | undefined => dryRunById[id];
 
@@ -394,30 +300,6 @@ export function TradersPage() {
     return { realizedPnl, returnPercent };
   };
 
-  /*
-   * ══════════════════════════════════════════════════════════════════════════
-   *  ⚠️⚠️ **顶部汇总也必须用同一套校准**（2026-10-14 用户报"只做一半"）
-   * ══════════════════════════════════════════════════════════════════════════
-   *
-   * ## 事实（线上）
-   *
-   * ```
-   *   顶部「已实现盈亏」显示  +5.91（账本合计）
-   *   交易所口径真实          -7.03
-   *   → 差 12.9 USDT（显示盈利，实际亏损）
-   * ```
-   *
-   * ## 为什么这里要用 `calibratedOf`
-   *
-   * 它是**逐机器人**的校准（与本页表格那一列、详情页「交易盈亏」同一个判据）——
-   * 然后**求和**。这样：
-   * ```
-   *   顶部合计 = 各行之和（用户能自己加出来）
-   *   与本页每一行、与详情页三处一致
-   * ```
-   * ⚠️ 直接对 `equityOf` 求和是**错的**（共享账户会把本金数多遍，见 `fleetTotals`）；
-   * 而净已实现盈亏是可加的 —— 所以这一项可以求和。
-   */
   const totalRealized = traders.reduce(
     (sum, trader) => {
       const s = statsMap[trader.id];
@@ -425,51 +307,9 @@ export function TradersPage() {
     },
     0,
   );
+  const totalUnrealized = traders.reduce((sum, trader) => sum + (statsMap[trader.id]?.unrealizedPnl ?? 0), 0);
   const openPositions = traders.reduce((sum, trader) => sum + (statsMap[trader.id]?.openPositions ?? 0), 0);
 
-  /*
-   * ══════════════════════════════════════════════════════════════════════════
-   *  ⚠️ **账本不可信时，归属权益改用交易所校准值**（2026-10-14）
-   * ══════════════════════════════════════════════════════════════════════════
-   *
-   * ## 用户的原话
-   *
-   * > 「和里面数据不一致为什么还没修复？……列表和详情要正确对齐数字，
-   * >   别整无意义的垃圾数据」
-   *
-   * ## 事实（线上 `#10`）
-   *
-   * ```
-   *   列表页「归属权益」  $104.89  ← 起始 100.05 + trades.net_pnl +4.84（账本推算）
-   *   详情页「账户余额」  $92.34   ← 交易所真实读数
-   *   差 12.56
-   * ```
-   * 差额的来源：`trades.net_pnl` **被对账重建写坏了** ——
-   * 39 笔 `source='reconciled'` 的记录里 16 笔 `pnl=0`（本该有盈亏），合计虚高 9.13。
-   *
-   * ## 为什么必须在这里修，而不是加说明
-   *
-   * 我上一轮只是在指标卡加了一行「账目与交易所差 +12.55」—— **那是错的**。
-   * 本项目反复记着同一条原则：
-   * > **「把数字改对，比在说明里解释它为什么错要好。」**
-   *
-   * ## 判据与详情页**完全一致**（`TraderPage` 的 `realized = ledger.exchangeNet`）
-   *
-   * ```
-   *   ledger.gap 超容差（≥ 0.01）→ 用交易所的成交流水（exchangeNet）为准
-   *   否则                        → 用账本（它与交易所一致，没必要绕）
-   * ```
-   * ⚠️ **同一个判据写在两个页面**是有意的（而不是各自发明一套）：
-   * 两个页面必须给出同一个数，而"同一个数"的唯一保证是**同一套判据**。
-   * 阈值 0.01 与详情页的 `ledgerSuspect` 一字不差 —— 改一处必须改两处。
-   */
-
-  /*
-   * Fleet-wide gross → net bridge.
-   *
-   * Only traders whose stats have actually loaded are counted — `known` keeps an
-   * empty table from claiming a confident `毛 0 · 手续费 0`.
-   */
   const fleet = traders.reduce<{ costs: PnlCosts; known: boolean }>(
     (acc, trader) => {
       const stats = statsMap[trader.id];
@@ -495,7 +335,11 @@ export function TradersPage() {
       : trader.isRunning;
   };
 
+  const runningCount = traders.filter(isTraderLiveRunning).length;
   const stoppedCount = Math.max(0, traders.length - runningCount);
+  const liveCount = traders.filter((t) => !dryRunById[t.id]).length;
+  const paperCount = traders.filter((t) => Boolean(dryRunById[t.id])).length;
+
   const filteredTraders = useMemo(() => {
     const checkRunning = (trader: TraderRow): boolean => {
       const live = liveByTrader[trader.id];
@@ -503,10 +347,21 @@ export function TradersPage() {
         ? live.status === 'running' || live.status === 'safe_mode'
         : trader.isRunning;
     };
-    if (statusFilter === 'running') return traders.filter(checkRunning);
-    if (statusFilter === 'stopped') return traders.filter((t) => !checkRunning(t));
-    return traders;
-  }, [traders, statusFilter, liveByTrader]);
+    const term = search.trim().toLowerCase();
+    return traders.filter((t) => {
+      if (filter === 'running' && !checkRunning(t)) return false;
+      if (filter === 'stopped' && checkRunning(t)) return false;
+      if (filter === 'live' && dryRunById[t.id]) return false;
+      if (filter === 'paper' && !dryRunById[t.id]) return false;
+      if (!term) return true;
+      const acc = accountOf(exchangeAccountsQuery.data, t.exchangeAccountId);
+      return (
+        t.name.toLowerCase().includes(term) ||
+        (acc?.label.toLowerCase().includes(term) ?? false) ||
+        (acc?.exchange.toLowerCase().includes(term) ?? false)
+      );
+    });
+  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data]);
 
   const shown = filteredTraders.slice(0, MAX_ROWS);
 
@@ -519,56 +374,63 @@ export function TradersPage() {
   return (
     <div className="page-pad flex w-full flex-col gap-4">
       <SectionHeading
-        title="机器人"
-        sub="管理所有模拟盘与实盘自动化交易实例，实时追踪归属权益、净盈亏与决策节拍。"
+        title="机器人舰队控制台"
+        sub="统一监控实盘与模拟盘自动化实例，实时校准账户权益、持仓浮盈与净已实现盈亏。"
         right={
-          <Button variant="primary" onClick={() => setNewOpen(true)}>
+          <Button variant="primary" size="sm" onClick={() => setNewOpen(true)}>
             <Plus aria-hidden className="h-3.5 w-3.5" />
             新建机器人
           </Button>
         }
       />
 
-      {/* 舰队汇总 KPI 卡片栏：4 张信息层级分明的概览卡片，窄屏 2 列、宽屏 4 列 */}
+      {/* 顶部 4 卡 KPI 栏 */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-base-750/90 bg-base-900/80 px-4 py-3">
-          <div className="flex items-center justify-between gap-2 text-xs text-ink-faint">
-            <span>运行状态</span>
-            <Activity aria-hidden className={cn('h-3.5 w-3.5', runningCount > 0 ? 'text-up' : 'text-ink-faint')} />
-          </div>
-          <div className="num mt-1.5 flex items-baseline gap-1.5">
-            <span className="text-2xl font-bold tracking-tight text-ink-strong">{runningCount}</span>
-            <span className="text-sm font-medium text-ink-faint">/ {traders.length}</span>
-          </div>
-          <div className="mt-1 flex items-center gap-2 text-xs text-ink-faint">
-            <span className={cn('inline-block h-1.5 w-1.5 rounded-full', runningCount > 0 ? 'bg-up' : 'bg-base-600')} />
-            <span className="num">
-              {runningCount} 运行中 · {stoppedCount} 已停止
-            </span>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-base-750/90 bg-base-900/80 px-4 py-3">
-          <div className="flex items-center justify-between gap-2 text-xs text-ink-faint">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span className="cursor-help" data-aq-tip={fleetEquityTooltip}>
-              {paperOnlyFleet ? '模拟权益合计' : '账户权益合计'}
+              账户总权益
             </span>
-            <Wallet aria-hidden className="h-3.5 w-3.5 text-ink-faint" />
+            <Wallet aria-hidden className="h-3.5 w-3.5 text-accent" />
           </div>
           <div className="num mt-1.5 text-2xl font-bold tracking-tight text-ink-strong">
             {fmtUsd(paperOnlyFleet ? fleetTotal.paper.equity : totalEquity, 2)}
           </div>
           <div className="num mt-1 truncate text-xs text-ink-faint">
             {paperOnlyFleet
-              ? `模拟盘 · ${fmtInt(fleetTotal.paper.traderCount)} 台`
+              ? `模拟口径 · ${fmtInt(fleetTotal.paper.traderCount)} 台`
               : staleAccounts.length > 0
-                ? `已停机 · 末次快照（${staleAccounts.length} 个账户）`
+                ? `已停机末次快照 · ${staleAccounts.length} 个账户`
                 : `按账户去重 · ${fmtInt(fleetTotal.accounts.length)} 个账户`}
           </div>
         </div>
 
-        <div className="rounded-xl border border-base-750/90 bg-base-900/80 px-4 py-3">
-          <div className="flex items-center justify-between gap-2 text-xs text-ink-faint">
+        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
+            <span>舰队浮盈</span>
+            <Layers
+              aria-hidden
+              className={cn(
+                'h-3.5 w-3.5',
+                totalUnrealized > 0 ? 'text-up' : totalUnrealized < 0 ? 'text-down' : 'text-ink-faint',
+              )}
+            />
+          </div>
+          <div
+            className={cn(
+              'num mt-1.5 text-2xl font-bold tracking-tight',
+              totalUnrealized > 0 ? 'text-up' : totalUnrealized < 0 ? 'text-down' : 'text-ink-strong',
+            )}
+          >
+            {fmtUsdSigned(totalUnrealized, 2)}
+          </div>
+          <div className="num mt-1 truncate text-xs text-ink-faint">
+            当前持仓 {fmtInt(openPositions)} 笔未平仓合约
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
             <span className="cursor-help" data-aq-tip={`${NET_PNL_FORMULA}。此处为所有机器人已平仓成交的净盈亏合计。`}>
               已实现净盈亏
             </span>
@@ -593,571 +455,521 @@ export function TradersPage() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-base-750/90 bg-base-900/80 px-4 py-3">
-          <div className="flex items-center justify-between gap-2 text-xs text-ink-faint">
-            <span>当前持仓</span>
-            <Layers aria-hidden className={cn('h-3.5 w-3.5', openPositions > 0 ? 'text-accent' : 'text-ink-faint')} />
+        <div className="rounded-lg border border-base-700 bg-base-900 px-4 py-3 shadow-panel">
+          <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
+            <span>运行中机器人</span>
+            <Activity aria-hidden className={cn('h-3.5 w-3.5', runningCount > 0 ? 'text-up' : 'text-ink-faint')} />
           </div>
-          <div
-            className={cn(
-              'num mt-1.5 text-2xl font-bold tracking-tight',
-              openPositions > 0 ? 'text-accent' : 'text-ink-strong',
-            )}
-          >
-            {fmtInt(openPositions)}
+          <div className="num mt-1.5 flex items-baseline gap-1.5">
+            <span className="text-2xl font-bold tracking-tight text-ink-strong">{runningCount}</span>
+            <span className="text-sm font-medium text-ink-lo">/ {traders.length}</span>
           </div>
-          <div className="mt-1 text-xs text-ink-faint">所有机器人的未平仓合约数</div>
+          <div className="mt-1 flex items-center gap-2 text-xs text-ink-faint">
+            <span className={cn('inline-block h-1.5 w-1.5 rounded-full', runningCount > 0 ? 'bg-up' : 'bg-base-600')} />
+            <span className="num">
+              {runningCount} 运行中 · {stoppedCount} 已停止
+            </span>
+          </div>
         </div>
       </div>
 
       {actionError && <ErrorNote>{actionError}</ErrorNote>}
 
-      {/* 工具条：状态筛选 + 卡片/列表视图切换 */}
+      {/* 筛选栏：5 档快捷胶囊 + 名称筛选 */}
       {traders.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div
-            role="tablist"
-            aria-label="机器人状态筛选"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-base-800 bg-base-900/70 p-0.5 text-xs"
-          >
-            {(
-              [
-                { id: 'all', label: '全部', count: traders.length },
-                { id: 'running', label: '运行中', count: runningCount },
-                { id: 'stopped', label: '已停止', count: stoppedCount },
-              ] as const
-            ).map((tab) => {
-              const active = statusFilter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setStatusFilter(tab.id)}
-                  className={cn(
-                    'num inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition',
-                    active
-                      ? 'bg-base-800 text-ink-hi shadow-sm'
-                      : 'text-ink-faint hover:text-ink-mid',
-                  )}
-                >
-                  <span>{tab.label}</span>
-                  <span className={cn('text-[11px]', active ? 'text-ink-mid' : 'text-ink-faint/80')}>
-                    {tab.count}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <SegmentedControl
+            value={filter}
+            onChange={setFilter}
+            className="max-w-full flex-wrap"
+            options={[
+              { value: 'all', label: '全部', badge: traders.length },
+              { value: 'running', label: '运行中', badge: runningCount },
+              { value: 'stopped', label: '已停止', badge: stoppedCount },
+              { value: 'live', label: '实盘', badge: liveCount },
+              { value: 'paper', label: '模拟盘', badge: paperCount },
+            ]}
+          />
 
-          <div
-            role="group"
-            aria-label="列表展示方式"
-            className="inline-flex items-center gap-0.5 rounded-lg border border-base-800 bg-base-900/70 p-0.5 text-xs"
-          >
-            <button
-              type="button"
-              aria-pressed={viewMode === 'cards'}
-              onClick={() => updateViewMode('cards')}
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition',
-                viewMode === 'cards'
-                  ? 'bg-base-800 text-ink-hi shadow-sm'
-                  : 'text-ink-faint hover:text-ink-mid',
-              )}
-            >
-              <LayoutGrid aria-hidden className="h-3.5 w-3.5" />
-              卡片
-            </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === 'list'}
-              onClick={() => updateViewMode('list')}
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition',
-                viewMode === 'list'
-                  ? 'bg-base-800 text-ink-hi shadow-sm'
-                  : 'text-ink-faint hover:text-ink-mid',
-              )}
-            >
-              <List aria-hidden className="h-3.5 w-3.5" />
-              列表
-            </button>
+          <div className="relative w-full sm:w-56">
+            <Search
+              aria-hidden
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
+            />
+            <TextInput
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索机器人或账户…"
+              aria-label="搜索机器人"
+              className="h-8 pl-8 pr-7 text-xs"
+            />
+            {search && (
+              <button
+                type="button"
+                aria-label="清空搜索"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink-hi"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
 
       {/* 主体内容区 */}
       {tradersQuery.loading && traders.length === 0 ? (
-        <div className="rounded-xl border border-base-750 bg-base-900/70 py-10">
+        <div className="rounded-lg border border-base-700 bg-base-900 py-10 shadow-panel">
           <Spinner3 label="正在加载机器人" />
         </div>
       ) : traders.length === 0 ? (
-        <div className="rounded-xl border border-base-750 bg-base-900/70 px-5 py-6">
-          <p className="text-base text-ink-mid">
-            还没有机器人。先创建一个：模式在创建时选定，模拟盘无需交易所密钥即可放心运行。
-          </p>
-          <Button variant="primary" className="mt-3" onClick={() => setNewOpen(true)}>
-            <Plus aria-hidden className="h-3.5 w-3.5" />
-            新建机器人
-          </Button>
+        <div className="rounded-lg border border-base-700 bg-base-900 px-5 py-8 shadow-panel">
+          <Empty
+            message="还没有机器人"
+            hint="先创建一个交易实例：模式在创建时固定，模拟盘无需交易所密钥即可放心运行。"
+            action={
+              <Button variant="primary" onClick={() => setNewOpen(true)}>
+                <Plus aria-hidden className="h-3.5 w-3.5" />
+                新建机器人
+              </Button>
+            }
+          />
         </div>
       ) : shown.length === 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-base-750 bg-base-900/70 px-4 py-4 text-sm text-ink-lo">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-base-700 bg-base-900 px-4 py-4 text-sm text-ink-lo shadow-panel">
           <span>当前筛选条件下没有机器人。</span>
-          <Button size="sm" variant="ghost" onClick={() => setStatusFilter('all')}>
-            查看全部 ({traders.length})
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setFilter('all');
+              setSearch('');
+            }}
+          >
+            重置筛选 ({traders.length})
           </Button>
         </div>
-      ) : viewMode === 'cards' ? (
-        <div
-          className={cn(
-            'grid gap-4',
-            shown.length === 1 ? 'grid-cols-1' : 'grid-cols-1 xl:grid-cols-2',
-          )}
-        >
-          {shown.map((trader) => {
-            const stats = statsMap[trader.id];
-            const live = liveByTrader[trader.id];
-            const status: TraderStatus = live?.status ?? trader.status;
-            const isLiveRunning = isTraderLiveRunning(trader);
-            const rowBusy = busyId === trader.id;
-            const starting = status === 'starting' || optimisticStarting.has(trader.id);
-            const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
-            const snapshots = equitySnapshots[trader.id] ?? [];
-            const pnlTip = stats
-              ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
-                  ? '平台账本与交易所的成交流水对不上，所以这一行改用交易所的流水校准。'
-                  : `${pnlFormulaText(statsCosts(stats))}。`) +
-                `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
-              : undefined;
-            const totalClosed = stats ? stats.wins + stats.losses : 0;
-            const winSharePct = totalClosed > 0 && stats ? (stats.wins / totalClosed) * 100 : null;
-            const topStripeTone =
-              status === 'error'
-                ? 'bg-down/80'
-                : starting || status === 'safe_mode'
-                  ? 'bg-warn/80'
-                  : isLiveRunning
-                    ? 'bg-up/80'
-                    : 'bg-base-700/80';
-
-            return (
-              <article
-                key={trader.id}
-                className="group relative overflow-hidden rounded-xl border border-base-750 bg-base-900/95 transition-colors hover:border-base-600"
-              >
-                {/* 顶部 2px 状态色带 */}
-                <div className={cn('h-[2px] w-full', topStripeTone)} />
-
-                {/* 1) 头部：身份标识 + 模式/账户元信息 + 主操作 */}
-                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-base-800/80 px-4 py-3.5">
-                  <div className="flex min-w-0 items-start gap-3">
-                    <Link to={`/traders/${trader.id}`} className="mt-0.5 shrink-0">
-                      <TraderAvatar id={trader.id} size={38} className="rounded-xl ring-1 ring-base-700/70" />
-                    </Link>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Link
-                          to={`/traders/${trader.id}`}
-                          className="truncate text-base font-semibold tracking-tight text-ink-strong transition hover:text-accent"
-                          title={trader.name}
-                        >
-                          {trader.name}
-                        </Link>
-                        <TraderStatusBadge status={status} live={isLiveRunning} />
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                        <MoneyBadge dryRun={trader.dryRun} />
-                        <ModeBadge mode={trader.mode} />
-                        {trader.mode === 'ai_managed' && (
-                          <ManagedRiskBadge profile={trader.managedRiskProfile} />
-                        )}
-                        <span aria-hidden className="text-base-600">
-                          ·
-                        </span>
-                        <ExchangeAccountChip account={account} />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                    <Link
-                      to={`/traders/${trader.id}`}
-                      className="btn btn-ghost btn-xs"
-                    >
-                      进入面板
-                      <ArrowUpRight aria-hidden className="h-3.5 w-3.5" />
-                    </Link>
-                    <TraderRowActions
-                      trader={trader}
-                      starting={starting}
-                      isLiveRunning={isLiveRunning}
-                      rowBusy={rowBusy}
-                      stopPending={pending?.kind === 'delete'}
-                      onStart={() => void startNow(trader)}
-                      onStop={() => setPending({ kind: 'stop', trader })}
-                      onOpen={() => navigate(`/traders/${trader.id}`)}
-                      onEdit={() => setEditTarget(trader)}
-                      onDelete={() => setPending({ kind: 'delete', trader })}
-                    />
-                  </div>
-                </div>
-
-                {/* 异常 / 统计读数告警条（仅异常时出现） */}
-                {(trader.consecutiveFailures > 0 || summaryErrors[trader.id]) && (
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-warn/25 bg-warn/10 px-4 py-1.5 text-xs text-warn">
-                    {trader.consecutiveFailures > 0 && (
-                      <span className="num font-medium">
-                        连续失败 ×{trader.consecutiveFailures}（超过熔断阈值将进入安全模式）
-                      </span>
-                    )}
-                    {summaryErrors[trader.id] && (
-                      <span>
-                        {stats ? '统计读取失败（当前展示最近一次成功读数）' : '统计读取失败（暂无数据）'}
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                {/* 2) 核心财务区：归属权益 + 收益率/净盈亏 + 迷你权益曲线 */}
-                <div className="grid grid-cols-1 items-center gap-4 px-4 py-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)_minmax(220px,1.25fr)]">
-                  <div className="min-w-0">
-                    <div className="text-xs text-ink-faint">归属权益</div>
-                    <div
-                      className={cn(
-                        'num mt-1 text-2xl font-bold tracking-tight',
-                        stats ? 'text-ink-strong' : 'text-ink-faint',
-                      )}
-                    >
-                      {stats ? fmtUsd(equityOf(trader, stats), 2) : '—'}
-                    </div>
-                    <div className="num mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-ink-faint">
-                      <span>初始 {fmtUsd(trader.initialEquity, 2)}</span>
-                      {stats && Math.abs(stats.unrealizedPnl) >= 0.005 ? (
-                        <span className={pnlColor(stats.unrealizedPnl)}>
-                          浮盈 {fmtUsdSigned(stats.unrealizedPnl, 2)}
-                        </span>
-                      ) : (
-                        <span>浮盈 $0.00</span>
-                      )}
-                    </div>
-                    {stats && isLedgerSuspect(trader.ledger, dryRunOf(trader.id)) && (
-                      <div
-                        className="mt-0.5 text-[11px] font-normal text-ink-faint"
-                        title={
-                          '这个数按交易所的实际成交算，不是按平台自己的记录 —— ' +
-                          `平台记录与交易所差 ${fmtUsdSigned(trader.ledger!.gap, 4)}（平台有几笔记错了）。` +
-                          '详情页的「交易盈亏」用的是同一个数。'
-                        }
-                      >
-                        按交易所实际成交计
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="min-w-0">
-                    <div className="text-xs text-ink-faint">已实现收益 / 净盈亏</div>
-                    <div className="num mt-1 flex flex-wrap items-baseline gap-2.5">
-                      <span
-                        className={cn(
-                          'text-2xl font-bold tracking-tight',
-                          stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
-                        )}
-                      >
-                        {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
-                      </span>
-                      {stats && (
-                        <span
-                          className={cn(
-                            'rounded-md border px-2 py-0.5 text-xs font-semibold',
-                            calibratedOf(trader, stats).realizedPnl > 0
-                              ? 'border-up/30 bg-up/10 text-up'
-                              : calibratedOf(trader, stats).realizedPnl < 0
-                                ? 'border-down/30 bg-down/10 text-down'
-                                : 'border-base-750 bg-base-850 text-ink-mid',
-                            pnlTip && 'cursor-help',
-                          )}
-                          data-aq-tip={pnlTip}
-                        >
-                          净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-1.5 truncate text-xs text-ink-faint">
-                      {stats ? <PnlBreakdown costs={statsCosts(stats)} /> : '等待首次平仓统计'}
-                    </div>
-                  </div>
-
-                  <TraderSparkline
-                    snapshots={snapshots}
-                    positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
-                  />
-                </div>
-
-                {/* 3) 底部 5 格运行遥测条 */}
-                <div className="px-4 pb-4">
-                  <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-base-800/80 bg-base-800/70 sm:grid-cols-3 lg:grid-cols-5">
-                    <div className="bg-base-950/60 px-3 py-2.5">
-                      <div className="text-[11px] text-ink-faint">胜率</div>
-                      <div className="num mt-0.5 text-sm font-semibold text-ink-hi">
-                        {stats ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
-                      </div>
-                      {winSharePct !== null && stats ? (
-                        <>
-                          <div className="mt-1.5 flex h-1 overflow-hidden rounded-full bg-down/45">
-                            <div className="h-full bg-up" style={{ width: `${winSharePct}%` }} />
-                          </div>
-                          <div className="num mt-1 text-[11px] text-ink-faint">
-                            {fmtInt(stats.wins)} 盈 · {fmtInt(stats.losses)} 亏
-                          </div>
-                        </>
-                      ) : (
-                        <div className="mt-1 text-[11px] text-ink-faint">暂无平仓</div>
-                      )}
-                    </div>
-
-                    <div className="bg-base-950/60 px-3 py-2.5">
-                      <div className="text-[11px] text-ink-faint">盈利因子 PF</div>
-                      <div className="num mt-0.5 text-sm font-semibold text-ink-hi">
-                        {stats ? fmtProfitFactor(stats.profitFactor) : '—'}
-                      </div>
-                      <div className="num mt-1 text-[11px] text-ink-faint">
-                        {stats ? `最大回撤 ${fmtDrawdownPercent(stats.maxDrawdownPercent)}` : '—'}
-                      </div>
-                    </div>
-
-                    <div className="bg-base-950/60 px-3 py-2.5">
-                      <div className="text-[11px] text-ink-faint">当前持仓</div>
-                      <div
-                        className={cn(
-                          'num mt-0.5 text-sm font-semibold',
-                          stats && stats.openPositions > 0 ? 'text-accent' : 'text-ink-hi',
-                        )}
-                      >
-                        {stats ? `${fmtInt(stats.openPositions)} 笔` : '—'}
-                      </div>
-                      <div className="num mt-1 text-[11px] text-ink-faint">
-                        {stats && stats.openPositions > 0
-                          ? `浮盈 ${fmtUsdSigned(stats.unrealizedPnl, 2)}`
-                          : '空仓待机'}
-                      </div>
-                    </div>
-
-                    <div className="bg-base-950/60 px-3 py-2.5">
-                      <div className="text-[11px] text-ink-faint">决策周期</div>
-                      <div className="num mt-0.5 text-sm font-semibold text-ink-hi">
-                        #{fmtInt(trader.lastCycleNumber)}
-                      </div>
-                      <div className="num mt-1 text-[11px] text-ink-faint">
-                        每 {trader.cycleIntervalMinutes} 分钟
-                      </div>
-                    </div>
-
-                    <div className="col-span-2 bg-base-950/60 px-3 py-2.5 sm:col-span-1">
-                      <div className="text-[11px] text-ink-faint">运行时长</div>
-                      <div className="num mt-0.5 text-sm font-semibold text-ink-hi">
-                        {stats ? fmtDuration(stats.uptimeHours * 60) : '—'}
-                      </div>
-                      <div className="num mt-1 text-[11px] text-ink-faint">
-                        最近 {timeAgo(trader.lastCycleAt)}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
       ) : (
-        /* 精简列表视图（8 列紧凑归组，供多机横向对比） */
-        <div className="overflow-hidden rounded-xl border border-base-750 bg-base-900">
-          <div className="scroll-x">
-            <table className="w-full min-w-[920px] border-collapse">
-              <thead className="border-b border-base-800 bg-base-900">
-                <tr>
-                  <th className="th">机器人</th>
-                  <th className="th">策略与账户</th>
-                  <th className="th">状态</th>
-                  <th className="th text-right">归属权益</th>
-                  <th className="th text-right">收益 / 净盈亏</th>
-                  <th className="th text-right">胜率 / PF</th>
-                  <th className="th text-right">持仓 / 周期</th>
-                  <th className="th col-action-sticky">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.map((trader) => {
-                  const stats = statsMap[trader.id];
-                  const live = liveByTrader[trader.id];
-                  const status: TraderStatus = live?.status ?? trader.status;
-                  const isLiveRunning = isTraderLiveRunning(trader);
-                  const rowBusy = busyId === trader.id;
-                  const starting = status === 'starting' || optimisticStarting.has(trader.id);
-                  const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
-                  const pnlTip = stats
-                    ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
-                        ? '平台账本与交易所的成交流水对不上，所以这一行改用交易所的流水校准。'
-                        : `${pnlFormulaText(statsCosts(stats))}。`) +
-                      `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
-                    : undefined;
+        <>
+          {/* 桌面端（md+）：高密度可扫描命令台表格 */}
+          <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
+            <div className="scroll-x">
+              <table className="w-full min-w-[820px] border-collapse">
+                <thead className="border-b border-base-750 bg-base-850/70">
+                  <tr>
+                    <th scope="col" className="th">机器人 / 账户</th>
+                    <th scope="col" className="th">状态</th>
+                    <th scope="col" className="th text-right">归属权益</th>
+                    <th scope="col" className="th text-right">已实现净盈亏</th>
+                    <th scope="col" className="th text-right">持仓 / 浮盈</th>
+                    <th scope="col" className="th hidden text-right lg:table-cell">胜率 / PF</th>
+                    <th scope="col" className="th hidden text-right xl:table-cell">权益趋势 / 周期</th>
+                    <th scope="col" className="th col-action-sticky">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {shown.map((trader) => {
+                    const stats = statsMap[trader.id];
+                    const live = liveByTrader[trader.id];
+                    const status: TraderStatus = live?.status ?? trader.status;
+                    const isLiveRunning = isTraderLiveRunning(trader);
+                    const rowBusy = busyId === trader.id;
+                    const starting = status === 'starting' || optimisticStarting.has(trader.id);
+                    const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
+                    const snapshots = equitySnapshots[trader.id] ?? [];
+                    const pnlTip = stats
+                      ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
+                          ? '平台账本与交易所的成交流水对不上，所以这一行改用交易所的流水校准。'
+                          : `${pnlFormulaText(statsCosts(stats))}。`) +
+                        `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
+                      : undefined;
+                    const target = `/traders/${trader.id}`;
 
-                  return (
-                    <tr key={trader.id} className="row-hover border-b border-base-850/80 last:border-b-0">
-                      <td className="td">
-                        <div className="flex items-center gap-2.5">
-                          <Link to={`/traders/${trader.id}`} className="shrink-0">
-                            <TraderAvatar id={trader.id} size={30} className="rounded-lg" />
-                          </Link>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <Link
-                                to={`/traders/${trader.id}`}
-                                className="max-w-[150px] truncate text-sm font-semibold text-ink-hi transition hover:text-accent"
-                                title={trader.name}
-                              >
-                                {trader.name}
-                              </Link>
-                              <MoneyBadge dryRun={trader.dryRun} />
+                    return (
+                      <tr
+                        key={trader.id}
+                        className="row-hover cursor-pointer last:border-b-0"
+                        onClick={() => navigate(target)}
+                      >
+                        <td className="td">
+                          <div className="flex items-center gap-2.5">
+                            <Link
+                              to={target}
+                              onClick={(e) => e.stopPropagation()}
+                              className="shrink-0"
+                            >
+                              <TraderAvatar id={trader.id} size={30} className="rounded-lg" />
+                            </Link>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Link
+                                  to={target}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="max-w-[180px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
+                                  title={trader.name}
+                                >
+                                  {trader.name}
+                                </Link>
+                                <MoneyBadge dryRun={trader.dryRun} />
+                                <ModeBadge mode={trader.mode} />
+                                {trader.mode === 'ai_managed' && (
+                                  <ManagedRiskBadge profile={trader.managedRiskProfile} />
+                                )}
+                              </div>
+                              <div className="mt-1">
+                                <ExchangeAccountChip account={account} />
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      </td>
-                      <td className="td">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <ModeBadge mode={trader.mode} />
-                          {trader.mode === 'ai_managed' && (
-                            <ManagedRiskBadge profile={trader.managedRiskProfile} />
+                        </td>
+                        <td className="td">
+                          <TraderStatusBadge status={status} live={isLiveRunning} />
+                          {trader.consecutiveFailures > 0 && (
+                            <div className="mt-1">
+                              <Badge tone="warn">失败 ×{trader.consecutiveFailures}</Badge>
+                            </div>
                           )}
-                        </div>
-                        <div className="mt-1">
-                          <ExchangeAccountChip account={account} />
-                        </div>
-                      </td>
-                      <td className="td">
-                        <TraderStatusBadge status={status} live={isLiveRunning} />
-                        {trader.consecutiveFailures > 0 && (
-                          <div className="num mt-0.5 text-xs text-warn">失败 ×{trader.consecutiveFailures}</div>
-                        )}
-                        {summaryErrors[trader.id] && (
-                          <div className="mt-0.5 text-xs text-warn">{stats ? '统计旧值' : '统计失败'}</div>
-                        )}
-                      </td>
-                      <td className="td num text-right">
-                        <div className={cn('font-semibold', stats ? 'text-ink-hi' : 'text-ink-faint')}>
-                          {stats ? fmtUsd(equityOf(trader, stats), 2) : '—'}
-                        </div>
-                        {stats && isLedgerSuspect(trader.ledger, dryRunOf(trader.id)) ? (
-                          <div className="text-[11px] font-normal text-ink-faint">按交易所实际成交计</div>
-                        ) : (
-                          <div className="text-[11px] text-ink-faint">
-                            初始 {fmtUsd(trader.initialEquity, 2)}
+                          {summaryErrors[trader.id] && (
+                            <div className="mt-1">
+                              <Badge tone="warn">{stats ? '统计旧值' : '统计失败'}</Badge>
+                            </div>
+                          )}
+                        </td>
+                        <td className="td num text-right">
+                          <div className={cn('font-semibold', stats ? 'text-ink-strong' : 'text-ink-faint')}>
+                            {stats ? fmtUsd(equityOf(trader, stats), 2) : '—'}
                           </div>
-                        )}
-                      </td>
-                      <td className="td num text-right">
-                        <div
-                          className={cn(
-                            'font-semibold',
-                            stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
-                          )}
-                        >
-                          {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
-                        </div>
-                        <div
-                          className={cn(
-                            'text-xs',
-                            stats ? pnlColor(calibratedOf(trader, stats).realizedPnl) : 'text-ink-faint',
-                          )}
-                        >
-                          {stats ? (
-                            <span className={pnlTip ? 'cursor-help' : undefined} data-aq-tip={pnlTip}>
-                              净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
-                            </span>
+                          {stats && isLedgerSuspect(trader.ledger, dryRunOf(trader.id)) ? (
+                            <div
+                              className="text-[11px] font-normal text-ink-faint"
+                              title={
+                                '这个数按交易所的实际成交算，不是按平台自己的记录 —— ' +
+                                `平台记录与交易所差 ${fmtUsdSigned(trader.ledger!.gap, 4)}。详情页的「交易盈亏」用的是同一个数。`
+                              }
+                            >
+                              按交易所实际成交计
+                            </div>
                           ) : (
-                            '—'
+                            <div className="text-[11px] text-ink-faint">
+                              初始 {fmtUsd(trader.initialEquity, 2)}
+                            </div>
                           )}
-                        </div>
-                      </td>
-                      <td className="td num text-right">
-                        {stats ? (
-                          <>
-                            <div className="font-medium text-ink-hi">
-                              {stats.winRatePercent.toFixed(1)}%
-                              <span className="ml-1.5 text-xs font-normal text-ink-faint">
-                                PF {fmtProfitFactor(stats.profitFactor)}
+                        </td>
+                        <td className="td num text-right">
+                          <div
+                            className={cn(
+                              'font-semibold',
+                              stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
+                            )}
+                          >
+                            {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-xs',
+                              stats ? pnlColor(calibratedOf(trader, stats).realizedPnl) : 'text-ink-faint',
+                            )}
+                          >
+                            {stats ? (
+                              <span className={pnlTip ? 'cursor-help' : undefined} data-aq-tip={pnlTip}>
+                                净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
                               </span>
-                            </div>
-                            <div className="text-xs text-ink-faint">
-                              {fmtInt(stats.wins)} 盈 · {fmtInt(stats.losses)} 亏
-                            </div>
-                          </>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="td num text-right">
-                        <div className="text-xs text-ink-mid">
-                          <span
+                            ) : (
+                              '—'
+                            )}
+                          </div>
+                        </td>
+                        <td className="td num text-right">
+                          <div
                             className={cn(
                               'font-semibold',
                               stats && stats.openPositions > 0 ? 'text-accent' : 'text-ink-hi',
                             )}
                           >
-                            {stats ? `${fmtInt(stats.openPositions)} 持仓` : '—'}
-                          </span>
-                          <span className="mx-1 text-base-600">·</span>
-                          <span>#{fmtInt(trader.lastCycleNumber)}</span>
-                          <span className="ml-1 text-ink-faint">/{trader.cycleIntervalMinutes}m</span>
-                        </div>
-                        <div className="mt-0.5 text-xs text-ink-faint">
-                          {stats ? `${fmtDuration(stats.uptimeHours * 60)} · ${timeAgo(trader.lastCycleAt)}` : timeAgo(trader.lastCycleAt)}
-                        </div>
-                      </td>
-                      <td className="td col-action-sticky">
-                        <TraderRowActions
-                          trader={trader}
-                          starting={starting}
-                          isLiveRunning={isLiveRunning}
-                          rowBusy={rowBusy}
-                          stopPending={pending?.kind === 'delete'}
-                          onStart={() => void startNow(trader)}
-                          onStop={() => setPending({ kind: 'stop', trader })}
-                          onOpen={() => navigate(`/traders/${trader.id}`)}
-                          onEdit={() => setEditTarget(trader)}
-                          onDelete={() => setPending({ kind: 'delete', trader })}
-                        />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                            {stats ? `${fmtInt(stats.openPositions)} 笔` : '—'}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-xs',
+                              stats && Math.abs(stats.unrealizedPnl) >= 0.005
+                                ? pnlColor(stats.unrealizedPnl)
+                                : 'text-ink-faint',
+                            )}
+                          >
+                            {stats ? `浮 ${fmtUsdSigned(stats.unrealizedPnl, 2)}` : '—'}
+                          </div>
+                        </td>
+                        <td className="td num hidden text-right lg:table-cell">
+                          {stats ? (
+                            <>
+                              <div className="font-medium text-ink-hi">
+                                {stats.winRatePercent.toFixed(1)}%
+                                <span className="ml-1.5 text-xs font-normal text-ink-faint">
+                                  PF {fmtProfitFactor(stats.profitFactor)}
+                                </span>
+                              </div>
+                              <div className="text-xs text-ink-faint">
+                                {fmtInt(stats.wins)}盈/{fmtInt(stats.losses)}亏 · 回撤{' '}
+                                {fmtDrawdownPercent(stats.maxDrawdownPercent)}
+                              </div>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="td num hidden text-right xl:table-cell">
+                          <div className="flex items-center justify-end gap-2.5">
+                            <TraderSparkline
+                              snapshots={snapshots}
+                              positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
+                              compact
+                            />
+                            <div className="text-right">
+                              <div className="text-xs text-ink-mid">
+                                #{fmtInt(trader.lastCycleNumber)}/{trader.cycleIntervalMinutes}m
+                              </div>
+                              <div className="text-[11px] text-ink-faint">
+                                {stats ? fmtDuration(stats.uptimeHours * 60) : timeAgo(trader.lastCycleAt)}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td className="td col-action-sticky" onClick={(e) => e.stopPropagation()}>
+                          <TraderRowActions
+                            trader={trader}
+                            starting={starting}
+                            isLiveRunning={isLiveRunning}
+                            rowBusy={rowBusy}
+                            stopPending={pending?.kind === 'delete'}
+                            onStart={() => void startNow(trader)}
+                            onStop={() => setPending({ kind: 'stop', trader })}
+                            onOpen={() => navigate(target)}
+                            onEdit={() => setEditTarget(trader)}
+                            onDelete={() => setPending({ kind: 'delete', trader })}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {filteredTraders.length > shown.length && (
+              <p className="border-t border-base-750 px-4 py-2 text-xs text-ink-faint">
+                只渲染前 {shown.length} 个，共 {filteredTraders.length} 个机器人。
+              </p>
+            )}
           </div>
-          {filteredTraders.length > shown.length && (
-            <p className="border-t border-base-800 px-4 py-2 text-xs text-ink-faint">
-              只渲染前 {shown.length} 个，共 {filteredTraders.length} 个机器人。
-            </p>
-          )}
-        </div>
+
+          {/* 移动端（< md）：高可读卡片列表 */}
+          <div className="grid grid-cols-1 gap-3 md:hidden">
+            {shown.map((trader) => {
+              const stats = statsMap[trader.id];
+              const live = liveByTrader[trader.id];
+              const status: TraderStatus = live?.status ?? trader.status;
+              const isLiveRunning = isTraderLiveRunning(trader);
+              const rowBusy = busyId === trader.id;
+              const starting = status === 'starting' || optimisticStarting.has(trader.id);
+              const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
+              const snapshots = equitySnapshots[trader.id] ?? [];
+              const pnlTip = stats
+                ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
+                    ? '平台账本与交易所的成交流水对不上，所以这一行改用交易所的流水校准。'
+                    : `${pnlFormulaText(statsCosts(stats))}。`) +
+                  `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
+                : undefined;
+              const topStripeTone =
+                status === 'error'
+                  ? 'bg-down'
+                  : starting || status === 'safe_mode'
+                    ? 'bg-warn'
+                    : isLiveRunning
+                      ? 'bg-up'
+                      : 'bg-base-700';
+
+              return (
+                <article
+                  key={trader.id}
+                  className="overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel"
+                >
+                  <div className={cn('h-[2px] w-full', topStripeTone)} />
+
+                  <div className="flex items-start justify-between gap-2.5 border-b border-base-750 px-3.5 py-3">
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <Link to={`/traders/${trader.id}`} className="shrink-0">
+                        <TraderAvatar id={trader.id} size={34} className="rounded-lg" />
+                      </Link>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Link
+                            to={`/traders/${trader.id}`}
+                            className="truncate text-base font-semibold text-ink-strong hover:text-accent"
+                          >
+                            {trader.name}
+                          </Link>
+                          <TraderStatusBadge status={status} live={isLiveRunning} />
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                          <MoneyBadge dryRun={trader.dryRun} />
+                          <ModeBadge mode={trader.mode} />
+                          {trader.mode === 'ai_managed' && (
+                            <ManagedRiskBadge profile={trader.managedRiskProfile} />
+                          )}
+                          <ExchangeAccountChip account={account} />
+                        </div>
+                      </div>
+                    </div>
+
+                    <TraderRowMenu
+                      trader={trader}
+                      onOpen={() => navigate(`/traders/${trader.id}`)}
+                      onEdit={() => setEditTarget(trader)}
+                      onDelete={() => setPending({ kind: 'delete', trader })}
+                    />
+                  </div>
+
+                  {(trader.consecutiveFailures > 0 || summaryErrors[trader.id]) && (
+                    <div className="flex flex-wrap items-center gap-2 border-b border-base-750 bg-warn/10 px-3.5 py-1.5 text-xs text-warn">
+                      {trader.consecutiveFailures > 0 && (
+                        <span className="num font-medium">连续失败 ×{trader.consecutiveFailures}</span>
+                      )}
+                      {summaryErrors[trader.id] && (
+                        <span>{stats ? '统计旧值' : '统计读取失败'}</span>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3 px-3.5 py-3">
+                    <div>
+                      <div className="text-xs text-ink-faint">归属权益</div>
+                      <div className={cn('num mt-0.5 text-xl font-bold', stats ? 'text-ink-strong' : 'text-ink-faint')}>
+                        {stats ? fmtUsd(equityOf(trader, stats), 2) : '—'}
+                      </div>
+                      {stats && isLedgerSuspect(trader.ledger, dryRunOf(trader.id)) ? (
+                        <div className="mt-0.5 text-[11px] text-ink-faint">按交易所实际成交计</div>
+                      ) : (
+                        <div className="num mt-0.5 text-[11px] text-ink-faint">
+                          初始 {fmtUsd(trader.initialEquity, 2)}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="text-right">
+                      <div className="text-xs text-ink-faint">已实现净盈亏</div>
+                      <div
+                        className={cn(
+                          'num mt-0.5 text-xl font-bold',
+                          stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
+                        )}
+                      >
+                        {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
+                      </div>
+                      {stats && (
+                        <div
+                          className={cn('num mt-0.5 text-xs font-medium', pnlColor(calibratedOf(trader, stats).realizedPnl))}
+                          data-aq-tip={pnlTip}
+                        >
+                          净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="px-3.5 pb-3">
+                    <TraderSparkline
+                      snapshots={snapshots}
+                      positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-3 divide-x divide-base-750 border-t border-base-750 bg-base-850/40 text-center text-xs">
+                    <div className="px-2 py-2">
+                      <div className="text-[11px] text-ink-faint">持仓 / 浮盈</div>
+                      <div className="num mt-0.5 font-semibold text-ink-hi">
+                        {stats ? `${fmtInt(stats.openPositions)} 笔` : '—'}
+                      </div>
+                      <div className={cn('num text-[11px]', stats ? pnlColor(stats.unrealizedPnl) : 'text-ink-faint')}>
+                        {stats ? fmtUsdSigned(stats.unrealizedPnl, 2) : '—'}
+                      </div>
+                    </div>
+                    <div className="px-2 py-2">
+                      <div className="text-[11px] text-ink-faint">胜率 / PF</div>
+                      <div className="num mt-0.5 font-semibold text-ink-hi">
+                        {stats ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
+                      </div>
+                      <div className="num text-[11px] text-ink-faint">
+                        {stats ? `PF ${fmtProfitFactor(stats.profitFactor)}` : '—'}
+                      </div>
+                    </div>
+                    <div className="px-2 py-2">
+                      <div className="text-[11px] text-ink-faint">周期 / 时长</div>
+                      <div className="num mt-0.5 font-semibold text-ink-hi">
+                        #{fmtInt(trader.lastCycleNumber)}
+                      </div>
+                      <div className="num text-[11px] text-ink-faint">
+                        {stats ? fmtDuration(stats.uptimeHours * 60) : `${trader.cycleIntervalMinutes}m`}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 border-t border-base-750 px-3.5 py-2.5">
+                    <Link to={`/traders/${trader.id}`} className="btn btn-ghost btn-xs flex-1">
+                      进入面板
+                      <ArrowUpRight aria-hidden className="h-3.5 w-3.5" />
+                    </Link>
+                    {starting ? (
+                      <Button size="sm" variant="success" className="btn-row-success flex-1" disabled>
+                        <Loader2 aria-hidden className="h-3.5 w-3.5 animate-spin" />
+                        启动中
+                      </Button>
+                    ) : isLiveRunning ? (
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        className="btn-row-danger flex-1"
+                        busy={rowBusy && pending?.kind !== 'delete'}
+                        onClick={() => setPending({ kind: 'stop', trader })}
+                      >
+                        <CircleStop aria-hidden className="h-3.5 w-3.5" />
+                        停止
+                      </Button>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="success"
+                        className="btn-row-success flex-1"
+                        busy={rowBusy}
+                        onClick={() => void startNow(trader)}
+                      >
+                        <Play aria-hidden className="h-3.5 w-3.5" />
+                        启动
+                      </Button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </>
       )}
 
       <p className="text-xs leading-relaxed text-ink-faint">
-        启动机器人时总会先执行预检；阻断性失败会以红色显示，并阻止该循环交易。停止是立即生效的。
+        启动机器人时总会先执行预检；阻断性失败会以红色显示，并阻止该循环交易。停止前会弹出确认提示，且不会自动平仓。
         {system?.tradingDisabled ? ' 当前服务端已设置 GLOBAL_TRADING_DISABLED，所有启动请求都会被拒绝。' : ''}
       </p>
 
-      {/*
-        Destructive actions are confirmed in a real dialog rather than
-        `window.confirm`: the native one cannot be styled, cannot show a loading
-        state, and blocks the whole tab — and here the confirmation has to state
-        the consequence, which a single line of plain text does poorly.
-      */}
+      <ConfirmStopTrader
+        trader={pending?.kind === 'stop' ? pending.trader : null}
+        open={pending?.kind === 'stop'}
+        busy={busyId !== null}
+        onCancel={() => (busyId === null ? setPending(null) : undefined)}
+        onConfirm={() => void runPending()}
+      />
+
       <Modal
-        open={pending !== null}
+        open={pending?.kind === 'delete'}
         onClose={() => (busyId === null ? setPending(null) : undefined)}
-        title={pending?.kind === 'delete' ? `删除“${pending.trader.name}”` : `停止“${pending?.trader.name ?? ''}”`}
+        title={`删除“${pending?.trader.name ?? ''}”`}
         width="max-w-lg"
         footer={
           <>
@@ -1170,12 +982,12 @@ export function TradersPage() {
               autoFocus
               onClick={() => void runPending()}
             >
-              {pending?.kind === 'delete' ? '确认删除' : '确认停止'}
+              确认删除
             </Button>
           </>
         }
       >
-        {pending?.kind === 'delete' ? (
+        {pending?.kind === 'delete' && (
           <div className="space-y-2">
             <div className="rounded-md border border-down/50 bg-down/10 px-3 py-2 text-base font-semibold text-down">
               该操作不可撤销。
@@ -1195,17 +1007,6 @@ export function TradersPage() {
               </p>
             )}
           </div>
-        ) : (
-          <div className="space-y-2">
-            <p className="text-base leading-relaxed text-ink-mid">
-              停止 <span className="font-semibold text-ink-hi">{pending?.trader.name}</span> 会立即结束当前循环。
-            </p>
-            <p className="text-base leading-relaxed text-ink-mid">
-              后果：该机器人不再开新仓，也不再有模型决策；
-              <strong className="font-semibold text-ink-hi">已有的持仓与交易所侧挂单保持不变</strong>
-              ，不会自动平仓。重新启动后需要再次通过预检。
-            </p>
-          </div>
         )}
       </Modal>
 
@@ -1216,13 +1017,6 @@ export function TradersPage() {
           setNewOpen(false);
           void tradersQuery.reload();
           refreshSystem();
-          /*
-           * ⚠️ **创建 = 创建，不自动弹"启动"**（用户 2026-11-10：「创建-运行不能混在一起」）。
-           *
-           * 新机器人以 `stopped` 落库。创建成功后自动打开启动弹窗（那个弹窗已删除）
-           * 会让"创建"这个动作看起来像"创建并运行"——用户以为点一下就直接开始交易。
-           * 什么时候启动是另一个独立决定，由操作员在列表里自己点。
-           */
         }}
       />
 
@@ -1302,20 +1096,6 @@ function TraderRowActions({
   );
 }
 
-/* -------------------------------------------------------------------------- */
-/*  行的溢出菜单                                                               */
-/* -------------------------------------------------------------------------- */
-
-/**
- * 每行一个"更多操作"。
- *
- * 打开面板 / 编辑 / 删除都是低频动作，平铺在行里会把 11 列挤得更紧，而且它们的
- * 存在感与「立即运行」一样强 —— 删除这种危险动作不该和主操作长得一样醒目。
- *
- * 用 Radix Popover 而不是手写的绝对定位 div（DESIGN.md §5）：Esc 关闭、点外部
- * 关闭、焦点管理都已经正确，这里只负责外观 —— 与 `settings/AiModelsSection.tsx`
- * 里的模型选择器同一套做法。
- */
 function TraderRowMenu({
   trader,
   onOpen,
@@ -1329,7 +1109,6 @@ function TraderRowMenu({
 }) {
   const [open, setOpen] = useState(false);
 
-  /** 每个动作做完就收起菜单，否则它会盖住下一行的反馈。 */
   const run = (action: () => void) => () => {
     setOpen(false);
     action();
@@ -1400,7 +1179,7 @@ function RowMenuItem({
       title={title}
       onClick={onClick}
       className={cn(
-        'flex w-full items-center gap-2 px-2 py-2 text-left text-base transition disabled:cursor-not-allowed disabled:opacity-40',
+        'flex w-full items-center gap-2 px-2.5 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-40',
         danger ? 'text-down hover:bg-down/10' : 'text-ink-mid hover:bg-base-850 hover:text-ink-hi',
       )}
     >
@@ -1411,15 +1190,17 @@ function RowMenuItem({
 }
 
 /* -------------------------------------------------------------------------- */
-/*  迷你权益曲线（卡片内置 SVG Sparkline）                                       */
+/*  迷你权益曲线（桌面行内迷你走势 & 移动卡片 SVG Sparkline）                  */
 /* -------------------------------------------------------------------------- */
 
 function TraderSparkline({
   snapshots,
   positive,
+  compact = false,
 }: {
   snapshots: EquitySnapshot[];
   positive: boolean;
+  compact?: boolean;
 }) {
   const gradId = useId();
   const series = useMemo(() => {
@@ -1444,20 +1225,27 @@ function TraderSparkline({
     return sampled;
   }, [snapshots]);
 
-  const width = 240;
-  const height = 50;
-  const padX = 4;
-  const padY = 5;
+  const width = compact ? 88 : 240;
+  const height = compact ? 26 : 50;
+  const padX = compact ? 2 : 4;
+  const padY = compact ? 3 : 5;
 
   if (series.length < 2) {
+    if (compact) {
+      return (
+        <div className="flex h-[26px] w-[88px] items-center justify-center rounded border border-base-750 bg-base-950/60 px-1.5">
+          <div className="h-px w-full border-t border-dashed border-base-600" />
+        </div>
+      );
+    }
     return (
-      <div className="rounded-lg border border-base-800/80 bg-base-950/50 px-3 py-2">
+      <div className="rounded-lg border border-base-750 bg-base-950/50 px-3 py-2">
         <div className="flex items-center justify-between text-[11px] text-ink-faint">
           <span>权益曲线</span>
           <span>等待快照</span>
         </div>
         <div className="mt-1.5 flex h-[46px] items-center justify-center">
-          <div className="h-px w-full border-t border-dashed border-base-750" />
+          <div className="h-px w-full border-t border-dashed border-base-700" />
         </div>
       </div>
     );
@@ -1487,8 +1275,37 @@ function TraderSparkline({
   const areaPath = `${linePath} L${lastPt.x.toFixed(1)},${height} L${firstPt.x.toFixed(1)},${height} Z`;
   const strokeColor = positive ? 'var(--aq-up)' : 'var(--aq-down)';
 
+  if (compact) {
+    return (
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        className="block h-[26px] w-[88px] shrink-0 overflow-visible"
+        aria-hidden
+      >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.24" />
+            <stop offset="100%" stopColor={strokeColor} stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill={`url(#${gradId})`} />
+        <path
+          d={linePath}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          vectorEffect="non-scaling-stroke"
+        />
+        <circle cx={lastPt.x} cy={lastPt.y} r="2.2" fill={strokeColor} />
+      </svg>
+    );
+  }
+
   return (
-    <div className="rounded-lg border border-base-800/80 bg-base-950/50 px-3 py-2">
+    <div className="rounded-lg border border-base-750 bg-base-950/50 px-3 py-2">
       <div className="flex items-center justify-between gap-2 text-[11px] text-ink-faint">
         <span>权益曲线</span>
         <span className="num truncate">

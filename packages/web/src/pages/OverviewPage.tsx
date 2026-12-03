@@ -45,7 +45,7 @@ import {
 } from '../lib/fleetTotals';
 import { pairEquityByTrader } from '../lib/equityPairing';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
-import { Button, ErrorNote, cn } from '../components/ui';
+import { Button, ErrorNote, SegmentedControl, cn } from '../components/ui';
 import { CoinIcon } from '../components/CoinIcon';
 import { NewTraderModal } from '../components/TraderModals';
 import { mergeEquityCurves } from '../components/equityCurve';
@@ -77,19 +77,19 @@ const NO_DECISIONS: DecisionRecord[] = [];
 const NO_TRADERS: TraderRow[] = [];
 
 const ACTION_TAG: Record<string, { label: string; color: string }> = {
-  open_long: { label: '开多', color: "text-emerald-400 [[data-skin='light']_&]:text-emerald-700" },
-  open_short: { label: '开空', color: "text-rose-400 [[data-skin='light']_&]:text-rose-700" },
-  add_long: { label: '加多', color: "text-emerald-400 [[data-skin='light']_&]:text-emerald-700" },
-  add_short: { label: '加空', color: "text-rose-400 [[data-skin='light']_&]:text-rose-700" },
-  close_long: { label: '平多', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" },
-  close_short: { label: '平空', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" },
-  reduce_long: { label: '减多', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" },
-  reduce_short: { label: '减空', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" },
-  update_sl_tp: { label: '调保护', color: "text-sky-400 [[data-skin='light']_&]:text-sky-700" },
-  cancel_pending: { label: '撤挂单', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" },
-  hold: { label: '持仓', color: "text-sky-400 [[data-skin='light']_&]:text-sky-700" },
-  wait: { label: '观望', color: "text-slate-400 [[data-skin='light']_&]:text-slate-600" },
-  skip: { label: '跳过', color: "text-slate-500 [[data-skin='light']_&]:text-slate-500" },
+  open_long: { label: '开多', color: 'text-up' },
+  open_short: { label: '开空', color: 'text-down' },
+  add_long: { label: '加多', color: 'text-up' },
+  add_short: { label: '加空', color: 'text-down' },
+  close_long: { label: '平多', color: 'text-warn' },
+  close_short: { label: '平空', color: 'text-warn' },
+  reduce_long: { label: '减多', color: 'text-warn' },
+  reduce_short: { label: '减空', color: 'text-warn' },
+  update_sl_tp: { label: '调保护', color: 'text-accent-hi' },
+  cancel_pending: { label: '撤挂单', color: 'text-warn' },
+  hold: { label: '持仓', color: 'text-accent-hi' },
+  wait: { label: '观望', color: 'text-ink-lo' },
+  skip: { label: '跳过', color: 'text-ink-faint' },
 };
 
 function useHighFreqClock(): string {
@@ -408,16 +408,10 @@ export function OverviewPage() {
           ? new Date(intelQuery.data.radar.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })
           : nowTime,
         tag: '雷达',
-        tagCls:
-          "bg-amber-400/15 text-amber-300 border-amber-400/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800 [[data-skin='light']_&]:border-amber-600/35",
+        tagCls: 'border-warn/40 bg-warn/15 text-warn',
         body: `${r.symbol.replace(/USDT$/, '')} · ${r.bias === 'long' ? '偏多' : r.bias === 'short' ? '偏空' : '中性'} · ${fmtPriceUsd(r.price)}`,
         metric: `${Math.round(r.score)}分`,
-        metricCls:
-          r.score >= 75
-            ? "text-emerald-400 [[data-skin='light']_&]:text-emerald-700"
-            : r.score >= 65
-              ? "text-amber-300 [[data-skin='light']_&]:text-amber-700"
-              : "text-slate-300 [[data-skin='light']_&]:text-slate-700",
+        metricCls: r.score >= 75 ? 'text-up' : r.score >= 65 ? 'text-warn' : 'text-ink-mid',
         to: primaryManagedTrader ? `/traders/${primaryManagedTrader.id}` : '/market',
       });
     }
@@ -426,15 +420,14 @@ export function OverviewPage() {
       const top = rec.decisions.find((d) => d.action !== 'wait' && d.action !== 'skip') ?? rec.decisions[0];
       const act = top
         ? isPendingOrderWaitDecision(top.action, top.reasoning)
-          ? { label: '待成交', color: "text-amber-300 [[data-skin='light']_&]:text-amber-700" }
-          : (ACTION_TAG[top.action] ?? { label: top.action, color: "text-slate-300 [[data-skin='light']_&]:text-slate-700" })
-        : { label: '观望', color: "text-slate-400 [[data-skin='light']_&]:text-slate-600" };
+          ? { label: '待成交', color: 'text-warn' }
+          : (ACTION_TAG[top.action] ?? { label: top.action, color: 'text-ink-mid' })
+        : { label: '观望', color: 'text-ink-lo' };
       entries.push({
         key: `cycle-${rec.id}`,
         time: new Date(rec.timestamp).toLocaleTimeString('zh-CN', { hour12: false }),
         tag: '决策',
-        tagCls:
-          "bg-violet-500/20 text-violet-300 border-violet-400/35 [[data-skin='light']_&]:bg-indigo-500/12 [[data-skin='light']_&]:text-indigo-700 [[data-skin='light']_&]:border-indigo-500/35",
+        tagCls: 'border-accent/40 bg-accent/15 text-accent',
         body: `#${rec.cycleNumber} ${top?.symbol ? top.symbol.replace(/USDT$/, '') : '全市场'} · ${act.label}`,
         metric:
           typeof top?.confidence === 'number' && top.confidence > 0
@@ -452,13 +445,11 @@ export function OverviewPage() {
         time: nowTime,
         tag: '异动',
         tagCls: up
-          ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-700 [[data-skin='light']_&]:border-emerald-600/35"
-          : "bg-rose-500/15 text-rose-300 border-rose-400/30 [[data-skin='light']_&]:bg-rose-500/12 [[data-skin='light']_&]:text-rose-700 [[data-skin='light']_&]:border-rose-600/35",
+          ? 'border-up/40 bg-up/15 text-up'
+          : 'border-down/40 bg-down/15 text-down',
         body: `${s.baseAsset} ${fmtPriceUsd(s.price)}`,
         metric: fmtPercent(s.changePercent24h),
-        metricCls: up
-          ? "text-emerald-400 [[data-skin='light']_&]:text-emerald-700"
-          : "text-rose-400 [[data-skin='light']_&]:text-rose-700",
+        metricCls: up ? 'text-up' : 'text-down',
         to: '/market',
       });
     }
@@ -500,10 +491,10 @@ export function OverviewPage() {
   return (
     <div
       className={cn(
-        "aq-observatory-bg flex flex-col gap-2.5 text-slate-100 [[data-skin='light']_&]:text-slate-900",
+        'aq-observatory-bg flex flex-col gap-2.5 overflow-x-hidden text-ink-hi',
         isFullscreen
-          ? 'fixed inset-0 z-[9999] h-[100dvh] w-screen overflow-y-auto xl:overflow-hidden rounded-none p-2.5 sm:p-3.5'
-          : 'page-fill -m-2 rounded-xl p-3 sm:-m-3 sm:p-3.5',
+          ? 'fixed inset-0 z-[9999] h-dvh w-screen overflow-y-auto xl:overflow-hidden rounded-none p-2.5 sm:p-3.5'
+          : 'page-fill w-full xl:overflow-hidden p-2.5 sm:p-3',
       )}
     >
       <h1 className="sr-only">量化全景观测台总览</h1>
@@ -512,44 +503,46 @@ export function OverviewPage() {
       {tradersQuery.error && tradersQuery.data === null && <ErrorNote>{tradersQuery.error}</ErrorNote>}
 
       {/* ================================================================== */}
-      {/*  1. 顶栏全中文指挥带                                                 */}
+      {/*  1. 顶栏全中文指挥带（不重复 AppShell 全局状态/导航）                  */}
       {/* ================================================================== */}
-      <header className="aq-war-hero aq-obs-card shrink-0 rounded-xl border border-white/10 px-3.5 py-2 [[data-skin='light']_&]:border-slate-300/75">
+      <header className="aq-war-hero aq-obs-card shrink-0 rounded-xl border border-base-700 px-3.5 py-2">
         <div
           aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] overflow-hidden bg-gradient-to-r from-transparent via-violet-500/50 to-transparent [[data-skin='light']_&]:via-indigo-500/35"
+          className="pointer-events-none absolute inset-x-0 top-0 h-[1.5px] overflow-hidden bg-gradient-to-r from-transparent via-accent/50 to-transparent"
         >
-          <div className="aq-shimmer-line h-full w-1/3 bg-gradient-to-r from-transparent via-emerald-400 to-transparent [[data-skin='light']_&]:via-emerald-500/70" />
+          <div className="aq-shimmer-line h-full w-1/3 bg-gradient-to-r from-transparent via-up to-transparent" />
         </div>
 
         <div className="relative flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2">
-              <span className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-violet-400/40 bg-violet-500/15 text-violet-300 [[data-skin='light']_&]:border-indigo-500/35 [[data-skin='light']_&]:bg-indigo-500/10 [[data-skin='light']_&]:text-indigo-700">
+              <span className="relative flex h-7 w-7 items-center justify-center rounded-lg border border-accent/40 bg-accent/15 text-accent">
                 <Cpu className="h-4 w-4" aria-hidden />
                 {runningCount > 0 && (
                   <span className="absolute -right-0.5 -top-0.5 flex h-2 w-2">
-                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-80 [[data-skin='light']_&]:bg-emerald-500" />
-                    <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400 [[data-skin='light']_&]:bg-emerald-600" />
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-up opacity-80" />
+                    <span className="relative inline-flex h-2 w-2 rounded-full bg-up" />
                   </span>
                 )}
               </span>
-              <span className="text-sm font-bold tracking-wide text-white [[data-skin='light']_&]:text-slate-900">
+              <span className="text-sm font-bold tracking-wide text-ink-strong">
                 量化全景观测台
               </span>
             </div>
 
-            <span
-              className={cn(
-                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold',
-                system?.dryRun
-                  ? "border-violet-400/40 bg-violet-500/15 text-violet-300 [[data-skin='light']_&]:border-indigo-500/35 [[data-skin='light']_&]:bg-indigo-500/10 [[data-skin='light']_&]:text-indigo-700"
-                  : "border-amber-400/45 bg-amber-400/15 text-amber-300 [[data-skin='light']_&]:border-amber-600/40 [[data-skin='light']_&]:bg-amber-500/14 [[data-skin='light']_&]:text-amber-800",
-              )}
-            >
-              <Zap className="h-3 w-3" aria-hidden />
-              {system ? (system.dryRun ? '模拟沙盘' : '实盘主网') : '同步中'}
-            </span>
+            {isFullscreen && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold',
+                  system?.dryRun
+                    ? 'border-accent/40 bg-accent/15 text-accent'
+                    : 'border-warn/45 bg-warn/15 text-warn',
+                )}
+              >
+                <Zap className="h-3 w-3" aria-hidden />
+                {system ? (system.dryRun ? '模拟沙盘' : '实盘主网') : '同步中'}
+              </span>
+            )}
 
             {traders.slice(0, 2).map((trader) => {
               const eq = equityOf(trader);
@@ -560,21 +553,17 @@ export function OverviewPage() {
                 <Link
                   key={trader.id}
                   to={`/traders/${trader.id}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-xs transition hover:border-emerald-400/50 hover:bg-white/[0.08] [[data-skin='light']_&]:border-slate-300/80 [[data-skin='light']_&]:bg-white/80 [[data-skin='light']_&]:hover:border-emerald-600/50 [[data-skin='light']_&]:hover:bg-white"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-base-700 bg-base-850/70 px-2 py-1 text-xs transition hover:border-up/50 hover:bg-base-800"
                 >
                   <span
                     className={cn(
                       'h-1.5 w-1.5 rounded-full',
-                      isRun
-                        ? "bg-emerald-400 animate-pulse [[data-skin='light']_&]:bg-emerald-600"
-                        : "bg-slate-500 [[data-skin='light']_&]:bg-slate-400",
+                      isRun ? 'bg-up animate-pulse' : 'bg-ink-faint',
                     )}
                   />
-                  <span className="font-semibold text-white [[data-skin='light']_&]:text-slate-900">{trader.name}</span>
-                  <span className="num font-mono text-[11px] text-emerald-300 [[data-skin='light']_&]:text-emerald-700">
-                    {fmtUsd(eq, 2)}
-                  </span>
-                  <ArrowUpRight className="h-3 w-3 text-slate-400 [[data-skin='light']_&]:text-slate-500" aria-hidden />
+                  <span className="font-semibold text-ink-strong">{trader.name}</span>
+                  <span className="num font-mono text-[11px] text-up">{fmtUsd(eq, 2)}</span>
+                  <ArrowUpRight className="h-3 w-3 text-ink-lo" aria-hidden />
                 </Link>
               );
             })}
@@ -585,10 +574,10 @@ export function OverviewPage() {
               <Link
                 key={m!.symbol}
                 to="/market"
-                className="inline-flex items-center gap-1.5 text-slate-300 transition hover:text-white [[data-skin='light']_&]:text-slate-600 [[data-skin='light']_&]:hover:text-slate-900"
+                className="inline-flex items-center gap-1.5 text-ink-mid transition hover:text-ink-strong"
               >
                 <CoinIcon symbol={m!.symbol} className="h-3.5 w-3.5" />
-                <span className="font-semibold text-white [[data-skin='light']_&]:text-slate-900">{m!.baseAsset}</span>
+                <span className="font-semibold text-ink-strong">{m!.baseAsset}</span>
                 <span className="num">{fmtPriceUsd(m!.price)}</span>
                 <span className={cn('num font-semibold', pnlColor(m!.changePercent24h))}>
                   {fmtPercent(m!.changePercent24h)}
@@ -598,58 +587,38 @@ export function OverviewPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="hidden items-center gap-1.5 rounded-lg border border-white/10 bg-black/40 px-2.5 py-1 font-mono text-[11px] sm:flex [[data-skin='light']_&]:border-slate-300/80 [[data-skin='light']_&]:bg-slate-100/90">
-              <Radio
-                className={cn(
-                  'h-3 w-3',
-                  socketOpen
-                    ? "text-emerald-400 animate-pulse [[data-skin='light']_&]:text-emerald-600"
-                    : "text-amber-400 [[data-skin='light']_&]:text-amber-600",
-                )}
-                aria-hidden
-              />
-              <span
-                className={cn(
-                  'font-sans text-[11px]',
-                  socketOpen
-                    ? "text-emerald-300 [[data-skin='light']_&]:text-emerald-700"
-                    : "text-amber-300 [[data-skin='light']_&]:text-amber-700",
-                )}
-              >
-                {socketOpen ? '实时推送' : '轮询同步'}
-              </span>
-              <span className="text-slate-600 [[data-skin='light']_&]:text-slate-300">|</span>
-              <span className="num font-bold tracking-wider text-white [[data-skin='light']_&]:text-slate-900">
-                {highFreqClock}
-              </span>
+            <div className="hidden items-center gap-1.5 rounded-md border border-base-700 bg-base-850/80 px-2.5 py-1 font-mono text-[11px] sm:flex">
+              {isFullscreen && (
+                <>
+                  <Radio
+                    className={cn(
+                      'h-3 w-3',
+                      socketOpen ? 'text-up animate-pulse' : 'text-warn',
+                    )}
+                    aria-hidden
+                  />
+                  <span className={cn('font-sans text-[11px]', socketOpen ? 'text-up' : 'text-warn')}>
+                    {socketOpen ? '实时推送' : '轮询同步'}
+                  </span>
+                  <span className="text-base-600">|</span>
+                </>
+              )}
+              <span className="num font-bold tracking-wider text-ink-strong">{highFreqClock}</span>
             </div>
 
             {!isFullscreen && (
-              <>
-                <Link
-                  to="/traders"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-white/15 bg-white/[0.05] px-2.5 text-xs font-medium text-slate-200 transition hover:border-violet-400/50 hover:text-white [[data-skin='light']_&]:border-slate-300/85 [[data-skin='light']_&]:bg-white/85 [[data-skin='light']_&]:text-slate-700 [[data-skin='light']_&]:hover:border-indigo-500/50 [[data-skin='light']_&]:hover:text-slate-950"
-                >
-                  机器人 ({traders.length})
-                </Link>
-                <Button variant="primary" className="h-7 px-2.5 text-xs" onClick={() => setNewOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" aria-hidden />
-                  新建
-                </Button>
-              </>
+              <Button variant="primary" size="sm" onClick={() => setNewOpen(true)}>
+                <Plus className="h-3.5 w-3.5" aria-hidden />
+                新建机器人
+              </Button>
             )}
 
-            <button
-              type="button"
+            <Button
+              variant={isFullscreen ? 'success' : 'ghost'}
+              size="sm"
               onClick={toggleFullscreen}
               title={isFullscreen ? '退出全屏大屏模式（Esc）' : '进入纯净全屏大屏模式（隐藏系统边栏与浏览器界面）'}
               aria-label={isFullscreen ? '退出全屏' : '全屏显示大屏'}
-              className={cn(
-                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition',
-                isFullscreen
-                  ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25 [[data-skin='light']_&]:border-emerald-600/45 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800 [[data-skin='light']_&]:hover:bg-emerald-500/20"
-                  : "border-white/15 bg-white/[0.05] text-slate-200 hover:border-emerald-400/50 hover:text-white [[data-skin='light']_&]:border-slate-300/85 [[data-skin='light']_&]:bg-white/85 [[data-skin='light']_&]:text-slate-700 [[data-skin='light']_&]:hover:border-emerald-600/50 [[data-skin='light']_&]:hover:text-slate-950",
-              )}
             >
               {isFullscreen ? (
                 <>
@@ -662,24 +631,24 @@ export function OverviewPage() {
                   全屏
                 </>
               )}
-            </button>
+            </Button>
           </div>
         </div>
 
         {(clockWarn || weightWarn || system?.tradingDisabled) && (
-          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/10 pt-1.5 text-[11px] [[data-skin='light']_&]:border-slate-300/75">
+          <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-base-750 pt-1.5 text-[11px]">
             {clockWarn && (
-              <span className="inline-flex items-center gap-1 text-amber-300 [[data-skin='light']_&]:text-amber-700">
+              <span className="inline-flex items-center gap-1 text-warn">
                 <ShieldAlert className="h-3 w-3" /> 时钟偏差 {fmtClockOffset(system?.clockOffsetMs)}
               </span>
             )}
             {weightWarn && (
-              <span className="inline-flex items-center gap-1 text-amber-300 [[data-skin='light']_&]:text-amber-700">
+              <span className="inline-flex items-center gap-1 text-warn">
                 <ShieldAlert className="h-3 w-3" /> API 权重 {weightPercent}%
               </span>
             )}
             {system?.tradingDisabled && (
-              <span className="inline-flex items-center gap-1 text-rose-400 [[data-skin='light']_&]:text-rose-700">
+              <span className="inline-flex items-center gap-1 text-down">
                 <ShieldAlert className="h-3 w-3" /> 全局交易已禁用
               </span>
             )}
@@ -692,11 +661,11 @@ export function OverviewPage() {
       {/* ================================================================== */}
       {marketStats.tickerItems.length > 0 && (
         <div
-          className="aq-marquee-wrap aq-obs-card relative flex h-8 shrink-0 items-center overflow-hidden rounded-lg border border-white/10 [[data-skin='light']_&]:border-slate-300/75"
+          className="aq-marquee-wrap aq-obs-card relative flex h-8 shrink-0 items-center overflow-hidden rounded-lg border border-base-700"
           aria-label="实时永续合约行情条"
         >
-          <div className="z-10 flex h-full shrink-0 items-center gap-1.5 border-r border-white/10 bg-[#0d1222] px-2.5 text-[11px] font-semibold text-emerald-300 [[data-skin='light']_&]:border-slate-300/75 [[data-skin='light']_&]:bg-slate-100/95 [[data-skin='light']_&]:text-emerald-700">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-ping [[data-skin='light']_&]:bg-emerald-600" />
+          <div className="z-10 flex h-full shrink-0 items-center gap-1.5 border-r border-base-700 bg-base-900 px-2.5 text-[11px] font-semibold text-up">
+            <span className="h-1.5 w-1.5 rounded-full bg-up animate-ping" />
             实时行情
           </div>
           <div className="relative flex-1 overflow-hidden">
@@ -707,19 +676,12 @@ export function OverviewPage() {
                   <Link
                     key={`${sym.symbol}-${idx}`}
                     to="/market"
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[11px] transition hover:border-violet-400/50 hover:bg-white/[0.08] [[data-skin='light']_&]:border-slate-300/70 [[data-skin='light']_&]:bg-white/80 [[data-skin='light']_&]:hover:border-indigo-500/50 [[data-skin='light']_&]:hover:bg-white"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded border border-base-750 bg-base-850/70 px-2 py-0.5 font-mono text-[11px] transition hover:border-accent/50 hover:bg-base-800"
                   >
                     <CoinIcon symbol={sym.symbol} className="h-3.5 w-3.5" />
-                    <span className="font-bold text-white [[data-skin='light']_&]:text-slate-900">{sym.baseAsset}</span>
-                    <span className="num text-slate-300 [[data-skin='light']_&]:text-slate-600">{fmtPriceUsd(sym.price)}</span>
-                    <span
-                      className={cn(
-                        'num font-bold',
-                        up
-                          ? "text-emerald-400 [[data-skin='light']_&]:text-emerald-700"
-                          : "text-rose-400 [[data-skin='light']_&]:text-rose-700",
-                      )}
-                    >
+                    <span className="font-bold text-ink-strong">{sym.baseAsset}</span>
+                    <span className="num text-ink-mid">{fmtPriceUsd(sym.price)}</span>
+                    <span className={cn('num font-bold', up ? 'text-up' : 'text-down')}>
                       {fmtPercent(sym.changePercent24h)}
                     </span>
                   </Link>
@@ -728,11 +690,11 @@ export function OverviewPage() {
             </div>
             <div
               aria-hidden
-              className="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-[#090d19] to-transparent [[data-skin='light']_&]:from-[#f4f6fb]"
+              className="pointer-events-none absolute inset-y-0 left-0 w-6 bg-gradient-to-r from-base-950 to-transparent"
             />
             <div
               aria-hidden
-              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[#090d19] to-transparent [[data-skin='light']_&]:from-[#f4f6fb]"
+              className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-base-950 to-transparent"
             />
           </div>
         </div>
@@ -745,13 +707,13 @@ export function OverviewPage() {
         {/* ======================== 左 3 栏：24H 表盘 + 实时终端 ======================== */}
         <div className="flex min-h-0 min-w-0 flex-col gap-2.5 xl:col-span-3">
           {/* L1: 24小时量子表盘 */}
-          <section className="aq-obs-card flex min-h-0 flex-col overflow-hidden rounded-xl border border-white/10 xl:min-h-[300px] xl:flex-[1.15] [[data-skin='light']_&]:border-slate-300/75">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-3 py-1.5 xl:py-2 [[data-skin='light']_&]:border-slate-200/90">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100 [[data-skin='light']_&]:text-slate-900">
-                <Sparkles className="h-3.5 w-3.5 text-emerald-400 [[data-skin='light']_&]:text-emerald-600" aria-hidden />
+          <section className="aq-obs-card flex min-h-0 flex-col overflow-hidden rounded-xl border border-base-700 xl:min-h-[300px] xl:flex-[1.15]">
+            <div className="flex shrink-0 items-center justify-between border-b border-base-750 px-3 py-1.5 xl:py-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-hi">
+                <Sparkles className="h-3.5 w-3.5 text-up" aria-hidden />
                 24小时量子表盘
               </div>
-              <span className="font-mono text-[10px] text-slate-400 [[data-skin='light']_&]:text-slate-500">96 档时段</span>
+              <span className="font-mono text-[10px] text-ink-lo">96 档时段</span>
             </div>
 
             <div className="relative h-[205px] p-1 sm:h-[225px] xl:h-auto xl:min-h-[210px] xl:flex-1">
@@ -769,22 +731,22 @@ export function OverviewPage() {
               />
             </div>
 
-            <div className="grid shrink-0 grid-cols-3 divide-x divide-white/[0.08] border-t border-white/[0.08] bg-white/[0.02] text-center font-mono [[data-skin='light']_&]:divide-slate-200/90 [[data-skin='light']_&]:border-slate-200/90 [[data-skin='light']_&]:bg-slate-50/75">
+            <div className="grid shrink-0 grid-cols-3 divide-x divide-base-750 border-t border-base-750 bg-base-850/40 text-center font-mono">
               <div className="px-1.5 py-1.5 xl:py-2">
-                <div className="font-sans text-[10px] text-slate-400 [[data-skin='light']_&]:text-slate-500">初始投入</div>
-                <div className="num mt-0.5 text-xs font-bold text-slate-100 [[data-skin='light']_&]:text-slate-900">
+                <div className="font-sans text-[10px] text-ink-lo">初始投入</div>
+                <div className="num mt-0.5 text-xs font-bold text-ink-hi">
                   {fmtUsd(committedCapital, 2)}
                 </div>
               </div>
               <div className="px-1.5 py-1.5 xl:py-2">
-                <div className="font-sans text-[10px] text-slate-400 [[data-skin='light']_&]:text-slate-500">持仓浮盈</div>
+                <div className="font-sans text-[10px] text-ink-lo">持仓浮盈</div>
                 <div className={cn('num mt-0.5 text-xs font-bold', pnlColor(unrealized))}>
                   {fmtUsdSigned(unrealized, 2)}
                 </div>
               </div>
               <div className="px-1.5 py-1.5 xl:py-2">
-                <div className="font-sans text-[10px] text-slate-400 [[data-skin='light']_&]:text-slate-500">在跑舰队</div>
-                <div className="num mt-0.5 text-xs font-bold text-emerald-400 [[data-skin='light']_&]:text-emerald-700">
+                <div className="font-sans text-[10px] text-ink-lo">在跑舰队</div>
+                <div className="num mt-0.5 text-xs font-bold text-up">
                   {runningCount}/{traders.length} · 仓{totalOpen}
                 </div>
               </div>
@@ -792,38 +754,38 @@ export function OverviewPage() {
           </section>
 
           {/* L2: 实时战况终端流 */}
-          <section className="aq-obs-card flex min-h-[220px] flex-1 flex-col overflow-hidden rounded-xl border border-white/10 [[data-skin='light']_&]:border-slate-300/75">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-3 py-2 [[data-skin='light']_&]:border-slate-200/90">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300 [[data-skin='light']_&]:text-emerald-700">
+          <section className="aq-obs-card flex min-h-[220px] flex-1 flex-col overflow-hidden rounded-xl border border-base-700">
+            <div className="flex shrink-0 items-center justify-between border-b border-base-750 px-3 py-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-up">
                 <Terminal className="h-3.5 w-3.5" aria-hidden />
                 实时战况终端流
               </div>
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400 [[data-skin='light']_&]:text-slate-500">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse [[data-skin='light']_&]:bg-emerald-600" />
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-ink-lo">
+                <span className="h-1.5 w-1.5 rounded-full bg-up animate-pulse" />
                 {wirePool.length} 条实时
               </span>
             </div>
 
             <div className="relative min-h-0 flex-1 overflow-hidden">
-              <div className="h-full divide-y divide-white/[0.05] overflow-hidden px-2.5 py-1 font-mono text-[11px] [[data-skin='light']_&]:divide-slate-200/80">
+              <div className="h-full divide-y divide-base-750/70 overflow-hidden px-2.5 py-1 font-mono text-[11px]">
                 {visibleWire.length === 0 ? (
-                  <div className="py-10 text-center font-sans text-xs text-slate-500">正在接入实时量化数据流…</div>
+                  <div className="py-10 text-center font-sans text-xs text-ink-faint">正在接入实时量化数据流…</div>
                 ) : (
                   visibleWire.map((item, idx) => (
                     <Link
                       key={`${item.key}-${idx}`}
                       to={item.to ?? '/market'}
                       className={cn(
-                        "flex items-center justify-between gap-2 py-1.5 transition hover:bg-white/[0.05] [[data-skin='light']_&]:hover:bg-slate-100/80",
-                        idx === 0 && "bg-emerald-500/[0.06] [[data-skin='light']_&]:bg-emerald-500/[0.08]",
+                        'flex items-center justify-between gap-2 py-1.5 transition hover:bg-base-850/70',
+                        idx === 0 && 'bg-up/10',
                       )}
                     >
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 text-[10px] text-slate-500">{item.time}</span>
+                        <span className="shrink-0 text-[10px] text-ink-faint">{item.time}</span>
                         <span className={cn('shrink-0 rounded border px-1 py-px font-sans text-[10px] font-semibold', item.tagCls)}>
                           {item.tag}
                         </span>
-                        <span className="truncate font-sans text-slate-200 [[data-skin='light']_&]:text-slate-800">
+                        <span className="truncate font-sans text-ink-mid">
                           {item.body}
                         </span>
                       </div>
@@ -834,7 +796,7 @@ export function OverviewPage() {
               </div>
               <div
                 aria-hidden
-                className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-[#080b14] to-transparent [[data-skin='light']_&]:from-[#f8fafc]"
+                className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-base-950 to-transparent"
               />
             </div>
           </section>
@@ -843,48 +805,45 @@ export function OverviewPage() {
         {/* ======================== 中 6 栏：360° 极坐标态势雷达 + 收益分布频谱 ======================== */}
         <div className="flex min-h-0 min-w-0 flex-col gap-2.5 xl:col-span-6">
           {/* C1: 主舞台（360° 极坐标全市场态势雷达 / 信号神经流 一键切换） */}
-          <section className="aq-obs-card relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-violet-500/35 xl:min-h-[340px] xl:flex-[1.65] [[data-skin='light']_&]:border-indigo-300/85">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.02] px-3.5 py-2 [[data-skin='light']_&]:border-slate-200/90 [[data-skin='light']_&]:bg-slate-50/70">
+          <section className="aq-obs-card relative flex min-h-0 flex-col overflow-hidden rounded-xl border border-accent/40 xl:min-h-[340px] xl:flex-[1.65]">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-750 bg-base-850/40 px-3.5 py-2">
               <div className="flex items-center gap-2">
-                <Radar className="h-4 w-4 text-emerald-400 [[data-skin='light']_&]:text-emerald-600" aria-hidden />
-                <span className="text-xs font-bold tracking-wide text-white [[data-skin='light']_&]:text-slate-900">
+                <Radar className="h-4 w-4 text-up" aria-hidden />
+                <span className="text-xs font-bold tracking-wide text-ink-strong">
                   {stageMode === 'radar'
                     ? `全市场 ${fmtInt(marketSymbols.length || system?.tradableSymbols)} 永续极坐标态势雷达`
                     : '实时量化信号神经网络流（行情 → 评分 → 决策 → 执行）'}
                 </span>
-                <span className="hidden rounded border border-emerald-400/35 bg-emerald-400/12 px-1.5 py-px text-[10px] font-semibold text-emerald-300 sm:inline [[data-skin='light']_&]:border-emerald-600/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-700">
+                <span className="hidden rounded border border-up/35 bg-up/15 px-1.5 py-px text-[10px] font-semibold text-up sm:inline">
                   实时扫描
                 </span>
               </div>
 
-              <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-black/40 p-0.5 text-[11px] [[data-skin='light']_&]:border-slate-300/80 [[data-skin='light']_&]:bg-slate-100/90">
-                <button
-                  type="button"
-                  onClick={() => setStageMode('radar')}
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold transition',
-                    stageMode === 'radar'
-                      ? "bg-violet-500 text-white shadow-sm [[data-skin='light']_&]:bg-indigo-600 [[data-skin='light']_&]:text-white"
-                      : "text-slate-400 hover:text-white [[data-skin='light']_&]:text-slate-600 [[data-skin='light']_&]:hover:text-slate-900",
-                  )}
-                >
-                  <Radar className="h-3 w-3" />
-                  极坐标雷达
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStageMode('pipeline')}
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold transition',
-                    stageMode === 'pipeline'
-                      ? "bg-violet-500 text-white shadow-sm [[data-skin='light']_&]:bg-indigo-600 [[data-skin='light']_&]:text-white"
-                      : "text-slate-400 hover:text-white [[data-skin='light']_&]:text-slate-600 [[data-skin='light']_&]:hover:text-slate-900",
-                  )}
-                >
-                  <GitBranch className="h-3 w-3" />
-                  信号神经流
-                </button>
-              </div>
+              <SegmentedControl
+                size="xs"
+                value={stageMode}
+                onChange={setStageMode}
+                options={[
+                  {
+                    value: 'radar',
+                    label: (
+                      <span className="inline-flex items-center gap-1">
+                        <Radar className="h-3 w-3" aria-hidden />
+                        极坐标雷达
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'pipeline',
+                    label: (
+                      <span className="inline-flex items-center gap-1">
+                        <GitBranch className="h-3 w-3" aria-hidden />
+                        信号神经流
+                      </span>
+                    ),
+                  },
+                ]}
+              />
             </div>
 
             <div className="relative h-[300px] sm:h-[330px] xl:h-auto xl:min-h-[280px] xl:flex-1">
@@ -901,30 +860,30 @@ export function OverviewPage() {
                 />
               )}
 
-              <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap items-center gap-2 rounded-lg border border-white/10 bg-[#080b13]/85 px-2.5 py-1 text-[10.5px] text-slate-300 backdrop-blur-sm [[data-skin='light']_&]:border-slate-300/80 [[data-skin='light']_&]:bg-white/90 [[data-skin='light']_&]:text-slate-700 [[data-skin='light']_&]:shadow-sm">
+              <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap items-center gap-2 rounded-lg border border-base-700 bg-base-900/95 px-2.5 py-1 text-[10.5px] text-ink-mid">
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-amber-300 shadow-[0_0_6px_#fbbf24] [[data-skin='light']_&]:bg-amber-500 [[data-skin='light']_&]:shadow-none" />
+                  <span className="h-2 w-2 rounded-full bg-warn" />
                   AI500 雷达焦点 ({radarItems.length})
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-emerald-400 [[data-skin='light']_&]:bg-emerald-600" />
+                  <span className="h-2 w-2 rounded-full bg-up" />
                   上涨 ({marketStats.upCount})
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-rose-400 [[data-skin='light']_&]:bg-rose-600" />
+                  <span className="h-2 w-2 rounded-full bg-down" />
                   下跌 ({marketStats.downCount})
                 </span>
               </div>
 
-              <div className="pointer-events-none absolute bottom-2 right-3 hidden items-center gap-2 rounded-lg border border-white/10 bg-[#080b13]/85 px-2.5 py-1 text-[10.5px] backdrop-blur-sm sm:flex [[data-skin='light']_&]:border-slate-300/80 [[data-skin='light']_&]:bg-white/90 [[data-skin='light']_&]:shadow-sm">
-                <span className="text-slate-400 [[data-skin='light']_&]:text-slate-600">多头广度</span>
-                <div className="flex h-1.5 w-16 overflow-hidden rounded-full bg-rose-500/40 [[data-skin='light']_&]:bg-rose-200">
+              <div className="pointer-events-none absolute bottom-2 right-3 hidden items-center gap-2 rounded-lg border border-base-700 bg-base-900/95 px-2.5 py-1 text-[10.5px] sm:flex">
+                <span className="text-ink-lo">多头广度</span>
+                <div className="flex h-1.5 w-16 overflow-hidden rounded-full bg-down/35">
                   <div
-                    className="h-full bg-gradient-to-r from-emerald-400 to-cyan-300 transition-all duration-500 [[data-skin='light']_&]:from-emerald-600 [[data-skin='light']_&]:to-teal-500"
+                    className="h-full bg-up transition-all duration-500"
                     style={{ width: `${marketStats.bullPct}%` }}
                   />
                 </div>
-                <span className="num font-mono font-bold text-emerald-300 [[data-skin='light']_&]:text-emerald-700">
+                <span className="num font-mono font-bold text-up">
                   {marketStats.bullPct}%
                 </span>
               </div>
@@ -932,29 +891,29 @@ export function OverviewPage() {
           </section>
 
           {/* C2: 全市场 522 币种收益分布频谱 */}
-          <section className="aq-obs-card flex min-h-0 flex-col overflow-hidden rounded-xl border border-white/10 xl:min-h-[185px] xl:flex-1 [[data-skin='light']_&]:border-slate-300/75">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] px-3.5 py-2 [[data-skin='light']_&]:border-slate-200/90">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-100 [[data-skin='light']_&]:text-slate-900">
-                <Activity className="h-3.5 w-3.5 text-violet-400 [[data-skin='light']_&]:text-indigo-600" aria-hidden />
+          <section className="aq-obs-card flex min-h-0 flex-col overflow-hidden rounded-xl border border-base-700 xl:min-h-[185px] xl:flex-1">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-base-750 px-3.5 py-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-ink-hi">
+                <Activity className="h-3.5 w-3.5 text-accent" aria-hidden />
                 全市场 522 币种收益分布频谱
               </div>
               <div className="flex flex-wrap items-center gap-2.5 font-mono text-[10.5px]">
-                <span className="font-sans text-slate-400 [[data-skin='light']_&]:text-slate-600">
+                <span className="font-sans text-ink-lo">
                   24h 总额{' '}
-                  <strong className="num font-mono text-white [[data-skin='light']_&]:text-slate-900">
+                  <strong className="num font-mono text-ink-strong">
                     {fmtCompactAmount(marketStats.totalVol, 'USDT')}
                   </strong>
                 </span>
-                <span className="font-sans text-slate-400 [[data-skin='light']_&]:text-slate-600">
+                <span className="font-sans text-ink-lo">
                   中位数{' '}
                   <strong className={cn('num font-mono', pnlColor(marketStats.medianPct))}>
                     {fmtPercent(marketStats.medianPct)}
                   </strong>
                 </span>
-                <span className="rounded bg-emerald-500/15 px-1.5 py-px font-semibold text-emerald-300 [[data-skin='light']_&]:bg-emerald-500/14 [[data-skin='light']_&]:text-emerald-800">
+                <span className="rounded bg-up/15 px-1.5 py-px font-semibold text-up">
                   暴涨(&gt;10%) {marketStats.surgeCount}币
                 </span>
-                <span className="rounded bg-rose-500/15 px-1.5 py-px font-semibold text-rose-300 [[data-skin='light']_&]:bg-rose-500/14 [[data-skin='light']_&]:text-rose-800">
+                <span className="rounded bg-down/15 px-1.5 py-px font-semibold text-down">
                   暴跌(&lt;-10%) {marketStats.crashCount}币
                 </span>
               </div>
@@ -969,77 +928,69 @@ export function OverviewPage() {
         {/* ======================== 右 3 栏：量化引擎态势 + 4×4 动能热力矩阵 ======================== */}
         <aside className="flex min-h-0 min-w-0 flex-col gap-2.5 xl:col-span-3">
           {/* R1: 量化引擎运行态势 */}
-          <section className="aq-obs-card shrink-0 overflow-hidden rounded-xl border border-white/10 [[data-skin='light']_&]:border-slate-300/75">
-            <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-2 [[data-skin='light']_&]:border-slate-200/90">
-              <span className="text-xs font-semibold text-slate-100 [[data-skin='light']_&]:text-slate-900">
+          <section className="aq-obs-card shrink-0 overflow-hidden rounded-xl border border-base-700">
+            <div className="flex items-center justify-between border-b border-base-750 px-3 py-2">
+              <span className="text-xs font-semibold text-ink-hi">
                 量化引擎运行态势
               </span>
               <div className="flex h-3.5 items-end gap-[2px]" aria-hidden>
                 <span
                   className={cn(
                     'w-[2.5px] rounded-full',
-                    runningCount > 0
-                      ? "aq-eq-bar-1 h-3.5 bg-emerald-400 [[data-skin='light']_&]:bg-emerald-600"
-                      : "h-1 bg-slate-700 [[data-skin='light']_&]:bg-slate-300",
+                    runningCount > 0 ? 'aq-eq-bar-1 h-3.5 bg-up' : 'h-1 bg-base-700',
                   )}
                 />
                 <span
                   className={cn(
                     'w-[2.5px] rounded-full',
-                    runningCount > 0
-                      ? "aq-eq-bar-2 h-3.5 bg-cyan-400 [[data-skin='light']_&]:bg-sky-600"
-                      : "h-1.5 bg-slate-700 [[data-skin='light']_&]:bg-slate-300",
+                    runningCount > 0 ? 'aq-eq-bar-2 h-3.5 bg-accent-hi' : 'h-1.5 bg-base-700',
                   )}
                 />
                 <span
                   className={cn(
                     'w-[2.5px] rounded-full',
-                    runningCount > 0
-                      ? "aq-eq-bar-3 h-3.5 bg-violet-400 [[data-skin='light']_&]:bg-indigo-600"
-                      : "h-1 bg-slate-700 [[data-skin='light']_&]:bg-slate-300",
+                    runningCount > 0 ? 'aq-eq-bar-3 h-3.5 bg-accent' : 'h-1 bg-base-700',
                   )}
                 />
                 <span
                   className={cn(
                     'w-[2.5px] rounded-full',
-                    runningCount > 0
-                      ? "aq-eq-bar-4 h-3.5 bg-emerald-400 [[data-skin='light']_&]:bg-emerald-600"
-                      : "h-2 bg-slate-700 [[data-skin='light']_&]:bg-slate-300",
+                    runningCount > 0 ? 'aq-eq-bar-4 h-3.5 bg-up' : 'h-2 bg-base-700',
                   )}
                 />
               </div>
             </div>
 
-            <div className="divide-y divide-white/[0.06] px-3 py-1 text-[11px] [[data-skin='light']_&]:divide-slate-200/85">
+            <div className="divide-y divide-base-750 px-3 py-1 text-[11px]">
               <div className="flex items-center justify-between gap-2 py-2">
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white [[data-skin='light']_&]:text-slate-900">
+                  <div className="text-xs font-semibold text-ink-strong">
                     全市场脉搏雷达
                   </div>
-                  <div className="truncate text-[10.5px] text-slate-400 [[data-skin='light']_&]:text-slate-600">
+                  <div className="truncate text-[10.5px] text-ink-lo">
                     {fmtInt(marketSymbols.length || system?.tradableSymbols)} 永续合约 · 零限频监听
                   </div>
                 </div>
-                <span className="shrink-0 rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 [[data-skin='light']_&]:border-emerald-600/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800">
+                <span className="shrink-0 rounded border border-up/40 bg-up/15 px-1.5 py-0.5 text-[10px] font-semibold text-up">
                   扫描中
                 </span>
               </div>
 
               <Link
                 to={primaryManagedTrader ? `/traders/${primaryManagedTrader.id}` : '/market'}
-                className="flex items-center justify-between gap-2 py-2 transition hover:bg-white/[0.04] [[data-skin='light']_&]:hover:bg-slate-100/70"
+                className="flex items-center justify-between gap-2 py-2 transition hover:bg-base-850/60"
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white [[data-skin='light']_&]:text-slate-900">
+                  <div className="text-xs font-semibold text-ink-strong">
                     AI500 六维评分
                   </div>
-                  <div className="truncate text-[10.5px] text-amber-300 [[data-skin='light']_&]:text-amber-700">
+                  <div className="truncate text-[10.5px] text-warn">
                     {radarItems[0]
                       ? `榜首 ${radarItems[0].symbol.replace(/USDT$/, '')} ${Math.round(radarItems[0].score)}分 · 共 ${radarItems.length} 焦点`
                       : '等待下一轮全市场扫描'}
                   </div>
                 </div>
-                <span className="shrink-0 rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300 [[data-skin='light']_&]:border-amber-600/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800">
+                <span className="shrink-0 rounded border border-warn/40 bg-warn/15 px-1.5 py-0.5 text-[10px] font-semibold text-warn">
                   聚焦中
                 </span>
               </Link>
@@ -1050,31 +1001,31 @@ export function OverviewPage() {
                     ? `/traders/${latestDecision.traderId}/decisions/${latestDecision.id}`
                     : '/traders'
                 }
-                className="flex items-center justify-between gap-2 py-2 transition hover:bg-white/[0.04] [[data-skin='light']_&]:hover:bg-slate-100/70"
+                className="flex items-center justify-between gap-2 py-2 transition hover:bg-base-850/60"
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white [[data-skin='light']_&]:text-slate-900">
+                  <div className="text-xs font-semibold text-ink-strong">
                     LLM 三段式大脑
                   </div>
-                  <div className="truncate text-[10.5px] text-violet-300 [[data-skin='light']_&]:text-indigo-700">
+                  <div className="truncate text-[10.5px] text-accent">
                     {latestDecision
                       ? `周期 #${latestDecision.cycleNumber}${latestCachePct !== null ? ` · 缓存 ${latestCachePct}%` : ''} · ${timeAgo(latestDecision.timestamp)}`
                       : '暂无决策周期'}
                   </div>
                 </div>
-                <span className="shrink-0 rounded border border-violet-400/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300 [[data-skin='light']_&]:border-indigo-600/35 [[data-skin='light']_&]:bg-indigo-500/12 [[data-skin='light']_&]:text-indigo-800">
+                <span className="shrink-0 rounded border border-accent/40 bg-accent/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent">
                   在线中
                 </span>
               </Link>
 
               <div className="flex items-center justify-between gap-2 py-2">
                 <div className="min-w-0">
-                  <div className="text-xs font-semibold text-white [[data-skin='light']_&]:text-slate-900">硬风控闸门</div>
-                  <div className="truncate text-[10.5px] text-slate-400 [[data-skin='light']_&]:text-slate-600">
+                  <div className="text-xs font-semibold text-ink-strong">硬风控闸门</div>
+                  <div className="truncate text-[10.5px] text-ink-lo">
                     {totalOpen} 活跃持仓 · 浮盈 {fmtUsdSigned(unrealized, 2)}
                   </div>
                 </div>
-                <span className="shrink-0 rounded border border-sky-400/40 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 [[data-skin='light']_&]:border-sky-600/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800">
+                <span className="shrink-0 rounded border border-accent-hi/40 bg-accent/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent-hi">
                   已布防
                 </span>
               </div>
@@ -1082,23 +1033,20 @@ export function OverviewPage() {
           </section>
 
           {/* R2: 4×4 全市场动能热力矩阵 */}
-          <section className="aq-obs-card flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-xl border border-white/10 [[data-skin='light']_&]:border-slate-300/75">
-            <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-3 py-2 [[data-skin='light']_&]:border-slate-200/90">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100 [[data-skin='light']_&]:text-slate-900">
-                <Flame className="h-3.5 w-3.5 text-amber-400 [[data-skin='light']_&]:text-amber-600" aria-hidden />
+          <section className="aq-obs-card flex min-h-[260px] flex-1 flex-col overflow-hidden rounded-xl border border-base-700">
+            <div className="flex shrink-0 items-center justify-between border-b border-base-750 px-3 py-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-hi">
+                <Flame className="h-3.5 w-3.5 text-warn" aria-hidden />
                 全市场动能热力矩阵
               </div>
-              <Link
-                to="/market"
-                className="text-[11px] text-violet-300 hover:underline [[data-skin='light']_&]:text-indigo-700"
-              >
+              <Link to="/market" className="text-[11px] text-accent hover:underline">
                 全市场 →
               </Link>
             </div>
 
             <div className="grid min-h-0 flex-1 grid-cols-4 gap-1.5 p-2.5">
               {marketStats.heatTiles.length === 0 ? (
-                <div className="col-span-4 flex items-center justify-center text-xs text-slate-500">
+                <div className="col-span-4 flex items-center justify-center text-xs text-ink-faint">
                   正在接入全市场热力矩阵…
                 </div>
               ) : (
@@ -1108,18 +1056,18 @@ export function OverviewPage() {
                   const intensity = Math.min(1, Math.abs(pct) / 22);
                   const bg = isLightSkin
                     ? up
-                      ? `rgba(16, 185, 129, ${(0.11 + intensity * 0.24).toFixed(2)})`
-                      : `rgba(244, 63, 94, ${(0.11 + intensity * 0.24).toFixed(2)})`
+                      ? `rgba(5, 150, 105, ${(0.10 + intensity * 0.22).toFixed(2)})`
+                      : `rgba(220, 38, 38, ${(0.10 + intensity * 0.22).toFixed(2)})`
                     : up
-                      ? `rgba(14, 203, 129, ${(0.14 + intensity * 0.42).toFixed(2)})`
-                      : `rgba(246, 70, 93, ${(0.14 + intensity * 0.42).toFixed(2)})`;
+                      ? `rgba(14, 203, 129, ${(0.14 + intensity * 0.36).toFixed(2)})`
+                      : `rgba(246, 70, 93, ${(0.14 + intensity * 0.36).toFixed(2)})`;
                   const border = isLightSkin
                     ? up
                       ? `rgba(5, 150, 105, ${(0.28 + intensity * 0.36).toFixed(2)})`
-                      : `rgba(225, 29, 72, ${(0.28 + intensity * 0.36).toFixed(2)})`
+                      : `rgba(220, 38, 38, ${(0.28 + intensity * 0.36).toFixed(2)})`
                     : up
-                      ? `rgba(52, 211, 153, ${(0.25 + intensity * 0.5).toFixed(2)})`
-                      : `rgba(251, 113, 133, ${(0.25 + intensity * 0.5).toFixed(2)})`;
+                      ? `rgba(14, 203, 129, ${(0.26 + intensity * 0.45).toFixed(2)})`
+                      : `rgba(246, 70, 93, ${(0.26 + intensity * 0.45).toFixed(2)})`;
                   return (
                     <Link
                       key={sym.symbol}
@@ -1128,13 +1076,13 @@ export function OverviewPage() {
                       style={{ backgroundColor: bg, borderColor: border }}
                       className={cn(
                         'flex flex-col items-center justify-center rounded-lg border px-1 py-1.5 text-center font-mono transition hover:scale-[1.04]',
-                        isLightSkin ? 'hover:brightness-95' : 'hover:brightness-125',
+                        isLightSkin ? 'hover:brightness-95' : 'hover:brightness-110',
                       )}
                     >
                       <span
                         className={cn(
                           'max-w-full truncate text-[10px] font-bold tracking-tight',
-                          isLightSkin ? (up ? 'text-emerald-950' : 'text-rose-950') : 'text-white',
+                          isLightSkin ? 'text-ink-strong' : 'text-white',
                         )}
                       >
                         {sym.baseAsset.slice(0, 6)}
@@ -1144,11 +1092,9 @@ export function OverviewPage() {
                           'num mt-0.5 text-[11px] font-extrabold leading-none',
                           isLightSkin
                             ? up
-                              ? 'text-emerald-800'
-                              : 'text-rose-800'
-                            : up
-                              ? 'text-emerald-100'
-                              : 'text-rose-100',
+                              ? 'text-up'
+                              : 'text-down'
+                            : 'text-white',
                         )}
                       >
                         {pct >= 0 ? '+' : ''}
@@ -1161,14 +1107,14 @@ export function OverviewPage() {
             </div>
 
             {radarItems.length > 0 && (
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.08] bg-white/[0.02] px-3 py-2 text-[10.5px] [[data-skin='light']_&]:border-slate-200/90 [[data-skin='light']_&]:bg-slate-50/75">
-                <span className="font-semibold text-slate-400 [[data-skin='light']_&]:text-slate-600">雷达高分榜</span>
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-base-750 bg-base-850/40 px-3 py-2 text-[10.5px]">
+                <span className="font-semibold text-ink-lo">雷达高分榜</span>
                 <div className="flex flex-wrap items-center gap-1.5 font-mono">
                   {radarItems.slice(0, 3).map((r) => (
                     <Link
                       key={r.symbol}
                       to={primaryManagedTrader ? `/traders/${primaryManagedTrader.id}` : '/market'}
-                      className="rounded border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 font-bold text-amber-200 transition hover:bg-amber-400/25 [[data-skin='light']_&]:border-amber-600/35 [[data-skin='light']_&]:bg-amber-500/14 [[data-skin='light']_&]:text-amber-800 [[data-skin='light']_&]:hover:bg-amber-500/22"
+                      className="rounded border border-warn/40 bg-warn/15 px-1.5 py-0.5 font-bold text-warn transition hover:bg-warn/25"
                     >
                       {r.symbol.replace(/USDT$/, '')} {Math.round(r.score)}
                     </Link>

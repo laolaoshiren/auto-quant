@@ -15,7 +15,7 @@ import type { DecisionRecord } from '@aq/shared';
 import type { ManagedRadarItemView, MarketSymbol } from '../../lib/api';
 import type { EquityPoint } from '../equityCurve';
 import { fmtAsset, fmtPercent, fmtPriceUsd, fmtUsdSigned } from '../../lib/format';
-import { APPEARANCE_EVENT } from '../../templates/lib/appearance';
+import { APPEARANCE_EVENT } from '../../lib/appearance';
 
 function getIsLightSkin(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.skin === 'light';
@@ -154,12 +154,12 @@ export function HeatclockCanvas({
       const bgGrad = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.15);
       if (light) {
         bgGrad.addColorStop(0, 'rgba(5, 150, 105, 0.09)');
-        bgGrad.addColorStop(0.55, 'rgba(79, 70, 229, 0.05)');
-        bgGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        bgGrad.addColorStop(0.55, 'rgba(37, 99, 235, 0.05)');
+        bgGrad.addColorStop(1, 'rgba(243, 245, 248, 0)');
       } else {
         bgGrad.addColorStop(0, 'rgba(14, 203, 129, 0.10)');
-        bgGrad.addColorStop(0.55, 'rgba(112, 96, 245, 0.05)');
-        bgGrad.addColorStop(1, 'rgba(6, 8, 13, 0)');
+        bgGrad.addColorStop(0.55, 'rgba(59, 130, 246, 0.06)');
+        bgGrad.addColorStop(1, 'rgba(11, 14, 17, 0)');
       }
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
@@ -208,11 +208,11 @@ export function HeatclockCanvas({
         ctx.arc(cx, cy, maxR * ratio, 0, Math.PI * 2);
         ctx.strokeStyle = light
           ? idx === 0
-            ? 'rgba(15, 23, 42, 0.18)'
-            : 'rgba(15, 23, 42, 0.10)'
+            ? 'rgba(17, 24, 39, 0.18)'
+            : 'rgba(17, 24, 39, 0.10)'
           : idx === 0
-            ? 'rgba(148, 163, 184, 0.18)'
-            : 'rgba(148, 163, 184, 0.10)';
+            ? 'rgba(148, 161, 181, 0.18)'
+            : 'rgba(148, 161, 181, 0.10)';
         ctx.lineWidth = idx === 3 ? 1.2 : 0.8;
         ctx.stroke();
       });
@@ -240,13 +240,13 @@ export function HeatclockCanvas({
               : `rgba(14, 203, 129, ${0.44 + k * 0.12})`;
           } else if (buckets[s]! > 0.2) {
             ctx.strokeStyle = light
-              ? `rgba(79, 70, 229, ${0.42 + k * 0.11})`
-              : `rgba(192, 132, 252, ${0.32 + k * 0.11})`;
+              ? `rgba(37, 99, 235, ${0.42 + k * 0.11})`
+              : `rgba(96, 165, 250, ${0.34 + k * 0.11})`;
           } else {
             ctx.strokeStyle = light
               ? symUp
                 ? `rgba(5, 150, 105, ${0.24 + k * 0.09})`
-                : `rgba(225, 29, 72, ${0.24 + k * 0.09})`
+                : `rgba(220, 38, 38, ${0.24 + k * 0.09})`
               : symUp
                 ? `rgba(14, 203, 129, ${0.15 + k * 0.07})`
                 : `rgba(246, 70, 93, ${0.15 + k * 0.07})`;
@@ -271,7 +271,7 @@ export function HeatclockCanvas({
         ctx.fillStyle = light
           ? s.changePercent24h >= 0
             ? `rgba(5, 150, 105, ${(0.45 + 0.45 * twinkle).toFixed(2)})`
-            : `rgba(225, 29, 72, ${(0.45 + 0.45 * twinkle).toFixed(2)})`
+            : `rgba(220, 38, 38, ${(0.45 + 0.45 * twinkle).toFixed(2)})`
           : s.changePercent24h >= 0
             ? `rgba(14, 203, 129, ${(0.35 + 0.55 * twinkle).toFixed(2)})`
             : `rgba(246, 70, 93, ${(0.35 + 0.55 * twinkle).toFixed(2)})`;
@@ -282,13 +282,13 @@ export function HeatclockCanvas({
       ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = light ? 'rgba(51, 65, 85, 0.85)' : 'rgba(148, 163, 184, 0.6)';
+      ctx.fillStyle = light ? 'rgba(75, 85, 99, 0.85)' : 'rgba(148, 161, 181, 0.72)';
       for (let hr = 0; hr < 24; hr += 3) {
         const a = (hr / 24) * Math.PI * 2 - Math.PI / 2;
         ctx.fillText(
           `${String(hr).padStart(2, '0')}时`,
-          cx + Math.cos(a) * (maxR * 0.585),
-          cy + Math.sin(a) * (maxR * 0.585),
+          cx + Math.cos(a) * (maxR * 0.65),
+          cy + Math.sin(a) * (maxR * 0.65),
         );
       }
 
@@ -314,8 +314,8 @@ export function HeatclockCanvas({
         });
         ctx.strokeStyle = light
           ? d.realizedPnl >= 0
-            ? 'rgba(4, 120, 87, 0.90)'
-            : 'rgba(190, 18, 60, 0.90)'
+            ? 'rgba(5, 150, 105, 0.90)'
+            : 'rgba(220, 38, 38, 0.90)'
           : d.realizedPnl >= 0
             ? 'rgba(14, 203, 129, 0.88)'
             : 'rgba(246, 70, 93, 0.88)';
@@ -331,7 +331,7 @@ export function HeatclockCanvas({
       ctx.beginPath();
       ctx.moveTo(baseX, baseY);
       ctx.lineTo(tipX, tipY);
-      ctx.strokeStyle = light ? 'rgba(51, 65, 85, 0.85)' : 'rgba(226, 232, 240, 0.9)';
+      ctx.strokeStyle = light ? 'rgba(55, 65, 81, 0.85)' : 'rgba(237, 241, 247, 0.90)';
       ctx.lineWidth = 1.4;
       ctx.stroke();
 
@@ -345,25 +345,25 @@ export function HeatclockCanvas({
 
       // 中心全中文全息读数
       ctx.textAlign = 'center';
-      ctx.fillStyle = light ? '#475569' : 'rgba(148, 163, 184, 0.82)';
+      ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.85)';
       ctx.font = '600 10px system-ui, -apple-system, sans-serif';
       ctx.fillText(d.paperOnly ? '模拟账户权益' : '实盘账户权益', cx, cy - 26);
 
-      ctx.fillStyle = light ? '#0f172a' : '#f8fafc';
+      ctx.fillStyle = light ? '#090d14' : '#ffffff';
       ctx.font = '700 21px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(fmtAsset(d.accountEquity, 'USDT', 2).replace(' USDT', ''), cx, cy - 5);
 
       ctx.fillStyle = light
         ? d.realizedPnl >= 0
-          ? '#047857'
-          : '#be123c'
+          ? '#059669'
+          : '#dc2626'
         : d.realizedPnl >= 0
           ? '#0ecb81'
           : '#f6465d';
       ctx.font = '700 12px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(`${fmtUsdSigned(d.realizedPnl, 2)} (${fmtPercent(d.returnPct)})`, cx, cy + 15);
 
-      ctx.fillStyle = light ? '#475569' : 'rgba(148, 163, 184, 0.78)';
+      ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.82)';
       ctx.font = '600 10px system-ui, -apple-system, sans-serif';
       const wrText =
         d.winRatePct !== null
@@ -465,13 +465,13 @@ export function PolarAlphaRadarCanvas({
       // 柔和环境光晕
       const bgGlow = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.45);
       if (light) {
-        bgGlow.addColorStop(0, 'rgba(79, 70, 229, 0.08)');
+        bgGlow.addColorStop(0, 'rgba(37, 99, 235, 0.08)');
         bgGlow.addColorStop(0.55, 'rgba(5, 150, 105, 0.04)');
-        bgGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        bgGlow.addColorStop(1, 'rgba(243, 245, 248, 0)');
       } else {
-        bgGlow.addColorStop(0, 'rgba(112, 96, 245, 0.14)');
+        bgGlow.addColorStop(0, 'rgba(59, 130, 246, 0.14)');
         bgGlow.addColorStop(0.55, 'rgba(14, 203, 129, 0.06)');
-        bgGlow.addColorStop(1, 'rgba(6, 9, 18, 0)');
+        bgGlow.addColorStop(1, 'rgba(11, 14, 17, 0)');
       }
       ctx.fillStyle = bgGlow;
       ctx.fillRect(0, 0, w, h);
@@ -489,11 +489,11 @@ export function PolarAlphaRadarCanvas({
         ctx.arc(cx, cy, rr, 0, Math.PI * 2);
         ctx.strokeStyle = light
           ? ring.frac === 1
-            ? 'rgba(2, 132, 199, 0.34)'
-            : 'rgba(15, 23, 42, 0.11)'
+            ? 'rgba(37, 99, 235, 0.34)'
+            : 'rgba(17, 24, 39, 0.11)'
           : ring.frac === 1
-            ? 'rgba(56, 189, 248, 0.24)'
-            : 'rgba(148, 163, 184, 0.11)';
+            ? 'rgba(96, 165, 250, 0.30)'
+            : 'rgba(148, 161, 181, 0.12)';
         ctx.lineWidth = ring.frac === 1 ? 1.2 : 0.8;
         ctx.stroke();
 
@@ -501,12 +501,12 @@ export function PolarAlphaRadarCanvas({
         ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillStyle = light ? 'rgba(51, 65, 85, 0.78)' : 'rgba(148, 163, 184, 0.45)';
+        ctx.fillStyle = light ? 'rgba(75, 85, 99, 0.82)' : 'rgba(148, 161, 181, 0.55)';
         ctx.fillText(ring.label, cx, cy - rr + 8);
       }
 
       // 2. 十字象限坐标轴 + 45° 辅助虚线
-      ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.14)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.strokeStyle = light ? 'rgba(17, 24, 39, 0.14)' : 'rgba(148, 161, 181, 0.15)';
       ctx.lineWidth = 0.8;
       ctx.beginPath();
       ctx.moveTo(cx - maxR * 1.05, cy);
@@ -516,7 +516,7 @@ export function PolarAlphaRadarCanvas({
       ctx.stroke();
 
       ctx.setLineDash([3, 4]);
-      ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.07)';
+      ctx.strokeStyle = light ? 'rgba(17, 24, 39, 0.08)' : 'rgba(148, 161, 181, 0.08)';
       const diag = maxR * 0.72;
       ctx.beginPath();
       ctx.moveTo(cx - diag, cy - diag);
@@ -541,15 +541,15 @@ export function PolarAlphaRadarCanvas({
       const leftLabelX = compactLabels ? 10 : cx - qXOffset;
 
       ctx.textAlign = compactLabels ? 'right' : 'left';
-      ctx.fillStyle = light ? '#047857' : 'rgba(110, 231, 183, 0.62)';
+      ctx.fillStyle = light ? '#059669' : 'rgba(14, 203, 129, 0.78)';
       ctx.fillText('↗ 放量领涨区', rightLabelX, qTopY);
-      ctx.fillStyle = light ? '#0369a1' : 'rgba(56, 189, 248, 0.58)';
+      ctx.fillStyle = light ? '#2563eb' : 'rgba(96, 165, 250, 0.78)';
       ctx.fillText('↘ 中小盘潜伏上涨', rightLabelX, qBotY);
 
       ctx.textAlign = compactLabels ? 'left' : 'right';
-      ctx.fillStyle = light ? '#be123c' : 'rgba(251, 113, 133, 0.62)';
+      ctx.fillStyle = light ? '#dc2626' : 'rgba(246, 70, 93, 0.78)';
       ctx.fillText('放量回调区 ↖', leftLabelX, qTopY);
-      ctx.fillStyle = light ? '#475569' : 'rgba(148, 163, 184, 0.55)';
+      ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.65)';
       ctx.fillText('弱势休整区 ↙', leftLabelX, qBotY);
 
       // 3. 实时旋转翡翠雷达扫描束（每 5.5 秒完整扫过全市场 522 合约，附余辉高亮）
@@ -572,7 +572,7 @@ export function PolarAlphaRadarCanvas({
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       ctx.lineTo(cx + Math.cos(sweepAngle) * maxR, cy + Math.sin(sweepAngle) * maxR);
-      ctx.strokeStyle = light ? 'rgba(5, 150, 105, 0.78)' : 'rgba(52, 211, 153, 0.82)';
+      ctx.strokeStyle = light ? 'rgba(5, 150, 105, 0.78)' : 'rgba(14, 203, 129, 0.84)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
@@ -618,14 +618,14 @@ export function PolarAlphaRadarCanvas({
           const haloR = p.dotR * (p.radar ? 3.2 : 2.3);
           const halo = ctx.createRadialGradient(p.x, p.y, 0.5, p.x, p.y, haloR);
           if (p.radar) {
-            halo.addColorStop(0, light ? 'rgba(217, 119, 6, 0.48)' : 'rgba(251, 191, 36, 0.72)');
-            halo.addColorStop(1, light ? 'rgba(217, 119, 6, 0)' : 'rgba(251, 191, 36, 0)');
+            halo.addColorStop(0, light ? 'rgba(217, 119, 6, 0.48)' : 'rgba(245, 158, 11, 0.70)');
+            halo.addColorStop(1, light ? 'rgba(217, 119, 6, 0)' : 'rgba(245, 158, 11, 0)');
           } else if (up) {
             halo.addColorStop(0, light ? `rgba(5, 150, 105, ${(0.45 * ping).toFixed(2)})` : `rgba(14, 203, 129, ${(0.55 * ping).toFixed(2)})`);
             halo.addColorStop(1, light ? 'rgba(5, 150, 105, 0)' : 'rgba(14, 203, 129, 0)');
           } else {
-            halo.addColorStop(0, light ? `rgba(225, 29, 72, ${(0.45 * ping).toFixed(2)})` : `rgba(246, 70, 93, ${(0.55 * ping).toFixed(2)})`);
-            halo.addColorStop(1, light ? 'rgba(225, 29, 72, 0)' : 'rgba(246, 70, 93, 0)');
+            halo.addColorStop(0, light ? `rgba(220, 38, 38, ${(0.45 * ping).toFixed(2)})` : `rgba(246, 70, 93, ${(0.55 * ping).toFixed(2)})`);
+            halo.addColorStop(1, light ? 'rgba(220, 38, 38, 0)' : 'rgba(246, 70, 93, 0)');
           }
           ctx.beginPath();
           ctx.arc(p.x, p.y, haloR, 0, Math.PI * 2);
@@ -638,11 +638,11 @@ export function PolarAlphaRadarCanvas({
         ctx.fillStyle = p.radar
           ? light
             ? '#d97706'
-            : '#fde68a'
+            : '#f59e0b'
           : light
             ? up
               ? `rgba(5, 150, 105, ${(0.62 + ping * 0.38).toFixed(2)})`
-              : `rgba(225, 29, 72, ${(0.62 + ping * 0.38).toFixed(2)})`
+              : `rgba(220, 38, 38, ${(0.62 + ping * 0.38).toFixed(2)})`
             : up
               ? `rgba(14, 203, 129, ${(0.52 + ping * 0.48).toFixed(2)})`
               : `rgba(246, 70, 93, ${(0.52 + ping * 0.48).toFixed(2)})`;
@@ -696,23 +696,23 @@ export function PolarAlphaRadarCanvas({
             const up = pt.sym.changePercent24h >= 0;
             const accentColor = light
               ? isRadar
-                ? '#b45309'
+                ? '#d97706'
                 : up
-                  ? '#047857'
-                  : '#be123c'
+                  ? '#059669'
+                  : '#dc2626'
               : isRadar
-                ? '#fbbf24'
+                ? '#f59e0b'
                 : up
-                  ? '#34d399'
-                  : '#fb7185';
+                  ? '#0ecb81'
+                  : '#f6465d';
             const strokeAlpha = light
               ? isRadar
                 ? 'rgba(217, 119, 6, 0.55)'
                 : up
                   ? 'rgba(5, 150, 105, 0.45)'
-                  : 'rgba(225, 29, 72, 0.45)'
+                  : 'rgba(220, 38, 38, 0.45)'
               : isRadar
-                ? 'rgba(251, 191, 36, 0.55)'
+                ? 'rgba(245, 158, 11, 0.55)'
                 : up
                   ? 'rgba(14, 203, 129, 0.45)'
                   : 'rgba(246, 70, 93, 0.45)';
@@ -724,10 +724,10 @@ export function PolarAlphaRadarCanvas({
             ctx.strokeStyle = light
               ? isRadar
                 ? 'rgba(217, 119, 6, 0.24)'
-                : 'rgba(2, 132, 199, 0.18)'
+                : 'rgba(37, 99, 235, 0.20)'
               : isRadar
-                ? 'rgba(251, 191, 36, 0.25)'
-                : 'rgba(56, 189, 248, 0.16)';
+                ? 'rgba(245, 158, 11, 0.25)'
+                : 'rgba(96, 165, 250, 0.20)';
             ctx.lineWidth = 1;
             ctx.stroke();
 
@@ -756,7 +756,7 @@ export function PolarAlphaRadarCanvas({
             ctx.stroke();
 
             // 标牌卡片
-            ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.94)' : 'rgba(10, 14, 26, 0.88)';
+            ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.92)';
             ctx.strokeStyle = strokeAlpha;
             ctx.lineWidth = 1;
             ctx.beginPath();
@@ -773,7 +773,7 @@ export function PolarAlphaRadarCanvas({
             // 第一行：币种名 + 雷达评分/基准标记
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.fillStyle = light ? '#0f172a' : '#f8fafc';
+            ctx.fillStyle = light ? '#090d14' : '#ffffff';
             ctx.font = '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
             ctx.fillText(pt.sym.baseAsset.slice(0, 8), boxX + 9, boxY + 13);
 
@@ -788,7 +788,7 @@ export function PolarAlphaRadarCanvas({
 
             // 第二行：价格 + 24h 涨跌
             ctx.textAlign = 'left';
-            ctx.fillStyle = light ? '#475569' : 'rgba(148, 163, 184, 0.82)';
+            ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.85)';
             ctx.font = '500 10px ui-monospace, SFMono-Regular, Menlo, monospace';
             ctx.fillText(fmtPriceUsd(pt.sym.price), boxX + 9, boxY + 27);
 
@@ -796,11 +796,11 @@ export function PolarAlphaRadarCanvas({
               ctx.textAlign = 'right';
               ctx.fillStyle = light
                 ? up
-                  ? '#047857'
-                  : '#be123c'
+                  ? '#059669'
+                  : '#dc2626'
                 : up
-                  ? '#6ee7b7'
-                  : '#fda4af';
+                  ? '#0ecb81'
+                  : '#f6465d';
               ctx.fillText(fmtPercent(pt.sym.changePercent24h), boxX + cardW - 8, boxY + 27);
             }
           });
@@ -814,13 +814,13 @@ export function PolarAlphaRadarCanvas({
       const pulse = 1 + 0.1 * Math.sin(ts * 0.004);
       const coreGlow = ctx.createRadialGradient(cx, cy, 4, cx, cy, 28 * pulse);
       if (light) {
-        coreGlow.addColorStop(0, 'rgba(79, 70, 229, 0.28)');
+        coreGlow.addColorStop(0, 'rgba(37, 99, 235, 0.28)');
         coreGlow.addColorStop(0.5, 'rgba(5, 150, 105, 0.12)');
-        coreGlow.addColorStop(1, 'rgba(79, 70, 229, 0)');
+        coreGlow.addColorStop(1, 'rgba(37, 99, 235, 0)');
       } else {
-        coreGlow.addColorStop(0, 'rgba(139, 92, 246, 0.65)');
+        coreGlow.addColorStop(0, 'rgba(59, 130, 246, 0.56)');
         coreGlow.addColorStop(0.5, 'rgba(14, 203, 129, 0.22)');
-        coreGlow.addColorStop(1, 'rgba(139, 92, 246, 0)');
+        coreGlow.addColorStop(1, 'rgba(59, 130, 246, 0)');
       }
       ctx.beginPath();
       ctx.arc(cx, cy, 28 * pulse, 0, Math.PI * 2);
@@ -829,18 +829,18 @@ export function PolarAlphaRadarCanvas({
 
       ctx.beginPath();
       ctx.arc(cx, cy, 17, 0, Math.PI * 2);
-      ctx.fillStyle = light ? '#ffffff' : '#0b1020';
-      ctx.strokeStyle = light ? '#4f46e5' : 'rgba(139, 92, 246, 0.85)';
+      ctx.fillStyle = light ? '#ffffff' : '#131720';
+      ctx.strokeStyle = light ? '#2563eb' : 'rgba(96, 165, 250, 0.90)';
       ctx.lineWidth = 1.6;
       ctx.fill();
       ctx.stroke();
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = light ? '#1e1b4b' : '#ffffff';
+      ctx.fillStyle = light ? '#090d14' : '#ffffff';
       ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText('AI500', cx, cy - 3);
-      ctx.fillStyle = light ? '#047857' : '#34d399';
+      ctx.fillStyle = light ? '#059669' : '#0ecb81';
       ctx.font = '600 8px system-ui, -apple-system, sans-serif';
       ctx.fillText('雷达中枢', cx, cy + 7);
 
@@ -940,10 +940,10 @@ export function NeuralPipelineCanvas({
       const midY = usableH * 0.5;
 
       const rightNodes = [
-        { title: 'AI500 六维引擎', sub: `${d.radarItems.length} 个焦点标的`, color: light ? '#0284c7' : '#38bdf8' },
-        { title: 'LLM 三段式大脑', sub: d.latestCycle ? `周期 #${d.latestCycle}` : '待命中', color: light ? '#4f46e5' : '#a78bfa' },
-        { title: '硬风控闸门', sub: `持仓 ${d.openPositions} · 强校验`, color: light ? '#b45309' : '#fbbf24' },
-        { title: '交易所执行器', sub: d.runningCount > 0 ? '实盘在线' : '待机中', color: light ? '#047857' : '#0ecb81' },
+        { title: 'AI500 六维引擎', sub: `${d.radarItems.length} 个焦点标的`, color: light ? '#2563eb' : '#60a5fa' },
+        { title: 'LLM 三段式大脑', sub: d.latestCycle ? `周期 #${d.latestCycle}` : '待命中', color: light ? '#1d4ed8' : '#3b82f6' },
+        { title: '硬风控闸门', sub: `持仓 ${d.openPositions} · 强校验`, color: light ? '#d97706' : '#f59e0b' },
+        { title: '交易所执行器', sub: d.runningCount > 0 ? '实盘在线' : '待机中', color: light ? '#059669' : '#0ecb81' },
       ];
 
       const rowY = (idx: number, total: number) => usableH * 0.16 + (idx / Math.max(1, total - 1)) * (usableH * 0.68);
@@ -958,7 +958,7 @@ export function NeuralPipelineCanvas({
         ctx.strokeStyle = light
           ? up
             ? 'rgba(5, 150, 105, 0.40)'
-            : 'rgba(225, 29, 72, 0.40)'
+            : 'rgba(220, 38, 38, 0.40)'
           : up
             ? 'rgba(14, 203, 129, 0.38)'
             : 'rgba(246, 70, 93, 0.38)';
@@ -977,7 +977,7 @@ export function NeuralPipelineCanvas({
           3 * inv * inv * t * y +
           3 * inv * t * t * midY +
           t * t * t * midY;
-        const dotColor = light ? (up ? '#059669' : '#e11d48') : up ? '#0ecb81' : '#f6465d';
+        const dotColor = light ? (up ? '#059669' : '#dc2626') : up ? '#0ecb81' : '#f6465d';
         ctx.beginPath();
         ctx.arc(px, py, 3, 0, Math.PI * 2);
         ctx.fillStyle = dotColor;
@@ -986,11 +986,11 @@ export function NeuralPipelineCanvas({
         ctx.fill();
         ctx.shadowBlur = 0;
 
-        ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.95)' : 'rgba(13, 18, 32, 0.92)';
+        ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.94)';
         ctx.strokeStyle = light
           ? up
             ? 'rgba(5, 150, 105, 0.45)'
-            : 'rgba(225, 29, 72, 0.45)'
+            : 'rgba(220, 38, 38, 0.45)'
           : up
             ? 'rgba(14, 203, 129, 0.42)'
             : 'rgba(246, 70, 93, 0.42)';
@@ -1002,12 +1002,12 @@ export function NeuralPipelineCanvas({
 
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillStyle = light ? '#0f172a' : '#f8fafc';
+        ctx.fillStyle = light ? '#090d14' : '#ffffff';
         ctx.font = compact
           ? '700 10px ui-monospace, SFMono-Regular, Menlo, monospace'
           : '700 11px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.fillText(sym.baseAsset.slice(0, 6), leftX - leftHalf + 8, y - 6);
-        ctx.fillStyle = light ? (up ? '#047857' : '#be123c') : up ? '#34d399' : '#fb7185';
+        ctx.fillStyle = light ? (up ? '#059669' : '#dc2626') : up ? '#0ecb81' : '#f6465d';
         ctx.font = compact
           ? '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace'
           : '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1046,7 +1046,7 @@ export function NeuralPipelineCanvas({
         ctx.fill();
         ctx.shadowBlur = 0;
 
-        ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.95)' : 'rgba(13, 18, 32, 0.92)';
+        ctx.fillStyle = light ? 'rgba(255, 255, 255, 0.96)' : 'rgba(19, 23, 32, 0.94)';
         ctx.strokeStyle = `${rn.color}70`;
         ctx.lineWidth = 1;
         ctx.beginPath();
@@ -1056,7 +1056,7 @@ export function NeuralPipelineCanvas({
 
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillStyle = light ? '#0f172a' : '#f8fafc';
+        ctx.fillStyle = light ? '#090d14' : '#ffffff';
         ctx.font = compact
           ? '700 10px system-ui, -apple-system, sans-serif'
           : '700 11px system-ui, -apple-system, sans-serif';
@@ -1071,13 +1071,13 @@ export function NeuralPipelineCanvas({
       const pulse = 1 + 0.12 * Math.sin(ts * 0.0045);
       const glow = ctx.createRadialGradient(centerX, midY, 6, centerX, midY, (hubR + 20) * pulse);
       if (light) {
-        glow.addColorStop(0, 'rgba(79, 70, 229, 0.26)');
+        glow.addColorStop(0, 'rgba(37, 99, 235, 0.26)');
         glow.addColorStop(0.55, 'rgba(5, 150, 105, 0.10)');
-        glow.addColorStop(1, 'rgba(79, 70, 229, 0)');
+        glow.addColorStop(1, 'rgba(37, 99, 235, 0)');
       } else {
-        glow.addColorStop(0, 'rgba(112, 96, 245, 0.65)');
+        glow.addColorStop(0, 'rgba(59, 130, 246, 0.56)');
         glow.addColorStop(0.55, 'rgba(14, 203, 129, 0.18)');
-        glow.addColorStop(1, 'rgba(112, 96, 245, 0)');
+        glow.addColorStop(1, 'rgba(59, 130, 246, 0)');
       }
       ctx.beginPath();
       ctx.arc(centerX, midY, (hubR + 20) * pulse, 0, Math.PI * 2);
@@ -1086,20 +1086,20 @@ export function NeuralPipelineCanvas({
 
       ctx.beginPath();
       ctx.arc(centerX, midY, hubR, 0, Math.PI * 2);
-      ctx.fillStyle = light ? '#ffffff' : '#0f1322';
-      ctx.strokeStyle = light ? '#4f46e5' : '#8b5cf6';
+      ctx.fillStyle = light ? '#ffffff' : '#131720';
+      ctx.strokeStyle = light ? '#2563eb' : '#3b82f6';
       ctx.lineWidth = 2;
       ctx.fill();
       ctx.stroke();
 
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillStyle = light ? '#0f172a' : '#ffffff';
+      ctx.fillStyle = light ? '#090d14' : '#ffffff';
       ctx.font = compact
         ? '700 9.5px system-ui, -apple-system, sans-serif'
         : '700 11px system-ui, -apple-system, sans-serif';
       ctx.fillText('AI 核心中枢', centerX, midY - 6);
-      ctx.fillStyle = light ? '#047857' : '#34d399';
+      ctx.fillStyle = light ? '#059669' : '#0ecb81';
       ctx.font = compact
         ? '600 9px ui-monospace, SFMono-Regular, Menlo, monospace'
         : '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1185,7 +1185,7 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
       ctx.beginPath();
       ctx.moveTo(zeroX, 10);
       ctx.lineTo(zeroX, botY);
-      ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.18)' : 'rgba(148, 163, 184, 0.22)';
+      ctx.strokeStyle = light ? 'rgba(17, 24, 39, 0.18)' : 'rgba(148, 161, 181, 0.22)';
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.setLineDash([]);
@@ -1227,14 +1227,14 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
 
         const fillGrad = ctx.createLinearGradient(padX, baseY - amp, padX + plotW, baseY);
         if (light) {
-          fillGrad.addColorStop(0, 'rgba(225, 29, 72, 0.16)');
-          fillGrad.addColorStop(0.45, 'rgba(79, 70, 229, 0.20)');
-          fillGrad.addColorStop(0.75, 'rgba(2, 132, 199, 0.16)');
+          fillGrad.addColorStop(0, 'rgba(220, 38, 38, 0.16)');
+          fillGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.20)');
+          fillGrad.addColorStop(0.75, 'rgba(29, 78, 216, 0.14)');
           fillGrad.addColorStop(1, 'rgba(5, 150, 105, 0.22)');
         } else {
           fillGrad.addColorStop(0, 'rgba(246, 70, 93, 0.26)');
-          fillGrad.addColorStop(0.45, 'rgba(139, 92, 246, 0.34)');
-          fillGrad.addColorStop(0.75, 'rgba(56, 189, 248, 0.26)');
+          fillGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.32)');
+          fillGrad.addColorStop(0.75, 'rgba(96, 165, 250, 0.26)');
           fillGrad.addColorStop(1, 'rgba(14, 203, 129, 0.34)');
         }
         ctx.fillStyle = fillGrad;
@@ -1242,14 +1242,14 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
 
         const strokeGrad = ctx.createLinearGradient(padX, baseY, padX + plotW, baseY);
         if (light) {
-          strokeGrad.addColorStop(0, 'rgba(190, 18, 60, 0.82)');
-          strokeGrad.addColorStop(0.45, 'rgba(79, 70, 229, 0.90)');
-          strokeGrad.addColorStop(0.78, 'rgba(3, 105, 161, 0.84)');
-          strokeGrad.addColorStop(1, 'rgba(4, 120, 87, 0.92)');
+          strokeGrad.addColorStop(0, 'rgba(220, 38, 38, 0.85)');
+          strokeGrad.addColorStop(0.45, 'rgba(37, 99, 235, 0.90)');
+          strokeGrad.addColorStop(0.78, 'rgba(29, 78, 216, 0.84)');
+          strokeGrad.addColorStop(1, 'rgba(5, 150, 105, 0.92)');
         } else {
-          strokeGrad.addColorStop(0, 'rgba(246, 70, 93, 0.72)');
-          strokeGrad.addColorStop(0.45, 'rgba(167, 139, 250, 0.92)');
-          strokeGrad.addColorStop(0.78, 'rgba(56, 189, 248, 0.82)');
+          strokeGrad.addColorStop(0, 'rgba(246, 70, 93, 0.78)');
+          strokeGrad.addColorStop(0.45, 'rgba(59, 130, 246, 0.92)');
+          strokeGrad.addColorStop(0.78, 'rgba(96, 165, 250, 0.85)');
           strokeGrad.addColorStop(1, 'rgba(14, 203, 129, 0.92)');
         }
         ctx.strokeStyle = strokeGrad;
@@ -1258,7 +1258,7 @@ export function QuantumRidgeCanvas({ symbols }: { symbols: MarketSymbol[] }) {
       }
 
       ctx.font = '600 10px system-ui, -apple-system, sans-serif';
-      ctx.fillStyle = light ? '#334155' : 'rgba(148, 163, 184, 0.72)';
+      ctx.fillStyle = light ? '#4b5563' : 'rgba(148, 161, 181, 0.78)';
       ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
       ctx.fillText('-16% 左尾普跌', padX, h - 6);

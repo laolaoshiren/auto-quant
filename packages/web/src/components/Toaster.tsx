@@ -4,19 +4,19 @@ import { useEvents } from '../lib/store';
 import { fmtTime } from '../lib/format';
 
 const KIND_STYLE: Record<string, string> = {
-  order: 'border-base-700 border-l-accent bg-base-900/95',
-  trade: 'border-base-700 border-l-up bg-base-900/95',
-  error: 'border-down/40 border-l-down bg-base-900/95',
-  info: 'border-base-700 border-l-ink-lo bg-base-900/95',
-  ok: 'border-up/40 border-l-up bg-base-900/95',
+  order: 'border-base-700 border-l-accent bg-base-900',
+  trade: 'border-base-700 border-l-up bg-base-900',
+  error: 'border-down/40 border-l-down bg-base-900',
+  info: 'border-base-700 border-l-ink-lo bg-base-900',
+  ok: 'border-up/40 border-l-up bg-base-900',
 };
 
 const KIND_PILL: Record<string, string> = {
-  order: 'bg-accent/12 text-accent',
-  trade: 'bg-up/12 text-up',
-  error: 'bg-down/12 text-down',
+  order: 'bg-accent/15 text-accent',
+  trade: 'bg-up/15 text-up',
+  error: 'bg-down/15 text-down',
   info: 'bg-base-800 text-ink-mid',
-  ok: 'bg-up/12 text-up',
+  ok: 'bg-up/15 text-up',
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -44,7 +44,7 @@ export function Toaster() {
           key={toast.id}
           role="status"
           className={clsx(
-            'pointer-events-auto animate-slide-in-right rounded-xl border border-l-[3px] px-3 py-2 shadow-raised backdrop-blur-md transition',
+            'pointer-events-auto animate-slide-in-right rounded-lg border border-l-[3px] px-3 py-2 shadow-raised transition',
             KIND_STYLE[toast.kind] ?? KIND_STYLE.info,
           )}
         >

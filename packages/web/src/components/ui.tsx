@@ -48,10 +48,10 @@ export type Tone = 'neutral' | 'up' | 'down' | 'warn' | 'accent' | 'muted';
 
 const TONE_CLASS: Record<Tone, string> = {
   neutral: 'border-base-600 bg-base-800 text-ink-mid',
-  up: 'border-up/40 bg-up/10 text-up',
-  down: 'border-down/40 bg-down/10 text-down',
-  warn: 'border-warn/40 bg-warn/10 text-warn',
-  accent: 'border-accent/40 bg-accent/10 text-accent',
+  up: 'border-up/40 bg-up/15 text-up',
+  down: 'border-down/40 bg-down/15 text-down',
+  warn: 'border-warn/40 bg-warn/15 text-warn',
+  accent: 'border-accent/40 bg-accent/15 text-accent',
   muted: 'border-base-700 bg-base-850 text-ink-lo',
 };
 
@@ -667,5 +667,129 @@ export function Tooltip({
         </TooltipPrimitive.Portal>
       </TooltipPrimitive.Root>
     </TooltipPrimitive.Provider>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  SegmentedControl & SideDrawer                                              */
+/* -------------------------------------------------------------------------- */
+
+export interface SegmentedOption<T extends string> {
+  value: T;
+  label: ReactNode;
+  badge?: ReactNode;
+  disabled?: boolean;
+}
+
+export function SegmentedControl<T extends string>({
+  value,
+  onChange,
+  options,
+  size = 'sm',
+  className,
+}: {
+  value: T;
+  onChange: (value: T) => void;
+  options: ReadonlyArray<SegmentedOption<T>>;
+  size?: 'xs' | 'sm';
+  className?: string;
+}) {
+  return (
+    <div
+      role="tablist"
+      className={cn(
+        'inline-flex items-center gap-0.5 rounded-md border border-base-700 bg-base-850 p-0.5',
+        className,
+      )}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            disabled={opt.disabled}
+            onClick={() => onChange(opt.value)}
+            className={cn(
+              'inline-flex items-center gap-1.5 whitespace-nowrap rounded px-2.5 font-medium transition-colors disabled:opacity-45',
+              size === 'xs' ? 'h-6 text-[11px]' : 'h-7 text-xs',
+              active
+                ? 'border border-base-600 bg-base-800 text-ink-strong shadow-sm'
+                : 'border border-transparent text-ink-lo hover:text-ink-hi',
+            )}
+          >
+            <span>{opt.label}</span>
+            {opt.badge !== undefined && <span className="tabular-nums">{opt.badge}</span>}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function SideDrawer({
+  open,
+  onClose,
+  title,
+  description,
+  children,
+  footer,
+  width = 'max-w-xl',
+  bodyClassName,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: ReactNode;
+  description?: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+  width?: string;
+  bodyClassName?: string;
+}) {
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={(next) => !next && onClose()}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-overlay animate-fade-in" />
+        <DialogPrimitive.Content
+          aria-describedby={description ? undefined : undefined}
+          className={cn(
+            'fixed inset-y-0 right-0 z-50 flex w-full flex-col border-l border-base-700 bg-base-900 shadow-overlay outline-none animate-slide-in-right',
+            width,
+          )}
+        >
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-base-750 px-5 py-3.5">
+            <div className="min-w-0">
+              <DialogPrimitive.Title className="text-base font-semibold text-ink-strong">
+                {title}
+              </DialogPrimitive.Title>
+              {description && (
+                <DialogPrimitive.Description className="mt-0.5 text-xs text-ink-lo">
+                  {description}
+                </DialogPrimitive.Description>
+              )}
+            </div>
+            <DialogPrimitive.Close asChild>
+              <button
+                type="button"
+                aria-label="关闭抽屉"
+                className="btn btn-ghost btn-icon h-8 w-8 shrink-0 text-ink-lo hover:text-ink-hi"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </DialogPrimitive.Close>
+          </div>
+          <div className={cn('min-h-0 flex-1 overflow-y-auto px-5 py-4', bodyClassName)}>
+            {children}
+          </div>
+          {footer && (
+            <div className="flex shrink-0 items-center justify-end gap-2 border-t border-base-750 bg-base-900 px-5 py-3">
+              {footer}
+            </div>
+          )}
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

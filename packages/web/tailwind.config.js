@@ -37,77 +37,28 @@ export default {
   theme: {
     extend: {
       colors: {
-        /*
-         * 层级（elevation）而不是"深浅"。
-         *
-         * base-950 是页面底色，数字越小越靠前。
-         *
-         * ## 这一版换成**中性黑**（原来偏蓝）
-         *
-         * 原来的整条阶梯带蓝（`#0b0e14` / `#11151e` …），配合蓝主色是一套完整的
-         * 冷暖关系。而参考产品用的是**中性黑 + 紫主色**（实测：底 `#0a0a0a`、
-         * 卡片 `#1a1a1a`、边框 `#2f2f2f`，见 `DESIGN-REFERENCE.md`）。
-         * 紫是一种很"挑底"的颜色 —— 放在偏蓝的底上会发闷，放在中性黑上才立得住。
-         *
-         * 三个锚点取自参考，中间几级按同一间距插值。**刻意仍然避开纯黑**：
-         * 纯黑底 + 近白字对比度过高，长时间盯盘很累，而且非 OLED 屏上纯黑会与
-         * 面板边界糊在一起、看不出层次（这一条原来的理由依然成立）。
-         */
         base: {
-          950: token('base-950'), // 页面底（参考锚点）
-          900: token('base-900'), // 面板
-          850: token('base-850'), // 抬升面板 / 表头（参考锚点）
-          800: token('base-800'), // 输入框 / hover
-          750: token('base-750'), // 分隔线（弱）
-          700: token('base-700'), // 边框（参考锚点）
-          600: token('base-600'), // 边框（强调）
+          950: token('base-950'),
+          900: token('base-900'),
+          850: token('base-850'),
+          800: token('base-800'),
+          750: token('base-750'),
+          700: token('base-700'),
+          600: token('base-600'),
         },
-
-        /*
-         * 文字四级。正文用 ink-hi 而不是纯白 —— 纯白在深色底上会"发光"，
-         * 大段阅读时刺眼。纯白只留给真正需要抢注意力的地方（ink-strong）。
-         *
-         * 色相跟着底色一起从"蓝灰"改成"中性偏紫"：正文取自参考的 `#eae9f4`
-         * （它的 G 通道略低于 R/B，是带一点紫的灰白），下面几级按同样的偏移推。
-         */
         ink: {
-          hi: token('ink'), // 正文 / 主要信息（参考锚点）
-          mid: token('ink-mid'), // 次要信息
-          lo: token('ink-lo'), // 标签 / 说明
-          faint: token('ink-faint'), // 极弱：占位符、禁用
-          strong: token('ink-strong'), // 强调：关键数字
-          /*
-           * ⚠️ `soft` 是**迁移期兼容别名**，值等于 `mid`（见 `index.css` 里
-           * 同一行变量上的注释）。上游的多智能体分支里有 13 处写着
-           * `text-ink-soft`，而那个类此前根本没被定义过 ——
-           * Tailwind 不报错、只是不生成样式，于是那些"次要信息"用了正文色。
-           */
+          hi: token('ink'),
+          mid: token('ink-mid'),
+          lo: token('ink-lo'),
+          faint: token('ink-faint'),
+          strong: token('ink-strong'),
           soft: token('ink-soft'),
         },
-
-        /*
-         * 交易语义色。
-         *
-         * 红绿是行业惯例，改色相会让老手看错方向，所以保留 —— 但这一版直接采用
-         * **币安自己的绿红**（`#0ecb81` / `#f6465d`）：操作员在交易所端看到的
-         * 就是这两个颜色，让控制台与它对上，比"我们自己调过的更好看的绿"有用。
-         *
-         * 两者明度仍然不同，红绿色盲用户能靠明暗区分（不能只依赖色相）。
-         */
-        up: token('up'), // 涨 / 多 / 盈利
-        down: token('down'), // 跌 / 空 / 亏损
-        /*
-         * 主操作：**紫**，取自参考（它在对方的构建产物里出现 31 次，是最多的一个色）。
-         * 原来这里是蓝 `#5b8def`。
-         */
-        accent: token('accent'), // 主操作
-        'accent-hi': token('accent-hi'), // 主操作 hover
-        warn: token('warn'), // 警告
-
-        /*
-         * `overlay` 是唯一不能走 `token()` 的：它本身是半透明的，
-         * 模板要能同时改色和改透明度，所以拆成两个变量拼出来。
-         */
+        up: token('up'),
+        down: token('down'),
+        accent: token('accent'),
+        'accent-hi': token('accent-hi'),
+        warn: token('warn'),
         overlay: 'rgb(var(--aq-overlay) / var(--aq-overlay-alpha))',
       },
 
@@ -192,6 +143,10 @@ export default {
           from: { opacity: '0', transform: 'translateX(8px)' },
           to: { opacity: '1', transform: 'translateX(0)' },
         },
+      },
+      opacity: {
+        12: '0.12',
+        14: '0.14',
       },
       animation: {
         'pulse-soft': 'pulseSoft 1.8s ease-in-out infinite',

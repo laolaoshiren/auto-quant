@@ -1,5 +1,5 @@
 /**
- * 本机器人「全量决策档案」弹层（替代原来无用的 `/data` 日志跳转）。
+ * 本机器人「全量决策档案」弹层。
  *
  * 能力：
  * - 仅拉取当前机器人的完整历史决策记录，支持滚到底部自动加载更早轮次（IntersectionObserver）；
@@ -33,7 +33,7 @@ import { plainText } from '../lib/plainText';
 import { isPendingDecisionRecord } from '../lib/decisionPending';
 import { ActionBadge, isOpenAction } from './DecisionAudit';
 import { CoinIcon } from './CoinIcon';
-import { Button, Modal, Spinner3, cn } from './ui';
+import { Badge, Button, Modal, SegmentedControl, Spinner3, cn } from './ui';
 
 type FilterKind = 'all' | 'trades' | 'wait' | 'skip' | 'error';
 type DateRangeId = 'current' | '1d' | '3d' | '7d';
@@ -225,7 +225,7 @@ export function DecisionArchiveModal({
       bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-3 sm:p-4"
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-2">
-          <span className="hidden text-xs text-ink-faint sm:inline">
+          <span className="hidden text-xs text-ink-lo sm:inline">
             向下滚动触底自动加载更早记录，点单轮「详情」可进入 16:9 完整审计视图。
           </span>
           <Button size="sm" variant="primary" className="ml-auto" onClick={onClose}>
@@ -234,22 +234,19 @@ export function DecisionArchiveModal({
         </div>
       }
     >
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+      <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
         {/* 顶部统计 + 日期快选 + 搜索栏 */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-lg border border-base-750 bg-base-850/70 px-2.5 py-1.5 text-xs sm:gap-2 sm:px-3 sm:py-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-ink-lo sm:gap-x-3">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-base-700 bg-base-850 px-3 py-2 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ink-lo">
             <span>
-              已加载 <strong className="num text-ink-hi">{stats.total}</strong> 轮
+              已加载 <strong className="num text-ink-strong">{stats.total}</strong> 轮
             </span>
             <span>
               含交易动作 <strong className="num text-up">{stats.tradeCycles}</strong> 轮
             </span>
             {stats.avgLatencyMs > 0 && (
               <span>
-                均耗时{' '}
-                <strong className="num text-sky-300 [[data-skin='light']_&]:text-sky-700">
-                  {fmtLatency(stats.avgLatencyMs)}
-                </strong>
+                均耗时 <strong className="num text-accent">{fmtLatency(stats.avgLatencyMs)}</strong>
               </span>
             )}
             {stats.avgCachePct !== null && (
@@ -259,14 +256,14 @@ export function DecisionArchiveModal({
             )}
           </div>
 
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
             {/* 日期快选（默认当前 / 1天 / 3天 / 7天） */}
             <div
               role="group"
               aria-label="按日期范围筛选"
-              className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-base-700 bg-base-950/70 p-0.5"
+              className="inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-md border border-base-700 bg-base-950 p-0.5"
             >
-              <Calendar aria-hidden className="mx-1 h-3 w-3 shrink-0 text-ink-faint" />
+              <Calendar aria-hidden className="mx-1.5 h-3 w-3 shrink-0 text-ink-faint" />
               {DATE_RANGES.map((d) => (
                 <button
                   key={d.id}
@@ -274,10 +271,10 @@ export function DecisionArchiveModal({
                   aria-pressed={dateRange === d.id}
                   onClick={() => setDateRange(d.id)}
                   className={cn(
-                    'shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium transition',
+                    'shrink-0 whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-medium transition',
                     dateRange === d.id
-                      ? 'bg-accent/18 text-accent'
-                      : 'text-ink-lo hover:text-ink-hi',
+                      ? 'border border-accent/45 bg-accent/15 text-accent'
+                      : 'border border-transparent text-ink-lo hover:text-ink-hi',
                   )}
                 >
                   {d.label}
@@ -285,8 +282,8 @@ export function DecisionArchiveModal({
               ))}
             </div>
 
-            {/* 独立弹性搜索框：图标与输入框分列，永不与全局 .input padding 冲突重叠 */}
-            <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-base-700 bg-base-900/90 px-2.5 transition focus-within:border-accent sm:w-52 sm:flex-none">
+            {/* 独立弹性搜索框 */}
+            <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-base-700 bg-base-950 px-2.5 transition focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20 sm:w-52 sm:flex-none">
               <Search aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
               <input
                 type="text"
@@ -310,27 +307,15 @@ export function DecisionArchiveModal({
         </div>
 
         {/* 动作分类分段 */}
-        <div className="flex shrink-0 flex-wrap items-center gap-1 sm:gap-1.5">
-          {FILTER_TABS.map((t) => {
-            const active = filter === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setFilter(t.id)}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium transition sm:px-2.5 sm:py-1',
-                  active
-                    ? 'border-accent/45 bg-accent/15 text-accent'
-                    : 'border-base-750 bg-base-850/60 text-ink-lo hover:border-base-600 hover:text-ink-hi',
-                )}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-          <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-ink-faint">
-            匹配 <span className="num font-medium text-ink-mid">{filtered.length}</span> 条
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <SegmentedControl
+            size="xs"
+            value={filter}
+            onChange={setFilter}
+            options={FILTER_TABS.map((t) => ({ value: t.id, label: t.label }))}
+          />
+          <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-ink-lo">
+            匹配 <span className="num font-semibold text-ink-hi">{filtered.length}</span> 条
           </span>
         </div>
 
@@ -339,11 +324,11 @@ export function DecisionArchiveModal({
           {loading ? (
             <Spinner3 label="正在加载历史决策档案" />
           ) : error ? (
-            <div className="rounded-lg border border-down/30 bg-down/10 px-3 py-2 text-xs text-down">
+            <div className="rounded-lg border border-down/35 bg-down/10 px-3 py-2 text-xs text-down">
               {error}
             </div>
           ) : filtered.length === 0 ? (
-            <div className="rounded-lg border border-base-750 bg-base-850/40 px-4 py-8 text-center text-xs text-ink-faint">
+            <div className="rounded-lg border border-base-700 bg-base-850/50 px-4 py-8 text-center text-xs text-ink-lo">
               当前筛选条件下暂无匹配的决策记录。
               {hasMore && '向下滚动或切换日期范围可自动加载更早周期。'}
             </div>
@@ -373,7 +358,12 @@ export function DecisionArchiveModal({
               return (
                 <div
                   key={rec.id}
-                  className="min-w-0 overflow-hidden rounded-lg border border-base-750 bg-base-850/80 transition hover:border-base-600"
+                  className={cn(
+                    'min-w-0 overflow-hidden rounded-lg border transition-colors',
+                    expanded
+                      ? 'border-accent/45 bg-base-850'
+                      : 'border-base-700 bg-base-850/70 hover:border-base-600 hover:bg-base-850',
+                  )}
                 >
                   <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-2.5 py-2 sm:px-3">
                     <button
@@ -382,28 +372,28 @@ export function DecisionArchiveModal({
                       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left sm:gap-2"
                     >
                       {expanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-accent" />
                       ) : (
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
                       )}
-                      <span className="num shrink-0 rounded bg-accent/12 px-1.5 py-0.5 text-xs font-semibold text-accent">
+                      <span className="num shrink-0 rounded border border-accent/35 bg-accent/12 px-1.5 py-0.5 text-xs font-semibold text-accent">
                         #{rec.cycleNumber}
                       </span>
-                      <span className="num shrink-0 text-xs text-ink-lo">{formatClock(rec.timestamp)}</span>
+                      <span className="num shrink-0 text-xs text-ink-mid">{formatClock(rec.timestamp)}</span>
                       {!rec.success && (
-                        <span className="inline-flex shrink-0 items-center gap-1 rounded bg-down/12 px-1.5 py-0.5 text-[11px] font-medium text-down">
+                        <Badge tone="down" className="gap-1">
                           <TriangleAlert className="h-3 w-3" />
                           异常
-                        </span>
+                        </Badge>
                       )}
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         {shownSummary.map((d, idx) => (
                           <span
                             key={`${d.symbol}-${idx}`}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-md bg-base-900/80 px-1.5 py-0.5"
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-base-700 bg-base-900 px-1.5 py-0.5"
                           >
                             <CoinIcon symbol={d.symbol} className="h-3.5 w-3.5 text-[8px]" />
-                            <span className="font-mono text-xs font-semibold text-ink-hi">
+                            <span className="font-mono text-xs font-semibold text-ink-strong">
                               {d.symbol.replace(/USDT$/i, '')}
                             </span>
                             <ActionBadge action={d.action} reasoning={d.reasoning} className="px-1 py-0 text-[10px]" />
@@ -420,20 +410,20 @@ export function DecisionArchiveModal({
                     <div className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
                       {cycleCost && pricing && (
                         <span
-                          className="num shrink-0 cursor-help rounded bg-amber-500/10 px-1.5 py-0.5 font-medium text-amber-300 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-900"
+                          className="num shrink-0 cursor-help rounded border border-warn/30 bg-warn/12 px-1.5 py-0.5 font-medium text-warn"
                           data-aq-tip={formatCycleCostTooltip(cycleCost, pricing)}
                         >
                           {pricing.free ? '免费' : fmtTokenCostUsd(cycleCost.totalCostUsd, { approx: true })}
                         </span>
                       )}
                       {cachePct !== null && (
-                        <span className={cn('num shrink-0', cachePct >= 50 ? 'text-up' : 'text-warn')}>
+                        <span className={cn('num shrink-0 font-medium', cachePct >= 50 ? 'text-up' : 'text-warn')}>
                           缓存 {cachePct}%
                         </span>
                       )}
                       {rec.aiTtftMs != null && rec.aiTtftMs > 0 && (
                         <span
-                          className="num shrink-0 text-cyan-300 [[data-skin='light']_&]:text-cyan-700"
+                          className="num shrink-0 text-accent"
                           title="LLM 平均首字延迟（TTFT，多轮取均值）"
                         >
                           首字 {fmtLatency(rec.aiTtftMs)}
@@ -445,7 +435,7 @@ export function DecisionArchiveModal({
                       <Link
                         to={`/traders/${traderId}/decisions/${rec.id}`}
                         onClick={onClose}
-                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-base-700 bg-base-900/70 px-2 py-0.5 text-xs text-ink-mid transition hover:border-accent/50 hover:text-accent"
+                        className="btn btn-ghost btn-xs shrink-0"
                         title="打开本轮完整决策审计详情页"
                       >
                         详情
@@ -455,23 +445,25 @@ export function DecisionArchiveModal({
                   </div>
 
                   {expanded && (
-                    <div className="min-w-0 space-y-2 border-t border-base-750/80 px-3 py-2.5 text-xs">
+                    <div className="min-w-0 space-y-2 border-t border-base-700 bg-base-900/55 px-3 py-2.5 text-xs">
                       {rec.error && (
-                        <p className="break-words rounded bg-down/10 px-2 py-1 text-down">{rec.error}</p>
+                        <p className="break-words rounded border border-down/35 bg-down/10 px-2.5 py-1.5 text-down">
+                          {rec.error}
+                        </p>
                       )}
                       {decisions.map((d, idx) => (
                         <div
                           key={`${d.symbol}-${idx}`}
-                          className="min-w-0 rounded-md bg-base-900/60 px-2.5 py-2"
+                          className="min-w-0 rounded-md border border-base-750 bg-base-900 px-3 py-2"
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <CoinIcon symbol={d.symbol} className="h-4 w-4 text-[9px]" />
-                            <span className="font-mono font-semibold text-ink-hi">{d.symbol}</span>
+                            <span className="font-mono font-semibold text-ink-strong">{d.symbol}</span>
                             {d.confidence != null && (
-                              <span className="num text-[11px] text-accent">置信度 {d.confidence}%</span>
+                              <span className="num text-[11px] font-medium text-accent">置信度 {d.confidence}%</span>
                             )}
                             {isOpenAction(d.action) && (
-                              <span className="num break-words text-[11px] text-ink-lo">
+                              <span className="num break-words text-[11px] text-ink-mid">
                                 仓位 {fmtUsd(d.positionSizeUsd, 2)}
                                 {isNum(d.positionSizeUsd) && d.positionSizeUsd > 0 && isNum(d.leverage) && d.leverage > 0
                                   ? ` · 保证金 ${fmtUsd(d.positionSizeUsd / d.leverage, 2)}`
@@ -484,12 +476,12 @@ export function DecisionArchiveModal({
                             <ActionBadge action={d.action} reasoning={d.reasoning} className="ml-auto shrink-0" />
                           </div>
                           {d.reasoning && (
-                            <p className="mt-1 break-words leading-relaxed text-ink-mid">{plainText(d.reasoning)}</p>
+                            <p className="mt-1.5 break-words leading-relaxed text-ink-mid">{plainText(d.reasoning)}</p>
                           )}
                         </div>
                       ))}
                       {rec.promptTokens != null && (
-                        <div className="num text-[11px] text-ink-faint">
+                        <div className="num text-[11px] text-ink-lo">
                           Token 用量：输入 {fmtInt(rec.promptTokens)} · 输出 {fmtInt(rec.completionTokens ?? 0)}
                         </div>
                       )}
