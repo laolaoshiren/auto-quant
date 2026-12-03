@@ -6,6 +6,7 @@ import { isPendingOrderWaitDecision } from './DecisionAudit.js';
 import {
   classifyDecisionTier,
   isFoldableIdleDecision,
+  isQuietDecisionCycle,
 } from './decisionFeed/CycleBlock.js';
 import type { Decision } from '@aq/shared';
 
@@ -410,4 +411,35 @@ test('★ 决策流四层分级：primary 永远展开 · watch 最新轮展示 
   );
   assert.equal(classifyDecisionTier(backfill, { status: 'rejected' }), 'primary');
   assert.equal(isFoldableIdleDecision(backfill, { status: 'rejected' }, false), false);
+
+  // 5) ai_managed 带 status:'data' 轨迹日志的纯巡航周期也应判定为安静周期（以便历史轮折为富摘要卡）
+  assert.equal(
+    isQuietDecisionCycle({
+      error: null,
+      decisions: [
+        makeDecision({ symbol: 'ZROUSDT', action: 'wait', reasoning: '等反抽 1.050' }),
+        makeDecision({ symbol: 'XRPUSDT', action: 'skip', reasoning: '死水无空间' }),
+      ],
+      executionLog: [
+        {
+          action: 'note',
+          symbol: 'BLESSUSDT',
+          status: 'data',
+          detail: '三段式决策轨迹：plan → finalize',
+        },
+      ],
+    }),
+    true,
+  );
+  // 只要含真实跳过/拒绝拦截或真实开平仓，绝不当作安静周期折叠
+  assert.equal(
+    isQuietDecisionCycle({
+      error: null,
+      decisions: [makeDecision({ symbol: 'ZROUSDT', action: 'wait', reasoning: '等反抽' })],
+      executionLog: [
+        { action: 'open_long', symbol: 'ZROUSDT', status: 'skipped', detail: '单日熔断跳过' },
+      ],
+    }),
+    false,
+  );
 });

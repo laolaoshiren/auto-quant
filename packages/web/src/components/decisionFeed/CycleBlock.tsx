@@ -216,6 +216,26 @@ export function isFoldableIdleDecision(
   return true;
 }
 
+/** 判定历史周期是否属于仅持有/观望/跳过的安静巡航轮次（忽略 ai_managed 的 `status: 'data'` 轨迹日志）。 */
+export function isQuietDecisionCycle(
+  record: Pick<DecisionRecord, 'error' | 'decisions' | 'executionLog'>,
+): boolean {
+  if (record.error !== null) return false;
+  const decisions = record.decisions ?? [];
+  const executionLog = record.executionLog ?? [];
+  if (decisions.length === 0) return false;
+  const hasActionDecision = decisions.some(
+    (d) => d.action !== 'hold' && d.action !== 'wait' && d.action !== 'skip',
+  );
+  if (hasActionDecision) return false;
+  const hasNonQuietLog = executionLog.some(
+    (e) =>
+      e.status !== 'data' &&
+      (e.status !== 'ok' || (e.action !== 'hold' && e.action !== 'wait' && e.action !== 'skip')),
+  );
+  return !hasNonQuietLog;
+}
+
 export function CycleBlock({
   record,
   symbols,
@@ -317,17 +337,7 @@ export function CycleBlock({
     null,
   );
 
-  const hasActionDecision = decisions.some(
-    (d) => d.action !== 'hold' && d.action !== 'wait' && d.action !== 'skip',
-  );
-  const hasNonQuietLog = executionLog.some(
-    (e) => e.status !== 'ok' || (e.action !== 'hold' && e.action !== 'wait' && e.action !== 'skip'),
-  );
-  const isQuietCycle =
-    record.error === null &&
-    (decisions.length > 0 || executionLog.length > 0) &&
-    !hasActionDecision &&
-    !hasNonQuietLog;
+  const isQuietCycle = isQuietDecisionCycle(record);
   const [quietExpanded, setQuietExpanded] = useState(isLatest);
 
   if (!isLatest && isQuietCycle && !quietExpanded) {
@@ -343,7 +353,7 @@ export function CycleBlock({
           type="button"
           aria-expanded={false}
           onClick={() => setQuietExpanded(true)}
-          className="w-full rounded-xl border border-base-750 bg-base-850/65 px-3 py-2.5 text-left transition-colors hover:border-base-600 hover:bg-base-850"
+          className="block w-full min-w-0 overflow-hidden rounded-xl border border-base-750 bg-base-850/65 px-3 py-2.5 text-left transition-colors hover:border-base-600 hover:bg-base-850"
         >
           <div className="flex w-full flex-wrap items-center gap-1.5 text-xs">
             <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0 text-ink-faint" />
