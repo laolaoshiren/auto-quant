@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   AI_MANAGED_PRESET_MODEL,
+  DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   beijingDayStartMs,
   type EquitySnapshot,
@@ -48,7 +49,7 @@ import { ModeBadge } from '../components/TeamRoster';
 import { DecisionFeed } from '../components/DecisionFeed';
 import { AgentAuditPanel } from '../components/AgentAuditPanel';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
-import { ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
+import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
 import { isPaperView } from '../lib/glossary';
 import { pnlFormulaText, statsCosts } from '../components/PnlBreakdown';
@@ -129,6 +130,7 @@ export function TraderPage() {
   const [busy, setBusy] = useState(false);
   const [riskProfileBusy, setRiskProfileBusy] = useState(false);
   const [riskProfileFeedback, setRiskProfileFeedback] = useState<string | null>(null);
+  const [pendingRiskProfile, setPendingRiskProfile] = useState<ManagedRiskProfileId | null>(null);
   const riskFeedbackTimerRef = useRef<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [tableTab, setTableTab] = useState<TraderTabId>('positions');
@@ -1241,8 +1243,17 @@ export function TraderPage() {
       ? ((displayMarginUsed(displayInput)! / account.equity) * 100)
       : null;
 
+  const requestRiskProfileChange = (nextProfile: ManagedRiskProfileId) => {
+    if (!trader || riskProfileBusy) return;
+    if (!isDryRun) {
+      setPendingRiskProfile(nextProfile);
+      return;
+    }
+    void switchRiskProfile(nextProfile);
+  };
+
   const metricCards = (
-    <div className="grid grid-cols-2 gap-2 md:grid-cols-3 2xl:grid-cols-5">
+    <div className="grid grid-cols-2 gap-2 md:grid-cols-5">
       {/* 1 — 账户余额 */}
       <MetricCard
         title={
@@ -1261,7 +1272,7 @@ export function TraderPage() {
           <span className="num shrink-0 text-[10px] text-ink-faint">{settleAsset}</span>
         </div>
 
-        <div className="num mt-1.5 truncate text-[19px] font-bold leading-tight tracking-tight text-ink-strong 2xl:text-2xl">
+        <div className="num mt-1.5 truncate text-lg font-bold leading-tight tracking-tight text-ink-strong 2xl:text-2xl">
           {useSimulatedBalance
             ? fmtNum(calibratedEquity, 2)
             : account
@@ -1315,7 +1326,7 @@ export function TraderPage() {
 
         <div
           className={cn(
-            'num mt-1.5 truncate text-[19px] font-bold leading-tight tracking-tight 2xl:text-2xl',
+            'num mt-1.5 truncate text-lg font-bold leading-tight tracking-tight 2xl:text-2xl',
             stats ? pnlColor(totalPnl) : 'text-ink-hi',
           )}
         >
@@ -1365,7 +1376,7 @@ export function TraderPage() {
           )}
         </div>
 
-        <div className="num mt-1.5 truncate text-[19px] font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
+        <div className="num mt-1.5 truncate text-lg font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
           {fmtMarginUsed()}
         </div>
 
@@ -1408,7 +1419,7 @@ export function TraderPage() {
         </div>
 
         <div className="num mt-1.5 flex items-baseline gap-1.5">
-          <span className="text-[19px] font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
+          <span className="text-lg font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
             {liveUnavailable ? '—' : fmtInt(openPositionCount)}
           </span>
           {!liveUnavailable && openOrderTotal > 0 && (
@@ -1444,7 +1455,7 @@ export function TraderPage() {
         className="col-span-2 md:col-span-1"
         title={
           stats && stats.totalTrades > 0
-            ? `盈利因子 ${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 盈 / ${fmtInt(losses)} 亏）`
+            ? `盈亏比因子（总盈利 ÷ 总亏损）${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 盈 / ${fmtInt(losses)} 亏）`
             : '完成第一个开仓—平仓回合后这里会显示胜率与盈亏比。'
         }
       >
@@ -1454,13 +1465,17 @@ export function TraderPage() {
             <span className="whitespace-nowrap">胜率</span>
           </span>
           {stats && stats.totalTrades > 0 && (
-            <span className="num shrink-0 text-[10px] text-ink-faint">
+            <span
+              className="num shrink-0 cursor-help text-[10px] text-ink-faint underline decoration-dotted decoration-ink-faint/60 underline-offset-2"
+              title="盈亏比因子（总盈利 ÷ 总亏损）"
+              data-aq-tip="盈亏比因子（总盈利 ÷ 总亏损），大于 1 表示总盈利高于总亏损。"
+            >
               PF {fmtProfitFactor(stats.profitFactor)}
             </span>
           )}
         </div>
 
-        <div className="num mt-1.5 truncate text-[19px] font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
+        <div className="num mt-1.5 truncate text-lg font-bold leading-tight tracking-tight text-ink-hi 2xl:text-2xl">
           {stats && stats.totalTrades > 0 ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
         </div>
 
@@ -1661,7 +1676,7 @@ export function TraderPage() {
             busy={riskProfileBusy}
             disabled={status === 'starting'}
             feedback={riskProfileFeedback}
-            onChange={(next) => void switchRiskProfile(next)}
+            onChange={requestRiskProfileChange}
           />
         </>
       )}
@@ -1739,7 +1754,7 @@ export function TraderPage() {
                 {trader.name}
               </h1>
               <span className="inline-flex shrink-0 whitespace-nowrap">
-                <TraderStatusBadge status={status} live={trader.isRunning} />
+                <TraderStatusBadge status={status} live={running} />
               </span>
               {running && runtimeStartIso && (
                 <span
@@ -2167,6 +2182,20 @@ export function TraderPage() {
         onConfirm={() => {
           setStopConfirmOpen(false);
           void stop();
+        }}
+      />
+
+      <ManagedRiskConfirmModal
+        open={pendingRiskProfile !== null}
+        current={trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE}
+        target={pendingRiskProfile}
+        traderName={trader.name}
+        running={running}
+        busy={riskProfileBusy}
+        onCancel={() => setPendingRiskProfile(null)}
+        onConfirm={(next) => {
+          setPendingRiskProfile(null);
+          void switchRiskProfile(next);
         }}
       />
 

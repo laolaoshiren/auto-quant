@@ -273,27 +273,29 @@ export function TradesTable({
                   </span>
                 </div>
 
-                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">开仓</span>
-                    <span className="text-ink-mid">{fmtPrice(trade.entryPrice)}</span>
+                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">开仓价</span>
+                    <span className="font-medium text-ink-mid">{fmtPrice(trade.entryPrice)}</span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">平仓</span>
-                    <span className="text-ink-hi">{fmtPrice(trade.exitPrice)}</span>
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">平仓价</span>
+                    <span className="font-medium text-ink-hi">{fmtPrice(trade.exitPrice)}</span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">量 / 保</span>
-                    <span className="text-ink-mid">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">数量 / 保证金</span>
+                    <span className="font-medium text-ink-mid">
                       {fmtQty(trade.quantity)} · {fmtUsd(marginUsed, 2)}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">模式</span>
-                    <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">保证金模式</span>
+                    <span className="font-medium text-ink-mid">
+                      <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
+                    </span>
                   </div>
-                  <div className="col-span-2 flex items-center justify-between gap-2" title={feeBreakdownTitle}>
-                    <span className="text-ink-faint">毛盈亏 / 费用</span>
+                  <div className="col-span-2 flex items-center justify-between gap-2 border-t border-base-750/60 pt-1.5" title={feeBreakdownTitle}>
+                    <span className="text-[11px] text-ink-lo">毛盈亏 / 费用</span>
                     <span className="text-ink-mid">
                       {fmtUsdSigned(trade.pnl, 2)} ·{' '}
                       <span className="text-warn">费 {fmtSigned(-trade.fee, 4)}</span>

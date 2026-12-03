@@ -65,13 +65,13 @@ function archetypeBadgeMeta(
 ): { label: string; tone: 'up' | 'accent' | 'warn' | 'muted' } | null {
   switch (archetype) {
     case 'ignition':
-      return { label: '启动', tone: 'up' };
+      return { label: '起爆', tone: 'up' };
     case 'pullback':
       return { label: '回踩', tone: 'accent' };
     case 'squeeze':
       return { label: '挤压', tone: 'warn' };
     case 'compression':
-      return { label: '收敛', tone: 'muted' };
+      return { label: '压缩', tone: 'muted' };
     default:
       return null;
   }
@@ -533,7 +533,7 @@ export function ManagedIntelPanel({
       <Panel
         padded={false}
         className="flex h-full min-h-0 flex-col"
-        bodyClassName="min-h-0 flex-1 overflow-y-auto p-3 max-h-[max(260px,calc(100dvh-16rem))] xl:max-h-none"
+        bodyClassName="p-3 xl:min-h-0 xl:flex-1 xl:overflow-y-auto"
         title={
           <span className="inline-flex items-center gap-1.5">
             <Target aria-hidden className="h-3.5 w-3.5 text-up" />
@@ -573,7 +573,7 @@ export function ManagedIntelPanel({
       <Panel
         padded={false}
         className="flex h-full min-h-0 flex-col"
-        bodyClassName="min-h-0 flex-1 overflow-y-auto p-3 max-h-[max(260px,calc(100dvh-16rem))] xl:max-h-none"
+        bodyClassName="p-3 xl:min-h-0 xl:flex-1 xl:overflow-y-auto"
         title={
           <span className="inline-flex items-center gap-1.5">
             <Radar aria-hidden className="h-3.5 w-3.5 text-accent" />

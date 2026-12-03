@@ -56,11 +56,17 @@ export function CycleDetails({
     userPrompt: string;
   } | null>(null);
   const [promptLoading, setPromptLoading] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [promptAttempt, setPromptAttempt] = useState(0);
   const fetchedForThis = loadedPrompt !== null && loadedPrompt.recordId === record.id;
 
   useEffect(() => {
+    setPromptError(null);
+  }, [record.id]);
+
+  useEffect(() => {
     if (!open || tab !== 'prompt') return;
-    if (hasInlinePrompt || fetchedForThis || record.id <= 0) return;
+    if (hasInlinePrompt || fetchedForThis || promptError !== null || record.id <= 0) return;
     let alive = true;
     const controller = new AbortController();
     setPromptLoading(true);
@@ -68,15 +74,19 @@ export function CycleDetails({
       .traderDecision(record.traderId, record.id, controller.signal)
       .then((full) => {
         if (!alive) return;
+        setPromptError(null);
         setLoadedPrompt({
           recordId: record.id,
           systemPrompt: full.systemPrompt ?? '',
           userPrompt: full.userPrompt ?? '',
         });
       })
-      .catch(() => {
+      .catch((err) => {
         if (!alive) return;
-        setLoadedPrompt({ recordId: record.id, systemPrompt: '', userPrompt: '' });
+        const name = (err as { name?: unknown } | null)?.name;
+        if (controller.signal.aborted || name === 'AbortError') return;
+        const msg = err instanceof Error && err.message ? err.message : '提示词加载失败';
+        setPromptError(msg);
       })
       .finally(() => {
         if (alive) setPromptLoading(false);
@@ -85,7 +95,7 @@ export function CycleDetails({
       alive = false;
       controller.abort();
     };
-  }, [open, tab, hasInlinePrompt, fetchedForThis, record.traderId, record.id]);
+  }, [open, tab, hasInlinePrompt, fetchedForThis, promptError, promptAttempt, record.traderId, record.id]);
 
   /**
    * 点一个按钮既切换内容也展开（§4）。
@@ -195,6 +205,20 @@ export function CycleDetails({
               empty="本周期模型未返回 <reasoning> 块。"
               onCollapse={() => setOpen(false)}
             />
+          ) : promptError ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-down/30 bg-down/10 px-3 py-2 text-xs text-down">
+              <span className="min-w-0 break-words">提示词加载失败：{promptError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPromptError(null);
+                  setPromptAttempt((n) => n + 1);
+                }}
+                className="shrink-0 rounded-md border border-down/40 bg-base-900/70 px-2.5 py-1 font-medium text-ink-hi transition hover:border-accent hover:text-accent"
+              >
+                重试
+              </button>
+            </div>
           ) : (
             <div className="space-y-2">
               <PromptSection title="系统提示词" body={systemBody} defaultOpen={false} />

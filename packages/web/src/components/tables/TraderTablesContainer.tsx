@@ -121,51 +121,9 @@ export function TraderTables({
   const token = (refreshToken ?? 0) + ordersRefreshToken;
   const isHeavyTab = tab === 'trades' || tab === 'history';
 
-  const [historyCollapsed, setHistoryCollapsed] = useState(false);
-  const [positionsCollapsed, setPositionsCollapsed] = useState(false);
-
   const resizeHandleRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const tableAreaRef = useRef<HTMLDivElement | null>(null);
-
-  // 点表格区域之外 → 历史区自动收起（不切标签）。
-  useEffect(() => {
-    if (!isHeavyTab || historyCollapsed) return;
-    const onPointerDown = (event: PointerEvent): void => {
-      if (event.button !== 0) return;
-      if (manualBodyHeightRef.current !== null) return;
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (
-        resizeHandleRef.current?.contains(target) ||
-        toolbarRef.current?.contains(target) ||
-        tableAreaRef.current?.contains(target)
-      ) {
-        return;
-      }
-      if (document.querySelector('[role="dialog"]')) return;
-      setHistoryCollapsed(true);
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [isHeavyTab, historyCollapsed]);
-
-  // 持仓表点外收缩 / 点内放大（仅在 positions 标签页挂监听器；工具栏与拖拽条不算在内）。
-  useEffect(() => {
-    if (tab !== 'positions') return;
-    const onPointerDown = (event: PointerEvent): void => {
-      if (event.button !== 0) return;
-      if (manualBodyHeightRef.current !== null) return;
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (document.querySelector('[role="dialog"]')) return;
-      if (resizeHandleRef.current?.contains(target) || toolbarRef.current?.contains(target)) return;
-      const inTable = tableAreaRef.current?.contains(target) ?? false;
-      setPositionsCollapsed(!inTable);
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    return () => document.removeEventListener('pointerdown', onPointerDown, true);
-  }, [tab]);
 
   const tabVisible = useTabVisible();
   const liveOrders = useEvents((s) => s.byTrader[traderId]?.orders);
@@ -340,6 +298,7 @@ export function TraderTables({
   const tabs: Array<{
     id: TraderTabId;
     label: string;
+    shortLabel: string;
     icon: ReactNode;
     count?: number;
     highlightTone?: 'up' | 'accent' | 'neutral';
@@ -347,6 +306,7 @@ export function TraderTables({
     {
       id: 'positions',
       label: '当前持仓',
+      shortLabel: '持仓',
       icon: <Layers aria-hidden className="h-3.5 w-3.5" />,
       count: closableCount,
       highlightTone: 'up',
@@ -354,6 +314,7 @@ export function TraderTables({
     {
       id: 'orders',
       label: '当前委托',
+      shortLabel: '委托',
       icon: <ListOrdered aria-hidden className="h-3.5 w-3.5" />,
       count: openOrders.length,
       highlightTone: 'accent',
@@ -361,11 +322,17 @@ export function TraderTables({
     {
       id: 'trades',
       label: '历史成交',
+      shortLabel: '成交',
       icon: <History aria-hidden className="h-3.5 w-3.5" />,
       count: tradesDisplayCount,
       highlightTone: 'neutral',
     },
-    { id: 'history', label: '订单记录', icon: <FileText aria-hidden className="h-3.5 w-3.5" /> },
+    {
+      id: 'history',
+      label: '订单记录',
+      shortLabel: '订单',
+      icon: <FileText aria-hidden className="h-3.5 w-3.5" />,
+    },
   ];
 
   const toggleDockCollapse = () => {
@@ -417,7 +384,7 @@ export function TraderTables({
         <div
           role="tablist"
           aria-label="机器人数据表"
-          className="flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-lg border border-base-750 bg-base-950 p-0.5"
+          className="flex w-full max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto rounded-lg border border-base-750 bg-base-950 p-0.5 sm:w-auto sm:gap-1"
         >
           {tabs.map((item) => {
             const active = tab === item.id;
@@ -445,12 +412,15 @@ export function TraderTables({
                 }}
                 className={
                   active
-                    ? 'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-base-800 px-2.5 text-xs font-semibold text-ink-strong shadow-sm transition'
-                    : 'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-medium text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi'
+                    ? 'inline-flex h-8 flex-1 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-base-800 px-1.5 text-xs font-semibold text-ink-strong shadow-sm transition sm:h-7 sm:flex-none sm:gap-1.5 sm:px-2.5'
+                    : 'inline-flex h-8 flex-1 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs font-medium text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi sm:h-7 sm:flex-none sm:gap-1.5 sm:px-2.5'
                 }
               >
-                <span className={active ? 'text-accent' : 'text-ink-faint'}>{item.icon}</span>
-                <span>{item.label}</span>
+                <span className={active ? 'hidden text-accent sm:inline-flex' : 'hidden text-ink-faint sm:inline-flex'}>
+                  {item.icon}
+                </span>
+                <span className="sm:hidden">{item.shortLabel}</span>
+                <span className="hidden sm:inline">{item.label}</span>
                 {item.count !== undefined && (
                   <span
                     className={`num inline-flex min-w-[18px] items-center justify-center rounded-full px-1.5 py-px text-[11px] font-semibold leading-tight ${countClass}`}
@@ -491,7 +461,7 @@ export function TraderTables({
         )}
 
         <div className="ml-auto flex items-center gap-1.5">
-          {closableCount > 0 && (
+          {closableCount > 0 && tab === 'positions' && (
             <Button
               size="sm"
               variant="danger"
@@ -553,7 +523,6 @@ export function TraderTables({
             query={positionsQuery}
             onCloseRequest={setCloseTarget}
             onSelectSymbol={onSelectSymbol}
-            collapsed={!hasManualHeight && positionsCollapsed}
             fillHeight={hasManualHeight}
             openOrderCount={openOrders.length}
             onOpenOrdersTab={() => onChange('orders')}
@@ -567,7 +536,6 @@ export function TraderTables({
             positionCount={positionCount}
             paper={paper}
             onSelectSymbol={onSelectSymbol}
-            collapsed={!hasManualHeight && tab === 'history' ? historyCollapsed : undefined}
             fillHeight={hasManualHeight}
             liveMarginModes={liveMarginModes}
           />
@@ -577,7 +545,6 @@ export function TraderTables({
             traderId={traderId}
             refreshToken={token}
             onSelectSymbol={onSelectSymbol}
-            collapsed={!hasManualHeight && historyCollapsed}
             fillHeight={hasManualHeight}
             paging={filteredTradesPaging}
             liveMarginModes={liveMarginModes}

@@ -887,7 +887,7 @@ export function DecisionFeed({
   const [archiveOpen, setArchiveOpen] = useState(false);
 
   const headerTitle = (
-    <span className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1.5">
+    <span className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1">
       <span className="shrink-0 whitespace-nowrap">最近决策</span>
       {mode !== 'ai_team' && <CycleCountdown nextCycleAt={nextCycleAt} />}
       {billing && billing.meteredCycles > 0 && (
@@ -901,9 +901,9 @@ export function DecisionFeed({
   );
 
   const headerActions = (
-    <span className="flex max-w-full flex-wrap items-center gap-1">
+    <span className="flex max-w-full flex-wrap items-center gap-0.5 sm:gap-1">
       {actions}
-      {actions && <span aria-hidden className="mx-0.5 h-3.5 w-px shrink-0 bg-base-700/80" />}
+      {actions && <span aria-hidden className="mx-0.5 hidden h-3.5 w-px shrink-0 bg-base-700/80 2xl:inline-block" />}
       <button
         type="button"
         onClick={() => setArchiveOpen(true)}

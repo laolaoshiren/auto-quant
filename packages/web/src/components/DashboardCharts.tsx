@@ -7,7 +7,7 @@
  * `EquityCurveChart.tsx`, which is a separate module on purpose — see the header
  * of that file for why the recharts import must not be shared.
  */
-import { useId } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import type { EquitySnapshot } from '@aq/shared';
 import { fmtDateTime, fmtInt, fmtNum, fmtTime } from '../lib/format';
@@ -214,6 +214,23 @@ function EquityCursor({
  * 两个图表组件，而"刻度落在哪"只能有一个定义（理由写在 `axisTicks` 的注释里）。
  */
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    setReduced(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+  return reduced;
+}
+
 export function DashboardEquityChart({
   snapshots,
   range,
@@ -273,6 +290,7 @@ export function DashboardEquityChart({
    * 渲染的 hook 数量不同，直接抛"Rendered fewer hooks than expected"。
    */
   const ink = useChartInk();
+  const reducedMotion = usePrefersReducedMotion();
   const chartUid = useId().replace(/:/g, '');
   const themeStamp = `${ink.surface.replace('#', '')}-${ink.up.replace('#', '')}`;
   const fillGradientId = `dashboardEquityFill-${chartUid}-${themeStamp}`;
@@ -362,7 +380,7 @@ export function DashboardEquityChart({
   return (
     <div className="relative h-full">
       {/* 切换时间范围（1D/7D/1M/3M/全部）时平滑从左到右展开，后台轮询与切深浅色不卸载 ResponsiveContainer，避免丢帧空白 */}
-      <div key={range} className="aq-chart-reveal h-full w-full">
+      <div key={range} className={reducedMotion ? 'h-full w-full' : 'aq-chart-reveal h-full w-full'}>
         <ResponsiveContainer width="100%" height={height} minWidth={0}>
           {/* No left margin and no axis title: the tick labels already carry the
               magnitude, and a title would cost the curve real width. */}
@@ -374,15 +392,17 @@ export function DashboardEquityChart({
                 <stop offset="55%" stopColor={stroke} stopOpacity={0.05} />
                 <stop offset="100%" stopColor={stroke} stopOpacity={0} />
               </linearGradient>
-              {/* 沿曲线缓步流淌的微光（克制柔和，深浅主题自适应） */}
-              <linearGradient id={cometGradientId} x1="-30%" y1="0%" x2="0%" y2="0%">
-                <stop offset="0%" stopColor={stroke} stopOpacity={0} />
-                <stop offset="50%" stopColor={ink.inkHi} stopOpacity={0.34} />
-                <stop offset="78%" stopColor={stroke} stopOpacity={0.48} />
-                <stop offset="100%" stopColor={stroke} stopOpacity={0} />
-                <animate attributeName="x1" from="-30%" to="115%" dur="6.8s" repeatCount="indefinite" />
-                <animate attributeName="x2" from="0%" to="145%" dur="6.8s" repeatCount="indefinite" />
-              </linearGradient>
+              {/* 沿曲线缓步流淌的微光（尊重 prefers-reduced-motion，减动效模式下关闭 SMIL 动画） */}
+              {!reducedMotion && (
+                <linearGradient id={cometGradientId} x1="-30%" y1="0%" x2="0%" y2="0%">
+                  <stop offset="0%" stopColor={stroke} stopOpacity={0} />
+                  <stop offset="50%" stopColor={ink.inkHi} stopOpacity={0.34} />
+                  <stop offset="78%" stopColor={stroke} stopOpacity={0.48} />
+                  <stop offset="100%" stopColor={stroke} stopOpacity={0} />
+                  <animate attributeName="x1" from="-30%" to="115%" dur="6.8s" repeatCount="indefinite" />
+                  <animate attributeName="x2" from="0%" to="145%" dur="6.8s" repeatCount="indefinite" />
+                </linearGradient>
+              )}
             </defs>
             {/* Horizontal only: vertical lines land on the time labels and turn a
                 dense window into a barcode. */}
@@ -450,16 +470,18 @@ export function DashboardEquityChart({
                 if (index === lastIndex) {
                   return (
                     <g key="live-tip">
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={4}
-                        fill="none"
-                        stroke={stroke}
-                        strokeWidth={1.2}
-                        strokeOpacity={0.65}
-                        className="aq-chart-sonar-ring"
-                      />
+                      {!reducedMotion && (
+                        <circle
+                          cx={cx}
+                          cy={cy}
+                          r={4}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={1.2}
+                          strokeOpacity={0.65}
+                          className="aq-chart-sonar-ring"
+                        />
+                      )}
                       <circle cx={cx} cy={cy} r={5} fill={stroke} fillOpacity={0.14} />
                       <circle cx={cx} cy={cy} r={2.8} fill={stroke} stroke={ink.surface} strokeWidth={1.4} />
                     </g>
@@ -492,19 +514,21 @@ export function DashboardEquityChart({
                 strokeWidth: 2,
               }}
             />
-            {/* 柔和流光层：不拦截悬停事件，只沿真实曲线缓步流动 */}
-            <Area
-              type="monotone"
-              dataKey="equity"
-              stroke={`url(#${cometGradientId})`}
-              strokeWidth={2}
-              fill="none"
-              dot={false}
-              activeDot={false}
-              isAnimationActive={false}
-              tooltipType="none"
-              style={{ pointerEvents: 'none' }}
-            />
+            {/* 柔和流光层：不拦截悬停事件，只沿真实曲线缓步流动（减动效模式下省略） */}
+            {!reducedMotion && (
+              <Area
+                type="monotone"
+                dataKey="equity"
+                stroke={`url(#${cometGradientId})`}
+                strokeWidth={2}
+                fill="none"
+                dot={false}
+                activeDot={false}
+                isAnimationActive={false}
+                tooltipType="none"
+                style={{ pointerEvents: 'none' }}
+              />
+            )}
           </AreaChart>
         </ResponsiveContainer>
       </div>

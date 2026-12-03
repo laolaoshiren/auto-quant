@@ -179,7 +179,7 @@ export function DecisionArchiveModal({
       const list = rec.decisions ?? [];
       if (filter === 'trades' && !list.some((d) => isTradeAction(d.action))) return false;
       if (filter === 'wait' && !list.some((d) => d.action === 'wait')) return false;
-      if (filter === 'skip' && !list.every((d) => d.action === 'skip')) return false;
+      if (filter === 'skip' && (list.length === 0 || !list.every((d) => d.action === 'skip'))) return false;
       if (filter === 'error' && rec.success && !rec.error) return false;
       if (normalizedQuery) {
         const symHit = list.some((d) => d.symbol.toUpperCase().includes(normalizedQuery));
@@ -307,14 +307,16 @@ export function DecisionArchiveModal({
         </div>
 
         {/* 动作分类分段 */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <SegmentedControl
-            size="xs"
-            value={filter}
-            onChange={setFilter}
-            options={FILTER_TABS.map((t) => ({ value: t.id, label: t.label }))}
-          />
-          <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-ink-lo">
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            <SegmentedControl
+              size="xs"
+              value={filter}
+              onChange={setFilter}
+              options={FILTER_TABS.map((t) => ({ value: t.id, label: t.label }))}
+            />
+          </div>
+          <span className="shrink-0 whitespace-nowrap text-xs text-ink-lo">
             匹配 <span className="num font-semibold text-ink-hi">{filtered.length}</span> 条
           </span>
         </div>
@@ -329,8 +331,20 @@ export function DecisionArchiveModal({
             </div>
           ) : filtered.length === 0 ? (
             <div className="rounded-lg border border-base-700 bg-base-850/50 px-4 py-8 text-center text-xs text-ink-lo">
-              当前筛选条件下暂无匹配的决策记录。
-              {hasMore && '向下滚动或切换日期范围可自动加载更早周期。'}
+              <p>当前筛选条件下暂无匹配的决策记录（已扫描 {records.length} 轮）。</p>
+              {hasMore && (
+                <div className="mt-3 flex flex-col items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    busy={loadingMore}
+                    disabled={loadingMore}
+                    onClick={() => void loadMore()}
+                  >
+                    {loadingMore ? '正在加载更早记录…' : `加载更早 ${PAGE_SIZE} 轮记录`}
+                  </Button>
+                </div>
+              )}
             </div>
           ) : (
             filtered.map((rec) => {
@@ -459,9 +473,15 @@ export function DecisionArchiveModal({
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <CoinIcon symbol={d.symbol} className="h-4 w-4 text-[9px]" />
                             <span className="font-mono font-semibold text-ink-strong">{d.symbol}</span>
-                            {d.confidence != null && (
-                              <span className="num text-[11px] font-medium text-accent">置信度 {d.confidence}%</span>
-                            )}
+                            {d.confidence != null && (() => {
+                              const pct =
+                                d.confidence > 0 && d.confidence <= 1
+                                  ? Math.round(d.confidence * 100)
+                                  : Math.round(d.confidence);
+                              return (
+                                <span className="num text-[11px] font-medium text-accent">置信度 {pct}%</span>
+                              );
+                            })()}
                             {isOpenAction(d.action) && (
                               <span className="num break-words text-[11px] text-ink-mid">
                                 仓位 {fmtUsd(d.positionSizeUsd, 2)}
@@ -498,6 +518,13 @@ export function DecisionArchiveModal({
             <div className="flex items-center justify-center gap-1.5 py-2 text-xs text-ink-faint">
               <LoaderCircle aria-hidden className="h-3.5 w-3.5 animate-spin" />
               正在自动加载更早周期…
+            </div>
+          )}
+          {!loading && !loadingMore && hasMore && filtered.length > 0 && filtered.length < 10 && (
+            <div className="flex justify-center py-2">
+              <Button size="sm" variant="ghost" onClick={() => void loadMore()}>
+                加载更早 {PAGE_SIZE} 轮记录
+              </Button>
             </div>
           )}
           {!loading && !hasMore && records.length > 0 && (

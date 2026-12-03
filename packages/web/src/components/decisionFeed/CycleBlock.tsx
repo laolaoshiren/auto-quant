@@ -123,7 +123,7 @@ export function RepeatedCycles({ repeats }: { repeats: DecisionRecord[] }) {
   const high = Math.max(...numbers);
   const range = low === high ? `#${low}` : `#${low}–#${high}`;
   return (
-    <p className="pl-2 pt-1 text-xs text-ink-faint">
+    <p className="num pl-2 pt-1 text-xs text-ink-faint">
       ⤷ 同样的内容还有 {repeats.length} 轮（周期 {range}）
     </p>
   );
@@ -555,18 +555,18 @@ export function CycleBlock({
                           </span>
                         ))}
                         {foldedCandidates.length > 6 && (
-                          <span className="text-[11px] text-ink-faint">
+                          <span className="num text-[11px] text-ink-lo">
                             +{foldedCandidates.length - 6}
                           </span>
                         )}
                         {fillerRows.length > 0 && (
-                          <span className="text-[11px] text-ink-faint">
+                          <span className="num text-[11px] text-ink-lo">
                             · 另有 {fillerRows.length} 项默认观望
                           </span>
                         )}
                       </span>
                     )}
-                    <span className="ml-auto shrink-0 text-[11px] text-ink-faint">
+                    <span className="ml-auto shrink-0 text-[11px] text-ink-lo">
                       {candidatesOpen ? '收起' : '展开'}
                     </span>
                   </button>
@@ -613,7 +613,7 @@ export function CycleBlock({
                     ) : (
                       <ChevronRight aria-hidden className="h-3.5 w-3.5 shrink-0" />
                     )}
-                    <span className="shrink-0 font-medium text-ink-lo">
+                    <span className="num shrink-0 font-medium text-ink-lo">
                       默认观望 {fillerRows.length} 个标的（无盘面分析）
                     </span>
                     {!fillerOnlyOpen && (
@@ -627,11 +627,11 @@ export function CycleBlock({
                           </span>
                         ))}
                         {fillerRows.length > 7 && (
-                          <span className="text-[11px]">+{fillerRows.length - 7}</span>
+                          <span className="num text-[11px] text-ink-lo">+{fillerRows.length - 7}</span>
                         )}
                       </span>
                     )}
-                    <span className="ml-auto shrink-0 text-[11px]">
+                    <span className="ml-auto shrink-0 text-[11px] text-ink-lo">
                       {fillerOnlyOpen ? '收起' : '展开'}
                     </span>
                   </button>
@@ -825,11 +825,11 @@ export function TokenBillingHeaderBadge({
   onToggle: () => void;
 }) {
   const totalTok = billing.promptTokens + billing.completionTokens;
-  const label = billing.pricing?.free
-    ? 'Token 免费'
+  const costText = billing.pricing?.free
+    ? '免费'
     : billing.totalCostUsd !== null
-      ? `累计 ${fmtTokenCostUsd(billing.totalCostUsd, { approx: true })}`
-      : `累计 ${fmtCompactTokens(totalTok)}`;
+      ? fmtTokenCostUsd(billing.totalCostUsd, { approx: true })
+      : fmtCompactTokens(totalTok);
 
   const cycleNote =
     billing.meteredCycles === billing.totalCycles
@@ -866,7 +866,10 @@ export function TokenBillingHeaderBadge({
       )}
     >
       <Coins aria-hidden className="h-3 w-3 shrink-0 opacity-85" />
-      <span>{label}</span>
+      <span>
+        <span className="hidden 2xl:inline">累计 </span>
+        {costText}
+      </span>
       <ChevronDown
         aria-hidden
         className={cn('h-2.5 w-2.5 shrink-0 opacity-70 transition-transform', open && 'rotate-180')}
@@ -1017,10 +1020,10 @@ function CycleMeta({
 
   const latencyTone =
     record.aiLatencyMs > 75_000
-      ? 'text-down bg-down/12'
+      ? 'text-down bg-down/12 font-semibold'
       : record.aiLatencyMs > 45_000
-        ? "text-orange-300 bg-orange-500/14 [[data-skin='light']_&]:text-orange-700 [[data-skin='light']_&]:bg-orange-500/12"
-        : 'text-ink-hi bg-base-800/85';
+        ? "text-warn bg-warn/12 font-semibold [[data-skin='light']_&]:text-amber-800 [[data-skin='light']_&]:bg-amber-500/15"
+        : "text-ink-lo bg-base-850/90 [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid";
 
   return (
     <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 px-0.5 text-[11.5px] leading-none text-ink-lo">
@@ -1041,14 +1044,14 @@ function CycleMeta({
 
       {hasTokens ? (
         <span
-          className="num inline-flex items-center gap-1 rounded-md bg-base-850/90 px-1.5 py-0.5 text-[11px]"
+          className="num inline-flex items-center gap-1 rounded-md bg-base-850/90 px-1.5 py-0.5 text-[11px] text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
           title={`输入 ${fmtInt(record.promptTokens ?? 0)} tokens · 输出 ${fmtInt(record.completionTokens ?? 0)} tokens`}
         >
-          <span className="text-ink-faint">in</span>
+          <span className="opacity-75">in</span>
           <span className="font-medium text-ink-mid">{fmtInt(record.promptTokens ?? 0)}</span>
-          <span className="text-ink-faint/60">/</span>
-          <span className="text-ink-faint">out</span>
-          <span className="font-medium text-sky-300 [[data-skin='light']_&]:text-sky-700">
+          <span className="opacity-50">/</span>
+          <span className="opacity-75">out</span>
+          <span className="font-medium text-ink-mid">
             {fmtInt(record.completionTokens ?? 0)}
           </span>
         </span>
@@ -1060,7 +1063,9 @@ function CycleMeta({
         <span
           className={cn(
             'num inline-flex cursor-help items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-            cachePct >= 50 ? 'bg-up/10 text-up' : 'bg-warn/12 text-warn',
+            cachePct >= 50
+              ? "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
+              : "bg-warn/14 font-semibold text-warn [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-800",
           )}
           data-aq-tip={
             `输入里有 ${fmtInt(record.cachedTokens ?? 0)} 个 token 命中了上下文缓存` +
@@ -1074,7 +1079,7 @@ function CycleMeta({
 
       {thinkPct !== null && (
         <span
-          className="num inline-flex cursor-help items-center rounded-md bg-violet-500/12 px-1.5 py-0.5 text-[11px] font-medium text-violet-300 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-700"
+          className="num inline-flex cursor-help items-center rounded-md bg-base-850/90 px-1.5 py-0.5 text-[11px] font-medium text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
           data-aq-tip={
             `输出里有 ${fmtInt(record.reasoningTokens ?? 0)} 个 token 花在思考上` +
             `（占 ${thinkPct}%）。\n` +
@@ -1087,7 +1092,12 @@ function CycleMeta({
 
       {cycleCost && pricing && (
         <span
-          className="num inline-flex cursor-help items-center rounded-md border border-amber-400/25 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-300 [[data-skin='light']_&]:border-amber-700/40 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-900"
+          className={cn(
+            'num inline-flex cursor-help items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+            pricing.free
+              ? "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
+              : "border border-amber-400/25 bg-amber-500/10 text-amber-300 [[data-skin='light']_&]:border-amber-700/40 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-900",
+          )}
           data-aq-tip={formatCycleCostTooltip(cycleCost, pricing)}
         >
           {pricing.free ? '免费' : fmtTokenCostUsd(cycleCost.totalCostUsd, { approx: true })}
@@ -1099,8 +1109,8 @@ function CycleMeta({
           className={cn(
             'num inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
             record.aiTtftMs > 15_000
-              ? 'bg-down/12 text-down'
-              : "bg-cyan-500/10 text-cyan-300 [[data-skin='light']_&]:bg-cyan-500/10 [[data-skin='light']_&]:text-cyan-700",
+              ? 'bg-down/12 font-semibold text-down'
+              : "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid",
           )}
           title={`LLM 首字延迟（TTFT）：${fmtLatency(record.aiTtftMs)}（若本周期内部有多轮调用，则取各轮首字延迟平均值）`}
         >
@@ -1122,12 +1132,12 @@ function CycleMeta({
 
       {!record.success && (
         record.error?.startsWith('本轮被中断') ? (
-          <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-base-800 px-1.5 py-0.5 text-[11px] font-medium text-ink-faint">
+          <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-base-800 px-1.5 py-0.5 text-[11px] font-medium text-ink-lo">
             <span aria-hidden>⏸</span>
             <span className="min-w-0 truncate">已中断</span>
           </span>
         ) : (
-          <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-down/12 px-1.5 py-0.5 text-[11px] font-medium text-down">
+          <span className="inline-flex min-w-0 items-center gap-1 rounded-md bg-down/12 px-1.5 py-0.5 text-[11px] font-semibold text-down">
             <TriangleAlert aria-hidden className="h-3 w-3 shrink-0" />
             <span className="min-w-0 truncate">失败{failureCategory(record.error)}</span>
           </span>
@@ -1139,7 +1149,7 @@ function CycleMeta({
           type="button"
           onClick={onCollapse}
           aria-expanded
-          className="ml-auto shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-base-800 hover:underline"
+          className="ml-auto inline-flex min-h-[30px] shrink-0 cursor-pointer items-center rounded-md px-2 text-xs font-medium text-accent transition hover:bg-base-800 hover:underline sm:text-[11px]"
         >
           收起
         </button>

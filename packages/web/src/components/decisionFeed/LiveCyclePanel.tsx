@@ -300,7 +300,8 @@ export function CycleCountdown({ nextCycleAt }: { nextCycleAt: number | null }) 
       title="下一轮决策的预定时刻（由服务端给出，已包含模型要求的间隔与失败后的短重试）"
     >
       <span aria-hidden className="h-1.5 w-1.5 shrink-0 animate-pulse-soft rounded-full bg-up/85" />
-      <span>下一轮</span>
+      <span className="hidden 2xl:inline">下一轮</span>
+      <span className="2xl:hidden">下轮</span>
       <span className="font-semibold text-ink-hi">
         {m}:{String(s).padStart(2, '0')}
       </span>

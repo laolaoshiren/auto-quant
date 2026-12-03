@@ -12,14 +12,15 @@ import type { MoreState } from './useTablePaging';
  * 展开态与收起态的滚动框高度。
  * 收起只改这一个 class：同一个 DOM 节点、同一个 `ref`、同一个 `root`，
  * React 只更新 `class`，不重挂（避免分页观察器失效）。
- * 使用 `clamp` 确保手机横屏等矮视口下展开态（≥180px）恒高于收起态（120–160px），不会倒挂。
+ * 移动端（< md）采用更高限高（480px），保证单张持仓/成交/订单卡片完整可见不被腰斩，
+ * 桌面端（md+）保持合理视口比例让位给上方图表。
  */
-export const EXPANDED_MAX_H = 'max-h-[clamp(180px,30dvh,260px)]';
+export const EXPANDED_MAX_H = 'max-h-[480px] md:max-h-[clamp(180px,30dvh,260px)]';
 
 /**
  * 收起态：表头 + 至少 2 行，恒小于展开态高度。
  */
-export const COLLAPSED_MAX_H = 'max-h-[clamp(120px,18dvh,160px)]';
+export const COLLAPSED_MAX_H = 'max-h-[260px] md:max-h-[clamp(120px,18dvh,160px)]';
 
 /* -------------------------------------------------------------------------- */
 /*  Shared column tooltips                                                     */

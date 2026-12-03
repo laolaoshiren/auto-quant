@@ -21,7 +21,7 @@ import {
   formatCandlePrice,
   pnlColor,
 } from '../../lib/format';
-import { Button, cn, Empty, ErrorNote, Spinner3 } from '../../components/ui';
+import { Button, cn, Empty, ErrorNote, SegmentedControl, Spinner3 } from '../../components/ui';
 
 /* -------------------------------------------------------------------------- */
 /*  指标卡                                                                     */
@@ -400,19 +400,13 @@ export function CandlesPanel({
             ))}
           </span>
         )}
-        <span className="ml-auto inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-base-750/80 bg-base-900/75 p-0.5">
-          {['5m', '15m', '1h', '4h'].map((value) => (
-            <Button
-              key={value}
-              size="sm"
-              variant={interval === value ? 'primary' : 'ghost'}
-              aria-pressed={interval === value}
-              onClick={() => setIntervalValue(value)}
-            >
-              {value}
-            </Button>
-          ))}
-        </span>
+        <SegmentedControl
+          size="xs"
+          value={interval}
+          onChange={setIntervalValue}
+          className="ml-auto"
+          options={['5m', '15m', '1h', '4h'].map((value) => ({ value, label: value }))}
+        />
       </div>
       {query.error ? (
         <ErrorNote>{query.error}</ErrorNote>

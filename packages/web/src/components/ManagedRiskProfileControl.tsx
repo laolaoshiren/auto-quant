@@ -4,8 +4,8 @@ import {
   MANAGED_RISK_PROFILE_IDS,
   type ManagedRiskProfileId,
 } from '@aq/shared';
-import { Flame, Scale, Shield } from 'lucide-react';
-import { cn } from './ui';
+import { AlertTriangle, ArrowRight, Flame, Scale, Shield } from 'lucide-react';
+import { Button, Modal, cn } from './ui';
 
 const PROFILE_ICON: Record<ManagedRiskProfileId, typeof Shield> = {
   conservative: Shield,
@@ -143,8 +143,8 @@ export function ManagedRiskInlineSwitcher({
             }}
             className={cn(
               inline
-                ? 'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-[11px] font-medium leading-none transition sm:h-5 sm:px-1.5'
-                : 'inline-flex h-6 items-center gap-1 whitespace-nowrap rounded border px-2 text-xs font-medium transition',
+                ? 'inline-flex h-8 items-center gap-1 whitespace-nowrap rounded border px-2.5 text-xs font-medium leading-none transition sm:h-5 sm:px-1.5 sm:text-[11px]'
+                : 'inline-flex h-8 items-center gap-1 whitespace-nowrap rounded border px-2.5 text-xs font-medium transition sm:h-6 sm:px-2',
               active
                 ? PROFILE_SEGMENT_ACTIVE[id]
                 : 'border-transparent text-ink-lo hover:bg-base-800/70 hover:text-ink-hi',
@@ -205,71 +205,148 @@ export function ManagedRiskInlineSwitcher({
   );
 }
 
-/** 新建 / 编辑弹窗里使用的 3 档卡片选择器。 */
-export function ManagedRiskProfileCards({
-  value,
-  onChange,
-  disabled = false,
+const PROFILE_RISK_RANK: Record<ManagedRiskProfileId, number> = {
+  conservative: 0,
+  balanced: 1,
+  aggressive: 2,
+};
+
+/**
+ * 实盘机器人切换风险护栏前的二次确认弹窗（防手机滑屏或桌面误点直改实盘护栏）。
+ * 清晰对照变更前后的单笔风险 %、BTC/ETH 与山寨最大杠杆以及熔断上限。
+ */
+export function ManagedRiskConfirmModal({
+  open,
+  current,
+  target,
+  traderName,
+  running = false,
+  busy = false,
+  onCancel,
+  onConfirm,
 }: {
-  value: ManagedRiskProfileId;
-  onChange: (next: ManagedRiskProfileId) => void;
-  disabled?: boolean;
+  open: boolean;
+  current: ManagedRiskProfileId;
+  target: ManagedRiskProfileId | null;
+  traderName?: string;
+  running?: boolean;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: (next: ManagedRiskProfileId) => void;
 }) {
+  if (!target) return null;
+  const before = MANAGED_RISK_PROFILES[current];
+  const after = MANAGED_RISK_PROFILES[target];
+  const raisingRisk = PROFILE_RISK_RANK[target] > PROFILE_RISK_RANK[current];
+  const rows: Array<{ label: string; prev: string; next: string; increased: boolean }> = [
+    {
+      label: '单笔风险上限',
+      prev: `${before.riskPerTradePercent}%`,
+      next: `${after.riskPerTradePercent}%`,
+      increased: after.riskPerTradePercent > before.riskPerTradePercent,
+    },
+    {
+      label: 'BTC / ETH 最大杠杆',
+      prev: `${before.btcEthMaxLeverage}x`,
+      next: `${after.btcEthMaxLeverage}x`,
+      increased: after.btcEthMaxLeverage > before.btcEthMaxLeverage,
+    },
+    {
+      label: '山寨币最大杠杆',
+      prev: `${before.altcoinMaxLeverage}x`,
+      next: `${after.altcoinMaxLeverage}x`,
+      increased: after.altcoinMaxLeverage > before.altcoinMaxLeverage,
+    },
+    {
+      label: '最大同时持仓 / 保证金上限',
+      prev: `${before.maxPositions} 仓 · ${before.maxMarginUsage}%`,
+      next: `${after.maxPositions} 仓 · ${after.maxMarginUsage}%`,
+      increased: after.maxPositions > before.maxPositions || after.maxMarginUsage > before.maxMarginUsage,
+    },
+    {
+      label: '日亏熔断 / 总回撤上限',
+      prev: `${before.maxDailyLossPercent}% / ${before.maxTotalDrawdownPercent}%`,
+      next: `${after.maxDailyLossPercent}% / ${after.maxTotalDrawdownPercent}%`,
+      increased:
+        after.maxDailyLossPercent > before.maxDailyLossPercent ||
+        after.maxTotalDrawdownPercent > before.maxTotalDrawdownPercent,
+    },
+  ];
+
   return (
-    <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-      {MANAGED_RISK_PROFILE_IDS.map((id) => {
-        const spec = MANAGED_RISK_PROFILES[id];
-        const Icon = PROFILE_ICON[id];
-        const active = value === id;
-        return (
-          <label
-            key={id}
-            title={managedRiskProfileTitle(id)}
-            className={cn(
-              'relative flex cursor-pointer flex-col gap-1 rounded-lg border p-2.5 transition',
-              active
-                ? 'border-accent/70 bg-accent/5'
-                : 'border-base-700 bg-base-850 hover:border-base-600',
-              disabled && 'cursor-not-allowed opacity-60',
-            )}
+    <Modal
+      open={open}
+      onClose={onCancel}
+      width="max-w-md"
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          <AlertTriangle aria-hidden className={cn('h-4 w-4 shrink-0', raisingRisk ? 'text-warn' : 'text-accent')} />
+          <span>确认切换实盘风险护栏</span>
+        </span>
+      }
+      footer={
+        <>
+          <Button variant="ghost" onClick={onCancel} disabled={busy}>
+            取消
+          </Button>
+          <Button
+            variant={raisingRisk ? 'warn' : 'primary'}
+            busy={busy}
+            disabled={busy}
+            onClick={() => onConfirm(target)}
           >
-            <input
-              type="radio"
-              name="managed-risk-profile"
-              className="sr-only"
-              checked={active}
-              disabled={disabled}
-              onChange={() => onChange(id)}
-            />
-            <span className="flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-hi">
-                <Icon aria-hidden className="h-3.5 w-3.5 text-ink-lo" />
-                {spec.label}
-                {id === DEFAULT_MANAGED_RISK_PROFILE && (
-                  <span className="rounded bg-accent/15 px-1 py-0.5 text-[10px] font-medium text-accent">
-                    默认
-                  </span>
-                )}
-              </span>
-              <span
-                aria-hidden
-                className={cn(
-                  'flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border',
-                  active ? 'border-accent' : 'border-base-600',
-                )}
+            确认切至「{after.label}」
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-3 text-xs">
+        <div
+          className={cn(
+            'rounded-lg border px-3 py-2 leading-relaxed',
+            raisingRisk
+              ? 'border-warn/40 bg-warn/10 text-ink-hi'
+              : 'border-base-750 bg-base-850/70 text-ink-mid',
+          )}
+        >
+          {traderName ? <strong className="font-semibold text-ink-strong">{traderName}</strong> : '当前机器人'}
+          处于<strong className="mx-0.5 font-semibold text-warn">实盘（真实资金）</strong>模式，
+          即将把风险护栏从「{before.label}」切换为「{after.label}」。
+          {running ? '确认后将在下一决策周期立即生效。' : '将在下次启动后按新档位执行。'}
+        </div>
+
+        <div className="overflow-hidden rounded-lg border border-base-750 bg-base-950/60">
+          <div className="grid grid-cols-[1fr_auto_auto] items-center gap-x-3 border-b border-base-800 bg-base-850/60 px-3 py-1.5 text-[11px] font-medium text-ink-lo">
+            <span>风控参数</span>
+            <span className="text-right">变更前（{before.label}）</span>
+            <span className="text-right">变更后（{after.label}）</span>
+          </div>
+          <div className="divide-y divide-base-800/80">
+            {rows.map((row) => (
+              <div
+                key={row.label}
+                className="grid grid-cols-[1fr_auto_auto] items-center gap-x-3 px-3 py-2 text-xs"
               >
-                {active && <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
-              </span>
-            </span>
-            <span className="num text-xs font-medium text-ink-mid">
-              最多 {spec.maxPositions} 仓 · 单笔 {spec.riskPerTradePercent}% · {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
-            </span>
-            <span className="num text-[11px] text-ink-faint">
-              同向 ≤ {spec.maxDirectionalRiskPercent}% · 保证金 ≤ {spec.maxMarginUsage}% · 日亏 {spec.maxDailyLossPercent}%
-            </span>
-          </label>
-        );
-      })}
-    </div>
+                <span className="text-ink-lo">{row.label}</span>
+                <span className="num text-right text-ink-mid">{row.prev}</span>
+                <span
+                  className={cn(
+                    'num inline-flex items-center justify-end gap-1 font-semibold',
+                    row.prev === row.next
+                      ? 'text-ink-mid'
+                      : row.increased
+                        ? 'text-warn'
+                        : 'text-up',
+                  )}
+                >
+                  <ArrowRight aria-hidden className="h-3 w-3 shrink-0 opacity-60" />
+                  <span>{row.next}</span>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </Modal>
   );
 }

@@ -241,6 +241,29 @@ function CompactExecutionLog({ log }: { log: ExecutionLogEntry[] }) {
   );
 }
 
+function pairExecutionOutcomes(
+  decisions: ReadonlyArray<Decision>,
+  log: ReadonlyArray<ExecutionLogEntry>,
+): Array<ExecutionLogEntry | null> {
+  const queue = new Map<string, ExecutionLogEntry[]>();
+  for (const entry of log) {
+    if (!entry || entry.status === 'data') continue;
+    const key = `${entry.action}\u0000${entry.symbol}`;
+    const bucket = queue.get(key);
+    if (bucket) bucket.push(entry);
+    else queue.set(key, [entry]);
+  }
+  return decisions.map((decision) => {
+    const bucket = queue.get(`${decision.action}\u0000${decision.symbol}`);
+    return bucket?.shift() ?? null;
+  });
+}
+
+function normalizeConfidencePct(confidence: number | null | undefined): number | null {
+  if (confidence == null || !Number.isFinite(confidence)) return null;
+  return confidence > 0 && confidence <= 1 ? Math.round(confidence * 100) : Math.round(confidence);
+}
+
 /** 单条周期的 16:9 宽屏完整审计视图。 */
 export function DecisionAuditView({
   record,
@@ -255,6 +278,7 @@ export function DecisionAuditView({
   const decisions = record.decisions ?? [];
   const candidates = record.candidateSymbols ?? [];
   const cotTrace = unescapeReasoningText(record.cotTrace ?? '');
+  const matchedOutcomes = pairExecutionOutcomes(decisions, executionLog);
   const rejected = executionLog.filter((entry) => entry.status === 'rejected');
   const failed = executionLog.filter((entry) => entry.status === 'failed');
   const executed = executionLog.filter((entry) => entry.status === 'ok');
@@ -409,13 +433,8 @@ export function DecisionAuditView({
               >
                 {decisions.map((decision, index) => {
                   const hasLeverage = typeof decision.leverage === 'number' && decision.leverage > 0;
-                  const matchedOutcome =
-                    executionLog.find(
-                      (entry) =>
-                        entry.status !== 'data' &&
-                        entry.symbol === decision.symbol &&
-                        entry.action === decision.action,
-                    ) ?? null;
+                  const matchedOutcome = matchedOutcomes[index] ?? null;
+                  const confPct = normalizeConfidencePct(decision.confidence);
                   const figureCtx = resolveFigureContext(record.userPrompt, decision.symbol, matchedOutcome);
                   const figures = figureParts(decision, null, figureCtx);
                   const showRiskUsd = typeof decision.riskUsd === 'number' && decision.riskUsd > 0;
@@ -435,6 +454,14 @@ export function DecisionAuditView({
                         <span title={`存储值 action = ${decision.action}`}>
                           <ActionBadge action={decision.action} reasoning={decision.reasoning} />
                         </span>
+                        {matchedOutcome && (
+                          <Badge
+                            tone={STATUS_TONE[matchedOutcome.status] ?? 'muted'}
+                            title={plainText(humanizeToolNames(matchedOutcome.detail ?? '')) || undefined}
+                          >
+                            {STATUS_LABELS[matchedOutcome.status] ?? matchedOutcome.status}
+                          </Badge>
+                        )}
                         {hasLeverage && (
                           <Badge tone="accent" title="该决策建议的杠杆倍数">
                             {decision.leverage}x
@@ -443,16 +470,16 @@ export function DecisionAuditView({
                         <span
                           className={cn(
                             'num ml-auto rounded border px-1.5 py-0.5 text-[11px] font-medium',
-                            decision.confidence == null
-                              ? 'border-base-700 bg-base-900 text-ink-faint'
-                              : decision.confidence >= 70
+                            confPct === null
+                              ? 'border-base-700 bg-base-900 text-ink-lo'
+                              : confPct >= 70
                                 ? 'border-up/35 bg-up/12 text-up'
-                                : decision.confidence >= 50
+                                : confPct >= 50
                                   ? 'border-accent/35 bg-accent/12 text-accent'
                                   : 'border-warn/35 bg-warn/12 text-warn',
                           )}
                         >
-                          {decision.confidence === null ? '置信度 未给出' : `置信度 ${decision.confidence}%`}
+                          {confPct === null ? '置信度 未给出' : `置信度 ${confPct}%`}
                         </span>
                       </div>
 

@@ -35,9 +35,9 @@ function actionRailClass(action: Decision['action']): string {
     case 'close_short':
       return 'border-l-warn/85';
     case 'hold':
-      return 'border-l-sky-400/75';
+      return "border-l-sky-400/75 [[data-skin='light']_&]:border-l-sky-600/80";
     case 'wait':
-      return 'border-l-violet-400/55';
+      return "border-l-violet-400/55 [[data-skin='light']_&]:border-l-violet-600/70";
     case 'skip':
       return 'border-l-base-600/60';
     default:
@@ -192,7 +192,7 @@ export function DecisionRow({
 
         {decision.confidence == null ? (
           <span
-            className="shrink-0 text-[11px] text-ink-faint/80"
+            className="shrink-0 text-[11px] text-ink-lo"
             title="模型这一条决策里没有给出 confidence 字段。"
           >
             置信度 未给出
@@ -219,7 +219,7 @@ export function DecisionRow({
 
         {duplicate && duplicate.total > 1 && (
           <span
-            className="shrink-0 rounded bg-base-800 px-1.5 py-0.5 text-[10px] text-ink-lo"
+            className="num shrink-0 rounded bg-base-800 px-1.5 py-0.5 text-[10px] text-ink-lo"
             title={
               `模型这一轮对 ${decision.symbol} 给了 ${duplicate.total} 条决策 —— ` +
               '下面这些是它的原话，没有被去重（去重等于替模型改写记录）。'

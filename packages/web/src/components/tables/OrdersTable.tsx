@@ -447,33 +447,33 @@ export function OrdersTable({
                   )}
                 </div>
 
-                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">类型 / 模式</span>
-                    <span className="inline-flex items-center gap-1 text-ink-mid">
+                <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">类型 / 模式</span>
+                    <span className="inline-flex items-center gap-1 font-medium text-ink-mid">
                       <span>{orderTypeLabel(order.type)}</span>
                       <span aria-hidden className="text-base-600">·</span>
                       <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">量 / 保</span>
-                    <span className="text-ink-mid">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">数量 / 保证金</span>
+                    <span className="font-medium text-ink-mid">
                       {fmtQty(order.quantity)} · {fmtUsd(order.marginUsed, 2)}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">委托 / 触发</span>
-                    <span className="text-ink-hi">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">委托 / 触发</span>
+                    <span className="font-medium text-ink-hi">
                       {order.price ? fmtPrice(order.price) : '市价'}
                       {order.stopPrice ? (
-                        <span className="ml-1 text-ink-faint">触 {fmtPrice(order.stopPrice)}</span>
+                        <span className="ml-1 text-ink-lo">触 {fmtPrice(order.stopPrice)}</span>
                       ) : null}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-ink-faint">成交 / 均价</span>
-                    <span className="text-ink-mid">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="text-[11px] text-ink-lo">成交 / 均价</span>
+                    <span className="font-medium text-ink-mid">
                       {fmtQty(order.filledQty)}
                       {order.avgPrice ? ` @${fmtPrice(order.avgPrice)}` : ''}
                     </span>

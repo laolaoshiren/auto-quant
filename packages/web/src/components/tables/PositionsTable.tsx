@@ -232,6 +232,10 @@ export function PositionsTable({
             {shown.map((position) => {
               const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
               const rMultiple = computeRMultiple(position, thesis);
+              const displayPeakR =
+                thesis && Number.isFinite(thesis.peakR)
+                  ? Math.max(thesis.peakR, rMultiple ?? thesis.peakR)
+                  : null;
               const protection = resolveProtectionState(position, rMultiple);
               const protectionPending = position.protectionPending === true;
               const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
@@ -263,7 +267,7 @@ export function PositionsTable({
                         {protection.label}
                       </Badge>
                     </div>
-                    <div className="num mt-0.5 text-xs text-ink-faint">
+                    <div className="num mt-0.5 text-xs text-ink-lo">
                       持仓 {heldText}
                     </div>
                   </td>
@@ -288,7 +292,7 @@ export function PositionsTable({
                     title="上行为持仓名义价值，下行为占用保证金（名义价值 ÷ 杠杆）。"
                   >
                     <div className="text-ink-hi">{fmtUsd(position.notional, 2)}</div>
-                    <div className="text-xs text-ink-faint">保 {fmtUsd(position.marginUsed, 2)}</div>
+                    <div className="text-xs text-ink-lo">保证金 {fmtUsd(position.marginUsed, 2)}</div>
                   </td>
 
                   <td className="td num text-right text-ink-mid">{fmtPrice(position.entryPrice)}</td>
@@ -304,7 +308,7 @@ export function PositionsTable({
                           : '无'}
                     </div>
                     {targetDistance && (
-                      <div className="text-xs text-ink-faint" title="止盈距当前标记价幅度">
+                      <div className="text-xs text-ink-lo" title="止盈距当前标记价幅度">
                         {targetDistance}
                       </div>
                     )}
@@ -319,13 +323,13 @@ export function PositionsTable({
                           : '无'}
                     </div>
                     {stopDistance && (
-                      <div className="text-xs text-ink-faint" title="止损距当前标记价幅度">
+                      <div className="text-xs text-ink-lo" title="止损距当前标记价幅度">
                         {stopDistance}
                       </div>
                     )}
                   </td>
 
-                  <td className={cn('td num text-right', position.liquidationPrice ? 'text-warn' : 'text-ink-faint')}>
+                  <td className={cn('td num text-right', position.liquidationPrice ? 'text-warn' : 'text-ink-lo')}>
                     {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
                   </td>
 
@@ -340,14 +344,14 @@ export function PositionsTable({
                       {rMultiple !== null && (
                         <span
                           className={cn('font-semibold', pnlColor(rMultiple))}
-                          title={`当前风险回报倍数${thesis ? ` · 持仓期间峰值 ${fmtRMultiple(thesis.peakR)}` : ''}`}
+                          title={`当前风险回报倍数（1R = 初始止损距离）${displayPeakR !== null ? ` · 持仓期间峰值 ${fmtRMultiple(displayPeakR)}` : ''}`}
                         >
                           {fmtRMultiple(rMultiple)}
                         </span>
                       )}
-                      {thesis && Number.isFinite(thesis.peakR) && (
-                        <span className="text-ink-faint" title="该持仓论点存续期间达到的峰值 R 倍数">
-                          峰{fmtRMultiple(thesis.peakR)}
+                      {displayPeakR !== null && (
+                        <span className="text-ink-lo" title="该持仓论点存续期间达到的峰值 R 倍数">
+                          峰{fmtRMultiple(displayPeakR)}
                         </span>
                       )}
                     </div>
@@ -373,11 +377,15 @@ export function PositionsTable({
         </table>
       </div>
 
-      {/* 移动端响应式卡片视图 */}
-      <div className={cn('space-y-2 p-2.5 md:hidden overflow-y-auto', scrollHeightClass)}>
+      {/* 移动端响应式卡片视图（< md 自然展开，确保单张持仓卡片完整可见不被腰斩） */}
+      <div className="space-y-2 p-2.5 md:hidden">
         {shown.map((position) => {
           const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
           const rMultiple = computeRMultiple(position, thesis);
+          const displayPeakR =
+            thesis && Number.isFinite(thesis.peakR)
+              ? Math.max(thesis.peakR, rMultiple ?? thesis.peakR)
+              : null;
           const protection = resolveProtectionState(position, rMultiple);
           const protectionPending = position.protectionPending === true;
           const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
@@ -431,49 +439,49 @@ export function PositionsTable({
                       {fmtRMultiple(rMultiple)}
                     </span>
                   )}
-                  {thesis && Number.isFinite(thesis.peakR) && (
-                    <span className="text-ink-faint">峰{fmtRMultiple(thesis.peakR)}</span>
+                  {displayPeakR !== null && (
+                    <span className="text-ink-lo">峰{fmtRMultiple(displayPeakR)}</span>
                   )}
                 </div>
-                <span className="text-ink-faint">
+                <span className="text-ink-lo">
                   {position.marginType ? marginModeLabel(position.marginType) : '—'} · 持仓 {heldText}
                 </span>
               </div>
 
-              <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">开仓</span>
-                  <span className="text-ink-mid">{fmtPrice(position.entryPrice)}</span>
+              <div className="num mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">开仓价</span>
+                  <span className="font-medium text-ink-mid">{fmtPrice(position.entryPrice)}</span>
                 </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">标记</span>
-                  <span className="text-ink-hi">{fmtPrice(position.markPrice)}</span>
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">标记价</span>
+                  <span className="font-medium text-ink-hi">{fmtPrice(position.markPrice)}</span>
                 </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">止盈</span>
-                  <span className="text-up">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">止盈</span>
+                  <span className="font-medium text-up">
                     {position.takeProfit ? fmtPrice(position.takeProfit) : protectionPending ? '挂单中' : '无'}
-                    {targetDistance ? <span className="ml-1 text-ink-faint">{targetDistance}</span> : null}
+                    {targetDistance ? <span className="ml-1 text-ink-lo">{targetDistance}</span> : null}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">止损</span>
-                  <span className={stopTextColor}>
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">止损</span>
+                  <span className={cn('font-medium', stopTextColor)}>
                     {position.stopLoss ? fmtPrice(position.stopLoss) : protectionPending ? '挂单中' : '无'}
-                    {stopDistance ? <span className="ml-1 text-ink-faint">{stopDistance}</span> : null}
+                    {stopDistance ? <span className="ml-1 text-ink-lo">{stopDistance}</span> : null}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">数量 / 名义</span>
-                  <span className="text-ink-mid">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">数量 / 名义价值</span>
+                  <span className="font-medium text-ink-mid">
                     {fmtQty(position.quantity)} · {fmtUsd(position.notional, 2)}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-1">
-                  <span className="text-ink-faint">保证金 / 强平</span>
-                  <span className="text-ink-mid">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-[11px] text-ink-lo">保证金 / 强平价</span>
+                  <span className="font-medium text-ink-mid">
                     {fmtUsd(position.marginUsed, 2)} /{' '}
-                    <span className={position.liquidationPrice ? 'text-warn' : 'text-ink-faint'}>
+                    <span className={position.liquidationPrice ? 'text-warn' : 'text-ink-lo'}>
                       {position.liquidationPrice ? fmtPrice(position.liquidationPrice) : '—'}
                     </span>
                   </span>
