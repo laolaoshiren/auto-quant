@@ -1475,3 +1475,79 @@ test('AI500 v3 兼容回放模式：零前视偏差、贴墙硬拦截、四原�
     'v3 兼容模式必须严格满足 finalEquity === initialEquity + sum(netPnl)',
   );
 });
+
+test('★★★ #153 P1 #9/#10 & P2 #13：auto 限价 <75 不被 0c 误杀、默认 profile 对齐实盘且跨折同 UTC 日收益复利合并', () => {
+  // 1) buildDefaultReplayProfiles 与 MANAGED_RISK_PROFILES / v3 实盘参数对齐
+  const defaults = buildDefaultReplayProfiles(100);
+  const v2Bal = defaults.find((p) => p.id === 'v2_balanced')!;
+  const v2Agg = defaults.find((p) => p.id === 'v2_aggressive')!;
+  assert.equal(v2Bal.riskPerTradePercent, 2.0);
+  assert.equal(v2Bal.maxDirectionalRiskPercent, 5.5);
+  assert.equal(v2Bal.breakevenTriggerR, 1.5);
+  assert.equal(v2Bal.trailingStartR, 2.5);
+  assert.equal(v2Bal.trailingFloorPct, 3.5);
+  assert.equal(v2Bal.enableAi500V3, true);
+  assert.equal(v2Bal.btcMacroRegimeMode, 'block_counter');
+  assert.equal(v2Bal.entryMode, 'market');
+  assert.equal(v2Agg.riskPerTradePercent, 3.5);
+  assert.equal(v2Agg.maxDirectionalRiskPercent, 9.0);
+  assert.equal(v2Agg.enableAi500V3, true);
+
+  // 2) entryMode:'auto' + allowWatchTier:true 下，<75 回踩限价单不再被 RiskEngine 0c 静默全拒
+  const bars = 260;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const sol = buildBullTrendSeries(bars, 100);
+  const autoProfile = makeTestProfile({
+    id: 'auto_watch_limit',
+    name: 'Auto Watch Limit',
+    minScoreThreshold: 65,
+    allowWatchTier: true,
+    entryMode: 'auto',
+    recordTrace: true,
+  });
+  const autoReport = runManagedReplay(
+    {
+      label: 'auto-watch-limit-test',
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: sol },
+      ],
+    },
+    autoProfile,
+  );
+  const sawPassiveLimitRejectedBy0c = (autoReport.trace ?? []).some(
+    (e) => e.action === 'rejected' && (e.reason ?? '').includes('智能托管 2.0 禁限价接刀'),
+  );
+  assert.equal(sawPassiveLimitRejectedBy0c, false, 'entryMode: auto 不得被 RiskEngine 0c 默认 block 静默封杀');
+
+  // 3) runWalkForwardReplay 在同 UTC 日内切折时合并两段同日收益，不得拆成两条重复日样本
+  // 480 根 15m = 5 天；>=4 个唯一 UTC 日从而启用 dsrDetails.n = allDailyReturns.length
+  const wfo = runWalkForwardReplay(
+    {
+      label: 'wfo-same-day-merge',
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: buildFlatBenchmarkSeries(480) },
+        { symbol: 'SOLUSDT', klines15m: buildBullTrendSeries(480, 100) },
+      ],
+    },
+    makeTestProfile({
+      id: 'wfo_day_merge',
+      minScoreThreshold: 75,
+      allowWatchTier: false,
+      entryMode: 'market',
+    }),
+    { folds: 3 },
+  );
+  const distinctUtcDays = new Set<number>();
+  for (const fr of wfo.folds) {
+    for (const pt of fr.report.equityCurve) {
+      distinctUtcDays.add(Math.floor(pt.time / 86_400_000));
+    }
+  }
+  assert.ok(distinctUtcDays.size >= 4);
+  assert.equal(
+    wfo.dsrDetails.samples,
+    distinctUtcDays.size,
+    `跨折拼接的日收益样本数(${wfo.dsrDetails.samples}) 必须严格等于唯一 UTC 日数(${distinctUtcDays.size})`,
+  );
+});

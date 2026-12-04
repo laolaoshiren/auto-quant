@@ -432,3 +432,63 @@ test('★ P1-6 skipRest=true 命中 5m 内存 REST 缓存且零网络请求，�
   assert.equal(expired?.topTraderPositionRatio ?? null, null);
   assert.equal(expired?.takerLongShortRatio ?? null, null);
 });
+
+test('★★★ #153 P2 #7：乱序强平事件按时间有序落队可完整 prune，且默认暖缓存跨 15m 周期供 skipRest 复用并在 14m 后主扫刷新', async () => {
+  // 1) ForceOrder 乱序入队后，prune() 必须准确清掉已过期事件
+  const tracker = new ForceOrderLiquidationTracker();
+  const now = Date.UTC(2026, 11, 2, 12, 0, 0);
+  const nearly4hAgo = now - (4 * 3600_000 - 15_000);
+  // 先来一条更新的 10s 前事件，再乱序到达一条接近 4h 边界的旧事件
+  tracker.ingest(
+    [
+      { o: { s: 'BTCUSDT', S: 'BUY', p: '95000', ap: '95000', z: '1', q: '1', T: now - 10_000 } },
+      { o: { s: 'BTCUSDT', S: 'SELL', p: '95000', ap: '95000', z: '2', q: '2', T: nearly4hAgo } },
+    ],
+    now,
+  );
+  // 推进 30 秒，nearly4hAgo 超出 4h 窗，但 now-10s 仍在 4h 内 → 乱序旧记录必须被 prune 掉
+  tracker.prune(now + 30_000);
+  const snap = tracker.getSnapshot('BTCUSDT', now + 30_000);
+  assert.ok(snap !== null);
+  assert.equal(snap.window4h.longLiqUsd, 0, '乱序入队的过期卖单强平必须被 prune 清除');
+  assert.equal(snap.window4h.shortLiqUsd, 95_000);
+
+  // 2) 默认服务：t=0 拉取后，t=16m 时 Step 3 skipRest=true 命中 20m 暖缓存（零请求），Step 4 常规拉取已过 14m 刷新新数据
+  let reqs = 0;
+  let clock = now;
+  const svc = new DerivativesFlowService({
+    fetchImpl: async (url) => {
+      reqs += 1;
+      const isSecondWave = reqs > 2;
+      if (url.includes('topLongShortPositionRatio')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ symbol: 'SOLUSDT', longShortRatio: isSecondWave ? '1.75' : '1.40', timestamp: clock }];
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return [{ buySellRatio: isSecondWave ? '1.30' : '1.15', timestamp: clock }];
+        },
+      };
+    },
+    now: () => clock,
+  });
+
+  await svc.getSymbolFlow('SOLUSDT', clock);
+  assert.equal(reqs, 2);
+
+  clock += 16 * 60_000;
+  const step3Warm = await svc.getSymbolFlow('SOLUSDT', clock, { skipRest: true });
+  assert.equal(reqs, 2, '16m 时 skipRest=true 仍在 20m 暖缓存窗内，不发网络请求');
+  assert.equal(step3Warm?.topTraderPositionRatio?.ratio, 1.4);
+
+  const step4Refreshed = await svc.getSymbolFlow('SOLUSDT', clock);
+  assert.equal(reqs, 4, '超过 14m 主 TTL 后，Step 4 全量调用必须正常刷新');
+  assert.equal(step4Refreshed?.topTraderPositionRatio?.ratio, 1.75);
+});

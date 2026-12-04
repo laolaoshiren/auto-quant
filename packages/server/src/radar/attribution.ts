@@ -64,7 +64,7 @@ export interface AttributionSample {
   entryTier: RadarTier | 'untracked';
   dimensions: Ai500DimensionScores | null;
   netPnl: number;
-  realizedR: number;
+  realizedR: number | null;
   closeReason: string | null;
   closedAt: string;
 }
@@ -149,10 +149,14 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function mean(xs: readonly number[]): number {
-  if (xs.length === 0) return 0;
   let sum = 0;
-  for (const x of xs) sum += x;
-  return sum / xs.length;
+  let count = 0;
+  for (const x of xs) {
+    if (!Number.isFinite(x)) continue;
+    sum += x;
+    count += 1;
+  }
+  return count > 0 ? sum / count : 0;
 }
 
 function pearson(xs: readonly number[], ys: readonly number[]): number {
@@ -231,25 +235,31 @@ export function computeAi500Attribution(
 
     for (const s of withDims) {
       const dimVal = s.dimensions![key];
+      if (!Number.isFinite(dimVal)) continue;
       const norm = clamp(dimVal / Math.max(1, baseMax), 0, 1);
-      xs.push(norm);
-      // 钳制单笔极端 R 在 [-3, 5] 内，防单笔异常值主导线性相关
-      const boundedR = clamp(s.realizedR, -3, 5);
-      rs.push(boundedR);
+      if (s.realizedR !== null && Number.isFinite(s.realizedR)) {
+        xs.push(norm);
+        // 钳制单笔极端 R 在 [-3, 5] 内，防单笔异常值主导线性相关；缺失 realized_r 样本不按 0 污染相关系数
+        rs.push(clamp(s.realizedR, -3, 5));
+      }
       if (s.netPnl > 0) winXs.push(norm);
       else lossXs.push(norm);
     }
 
     const corr = round2(pearson(xs, rs));
-    const winMeanPct = round1(mean(winXs) * 100);
-    const lossMeanPct = round1(mean(lossXs) * 100);
-    const edgePct = round1(winMeanPct - lossMeanPct);
+    const hasWinAndLoss = winXs.length > 0 && lossXs.length > 0;
+    const winMeanPct = winXs.length > 0 ? round1(mean(winXs) * 100) : 0;
+    const lossMeanPct = lossXs.length > 0 ? round1(mean(lossXs) * 100) : 0;
+    // 单侧全胜或全败时严禁以空桶 mean([])=0 伪造虚假 edgePct / edgeNorm 偏移权重
+    const edgePct = hasWinAndLoss ? round1(winMeanPct - lossMeanPct) : 0;
 
     // 按中位数切高/低半区评估胜率与平均 R
-    const sorted = [...xs].sort((a, b) => a - b);
+    const bucketSamples = withDims.filter((s) => Number.isFinite(s.dimensions![key]));
+    const bucketNorms = bucketSamples.map((s) => clamp(s.dimensions![key] / Math.max(1, baseMax), 0, 1));
+    const sorted = [...bucketNorms].sort((a, b) => a - b);
     const median = sorted.length > 0 ? sorted[Math.floor(sorted.length / 2)]! : 0.5;
-    const highSamples = withDims.filter((s) => clamp(s.dimensions![key] / Math.max(1, baseMax), 0, 1) >= median);
-    const lowSamples = withDims.filter((s) => clamp(s.dimensions![key] / Math.max(1, baseMax), 0, 1) < median);
+    const highSamples = bucketSamples.filter((s) => clamp(s.dimensions![key] / Math.max(1, baseMax), 0, 1) >= median);
+    const lowSamples = bucketSamples.filter((s) => clamp(s.dimensions![key] / Math.max(1, baseMax), 0, 1) < median);
 
     const highWinRate =
       highSamples.length > 0
@@ -259,13 +269,19 @@ export function computeAi500Attribution(
       lowSamples.length > 0
         ? round1((lowSamples.filter((s) => s.netPnl > 0).length / lowSamples.length) * 100)
         : 0;
-    const highAvgR = round2(mean(highSamples.map((s) => s.realizedR)));
-    const lowAvgR = round2(mean(lowSamples.map((s) => s.realizedR)));
+    const highRs = highSamples
+      .map((s) => s.realizedR)
+      .filter((r): r is number => r !== null && Number.isFinite(r));
+    const lowRs = lowSamples
+      .map((s) => s.realizedR)
+      .filter((r): r is number => r !== null && Number.isFinite(r));
+    const highAvgR = round2(mean(highRs));
+    const lowAvgR = round2(mean(lowRs));
 
     const corrSignal = clamp(corr / 0.3, -1, 1);
-    const edgeNorm = clamp(edgePct / 15, -1, 1);
+    const edgeNorm = hasWinAndLoss ? clamp(edgePct / 15, -1, 1) : 0;
     const bucketRSignal =
-      highSamples.length > 0 && lowSamples.length > 0
+      highRs.length > 0 && lowRs.length > 0
         ? clamp((highAvgR - lowAvgR) / 0.8, -1, 1)
         : 0;
     const bucketWinSignal =
@@ -335,12 +351,15 @@ export function computeAi500Attribution(
     const wins = bucket.filter((s) => s.netPnl > 0).length;
     const grossWin = bucket.filter((s) => s.netPnl > 0).reduce((s, x) => s + x.netPnl, 0);
     const grossLoss = bucket.filter((s) => s.netPnl <= 0).reduce((s, x) => s + Math.abs(x.netPnl), 0);
+    const tierRs = bucket
+      .map((s) => s.realizedR)
+      .filter((r): r is number => r !== null && Number.isFinite(r));
     tiers.push({
       tier,
       count: bucket.length,
       wins,
       winRatePct: round1((wins / bucket.length) * 100),
-      avgR: round2(mean(bucket.map((s) => s.realizedR))),
+      avgR: round2(mean(tierRs)),
       totalNetPnl: round2(bucket.reduce((s, x) => s + x.netPnl, 0)),
       profitFactor: grossLoss > 0 ? round2(grossWin / grossLoss) : grossWin > 0 ? 99 : null,
     });
@@ -504,7 +523,10 @@ export const managedAttributionStore = {
       entryTier: parseTier(r.entry_tier, r.entry_radar_score),
       dimensions: parseDimensions(r.entry_dimensions_json),
       netPnl: r.realized_net_pnl ?? 0,
-      realizedR: r.realized_r ?? 0,
+      realizedR:
+        r.realized_r !== null && r.realized_r !== undefined && Number.isFinite(r.realized_r)
+          ? r.realized_r
+          : null,
       closeReason: r.close_reason,
       closedAt: r.updated_at,
     }));
@@ -568,7 +590,10 @@ export const managedAttributionStore = {
       entryTier: parseTier(r.entry_tier, r.entry_radar_score),
       dimensions: parseDimensions(r.entry_dimensions_json),
       netPnl: r.realized_net_pnl ?? 0,
-      realizedR: r.realized_r ?? 0,
+      realizedR:
+        r.realized_r !== null && r.realized_r !== undefined && Number.isFinite(r.realized_r)
+          ? r.realized_r
+          : null,
       closeReason: r.close_reason,
       closedAt: r.updated_at,
     }));

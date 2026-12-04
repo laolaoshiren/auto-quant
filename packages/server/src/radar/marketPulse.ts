@@ -181,8 +181,19 @@ export class MarketPulseTracker {
         continue;
       }
 
-      // 忽略乱序旧时间戳
+      // 忽略超前 5 秒的陈旧乱序旧时间戳
       if (eventMs < st.lastEventAtMs - 5_000) continue;
+
+      if (eventMs < st.lastEventAtMs) {
+        // 落在 [lastEventAtMs - 5s, lastEventAtMs) 的轻微乱序包（常见跨分钟并发流）：
+        // 绝不回退 lastPrice / lastQuoteVolume24h / lastEventAtMs，仅补充对应分钟桶的高低波动范围
+        const targetBucket = st.buckets.find((b) => b.minute === minute);
+        if (targetBucket) {
+          if (price > targetBucket.high) targetBucket.high = price;
+          if (price < targetBucket.low) targetBucket.low = price;
+        }
+        continue;
+      }
 
       // 24h 滚动成交额增量：新成交远大于 24h 前滚出量时呈明显正值，作为保守的瞬时成交额下界
       const deltaVol = Math.max(0, quoteVolume24h - st.lastQuoteVolume24h);
@@ -201,9 +212,12 @@ export class MarketPulseTracker {
         lastBucket.close = price;
         lastBucket.deltaQuoteVol += deltaVol;
       } else if (!lastBucket || minute > lastBucket.minute) {
+        // 若静默跨多分钟断流 (> 15m)，新桶以现价为开盘防跨窗旧价失真；15m 内连续断档沿用 prev close 保留跨分钟位移
+        const openPrice =
+          lastBucket && minute - lastBucket.minute <= 15 ? lastBucket.close : price;
         st.buckets.push({
           minute,
-          open: lastBucket ? lastBucket.close : price,
+          open: openPrice,
           high: price,
           low: price,
           close: price,
@@ -272,9 +286,27 @@ export class MarketPulseTracker {
       const range15 = Math.max(high15 - low15, 1e-12);
       const efficiency15m = Math.abs(closeNow - open15) / range15;
 
-      // 成交额脉冲倍率：按当前窗口覆盖分钟数等比例对比 24h 分钟均量，避免热身期分母偏大
-      const mins5 = Math.max(1, win5.length);
-      const mins15 = Math.max(1, win15.length);
+      // 成交额脉冲倍率：按窗口真实跨越的分钟跨度（含空档前的上一桶）计算均量分母，防止稀疏冷清盘在多分钟静默后爆发单笔增量时 volSurge5m 虚高放大
+      const win5StartMin = nowMinute - 4;
+      const win15StartMin = nowMinute - 14;
+      let prev5Bucket: MinuteBucket | null = null;
+      let prev15Bucket: MinuteBucket | null = null;
+      for (let i = st.buckets.length - 1; i >= 0; i -= 1) {
+        const b = st.buckets[i]!;
+        if (!prev5Bucket && b.minute < win5StartMin) prev5Bucket = b;
+        if (!prev15Bucket && b.minute < win15StartMin) prev15Bucket = b;
+        if (prev5Bucket && prev15Bucket) break;
+      }
+      const lastWin5Min = win5[win5.length - 1]!.minute;
+      const span5 = lastWin5Min - win5[0]!.minute + 1;
+      const sincePrev5 = prev5Bucket ? Math.min(5, lastWin5Min - prev5Bucket.minute) : span5;
+      const mins5 = Math.max(1, win5.length, span5, sincePrev5);
+
+      const lastWin15Min = win15.length > 0 ? win15[win15.length - 1]!.minute : lastWin5Min;
+      const span15 = win15.length > 0 ? lastWin15Min - win15[0]!.minute + 1 : span5;
+      const sincePrev15 = prev15Bucket ? Math.min(15, lastWin15Min - prev15Bucket.minute) : span15;
+      const mins15 = Math.max(1, win15.length, span15, sincePrev15);
+
       const avgPerMin = st.quoteVolume24h / 1440;
       const vol5 = win5.reduce((s, b) => s + b.deltaQuoteVol, 0);
       const vol15 = win15.reduce((s, b) => s + b.deltaQuoteVol, 0);

@@ -53,6 +53,7 @@ import {
 import {
   RiskEngine,
   type DirectionalExposureItem,
+  type ManagedRadarGuardEntry,
   type RiskEnvironment,
 } from '../risk/engine.js';
 
@@ -543,55 +544,71 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
     },
     {
       id: 'v2_balanced',
-      name: '新平衡 (3.5%风险/1.25R保本/1.55R锁利/CPPI)',
+      name: '平衡档 (2.0%风险/1.5R保本/2.5R宽追踪/CPPI/AI500v3)',
       baseProfile: 'balanced',
-      riskPerTradePercent: 3.5,
-      maxDirectionalRiskPercent: 8.0,
+      maxPositions: 2,
+      riskPerTradePercent: 2.0,
+      maxDirectionalRiskPercent: 5.5,
       minScoreThreshold: 75,
       allowWatchTier: false,
-      breakevenTriggerR: 1.25,
+      breakevenTriggerR: 1.5,
       minBreakevenPriceMovePct: 1.5,
       breakevenFeeBufferPct: 0.12,
-      profitLockTriggerR: 1.55,
-      profitLockFloorR: 0.45,
-      trailingStartR: 2.0,
+      profitLockTriggerR: 1.8,
+      profitLockFloorR: 0.6,
+      trailingStartR: 2.5,
       trailingAtrMultiple: 2.5,
-      trailingFloorPct: 3.0,
-      maeMultipleOfSl: 1.8,
+      trailingFloorPct: 3.5,
+      maeMultipleOfSl: 2.0,
       timeStopHours: 16,
       timeStopMinProgressR: 0.3,
+      minBreakevenBreathingAtr: 1.2,
+      enableAi500V3: true,
+      requireMinScoreEvenIfQualified: true,
+      btcMacroRegimeMode: 'block_counter',
+      makerTakeProfit: true,
+      simulateLiquidation: true,
+      enableCircuitBreaker: true,
+      enableDynamicDrawdownThrottle: true,
+      roundTripFeeRate: 0.001,
+      initialEquity,
+      maxLeverage: 10,
+      slippageBps: 3,
+      entryMode: 'market',
+    },
+    {
+      id: 'v2_aggressive',
+      name: '进取档 (3.5%风险/1.5R保本/2.5R宽追踪/CPPI/AI500v3)',
+      baseProfile: 'aggressive',
+      maxPositions: 2,
+      riskPerTradePercent: 3.5,
+      maxDirectionalRiskPercent: 9.0,
+      minScoreThreshold: 75,
+      allowWatchTier: false,
+      breakevenTriggerR: 1.5,
+      minBreakevenPriceMovePct: 1.5,
+      breakevenFeeBufferPct: 0.12,
+      profitLockTriggerR: 1.8,
+      profitLockFloorR: 0.6,
+      trailingStartR: 2.5,
+      trailingAtrMultiple: 2.5,
+      trailingFloorPct: 3.5,
+      maeMultipleOfSl: 2.0,
+      timeStopHours: 24,
+      timeStopMinProgressR: 0.25,
+      minBreakevenBreathingAtr: 1.2,
+      enableAi500V3: true,
+      requireMinScoreEvenIfQualified: true,
+      btcMacroRegimeMode: 'block_counter',
+      makerTakeProfit: true,
+      simulateLiquidation: true,
+      enableCircuitBreaker: true,
       enableDynamicDrawdownThrottle: true,
       roundTripFeeRate: 0.001,
       initialEquity,
       maxLeverage: 15,
       slippageBps: 3,
-      entryMode: 'auto',
-    },
-    {
-      id: 'v2_aggressive',
-      name: '新进取 (5.5%风险/1.5R保本/1.8R锁利/CPPI)',
-      baseProfile: 'aggressive',
-      riskPerTradePercent: 5.5,
-      maxDirectionalRiskPercent: 12.0,
-      minScoreThreshold: 75,
-      allowWatchTier: false,
-      breakevenTriggerR: 1.5,
-      minBreakevenPriceMovePct: 1.8,
-      breakevenFeeBufferPct: 0.12,
-      profitLockTriggerR: 1.8,
-      profitLockFloorR: 0.6,
-      trailingStartR: 2.5,
-      trailingAtrMultiple: 3.0,
-      trailingFloorPct: 3.5,
-      maeMultipleOfSl: 2.0,
-      timeStopHours: 24,
-      timeStopMinProgressR: 0.25,
-      enableDynamicDrawdownThrottle: true,
-      roundTripFeeRate: 0.001,
-      initialEquity,
-      maxLeverage: 20,
-      slippageBps: 3,
-      entryMode: 'auto',
+      entryMode: 'market',
     },
     {
       id: 'ai500_all_tiers_audit',
@@ -1733,7 +1750,8 @@ export function runManagedReplay(
     const useAi500V3 = profile.enableAi500V3 === true;
     const minWallShare = Math.max(0, profile.minWallVolumeShare ?? AI500_MIN_WALL_VOLUME_SHARE);
     const opportunities: ScoredOpportunity[] = [];
-    const radarBySymbol = new Map<string, { score: number; tier: RadarTier }>();
+    const radarBySymbol = new Map<string, ManagedRadarGuardEntry>();
+    const atr15mBySymbol = new Map<string, number>();
 
     for (const [symbol, active] of activeBarsThisStep.entries()) {
       const { cursor, bar, idx15 } = active;
@@ -1807,7 +1825,20 @@ export function runManagedReplay(
         candidate = scoreAi500Symbol(baseScoreInput, scoreOpts);
       }
 
-      radarBySymbol.set(symbol, { score: candidate.score, tier: candidate.tier });
+      radarBySymbol.set(symbol, {
+        score: candidate.score,
+        tier: candidate.tier,
+        bias: candidate.bias,
+        archetype: candidate.archetype,
+        archetypeScore: candidate.archetypeScore,
+        headroomToWallAtr: candidate.headroomToWallAtr ?? null,
+        wallBlocked: candidate.wallBlocked === true,
+        qualified: candidate.qualified === true,
+        atr15mPct: candidate.metrics.atr15mPct,
+      });
+      if (Number.isFinite(candidate.metrics.atr15mPct) && candidate.metrics.atr15mPct > 0) {
+        atr15mBySymbol.set(symbol, candidate.metrics.atr15mPct);
+      }
       opportunities.push({
         symbol,
         cursor,
@@ -2015,9 +2046,13 @@ export function runManagedReplay(
       }
       const vp = opp.volumeProfile ?? computeVolumeProfile(visible15m, bar.close);
 
-      // 观察/偏弱档在 auto 模式下走回踩 Maker 限价单（满足风控硬护栏），强关注或 market 模式走市价
+      // 观察/偏弱档在 auto 模式下走回踩 Maker 限价单（非动量起爆/挤压原型才挂回踩限价），强关注或 market 模式走市价
+      const isMomentumArchetype =
+        candidate.archetype === 'ignition' || candidate.archetype === 'squeeze';
       const useLimitEntry =
-        entryMode === 'auto' && candidate.score < AI500_DEFAULTS.strongThreshold;
+        entryMode === 'auto' &&
+        candidate.score < AI500_DEFAULTS.strongThreshold &&
+        !isMomentumArchetype;
       let plannedEntry = bar.close;
       if (useLimitEntry) {
         const pullback = Math.min(bar.close * 0.0025, atrVal * 0.25);
@@ -2162,8 +2197,11 @@ export function runManagedReplay(
         minLiquidationToStopMultiple: profile.minLiqToSlMultiple ?? 0,
         managedGuard: {
           radarBySymbol,
+          atr15mBySymbol,
           strongThreshold: entryMode === 'market' ? effectiveMinScore : AI500_DEFAULTS.strongThreshold,
           enforceWatchTierGuard: false,
+          watchTierMode: profile.allowWatchTier || entryMode === 'auto' ? 'half_risk' : 'block',
+          allowPassiveLimitEntry: entryMode === 'auto',
           watchMaxRiskPercent: Math.max(0.5, profile.riskPerTradePercent * 0.5),
           watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
           watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
@@ -2664,10 +2702,10 @@ export function computeDeflatedSharpeRatio(
   };
 }
 
-function extractUtcDailyReturns(
+function extractUtcDailyReturnEntries(
   equityCurve: readonly ReplayEquityPoint[],
   initialEquity: number,
-): number[] {
+): Array<{ utcDay: number; ret: number }> {
   if (equityCurve.length === 0 || !(initialEquity > 0)) return [];
   const dayLastEquity = new Map<number, number>();
   for (const pt of equityCurve) {
@@ -2675,15 +2713,22 @@ function extractUtcDailyReturns(
     dayLastEquity.set(utcDay, pt.equity);
   }
   const daysSorted = [...dayLastEquity.keys()].sort((a, b) => a - b);
-  const dailyReturns: number[] = [];
+  const dailyEntries: Array<{ utcDay: number; ret: number }> = [];
   let prev = initialEquity;
   for (const day of daysSorted) {
     const eq = dayLastEquity.get(day)!;
     const ret = prev > 0 ? (eq - prev) / prev : 0;
-    dailyReturns.push(ret);
+    dailyEntries.push({ utcDay: day, ret });
     prev = eq;
   }
-  return dailyReturns;
+  return dailyEntries;
+}
+
+function extractUtcDailyReturns(
+  equityCurve: readonly ReplayEquityPoint[],
+  initialEquity: number,
+): number[] {
+  return extractUtcDailyReturnEntries(equityCurve, initialEquity).map((e) => e.ret);
 }
 
 function computeAnnualizedSharpe(dailyReturns: readonly number[]): number {
@@ -2757,6 +2802,7 @@ export function runWalkForwardReplay(
 
   const effectiveFolds = Math.min(requestedFolds, Math.max(1, oosTimeline.length));
   const foldReports: WalkForwardFoldReport[] = [];
+  const foldDailyEntryLists: Array<Array<{ utcDay: number; ret: number }>> = [];
 
   for (let f = 0; f < effectiveFolds; f += 1) {
     const startIdx = Math.floor((f * oosTimeline.length) / effectiveFolds);
@@ -2791,7 +2837,9 @@ export function runWalkForwardReplay(
     const eqMult = report.initialEquity > 0 ? report.finalEquity / report.initialEquity : 1;
     const annRet = computeAnnualizedReturnPct(eqMult, spanDays);
     const calmar = computeCalmarRatio(annRet, report.maxDrawdownPct);
-    const dailyReturns = extractUtcDailyReturns(report.equityCurve, report.initialEquity);
+    const dailyEntries = extractUtcDailyReturnEntries(report.equityCurve, report.initialEquity);
+    const dailyReturns = dailyEntries.map((e) => e.ret);
+    foldDailyEntryLists.push(dailyEntries);
     const sharpe = computeAnnualizedSharpe(dailyReturns);
     const tStat = computeRMultipleTStat(report.trades);
 
@@ -2826,10 +2874,11 @@ export function runWalkForwardReplay(
   let totalDays = 0;
   let positiveFolds = 0;
   let sumFoldReturnPct = 0;
-  const allDailyReturns: number[] = [];
+  const dailyReturnByUtcDay = new Map<number, number>();
   const allTrades: ReplayTrade[] = [];
 
-  for (const fr of foldReports) {
+  for (let i = 0; i < foldReports.length; i += 1) {
+    const fr = foldReports[i]!;
     const foldBaseEq = fr.report.initialEquity > 0 ? fr.report.initialEquity : 1;
     for (const pt of fr.report.equityCurve) {
       const stitchedEq = compoundedScale * (pt.equity / foldBaseEq);
@@ -2847,9 +2896,19 @@ export function runWalkForwardReplay(
     totalDays += fr.days;
     if (fr.totalReturnPct > 0) positiveFolds += 1;
     sumFoldReturnPct += fr.totalReturnPct;
-    allDailyReturns.push(...fr.dailyReturns);
+    // 跨折切分点若落在同一 UTC 日内，按日内两段复利合并为一个完整日收益，防止同日被拆成两个样本虚增 Sharpe/DSR 样本量
+    for (const entry of foldDailyEntryLists[i] ?? []) {
+      const prev = dailyReturnByUtcDay.get(entry.utcDay);
+      dailyReturnByUtcDay.set(
+        entry.utcDay,
+        prev === undefined ? entry.ret : (1 + prev) * (1 + entry.ret) - 1,
+      );
+    }
     allTrades.push(...fr.report.trades);
   }
+  const allDailyReturns = [...dailyReturnByUtcDay.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, ret]) => ret);
 
   const compoundedReturnPct = (compoundedScale - 1) * 100;
   const meanFoldReturnPct = foldReports.length > 0 ? sumFoldReturnPct / foldReports.length : 0;

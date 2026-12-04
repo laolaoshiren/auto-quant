@@ -1936,3 +1936,61 @@ test('★ M7 回归：窄幅压缩盘口起爆时达标 ignition 严禁被高分
     '所有可交易 strong 标的均应优先入选',
   );
 });
+
+test('★★★ #153 P2 #9：未四舍五入的 headroomToWallAtr < 0.8 精准判贴墙（[0.75, 0.8) 绝不进位逃逸）与 NaN 护栏', () => {
+  const k15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.002,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.65,
+    lastVolMultiplier: 2.2,
+  });
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 90,
+    stepPct: 0.004,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 15_000_000,
+    takerBuyRatio: 0.62,
+  });
+  const price = k15[k15.length - 1]!.close;
+
+  // headroomToWallAtr = 0.76 经 round1 显示为 0.8，但真实值 < 0.8 必须被判为 wallBlocked: true
+  const edgeWallCand = scoreAi500Symbol({
+    symbol: 'WALL76USDT',
+    price,
+    quoteVolume24h: 120_000_000,
+    changePercent24h: 8,
+    fundingRate: 0.0001,
+    klines15m: k15,
+    klines4h: k4h,
+    openInterestUsd: 40_000_000,
+    oiChange1hPct: 3,
+    oiChange4hPct: 6,
+    headroomToWallAtr: 0.76,
+    wallVolumeShare: 0.12,
+  });
+  assert.equal(edgeWallCand.wallBlocked, true, '0.76×ATR 严禁因 round1 成 0.8 而逃逸 wallBlocked 硬拦截');
+  assert.ok(edgeWallCand.tags.some((t) => t.includes('贴墙无空间')));
+
+  // filterRadarUniverse 拦截 NaN changePercent24h，且 scoreAi500Symbol 隔离 K 线 NaN quoteVolume
+  const filtered = filterRadarUniverse([
+    { symbol: 'NANUSDT', price: 10, quoteVolume24h: 80_000_000, changePercent24h: Number.NaN, high24h: 11, low24h: 9, fundingRate: 0, openInterestUsd: 20_000_000 },
+    { symbol: 'GOODUSDT', price: 10, quoteVolume24h: 80_000_000, changePercent24h: 3.5, high24h: 11, low24h: 9, fundingRate: 0, openInterestUsd: 20_000_000 },
+  ]);
+  assert.deepEqual(filtered.map((r) => r.symbol), ['GOODUSDT']);
+
+  const corruptedK15 = k15.map((k, idx) => (idx === 60 ? { ...k, quoteVolume: Number.NaN } : k));
+  const safeCand = scoreAi500Symbol({
+    symbol: 'SAFEUSDT',
+    price,
+    quoteVolume24h: 120_000_000,
+    changePercent24h: 8,
+    fundingRate: 0.0001,
+    klines15m: corruptedK15,
+    klines4h: k4h,
+  });
+  assert.ok(Number.isFinite(safeCand.score) && Number.isFinite(safeCand.metrics.volRatio15m));
+});

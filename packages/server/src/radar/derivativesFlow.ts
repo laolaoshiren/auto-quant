@@ -26,7 +26,10 @@ const log = createLogger('radar:derivativesFlow');
 
 export const FORCE_ORDER_WS_URL = 'wss://fstream.binance.com/ws/!forceOrder@arr';
 export const DEFAULT_FUTURES_DATA_REST_BASE = 'https://fapi.binance.com';
-export const DERIVATIVES_FLOW_CACHE_TTL_MS = 5 * 60_000;
+/** Step 4 REST 缓存寿命（14m：保证每轮 15m 周期主扫描刷新最新全量比例）。 */
+export const DERIVATIVES_FLOW_CACHE_TTL_MS = 14 * 60_000;
+/** Step 3 / 异动唤醒只读内存暖缓存窗（20m：跨轮次衔接防 Step 3 因 15m 间隔刚过期而丢尽大户/买卖比）。 */
+export const DERIVATIVES_FLOW_WARM_CACHE_TTL_MS = 20 * 60_000;
 export const DERIVATIVES_FLOW_ERROR_TTL_MS = 60_000;
 export const DERIVATIVES_FLOW_TIMEOUT_MS = 3_000;
 
@@ -235,7 +238,16 @@ export class ForceOrderLiquidationTracker {
         list = [];
         this.eventsBySymbol.set(symbol, list);
       }
-      list.push({ ts, side: liqSide, usd });
+      if (list.length === 0 || ts >= list[list.length - 1]!.ts) {
+        list.push({ ts, side: liqSide, usd });
+      } else {
+        // 乱序帧按时间升序插回队列，确保 prune() 二分/线性前缀清理与 evictOldestSymbol() 始终精确
+        let insertAt = list.length;
+        while (insertAt > 0 && list[insertAt - 1]!.ts > ts) {
+          insertAt -= 1;
+        }
+        list.splice(insertAt, 0, { ts, side: liqSide, usd });
+      }
       if (list.length > MAX_EVENTS_PER_SYMBOL) {
         list.splice(0, list.length - MAX_EVENTS_PER_SYMBOL);
       }
@@ -474,11 +486,13 @@ interface CachedRestFlow {
   takerLongShortRatio: TakerLongShortRatio | null;
   fetchedAtMs: number;
   expiresAtMs: number;
+  warmUntilMs: number;
 }
 
 export class DerivativesFlowRestClient {
   private readonly restBase: string;
   private readonly ttlMs: number;
+  private readonly warmTtlMs: number;
   private readonly errorTtlMs: number;
   private readonly timeoutMs: number;
   private readonly fetchImpl: DerivativesFlowFetchFn;
@@ -489,6 +503,10 @@ export class DerivativesFlowRestClient {
   constructor(options: DerivativesFlowClientOptions = {}) {
     this.restBase = (options.restBase ?? DEFAULT_FUTURES_DATA_REST_BASE).replace(/\/+$/, '');
     this.ttlMs = Math.max(1_000, options.ttlMs ?? DERIVATIVES_FLOW_CACHE_TTL_MS);
+    this.warmTtlMs =
+      options.ttlMs !== undefined
+        ? this.ttlMs
+        : Math.max(this.ttlMs, DERIVATIVES_FLOW_WARM_CACHE_TTL_MS);
     this.errorTtlMs = Math.max(1_000, options.errorTtlMs ?? DERIVATIVES_FLOW_ERROR_TTL_MS);
     this.timeoutMs = Math.max(100, options.timeoutMs ?? DERIVATIVES_FLOW_TIMEOUT_MS);
     this.fetchImpl =
@@ -611,6 +629,7 @@ export class DerivativesFlowRestClient {
         takerLongShortRatio,
         fetchedAtMs: doneMs,
         expiresAtMs: doneMs + (hasData ? this.ttlMs : this.errorTtlMs),
+        warmUntilMs: doneMs + (hasData ? this.warmTtlMs : this.errorTtlMs),
       };
 
       if (this.cache.size >= MAX_CACHE_ENTRIES && !this.cache.has(norm)) {
@@ -644,7 +663,7 @@ export class DerivativesFlowRestClient {
   } | null {
     const norm = normalizeSymbol(symbol);
     const cached = this.cache.get(norm);
-    if (!cached || cached.expiresAtMs <= nowMs) return null;
+    if (!cached || cached.warmUntilMs <= nowMs) return null;
     return {
       topTraderPositionRatio: cached.topTraderPositionRatio,
       takerLongShortRatio: cached.takerLongShortRatio,

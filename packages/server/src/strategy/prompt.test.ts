@@ -2466,3 +2466,22 @@ test('★★★ 拿不到交易所下限时退回配置值（而不是编一个�
   const text = buildSystemPrompt(noExchange);
   assert.ok(!text.includes('名义 20'), '★ 不该再出现硬编码的"名义 20"');
 });
+
+test('★★★ #153 P2 #4：策略提示词对实际风险 < 预算 50% 的描述与 AQ_ENFORCE_RISK_BUDGET 开关一致', () => {
+  const prevEnv = process.env.AQ_ENFORCE_RISK_BUDGET;
+  try {
+    const cands = Array.from({ length: 6 }, (_, i) => snapshot(`SYM${i}USDT`, 100));
+    const base = contextWith(emptyPromptMemory(defaultStrategyConfig()), cands);
+
+    delete process.env.AQ_ENFORCE_RISK_BUDGET;
+    const defaultPrompt = buildSystemPrompt(base);
+    assert.match(defaultPrompt, /默认不按"实际风险 < 预算 50%"硬拦截/);
+
+    process.env.AQ_ENFORCE_RISK_BUDGET = 'true';
+    const enforcedPrompt = buildSystemPrompt(base);
+    assert.match(enforcedPrompt, /风控已开启强制底线，会拒绝"实际风险 < 预算 50%"的单/);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AQ_ENFORCE_RISK_BUDGET;
+    else process.env.AQ_ENFORCE_RISK_BUDGET = prevEnv;
+  }
+});

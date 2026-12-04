@@ -26,7 +26,8 @@ import {
 
 import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 import type { RadarBias } from '../radar/ai500.js';
-import { managedNotesStore } from './notes.js';
+import { extractDecisions, safeParseJson } from '../strategy/parser.js';
+import { managedNotesStore, NOTE_MAX_COUNTEREXAMPLES } from './notes.js';
 import {
   clampThesisMaePct,
   managedThesisStore,
@@ -112,6 +113,10 @@ export interface ManagedEngineInput {
   candidateSymbols: readonly string[];
   /** 本轮 Prompt 中已展开完整 4h/15m/1m K 线的标的集合（含持仓+候选），用于拦截重复 get_klines 拖慢周期。 */
   expandedSymbols?: readonly string[];
+  /** 可选：各标的本轮实际已在 Prompt 中渲染的时间周期集合（优先于正文解析，防 Lv5/Lv6 省略 1m 或 3 万字裁剪后误拦补查）。 */
+  renderedKlineTfsBySymbol?:
+    | ReadonlyMap<string, ReadonlySet<Timeframe> | readonly Timeframe[]>
+    | Readonly<Record<string, readonly Timeframe[]>>;
   /** 单周期允许调用 get_klines 的最大次数（默认 4 次，防止 12 连查拖慢周期到 5-7 分钟）。 */
   maxKlineCalls?: number;
   /** 可选按需拉取 K 线回调（复用 MarketDataService.getKlines 并触发 M1.2 热加入）。 */
@@ -418,27 +423,108 @@ const POSITION_MUTATING_ACTIONS = new Set([
   'close_short',
 ]);
 
-function extractMutatingSymbolsFromDecisionText(text: string): Set<string> {
-  const out = new Set<string>();
-  const match = /<decision>([\s\S]*?)<\/decision>/i.exec(text);
-  if (!match?.[1]) return out;
-  try {
-    const parsed = JSON.parse(match[1]) as { decisions?: unknown };
-    if (!Array.isArray(parsed.decisions)) return out;
-    for (const item of parsed.decisions) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const sym = normalizeSymbol(String(rec['symbol'] ?? ''));
-      const rawAction = String(rec['action'] ?? '').trim();
-      const action = rawAction === 'add_position' ? 'add_to_position' : rawAction;
-      if (sym && POSITION_MUTATING_ACTIONS.has(action)) {
-        out.add(sym);
-      }
+interface DirectDecisionMeta {
+  mutatingSymbols: Set<string>;
+  pendingThesisPlans: Map<string, PendingThesisPlan>;
+}
+
+/**
+ * 容错提取模型直接输出（无工具调用）的 `<decision>` 文本里的变更持仓标的与新开仓初始论点：
+ * 支持 fenced JSON 代码块、裸数组 `[...]`、单对象 `{...}` 及 `{"decisions":[...]}`。
+ */
+function extractDirectDecisionMeta(text: string): DirectDecisionMeta {
+  const mutatingSymbols = new Set<string>();
+  const pendingThesisPlans = new Map<string, PendingThesisPlan>();
+  const jsonText = extractDecisions(text);
+  if (!jsonText) return { mutatingSymbols, pendingThesisPlans };
+  const parsed = safeParseJson(jsonText);
+  if (parsed === undefined || parsed === null) return { mutatingSymbols, pendingThesisPlans };
+
+  const items: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === 'object' && Array.isArray((parsed as { decisions?: unknown }).decisions)
+      ? ((parsed as { decisions: unknown[] }).decisions)
+      : typeof parsed === 'object'
+        ? [parsed]
+        : [];
+
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const sym = normalizeSymbol(String(rec['symbol'] ?? ''));
+    const rawAction = String(rec['action'] ?? '').trim();
+    const action = rawAction === 'add_position' ? 'add_to_position' : rawAction;
+    if (!sym) continue;
+    if (POSITION_MUTATING_ACTIONS.has(action)) {
+      mutatingSymbols.add(sym);
     }
-  } catch {
-    /* ignore malformed JSON */
+    if (action === 'open_long' || action === 'open_short') {
+      pendingThesisPlans.set(sym, {
+        entryBasis: asText(rec['reasoning']),
+        addTrigger: asText(rec['add_trigger']),
+        reduceTarget: asText(rec['reduce_target']),
+        invalidation: asText(rec['invalidation']),
+        timeStopHours: asFiniteNumber(rec['time_stop_hours']),
+        minProgressR: asFiniteNumber(rec['min_progress_r']),
+        maxAdverseExcursionPct: asFiniteNumber(rec['max_adverse_excursion_pct']),
+      });
+    }
   }
-  return out;
+  return { mutatingSymbols, pendingThesisPlans };
+}
+
+/**
+ * 从 `baseMessages` 的 `# 深度展开标的` 档案段落解析每个标的真实渲染出的 K 线周期集合：
+ *  - Lv5/Lv6 压缩把 `1m` 设为 0 根时，`[1m ×` 不会出现在档案中，应允许 `get_klines(..., '1m')` 补查；
+ *  - 若末尾命中 `…(已按3万字硬上限裁剪)`，则被截断处所在表及之后标的不再视作完整渲染。
+ */
+function parseRenderedKlineTfsFromMessages(
+  messages: readonly ChatMessage[],
+): { hasDossierSections: boolean; tfsBySymbol: Map<string, Set<Timeframe>> } {
+  const tfsBySymbol = new Map<string, Set<Timeframe>>();
+  let hasDossierSections = false;
+
+  for (const msg of messages) {
+    if (typeof msg.content !== 'string' || !msg.content) continue;
+    const content = msg.content;
+    const dossierMarkerIdx = content.indexOf('# 深度展开标的');
+    const searchRegion = dossierMarkerIdx >= 0 ? content.slice(dossierMarkerIdx) : content;
+    const sectionRe = /^##\s+([A-Z0-9_-]{3,20})\b/gm;
+    const matches = [...searchRegion.matchAll(sectionRe)];
+    if (matches.length === 0) continue;
+    hasDossierSections = true;
+
+    for (let i = 0; i < matches.length; i += 1) {
+      const m = matches[i]!;
+      const sym = normalizeSymbol(m[1]!);
+      if (!sym) continue;
+      const start = m.index ?? 0;
+      const end = i + 1 < matches.length ? (matches[i + 1]!.index ?? searchRegion.length) : searchRegion.length;
+      const block = searchRegion.slice(start, end);
+      const tfSet = tfsBySymbol.get(sym) ?? new Set<Timeframe>();
+      const tableHeaders = [...block.matchAll(/^\[(4h|15m|1m)\s*×\d+\]/gm)];
+      const truncationIdx = block.indexOf('(已按3万字硬上限裁剪)');
+      for (let t = 0; t < tableHeaders.length; t += 1) {
+        const th = tableHeaders[t]!;
+        const tf = th[1] as Timeframe;
+        const thStart = th.index ?? 0;
+        const thEnd =
+          t + 1 < tableHeaders.length ? (tableHeaders[t + 1]!.index ?? block.length) : block.length;
+        const tableChunk = block.slice(thStart, thEnd);
+        if (truncationIdx >= 0 && truncationIdx >= thStart && truncationIdx <= thEnd) {
+          // 该周期表刚好被 3 万字裁剪截断，不得视作完整提供
+          continue;
+        }
+        // 确保表头下方至少有 1 行真实数据
+        if (/\n\d[^,\n]*,/.test(tableChunk)) {
+          tfSet.add(tf);
+        }
+      }
+      tfsBySymbol.set(sym, tfSet);
+    }
+  }
+
+  return { hasDossierSections, tfsBySymbol };
 }
 
 /**
@@ -552,6 +638,15 @@ export function normalizeFinalizePayload(
   for (const item of rawList) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       droppedInvalidCount += 1;
+      // 严禁静默丢弃并回填 hold/wait（docs/AGENTS.md §2.4）：保留原始畸形项交由 parseDecisionResponse 记入 rejected 审计
+      normalizedDecisions.push({
+        symbol: '（未给出标的）',
+        action: Array.isArray(item)
+          ? '（数组条目）'
+          : `（非对象:${item === null ? 'null' : typeof item}）`,
+        raw_invalid_item: item,
+        reasoning: '模型提交了非对象决策条目，保留原始项供解析器记入 rejected 审计。',
+      });
       continue;
     }
     const obj = item as Record<string, unknown>;
@@ -560,6 +655,17 @@ export function normalizeFinalizePayload(
     let action = rawAction === 'add_position' ? 'add_to_position' : rawAction;
     if (!sym || !action || !VALID_FINALIZE_ACTIONS.has(action)) {
       droppedInvalidCount += 1;
+      // 保留非法/缺失字段项交由下游解析器落库 rejected 审计；同时将该标的标为已覆盖防被静默覆盖回填 hold/wait
+      if (sym) {
+        coveredSymbols.add(sym);
+        mutatingSymbols.add(sym);
+      }
+      normalizedDecisions.push({
+        ...obj,
+        ...(sym ? { symbol: sym } : {}),
+        ...(rawAction ? { action: rawAction } : {}),
+        ...(!asText(obj['reasoning']) ? { reasoning: summary } : {}),
+      });
       continue;
     }
 
@@ -719,6 +825,33 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
   const stageTrace: string[] = [];
   const stageSteps: ManagedStageStep[] = [];
   const stagedThesisUpdates = new Map<string, PendingThesisUpdate>();
+  const stagedCounterexamples = new Map<string, { reason?: string; nowMs: number }>();
+  const renderedBySymbol = new Map<string, Set<Timeframe>>();
+  let hasExplicitRenderedMap = false;
+  if (input.renderedKlineTfsBySymbol) {
+    hasExplicitRenderedMap = true;
+    const entries =
+      input.renderedKlineTfsBySymbol instanceof Map
+        ? Array.from(input.renderedKlineTfsBySymbol.entries())
+        : Object.entries(input.renderedKlineTfsBySymbol);
+    for (const [rawSym, tfs] of entries) {
+      const norm = normalizeSymbol(rawSym);
+      if (norm) renderedBySymbol.set(norm, new Set<Timeframe>(tfs));
+    }
+  } else {
+    const parsedRendered = parseRenderedKlineTfsFromMessages(input.baseMessages);
+    if (parsedRendered.hasDossierSections) {
+      hasExplicitRenderedMap = true;
+      for (const [sym, tfs] of parsedRendered.tfsBySymbol) {
+        renderedBySymbol.set(sym, tfs);
+      }
+    }
+  }
+  const commitStagedCounterexamples = (): void => {
+    for (const [sym, ce] of stagedCounterexamples) {
+      managedNotesStore.recordCounterexample(input.traderId, sym, ce.reason, ce.nowMs);
+    }
+  };
   const flushStagedThesisUpdates = (
     mutatingSymbols: ReadonlySet<string>,
   ): Map<string, PendingThesisUpdate> => {
@@ -765,12 +898,12 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
 
     const calls = res.toolCalls ?? [];
 
-    // 兼容分支：模型直接输出了 `<decision>...</decision>` 正文且未走工具调用 → 无缝接受
+    // 兼容分支：模型直接输出了 `<decision>...</decision>` 正文（含代码块/裸数组容错）且未走工具调用 → 无缝接受
     if (calls.length === 0) {
       if (/<decision>[\s\S]*<\/decision>/i.test(res.text)) {
-        const pendingThesisUpdates = flushStagedThesisUpdates(
-          extractMutatingSymbolsFromDecisionText(res.text),
-        );
+        const directMeta = extractDirectDecisionMeta(res.text);
+        commitStagedCounterexamples();
+        const pendingThesisUpdates = flushStagedThesisUpdates(directMeta.mutatingSymbols);
         return {
           text: res.text,
           latencyMs: totalLatencyMs,
@@ -782,7 +915,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
             cachedTokens: totalCached,
             reasoningTokens: totalReasoning,
           },
-          pendingThesisPlans: new Map(),
+          pendingThesisPlans: directMeta.pendingThesisPlans,
           pendingThesisUpdates,
           stageTrace: [...stageTrace, 'direct_decision'],
           stageSteps,
@@ -818,6 +951,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       mutatingSymbols: Set<string>;
       decisionCount: number;
     } | null = null;
+    let fetchedKlinesThisRound = false;
 
     // 单轮并行提速保障：同轮同时返回 plan/update_notes/update_thesis 与 finalize 时，强制把 finalize 排到最后执行
     const orderedCalls = [...calls].sort(
@@ -891,6 +1025,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
         if (!sym) {
           toolOut = { ok: false, error: '缺少合法 symbol' };
         } else if (op === 'delete') {
+          stagedCounterexamples.delete(sym);
           const deleted = managedNotesStore.deleteNote(input.traderId, sym);
           stageTrace.push(`note_del:${sym}`);
           stageSteps.push({
@@ -903,30 +1038,38 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
           toolOut = { ok: true, deleted };
         } else if (op === 'counterexample') {
           const ceReason = asText(args['reason']);
-          const r = managedNotesStore.recordCounterexample(
-            input.traderId,
-            sym,
-            ceReason,
-            nowMs,
-          );
-          stageTrace.push(`note_ce:${sym}(#${r.counterexamples})`);
-          stageSteps.push({
-            kind: 'note_ce',
-            round,
-            symbol: sym,
-            title: `反例 ${shortSym(sym)} #${r.counterexamples}`,
-            summary: (ceReason ?? '市场走势证伪原有观察假设').slice(0, 260),
-            meta: [
-              { label: '反例计数', value: `第 ${r.counterexamples} 次` },
-              { label: '笔记状态', value: r.retired ? '已自动淘汰' : '继续衰减观察' },
-            ],
-          });
-          input.onStageEvent?.(
-            'update_notes',
-            `阶段2[笔记反例] ${sym} 反例计数=${r.counterexamples}${r.retired ? '（已自动退休淘汰）' : ''}`,
-          );
-          toolOut = { ok: true, ...r };
+          // 暂存反例直到 finalize（或直出 <decision>）真正被接受时才写入 DB，
+          // 防止 finalize 被自检拦截重试或轮次耗尽走 fallback_hold_wait 时造成笔记过早衰减/重复记数/提前淘汰。
+          const existingNote = managedNotesStore.getNote(input.traderId, sym);
+          if (!existingNote) {
+            toolOut = { ok: true, found: false, retired: false, counterexamples: 0 };
+          } else {
+            const alreadyStaged = stagedCounterexamples.has(sym);
+            const nextCount = existingNote.counterexamples + 1;
+            const retired = nextCount >= NOTE_MAX_COUNTEREXAMPLES;
+            if (!alreadyStaged) {
+              stagedCounterexamples.set(sym, { reason: ceReason, nowMs });
+              stageTrace.push(`note_ce:${sym}(#${nextCount})`);
+              stageSteps.push({
+                kind: 'note_ce',
+                round,
+                symbol: sym,
+                title: `反例 ${shortSym(sym)} #${nextCount}`,
+                summary: (ceReason ?? '市场走势证伪原有观察假设').slice(0, 260),
+                meta: [
+                  { label: '反例计数', value: `第 ${nextCount} 次（待finalize落库）` },
+                  { label: '笔记状态', value: retired ? '预计自动淘汰' : '继续衰减观察' },
+                ],
+              });
+              input.onStageEvent?.(
+                'update_notes',
+                `阶段2[笔记反例暂存] ${sym} 反例计数=${nextCount}${retired ? '（预计自动退休淘汰）' : ''}`,
+              );
+            }
+            toolOut = { ok: true, staged: true, found: true, retired, counterexamples: nextCount };
+          }
         } else {
+          stagedCounterexamples.delete(sym);
           const biasRaw = String(args['bias'] ?? 'neutral');
           const bias: RadarBias = biasRaw === 'long' || biasRaw === 'short' ? biasRaw : 'neutral';
           const conf = asFiniteNumber(args['confidence']);
@@ -1081,8 +1224,11 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
         const count = Math.max(10, Math.min(60, Math.round(asFiniteNumber(args['count']) ?? 30)));
         const klineKey = `${sym}:${tf}`;
         let content = `${sym}: K 线接口不可用`;
-        if (sym && expandedSet.has(sym) && (tf === '4h' || tf === '15m' || tf === '1m')) {
-          content = `${sym} 的 ${tf} K 线（最新 30 根）已在上方标的档案中完整提供，无需重复拉取，请直接基于已有数据决策。`;
+        const alreadyRenderedInPrompt = hasExplicitRenderedMap
+          ? Boolean(sym && renderedBySymbol.get(sym)?.has(tf))
+          : Boolean(sym && expandedSet.has(sym) && (tf === '4h' || tf === '15m' || tf === '1m'));
+        if (alreadyRenderedInPrompt) {
+          content = `${sym} 的 ${tf} K 线已在上方标的档案中完整提供，无需重复拉取，请直接基于已有数据决策。`;
           stageTrace.push(`klines_dup:${sym}:${tf}`);
           stageSteps.push({
             kind: 'klines_dup',
@@ -1112,6 +1258,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
             summary: `本轮补查已达上限（${maxKlineCalls} 次）`,
           });
         } else if (sym && input.getKlines) {
+          fetchedKlinesThisRound = true;
           try {
             const klines = await input.getKlines(sym, tf, count);
             klineCallsUsed += 1;
@@ -1123,7 +1270,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
               round,
               symbol: sym,
               title: `K线 ${shortSym(sym)} ${tf}`,
-              summary: `主动补查雷达外 ${sym} ${tf} 周期最近 ${klines.length} 根 K 线`,
+              summary: `主动补查 ${sym} ${tf} 周期最近 ${klines.length} 根 K 线`,
             });
           } catch (err) {
             content = `${sym} ${tf} 拉取失败：${(err as Error).message}`;
@@ -1139,6 +1286,26 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       }
 
       if (call.name === 'finalize') {
+        if (fetchedKlinesThisRound && round < maxRounds) {
+          stageTrace.push('finalize_deferred_for_klines');
+          stageSteps.push({
+            kind: 'finalize',
+            round,
+            title: '延后拍板',
+            summary: '同轮刚补拉 get_klines 新 K 线，拒收同轮盲拍 finalize，要求先审阅 K 线后于下一轮提交',
+          });
+          messages.push({
+            role: 'tool',
+            toolCallId: call.id,
+            toolName: call.name,
+            content: JSON.stringify({
+              ok: false,
+              error:
+                '同轮检测到 get_klines 与 finalize 并行提交：你尚未审阅刚刚拉取的新 K 线数据。请先结合前文工具返回的真实 K 线结构，在下一轮再重新调用 finalize 提交最终决策。',
+            }),
+          });
+          continue;
+        }
         const candidateFinalize = normalizeFinalizePayload(
           args,
           input.openPositions,
@@ -1227,6 +1394,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     }
 
     if (finalized) {
+      commitStagedCounterexamples();
       const pendingThesisUpdates = flushStagedThesisUpdates(finalized.mutatingSymbols);
       return {
         text: finalized.text,
@@ -1249,6 +1417,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
   }
 
   // 超出最大轮次仍未调 finalize：安全兜底输出永不空决策的 hold / wait，绝不崩溃或盲动
+  // 注意：轮次失败退回兜底时严禁提交 stagedCounterexamples 或 flushStagedThesisUpdates，防止未成轮论点/反例脏写落库。
   const fallback = normalizeFinalizePayload(
     {
       summary: planSummary || lastText.slice(0, 300) || '达到最大工具轮次，按高观望纪律保持既有持仓与观望。',
@@ -1258,7 +1427,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     input.candidateSymbols,
     input.pendingSymbols,
   );
-  const pendingThesisUpdates = flushStagedThesisUpdates(new Set());
+  const pendingThesisUpdates = new Map<string, PendingThesisUpdate>();
   stageTrace.push('fallback_hold_wait');
   stageSteps.push({
     kind: 'fallback',

@@ -914,3 +914,277 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
   });
   assert.equal(universeCalls, 1, '超出 10m 与 4m 节流窗口后必须正常恢复全市场扫描');
 });
+
+test('★★★ #153 P0 #1：position_shock 与 btc_shock 解耦 35m 入场冷却，新开仓冷却永不误杀紧急急变保护', () => {
+  const now = 30_000_000;
+  const coolingUntil = now + 25 * 60_000;
+  const shock: BarShockResult = {
+    shocked: true,
+    multiple: 3.4,
+    movePct: -2.9,
+    rangePct: 3.2,
+    direction: 'down',
+  };
+
+  // 1) 即使持仓标的与 BTC 同时处于 35m 冷却期内，持仓紧急急变仍须立即放行
+  const posWake = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'NEWUSDT', score: 90, wallBlocked: false })],
+    shockBySymbol: new Map([
+      ['SOLUSDT', shock],
+      ['BTCUSDT', shock],
+    ]),
+    heldSymbols: new Set(['SOLUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map([
+      ['SOLUSDT', coolingUntil],
+      ['BTCUSDT', coolingUntil],
+    ]),
+    nowMs: now,
+  });
+  assert.equal(posWake?.kind, 'position_shock');
+  assert.equal(posWake?.symbol, 'SOLUSDT');
+
+  // 2) 无持仓急变但 BTC 处于 35m 冷却期且突发急砸时，btc_shock 仍须立即放行
+  const btcWake = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'NEWUSDT', score: 90, wallBlocked: false })],
+    shockBySymbol: new Map([['BTCUSDT', shock]]),
+    heldSymbols: new Set(['SOLUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map([
+      ['BTCUSDT', coolingUntil],
+      ['NEWUSDT', coolingUntil],
+    ]),
+    nowMs: now,
+  });
+  assert.equal(btcWake?.kind, 'btc_shock');
+  assert.equal(btcWake?.symbol, 'BTCUSDT');
+
+  // 3) 反向守卫：新开仓类唤醒（breakout_ignition）仍必须严守 35m 冷却期
+  const cooledEntry = evaluateAnomalyCandidates({
+    candidates: [makeCandidate({ symbol: 'NEWUSDT', score: 90, wallBlocked: false })],
+    shockBySymbol: new Map(),
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map([['NEWUSDT', coolingUntil]]),
+    nowMs: now,
+  });
+  assert.equal(cooledEntry, null, '35m 冷却仍应拦截新开仓类唤醒，仅紧急急变保护解耦');
+});
+
+test('★★★ #153 P1 #7：detectBarShock 与 scanManagedAnomaly 支持未收盘实时盘中急拉/急砸脉冲（不等待 15m 收盘）', async () => {
+  // 已收盘的 30 根 K 线全部平稳横盘
+  const calmClosed = makeFlatBars(30, 100, 0.004);
+  const lastClosed = calmClosed[calmClosed.length - 1]!;
+  assert.equal(detectBarShock(calmClosed, 'SOLUSDT')?.shocked, false);
+
+  // 场景 A：传入交易所最新未收盘 15m K 线（openTime 晚于 lastClosed），盘中突发急砸 -3.1% → 立即检出
+  const unclosedSpikeBar: Kline = {
+    ...lastClosed,
+    openTime: lastClosed.openTime + 15 * 60_000,
+    closeTime: lastClosed.closeTime + 15 * 60_000,
+    open: lastClosed.close,
+    high: lastClosed.close * 1.001,
+    low: lastClosed.close * 0.968,
+    close: lastClosed.close * 0.969,
+  };
+  const liveBarShock = detectBarShock(calmClosed, 'SOLUSDT', { liveBar: unclosedSpikeBar });
+  assert.equal(liveBarShock?.shocked, true);
+  assert.equal(liveBarShock?.direction, 'down');
+
+  // 场景 B：即使无 market.klines，仅靠实时 row.price 突发跃变 +2.8% 也必须实时合成盘中急拉检出
+  const livePriceShock = detectBarShock(calmClosed, 'SOLUSDT', {
+    livePrice: lastClosed.close * 1.028,
+  });
+  assert.equal(livePriceShock?.shocked, true);
+  assert.equal(livePriceShock?.direction, 'up');
+
+  // 场景 C：端到端 scanManagedAnomaly（含 suppressEntryWakes 节流短路路径），通过 market.klines('BTCUSDT','15m',2) 抓到未收盘 BTC 急砸
+  const btcClosed = makeFlatBars(30, 90_000, 0.003);
+  const btcLast = btcClosed[btcClosed.length - 1]!;
+  const btcLiveUnclosed: Kline = {
+    ...btcLast,
+    openTime: btcLast.openTime + 15 * 60_000,
+    closeTime: btcLast.closeTime + 15 * 60_000,
+    open: btcLast.close,
+    high: btcLast.close,
+    low: btcLast.close * 0.978,
+    close: btcLast.close * 0.98,
+  };
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  const now = btcLast.closeTime + 5 * 60_000;
+  const trigger = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [],
+      getKlines: async () => btcClosed,
+    } as unknown as MarketDataService,
+    market: {
+      klines: async (sym: string, tf: string, limit: number) =>
+        sym === 'BTCUSDT' && tf === '15m' && limit === 2 ? [btcLast, btcLiveUnclosed] : [],
+    } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    lastEntryWakeAtMs: now - 60_000,
+    nowMs: now,
+  });
+  assert.equal(trigger?.kind, 'btc_shock');
+  assert.equal(trigger?.symbol, 'BTCUSDT');
+});
+
+test('★★★ #153 P1 #8 & P2 #11：缺行情 note_price_trigger 绝不旁路 AI500 门禁，且 OI 配额排除已持仓/冷却/警告标的', async () => {
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  const now = Date.UTC(2026, 11, 2, 10, 0, 0);
+
+  // 1) P1 #8：requireCandidateForNoteMatch 开启时，缺行情标的（cand===undefined）绝不允许绕过 >=65/非贴墙门禁误唤醒
+  const gatedWithoutCand = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map(),
+    noteMatches: [
+      {
+        note: {
+          id: 9,
+          traderId: 1,
+          symbol: 'MISSUSDT',
+          note: '突破 10 做多',
+          triggerCondition: '突破 10',
+          bias: 'long',
+          confidence: 85,
+          counterexamples: 0,
+          effectiveWeight: 1,
+          lastSeenInPoolAt: new Date(now).toISOString(),
+          expiresAt: new Date(now + 86_400_000).toISOString(),
+          createdAt: new Date(now).toISOString(),
+          updatedAt: new Date(now).toISOString(),
+        },
+        trigger: { kind: 'break_above', low: 10, high: 10, label: '突破 10' },
+        currentPrice: 10.05,
+        barLow: 9.95,
+        barHigh: 10.08,
+        reason: '观察笔记触发：MISSUSDT 突破 10',
+      },
+    ],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    requireCandidateForNoteMatch: true,
+    nowMs: now,
+  });
+  assert.equal(gatedWithoutCand, null);
+
+  // end-to-end scanManagedAnomaly：笔记标的 MISSUSDT 无 K 线导致 cand 无法算出时，不得跳过门禁触发 note_price_trigger
+  const btcCalm = makeFlatBars(60, 95_000, 0.003);
+  const resNoKlines = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 2_000_000_000, changePercent24h: 0.1, high24h: 95_500, low24h: 94_500, fundingRate: 0.0001, openInterestUsd: 3_000_000_000 },
+        { symbol: 'MISSUSDT', price: 10.05, quoteVolume24h: 50_000_000, changePercent24h: 2.0, high24h: 10.2, low24h: 9.8, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
+      ] as unknown as RadarUniverseRow[],
+      getKlines: async (sym: string) => (sym === 'BTCUSDT' ? btcCalm : []),
+    } as unknown as MarketDataService,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [
+      {
+        id: 10,
+        traderId: 1,
+        symbol: 'MISSUSDT',
+        note: '突破 10 做多',
+        triggerCondition: '突破 10.00',
+        bias: 'long',
+        confidence: 85,
+        counterexamples: 0,
+        effectiveWeight: 1,
+        lastSeenInPoolAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 86_400_000).toISOString(),
+        createdAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+      },
+    ],
+    nowMs: now,
+  });
+  assert.equal(resNoKlines, null, 'scanManagedAnomaly 在笔记标的缺少 K 线无法评分时不得旁路门禁触发唤醒');
+
+  // 2) P2 #11：验证 6 个高分但不符合新开仓条件的冷却标的不会挤占 OI 配额，真正候补 ACTIONUSDT 能分到 OI 补拉
+  const makeBullishStepBars = (count: number, endPrice: number, stepMs: number): Kline[] => {
+    const out: Kline[] = [];
+    const startPrice = endPrice * 0.88;
+    for (let i = 0; i < count; i += 1) {
+      const frac = i / Math.max(1, count - 1);
+      const isLast = i === count - 1;
+      const open = isLast ? endPrice * 0.992 : startPrice + (endPrice * 0.995 - startPrice) * frac;
+      const close = isLast ? endPrice : open * 1.0025;
+      const high = Math.max(open, close) * 1.003;
+      const low = Math.min(open, close) * 0.997;
+      const volume = isLast ? 2400 : 1000;
+      const t = now - (count - i) * stepMs;
+      out.push({
+        openTime: t,
+        closeTime: t + stepMs - 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        quoteVolume: volume * close,
+        trades: 60,
+        takerBuyBase: volume * 0.64,
+        takerBuyQuote: volume * close * 0.64,
+      });
+    }
+    return out;
+  };
+  const trendBars15 = makeBullishStepBars(80, 3.16, 15 * 60_000);
+  const trendBars4h = makeBullishStepBars(40, 3.16, 4 * 3600_000);
+  const lastTrendPrice = 3.16;
+  const cooledSyms = Array.from({ length: 6 }, (_, i) => `COOL${i}USDT`);
+  const oiFetchedFor: string[] = [];
+  await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        ...cooledSyms.map((sym, idx) => ({
+          symbol: sym,
+          price: lastTrendPrice,
+          quoteVolume24h: 500_000_000 - idx * 10_000_000,
+          changePercent24h: 8.5,
+          high24h: 3.2,
+          low24h: 2.85,
+          fundingRate: -0.0001,
+          openInterestUsd: 80_000_000,
+        })),
+        {
+          symbol: 'ACTIONUSDT',
+          price: lastTrendPrice,
+          quoteVolume24h: 120_000_000,
+          changePercent24h: 8.5,
+          high24h: 3.2,
+          low24h: 2.85,
+          fundingRate: -0.0001,
+          openInterestUsd: 40_000_000,
+        },
+      ] as unknown as RadarUniverseRow[],
+      getKlines: async (sym: string, tf: string) => {
+        if (sym === 'BTCUSDT') return makeFlatBars(80, 95_000, 0.003);
+        return tf === '4h' ? trendBars4h : trendBars15;
+      },
+    } as unknown as MarketDataService,
+    market: {
+      openInterestHist: async (sym: string) => {
+        oiFetchedFor.push(sym);
+        return [];
+      },
+    } as unknown as MarketPort,
+    heldSymbols: [],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(cooledSyms.map((s) => [s, now + 20 * 60_000])),
+    nowMs: now,
+  });
+  assert.ok(!cooledSyms.some((s) => oiFetchedFor.includes(s)), '处于冷却中的标的不得浪费 Top-6 OI 配额');
+  assert.ok(oiFetchedFor.includes('ACTIONUSDT'), `真正可开仓候补 ACTIONUSDT 必须拿到 OI 补拉，实际=${oiFetchedFor.join(',')}`);
+});

@@ -206,7 +206,7 @@ function closeUnterminatedStrings(text: string): string {
   return out;
 }
 
-function safeParseJson(text: string): unknown {
+export function safeParseJson(text: string): unknown {
   /*
    * ⚠️ **顺序在这里是本质的，不是风格问题**（2026-10-03 踩过一次）。
    *
@@ -353,15 +353,13 @@ function findBalancedJsonFrom(text: string, fromIndex = 0): { slice: string; sta
  */
 function findBalancedJson(text: string): string | null {
   let cursor = 0;
-  let firstCandidate: string | null = null;
   while (cursor < text.length) {
     const found = findBalancedJsonFrom(text, cursor);
     if (!found) break;
-    if (firstCandidate === null) firstCandidate = found.slice;
     if (safeParseJson(found.slice) !== undefined) return found.slice;
     cursor = found.start + 1;
   }
-  return firstCandidate;
+  return null;
 }
 
 /**
@@ -449,18 +447,10 @@ export function extractDecisions(response: string): string | null {
  *
  * 只有"确实没闭合"时才走这条路；正常响应仍然由 `findBalancedJson()` 处理。
  */
-function salvageTruncatedDecisions(text: string): string | null {
-  const start = text.indexOf('[');
-  if (start === -1) return null;
-  /*
-   * 只处理"以 `[` 开头、但**从未闭合**"的形状。
-   * 如果它其实闭合了，`findBalancedJson()` 早就返回了，这里不该再插手。
-   */
-  const closed = findBalancedJson(text);
-  if (closed !== null) return closed;
-
+function trySalvageArrayAt(text: string, start: number): string | null {
   const objects: string[] = [];
-  let depth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 1;
   let objectStart = -1;
   let inString = false;
   let escaped = false;
@@ -471,7 +461,7 @@ function salvageTruncatedDecisions(text: string): string | null {
       escaped = false;
       continue;
     }
-    if (ch === '\\') {
+    if (inString && ch === '\\') {
       escaped = true;
       continue;
     }
@@ -482,21 +472,83 @@ function salvageTruncatedDecisions(text: string): string | null {
     if (inString) continue;
 
     if (ch === '{') {
-      if (depth === 0) objectStart = i;
-      depth += 1;
+      if (braceDepth === 0 && bracketDepth === 1) objectStart = i;
+      braceDepth += 1;
     } else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0 && objectStart >= 0) {
-        objects.push(text.slice(objectStart, i + 1));
+      braceDepth -= 1;
+      if (braceDepth < 0) return null;
+      if (braceDepth === 0 && bracketDepth === 1 && objectStart >= 0) {
+        const objSlice = text.slice(objectStart, i + 1);
+        const parsedObj = safeParseJson(objSlice);
+        if (parsedObj !== undefined && parsedObj !== null && typeof parsedObj === 'object' && !Array.isArray(parsedObj)) {
+          objects.push(objSlice);
+        }
         objectStart = -1;
       }
-      /* 深度塌到负数 = 这个数组其实已经闭合，交给上面那条路处理。 */
-      if (depth < 0) return null;
+    } else if (braceDepth === 0) {
+      if (ch === '[') {
+        bracketDepth += 1;
+      } else if (ch === ']') {
+        bracketDepth -= 1;
+        if (bracketDepth <= 0) {
+          // 当前 `[...]` 已闭合且此前未被 `findBalancedJson` 整块解析成功：说明不含可用顶层决策数组（例如前置 `[提示]`）
+          if (objects.length === 0) return null;
+          const closedCandidate = `[${objects.join(',')}]`;
+          return safeParseJson(closedCandidate) !== undefined ? closedCandidate : null;
+        }
+      }
     }
   }
 
   if (objects.length === 0) return null;
-  return `[${objects.join(',')}]`;
+  const candidate = `[${objects.join(',')}]`;
+  return safeParseJson(candidate) !== undefined ? candidate : null;
+}
+
+function salvageTruncatedDecisions(text: string): string | null {
+  /*
+   * 若存在完整可解析 JSON，`findBalancedJson` 已提前返回；此处专门抢救被截断的顶层数组，
+   * 并按顺序跳过诸如 `[提示]` / 未闭合中文说明中的非决策 `[` 与 JSON 字符串字面量内的 `[`。
+   */
+  const closed = findBalancedJson(text);
+  if (closed !== null) return closed;
+
+  const tryAllBrackets = (src: string, trackStrings: boolean): string | null => {
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < src.length; i += 1) {
+      const ch = src[i] as string;
+      if (trackStrings) {
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (inString && ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (ch === '"') {
+          inString = !inString;
+          continue;
+        }
+        if (inString) continue;
+      }
+      if (ch === '[') {
+        const salvaged = trySalvageArrayAt(src, i);
+        if (salvaged !== null) return salvaged;
+      }
+    }
+    return null;
+  };
+
+  const direct = tryAllBrackets(text, true) ?? tryAllBrackets(text, false);
+  if (direct !== null) return direct;
+  const repaired = repairEncoding(text);
+  if (repaired !== text) {
+    const salvagedRepaired = tryAllBrackets(repaired, true) ?? tryAllBrackets(repaired, false);
+    if (salvagedRepaired !== null) return salvagedRepaired;
+  }
+  return null;
 }
 
 /**

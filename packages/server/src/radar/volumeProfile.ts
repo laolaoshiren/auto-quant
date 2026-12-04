@@ -116,12 +116,17 @@ export function computeVolumeProfile(
 
   const valid = klines.filter(
     (k) =>
+      Number.isFinite(k.open) &&
       Number.isFinite(k.high) &&
       Number.isFinite(k.low) &&
       Number.isFinite(k.close) &&
+      k.open > 0 &&
       k.high > 0 &&
       k.low > 0 &&
-      k.high >= k.low,
+      k.close > 0 &&
+      k.high >= k.low &&
+      ((Number.isFinite(k.quoteVolume) && k.quoteVolume >= 0) ||
+        (Number.isFinite(k.volume) && k.volume >= 0)),
   );
   if (valid.length < 3) return null;
 
@@ -162,6 +167,7 @@ export function computeVolumeProfile(
   }
 
   const step = (maxHigh - minLow) / numBins;
+  if (!Number.isFinite(step) || step <= 0) return null;
   const bucketVol = new Array<number>(numBins).fill(0);
   let totalVol = 0;
 
@@ -169,25 +175,27 @@ export function computeVolumeProfile(
     Math.max(0, Math.min(numBins - 1, Math.floor((p - minLow) / step)));
 
   for (const k of valid) {
-    const vol = Number.isFinite(k.quoteVolume) && k.quoteVolume > 0 ? k.quoteVolume : Math.max(k.volume, 1);
+    const vol = barQuoteVolume(k);
     totalVol += vol;
 
     const fullStart = binOf(k.low);
-    const fullEnd = binOf(k.high);
+    const fullEnd = Math.max(fullStart, binOf(k.high));
     const bodyLow = Math.min(k.open, k.close);
     const bodyHigh = Math.max(k.open, k.close);
     const bodyStart = binOf(bodyLow);
-    const bodyEnd = binOf(bodyHigh);
+    const bodyEnd = Math.max(bodyStart, binOf(bodyHigh));
 
     // 60% 成交额按实体区分配，40% 按全振幅分配（相比仅按收盘价分桶更贴合真实筹码分布）
-    const fullSpan = fullEnd - fullStart + 1;
-    const bodySpan = bodyEnd - bodyStart + 1;
+    const fullSpan = Math.max(1, fullEnd - fullStart + 1);
+    const bodySpan = Math.max(1, bodyEnd - bodyStart + 1);
     const fullShare = (vol * 0.4) / fullSpan;
     const bodyShare = (vol * 0.6) / bodySpan;
+    if (!Number.isFinite(fullShare) || !Number.isFinite(bodyShare)) continue;
 
     for (let i = fullStart; i <= fullEnd; i += 1) bucketVol[i]! += fullShare;
     for (let i = bodyStart; i <= bodyEnd; i += 1) bucketVol[i]! += bodyShare;
   }
+  if (!(totalVol > 0) || !Number.isFinite(totalVol)) return null;
 
   // 1) POC（最大成交额档位中心价）
   let pocIdx = 0;
@@ -320,7 +328,9 @@ function clampWeight(v: number, lo: number, hi: number): number {
 }
 
 function barQuoteVolume(k: Kline): number {
-  return Number.isFinite(k.quoteVolume) && k.quoteVolume > 0 ? k.quoteVolume : Math.max(k.volume, 1);
+  if (Number.isFinite(k.quoteVolume) && k.quoteVolume > 0) return k.quoteVolume;
+  if (Number.isFinite(k.volume) && k.volume > 0) return k.volume;
+  return 1;
 }
 
 /**

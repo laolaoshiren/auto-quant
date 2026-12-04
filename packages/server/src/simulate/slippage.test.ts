@@ -186,3 +186,126 @@ test('★ 没有跳空时仍按触发价成交 —— 修跳空不能改掉正�
       );
     });
 });
+
+test('★★★ #153 P1 #11：LIMIT reduceOnly TP 挂单静置等待触价成交，GTX 穿价拒单 -5022，且 getAlgoOrder/cancelOrder 终态元信息完全保真', async () => {
+  // 给 exchangeInfo 增加 ETHUSDT，验证 getAlgoOrder 在平仓后绝不串成 candles 第一个标的 BTCUSDT
+  const multiInfo = {
+    ...exchangeInfo(),
+    symbols: [
+      ...exchangeInfo().symbols,
+      {
+        symbol: 'ETHUSDT',
+        pair: 'ETHUSDT',
+        contractType: 'PERPETUAL',
+        deliveryDate: 0,
+        status: 'TRADING',
+        baseAsset: 'ETH',
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 3,
+        baseAssetPrecision: 8,
+        quotePrecision: 8,
+        underlyingType: 'COIN',
+        orderTypes: [],
+        timeInForce: [],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+          { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '1000' },
+          { filterType: 'MIN_NOTIONAL', notional: '20' },
+        ],
+      },
+    ],
+  } as unknown as BinanceExchangeInfo;
+
+  const ex = new SimulatedExchange({
+    registry: SymbolRegistry.fromExchangeInfo(multiInfo),
+    startingBalance: 100_000,
+    takerFeeRate: 0,
+    triggerMode: 'intrabar',
+  });
+
+  // 先建立 BTCUSDT 蜡烛键（诱导原 BUG 错返回第一个键 BTCUSDT）
+  ex.advance({ at: 1_000, symbol: 'BTCUSDT', open: 90_000, high: 90_000, low: 90_000, close: 90_000 });
+  ex.advance({ at: 1_000, symbol: 'ETHUSDT', open: 3_000, high: 3_000, low: 3_000, close: 3_000 });
+
+  // 1) 开多 ETHUSDT @ 3000
+  await ex.placeOrder({ symbol: 'ETHUSDT', side: 'BUY', type: 'MARKET', quantity: 2 });
+
+  // 2) GTX 穿价 LIMIT SELL（limit=2990 <= mark=3000）必须拒单 -5022
+  await assert.rejects(
+    ex.placeOrder({
+      symbol: 'ETHUSDT',
+      side: 'SELL',
+      type: 'LIMIT',
+      price: 2990,
+      quantity: 2,
+      reduceOnly: true,
+      timeInForce: 'GTX',
+    }),
+    /-5022/,
+  );
+
+  // 3) 挂远端 Maker LIMIT reduceOnly TP @ 3300（大于现价 3000）→ 必须呈 NEW 静置挂单，绝不按现价 3000 立即市价平仓！
+  const tpLimit = await ex.placeOrder({
+    symbol: 'ETHUSDT',
+    side: 'SELL',
+    type: 'LIMIT',
+    price: 3300,
+    quantity: 2,
+    reduceOnly: true,
+    timeInForce: 'GTX',
+  });
+  assert.equal(tpLimit.status, 'NEW');
+  assert.equal(tpLimit.terminal, false);
+  assert.equal((await ex.getPositions('ETHUSDT')).length, 1, '挂出远端 LIMIT TP 后多头仓位必须继续存活');
+  const openOrders = await ex.getOpenOrders('ETHUSDT');
+  assert.equal(openOrders.length, 1);
+  assert.equal(Number(openOrders[0]!.price), 3300);
+
+  // 4) 同标的再挂 STOP_MARKET 2800 与一个临时 TAKE_PROFIT_MARKET 3400 并单独 cancelOrder 撤掉该 TP 条件单
+  const slOrder = await ex.placeOrder({
+    symbol: 'ETHUSDT',
+    side: 'SELL',
+    type: 'STOP_MARKET',
+    quantity: 2,
+    triggerPrice: 2800,
+    closePosition: true,
+  });
+  const tmpTpAlgo = await ex.placeOrder({
+    symbol: 'ETHUSDT',
+    side: 'SELL',
+    type: 'TAKE_PROFIT_MARKET',
+    quantity: 2,
+    triggerPrice: 3400,
+    closePosition: true,
+  });
+  await ex.cancelOrder('ETHUSDT', tmpTpAlgo.id);
+  const canceledMeta = await ex.getAlgoOrder(tmpTpAlgo.id);
+  assert.equal(canceledMeta?.algoStatus, 'CANCELED', 'cancelOrder 撤掉的保护单必须保留 CANCELED 终态');
+  assert.equal(canceledMeta?.symbol, 'ETHUSDT');
+  assert.equal(canceledMeta?.orderType, 'TAKE_PROFIT_MARKET');
+  assert.equal(canceledMeta?.triggerPrice, '3400');
+
+  // 5) K 线未触达 3300（最高 3150）→ LIMIT TP 继续静置不成交
+  ex.advance({ at: 2_000, symbol: 'ETHUSDT', open: 3000, high: 3150, low: 2950, close: 3100 });
+  assert.equal((await ex.getOpenOrders('ETHUSDT')).length, 1);
+  assert.equal((await ex.getPositions('ETHUSDT')).length, 1);
+
+  // 6) K 线冲高到 3320 → 触达 Maker LIMIT reduceOnly TP 按限价 3300 止盈平仓，清理剩余挂单，且 SL 状态转为 CANCELED 并保真全部元数据
+  ex.advance({ at: 3_000, symbol: 'ETHUSDT', open: 3100, high: 3320, low: 3090, close: 3250 });
+  assert.equal((await ex.getOpenOrders('ETHUSDT')).length, 0);
+  assert.equal((await ex.getPositions('ETHUSDT')).length, 0);
+  const tpFill = ex.log_.find((f) => f.orderId === tpLimit.id);
+  assert.equal(tpFill?.price, 3300);
+  assert.equal(tpFill?.closeReason, 'take_profit');
+  assert.equal(tpFill?.pnl, 600);
+
+  const slAfterTp = await ex.getAlgoOrder(slOrder.id);
+  assert.equal(slAfterTp?.algoStatus, 'CANCELED');
+  assert.equal(slAfterTp?.symbol, 'ETHUSDT');
+  assert.equal(slAfterTp?.orderType, 'STOP_MARKET');
+  assert.equal(slAfterTp?.triggerPrice, '2800');
+  assert.equal(slAfterTp?.side, 'SELL');
+  assert.equal(slAfterTp?.triggerTime, 0);
+});

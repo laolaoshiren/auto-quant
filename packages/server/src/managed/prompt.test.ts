@@ -1414,3 +1414,111 @@ test('★ 持仓标的档案屏蔽 ⚠贴墙 与 偏弱 标签并明示 AI500 �
       .find((line) => line.startsWith('## TRAPUSDT —')) ?? '';
   assert.match(trapHeader, /⚠贴墙\(0\.5×ATR\)/, '非持仓开仓候选仍必须保留 ⚠贴墙 硬拦截标记');
 });
+
+test('★★★ #153 P2 #4/#5 & #154 P2 #9：closeReasonLabel 传 netPnl、!qualified&&score<75 标硬拦截告警、过滤价格失效笔记', () => {
+  const cfg = unboundedAiManagedConfig('balanced');
+  const dLowIgn = makeDossier('IGNLOWUSDT', 10, false);
+  const weakIgnDossier: ManagedSymbolDossier = {
+    ...dLowIgn,
+    radar: {
+      ...dLowIgn.radar,
+      score: 68, // < 75
+      tier: 'watch',
+      bias: 'long',
+      archetype: 'ignition',
+      qualified: false,
+      wallBlocked: false,
+    },
+  };
+
+  const bundle = buildManagedPrompts({
+    traderName: 'prompt-sync-check',
+    cycleNumber: 1,
+    now: new Date('2026-12-03T12:00:00Z'),
+    config: cfg,
+    account: { equity: 100, availableBalance: 100, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [weakIgnDossier],
+    radarLeaderboard: [weakIgnDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    memory: {
+      performance: {
+        windowHours: 24,
+        totalTrades: 1,
+        wins: 1,
+        losses: 0,
+        grossPnl: 5.2,
+        totalFees: 0.2,
+        totalFunding: 0,
+        netPnl: 5,
+        avgWin: 5,
+        avgLoss: 0,
+        realizedPayoffRatio: null,
+        roundTripFeeRate: 0.001,
+        byCloseReason: [],
+        idleCycles: 0,
+      },
+      recentCloses: [
+        {
+          id: 1,
+          traderId: 1,
+          symbol: 'BTCUSDT',
+          side: 'long',
+          quantity: 0.01,
+          entryPrice: 95_000,
+          exitPrice: 95_520,
+          leverage: 5,
+          pnl: 5.2,
+          entryFee: 0.1,
+          exitFee: 0.1,
+          fee: 0.2,
+          fundingFee: 0,
+          netPnl: 5.0,
+          pnlPercent: 10,
+          closeReason: 'stop_loss',
+          closedAt: '2026-12-03T11:30:00Z',
+          openedAt: '2026-12-03T11:00:00Z',
+          holdMinutes: 30,
+          source: 'bot',
+          entryReason: null,
+        },
+      ],
+      throttle: { entriesThisHour: 0, maxEntriesPerHour: 10, minutesSinceLastExit: null, reentryCooldownMinutes: 0 },
+      recentRejections: [],
+      lessons: [
+        { symbol: 'ETHUSDT', closeReason: 'stop_loss', netPnl: -2.0, lesson: '追踪回撤过宽失利' },
+      ],
+    },
+    managedNotes: [
+      {
+        id: 1,
+        traderId: 1,
+        symbol: 'IGNLOWUSDT',
+        note: '旧的多头条件已穿破失效',
+        triggerCondition: '突破 11.00 做多；若跌破 10.50 则失效',
+        bias: 'long',
+        confidence: 80,
+        counterexamples: 0,
+        effectiveWeight: 1,
+        lastSeenInPoolAt: '2026-12-03T11:00:00Z',
+        expiresAt: '2026-12-10T11:00:00Z',
+        createdAt: '2026-12-03T11:00:00Z',
+        updatedAt: '2026-12-03T11:00:00Z',
+      },
+    ],
+  });
+
+  // 1) closeReasonLabel 传入 netPnl 正/负值时分别输出 移动止损（保本离场） vs 触发止损
+  assert.match(bundle.stablePrompt, /移动止损（保本离场）/);
+  assert.match(bundle.stablePrompt, /触发止损/);
+
+  // 2) !qualified && score < 75 的 ignition 候选不得输出「动量切入」，必须提示风控硬拦截
+  assert.match(bundle.volatilePrompt, /未达强关注\(68<75\)且原型未达标: 风控硬拦截新开仓/);
+  assert.doesNotMatch(bundle.volatilePrompt, /动量切入: 禁挂被动回踩限价/);
+
+  // 3) 现价 10.00 已跌破失效位 10.50，失效笔记应被自动过滤不再误导模型
+  assert.doesNotMatch(bundle.volatilePrompt, /旧的多头条件已穿破失效/);
+  assert.ok(Array.isArray(bundle.renderedKlineTfsBySymbol?.['IGNLOWUSDT']));
+});

@@ -198,3 +198,29 @@ test('清算磁吸零前视且过滤已被后续已收盘 K 线扫清的旧波�
     '最新未被扫穿的窗口前高 112 止损簇应成为有效上方目标',
   );
 });
+
+test('★★★ #153 P2 #6：缺失/NaN 成交量或开盘价的 K 线不得污染筹码分布为 NaN', () => {
+  const klines: Kline[] = [
+    bar(0, 100, 102, 99, 101, 1_000_000),
+    bar(1, 101, 104, 100, 103, 2_000_000),
+    bar(2, 103, 105, 101, 102, 1_500_000),
+    // 含 NaN quoteVolume 与 NaN volume，若 Math.max(NaN, 1) 会直接污染 bucketVol 为 NaN
+    {
+      ...bar(3, 102, 106, 100, 104, 1_000_000),
+      volume: Number.NaN,
+      quoteVolume: Number.NaN,
+    },
+    // 含 NaN open，不得把 bodyStart / bucketVol 染成 NaN
+    {
+      ...bar(4, Number.NaN, 105, 101, 103, 1_200_000),
+      open: Number.NaN,
+    },
+  ];
+  const vp = computeVolumeProfile(klines, 102.5);
+  assert.ok(vp !== null);
+  assert.ok(Number.isFinite(vp.poc) && vp.poc > 0);
+  assert.ok(Number.isFinite(vp.val) && Number.isFinite(vp.vah));
+  for (const z of vp.liquidationZones) {
+    assert.ok(Number.isFinite(z.price) && Number.isFinite(z.weight));
+  }
+});

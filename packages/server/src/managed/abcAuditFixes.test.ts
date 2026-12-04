@@ -863,3 +863,109 @@ test('★ Stage 2 Track 1 生产链路闭环：manager.ts 透传 reasoningConten
     'thinkingBlocks 必须原样透传回第 2 轮',
   );
 });
+
+test('★★★ #153 P1 #2：tactics.ts 与 thesis.ts 对齐 1% 名义 1R 兜底，保本或移盈止损绝不令 currentR 归零或暴胀', () => {
+  const mkPos = (stopLoss: number): PositionView => ({
+    id: 501,
+    traderId: 1,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    markPrice: 104,
+    leverage: 5,
+    liquidationPrice: 80,
+    unrealizedPnl: 40,
+    unrealizedPnlPercent: 20,
+    peakPnlPercent: 20,
+    marginUsed: 200,
+    notional: 1040,
+    stopLoss,
+    takeProfit: 120,
+    openedAt: new Date(Date.UTC(2026, 11, 1, 0, 0, 0)).toISOString(),
+    openReasoning: 'test',
+  });
+
+  // 1) 缺失 thesis 且止损刚移至保本位（stopLoss === entryPrice）时，currentR 不得归 0，须按 1% 名义 1R 计为 +4.0R
+  const beTactics = computePositionTactics({
+    position: mkPos(100),
+    thesis: null,
+    radar: null,
+    atr15m: 1.0,
+  });
+  assert.equal(beTactics.currentR, 4);
+
+  // 2) 止损已上移至盈利侧极其贴近入场（100.05 = 0.05%），不得出现 favorableMove/0.05 = +80R 暴胀！
+  const profitSideTactics = computePositionTactics({
+    position: mkPos(100.05),
+    thesis: null,
+    radar: null,
+    atr15m: 1.0,
+  });
+  assert.equal(profitSideTactics.currentR, 4, '移盈止损不得缩小 1R 分母引发 +80R/+500R 暴胀');
+
+  // 3) thesis.ts 同口径：profit-side initialStopLoss 时时间止损评估也用 1% 名义 1R 而非微小差值暴胀
+  const nowMs = Date.UTC(2026, 11, 1, 15, 0, 0);
+  const hc = evaluateThesisHardCheck(
+    {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 100.05,
+      timeStopAt: new Date(nowMs - 60_000).toISOString(),
+      minProgressR: 5.0, // +4.0R < 5.0R → 若错把 +80R 当进展会漏掉时间止损！
+      maxAdverseExcursionPct: 5,
+      peakR: 4,
+      worstAdversePct: 0,
+    },
+    { markPrice: 104, nowMs },
+  );
+  assert.equal(hc.currentR, 4);
+  assert.equal(hc.shouldClose, true, '时间止损不得因盈利侧极小止损差导致的 R 暴胀而漏平');
+});
+
+test('★★★ #153 P2 #3：managedNotesStore.upsertNote 方向反转（long <-> short）自动清零旧反例计数，同向仍保留', () => {
+  const { trader } = createManagedTrader('note-flip-reset');
+  const t0 = Date.UTC(2026, 11, 2, 8, 0, 0);
+
+  managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'BTCUSDT',
+    note: '做多观察',
+    triggerCondition: '突破 96000',
+    bias: 'long',
+    confidence: 80,
+    nowMs: t0,
+  });
+  managedNotesStore.recordCounterexample(trader.id, 'BTCUSDT', '上方受阻回落', t0 + 60_000);
+  assert.equal(managedNotesStore.getNote(trader.id, 'BTCUSDT')?.counterexamples, 1);
+
+  // 同向修改文案（long -> long）：必须继续保留 counterexamples = 1（BUG-9A）
+  const sameDir = managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'BTCUSDT',
+    note: '维持多头观察但上调条件',
+    triggerCondition: '站稳 96500',
+    bias: 'long',
+    confidence: 78,
+    nowMs: t0 + 120_000,
+  });
+  assert.equal(sameDir.ok, true);
+  if (sameDir.ok) assert.equal(sameDir.note.counterexamples, 1);
+
+  // 方向反转（long -> short）：旧方向证伪计数必须清零
+  const flipped = managedNotesStore.upsertNote({
+    traderId: trader.id,
+    symbol: 'BTCUSDT',
+    note: '转为看空假设',
+    triggerCondition: '跌破 94000 做空',
+    bias: 'short',
+    confidence: 82,
+    nowMs: t0 + 180_000,
+  });
+  assert.equal(flipped.ok, true);
+  if (flipped.ok) {
+    assert.equal(flipped.note.counterexamples, 0, 'long <-> short 方向反转必须自动清零旧方向反例');
+    assert.equal(flipped.note.effectiveWeight, 1);
+  }
+});

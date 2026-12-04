@@ -210,7 +210,13 @@ export const managedNotesStore = {
         trigger_condition = excluded.trigger_condition,
         bias = excluded.bias,
         confidence = excluded.confidence,
-        counterexamples = CASE WHEN ? = 1 THEN excluded.counterexamples ELSE managed_notes.counterexamples END,
+        -- 若明确传入 counterexamples 则以传入为准；若多空方向反转（long <-> short），旧方向的证伪反例自动清零；同向/neutral 保真历史计数
+        counterexamples = CASE
+          WHEN ? = 1 THEN excluded.counterexamples
+          WHEN (managed_notes.bias = 'long' AND excluded.bias = 'short')
+            OR (managed_notes.bias = 'short' AND excluded.bias = 'long') THEN 0
+          ELSE managed_notes.counterexamples
+        END,
         last_seen_in_pool_at = excluded.last_seen_in_pool_at,
         expires_at = excluded.expires_at,
         updated_at = excluded.updated_at`,
@@ -234,6 +240,18 @@ export const managedNotesStore = {
       norm,
     )!;
     return { ok: true, note: toNote(saved) };
+  },
+
+  /** 读取单条观察笔记（含反例计数，不修改库）。 */
+  getNote(traderId: number, symbol: string): ManagedNote | null {
+    const norm = normalizeSymbol(symbol);
+    const db = getDb();
+    const row = db.get<NoteRow>(
+      `SELECT * FROM managed_notes WHERE trader_id = ? AND symbol = ?`,
+      traderId,
+      norm,
+    );
+    return row ? toNote(row) : null;
   },
 
   /**

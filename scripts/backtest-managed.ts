@@ -23,6 +23,8 @@ import {
   compareReplayProfiles,
   formatReplayComparisonTable,
   type ReplayDataset,
+  type ReplayFundingPoint,
+  type ReplayOiPoint,
   type ReplaySymbolSeries,
 } from '../packages/server/src/backtest/managedReplay.js';
 
@@ -239,6 +241,140 @@ interface CachePayload {
   klines: Kline[];
 }
 
+interface SeriesCachePayload<T> {
+  symbol: string;
+  kind: string;
+  days: number;
+  fetchedAt: string;
+  items: T[];
+}
+
+async function fetchPaginatedFundingSeries(
+  symbol: string,
+  startTimeMs: number,
+  endTimeMs: number,
+): Promise<ReplayFundingPoint[]> {
+  const byTime = new Map<number, ReplayFundingPoint>();
+  let cursor = startTimeMs;
+  const pageLimit = 1000;
+  while (cursor < endTimeMs) {
+    const url =
+      `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate` +
+      `?symbol=${encodeURIComponent(symbol)}` +
+      `&startTime=${cursor}` +
+      `&endTime=${endTimeMs}` +
+      `&limit=${pageLimit}`;
+    const rows = await fetchJsonWithRetry<Array<{ fundingTime: number; fundingRate: string }>>(url);
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    let maxTs = cursor;
+    for (const r of rows) {
+      const rate = Number(r.fundingRate);
+      if (Number.isFinite(r.fundingTime) && Number.isFinite(rate)) {
+        byTime.set(r.fundingTime, { fundingTime: r.fundingTime, fundingRate: rate });
+      }
+      if (r.fundingTime > maxTs) maxTs = r.fundingTime;
+    }
+    if (rows.length < pageLimit || maxTs + 1 <= cursor) break;
+    cursor = maxTs + 1;
+    await sleep(100);
+  }
+  return [...byTime.values()].sort((a, b) => a.fundingTime - b.fundingTime);
+}
+
+async function fetchPaginatedOiSeries(
+  symbol: string,
+  startTimeMs: number,
+  endTimeMs: number,
+  klines15m: readonly Kline[],
+): Promise<ReplayOiPoint[]> {
+  // Binance Futures openInterestHist 最多仅保留近 30 天，超窗自动钳位到近 29 天起抓
+  const maxOiRetentionStart = Math.max(startTimeMs, endTimeMs - 29 * 86_400_000);
+  const priceByClose = new Map<number, number>();
+  for (const k of klines15m) {
+    if (Number.isFinite(k.close) && k.close > 0) priceByClose.set(k.closeTime, k.close);
+  }
+  const fallbackPrice = klines15m.length > 0 ? klines15m[klines15m.length - 1]!.close : 0;
+
+  const byTs = new Map<number, ReplayOiPoint>();
+  let cursor = maxOiRetentionStart;
+  const pageLimit = 500;
+  while (cursor < endTimeMs) {
+    const url =
+      `${BINANCE_FAPI_BASE}/futures/data/openInterestHist` +
+      `?symbol=${encodeURIComponent(symbol)}` +
+      `&period=15m` +
+      `&startTime=${cursor}` +
+      `&endTime=${endTimeMs}` +
+      `&limit=${pageLimit}`;
+    const rows = await fetchJsonWithRetry<
+      Array<{ sumOpenInterest?: string; sumOpenInterestValue?: string; timestamp: number }>
+    >(url);
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    let maxTs = cursor;
+    for (const r of rows) {
+      const rawUsd = Number(r.sumOpenInterestValue);
+      const rawQty = Number(r.sumOpenInterest);
+      const oiUsd =
+        Number.isFinite(rawUsd) && rawUsd > 0
+          ? rawUsd
+          : Number.isFinite(rawQty) && rawQty > 0 && fallbackPrice > 0
+            ? rawQty * (priceByClose.get(r.timestamp - 1) ?? fallbackPrice)
+            : NaN;
+      if (Number.isFinite(r.timestamp) && Number.isFinite(oiUsd) && oiUsd > 0) {
+        byTs.set(r.timestamp, { timestamp: r.timestamp, openInterestUsd: oiUsd });
+      }
+      if (r.timestamp > maxTs) maxTs = r.timestamp;
+    }
+    if (rows.length < pageLimit || maxTs + FIFTEEN_MIN_MS <= cursor) break;
+    cursor = maxTs + FIFTEEN_MIN_MS;
+    await sleep(100);
+  }
+  return [...byTs.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+async function loadOrFetchAuxSeries<T>(params: {
+  cacheDir: string;
+  symbol: string;
+  kind: string;
+  days: number;
+  endTimeMs: number;
+  noCache: boolean;
+  fetcher: () => Promise<T[]>;
+}): Promise<{ items: T[]; fromCache: boolean }> {
+  const dayKey = new Date(params.endTimeMs).toISOString().slice(0, 10);
+  const cachePath = join(
+    params.cacheDir,
+    `${params.symbol}_${params.kind}_${params.days}d_${dayKey}.json`,
+  );
+  if (!params.noCache) {
+    try {
+      const raw = readFileSync(cachePath, 'utf8');
+      const parsed = JSON.parse(raw) as SeriesCachePayload<T>;
+      if (Array.isArray(parsed.items)) {
+        return { items: parsed.items, fromCache: true };
+      }
+    } catch {
+      /* cache miss */
+    }
+  }
+  try {
+    const items = await params.fetcher();
+    mkdirSync(params.cacheDir, { recursive: true });
+    const payload: SeriesCachePayload<T> = {
+      symbol: params.symbol,
+      kind: params.kind,
+      days: params.days,
+      fetchedAt: new Date().toISOString(),
+      items,
+    };
+    writeFileSync(cachePath, JSON.stringify(payload), 'utf8');
+    return { items, fromCache: false };
+  } catch (err) {
+    console.warn(`  ! 警告：${params.symbol} ${params.kind} 历史拉取失败（${(err as Error).message}），回退空序列`);
+    return { items: [], fromCache: false };
+  }
+}
+
 function repoRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   return resolve(here, '..');
@@ -335,8 +471,29 @@ async function main(): Promise<void> {
       }),
     ]);
 
+    const [oiRes, fundingRes] = await Promise.all([
+      loadOrFetchAuxSeries({
+        cacheDir,
+        symbol,
+        kind: 'oi15m',
+        days: opts.days,
+        endTimeMs,
+        noCache: opts.noCache,
+        fetcher: () => fetchPaginatedOiSeries(symbol, start15mMs, endTimeMs, r15.klines),
+      }),
+      loadOrFetchAuxSeries({
+        cacheDir,
+        symbol,
+        kind: 'funding',
+        days: opts.days,
+        endTimeMs,
+        noCache: opts.noCache,
+        fetcher: () => fetchPaginatedFundingSeries(symbol, start15mMs, endTimeMs),
+      }),
+    ]);
+
     console.log(
-      `  · ${symbol}: 15m=${r15.klines.length}根(${r15.fromCache ? 'cache' : 'live'}), 4h=${r4h.klines.length}根(${r4h.fromCache ? 'cache' : 'live'})`,
+      `  · ${symbol}: 15m=${r15.klines.length}根(${r15.fromCache ? 'cache' : 'live'}), 4h=${r4h.klines.length}根(${r4h.fromCache ? 'cache' : 'live'}), OI=${oiRes.items.length}点, 费率=${fundingRes.items.length}期`,
     );
     if (r15.klines.length < WARMUP_15M_BARS + 4) {
       console.warn(`  ! 警告：${symbol} 15m K 线不足（${r15.klines.length} 根），可能无法触发开仓。`);
@@ -345,6 +502,8 @@ async function main(): Promise<void> {
       symbol,
       klines15m: r15.klines,
       klines4h: r4h.klines,
+      ...(oiRes.items.length > 0 ? { oiSeries: oiRes.items } : {}),
+      ...(fundingRes.items.length > 0 ? { fundingSeries: fundingRes.items } : {}),
     });
   }
 

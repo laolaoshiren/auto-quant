@@ -10,6 +10,7 @@ import type {
   BinanceAlgoOrderResponse,
   BinanceIncome,
   BinanceOrderResponse,
+  BinanceTimeInForce,
   BinanceUserTrade,
 } from '../binance/types.js';
 import { createLogger } from '../logger.js';
@@ -57,6 +58,50 @@ export interface SimulatedPriceStep {
 /*  Position book                                                              */
 /* -------------------------------------------------------------------------- */
 
+interface SimConditionalOrder {
+  kind: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
+  side: 'BUY' | 'SELL';
+  quantity: string;
+  triggerPrice: number;
+  clientAlgoId: string;
+  closePosition: boolean;
+  reduceOnly: boolean;
+  workingType: 'MARK_PRICE' | 'CONTRACT_PRICE';
+  priceProtect: boolean;
+  createTime: number;
+}
+
+interface ResolvedAlgoRecord {
+  algoId: string;
+  clientAlgoId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET';
+  quantity: string;
+  triggerPrice: string;
+  closePosition: boolean;
+  reduceOnly: boolean;
+  workingType: 'MARK_PRICE' | 'CONTRACT_PRICE';
+  priceProtect: boolean;
+  algoStatus: 'FINISHED' | 'CANCELED';
+  createTime: number;
+  updateTime: number;
+  triggerTime: number;
+}
+
+interface SimRestingLimitOrder {
+  orderId: string;
+  clientOrderId: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  quantity: number;
+  limitPrice: number;
+  timeInForce: BinanceTimeInForce;
+  reduceOnly: boolean;
+  createdAt: number;
+  updateTime: number;
+}
+
 interface SimPosition {
   symbol: string;
   side: PositionSide;
@@ -65,7 +110,7 @@ interface SimPosition {
   leverage: number;
   marginUsed: number;
   /** Resting conditional orders, keyed by the id we handed back. */
-  protection: Map<string, { kind: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET'; triggerPrice: number }>;
+  protection: Map<string, SimConditionalOrder>;
   openedAt: number;
   peakPnlPercent: number;
 }
@@ -119,7 +164,8 @@ export class SimulatedExchange {
    * so "it is not in the open list" is equally true of both. Getting this wrong
    * books every take-profit as a stop loss.
    */
-  private readonly resolvedAlgo = new Map<string, 'FINISHED' | 'CANCELED'>();
+  private readonly resolvedAlgo = new Map<string, ResolvedAlgoRecord>();
+  private readonly restingLimits = new Map<string, SimRestingLimitOrder>();
   private nextId = 700_000;
   /** Simulated wall-clock, advanced by the replay driver. */
   private now = Date.now();
@@ -142,6 +188,48 @@ export class SimulatedExchange {
   /*  Price advance + protection triggering                                  */
   /* ---------------------------------------------------------------------- */
 
+  private recordResolvedAlgo(
+    id: string,
+    symbol: string,
+    order: SimConditionalOrder,
+    algoStatus: 'FINISHED' | 'CANCELED',
+    triggerTime: number,
+  ): void {
+    this.resolvedAlgo.set(id, {
+      algoId: id,
+      clientAlgoId: order.clientAlgoId,
+      symbol,
+      side: order.side,
+      orderType: order.kind,
+      quantity: order.quantity,
+      triggerPrice: String(order.triggerPrice),
+      closePosition: order.closePosition,
+      reduceOnly: order.reduceOnly,
+      workingType: order.workingType,
+      priceProtect: order.priceProtect,
+      algoStatus,
+      createTime: order.createTime,
+      updateTime: this.now,
+      triggerTime,
+    });
+  }
+
+  private cancelReduceOnlyLimits(symbol: string): void {
+    for (const [oid, order] of this.restingLimits) {
+      if (order.symbol === symbol && order.reduceOnly) {
+        this.restingLimits.delete(oid);
+      }
+    }
+  }
+
+  private clearAllLimitsForSymbol(symbol: string): void {
+    for (const [oid, order] of this.restingLimits) {
+      if (order.symbol === symbol) {
+        this.restingLimits.delete(oid);
+      }
+    }
+  }
+
   /**
    * Advance the simulated market by one candle.
    *
@@ -154,88 +242,86 @@ export class SimulatedExchange {
     this.candles.set(step.symbol, step);
     this.marks.set(step.symbol, step.close);
 
-    const position = this.positions.get(step.symbol);
-    if (!position) return;
+    // 1) 保守顺序：先判条件单中的 STOP_MARKET 逆向止损（同根既穿 SL 又穿 TP 一律止损优先）
+    const existing = this.positions.get(step.symbol);
+    if (existing) {
+      const stopHit = this.findStopTrigger(existing, step);
+      if (stopHit) {
+        this.closePosition(existing, stopHit.price, 'stop_loss', stopHit.orderId);
+        return;
+      }
+    }
 
-    const hit = this.findTrigger(position, step);
-    if (!hit) {
-      this.updatePeak(position, step.close);
+    // 2) 检查当前标的挂着的 LIMIT 委托单（含 Maker LIMIT reduceOnly 止盈单与限价开仓单）是否触价成交
+    const low = this.triggerMode === 'intrabar' ? step.low : step.close;
+    const high = this.triggerMode === 'intrabar' ? step.high : step.close;
+    for (const [oid, order] of [...this.restingLimits.entries()]) {
+      if (order.symbol !== step.symbol) continue;
+      const touched =
+        order.side === 'BUY' ? low <= order.limitPrice : high >= order.limitPrice;
+      if (!touched) continue;
+
+      this.restingLimits.delete(oid);
+      this.executeTradeOrder({
+        symbol: order.symbol,
+        side: order.side,
+        type: 'LIMIT',
+        quantity: order.quantity,
+        fillPrice: order.limitPrice,
+        orderId: order.orderId,
+        reduceOnly: order.reduceOnly,
+        purposeOnClose: 'take_profit',
+        closeReasonOnClose: 'take_profit',
+      });
+    }
+
+    // 3) 若仓位仍存且有条件止盈（TAKE_PROFIT_MARKET），再判条件止盈触发
+    const remaining = this.positions.get(step.symbol);
+    if (!remaining) return;
+
+    const tpHit = this.findTargetTrigger(remaining, step);
+    if (tpHit) {
+      this.closePosition(remaining, tpHit.price, 'take_profit', tpHit.orderId);
       return;
     }
 
-    this.closePosition(position, hit.price, hit.reason, hit.orderId);
+    this.updatePeak(remaining, step.close);
   }
 
-  /**
-   * Which resting protection, if any, did this candle trigger?
-   *
-   * Long positions stop out on the way down and target on the way up; shorts are
-   * mirrored. When a candle spans both levels we resolve the stop first — the
-   * conservative assumption, and the one that avoids flattering the results.
-   */
-  private findTrigger(
+  private findStopTrigger(
     position: SimPosition,
     step: SimulatedPriceStep,
-  ): { price: number; reason: CloseReason; orderId: string } | null {
+  ): { price: number; orderId: string } | null {
     const isLong = position.side === 'long';
     const low = this.triggerMode === 'intrabar' ? step.low : step.close;
     const high = this.triggerMode === 'intrabar' ? step.high : step.close;
 
-    let stop: { id: string; price: number } | null = null;
-    let target: { id: string; price: number } | null = null;
     for (const [id, order] of position.protection) {
-      if (order.kind === 'STOP_MARKET') stop = { id, price: order.triggerPrice };
-      else target = { id, price: order.triggerPrice };
-    }
-
-    if (stop) {
-      const breached = isLong ? low <= stop.price : high >= stop.price;
-      /*
-       * 跳空穿过止损时按**开盘价**成交，而不是触发价 —— 滑点是真实的、值得建模。
-       *
-       * ## 🔴 原来那两个三元表达式恒等于 `stop.price`（外部 issue #150 / #153）
-       *
-       * ```ts
-       * // 改前：
-       * isLong
-       *   ? Math.min(stop.price, step.open > stop.price ? step.open : stop.price)
-       *   : Math.max(stop.price, step.open < stop.price ? step.open : stop.price)
-       * ```
-       *
-       * 多头：`open > stop` 时 `min(stop, open) = stop`；否则 `min(stop, stop) = stop`
-       * —— **两种情况都是 `stop.price`**（空头对称）。也就是说：
-       * **注释承诺了跳空滑点，实现一步都没走。**
-       *
-       * 后果不是精度问题，而是**回测的结论方向错了**：止损跳空亏损被系统性低估，
-       * 于是模拟盘上的策略看起来比真实情况好。这个项目的 `npm run sim`
-       * 与 `sim:live` 是"上线前唯一能证明接缝"的一档（见 docs/AGENTS.md §6.1），
-       * 它的结论偏乐观等于把那一档验证的价值抹掉。
-       *
-       * ## 为什么默认 `npm run sim` 抓不到它
-       *
-       * 确定性夹具 `syntheticCandles.ts:150-152` 刻意让 `open = 上一根 close`（**无跳空**），
-       * 所以默认 sim 根本走不到这条分支 —— 只有 `--real-market` / `sim:live` 才会踩到。
-       * "默认夹具无跳空"是**有意的**（为了让输出可复现），所以这条缺陷
-       * 不能被 sim 兜住，必须由 `slippage.test.ts` 单独钉住。
-       *
-       * ## 正确的形态
-       *
-       * 跳空时成交价 = 开盘价（比触发价更不利的那一侧）；未跳空时 = 触发价。
-       * `Math.min/Math.max` 本身就表达了"取更不利的一侧"，不需要再套条件：
-       *   · 多头（卖平）在下跌中成交 → 取更低者 `min(open, stop)`
-       *   · 空头（买平）在上涨中成交 → 取更高者 `max(open, stop)`
-       */
+      if (order.kind !== 'STOP_MARKET') continue;
+      const breached = isLong ? low <= order.triggerPrice : high >= order.triggerPrice;
       if (breached) {
         const fillPrice = isLong
-          ? Math.min(stop.price, step.open)
-          : Math.max(stop.price, step.open);
-        return { price: fillPrice, reason: 'stop_loss', orderId: stop.id };
+          ? Math.min(order.triggerPrice, step.open)
+          : Math.max(order.triggerPrice, step.open);
+        return { price: fillPrice, orderId: id };
       }
     }
-    if (target) {
-      const breached = isLong ? high >= target.price : low <= target.price;
+    return null;
+  }
+
+  private findTargetTrigger(
+    position: SimPosition,
+    step: SimulatedPriceStep,
+  ): { price: number; orderId: string } | null {
+    const isLong = position.side === 'long';
+    const low = this.triggerMode === 'intrabar' ? step.low : step.close;
+    const high = this.triggerMode === 'intrabar' ? step.high : step.close;
+
+    for (const [id, order] of position.protection) {
+      if (order.kind !== 'TAKE_PROFIT_MARKET') continue;
+      const breached = isLong ? high >= order.triggerPrice : low <= order.triggerPrice;
       if (breached) {
-        return { price: target.price, reason: 'take_profit', orderId: target.id };
+        return { price: order.triggerPrice, orderId: id };
       }
     }
     return null;
@@ -261,10 +347,18 @@ export class SimulatedExchange {
     // A stop or target closes the whole position via `closePosition=true`, so the
     // resting protection disappears with it: the one that fired is FINISHED and
     // any survivor is CANCELED.
-    for (const id of position.protection.keys()) {
-      this.resolvedAlgo.set(id, id === orderId ? 'FINISHED' : 'CANCELED');
+    for (const [id, order] of position.protection) {
+      const fired = id === orderId;
+      this.recordResolvedAlgo(
+        id,
+        position.symbol,
+        order,
+        fired ? 'FINISHED' : 'CANCELED',
+        fired ? this.now : 0,
+      );
     }
     position.protection.clear();
+    this.cancelReduceOnlyLimits(position.symbol);
     this.balance += pnl - fee;
     this.positions.delete(position.symbol);
 
@@ -438,14 +532,23 @@ export class SimulatedExchange {
         );
       }
 
+      const clientAlgoId = request.clientOrderId ?? id;
       position.protection.set(id, {
         kind: request.type as 'STOP_MARKET' | 'TAKE_PROFIT_MARKET',
+        side: request.side,
+        quantity: String(request.quantity ?? 0),
         triggerPrice,
+        clientAlgoId,
+        closePosition: request.closePosition ?? false,
+        reduceOnly: request.reduceOnly ?? false,
+        workingType: request.workingType ?? 'MARK_PRICE',
+        priceProtect: request.priceProtect ?? true,
+        createTime: this.now,
       });
 
       const raw: BinanceAlgoOrderResponse = {
         algoId: Number(id),
-        clientAlgoId: request.clientOrderId ?? id,
+        clientAlgoId,
         algoType: 'CONDITIONAL',
         orderType: request.type as BinanceAlgoOrderResponse['orderType'],
         symbol,
@@ -483,134 +586,145 @@ export class SimulatedExchange {
     const quantity = request.quantity ?? 0;
     if (quantity <= 0) throw new Error('下单数量为 0');
 
-    const fee = mark * quantity * this.feeRate;
-
-    /*
-     * ⚠️ **按方向判断加仓还是平仓，不按 `reduceOnly` 判断。**
-     *
-     * 这里原来是：
-     *
-     *     if (request.reduceOnly) { 平掉整个持仓 }
-     *     else { positions.set(...) 覆盖 }
-     *
-     * 两个缺陷：
-     *
-     *   1. **部分平仓根本没被建模** —— `reduceOnly` 一律平掉**整个**持仓，
-     *      无视 `quantity`。「减仓」在执行层发的是部分数量的 `reduceOnly` 单，
-     *      而模拟交易所把它当成清仓，于是"减完之后还剩多少"在模拟里是错的。
-     *   2. **加仓变成了替换** —— 同向的非 `reduceOnly` 单会 `positions.set` 覆盖，
-     *      数量没累加、均价没重算。更糟的是它**看起来是成功的**：
-     *      调用方以为加仓成了，实际持仓被换掉了。
-     *
-     * 真实交易所的规则很简单，`reconstructRoundTrips()` 里也是这么写的
-     * （「Adding to the position: the entry average moves」）：
-     *
-     *   · **同向** → 数量累加，入场价重算成加权平均
-     *   · **反向** → 按 `quantity` 平掉一部分或全部
-     *
-     * 模拟器是这套系统唯一的集成测试。**它把交易所建模错了，
-     * 就等于给了假信心** —— 而这比没有模拟更危险。
-     */
-    const existing = this.positions.get(symbol);
-    const incomingIsLong = request.side === 'BUY';
-    const sameDirection = existing ? (existing.side === 'long') === incomingIsLong : false;
-
-    if (existing && sameDirection) {
-      /* --- 加仓：数量累加，均价重算 --- */
-      const newQty = existing.quantity + quantity;
-      const newEntry = (existing.entryPrice * existing.quantity + mark * quantity) / newQty;
-      this.balance -= fee;
-      this.positions.set(symbol, {
-        ...existing,
-        quantity: newQty,
-        entryPrice: newEntry,
-        marginUsed: (newQty * newEntry) / existing.leverage,
-      });
-      this.fills.push({
-        at: this.now,
-        symbol,
-        side: request.side,
-        purpose: 'entry',
-        type: request.type,
-        quantity,
-        price: mark,
-        fee,
-        notional: mark * quantity,
-        orderId: id,
-      });
-    } else if (existing) {
-      /* --- 反向：按数量平掉一部分或全部 --- */
-      const closing = Math.min(quantity, existing.quantity);
-      const isLong = existing.side === 'long';
-      const pnl = (isLong ? mark - existing.entryPrice : existing.entryPrice - mark) * closing;
-      /* 手续费按平掉的比例分摊 —— 部分平仓时不该把整笔的手续费都记上。 */
-      const closingFee = fee * (closing / quantity);
-      this.balance += pnl - closingFee;
-
-      if (closing >= existing.quantity) {
-        for (const pid of existing.protection.keys()) this.resolvedAlgo.set(pid, 'CANCELED');
-        existing.protection.clear();
-        this.positions.delete(symbol);
-      } else {
-        /*
-         * 部分平仓：仓位**留着**，数量减少、**均价不变**（卖掉一部分不改变
-         * 剩余部分当初的买入价），保护单由调用方按新数量重挂。
-         */
-        const remaining = existing.quantity - closing;
-        this.positions.set(symbol, {
-          ...existing,
-          quantity: remaining,
-          marginUsed: (remaining * existing.entryPrice) / existing.leverage,
-        });
+    const isLimitOrder = request.type === 'LIMIT';
+    if (isLimitOrder) {
+      const rawLimit = request.price ?? 0;
+      if (!(rawLimit > 0) || !Number.isFinite(rawLimit)) {
+        throw new Error('限价单缺少有效委托价');
+      }
+      const limitPrice = this.options.registry.roundLimitPrice(symbol, rawLimit, 'nearest');
+      const tif = request.timeInForce ?? 'GTC';
+      const reduceOnly = request.reduceOnly ?? false;
+      const existing = this.positions.get(symbol);
+      const incomingIsLong = request.side === 'BUY';
+      const sameDirection = existing ? (existing.side === 'long') === incomingIsLong : false;
+      if (reduceOnly && (!existing || sameDirection)) {
+        throw new Error('模拟交易所拒绝：当前无反向持仓，ReduceOnly Order is rejected (-2022)');
       }
 
-      this.fills.push({
-        at: this.now,
+      const touchedNow = request.side === 'BUY' ? limitPrice >= mark : limitPrice <= mark;
+      if (tif === 'GTX' && touchedNow) {
+        throw new Error(
+          `模拟交易所拒绝：Post Only order will be rejected because it would immediately match (limit=${limitPrice}, mark=${mark}) (-5022)`,
+        );
+      }
+
+      if (!touchedNow) {
+        const clientOrderId = request.clientOrderId ?? id;
+        this.restingLimits.set(id, {
+          orderId: id,
+          clientOrderId,
+          symbol,
+          side: request.side,
+          quantity,
+          limitPrice,
+          timeInForce: tif,
+          reduceOnly,
+          createdAt: this.now,
+          updateTime: this.now,
+        });
+
+        const raw: BinanceOrderResponse = {
+          orderId: Number(id),
+          clientOrderId,
+          symbol,
+          side: request.side,
+          type: 'LIMIT',
+          status: 'NEW',
+          avgPrice: '0',
+          executedQty: '0',
+          origQty: String(quantity),
+          price: String(limitPrice),
+          cumQty: '0',
+          cumQuote: '0',
+          reduceOnly,
+          positionSide: 'BOTH',
+          stopPrice: '0',
+          closePosition: false,
+          timeInForce: tif,
+          origType: 'LIMIT',
+          updateTime: this.now,
+          workingType: 'MARK_PRICE',
+          priceProtect: false,
+        };
+        return {
+          kind: 'order',
+          id,
+          clientId: clientOrderId,
+          symbol,
+          side: request.side,
+          type: 'LIMIT',
+          status: 'NEW',
+          avgPrice: 0,
+          executedQty: 0,
+          terminal: false,
+          raw,
+        };
+      }
+
+      // 立即穿价可成交的非 GTX LIMIT 单：按不超过限价的实时对价成交
+      const crossFillPrice =
+        request.side === 'BUY' ? Math.min(mark, limitPrice) : Math.max(mark, limitPrice);
+      const executedQty = this.executeTradeOrder({
         symbol,
         side: request.side,
-        purpose: 'exit',
-        type: request.type,
-        quantity: closing,
-        price: mark,
-        fee: closingFee,
-        notional: mark * closing,
-        orderId: id,
-        pnl: pnl - closingFee,
-        closeReason: 'model_decision',
-      });
-    } else {
-      /* --- 空仓 → 开新仓 --- */
-      /*
-       * 杠杆是**另一个接口**设的（`setLeverage`），下单请求里没有这个字段 ——
-       * 所以这里读不到"用户设的杠杆"，只能用模拟器自己的默认值。
-       * 真实的币安也是这样：下单时杠杆已经是账户状态的一部分。
-       */
-      const leverage = this.defaultLeverage;
-      this.balance -= fee;
-      this.positions.set(symbol, {
-        symbol,
-        side: request.side === 'BUY' ? 'long' : 'short',
+        type: 'LIMIT',
         quantity,
-        entryPrice: mark,
-        leverage,
-        marginUsed: (mark * quantity) / leverage,
-        protection: new Map(),
-        openedAt: this.now,
-        peakPnlPercent: 0,
+        fillPrice: crossFillPrice,
+        orderId: id,
+        reduceOnly,
+        purposeOnClose: 'exit',
+        closeReasonOnClose: 'model_decision',
       });
-      this.fills.push({
-        at: this.now,
+      const raw: BinanceOrderResponse = {
+        orderId: Number(id),
+        clientOrderId: request.clientOrderId ?? id,
         symbol,
         side: request.side,
-        purpose: 'entry',
-        type: request.type,
-        quantity,
-        price: mark,
-        fee,
-        notional: mark * quantity,
-        orderId: id,
-      });
+        type: 'LIMIT',
+        status: 'FILLED',
+        avgPrice: String(crossFillPrice),
+        executedQty: String(executedQty),
+        origQty: String(quantity),
+        price: String(limitPrice),
+        cumQty: String(executedQty),
+        cumQuote: String(crossFillPrice * executedQty),
+        reduceOnly,
+        positionSide: 'BOTH',
+        stopPrice: '0',
+        closePosition: false,
+        timeInForce: tif,
+        origType: 'LIMIT',
+        updateTime: this.now,
+        workingType: 'MARK_PRICE',
+        priceProtect: false,
+      };
+      return {
+        kind: 'order',
+        id,
+        clientId: raw.clientOrderId,
+        symbol,
+        side: request.side,
+        type: 'LIMIT',
+        status: 'FILLED',
+        avgPrice: crossFillPrice,
+        executedQty,
+        terminal: true,
+        raw,
+      };
     }
+
+    const executedQty = this.executeTradeOrder({
+      symbol,
+      side: request.side,
+      type: request.type,
+      quantity,
+      fillPrice: mark,
+      orderId: id,
+      reduceOnly: request.reduceOnly ?? false,
+      purposeOnClose: 'exit',
+      closeReasonOnClose: 'model_decision',
+    });
 
     const raw: BinanceOrderResponse = {
       orderId: Number(id),
@@ -620,11 +734,11 @@ export class SimulatedExchange {
       type: request.type as BinanceOrderResponse['type'],
       status: 'FILLED',
       avgPrice: String(mark),
-      executedQty: String(quantity),
+      executedQty: String(executedQty),
       origQty: String(quantity),
       price: '0',
-      cumQty: String(quantity),
-      cumQuote: String(mark * quantity),
+      cumQty: String(executedQty),
+      cumQuote: String(mark * executedQty),
       reduceOnly: request.reduceOnly ?? false,
       positionSide: 'BOTH',
       stopPrice: '0',
@@ -645,10 +759,123 @@ export class SimulatedExchange {
       type: request.type,
       status: 'FILLED',
       avgPrice: mark,
-      executedQty: quantity,
+      executedQty,
       terminal: true,
       raw,
     };
+  }
+
+  private executeTradeOrder(params: {
+    symbol: string;
+    side: 'BUY' | 'SELL';
+    type: string;
+    quantity: number;
+    fillPrice: number;
+    orderId: string;
+    reduceOnly: boolean;
+    purposeOnClose: SimulatedFill['purpose'];
+    closeReasonOnClose: CloseReason;
+  }): number {
+    const { symbol, side, type, quantity, fillPrice, orderId } = params;
+    const fee = fillPrice * quantity * this.feeRate;
+    const existing = this.positions.get(symbol);
+    const incomingIsLong = side === 'BUY';
+    const sameDirection = existing ? (existing.side === 'long') === incomingIsLong : false;
+
+    if (existing && sameDirection) {
+      if (params.reduceOnly) return 0;
+      const newQty = existing.quantity + quantity;
+      const newEntry = (existing.entryPrice * existing.quantity + fillPrice * quantity) / newQty;
+      this.balance -= fee;
+      this.positions.set(symbol, {
+        ...existing,
+        quantity: newQty,
+        entryPrice: newEntry,
+        marginUsed: (newQty * newEntry) / existing.leverage,
+      });
+      this.fills.push({
+        at: this.now,
+        symbol,
+        side,
+        purpose: 'entry',
+        type,
+        quantity,
+        price: fillPrice,
+        fee,
+        notional: fillPrice * quantity,
+        orderId,
+      });
+      return quantity;
+    }
+
+    if (existing) {
+      const closing = Math.min(quantity, existing.quantity);
+      const isLong = existing.side === 'long';
+      const pnl = (isLong ? fillPrice - existing.entryPrice : existing.entryPrice - fillPrice) * closing;
+      const closingFee = fee * (closing / quantity);
+      this.balance += pnl - closingFee;
+
+      if (closing >= existing.quantity) {
+        for (const [pid, order] of existing.protection) {
+          this.recordResolvedAlgo(pid, symbol, order, 'CANCELED', 0);
+        }
+        existing.protection.clear();
+        this.cancelReduceOnlyLimits(symbol);
+        this.positions.delete(symbol);
+      } else {
+        const remaining = existing.quantity - closing;
+        this.positions.set(symbol, {
+          ...existing,
+          quantity: remaining,
+          marginUsed: (remaining * existing.entryPrice) / existing.leverage,
+        });
+      }
+
+      this.fills.push({
+        at: this.now,
+        symbol,
+        side,
+        purpose: params.purposeOnClose,
+        type,
+        quantity: closing,
+        price: fillPrice,
+        fee: closingFee,
+        notional: fillPrice * closing,
+        orderId,
+        pnl: pnl - closingFee,
+        closeReason: params.closeReasonOnClose,
+      });
+      return closing;
+    }
+
+    if (params.reduceOnly) return 0;
+
+    const leverage = this.defaultLeverage;
+    this.balance -= fee;
+    this.positions.set(symbol, {
+      symbol,
+      side: incomingIsLong ? 'long' : 'short',
+      quantity,
+      entryPrice: fillPrice,
+      leverage,
+      marginUsed: (fillPrice * quantity) / leverage,
+      protection: new Map(),
+      openedAt: this.now,
+      peakPnlPercent: 0,
+    });
+    this.fills.push({
+      at: this.now,
+      symbol,
+      side,
+      purpose: 'entry',
+      type,
+      quantity,
+      price: fillPrice,
+      fee,
+      notional: fillPrice * quantity,
+      orderId,
+    });
+    return quantity;
   }
 
   async waitForFill(order: PlacedOrder) {
@@ -657,9 +884,12 @@ export class SimulatedExchange {
 
   /** Cancel every resting order for a symbol — both flavours, like the real broker. */
   async cancelAllOrders(symbol: string): Promise<void> {
+    this.clearAllLimitsForSymbol(symbol);
     const position = this.positions.get(symbol);
     if (!position) return;
-    for (const id of position.protection.keys()) this.resolvedAlgo.set(id, 'CANCELED');
+    for (const [id, order] of position.protection) {
+      this.recordResolvedAlgo(id, symbol, order, 'CANCELED', 0);
+    }
     position.protection.clear();
   }
 
@@ -677,22 +907,22 @@ export class SimulatedExchange {
       if (!order) continue;
       return {
         algoId,
-        clientAlgoId: id,
+        clientAlgoId: order.clientAlgoId,
         algoType: 'CONDITIONAL',
         orderType: order.kind,
         symbol: position.symbol,
-        side: position.side === 'long' ? 'SELL' : 'BUY',
+        side: order.side,
         positionSide: 'BOTH',
         timeInForce: 'GTC',
-        quantity: '0',
+        quantity: order.quantity,
         algoStatus: 'NEW',
         triggerPrice: String(order.triggerPrice),
         price: '0',
-        closePosition: true,
-        reduceOnly: false,
-        workingType: 'MARK_PRICE',
-        priceProtect: true,
-        createTime: this.now,
+        closePosition: order.closePosition,
+        reduceOnly: order.reduceOnly,
+        workingType: order.workingType,
+        priceProtect: order.priceProtect,
+        createTime: order.createTime,
         updateTime: this.now,
         triggerTime: 0,
       };
@@ -701,42 +931,59 @@ export class SimulatedExchange {
     const resolved = this.resolvedAlgo.get(id);
     if (!resolved) return null;
 
-    // The symbol is gone from the book, so report it from the resolution map.
     return {
       algoId,
-      clientAlgoId: id,
+      clientAlgoId: resolved.clientAlgoId,
       algoType: 'CONDITIONAL',
-      orderType: 'STOP_MARKET',
-      symbol: this.candles.keys().next().value ?? '',
-      side: 'SELL',
+      orderType: resolved.orderType,
+      symbol: resolved.symbol,
+      side: resolved.side,
       positionSide: 'BOTH',
       timeInForce: 'GTC',
-      quantity: '0',
-      algoStatus: resolved,
-      triggerPrice: '0',
+      quantity: resolved.quantity,
+      algoStatus: resolved.algoStatus,
+      triggerPrice: resolved.triggerPrice,
       price: '0',
-      closePosition: true,
-      reduceOnly: false,
-      workingType: 'MARK_PRICE',
-      priceProtect: true,
-      createTime: this.now,
-      updateTime: this.now,
-      triggerTime: this.now,
+      closePosition: resolved.closePosition,
+      reduceOnly: resolved.reduceOnly,
+      workingType: resolved.workingType,
+      priceProtect: resolved.priceProtect,
+      createTime: resolved.createTime,
+      updateTime: resolved.updateTime,
+      triggerTime: resolved.triggerTime,
     };
   }
 
-  /**
-   * 挂着的**普通**委托。
-   *
-   * 模拟器只下市价单，而下单即成交 —— 所以这里永远是空的。它必须存在，是因为
-   * `BinanceBroker` 的这个方法被交易循环用来回答"那张单还在不在交易所"：
-   * 少了它，结清过期委托记录时按标的的读取会整体抛错，模拟运行就比现实更容易失败
-   * （同一个道理写在 `placeOrder` 里关于触发价取整的那段注释上）。
-   *
-   * 条件单不走这里，它们在 `getOpenAlgoOrders()`。
-   */
-  async getOpenOrders(): Promise<BinanceOrderResponse[]> {
-    return [];
+  /** 查询当前挂着的普通限价委托（含 Maker LIMIT reduceOnly 止盈单与挂单入场）。 */
+  async getOpenOrders(symbol?: string): Promise<BinanceOrderResponse[]> {
+    const rows: BinanceOrderResponse[] = [];
+    for (const order of this.restingLimits.values()) {
+      if (symbol && order.symbol !== symbol) continue;
+      rows.push({
+        orderId: Number(order.orderId),
+        clientOrderId: order.clientOrderId,
+        symbol: order.symbol,
+        side: order.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        avgPrice: '0',
+        executedQty: '0',
+        origQty: String(order.quantity),
+        price: String(order.limitPrice),
+        cumQty: '0',
+        cumQuote: '0',
+        reduceOnly: order.reduceOnly,
+        positionSide: 'BOTH',
+        stopPrice: '0',
+        closePosition: false,
+        timeInForce: order.timeInForce,
+        origType: 'LIMIT',
+        updateTime: order.updateTime,
+        workingType: 'MARK_PRICE',
+        priceProtect: false,
+      });
+    }
+    return rows;
   }
 
   async getOpenAlgoOrders(symbol?: string): Promise<BinanceAlgoOrderResponse[]> {
@@ -746,22 +993,22 @@ export class SimulatedExchange {
       for (const [id, order] of position.protection) {
         rows.push({
           algoId: Number(id),
-          clientAlgoId: id,
+          clientAlgoId: order.clientAlgoId,
           algoType: 'CONDITIONAL',
           orderType: order.kind,
           symbol: position.symbol,
-          side: position.side === 'long' ? 'SELL' : 'BUY',
+          side: order.side,
           positionSide: 'BOTH',
           timeInForce: 'GTC',
-          quantity: '0',
+          quantity: order.quantity,
           algoStatus: 'NEW',
           triggerPrice: String(order.triggerPrice),
           price: '0',
-          closePosition: true,
-          reduceOnly: false,
-          workingType: 'MARK_PRICE',
-          priceProtect: true,
-          createTime: this.now,
+          closePosition: order.closePosition,
+          reduceOnly: order.reduceOnly,
+          workingType: order.workingType,
+          priceProtect: order.priceProtect,
+          createTime: order.createTime,
           updateTime: this.now,
           triggerTime: 0,
         });
@@ -770,11 +1017,21 @@ export class SimulatedExchange {
     return rows;
   }
 
-  /** 按单号撤掉模拟器中挂着的保护条件单（供 `cancelAllProtection` / `executeAdjust` 按侧撤单）。 */
+  /** 按单号撤掉模拟器中挂着的普通限价单或保护条件单（撤条件单同步保留 CANCELED 终态）。 */
   async cancelOrder(symbol: string, orderId: string | number): Promise<boolean> {
+    const id = String(orderId);
+    const limitOrder = this.restingLimits.get(id);
+    if (limitOrder && limitOrder.symbol === symbol) {
+      this.restingLimits.delete(id);
+      return true;
+    }
     const position = this.positions.get(symbol);
     if (!position) return true;
-    position.protection.delete(String(orderId));
+    const cond = position.protection.get(id);
+    if (cond) {
+      this.recordResolvedAlgo(id, symbol, cond, 'CANCELED', 0);
+      position.protection.delete(id);
+    }
     return true;
   }
 

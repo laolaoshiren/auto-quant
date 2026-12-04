@@ -105,6 +105,8 @@ export interface EvaluateNotePriceTriggersInput {
   nowMs: number;
   /** 区间触达容差（百分比点数，默认 `0.25` 表示 `0.25%` = `0.0025`）。 */
   zoneTolerancePct?: number;
+  /** 可选回调：当观察笔记被现价穿破结构失效位时通知调用方（如供监控或软淘汰）。 */
+  onInvalidated?: (note: ManagedNote, currentPrice: number) => void;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -638,6 +640,35 @@ function buildMatchReason(
   return `观察笔记触发：${symbol} 向下跌破 ${formatTriggerPrice(trigger.high)}（现价 ${priceStr}${wickSuffix}）`;
 }
 
+function isOppositeBreakoutForBias(
+  trigger: ParsedNotePriceTrigger,
+  bias: ManagedNote['bias'],
+): boolean {
+  // 方向反向突破安全兜底：多头笔记中的 `break_below` 或空头笔记中的 `break_above`
+  // （常见于文本截断丢掉尾部「→ 放弃」的反例子句）绝不可作为开仓触发，一律视作结构失效位。
+  return (
+    (bias === 'long' && trigger.kind === 'break_below') ||
+    (bias === 'short' && trigger.kind === 'break_above')
+  );
+}
+
+/**
+ * 纯函数判定观察笔记的失效位（显式失效条件或方向反向突破位）是否已被现价突破作废。
+ */
+export function isNoteInvalidatedByPrice(
+  note: Pick<ManagedNote, 'triggerCondition' | 'bias'>,
+  currentPrice: number,
+): boolean {
+  if (!Number.isFinite(currentPrice) || currentPrice <= 0) return false;
+  const triggers = parseNotePriceTriggers(note.triggerCondition, currentPrice);
+  return triggers.some((trigger) => {
+    if (!trigger.isInvalidation && !isOppositeBreakoutForBias(trigger, note.bias)) return false;
+    if (trigger.kind === 'break_above') return currentPrice >= trigger.low;
+    if (trigger.kind === 'break_below') return currentPrice <= trigger.high;
+    return currentPrice >= trigger.low && currentPrice <= trigger.high;
+  });
+}
+
 /**
  * 零 LLM 成本评估活跃观察笔记的价位触发条件是否已被最新行情 / 15m K 线触达。
  *
@@ -698,25 +729,23 @@ export function evaluateNotePriceTriggers(input: EvaluateNotePriceTriggersInput)
     const barHigh = Math.max(rawLow, rawHigh);
 
     const triggers = parseNotePriceTriggers(note.triggerCondition, currentPrice);
-    // 方向反向突破安全兜底：多头笔记中的 `break_below` 或空头笔记中的 `break_above`
-    // （常见于文本截断丢掉尾部「→ 放弃」的反例子句）绝不可作为开仓触发，一律视作结构失效位。
-    const isOppositeBreakoutForBias = (trigger: ParsedNotePriceTrigger): boolean =>
-      (note.bias === 'long' && trigger.kind === 'break_below') ||
-      (note.bias === 'short' && trigger.kind === 'break_above');
 
     // 先检查失效/作废价位（仅以现价判定，防单根插针误判失效）：一旦现价已穿破结构失效位，整条观察笔记作废不再触发唤醒
     const invalidated = triggers.some((trigger) => {
-      if (!trigger.isInvalidation && !isOppositeBreakoutForBias(trigger)) return false;
+      if (!trigger.isInvalidation && !isOppositeBreakoutForBias(trigger, note.bias)) return false;
       if (trigger.kind === 'break_above') return currentPrice >= trigger.low;
       if (trigger.kind === 'break_below') return currentPrice <= trigger.high;
       return currentPrice >= trigger.low && currentPrice <= trigger.high;
     });
-    if (invalidated) continue;
+    if (invalidated) {
+      input.onInvalidated?.(note, currentPrice);
+      continue;
+    }
 
     let chosen: { trigger: ParsedNotePriceTrigger; hitByCurrentPrice: boolean } | null = null;
 
     for (const trigger of triggers) {
-      if (trigger.isInvalidation || isOppositeBreakoutForBias(trigger)) continue;
+      if (trigger.isInvalidation || isOppositeBreakoutForBias(trigger, note.bias)) continue;
 
       let hitByCurrentPrice = false;
       let hitByBar = false;

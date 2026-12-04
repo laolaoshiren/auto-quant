@@ -60,6 +60,7 @@ import type {
   PromptPosition,
 } from '../strategy/prompt.js';
 import { formatManagedNotesSection, type ManagedNote } from './notes.js';
+import { isNoteInvalidatedByPrice } from './noteTrigger.js';
 import { computePositionTactics, formatPositionTacticsLines } from './tactics.js';
 import type { PositionThesis } from './thesis.js';
 
@@ -157,6 +158,8 @@ export interface ManagedPromptBundle {
   userPrompt: string;
   /** 本轮最终实际渲染进 Prompt（通过压缩后仍保留完整 K 线档案）的标的列表，供 `engine.ts` 精确防重复拉 K。 */
   renderedDossierSymbols: string[];
+  /** 本轮实际进入 Prompt 的标的与 K 线周期集合（反映 Lv5/Lv6 `1m=0` 及 3 万字裁剪结果）。 */
+  renderedKlineTfsBySymbol?: Record<string, ('4h' | '15m' | '1m')[]>;
   stats: {
     userChars: number;
     systemChars: number;
@@ -270,7 +273,7 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
     `   - 最大同时持仓 ${rc.maxPositions} 笔 · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
     `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
-    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费且 ≥ 1.2×ATR15m 噪声底线、推荐 2.0–2.5×ATR15m）与远端 Maker \`take_profit\`（风控底线 ≥ ${Math.max(1.8, rc.minRiskRewardRatio).toFixed(1)}:1，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
+    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费且 ≥ 1.2×ATR15m 噪声底线、推荐 2.0–2.5×ATR15m）与远端 Maker \`take_profit\`（${rc.minRiskRewardRatio >= 1.8 ? `风控底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1` : `风控硬底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1，建议 ≥ 1.8:1`}，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
     breakevenEnabled
       ? `   - **30 秒三段式保本/锁利/追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${fmtR(beParams.breakevenTriggerR)}R 且价格走幅 ≥ ${beParams.minBreakevenPriceMovePct}%** 自动移至含 +${beParams.breakevenFeeBufferPct}% 费率缓冲的保本位；浮盈达 **+${fmtR(beParams.profitLockTriggerR)}R** 自动阶梯锁利将止损抬升至 **+${fmtR(beParams.profitLockFloorR)}R** 实质利润位（防 V 反归零）；浮盈达 **+${fmtR(beParams.trailTriggerR)}R** 自动启动 **max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)** 宽幅追踪——进入该宽幅追踪区后由机械守卫接管止损，严禁再用 \`adjust_protection\` 将止损手动收紧至回撤地板以内（仅允许拓展 \`take_profit\`）。`
       : '   - **30 秒机械保本守卫**：当前关闭，止损移动由你通过 `adjust_protection` 管理（只允许更紧、禁止放宽）。',
@@ -334,7 +337,7 @@ function renderStableSection(ctx: ManagedPromptContext): string {
     const rows = recent.map((t) => {
       const sideCn = t.side === 'long' ? '多' : '空';
       const net = Number.isFinite(t.netPnl) ? t.netPnl : t.pnl;
-      const reason = closeReasonLabel(t.closeReason);
+      const reason = closeReasonLabel(t.closeReason, net);
       return `- ${t.symbol} ${sideCn} ${t.leverage}x · 净${net >= 0 ? '+' : ''}${net.toFixed(2)}U (${fmtSignedPct(t.pnlPercent, 1)}) · ${reason}`;
     });
     sections.push(`# 最近平仓（最近 ${recent.length} 笔）\n${rows.join('\n')}`);
@@ -354,7 +357,7 @@ function renderStableSection(ctx: ManagedPromptContext): string {
       .slice(0, 4)
       .map((l) => {
         const text = l.lesson.replace(/\s+/g, ' ').trim();
-        return `- [复盘 ${l.symbol} · ${closeReasonLabel(l.closeReason)} · ${l.netPnl >= 0 ? '+' : ''}${l.netPnl.toFixed(2)}U] ${text.slice(0, 120)}`;
+        return `- [复盘 ${l.symbol} · ${closeReasonLabel(l.closeReason, l.netPnl)} · ${l.netPnl >= 0 ? '+' : ''}${l.netPnl.toFixed(2)}U] ${text.slice(0, 120)}`;
       });
     sections.push(`# 历史复盘教训\n${notes.join('\n')}`);
   }
@@ -503,13 +506,13 @@ function renderDossierBlock(
     if (r.wallBlocked === true) {
       notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
     }
-    if (r.archetype === 'compression' && !d.isNoteTriggered) {
+    if (r.archetype === 'compression' && !isNoteTriggered) {
       notes.push('[波动压缩蓄势预警: 仅蓄势预警，风控硬拦截直接开仓，请记观察笔记等放量破位再入]');
-    }
-    if (r.archetype === 'none' && r.score < strongThr && !d.isNoteTriggered) {
-      notes.push(`[未达强关注(${r.score}<${strongThr})且无匹配原型: 风控硬拦截新开仓，请 wait 或记观察笔记勿试探提交]`);
-    }
-    if ((r.archetype === 'ignition' || r.archetype === 'squeeze') && !r.wallBlocked && !d.isNoteTriggered) {
+    } else if (r.qualified !== true && r.score < strongThr && !isNoteTriggered) {
+      notes.push(
+        `[未达强关注(${r.score}<${strongThr})且原型未达标: 风控硬拦截新开仓，请 wait 或记观察笔记勿试探提交]`,
+      );
+    } else if ((r.archetype === 'ignition' || r.archetype === 'squeeze') && !r.wallBlocked && !isNoteTriggered) {
       notes.push('[动量切入: 禁挂被动回踩限价，确认直接 market 或 wait 记观察笔记]');
     }
     if (!isMajorSymbol(d.symbol) && (m.distEma20Atr >= 2.2 || r.tags.some((t) => t.includes('追单风险')))) {
@@ -637,9 +640,32 @@ function renderVolatileSection(
       )
     : null;
 
+  const knownPriceBySym = new Map<string, number>();
+  for (const item of ctx.positions) {
+    const pos = item.position;
+    const sym = normalizeSymbol(pos.symbol);
+    if (sym && Number.isFinite(pos.markPrice) && pos.markPrice > 0) knownPriceBySym.set(sym, pos.markPrice);
+  }
+  for (const r of ctx.radarLeaderboard) {
+    const sym = normalizeSymbol(r.symbol);
+    if (sym && !knownPriceBySym.has(sym) && Number.isFinite(r.metrics.price) && r.metrics.price > 0) {
+      knownPriceBySym.set(sym, r.metrics.price);
+    }
+  }
+  for (const d of ctx.dossiers) {
+    const sym = normalizeSymbol(d.symbol);
+    if (sym && Number.isFinite(d.radar.metrics.price) && d.radar.metrics.price > 0) {
+      knownPriceBySym.set(sym, d.radar.metrics.price);
+    }
+  }
+  const activeValidNotes = (ctx.managedNotes ?? []).filter((n) => {
+    const p = knownPriceBySym.get(normalizeSymbol(n.symbol));
+    return p === undefined ? true : !isNoteInvalidatedByPrice(n, p);
+  });
+
   const notesBlock =
-    ctx.managedNotes && ctx.managedNotes.length > 0
-      ? formatManagedNotesSection(ctx.managedNotes)
+    activeValidNotes.length > 0
+      ? formatManagedNotesSection(activeValidNotes)
       : '';
 
   const parts: string[] = [
@@ -878,12 +904,22 @@ export function buildManagedPrompts(ctx: ManagedPromptContext): ManagedPromptBun
     userPrompt = stablePrompt.length > 0 ? `${stablePrompt}\n\n${chosenVolatile}` : chosenVolatile;
   }
 
+  const renderedKlineTfsBySymbol: Record<string, ('4h' | '15m' | '1m')[]> = {};
+  for (const d of chosenDossiers) {
+    const tfs: ('4h' | '15m' | '1m')[] = [];
+    if (chosenBars['4h'] > 0 && d.klines['4h'].length > 0) tfs.push('4h');
+    if (chosenBars['15m'] > 0 && d.klines['15m'].length > 0) tfs.push('15m');
+    if (chosenBars['1m'] > 0 && d.klines['1m'].length > 0) tfs.push('1m');
+    renderedKlineTfsBySymbol[d.symbol] = tfs;
+  }
+
   return {
     systemPrompt,
     stablePrompt,
     volatilePrompt: chosenVolatile,
     userPrompt,
     renderedDossierSymbols: chosenDossiers.map((d) => d.symbol),
+    renderedKlineTfsBySymbol,
     stats: {
       userChars: userPrompt.length,
       systemChars: systemPrompt.length,

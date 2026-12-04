@@ -134,10 +134,15 @@ export function evaluateThesisHardCheck(
   const adverseMove = Math.max(0, -favorableMove);
   const adversePct = round2((adverseMove / thesis.entryPrice) * 100);
 
-  const initialRisk = Math.abs(thesis.entryPrice - thesis.initialStopLoss);
+  const hasLossSideSl =
+    thesis.initialStopLoss > 0 &&
+    (thesis.side === 'long'
+      ? thesis.initialStopLoss < thesis.entryPrice
+      : thesis.initialStopLoss > thesis.entryPrice);
+  const initialRisk = hasLossSideSl ? Math.abs(thesis.entryPrice - thesis.initialStopLoss) : 0;
   /*
-   * 保本移损后补建论点时 `initialStopLoss === entryPrice`（initialRisk === 0）。
-   * 若直接记 currentR = 0，时间止损会把已大幅浮盈的赢家误判为"无进展"强平；
+   * 保本/移盈止损后补建论点时 `initialStopLoss` 不再位于入场亏损一侧（|entry - sl| 归零或极小）。
+   * 若直接记 currentR = 0 或用极小移盈差作分母，时间止损会误杀赢家或让 R 值虚高暴胀；
    * 此时改用入场价 1% 作为名义 1R 基准衡量进展，并杜绝 NaN。
    */
   const effectiveRisk = initialRisk > 0 ? initialRisk : thesis.entryPrice * 0.01;

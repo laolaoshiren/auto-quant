@@ -297,3 +297,100 @@ test('★ 归因可选合入全市场前瞻 Rank-IC 信号：消除截断样本�
     '融合前瞻 Rank-IC 后各维度应附带 rankIc 字段',
   );
 });
+
+test('★★★ #153 P1 #6 & P2 #10：缺失 realized_r 不按 0 污染相关/平均 R，且单侧全胜/全败空桶不再凭 mean([])=0 伪造 edgePct', () => {
+  // 1) 全部为盈利单（lossXs 为空）时，特征差异仅反映固定权重分布，不得因 mean([])=0 给出巨大正 edgePct 偏移权重
+  const allWins: AttributionSample[] = Array.from({ length: 50 }, (_, i) => ({
+    tradeId: i + 1,
+    symbol: `W${i}USDT`,
+    side: 'long',
+    entryScore: 80,
+    entryTier: 'strong',
+    dimensions: {
+      trend: 16,
+      breakout: 16,
+      oiFlow: 13,
+      takerFlow: 13,
+      funding: 10,
+      alphaPosition: 15,
+    },
+    netPnl: 10,
+    realizedR: 1.5,
+    closeReason: 'take_profit',
+    closedAt: '2026-12-01T08:00:00Z',
+  }));
+  const allWinReport = computeAi500Attribution(allWins);
+  for (const row of allWinReport.dimensions) {
+    assert.equal(row.edgePct, 0, `${row.key}: lossXs 为空桶时 edgePct 必须为 0`);
+  }
+  assert.deepEqual(allWinReport.weights, DEFAULT_AI500_WEIGHTS, '全胜零分化样本不得扭曲默认权重');
+
+  // 2) 缺失 realized_r 的样本在数据库中保留为 NULL，不按 0 污染 tiers.avgR 与 pearson
+  initDb(':memory:');
+  try {
+    const model = aiModels.create({
+      label: 'attr-null-r',
+      provider: 'openai',
+      model: 'm',
+      baseUrl: 'https://example.invalid/v1',
+      apiKeyEnc: 'enc',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const strat = strategies.create({
+      name: 'attr-null-r-strat',
+      description: 'test',
+      config: defaultStrategyConfig(),
+      presetId: null,
+      isDefault: false,
+    });
+    const trader = traders.create({
+      name: 'attr-null-r-trader',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: strat.id,
+      cycleIntervalMinutes: 15,
+      initialEquity: 1000,
+      mode: 'ai_managed',
+      dryRun: true,
+    });
+    const dimsJson = JSON.stringify({
+      trend: 15,
+      breakout: 15,
+      oiFlow: 13,
+      takerFlow: 13,
+      funding: 10,
+      alphaPosition: 14,
+    });
+    const nowIso = new Date().toISOString();
+    const insertRow = (sym: string, realizedR: number | null) =>
+      getDb().run(
+        `INSERT INTO managed_theses (
+           trader_id, symbol, side, entry_price, initial_stop_loss,
+           entry_radar_score, entry_tier, entry_dimensions_json,
+           status, realized_net_pnl, realized_r, close_reason,
+           created_at, updated_at
+         ) VALUES (?, ?, 'long', 100, 98, 80, 'strong', ?, 'closed', 10, ?, 'take_profit', ?, ?)`,
+        trader.id,
+        sym,
+        dimsJson,
+        realizedR,
+        nowIso,
+        nowIso,
+      );
+
+    // 插入 1 条真实 realized_r = 2.0 与 4 条缺失 realized_r = NULL：若按 0 补齐均值会跌成 0.4，正确应为 2.0
+    insertRow('REALUSDT', 2.0);
+    for (let i = 0; i < 4; i += 1) {
+      insertRow(`NULL${i}USDT`, null);
+    }
+
+    const rep = managedAttributionStore.recompute(trader.id);
+    const strongBucket = rep.tiers.find((t) => t.tier === 'strong');
+    assert.equal(strongBucket?.avgR, 2.0, '缺失 realized_r 不得按 0 计入 avgR 分母稀释真均值');
+  } finally {
+    closeDb();
+  }
+});

@@ -39,7 +39,9 @@ import {
   PULSE_MIN_OI_USD,
   PULSE_MIN_QUOTE_VOLUME_24H,
   scoreAi500WithVolumeProfile,
+  toAi500DerivativesFlow,
 } from './cycle.js';
+import { getSharedDerivativesFlow, type SymbolDerivativesFlow } from '../radar/derivativesFlow.js';
 import { classifyBtcMacroRegime } from './eventGate.js';
 import type { ManagedNote } from './notes.js';
 import {
@@ -92,6 +94,13 @@ export interface BarShockResult {
   movePct: number;
   rangePct: number;
   direction: 'up' | 'down';
+}
+
+export interface LiveBarShockContext {
+  /** 可选：交易所未收盘最新 15m K 线（如 `market.klines(sym, '15m', 2)` 末根，实时反映盘中脉冲高低点）。 */
+  liveBar?: Kline | null;
+  /** 可选：实时 ticker 现价（如 `row.price`），用于在缺少未收盘 K 线时以末根收盘价为锚合成盘中实时脉冲。 */
+  livePrice?: number | null;
 }
 
 export type ManagedAnomalyKind =
@@ -183,18 +192,27 @@ export function shouldRunAnomalyScan(
 }
 
 /**
- * 检测最新一根 15m K 线是否出现突发急拉/急砸（以**之前** 14 根 Wilder ATR 为基准，防当根异动拉高分母掩盖自身）。
+ * 检测最新一根 15m K 线（优先评估实时未收盘盘中脉冲，其次回退最新已收盘 15m K 线）是否出现突发急拉/急砸。
+ * 以**之前**至少 14 根已收盘 K 线的 Wilder ATR 为基准，防当根异动拉高分母掩盖自身。
  */
-export function detectBarShock(
-  klines15m: readonly Kline[],
+function evaluateSingleBarShock(
+  prior: readonly Kline[],
+  current: Kline,
   symbol: string,
 ): BarShockResult | null {
-  if (klines15m.length < 16) return null;
-  const current = klines15m[klines15m.length - 1]!;
-  if (!Number.isFinite(current.open) || current.open <= 0) return null;
+  if (prior.length < 15) return null;
+  if (
+    !Number.isFinite(current.open) ||
+    current.open <= 0 ||
+    !Number.isFinite(current.close) ||
+    current.close <= 0 ||
+    !Number.isFinite(current.high) ||
+    !Number.isFinite(current.low)
+  ) {
+    return null;
+  }
 
-  const prior = klines15m.slice(0, -1);
-  const atrVal = last(atr(prior, 14));
+  const atrVal = last(atr([...prior], 14));
   if (atrVal === null || !Number.isFinite(atrVal) || atrVal <= 0) return null;
 
   const atrPct = (atrVal / current.open) * 100;
@@ -217,6 +235,73 @@ export function detectBarShock(
   };
 }
 
+function extendBarWithLivePrice(bar: Kline, livePrice?: number | null): Kline {
+  if (livePrice === undefined || livePrice === null || !Number.isFinite(livePrice) || livePrice <= 0) {
+    return bar;
+  }
+  return {
+    ...bar,
+    high: Math.max(bar.high, livePrice),
+    low: Math.min(bar.low, livePrice),
+    close: livePrice,
+  };
+}
+
+export function detectBarShock(
+  klines15m: readonly Kline[],
+  symbol: string,
+  liveContext?: LiveBarShockContext,
+): BarShockResult | null {
+  if (klines15m.length < 15) return null;
+
+  const lastClosed = klines15m[klines15m.length - 1]!;
+  const closedShock =
+    klines15m.length >= 16
+      ? evaluateSingleBarShock(klines15m.slice(0, -1), lastClosed, symbol)
+      : null;
+
+  let liveShock: BarShockResult | null = null;
+  const rawLiveBar = liveContext?.liveBar ?? null;
+  const livePrice = liveContext?.livePrice ?? null;
+
+  if (
+    rawLiveBar &&
+    Number.isFinite(rawLiveBar.open) &&
+    rawLiveBar.open > 0 &&
+    Number.isFinite(rawLiveBar.close) &&
+    rawLiveBar.close > 0
+  ) {
+    const liveBar = extendBarWithLivePrice(rawLiveBar, livePrice);
+    if (liveBar.openTime > lastClosed.openTime) {
+      // 未收盘 K 线严格晚于全部已收盘 K 线，用全部已收盘 K 线作 ATR 基准，零污染
+      liveShock = evaluateSingleBarShock(klines15m, liveBar, symbol);
+    } else if (liveBar.openTime === lastClosed.openTime && klines15m.length >= 16) {
+      liveShock = evaluateSingleBarShock(klines15m.slice(0, -1), liveBar, symbol);
+    }
+  } else if (
+    livePrice !== null &&
+    Number.isFinite(livePrice) &&
+    livePrice > 0 &&
+    Number.isFinite(lastClosed.close) &&
+    lastClosed.close > 0 &&
+    livePrice !== lastClosed.close
+  ) {
+    // 无未收盘 K 线接口或调用降级时，以末根已收盘 K 线收盘价为盘中开盘锚实时感知现价急拉/急砸
+    const syntheticLive: Kline = {
+      ...lastClosed,
+      open: lastClosed.close,
+      high: Math.max(lastClosed.close, livePrice),
+      low: Math.min(lastClosed.close, livePrice),
+      close: livePrice,
+    };
+    liveShock = evaluateSingleBarShock(klines15m, syntheticLive, symbol);
+  }
+
+  if (liveShock?.shocked) return liveShock;
+  if (closedShock?.shocked) return closedShock;
+  return liveShock ?? closedShock;
+}
+
 /**
  * 按严格优先级评估本轮轻量扫描结果：
  *   `position_shock > btc_shock > note_price_trigger > breakout_ignition`
@@ -235,6 +320,8 @@ export function evaluateAnomalyCandidates(input: {
   slotsFull?: boolean;
   /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）受 10m 冷却或临近常规周期抑制。 */
   entryWakeSuppressed?: boolean;
+  /** 可选：严格要求 note_price_trigger 必须命中有效实时 candidate，缺行情时绝不旁路 AI500/贴墙/逆宏观门禁。 */
+  requireCandidateForNoteMatch?: boolean;
   nowMs: number;
 }): ManagedAnomalyTrigger | null {
   const isCooling = (symbol: string): boolean => {
@@ -248,8 +335,8 @@ export function evaluateAnomalyCandidates(input: {
   };
 
   // 1) 最高优先级：当前持仓标的突发急拉/急砸（第一时间锁利或风控止损）
+  // 紧急保护解耦 35m 新开仓冷却 ANOMALY_SYMBOL_COOLDOWN_MS：即使刚唤醒开仓，盘中急跌/急拉仍必须立刻护盘。
   for (const sym of input.heldSymbols) {
-    if (isCooling(sym)) continue;
     const shock = input.shockBySymbol.get(sym);
     if (shock?.shocked) {
       const dirCn = shock.direction === 'up' ? '急拉' : '急砸';
@@ -261,17 +348,15 @@ export function evaluateAnomalyCandidates(input: {
     }
   }
 
-  // 2) 次优先级：大盘 BTC 突发剧烈异动
-  if (!isCooling('BTCUSDT')) {
-    const btcShock = input.shockBySymbol.get('BTCUSDT');
-    if (btcShock?.shocked) {
-      const dirCn = btcShock.direction === 'up' ? '急拉' : '急砸';
-      return {
-        kind: 'btc_shock',
-        symbol: 'BTCUSDT',
-        reason: `大盘 BTCUSDT 15m 突发${dirCn} ${btcShock.movePct >= 0 ? '+' : ''}${btcShock.movePct.toFixed(2)}%（振幅 ${btcShock.rangePct.toFixed(2)}%，达 ${btcShock.multiple.toFixed(1)}×ATR）`,
-      };
-    }
+  // 2) 次优先级：大盘 BTC 突发剧烈异动（同样作为全局急变保护解耦 35m 标的入场冷却）
+  const btcShock = input.shockBySymbol.get('BTCUSDT');
+  if (btcShock?.shocked) {
+    const dirCn = btcShock.direction === 'up' ? '急拉' : '急砸';
+    return {
+      kind: 'btc_shock',
+      symbol: 'BTCUSDT',
+      reason: `大盘 BTCUSDT 15m 突发${dirCn} ${btcShock.movePct >= 0 ? '+' : ''}${btcShock.movePct.toFixed(2)}%（振幅 ${btcShock.rangePct.toFixed(2)}%，达 ${btcShock.multiple.toFixed(1)}×ATR）`,
+    };
   }
 
   // 满仓/节流保护：持仓+挂单已满或非紧急开仓类唤醒处于冷却/临近常规周期时，仅保留持仓与 BTC 急变保护
@@ -293,7 +378,9 @@ export function evaluateAnomalyCandidates(input: {
     if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
     if (isEntryCooling(sym)) continue;
     const cand = candidateBySymbol.get(sym);
-    if (cand && !isNoteTriggerCandidateEligible(cand, match.note.bias)) {
+    if (!cand) {
+      if (input.requireCandidateForNoteMatch === true) continue;
+    } else if (!isNoteTriggerCandidateEligible(cand, match.note.bias)) {
       continue;
     }
     return {
@@ -398,14 +485,34 @@ export async function scanManagedAnomaly(
     input.nextCycleAtMs - nowMs <= ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS;
   const suppressEntryWakes = slotsFull || entryWakeCooling || entryWakeNearCycle;
 
+  const readLiveBar = async (sym: string): Promise<Kline | null> => {
+    if (typeof input.market?.klines !== 'function') return null;
+    const raw = await input.market.klines(sym, '15m', 2).catch(() => [] as Kline[]);
+    return raw.length > 0 ? (raw[raw.length - 1] ?? null) : null;
+  };
+  const readLivePrice = async (sym: string): Promise<number | null> => {
+    const getPriceFn = (input.marketData as { getPrice?: (s: string) => Promise<number | null> }).getPrice;
+    if (typeof getPriceFn !== 'function') return null;
+    try {
+      const p = await getPriceFn.call(input.marketData, sym);
+      return typeof p === 'number' && Number.isFinite(p) && p > 0 ? p : null;
+    } catch {
+      return null;
+    }
+  };
+
   // 满仓/节流短路优化：持仓+挂单已满、开仓类唤醒 10m 节流中、或距下次常规周期 ≤ 4m 时，
-  // 只查持仓与 BTC 的 15m 急变保护，跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询（零无效 REST 权重与空唤醒）。
+  // 只查持仓与 BTC 的 15m 急变保护（含实时未收盘脉冲），跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询。
   if (suppressEntryWakes) {
     const shockBySymbol = new Map<string, BarShockResult>();
     await mapConcurrent([...alwaysSet], ANOMALY_CONCURRENCY, async (sym) => {
-      const k15 = await input.marketData.getKlines(sym, '15m', 96).catch(() => [] as Kline[]);
+      const [k15, liveBar] = await Promise.all([
+        input.marketData.getKlines(sym, '15m', 96).catch(() => [] as Kline[]),
+        readLiveBar(sym),
+      ]);
       if (k15.length === 0) return;
-      const shock = detectBarShock(k15, sym);
+      const livePrice = liveBar ? liveBar.close : await readLivePrice(sym);
+      const shock = detectBarShock(k15, sym, { liveBar, livePrice });
       if (shock) shockBySymbol.set(sym, shock);
     });
     return evaluateAnomalyCandidates({
@@ -477,25 +584,31 @@ export async function scanManagedAnomaly(
       row: (typeof liquid)[number];
       klines15m: Kline[];
       klines4h: Kline[];
+      liveBar: Kline | null;
     }
   >();
 
   await mapConcurrent(prescreened, ANOMALY_CONCURRENCY, async (sym) => {
     const row = rowBySym.get(sym);
     if (!row) return;
-    const [k15, k4h] = await Promise.all([
+    const isWatchShock = alwaysSet.has(sym);
+    const [k15, k4h, liveBar] = await Promise.all([
       input.marketData.getKlines(sym, '15m', 96).catch(() => [] as Kline[]),
       input.marketData.getKlines(sym, '4h', 60).catch(() => [] as Kline[]),
+      isWatchShock ? readLiveBar(sym) : Promise.resolve(null),
     ]);
     if (k15.length === 0) return;
-    fetched.set(sym, { row, klines15m: k15, klines4h: k4h });
+    fetched.set(sym, { row, klines15m: k15, klines4h: k4h, liveBar });
   });
 
   const shockBySymbol = new Map<string, BarShockResult>();
   for (const sym of alwaysSet) {
     const item = fetched.get(sym);
     if (!item) continue;
-    const shock = detectBarShock(item.klines15m, sym);
+    const shock = detectBarShock(item.klines15m, sym, {
+      liveBar: item.liveBar,
+      livePrice: item.row.price,
+    });
     if (shock) shockBySymbol.set(sym, shock);
   }
 
@@ -530,18 +643,27 @@ export async function scanManagedAnomaly(
     weights: input.calibration?.weights,
   };
 
+  const sharedFlow = getSharedDerivativesFlow();
+  const readCachedFlow = async (sym: string): Promise<SymbolDerivativesFlow | null> => {
+    try {
+      return await sharedFlow.getSymbolFlow(sym, nowMs, { skipRest: true });
+    } catch {
+      return null;
+    }
+  };
+  const isEntryCooling = (sym: string): boolean => {
+    const until = input.cooldownUntilBySymbol.get(sym);
+    if (until !== undefined && until > nowMs) return true;
+    const reentryUntil = input.reentryCooldownUntilBySymbol?.get(sym);
+    return reentryUntil !== undefined && reentryUntil > nowMs;
+  };
+
   // 第三优先级：观察笔记价位直连触发（高于全市场新起爆，仅为未入初筛的笔记标的补拉 15m K 线，
   // 且对真正触价的笔记标的执行与 RiskEngine 同口径的 AI500 >= 65 / 非贴墙 / 非逆宏观 / 同向准入校验，
   // 杜绝 <65 弱/僵尸盘或贴墙笔记反复空唤醒 LLM）
   const activeNotes = input.activeNotes ?? [];
   const noteWatchedSymbols = extractNoteWatchedSymbolsWithTriggers(activeNotes, nowMs);
   if (activeNotes.length > 0 && noteWatchedSymbols.size > 0) {
-    const isEntryCooling = (sym: string): boolean => {
-      const until = input.cooldownUntilBySymbol.get(sym);
-      if (until !== undefined && until > nowMs) return true;
-      const reentryUntil = input.reentryCooldownUntilBySymbol?.get(sym);
-      return reentryUntil !== undefined && reentryUntil > nowMs;
-    };
     const isLiquidNoteSymbol = (sym: string): boolean => {
       if (CORE_MAJOR_SYMBOL_SET.has(sym) || pulseEligibleSet.has(sym)) return true;
       const row = rawRowBySym.get(sym);
@@ -627,10 +749,11 @@ export async function scanManagedAnomaly(
     if (noteMatches.length > 0) {
       const matchedSyms = [...new Set(noteMatches.map((m) => normalizeSymbol(m.note.symbol)).filter(Boolean))];
       const noteCandidates: Ai500Candidate[] = [];
+      const scoredNoteSymSet = new Set<string>();
       await mapConcurrent(matchedSyms, ANOMALY_CONCURRENCY, async (sym) => {
         const fetchedItem = fetched.get(sym);
         const row = fetchedItem?.row ?? rawRowBySym.get(sym);
-        if (!row) return;
+        if (!row || !Number.isFinite(row.price) || row.price <= 0) return;
         let klines15m = fetchedItem?.klines15m ?? extraNoteKlines.get(sym) ?? [];
         let klines4h = fetchedItem?.klines4h ?? [];
         if (!fetchedItem) {
@@ -644,6 +767,8 @@ export async function scanManagedAnomaly(
         if (klines15m.length === 0) return;
         const vpKlines = klines15m.length >= 3 ? klines15m : klines4h;
         const volumeProfile = computeVolumeProfile(vpKlines, row.price);
+        const flow = await readCachedFlow(sym);
+        const ai500Flow = toAi500DerivativesFlow(flow);
         let cand = scoreAi500WithVolumeProfile(
           {
             symbol: sym,
@@ -659,6 +784,7 @@ export async function scanManagedAnomaly(
             btcReturn1hPct,
             btcReturn4hPct,
             btcRegime: btcMacroRegime?.regime ?? null,
+            derivativesFlow: ai500Flow,
             volumeProfile,
           },
           scoreOpts,
@@ -697,6 +823,7 @@ export async function scanManagedAnomaly(
                   btcReturn1hPct,
                   btcReturn4hPct,
                   btcRegime: btcMacroRegime?.regime ?? null,
+                  derivativesFlow: ai500Flow,
                   volumeProfile,
                 },
                 scoreOpts,
@@ -706,17 +833,22 @@ export async function scanManagedAnomaly(
             /* 忽略 OI 补拉异常，沿用初筛分 */
           }
         }
+        scoredNoteSymSet.add(sym);
         noteCandidates.push(cand);
       });
 
+      const scoredNoteMatches = noteMatches.filter((m) =>
+        scoredNoteSymSet.has(normalizeSymbol(m.note.symbol)),
+      );
       const noteTrigger = evaluateAnomalyCandidates({
         candidates: noteCandidates,
         shockBySymbol,
-        noteMatches,
+        noteMatches: scoredNoteMatches,
         heldSymbols: heldSet,
         pendingSymbols: pendingSet,
         cooldownUntilBySymbol: input.cooldownUntilBySymbol,
         reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
+        requireCandidateForNoteMatch: true,
         nowMs,
       });
       if (noteTrigger) {
@@ -729,6 +861,7 @@ export async function scanManagedAnomaly(
   }
 
   const vpBySym = new Map<string, VolumeProfileResult | null>();
+  const flowBySym = new Map<string, ReturnType<typeof toAi500DerivativesFlow>>();
   const candidates: Ai500Candidate[] = [];
   for (const [sym, item] of fetched) {
     if (!heldSet.has(sym) && !CORE_MAJOR_SYMBOL_SET.has(sym)) {
@@ -746,6 +879,8 @@ export async function scanManagedAnomaly(
     const vpKlines = item.klines15m.length >= 3 ? item.klines15m : item.klines4h;
     const volumeProfile = computeVolumeProfile(vpKlines, item.row.price);
     vpBySym.set(sym, volumeProfile);
+    const ai500Flow = toAi500DerivativesFlow(await readCachedFlow(sym));
+    flowBySym.set(sym, ai500Flow);
     candidates.push(
       scoreAi500WithVolumeProfile(
         {
@@ -762,6 +897,7 @@ export async function scanManagedAnomaly(
           btcReturn1hPct,
           btcReturn4hPct,
           btcRegime: btcMacroRegime?.regime ?? null,
+          derivativesFlow: ai500Flow,
           volumeProfile,
         },
         scoreOpts,
@@ -774,12 +910,27 @@ export async function scanManagedAnomaly(
    * 用真实 oiChange1hPct / oiChange4hPct 重算分数，同时消除：
    *  1) 真增仓起爆被中性 7.5/15 少算 4.5~7.5 分导致漏唤醒；
    *  2) OI 背离空心波动被中性 7.5/15 虚高 +3~5 分导致误唤醒。
+   * 仅保留实际有资格在 Step 4 触发新开仓唤醒的候补，避免持仓/挂单/冷却/逆宏观/compression/高危警示占用 6 个 OI 配额。
    */
   if (typeof input.market?.openInterestHist === 'function') {
     const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
     const provisionalFloor = Math.max(66, strongThr - 10);
     const topNeedsOi = [...candidates]
-      .filter((c) => c.symbol !== 'BTCUSDT' && c.wallBlocked !== true && c.score >= provisionalFloor)
+      .filter(
+        (c) =>
+          c.symbol !== 'BTCUSDT' &&
+          !heldSet.has(c.symbol) &&
+          !pendingSet.has(c.symbol) &&
+          !isNonCryptoAsset(c.symbol) &&
+          !isStableBaseAsset(c.symbol) &&
+          !isEntryCooling(c.symbol) &&
+          c.bias !== 'neutral' &&
+          c.wallBlocked !== true &&
+          c.counterMacro !== true &&
+          c.archetype !== 'compression' &&
+          !c.tags.some((t) => ANOMALY_DISQUALIFYING_WARNING_RE.test(t)) &&
+          c.score >= provisionalFloor,
+      )
       .sort((a, b) => b.score - a.score)
       .slice(0, 6);
 
@@ -828,6 +979,7 @@ export async function scanManagedAnomaly(
             btcReturn1hPct,
             btcReturn4hPct,
             btcRegime: btcMacroRegime?.regime ?? null,
+            derivativesFlow: flowBySym.get(cur.symbol) ?? null,
             volumeProfile: vpBySym.get(cur.symbol) ?? null,
           },
           scoreOpts,

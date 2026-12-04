@@ -425,6 +425,7 @@ export function filterRadarUniverse(
   return rows.filter((row) => {
     if (!Number.isFinite(row.price) || row.price <= 0) return false;
     if (always.has(row.symbol)) return true;
+    if (!Number.isFinite(row.changePercent24h)) return false;
     if (excludeStables && isStableBaseAsset(row.symbol)) return false;
     if (excludeNonCrypto && isNonCryptoAsset(row.symbol)) return false;
     if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < minVol) return false;
@@ -597,29 +598,43 @@ export function scoreAi500Symbol(
 
   const last15 = k15[k15.length - 1];
   const prev15 = k15.length >= 2 ? k15[k15.length - 2] : undefined;
-  const price =
+  const rawPrice =
     Number.isFinite(input.price) && input.price > 0
       ? input.price
       : (last15?.close ?? k4h[k4h.length - 1]?.close ?? 0);
+  const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0;
 
   const change1hPct = computeReturnPct(k15, 4);
   const change4hPct = k15.length >= 17 ? computeReturnPct(k15, 16) : computeReturnPct(k4h, 1);
 
   /* ── 公共波动、均线、箱体压缩与费率/OI 预计算（零前视） ─────────────────── */
-  const closes15 = k15.map((k) => k.close);
-  const ema20Series = ema(closes15, Math.min(20, Math.max(5, closes15.length)));
-  const ema20Now = last(ema20Series) ?? price;
+  const closes15 = k15.map((k) => k.close).filter((c) => Number.isFinite(c) && c > 0);
+  const ema20Series = closes15.length > 0 ? ema(closes15, Math.min(20, Math.max(5, closes15.length))) : [];
+  const rawEma20Now = last(ema20Series);
+  const ema20Now = rawEma20Now !== null && Number.isFinite(rawEma20Now) ? rawEma20Now : price;
   const atrSeries = atr([...k15], Math.min(14, Math.max(3, k15.length - 1)));
-  const atrNow = last(atrSeries) ?? price * 0.01;
-  const atrPrev = atrSeries.length >= 2 ? (atrSeries[atrSeries.length - 2] ?? atrNow) : atrNow;
-  const effectiveAtr = atrNow > 0 ? atrNow : price * 0.01;
-  const atr15mPct = price > 0 ? (effectiveAtr / price) * 100 : 1;
-  const distEma20Atr = effectiveAtr > 0 ? Math.abs(price - ema20Now) / effectiveAtr : 0;
-  const distEma20PrevAtr = atrPrev > 0 ? Math.abs(price - ema20Now) / atrPrev : distEma20Atr;
+  const rawAtrNow = last(atrSeries);
+  const atrNow = rawAtrNow !== null && Number.isFinite(rawAtrNow) ? rawAtrNow : price * 0.01;
+  const rawAtrPrev = atrSeries.length >= 2 ? atrSeries[atrSeries.length - 2] : atrNow;
+  const atrPrev =
+    rawAtrPrev !== undefined && rawAtrPrev !== null && Number.isFinite(rawAtrPrev)
+      ? rawAtrPrev
+      : atrNow;
+  const effectiveAtr = Number.isFinite(atrNow) && atrNow > 0 ? atrNow : price * 0.01;
+  const atr15mPct = price > 0 && Number.isFinite(effectiveAtr) ? (effectiveAtr / price) * 100 : 1;
+  const distEma20Atr =
+    effectiveAtr > 0 && Number.isFinite(ema20Now) ? Math.abs(price - ema20Now) / effectiveAtr : 0;
+  const distEma20PrevAtr =
+    atrPrev > 0 && Number.isFinite(ema20Now) ? Math.abs(price - ema20Now) / atrPrev : distEma20Atr;
   // 记录 2 根前的 EMA20 偏离，用于区分「低波蓄势第 1–2 根真突破」与「高位连续多根透支」
-  const prev2Close = k15.length >= 3 ? k15[k15.length - 3]!.close : price;
+  const rawPrev2Close = k15.length >= 3 ? k15[k15.length - 3]!.close : price;
+  const prev2Close = Number.isFinite(rawPrev2Close) && rawPrev2Close > 0 ? rawPrev2Close : price;
+  const rawPrev2Ema20 =
+    ema20Series.length >= 3 ? ema20Series[ema20Series.length - 3] : ema20Now;
   const prev2Ema20 =
-    ema20Series.length >= 3 ? (ema20Series[ema20Series.length - 3] ?? ema20Now) : ema20Now;
+    rawPrev2Ema20 !== undefined && rawPrev2Ema20 !== null && Number.isFinite(rawPrev2Ema20)
+      ? rawPrev2Ema20
+      : ema20Now;
   const prev2DistAtr = effectiveAtr > 0 ? Math.abs(prev2Close - prev2Ema20) / effectiveAtr : 0;
 
   const oiUsd = input.openInterestUsd ?? null;
@@ -782,24 +797,33 @@ export function scoreAi500Symbol(
   let candleDir = 0;
 
   if (k15.length >= 6 && last15) {
+    const safeQv = (k: Kline): number =>
+      Number.isFinite(k.quoteVolume) && k.quoteVolume >= 0 ? k.quoteVolume : 0;
     const baseWindow = k15.slice(-21, -1);
     const avgVol =
       baseWindow.length > 0
-        ? baseWindow.reduce((s, k) => s + k.quoteVolume, 0) / baseWindow.length
-        : last15.quoteVolume;
-    const recent2Avg =
-      k15.length >= 2 ? (k15[k15.length - 1]!.quoteVolume + k15[k15.length - 2]!.quoteVolume) / 2 : last15.quoteVolume;
-    volRatio15m = avgVol > 0 ? Math.max(last15.quoteVolume, recent2Avg) / avgVol : 1;
+        ? baseWindow.reduce((s, k) => s + safeQv(k), 0) / baseWindow.length
+        : safeQv(last15);
+    const lastQv = safeQv(last15);
+    const prevQv = k15.length >= 2 ? safeQv(k15[k15.length - 2]!) : lastQv;
+    const recent2Avg = k15.length >= 2 ? (lastQv + prevQv) / 2 : lastQv;
+    volRatio15m =
+      avgVol > 0 && Number.isFinite(recent2Avg) ? Math.max(lastQv, recent2Avg) / avgVol : 1;
 
     // 最近 2 根合体或最新 1 根实体饱满度
-    const range = lastRange;
-    const rawBody = Math.abs(last15.close - last15.open) / range;
+    const range = Number.isFinite(lastRange) && lastRange > 0 ? lastRange : 1;
+    const rawBody =
+      Number.isFinite(last15.close) && Number.isFinite(last15.open)
+        ? Math.abs(last15.close - last15.open) / range
+        : 0.5;
     candleDir = last15.close >= last15.open ? 1 : -1;
-    bodyRatio15m = rawBody;
+    bodyRatio15m = Number.isFinite(rawBody) ? clamp(rawBody, 0, 1) : 0.5;
 
     // 区间位置 / 突破判断（相对前 20 根高低点）
-    const priorHigh = baseWindow.length > 0 ? Math.max(...baseWindow.map((k) => k.high)) : last15.high;
-    const priorLow = baseWindow.length > 0 ? Math.min(...baseWindow.map((k) => k.low)) : last15.low;
+    const baseHighs = baseWindow.map((k) => k.high).filter((v) => Number.isFinite(v));
+    const baseLows = baseWindow.map((k) => k.low).filter((v) => Number.isFinite(v));
+    const priorHigh = baseHighs.length > 0 ? Math.max(...baseHighs) : last15.high;
+    const priorLow = baseLows.length > 0 ? Math.min(...baseLows) : last15.low;
     const priorSpan = Math.max(priorHigh - priorLow, price * 0.005);
 
     const brokeDir =
@@ -1096,29 +1120,32 @@ export function scoreAi500Symbol(
     Number.isFinite(input.headroomToWallPct)
       ? round2(Math.max(0, input.headroomToWallPct))
       : null;
-  const headroomToWallAtr = !isWeakWallNoise
+  const rawHeadroomToWallAtr = !isWeakWallNoise
     ? input.headroomToWallAtr !== undefined &&
       input.headroomToWallAtr !== null &&
       Number.isFinite(input.headroomToWallAtr)
-      ? round1(Math.max(0, input.headroomToWallAtr))
+      ? Math.max(0, input.headroomToWallAtr)
       : headroomToWallPct !== null && atr15mPct > 0
-        ? round1(Math.max(0, headroomToWallPct / atr15mPct))
+        ? Math.max(0, headroomToWallPct / atr15mPct)
         : null
     : null;
-  const wallBlocked = headroomToWallAtr !== null && headroomToWallAtr < 0.8;
+  // 先用未四舍五入的真实 rawHeadroomToWallAtr 做贴墙硬拦截 (< 0.8) 与惩罚分级，防止 [0.75, 0.8) 经 round1 进位成 0.8 逃逸门禁
+  const wallBlocked = rawHeadroomToWallAtr !== null && rawHeadroomToWallAtr < 0.8;
+  const headroomToWallAtr =
+    rawHeadroomToWallAtr !== null ? round1(rawHeadroomToWallAtr) : null;
 
   let wallPenalty = 0;
   let wallHeadroomBonus = 0;
-  if (headroomToWallAtr !== null) {
-    if (headroomToWallAtr < 0.6) {
+  if (rawHeadroomToWallAtr !== null && headroomToWallAtr !== null) {
+    if (rawHeadroomToWallAtr < 0.6) {
       wallPenalty = 10;
       tags.push(`贴墙无空间(${headroomToWallAtr.toFixed(1)}×ATR)`);
-    } else if (headroomToWallAtr < 0.8) {
+    } else if (rawHeadroomToWallAtr < 0.8) {
       wallPenalty = 6;
       tags.push(`贴墙无空间(${headroomToWallAtr.toFixed(1)}×ATR)`);
-    } else if (headroomToWallAtr < 1.2) {
+    } else if (rawHeadroomToWallAtr < 1.2) {
       wallPenalty = 2.5;
-    } else if (headroomToWallAtr >= 2.5) {
+    } else if (rawHeadroomToWallAtr >= 2.5) {
       wallHeadroomBonus = 1.5;
       tags.push('顺向空间充裕');
     }

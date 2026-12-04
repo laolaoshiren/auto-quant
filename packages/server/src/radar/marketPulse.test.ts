@@ -143,3 +143,45 @@ test('★ MarketPulse × AI500 初筛联动：24h 平淡的暗马靠 WS 脉冲�
   assert.ok(!withPulse.includes('MANTRAUSDT'), `末期透支币即使提名也要被拦截`);
   assert.ok(!withPulse.includes('TINYLIQUSDT'), `未过流动性过滤的币绝不可混入初筛`);
 });
+
+test('★★★ #153 P2 #8：乱序跨分钟帧不回退 lastPrice，且稀疏多分钟跳变不虚高放大 volSurge5m', () => {
+  const tracker = new MarketPulseTracker();
+  const baseMin = Math.floor(BASE_MS / 60_000) * 60_000;
+
+  // 1) 稀疏分钟场景：24h 成交额 144M（每分钟均量 100K）。仅在 m=0 与 m=4 推两帧，中间空 3 分钟累计增量 300K
+  // 旧实现用 win5.length=2 当分母会把 300K 错算成 300K/(100K*2)=1.5x；真实经过 5 分钟实际仅 0.6x
+  tracker.ingestBatch(
+    [{ s: 'SPARSEUSDT', c: '10.00', o: '10.00', h: '10.05', l: '9.95', q: '144000000', E: baseMin }],
+    baseMin,
+  );
+  tracker.ingestBatch(
+    [
+      {
+        s: 'SPARSEUSDT',
+        c: '10.16',
+        o: '10.00',
+        h: '10.18',
+        l: '9.95',
+        q: '144450000', // +450K over 5 minutes = 0.9x avgPerMin * 5 (would falsely hit 2.25x >= 1.8x under length=2!)
+        E: baseMin + 4 * 60_000 + 10_000,
+      },
+    ],
+    baseMin + 4 * 60_000 + 10_000,
+  );
+  const sparseSignals = tracker.getHotSignals({
+    minQuoteVolume24h: 30_000_000,
+    nowMs: baseMin + 4 * 60_000 + 15_000,
+  });
+  assert.equal(sparseSignals.length, 0, '稀疏 5 分钟仅 +0.9x 分钟均量不得靠 win5.length=2 虚增触发假点火');
+
+  // 2) 乱序跨分钟帧（在 lastEventAtMs - 5_000 窗口内）：不得把 lastPrice / lastEventAtMs 倒退覆盖
+  const tNew = baseMin + 5 * 60_000 + 2_000;
+  const tOld = baseMin + 5 * 60_000 - 1_000; // 早 3 秒（上一分钟，处于 5s 容忍窗内）
+  tracker.ingestBatch([{ s: 'OOOUSDT', c: '20.00', o: '20.00', h: '20.00', l: '20.00', q: '49950000', E: tNew - 120_000 }], tNew - 120_000);
+  tracker.ingestBatch([{ s: 'OOOUSDT', c: '20.00', o: '20.00', h: '20.00', l: '20.00', q: '50000000', E: tNew - 60_000 }], tNew - 60_000);
+  tracker.ingestBatch([{ s: 'OOOUSDT', c: '20.60', o: '20.00', h: '20.60', l: '20.00', q: '50500000', E: tNew }], tNew);
+  tracker.ingestBatch([{ s: 'OOOUSDT', c: '20.10', o: '20.00', h: '20.90', l: '19.80', q: '50100000', E: tOld }], tNew + 500);
+  // 若 lastPrice 被乱序包回退成 20.10（+0.5%）会低于 ret5m 阈值；只有保住 20.60（+3.0%）才保留真实冲高
+  const oooHot = tracker.getHotSignals({ minQuoteVolume24h: 30_000_000, nowMs: tNew + 1_000 });
+  assert.ok(oooHot.some((s) => s.symbol === 'OOOUSDT' && s.ret5mPct >= 2.9));
+});

@@ -773,3 +773,39 @@ test('★ 文本前出现非 JSON 方括号如 [提示] 时仍能提取后面的
   assert.equal(parsed.decisions.length, 1);
   assert.equal(parsed.decisions[0]?.action, 'wait');
 });
+
+test('★★★ #153 P1 #5：前置 [提示]/未闭合引号与字符串内 [ 不阻塞截断数组抢救', () => {
+  // 1) 前置 `[提示]` + 后面 JSON 数组末尾因长度截断未闭合 + 内部字符串含 `[9,20]`
+  const rawPrefixTruncated = `[提示] 请结合 "核心观察" 查看：
+[
+  {
+    "symbol": "BTCUSDT",
+    "action": "hold",
+    "confidence": 80,
+    "reasoning": "EMA [9,20] 多头排列未破"
+  },
+  {
+    "symbol": "ETHUSDT",
+    "action": "open_long",
+    "reasoning": "未写完就截断`;
+  const parsed1 = parseDecisionResponse(
+    rawPrefixTruncated,
+    context({
+      candidateSymbols: new Set(['BTCUSDT', 'ETHUSDT']),
+      openPositions: new Map([['BTCUSDT', 'long']]),
+    }),
+  );
+  assert.equal(parsed1.decisions.length, 1, '必须抢救出已完整的 BTCUSDT 决策，不被 [提示] 吞没');
+  assert.equal(parsed1.decisions[0]?.symbol, 'BTCUSDT');
+  assert.equal(parsed1.decisions[0]?.action, 'hold');
+
+  // 2) 中文正文里出现未闭合 ASCII 引号 " 后接截断 JSON 数组，同样能救回完整对象
+  const rawOddQuoteTruncated = `[提示] 注："单边强势行
+[{"symbol":"SOLUSDT","action":"wait","confidence":70,"reasoning":"等待回踩"},{"symbol":"XRPUSDT","action":"op`;
+  const parsed2 = parseDecisionResponse(
+    rawOddQuoteTruncated,
+    context({ candidateSymbols: new Set(['SOLUSDT', 'XRPUSDT']) }),
+  );
+  assert.equal(parsed2.decisions.length, 1);
+  assert.equal(parsed2.decisions[0]?.symbol, 'SOLUSDT');
+});

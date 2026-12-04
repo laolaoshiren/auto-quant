@@ -122,8 +122,15 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const favorableMove = (mark - entry) * dir;
   const adversePct = entry > 0 ? round2((Math.max(0, -favorableMove) / entry) * 100) : 0;
 
-  const initialRisk = initialSl > 0 ? Math.abs(entry - initialSl) : 0;
-  const currentR = initialRisk > 0 ? round2(favorableMove / initialRisk) : 0;
+  // 对齐 thesis.ts：仅当初始止损有效且严格位于入场价亏损一侧时用作 1R 分母；
+  // 缺失论点或保本/移盈止损时回退 1% 名义风险，防止 currentR 归零或因 |entry - sl| 极小而暴胀。
+  const hasLossSideInitialSl =
+    initialSl > 0 &&
+    entry > 0 &&
+    (pos.side === 'long' ? initialSl < entry : initialSl > entry);
+  const rawInitialRisk = hasLossSideInitialSl ? Math.abs(entry - initialSl) : 0;
+  const effectiveRisk = rawInitialRisk > 0 ? rawInitialRisk : (entry > 0 ? entry * 0.01 : 0);
+  const currentR = effectiveRisk > 0 ? round2(favorableMove / effectiveRisk) : 0;
   const peakR = round2(Math.max(thesis?.peakR ?? 0, currentR));
 
   // ATR 15m 价差
@@ -166,8 +173,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     : zeroRiskBreakevenStop;
   const breakevenGap = (mark - effectiveAddStop) * dir; // >0 说明现价已在有效合并止损有利一侧
   const breakevenBufferAtr = atrVal && atrVal > 0 ? round2(breakevenGap / atrVal) : null;
-  // 顺势金字塔加仓时的动态顺延止盈目标：在现价基础上再外推 max(2.5×初始风险, 4.0×ATR15m) 指向 4.0R–5.0R+ 右尾延伸，且优于原 TP
-  const tpExtension = Math.max(initialRisk * 2.5, (atrVal ?? mark * 0.012) * 4.0);
+  // 顺势金字塔加仓时的动态顺延止盈目标：在现价基础上再外推 max(2.5×有效初始风险, 4.0×ATR15m) 指向 4.0R–5.0R+ 右尾延伸，且优于原 TP
+  const tpExtension = Math.max(effectiveRisk * 2.5, (atrVal ?? mark * 0.012) * 4.0);
   const rawExtendedTp = mark + dir * tpExtension;
   const suggestedExtendedTp =
     tp > 0 && (pos.side === 'long' ? tp > rawExtendedTp : tp < rawExtendedTp)
