@@ -373,7 +373,7 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
           ? input.atr15mPct * atrMult
           : 0;
       const adaptiveTrail = Math.max(baseTrail, atrTrail);
-      trail = adaptiveTrail > 0 && adaptiveTrail < 50 ? adaptiveTrail : baseTrail;
+      trail = adaptiveTrail > 0 ? Math.min(adaptiveTrail, 50) : baseTrail;
     }
   }
 

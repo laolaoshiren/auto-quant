@@ -895,13 +895,19 @@ test('★ 回撤守卫成本感知：高杠杆微幅噪音不激活，且不在�
   );
   assert.equal(noise.close, false, '高杠杆下低于 4× 手续费的噪音波动不应激活回撤守卫');
 
-  // 场景 2：刚过激活线（peak = 8% < 2×7.2%），回落到 1.5% ROE（< 手续费保本线 2.16%）
-  // 不得在"扣费必亏"处把小赢家强平，交给止损/保本处理
-  const feeLossZone = shouldCloseForDrawdown(
+  // 场景 2：低于有效激活线（peak = 6.0% < 7.2%），回落到 1.5% ROE → 尚未激活，交给止损/保本处理
+  const belowActivation = shouldCloseForDrawdown(
+    position({ leverage: 18, peakPnlPercent: 6.0, unrealizedPnlPercent: 1.5 }),
+    config,
+  );
+  assert.equal(belowActivation.close, false, '未达有效激活线时不触发回撤强平');
+
+  // 场景 2b（P0 #7 单调性修复）：一旦达有效激活线（peak = 8% ∈ [7.2%, 14.4%)），跌破手续费保本线或转负必须单调平仓
+  const monotonicDrop = shouldCloseForDrawdown(
     position({ leverage: 18, peakPnlPercent: 8.0, unrealizedPnlPercent: 1.5 }),
     config,
   );
-  assert.equal(feeLossZone.close, false, '小浮盈跌破手续费保本线时不强平制造净亏');
+  assert.equal(monotonicDrop.close, true, '激活后跌破手续费保本线不得非单调逃逸');
 
   // 场景 3：peak = 9%，回吐 60% 至 3.6% ROE（高于保本线 2.16%）→ 锁定净盈利
   const netProfitLock = shouldCloseForDrawdown(
@@ -2127,12 +2133,19 @@ test('★ shouldCloseForDrawdown 在大浮盈恰好回吐至 0% 时也要触发�
   assert.equal(verdict.close, true, '大浮盈回吐至 0% 不应漏平');
   assert.match(verdict.reason, /回吐全部浮盈/);
 
-  // 小浮盈（peak = 2% < 3%）回吐至 0% 仍交给止损/保本止损处理
-  const smallPeak = shouldCloseForDrawdown(
-    position({ peakPnlPercent: 2, unrealizedPnlPercent: 0 }),
+  // 尚未达到有效激活线（5x 下 effectiveActivation = max(1.5%, 2.0%) = 2.0%，peak = 1.9% < 2.0%）回吐至 0% 交给止损/保本止损处理
+  const belowActivation = shouldCloseForDrawdown(
+    position({ peakPnlPercent: 1.9, unrealizedPnlPercent: 0 }),
     config,
   );
-  assert.equal(smallPeak.close, false);
+  assert.equal(belowActivation.close, false);
+
+  // 已达到有效激活线（peak = 2.0% ∈ [2.0%, 4.0%)）回吐至 0% 同样必须单调平仓，消除断点逃逸
+  const atActivationZero = shouldCloseForDrawdown(
+    position({ peakPnlPercent: 2.0, unrealizedPnlPercent: 0 }),
+    config,
+  );
+  assert.equal(atActivationZero.close, true);
 });
 
 test('★★★ 同轮先 cancel_pending 撤旧挂单再新开 2 仓：必须释放被撤挂单锁定的保证金与可用余额（2026-11-25 实盘误拒回归）', () => {
@@ -4035,6 +4048,212 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
     }),
   );
   assert.equal(watchNote.approved.length, 1, `笔记触发且 66 分达观察档应放行：${watchNote.rejected[0]?.reason ?? ''}`);
+});
+
+test('★★★ P0 #6：Number.isFinite 全面拦截账户/保证金/置信度/挂单价/熔断 NaN 与 availableBalance=0 回退', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+
+  // 1) availableBalance=0 或 NaN 且 marginBasedLimit=true 时，严禁 `availableBalance || equity` 误退回 equity
+  for (const badAvail of [0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const v = engine.review(
+      [openDecision({ positionSizeUsd: 100 })],
+      environment({
+        config: {
+          ...aggCfg,
+          riskControl: { ...aggCfg.riskControl, minConfidence: 0, minRiskRewardRatio: 0 },
+        },
+        account: { equity: 1000, availableBalance: badAvail, marginUsed: 0, positionCount: 0 },
+      }),
+    );
+    assert.equal(v.approved.length, 0, `availableBalance=${String(badAvail)} 必须拒绝`);
+  }
+
+  // 2) equity / positionCount / marginUsed / confidence / limitPrice / stopLoss 非有限值全部拒单
+  const nonFiniteEnvs: Array<{ label: string; d?: Partial<Decision>; env?: Partial<RiskEnvironment>; rc?: Partial<StrategyConfig['riskControl']> }> = [
+    { label: 'equity=NaN', env: { account: { equity: Number.NaN, availableBalance: 900, marginUsed: 0, positionCount: 0 } } },
+    { label: 'equity=Infinity', env: { account: { equity: Number.POSITIVE_INFINITY, availableBalance: 900, marginUsed: 0, positionCount: 0 } } },
+    { label: 'positionCount=NaN', env: { account: { equity: 1000, availableBalance: 900, marginUsed: 0, positionCount: Number.NaN } } },
+    { label: 'marginUsed=NaN', env: { account: { equity: 1000, availableBalance: 900, marginUsed: Number.NaN, positionCount: 0 } } },
+    { label: 'confidence=NaN', d: { confidence: Number.NaN } },
+    { label: 'minConfidence=NaN', rc: { minConfidence: Number.NaN } },
+    { label: 'limitPrice=NaN', d: { entryType: 'limit', limitPrice: Number.NaN } },
+    { label: 'limitPrice=Infinity', d: { entryType: 'limit', limitPrice: Number.POSITIVE_INFINITY } },
+    { label: 'stopLoss=Infinity', d: { action: 'open_short', stopLoss: Number.POSITIVE_INFINITY, takeProfit: 60_000 } },
+    { label: 'takeProfit=NaN', d: { takeProfit: Number.NaN } },
+  ];
+  for (const item of nonFiniteEnvs) {
+    const baseCfg = defaultStrategyConfig();
+    const cfg = item.rc ? configWith({ riskControl: { ...baseCfg.riskControl, ...item.rc } }) : baseCfg;
+    const v = engine.review([openDecision(item.d)], environment({ config: cfg, ...item.env }));
+    assert.equal(v.approved.length, 0, `${item.label} 不得穿透风控放行`);
+  }
+
+  // 3) checkCircuitBreakers 对 NaN / Infinity / 负权益 / 归零已实现亏损全部 fail-closed 拦截
+  const cbCfg = defaultStrategyConfig();
+  for (const bad of [
+    { eq: Number.NaN, state: { dailyRealizedPnl: 0, highWaterEquity: 1000 } },
+    { eq: Number.POSITIVE_INFINITY, state: { dailyRealizedPnl: 0, highWaterEquity: 1000 } },
+    { eq: -10, state: { dailyRealizedPnl: 0, highWaterEquity: 1000 } },
+    { eq: 1000, state: { dailyRealizedPnl: 0, highWaterEquity: Number.NaN } },
+    { eq: 1000, state: { dailyRealizedPnl: Number.NaN, highWaterEquity: 1000 } },
+    { eq: 0, state: { dailyRealizedPnl: -50, highWaterEquity: 0 } },
+  ]) {
+    const res = checkCircuitBreakers(cbCfg, bad.eq, bad.state);
+    assert.equal(res.blocked, true, `checkCircuitBreakers 必须拦截异常状态 ${JSON.stringify(bad)}`);
+  }
+});
+
+test('★★★ P0 #7：shouldCloseForDrawdown 在 [effectiveActivation, 2×effectiveActivation) 全域对 current 单调不逃逸', () => {
+  // 20x 杠杆 × 0.10% 双边费 = 2.0% ROE → effectiveActivation = 8.0%, costBreakevenRoe = 2.4%
+  const cfg = configWith({
+    drawdownGuard: { enabled: true, activationPercent: 3, givebackRatio: 0.5 },
+  });
+  const peak = 10.0; // ∈ [8.0, 16.0)
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 6.0 }), cfg).close, false);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 3.0 }), cfg).close, true);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 2.5 }), cfg).close, true);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 2.4 }), cfg).close, true);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 1.5 }), cfg).close, true);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: 0 }), cfg).close, true);
+  assert.equal(shouldCloseForDrawdown(position({ leverage: 20, peakPnlPercent: peak, unrealizedPnlPercent: -1.5 }), cfg).close, true);
+});
+
+test('★★★ P0 #5：reviewAdd 降杠杆后扣足原仓追加保证金并更新同批杠杆/保证金口径', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive'); // marginBasedLimit=true, maxMarginUsage=85
+  const snaps = new Map([
+    ['SOLUSDT', snapshot('SOLUSDT', 100)],
+    ['BTCUSDT', snapshot('BTCUSDT', 50_000)],
+  ]);
+  // 现有 SOL 多单：notional=60, leverage=15, marginUsed=4.0, SL=96.5 (3.5% SL → Step 6c 降杠杆至 10x)
+  // 降杠杆 15x → 10x 需为原 $60 仓位补足保证金 60/10 - 4.0 = $2.00；
+  // 加上新加仓 $50 (10x → $5.00)，本笔加仓实占 $7.00。
+  // 账户可用余额 $8.00，marginUsed=$75.00（上限 $85.00，剩余裕量 $10.00）：
+  // 扣除 $7.00 后仅剩 $1.00 可用（不足开 $200/20x=$10 的 BTC），同批后续 BTCUSDT 开仓只能被压到 $1.00 × 20 = $20（不足 BTC $50 下限而被拒）。
+  const solPos = position({
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 0.6,
+    entryPrice: 100,
+    markPrice: 100,
+    leverage: 15,
+    notional: 60,
+    marginUsed: 4.0,
+    stopLoss: 96.5,
+    takeProfit: 120,
+  });
+  const radar = new Map([
+    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }],
+    ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+  ]);
+
+  const batchVerdict = engine.review(
+    [
+      addDecision({ symbol: 'SOLUSDT', positionSizeUsd: 50, stopLoss: 96.5, takeProfit: 120 }),
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        leverage: 20,
+        positionSizeUsd: 200, // 需 $10 保证金，若未扣原仓 $2 补足则会剩 $3（可开 $60 >= $50）从而错误放行！
+        stopLoss: 49_000,
+        takeProfit: 53_000,
+      }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 8, marginUsed: 75, positionCount: 1 },
+      positions: new Map([['SOLUSDT', solPos]]),
+      snapshots: snaps,
+      minNotionalOf: (s) => (s === 'BTCUSDT' ? 50 : 5),
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(batchVerdict.approved.length, 1, '仅 SOLUSDT 加仓应通过，剩余余额不足 $2.5 应拦截 BTCUSDT');
+  assert.equal(batchVerdict.approved[0]!.symbol, 'SOLUSDT');
+  assert.equal(batchVerdict.approved[0]!.leverage, 10);
+  assert.equal(batchVerdict.rejected.length, 1);
+  assert.equal(batchVerdict.rejected[0]!.decision.symbol, 'BTCUSDT');
+
+  // 若可用余额连原仓位降杠杆追加保证金 $2.00 都不足（仅剩 $1.50），必须直接拒绝加仓
+  const starvedAdd = engine.review(
+    [addDecision({ symbol: 'SOLUSDT', positionSizeUsd: 20, stopLoss: 96.5, takeProfit: 120 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 1.5, marginUsed: 75, positionCount: 1 },
+      positions: new Map([['SOLUSDT', solPos]]),
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+    }),
+  );
+  assert.equal(starvedAdd.approved.length, 0);
+  assert.match(starvedAdd.rejected[0]!.reason, /补足原仓位追加保证金/);
+});
+
+test('★★★ P1 #7：稳健档 allowMajorAltHalving 对 [ALT, BTC] 与 [BTC, ALT] 顺序无关，且 BTC 被拒时不误减半 ALT', () => {
+  const consCfg = unboundedAiManagedConfig('conservative'); // risk=2% ($20), maxDir=5% ($50), allowMajorAltHalving=true
+  const snaps = new Map([
+    ['BTCUSDT', snapshot('BTCUSDT', 50_000)],
+    ['SOLUSDT', snapshot('SOLUSDT', 100)],
+  ]);
+  const radar = new Map([
+    ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+  ]);
+
+  const btcOpen = openDecision({
+    symbol: 'BTCUSDT',
+    action: 'open_long',
+    leverage: 10,
+    positionSizeUsd: 1000, // 2% SL → $20 risk
+    stopLoss: 49_000,
+    takeProfit: 54_000,
+  });
+  const solOpen = openDecision({
+    symbol: 'SOLUSDT',
+    action: 'open_long',
+    leverage: 5,
+    positionSizeUsd: 1000, // 2% SL → 期望被同向主流减半压至 $10 risk ($500)
+    stopLoss: 98,
+    takeProfit: 108,
+  });
+
+  const env = environment({
+    config: consCfg,
+    account: { equity: 1000, availableBalance: 900, marginUsed: 0, positionCount: 0 },
+    snapshots: snaps,
+    minNotionalOf: () => 5,
+    managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+  });
+
+  const altFirst = engine.review([solOpen, btcOpen], env);
+  const btcFirst = engine.review([btcOpen, solOpen], env);
+
+  assert.equal(altFirst.approved.length, 2, JSON.stringify(altFirst.rejected));
+  assert.equal(btcFirst.approved.length, 2, JSON.stringify(btcFirst.rejected));
+
+  const solAltFirst = altFirst.approved.find((d) => d.symbol === 'SOLUSDT')!;
+  const solBtcFirst = btcFirst.approved.find((d) => d.symbol === 'SOLUSDT')!;
+  assert.ok(Math.abs(solAltFirst.positionSizeUsd - 500) < 1, `[ALT, BTC] 时 SOL 必须被减半至 ~$500，实得 ${solAltFirst.positionSizeUsd}`);
+  assert.ok(Math.abs(solBtcFirst.positionSizeUsd - solAltFirst.positionSizeUsd) < 1e-6, '两种输入顺序对 SOL 批出名义必须一致');
+  assert.ok(solAltFirst.adjustments.some((a) => /同向山寨风险减半上限/.test(a)));
+
+  // 反面：当同批 BTC 因贴墙被拒时，SOL 不得被误减半，仍拿满 2% ($20 risk → $1000)
+  const blockedBtcEnv = environment({
+    config: consCfg,
+    account: { equity: 1000, availableBalance: 900, marginUsed: 0, positionCount: 0 },
+    snapshots: snaps,
+    minNotionalOf: () => 5,
+    managedGuard: {
+      radarBySymbol: new Map([
+        ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0, wallBlocked: true }],
+        ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+      ]),
+      strongThreshold: 75,
+    },
+  });
+  const onlySol = engine.review([solOpen, btcOpen], blockedBtcEnv);
+  assert.equal(onlySol.approved.length, 1);
+  assert.equal(onlySol.approved[0]!.symbol, 'SOLUSDT');
+  assert.ok(Math.abs(onlySol.approved[0]!.positionSizeUsd - 1000) < 1, '同批 BTC 被拒时 SOL 不得误减半');
 });
 
 

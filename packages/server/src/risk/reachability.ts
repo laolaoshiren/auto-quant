@@ -62,6 +62,12 @@ export interface ReachabilityInput {
   maxLeverage: { major: number; altcoin: number };
   /** 候选标的的交易所约束。 */
   symbols: readonly SymbolConstraint[];
+  /** 是否开启以自身保证金为上限（`riskControl.marginBasedLimit`）。开启时跳过 ratio 倍数上限并豁免人为 `minPositionSize`。 */
+  marginBasedLimit?: boolean;
+  /** 是否处于智能托管模式（`ai_managed` / `ai_team`）。开启且 `equity < 300` 时豁免人为 `minPositionSize`。 */
+  isManaged?: boolean;
+  /** 可选：当前可用余额（USDT）。`marginBasedLimit` 开启时约束 `availableBalance * leverageCap`；缺省回退 `equity`。 */
+  availableBalance?: number;
 }
 
 export interface SymbolVerdict {
@@ -92,17 +98,30 @@ export interface ReachabilityReport {
  * **保证金那一层最容易漏**（我自己漏过一次）：3x 杠杆下 27.33 USDT 的名义
  * 只要 9.11 USDT 保证金，而 `maxMarginUsage 50%` 只给 4.56 —— 真上限是 13.68。
  */
+function effectiveFloorFor(input: ReachabilityInput, c: SymbolConstraint): number {
+  const smallManagedAccount =
+    input.isManaged === true &&
+    Number.isFinite(input.equity) &&
+    input.equity > 0 &&
+    input.equity < 300;
+  const bypassArtificialMin = input.marginBasedLimit === true || smallManagedAccount;
+  return bypassArtificialMin ? c.minNotional : Math.max(input.minPositionSize, c.minNotional);
+}
+
 function limitsFor(input: ReachabilityInput, c: SymbolConstraint): { floor: number; ceiling: number; leverage: number } {
   const ratio = c.isMajor ? input.ratios.major : input.ratios.altcoin;
   const leverage = c.isMajor ? input.maxLeverage.major : input.maxLeverage.altcoin;
 
   const byRatio = input.equity * ratio;
-  const marginAvailable = input.equity * (input.maxMarginUsagePercent / 100);
+  const marginCap = input.equity * (input.maxMarginUsagePercent / 100);
+  const availCap =
+    input.availableBalance !== undefined ? Math.max(0, input.availableBalance) : input.equity;
+  const marginAvailable = Math.min(marginCap, availCap);
   const byMargin = marginAvailable * leverage;
 
   return {
-    floor: Math.max(input.minPositionSize, c.minNotional),
-    ceiling: Math.min(byRatio, byMargin),
+    floor: effectiveFloorFor(input, c),
+    ceiling: input.marginBasedLimit === true ? byMargin : Math.min(byRatio, byMargin),
     leverage,
   };
 }
@@ -123,9 +142,57 @@ function floorToStep(quantity: number, stepSize: number): number {
 }
 
 function judge(input: ReachabilityInput, c: SymbolConstraint): SymbolVerdict {
-  const { floor, ceiling, leverage } = limitsFor(input, c);
+  const ratio = c.isMajor ? input.ratios.major : input.ratios.altcoin;
+  const leverage = c.isMajor ? input.maxLeverage.major : input.maxLeverage.altcoin;
+  const smallManagedAccount =
+    input.isManaged === true &&
+    Number.isFinite(input.equity) &&
+    input.equity > 0 &&
+    input.equity < 300;
+  const bypassArtificialMin = input.marginBasedLimit === true || smallManagedAccount;
 
-  if (!(ceiling > 0)) {
+  if (
+    !Number.isFinite(input.equity) ||
+    input.equity <= 0 ||
+    !Number.isFinite(input.maxMarginUsagePercent) ||
+    input.maxMarginUsagePercent <= 0 ||
+    !Number.isFinite(leverage) ||
+    leverage <= 0 ||
+    (input.marginBasedLimit !== true && (!Number.isFinite(ratio) || ratio <= 0)) ||
+    (input.availableBalance !== undefined &&
+      (!Number.isFinite(input.availableBalance) || input.availableBalance < 0))
+  ) {
+    const eqText = Number.isFinite(input.equity) ? input.equity.toFixed(2) : String(input.equity);
+    return {
+      symbol: c.symbol,
+      tradable: false,
+      range: null,
+      reason: `${c.symbol}：账户权益或风控参数无效（权益 ${eqText} USDT）—— 无法开仓。`,
+    };
+  }
+
+  if (
+    !Number.isFinite(c.minNotional) ||
+    c.minNotional < 0 ||
+    (!bypassArtificialMin && (!Number.isFinite(input.minPositionSize) || input.minPositionSize < 0)) ||
+    !Number.isFinite(c.price) ||
+    c.price <= 0 ||
+    !Number.isFinite(c.stepSize) ||
+    c.stepSize <= 0
+  ) {
+    return {
+      symbol: c.symbol,
+      tradable: false,
+      range: null,
+      reason:
+        `${c.symbol}：标的约束或行情数据无效（价格 ${c.price}，步长 ${c.stepSize}，最小名义 ${c.minNotional}）` +
+        '—— 无法评估可达性。',
+    };
+  }
+
+  const { floor, ceiling } = limitsFor(input, c);
+
+  if (!Number.isFinite(ceiling) || !(ceiling > 0)) {
     return {
       symbol: c.symbol,
       tradable: false,
@@ -134,9 +201,9 @@ function judge(input: ReachabilityInput, c: SymbolConstraint): SymbolVerdict {
     };
   }
 
-  if (ceiling < floor) {
+  if (!Number.isFinite(floor) || ceiling < floor) {
     const binding =
-      c.minNotional > input.minPositionSize
+      bypassArtificialMin || c.minNotional > input.minPositionSize
         ? `交易所最小名义 ${c.minNotional} USDT`
         : `minPositionSize=${input.minPositionSize}`;
     return {
@@ -165,7 +232,12 @@ function judge(input: ReachabilityInput, c: SymbolConstraint): SymbolVerdict {
   const qtyAtFloor = floorToStep(stepsAtFloor * c.stepSize, c.stepSize);
   const effectiveFloor = qtyAtFloor * c.price;
 
-  if (qtyAtFloor <= 0 || effectiveFloor < c.minNotional) {
+  if (
+    !Number.isFinite(qtyAtFloor) ||
+    qtyAtFloor <= 0 ||
+    !Number.isFinite(effectiveFloor) ||
+    effectiveFloor < c.minNotional
+  ) {
     return {
       symbol: c.symbol,
       tradable: false,

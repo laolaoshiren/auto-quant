@@ -16,7 +16,10 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   beijingDayStartIso,
@@ -26,6 +29,10 @@ import {
   fmtBeijingTime,
   exchangeErrorCode,
   exchangeErrorLabel,
+  LOG_SCOPE_ICONS,
+  LOG_SCOPE_LABELS,
+  logScopeKind,
+  logScopeLabel,
   marginPercentToPricePercent,
   normalizeTraderMode,
 } from './domain.js';
@@ -108,6 +115,29 @@ test('错误码提取：带与不带 Binance 前缀都能取到', () => {
   assert.equal(exchangeErrorCode('Binance -4130: x'), '-4130');
   assert.equal(exchangeErrorCode('-4164: x'), '-4164');
   assert.equal(exchangeErrorCode('没有码'), null);
+});
+
+test('★★★ P0 #9：exchangeErrorCode 兼容 BinanceApiError 中文格式（全角冒号与括号错误码），修复 -4061 熔断识别', () => {
+  const hedgeMsg =
+    '账户的持仓模式与订单不匹配 —— 双向持仓模式下必须指定多头/空头方向，而本机器人按单向模式下单。请到交易所端把持仓模式改回「单向持仓」。（币安错误码 -4061，接口 /fapi/v1/order）';
+  assert.equal(exchangeErrorCode(hedgeMsg), '-4061');
+  assert.equal(
+    exchangeErrorCode(`open_long ETHUSDT 执行失败：${hedgeMsg}`),
+    '-4061',
+  );
+  assert.match(exchangeErrorLabel(hedgeMsg), /单向持仓.*（-4061）/);
+
+  const postOnlyCn = '币安错误 -5022：Post Only order will be rejected.（接口 /fapi/v1/order）';
+  assert.equal(exchangeErrorCode(postOnlyCn), '-5022');
+  assert.equal(exchangeErrorLabel(postOnlyCn), postOnlyCn);
+
+  const reduceOnlyCn = '币安错误 -2022：ReduceOnly Order is rejected.（接口 /fapi/v1/order）';
+  assert.equal(exchangeErrorCode(reduceOnlyCn), '-2022');
+
+  assert.equal(exchangeErrorCode('Binance API -4509: TIF GTE can only be used with open positions'), '-4509');
+  assert.equal(exchangeErrorCode('port 8080: 币安错误码 -4061'), '-4061');
+  assert.equal(exchangeErrorCode('价格 1000，数量 500'), null);
+  assert.equal(exchangeErrorCode('网络超时'), null);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -540,6 +570,23 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(defaultStrategyConfig().riskControl.marginBasedLimit, false);
   assert.equal(applyManagedRiskProfile(defaultStrategyConfig(), 'aggressive').riskControl.marginBasedLimit, true);
   assert.equal(applyManagedRiskProfile(defaultStrategyConfig(), 'conservative').riskControl.marginBasedLimit, false);
+
+  // P2 #6：稳健/平衡档即使历史落库异常包含 marginBasedLimit=true，经 clampAiManagedHardLimits 也必须钳回 false（对齐 patch.ts）
+  for (const prof of ['conservative', 'balanced'] as const) {
+    const dirty = StrategyConfigSchema.parse({
+      ...unboundedAiManagedConfig(prof),
+      managedRiskProfile: prof,
+      riskControl: {
+        ...unboundedAiManagedConfig(prof).riskControl,
+        marginBasedLimit: true,
+      },
+    });
+    assert.equal(
+      clampAiManagedHardLimits(dirty).riskControl.marginBasedLimit,
+      false,
+      `${prof} 档 marginBasedLimit=true 必须钳回 false`,
+    );
+  }
 });
 
 test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略参数、应用与历史配置推断正确', () => {
@@ -633,4 +680,47 @@ test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev 与未知
   assert.equal(normalizeTraderMode(null), 'strategy');
   assert.equal(normalizeTraderMode(undefined), 'strategy');
   assert.equal(normalizeTraderMode('unknown_future_mode'), 'strategy');
+});
+
+test('★★★ P2 #11：LOG_SCOPE_LABELS / LOG_SCOPE_ICONS / logScopeKind 覆盖全部服务端 createLogger scope', () => {
+  const here = fileURLToPath(new URL('.', import.meta.url));
+  const serverSrc = join(here, '..', '..', 'server', 'src');
+  assert.ok(existsSync(serverSrc), '应能定位 packages/server/src');
+
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      if (entry === 'node_modules' || entry === 'dist') continue;
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) walk(full);
+      else if (entry.endsWith('.ts') && !entry.endsWith('.test.ts')) files.push(full);
+    }
+  };
+  walk(serverSrc);
+
+  const scopes = new Set<string>();
+  for (const f of files) {
+    const text = readFileSync(f, 'utf8');
+    for (const m of text.matchAll(/createLogger\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      scopes.add(m[1]!);
+    }
+  }
+  assert.ok(scopes.size >= 20, `应扫出全部服务端 logger scope，实得 ${scopes.size}`);
+
+  for (const scope of scopes) {
+    assert.ok(
+      typeof LOG_SCOPE_LABELS[scope] === 'string' && LOG_SCOPE_LABELS[scope]!.length > 0,
+      `LOG_SCOPE_LABELS 缺少 '${scope}'`,
+    );
+    assert.notEqual(logScopeLabel(scope), scope, `logScopeLabel('${scope}') 不应退回原码`);
+    assert.ok(
+      typeof LOG_SCOPE_ICONS[scope] === 'string' && LOG_SCOPE_ICONS[scope]!.length > 0,
+      `LOG_SCOPE_ICONS 缺少 '${scope}'`,
+    );
+    assert.notEqual(logScopeKind(scope), 'other', `logScopeKind('${scope}') 不应退化为 'other'`);
+  }
+  assert.equal(logScopeKind('gate:broker'), 'exchange');
+  assert.equal(logScopeKind('routed-model'), 'ai');
+  assert.equal(logScopeKind('managed:cycle'), 'runtime');
+  assert.equal(logScopeKind('radar:pulse'), 'runtime');
 });

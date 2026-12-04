@@ -11,7 +11,9 @@ function escapeRegExp(raw: string): string {
 function parsePromptNumber(match: RegExpMatchArray | null): number | null | undefined {
   if (!match) return undefined;
   const token = match[1]!.replace(/,/g, '').trim();
-  if (token === '无' || token.toLowerCase() === 'none') return null;
+  if (token === '无' || token === '未设' || token === '未设置' || token.toLowerCase() === 'none') {
+    return null;
+  }
   const value = Number(token);
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
@@ -37,18 +39,18 @@ export function extractPromptPositionContext(
     // 只匹配包含持仓字段（均价/开仓价 或 SL=/TP=/止损）的持仓摘要行，跳过普通行情候选行
     const hasPosMarkers =
       /(?:均价|开仓价?|entry)\s*[=:]?\s*\d/i.test(line) ||
-      /(?:SL|止损)\s*[=:]\s*(?:\d|无|none)/i.test(line) ||
-      /(?:TP|止盈)\s*[=:]\s*(?:\d|无|none)/i.test(line);
+      /(?:SL|止损)\s*[=:]\s*(?:\d|无|未设|none)/i.test(line) ||
+      /(?:TP|止盈)\s*[=:]\s*(?:\d|无|未设|none)/i.test(line);
     if (!hasPosMarkers) continue;
 
     const entryPrice = parsePromptNumber(
       line.match(/(?:均价|开仓价?|entry)\s*[=:]?\s*\$?([\d,]+(?:\.\d+)?)/i),
     );
     const previousStopLoss = parsePromptNumber(
-      line.match(/(?:\bSL|止损)\s*[=:]\s*\$?([\d,]+(?:\.\d+)?|无|none)/i),
+      line.match(/(?:\bSL|止损)\s*[=:]\s*\$?([\d,]+(?:\.\d+)?|无|未设置?|none)/i),
     );
     const previousTakeProfit = parsePromptNumber(
-      line.match(/(?:\bTP|止盈)\s*[=:]\s*\$?([\d,]+(?:\.\d+)?|无|none)/i),
+      line.match(/(?:\bTP|止盈)\s*[=:]\s*\$?([\d,]+(?:\.\d+)?|无|未设置?|none)/i),
     );
 
     if (

@@ -954,17 +954,31 @@ export function orderPurposeLabel(purpose: string): string {
  */
 export const LOG_SCOPE_LABELS: Record<string, string> = {
   main: '主程序',
+  build: '构建信息',
   api: '接口服务',
   auth: '登录鉴权',
   db: '数据库',
   store: '数据仓库',
+  seed: '演示数据',
+  risk: '风控引擎',
   manager: '机器人管理',
   trader: '交易循环',
   'trader:agent': 'AI 智能体',
+  'trader:decision-tools': '决策工具',
+  'routed-model': '模型路由',
+  'agent-config': '智能体配置',
+  team: 'AI 团队',
   llm: '语言模型',
   'llm:discovery': '模型探测',
+  'llm:modelsdev': '模型价格库',
   balance: '余额',
+  market: '行情',
   'market:service': '行情服务',
+  'managed:cycle': '智能托管 · 周期',
+  'managed:anomaly': '智能托管 · 异动唤醒',
+  'radar:pulse': '雷达 · 市场脉搏',
+  'radar:derivativesFlow': '雷达 · 衍生品资金流',
+  binance: '币安',
   'binance:bootstrap': '币安 · 启动检查',
   'binance:account': '币安 · 账户',
   'binance:broker': '币安 · 下单',
@@ -972,6 +986,11 @@ export const LOG_SCOPE_LABELS: Record<string, string> = {
   'binance:rest': '币安 · 接口',
   'binance:ws': '币安 · 推送',
   'binance:userdata': '币安 · 用户数据流',
+  'binance:income': '币安 · 流水',
+  'gate:symbols': 'Gate · 合约信息',
+  'gate:rest': 'Gate · 接口',
+  'gate:market': 'Gate · 行情',
+  'gate:broker': 'Gate · 下单',
   'strategy:coins': '选币',
   'strategy:parser': '决策解析',
   'strategy:check': '策略体检',
@@ -1022,17 +1041,31 @@ export const LOG_LEVEL_ICONS: Record<string, string> = {
  */
 export const LOG_SCOPE_ICONS: Record<string, string> = {
   main: '🚀',
+  build: '🏗️',
   api: '🌐',
   auth: '🔑',
   db: '💾',
   store: '💾',
+  seed: '🌱',
+  risk: '🛡️',
   manager: '🤖',
   trader: '🔄',
   'trader:agent': '🧠',
+  'trader:decision-tools': '🛠️',
+  'routed-model': '🧠',
+  'agent-config': '⚙️',
+  team: '👥',
   llm: '🧠',
   'llm:discovery': '🔍',
+  'llm:modelsdev': '🔍',
   balance: '💰',
+  market: '📈',
   'market:service': '📈',
+  'managed:cycle': '🤖',
+  'managed:anomaly': '⚡',
+  'radar:pulse': '📡',
+  'radar:derivativesFlow': '🌊',
+  binance: '🔌',
   'binance:bootstrap': '🔌',
   'binance:account': '💰',
   'binance:broker': '📤',
@@ -1040,6 +1073,11 @@ export const LOG_SCOPE_ICONS: Record<string, string> = {
   'binance:rest': '📡',
   'binance:ws': '📡',
   'binance:userdata': '📥',
+  'binance:income': '💰',
+  'gate:symbols': '📋',
+  'gate:rest': '📡',
+  'gate:market': '📈',
+  'gate:broker': '📤',
   'strategy:coins': '🎯',
   'strategy:parser': '📋',
   'strategy:check': '🩺',
@@ -1060,7 +1098,14 @@ export type LogScopeKind = 'exchange' | 'ai' | 'data' | 'runtime' | 'other';
 
 export function logScopeKind(scope: string | null | undefined): LogScopeKind {
   if (!scope) return 'other';
-  if (scope.startsWith('binance:')) return 'exchange';
+  if (
+    scope === 'binance' ||
+    scope.startsWith('binance:') ||
+    scope === 'gate' ||
+    scope.startsWith('gate:')
+  ) {
+    return 'exchange';
+  }
   if (scope === 'llm' || scope.startsWith('llm:')) return 'ai';
   /*
    * ⚠️ **类别表要覆盖全部已知来源。**
@@ -1072,17 +1117,37 @@ export function logScopeKind(scope: string | null | undefined): LogScopeKind {
    *
    * 漏掉的不会报错，只会让配色退化成灰色 —— **一个静默失效的视觉设计**。
    */
-  if (scope === 'trader:agent' || scope.startsWith('strategy:')) return 'ai';
+  if (
+    scope === 'trader:agent' ||
+    scope === 'trader:decision-tools' ||
+    scope === 'routed-model' ||
+    scope === 'agent-config' ||
+    scope === 'team' ||
+    scope.startsWith('strategy:')
+  ) {
+    return 'ai';
+  }
   if (scope === 'db' || scope === 'store') return 'data';
-  if (scope === 'main' || scope === 'api' || scope === 'auth' || scope.startsWith('reset-')) {
+  if (
+    scope === 'main' ||
+    scope === 'build' ||
+    scope === 'api' ||
+    scope === 'auth' ||
+    scope === 'seed' ||
+    scope === 'risk' ||
+    scope.startsWith('reset-')
+  ) {
     return 'runtime';
   }
-  /* 交易循环、机器人管理、行情服务、模拟与测试 —— 都属"运行时"。 */
+  /* 交易循环、机器人管理、行情服务、智能托管、雷达、模拟与测试 —— 都属"运行时"。 */
   if (
     scope === 'trader' ||
     scope === 'manager' ||
     scope === 'balance' ||
+    scope === 'market' ||
     scope.startsWith('market:') ||
+    scope.startsWith('managed:') ||
+    scope.startsWith('radar:') ||
     scope === 'simulate' ||
     scope.startsWith('sim:') ||
     scope.endsWith(':check') ||
@@ -1313,10 +1378,19 @@ export const EXCHANGE_ERROR_LABELS: Record<string, string> = {
   '-4061': '账户的持仓模式与订单不匹配 —— 双向持仓模式下必须指定多头/空头方向，而本机器人按单向模式下单。请到交易所端把持仓模式改回「单向持仓」。',
 };
 
-/** 从交易所错误串里取出错误码。`Binance -4130: ...` → `-4130`。 */
+/**
+ * 从交易所错误串里取出错误码。
+ * 兼容英文冒号（`Binance -4130: ...` / `-4164: ...`）、全角冒号（`币安错误 -5022：...`）
+ * 及中文错误码描述（`（币安错误码 -4061，...）`）。
+ */
 export function exchangeErrorCode(raw: string): string | null {
-  const m = /(?:Binance\s+)?(-?\d{3,5})\s*:/.exec(raw);
-  return m ? (m[1] as string) : null;
+  const prefixed =
+    /(?:Binance(?:\s+(?:API|error))?\s+|币安错误(?:码)?\s*[:：]?\s*|错误码\s*[:：]?\s*)(-?\d{3,5})(?!\d)/i.exec(
+      raw,
+    );
+  if (prefixed) return prefixed[1] as string;
+  const colon = /(?:^|[^\d-])(-?\d{3,5})\s*[:：]/.exec(raw);
+  return colon ? (colon[1] as string) : null;
 }
 
 /**

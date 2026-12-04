@@ -502,6 +502,8 @@ export const CircuitBreakerConfigSchema = z.object({
    * 保留字段而不是删掉：删它会让所有已存在的策略读取失败（见 §5.4 那条
    * "每个新字段都必须有 `.default()`" 的反面）—— 一个字段消失比一个字段不生效
    * 更严重。要让它真的生效，需要在 `AutoTrader` 里加"安全模式下的探测节流"。
+   *
+   * @deprecated 当前未在运行时消费，保留 schema 字段以兼容既有策略 JSON。
    */
   safeModeProbeCycles: z.number().int().min(1).max(100).default(3),
   /**
@@ -857,7 +859,8 @@ export function managedProfileLimitsFor(profile?: ManagedRiskProfileId) {
  * - 物理安全上限（持仓数/杠杆/单币敞口/保证金占用/日亏与总回撤熔断/强制止损）严守档位底线；
  * - 对历史存量配置中停留在旧 schema 默认值 `riskPerTradePercent = 2`（以及旧 `trailingStopPercent = 2.5`）的
  *   `balanced` / `aggressive` 档机器人自动升级对齐到档位真实参数，避免重启后仍被 2% 锁死；
- * - 不再强制锁死 `marginBasedLimit: false`，允许按需透传。
+ * - 与 `patch.ts` 硬底线保持同一契约：仅 `aggressive` 档启用 `marginBasedLimit = true`，
+ *   `conservative` / `balanced` 等非激进档一律钳制为 `marginBasedLimit = false`（固定策略不经过本函数）。
  */
 export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig {
   const rc = config.riskControl;
@@ -891,8 +894,8 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       : rc.trailingStopPercent;
 
   // 进取档（aggressive）旧存量落库 `marginBasedLimit: false` 在重启加载时自动升级为 `true`（解锁小资金真实杠杆空间）；
-  // 稳健/平衡档与固定策略均保持原有值不受影响。
-  const alignedMarginBasedLimit = resolvedProfile === 'aggressive' ? true : rc.marginBasedLimit;
+  // 稳健/平衡档与 `patch.ts` 保持同一契约：禁止开启 `marginBasedLimit` 绕过单币名义倍数硬上限（固定策略不走本函数）。
+  const alignedMarginBasedLimit = resolvedProfile === 'aggressive';
 
   // 智能托管 2.0 常规周期为 15 分钟，历史 schema 默认 10 分钟再入场冷却形同虚设；
   // 存量停留在 10 分钟时自动对齐 4 切分 OOS 验证的 60 分钟基线（显式设 0 关闭者保持不变）。

@@ -18,13 +18,27 @@ test('extractPromptPositionContext parses managed 2.0 tactical position line', (
   });
 });
 
-test('extractPromptPositionContext parses explicit none/无 SL and TP values as null', () => {
+test('extractPromptPositionContext parses explicit none/无/未设 SL and TP values as null', () => {
   const prompt = '- **ETHUSDT 空 5x** | 开仓价: $3200.5 · 止损: 无 · 止盈: none';
   const ctx = extractPromptPositionContext(prompt, 'ETHUSDT');
   assert.deepEqual(ctx, {
     entryPrice: 3200.5,
     previousStopLoss: null,
     previousTakeProfit: null,
+  });
+
+  const managedUnset =
+    '- **SOLUSDT 多 10x** | 名义 $120.00 · 均价 148.50 → 现价 150.00 (+1.01%) · 浮盈 +1.20U (+10.1% ROE) · 持仓 1h · SL=未设 · TP=未设';
+  assert.deepEqual(extractPromptPositionContext(managedUnset, 'SOLUSDT'), {
+    entryPrice: 148.5,
+    previousStopLoss: null,
+    previousTakeProfit: null,
+  });
+
+  const onlyMarkersUnset = '- **DOGEUSDT 空 5x** | SL=未设 · TP=0.1850';
+  assert.deepEqual(extractPromptPositionContext(onlyMarkersUnset, 'DOGEUSDT'), {
+    previousStopLoss: null,
+    previousTakeProfit: 0.185,
   });
 });
 

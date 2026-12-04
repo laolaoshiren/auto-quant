@@ -257,3 +257,57 @@ test('评了但都不可达 —— 那种情况仍然要报（这一半不能被
   assert.equal(r.blocked.length, 1);
   assert.match(r.summary, /一个都开不出来/);
 });
+
+test('★★★ P1 #10：纳入 marginBasedLimit 与 <$300 托管小资金豁免，并全面拦截 NaN/Infinity 非法参数', () => {
+  // 1) marginBasedLimit=true 跳过 ratio 限制并豁免 minPositionSize（仅守交易所 minNotional）
+  const marginMode = checkConfigReachability({
+    equity: 20,
+    maxMarginUsagePercent: 85,
+    ratios: { major: 1, altcoin: 1 }, // 若按 ratio=1 则上限仅 $20，BTC(50) 和 minPositionSize=25 全死
+    minPositionSize: 25,
+    maxLeverage: { major: 10, altcoin: 5 }, // 20 * 0.85 * 10 = 170 >= 50
+    marginBasedLimit: true,
+    symbols: [sym('BTCUSDT'), sym('SOLUSDT')],
+  });
+  assert.equal(marginMode.ok, true);
+  assert.equal(verdict(marginMode, 'BTCUSDT').tradable, true);
+  assert.equal(verdict(marginMode, 'SOLUSDT').tradable, true);
+  assert.equal(verdict(marginMode, 'SOLUSDT').range?.min, 5);
+
+  // 2) 智能托管小资金（isManaged=true 且 equity < 300）：即使 marginBasedLimit=false，也豁免人为 minPositionSize
+  const smallManaged = checkConfigReachability({
+    equity: 100,
+    maxMarginUsagePercent: 80,
+    ratios: { major: 10, altcoin: 5 },
+    minPositionSize: 12,
+    maxLeverage: { major: 20, altcoin: 10 },
+    isManaged: true,
+    marginBasedLimit: false,
+    symbols: [sym('SOLUSDT')],
+  });
+  const smallSol = verdict(smallManaged, 'SOLUSDT');
+  assert.equal(smallSol.tradable, true);
+  assert.equal(smallSol.range?.min, 5, '智能托管 <$300 应豁免 $12 人为下限，按交易所 $5 判定');
+
+  // 3) 非法 NaN / Infinity / 非正价格或步长绝不能穿透返回 tradable: true
+  const badCases: ReachabilityInput[] = [
+    live({ equity: Number.NaN }),
+    live({ equity: Number.POSITIVE_INFINITY }),
+    live({ minPositionSize: Number.NaN }),
+    live({ maxMarginUsagePercent: Number.NaN }),
+    live({ symbols: [{ ...sym('SOLUSDT'), price: Number.NaN }] }),
+    live({ symbols: [{ ...sym('SOLUSDT'), stepSize: Number.NaN }] }),
+    live({ symbols: [{ ...sym('SOLUSDT'), minNotional: Number.NaN }] }),
+    live({ symbols: [{ ...sym('SOLUSDT'), price: 0 }] }),
+    live({ symbols: [{ ...sym('SOLUSDT'), stepSize: 0 }] }),
+  ];
+  for (const bad of badCases) {
+    const rep = checkConfigReachability(bad);
+    assert.equal(rep.ok, false, `非法输入不应放行：${JSON.stringify(bad)}`);
+    assert.equal(rep.tradable.length, 0);
+    for (const b of rep.blocked) {
+      assert.equal(b.range, null);
+      assert.ok(b.reason.length > 10);
+    }
+  }
+});

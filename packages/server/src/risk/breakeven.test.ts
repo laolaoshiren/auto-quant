@@ -708,3 +708,33 @@ test('★★★ P0-3：minBreakevenBreathingAtr(1.2×ATR15m) 阻止 Stage 1/1.5 
   assert.equal(allowedLock.move, true, '拉开 ≥ 1.2×ATR15m 呼吸空间后必须正常晋升 Stage 1.5 锁利');
   assert.ok(Math.abs(allowedLock.newStop! - 100.6) < 1e-6);
 });
+
+test('★★★ P2 #5：极端高波动 adaptiveTrail >= 50% 应封顶至 50%，绝不骤缩回 3.5%', () => {
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  // entry=100, initialSL=70 (1R=30), mark=220 (+4.0R > 2.5R), atr15mPct=22% → 2.5×22%=55% >= 50%
+  // 旧代码在 adaptiveTrail >= 50 时回落 baseTrail=3.5% → 220 * 0.965 = 212.3（极端窄追踪秒扫）
+  // 修复后应封顶到 50% → 220 * 0.5 = 110
+  const highVol = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 70,
+      currentStop: 100.12,
+      markPrice: 220,
+      unrealizedPnlPercent: 120,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 22,
+    }),
+  );
+  assert.equal(highVol.move, true);
+  assert.ok(
+    Math.abs(highVol.newStop! - 110) < 1e-6,
+    `极端高波动应按封顶 50% 追踪至 110（不得骤缩回 3.5% 的 212.3），实得 ${highVol.newStop}`,
+  );
+});

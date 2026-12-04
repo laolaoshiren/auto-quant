@@ -142,7 +142,7 @@ export interface RiskEnvironment {
    * 智能托管 2.0 策略风格护栏层（仅 `ai_managed` 传入；固定策略 `strategy` 不传，逐字节不受影响）：
    *   - 与「物理安全硬底线层」（杠杆/保证金/止损/交易所最小额/防重入/强平距 ≥ 2.5×SL）严格解耦；
    *   - 正常态与 CPPI 回撤期均强制对单笔初始止损风险执行硬封顶（`riskPerTradePercent × min(1, dynamicRiskScale)`）；
-   *   - 同方向相关性总初始止损风险上限按当前配置档位驱动（稳健 5% / 平衡 8% / 进取 9%），
+   *   - 同方向相关性总初始止损风险上限按当前配置档位驱动（稳健 5% / 平衡 5.5% / 进取 9%），
    *     同向主流关联山寨半风险仅在稳健档（`allowMajorAltHalving === true`）生效；
    *   - 观察/弱势档（`< strongThreshold`）默认开启硬护栏（`enforceWatchTierGuard = true`, `watchTierMode = 'block'`），
    *     精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 的近价 `LIMIT` 与市价入场。
@@ -485,8 +485,27 @@ export class RiskEngine {
 
     const snapshot = env.snapshots.get(decision.symbol);
     const price = snapshot?.price ?? position.markPrice;
-    if (!(price > 0)) {
+    if (!Number.isFinite(price) || !(price > 0)) {
       return { ok: false, reason: `${decision.symbol} 没有可用价格，无法计算加仓额度。` };
+    }
+    if (
+      !Number.isFinite(env.account.equity) ||
+      env.account.equity <= 0 ||
+      !Number.isFinite(env.account.marginUsed) ||
+      env.account.marginUsed < 0 ||
+      !Number.isFinite(env.account.availableBalance) ||
+      !Number.isFinite(env.account.positionCount) ||
+      env.account.positionCount < 0
+    ) {
+      return { ok: false, reason: '账户风控数据包含非有限值或非法负数，拒绝加仓。' };
+    }
+    if (
+      !Number.isFinite(position.notional) ||
+      position.notional < 0 ||
+      !Number.isFinite(position.quantity) ||
+      position.quantity <= 0
+    ) {
+      return { ok: false, reason: `${decision.symbol} 持仓规模数据无效，拒绝加仓。` };
     }
 
     /*
@@ -529,7 +548,14 @@ export class RiskEngine {
       room = cap - position.notional;
     }
 
-    if (!(room > 0)) {
+    if (
+      !Number.isFinite(risk.maxMarginUsage) ||
+      risk.maxMarginUsage < 0 ||
+      !Number.isFinite(maxRatio) ||
+      maxRatio < 0 ||
+      !Number.isFinite(room) ||
+      !(room > 0)
+    ) {
       return {
         ok: false,
         reason: useMarginLimit
@@ -638,7 +664,7 @@ export class RiskEngine {
       }
     }
 
-    const verdict = this.reviewOpen(
+    let verdict = this.reviewOpen(
       {
         ...decision,
         action: wantsLong ? 'open_long' : 'open_short',
@@ -665,6 +691,78 @@ export class RiskEngine {
     );
 
     if (!verdict.ok) return verdict;
+
+    /*
+     * 降杠杆时（Step 3/6c 压低了杠杆）原仓位在逐仓模式下也会按新杠杆重算所需保证金：
+     * 必须把原仓位补足差额 `repriceDelta` 从可用保证金/保证金上限中先行扣减后再复核加仓，
+     * 使风控批内扣减、加仓名义上限与执行层 `setLeverage` 保持严格一致。
+     */
+    const currentExistingLev = position.leverage > 0 ? position.leverage : effectiveLeverage;
+    if (
+      currentExistingLev > 0 &&
+      verdict.decision.leverage < currentExistingLev &&
+      position.notional > 0
+    ) {
+      const currentExistingMargin =
+        Number.isFinite(position.marginUsed) && position.marginUsed > 0
+          ? position.marginUsed
+          : position.notional / currentExistingLev;
+      const newExistingMargin = position.notional / Math.max(verdict.decision.leverage, 1);
+      const repriceDelta = Math.max(0, newExistingMargin - currentExistingMargin);
+      if (repriceDelta > 1e-9) {
+        const maxAllowedMargin = env.account.equity * (risk.maxMarginUsage / 100);
+        const adjustedMarginUsed = env.account.marginUsed + repriceDelta;
+        if (env.account.availableBalance + 1e-9 < repriceDelta) {
+          return {
+            ok: false,
+            reason:
+              `${decision.symbol} 需降杠杆至 ${verdict.decision.leverage}x（满足强平距约束），` +
+              `但可用余额 $${env.account.availableBalance.toFixed(2)} 不足以补足原仓位追加保证金 $${repriceDelta.toFixed(2)}。`,
+          };
+        }
+        if (adjustedMarginUsed > maxAllowedMargin + 1e-9) {
+          return {
+            ok: false,
+            reason:
+              `${decision.symbol} 需降杠杆至 ${verdict.decision.leverage}x（满足强平距约束），` +
+              `补足原仓位保证金后占用 $${adjustedMarginUsed.toFixed(2)} 将超过上限 $${maxAllowedMargin.toFixed(2)}（${risk.maxMarginUsage}%）。`,
+          };
+        }
+        const adjustedAvail = Math.max(0, env.account.availableBalance - repriceDelta);
+        let cappedAfterReprice = capped;
+        if (useMarginLimit) {
+          const marginHeadroomAfter = Math.max(0, maxAllowedMargin - adjustedMarginUsed);
+          const spendableAfter = Math.min(marginHeadroomAfter, adjustedAvail);
+          const roomAfter = spendableAfter * Math.max(verdict.decision.leverage, 1);
+          if (!(roomAfter > 0)) {
+            return {
+              ok: false,
+              reason: `${decision.symbol} 降杠杆补足原仓位保证金后可用保证金不足，没有加仓空间。`,
+            };
+          }
+          cappedAfterReprice = Math.min(capped, roomAfter);
+        }
+        verdict = this.reviewOpen(
+          {
+            ...decision,
+            action: wantsLong ? 'open_long' : 'open_short',
+            positionSizeUsd: cappedAfterReprice,
+            leverage: addLeverage,
+          },
+          {
+            ...env,
+            account: {
+              ...env.account,
+              positionCount: Math.max(0, env.account.positionCount - 1),
+              marginUsed: adjustedMarginUsed,
+              availableBalance: adjustedAvail,
+            },
+          },
+          { allowExistingPosition: true, isAdd: true, skipDirectionalRiskGuard: isZeroRiskAdd },
+        );
+        if (!verdict.ok) return verdict;
+      }
+    }
 
     /*
      * ⚠️ **加仓不能放松已有保护**（2026-11-10 修复）。
@@ -781,8 +879,11 @@ export class RiskEngine {
 
     const snapshot = env.snapshots.get(decision.symbol);
     const price = snapshot?.price ?? position.markPrice;
-    if (!(price > 0)) {
+    if (!Number.isFinite(price) || !(price > 0)) {
       return { ok: false, reason: `${decision.symbol} 没有可用价格，无法计算减仓数量。` };
+    }
+    if (!Number.isFinite(position.quantity) || !(position.quantity > 0)) {
+      return { ok: false, reason: `${decision.symbol} 持仓数量无效，无法计算减仓数量。` };
     }
 
     const reduceQty = num(decision.reduceQuantity, 0);
@@ -800,7 +901,7 @@ export class RiskEngine {
       };
     }
 
-    if (!(fraction > 0)) {
+    if (!Number.isFinite(fraction) || !(fraction > 0)) {
       return { ok: false, reason: '减仓比例必须大于 0。' };
     }
     if (fraction >= 1) {
@@ -817,7 +918,7 @@ export class RiskEngine {
      */
     const cutQty = position.quantity * fraction;
     const actualCutQty = env.quantityFor(decision.symbol, cutQty * price, price);
-    if (!(actualCutQty > 0)) {
+    if (!Number.isFinite(actualCutQty) || !(actualCutQty > 0)) {
       return {
         ok: false,
         reason:
@@ -978,7 +1079,7 @@ export class RiskEngine {
 
     const snapshot = env.snapshots.get(decision.symbol);
     const price = snapshot?.price ?? position.markPrice ?? position.entryPrice;
-    if (!(price > 0)) {
+    if (!Number.isFinite(price) || !(price > 0)) {
       return { ok: false, reason: `${decision.symbol} 拿不到现价，无法判断保护位是否有效。` };
     }
 
@@ -997,8 +1098,8 @@ export class RiskEngine {
      * 空头止损 ≤ 现价同理。
      */
     if (stop !== null) {
-      /* 先校验 > 0，防止 0 或负数绕过多头 `stop < price` 检查。 */
-      if (!(stop > 0)) {
+      /* 先校验有限且 > 0，防止 0/负数/NaN/Infinity 绕过检查。 */
+      if (!Number.isFinite(stop) || !(stop > 0)) {
         return { ok: false, reason: `止损价 ${stop} 必须大于 0。` };
       }
       if (isLong && !(stop < price)) {
@@ -1034,7 +1135,7 @@ export class RiskEngine {
 
     /* 止盈同样必须在目标一侧，否则它一挂上就成交；先校验 > 0 防空头 0/负数穿透 `< price`。 */
     if (target !== null) {
-      if (!(target > 0)) {
+      if (!Number.isFinite(target) || !(target > 0)) {
         return { ok: false, reason: `止盈价 ${target} 必须大于 0。` };
       }
       if (isLong && !(target > price)) {
@@ -1229,6 +1330,22 @@ export class RiskEngine {
     );
     const batchOpenedExposures: DirectionalExposureItem[] = [];
 
+    const styleSpecForOrder = env.managedGuard
+      ? resolveManagedStyleGuardSpec(env.config, env.managedGuard)
+      : null;
+    const openDecisions = decisions.filter((d) => isOpenAction(d.action));
+    /*
+     * 稳健档 `allowMajorAltHalving` 启用时，同批可能出现 `[ALT, BTC]` 顺序提交：
+     * 先审主流币（BTC/ETH）再审山寨币，使 `batchOpenedExposures` 对同向主流敞口的感知与数组输入顺序无关，
+     * 彻底堵住 `[ALT, BTC]` 绕过同向山寨半风险护栏；若主流币本身被拒，山寨币也不会被误减半。
+     */
+    const orderedOpens = styleSpecForOrder?.allowMajorAltHalving
+      ? [
+          ...openDecisions.filter((d) => isMajorSymbol(d.symbol)),
+          ...openDecisions.filter((d) => !isMajorSymbol(d.symbol)),
+        ]
+      : openDecisions;
+
     const ordered = [
       ...decisions.filter((d) => isCancelPendingAction(d.action)),
       ...decisions.filter((d) => isCloseAction(d.action)),
@@ -1245,7 +1362,7 @@ export class RiskEngine {
       ...decisions.filter((d) => isAdjustAction(d.action)),
       ...decisions.filter((d) => d.action === 'reduce_position'),
       ...decisions.filter((d) => d.action === 'add_to_position'),
-      ...decisions.filter((d) => isOpenAction(d.action)),
+      ...orderedOpens,
       ...decisions.filter(
         (d) =>
           !isCancelPendingAction(d.action) &&
@@ -1358,13 +1475,28 @@ export class RiskEngine {
             verdict.decision.entryType === 'limit' && (verdict.decision.limitPrice ?? 0) > 0
               ? (verdict.decision.limitPrice as number)
               : price;
+          const effectiveLev = Math.max(verdict.decision.leverage, 1);
           const addedMargin =
             addFillPrice > 0
-              ? verdict.decision.positionSizeUsd / Math.max(verdict.decision.leverage, 1)
+              ? verdict.decision.positionSizeUsd / effectiveLev
               : 0;
-          if (addedMargin > 0) {
-            marginUsed += addedMargin;
-            availableBalance = Math.max(0, availableBalance - addedMargin);
+          const oldExistingMargin =
+            existing && Number.isFinite(existing.marginUsed) && existing.marginUsed > 0
+              ? existing.marginUsed
+              : existing && existing.leverage > 0
+                ? existing.notional / existing.leverage
+                : 0;
+          const repriceDelta =
+            existing &&
+            existing.leverage > 0 &&
+            verdict.decision.leverage < existing.leverage &&
+            existing.notional > 0
+              ? Math.max(0, existing.notional / effectiveLev - oldExistingMargin)
+              : 0;
+          const totalChargedMargin = addedMargin + repriceDelta;
+          if (totalChargedMargin > 0) {
+            marginUsed += totalChargedMargin;
+            availableBalance = Math.max(0, availableBalance - totalChargedMargin);
           }
           if (existing) {
             const addedQty =
@@ -1380,10 +1512,14 @@ export class RiskEngine {
                 : existing.entryPrice;
             rollingPositions.set(decision.symbol, {
               ...existing,
+              leverage: verdict.decision.leverage,
               entryPrice: mergedEntryPrice,
               quantity: totalQty,
               notional: existing.notional + verdict.decision.positionSizeUsd,
-              marginUsed: existing.marginUsed + addedMargin,
+              marginUsed:
+                repriceDelta > 0
+                  ? oldExistingMargin + repriceDelta + addedMargin
+                  : existing.marginUsed + addedMargin,
               stopLoss: verdict.decision.stopLoss,
               takeProfit: verdict.decision.takeProfit,
             });
@@ -1516,9 +1652,9 @@ export class RiskEngine {
     }
 
     const { minHoldMinutes } = env.config.throttle;
-    if (minHoldMinutes > 0) {
+    if (Number.isFinite(minHoldMinutes) && minHoldMinutes > 0) {
       const heldMinutes = (Date.now() - new Date(position.openedAt).getTime()) / 60_000;
-      if (heldMinutes < minHoldMinutes) {
+      if (Number.isFinite(heldMinutes) && heldMinutes < minHoldMinutes) {
         return {
           ok: false,
           reason: `未满足最小持仓时间：已持仓 ${heldMinutes.toFixed(1)} 分钟，要求 ${minHoldMinutes} 分钟。`,
@@ -1571,8 +1707,20 @@ export class RiskEngine {
     const adjustments: string[] = [];
 
     /* --- 0. Preconditions ------------------------------------------------ */
-    if (account.equity <= 0) {
-      return { ok: false, reason: '账户权益为 0，无法计算仓位大小。' };
+    if (!Number.isFinite(account.equity) || account.equity <= 0) {
+      return { ok: false, reason: '账户权益无效或为 0，无法计算仓位大小。' };
+    }
+    if (
+      !Number.isFinite(account.marginUsed) ||
+      account.marginUsed < 0 ||
+      !Number.isFinite(account.availableBalance) ||
+      !Number.isFinite(account.positionCount) ||
+      account.positionCount < 0
+    ) {
+      return {
+        ok: false,
+        reason: '账户保证金、可用余额或持仓数包含非有限值或非法负数，拒绝开仓。',
+      };
     }
 
     /*
@@ -1639,7 +1787,7 @@ export class RiskEngine {
     }
 
     const snapshot = env.snapshots.get(symbol);
-    if (!snapshot || !(snapshot.price > 0)) {
+    if (!snapshot || !Number.isFinite(snapshot.price) || !(snapshot.price > 0)) {
       return { ok: false, reason: `${symbol} 没有可用价格，拒绝在无价格依据的情况下盲目下单。` };
     }
     const price = snapshot.price;
@@ -1676,9 +1824,23 @@ export class RiskEngine {
      * 限价单的意义正是"等一个更好的价位"：那个更好的价位**会改善**盈亏比
      * （止损距离变近、或止盈距离变远）。用市价算就把这个改善抹掉了。
      */
+    if (
+      decision.entryType === 'limit' &&
+      decision.limitPrice !== undefined &&
+      decision.limitPrice !== null &&
+      (!Number.isFinite(decision.limitPrice) || decision.limitPrice <= 0)
+    ) {
+      return {
+        ok: false,
+        reason: `${symbol} 限价单挂单价无效（${String(decision.limitPrice)}），拒绝开仓。`,
+      };
+    }
     const entryPrice =
-      decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0
-        ? (decision.limitPrice as number)
+      decision.entryType === 'limit' &&
+      typeof decision.limitPrice === 'number' &&
+      Number.isFinite(decision.limitPrice) &&
+      decision.limitPrice > 0
+        ? decision.limitPrice
         : price;
 
     /* --- 0c. 智能托管策略风格层：Switch D 宏观逆势拦截 + Switch B 观察/弱势档(<75)护栏 --- */
@@ -1895,7 +2057,7 @@ export class RiskEngine {
     }
 
     /* --- 1. Position slots ----------------------------------------------- */
-    if (account.positionCount >= risk.maxPositions) {
+    if (!Number.isFinite(risk.maxPositions) || account.positionCount >= risk.maxPositions) {
       return {
         ok: false,
         reason: `已达最大同时持仓数（${account.positionCount}/${risk.maxPositions}）。`,
@@ -1925,10 +2087,16 @@ export class RiskEngine {
           `请在每个决策里都带上 0-100 的整数置信度；漏填不会被当作"很有把握"。`,
       };
     }
-    if (decision.confidence < risk.minConfidence) {
+    if (
+      !Number.isFinite(decision.confidence) ||
+      !Number.isFinite(risk.minConfidence) ||
+      decision.confidence < risk.minConfidence
+    ) {
       return {
         ok: false,
-        reason: `置信度 ${decision.confidence} 低于要求的最低值 ${risk.minConfidence}。`,
+        reason: Number.isFinite(decision.confidence)
+          ? `置信度 ${decision.confidence} 低于要求的最低值 ${risk.minConfidence}。`
+          : `置信度无效（${String(decision.confidence)}），无法判断把握 —— 因此不予开仓。`,
       };
     }
 
@@ -1955,9 +2123,20 @@ export class RiskEngine {
     if (watchLevCap !== null && watchLevCap > 0) {
       maxLeverage = Math.min(maxLeverage, watchLevCap);
     }
+    if (
+      !Number.isFinite(configuredMax) ||
+      configuredMax <= 0 ||
+      !Number.isFinite(maxLeverage) ||
+      maxLeverage <= 0
+    ) {
+      return { ok: false, reason: `${symbol} 杠杆上限配置无效，拒绝开仓。` };
+    }
     let leverage = Math.round(num(decision.leverage, 0));
     if (leverage <= 0) {
       leverage = Math.min(risk.defaultLeverage, maxLeverage);
+      if (!Number.isFinite(leverage) || leverage <= 0) {
+        return { ok: false, reason: `${symbol} 默认杠杆配置无效，拒绝开仓。` };
+      }
       adjustments.push(`模型未给出杠杆，已使用默认值 ${leverage}x。`);
     }
     if (leverage > maxLeverage) {
@@ -1972,6 +2151,9 @@ export class RiskEngine {
     }
 
     /* --- 4. Stop loss ---------------------------------------------------- */
+    if (decision.stopLoss !== null && !Number.isFinite(decision.stopLoss)) {
+      return { ok: false, reason: `${symbol} 止损价无效（${String(decision.stopLoss)}），拒绝开仓。` };
+    }
     let stopLoss = decision.stopLoss;
     if (stopLoss === null || !(stopLoss > 0)) {
       if (risk.requireStopLoss && risk.fallbackStopLossPercent <= 0) {
@@ -1989,6 +2171,9 @@ export class RiskEngine {
     }
 
     /* --- 5. Take profit -------------------------------------------------- */
+    if (decision.takeProfit !== null && !Number.isFinite(decision.takeProfit)) {
+      return { ok: false, reason: `${symbol} 止盈价无效（${String(decision.takeProfit)}），拒绝开仓。` };
+    }
     let takeProfit: number | null = decision.takeProfit;
     if (takeProfit === null || !(takeProfit > 0)) {
       if (risk.requireTakeProfit) {
@@ -2203,7 +2388,11 @@ export class RiskEngine {
     if (takeProfit !== null) {
       const rewardDistance = Math.abs(takeProfit - entryPrice);
       const rewardRisk = riskDistance > 0 ? rewardDistance / riskDistance : 0;
-      if (rewardRisk + 1e-9 < risk.minRiskRewardRatio) {
+      if (
+        !Number.isFinite(risk.minRiskRewardRatio) ||
+        !Number.isFinite(rewardRisk) ||
+        rewardRisk + 1e-9 < risk.minRiskRewardRatio
+      ) {
         return {
           ok: false,
           reason: `盈亏比 1:${rewardRisk.toFixed(2)} 低于要求的 1:${risk.minRiskRewardRatio}。`,
@@ -2254,8 +2443,12 @@ export class RiskEngine {
      * ⚠️ 必须在 `maxNotionalByRatio` **之前**取到 —— 否则新口径用不了它。
      */
     const leverageCap = isMajorSymbol(symbol) ? risk.btcEthMaxLeverage : risk.altcoinMaxLeverage;
-    const maxNotionalByMargin = Math.max(0, account.availableBalance || account.equity) * leverageCap;
+    const safeAvailableBalance = Number.isFinite(account.availableBalance) ? account.availableBalance : 0;
+    const maxNotionalByMargin = Math.max(0, safeAvailableBalance) * leverageCap;
     const maxNotionalByRatio = useMarginLimit ? maxNotionalByMargin : account.equity * maxRatio;
+    if (!Number.isFinite(maxNotionalByRatio) || maxNotionalByRatio < 0) {
+      return { ok: false, reason: `${symbol} 名义价值上限计算无效，拒绝开仓。` };
+    }
 
     let notional = num(decision.positionSizeUsd, 0);
 
@@ -2293,19 +2486,25 @@ export class RiskEngine {
     const spendable = Math.min(marginHeadroom, Math.max(0, account.availableBalance));
 
     /*
-     * 可用保证金或余额已经见底时，必须在此直接拒绝，绝不可静默把 notional 归零后
+     * 可用保证金或余额已经见底（或为非有限值）时，必须在此直接拒绝，绝不可静默把 notional 归零后
      * 落入 §9b 报出误导性的「单笔风险 $0.00 —— 仓位太小」。
      */
-    if (spendable <= 0) {
+    if (
+      !Number.isFinite(risk.maxMarginUsage) ||
+      !Number.isFinite(maxAllowedMargin) ||
+      !Number.isFinite(marginHeadroom) ||
+      !Number.isFinite(spendable) ||
+      spendable <= 0
+    ) {
       const reason =
-        marginHeadroom <= 0
+        !Number.isFinite(marginHeadroom) || marginHeadroom <= 0
           ? `保证金占用已达上限（已用 $${account.marginUsed.toFixed(2)} / 上限 $${maxAllowedMargin.toFixed(2)}，${risk.maxMarginUsage}%），无法再开新仓。`
           : `可用余额不足（$${Math.max(0, account.availableBalance).toFixed(2)}），无法再开新仓。`;
       return { ok: false, reason };
     }
 
     let marginClamped = false;
-    if (requiredMargin > spendable) {
+    if (!Number.isFinite(requiredMargin) || requiredMargin > spendable) {
       const reducedNotional = spendable * leverage;
       adjustments.push(
         `名义价值已从 $${notional.toFixed(2)} 降至 $${reducedNotional.toFixed(2)}，以适配可用保证金（$${spendable.toFixed(2)}）。`,
@@ -2314,7 +2513,7 @@ export class RiskEngine {
       marginClamped = true;
     }
 
-    /* --- 9a. 智能托管策略风格层：正常态/CPPI 单笔风险硬封顶 + Switch D 宏观缩放 + 同向相关性上限（稳健 5%/平衡 8%/进取 9%） --- */
+    /* --- 9a. 智能托管策略风格层：正常态/CPPI 单笔风险硬封顶 + Switch D 宏观缩放 + 同向相关性上限（稳健 5%/平衡 5.5%/进取 9%） --- */
     let activeRiskCapUsd: number | null = null;
     const riskCapLabels: string[] = [];
     if (managedGuard && managedStyleSpec && stopDistancePercent > 0) {
@@ -2372,7 +2571,7 @@ export class RiskEngine {
         }
       }
 
-      // 同方向所有持仓+挂单合计初始止损风险上限（按档位：稳健 5% / 平衡 8% / 进取 9%）；
+      // 同方向所有持仓+挂单合计初始止损风险上限（按档位：稳健 5% / 平衡 5.5% / 进取 9%）；
       // 零风险加仓（原仓位或合并止损已到保本/盈利侧）不占用新增同向风险额度。
       if (!options.skipDirectionalRiskGuard) {
         const dirSummary = computeDirectionalRiskSummary(
@@ -2494,6 +2693,17 @@ export class RiskEngine {
     const smallManagedAccount = env.managedGuard !== undefined && account.equity < 300;
     const bypassArtificialMin = useMarginLimit || options.isAdd === true || smallManagedAccount;
     const effectiveMin = useMarginLimit ? exchangeMin : bypassArtificialMin ? exchangeMin : Math.max(risk.minPositionSize, exchangeMin);
+    if (
+      !Number.isFinite(exchangeMin) ||
+      exchangeMin < 0 ||
+      !Number.isFinite(effectiveMin) ||
+      !Number.isFinite(notional)
+    ) {
+      return {
+        ok: false,
+        reason: `${symbol} 最小名义门槛或仓位名义价值无效（非有限值），拒绝开仓。`,
+      };
+    }
     if (notional < effectiveMin) {
       if (riskGuardClamped && riskCapLabels.length > 0) {
         return {
@@ -2512,7 +2722,7 @@ export class RiskEngine {
             : `仓位名义价值 $${notional.toFixed(2)} 低于最低要求 $${effectiveMin.toFixed(2)}。`,
       };
     }
-    if (marginHeadroom <= 0) {
+    if (!Number.isFinite(marginHeadroom) || marginHeadroom <= 0) {
       return {
         ok: false,
         reason: `保证金占用已达 ${risk.maxMarginUsage}% 上限，没有空间开新仓。`,
@@ -2520,13 +2730,21 @@ export class RiskEngine {
     }
 
     /* --- 11. Enforce entry throttling ------------------------------------ */
-    if (env.entriesThisCycle >= config.throttle.maxEntriesPerCycle) {
+    if (
+      !Number.isFinite(env.entriesThisCycle) ||
+      !Number.isFinite(config.throttle.maxEntriesPerCycle) ||
+      env.entriesThisCycle >= config.throttle.maxEntriesPerCycle
+    ) {
       return {
         ok: false,
         reason: `开仓节流：本周期已开 ${env.entriesThisCycle} 仓（上限 ${config.throttle.maxEntriesPerCycle}）。`,
       };
     }
-    if (env.entriesLastHour >= config.throttle.maxEntriesPerHour) {
+    if (
+      !Number.isFinite(env.entriesLastHour) ||
+      !Number.isFinite(config.throttle.maxEntriesPerHour) ||
+      env.entriesLastHour >= config.throttle.maxEntriesPerHour
+    ) {
       return {
         ok: false,
         reason: `开仓节流：最近一小时内已开 ${env.entriesLastHour} 仓（上限 ${config.throttle.maxEntriesPerHour}）。`,
@@ -2550,7 +2768,7 @@ export class RiskEngine {
      * `entryPrice` 了（见上面的长注释），第 12 步漏了。
      */
     let quantity = env.quantityFor(symbol, notional, entryPrice);
-    if (quantity <= 0) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       return {
         ok: false,
         reason: `${symbol} 按交易所最小变动单位取整后为 0 张，请调大 position_size_usd。`,
@@ -2615,7 +2833,7 @@ export class RiskEngine {
       }
     }
 
-    if (finalNotional < effectiveMin) {
+    if (!Number.isFinite(finalNotional) || finalNotional < effectiveMin) {
       return {
         ok: false,
         reason: `取整后的数量（${quantity}）价值 $${finalNotional.toFixed(2)}，低于最低要求 $${effectiveMin.toFixed(2)}。`,
@@ -2734,21 +2952,30 @@ export function shouldCloseForDrawdown(
    * 所以在运行时把它当"关闭"处理（而不是去收紧 schema —— 那会让已有配置
    * 在升级时校验失败，而它们本来是有意义的）。
    */
-  if (!(guard.activationPercent > 0)) return { close: false, reason: '' };
+  if (!Number.isFinite(guard.activationPercent) || !(guard.activationPercent > 0)) {
+    return { close: false, reason: '' };
+  }
+  if (!Number.isFinite(guard.givebackRatio) || !(guard.givebackRatio > 0)) {
+    return { close: false, reason: '' };
+  }
+  if (!Number.isFinite(position.peakPnlPercent) || !Number.isFinite(position.unrealizedPnlPercent)) {
+    return { close: false, reason: '' };
+  }
 
   /*
-   * 成本感知 + 杠杆解耦（2026-11-24 线上实测修复）：
+   * 成本感知 + 杠杆解耦（2026-11-24 线上实测修复 + 单调性修复）：
    *   高杠杆下（如 10x–18x），单纯按保证金 ROE%（如 1.5%–3%）触发意味着价格仅抖动
    *   0.15%–0.17% 就激活回撤守卫，回吐一半时毛利还不够付双边 taker 手续费（0.10%），
    *   把大量小盈利单强平在净亏损线上，同时把盈亏比系统性砍坏。
    *
    *   现在把双边手续费折算到保证金 ROE 口径：
-   *     feeRoePercent      = roundTripFeeRate × leverage × 100
+   *     feeRoePercent       = roundTripFeeRate × leverage × 100
    *     effectiveActivation = max(guard.activationPercent, feeRoePercent × 4)
    *       → 至少走出 4 倍双边手续费的真实价差盈利（约 0.40%）才启动回撤守卫；
-   *     costBreakevenRoe   = feeRoePercent × 1.2
-   *       → 当前浮盈若已回落到手续费保本线及以下，小浮盈（< 2×有效激活线）交回止损/保本，
-   *         绝不在"扣费必亏"的位置把小赢家提前砍死；仅大浮盈回吐才触发强平保护。
+   *     costBreakevenRoe    = feeRoePercent × 1.2
+   *       → 一旦峰值已达到 `effectiveActivation` 激活线，守卫就已武装：
+   *         若当前浮盈急跌至 `costBreakevenRoe` 以下（乃至转负），必须严格保持单调触发平仓，
+   *         消除 `[effectiveActivation, 2 × effectiveActivation)` 区间“高处平仓、急跌转亏反而逃逸”的断点。
    */
   const leverage =
     Number.isFinite(position.leverage) && position.leverage > 0 ? position.leverage : 1;
@@ -2766,8 +2993,6 @@ export function shouldCloseForDrawdown(
 
   const current = position.unrealizedPnlPercent;
   if (current <= costBreakevenRoe) {
-    const protectProfit = peak >= effectiveActivation * 2;
-    const shouldClose = protectProfit;
     const stateDesc =
       current < 0
         ? `当前已转为亏损（${current.toFixed(2)}%）`
@@ -2775,10 +3000,8 @@ export function shouldCloseForDrawdown(
           ? `当前已回吐全部浮盈（${current.toFixed(2)}%）`
           : `当前仅剩 +${current.toFixed(2)}%（已跌破手续费保本线 ~${costBreakevenRoe.toFixed(2)}%）`;
     return {
-      close: shouldClose,
-      reason: shouldClose
-        ? `回撤守卫：最高浮盈 +${peak.toFixed(2)}%，${stateDesc}，落袋保护利润。`
-        : '',
+      close: true,
+      reason: `回撤守卫：最高浮盈 +${peak.toFixed(2)}%，${stateDesc}，落袋保护利润。`,
     };
   }
 
@@ -2840,9 +3063,31 @@ export function checkCircuitBreakers(
 ): CircuitBreakerVerdict {
   const { maxDailyLossPercent, maxTotalDrawdownPercent } = config.circuitBreaker;
 
+  if (!Number.isFinite(equity) || equity < 0) {
+    return {
+      blocked: true,
+      kind: 'total_drawdown',
+      reason: `总回撤熔断（数据异常保护）：当前权益无效（${String(equity)}），禁止新开仓。`,
+    };
+  }
+  if (!Number.isFinite(maxTotalDrawdownPercent) || !Number.isFinite(state.highWaterEquity)) {
+    return {
+      blocked: true,
+      kind: 'total_drawdown',
+      reason: '总回撤熔断（数据异常保护）：回撤阈值或高水位非有限值，禁止新开仓。',
+    };
+  }
+  if (!Number.isFinite(maxDailyLossPercent) || !Number.isFinite(state.dailyRealizedPnl)) {
+    return {
+      blocked: true,
+      kind: 'daily_loss',
+      reason: '单日亏损熔断（数据异常保护）：日亏阈值或当日已实现盈亏非有限值，禁止新开仓。',
+    };
+  }
+
   if (maxTotalDrawdownPercent > 0 && state.highWaterEquity > 0) {
     const drawdown = ((state.highWaterEquity - equity) / state.highWaterEquity) * 100;
-    if (drawdown >= maxTotalDrawdownPercent) {
+    if (!Number.isFinite(drawdown) || drawdown >= maxTotalDrawdownPercent) {
       return {
         blocked: true,
         kind: 'total_drawdown',
@@ -2851,9 +3096,16 @@ export function checkCircuitBreakers(
     }
   }
 
-  if (maxDailyLossPercent > 0 && equity > 0 && state.dailyRealizedPnl < 0) {
+  if (maxDailyLossPercent > 0 && state.dailyRealizedPnl < 0) {
+    if (equity <= 0) {
+      return {
+        blocked: true,
+        kind: 'daily_loss',
+        reason: `单日亏损熔断：今日已实现亏损 $${Math.abs(state.dailyRealizedPnl).toFixed(2)}，且当前权益 $${equity.toFixed(2)} 已归零（上限 ${maxDailyLossPercent}%）。`,
+      };
+    }
     const dailyLossPercent = (Math.abs(state.dailyRealizedPnl) / equity) * 100;
-    if (dailyLossPercent >= maxDailyLossPercent) {
+    if (!Number.isFinite(dailyLossPercent) || dailyLossPercent >= maxDailyLossPercent) {
       return {
         blocked: true,
         kind: 'daily_loss',
