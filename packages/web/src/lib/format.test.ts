@@ -26,6 +26,7 @@ import test from 'node:test';
 import {
   clamp,
   elapsedMinutesSince,
+  fmtDateTime,
   fmtDeltaUsd,
   fmtDrawdownPercent,
   fmtDuration,
@@ -34,6 +35,7 @@ import {
   fmtPercent,
   fmtProfitFactor,
   fmtSigned,
+  fmtTime,
   fmtUsdSigned,
   formatCandlePrice,
   isNum,
@@ -563,4 +565,14 @@ test('★★★ formatCandlePrice：极低价币（< 0.001）动态给足小数�
   assert.equal(formatCandlePrice(0), '0.00');
   assert.equal(formatCandlePrice(-95_000.5), '-95,000.50', '负区按绝对值选档位');
   assert.equal(formatCandlePrice(Number.NaN), '—');
+});
+
+test('★★★ P2 时区统一：fmtTime / fmtDateTime 始终按北京时间（UTC+8）格式化，不随宿主时区漂移', () => {
+  // 2026-12-01T16:30:05.000Z 对应北京时间 2026-12-02 00:30:05
+  const utcIso = '2026-12-01T16:30:05.000Z';
+  assert.equal(fmtTime(utcIso), '00:30:05');
+  assert.equal(fmtDateTime(utcIso), '2026-12-02 00:30:05');
+  assert.equal(fmtTime('not-a-date'), '—');
+  assert.equal(fmtDateTime('not-a-date'), '—');
+  assert.equal(fmtTime(null), '—');
 });

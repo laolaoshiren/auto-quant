@@ -1,4 +1,7 @@
 import { useEffect, useLayoutEffect, useState, type RefObject } from 'react';
+import { beijingDayStartMs, type EquitySnapshot, type PositionView } from '@aq/shared';
+import type { TraderRow } from '../../lib/api';
+import { committedCapitalOf, isFleetLiveTrader } from '../../lib/fleetTotals';
 import type { TraderAccountState } from '../../components/BalanceCells';
 
 export type ChartTab = 'equity' | 'candles';
@@ -177,5 +180,68 @@ export function dismissError(message: string): void {
   } catch {
     /* 存不了就让它在这次渲染里消失也行 —— 不值得为它报错。 */
   }
+}
+
+/** 共享账户 livePositions 中 id===0 为他机或手动仓位，单机器人汇总与一键平仓只认自有持仓。 */
+export function ownPositionsOf(positions: readonly PositionView[]): PositionView[] {
+  return positions.filter((p) => p.id !== 0);
+}
+
+/** 实盘与模拟盘统一用已校准的归属权益 calibratedEquity 作有效杠杆分母。 */
+export function computeEffectiveLeverage(notional: number, calibratedEquity: number): number {
+  return calibratedEquity > 0 ? notional / calibratedEquity : 0;
+}
+
+/**
+ * 计算今日盈亏基线：统一取本机器人归属权益 `s.equity`（排除共享钱包 `accountEquity` 的他机盈亏与出入金干扰）。
+ *
+ * `dayStartMs` 由调用方按北京时间日界传入，跨零点后随着日键刷新重算。
+ */
+export function computeTodayBaseline(
+  snapshots: readonly EquitySnapshot[],
+  dayStartMs: number = beijingDayStartMs(),
+): { equity: number; full: boolean } | undefined {
+  if (snapshots.length === 0) return undefined;
+  let before: EquitySnapshot | undefined;
+  for (const snapshot of snapshots) {
+    if (new Date(snapshot.timestamp).getTime() < dayStartMs) before = snapshot;
+    else break;
+  }
+  return before
+    ? { equity: before.equity, full: true }
+    : snapshots[0]
+      ? { equity: snapshots[0].equity, full: false }
+      : undefined;
+}
+
+/** 距离下一个北京时间 00:00 的触发延迟（毫秒，加 50ms 余量避免边界提前唤醒）。 */
+export function nextBeijingMidnightDelayMs(nowMs: number = Date.now()): number {
+  const nextMidnightMs = beijingDayStartMs(nowMs) + 86_400_000;
+  return Math.max(1_000, nextMidnightMs - nowMs + 50);
+}
+
+/**
+ * 权益曲线参考基线（虚线）：
+ * - 归属权益曲线（模拟盘 / 未绑账户）：取本机器人 `initialEquity`；
+ * - 账户权益曲线（实盘）：按同一共享账户下全部实盘机器人计算 `committedCapitalOf`，
+ *   避免同账户后建机器人把当前残余/混合余额当成整条账户曲线的“初始本金”。
+ */
+export function curveBaselineForTrader(
+  trader: Pick<TraderRow, 'id' | 'exchangeAccountId' | 'dryRun' | 'createdAt' | 'initialEquity'>,
+  allTraders: readonly Pick<TraderRow, 'id' | 'exchangeAccountId' | 'dryRun' | 'createdAt' | 'initialEquity'>[] | null | undefined,
+  dryRunMap: Record<number, boolean | null | undefined>,
+  metric: 'account' | 'attributed',
+  snapshots: readonly EquitySnapshot[],
+): number {
+  if (metric === 'attributed' || trader.exchangeAccountId === null) {
+    return trader.initialEquity;
+  }
+  const peers = (allTraders ?? []).filter(
+    (row) => row.exchangeAccountId === trader.exchangeAccountId && isFleetLiveTrader(row, dryRunMap),
+  );
+  const committed =
+    peers.length > 0 ? committedCapitalOf(peers as TraderRow[]) : trader.initialEquity;
+  if (committed > 0) return committed;
+  return snapshots.find((s) => s.accountEquity > 0)?.accountEquity ?? trader.initialEquity;
 }
 

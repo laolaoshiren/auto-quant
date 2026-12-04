@@ -516,8 +516,9 @@ export function ManagedIntelPanel({
   );
   const query = usePolled<ManagedIntelView>(fetcher, {
     intervalMs: 25_000,
-    enabled: !useExternal && Number.isFinite(traderId) && tabVisible,
-    deps: [traderId, tabVisible],
+    enabled: !useExternal && Number.isFinite(traderId),
+    paused: !tabVisible,
+    deps: [traderId],
   });
 
   const data = useExternal ? externalData : query.data;

@@ -89,6 +89,9 @@ export function TradesTable({
     query,
     live,
     (row) => row.closedAt,
+    undefined,
+    undefined,
+    refreshToken,
   );
 
   const paging = providedPaging ?? internalPaging;
@@ -109,9 +112,8 @@ export function TradesTable({
     return <div className="py-8" aria-hidden />;
   }
 
-  if (trades.length === 0) {
-    return <TableEmpty message="暂无历史成交。" hint="每笔平仓都会连同平仓原因一起持久化。" />;
-  }
+  const showEmpty = trades.length === 0;
+  const showPageTail = !showEmpty || paging.hasMore || paging.moreState === 'loading' || paging.moreState === 'error';
 
   const wins = trades.filter((trade) => trade.netPnl > 0).length;
   const totals: PnlCosts = trades.reduce<PnlCosts>(
@@ -131,44 +133,60 @@ export function TradesTable({
           读取失败，下面是上一次成功读到的记录：{paging.error}
         </ErrorNote>
       )}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-base-800 px-3 py-2 text-xs">
-        <span className="text-ink-lo">
-          {paging.hasMore ? `已加载 ${trades.length} 笔` : `${trades.length} 笔成交`} ·{' '}
-          <span className="text-up">{wins} 盈</span> /{' '}
-          <span className="text-down">{trades.length - wins} 亏</span>
-        </span>
-        <PnlBreakdown costs={totals} />
-        <span className={`num ml-auto text-base font-semibold ${pnlColor(totals.net)}`} title={NET_PNL_FORMULA}>
-          净额 {fmtUsdSigned(totals.net, 2)}
-        </span>
-      </div>
+      {!showEmpty && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-base-800 px-3 py-2 text-xs">
+          <span className="text-ink-lo">
+            {paging.hasMore ? `已加载 ${trades.length} 笔` : `${trades.length} 笔成交`} ·{' '}
+            <span className="text-up">{wins} 盈</span> /{' '}
+            <span className="text-down">{trades.length - wins} 亏</span>
+          </span>
+          <PnlBreakdown costs={totals} />
+          <span className={`num ml-auto text-base font-semibold ${pnlColor(totals.net)}`} title={NET_PNL_FORMULA}>
+            净额 {fmtUsdSigned(totals.net, 2)}
+          </span>
+        </div>
+      )}
       <div
         ref={paging.scrollerRef}
         className={`scroll-x ${fillHeight ? 'min-h-0 flex-1' : collapsed ? COLLAPSED_MAX_H : EXPANDED_MAX_H} overflow-y-auto`}
       >
-        <div className="hidden md:block">
-          <table className="w-full border-collapse">
-            <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
-              <tr>
-                <th className="th" title="平仓时间与从开仓到平仓的持仓时长。">
-                  平仓时间 / 时长
-                </th>
-                <th className="th">交易对</th>
-                <th className="th">方向 / 杠杆</th>
-                <th className="th text-right" title={MARGIN_USED_TITLE}>
-                  数量 / 保证金
-                </th>
-                <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
-                  模式
-                </th>
-                <th className="th text-right" title="开仓均价与平仓均价（按两行紧凑展示）">
-                  开 / 平仓价
-                </th>
-                <th className="th text-right" title="毛盈亏与双边手续费/资金费（悬停查看完整开/平/资金费拆解）">
-                  毛盈亏 / 费用
-                </th>
-                <th className="th text-right">净盈亏 / %</th>
-                <th className="th">平仓原因</th>
+        {showEmpty ? (
+          <TableEmpty
+            message="暂无匹配成交记录。"
+            hint={paging.hasMore ? '当前筛选仅覆盖已加载记录，可继续加载更早分页。' : '每笔平仓都会连同平仓原因一起持久化。'}
+            action={
+              paging.hasMore ? (
+                <button type="button" onClick={paging.retry} className="text-xs text-accent hover:underline">
+                  {paging.moreState === 'loading' ? '加载中…' : '加载更早记录'}
+                </button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <>
+            <div className="hidden md:block">
+              <table className="w-full border-collapse">
+                <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
+                  <tr>
+                    <th className="th" title="平仓时间与从开仓到平仓的持仓时长。">
+                      平仓时间 / 时长
+                    </th>
+                    <th className="th">交易对</th>
+                    <th className="th">方向 / 杠杆</th>
+                    <th className="th text-right" title={MARGIN_USED_TITLE}>
+                      数量 / 保证金
+                    </th>
+                    <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
+                      模式
+                    </th>
+                    <th className="th text-right" title="开仓均价与平仓均价（按两行紧凑展示）">
+                      开 / 平仓价
+                    </th>
+                    <th className="th text-right" title="毛盈亏与双边手续费/资金费（悬停查看完整开/平/资金费拆解）">
+                      毛盈亏 / 费用
+                    </th>
+                    <th className="th text-right">净盈亏 / %</th>
+                    <th className="th">平仓原因</th>
               </tr>
             </thead>
             <tbody>
@@ -330,15 +348,19 @@ export function TradesTable({
             );
           })}
         </div>
+          </>
+        )}
 
-        <PageTail
-          sentinelRef={paging.sentinelRef}
-          hasMore={paging.hasMore}
-          moreState={paging.moreState}
-          moreError={paging.moreError}
-          onRetry={paging.retry}
-          noun="成交"
-        />
+        {showPageTail && (
+          <PageTail
+            sentinelRef={paging.sentinelRef}
+            hasMore={paging.hasMore}
+            moreState={paging.moreState}
+            moreError={paging.moreError}
+            onRetry={paging.retry}
+            noun="成交"
+          />
+        )}
       </div>
     </div>
   );

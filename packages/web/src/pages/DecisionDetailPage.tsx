@@ -42,7 +42,7 @@ import {
 import { fmtDateTime, fmtInt, fmtLatency, fmtUsd } from '../lib/format';
 import { plainText } from '../lib/plainText';
 import { humanizeToolNames } from '../lib/toolLabels';
-import { classifyZeroDecision } from './decisionZeroState';
+import { mergeAdjustmentNotes, resolveEmptyDecisionDisplay } from './decisionZeroState';
 import { zeroDecisionCopy } from './decisionZeroStateCopy';
 
 const MAX_CANDIDATE_CHIPS = 48;
@@ -283,9 +283,8 @@ export function DecisionAuditView({
   const failed = executionLog.filter((entry) => entry.status === 'failed');
   const executed = executionLog.filter((entry) => entry.status === 'ok');
 
-  const zeroDecisionKind = classifyZeroDecision(record.rawResponse ?? '');
-  const zeroDecision = zeroDecisionCopy(zeroDecisionKind);
-  const isFailure = zeroDecisionKind !== 'no-block-judgment';
+  const emptyDisplay = resolveEmptyDecisionDisplay(record);
+  const isFailure = emptyDisplay.isFailure;
 
   const cachePct =
     record.cachedTokens != null && record.promptTokens != null && record.promptTokens > 0
@@ -375,6 +374,16 @@ export function DecisionAuditView({
 
       <RejectedBanner log={executionLog} />
 
+      {record.error && (
+        <div className="rounded-lg border border-down/50 bg-down/10 px-3.5 py-2.5 text-xs text-down">
+          <div className="flex items-center gap-1.5 font-bold">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            周期异常信息
+          </div>
+          <p className="mt-1 break-words text-ink-hi">{plainText(record.error)}</p>
+        </div>
+      )}
+
       {failed.length > 0 && (
         <div className="rounded-lg border border-down/50 bg-down/10 px-3.5 py-2.5">
           <div className="flex items-center gap-1.5 text-xs font-bold text-down">
@@ -420,9 +429,9 @@ export function DecisionAuditView({
             {decisions.length === 0 ? (
               <div className="px-1 py-2">
                 <p className={cn('text-sm font-semibold', isFailure ? 'text-warn' : 'text-ink-mid')}>
-                  {zeroDecision.headline}
+                  {emptyDisplay.headline}
                 </p>
-                <p className="mt-1 text-xs leading-relaxed text-ink-lo">{plainText(zeroDecision.detail)}</p>
+                <p className="mt-1 text-xs leading-relaxed text-ink-lo">{plainText(emptyDisplay.detail)}</p>
               </div>
             ) : (
               <div
@@ -437,6 +446,7 @@ export function DecisionAuditView({
                   const confPct = normalizeConfidencePct(decision.confidence);
                   const figureCtx = resolveFigureContext(record.userPrompt, decision.symbol, matchedOutcome);
                   const figures = figureParts(decision, null, figureCtx);
+                  const adjustments = mergeAdjustmentNotes(decision.adjustments, matchedOutcome?.adjustments);
                   const showRiskUsd = typeof decision.riskUsd === 'number' && decision.riskUsd > 0;
                   const showParams = figures.length > 0 || showRiskUsd;
 
@@ -520,11 +530,11 @@ export function DecisionAuditView({
 
                       {decision.reasoning && <HighlightedProse text={decision.reasoning} />}
 
-                      {(decision.adjustments ?? []).length > 0 && (
+                      {adjustments.length > 0 && (
                         <div className="mt-2.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-2">
                           <div className="text-[11px] font-semibold text-warn">风控引擎调整</div>
                           <ul className="mt-0.5 space-y-0.5">
-                            {(decision.adjustments ?? []).map((note, noteIndex) => (
+                            {adjustments.map((note, noteIndex) => (
                               <li key={noteIndex} className="text-xs leading-relaxed text-warn">
                                 • {note}
                               </li>

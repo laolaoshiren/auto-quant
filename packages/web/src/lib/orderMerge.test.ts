@@ -12,6 +12,7 @@ import test from 'node:test';
 import type { OrderRecord } from '@aq/shared';
 
 import {
+  isFullyFilledOrder,
   isOpenOrder,
   mergeOrderRows,
   pickNewerOrder,
@@ -198,4 +199,20 @@ test('★★ useEvents.ingest 处理重复 WS order 事件时在 store 中去重
       });
     }
   }
+});
+
+test('★★★ P1 #12：按数量已满额成交的订单必须移出「当前委托」，不依赖状态同步速度', () => {
+  const fullNew = makeOrder({ status: 'NEW', quantity: 0.5, filledQty: 0.5 });
+  const fullPartial = makeOrder({ status: 'PARTIALLY_FILLED', quantity: 0.5, filledQty: 0.5 });
+  const nearlyFull = makeOrder({ status: 'NEW', quantity: 1, filledQty: 0.9999999995 });
+  const realOpen = makeOrder({ status: 'NEW', quantity: 0.5, filledQty: 0.1 });
+  const canceledFull = makeOrder({ status: 'CANCELED', quantity: 0.5, filledQty: 0.5 });
+
+  assert.equal(isFullyFilledOrder(fullNew), true);
+  assert.equal(isOpenOrder(fullNew), false, '★ 满额成交即使 status 仍是 NEW 也不得留在当前委托');
+  assert.equal(isOpenOrder(fullPartial), false, '★ 满额成交即使 status 仍是 PARTIALLY_FILLED 也必须移出');
+  assert.equal(isOpenOrder(nearlyFull), false, '★ 浮点极微残差按满额成交移出当前委托');
+  assert.equal(isOpenOrder(realOpen), true, '真正未满额的新单保留在当前委托');
+  assert.equal(isFullyFilledOrder(canceledFull), false, '明确 CANCELED 的单按终态处理');
+  assert.equal(isOpenOrder(canceledFull), false);
 });

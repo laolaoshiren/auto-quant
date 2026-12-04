@@ -10,7 +10,7 @@ import {
   type OrderRecord,
 } from '@aq/shared';
 import { needsReconcileFlag, reconcileNoteTitle } from '../../lib/orderFlags';
-import { isOpenOrder, mergeOrderRows, pickNewerOrder } from '../../lib/orderMerge';
+import { isFullyFilledOrder, isOpenOrder, mergeOrderRows, pickNewerOrder } from '../../lib/orderMerge';
 import { Badge, ErrorNote, Spinner3 } from '../ui';
 import {
   BALANCE_LABEL,
@@ -240,7 +240,10 @@ export function OrdersTable({
   useEffect(() => {
     if (!onlyOpen || orders.length === 0) return;
     setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 10_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      setNowMs(Date.now());
+    }, 10_000);
     return () => window.clearInterval(timer);
   }, [onlyOpen, orders.length]);
 
@@ -259,23 +262,10 @@ export function OrdersTable({
     return <div className="py-8" aria-hidden />;
   }
 
-  if (orders.length === 0) {
-    return (
-      <div>
-        {paging.error !== null && (
-          <div className="px-3 pt-2">
-            <ErrorNote>读取失败，下面是上一次成功读到的状态：{paging.error}</ErrorNote>
-          </div>
-        )}
-        {onlyOpen ? (
-          <TableEmpty message="暂无当前委托。" hint="交易所侧的止损 / 止盈单在触发前会出现在这里。" />
-        ) : (
-          <TableEmpty message="暂无订单记录。" />
-        )}
-      </div>
-    );
-  }
+  const showEmpty = orders.length === 0;
+  const showPageTail = !showEmpty || paging.hasMore || paging.moreState === 'loading' || paging.moreState === 'error';
 
+  // 保持同一个 scrollerRef 宿主并在筛选 0 命中且 hasMore 时保留 PageTail（含 sentinelRef），避免阻断翻页。
   return (
     <div className={fillHeight ? 'flex min-h-0 flex-1 flex-col' : undefined}>
       {paging.error !== null && (
@@ -287,62 +277,86 @@ export function OrdersTable({
         ref={paging.scrollerRef}
         className={`scroll-x ${fillHeight ? 'min-h-0 flex-1' : collapsed ? COLLAPSED_MAX_H : EXPANDED_MAX_H} overflow-y-auto`}
       >
-        <div className="hidden md:block">
-          <table className="w-full border-collapse">
-            <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
-              <tr>
-                <th className="th" title="这笔委托被创建的时间。">
-                  下单时间
-                </th>
-                {onlyOpen && (
-                  <th className="th" title="该挂单自创建至今持续等待成交的时长（实时更新）。">
-                    已挂时长
-                  </th>
-                )}
-                <th className="th">交易对</th>
-                <th className="th">用途</th>
-                <th className="th" title="开仓/加仓显示做多/做空与当前杠杆；保护单不显示方向与杠杆。">
-                  方向 / 杠杆
-                </th>
-                <th className="th">类型</th>
-                <th className="th text-right">数量</th>
-                <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
-                  {BALANCE_LABEL.marginUsed}
-                </th>
-                <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
-                  模式
-                </th>
-                <th className="th text-right" title="委托价（条件单下方附触发价）。">
-                  价格 / 触发价
-                </th>
-                <th className="th text-right" title="已成交数量与成交均价。">
-                  成交 / 均价
-                </th>
-                <th className="th">状态</th>
-                {showErrorCol && <th className="th">错误</th>}
-              </tr>
-            </thead>
-            <tbody>
-              {orders.map((order) => {
-                const pendingReconcile = needsReconcileFlag({
-                  onlyOpen,
-                  stillOpen: isOpenOrder(order),
-                  purpose: order.purpose,
-                  positionCount,
-                  paper,
-                });
+        {showEmpty ? (
+          onlyOpen ? (
+            <TableEmpty
+              message="暂无当前委托。"
+              hint="交易所侧的止损 / 止盈单在触发前会出现在这里。"
+              action={
+                paging.hasMore ? (
+                  <button type="button" onClick={paging.retry} className="text-xs text-accent hover:underline">
+                    {paging.moreState === 'loading' ? '加载中…' : '加载更早记录'}
+                  </button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <TableEmpty
+              message="暂无匹配订单记录。"
+              action={
+                paging.hasMore ? (
+                  <button type="button" onClick={paging.retry} className="text-xs text-accent hover:underline">
+                    {paging.moreState === 'loading' ? '加载中…' : '加载更早记录'}
+                  </button>
+                ) : undefined
+              }
+            />
+          )
+        ) : (
+          <>
+            <div className="hidden md:block">
+              <table className="w-full border-collapse">
+                <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
+                  <tr>
+                    <th className="th" title="这笔委托被创建的时间。">
+                      下单时间
+                    </th>
+                    {onlyOpen && (
+                      <th className="th" title="该挂单自创建至今持续等待成交的时长（实时更新）。">
+                        已挂时长
+                      </th>
+                    )}
+                    <th className="th">交易对</th>
+                    <th className="th">用途</th>
+                    <th className="th" title="开仓/加仓显示做多/做空与当前杠杆；保护单不显示方向与杠杆。">
+                      方向 / 杠杆
+                    </th>
+                    <th className="th">类型</th>
+                    <th className="th text-right">数量</th>
+                    <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
+                      {BALANCE_LABEL.marginUsed}
+                    </th>
+                    <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
+                      模式
+                    </th>
+                    <th className="th text-right" title="委托价（条件单下方附触发价）。">
+                      价格 / 触发价
+                    </th>
+                    <th className="th text-right" title="已成交数量与成交均价。">
+                      成交 / 均价
+                    </th>
+                    <th className="th">状态</th>
+                    {showErrorCol && <th className="th">错误</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {orders.map((order) => {
+                    const pendingReconcile = needsReconcileFlag({
+                      onlyOpen,
+                      stillOpen: isOpenOrder(order),
+                      purpose: order.purpose,
+                      positionCount,
+                      paper,
+                    });
 
-                const fullyFilled =
-                  order.quantity > 0 &&
-                  order.filledQty >= order.quantity * (1 - 1e-9) &&
-                  !/cancel|reject|expired/i.test(order.status);
+                    const fullyFilled = isFullyFilledOrder(order);
 
-                const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
-                const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
+                    const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
+                    const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
 
-                return (
-                  <tr key={order.id} className="row-hover" data-row-id={order.id}>
-                    <td className="td num text-ink-faint">{fmtDateTime(order.createdAt)}</td>
+                    return (
+                      <tr key={order.id} className="row-hover" data-row-id={order.id}>
+                        <td className="td num text-ink-faint">{fmtDateTime(order.createdAt)}</td>
                     {onlyOpen && (
                       <td
                         className={`td num whitespace-nowrap ${
@@ -425,10 +439,7 @@ export function OrdersTable({
               positionCount,
               paper,
             });
-            const fullyFilled =
-              order.quantity > 0 &&
-              order.filledQty >= order.quantity * (1 - 1e-9) &&
-              !/cancel|reject|expired/i.test(order.status);
+            const fullyFilled = isFullyFilledOrder(order);
             const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
             const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
 
@@ -515,15 +526,19 @@ export function OrdersTable({
             );
           })}
         </div>
+          </>
+        )}
 
-        <PageTail
-          sentinelRef={paging.sentinelRef}
-          hasMore={paging.hasMore}
-          moreState={paging.moreState}
-          moreError={paging.moreError}
-          onRetry={paging.retry}
-          noun="订单"
-        />
+        {showPageTail && (
+          <PageTail
+            sentinelRef={paging.sentinelRef}
+            hasMore={paging.hasMore}
+            moreState={paging.moreState}
+            moreError={paging.moreError}
+            onRetry={paging.retry}
+            noun="订单"
+          />
+        )}
       </div>
     </div>
   );

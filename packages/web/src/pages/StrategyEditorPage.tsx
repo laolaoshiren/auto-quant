@@ -25,7 +25,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import type { StrategyConfig } from '@aq/shared';
-import { STRATEGY_PRESETS, resolvePreset } from '@aq/shared';
+import { STRATEGY_PRESETS, fmtBeijingTime, resolvePreset } from '@aq/shared';
 import { api } from '../lib/api';
 import { useApp } from '../lib/store';
 import { useCopy, useDocumentTitle, usePolled } from '../lib/hooks';
@@ -178,19 +178,37 @@ export function StrategyEditorPage() {
   const rawCopy = useCopy();
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const prevParamIdRef = useRef(params.id);
+  const savingRef = useRef(false);
   const selectTab = useCallback((next: TabId) => {
     setTab(next);
     rootRef.current?.closest('main')?.scrollTo({ top: 0 });
   }, []);
 
   useEffect(() => {
+    const routeChanged = prevParamIdRef.current !== params.id;
+    if (routeChanged) {
+      prevParamIdRef.current = params.id;
+      setDirty(false);
+      setError(null);
+      setNotice(null);
+      setShowErrors(false);
+      setDeleteOpen(false);
+      setRawOpen(false);
+      setCheckOpen(false);
+      setTab('identity');
+      if (!isNew) {
+        setState({ kind: 'loading' });
+      }
+    }
+
     if (isNew) {
       if (!catalog) {
         void loadCatalog();
         setState({ kind: 'loading' });
         return;
       }
-      if (state.kind !== 'ready') {
+      if (routeChanged || state.kind !== 'ready') {
         setState({
           kind: 'ready',
           id: 0,
@@ -221,7 +239,7 @@ export function StrategyEditorPage() {
     } else if (recordQuery.error) {
       setState({ kind: 'missing' });
     }
-  }, [isNew, catalog, loadCatalog, recordQuery.data, recordQuery.error, state.kind]);
+  }, [params.id, isNew, catalog, loadCatalog, recordQuery.data, recordQuery.error, state.kind]);
 
   const ready = state.kind === 'ready';
   const currentPath = ready && state.id > 0 ? `/strategy/${state.id}` : '/strategy/new';
@@ -298,6 +316,7 @@ export function StrategyEditorPage() {
   }, [dirty, currentPath]);
 
   const save = async (): Promise<number | null> => {
+    if (saving || savingRef.current) return null;
     if (state.kind !== 'ready') return null;
     if (!validation?.ok || !validation.config) {
       setShowErrors(true);
@@ -307,6 +326,7 @@ export function StrategyEditorPage() {
       return null;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -334,7 +354,7 @@ export function StrategyEditorPage() {
 
       await api.updateStrategy(state.id, payload);
       setDirty(false);
-      setNotice(`已于 ${new Date().toLocaleTimeString('en-GB', { hour12: false })} 保存。`);
+      setNotice(`已于 ${fmtBeijingTime(Date.now(), 'hms')} 保存。`);
       recordQuery.reload();
       listQuery.reload();
       return state.id;
@@ -342,6 +362,7 @@ export function StrategyEditorPage() {
       setError((err as Error).message);
       throw err;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };

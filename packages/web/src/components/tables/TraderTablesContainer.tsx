@@ -25,6 +25,7 @@ import { useEvents } from '../../lib/store';
 import { usePolled, useTabVisible } from '../../lib/hooks';
 import { Button, Panel } from '../ui';
 import { pickPositions } from '../../lib/pickPositions';
+import { ownPositionsOf } from '../../pages/trader/traderPageHelpers';
 import { PAGE_LIMIT, useTablePaging } from './useTablePaging';
 import { ClosePositionModal } from './ClosePositionModal';
 import { PositionsTable } from './PositionsTable';
@@ -107,6 +108,10 @@ export function TraderTables({
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const [ordersRefreshToken, setOrdersRefreshToken] = useState(0);
   const [symbolFilter, setSymbolFilter] = useState('');
+  useEffect(() => {
+    setSymbolFilter('');
+    setCloseTarget(null);
+  }, [traderId]);
 
   const liveMarginModes = useMemo(() => {
     const map = new Map<string, MarginMode>();
@@ -129,7 +134,7 @@ export function TraderTables({
   const liveOrders = useEvents((s) => s.byTrader[traderId]?.orders);
   const ordersQuery = usePolled(
     (signal) => api.traderOrders(traderId, { limit: PAGE_LIMIT, signal }),
-    { intervalMs: 15_000, enabled: Number.isFinite(traderId) && tabVisible, deps: [traderId, token, tabVisible] },
+    { intervalMs: 15_000, enabled: Number.isFinite(traderId), paused: !tabVisible, deps: [traderId, token] },
   );
   const ordersPaging = useTablePaging<OrderRecord>(
     traderId,
@@ -139,6 +144,7 @@ export function TraderTables({
     undefined,
     tab,
     ORDER_MERGE_OPTIONS,
+    token,
   );
   const openOrders = ordersPaging.rows.filter(isOpenOrder);
   const openOrdersSig = openOrders
@@ -153,7 +159,7 @@ export function TraderTables({
   const liveTrades = useEvents((s) => s.byTrader[traderId]?.trades);
   const tradesQuery = usePolled(
     (signal) => api.traderTrades(traderId, { limit: PAGE_LIMIT, signal }),
-    { intervalMs: 15_000, enabled: Number.isFinite(traderId) && tabVisible, deps: [traderId, token, tabVisible] },
+    { intervalMs: 15_000, enabled: Number.isFinite(traderId), paused: !tabVisible, deps: [traderId, token] },
   );
   const tradesPaging = useTablePaging<TradeRecord>(
     traderId,
@@ -162,6 +168,8 @@ export function TraderTables({
     liveTrades,
     (row) => row.closedAt,
     tab,
+    undefined,
+    token,
   );
 
   // 全页唯一一份 `/positions` 实时轮询，供持仓表、全部平仓按钮与顶栏浮盈同步共用。
@@ -169,14 +177,15 @@ export function TraderTables({
   const setLivePositions = useEvents((s) => s.setPositions);
   const positionsQuery = usePolled((signal) => api.traderPositions(traderId, signal), {
     intervalMs: 10_000,
-    enabled: Number.isFinite(traderId) && tabVisible,
-    deps: [traderId, token, tabVisible],
+    enabled: Number.isFinite(traderId),
+    paused: !tabVisible,
+    deps: [traderId, token],
   });
   useEffect(() => {
     const rows = positionsQuery.data;
     if (rows && Number.isFinite(traderId)) setLivePositions(traderId, rows);
   }, [positionsQuery.data, traderId, setLivePositions]);
-  const closableCount = pickPositions(positionsQuery.data, livePositions).length;
+  const closableCount = ownPositionsOf(pickPositions(positionsQuery.data, livePositions)).length;
 
   const filteredOrdersPaging = useMemo(() => {
     const q = symbolFilter.trim().toUpperCase();

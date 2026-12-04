@@ -78,9 +78,14 @@ import {
 } from '../lib/format';
 
 import {
+  computeEffectiveLeverage,
+  computeTodayBaseline,
+  curveBaselineForTrader,
   dismissError,
   dismissedFingerprint,
+  nextBeijingMidnightDelayMs,
   num,
+  ownPositionsOf,
   toAccountState,
   useMeasuredHeight,
   type ChartTab,
@@ -222,8 +227,9 @@ export function TraderPage() {
 
   const accountQuery = usePolled((signal) => api.traderAccount(traderId, signal), {
     intervalMs: 60_000,
-    enabled: Number.isFinite(traderId) && tabVisible,
-    deps: [traderId, tabVisible],
+    enabled: Number.isFinite(traderId),
+    paused: !tabVisible,
+    deps: [traderId],
   });
 
   const accountState = toAccountState(accountQuery.data?.account ?? null);
@@ -259,12 +265,18 @@ export function TraderPage() {
     (signal) => api.traderManagedIntel(traderId, signal),
     {
       intervalMs: 25_000,
-      enabled: Number.isFinite(traderId) && trader?.mode === 'ai_managed' && tabVisible,
-      deps: [traderId, trader?.mode, tabVisible],
+      enabled: Number.isFinite(traderId) && trader?.mode === 'ai_managed',
+      paused: !tabVisible,
+      deps: [traderId, trader?.mode],
     },
   );
   useEffect(() => {
     setRightTab('feed');
+    setActionError(null);
+    setConfigOpen(false);
+    setStopConfirmOpen(false);
+    setPendingRiskProfile(null);
+    setRiskProfileFeedback(null);
   }, [traderId]);
   /*
    * 决策流是否聚焦 —— 见 `feedFocusOverride` 的三态说明。
@@ -320,7 +332,10 @@ export function TraderPage() {
   useEffect(() => {
     if (!running) return;
     setRuntimeNowMs(Date.now());
-    const timer = window.setInterval(() => setRuntimeNowMs(Date.now()), 15_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      setRuntimeNowMs(Date.now());
+    }, 15_000);
     return () => window.clearInterval(timer);
   }, [running]);
   const stats = statsMap[traderId] ?? null;
@@ -336,7 +351,10 @@ export function TraderPage() {
   useEffect(() => {
     if (!Number.isFinite(traderId)) return;
     void fetchStats(traderId);
-    const timer = window.setInterval(() => void fetchStats(traderId), socketOpen ? 12_000 : 6_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void fetchStats(traderId);
+    }, socketOpen ? 12_000 : 6_000);
     return () => window.clearInterval(timer);
   }, [traderId, fetchStats, socketOpen]);
 
@@ -398,6 +416,8 @@ export function TraderPage() {
    * 所以这里改成实时优先 —— 它回答的正是"**现在**交易所那边有什么"。
    */
   const positions = pickPositions(accountView?.positions, live?.positions);
+  // 共享实时账户下的他机/手动仓位 id===0，仅作表格可见展示；单机器人名义敞口、杠杆与持仓数只认自有持仓。
+  const ownPositions = useMemo(() => ownPositionsOf(positions), [positions]);
   const [syncedOpenOrders, setSyncedOpenOrders] = useState<OrderRecord[] | null>(null);
   useEffect(() => {
     setSyncedOpenOrders(null);
@@ -438,7 +458,10 @@ export function TraderPage() {
    * 类型检查抓不到那种错，因为引用包在回调里、看起来像是稍后才跑。
    */
   const [pickedSymbol, setPickedSymbol] = useState<string | undefined>(undefined);
-  const chartSymbol = pickedSymbol ?? positions[0]?.symbol ?? openOrders[0]?.symbol;
+  useEffect(() => {
+    setPickedSymbol(undefined);
+  }, [traderId]);
+  const chartSymbol = pickedSymbol ?? ownPositions[0]?.symbol ?? openOrders[0]?.symbol ?? positions[0]?.symbol;
   const chartPriceLines = useMemo(
     () => buildSymbolChartPriceLines({ symbol: chartSymbol, positions, openOrders }),
     [chartSymbol, positions, openOrders],
@@ -519,7 +542,7 @@ export function TraderPage() {
       },
     };
   }, [snapshots]);
-  const notional = positions.reduce((sum, p) => sum + p.notional, 0);
+  const notional = ownPositions.reduce((sum, p) => sum + p.notional, 0);
   /*
    * ── 「空仓」时，保证金占用与可用余额该显示什么（2026-10-04 修的两个 BUG）────
    *
@@ -548,7 +571,7 @@ export function TraderPage() {
    * ⚠️ **读不到时仍然显示 `—`，不显示 0。** 与卡片其它格同一条纪律：
    * `—` 是"我们不知道"，`0` 是"我们问过了，是零"。
    */
-  const effectiveLeverage = equity > 0 ? notional / equity : 0;
+  /* 有效杠杆放在 calibratedEquity 就绪后统一按归属权益计算（见下方）。 */
   /*
    * ⚠️ **浮盈优先用【实时持仓】，不能用快照 —— 否则同一屏两个数会打架。**
    *
@@ -646,6 +669,7 @@ export function TraderPage() {
    */
   const initialEquity = trader?.initialEquity ?? 0;
   const calibratedEquity = initialEquity + realized + unrealized;
+  const effectiveLeverage = computeEffectiveLeverage(notional, calibratedEquity);
   const cardReturnPercent = initialEquity > 0 ? ((calibratedEquity - initialEquity) / initialEquity) * 100 : 0;
   // Real counts straight from the API. Deriving them from `winRatePercent` was
   // both lossy and, once the unit was misread, wildly wrong.
@@ -664,7 +688,7 @@ export function TraderPage() {
    * 现在卡片与持仓表读的是同一个表达式（`live?.positions ?? []`）——
    * 要过期就一起过期，至少不会自相矛盾。
    */
-  const openPositionCount = positions.length;
+  const openPositionCount = ownPositions.length;
 
   /*
    * 「今日盈亏」= 当前归属权益 − **北京时间今天 0:00 时**的归属权益。
@@ -693,44 +717,34 @@ export function TraderPage() {
    * ⚠️ 卡片目前**没有**把这个差别标出来（审计记录：曾经算过 `todayIsPartial`，
    * 但从未渲染；死变量已删）。要不要在「今日」旁加区间说明是 UI 文案取舍，留给后续决定。
    */
-  const todayBaseline = useMemo(() => {
-    if (snapshots.length === 0) return undefined;
-    const dayStart = beijingDayStartMs();
-    let before: EquitySnapshot | undefined;
-    for (const snapshot of snapshots) {
-      if (new Date(snapshot.timestamp).getTime() < dayStart) before = snapshot;
-      else break;
-    }
-    /*
-     * 模拟盘走归属权益 `s.equity`；实盘按 `s.accountEquity > 0 ? s.accountEquity : s.equity`
-     * （避免 `0 ?? s.equity` 取到 0 把总余额整笔算成今日盈利）。
-     */
-    const pick = (s: EquitySnapshot): number =>
-      isDryRun ? s.equity : s.accountEquity > 0 ? s.accountEquity : s.equity;
-    /*
-     * `before` 存在 ⇒ 基准真的落在日界之前，覆盖完整。
-     * 否则用最早那条（机器人今天才启动），此时**不能**叫它"今日"。
-     */
-    return before
-      ? { equity: pick(before), full: true }
-      : snapshots[0]
-        ? { equity: pick(snapshots[0]), full: false }
-        : undefined;
-  }, [snapshots, isDryRun]);
+  // 跨北京时间零点未收到新快照或休眠唤醒时，主动刷新日界键让「今日盈亏」切到新自然日。
+  const [beijingDayKey, setBeijingDayKey] = useState<number>(() => beijingDayStartMs());
+  useEffect(() => {
+    const syncDay = () => {
+      const next = beijingDayStartMs();
+      setBeijingDayKey((prev) => (prev === next ? prev : next));
+    };
+    const timer = window.setTimeout(syncDay, nextBeijingMidnightDelayMs());
+    const onVisibility = () => {
+      if (!document.hidden) syncDay();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [beijingDayKey]);
+
+  const todayBaseline = useMemo(
+    () => computeTodayBaseline(snapshots, beijingDayKey),
+    [snapshots, beijingDayKey],
+  );
 
   /*
-   * 当日盈亏：模拟盘走 `calibratedEquity`（与「交易盈亏」和曲线同源）；
-   * 实盘优先实时账户权益，其次末条快照的 `accountEquity > 0`，最后回落 `calibratedEquity`。
+   * 当日盈亏：实盘与模拟盘统一采用本机器人已校准归属权益 calibratedEquity，
+   * 避免共享账户入金/他机盈亏污染单机器人今日表现。
    */
-  const liveAccountEquity = num(accountQuery.data?.account?.equity);
-  const latestSnapshotForToday = snapshots[snapshots.length - 1];
-  const todayCurrentEquity = isDryRun
-    ? calibratedEquity
-    : (liveAccountEquity ??
-      (latestSnapshotForToday && latestSnapshotForToday.accountEquity > 0
-        ? latestSnapshotForToday.accountEquity
-        : undefined) ??
-      calibratedEquity);
+  const todayCurrentEquity = calibratedEquity;
   const todayPnl = todayBaseline === undefined ? 0 : todayCurrentEquity - todayBaseline.equity;
 
   /*
@@ -2023,7 +2037,22 @@ export function TraderPage() {
                         <DashboardEquityChart
                           snapshots={snapshots}
                           range={range}
-                          baseline={trader.initialEquity}
+                          baseline={curveBaselineForTrader(
+                            trader,
+                            tradersQuery.data,
+                            Object.fromEntries(
+                              (tradersQuery.data ?? []).map((row) => [
+                                row.id,
+                                isPaperView({
+                                  runtimeDryRun: statsMap[row.id]?.dryRun,
+                                  persistedDryRun: row.dryRun,
+                                  processDryRun: system?.dryRun,
+                                }),
+                              ]),
+                            ),
+                            curveMetric,
+                            snapshots,
+                          )}
                           height={equityChartHeight}
                           metric={curveMetric}
                           liveEquity={
@@ -2074,7 +2103,7 @@ export function TraderPage() {
                   processDryRun: system?.dryRun,
                 })}
                 onSelectSymbol={selectChartSymbol}
-                positionSymbols={positions.map((p) => p.symbol)}
+                positionSymbols={ownPositions.map((p) => p.symbol)}
                 onOpenOrdersChange={setSyncedOpenOrders}
                 positions={positions}
                 theses={trader.mode === 'ai_managed' ? managedIntelQuery.data?.theses : undefined}

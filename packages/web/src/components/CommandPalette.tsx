@@ -153,6 +153,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   };
 
   const stopBot = async (trader: TraderRow) => {
+    if (busy) return;
     setBusy(true);
     setActionBusyId(trader.id);
     try {
@@ -210,6 +211,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
   };
 
   const runCycle = async (trader: TraderRow) => {
+    if (busy) return;
     await runOnce(trader.id, trader.name);
     onOpenChange(false);
   };
@@ -222,6 +224,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
    * 体检全程跑在模拟账户上，不下任何真实订单，因此不需要二次确认。
    */
   const checkStrategy = async (strategy: StrategyRecord) => {
+    if (busy) return;
     setBusy(true);
     try {
       const models = await api.aiModels();
@@ -267,7 +270,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
     });
 
   return (
-    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
+    <DialogPrimitive.Root open={open} onOpenChange={(next) => { if (!busy || next) onOpenChange(next); }}>
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay className="fixed inset-0 z-50 animate-fade-in bg-overlay backdrop-blur-sm" />
         <div className="fixed inset-0 z-50 flex items-start justify-center p-2 pt-[4dvh] sm:p-4 sm:pt-[8dvh]">
@@ -280,8 +283,8 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
               <ConfirmStep
                 pending={pending}
                 busy={busy}
-                onCancel={() => setPending(null)}
-                onOpenTrader={() => go(`/traders/${pending.trader.id}`)}
+                onCancel={() => { if (!busy) setPending(null); }}
+                onOpenTrader={() => { if (!busy) go(`/traders/${pending.trader.id}`); }}
                 onConfirm={() => {
                   if (pending.kind === 'stop') void stopBot(pending.trader);
                   else if (pending.kind === 'start') void startBot(pending.trader);
@@ -546,7 +549,7 @@ function ConfirmStep({
     <div className="flex min-h-0 flex-1 flex-col">
       <header className="panel-head shrink-0">
         <h2 className="min-w-0 truncate text-md font-semibold text-ink-hi">{title}</h2>
-        <Button size="icon" variant="ghost" aria-label="关闭" className="h-9 w-9 sm:h-7 sm:w-7" onClick={onCancel}>
+        <Button size="icon" variant="ghost" aria-label="关闭" className="h-9 w-9 sm:h-7 sm:w-7" disabled={busy} onClick={onCancel}>
           <X aria-hidden className="h-4 w-4" />
         </Button>
       </header>
@@ -574,11 +577,11 @@ function ConfirmStep({
       </div>
 
       <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-base-800 px-4 pt-2.5 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-        <Button autoFocus onClick={onCancel}>
+        <Button autoFocus disabled={busy} onClick={onCancel}>
           取消
         </Button>
         {pending.kind === 'start' && (
-          <Button variant="ghost" onClick={onOpenTrader}>
+          <Button variant="ghost" disabled={busy} onClick={onOpenTrader}>
             前往详情页
           </Button>
         )}

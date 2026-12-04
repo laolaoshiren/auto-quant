@@ -20,7 +20,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { ExchangeId } from '@aq/shared';
+import { fmtBeijingTime, type ExchangeId } from '@aq/shared';
 import { api, type ManagedIntelView, type ManagedRadarItemView, type MarketSymbol } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
@@ -799,7 +799,7 @@ export function MarketPage() {
                   />
                 </div>
                 <span className="num text-[11px] text-ink-faint">
-                  {new Date(last.closeTime).toLocaleString('en-GB', { hour12: false })}
+                  {fmtBeijingTime(last.closeTime, 'full')}
                 </span>
               </div>
             )}

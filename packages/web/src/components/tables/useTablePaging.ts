@@ -177,6 +177,7 @@ export function useTablePaging<T extends { id: number; traderId: number }>(
       traderId: number,
     ) => T[];
   },
+  refreshToken?: unknown,
 ): TablePaging<T> {
   const reconcile = mergeOptions?.reconcile;
   const mergeAll = mergeOptions?.mergeAll;
@@ -195,12 +196,14 @@ export function useTablePaging<T extends { id: number; traderId: number }>(
   traderIdRef.current = traderId;
 
   useEffect(() => {
+    // 切换机器人或显式刷新（refreshToken 递增）时清空第 2+ 页缓存与在途翻页请求。
+    moreAbortRef.current?.abort();
     setLoaded([]);
     setMoreState('idle');
     setMoreError(null);
     setDeeperFull(false);
     return () => moreAbortRef.current?.abort();
-  }, [traderId]);
+  }, [traderId, refreshToken]);
 
   useEffect(() => {
     const page = polled.data;

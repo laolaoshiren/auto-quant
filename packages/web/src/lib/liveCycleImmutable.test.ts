@@ -37,7 +37,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { useEvents } from './store';
+import { upsertLiveDecision, upsertLiveEquity, upsertLiveTrade, useEvents } from './store';
 
 /** 把 store 恢复到干净状态（测试之间互不影响）。 */
 function reset(): void {
@@ -189,4 +189,64 @@ test('★ 步骤数封顶仍然生效 —— 长轮次不会无限增长', () =>
   );
   /* 保留的应当是**最后**那些。 */
   assert.equal(cycle!.steps[cycle!.steps.length - 1]!.message, '第 299 步', '★ 保留最新的');
+});
+
+test('★★★ P1 #10：WS 重放不重复写 equity/decision，实时 trade 按 id 去重，error 态清 liveCycle，disconnect 保留 blockedReason', () => {
+  reset();
+  useEvents.setState({ blockedReason: '已退出登录，推送已关闭' });
+
+  // 1) 无参 disconnect()（如 ShellRuntime 卸载）不得清掉 blockedReason；传 null 才清空
+  useEvents.getState().disconnect();
+  assert.equal(useEvents.getState().blockedReason, '已退出登录，推送已关闭');
+  useEvents.getState().disconnect(null);
+  assert.equal(useEvents.getState().blockedReason, null);
+
+  // 2) trader_status = error 清理 liveCycle
+  const traderId = 9;
+  startCycle(traderId, 900);
+  assert.ok(useEvents.getState().byTrader[traderId]?.liveCycle);
+  useEvents.getState().ingest({ type: 'trader_status', traderId, status: 'error' } as never);
+  assert.equal(useEvents.getState().byTrader[traderId]?.liveCycle, undefined, '★ error 状态必须清理在途 liveCycle');
+
+  // 3) equity WS 重放按 timestamp 去重并更新
+  const ts = '2026-12-02T01:00:00.000Z';
+  const eq1 = { timestamp: ts, equity: 100, unrealizedPnl: 0, openPositions: 0, accountEquity: 100, accountUnrealizedPnl: 0 };
+  const eq2 = { ...eq1, equity: 101.5 };
+  useEvents.getState().ingest({ type: 'equity', traderId, snapshot: eq1 } as never);
+  useEvents.getState().ingest({ type: 'equity', traderId, snapshot: eq2, replay: true } as never);
+  const storedEq = useEvents.getState().byTrader[traderId]?.equity ?? [];
+  assert.equal(storedEq.length, 1, '★ 相同 timestamp 重放不得重复追加 equity');
+  assert.equal(storedEq[0]!.equity, 101.5);
+
+  // 4) decision 重放与 pending/终态合并去重（且 completed 不被陈旧 pending 覆写）
+  const doneDec = {
+    id: 77,
+    traderId,
+    cycleNumber: 901,
+    timestamp: ts,
+    aiLatencyMs: 1200,
+    success: true,
+    error: null,
+    decisions: [],
+    executionLog: [],
+    rawResponse: '{"ok":1}',
+    candidateSymbols: [],
+  };
+  const pendingSameCycle = { ...doneDec, id: 0, aiLatencyMs: 0, rawResponse: '' };
+  useEvents.getState().ingest({ type: 'decision', traderId, record: doneDec } as never);
+  useEvents.getState().ingest({ type: 'decision', traderId, record: pendingSameCycle, replay: true } as never);
+  const storedDec = useEvents.getState().byTrader[traderId]?.decisions ?? [];
+  assert.equal(storedDec.length, 1, '★ 决策重放不得产生重复条目');
+  assert.equal(storedDec[0]!.id, 77, '★ 已完成终态决策绝不被 pending 占位行覆写');
+
+  // 5) 实时 trade 按 id > 0 去重
+  const trade = { id: 501, traderId, symbol: 'BTCUSDT', netPnl: 2.5 };
+  const deduped1 = upsertLiveTrade([], trade as never, 50);
+  const deduped2 = upsertLiveTrade(deduped1, { ...trade, netPnl: 3.0 } as never, 50);
+  assert.equal(deduped2.length, 1, '★ 同 id 成交必须原地更新去重');
+  assert.equal(deduped2[0]!.netPnl, 3.0);
+
+  // 直接校验纯合并工具
+  assert.equal(upsertLiveEquity([eq1 as never], eq2 as never, 50).length, 1);
+  assert.equal(upsertLiveDecision([doneDec as never], pendingSameCycle as never, 50).length, 1);
 });

@@ -440,9 +440,10 @@ export function mergeEquityCurves(
        * few busy traders is ~1500 buckets against ~500 samples each — a visible
        * stall on every poll.
        */
+      // 桶是 [bucket, bucket + step)，推进到落在本桶内的最新一条样本（修复末桶/非整点样本永不读取）
       while (
         series.cursor + 1 < series.samples.length &&
-        (series.samples[series.cursor + 1]?.t ?? Infinity) <= bucket
+        (series.samples[series.cursor + 1]?.t ?? Infinity) < bucket + step
       ) {
         series.cursor += 1;
       }

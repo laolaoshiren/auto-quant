@@ -422,6 +422,7 @@ export function NewTraderModal({
   };
 
   const submit = async () => {
+    if (busy) return;
     if (createdPending) return finishPending();
     setError(null);
     setBaselineWarning(null);

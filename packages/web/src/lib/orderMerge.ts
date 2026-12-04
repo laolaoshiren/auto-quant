@@ -40,8 +40,29 @@ export function isTerminalOrderStatus(status: string): boolean {
   return TERMINAL_ORDER_STATUSES.has(status.toUpperCase());
 }
 
-export function isOpenOrder(order: Pick<OrderRecord, 'status'>): boolean {
-  return !isTerminalOrderStatus(order.status);
+/** 是否已按数量满额成交且非撤单/拒绝/过期状态（终态同步滞后时兜底排除出当前委托）。 */
+export function isFullyFilledOrder(
+  order: Pick<OrderRecord, 'status' | 'quantity' | 'filledQty'>,
+): boolean {
+  return (
+    order.quantity > 0 &&
+    order.filledQty >= order.quantity * (1 - 1e-9) &&
+    !/cancel|reject|expired/i.test(order.status)
+  );
+}
+
+export function isOpenOrder(
+  order: Pick<OrderRecord, 'status'> & Partial<Pick<OrderRecord, 'quantity' | 'filledQty'>>,
+): boolean {
+  if (isTerminalOrderStatus(order.status)) return false;
+  if (
+    typeof order.quantity === 'number' &&
+    typeof order.filledQty === 'number' &&
+    isFullyFilledOrder({ status: order.status, quantity: order.quantity, filledQty: order.filledQty })
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function orderStatusRank(status: string): number {

@@ -2,7 +2,7 @@ import { memo } from 'react';
 import { Check, Lock, Star, X } from 'lucide-react';
 import type { AiModelRow, ModelTestResult } from '../../lib/api';
 import { Badge, Button, Spinner } from '../ui';
-import { fmtInt, fmtLatency } from '../../lib/format';
+import { fmtInt, fmtLatency, fmtTime } from '../../lib/format';
 
 export type ModelTestSnapshot = ModelTestResult & { at: number };
 
@@ -62,7 +62,7 @@ const TestOutcome = memo(function TestOutcome({
   }
   if (!result) return <span className="text-base text-ink-faint">从未测试</span>;
 
-  const at = new Date(result.at).toLocaleTimeString('en-GB', { hour12: false });
+  const at = fmtTime(result.at);
   return (
     <div className="min-w-0">
       <div className="flex flex-wrap items-center gap-1.5">

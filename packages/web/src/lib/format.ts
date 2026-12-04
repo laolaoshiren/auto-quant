@@ -14,7 +14,7 @@
  * 里的余额，混用会让操作员把它当成"我的钱"。
  */
 
-import type { MarginMode } from '@aq/shared';
+import { fmtBeijingTime, type MarginMode } from '@aq/shared';
 
 export function isNum(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
@@ -419,20 +419,20 @@ export function fmtPendingDuration(iso: string | null | undefined, nowMs = Date.
   return remHours > 0 ? `${days}天${remHours}时` : `${days}天`;
 }
 
-/** 一天内的时刻（24 小时制）。 */
-export function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleTimeString('en-GB', { hour12: false });
+/** 一天内的时刻（北京时间 24 小时制）。 */
+export function fmtTime(iso: string | number | Date | null | undefined): string {
+  if (iso === null || iso === undefined || iso === '') return '—';
+  const ms = typeof iso === 'number' ? iso : iso instanceof Date ? iso.getTime() : Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  return fmtBeijingTime(ms, 'hms');
 }
 
-/** 带日期的时刻（2024-05-01 13:20:45）。 */
-export function fmtDateTime(iso: string | null | undefined): string {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  return `${date.toLocaleDateString('en-CA')} ${date.toLocaleTimeString('en-GB', { hour12: false })}`;
+/** 带日期的时刻（北京时间 2024-05-01 13:20:45）。 */
+export function fmtDateTime(iso: string | number | Date | null | undefined): string {
+  if (iso === null || iso === undefined || iso === '') return '—';
+  const ms = typeof iso === 'number' ? iso : iso instanceof Date ? iso.getTime() : Date.parse(iso);
+  if (!Number.isFinite(ms)) return '—';
+  return fmtBeijingTime(ms, 'full');
 }
 
 /**

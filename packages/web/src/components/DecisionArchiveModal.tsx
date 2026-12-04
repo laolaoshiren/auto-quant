@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {
   calculateTokenCost,
+  fmtBeijingTime,
   fmtTokenCostUsd,
   formatCycleCostTooltip,
   type Decision,
@@ -61,15 +62,8 @@ function isTradeAction(action: Decision['action']): boolean {
 }
 
 function formatClock(iso: string): string {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  const d = new Date(ms);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+  const formatted = fmtBeijingTime(iso, 'full');
+  return formatted.length === 19 ? formatted.slice(5) : formatted;
 }
 
 export function DecisionArchiveModal({
@@ -96,48 +90,118 @@ export function DecisionArchiveModal({
   const listRef = useRef<HTMLDivElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const loadingMoreRef = useRef(false);
+  const recordsRef = useRef<DecisionRecord[]>(records);
+  recordsRef.current = records;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
+  const activeTraderIdRef = useRef(traderId);
+  activeTraderIdRef.current = traderId;
+  const initialAbortRef = useRef<AbortController | null>(null);
+  const moreAbortRef = useRef<AbortController | null>(null);
+
+  // 切换 traderId 时重置档案状态与过滤条件并中止前一家的在途请求。
+  useEffect(() => {
+    initialAbortRef.current?.abort();
+    moreAbortRef.current?.abort();
+    loadingMoreRef.current = false;
+    recordsRef.current = [];
+    hasMoreRef.current = true;
+    setRecords([]);
+    setLoading(false);
+    setLoadingMore(false);
+    setHasMore(true);
+    setError(null);
+    setFilter('all');
+    setDateRange('current');
+    setQuery('');
+    setExpandedId(null);
+  }, [traderId]);
 
   const loadInitial = useCallback(async () => {
+    initialAbortRef.current?.abort();
+    moreAbortRef.current?.abort();
+    loadingMoreRef.current = false;
+    const controller = new AbortController();
+    initialAbortRef.current = controller;
+    const targetTraderId = traderId;
     setLoading(true);
+    setLoadingMore(false);
     setError(null);
     try {
-      const page = await api.traderDecisions(traderId, { limit: PAGE_SIZE });
-      setRecords(page.filter((row) => !isPendingDecisionRecord(row)));
-      setHasMore(page.length >= PAGE_SIZE);
+      const page = await api.traderDecisions(targetTraderId, {
+        limit: PAGE_SIZE + 1,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || activeTraderIdRef.current !== targetTraderId) return;
+      const more = page.length > PAGE_SIZE;
+      const visible = page.slice(0, PAGE_SIZE).filter((row) => !isPendingDecisionRecord(row));
+      recordsRef.current = visible;
+      hasMoreRef.current = more;
+      setRecords(visible);
+      setHasMore(more);
     } catch (err) {
+      if (controller.signal.aborted || (err as Error).name === 'AbortError') return;
+      if (activeTraderIdRef.current !== targetTraderId) return;
       setError((err as Error).message || '读取历史决策失败');
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && activeTraderIdRef.current === targetTraderId) {
+        setLoading(false);
+      }
     }
   }, [traderId]);
 
   const loadMore = useCallback(async () => {
-    const oldest = records[records.length - 1];
-    if (!oldest || loadingMoreRef.current || !hasMore) return;
+    const oldest = recordsRef.current[recordsRef.current.length - 1];
+    if (!oldest || loadingMoreRef.current || !hasMoreRef.current) return;
+    moreAbortRef.current?.abort();
+    const controller = new AbortController();
+    moreAbortRef.current = controller;
+    const targetTraderId = traderId;
     loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
-      const page = await api.traderDecisions(traderId, { limit: PAGE_SIZE, before: oldest.id });
+      const page = await api.traderDecisions(targetTraderId, {
+        limit: PAGE_SIZE + 1,
+        before: oldest.id,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || activeTraderIdRef.current !== targetTraderId) return;
+      const more = page.length > PAGE_SIZE;
+      const slice = page.slice(0, PAGE_SIZE);
       setRecords((prev) => {
         const seen = new Set(prev.map((r) => r.id));
         const merged = [...prev];
-        for (const row of page) {
-          if (!seen.has(row.id)) merged.push(row);
+        for (const row of slice) {
+          if (!seen.has(row.id) && !isPendingDecisionRecord(row)) merged.push(row);
         }
+        recordsRef.current = merged;
         return merged;
       });
-      setHasMore(page.length >= PAGE_SIZE);
+      hasMoreRef.current = more;
+      setHasMore(more);
     } catch (err) {
+      if (controller.signal.aborted || (err as Error).name === 'AbortError') return;
+      if (activeTraderIdRef.current !== targetTraderId) return;
       setError((err as Error).message || '加载更早记录失败');
     } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
+      if (moreAbortRef.current === controller) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
     }
-  }, [traderId, records, hasMore]);
+  }, [traderId]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initialAbortRef.current?.abort();
+      moreAbortRef.current?.abort();
+      return;
+    }
     void loadInitial();
+    return () => {
+      initialAbortRef.current?.abort();
+      moreAbortRef.current?.abort();
+    };
   }, [open, loadInitial]);
 
   // 触底自动翻页：滚到列表底部附近自动拉取下一批更早周期，不再需要手点按钮。

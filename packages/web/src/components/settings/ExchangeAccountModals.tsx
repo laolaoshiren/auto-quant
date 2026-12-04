@@ -5,7 +5,7 @@ import { Badge, Button, ErrorNote, Field, Modal, Select, TextInput, cn } from '.
 import { CheckList } from '../Badges';
 import { TRADING_ENV_LABEL, fmtAsset, fmtTime, tradingEnvLabel } from '../../lib/format';
 import { checksPassed } from './ExchangeAccountCard';
-import type { ExchangeOption } from './ExchangeBalanceRail';
+import type { ExchangeOption } from './exchangeBalance';
 
 export function ExchangeAccountFormModal({
   open,

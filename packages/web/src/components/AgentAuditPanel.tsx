@@ -30,23 +30,19 @@
  * 团队模式会往 `agent_runs` 里写更多（每个角色一条），于是内容更丰富。
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
-import { agentRunKindLabel, agentRunOutcomeLabel, wakeTriggerLabel } from '@aq/shared';
+import { agentRunKindLabel, agentRunOutcomeLabel, fmtBeijingTime, wakeTriggerLabel } from '@aq/shared';
 
 import { api, type AgentAudit } from '../lib/api';
 import { fmtSigned, pnlColor } from '../lib/format';
-import { usePolled } from '../lib/hooks';
+import { usePolled, useTabVisible } from '../lib/hooks';
 import { plainText } from '../lib/plainText';
 import { ErrorNote, Panel } from './ui';
 
-/** 把 ISO 时刻显示成 `MM-DD HH:MM`。 */
+/** 把 ISO 时刻显示为北京时间 `MM-DD HH:MM`。 */
 function stamp(iso: string | null | undefined): string {
-  if (iso === null || iso === undefined || iso.length === 0) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return fmtBeijingTime(iso, 'mdhm');
 }
 
 /** 大数字可读化（token 常常是六位数）。 */
@@ -162,38 +158,30 @@ function Section({
  * 空表会让操作员以为"功能坏了"，而真相是"这个机器人还没跑过"。
  */
 export function AgentAuditPanel({ traderId }: { traderId: number }): React.ReactElement {
-  const query = usePolled((signal) => api.traderAgentAudit(traderId, 20, signal), { intervalMs: 30_000 });
+  /*
+   * ── **整个面板默认收起**（2026-10-13 用户要求）────────────────────────
+   *
+   * 折叠态默认暂停 `/agent-audit` 轮询，仅在用户展开且标签页可见时拉取并定时刷新；
+   * 切换机器人时重置折叠态并用 deps=[traderId] 清空上一家缓存。
+   */
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    setOpen(false);
+  }, [traderId]);
+
+  const tabVisible = useTabVisible();
+  const query = usePolled((signal) => api.traderAgentAudit(traderId, 20, signal), {
+    intervalMs: 30_000,
+    enabled: Number.isFinite(traderId),
+    paused: !open || !tabVisible,
+    deps: [traderId],
+  });
   const data: AgentAudit | null | undefined = query.data;
 
   const runs = data?.runs ?? [];
   const experiments = data?.experiments ?? [];
   const memory = data?.memory ?? [];
   const total = runs.length + experiments.length + memory.length;
-
-  /*
-   * ── **整个面板默认收起**（2026-10-13 用户要求）────────────────────────
-   *
-   * 用户的原话：
-   * > 「这一块功能有存在的价值吗？（我作为真人来说没有看出来这个有什么用，
-   * >  也不知道他是干嘛的，你先做**最小化调整改动，做成默认收缩隐藏**）」
-   *
-   * ## 他说得对：默认展开时它只是占地方
-   *
-   * 默认展开的样子是「标题 + 一句说明 + 三个都收起的行」——
-   * **一个字的有用信息都没给，却占了一整屏的宽度与高度**。
-   * 而三张表各自**本来就是收起**的（`Section` 的 `useState(false)`），
-   * 所以用户看到的就是一个"什么都没显示的大框"。
-   *
-   * ## 为什么保留它（而不是删掉）
-   *
-   * 它是用户 2026-10-12 明确要求的「**汇报工作的**」那一环 ——
-   * 数据是真的（`#10` 上 runs 280 / experiments 24 / memory 90），
-   * 只是**默认不该占地方**。
-   *
-   * ⚠️ 收起时把**条数**显示在标题上（`智能体审计 · 3 类记录`）——
-   * 否则"收起了"与"没数据"在界面上长得一样。
-   */
-  const [open, setOpen] = useState(false);
 
   return (
     <Panel>
@@ -205,7 +193,13 @@ export function AgentAuditPanel({ traderId }: { traderId: number }): React.React
       >
         <span className="text-base font-medium text-ink-hi">智能体审计</span>
         <span className="num text-xs text-ink-faint">
-          {total === 0 ? '暂无记录' : `${total} 条记录`}
+          {data === null || data === undefined
+            ? open && query.loading
+              ? '正在读取…'
+              : '点击展开'
+            : total === 0
+              ? '暂无记录'
+              : `${total} 条记录`}
         </span>
         <span className="min-w-0 flex-1 truncate text-xs text-ink-faint">
           团队做过什么、改了什么、学到了什么

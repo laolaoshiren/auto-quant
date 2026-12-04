@@ -9,7 +9,7 @@
  */
 import { useEffect, useId, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import type { EquitySnapshot } from '@aq/shared';
+import { fmtBeijingTime, type EquitySnapshot } from '@aq/shared';
 import { fmtDateTime, fmtInt, fmtNum, fmtTime } from '../lib/format';
 import {
   axisTicks,
@@ -101,7 +101,8 @@ function EquityTooltip({
   if (!point) return null;
 
   const floating = point.unrealizedPnl ?? 0;
-  const sinceBaseline = baseline === undefined ? undefined : point.equity - baseline;
+  const hasBaseline = baseline !== undefined && Number.isFinite(baseline) && baseline > 0;
+  const sinceBaseline = hasBaseline ? point.equity - baseline : undefined;
   const accentStroke = rising ? ink.up : ink.down;
 
   return (
@@ -155,7 +156,7 @@ function EquityTooltip({
       {/* 相对**初始权益**：这个账户从开头到现在赚了多少（图上那条虚线）。 */}
       {sinceBaseline !== undefined && (
         <div className="mt-1 flex items-baseline justify-between gap-3 border-t border-base-750/80 pt-1">
-          <span className="text-xs text-ink-lo">相对初始</span>
+          <span className="text-xs text-ink-lo">{metric === 'account' ? '相对账户初始' : '相对初始'}</span>
           <span className={`num text-xs font-semibold ${deltaTone(sinceBaseline)}`}>
             {deltaText(sinceBaseline, baseline)}
           </span>
@@ -311,48 +312,42 @@ export function DashboardEquityChart({
     .filter((point) => Number.isFinite(point.t));
 
   /*
-   * 若机器人正在运行且拿到了实时读数，当最新快照已过去 > 60s 时补一个当前时刻点：
-   * 既让曲线自然延伸到「现在」，也避免空仓心跳去重期间误显示「暂无足够快照」。
+   * 若机器人正在运行且拿到了实时读数，当最新快照已过期（>60s）或实时权益已发生可见变动（或尚未落库首条快照）时，
+   * 补一个当前时刻点，确保曲线末端高度始终与上方「本段变化」windowLast 对齐。
    */
   const nowMs = Date.now();
   const lastRaw = rawPoints[rawPoints.length - 1];
-  const withLivePoints: EquityPoint[] =
-    liveEquity !== undefined &&
-    Number.isFinite(liveEquity) &&
-    lastRaw &&
-    nowMs - lastRaw.t > 60_000
-      ? [
-          ...rawPoints,
-          {
-            t: nowMs,
-            equity: liveEquity,
-            unrealizedPnl: liveUnrealizedPnl ?? lastRaw.unrealizedPnl ?? 0,
-            openPositions: liveOpenPositions ?? lastRaw.openPositions ?? 0,
-          },
-        ]
-      : rawPoints;
+  const hasValidLive = liveEquity !== undefined && Number.isFinite(liveEquity) && liveEquity > 0;
+  const livePoint: EquityPoint | null = hasValidLive
+    ? {
+        t: lastRaw ? Math.max(nowMs, lastRaw.t + 1) : nowMs,
+        equity: liveEquity,
+        unrealizedPnl: liveUnrealizedPnl ?? lastRaw?.unrealizedPnl ?? 0,
+        openPositions: liveOpenPositions ?? lastRaw?.openPositions ?? 0,
+      }
+    : null;
+  const shouldAppendLive =
+    livePoint !== null &&
+    (!lastRaw || nowMs - lastRaw.t > 60_000 || Math.abs(livePoint.equity - lastRaw.equity) > 1e-4);
+  const withLivePoints: EquityPoint[] = shouldAppendLive ? [...rawPoints, livePoint] : rawPoints;
 
+  const hasValidBaseline = baseline !== undefined && Number.isFinite(baseline) && baseline > 0;
+  const padRef = hasValidBaseline
+    ? baseline
+    : (withLivePoints[0]?.equity ?? (hasValidLive ? liveEquity : 0));
   const insufficient = withLivePoints.length < 2;
-  const points = insufficient ? padEquityPoints(withLivePoints, range, baseline) : withLivePoints;
+  const points = insufficient ? padEquityPoints(withLivePoints, range, padRef) : withLivePoints;
 
   const values = points.map((p) => p.equity);
   const min = Math.min(...values);
   const max = Math.max(...values);
-  /*
-   * A *minimum* pad, not just a proportional one.
-   *
-   * A fully flat account (every snapshot equal) would otherwise collapse to a
-   * zero-height domain and the curve renders pinned to one edge — or not at all.
-   * 0.5 is small enough to stay honest on a large account and large enough to
-   * keep a quiet one visible.
-   */
   const pad = Math.max((max - min) * 0.12, Math.abs(max) * 0.002, 0.5);
   const domain: [number, number] = [min - pad, max + pad];
   const first = values[0] ?? 0;
   const last = values[values.length - 1] ?? 0;
   const rising = last >= first;
   const stroke = rising ? ink.up : ink.down;
-  const referenceValue = baseline ?? first;
+  const referenceValue = hasValidBaseline ? baseline : first;
   const unit = asset?.trim() || 'USDT';
 
   // 一天半以内用时钟，更长用日期；选择「全部」时按实际数据跨度判断，避免同日重复显示多个 `11-25`。
@@ -362,8 +357,8 @@ export function DashboardEquityChart({
   const hourlyAxis =
     (Number.isFinite(rawRangeSpan) ? rawRangeSpan : actualSpan) <= HOURLY_AXIS_MAX_MS;
   const axisTick = hourlyAxis
-    ? (value: number) => fmtTime(new Date(value).toISOString())
-    : (value: number) => new Date(value).toLocaleDateString('en-CA', { month: '2-digit', day: '2-digit' });
+    ? (value: number) => fmtTime(value)
+    : (value: number) => fmtBeijingTime(value, 'md');
   const ticks = axisTicks(points, hourlyAxis ? '1D' : range);
   const lastIndex = points.length - 1;
   // 真实峰值标注点：仅当区间内确有波动且峰值不是首尾端点时，在最高点上方打一个轻盈的菱形峰标。
@@ -439,20 +434,22 @@ export function DashboardEquityChart({
                * ⚠️ `baseline` 必须传进去，否则提示框只能给出一个孤零零的绝对权益，
                * 回答不了"我在这一刻是赚还是亏"。它就是图上那条「初始」虚线。
                */
-              content={<EquityTooltip baseline={baseline} asset={unit} metric={metric} ink={ink} rising={rising} />}
+              content={<EquityTooltip baseline={hasValidBaseline ? baseline : undefined} asset={unit} metric={metric} ink={ink} rising={rising} />}
               cursor={<EquityCursor stroke={stroke} />}
               shared={false}
               isAnimationActive={false}
               wrapperStyle={{ outline: 'none', zIndex: 20 }}
             />
-            <ReferenceLine
-              y={referenceValue}
-              stroke={ink.rule}
-              strokeDasharray="4 4"
-              strokeOpacity={0.7}
-              label={{ value: '初始', fill: ink.axis, fontSize: 10, position: 'insideTopRight' }}
-              ifOverflow="extendDomain"
-            />
+            {referenceValue > 0 && (
+              <ReferenceLine
+                y={referenceValue}
+                stroke={ink.rule}
+                strokeDasharray="4 4"
+                strokeOpacity={0.7}
+                label={{ value: metric === 'account' && hasValidBaseline ? '账户初始' : '初始', fill: ink.axis, fontSize: 10, position: 'insideTopRight' }}
+                ifOverflow="extendDomain"
+              />
+            )}
             {/* 主面积 + 利落主曲线 + 柔和实时末端呼吸点 / 真实峰值轻标记 */}
             <Area
               type="monotone"

@@ -35,6 +35,8 @@ import {
   committedCapitalOf,
   fleetTotals,
   groupTradersByAccount,
+  isFleetLiveTrader,
+  kpiTradersOf,
   paperEquityContributor,
   realizedPnlOf,
 } from './fleetTotals';
@@ -547,4 +549,29 @@ test('★ 运行中的实盘账户空仓心跳去重期间不得误报为「读�
   const accStopped = totals.accounts.find((a) => a.exchangeAccountId === 4);
   assert.equal(accRunning?.accountEquityStale, false, '有机器人在跑时不该误报读数过期');
   assert.equal(accStopped?.accountEquityStale, true, '全部已停止且快照超 1 小时才标记旧读数');
+});
+
+test('★★★ P0 #3 kpiTradersOf：混合舰队下 Card 2/3 遵循实盘优先契约，纯模拟盘时才统计模拟盘', () => {
+  const live = trader({ id: 1, exchangeAccountId: 10, dryRun: false });
+  const paperBound = trader({ id: 2, exchangeAccountId: 10, dryRun: true });
+  const paperPure = trader({ id: 3, exchangeAccountId: null, dryRun: true });
+  const dryRun = { 1: false, 2: true, 3: true };
+
+  assert.equal(isFleetLiveTrader(live, dryRun), true);
+  assert.equal(isFleetLiveTrader(paperBound, dryRun), false);
+  assert.equal(isFleetLiveTrader(paperPure, dryRun), false);
+
+  const mixed = kpiTradersOf([live, paperBound, paperPure], false, dryRun);
+  assert.deepEqual(
+    mixed.map((t) => t.id),
+    [1],
+    '★ 存在实盘账户时（!paperOnlyFleet），KPI 卡必须严格排除所有模拟盘，与 OverviewPage 及 Card 1 对齐',
+  );
+
+  const onlyPaper = kpiTradersOf([paperBound, paperPure], true, dryRun);
+  assert.deepEqual(
+    onlyPaper.map((t) => t.id),
+    [2, 3],
+    '纯模拟盘舰队时才汇总模拟盘',
+  );
 });

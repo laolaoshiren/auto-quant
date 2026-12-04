@@ -39,7 +39,7 @@ import {
   Spinner3,
   cn,
 } from '../components/ui';
-import { fmtClockOffsetMs, fmtInt, timeAgo } from '../lib/format';
+import { fmtClockOffsetMs, fmtInt, fmtTime, timeAgo } from '../lib/format';
 import { shouldBackfill } from '../lib/logBackfill';
 
 type Level = 'all' | 'info' | 'warn' | 'error';
@@ -52,7 +52,7 @@ function FeedClock({ lastEventAt }: { lastEventAt: number | null }) {
   return (
     <span>
       最近事件 {timeAgo(lastEventAt ? new Date(lastEventAt).toISOString() : null)} · 时刻{' '}
-      {new Date(tick).toLocaleTimeString('en-GB', { hour12: false })}
+      {fmtTime(tick)}
     </span>
   );
 }
@@ -92,8 +92,7 @@ function safeIsoTime(value: string): string {
 }
 
 function safeClockTime(value: string): string {
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString('en-GB', { hour12: false }) : '—';
+  return fmtTime(value);
 }
 
 const LEVELS: Array<{ id: Level; label: string; code?: string }> = [

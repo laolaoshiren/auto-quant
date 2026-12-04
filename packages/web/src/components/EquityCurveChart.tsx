@@ -18,6 +18,7 @@
  * The arithmetic the two implementations share lives in `./equityCurve` — plain
  * numbers and strings, no charting dependency.
  */
+import { fmtBeijingTime } from '@aq/shared';
 import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { fmtDateTime, fmtTime } from '../lib/format';
 import { axisTicks, equityAxisFormatter, HOURLY_AXIS_MAX_MS, rangeSpanMs, type EquityPoint } from './equityCurve';
@@ -231,9 +232,8 @@ export function EquityCurveChart({
   const hourlyAxis =
     (Number.isFinite(rawRangeSpan) ? rawRangeSpan : actualSpan) <= HOURLY_AXIS_MAX_MS;
   const axisTick = hourlyAxis
-    ? (value: number) => fmtTime(new Date(value).toISOString())
-    : (value: number) =>
-        new Date(value).toLocaleDateString('en-CA', { month: '2-digit', day: '2-digit' });
+    ? (value: number) => fmtTime(value)
+    : (value: number) => fmtBeijingTime(value, 'md');
   const ticks = axisTicks(points, hourlyAxis ? '1D' : range);
 
   return (

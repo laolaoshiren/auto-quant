@@ -53,18 +53,39 @@ import type { EquityContributor } from '../components/equityCurve';
  *      哪怕它绑定了某个真实账户，它的模拟盈亏与快照也不属于该真实钱包，
  *      混进来会污染实盘账户的本金、净盈亏与曲线。
  */
+export function isFleetLiveTrader(
+  trader: Pick<TraderRow, 'id' | 'exchangeAccountId' | 'dryRun'>,
+  dryRun?: Record<number, boolean | null | undefined>,
+): boolean {
+  if (trader.exchangeAccountId === null) return false;
+  return (dryRun?.[trader.id] ?? trader.dryRun) !== true;
+}
+
+/**
+ * 舰队顶部 KPI 卡与费用拆分纳入的机器人子集：
+ * - 存在实盘账户时（!paperOnlyFleet）严格只计实盘机器人，排除模拟盘（与 OverviewPage 契约一致）；
+ * - 仅纯模拟盘舰队时才汇总模拟盘。
+ */
+export function kpiTradersOf<T extends Pick<TraderRow, 'id' | 'exchangeAccountId' | 'dryRun'>>(
+  traders: readonly T[],
+  paperOnlyFleet: boolean,
+  dryRun?: Record<number, boolean | null | undefined>,
+): T[] {
+  return paperOnlyFleet
+    ? traders.filter((t) => !isFleetLiveTrader(t, dryRun))
+    : traders.filter((t) => isFleetLiveTrader(t, dryRun));
+}
+
 export function groupTradersByAccount(
   traders: readonly TraderRow[],
   dryRun?: Record<number, boolean | null | undefined>,
 ): Map<number, TraderRow[]> {
   const groups = new Map<number, TraderRow[]>();
   for (const trader of traders) {
-    if (trader.exchangeAccountId === null) continue;
-    const isPaper = dryRun?.[trader.id] ?? trader.dryRun;
-    if (isPaper === true) continue;
-    const group = groups.get(trader.exchangeAccountId);
+    if (!isFleetLiveTrader(trader, dryRun)) continue;
+    const group = groups.get(trader.exchangeAccountId!);
     if (group) group.push(trader);
-    else groups.set(trader.exchangeAccountId, [trader]);
+    else groups.set(trader.exchangeAccountId!, [trader]);
   }
   return groups;
 }

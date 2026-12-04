@@ -46,6 +46,7 @@ export function ClosePositionModal({
   const label = isAll ? `全部 ${symbols.length} 个持仓` : target;
 
   const submit = async () => {
+    if (busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -72,7 +73,7 @@ export function ClosePositionModal({
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={busy ? () => {} : onClose}
       title={isAll ? '全部平仓' : '手工平仓'}
       width="max-w-md"
       footer={

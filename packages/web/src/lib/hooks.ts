@@ -120,11 +120,49 @@ export interface QueryState<T> {
  * ⚠️ **不因 `intervalMs`/`nonce` 变化清 data**：手动 `reload()` 与轮询节奏变化
  * 都不改变"这是谁的数"，清掉只会让表格闪一下白。
  */
+export function resolvePolledTransition(params: {
+  enabled: boolean;
+  paused: boolean;
+  depsChanged: boolean;
+  nonceChanged: boolean;
+  hasData: boolean;
+  updatedAt: number | null;
+  intervalMs: number;
+  now: number;
+}): {
+  shouldClear: boolean;
+  loading: boolean;
+  shouldStop: boolean;
+  shouldFetchNow: boolean;
+} {
+  if (!params.enabled) {
+    return { shouldClear: true, loading: false, shouldStop: true, shouldFetchNow: false };
+  }
+  const hasUsableData = params.hasData && !params.depsChanged;
+  if (params.paused) {
+    return {
+      shouldClear: params.depsChanged,
+      loading: false,
+      shouldStop: true,
+      shouldFetchNow: false,
+    };
+  }
+  const stale =
+    params.updatedAt === null ||
+    (params.intervalMs > 0 && params.now - params.updatedAt >= params.intervalMs);
+  return {
+    shouldClear: params.depsChanged,
+    loading: !hasUsableData,
+    shouldStop: false,
+    shouldFetchNow: params.depsChanged || !hasUsableData || params.nonceChanged || stale,
+  };
+}
+
 export function usePolled<T>(
   loader: (signal: AbortSignal) => Promise<T>,
-  options: { intervalMs?: number; enabled?: boolean; deps?: unknown[] } = {},
+  options: { intervalMs?: number; enabled?: boolean; paused?: boolean; deps?: unknown[] } = {},
 ): QueryState<T> {
-  const { intervalMs = 0, enabled = true } = options;
+  const { intervalMs = 0, enabled = true, paused = false } = options;
   const deps = options.deps ?? [];
   /*
    * 依赖用**序列化后的字符串**参与 effect 依赖数组。
@@ -139,43 +177,54 @@ export function usePolled<T>(
 
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(enabled);
+  const [loading, setLoading] = useState(enabled && !paused);
   const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   const [nonce, setNonce] = useState(0);
+  const nonceRef = useRef(nonce);
 
   const loaderRef = useRef(loader);
   loaderRef.current = loader;
 
   /**
-   * `data` 的镜像 —— **给 catch 里判断"有没有旧读数"用**。
+   * `data` 的镜像 —— **给 catch 里判断"有没有旧读数"用**，也用于同步判定是否已有缓存。
    *
-   * 不能直接读 `data`：那个值被闭包捕获在 effect 创建时，轮询跑起来之后
-   * 它永远是旧的那份（`null`），于是"有旧数据就容忍一次失败"的判断会永远走不通。
+   * 不能只靠 render 同步：当 effect 内刚调完 `clear()`，同一帧必须立刻看到 `null`。
    */
   const dataRef = useRef<T | null>(null);
   dataRef.current = data;
+  const updatedAtRef = useRef<number | null>(null);
+  updatedAtRef.current = updatedAt;
 
   const reload = useCallback(() => setNonce((n) => n + 1), []);
 
   const clear = useCallback(() => {
+    dataRef.current = null;
+    updatedAtRef.current = null;
     setData(null);
     setError(null);
     setUpdatedAt(null);
   }, []);
 
   useEffect(() => {
-    if (!enabled) {
-      setLoading(false);
-      /* 这个查询现在不成立：留着旧 data 只会让下一个使用它的人读到别人的数。 */
-      clear();
-      return;
-    }
+    const depsChanged = depsKeyRef.current !== depsKey;
+    if (depsChanged) depsKeyRef.current = depsKey;
+    const nonceChanged = nonceRef.current !== nonce;
+    if (nonceChanged) nonceRef.current = nonce;
 
-    /* 换主体（deps 变）→ 旧读数与错误都不属于新主体。 */
-    if (depsKeyRef.current !== depsKey) {
-      depsKeyRef.current = depsKey;
-      clear();
-    }
+    const transition = resolvePolledTransition({
+      enabled,
+      paused,
+      depsChanged,
+      nonceChanged,
+      hasData: dataRef.current !== null,
+      updatedAt: updatedAtRef.current,
+      intervalMs,
+      now: Date.now(),
+    });
+
+    if (transition.shouldClear) clear();
+    setLoading(transition.loading);
+    if (transition.shouldStop) return;
 
     const controller = new AbortController();
     let disposed = false;
@@ -183,39 +232,6 @@ export function usePolled<T>(
     // deadlock the restarted effect: the previous run is still unwinding from
     // its abort while the new run checks the flag and bails out.
     let busy = false;
-    /**
-     * ⚠️ **连续失败次数** —— 单次失败不打扰用户（2026-10-18 用户报）。
-     *
-     * ## 症状
-     *
-     * 用户截图：页面底部闪出一条红色提示
-     * ```
-     *   ⚠ 持仓暂时读不到（不代表没有持仓）：暂时连不上服务… 页面会自动重试
-     * ```
-     * 原话是「是不是的闪这么一下在页面上完全不合理」「这些不应该是系统内部\
-     * 后台处理的吗」。
-     *
-     * ## 为什么它会闪
-     *
-     * 轮询每 N 秒发一次。**只要有一次失败**（部署重启、网络抖动、一次超时），
-     * 原来的实现就立刻 `setError(...)` ⇒ 红条出现；下一次成功又消失。
-     * 于是用户看到一个反复闪的红条 —— 而**数据其实一直是好的**
-     *（`data !== null`，界面显示的是 N 秒前的真实读数）。
-     *
-     * ## 正确的形态
-     *
-     * ```
-     *   第 1 次失败  → 静默（大概率是抖动，下一次就好了）
-     *   第 2 次连续  → 才提示（连着两次说明真的有问题）
-     *   任何一次成功 → 计数归零、错误清空
-     * ```
-     *
-     * ⇒ 用户只在**真的持续读不到**时才看到红条，而不是被抖动静音骚扰。
-     *
-     * ⚠️ **首次加载（还没有任何 data）例外**：那时没有旧读数可以显示，
-     * 必须立刻说"读不到"，否则用户面对一片空白而不知道发生了什么
-     *（见下面 `TOLERATE_FAILURES` 的用法）。
-     */
     let consecutiveFailures = 0;
 
     const run = async () => {
@@ -224,10 +240,13 @@ export function usePolled<T>(
       try {
         const result = await loaderRef.current(controller.signal);
         if (disposed) return;
+        const now = Date.now();
         consecutiveFailures = 0;
+        dataRef.current = result;
+        updatedAtRef.current = now;
         setData(result);
         setError(null);
-        setUpdatedAt(Date.now());
+        setUpdatedAt(now);
       } catch (err) {
         if (disposed || (err as Error).name === 'AbortError') return;
         consecutiveFailures += 1;
@@ -245,10 +264,15 @@ export function usePolled<T>(
       }
     };
 
-    void run();
+    if (transition.shouldFetchNow) {
+      void run();
+    }
     let timer: number | null = null;
     if (intervalMs > 0) {
-      timer = window.setInterval(() => void run(), intervalMs);
+      timer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        void run();
+      }, intervalMs);
     }
 
     return () => {
@@ -256,7 +280,7 @@ export function usePolled<T>(
       controller.abort();
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [enabled, intervalMs, nonce, depsKey, clear]);
+  }, [enabled, paused, intervalMs, nonce, depsKey, clear]);
 
   return { data, error, loading, updatedAt, stale: data !== null && error !== null, reload };
 }
@@ -316,7 +340,10 @@ export function useCopy(timeoutMs = 1400): { copied: boolean; copy: (text: strin
 export function useTicker(intervalMs = 1000): number {
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setTick(Date.now()), intervalMs);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setTick(Date.now());
+    }, intervalMs);
     return () => window.clearInterval(timer);
   }, [intervalMs]);
   return tick;

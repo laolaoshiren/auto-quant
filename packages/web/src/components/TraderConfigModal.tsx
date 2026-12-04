@@ -109,6 +109,7 @@ export function TraderConfigModal({
   const usesModelPicker = modeUsesModelPicker(trader.mode);
 
   const save = async () => {
+    if (busy) return;
     setError(null);
     setBaselineWarning(null);
     if (!name.trim()) {

@@ -23,6 +23,7 @@ import test from 'node:test';
 import {
   axisTicks,
   hasEquityVariation,
+  mergeEquityCurves,
   padEquityPoints,
   rangeSpanMs,
   EQUITY_BUCKET_MS,
@@ -365,4 +366,79 @@ test('★★ padEquityPoints：固定区间与 >=2 点边界行为正确，且 D
     /padEquityPoints\(/.test(dashboardSrc),
     '★ DashboardCharts 必须走 padEquityPoints 兜底，避免 ALL + <2 点时算出 now - Infinity',
   );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  mergeEquityCurves 桶游标推进边界（P1 #8）                                 */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ mergeEquityCurves：末桶非整点快照能被当前桶读取，不再整体滞后一桶或丢最新点', () => {
+  const base = Date.parse('2026-12-01T00:00:00.000Z');
+  const step = EQUITY_BUCKET_MS;
+  const makeSnap = (
+    offsetMs: number,
+    equity: number,
+    unrealizedPnl: number,
+    openPositions: number,
+  ) => ({
+    traderId: 1,
+    timestamp: new Date(base + offsetMs).toISOString(),
+    equity,
+    unrealizedPnl,
+    openPositions,
+    availableBalance: equity,
+    marginUsed: 0,
+    accountEquity: equity,
+    accountUnrealizedPnl: unrealizedPnl,
+  });
+
+  const pts = mergeEquityCurves([
+    {
+      baseline: { 1: 100 },
+      series: {
+        1: [makeSnap(15_000, 105, 1, 1), makeSnap(step + 20_000, 112, 2, 2)],
+      },
+    },
+  ]);
+
+  assert.equal(pts.length, 2);
+  assert.equal(pts[0]!.t, base);
+  assert.equal(pts[0]!.equity, 105, '第 1 桶内的非整点快照必须在第 1 桶生效');
+  assert.equal(pts[1]!.t, base + step);
+  assert.equal(pts[1]!.equity, 112, '末桶内的非整点最新快照必须被末桶读取');
+  assert.equal(pts[1]!.unrealizedPnl, 2);
+  assert.equal(pts[1]!.openPositions, 2);
+});
+
+test('★★ mergeEquityCurves：同一桶内存在多条快照时取该桶内最后一条最新值', () => {
+  const base = Date.parse('2026-12-01T00:00:00.000Z');
+  const makeSnap = (
+    offsetMs: number,
+    equity: number,
+    unrealizedPnl: number,
+    openPositions: number,
+  ) => ({
+    traderId: 1,
+    timestamp: new Date(base + offsetMs).toISOString(),
+    equity,
+    unrealizedPnl,
+    openPositions,
+    availableBalance: equity,
+    marginUsed: 0,
+    accountEquity: equity,
+    accountUnrealizedPnl: unrealizedPnl,
+  });
+
+  const pts = mergeEquityCurves([
+    {
+      baseline: { 1: 100 },
+      series: {
+        1: [makeSnap(5_000, 101, 0, 0), makeSnap(45_000, 109, 3, 1)],
+      },
+    },
+  ]);
+
+  assert.equal(pts.length, 1);
+  assert.equal(pts[0]!.t, base);
+  assert.equal(pts[0]!.equity, 109, '单桶/末桶有多条快照时应读到本桶内最后一条快照');
 });

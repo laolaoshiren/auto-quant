@@ -15,7 +15,7 @@
  * - `prefers-reduced-motion: reduce` 下在数据/主题/尺寸变化时主动触发单帧静绘，杜绝异步数据晚到后的空画布。
  */
 import { useEffect, useMemo, useRef, useSyncExternalStore, type RefObject } from 'react';
-import type { DecisionRecord } from '@aq/shared';
+import { BEIJING_OFFSET_MS, fmtBeijingTime, type DecisionRecord } from '@aq/shared';
 import type { ManagedRadarItemView, MarketSymbol } from '../../lib/api';
 import type { EquityPoint } from '../equityCurve';
 import { fmtAsset, fmtPercent, fmtPriceUsd, fmtUsdSigned } from '../../lib/format';
@@ -259,14 +259,15 @@ export function HeatclockCanvas({
     const buckets = new Float32Array(96);
     const bucketSign = new Int8Array(96);
     for (const p of curve) {
-      const dt = new Date(p.t);
-      const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
+      const bj = new Date(p.t + BEIJING_OFFSET_MS);
+      const slot = (bj.getUTCHours() * 4 + Math.floor(bj.getUTCMinutes() / 15)) % 96;
       buckets[slot] = Math.min(1, buckets[slot]! + 0.25);
     }
     for (const rec of decisions) {
-      const dt = new Date(rec.timestamp);
-      if (Number.isNaN(dt.getTime())) continue;
-      const slot = (dt.getHours() * 4 + Math.floor(dt.getMinutes() / 15)) % 96;
+      const ms = Date.parse(rec.timestamp);
+      if (!Number.isFinite(ms)) continue;
+      const bj = new Date(ms + BEIJING_OFFSET_MS);
+      const slot = (bj.getUTCHours() * 4 + Math.floor(bj.getUTCMinutes() / 15)) % 96;
       buckets[slot] = Math.min(1, buckets[slot]! + 0.55);
       if (rec.decisions.some((x) => x.action !== 'wait' && x.action !== 'skip')) {
         bucketSign[slot] = 1;
@@ -353,8 +354,13 @@ export function HeatclockCanvas({
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
-      const now = new Date();
-      const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds() + now.getMilliseconds() / 1000;
+      const nowMs = Date.now();
+      const bjNow = new Date(nowMs + BEIJING_OFFSET_MS);
+      const nowSec =
+        bjNow.getUTCHours() * 3600 +
+        bjNow.getUTCMinutes() * 60 +
+        bjNow.getUTCSeconds() +
+        bjNow.getUTCMilliseconds() / 1000;
       const nowAngle = (nowSec / 86400) * Math.PI * 2 - Math.PI / 2;
 
       // 旋转激光尾迹
@@ -555,7 +561,7 @@ export function HeatclockCanvas({
       const wrText =
         d.winRatePct !== null
           ? `胜率 ${d.winRatePct.toFixed(0)}% · ${d.wins}盈/${d.losses}亏`
-          : now.toLocaleTimeString('zh-CN', { hour12: false });
+          : fmtBeijingTime(nowMs, 'hms');
       ctx.fillText(wrText, cx, cy + 29 * scale, innerR * 1.46);
     },
     [isLight, accountEquity, realizedPnl, returnPct, winRatePct, wins, losses, paperOnly, precomputed],

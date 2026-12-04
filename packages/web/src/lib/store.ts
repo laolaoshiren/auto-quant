@@ -34,6 +34,7 @@ import type {
 import { orderPurposeLabel, orderStatusLabel, traderStatusLabel } from '@aq/shared';
 import { closeReasonLabel, useSummaries } from './summaries';
 import { fmtSigned, sideLabel } from './format';
+import { preferCompletedDecision } from './decisionPending';
 import { upsertLiveOrder } from './orderMerge';
 
 /* -------------------------------------------------------------------------- */
@@ -378,6 +379,58 @@ const MAX_LOGS = 600;
 const MAX_CYCLE_STEPS = 60;
 const MAX_PER_TRADER = 120;
 
+/** 按 `timestamp` 去重合并实时权益快照，防止 WS 重放重复追加相同时间戳记录。 */
+export function upsertLiveEquity(
+  list: readonly EquitySnapshot[],
+  incoming: EquitySnapshot,
+  limit: number,
+): EquitySnapshot[] {
+  const idx = list.findIndex((s) => s.timestamp === incoming.timestamp);
+  if (idx >= 0) {
+    const next = [...list];
+    next[idx] = incoming;
+    return next;
+  }
+  return [...list, incoming].slice(-limit);
+}
+
+/** 按 `id > 0` 去重写入实时成交记录，防止重连或广播重复写同一笔成交。 */
+export function upsertLiveTrade(
+  list: readonly TradeRecord[],
+  incoming: TradeRecord,
+  limit: number,
+): TradeRecord[] {
+  if (incoming.id > 0) {
+    const idx = list.findIndex((t) => t.id === incoming.id);
+    if (idx >= 0) {
+      const next = [...list];
+      next[idx] = incoming;
+      return next;
+    }
+  }
+  return [incoming, ...list].slice(0, limit);
+}
+
+/** 合并实时/重放决策记录：按 `id` 或同轮占位合并，且已完成终态优先于 pending 占位行。 */
+export function upsertLiveDecision(
+  list: readonly DecisionRecord[],
+  incoming: DecisionRecord,
+  limit: number,
+): DecisionRecord[] {
+  const idx = list.findIndex(
+    (d) =>
+      (incoming.id > 0 && d.id === incoming.id) ||
+      (d.cycleNumber === incoming.cycleNumber &&
+        (d.id <= 0 || incoming.id <= 0 || d.id === incoming.id)),
+  );
+  if (idx >= 0) {
+    const next = [...list];
+    next[idx] = preferCompletedDecision(next[idx]!, incoming);
+    return next;
+  }
+  return [incoming, ...list].slice(0, limit);
+}
+
 function emptyTraderLive(): TraderLive {
   return {
     status: null,
@@ -572,7 +625,7 @@ export const useEvents = create<EventState>((set, get) => ({
     };
   },
 
-  disconnect: (reason = null) => {
+  disconnect: (reason) => {
     if (reconnectTimer !== null) {
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -585,12 +638,13 @@ export const useEvents = create<EventState>((set, get) => ({
       socket.close();
       socket = null;
     }
-    set({
+    set((state) => ({
       status: 'idle',
       attempts: 0,
-      blockedReason: reason,
-      byTrader: clearAllLiveCycles(get().byTrader),
-    });
+      // 未传显式 reason（例如 ShellRuntime 卸载清理）时保留已有的 blockedReason，免得覆盖登出原因。
+      blockedReason: reason !== undefined ? reason : state.blockedReason,
+      byTrader: clearAllLiveCycles(state.byTrader),
+    }));
   },
 
   /*
@@ -710,7 +764,9 @@ export const useEvents = create<EventState>((set, get) => ({
       const next = { ...current };
       if (event.type === 'decision') clearLiveCycle(next, event.record.cycleNumber);
       else if (event.type === 'cycle_end') clearLiveCycle(next, event.cycleNumber);
-      else if (event.type === 'trader_status' && event.status === 'stopped') clearLiveCycle(next);
+      else if (event.type === 'trader_status' && (event.status === 'stopped' || event.status === 'error')) {
+        clearLiveCycle(next);
+      }
 
       return next.liveCycle === current.liveCycle ? {} : { byTrader: { ...state.byTrader, [event.traderId]: next } };
     });
@@ -791,7 +847,7 @@ export const useEvents = create<EventState>((set, get) => ({
           next.positions = event.positions;
           break;
         case 'equity':
-          next.equity = [...current.equity, event.snapshot].slice(-MAX_PER_TRADER * 4);
+          next.equity = upsertLiveEquity(current.equity, event.snapshot, MAX_PER_TRADER * 4);
           break;
         case 'order':
           /*
@@ -801,10 +857,10 @@ export const useEvents = create<EventState>((set, get) => ({
           next.orders = upsertLiveOrder(current.orders, event.order, MAX_PER_TRADER);
           break;
         case 'trade':
-          next.trades = [event.trade, ...current.trades].slice(0, MAX_PER_TRADER);
+          next.trades = upsertLiveTrade(current.trades, event.trade, MAX_PER_TRADER);
           break;
         case 'decision':
-          next.decisions = [event.record, ...current.decisions].slice(0, MAX_PER_TRADER);
+          next.decisions = upsertLiveDecision(current.decisions, event.record, MAX_PER_TRADER);
           break;
         case 'cycle_end':
           next.decisions = current.decisions.map((record, index) =>

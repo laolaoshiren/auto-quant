@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
+import { fmtTime } from '../../lib/format';
 import type { LiveCycle } from '../../lib/store';
 import { humanizeToolNames } from '../../lib/toolLabels';
 import { cn } from '../ui';
@@ -143,7 +144,7 @@ function CycleSteps({ steps, elapsedSec }: { steps: LiveCycle['steps']; elapsedS
               <li key={`${s.at}-${i}`} className="flex min-w-0 items-start gap-2">
                 {/* 时刻与耗时都是**读数**，用能看清的一档。 */}
                 <span className="num shrink-0 text-ink-lo">
-                  {new Date(s.at).toLocaleTimeString('en-GB', { hour12: false })}
+                  {fmtTime(s.at)}
                 </span>
                 {/*
                   ⚠️ **状态标记说的是实话，不编造成功/失败。**

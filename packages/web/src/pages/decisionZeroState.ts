@@ -68,6 +68,9 @@
  * （`deskOutput.ts` 用 `verdict.ok` 与未闭合围栏区分它们），而 `ok` 不可能是零决策。
  * 名字不同是刻意的：**这里分的是"界面该说什么"**，不是复述后端的状态机。
  */
+import type { DecisionRecord } from '@aq/shared';
+import { ZERO_DECISION_COPY, type ZeroDecisionCopy } from './decisionZeroStateCopy.js';
+
 export type ZeroDecisionKind =
   /** 判断：裁决官以文字给出「不行动」（模型只写了散文）。**不是故障。** */
   | 'no-block-judgment'
@@ -237,4 +240,44 @@ export function classifyZeroDecision(rawResponse: string): ZeroDecisionKind {
  */
 export function looksLikeParseFailure(rawResponse: string): boolean {
   return classifyZeroDecision(rawResponse) !== 'no-block-judgment';
+}
+
+/**
+ * 解析 `decisions === []` 时的标题/详情/故障态：
+ * - 若团队解析块本身命中失败形态（bad-json / truncated / no-output / not-decisions），沿用五态裁决文案；
+ * - 若未命中团队块且本轮明确失败（`!record.success || record.error`），说明是非团队/通用周期失败，
+ *   绝不能误显示成「裁决官选择观望或持仓」；
+ * - 其余情况保留常规观望/空决策文案。
+ */
+export function resolveEmptyDecisionDisplay(
+  record: Pick<DecisionRecord, 'rawResponse' | 'success' | 'error'>,
+): ZeroDecisionCopy & { isFailure: boolean } {
+  const kind = classifyZeroDecision(record.rawResponse ?? '');
+  if (kind !== 'no-block-judgment') {
+    return { ...ZERO_DECISION_COPY[kind], isFailure: true };
+  }
+  const errText = record.error?.trim() ?? '';
+  if (!record.success || errText.length > 0) {
+    return {
+      headline: '本周期模型执行失败，未能产出有效决策',
+      detail: errText || '模型调用或执行流程异常中断，请结合错误信息与原始输出排查。',
+      isFailure: true,
+    };
+  }
+  return { ...ZERO_DECISION_COPY[kind], isFailure: false };
+}
+
+/** 合并决策自身与执行回执上的风控调整说明，按出现顺序去重。 */
+export function mergeAdjustmentNotes(
+  decisionAdjustments?: readonly string[],
+  outcomeAdjustments?: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const item of [...(decisionAdjustments ?? []), ...(outcomeAdjustments ?? [])]) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    merged.push(item);
+  }
+  return merged;
 }

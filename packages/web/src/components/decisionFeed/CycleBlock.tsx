@@ -23,7 +23,7 @@ import {
 } from '@aq/shared';
 import type { MarketSymbol } from '../../lib/api';
 import { resolveFigureContext } from '../../lib/decisionFigures';
-import { fmtInt, fmtLatency, timeAgo } from '../../lib/format';
+import { fmtDateTime, fmtInt, fmtLatency, timeAgo } from '../../lib/format';
 import { actionLabel, isPendingOrderWaitDecision } from '../DecisionAudit';
 import { isManagedTrajectoryEntry, resolveManagedStageChips } from '../PowerlineTrajectory';
 import { cn } from '../ui';
@@ -1016,7 +1016,7 @@ function CycleMeta({
         #{record.cycleNumber}
       </span>
 
-      <span className="font-medium text-ink-mid" title={new Date(record.timestamp).toLocaleString()}>
+      <span className="font-medium text-ink-mid" title={fmtDateTime(record.timestamp)}>
         {timeAgo(record.timestamp)}
       </span>
 

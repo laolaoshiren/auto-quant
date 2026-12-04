@@ -29,7 +29,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import type { DecisionRecord, EquitySnapshot } from '@aq/shared';
+import { fmtBeijingTime, type DecisionRecord, type EquitySnapshot } from '@aq/shared';
 import {
   api,
   type ManagedIntelView,
@@ -99,7 +99,7 @@ const ACTION_TAG: Record<string, { label: string; color: string }> = {
 };
 
 function formatHighFreqClock(d: Date): string {
-  return `${d.toLocaleTimeString('zh-CN', { hour12: false })}.${String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0')}`;
+  return `${fmtBeijingTime(d, 'hms')}.${String(Math.floor(d.getMilliseconds() / 10)).padStart(2, '0')}`;
 }
 
 /** 独立叶子高频走时组件：直接更新文本节点，彻底消除 10Hz 全页 React 重渲染。 */
@@ -211,7 +211,10 @@ export function OverviewPage() {
     const ids = traderIds ? traderIds.split(',').map(Number) : [];
     if (ids.length === 0) return;
     void refreshMany(ids);
-    const timer = window.setInterval(() => void refreshMany(ids), socketOpen ? 12_000 : 6_000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshMany(ids);
+    }, socketOpen ? 12_000 : 6_000);
     return () => window.clearInterval(timer);
   }, [traderIds, refreshMany, socketOpen]);
 
@@ -426,13 +429,13 @@ export function OverviewPage() {
 
   const wirePool = useMemo<WireEntry[]>(() => {
     const entries: WireEntry[] = [];
-    const nowTime = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    const nowTime = fmtBeijingTime(Date.now(), 'hms');
 
     for (const r of radarItems.slice(0, 10)) {
       entries.push({
         key: `radar-${r.symbol}`,
         time: intelQuery.data?.radar?.updatedAt
-          ? new Date(intelQuery.data.radar.updatedAt).toLocaleTimeString('zh-CN', { hour12: false })
+          ? fmtBeijingTime(intelQuery.data.radar.updatedAt, 'hms')
           : nowTime,
         tag: '雷达',
         tagCls: 'border-warn/40 bg-warn/15 text-warn',
@@ -452,7 +455,7 @@ export function OverviewPage() {
         : { label: '观望', color: 'text-ink-lo' };
       entries.push({
         key: `cycle-${rec.id}`,
-        time: new Date(rec.timestamp).toLocaleTimeString('zh-CN', { hour12: false }),
+        time: fmtBeijingTime(rec.timestamp, 'hms'),
         tag: '决策',
         tagCls: 'border-accent/40 bg-accent/15 text-accent',
         body: `#${rec.cycleNumber} ${top?.symbol ? top.symbol.replace(/USDT$/, '') : '全市场'} · ${act.label}`,

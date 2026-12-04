@@ -12,7 +12,7 @@ import {
   tradingEnvLabel,
   tradingEnvTitle,
 } from '../../lib/format';
-import type { FreshRead } from './ExchangeBalanceRail';
+import type { FreshRead } from './exchangeBalance';
 
 export function checksPassed(checks: PreflightCheck[]): boolean {
   return checks.every((check) => check.ok || !check.blocking);

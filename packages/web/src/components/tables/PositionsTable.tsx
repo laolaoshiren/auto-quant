@@ -294,7 +294,7 @@ export function PositionsTable({
                     : 'text-down';
 
               return (
-                <Fragment key={position.id}>
+                <Fragment key={rowKey}>
                   <tr className="row-hover">
                     <td className="td whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
@@ -566,7 +566,7 @@ export function PositionsTable({
 
           return (
             <div
-              key={position.id}
+              key={rowKey}
               className="rounded-lg border border-base-700 bg-base-850/75 p-3"
             >
               <div className="flex items-center gap-1.5">

@@ -22,7 +22,7 @@ import { api, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries, type TraderSummary } from '../lib/summaries';
-import { attributedEquityOf, fleetTotals, isLedgerSuspect, realizedPnlOf } from '../lib/fleetTotals';
+import { attributedEquityOf, fleetTotals, isLedgerSuspect, kpiTradersOf, realizedPnlOf } from '../lib/fleetTotals';
 import { pairEquityByTrader } from '../lib/equityPairing';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
 import {
@@ -135,7 +135,10 @@ export function TradersPage() {
     const ids = traderIds ? traderIds.split(',').map(Number) : [];
     if (ids.length === 0) return;
     void refreshMany(ids);
-    const timer = window.setInterval(() => void refreshMany(ids), socketOpen ? 10_000 : 5000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void refreshMany(ids);
+    }, socketOpen ? 10_000 : 5000);
     return () => window.clearInterval(timer);
   }, [traderIds, refreshMany, socketOpen]);
 
@@ -198,7 +201,10 @@ export function TradersPage() {
   const hasOptimisticStarting = optimisticStarting.size > 0;
   useEffect(() => {
     if (!hasOptimisticStarting) return;
-    const timer = window.setInterval(() => void reloadTraders(), 2000);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void reloadTraders();
+    }, 2000);
     return () => window.clearInterval(timer);
   }, [hasOptimisticStarting, reloadTraders]);
 
@@ -286,6 +292,12 @@ export function TradersPage() {
   const paperOnlyFleet = fleetTotal.accounts.length === 0 && fleetTotal.paper.traderCount > 0;
   const staleAccounts = fleetTotal.accounts.filter((a) => a.accountEquityStale);
   const dryRunOf = (id: number): boolean | null | undefined => dryRunById[id];
+  // Card 1/2/3 与 OverviewPage 统一遵循「实盘优先、不混入模拟盘」契约，仅纯模拟盘舰队时展示模拟盘汇总。
+  const kpiTraders = useMemo(
+    () => kpiTradersOf(traders, paperOnlyFleet, dryRunById),
+    [traders, paperOnlyFleet, dryRunById],
+  );
+  const kpiTraderIds = useMemo(() => new Set(kpiTraders.map((t) => t.id)), [kpiTraders]);
 
   const equityOf = (trader: TraderRow, stats: TraderSummary): number =>
     attributedEquityOf(trader, stats, dryRunOf(trader.id));
@@ -302,26 +314,39 @@ export function TradersPage() {
 
   const totalRealized = traders.reduce(
     (sum, trader) => {
+      if (!kpiTraderIds.has(trader.id)) return sum;
       const s = statsMap[trader.id];
       return sum + (s ? calibratedOf(trader, s).realizedPnl : 0);
     },
     0,
   );
-  const totalUnrealized = traders.reduce((sum, trader) => sum + (statsMap[trader.id]?.unrealizedPnl ?? 0), 0);
-  const openPositions = traders.reduce((sum, trader) => sum + (statsMap[trader.id]?.openPositions ?? 0), 0);
+  const totalUnrealized = traders.reduce(
+    (sum, trader) => (kpiTraderIds.has(trader.id) ? sum + (statsMap[trader.id]?.unrealizedPnl ?? 0) : sum),
+    0,
+  );
+  const openPositions = traders.reduce(
+    (sum, trader) => (kpiTraderIds.has(trader.id) ? sum + (statsMap[trader.id]?.openPositions ?? 0) : sum),
+    0,
+  );
 
+  // 若 KPI 子集中存在已按交易所成交流水校准的实盘机器人，本地账本的毛利/手续费与主数不再齐平，不展示矛盾拆分。
+  const hasCalibratedKpi = kpiTraders.some(
+    (trader) => Boolean(statsMap[trader.id]) && isLedgerSuspect(trader.ledger, dryRunOf(trader.id)),
+  );
   const fleet = traders.reduce<{ costs: PnlCosts; known: boolean }>(
     (acc, trader) => {
+      if (!kpiTraderIds.has(trader.id)) return acc;
       const stats = statsMap[trader.id];
       if (!stats) return acc;
       const row = statsCosts(stats);
+      const net = calibratedOf(trader, stats).realizedPnl;
       return {
         known: true,
         costs: {
           gross: acc.costs.gross + row.gross,
           fees: acc.costs.fees + row.fees,
           funding: acc.costs.funding + row.funding,
-          net: acc.costs.net + row.net,
+          net: acc.costs.net + net,
         },
       };
     },
@@ -433,7 +458,14 @@ export function TradersPage() {
 
         <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
-            <span className="cursor-help" data-aq-tip={`${NET_PNL_FORMULA}。此处为所有机器人已平仓成交的净盈亏合计。`}>
+            <span
+              className="cursor-help"
+              data-aq-tip={
+                paperOnlyFleet
+                  ? `${NET_PNL_FORMULA}。此处为所有模拟盘已平仓成交的净盈亏合计。`
+                  : `${NET_PNL_FORMULA}。此处仅汇总实盘机器人已平仓成交的净盈亏（模拟盘不混入）。`
+              }
+            >
               已实现净盈亏
             </span>
             <TrendingUp
@@ -453,7 +485,11 @@ export function TradersPage() {
             {fmtUsdSigned(totalRealized, 2)}
           </div>
           <div className="mt-1 truncate text-xs text-ink-faint">
-            {fleet.known ? (
+            {hasCalibratedKpi ? (
+              <span title="部分实盘机器人直接采信交易所成交流水净额，不再展示未经校准的毛利与费用拆分">
+                按交易所实际成交计 · 暂不拆分明细
+              </span>
+            ) : fleet.known ? (
               <>
                 <span
                   className="num inline-block max-w-full cursor-help truncate sm:hidden"
@@ -466,8 +502,10 @@ export function TradersPage() {
                   <PnlBreakdown costs={fleet.costs} />
                 </span>
               </>
+            ) : paperOnlyFleet ? (
+              '模拟盘已实现净盈亏合计'
             ) : (
-              '所有机器人合计'
+              '实盘机器人已实现净盈亏合计'
             )}
           </div>
         </div>

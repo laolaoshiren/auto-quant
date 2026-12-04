@@ -23,6 +23,8 @@
  * 「`startedAt` 为 `null` 时不挂计时器」是同一条纪律。
  */
 
+import { fmtBeijingTime } from '@aq/shared';
+
 /** 三倍轮询间隔。 */
 export const STALE_POLL_MULTIPLIER = 3;
 
@@ -37,11 +39,9 @@ export interface Staleness {
   label: string | null;
 }
 
-/** `HH:MM:SS`（本地时区，24 小时制）。 */
+/** `HH:MM:SS`（统一北京时间 UTC+8，24 小时制）。 */
 function clockOf(at: number): string {
-  const d = new Date(at);
-  const p = (n: number): string => String(n).padStart(2, '0');
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return fmtBeijingTime(at, 'hms');
 }
 
 /**

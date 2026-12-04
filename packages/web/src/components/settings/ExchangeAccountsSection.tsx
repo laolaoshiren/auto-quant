@@ -23,7 +23,7 @@ import {
   aggregateBalance,
   type ExchangeOption,
   type FreshRead,
-} from './ExchangeBalanceRail';
+} from './exchangeBalance';
 import { ExchangeAccountCard, type TestOutcome } from './ExchangeAccountCard';
 import {
   DeleteExchangeAccountModal,
@@ -229,6 +229,7 @@ export function ExchangeAccountsSection() {
   };
 
   const submit = async () => {
+    if (busy) return;
     setBusy(true);
     setSubmitError(null);
     setError(null);
@@ -254,7 +255,7 @@ export function ExchangeAccountsSection() {
   };
 
   const remove = async () => {
-    if (!removing) return;
+    if (busy || !removing) return;
     setBusy(true);
     setDeleteError(null);
     setError(null);

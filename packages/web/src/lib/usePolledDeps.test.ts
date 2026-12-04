@@ -48,6 +48,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { resolvePolledTransition } from './hooks';
 
 /** 从本文件定位 `packages/web/src`。 */
 const WEB_SRC = fileURLToPath(new URL('..', import.meta.url));
@@ -166,4 +167,79 @@ test('★★★ 判据必须能真的报出条件调用 —— 用人造源码�
   );
   /* ④ 循环里的调用 → 必须报。 */
   assert.equal(classify('for (const x of xs) {', '  usePolled(fn);'), true, '★★ 循环里的 hook 调用必须报');
+});
+
+test('★★★ P1 #9 resolvePolledTransition：清旧缓存时置 loading=true，paused 仅暂停不丢缓存', () => {
+  // 1) deps 变更（换主体）：必须清旧数据且立即置 loading=true 防闪空态
+  assert.deepEqual(
+    resolvePolledTransition({
+      enabled: true,
+      paused: false,
+      depsChanged: true,
+      nonceChanged: false,
+      hasData: true,
+      updatedAt: 1000,
+      intervalMs: 15_000,
+      now: 2000,
+    }),
+    { shouldClear: true, loading: true, shouldStop: false, shouldFetchNow: true },
+  );
+
+  // 2) enabled 从 false 切回 true 且尚无数据：同样立即置 loading=true
+  assert.deepEqual(
+    resolvePolledTransition({
+      enabled: true,
+      paused: false,
+      depsChanged: false,
+      nonceChanged: false,
+      hasData: false,
+      updatedAt: null,
+      intervalMs: 15_000,
+      now: 2000,
+    }),
+    { shouldClear: false, loading: true, shouldStop: false, shouldFetchNow: true },
+  );
+
+  // 3) 页签切后台 / 折叠 paused=true：不清缓存 data，只暂停定时器
+  assert.deepEqual(
+    resolvePolledTransition({
+      enabled: true,
+      paused: true,
+      depsChanged: false,
+      nonceChanged: false,
+      hasData: true,
+      updatedAt: 1000,
+      intervalMs: 15_000,
+      now: 5000,
+    }),
+    { shouldClear: false, loading: false, shouldStop: true, shouldFetchNow: false },
+  );
+
+  // 4) 从 paused=true 切回可见：未过期时免重复立即拉取，过期后立即补拉且不闪 loading
+  assert.deepEqual(
+    resolvePolledTransition({
+      enabled: true,
+      paused: false,
+      depsChanged: false,
+      nonceChanged: false,
+      hasData: true,
+      updatedAt: 1000,
+      intervalMs: 15_000,
+      now: 10_000,
+    }),
+    { shouldClear: false, loading: false, shouldStop: false, shouldFetchNow: false },
+  );
+  assert.deepEqual(
+    resolvePolledTransition({
+      enabled: true,
+      paused: false,
+      depsChanged: false,
+      nonceChanged: false,
+      hasData: true,
+      updatedAt: 1000,
+      intervalMs: 15_000,
+      now: 20_000,
+    }),
+    { shouldClear: false, loading: false, shouldStop: false, shouldFetchNow: true },
+  );
 });

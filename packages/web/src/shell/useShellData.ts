@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import type { EquitySnapshot, User } from '@aq/shared';
 import type { SystemStatus, TraderRow } from '../lib/api';
 import { fleetTotals } from '../lib/fleetTotals';
@@ -51,7 +52,16 @@ export function useShellData(): ShellState {
 
   const socketStatus = useEvents((s) => s.status);
   const blockedReason = useEvents((s) => s.blockedReason);
-  const liveByTrader = useEvents((s) => s.byTrader);
+  // 外壳仅汇总各机器人实时权益序列；按 equity 数组引用做浅比较，避免 cycle_step/log 高频帧重渲染整壳。
+  const equityByTrader = useEvents(
+    useShallow((s) => {
+      const out: Record<number, EquitySnapshot[]> = {};
+      for (const [id, live] of Object.entries(s.byTrader)) {
+        if (live.equity.length > 0) out[Number(id)] = live.equity;
+      }
+      return out;
+    }),
+  );
 
   const stats = useSummaries((s) => s.stats);
   const refreshMany = useSummaries((s) => s.refreshMany);
@@ -113,7 +123,7 @@ export function useShellData(): ShellState {
     const snapshots: Record<number, EquitySnapshot[]> = {};
     const dryRunMap: Record<number, boolean | null | undefined> = {};
     for (const t of traders) {
-      const eq = liveByTrader[t.id]?.equity;
+      const eq = equityByTrader[t.id];
       if (eq && eq.length > 0) snapshots[t.id] = eq;
       dryRunMap[t.id] = isPaperView({
         runtimeDryRun: stats[t.id]?.dryRun,
@@ -146,7 +156,7 @@ export function useShellData(): ShellState {
       isPaper: showPaper || dryRun,
       primaryTraderId: primary?.id ?? null,
     };
-  }, [traders, running, liveByTrader, stats, dryRun, system?.dryRun]);
+  }, [traders, running, equityByTrader, stats, dryRun, system?.dryRun]);
 
   return {
     user,
