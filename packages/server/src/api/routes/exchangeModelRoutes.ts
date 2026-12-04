@@ -12,7 +12,7 @@ import { maskSecret } from '../../crypto/vault.js';
 import { env } from '../../env.js';
 import { checkOutboundUrl, parseHostAllowlist } from '../../llm/urlGuard.js';
 import { createLogger } from '../../logger.js';
-import { aiModels, exchanges, settings, strategies, traders } from '../../store/repositories.js';
+import { aiModels, exchanges, runInTransaction, settings, strategies, traders } from '../../store/repositories.js';
 import { readLlmHealth, recordLlmHealth } from '../../trader/manager.js';
 import { DEFAULT_MAGPIE_URL } from '../../trader/teamGateway.js';
 import type { AuthedRequest } from '../auth.js';
@@ -29,14 +29,21 @@ import {
   StrategyInputSchema,
   StrategyPatchSchema,
 } from '../schemas.js';
-import { publicAccount, type RouteContext } from './context.js';
+import { AppError, publicAccount, type RouteContext } from './context.js';
 
 const log = createLogger('api');
 
 export function registerExchangeModelRoutes(ctx: RouteContext): void {
   const { app, deps, authed, idOf, guard } = ctx;
 
-  /* --- Exchange accounts ------------------------------------------------- */
+  const activeInMemoryAccountUsers = (accountId: number): number =>
+    traders
+      .list()
+      .filter(
+        (t) =>
+          t.exchangeAccountId === accountId &&
+          (deps.manager.isRunning?.(t.id) || deps.manager.isStarting?.(t.id)),
+      ).length;
 
   app.get('/api/exchange-accounts', authed, async () => {
     /*
@@ -73,7 +80,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
 
   app.post('/api/exchange-accounts', authed, guard(async (body: unknown) => {
     const parsed = ExchangeAccountInputSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid input');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid input', 400);
     const account = exchanges.create({
       exchange: parsed.data.exchange,
       label: parsed.data.label,
@@ -131,10 +138,28 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     }
   });
 
-  app.patch('/api/exchange-accounts/:id', authed, guard(async (body: unknown, request) => {
+  app.patch('/api/exchange-accounts/:id', authed, guard(async (body: unknown, request, reply) => {
     const id = idOf(request);
     const parsed = ExchangeAccountPatchSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid input');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid input', 400);
+
+    const existing = exchanges.get(id);
+    if (!existing) {
+      return reply.code(404).send({ error: '找不到该凭据' });
+    }
+
+    if (parsed.data.exchange !== undefined && parsed.data.exchange !== existing.exchange) {
+      throw new AppError('创建后不允许修改交易所类型，请新建凭据。', 400);
+    }
+
+    const inUse = Math.max(exchanges.usageCount(id), activeInMemoryAccountUsers(id));
+    if (inUse > 0) {
+      return reply.code(409).send({
+        error:
+          `该凭据正被 ${inUse} 个**正在运行或启动中**的机器人使用。请先停止它们再修改 —— ` +
+          '运行中修改凭据或环境会导致在途仓位失去管理。',
+      });
+    }
 
     const patch: Parameters<typeof exchanges.update>[1] = {};
     if (parsed.data.label !== undefined) patch.label = parsed.data.label;
@@ -181,14 +206,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
      * 解绑是**有后果的操作**：那些机器人下次启动时会报"没有配置交易所账户"。
      * 那不是故障，但操作员需要知道是他的删除导致的 —— 否则他会以为是新 BUG。
      */
-    const activeInMemoryCount = traders
-      .list()
-      .filter(
-        (t) =>
-          t.exchangeAccountId === id &&
-          (deps.manager.isRunning?.(t.id) || deps.manager.isStarting?.(t.id)),
-      ).length;
-    const inUse = Math.max(exchanges.usageCount(id), activeInMemoryCount);
+    const inUse = Math.max(exchanges.usageCount(id), activeInMemoryAccountUsers(id));
     if (inUse > 0) {
       return reply.code(409).send({
         error:
@@ -201,8 +219,11 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
      * ⚠️ 失效连接必须在解绑**之前**：解绑后就查不出哪些机器人用过这个凭据了。
      */
     deps.manager.invalidateConnectionsForAccount(id);
-    const detached = exchanges.detachAll(id);
-    exchanges.remove(id);
+    const detached = runInTransaction(() => {
+      const count = exchanges.detachAll(id);
+      exchanges.remove(id);
+      return count;
+    });
     deps.balance.invalidate(id);
     if (detached > 0) {
       log.warn(
@@ -395,14 +416,23 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
      * 我第一版写成了 `id`，于是前端传的 `modelId` 被丢掉、回落逻辑永不触发，
      * 用户看到的仍是 `Missing API key.`。**同一个东西两个名字，就是这种结果。**
      */
-    const draftModelId = Number((request.body as { modelId?: unknown } | null)?.modelId);
+    const draftModelId = parsed.data.modelId;
     let effectiveKey = parsed.data.apiKey;
-    if (!effectiveKey && Number.isFinite(draftModelId) && draftModelId > 0) {
-      const existing = aiModels.getWithSecret(draftModelId);
-      if (existing) effectiveKey = deps.vault.decryptOptional(existing.api_key_enc);
-    }
-
     try {
+      if (!effectiveKey && draftModelId !== undefined) {
+        const existing = aiModels.getWithSecret(draftModelId);
+        if (existing) {
+          try {
+            effectiveKey = deps.vault.decryptOptional(existing.api_key_enc);
+          } catch {
+            return reply.code(400).send({
+              ok: false,
+              message: '已存储的 API Key 无法解密，请在编辑框中重新填写一次。',
+              latencyMs: 0,
+            });
+          }
+        }
+      }
       const { LlmClient } = await import('../../llm/client.js');
       const defaults = providerDefaults(parsed.data.provider as never);
       const client = new LlmClient({
@@ -471,10 +501,10 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
 
   app.post('/api/ai-models', authed, guard(async (body: unknown) => {
     const parsed = AiModelInputSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid input');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid input', 400);
     const descriptor = LLM_PROVIDERS.find((p) => p.id === parsed.data.provider);
     const baseUrl = parsed.data.baseUrl || descriptor?.baseUrl || '';
-    if (!baseUrl) throw new Error('自定义提供商必须填写基础 URL。');
+    if (!baseUrl) throw new AppError('自定义提供商必须填写基础 URL。', 400);
 
     // Anything the user left alone falls back to the provider's own defaults, so
     // the common path really is just name + key + model id.
@@ -500,10 +530,10 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
   app.patch('/api/ai-models/:id', authed, guard(async (body: unknown, request) => {
     const id = idOf(request);
     const parsed = AiModelPatchSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid input');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid input', 400);
 
     const existing = aiModels.get(id);
-    if (!existing) throw new Error('找不到该 AI 模型');
+    if (!existing) throw new AppError('找不到该 AI 模型', 404);
     const nextProvider = (parsed.data.provider ?? existing.provider) as string;
     const descriptor = LLM_PROVIDERS.find((p) => p.id === nextProvider);
     const nextBaseUrl =
@@ -511,7 +541,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
         ? parsed.data.baseUrl || descriptor?.baseUrl || ''
         : existing.baseUrl || descriptor?.baseUrl || '';
     if (!nextBaseUrl) {
-      throw new Error('自定义提供商必须填写基础 URL。');
+      throw new AppError('自定义提供商必须填写基础 URL。', 400);
     }
 
     const patch: Parameters<typeof aiModels.update>[1] = {};
@@ -563,12 +593,22 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     const modelRow = aiModels.getWithSecret(parsed.data.aiModelId);
     if (!modelRow) return reply.code(404).send({ ok: false, error: '找不到该 AI 模型' });
 
-    const apiKey = deps.vault.decryptOptional(modelRow.api_key_enc);
-    if (!apiKey && modelRow.provider !== 'custom') {
-      return reply.code(400).send({ ok: false, error: `AI 模型「${modelRow.label}」还没有配置 API Key。` });
-    }
-
     try {
+      let apiKey = '';
+      try {
+        apiKey = deps.vault.decryptOptional(modelRow.api_key_enc);
+      } catch {
+        return reply.code(400).send({
+          ok: false,
+          error: '已存储的 API Key 无法解密，请在 AI 模型设置中重新填写一次。',
+          stages: [],
+          sample: null,
+        });
+      }
+      if (!apiKey && modelRow.provider !== 'custom') {
+        return reply.code(400).send({ ok: false, error: `AI 模型「${modelRow.label}」还没有配置 API Key。`, stages: [], sample: null });
+      }
+
       const { LlmClient } = await import('../../llm/client.js');
       const { checkStrategy } = await import('../../strategy/healthCheck.js');
 
@@ -607,7 +647,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       return { ...result, strategyName: strategy.name, modelLabel: modelRow.label, model: modelRow.model };
     } catch (error) {
       log.error(`策略体检失败：${(error as Error).message}`);
-      return reply.code(500).send({ ok: false, error: (error as Error).message, stages: [], sample: null });
+      return reply.code(500).send({ ok: false, error: '策略体检失败，请稍后重试', stages: [], sample: null });
     }
   });
 
@@ -714,7 +754,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
 
   app.post('/api/strategies', authed, guard(async (body: unknown) => {
     const parsed = StrategyInputSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid strategy');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid strategy', 400);
     return strategies.create({
       name: parsed.data.name,
       description: parsed.data.description,
@@ -726,7 +766,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
   app.patch('/api/strategies/:id', authed, guard(async (body: unknown, request, reply) => {
     const id = idOf(request);
     const parsed = StrategyPatchSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid strategy');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid strategy', 400);
 
     const patch: Parameters<typeof strategies.update>[1] = {};
     if (parsed.data.name !== undefined) patch.name = parsed.data.name;

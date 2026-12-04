@@ -58,6 +58,25 @@ export interface ApiDependencies {
    * 需测试缓存本身时可显式传入正数。
    */
   liveViewCacheTtlMs?: number;
+  /**
+   * 仅测试用：覆盖静态控制台目录，使单测能够覆盖 `webDistDir` 存在时的缓存策略分支。
+   */
+  webDistDir?: string;
+}
+
+/**
+ * 明确的客户端业务错误（`4xx`）与非预期服务异常的分界：
+ * `guard()` 与全局 `setErrorHandler` 仅向客户端透传 4xx `AppError` 文案，
+ * 未携带显式 4xx `statusCode` 的异常一律按 500 脱敏处理，绝不泄漏内部错误细节。
+ */
+export class AppError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'AppError';
+    this.statusCode = statusCode;
+  }
 }
 
 /**
@@ -98,15 +117,13 @@ export function publicAccount<T extends { apiKey: string }>(account: T) {
 export function idParamOf(params: unknown): number {
   const raw = (params as { id?: unknown }).id;
   /*
-   * 空串要先拦掉：`Number('')` 是 **0**，而 0 是有限数 —— 少了这一步，
-   * `/api/traders//positions` 这种少了一段路径的 URL 会变成"查 id 0"，
-   * 同样是个看不出病因的错误答案。
+   * 空串、负数、小数、科学计数法（如 `1e21`）与十六进制（`0x10`）都要拒绝：
+   * 只接受非负十进制整数字符，并校验在 JS 安全整数范围内。
    */
-  const id = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
-  if (!Number.isFinite(id)) {
-    const error = new Error('请求路径里的 ID 无效。');
-    (error as { statusCode?: number }).statusCode = 400;
-    throw error;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  const id = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (!Number.isSafeInteger(id)) {
+    throw new AppError('请求路径里的 ID 无效。', 400);
   }
   return id;
 }

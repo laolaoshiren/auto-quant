@@ -45,6 +45,16 @@ describe('idParamOf', () => {
     assert.throws(() => idParamOf({ id: 'NaN' }));
   });
 
+  it('负数、小数、科学计数法、十六进制与越界整数一律抛 400', () => {
+    for (const bad of ['-1', '-99', '1.5', '0.1', '1e21', '1e3', '0x10', '9007199254740992']) {
+      assert.throws(
+        () => idParamOf({ id: bad }),
+        (error: Error & { statusCode?: number }) => error.statusCode === 400,
+        `非法 ID "${bad}" 必须返回 400`,
+      );
+    }
+  });
+
   it('抛出的错误带 statusCode，两条错误路径都能变成 400', () => {
     /*
      * `statusCode` 是这个函数与 Fastify 之间的契约：

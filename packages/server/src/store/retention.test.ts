@@ -9,7 +9,12 @@ import {
   aiModels,
   computeTraderStats,
   decisions,
+  equity as equityStore,
+  EQUITY_SNAPSHOT_CAP,
   exchanges,
+  orders as orderStore,
+  resetDecisionTrimCountersForTest,
+  resetEquityTrimCountersForTest,
   RUNTIME_LOG_CAP,
   runtimeLogs,
   strategies,
@@ -663,4 +668,177 @@ test('★★★ tradeEvents.entriesThisCycle 必须查 timestamp —— decision
     () => tradeEvents.entriesThisCycle(traderId, 9999),
     '查不到该轮次时也不能抛 —— 它回落到一个保守的默认窗口',
   );
+});
+
+test('★★★ #152 P1 #1：decisionsRepo 按 traderId 独立计数裁剪，多机器人交替写入不再永不裁剪或漏清大 prompt', () => {
+  resetDecisionTrimCountersForTest();
+  const traderA = seedTrader();
+  const traderB = seedTrader();
+  const bigPrompt = 'X'.repeat(512);
+
+  // 预先灌入 560 条历史行，模拟升级前未裁剪或停滞累积的旧记录
+  const db = getDb();
+  for (const tid of [traderA, traderB]) {
+    for (let i = 1; i <= 560; i += 1) {
+      db.run(
+        `INSERT INTO decision_records (trader_id, cycle_number, timestamp, user_prompt, success)
+         VALUES (?, ?, ?, ?, 1)`,
+        tid,
+        i,
+        new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+        bigPrompt,
+      );
+    }
+  }
+
+  // 两台机器人严格交替写 50 轮（合计 100 次写入）：过去奇偶错开会让第一台永远达不到 50 次
+  for (let i = 1; i <= 50; i += 1) {
+    decisions.log({
+      traderId: traderA,
+      cycleNumber: 560 + i,
+      systemPrompt: 'S',
+      userPrompt: bigPrompt,
+      cotTrace: '',
+      decisions: [],
+      rawResponse: '',
+      executionLog: [],
+      candidateSymbols: [],
+      success: true,
+      error: null,
+      aiLatencyMs: 10,
+      promptTokens: 10,
+      completionTokens: 5,
+    });
+    decisions.log({
+      traderId: traderB,
+      cycleNumber: 560 + i,
+      systemPrompt: 'S',
+      userPrompt: bigPrompt,
+      cotTrace: '',
+      decisions: [],
+      rawResponse: '',
+      executionLog: [],
+      candidateSymbols: [],
+      success: true,
+      error: null,
+      aiLatencyMs: 10,
+      promptTokens: 10,
+      completionTokens: 5,
+    });
+  }
+
+  for (const tid of [traderA, traderB]) {
+    assert.equal(decisions.count(tid), 500, `机器人 #${tid} 必须独立触发裁剪到 500 行上限`);
+    const withPrompt = db.count(
+      'SELECT COUNT(*) AS n FROM decision_records WHERE trader_id = ? AND LENGTH(user_prompt) > 0',
+      tid,
+    );
+    assert.equal(withPrompt, 100, `机器人 #${tid} 仅最新 100 条应保留大 prompt，其余必须清空`);
+  }
+});
+
+test('★★★ #152 P1 #2：equity_snapshots 支持有界保留裁剪且保留淘汰前的高水位并走索引读取', () => {
+  resetEquityTrimCountersForTest();
+  const tid = seedTrader();
+  const db = getDb();
+
+  // 先写一条更早的高水位（1800），再写 60 条较低快照并裁剪到 20 条
+  equityStore.insert({
+    traderId: tid,
+    timestamp: '2026-01-01T00:00:00.000Z',
+    equity: 1800,
+    availableBalance: 1800,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+    openPositions: 0,
+    accountEquity: 1800,
+    accountUnrealizedPnl: 0,
+  });
+  for (let i = 1; i <= 60; i += 1) {
+    equityStore.insert({
+      traderId: tid,
+      timestamp: new Date(Date.UTC(2026, 0, 2, 0, i)).toISOString(),
+      equity: 1200 + i,
+      availableBalance: 1200 + i,
+      unrealizedPnl: 0,
+      marginUsed: 0,
+      openPositions: 0,
+      accountEquity: 1200 + i,
+      accountUnrealizedPnl: 0,
+    });
+  }
+
+  const pruned = equityStore.trim(tid, 20);
+  assert.equal(pruned, 41);
+  assert.equal(
+    db.count('SELECT COUNT(*) AS n FROM equity_snapshots WHERE trader_id = ?', tid),
+    20,
+    '快照表应被裁剪至指定保留上限',
+  );
+  assert.equal(
+    equityStore.realizedHighWaterMark(tid),
+    1800,
+    '历史最高已实现水位在早期快照被淘汰后仍须保留',
+  );
+  assert.equal(
+    equityStore.realizedHighWaterMark(tid, '2026-01-02T00:00:00.000Z'),
+    1260,
+    '指定 watermarkResetAt 时仍仅统计 reset 窗口内快照',
+  );
+  assert.ok(EQUITY_SNAPSHOT_CAP === 5000);
+
+  // 验证 50 次写入触发自动有界裁剪（先用原始 SQL 预置 > 5000 行再写入 50 次）
+  resetEquityTrimCountersForTest();
+  const tid2 = seedTrader();
+  db.transaction(() => {
+    for (let i = 0; i < 5020; i += 1) {
+      db.run(
+        `INSERT INTO equity_snapshots (trader_id, timestamp, equity, available_balance, unrealized_pnl, margin_used, open_positions, account_equity, account_unrealized_pnl)
+         VALUES (?, ?, 1000, 1000, 0, 0, 0, 1000, 0)`,
+        tid2,
+        new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+      );
+    }
+  });
+  for (let i = 0; i < 50; i += 1) {
+    equityStore.insert({
+      traderId: tid2,
+      timestamp: new Date(Date.UTC(2026, 1, 1, 0, 0, i)).toISOString(),
+      equity: 1100,
+      availableBalance: 1100,
+      unrealizedPnl: 0,
+      marginUsed: 0,
+      openPositions: 0,
+      accountEquity: 1100,
+      accountUnrealizedPnl: 0,
+    });
+  }
+  assert.equal(
+    db.count('SELECT COUNT(*) AS n FROM equity_snapshots WHERE trader_id = ?', tid2),
+    EQUITY_SNAPSHOT_CAP,
+    '写入路径第 50 次自动裁剪应将超过上限的快照回收到 EQUITY_SNAPSHOT_CAP',
+  );
+});
+
+test('★ orders.list 按本页标的查最新杠杆、allExchangeOrderIds 与 duplicateSuspects 结果精确有界', () => {
+  const tid = seedTrader();
+  const db = getDb();
+  db.run(
+    `INSERT INTO positions (trader_id, symbol, side, quantity, entry_price, leverage, liquidation_price, margin_used, stop_loss, take_profit, stop_order_id, tp_order_id, open_reasoning, opened_at, status)
+     VALUES (?, 'BTCUSDT', 'long', 0.1, 60000, 3, 40000, 2000, 58000, 64000, 's1', 't1', '', '2026-01-01T00:00:00.000Z', 'closed'),
+            (?, 'BTCUSDT', 'long', 0.2, 61000, 7, 50000, 1742, 59000, 65000, 's2', 't2', '', '2026-01-02T00:00:00.000Z', 'open')`,
+    tid,
+    tid,
+  );
+  db.run(
+    `INSERT INTO orders (trader_id, symbol, side, type, purpose, status, quantity, filled_qty, client_order_id, exchange_order_id, created_at, updated_at)
+     VALUES (?, 'BTCUSDT', 'BUY', 'LIMIT', 'open', 'FILLED', 0.2, 0.2, 'c1', 'EX-HOT-1', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z')`,
+    tid,
+  );
+
+  const list = orderStore.list(tid, 10);
+  assert.equal(list.length, 1);
+  assert.equal(list[0]!.leverage, 7, '应取同一标的最新一条正杠杆');
+  assert.ok(orderStore.allExchangeOrderIds().has('EX-HOT-1'));
+  assert.deepEqual(tradeStore.duplicateSuspects(tid), []);
 });

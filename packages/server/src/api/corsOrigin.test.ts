@@ -57,3 +57,17 @@ test('honors explicit CORS_ALLOWED_ORIGINS whitelist', () => {
     false,
   );
 });
+
+test('rejects wildcard * in CORS_ALLOWED_ORIGINS alongside credentials', () => {
+  const parsed = parseCorsAllowedOrigins('*, https://console.example.org');
+  assert.equal(parsed.has('*'), false);
+  assert.equal(parsed.has('https://console.example.org'), true);
+
+  assert.equal(
+    isCorsOriginAllowed('https://evil.example.net', {
+      requestHost: 'api.example.com',
+      extraAllowedOrigins: new Set(['*']),
+    }),
+    false,
+  );
+});

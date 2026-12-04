@@ -192,6 +192,7 @@ export function registerMarketEventsRoutes(ctx: RouteContext): void {
         isAlive = false;
         socket.ping();
       }, 30_000);
+      heartbeat.unref?.();
 
       socket.on('close', cleanup);
       socket.on('error', cleanup);

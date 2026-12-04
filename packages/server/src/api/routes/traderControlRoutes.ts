@@ -25,7 +25,7 @@ import {
 } from '../../store/repositories.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import { TraderInputSchema, TraderPatchSchema } from '../schemas.js';
-import type { RouteContext } from './context.js';
+import { AppError, type RouteContext } from './context.js';
 
 const log = createLogger('api');
 
@@ -130,7 +130,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
 
   app.post('/api/traders', authed, guard(async (body: unknown) => {
     const parsed = TraderInputSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid trader');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid trader', 400);
     /*
      * **账户是可选的**（用户 2026-10-27 需求）：不传 = 纯模拟盘机器人，
      * 它不需要任何真实交易所账户。传了就必须真实存在 —— 一个打错的 id
@@ -139,7 +139,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const requestedAccountId = parsed.data.exchangeAccountId ?? null;
     const account =
       requestedAccountId === null ? null : exchanges.get(requestedAccountId);
-    if (requestedAccountId !== null && !account) throw new Error('未知的交易所账户');
+    if (requestedAccountId !== null && !account) throw new AppError('未知的交易所账户', 400);
     /*
      * ⚠️ **团队模式不校验 `ai_model_id`** —— 它**不使用**这个字段（用户 2026-10-12 要求）。
      *
@@ -161,8 +161,8 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      */
     const needsModelPicker = usesModelPicker(parsed.data.mode);
     if (needsModelPicker) {
-      if (parsed.data.aiModelId === undefined) throw new Error('固定策略模式必须选择一个 AI 模型');
-      if (!aiModels.get(parsed.data.aiModelId)) throw new Error('未知的 AI 模型');
+      if (parsed.data.aiModelId === undefined) throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
+      if (!aiModels.get(parsed.data.aiModelId)) throw new AppError('未知的 AI 模型', 400);
     }
 
     /*
@@ -192,11 +192,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const requestedStrategyId = parsed.data.strategyId ?? null;
     if (isAiDrivenMode) {
       if (requestedStrategyId !== null) {
-        throw new Error('AI 托管模式不引用任何策略 —— 请不要为它选择策略。');
+        throw new AppError('AI 托管模式不引用任何策略 —— 请不要为它选择策略。', 400);
       }
     } else {
-      if (requestedStrategyId === null) throw new Error('固定策略模式必须选择一个策略。');
-      if (!strategies.get(requestedStrategyId)) throw new Error('未知的策略');
+      if (requestedStrategyId === null) throw new AppError('固定策略模式必须选择一个策略。', 400);
+      if (!strategies.get(requestedStrategyId)) throw new AppError('未知的策略', 400);
     }
 
     /*
@@ -241,7 +241,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      */
     if (parsed.data.paperStartingBalance !== undefined) {
       const invalid = validateStartingBalance(paperStartingBalance);
-      if (invalid) throw new Error(invalid);
+      if (invalid) throw new AppError(invalid, 400);
     }
 
     let initialEquity = parsed.data.initialEquity ?? 0;
@@ -289,7 +289,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           ? false
           : true;
     if (requestedAccountId === null && !fixedDryRun) {
-      throw new Error('没有绑定交易所账户的机器人只能以模拟盘运行 —— 要实盘请先绑定账户再创建。');
+      throw new AppError('没有绑定交易所账户的机器人只能以模拟盘运行 —— 要实盘请先绑定账户再创建。', 400);
     }
     /*
      * ⚠️ **提前拦截「Gate + 本地模拟盘」（2026-11-23 P0 修复）**。
@@ -299,10 +299,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      *     以保持运行期、停机期与舰队汇总口径一致。
      */
     if (account && account.exchange === 'gate' && fixedDryRun) {
-      throw new Error(
+      throw new AppError(
         account.testnet
           ? 'Gate 测试网本身即假钱真实撮合，不支持本地模拟盘；请选择「测试网」运行模式（dryRun: false）。'
           : 'Gate 正式网账户不支持本地模拟盘（避免误动真实资金）。如需模拟测试，请绑定 Gate 测试网账户；如需正式交易，请选择「实盘」。',
+        400,
       );
     }
 
@@ -421,7 +422,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     const isCurrentlyRunning = deps.manager.isRunning(id);
     const parsed = TraderPatchSchema.safeParse(body);
-    if (!parsed.success) throw new Error(parsed.error.issues[0]?.message ?? 'Invalid trader');
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid trader', 400);
     const current = traders.get(id);
     if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}` });
 
@@ -442,11 +443,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       const requestedStrategyId = parsed.data.strategyId;
       if (isAiDriven(current.mode)) {
         if (requestedStrategyId !== null) {
-          throw new Error('AI 托管模式不引用任何策略 —— 请不要为它选择策略。');
+          throw new AppError('AI 托管模式不引用任何策略 —— 请不要为它选择策略。', 400);
         }
       } else {
-        if (requestedStrategyId === null) throw new Error('固定策略模式必须选择一个策略。');
-        if (!strategies.get(requestedStrategyId)) throw new Error('未知的策略');
+        if (requestedStrategyId === null) throw new AppError('固定策略模式必须选择一个策略。', 400);
+        if (!strategies.get(requestedStrategyId)) throw new AppError('未知的策略', 400);
       }
     }
     if (parsed.data.managedRiskProfile !== undefined && current.mode !== 'ai_managed') {
@@ -462,7 +463,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           current.mode === 'ai_managed'
             ? `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`
             : '当前模式统一由系统 magpie 网关调度模型，不支持单独修改 AI 模型。';
-        throw new Error(modeHint);
+        throw new AppError(modeHint, 400);
       }
       if (isCurrentlyRunning) {
         return reply.code(409).send({
@@ -470,13 +471,13 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         });
       }
       if (!aiModels.get(parsed.data.aiModelId!)) {
-        throw new Error('未知的 AI 模型');
+        throw new AppError('未知的 AI 模型', 400);
       }
     }
 
     if (parsed.data.paperStartingBalance !== undefined) {
       const invalid = validateStartingBalance(parsed.data.paperStartingBalance);
-      if (invalid) throw new Error(invalid);
+      if (invalid) throw new AppError(invalid, 400);
     }
 
     const requestedAccountId = (parsed.data as { exchangeAccountId?: number | null })

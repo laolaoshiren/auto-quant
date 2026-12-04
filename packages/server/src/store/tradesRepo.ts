@@ -1974,80 +1974,69 @@ export const trades = {
    * `traderId` 省略时扫描**所有**机器人：复核存量数据时不该要求操作者先知道
    * 是哪台机器人记的重复。
    */
-  duplicateSuspects(traderId?: number): TradeDuplicateSuspect[] {
-    const filter = traderId === undefined ? '' : 'WHERE a.trader_id = ?';
+  duplicateSuspects(
+    traderId?: number,
+    options?: { sinceIso?: string; limit?: number },
+  ): TradeDuplicateSuspect[] {
+    const whereClauses: string[] = ["r.source = 'reconciled'"];
+    const params: unknown[] = [];
+    if (traderId !== undefined) {
+      whereClauses.push('r.trader_id = ?');
+      params.push(traderId);
+    }
+    if (typeof options?.sinceIso === 'string' && options.sinceIso.trim().length > 0) {
+      whereClauses.push('r.closed_at >= ?');
+      params.push(options.sinceIso.trim());
+    }
+    const rawLimit = options?.limit ?? 200;
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 1000) : 200;
+    params.push(limit);
+
     /*
-     * ⚠️ **两组判据并列，而不是一组放宽的判据。**
-     *
-     * 原来只有下面第一组（入场价 1e-6 + 平仓时间 1 秒）。它覆盖不了实盘真正
-     * 发生的那类重复 —— 运行期记一次、几十分钟后对账又补一次（实测 `#90`/`#92`
-     * 差 11 分钟、入场价差 0.116）。于是**那一对既没被写入守卫拦住、也没被这里
-     * 报出来**，账上凭空多出 0.17，而钱包余额不会跟着多。
-     *
-     * 第二组用**出场价**（两条路径唯一同源的字段）做身份。**为什么不干脆把第一组的
-     * 窗口和容差放大**：平仓时间那一条不能放 —— 同一标的两笔真实回合之间只隔着
-     * 再入场冷却（分钟级），而实测那两笔正好差 11 分钟；窗口一放就可能把两笔
-     * **真实**回合并成一笔，那比重复更严重（会凭空吃掉一笔交易）。
-     *
-     * 两组都要求 `source` 恰好一边是 `reconciled`：两行都是 `bot` 的重复属于
-     * 另一类缺陷，不该混进这个报告里让人误判。
-     *
-     * ## ⚠️ 但两组都是启发式，而**单号是确定性的**
-     *
-     * 实测漏报（用户报的"归属权益和钱包对不上"）：ZECUSDT 的 `#107` 与 `#120`
-     * **共用同一个 `exit_order_id`**（`807238763718`），却因为
-     *   · 数量 0.009 vs 0.004 —— 差 0.005，超出 20% 容差（0.0018），**外层一票否决**；
-     *   · 平仓时刻差 6 秒 —— 超出 2 秒窗口；
-     * 而被这份报告整个漏掉。那一笔让归属权益比钱包高出 0.015。
-     *
-     * 所以：
-     *
-     *   ① 新增一条**最高优先**的判据 —— **两行的 `exit_order_id` 相同且非空**。
-     *      它是交易所给的身份，不需要任何容差。
-     *   ② 数量容差从外层收进启发式那一组里 —— 它不该跨分支否决单号判据
-     *      （`findDuplicate()` 里是同一个毛病，一起改了）。
+     * ⚠️ 必须由 `source = 'reconciled'` 行驱动外层探测（配合 M26 `idx_trades_source_trader_symbol`）
+     * 并匹配同一 `(trader_id, symbol)` 下 `o.source <> 'reconciled'`（命中 `idx_trades_trader_symbol_closed`），
+     * 避免全历史 `bot × bot` 笛卡尔膨胀并强制 `LIMIT ?` 有界输出。
      */
     return getDb().all<TradeDuplicateSuspect>(
       `SELECT
-         a.trader_id    AS traderId,
-         a.id           AS idA,
-         b.id           AS idB,
-         a.symbol       AS symbol,
-         a.quantity     AS quantity,
-         a.closed_at    AS closedAt,
-         a.close_reason AS reasonA,
-         b.close_reason AS reasonB,
-         a.net_pnl      AS netA,
-         b.net_pnl      AS netB
-       FROM trades a
-       JOIN trades b
-         ON a.trader_id = b.trader_id
-        AND a.symbol = b.symbol
-        AND a.id < b.id
+         r.trader_id    AS traderId,
+         CASE WHEN r.id < o.id THEN r.id ELSE o.id END AS idA,
+         CASE WHEN r.id < o.id THEN o.id ELSE r.id END AS idB,
+         r.symbol       AS symbol,
+         CASE WHEN r.id < o.id THEN r.quantity ELSE o.quantity END AS quantity,
+         CASE WHEN r.id < o.id THEN r.closed_at ELSE o.closed_at END AS closedAt,
+         CASE WHEN r.id < o.id THEN r.close_reason ELSE o.close_reason END AS reasonA,
+         CASE WHEN r.id < o.id THEN o.close_reason ELSE r.close_reason END AS reasonB,
+         CASE WHEN r.id < o.id THEN r.net_pnl ELSE o.net_pnl END AS netA,
+         CASE WHEN r.id < o.id THEN o.net_pnl ELSE r.net_pnl END AS netB
+       FROM trades r
+       JOIN trades o
+         ON o.trader_id = r.trader_id
+        AND o.symbol = r.symbol
+        AND o.source <> 'reconciled'
         AND (
              (
-               a.exit_order_id IS NOT NULL AND a.exit_order_id <> ''
-           AND a.exit_order_id = b.exit_order_id
+               r.exit_order_id IS NOT NULL AND r.exit_order_id <> ''
+           AND r.exit_order_id = o.exit_order_id
              )
           OR (
-               ABS(a.quantity - b.quantity) <= MAX(1e-6, ABS(a.quantity) * ${DUPLICATE_QUANTITY_TOLERANCE})
+               ABS(r.quantity - o.quantity) <= MAX(1e-6, ABS(CASE WHEN r.id < o.id THEN r.quantity ELSE o.quantity END) * ${DUPLICATE_QUANTITY_TOLERANCE})
            AND (
                 (
-                  ABS(a.exit_price - b.exit_price) <= MAX(1e-9, ABS(a.exit_price) * ${DUPLICATE_EXIT_PRICE_TOLERANCE})
-              AND ABS((julianday(a.opened_at) - julianday(b.opened_at)) * 86400000.0) <= ${DUPLICATE_OPEN_TOLERANCE_MS}
+                  ABS(r.exit_price - o.exit_price) <= MAX(1e-9, ABS(CASE WHEN r.id < o.id THEN r.exit_price ELSE o.exit_price END) * ${DUPLICATE_EXIT_PRICE_TOLERANCE})
+              AND ABS((julianday(r.opened_at) - julianday(o.opened_at)) * 86400000.0) <= ${DUPLICATE_OPEN_TOLERANCE_MS}
                 )
              OR (
-                  ABS(a.entry_price - b.entry_price) <= MAX(1e-9, ABS(a.entry_price) * ${DUPLICATE_PRICE_TOLERANCE})
-              AND ABS((julianday(a.closed_at) - julianday(b.closed_at)) * 86400000.0) <= ${DUPLICATE_REPORT_WINDOW_MS}
+                  ABS(r.entry_price - o.entry_price) <= MAX(1e-9, ABS(CASE WHEN r.id < o.id THEN r.entry_price ELSE o.entry_price END) * ${DUPLICATE_PRICE_TOLERANCE})
+              AND ABS((julianday(r.closed_at) - julianday(o.closed_at)) * 86400000.0) <= ${DUPLICATE_REPORT_WINDOW_MS}
                 )
              )
              )
         )
-        AND (a.source = 'reconciled' OR b.source = 'reconciled')
-        AND NOT (a.source = 'reconciled' AND b.source = 'reconciled')
-       ${filter}
-       ORDER BY ABS(a.net_pnl) DESC, a.closed_at DESC`,
-      ...(traderId === undefined ? [] : [traderId]),
+       WHERE ${whereClauses.join(' AND ')}
+       ORDER BY ABS(netA) DESC, closedAt DESC
+       LIMIT ?`,
+      ...params,
     );
   },
 };

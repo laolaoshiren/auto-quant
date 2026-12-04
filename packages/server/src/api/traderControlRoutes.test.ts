@@ -1,0 +1,444 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, beforeEach, test } from 'node:test';
+import type { FastifyInstance } from 'fastify';
+import { AI_MANAGED_PRESET_MODEL, defaultStrategyConfig } from '@aq/shared';
+
+import type { ExchangeConnection } from '../binance/bootstrap.js';
+import { Vault, hashPassword } from '../crypto/vault.js';
+import { closeDb, getDb, initDb } from '../db/index.js';
+import type { BalanceService } from '../services/balance.js';
+import { aiModels, decisions, exchanges, strategies, traders, users } from '../store/repositories.js';
+import type { TraderManager } from '../trader/manager.js';
+import { AppError, buildServer, type ApiDependencies } from './server.js';
+
+const OWNER = 'trader_control_owner';
+const PASSWORD = 'trader-control-test-password-1';
+const JWT_SECRET = 'trader-control-jwt-secret-placeholder-12345';
+
+let workDir: string;
+let staticDir: string;
+let app: FastifyInstance;
+let token = '';
+
+let runningSet = new Set<number>();
+let startingSet = new Set<number>();
+let startBehavior: (id: number, dryRun: boolean) => { ok: boolean; error?: string; preflight: unknown[] } = () => ({
+  ok: true,
+  preflight: [],
+});
+let stopCalls: number[] = [];
+let closeAllBehavior: (id: number) => Promise<unknown> = async () => ({ closed: 1 });
+let closeSymbolBehavior: (id: number, symbol: string) => Promise<unknown> = async () => ({ closed: 1 });
+let runCycleBehavior: (id: number) => Promise<unknown> = async () => ({ cycleNumber: 1 });
+let reconcileBehavior: (id: number) => Promise<unknown> = async () => ({ imported: 0 });
+let reviewBehavior: (id: number) => { accepted: boolean; note: string } = () => ({
+  accepted: true,
+  note: 'queued',
+});
+
+function stubDependencies(withStaticDir: string): ApiDependencies {
+  return {
+    vault: new Vault(randomBytes(32)),
+    webDistDir: withStaticDir,
+    manager: {
+      runningSince: () => new Map<number, number>(),
+      runningIds: () => [...runningSet],
+      statusOf: (id: number) => (runningSet.has(id) ? 'running' : 'stopped'),
+      nextCycleAtOf: () => null,
+      isRunning: (id: number) => runningSet.has(id),
+      isStarting: (id: number) => startingSet.has(id),
+      dryRunOf: () => null,
+      invalidateConnectionsForAccount: () => 0,
+      startTraderAsync: (id: number, dryRun: boolean) => startBehavior(id, dryRun),
+      stopTrader: async (id: number) => {
+        stopCalls.push(id);
+        runningSet.delete(id);
+      },
+      closeAllPositions: (id: number) => closeAllBehavior(id),
+      closePosition: (id: number, symbol: string) => closeSymbolBehavior(id, symbol),
+      runCycleNow: (id: number) => runCycleBehavior(id),
+      reconcileTrader: (id: number) => reconcileBehavior(id),
+      requestAgentReview: (id: number) => reviewBehavior(id),
+      applyLiveUpdate: () => false,
+    } as unknown as TraderManager,
+    jwtSecret: JWT_SECRET,
+    publicConnection: { environment: 'demo' } as unknown as ExchangeConnection,
+    balance: {
+      invalidate: () => undefined,
+      invalidateAll: () => undefined,
+      getAll: async () => new Map(),
+      get: async () => ({ ok: false as const, error: 'stub' }),
+      walletBalanceOf: async () => 500,
+    } as unknown as BalanceService,
+  };
+}
+
+before(async () => {
+  workDir = mkdtempSync(path.join(tmpdir(), 'aq-ctrl-routes-'));
+  staticDir = path.join(workDir, 'web-dist');
+  mkdirSync(path.join(staticDir, 'assets'), { recursive: true });
+  writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>console</body></html>');
+  writeFileSync(path.join(staticDir, 'assets', 'app-abc123.js'), 'console.log("ok");');
+
+  initDb(path.join(workDir, 'test.sqlite'));
+  app = await buildServer(stubDependencies(staticDir));
+  /* 在构建完默认路由后再注册两条仅用于回归 guard/AppError 的内部测试路由。 */
+  app.get('/api/test-guard-unexpected', async () => {
+    throw new Error('SENSITIVE_DB_PATH_OR_KEY_LEAK');
+  });
+  app.get('/api/test-guard-app-error', async () => {
+    throw new AppError('明确的业务校验失败', 400);
+  });
+  await app.ready();
+});
+
+after(async () => {
+  await app.close();
+  closeDb();
+  try {
+    rmSync(workDir, { recursive: true, force: true });
+  } catch {
+    /* ignore */
+  }
+});
+
+beforeEach(async () => {
+  const db = getDb();
+  db.exec(
+    'DELETE FROM decision_records; DELETE FROM runtime_logs; DELETE FROM settings;' +
+      ' DELETE FROM positions; DELETE FROM orders; DELETE FROM trades;' +
+      ' DELETE FROM traders; DELETE FROM strategies; DELETE FROM ai_models; DELETE FROM exchange_accounts; DELETE FROM users;',
+  );
+  runningSet = new Set();
+  startingSet = new Set();
+  stopCalls = [];
+  startBehavior = () => ({ ok: true, preflight: [] });
+  closeAllBehavior = async () => ({ closed: 1 });
+  closeSymbolBehavior = async () => ({ closed: 1 });
+  runCycleBehavior = async () => ({ cycleNumber: 1 });
+  reconcileBehavior = async () => ({ imported: 0 });
+  reviewBehavior = () => ({ accepted: true, note: 'queued' });
+
+  users.create(OWNER, hashPassword(PASSWORD), 'owner');
+  const login = await app.inject({
+    method: 'POST',
+    url: '/api/auth/login',
+    payload: { username: OWNER, password: PASSWORD },
+  });
+  token = (login.json() as { token: string }).token;
+});
+
+const auth = () => ({ authorization: `Bearer ${token}` });
+
+function seedModel(model = 'deepseek-chat', label = 'm'): number {
+  return aiModels.create({
+    provider: 'deepseek',
+    label,
+    model,
+    baseUrl: 'https://example.invalid',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 1,
+  }).id;
+}
+
+test('traderControlRoutes: 创建/列表/启停/平仓/立即执行/对账/审视/删除 完整行为流', async () => {
+  const modelId = seedModel('deepseek-chat');
+  const strat = strategies.create({
+    name: 'strat-1',
+    description: '',
+    config: defaultStrategyConfig(),
+    presetId: null,
+  });
+  const acc = exchanges.create({
+    exchange: 'binance',
+    label: 'acct',
+    apiKey: 'demo-key-1234567890',
+    apiSecretEnc: 'v1:00:00:00',
+    testnet: true,
+    canTrade: true,
+  });
+
+  // POST /api/traders（纯模拟盘）
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: auth(),
+    payload: {
+      name: 'ctrl-bot',
+      exchangeAccountId: acc.id,
+      aiModelId: modelId,
+      strategyId: strat.id,
+      cycleIntervalMinutes: 15,
+      paperStartingBalance: 1000,
+      dryRun: true,
+      mode: 'strategy',
+    },
+  });
+  assert.equal(created.statusCode, 200, created.payload);
+  const botId = (created.json() as { id: number }).id;
+
+  // POST /api/traders/:id/start（存在 -> 成功；不存在 -> 404；失败 -> 400）
+  const startMissing = await app.inject({ method: 'POST', url: '/api/traders/999999/start', headers: auth() });
+  assert.equal(startMissing.statusCode, 404);
+
+  const started = await app.inject({ method: 'POST', url: `/api/traders/${botId}/start`, headers: auth() });
+  assert.equal(started.statusCode, 200);
+
+  startBehavior = () => ({ ok: false, error: '缺少 API Key', preflight: [] });
+  const startFail = await app.inject({ method: 'POST', url: `/api/traders/${botId}/start`, headers: auth() });
+  assert.equal(startFail.statusCode, 400);
+
+  // POST /stop
+  const stopped = await app.inject({ method: 'POST', url: `/api/traders/${botId}/stop`, headers: auth() });
+  assert.equal(stopped.statusCode, 200);
+  assert.ok(stopCalls.includes(botId));
+
+  // POST /positions/close-all & /positions/:symbol/close
+  let capturedSymbol = '';
+  closeSymbolBehavior = async (_id, sym) => {
+    capturedSymbol = sym;
+    return { closed: 1 };
+  };
+  const closeOne = await app.inject({
+    method: 'POST',
+    url: `/api/traders/${botId}/positions/btcusdt/close`,
+    headers: auth(),
+  });
+  assert.equal(closeOne.statusCode, 200);
+  assert.equal(capturedSymbol, 'BTCUSDT');
+
+  closeAllBehavior = async () => {
+    throw new Error('无持仓可平');
+  };
+  const closeAllErr = await app.inject({
+    method: 'POST',
+    url: `/api/traders/${botId}/positions/close-all`,
+    headers: auth(),
+  });
+  assert.equal(closeAllErr.statusCode, 400);
+
+  // POST /run-once & /reconcile & /agent-review
+  const runOnce = await app.inject({ method: 'POST', url: `/api/traders/${botId}/run-once`, headers: auth() });
+  assert.equal(runOnce.statusCode, 200);
+  const reconcile = await app.inject({ method: 'POST', url: `/api/traders/${botId}/reconcile`, headers: auth() });
+  assert.equal(reconcile.statusCode, 200);
+
+  reviewBehavior = () => ({ accepted: false, note: '正在运行审视中' });
+  const reviewRejected = await app.inject({ method: 'POST', url: `/api/traders/${botId}/agent-review`, headers: auth() });
+  assert.equal(reviewRejected.statusCode, 409);
+  assert.equal((reviewRejected.json() as { error: string }).error, '正在运行审视中');
+
+  // DELETE /api/traders/:id
+  const del = await app.inject({ method: 'DELETE', url: `/api/traders/${botId}`, headers: auth() });
+  assert.equal(del.statusCode, 200);
+  assert.equal(traders.get(botId), undefined);
+});
+
+test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed/ai_team 按决策实际记录模型或预设模型计费', async () => {
+  // 占位模型是昂贵的 claude-opus（$15/$75），以前会污染 ai_managed 与 ai_team 的计费
+  const placeholderOpusId = seedModel('claude-opus-4-5', 'placeholder-opus');
+
+  const managed = traders.create({
+    name: 'managed-bot',
+    exchangeAccountId: null,
+    aiModelId: placeholderOpusId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    mode: 'ai_managed',
+    dryRun: true,
+  });
+  decisions.log({
+    traderId: managed.id,
+    cycleNumber: 1,
+    systemPrompt: 'S',
+    userPrompt: 'U',
+    cotTrace: '单模型分析文本',
+    decisions: [],
+    rawResponse: '',
+    executionLog: [],
+    candidateSymbols: ['BTCUSDT'],
+    success: true,
+    error: null,
+    aiLatencyMs: 500,
+    promptTokens: 1_000_000,
+    completionTokens: 1_000_000,
+  });
+
+  const managedBillingRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${managed.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal(managedBillingRes.statusCode, 200);
+  const managedBilling = managedBillingRes.json() as { model: string; totalCostUsd: number | null };
+  assert.equal(managedBilling.model, AI_MANAGED_PRESET_MODEL);
+  assert.ok(managedBilling.totalCostUsd !== null && managedBilling.totalCostUsd < 2, '绝不能按占位 Opus ($90) 计费');
+
+  // ai_team：1）尚无决策记录时回落到预设模型，不用占位 Opus
+  const teamEmpty = traders.create({
+    name: 'team-empty',
+    exchangeAccountId: null,
+    aiModelId: placeholderOpusId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    mode: 'ai_team',
+    dryRun: true,
+  });
+  const emptyRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${teamEmpty.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal((emptyRes.json() as { model: string }).model, AI_MANAGED_PRESET_MODEL);
+
+  // ai_team：2）有决策记录时读取实际记录模型（例如免费模型 opencode-zen-free/space-bunny-free）
+  const teamRecorded = traders.create({
+    name: 'team-recorded',
+    exchangeAccountId: null,
+    aiModelId: placeholderOpusId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    mode: 'ai_team',
+    dryRun: true,
+  });
+  decisions.log({
+    traderId: teamRecorded.id,
+    cycleNumber: 1,
+    systemPrompt: 'S',
+    userPrompt: 'U',
+    cotTrace:
+      '## 各角色产出\n- market_analyst（opencode-zen-free/space-bunny-free）：分析\n- judge（opencode-zen-free/space-bunny-free）：[]',
+    decisions: [],
+    rawResponse: '',
+    executionLog: [],
+    candidateSymbols: ['BTCUSDT'],
+    success: true,
+    error: null,
+    aiLatencyMs: 300,
+    promptTokens: 500_000,
+    completionTokens: 200_000,
+  });
+
+  const recordedRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${teamRecorded.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal(recordedRes.statusCode, 200);
+  const recordedBody = recordedRes.json() as { model: string; totalCostUsd: number | null; pricing: { free?: boolean } | null };
+  assert.equal(recordedBody.model, 'opencode-zen-free/space-bunny-free');
+  assert.equal(recordedBody.pricing?.free, true);
+  assert.equal(recordedBody.totalCostUsd, 0);
+
+  // strategy 模式仍按自身绑定的 aiModelId 计费
+  const strat = strategies.create({
+    name: 'strat-billing',
+    description: '',
+    config: defaultStrategyConfig(),
+    presetId: null,
+  });
+  const stratBot = traders.create({
+    name: 'strategy-bot',
+    exchangeAccountId: null,
+    aiModelId: placeholderOpusId,
+    strategyId: strat.id,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    mode: 'strategy',
+    dryRun: true,
+  });
+  const stratRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${stratBot.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal((stratRes.json() as { model: string }).model, 'claude-opus-4-5');
+});
+
+test('api/server.ts + traderDataRoutes + marketEventsRoutes 安全回归矩阵', async () => {
+  // 1) webDistDir 存在时：/api/* 下发 Cache-Control: no-store；/assets/* 永久缓存；index.html no-cache
+  const apiRes = await app.inject({ method: 'GET', url: '/api/health' });
+  assert.equal(apiRes.statusCode, 200);
+  assert.equal(apiRes.headers['cache-control'], 'no-store');
+  const health = apiRes.json() as {
+    ok: boolean;
+    environment: string;
+    dryRun: boolean;
+    db: string;
+    staleTraders: unknown[];
+    runningTraders: number;
+  };
+  assert.equal(typeof health.ok, 'boolean');
+  assert.ok('environment' in health && 'dryRun' in health && 'db' in health && Array.isArray(health.staleTraders));
+
+  const assetRes = await app.inject({ method: 'GET', url: '/assets/app-abc123.js' });
+  assert.equal(assetRes.statusCode, 200);
+  assert.equal(assetRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+
+  const htmlRes = await app.inject({ method: 'GET', url: '/' });
+  assert.equal(htmlRes.statusCode, 200);
+  assert.equal(htmlRes.headers['cache-control'], 'no-cache, must-revalidate');
+
+  // 2) 未预期异常返回 500 且绝不泄漏 error.message；AppError 返回 400 且保留文案
+  const leakRes = await app.inject({ method: 'GET', url: '/api/test-guard-unexpected', headers: auth() });
+  assert.equal(leakRes.statusCode, 500);
+  assert.ok(!leakRes.payload.includes('SENSITIVE_DB_PATH_OR_KEY_LEAK'));
+  assert.equal((leakRes.json() as { error: string }).error, '服务器内部错误，请稍后重试');
+
+  const appErrRes = await app.inject({ method: 'GET', url: '/api/test-guard-app-error', headers: auth() });
+  assert.equal(appErrRes.statusCode, 400);
+  assert.equal((appErrRes.json() as { error: string }).error, '明确的业务校验失败');
+
+  // 3) /decisions/:recordId 拒绝负数/小数等非法 ID (400)
+  const modelId = seedModel('deepseek-chat');
+  const bot = traders.create({
+    name: 'data-guard-bot',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    mode: 'ai_managed',
+    dryRun: true,
+  });
+  for (const badRecordId of ['-1', '1.5', '1e21']) {
+    const r = await app.inject({
+      method: 'GET',
+      url: `/api/traders/${bot.id}/decisions/${badRecordId}`,
+      headers: auth(),
+    });
+    assert.equal(r.statusCode, 400, `/decisions/${badRecordId} 应返回 400`);
+  }
+
+  // 4) /selfcheck 与 /positions 不存在 traderId 返回 404 且不写 runtime_logs
+  const logsBeforeSelfcheck = getDb().count('SELECT COUNT(*) AS n FROM runtime_logs');
+  const scRes = await app.inject({
+    method: 'POST',
+    url: '/api/traders/999999/selfcheck',
+    headers: auth(),
+  });
+  assert.equal(scRes.statusCode, 404);
+  assert.equal(getDb().count('SELECT COUNT(*) AS n FROM runtime_logs'), logsBeforeSelfcheck);
+  assert.equal(getDb().count("SELECT COUNT(*) AS n FROM runtime_logs WHERE scope = 'selfcheck'"), 0);
+
+  const posRes = await app.inject({
+    method: 'GET',
+    url: '/api/traders/999999/positions',
+    headers: auth(),
+  });
+  assert.equal(posRes.statusCode, 404);
+
+  // 5) /api/events heartbeat 调用 unref()
+  const wsSrc = readFileSync(new URL('./routes/marketEventsRoutes.ts', import.meta.url), 'utf8');
+  assert.match(wsSrc, /heartbeat\.unref\?\.\(\)/);
+});

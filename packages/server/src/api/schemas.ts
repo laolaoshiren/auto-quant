@@ -142,6 +142,7 @@ export const DraftModelInputSchema = z.object({
   model: z.string().min(1),
   baseUrl: BaseUrlSchema,
   apiKey: z.string().default(''),
+  modelId: z.number().int().positive().optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(64).max(2_000_000).optional(),
   timeoutSeconds: z.number().int().min(5).max(3600).optional(),

@@ -18,6 +18,7 @@ import {
 } from './auth.js';
 import { isCorsOriginAllowed, parseCorsAllowedOrigins } from './corsOrigin.js';
 import {
+  AppError,
   createLiveViewCache,
   createPublicGateMarketLoader,
   idParamOf,
@@ -32,6 +33,7 @@ import { registerTraderDataRoutes } from './routes/traderDataRoutes.js';
 
 // Barrel re-exports — keep all existing imports from `api/server.js` working with zero churn.
 export {
+  AppError,
   getUnhandledRejectionCount,
   idParamOf,
   publicAccount,
@@ -128,7 +130,7 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
    * 浏览器里逐个页面验证，而一个过紧的 CSP 会让控制台白屏。那属于"要实测才能
    * 声称能用"的改动，先留在审计报告里，不在本轮凭空加。
    */
-  app.addHook('onSend', async (_request, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     if (!reply.hasHeader('x-content-type-options')) {
       reply.header('X-Content-Type-Options', 'nosniff');
     }
@@ -137,6 +139,10 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
     }
     if (!reply.hasHeader('referrer-policy')) {
       reply.header('Referrer-Policy', 'no-referrer');
+    }
+    const url = request.url.split('?')[0] ?? '';
+    if ((url === '/api' || url.startsWith('/api/')) && !reply.hasHeader('cache-control')) {
+      reply.header('Cache-Control', 'no-store');
     }
     return payload;
   });
@@ -171,7 +177,13 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
   /* ---------------------------------------------------------------------- */
 
   app.setErrorHandler((error: Error & { statusCode?: number }, _request, reply) => {
-    const status = error.statusCode && error.statusCode >= 400 ? error.statusCode : 500;
+    const rawStatus = (error as { statusCode?: unknown }).statusCode;
+    const status =
+      error instanceof AppError
+        ? error.statusCode
+        : typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600
+          ? rawStatus
+          : 500;
     if (status >= 500) {
       log.error(`unhandled API error: ${error.message}`, error);
       void reply.code(status).send({ error: '服务器内部错误，请稍后重试' });
@@ -183,14 +195,23 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
   /** `:id` 路由参数的读取入口（解析与拒绝逻辑见 `idParamOf`）。 */
   const idOf = (request: AuthedRequest): number => idParamOf(request.params);
 
-  /** Wrap a handler so thrown errors become clean 400s with a message. */
+  /**
+   * 仅把显式 `4xx` 业务/校验异常（`AppError` 或带 4xx `statusCode`）返回给客户端；
+   * 其余未预期异常一律归为 `500` 并隐藏原始 `error.message`，防止内部异常详情外泄。
+   */
   const guard =
     <T>(handler: (input: T, request: AuthedRequest, reply: FastifyReply) => Promise<unknown> | unknown) =>
     async (request: AuthedRequest, reply: FastifyReply) => {
       try {
         return await handler(request.body as T, request, reply);
       } catch (error) {
-        const status = (error as { statusCode?: number }).statusCode ?? 400;
+        const rawStatus = (error as { statusCode?: unknown }).statusCode;
+        const status =
+          error instanceof AppError
+            ? error.statusCode
+            : typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600
+              ? rawStatus
+              : 500;
         if (status >= 500) {
           log.error(`unhandled API error: ${(error as Error).message}`, error);
           return reply.code(status).send({ error: '服务器内部错误，请稍后重试' });
@@ -360,7 +381,8 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
 
   /* --- Static console ---------------------------------------------------- */
 
-  if (existsSync(webDistDir)) {
+  const staticDir = deps.webDistDir ?? webDistDir;
+  if (existsSync(staticDir)) {
     /*
      * ⚠️ **缓存策略必须显式设置 —— 否则"改好了用户却还看到旧的"。**
      *
@@ -382,14 +404,17 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
      * 这套组合是标准做法：**入口不缓存、指纹资源永久缓存**。
      * 它同时消掉了"每次部署都要用户手动硬刷新"和"白下载没变的资源"两个问题。
      */
-    await app.register(fastifyStatic, { root: webDistDir });
+    await app.register(fastifyStatic, { root: staticDir });
     /*
      * 缓存策略统一在这里下发（`@fastify/static` 的 `setHeaders` 选项在这版类型里
      * 不被接受，而 `onSend` 钩子对静态文件同样生效、类型也干净）。
      */
     app.addHook('onSend', async (request, reply, payload) => {
       const url = request.url.split('?')[0] ?? '';
-      if (url.includes('/assets/')) {
+      if (url === '/api' || url.startsWith('/api/')) {
+        /* 静态托管模式下 API 响应同样严禁被中间缓存或浏览器复用。 */
+        reply.header('Cache-Control', 'no-store');
+      } else if (url.includes('/assets/')) {
         /* 文件名带内容 hash：内容一变名字就变，可以永久缓存。 */
         reply.header('Cache-Control', 'public, max-age=31536000, immutable');
       } else {

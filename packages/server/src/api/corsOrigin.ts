@@ -14,7 +14,8 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 function normalizeOrigin(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed === '*') return '*';
+  /* 服务端响应头始终携带 credentials: true，严禁把通配符 * 当作合法 Origin 放入白名单。 */
+  if (trimmed === '*') return null;
   try {
     const url = new URL(trimmed);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
@@ -52,7 +53,7 @@ export function isCorsOriginAllowed(
   if (!normalized) return false;
 
   if (ctx.extraAllowedOrigins) {
-    if (ctx.extraAllowedOrigins.has('*') || ctx.extraAllowedOrigins.has(normalized)) {
+    if (ctx.extraAllowedOrigins.has(normalized)) {
       return true;
     }
   }

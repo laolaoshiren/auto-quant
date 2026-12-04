@@ -16,6 +16,7 @@ import { dbPath, env } from '../../env.js';
 import { createLogger } from '../../logger.js';
 import {
   aiModels,
+  runInTransaction,
   runtimeLogs,
   RUNTIME_LOG_CAP,
   RUNTIME_LOG_PAGE_DEFAULT,
@@ -351,39 +352,51 @@ export function registerSystemAuthRoutes(ctx: RouteContext): void {
       return reply.code(400).send({ error: '新密码至少需要 8 位字符。' });
     }
 
-    if (nextUsername !== undefined) {
-      if (nextUsername.length < 3 || nextUsername.length > 64) {
-        return reply.code(400).send({ error: '用户名需要 3 到 64 个字符。' });
-      }
-      if (nextUsername !== record.username && users.findByUsername(nextUsername)) {
-        return reply.code(409).send({ error: '该用户名已被占用。' });
-      }
-      users.updateUsername(record.id, nextUsername);
+    if (nextUsername !== undefined && (nextUsername.length < 3 || nextUsername.length > 64)) {
+      return reply.code(400).send({ error: '用户名需要 3 到 64 个字符。' });
     }
 
-    if (nextPassword !== undefined) {
-      users.updatePassword(record.id, hashPassword(nextPassword));
+    const nextPasswordHash = nextPassword !== undefined ? hashPassword(nextPassword) : undefined;
+    const txResult = runInTransaction(() => {
+      if (nextUsername !== undefined) {
+        if (nextUsername !== record.username && users.findByUsername(nextUsername)) {
+          return { conflict: true as const };
+        }
+        users.updateUsername(record.id, nextUsername);
+      }
+
+      if (nextPasswordHash !== undefined) {
+        users.updatePassword(record.id, nextPasswordHash);
+      }
+
+      /*
+       * 凭据变更加盖时间戳，作废该账户此前签发的**所有**会话。
+       *
+       * 用户名也算凭据：令牌载荷里带着用户名，改完名字之后另一个浏览器里的旧会话
+       * 仍然以旧身份通过校验。一次"改名"或"改密码"应当等价于"把其他设备登出"。
+       *
+       * 顺序很关键：必须**先**盖时间戳、**后**签发新令牌，
+       * 否则新令牌带着变更前的时间戳，一签发就会被自己的撤销检查拒掉。
+       */
+      const credentialsChangedAt =
+        nextUsername !== undefined || nextPasswordHash !== undefined
+          ? users.markCredentialsChanged(record.id)
+          : (users.credentialsChangedAt(record.id) ?? 0);
+
+      const updated = users.findById(record.id)!;
+      return { conflict: false as const, credentialsChangedAt, updated };
+    });
+
+    if (txResult.conflict) {
+      return reply.code(409).send({ error: '该用户名已被占用。' });
     }
 
-    /*
-     * 凭据变更加盖时间戳，作废该账户此前签发的**所有**会话。
-     *
-     * 用户名也算凭据：令牌载荷里带着用户名，改完名字之后另一个浏览器里的旧会话
-     * 仍然以旧身份通过校验。一次"改名"或"改密码"应当等价于"把其他设备登出"。
-     *
-     * 顺序很关键：必须**先**盖时间戳、**后**签发新令牌，
-     * 否则新令牌带着变更前的时间戳，一签发就会被自己的撤销检查拒掉。
-     */
-    const credentialsChangedAt =
-      nextUsername !== undefined || nextPassword !== undefined
-        ? users.markCredentialsChanged(record.id)
-        : (users.credentialsChangedAt(record.id) ?? 0);
+    const { credentialsChangedAt, updated } = txResult;
 
-    if (nextUsername !== undefined || nextPassword !== undefined) {
+    if (nextUsername !== undefined || nextPasswordHash !== undefined) {
       disconnectUserSockets(record.id);
     }
 
-    const updated = users.findById(record.id)!;
     // 用户名可能变了，重新签发令牌，否则前端拿的还是旧身份
     const token = signToken(
       {

@@ -115,8 +115,13 @@ export function clampDecisionLimit(limit: number): number {
  * 最近 500 行 —— 多留的那部分是纯缓冲，没有消费者依赖它。
  */
 const DECISION_TRIM_EVERY_WRITES = 50;
-/** 距离上次裁剪已写入的行数（裁剪是全局的，不区分 trader）。 */
-let decisionWritesSinceTrim = 0;
+/** 按 `traderId` 独立计数的待裁剪写入次数，避免多机器人并发写入时互相清零导致永不裁剪。 */
+const decisionWritesSinceTrim = new Map<number, number>();
+
+/** 单测专用：清空按 `traderId` 记录的决策裁剪写入计数。 */
+export function resetDecisionTrimCountersForTest(): void {
+  decisionWritesSinceTrim.clear();
+}
 
 /**
  * **提示词全文**只保留最近这么多条；更早的记录把提示词字段清空。
@@ -148,9 +153,12 @@ const DECISION_PROMPT_KEEP = 100;
  * 同一个算式曾有五处副本，见 `binance/income.ts` 的 `netPnlOf` 注释）。
  */
 function trimDecisionsIfDue(traderId: number): void {
-  decisionWritesSinceTrim += 1;
-  if (decisionWritesSinceTrim < DECISION_TRIM_EVERY_WRITES) return;
-  decisionWritesSinceTrim = 0;
+  const nextWrites = (decisionWritesSinceTrim.get(traderId) ?? 0) + 1;
+  if (nextWrites < DECISION_TRIM_EVERY_WRITES) {
+    decisionWritesSinceTrim.set(traderId, nextWrites);
+    return;
+  }
+  decisionWritesSinceTrim.set(traderId, 0);
   getDb().run(
     `DELETE FROM decision_records
       WHERE trader_id = ?
@@ -529,6 +537,29 @@ export const decisions = {
       input.id,
     );
     return { updated: changes > 0 };
+  },
+
+  /**
+   * 仅读取某机器人最近几条带轨迹/响应的记录，供 Token 计费解析团队模式实际调用模型，
+   * 避开 `user_prompt` 等大字段扫描。
+   */
+  recentTraces(traderId: number, limit = 20): Array<{ cotTrace: string; rawResponse: string }> {
+    const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 100));
+    return getDb()
+      .all<{ cot_trace: string; raw_response: string }>(
+        `SELECT cot_trace, raw_response
+           FROM decision_records
+          WHERE trader_id = ?
+            AND (LENGTH(cot_trace) > 0 OR LENGTH(raw_response) > 0)
+          ORDER BY id DESC
+          LIMIT ?`,
+        traderId,
+        safeLimit,
+      )
+      .map((row) => ({
+        cotTrace: row.cot_trace,
+        rawResponse: row.raw_response,
+      }));
   },
 
   /** 某机器人某一轮的那一行（幂等键的读取侧）。 */

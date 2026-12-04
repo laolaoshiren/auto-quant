@@ -148,6 +148,24 @@ export async function ensureDataDir(): Promise<void> {
   await mkdir(env.dataDir, { recursive: true });
 }
 
+const MASTER_KEY_HEX_RE = /^[0-9a-f]{64}$/i;
+
+/**
+ * 严格校验主密钥必须为完整的 64 个十六进制字符（32 字节），
+ * 防止 `Buffer.from(..., 'hex')` 对非十六进制字符静默截断，或恰好 64 字符前缀后混入脏字符被放行。
+ */
+export function parseMasterKeyHex(raw: string, errorMessage?: string): Buffer {
+  const trimmed = raw.trim();
+  if (!MASTER_KEY_HEX_RE.test(trimmed)) {
+    throw new Error(
+      errorMessage ??
+        'MASTER_KEY must be 32 bytes of hex (64 characters). ' +
+          'Generate one with: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"',
+    );
+  }
+  return Buffer.from(trimmed, 'hex');
+}
+
 /**
  * Resolve the 32-byte AES master key.
  *
@@ -158,21 +176,12 @@ export async function ensureDataDir(): Promise<void> {
  */
 export async function resolveMasterKey(): Promise<Buffer> {
   if (env.masterKey) {
-    const buf = Buffer.from(env.masterKey.trim(), 'hex');
-    if (buf.length !== 32) {
-      throw new Error(
-        `MASTER_KEY must be 32 bytes of hex (64 characters); got ${buf.length} bytes. ` +
-          'Generate one with: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"',
-      );
-    }
-    return buf;
+    return parseMasterKeyHex(env.masterKey);
   }
 
   const keyPath = path.join(env.dataDir, '.master.key');
   if (existsSync(keyPath)) {
-    const buf = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'hex');
-    if (buf.length !== 32) throw new Error(`Corrupt master key at ${keyPath}`);
-    return buf;
+    return parseMasterKeyHex(readFileSync(keyPath, 'utf8'), `Corrupt master key at ${keyPath}`);
   }
 
   await ensureDataDir();

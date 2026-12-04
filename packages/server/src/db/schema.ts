@@ -1138,6 +1138,28 @@ const M25_POSITION_BOOKED_ENTRY_FEE = /* sql */ `
 ALTER TABLE positions ADD COLUMN booked_partial_entry_fee REAL NOT NULL DEFAULT 0;
 `;
 
+/**
+ * Migration 26: 权益高水位表达式索引 + 订单/成交热点查询覆盖与复合索引。
+ *
+ * - `idx_equity_trader_realized` / `idx_equity_trader_ts_realized`：让 `realizedHighWaterMark()`
+ *   走覆盖索引一次定位最大值，避免每轮周期同步全表扫描；
+ * - `idx_orders_exchange_order_id`：让 `orders.allExchangeOrderIds()` 走部分覆盖索引，无需回表；
+ * - `idx_trades_closed_symbol` / `idx_trades_source_trader_symbol`：优化 `allTradedSymbols(sinceIso)`
+ *   与 `duplicateSuspects()` 的扫描范围。
+ */
+const M26_SECURITY_AND_HOT_INDEXES = /* sql */ `
+CREATE INDEX IF NOT EXISTS idx_equity_trader_realized
+  ON equity_snapshots(trader_id, (account_equity - account_unrealized_pnl));
+CREATE INDEX IF NOT EXISTS idx_equity_trader_ts_realized
+  ON equity_snapshots(trader_id, timestamp, (account_equity - account_unrealized_pnl));
+CREATE INDEX IF NOT EXISTS idx_orders_exchange_order_id
+  ON orders(exchange_order_id) WHERE exchange_order_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_trades_closed_symbol
+  ON trades(closed_at, symbol);
+CREATE INDEX IF NOT EXISTS idx_trades_source_trader_symbol
+  ON trades(source, trader_id, symbol);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1176,4 +1198,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 23, name: 'order-cancel-source', sql: M23_ORDER_CANCEL_SOURCE },
   { version: 24, name: 'decision-ttft', sql: M24_DECISION_TTFT },
   { version: 25, name: 'position-booked-entry-fee', sql: M25_POSITION_BOOKED_ENTRY_FEE },
+  { version: 26, name: 'security-and-hot-indexes', sql: M26_SECURITY_AND_HOT_INDEXES },
 ];

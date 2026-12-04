@@ -518,39 +518,38 @@ export const orders = {
     const pageSize = clampOrderLimit(limit);
     const cursor = cursorOf(before);
 
-    /*
-     * 各标的的杠杆读数（**含 `pending` 行**）—— 挂单在本地是有持仓行的，
-     * 那张行上就记着杠杆。界面要靠它显示"开仓单的杠杆"：
-     * 不能按交易所的真实持仓读（挂单还没成交，那里没有）。
-     */
-    const leverages = new Map<string, number>();
-    for (const p of getDb().all<{ symbol: string; leverage: number }>(
-      'SELECT symbol, leverage FROM positions WHERE trader_id = ? ORDER BY id ASC',
-      traderId,
-    )) {
-      if (typeof p.leverage === 'number' && p.leverage > 0) leverages.set(p.symbol, p.leverage);
-    }
-
     // 第一页与后续页只有 WHERE 一段不同：分成两条 SQL 是为了两条都能吃到索引，
     // 也不用把 `(? IS NULL OR id < ?)` 这种对优化器不友好的写法塞进热路径。
-    if (cursor === null) {
-      return getDb()
-        .all<OrderRow>(
-          'SELECT * FROM orders WHERE trader_id = ? ORDER BY id DESC LIMIT ?',
-          traderId,
-          pageSize,
-        )
-        .map((row) => toOrder(row, leverages));
+    const rows =
+      cursor === null
+        ? getDb().all<OrderRow>(
+            'SELECT * FROM orders WHERE trader_id = ? ORDER BY id DESC LIMIT ?',
+            traderId,
+            pageSize,
+          )
+        : getDb().all<OrderRow>(
+            'SELECT * FROM orders WHERE trader_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
+            traderId,
+            cursor,
+            pageSize,
+          );
+    if (rows.length === 0) return [];
+
+    /*
+     * 各标的的杠杆读数（**含 `pending` 行**）—— 仅按本页实际出现的标的使用
+     * `idx_positions_trader_symbol_id` 取最近一条正杠杆，避免每次翻页全扫描该机器人的历史持仓表。
+     */
+    const leverages = new Map<string, number>();
+    for (const symbol of new Set(rows.map((r) => r.symbol))) {
+      const p = getDb().get<{ leverage: number }>(
+        'SELECT leverage FROM positions WHERE trader_id = ? AND symbol = ? AND leverage > 0 ORDER BY id DESC LIMIT 1',
+        traderId,
+        symbol,
+      );
+      if (p && typeof p.leverage === 'number' && p.leverage > 0) leverages.set(symbol, p.leverage);
     }
 
-    return getDb()
-      .all<OrderRow>(
-        'SELECT * FROM orders WHERE trader_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
-        traderId,
-        cursor,
-        pageSize,
-      )
-      .map((row) => toOrder(row, leverages));
+    return rows.map((row) => toOrder(row, leverages));
   },
 
   /**

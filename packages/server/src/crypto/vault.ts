@@ -50,10 +50,26 @@ export class Vault {
     const [version, ivHex, tagHex, dataB64] = parts as [string, string, string, string];
     if (version !== VERSION) throw new Error(`Unsupported vault version: ${version}`);
 
-    const decipher = createDecipheriv(ALGORITHM, this.key, Buffer.from(ivHex, 'hex'), {
+    if (!/^[0-9a-f]+$/i.test(ivHex)) {
+      throw new Error('Malformed ciphertext: IV must be hex');
+    }
+    const iv = Buffer.from(ivHex, 'hex');
+    if (iv.length !== IV_LENGTH) {
+      throw new Error(`Invalid IV length: expected ${IV_LENGTH} bytes, got ${iv.length}`);
+    }
+
+    if (!/^[0-9a-f]+$/i.test(tagHex)) {
+      throw new Error('Malformed ciphertext: auth tag must be hex');
+    }
+    const tag = Buffer.from(tagHex, 'hex');
+    if (tag.length !== AUTH_TAG_LENGTH) {
+      throw new Error(`Invalid auth tag length: expected ${AUTH_TAG_LENGTH} bytes, got ${tag.length}`);
+    }
+
+    const decipher = createDecipheriv(ALGORITHM, this.key, iv, {
       authTagLength: AUTH_TAG_LENGTH,
     });
-    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    decipher.setAuthTag(tag);
     return Buffer.concat([
       decipher.update(Buffer.from(dataB64, 'base64')),
       decipher.final(),
@@ -189,6 +205,6 @@ export const DUMMY_PASSWORD_HASH = [
 export function maskSecret(secret: string): string {
   if (!secret) return '';
   if (secret.length <= 8) return '****';
-  if (secret.length <= 10) return `${secret.slice(0, 2)}…${secret.slice(-2)}`;
+  if (secret.length <= 16) return `${secret.slice(0, 2)}…${secret.slice(-2)}`;
   return `${secret.slice(0, 6)}…${secret.slice(-4)}`;
 }

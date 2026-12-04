@@ -1,4 +1,5 @@
 import {
+  AI_MANAGED_PRESET_MODEL,
   beijingDayStartIso,
   calculateTokenCost,
   extractPromptPositionContext,
@@ -46,14 +47,83 @@ import {
 import { resolveModelTokenPricing } from '../../trader/manager.js';
 import { runSelfCheck } from '../../trader/selfcheckRunner.js';
 import { mergeRoleLastSeen, parseCotTraceRoles, parseTeamStepLine, type RoleLastSeen } from '../health.js';
-import type {
-  ExchangeAccountState,
-  LiveAccountViewResult,
-  LivePositionsViewResult,
-  RouteContext,
+import {
+  idParamOf,
+  type ExchangeAccountState,
+  type LiveAccountViewResult,
+  type LivePositionsViewResult,
+  type RouteContext,
 } from './context.js';
 
 const log = createLogger('api');
+
+const TEAM_ROLE_LINE_RE = /^- ([a-z][a-z_]+)（([a-z0-9][a-z0-9._:/-]{1,})）：/gmi;
+const TEAM_ROLE_PRIORITY: readonly string[] = [
+  'judge',
+  'bull',
+  'bear',
+  'symbol_scout',
+  'market_analyst',
+  'technical',
+  'sentiment',
+  'fundamental',
+  'macro',
+  'risk_officer',
+  'supervisor',
+  'reporter',
+];
+
+/**
+ * 从团队模式决策审计文本（`cot_trace` / `raw_response`）提取本轮实际执行的角色模型名。
+ * 按 `judge -> bull -> bear -> symbol_scout -> 其余岗位` 排序，优先返回能解析出单价的模型。
+ */
+export function extractTeamRecordedModel(cotTrace: string, rawResponse = ''): string | null {
+  const recorded = new Map<string, string>();
+  for (const text of [cotTrace, rawResponse]) {
+    if (!text) continue;
+    TEAM_ROLE_LINE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TEAM_ROLE_LINE_RE.exec(text)) !== null) {
+      const role = match[1]!.toLowerCase();
+      const modelId = match[2]!.trim();
+      if (!recorded.has(role)) recorded.set(role, modelId);
+    }
+  }
+  if (recorded.size === 0) return null;
+
+  const orderedCandidates: string[] = [];
+  for (const role of TEAM_ROLE_PRIORITY) {
+    const modelId = recorded.get(role);
+    if (modelId) orderedCandidates.push(modelId);
+  }
+  for (const [role, modelId] of recorded.entries()) {
+    if (!TEAM_ROLE_PRIORITY.includes(role)) orderedCandidates.push(modelId);
+  }
+
+  const priced = orderedCandidates.find((m) => resolveModelTokenPricing(m) !== null);
+  return priced ?? orderedCandidates[0] ?? null;
+}
+
+/**
+ * 解析机器人 Token 计费所使用的实际模型名：
+ * - `ai_managed`：始终使用系统预设模型 {@link AI_MANAGED_PRESET_MODEL}，不读取占位 `trader.aiModelId`；
+ * - `ai_team`：优先从近期决策记录中提取实际记录的模型（如 `judge` / 角色轨迹），尚无记录时退回 {@link AI_MANAGED_PRESET_MODEL}；
+ * - `strategy`：按机器人绑定的 `trader.aiModelId` 解析。
+ */
+export function resolveBillingModelName(trader: Trader): string {
+  if (trader.mode === 'ai_managed') {
+    return AI_MANAGED_PRESET_MODEL;
+  }
+  if (trader.mode === 'ai_team') {
+    for (const trace of decisionStore.recentTraces(trader.id, 20)) {
+      const recorded = extractTeamRecordedModel(trace.cotTrace, trace.rawResponse);
+      if (recorded) return recorded;
+    }
+    return AI_MANAGED_PRESET_MODEL;
+  }
+  const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
+  return modelRow?.model ?? '';
+}
 
 export function registerTraderDataRoutes(ctx: RouteContext): void {
   const { app, deps, authed, idOf, getPublicGateMarket } = ctx;
@@ -802,6 +872,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
 
   app.get('/api/traders/:id/positions', authed, async (request, reply) => {
     const id = idOf(request);
+    if (!traders.get(id)) return reply.code(404).send({ error: '找不到该机器人' });
     const live = await livePositionsView(id);
 
     /*
@@ -1269,8 +1340,11 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
    * 不依赖模型 —— 因为**模型挂掉的时候恰恰最需要自检**。
    * AI 层建在这一层之上，见 `selfcheckRunner.runSelfCheck` 的 `ask` 参数。
    */
-  app.post('/api/traders/:id/selfcheck', authed, async (request) => {
+  app.post('/api/traders/:id/selfcheck', authed, async (request, reply) => {
     const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
     const query = request.query as { windowHours?: string };
     const parsed = Number(query.windowHours ?? 6);
     /* 钳制而不报错 —— 与其它端点同一原则。 */
@@ -1339,9 +1413,10 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
   });
 
   app.get('/api/traders/:id/decisions/:recordId', authed, async (request, reply) => {
-    const recordId = Number((request.params as { recordId: string }).recordId);
+    const traderId = idOf(request);
+    const recordId = idParamOf({ id: (request.params as { recordId?: unknown }).recordId });
     const record = decisionStore.get(recordId);
-    if (!record || record.traderId !== idOf(request)) {
+    if (!record || record.traderId !== traderId) {
       return reply.code(404).send({ error: '找不到该决策记录' });
     }
     return record;
@@ -1353,8 +1428,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     if (!trader) {
       return reply.code(404).send({ error: '找不到该机器人' });
     }
-    const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
-    const modelName = modelRow?.model ?? '';
+    const modelName = resolveBillingModelName(trader);
     const pricing = resolveModelTokenPricing(modelName);
     const all = decisionStore.tokenUsageStats(traderId);
     const today = decisionStore.tokenUsageStats(traderId, beijingDayStartIso());

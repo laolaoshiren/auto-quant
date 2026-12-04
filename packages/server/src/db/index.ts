@@ -180,25 +180,53 @@ export class Db {
   }
 
   /**
-   * Run `fn` inside a transaction. Nested calls join the outer transaction so
-   * that multi-store operations stay atomic without the callers coordinating.
+   * Run `fn` inside a transaction.
+   *
+   * 顶层调用使用 `BEGIN IMMEDIATE`（在 WAL 模式下提前获取写锁，避免并发读写升级触发 SQLITE_BUSY），
+   * 嵌套调用使用 `SAVEPOINT` / `RELEASE SAVEPOINT` / `ROLLBACK TO SAVEPOINT`，
+   * 保证内层异常回滚不会污染外层事务，同时外层仍保持整体原子性。
    */
   transaction<T>(fn: () => T): T {
-    if (this.inTransaction) return fn();
-    this.db.exec('BEGIN');
-    this.inTransaction = true;
+    if (this.txDepth > 0) {
+      const savepoint = `sp_${++this.nextSavepointId}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`);
+      this.txDepth += 1;
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch {
+          /* 若底层事务已被 SQLite 自动中止，避免二次异常掩盖原始错误。 */
+        }
+        throw error;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
     try {
       const result = fn();
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* 同上：SQLite 锁超时/IO 异常可能已自动回滚连接事务。 */
+      }
       throw error;
     } finally {
-      this.inTransaction = false;
+      this.txDepth = 0;
     }
   }
-  private inTransaction = false;
+  private txDepth = 0;
+  private nextSavepointId = 0;
 
   /**
    * 轻量级在线维护：在 `auto_vacuum = INCREMENTAL` 模式下按有界步长归还空闲页给操作系统，

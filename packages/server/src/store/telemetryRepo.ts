@@ -85,6 +85,76 @@ export function ownUnrealizedPnlOf(
   return { unrealizedPnl, missingMarkPrice };
 }
 
+export const EQUITY_SNAPSHOT_CAP = EQUITY_CURVE_WINDOW;
+const EQUITY_TRIM_EVERY_WRITES = 50;
+const equityWritesSinceTrim = new Map<number, number>();
+const EQUITY_PRUNED_HWM_PREFIX = 'equity_pruned_hwm:';
+
+/** 单测专用：重置按 `traderId` 记录的权益快照裁剪写入计数。 */
+export function resetEquityTrimCountersForTest(): void {
+  equityWritesSinceTrim.clear();
+}
+
+function trimEquitySnapshots(traderId: number, keep = EQUITY_SNAPSHOT_CAP): number {
+  const safeKeep = Math.max(1, Math.trunc(keep));
+  // 快速索引探测：未超出上限时无需发起事务和 DELETE。
+  const overflow = getDb().get<{ id: number }>(
+    'SELECT id FROM equity_snapshots WHERE trader_id = ? ORDER BY timestamp DESC, id DESC LIMIT 1 OFFSET ?',
+    traderId,
+    safeKeep,
+  );
+  if (!overflow) return 0;
+
+  return getDb().transaction(() => {
+    // 裁剪旧快照前先将全量历史最高已实现水位持久化，避免早期高点随窗口滑动而丢失。
+    const preTrimPeak = getDb().get<{ peak: number | null }>(
+      'SELECT MAX(account_equity - account_unrealized_pnl) AS peak FROM equity_snapshots WHERE trader_id = ?',
+      traderId,
+    )?.peak;
+    const prevSavedRaw = getDb().get<{ value: string }>(
+      'SELECT value FROM settings WHERE key = ?',
+      `${EQUITY_PRUNED_HWM_PREFIX}${traderId}`,
+    )?.value;
+    const prevSaved = prevSavedRaw !== undefined ? Number(prevSavedRaw) : NaN;
+    const mergedPeak = Math.max(
+      typeof preTrimPeak === 'number' && Number.isFinite(preTrimPeak) ? preTrimPeak : -Infinity,
+      Number.isFinite(prevSaved) ? prevSaved : -Infinity,
+    );
+    if (Number.isFinite(mergedPeak)) {
+      getDb().run(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        `${EQUITY_PRUNED_HWM_PREFIX}${traderId}`,
+        String(mergedPeak),
+      );
+    }
+
+    const { changes } = getDb().run(
+      `DELETE FROM equity_snapshots
+        WHERE trader_id = ?
+          AND id NOT IN (
+            SELECT id FROM equity_snapshots
+             WHERE trader_id = ?
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?
+          )`,
+      traderId,
+      traderId,
+      safeKeep,
+    );
+    return changes;
+  });
+}
+
+function trimEquityIfDue(traderId: number): void {
+  const nextWrites = (equityWritesSinceTrim.get(traderId) ?? 0) + 1;
+  if (nextWrites < EQUITY_TRIM_EVERY_WRITES) {
+    equityWritesSinceTrim.set(traderId, nextWrites);
+    return;
+  }
+  equityWritesSinceTrim.set(traderId, 0);
+  trimEquitySnapshots(traderId);
+}
+
 export const equity = {
   list(traderId: number, limit = 500): EquitySnapshot[] {
     return getDb()
@@ -133,6 +203,14 @@ export const equity = {
       snapshot.accountEquity,
       snapshot.accountUnrealizedPnl,
     );
+    trimEquityIfDue(snapshot.traderId);
+  },
+
+  /**
+   * 显式裁剪指定机器人的快照至最近 `keep` 条（同时把淘汰窗口前的已实现高水位沉淀到 settings）。
+   */
+  trim(traderId: number, keep = EQUITY_SNAPSHOT_CAP): number {
+    return trimEquitySnapshots(traderId, keep);
   },
 
   /**
@@ -150,6 +228,9 @@ export const equity = {
    *
    * 这一列必须用 `account_*`：`equity` 自 M4 起是**本机器人归属**口径，拿它当
    * 账户高水位会让风控的输入跟着单个机器人的账本走（§4.2，风控输入不变）。
+   *
+   * 配合 M26 覆盖索引（`idx_equity_trader_realized` / `idx_equity_trader_ts_realized`）
+   * 避免同步全表扫描；全量口径同时合并已被保留裁剪淘汰的历史高水位。
    */
   realizedHighWaterMark(traderId: number, sinceIso?: string | null): number {
     if (typeof sinceIso === 'string' && sinceIso.trim().length > 0) {
@@ -164,7 +245,10 @@ export const equity = {
       'SELECT MAX(account_equity - account_unrealized_pnl) AS peak FROM equity_snapshots WHERE trader_id = ?',
       traderId,
     );
-    return row?.peak ?? 0;
+    if (row?.peak === null || row?.peak === undefined) return 0;
+    const savedRaw = settings.get(`${EQUITY_PRUNED_HWM_PREFIX}${traderId}`);
+    const saved = savedRaw !== undefined ? Number(savedRaw) : NaN;
+    return Number.isFinite(saved) ? Math.max(row.peak, saved) : row.peak;
   },
 
   latest(traderId: number): EquitySnapshot | undefined {
