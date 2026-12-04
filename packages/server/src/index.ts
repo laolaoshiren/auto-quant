@@ -7,6 +7,7 @@ import { createLogger } from './logger.js';
 import { setUnrecognizedErrorSink } from './llm/errors.js';
 import { buildServer, bootstrapOwnerAccount, recordUnhandledRejection } from './api/server.js';
 import { BalanceService } from './services/balance.js';
+import { TelegramBotController } from './services/telegramBot.js';
 import { initTelegramNotifier } from './services/telegramNotifier.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
@@ -125,7 +126,9 @@ async function main(): Promise<void> {
   const manager = new TraderManager(vault);
   const balance = new BalanceService(vault);
   const telegramNotifier = initTelegramNotifier(vault);
+  const telegramBot = new TelegramBotController(telegramNotifier, { manager, publicConnection });
   const app = await buildServer({ vault, manager, jwtSecret, publicConnection, balance, telegramNotifier });
+  telegramBot.start();
 
   /* --- HTTP ------------------------------------------------------------- */
   await app.listen({ port: env.port, host: env.host });
@@ -206,6 +209,7 @@ async function main(): Promise<void> {
        * the timer is gone too. The wait is bounded inside `stop()`, so a wedged
        * exchange call delays shutdown rather than hanging it permanently.
        */
+      await telegramBot.stop();
       await manager.stopAll(signal);
       await stopSharedMarketPulse();
       await stopSharedDerivativesFlow();

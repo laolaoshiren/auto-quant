@@ -39,6 +39,25 @@ const SEND_SPACING_MS = 150;
 const REQUEST_TIMEOUT_MS = 8_000;
 const ALERT_DEDUP_MS = 5 * 60_000;
 
+/** 常驻在 Telegram 输入框下方的 6 枚快捷操作按钮（2 行 × 3 列）。 */
+export const TELEGRAM_MAIN_KEYBOARD = {
+  keyboard: [
+    [{ text: '📊 账户总览' }, { text: '📈 当前持仓' }, { text: '🩺 交易诊断' }],
+    [{ text: '📋 最近成交' }, { text: '🤖 机器人列表' }, { text: '☀️ 今日简报' }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+} as const;
+
+export type TelegramInlineButton = {
+  text: string;
+  callback_data: string;
+};
+
+export type TelegramReplyMarkup =
+  | typeof TELEGRAM_MAIN_KEYBOARD
+  | { inline_keyboard: TelegramInlineButton[][] };
+
 interface StoredTelegramConfig {
   enabled: boolean;
   botTokenEnc: string;
@@ -140,10 +159,11 @@ function fmtSignedUsd(v: number): string {
 /* -------------------------------------------------------------------------- */
 
 export class TelegramNotifier {
-  private readonly queue: Array<{ text: string; critical: boolean }> = [];
+  private readonly queue: Array<{ text: string; critical: boolean; replyMarkup?: TelegramReplyMarkup }> = [];
   private draining = false;
   private readonly recentAlerts = new Map<string, number>();
   private readonly fetchImpl: TelegramFetchLike;
+  private readonly configListeners = new Set<() => void>();
 
   constructor(
     private readonly vault: Vault,
@@ -238,46 +258,114 @@ export class TelegramNotifier {
       lastError: null,
     };
     this.writeStored(next);
+    for (const listener of this.configListeners) {
+      try {
+        listener();
+      } catch {
+        /* 监听器异常不阻断设置保存 */
+      }
+    }
     return this.getSettings();
   }
 
-  private async deliverRaw(token: string, chatId: string, htmlText: string): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+  /** 订阅配置变更事件（供交互式 Bot 长轮询器即时热启停，无需重启服务）。 */
+  onConfigChanged(listener: () => void): () => void {
+    this.configListeners.add(listener);
+    return () => {
+      this.configListeners.delete(listener);
+    };
+  }
+
+  /** 内部读取解密后的 Telegram 凭据（绝不对外暴露给 HTTP 接口）。 */
+  getCredentials(): { enabled: boolean; token: string; chatId: string } {
+    const stored = this.readStored();
+    return {
+      enabled: stored.enabled,
+      token: this.vault.decryptOptional(stored.botTokenEnc),
+      chatId: stored.chatId,
+    };
+  }
+
+  /** 通用 Telegram Bot API 调用（全部走受控 `fetchGuarded`）。 */
+  async callBotApi<T = unknown>(
+    token: string,
+    method: string,
+    payload: Record<string, unknown>,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<{ ok: boolean; status: number; result?: T; error?: string; latencyMs: number }> {
     const startedAt = Date.now();
+    const timeoutMs = options?.timeoutMs ?? REQUEST_TIMEOUT_MS;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const onExternalAbort = () => controller.abort();
+    if (options?.signal) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const url = `${TELEGRAM_API_BASE}/bot${encodeURIComponent(token)}/sendMessage`;
+      const url = `${TELEGRAM_API_BASE}/bot${encodeURIComponent(token)}/${method}`;
       const res = await this.fetchImpl(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: htmlText,
-          parse_mode: 'HTML',
-          disable_web_page_preview: true,
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       const latencyMs = Math.max(1, Date.now() - startedAt);
-      if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        let detail = `HTTP ${res.status}`;
-        try {
-          const parsed = JSON.parse(body) as { description?: string };
-          if (parsed.description) detail = `HTTP ${res.status} · ${parsed.description}`;
-        } catch {
-          if (body.trim()) detail = `HTTP ${res.status} · ${body.trim().slice(0, 140)}`;
-        }
-        return { ok: false, error: detail, latencyMs };
+      const body = await res.text().catch(() => '');
+      let parsed: { ok?: boolean; result?: T; description?: string } | null = null;
+      try {
+        parsed = body ? (JSON.parse(body) as { ok?: boolean; result?: T; description?: string }) : null;
+      } catch {
+        parsed = null;
       }
-      return { ok: true, latencyMs };
+      if (!res.ok || parsed?.ok === false) {
+        const detail = parsed?.description
+          ? `HTTP ${res.status} · ${parsed.description}`
+          : body.trim()
+            ? `HTTP ${res.status} · ${body.trim().slice(0, 140)}`
+            : `HTTP ${res.status}`;
+        return { ok: false, status: res.status, error: detail, latencyMs };
+      }
+      return { ok: true, status: res.status, result: parsed?.result, latencyMs };
     } catch (error) {
       const latencyMs = Math.max(1, Date.now() - startedAt);
       const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, error: msg.slice(0, 180), latencyMs };
+      return { ok: false, status: 0, error: msg.slice(0, 180), latencyMs };
     } finally {
       clearTimeout(timer);
+      options?.signal?.removeEventListener('abort', onExternalAbort);
     }
+  }
+
+  private async deliverRaw(
+    token: string,
+    chatId: string,
+    htmlText: string,
+    replyMarkup?: TelegramReplyMarkup,
+  ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+    const res = await this.callBotApi(token, 'sendMessage', {
+      chat_id: chatId,
+      text: htmlText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    return { ok: res.ok, ...(res.error ? { error: res.error } : {}), latencyMs: res.latencyMs };
+  }
+
+  /** 立即发送一条带可选键盘/行内按钮的交互回复消息。 */
+  async sendInteractiveMessage(
+    token: string,
+    chatId: string,
+    htmlText: string,
+    replyMarkup?: TelegramReplyMarkup,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await this.deliverRaw(token, chatId, htmlText, replyMarkup);
+    if (res.ok) {
+      const stored = this.readStored();
+      this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
+    }
+    return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
   }
 
   async sendTestMessage(override?: { botToken?: string; chatId?: string }): Promise<TelegramTestResult> {
@@ -302,9 +390,9 @@ export class TelegramNotifier {
     const text =
       `<b>✈️ AutoQuant · Telegram 推送测试成功</b>\n` +
       `时间：${escapeTelegramHtml(nowText)}（北京时间）\n` +
-      `状态：已打通服务器直连推送，后续将按你的开关设置自动通知成交、风控告警与每日早报。`;
+      `状态：已打通服务器直连推送与快捷指令，点击下方按钮即可随时查总览、持仓、诊断与管理机器人。`;
 
-    const res = await this.deliverRaw(token, chatId, text);
+    const res = await this.deliverRaw(token, chatId, text, TELEGRAM_MAIN_KEYBOARD);
     if (res.ok) {
       this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true, message: `测试消息已送达（耗时 ${res.latencyMs}ms）`, latencyMs: res.latencyMs };
@@ -342,7 +430,7 @@ export class TelegramNotifier {
         if (!stored.enabled || !stored.chatId || !stored.botTokenEnc) continue;
         const token = this.vault.decryptOptional(stored.botTokenEnc);
         if (!token) continue;
-        const res = await this.deliverRaw(token, stored.chatId, item.text);
+        const res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup);
         if (res.ok) {
           this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
         } else {

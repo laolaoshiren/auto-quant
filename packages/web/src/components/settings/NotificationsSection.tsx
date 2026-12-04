@@ -246,7 +246,7 @@ export function NotificationsSection() {
               <strong className="font-medium text-ink-hi">30 秒配置指引：</strong>
               1）Telegram 搜索 <code className="text-ink-hi">@BotFather</code> 发 <code className="text-ink-hi">/newbot</code> 拿到 Bot Token；
               2）搜索 <code className="text-ink-hi">@userinfobot</code> 拿到你的 Chat ID；
-              3）点开你刚创建的机器人并发送一次 <code className="text-ink-hi">/start</code>，再点下方「发送测试消息」。
+              3）点开机器人发一次 <code className="text-ink-hi">/start</code> 并保存启用，即可自动呼出底部 6 枚快捷按钮（随时查总览、持仓、诊断、成交并带二次确认启停机器人）。
             </div>
           </div>
 
