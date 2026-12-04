@@ -90,7 +90,7 @@ test('★★ 决策周期里那条结清路径仍然保留（两个节奏都要�
     '★ 周期里的结清路径必须保留',
   );
   assert.ok(
-    /await this\.settleStaleOrders\(symbol\)\.catch/.test(AUTO),
+    /await this\.settleStaleOrders\(symbol(?:,\s*\{\s*ignoreGraceWindow:\s*true\s*\})?\)\.catch/.test(AUTO),
     '★ 平仓后立刻结清那条路径也必须保留',
   );
 });

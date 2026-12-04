@@ -147,7 +147,9 @@ export async function bookClosedPositionForTrader(
    * previously recorded just the exit leg, understating costs by about half.
    * Falls back to the local arithmetic when the fills are unavailable.
    */
-  const authoritative = await findRoundTripForPosition(ctx, local).catch(() => null);
+  const roundTripMatch = await findRoundTripWithScope(ctx, local).catch(() => null);
+  const authoritative = roundTripMatch?.trip ?? null;
+  const authoritativeIncludesPartial = roundTripMatch?.includesPartial ?? false;
   const closedAt = authoritative?.closedAt || closedAtInput || new Date().toISOString();
 
   /*
@@ -236,71 +238,62 @@ export async function bookClosedPositionForTrader(
     (isLong ? exitPrice - local.entry_price : local.entry_price - exitPrice) * local.quantity;
 
   /*
-   * 只在**有权威值时**减：那种情况下权威值覆盖整段往返。
-   *
-   * 而回退公式用的是 `local.quantity` —— 那个数量在减仓之后已经变小了，
-   * 所以它本来只覆盖剩余部分，再减一次就会少记。
+   * 只在**权威值确实包含历史部分减仓（matched `wantedTotal`）时**扣减已记部分：
+   * 若 `findRoundTripForPosition` 回退命中 `wantedRemaining`（只覆盖当前剩余仓位），
+   * 则权威值本身不含已减仓部分，绝不能重复扣减。
    *
    * ⚠️ 扣的是**毛**（`partialGross`），不是净 —— 详见上面那段 2026-10-03 的说明。
    */
-  const grossPnl = authoritative && partialGross !== 0 ? grossRaw - partialGross : grossRaw;
+  const grossPnl =
+    authoritativeIncludesPartial && partialGross !== 0 ? grossRaw - partialGross : grossRaw;
 
   // When the fills are unavailable we know only the exit leg's commission, and
   // recording that as zero would be worse than recording half of it — the
   // reconciliation pass corrects it to the true total shortly afterwards.
-  /*
-   * ⚠️ **已记那部分的手续费要按数量比例扣掉**，否则它在账上出现两次
-   * （部分平仓那行一次、这一行一次）。两条腿的费率一致，按数量分摊足够准。
-   *
-   * ## 🔴 分母曾经是 `local.quantity`，于是手续费被**整个乘掉**
-   *
-   * 这两个操作数是**互不相交的两块**，不是"部分 / 整体"：
-   *
-   *   · `partialQty`（`booked_partial_qty`）—— **已减仓并记过账**的数量，单调累加
-   *   · `local.quantity`               —— 减仓之后**剩余还开着**的数量
-   *
-   * 原始总量是 `partialQty + local.quantity`。拿前者的除以后者，减掉一半时
-   * `168 / 168 = 1.0` → `Math.min(…, 1)` 夹到 1 → `entryFee` 与 `exitFee`
-   * **双双归零**。实测：只要减仓量 ≥ 剩余量（减掉一半或更多），
-   * 最终平仓那一行的手续费恒为 0。
-   *
-   * 而少记手续费的方向正是 §2.5 明令禁止的那一侧 —— **账面净额比交易所好看**，
-   * 一个实际亏损的账户能看起来是赚的。同时 `ledger_check` 的 gap 长期不为 0，
-   * 会逐渐训练操作员忽略那条唯一能自动发现账本错误的告警。
-   *
-   * ## 只在有权威值时分摊
-   *
-   *   · `authoritative` 存在时，`entryFee` / `exitFeeRaw` 覆盖**整段往返**
-   *     （见 `findRoundTrip()` 的说明），所以必须按数量比例把已记那部分扣掉；
-   *   · `authoritative == null`（走回退）时，`exitFeeInput` 是**剩余腿自己那一笔**
-   *     的成交手续费，它本来就不含已减仓的部分 —— 再乘 `(1 - share)` 会
-   *     **新引入少记**（把唯一已知的那笔费用也削掉）。
-   *
-   * `entryFeeRaw` 在**实盘**回退路径上恒为 0（真正的开仓费只能从成交明细取，
-   * 取不到就不编）；模拟盘没有成交明细，但往返成本是按策略费率估出来的，
-   * 于是把估算值按两侧拆开传进来（`extra.entryFeeFallback`，见
-   * `settleDryRunPositions()`）。这里仍统一写成乘以 share，是为了让
-   * "只有权威值才分摊"这条规则在两条腿上长得一样。
-   */
   const partialShare =
-    authoritative && partialQty > 0 && local.quantity > 0
+    authoritativeIncludesPartial && partialQty > 0 && local.quantity > 0
       ? Math.min(partialQty / (partialQty + local.quantity), 1)
       : 0;
   const entryFeeRaw = authoritative?.entryFee ?? extra?.entryFeeFallback ?? 0;
   const exitFeeRaw = authoritative?.exitFee ?? exitFeeInput;
   /*
    * P1-5：最终平仓精确结算剩余未记账开仓费 `max(0, totalEntryFee - booked_partial_entry_fee)`，
-   * 兼容加仓 + 多次部分减仓后的不同费率与数量变化（不再用近似数量比例漏记/超记）；
-   * 回退路径（`authoritative == null`）传入的 `extra.entryFeeFallback` 仅对应剩余仓位，不减。
+   * 仅当权威值覆盖整段往返（`authoritativeIncludesPartial`）时扣减已分摊部分；
+   * 回退到 `wantedRemaining` 或本地回退路径时不再二次扣除。
    */
-  const entryFee = authoritative
+  const entryFee = authoritativeIncludesPartial
     ? Math.max(0, entryFeeRaw - partialEntryFee)
     : entryFeeRaw;
   /*
-   * 回退路径（`authoritative == null`）**原样**采用 `exitFeeInput`：
-   * 那是剩余腿自己那一笔的费用，不参与分摊。
+   * 分批平仓场景下的平仓手续费优先从 `trades` 中已记账 `manual_partial` 行精确扣减
+   * （Maker 减仓与 Taker 终平费率可能不同，按数量比例分摊会失真）；
+   * 若库里查不到对应拆分行，再退回到数量比例分摊，或 `wantedRemaining` / 回退路径直取 `exitFeeRaw`。
    */
-  const exitFee = authoritative ? exitFeeRaw * (1 - partialShare) : exitFeeInput;
+  let exitFee = exitFeeRaw;
+  if (authoritativeIncludesPartial && authoritative) {
+    let partialExitFee = 0;
+    let hasPartialExitRows = false;
+    try {
+      const splits = tradeStore.legSplitRows({
+        traderId,
+        symbol: local.symbol,
+        entryOrderId: authoritative.entryOrderId || local.entry_order_id || null,
+        exitOrderIds: authoritative.exitOrderIds,
+        openedAt: authoritative.openedAt || local.opened_at,
+        closedAt: authoritative.closedAt || closedAt,
+      });
+      const partialRows = splits.filter((r) => r.closeReason === 'manual_partial');
+      if (partialRows.length > 0) {
+        hasPartialExitRows = true;
+        partialExitFee = partialRows.reduce((sum, r) => sum + r.exitFee, 0);
+      }
+    } catch {
+      /* 查不到拆分行时退回到数量分摊 */
+    }
+    exitFee = hasPartialExitRows
+      ? Math.max(0, exitFeeRaw - partialExitFee)
+      : exitFeeRaw * (1 - partialShare);
+  }
 
   /*
    * ⚠️ **模拟盘估算出来的开仓侧手续费要一并回填那张入场订单行**（2026-11-09）。
@@ -397,13 +390,24 @@ export async function bookClosedPositionForTrader(
        * 上面已经算好了扣减已记部分后的 `grossPnl`/`entryFee`/`exitFee` 与剩余量 `local.quantity`，
        * 必须写扣减后口径，绝不可用整腿原始 `authoritative.*` 覆盖，否则已减仓盈亏会被重复计账。
        */
-      if (partialQty > 0 || partialGross !== 0 || partialEntryFee > 0) {
+      if (authoritativeIncludesPartial && (partialQty > 0 || partialGross !== 0 || partialEntryFee > 0)) {
+        const unitPriceDelta = local.quantity > 0 ? grossPnl / local.quantity : 0;
+        const derivedRemExit =
+          authoritative.entryPrice > 0 && local.quantity > 0
+            ? authoritative.entryPrice + (isLong ? unitPriceDelta : -unitPriceDelta)
+            : authoritative.exitPrice;
+        const remExitPrice =
+          exitPriceInput > 0
+            ? exitPriceInput
+            : Number.isFinite(derivedRemExit) && derivedRemExit > 0
+              ? derivedRemExit
+              : authoritative.exitPrice;
         figuresToApply = {
           grossPnl,
           entryFee,
           exitFee,
           entryPrice: authoritative.entryPrice,
-          exitPrice: authoritative.exitPrice,
+          exitPrice: remExitPrice,
           quantity: local.quantity,
           entryOrderId: authoritative.entryOrderId || null,
           exitOrderId: authoritative.exitOrderId || null,
@@ -820,7 +824,10 @@ export async function commissionsForWindow(
  * 两个候选的时间差都落在"不同源误差"之内时，选哪个都对 —— 那说明它们本就同源。
  * 而像上面那种差 4.7 小时的情形，这一步就是决定性的。
  */
-export async function findRoundTripForPosition(ctx: CloseBookingContext, local: PositionRow): Promise<ReconstructedTrade | null> {
+async function findRoundTripWithScope(
+  ctx: CloseBookingContext,
+  local: PositionRow,
+): Promise<{ trip: ReconstructedTrade; includesPartial: boolean } | null> {
   const fills = await ctx.getUserTrades(local.symbol, 50);
   const completed = reconstructRoundTrips(fills);
 
@@ -837,12 +844,14 @@ export async function findRoundTripForPosition(ctx: CloseBookingContext, local: 
     quantity: local.quantity + partialQty,
     entryPrice: local.entry_price,
   });
+  let includesPartial = partialQty > 0;
   let matches = completed.filter(
     (t) =>
       roundTripQueryKey({ symbol: t.symbol, quantity: t.quantity, entryPrice: t.entryPrice }) ===
       wantedTotal,
   );
   if (matches.length === 0 && partialQty > 0) {
+    includesPartial = false;
     const wantedRemaining = roundTripQueryKey({
       symbol: local.symbol,
       quantity: local.quantity,
@@ -855,10 +864,18 @@ export async function findRoundTripForPosition(ctx: CloseBookingContext, local: 
     );
   }
   if (matches.length === 0) return null;
-  if (matches.length === 1) return matches[0]!;
+  if (matches.length === 1) return { trip: matches[0]!, includesPartial };
 
   const target = new Date(local.opened_at).getTime();
   const distance = (t: ReconstructedTrade): number => Math.abs(new Date(t.openedAt).getTime() - target);
-  return matches.reduce((best, t) => (distance(t) < distance(best) ? t : best));
+  const best = matches.reduce((cur, t) => (distance(t) < distance(cur) ? t : cur));
+  return { trip: best, includesPartial };
+}
+
+export async function findRoundTripForPosition(
+  ctx: CloseBookingContext,
+  local: PositionRow,
+): Promise<ReconstructedTrade | null> {
+  return (await findRoundTripWithScope(ctx, local))?.trip ?? null;
 }
 

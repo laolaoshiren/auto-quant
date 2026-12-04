@@ -227,10 +227,14 @@ const IMMEDIATE_ALGO_FINAL_STATUS: Partial<Record<BinanceAlgoStatus, string>> = 
  * - 安全边界：仅采信 `FINISHED` / `TRIGGERED` / `EXPIRED` 确定性终态；
  *   `CANCELED` / `not-found` / `null` 仍交由 2 分钟宽限窗口兜底，不误判刚下的单。
  */
+const IMMEDIATE_LIMIT_FINAL_STATUS = new Set<string>(['FILLED', 'EXPIRED', 'CANCELED']);
+
 export async function settleConfirmedProtectionOrders(input: {
   traderId: number;
+  symbol?: string;
   protectionOrderIds: readonly string[];
   getAlgoOrder: (exchangeOrderId: string) => Promise<BinanceAlgoOrderResponse | null | 'not-found'>;
+  getOrder?: (symbol: string, exchangeOrderId: string) => Promise<BinanceOrderResponse | null>;
 }): Promise<number> {
   const uniqueIds = [
     ...new Set(
@@ -246,6 +250,27 @@ export async function settleConfirmedProtectionOrders(input: {
     const row = orderStore.findByExchangeOrderId(input.traderId, exchangeOrderId);
     if (!row) continue;
     if (TERMINAL_ORDER_STATUSES.has(String(row.status ?? '').toUpperCase())) continue;
+
+    if (!CONDITIONAL_ORDER_TYPES.has(row.type) && input.getOrder) {
+      const orderSymbol = row.symbol || input.symbol;
+      const ord = orderSymbol ? await input.getOrder(orderSymbol, exchangeOrderId).catch(() => null) : null;
+      if (ord) {
+        const rawStatus = String(ord.status ?? '').toUpperCase();
+        if (IMMEDIATE_LIMIT_FINAL_STATUS.has(rawStatus)) {
+          const filledQty = Number(ord.executedQty ?? 0) || 0;
+          const avgPrice = Number(ord.avgPrice ?? 0) || 0;
+          orderStore.update(row.id, {
+            status: rawStatus,
+            ...(filledQty > 0 ? { filledQty } : {}),
+            ...(avgPrice > 0 ? { avgPrice } : {}),
+            rawResponse: ord,
+          });
+          settled += 1;
+          continue;
+        }
+      }
+      if (row.type === 'LIMIT') continue;
+    }
 
     const algo = await input.getAlgoOrder(exchangeOrderId).catch(() => null);
     if (!algo || algo === 'not-found') continue;

@@ -83,7 +83,13 @@ export function collectEvidenceFromDb(traderId: number, windowHours = DEFAULT_WI
   const errorLogsByScope: SelfCheckEvidence['errorLogsByScope'] = [];
   const warnLogsByScope: SelfCheckEvidence['warnLogsByScope'] = [];
   try {
-    const logs = runtimeLogs.list(500).filter((l) => l.traderId === traderId || l.traderId === null);
+    const logs = runtimeLogs
+      .list(500)
+      .filter(
+        (l) =>
+          (l.traderId === traderId || l.traderId === null) &&
+          (typeof l.createdAt !== 'string' || l.createdAt >= since),
+      );
     const errMap = new Map<string, { count: number; sample: string }>();
     const warnMap = new Map<string, { count: number; sample: string }>();
     for (const l of logs) {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   clampAiManagedHardLimits,
   closeReasonLabel,
@@ -222,6 +223,7 @@ import {
 import { SIGNAL_LIMITS } from './intel/signalHealth.js';
 import {
   AI500_DEFAULTS,
+  computeReturnPct,
   type Ai500Archetype,
   type Ai500DimensionScores,
   type RadarBias,
@@ -229,7 +231,7 @@ import {
 } from '../radar/ai500.js';
 import { managedAttributionStore } from '../radar/attribution.js';
 import { RadarDeltaTracker } from '../radar/deltaTracker.js';
-import { getSharedForceOrderStream } from '../radar/derivativesFlow.js';
+import { getSharedDerivativesFlow, getSharedForceOrderStream } from '../radar/derivativesFlow.js';
 import { computeVolumeProfile, formatVolumeProfileLine } from '../radar/volumeProfile.js';
 import {
   ANOMALY_SYMBOL_COOLDOWN_MS,
@@ -245,6 +247,7 @@ import {
   evaluateManagedLlmGate,
   runManagedRadarCycle,
   scoreAi500WithVolumeProfile,
+  toAi500DerivativesFlow,
   type ManagedCycleResult,
 } from '../managed/cycle.js';
 import {
@@ -1337,6 +1340,38 @@ function addNullableUsage(prev: number | null, next: number | null | undefined):
   return (prev ?? 0) + next;
 }
 
+function parseExchangeErrorCode(message: string): string | null {
+  const fromShared = exchangeErrorCode(message);
+  if (fromShared !== null) return fromShared;
+  const matched = /(?:币安错误码?\s*|错误码\s*|[：:（(\s])(-\d{4})\b/.exec(message);
+  return matched?.[1] ?? null;
+}
+
+function isHedgeModeError(message: string): boolean {
+  return parseExchangeErrorCode(message) === '-4061' || /Hedge Mode|-4061\b/i.test(message);
+}
+
+function isPostOnlyRejectError(message: string): boolean {
+  return (
+    parseExchangeErrorCode(message) === '-5022' ||
+    /\b-5022\b|Post Only|ORDER_POC_IMMEDIATE/i.test(message)
+  );
+}
+
+function isReduceOnlyRejectError(message: string): boolean {
+  return (
+    parseExchangeErrorCode(message) === '-2022' ||
+    /\b-2022\b|ReduceOnly Order is rejected|POSITION_NOT_FOUND|NO_POSITION/i.test(message)
+  );
+}
+
+function isNoPositionError(message: string): boolean {
+  return (
+    parseExchangeErrorCode(message) === '-4509' ||
+    /\b-4509\b|can only be used with open positions|POSITION_NOT_FOUND|NO_POSITION/i.test(message)
+  );
+}
+
 export class AutoTrader {
   private timer: NodeJS.Timeout | null = null;
   /** M2.3：智能托管 2.0 雷达 15m 环比增量追踪器（每个机器人实例独立维护）。 */
@@ -1402,6 +1437,7 @@ export class AutoTrader {
    */
   private exchangeWriteTail: Promise<void> = Promise.resolve();
   private exchangeWriteDepth = 0;
+  private readonly writeLockCtx = new AsyncLocalStorage<boolean>();
   /** 智能托管 2.0 轻量异动雷达监控（每 3 分钟纯数学扫描，零 LLM 成本，重大异动提前唤醒）。 */
   private anomalyWatchTimer: NodeJS.Timeout | null = null;
   private anomalyScanInFlight = false;
@@ -1595,8 +1631,6 @@ export class AutoTrader {
    * （`0 % N === 0`），正好覆盖「停机期间发生的平仓」。
    */
   private reconcilePasses = 0;
-  /** 当慢周期（>60s）阻塞了 WS 成交即时对账时置位，周期收尾时补跑一次委托结清。 */
-  private pendingFillReconcile = false;
   /**
    * Resolves when the cycle that currently holds `cycleInFlight` has finished.
    *
@@ -2756,10 +2790,27 @@ export class AutoTrader {
       release = resolve;
     });
     this.exchangeWriteTail = next;
-    return prev.then(fn).finally(() => {
-      this.exchangeWriteDepth -= 1;
-      release();
-    });
+    return prev
+      .then(() => this.writeLockCtx.run(true, fn))
+      .finally(() => {
+        this.exchangeWriteDepth -= 1;
+        release();
+      });
+  }
+
+  private withReusedExchangeWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.writeLockCtx.getStore() === true) {
+      return fn();
+    }
+    return this.withExchangeWriteLock(fn);
+  }
+
+  private otherTraderOpenSymbolsOnAccount(): Set<string> {
+    const accountId = this.deps.trader.exchangeAccountId;
+    if (this.isDryRun || typeof accountId !== 'number' || accountId <= 0) {
+      return new Set<string>();
+    }
+    return positionStore.openSymbolsForOtherTradersOnAccount(accountId, this.deps.trader.id);
   }
 
   async waitForIdle(timeoutMs = 60_000): Promise<boolean> {
@@ -3482,8 +3533,6 @@ export class AutoTrader {
    */
   async applyExchangeFill(): Promise<void> {
     await this.withExchangeWriteLock(async () => {
-      this.pendingFillReconcile = false;
-
       const exchangePositions = await this.effectivePositions().catch((error) => {
         log.warn(
           `[${this.deps.trader.name}] 成交后对齐账本时读持仓失败（下一个周期仍会补上）：${(error as Error).message}`,
@@ -5665,6 +5714,26 @@ export class AutoTrader {
         .filter((sym) => !snapshotBySymbol.has(sym))
         .slice(0, MAX_HOT_ADD);
       const hotAdded: MarketSnapshot[] = [];
+      let btcReturn1hPct: number | null = null;
+      let btcReturn4hPct: number | null = null;
+      if (outOfPool.length > 0) {
+        const btcK15 = await this.deps.marketData
+          .getKlines('BTCUSDT', '15m', 20)
+          .catch(() => snapshotBySymbol.get('BTCUSDT')?.primary.klines ?? []);
+        btcReturn1hPct = btcK15.length > 0 ? computeReturnPct(btcK15, 4) : null;
+        if (btcK15.length >= 17) {
+          btcReturn4hPct = computeReturnPct(btcK15, 16);
+        } else {
+          const btcK4h = await this.deps.marketData.getKlines('BTCUSDT', '4h', 5).catch(() => []);
+          btcReturn4hPct = btcK4h.length > 0 ? computeReturnPct(btcK4h, 1) : null;
+        }
+        if ((btcReturn1hPct === null || btcReturn4hPct === null) && managedRadar?.btcBenchmarkLine) {
+          const m1h = /\b1h\s+([+-]?\d+(?:\.\d+)?)%/.exec(managedRadar.btcBenchmarkLine);
+          const m4h = /\b4h\s+([+-]?\d+(?:\.\d+)?)%/.exec(managedRadar.btcBenchmarkLine);
+          if (btcReturn1hPct === null && m1h) btcReturn1hPct = Number(m1h[1]);
+          if (btcReturn4hPct === null && m4h) btcReturn4hPct = Number(m4h[1]);
+        }
+      }
       for (const sym of outOfPool) {
         if (!this.deps.registry.get(sym)) continue;
         if (config.coinSource.excludeStablecoins && isStableBaseAsset(sym)) continue;
@@ -5699,9 +5768,14 @@ export class AutoTrader {
           );
           continue;
         }
-        const [k15Hot, k4hHot] = await Promise.all([
+        const [k15Hot, k4hHot, flowHotRaw] = await Promise.all([
           this.deps.marketData.getKlines(sym, '15m', 96).catch(() => snap.primary.klines),
           this.deps.marketData.getKlines(sym, '4h', 60).catch(() => []),
+          managedRadar?.derivativesFlowBySymbol?.get(sym) !== undefined
+            ? Promise.resolve(managedRadar.derivativesFlowBySymbol.get(sym) ?? null)
+            : getSharedDerivativesFlow()
+                .getSymbolFlow(sym, Date.now(), { skipRest: true })
+                .catch(() => null),
         ]);
         if (k15Hot.length >= 20 && snap.price > 0) {
           const vpHot = computeVolumeProfile(k15Hot, snap.price);
@@ -5717,6 +5791,9 @@ export class AutoTrader {
               openInterestUsd: oiUsd,
               oiChange1hPct: snap.derivatives.openInterestChangePercent['1h'] ?? null,
               oiChange4hPct: snap.derivatives.openInterestChangePercent['4h'] ?? null,
+              btcReturn1hPct,
+              btcReturn4hPct,
+              derivativesFlow: toAi500DerivativesFlow(flowHotRaw),
               btcRegime: managedRadar?.btcMacroRegime?.regime ?? null,
               volumeProfile: vpHot,
             },
@@ -5876,582 +5953,369 @@ export class AutoTrader {
       );
     }
 
-    /* --- 9. Hard risk review --------------------------------------------- */
+    /* --- 9. Hard risk review + 10. Execute (single authoritative lock) ---- */
     state.phase = 'risk';
     const orderedDecisions = sortDecisions(parsed.decisions);
-    const gatedDecisions = orderedDecisions;
 
-    /*
-     * 待成交的挂单（`status='pending'`）。
-     *
-     * ⚠️ **必须单独递给风控**：它们**不是持仓**，`positionStore.open()` 看不到，
-     * 所以 `positions` 里没有它们。不递的话风控对"这个标的已经有一张单在等成交"
-     * 一无所知 —— 于是下一轮模型可以对同一标的再开一笔，成交后撞唯一索引
-     *（交易所两份敞口、本地一行账）。判据与理由见 `risk/engine.ts` 第 0b 步。
-     *
-     * 查一次、两处用：下面 `positionCount`（挂单也占名额）与 `pendingSymbols`。
-     */
-    const pendingRows = positionStore.pending(traderId);
-
-    const wideTrailFloorBySymbol = new Map<string, ManagedWideTrailFloor>();
-    if (
-      this.deps.trader.mode === 'ai_managed' &&
-      config.riskControl.breakevenTriggerPercent > 0 &&
-      localPositions.length > 0
-    ) {
-      const beParams = resolveManagedBreakevenParams(config, config.riskControl.trailingStopPercent);
-      const activeThesesBySymbol = new Map(
-        managedThesisStore.listActive(traderId).map((t) => [t.symbol, t]),
-      );
-      for (const localPos of localPositions) {
-        const thesis = activeThesesBySymbol.get(localPos.symbol);
-        const initialSl =
-          thesis && thesis.initialStopLoss > 0 ? thesis.initialStopLoss : localPos.stop_loss;
-        const initialRiskDist =
-          initialSl !== null && initialSl > 0
-            ? Math.abs(localPos.entry_price - initialSl)
-            : 0;
-        const posView = this.toPositionView(localPos, snapshotBySymbol);
-        const mark = posView.markPrice > 0 ? posView.markPrice : localPos.entry_price;
-        const favorableDist =
-          localPos.side === 'long' ? mark - localPos.entry_price : localPos.entry_price - mark;
-        const curR = initialRiskDist > 0 ? favorableDist / initialRiskDist : 0;
-        const peakR = Math.max(thesis?.peakR ?? 0, curR);
-        if (peakR + 1e-9 >= beParams.trailTriggerR) {
-          const atr15mPct =
-            this.lastManagedRadarBySymbol.get(localPos.symbol)?.atr15mPct ??
-            this.lastAtr15mBySymbol.get(localPos.symbol) ??
-            0;
-          const minTrailDistPct = Math.max(
-            Math.max(0, atr15mPct) * beParams.trailAtrMultiplier,
-            beParams.trailFloorPct,
-          );
-          if (minTrailDistPct > 0) {
-            wideTrailFloorBySymbol.set(localPos.symbol, {
-              peakR,
-              trailTriggerR: beParams.trailTriggerR,
-              minTrailDistPct,
-              trailAtrMultiplier: beParams.trailAtrMultiplier,
-              trailFloorPct: beParams.trailFloorPct,
-            });
-          }
-        }
-      }
-    }
-
-    const managedGuard: ManagedEntryGuardContext | undefined =
-      this.deps.trader.mode === 'ai_managed'
-        ? {
-            radarBySymbol: this.lastManagedRadarBySymbol,
-            atr15mBySymbol: this.lastAtr15mBySymbol,
-            ...(wideTrailFloorBySymbol.size > 0 ? { wideTrailFloorBySymbol } : {}),
-            strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
-            noteTriggeredSymbols: managedNoteTriggeredSymbols,
-            noteTriggeredBiasBySymbol: managedNoteBiasBySymbol,
-            requireRadarEntryForOpen: this.lastManagedRadarBySymbol.size > 0,
-            /* 开关 B：沿用 MANAGED_GUARD_DEFAULTS（enforceWatchTierGuard: true, watchTierMode: 'block'），精准拦截未达标 watch/skip */
-            maxDirectionalRiskPercent:
-              MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
-            ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999
-              ? {
-                  dynamicRiskScale: managedDynamicThrottle.scale,
-                  dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
-                }
-              : {}),
-            /* 开关 D（90d 3 折 WFO + 29.31d 全真实 OI 实证 #1）：硬拦截逆 BTC 4h 趋势新开仓 */
-            ...(managedRadar?.btcMacroRegime
-              ? {
-                  macroTrendDirection: managedRadar.btcMacroRegime.trendDirection,
-                  macroRegimeLabel: managedRadar.btcMacroRegime.summary,
-                  blockCounterMacroRegime: true,
-                }
-              : {}),
-            pendingExposures: pendingRows.map((p) => ({
-              symbol: p.symbol,
-              side: p.side === 'long' ? ('long' as const) : ('short' as const),
-              entryPrice: p.entry_price,
-              stopLoss: p.stop_loss,
-              quantity: p.quantity,
-            })),
-          }
-        : undefined;
-
-    const verdict = this.risk.review(gatedDecisions, {
-      config,
-      account: {
-        equity: account.equity,
-        availableBalance: account.availableBalance,
-        marginUsed: account.marginUsed,
-        /* 待成交的挂单也占名额 —— 见上面 `PromptAccountInfo` 那处的完整说明。 */
-        positionCount: livePositions.length + pendingRows.length,
-      },
-      positions: new Map(
-        localPositions.map((p) => [p.symbol, this.toPositionView(p, snapshotBySymbol)]),
-      ),
-      /* 挂单不是持仓 —— `positions` 里没有它们，风控判"同标的重入"与撤单释放保证金要这两份数据。 */
-      pendingSymbols: new Set(pendingRows.map((p) => p.symbol)),
-      pendingMarginBySymbol: new Map(
-        pendingRows.map((p) => {
-          const margin =
-            Number.isFinite(p.margin_used) && p.margin_used > 0
-              ? p.margin_used
-              : p.leverage > 0
-                ? (p.entry_price * p.quantity) / p.leverage
-                : 0;
-          return [p.symbol, Math.max(0, margin)] as const;
-        }),
-      ),
-      snapshots: snapshotBySymbol,
-      minNotionalOf: (symbol) => this.deps.registry.minNotional(symbol),
-      quantityFor: (symbol, notionalUsd, price) =>
-        this.deps.registry.notionalToQuantity(symbol, notionalUsd, price),
-      /* 「上取一档」—— 向下取整恰好掉到最低名义之下时用它，见 `engine.ts` 那一段。 */
-      quantityUpFor: (symbol, quantity) => this.deps.registry.roundQuantityUp(symbol, quantity),
-      tickSizeOf: (symbol) => this.deps.registry.get(symbol)?.tickSize ?? null,
-      entriesThisCycle: 0,
-      entriesLastHour,
-      /*
-       * 手续费感知门槛用的费率。**实测优先**（窗口内的 Σ手续费 / Σ名义价值），
-       * 读不到成交时留 null，由引擎回落到配置的兜底费率 —— 提示词里那条硬性约束
-       * 用的是同一个取值规则，两边不会各说各话。
-       */
-      roundTripFeeRate: memory.performance.roundTripFeeRate,
-      minRiskBudgetRatio: this.deps.trader.mode === 'ai_managed' ? 0.35 : 0.5,
-      managedGuard,
-      /*
-       * ⚠️ **交易所实际允许的杠杆上限** —— 与配置里那个取小。
-       *
-       * 在此之前引擎只用配置值：配置写 20x 就照 20x 批，然后 `setLeverage` 被
-       * 交易所拒（子账户 5x、名义价值分档还会更低）。而**同一份配置跑在主账户与
-       * 子账户上的结果是不同的** —— 子账户那条限制（普通用户 2025-08-12 后新建的
-       * 不超过 5x）在这之前完全不可见。
-       *
-       * ## 为什么是同步回调 + 预热
-       *
-       * `RiskEnvironment` 的字段都是同步的（引擎不 await），所以这里查的是
-       * **本进程这一轮已经预取好的缓存**；缓存没命中就返回 null（= 不知道），
-       * 于是只用配置上限 —— **与以前的行为完全一致，读不到不会让交易停下来**。
-       *
-       * 预取发生在周期开头（`prefetchLeverageCaps`），只为**本轮候选**取，
-       * 一个周期最多几个请求，而且档位在几分钟内不会变。
-       */
-      exchangeMaxLeverageOf: (symbol) => this.leverageCapCache.get(symbol) ?? null,
-    });
-
-    for (const rejection of verdict.rejected) {
-      const detail =
-        rejection.decision.action === 'reduce_position'
-          ? `${rejection.reason}（本次减仓未执行，当前持仓数量 100% 未变。）`
-          : rejection.reason;
-      if (rejection.decision.action === 'reduce_position') {
-        this.emit('warn', `[减仓未执行] ${rejection.decision.symbol}：${detail}`);
-      }
-      executionLog.push({
-        action: rejection.decision.action,
-        symbol: rejection.decision.symbol,
-        status: 'rejected',
-        detail,
-      });
-    }
-
-    /*
-     * ⚠️ **落库的决策必须是"风控处置过"的那一份，不是"模型提的"那一份。**
-     *
-     * `progress.decisions` 是在**风控之前**赋的值（见上面 `state.phase = 'parse'`
-     * 之后那几行），而 `parseDecisionResponse` 给每条决策的 `adjustments` 一律填 `[]`
-     * （`parser.ts`）。于是风控真正做过的事 —— 名义被削到多少、杠杆被压到几倍、
-     * 加了什么限制 —— **全部丢失**：
-     *
-     *   · 模型下一轮继续按"我提的 $200 / 20 倍已经执行"推理，而实际上被压成了
-     *     $40 / 5 倍。它因此**无法从"结果不如预期"里学到任何东西** —— 它归因的
-     *     那个动作根本没有发生。这是"AI 看到假事实"的另一种形态，而且更隐蔽：
-     *     假的那个数字是**它自己刚写的**。
-     *   · 复盘员那条「风控当时记下的调整」**永远渲染不出来**（`runtime.ts` 读的
-     *     就是这里，而这里恒为空数组）—— 一个写了却永远不会显示的字段。
-     *   · 审计上，`decision_records.decisions` 回答不了"最终批准并下单的是什么"，
-     *     而那正是这张表存在的理由。
-     *
-     * 风控是"模型提议、运行时裁决"里的裁决方（§2.1）。**裁决结果必须回到记录里**，
-     * 否则那条设计原则在数据上不成立。
-     *
-     * 用 `action:symbol` 作键：风控在同标的同动作上不会给出两条裁决，而
-     * `verdict.approved` 的顺序已经被 `sortDecisions` 重排过，按位置对不上。
-     */
-    const adjustmentsByDecision = new Map<string, string[]>();
-    for (const approved of verdict.approved) {
-      if (approved.adjustments.length > 0) {
-        adjustmentsByDecision.set(`${approved.action}:${approved.symbol}`, approved.adjustments);
-      }
-    }
-    if (adjustmentsByDecision.size > 0) {
-      progress.decisions = parsed.decisions.map((d) => {
-        const adjustments = adjustmentsByDecision.get(`${d.action}:${d.symbol}`);
-        return adjustments ? { ...d, adjustments } : d;
-      });
-    }
-
-    /* --- 10. Execute ----------------------------------------------------- */
-    // 普通 `Error`（网络层、响应解析）在这个阶段抛出，就是"订单没有得到交易所确认"。
-    state.phase = 'execute';
     let entriesTaken = 0;
     let exitsTaken = closedByGuard;
-    /**
-     * 已挂出、等待成交的限价入场（**不是开仓**）。
-     *
-     * 与 `entriesTaken` 分开数：那一轮**没有产生持仓**，把它算进"开仓"会让
-     * 操作员去持仓列表找一个不存在的仓位 —— 正是这个项目一直在消灭的那类矛盾。
-     * 但也不能不报：**"什么都没做"和"挂了一张单在等"是两件事**。
-     */
     let limitSubmissions = 0;
-    /** 撤掉的待成交挂单（**不是平仓** —— 撤单没有产生任何成交）。 */
     let cancelsTaken = 0;
     let cooldownBlocked = 0;
-
-    /*
-     * ⚠️ **账户处于双向持仓模式时，一个单都不要下。**
-     *
-     * 币安的双向模式（Hedge Mode）要求每一张单都带 `positionSide: 'LONG' | 'SHORT'`，
-     * 而这个机器人只推理单向模式、一律发 `positionSide: 'BOTH'` —— 于是**每一笔
-     * 下单都会被拒**：`-4061 Order's position side does not match user's setting`。
-     *
-     * **平仓单也一样被拒**（`reduceOnly` 并不豁免 `positionSide`），
-     * 所以这不是"少赚"，是**整个机器人瘫持**：开不了、平不了、保护位也挂不上。
-     *
-     * ## 为什么原来没挡住
-     *
-     * `ensurePositionMode()` 早就检测得到这个状态，但它**只记一条日志就 return**，
-     * 周期照跑。而检查每 10 轮才做一次（为了不扰动模拟盘的墙钟），
-     * 于是从"账户被改成双向"到"人看到日志"最多 30 分钟，
-     * **这期间每一笔决策都白跑一趟、还会在交易所侧留下一串失败**。
-     *
-     * 它上面三行的注释其实已经写明了这个风险 ——
-     * **「下不了单但状态显示 running 是最危险的一种故障形态」** ——
-     * 只是当时的实现只做到了"记录"，没做到"阻止"。
-     *
-     * ## 为什么放在这里而不是风控引擎里
-     *
-     * 风控引擎是纯函数，它不知道账户的持仓模式（那是交易所侧的状态，
-     * 需要一次 API 往返）。而这里是**已经知道**这个事实的地方 ——
-     * 与"模型提议，运行时裁决"同一条思路：模型没错，是当前环境不允许。
-     */
+    let riskRejectedCount = 0;
     const modeBlocked = this.positionModeBlocked;
-    /** 同轮撤旧挂单若失败（例如刚成交或网络错误），拦住紧随其后的同标的新开仓以防双倍敞口。 */
     const failedCancelPending = new Set<string>();
+    let accountForFollowUp = {
+      equity: account.equity,
+      availableBalance: account.availableBalance,
+      marginUsed: account.marginUsed,
+    };
+    let guardForFollowUp: ManagedEntryGuardContext | undefined;
 
     await this.withExchangeWriteLock(async () => {
-    for (const decision of verdict.approved) {
       /*
-       * ⚠️⚠️ **停止请求在这里拦住「还没执行的」下单**（2026-10-21 实盘 BUG）。
-       *
-       * 用户报告：「我停止了机器人，不光不平仓，好像还在开仓」。
-       * 实测 `#11`：16:32:36 停止，16:35:28 又开了两个仓。
-       *
-       * ## 为什么检查在**循环内部**而不是循环之前
-       *
-       * 既有契约（`autoTrader.test.ts` 的 "stopping a trader waits for the cycle
-       * already in flight"）要求：**`stop()` 必须等正在跑的那一轮把保护单挂完**。
-       * 那是 §2.6 的底线 —— 中途退出会留下没有止损的杠杆仓位。
-       *
-       * 在循环之前一刀切地清空 `approved` 会**同时废掉那个契约**
-       *（实测：那条测试立刻变红）。
-       *
-       * ⇒ 正确粒度是**逐个决策**：已经开出去的仓位继续跑完它自己的保护单流程，
-       *   而**还没开始的**那些直接不执行。
+       * P0-1：Step 7 等待 LLM（1–35+ 分钟）期间已释放写锁，`applyBreakevenGuard` /
+       * `applyExchangeFill` 可能已改写仓位、止损或把挂单转正。
+       * 因此必须在写锁内刷新权威账户、本地/交易所持仓与挂单，再做风控审查并立即执行，
+       * 杜绝持 Step 1/5 过期快照放行重复开仓或用旧 SL 倒松止损。
        */
-      /*
-       * ══════════════════════════════════════════════════════════════════════
-       *  ⚠️⚠️ **停止后不再开新仓，但已经跑起来的那一轮要跑完**
-       *      （2026-10-21 实盘 BUG：停止后 3 分钟还在开仓）
-       * ══════════════════════════════════════════════════════════════════════
-       *
-       * ## 两个必须同时成立的要求
-       *
-       * ```
-       *   ① 用户点了停止 ⇒ 不该再有**新的**开仓
-       *   ② 已经跑起来的那一轮 ⇒ 必须把保护单挂完（否则仓位裸奔，§2.6）
-       * ```
-       * `autoTrader.test.ts` 的 "stopping a trader waits for the cycle already
-       * in flight" 钉的是 ②；而 2026-10-21 的实盘 BUG 违反的是 ①。
-       *
-       * ## 判据：**这一轮是不是在停止请求之后才开始的**
-       *
-       * 判据读的是 `cycleStartedAfterStopRequest` —— 在 `runCycle` 开头取的
-       * **状态快照**，不是两个墙钟时刻的比较：
-       *
-       * ```
-       *   cycleStartedAfterStopRequest === false ⇒ 这一轮在停止前就在跑
-       *                                           ⇒ 放行（把 ② 做完）
-       *   cycleStartedAfterStopRequest === true  ⇒ 停止之后才开的轮次
-       *                                           ⇒ 全部跳过（满足 ①）
-       * ```
-       *
-       * ## ⚠️ 为什么从"时刻比较"改成"状态快照"（2026-11-09，flaky 测试）
-       *
-       * 原来写的是 `cycleStartedAt < stopRequestedAt`（两个 `Date.now()`）。
-       * **毫秒粒度不是因果顺序**：`start()` 之后立刻 `stop()` 时两者可能落在
-       * **同一毫秒** ⇒ `cycleStartedAt >= stopRequestedAt` 成立 ⇒ 这一轮被整轮
-       * 跳过 ⇒ **保护单没挂**，而 `stop()` 却已经正常返回。
-       *
-       * 外显形态就是全量 `npm test`（并行、负载高）里
-       * `autoTrader.test.ts` 的 "stopping a trader waits for the cycle already
-       * in flight" 偶发红（单独跑必绿）；把 `Date.now()` 固定成同一个值
-       * 可以 100% 复现。快照没有粒度问题，而语义与时刻比较完全一致。
-       *
-       * ⚠️ **不能用"是否已经执行过决策"来判断**（我第一版就是那样）：
-       * 实测 `start()` 后立刻 `stop()` 时，那一轮已经在 `await complete()`
-       * 里、但还没到执行循环 —— 用 `executedAny` 会把它整轮跳过，
-       * 于是那条契约测试立刻变红（"stop() must not return before the
-       * in-flight cycle has placed its protection"）。
-       */
-      if (this.cycleStartedAfterStopRequest) {
-        progress.executionLog.push({
-          action: decision.action,
-          symbol: decision.symbol,
-          status: 'skipped',
-          detail:
-            '操作员已请求停止 —— 这一轮是在停止之后开始的，不执行任何下单' +
-            '（停止前已在跑的那一轮会各自把保护单挂完）。',
-        });
-        continue;
-      }
+      const freshAccount = await this.deps.broker.getAccountState().catch(() => account);
+      const freshLivePositions = await this.effectivePositions().catch(() => livePositions);
+      const freshLocalPositions = positionStore.open(traderId);
+      const freshPendingRows = positionStore.pending(traderId);
+      const freshEntriesLastHour = tradeEvents.entriesThisHour(traderId);
+      const freshDailyRealizedPnl = tradeStore.realizedPnlToday(traderId);
+      const freshHighWater = equityStore.realizedHighWaterMark(
+        traderId,
+        config.circuitBreaker.watermarkResetAt,
+      );
+      const freshBreaker = checkCircuitBreakers(config, freshAccount.equity, {
+        dailyRealizedPnl: freshDailyRealizedPnl,
+        highWaterEquity: freshHighWater,
+      });
+      this.lastBreakerInput = { equity: freshAccount.equity, highWater: freshHighWater };
+      accountForFollowUp = {
+        equity: freshAccount.equity,
+        availableBalance: freshAccount.availableBalance,
+        marginUsed: freshAccount.marginUsed,
+      };
 
-      if (modeBlocked !== null) {
-        progress.executionLog.push({
-          action: decision.action,
-          symbol: decision.symbol,
-          status: 'rejected',
-          detail:
-            `${modeBlocked}本轮没有任何下单 —— 在双向持仓模式下，` +
-            '开仓、平仓与保护单都会因为 positionSide 不匹配而被交易所拒绝（-4061）。' +
-            '请到交易所端把持仓模式改回「单向持仓」，机器人会在下一次检查时自动恢复。',
-        });
-        continue;
-      }
-
-      /*
-       * ⚠️ 这一行曾经把 `adjust_protection` 静默吃掉。
-       *
-       * 它原来只放行 open / close —— 于是"调保护位"这类新动作
-       * **会被当成 no-op 跳过，而且不留任何记录**：
-       * 模型以为它把止损提上来了，执行日志里却什么都没有。
-       *
-       * 这正是我在 `isAdjustAction` 注释里警告过的失效模式，而它真的发生了。
-       * **所以这里不再用"白名单"式的静默跳过** —— 认不出的动作走下面那个
-       * `else` 分支，报一条失败，而不是消失。
-       */
-      /*
-       * ⚠️ **`hold` / `wait` 是"已知的不操作"，不是"不认识的动作"。**
-       *
-       * 我为了修「认不出的动作被静默跳过」而加了这段兜底，**但把两者混为一谈了**：
-       *
-       *   · `hold` —— 模型明确说"维持现状"。它没有任何要执行的东西，
-       *     **静默跳过本来就是正确行为**
-       *   · `wait` —— 模型明确说"这里没有仓位，不做任何事"。同上
-       *   · 真正该报错的是**代码里不存在、或解析器没映射的动作** ——
-       *     那种情况下模型以为它做了什么，而系统什么也没做
-       *
-       * 混在一起的后果：**每一轮 `hold` 都在生产上记一条"执行失败"** ——
-       * 实测在「最近决策」里显示成红色的「✕ 执行失败 / 不认识的决策动作「hold」」，
-       * 而那一轮什么都没做错。
-       *
-       * **一个把正常行为报成错误的检查，会让人不再相信错误提示。**
-       */
-      if (decision.action === 'hold' || decision.action === 'wait' || isSkipAction(decision.action)) {
-        /*
-         * 明确的不操作 —— 不记日志，也不占执行计数。
-         *
-         * ⚠️ **`skip` 必须在这个早退里**，否则它会落到下面那条"不认识的决策动作"
-         * 检查上，每轮十几条 `skip` 全部被记成**执行失败**。那正是这个文件上面
-         * 那段注释刚讲过的事故：`hold` 曾经被这样报了一个月的红字，
-         * "而那一轮什么都没做错"。
-         *
-         * 它与 `hold`/`wait` 的区别不在执行（三者都是什么都不做），而在**它落了库**：
-         * 一条带着 `setupScore` 的 `skip` 是"我看过这个标的、按我的尺子打了几分"，
-         * 那是以后校准入场门槛唯一的凭据。执行层对它什么都不做，正是它要的语义。
-         */
-        continue;
-      }
-
-      if (
-        !isOpenAction(decision.action) &&
-        !isCloseAction(decision.action) &&
-        !isAdjustAction(decision.action) &&
-        !isResizeAction(decision.action) &&
-        !isCancelPendingAction(decision.action) &&
-        !isSkipAction(decision.action)
-      ) {
-        executionLog.push({
-          action: decision.action,
-          symbol: decision.symbol,
-          status: 'failed',
-          detail: `不认识的决策动作「${decision.action}」—— 已拒绝执行。`,
-        });
-        continue;
-      }
-
-      /*
-       * ⚠️ **熔断与安全模式必须拦住"任何增加敞口的动作"，包括加仓。**
-       *
-       * 原来这三条判据都写在 `isOpenAction(...)` 里面，而 `isOpenAction` 只认
-       * `open_long` / `open_short`。于是 `add_to_position` 直接落到下面的执行分支
-       * ——**单日亏损熔断或总回撤熔断生效期间，模型仍然可以加仓扩大敞口**。
-       *
-       * 而熔断为什么还有机会轮到模型：早退判据要求"空仓"（见上面 `breaker.blocked`
-       * 那段），**有仓位时模型每轮都会被问到**。也就是说这条路径不是理论上的：
-       * 一笔浮亏中的持仓正好是加仓最"有理由"的时候。
-       *
-       * 提示词那边还写着加仓"与新开仓共用同一批上限"—— 模型因此会合理地以为
-       * 熔断也挡着它。**它没有。**
-       *
-       * 与 §2.9 一致：熔断期间只允许**减少**风险的动作（平仓、减仓、调整保护单）。
-       */
-      const isRiskIncreasing = (action: DecisionAction): boolean =>
-        isOpenAction(action) || action === 'add_to_position';
-
-      if (isRiskIncreasing(decision.action)) {
-        // Circuit breakers and safe mode take precedence over any model intent.
-        if (breaker.blocked) {
-          executionLog.push({
-            action: decision.action,
-            symbol: decision.symbol,
-            status: 'skipped',
-            detail: breaker.reason,
-          });
-          continue;
-        }
-        if (this.status === 'safe_mode') {
-          executionLog.push({
-            action: decision.action,
-            symbol: decision.symbol,
-            status: 'skipped',
-            detail: '当前处于安全模式，在模型恢复正常之前禁止开新仓与加仓。',
-          });
-          continue;
-        }
-      }
-
-      /* 冷却只针对"开新仓"：平掉之后短时间内不该重新建仓，而加仓本来就是既有仓位。 */
-      if (isOpenAction(decision.action) && this.isInCooldown(decision.symbol)) {
-        cooldownBlocked += 1;
-        executionLog.push({
-          action: decision.action,
-          symbol: decision.symbol,
-          status: 'skipped',
-          detail: `该标的处于再入冷却期（平仓后 ${config.throttle.reentryCooldownMinutes} 分钟内不可再入场）。`,
-        });
-        continue;
-      }
-
-      try {
-        /*
-         * ⚠️ **撤单排在最前，而且必须显式分支。**
-         *
-         * 这个链式分派的最后一个分支是"当成开仓"。`cancel_pending` 掉进去
-         * 会被真的当成一笔开仓去执行 —— 那比"静默什么都不做"更糟。
-         * `decision.ts` 里已经为同一个坑写过三次注释。
-         */
-        if (isCancelPendingAction(decision.action)) {
-          const outcome = await this.executeCancelPending(decision);
-          executionLog.push(outcome);
-          if (outcome.status === 'ok') cancelsTaken += 1;
-          else failedCancelPending.add(decision.symbol);
-        } else if (isCloseAction(decision.action)) {
-          const outcome = await this.executeClose(decision, 'model_decision');
-          executionLog.push(outcome);
-          if (outcome.status === 'ok') exitsTaken += 1;
-        } else if (isAdjustAction(decision.action)) {
-          const outcome = await this.executeAdjust(decision);
-          executionLog.push(outcome);
-        } else if (decision.action === 'add_to_position') {
-          const outcome = await this.executeAdd(decision);
-          executionLog.push(outcome);
-          if (outcome.status === 'ok') {
-            entriesTaken += 1;
-            const pendingUpd = deferredThesisUpdates.get(decision.symbol);
-            if (pendingUpd) {
-              try {
-                applyPendingThesisUpdate(pendingUpd);
-              } catch {
-                /* 论点同步异常不阻断交易主流程 */
-              }
-              deferredThesisUpdates.delete(decision.symbol);
-            }
+      const otherTraderOpenSymbols = this.otherTraderOpenSymbolsOnAccount();
+      const gatedDecisions: Decision[] = [];
+      for (const decision of orderedDecisions) {
+        if (isOpenAction(decision.action)) {
+          const normSym = normalizeSymbol(decision.symbol);
+          if (otherTraderOpenSymbols.has(normSym)) {
+            riskRejectedCount += 1;
+            executionLog.push({
+              action: decision.action,
+              symbol: normSym,
+              status: 'rejected',
+              detail: `同账户其它机器人已持有或挂单 ${normSym}，单向持仓模式下禁止共享同一标的开仓。`,
+            });
+            continue;
           }
-        } else if (decision.action === 'reduce_position') {
-          const outcome = await this.executeReduce(decision);
-          executionLog.push(outcome);
-          if (outcome.status === 'ok') {
-            const pendingUpd = deferredThesisUpdates.get(decision.symbol);
-            if (pendingUpd) {
-              try {
-                applyPendingThesisUpdate(pendingUpd);
-              } catch {
-                /* 论点同步异常不阻断交易主流程 */
-              }
-              deferredThesisUpdates.delete(decision.symbol);
-            }
-          }
-        } else {
-          if (failedCancelPending.has(decision.symbol)) {
+          if (this.isInCooldown(decision.symbol)) {
+            cooldownBlocked += 1;
             executionLog.push({
               action: decision.action,
               symbol: decision.symbol,
               status: 'skipped',
-              detail: `同轮撤掉 ${decision.symbol} 旧挂单未成功，为防双倍敞口已跳过本次重新开仓。`,
+              detail: `该标的处于再入冷却期（平仓后 ${config.throttle.reentryCooldownMinutes} 分钟内不可再入场）。`,
             });
             continue;
           }
-          const outcome = await this.executeOpen(
-            decision,
-            snapshotBySymbol.get(decision.symbol),
-            account.availableBalance,
-          );
-          executionLog.push(outcome);
-          if (outcome.status === 'ok') entriesTaken += 1;
-          /* 挂单不是开仓 —— 分开数，见 `limitSubmissions` 的说明。 */
-          if (outcome.status === 'submitted') limitSubmissions += 1;
         }
-      } catch (error) {
-        if (isCancelPendingAction(decision.action)) {
-          failedCancelPending.add(decision.symbol);
+        gatedDecisions.push(decision);
+      }
+
+      const wideTrailFloorBySymbol = this.computeManagedWideTrailFloors(
+        traderId,
+        config,
+        freshLocalPositions,
+        snapshotBySymbol,
+      );
+
+      const managedGuard: ManagedEntryGuardContext | undefined =
+        this.deps.trader.mode === 'ai_managed'
+          ? {
+              radarBySymbol: this.lastManagedRadarBySymbol,
+              atr15mBySymbol: this.lastAtr15mBySymbol,
+              ...(wideTrailFloorBySymbol.size > 0 ? { wideTrailFloorBySymbol } : {}),
+              strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
+              noteTriggeredSymbols: managedNoteTriggeredSymbols,
+              noteTriggeredBiasBySymbol: managedNoteBiasBySymbol,
+              requireRadarEntryForOpen: this.lastManagedRadarBySymbol.size > 0,
+              maxDirectionalRiskPercent:
+                MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)].maxDirectionalRiskPercent,
+              ...(managedDynamicThrottle && managedDynamicThrottle.scale < 0.999
+                ? {
+                    dynamicRiskScale: managedDynamicThrottle.scale,
+                    dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
+                  }
+                : {}),
+              ...(managedRadar?.btcMacroRegime
+                ? {
+                    macroTrendDirection: managedRadar.btcMacroRegime.trendDirection,
+                    macroRegimeLabel: managedRadar.btcMacroRegime.summary,
+                    blockCounterMacroRegime: true,
+                  }
+                : {}),
+              pendingExposures: freshPendingRows.map((p) => ({
+                symbol: p.symbol,
+                side: p.side === 'long' ? ('long' as const) : ('short' as const),
+                entryPrice: p.entry_price,
+                stopLoss: p.stop_loss,
+                quantity: p.quantity,
+              })),
+            }
+          : undefined;
+      guardForFollowUp = managedGuard;
+
+      const verdict = this.risk.review(gatedDecisions, {
+        config,
+        account: {
+          equity: freshAccount.equity,
+          availableBalance: freshAccount.availableBalance,
+          marginUsed: freshAccount.marginUsed,
+          positionCount: freshLivePositions.length + freshPendingRows.length,
+        },
+        positions: new Map(
+          freshLocalPositions.map((p) => [p.symbol, this.toPositionView(p, snapshotBySymbol)]),
+        ),
+        pendingSymbols: new Set(freshPendingRows.map((p) => p.symbol)),
+        pendingMarginBySymbol: new Map(
+          freshPendingRows.map((p) => {
+            const margin =
+              Number.isFinite(p.margin_used) && p.margin_used > 0
+                ? p.margin_used
+                : p.leverage > 0
+                  ? (p.entry_price * p.quantity) / p.leverage
+                  : 0;
+            return [p.symbol, Math.max(0, margin)] as const;
+          }),
+        ),
+        snapshots: snapshotBySymbol,
+        minNotionalOf: (symbol) => this.deps.registry.minNotional(symbol),
+        quantityFor: (symbol, notionalUsd, price) =>
+          this.deps.registry.notionalToQuantity(symbol, notionalUsd, price),
+        quantityUpFor: (symbol, quantity) => this.deps.registry.roundQuantityUp(symbol, quantity),
+        tickSizeOf: (symbol) => this.deps.registry.get(symbol)?.tickSize ?? null,
+        entriesThisCycle: 0,
+        entriesLastHour: freshEntriesLastHour,
+        roundTripFeeRate: memory.performance.roundTripFeeRate,
+        minRiskBudgetRatio: this.deps.trader.mode === 'ai_managed' ? 0.35 : 0.5,
+        managedGuard,
+        exchangeMaxLeverageOf: (symbol) => this.leverageCapCache.get(symbol) ?? null,
+      });
+
+      riskRejectedCount += verdict.rejected.length;
+      for (const rejection of verdict.rejected) {
+        const detail =
+          rejection.decision.action === 'reduce_position'
+            ? `${rejection.reason}（本次减仓未执行，当前持仓数量 100% 未变。）`
+            : rejection.reason;
+        if (rejection.decision.action === 'reduce_position') {
+          this.emit('warn', `[减仓未执行] ${rejection.decision.symbol}：${detail}`);
         }
-        const detail = (error as Error).message;
-        this.emit('error', `${decision.action} ${decision.symbol} 执行失败：${detail}`);
         executionLog.push({
-          action: decision.action,
-          symbol: decision.symbol,
-          status: 'failed',
+          action: rejection.decision.action,
+          symbol: rejection.decision.symbol,
+          status: 'rejected',
           detail,
         });
+      }
 
-        /*
-         * ⚠️ **在第一次 `-4061` 上就认清"账户被改成了双向模式"。**
-         *
-         * 那是唯一一个**必须等一次失败才能知道**的状态：主动检查要花一次
-         * API 往返，而且为了不扰动模拟盘的墙钟只每 10 轮做一次 ——
-         * 于是从"账户被改"到"人看到日志"最多 30 分钟，这期间每次决策都白跑。
-         *
-         * 而这里是所有下单失败汇聚的**唯一位置**（开仓、平仓、加仓、减仓、
-         * 挂保护、调保护都走这一个 `catch`），所以识别一次就够，
-         * 不用去每个 `execute*` 里各写一遍。
-         *
-         * 认出之后**本周期剩下的单也不再尝试**，并且从这里开始的每一轮
-         * 都不会再下单 —— 见执行阶段开头的 `modeBlocked` 拦截。
-         */
-        if (exchangeErrorCode(detail) === '-4061' && this.positionModeBlocked === null) {
-          this.positionModeBlocked =
-            '账户当前是双向持仓模式（Hedge Mode），而本机器人只按单向持仓模式下单。';
-          this.emit(
-            'error',
-            '账户已被改成**双向持仓模式**，这个机器人无法在这种模式下交易：' +
-              '它一律发送 positionSide=BOTH，而双向模式要求 LONG/SHORT，' +
-              '于是每一笔下单（包括平仓单）都会被交易所拒绝（-4061）。' +
-              '**已停止下单**，请到交易所端把持仓模式改回「单向持仓」；' +
-              '改回之后机器人会在下一次检查时自动恢复。',
-          );
+      const adjustmentsByDecision = new Map<string, string[]>();
+      for (const approved of verdict.approved) {
+        if (approved.adjustments.length > 0) {
+          adjustmentsByDecision.set(`${approved.action}:${approved.symbol}`, approved.adjustments);
         }
       }
-    }
+      if (adjustmentsByDecision.size > 0) {
+        progress.decisions = parsed.decisions.map((d) => {
+          const adjustments = adjustmentsByDecision.get(`${d.action}:${d.symbol}`);
+          return adjustments ? { ...d, adjustments } : d;
+        });
+      }
+
+      /* --- 10. Execute --------------------------------------------------- */
+      state.phase = 'execute';
+
+      for (const decision of verdict.approved) {
+        if (this.cycleStartedAfterStopRequest) {
+          progress.executionLog.push({
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'skipped',
+            detail:
+              '操作员已请求停止 —— 这一轮是在停止之后开始的，不执行任何下单' +
+              '（停止前已在跑的那一轮会各自把保护单挂完）。',
+          });
+          continue;
+        }
+
+        if (modeBlocked !== null) {
+          progress.executionLog.push({
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'rejected',
+            detail:
+              `${modeBlocked}本轮没有任何下单 —— 在双向持仓模式下，` +
+              '开仓、平仓与保护单都会因为 positionSide 不匹配而被交易所拒绝（-4061）。' +
+              '请到交易所端把持仓模式改回「单向持仓」，机器人会在下一次检查时自动恢复。',
+          });
+          continue;
+        }
+
+        if (decision.action === 'hold' || decision.action === 'wait' || isSkipAction(decision.action)) {
+          continue;
+        }
+
+        if (
+          !isOpenAction(decision.action) &&
+          !isCloseAction(decision.action) &&
+          !isAdjustAction(decision.action) &&
+          !isResizeAction(decision.action) &&
+          !isCancelPendingAction(decision.action) &&
+          !isSkipAction(decision.action)
+        ) {
+          executionLog.push({
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'failed',
+            detail: `不认识的决策动作「${decision.action}」—— 已拒绝执行。`,
+          });
+          continue;
+        }
+
+        const isRiskIncreasing = (action: DecisionAction): boolean =>
+          isOpenAction(action) || action === 'add_to_position';
+
+        if (isRiskIncreasing(decision.action)) {
+          if (freshBreaker.blocked) {
+            executionLog.push({
+              action: decision.action,
+              symbol: decision.symbol,
+              status: 'skipped',
+              detail: freshBreaker.reason,
+            });
+            continue;
+          }
+          if (this.status === 'safe_mode') {
+            executionLog.push({
+              action: decision.action,
+              symbol: decision.symbol,
+              status: 'skipped',
+              detail: '当前处于安全模式，在模型恢复正常之前禁止开新仓与加仓。',
+            });
+            continue;
+          }
+        }
+
+        if (isOpenAction(decision.action) && this.isInCooldown(decision.symbol)) {
+          cooldownBlocked += 1;
+          executionLog.push({
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'skipped',
+            detail: `该标的处于再入冷却期（平仓后 ${config.throttle.reentryCooldownMinutes} 分钟内不可再入场）。`,
+          });
+          continue;
+        }
+
+        try {
+          if (isCancelPendingAction(decision.action)) {
+            const outcome = await this.executeCancelPending(decision);
+            executionLog.push(outcome);
+            if (outcome.status === 'ok') cancelsTaken += 1;
+            else failedCancelPending.add(decision.symbol);
+          } else if (isCloseAction(decision.action)) {
+            const outcome = await this.executeClose(decision, 'model_decision');
+            executionLog.push(outcome);
+            if (outcome.status === 'ok') exitsTaken += 1;
+          } else if (isAdjustAction(decision.action)) {
+            const outcome = await this.executeAdjust(decision);
+            executionLog.push(outcome);
+          } else if (decision.action === 'add_to_position') {
+            const outcome = await this.executeAdd(decision);
+            executionLog.push(outcome);
+            if (outcome.status === 'ok') {
+              entriesTaken += 1;
+              const pendingUpd = deferredThesisUpdates.get(decision.symbol);
+              if (pendingUpd) {
+                try {
+                  applyPendingThesisUpdate(pendingUpd);
+                } catch {
+                  /* 论点同步异常不阻断交易主流程 */
+                }
+                deferredThesisUpdates.delete(decision.symbol);
+              }
+            }
+          } else if (decision.action === 'reduce_position') {
+            const outcome = await this.executeReduce(decision);
+            executionLog.push(outcome);
+            if (outcome.status === 'ok') {
+              const pendingUpd = deferredThesisUpdates.get(decision.symbol);
+              if (pendingUpd) {
+                /* 全平式减仓后仓位与论点已结清，不可再回写新论点产生僵尸 active 行。 */
+                const stillOpen = positionStore.getOpenBySymbol(traderId, decision.symbol);
+                if (stillOpen) {
+                  try {
+                    applyPendingThesisUpdate(pendingUpd);
+                  } catch {
+                    /* 论点同步异常不阻断交易主流程 */
+                  }
+                }
+                deferredThesisUpdates.delete(decision.symbol);
+              }
+            }
+          } else {
+            if (failedCancelPending.has(decision.symbol)) {
+              executionLog.push({
+                action: decision.action,
+                symbol: decision.symbol,
+                status: 'skipped',
+                detail: `同轮撤掉 ${decision.symbol} 旧挂单未成功，为防双倍敞口已跳过本次重新开仓。`,
+              });
+              continue;
+            }
+            const outcome = await this.executeOpen(
+              decision,
+              snapshotBySymbol.get(decision.symbol),
+              freshAccount.availableBalance,
+            );
+            executionLog.push(outcome);
+            if (outcome.status === 'ok') entriesTaken += 1;
+            if (outcome.status === 'submitted') limitSubmissions += 1;
+          }
+        } catch (error) {
+          if (isCancelPendingAction(decision.action)) {
+            failedCancelPending.add(decision.symbol);
+          }
+          const detail = (error as Error).message;
+          this.emit('error', `${decision.action} ${decision.symbol} 执行失败：${detail}`);
+          executionLog.push({
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'failed',
+            detail,
+          });
+
+          if (isHedgeModeError(detail) && this.positionModeBlocked === null) {
+            this.positionModeBlocked =
+              '账户当前是双向持仓模式（Hedge Mode），而本机器人只按单向持仓模式下单。';
+            this.emit(
+              'error',
+              '账户已被改成**双向持仓模式**，这个机器人无法在这种模式下交易：' +
+                '它一律发送 positionSide=BOTH，而双向模式要求 LONG/SHORT，' +
+                '于是每一笔下单（包括平仓单）都会被交易所拒绝（-4061）。' +
+                '**已停止下单**，请到交易所端把持仓模式改回「单向持仓」；' +
+                '改回之后机器人会在下一次检查时自动恢复。',
+            );
+          }
+        }
+      }
     });
 
     /*
@@ -6477,12 +6341,8 @@ export class AutoTrader {
        * 现在**要过风控引擎**，而引擎的判据需要账户（保证金占用等）。
        * 用本轮刚读到的权威值，而不是在这里重新拉一遍。
        */
-      account: {
-        equity: account.equity,
-        availableBalance: account.availableBalance,
-        marginUsed: account.marginUsed,
-      },
-      managedGuard,
+      account: accountForFollowUp,
+      managedGuard: guardForFollowUp,
     }).catch((error) => {
       log.warn(`[${this.deps.trader.name}] 执行回执失败（不影响已完成的下单）：${(error as Error).message}`);
       return [] as ExecutionLogEntry[];
@@ -6512,12 +6372,6 @@ export class AutoTrader {
       });
       const finalPositions = await this.effectivePositions().catch(() => livePositions);
       await this.reconcilePositions(finalPositions);
-      if (this.pendingFillReconcile) {
-        this.pendingFillReconcile = false;
-        await this.settleStaleOrders().catch((error) => {
-          log.warn(`[${this.deps.trader.name}] 周期收尾补结清陈旧委托失败：${(error as Error).message}`);
-        });
-      }
 
       const finalAccount = await this.deps.broker.getAccountState().catch(() => account);
       await this.recordEquity(finalAccount, finalPositions);
@@ -6541,7 +6395,7 @@ export class AutoTrader {
     /* 撤单也单独报 —— 它没有产生任何成交，不是"平仓"。 */
     if (cancelsTaken > 0) parts.push(`撤单 ${cancelsTaken}`);
     if (cooldownBlocked > 0) parts.push(`${cooldownBlocked} 条被冷却期拦截`);
-    const rejectedCount = parsed.rejected.length + verdict.rejected.length;
+    const rejectedCount = parsed.rejected.length + riskRejectedCount;
     if (rejectedCount > 0) parts.push(`${rejectedCount} 条被拒绝`);
 
     /*
@@ -6744,6 +6598,30 @@ export class AutoTrader {
    * **但那不该阻断接下来挂新单**：旧单多半已经不在，挂新单才是把一个无保护
    * 仓位救回来的动作。
    */
+  /** 仅撤本机保护单（当同账户他机也持有/挂单该标的时）或撤该标的全部挂单，避免误杀共享账户持仓单。 */
+  private async cancelSymbolOrdersRespectingPeers(
+    symbol: string,
+    cancelSource: OrderCancelSource,
+    onWarn: (otherTraderOwns: boolean, message: string) => void,
+  ): Promise<boolean> {
+    if (!this.isDryRun && this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
+      try {
+        await this.cancelAllProtection(symbol, { stop: true, target: true }, false, cancelSource);
+        return true;
+      } catch (error) {
+        onWarn(true, (error as Error).message);
+        return false;
+      }
+    }
+    try {
+      await this.deps.broker.cancelAllOrders(symbol);
+      return true;
+    } catch (error) {
+      onWarn(false, (error as Error).message);
+      return false;
+    }
+  }
+
   private async cancelAllProtection(
     symbol: string,
     kinds: { stop: boolean; target: boolean },
@@ -6777,6 +6655,18 @@ export class AutoTrader {
       kind.includes('TAKE_PROFIT') || (kind === 'LIMIT' && reduceOnly === true);
     const wanted = (kind: string, reduceOnly?: boolean): boolean =>
       (kinds.stop && isStopKind(kind)) || (kinds.target && isTargetKind(kind, reduceOnly));
+    const otherTraderOwns = this.otherTraderOpenSymbolsOnAccount().has(symbol);
+    const ownIds = new Set<string>();
+    if (otherTraderOwns) {
+      const localPos = positionStore.getOpenBySymbol(this.deps.trader.id, symbol);
+      if (localPos?.stop_order_id) ownIds.add(String(localPos.stop_order_id));
+      if (localPos?.tp_order_id) ownIds.add(String(localPos.tp_order_id));
+      for (const row of orderStore.unsettled(this.deps.trader.id, new Date(Date.now() + 60_000).toISOString())) {
+        if (row.symbol === symbol && row.exchangeOrderId) {
+          ownIds.add(String(row.exchangeOrderId));
+        }
+      }
+    }
     let cancelled = 0;
     let cancelledStop = 0;
     let cancelledTarget = 0;
@@ -6792,6 +6682,7 @@ export class AutoTrader {
         if (!wanted(kind)) continue;
         const id = String((order as { algoId?: string | number }).algoId ?? '');
         if (id === '') continue;
+        if (otherTraderOwns && !ownIds.has(id)) continue;
         const ok = await this.deps.broker.cancelOrder(symbol, id, 'algo').catch((err) => {
           if (throwOnError) throw err;
           return false;
@@ -6812,6 +6703,7 @@ export class AutoTrader {
         if (!wanted(kind, reduceOnly)) continue;
         const id = String((order as { orderId?: string | number }).orderId ?? '');
         if (id === '') continue;
+        if (otherTraderOwns && !ownIds.has(id)) continue;
         const ok = await this.deps.broker.cancelOrder(symbol, id, 'order').catch((err) => {
           if (throwOnError) throw err;
           return false;
@@ -7167,8 +7059,26 @@ export class AutoTrader {
             quantity: executedQty,
           }).catch(() => null)
         : null;
-    const tpOrderId = tpRes?.id ?? null;
-    const storedTarget = tpRes ? (tpRes.price ?? tpRes.triggerPrice ?? row.take_profit) : null;
+    if (tpRes?.filledImmediately) {
+      const immediate = await this.trySettleImmediateMakerTp({
+        symbol,
+        tpRes,
+        expectedQty: executedQty,
+        storedStop,
+        cancelStopFirst: Boolean(stopOrderId),
+        fallbackPrice: row.take_profit ?? avgPrice,
+      });
+      if (immediate.settled) {
+        this.emit(
+          'info',
+          `限价单成交：${symbol} ${isLong ? '多头' : '空头'} ${executedQty} @ ${avgPrice}，随后 GTC 限价止盈立即成交 @ ${immediate.fillPrice}，已结清平仓。`,
+        );
+        return;
+      }
+    }
+    const tpOrderId = tpRes && !tpRes.filledImmediately ? tpRes.id : null;
+    const storedTarget =
+      tpRes && !tpRes.filledImmediately ? (tpRes.price ?? tpRes.triggerPrice ?? row.take_profit) : null;
 
     /* 单号写回 —— 不写的话，下一轮的保本守卫/加仓/减仓都会以为"没有保护单"；tpOrderId 为空时 takeProfit 落库 null。 */
     positionStore.setProtection(
@@ -7419,19 +7329,14 @@ export class AutoTrader {
            * 把 `-2011` 视为 `true`。若挂单在 `getOrder` 与 `cancelOrder` 之间成交，直接关掉
            * 本地 pending 行会丢掉模型预设止损/止盈并导致仓位被误收养。
            */
-          const postCancel = await this.deps.broker
-            .getOrder(row.symbol, row.entry_order_id)
-            .catch(() => null);
-          const postExecuted = Number(postCancel?.executedQty ?? 0) || 0;
-          if (postExecuted > 0) {
-            await this.promotePendingEntry(
-              row,
-              postExecuted,
-              Number(postCancel?.avgPrice) || row.entry_price,
-            );
+          const check = await this.verifyPostCancelPending(row, row.entry_order_id, '超时撤单');
+          if (check.outcome === 'preserve') {
+            continue;
+          }
+          if (check.outcome === 'promoted') {
             this.emit(
               'info',
-              `${row.symbol} 的限价挂单在超时撤单瞬间已成交（${postExecuted}），已按原计划转为持仓并挂保护单。`,
+              `${row.symbol} 的限价挂单在超时撤单瞬间已成交（${check.qty}），已按原计划转为持仓并挂保护单。`,
             );
             continue;
           }
@@ -7686,8 +7591,10 @@ export class AutoTrader {
          */
         await settleConfirmedProtectionOrders({
           traderId: this.deps.trader.id,
+          symbol: local.symbol,
           protectionOrderIds: protectionIds,
           getAlgoOrder: (id) => this.deps.broker.getAlgoOrder(id),
+          getOrder: (sym, id) => this.deps.broker.getOrder(sym, id),
         }).catch((error) => {
           log.warn(
             `[${this.deps.trader.name}] 消失持仓 ${local.symbol} 回读保护单终态失败：${(error as Error).message}`,
@@ -7953,18 +7860,20 @@ export class AutoTrader {
     onlySymbol?: string,
     options?: { ignoreGraceWindow?: boolean },
   ): Promise<number> {
-    return settleStaleOrdersForTrader({
-      traderId: this.deps.trader.id,
-      traderName: this.deps.trader.name,
-      isDryRun: this.isDryRun,
-      onlySymbol,
-      ignoreGraceWindow: options?.ignoreGraceWindow,
-      getOpenOrders: (symbol) => this.deps.broker.getOpenOrders(symbol),
-      getOpenAlgoOrders: (symbol) => this.deps.broker.getOpenAlgoOrders(symbol),
-      finalStatusOf: (row) => this.finalStatusOf(row),
-      emit: (level, message) => this.emit(level, message),
-      logWarn: (message) => log.warn(message),
-    });
+    return this.withReusedExchangeWriteLock(() =>
+      settleStaleOrdersForTrader({
+        traderId: this.deps.trader.id,
+        traderName: this.deps.trader.name,
+        isDryRun: this.isDryRun,
+        onlySymbol,
+        ignoreGraceWindow: options?.ignoreGraceWindow,
+        getOpenOrders: (symbol) => this.deps.broker.getOpenOrders(symbol),
+        getOpenAlgoOrders: (symbol) => this.deps.broker.getOpenAlgoOrders(symbol),
+        finalStatusOf: (row) => this.finalStatusOf(row),
+        emit: (level, message) => this.emit(level, message),
+        logWarn: (message) => log.warn(message),
+      }),
+    );
   }
 
   /** 查询已不在挂单列表的委托终态（委托 `staleOrders.ts`，行为逐字节一致）。 */
@@ -8215,7 +8124,7 @@ export class AutoTrader {
       getEffectivePositions: () => this.effectivePositions(),
       toPositionView: (local) => this.toPositionView(local, new Map()),
       cancelAllStopProtection: (symbol) =>
-        this.cancelAllProtection(symbol, { stop: true, target: false }, false, 'system_guard'),
+        this.cancelAllProtection(symbol, { stop: true, target: false }, true, 'system_guard'),
       cancelAlgoOrder: (symbol, orderId) => this.deps.broker.cancelOrder(symbol, orderId, 'algo'),
       placeStopOrder: (params) =>
         this.placeProtection({
@@ -8226,6 +8135,7 @@ export class AutoTrader {
           purpose: 'stop_loss',
           traderId: params.traderId,
           quantity: params.quantity,
+          skipPreCancel: true,
         }),
       flattenPosition: (symbol, quantity, exitSide, traderId) =>
         this.emergencyFlatten(symbol, quantity, exitSide, traderId),
@@ -8291,17 +8201,19 @@ export class AutoTrader {
         };
       }
       if (livePositions && livePositions[0] && livePositions[0].quantity > 0) {
-        closeQty = livePositions[0].quantity;
+        closeQty = Math.min(local.quantity, livePositions[0].quantity);
       }
     }
 
     // Cancel the resting stop/target FIRST. A `closePosition` algo order survives
     // a manual close and would fire into a flat book, opening a new position in
     // the opposite direction.
-    await this.deps.broker.cancelAllOrders(symbol).catch((error) => {
+    await this.cancelSymbolOrdersRespectingPeers(symbol, 'model_adjust', (otherOwned, msg) => {
       this.emit(
         'warn',
-        `${symbol} 平仓前撤单失败（${(error as Error).message}），仍然继续平仓。`,
+        otherOwned
+          ? `${symbol} 平仓前撤本机保护单失败（${msg}），仍然继续平仓。`
+          : `${symbol} 平仓前撤单失败（${msg}），仍然继续平仓。`,
       );
     });
 
@@ -8429,7 +8341,7 @@ export class AutoTrader {
         { ...this.entryFeeExtra(paperEntryFee), exitOrderId: filled.id },
       );
 
-      await this.settleStaleOrders(symbol).catch((error) => {
+      await this.settleStaleOrders(symbol, { ignoreGraceWindow: true }).catch((error) => {
         log.warn(
           `[${this.deps.trader.name}] ${symbol} 平仓后结清本地委托记录失败：${(error as Error).message}`,
         );
@@ -8445,8 +8357,7 @@ export class AutoTrader {
       };
     } catch (error) {
       const errMsg = (error as Error).message;
-      const isReduceOnlyRejected =
-        exchangeErrorCode(errMsg) === '-2022' || /ReduceOnly Order is rejected|-2022/i.test(errMsg);
+      const isReduceOnlyRejected = isReduceOnlyRejectError(errMsg);
       if (isReduceOnlyRejected && !this.isDryRun) {
         const liveAfterReject = await this.deps.broker.getPositions(symbol).catch(() => null);
         if (liveAfterReject !== null && liveAfterReject.length === 0) {
@@ -8619,7 +8530,7 @@ export class AutoTrader {
       let activeClientOrderId = clientOrderId;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
-          placed = await this.deps.broker.placeOrder({
+          const candidate = await this.deps.broker.placeOrder({
             symbol,
             side,
             type: 'LIMIT',
@@ -8628,11 +8539,16 @@ export class AutoTrader {
             timeInForce: usePostOnly ? 'GTX' : 'GTC',
             clientOrderId: activeClientOrderId,
           });
+          if (usePostOnly && candidate.terminal && !(candidate.executedQty > 0)) {
+            throw new Error(
+              `Post Only limit order canceled immediately (${candidate.status || 'CANCELED'})`,
+            );
+          }
+          placed = candidate;
           break;
         } catch (placeErr) {
           const msg = (placeErr as Error).message;
-          const isPostOnlyReject =
-            usePostOnly && (exchangeErrorCode(msg) === '-5022' || /-5022\b|Post Only/i.test(msg));
+          const isPostOnlyReject = usePostOnly && isPostOnlyRejectError(msg);
           if (isPostOnlyReject && attempt === 0 && tickSize > 0) {
             const stepped = side === 'BUY' ? activeLimitPrice - tickSize : activeLimitPrice + tickSize;
             const nextPrice = stepped > 0 ? roundLimit(stepped) : 0;
@@ -8679,6 +8595,34 @@ export class AutoTrader {
       }
       if (!placed) {
         throw new Error('限价单提交未收到交易所响应');
+      }
+      if (placed.terminal && !(placed.executedQty > 0)) {
+        const terminalStatus = placed.status || 'CANCELED';
+        const detail = `限价入场单被交易所直接终结（${terminalStatus}，成交量 0），未写入待成交挂单。`;
+        this.emit('warn', `${symbol} ${detail}`);
+        this.recordOrder({
+          traderId,
+          exchangeOrderId: placed.id || null,
+          clientOrderId: activeClientOrderId,
+          symbol,
+          side,
+          type: 'LIMIT',
+          purpose: 'entry',
+          quantity,
+          price: activeLimitPrice,
+          triggerPrice: null,
+          status: terminalStatus,
+          avgPrice: null,
+          filledQty: 0,
+          raw: placed.raw,
+          error: detail,
+        });
+        return {
+          action: decision.action,
+          symbol,
+          status: 'skipped',
+          detail,
+        };
       }
       const authoritativeLimitPrice =
         placed.price !== undefined && Number.isFinite(placed.price) && placed.price > 0
@@ -8920,20 +8864,22 @@ export class AutoTrader {
      * 现在：撤单后核对 `getOrder()` —— 若 `executedQty > 0`（已成交或部分成交），
      * 绝不关闭 pending 行、绝不改订单为 `CANCELED`，而是**立刻转正并按原计划挂保护单**。
      */
-    const postCancelOrder = await this.deps.broker.getOrder(symbol, orderId).catch(() => null);
-    const postExecuted = Number(postCancelOrder?.executedQty ?? 0) || 0;
-    if (postExecuted > 0) {
-      await this.promotePendingEntry(
-        row,
-        postExecuted,
-        Number(postCancelOrder?.avgPrice) || row.entry_price,
-      );
+    const check = await this.verifyPostCancelPending(row, String(orderId), '撤单');
+    if (check.outcome === 'preserve') {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'skipped',
+        detail: check.detail,
+      };
+    }
+    if (check.outcome === 'promoted') {
       return {
         action: decision.action,
         symbol,
         status: 'skipped',
         detail:
-          `撤单前 ${symbol} 的限价挂单已成交（${postExecuted} @ ${Number(postCancelOrder?.avgPrice) || row.entry_price}），` +
+          `撤单前 ${symbol} 的限价挂单已成交（${check.qty} @ ${check.price}），` +
           '已按原计划转为持仓并挂上模型预设止损/止盈。',
       };
     }
@@ -8984,83 +8930,84 @@ export class AutoTrader {
    * 返回实际撤掉的张数，供调用方如实汇报。
    */
   async cancelAllPendingEntries(): Promise<number> {
-    const traderId = this.deps.trader.id;
-    let cancelled = 0;
+    return this.withExchangeWriteLock(async () => {
+      const traderId = this.deps.trader.id;
+      let cancelled = 0;
 
-    for (const row of positionStore.pending(traderId)) {
-      const symbol = row.symbol;
-      try {
-        /*
-         * 有单号就精确撤；没有单号（坏数据）直接作废本地行 ——
-         * 与 `executeCancelPending` 同一处理。
-         */
-        if (!row.entry_order_id) {
-          positionStore.close(row.id);
-          continue;
-        }
-        let cancelFailure: string | null = null;
+      for (const row of positionStore.pending(traderId)) {
+        const symbol = row.symbol;
         try {
-          const ok = await this.deps.broker.cancelOrder(symbol, row.entry_order_id, 'order');
-          if (!ok) cancelFailure = '交易所拒绝了撤单请求（返回 false）';
-        } catch (error) {
-          cancelFailure = (error as Error).message;
-        }
-
-        if (cancelFailure !== null) {
           /*
-           * 撤不掉 —— 查清楚它现在是"没了"还是"成了"。
-           * **已成交的不关本地记录**：立刻按原计划转正并挂保护单。
+           * 有单号就精确撤；没有单号（坏数据）直接作废本地行 ——
+           * 与 `executeCancelPending` 同一处理。
            */
-          const order = await this.deps.broker.getOrder(symbol, row.entry_order_id).catch(() => null);
-          const executed = Number(order?.executedQty ?? 0) || 0;
-          if (executed > 0) {
-            await this.promotePendingEntry(row, executed, Number(order?.avgPrice) || row.entry_price);
+          if (!row.entry_order_id) {
+            positionStore.close(row.id);
+            continue;
+          }
+          let cancelFailure: string | null = null;
+          try {
+            const ok = await this.deps.broker.cancelOrder(symbol, row.entry_order_id, 'order');
+            if (!ok) cancelFailure = '交易所拒绝了撤单请求（返回 false）';
+          } catch (error) {
+            cancelFailure = (error as Error).message;
+          }
+
+          if (cancelFailure !== null) {
+            /*
+             * 撤不掉 —— 查清楚它现在是"没了"还是"成了"。
+             * **已成交的不关本地记录**：立刻按原计划转正并挂保护单。
+             */
+            const order = await this.deps.broker.getOrder(symbol, row.entry_order_id).catch(() => null);
+            const executed = Number(order?.executedQty ?? 0) || 0;
+            if (executed > 0) {
+              await this.promotePendingEntry(row, executed, Number(order?.avgPrice) || row.entry_price);
+              this.emit(
+                'warn',
+                `全部平仓时发现 ${symbol} 的挂单已经成交（${executed}）—— ` +
+                  '已按原计划转为持仓并挂上保护单（本次不平它）。',
+              );
+              continue;
+            }
+            this.emit('warn', `全部平仓时撤销 ${symbol} 的挂单失败（${cancelFailure}）—— 它仍然挂在交易所。`);
+            continue;
+          }
+
+          /* 同样防范 -2011 吞掉"已成交"：撤单返回 true 后核对一次真实成交量；getOrder 异常时保守保留 pending。 */
+          const check = await this.verifyPostCancelPending(
+            row,
+            String(row.entry_order_id),
+            '全部平仓撤单',
+          );
+          if (check.outcome === 'preserve') {
+            continue;
+          }
+          if (check.outcome === 'promoted') {
             this.emit(
               'warn',
-              `全部平仓时发现 ${symbol} 的挂单已经成交（${executed}）—— ` +
+              `全部平仓时发现 ${symbol} 的挂单在撤单前已成交（${check.qty}）—— ` +
                 '已按原计划转为持仓并挂上保护单（本次不平它）。',
             );
             continue;
           }
-          this.emit('warn', `全部平仓时撤销 ${symbol} 的挂单失败（${cancelFailure}）—— 它仍然挂在交易所。`);
-          continue;
-        }
 
-        /* 同样防范 -2011 吞掉"已成交"：撤单返回 true 后核对一次真实成交量。 */
-        const postCancelOrder = await this.deps.broker
-          .getOrder(symbol, row.entry_order_id)
-          .catch(() => null);
-        const postExecuted = Number(postCancelOrder?.executedQty ?? 0) || 0;
-        if (postExecuted > 0) {
-          await this.promotePendingEntry(
-            row,
-            postExecuted,
-            Number(postCancelOrder?.avgPrice) || row.entry_price,
-          );
-          this.emit(
-            'warn',
-            `全部平仓时发现 ${symbol} 的挂单在撤单前已成交（${postExecuted}）—— ` +
-              '已按原计划转为持仓并挂上保护单（本次不平它）。',
-          );
-          continue;
+          positionStore.close(row.id);
+          managedThesisStore.cancelPending(traderId, symbol);
+          const cancelledEntry = orderStore.findByExchangeOrderId(traderId, String(row.entry_order_id));
+          if (cancelledEntry && !TERMINAL_ORDER_STATUSES.includes(cancelledEntry.status)) {
+            orderStore.update(cancelledEntry.id, { status: 'CANCELED', cancelSource: 'manual' });
+          }
+          cancelled += 1;
+        } catch (error) {
+          this.emit('warn', `全部平仓时撤销 ${symbol} 的挂单出错：${(error as Error).message}`);
         }
-
-        positionStore.close(row.id);
-        managedThesisStore.cancelPending(traderId, symbol);
-        const cancelledEntry = orderStore.findByExchangeOrderId(traderId, String(row.entry_order_id));
-        if (cancelledEntry && !TERMINAL_ORDER_STATUSES.includes(cancelledEntry.status)) {
-          orderStore.update(cancelledEntry.id, { status: 'CANCELED', cancelSource: 'manual' });
-        }
-        cancelled += 1;
-      } catch (error) {
-        this.emit('warn', `全部平仓时撤销 ${symbol} 的挂单出错：${(error as Error).message}`);
       }
-    }
 
-    if (cancelled > 0) {
-      this.emit('info', `全部平仓：已撤掉 ${cancelled} 张还没成交的限价挂单。`);
-    }
-    return cancelled;
+      if (cancelled > 0) {
+        this.emit('info', `全部平仓：已撤掉 ${cancelled} 张还没成交的限价挂单。`);
+      }
+      return cancelled;
+    });
   }
 
   /**
@@ -9404,65 +9351,73 @@ export class AutoTrader {
      * 所以它不必过引擎 —— 但**前提是这个判断在提示词里是准的**，见下面那处修正。
      */
     const adjustDecisions = parsed.decisions.filter((d) => isAdjustAction(d.action));
-    const adjustVerdict =
-      adjustDecisions.length > 0
-        ? this.risk.review(adjustDecisions, {
-            /* ⚠️ 与主路径同一个源头 —— JEV 模式下必须用覆盖后的配置。 */
-            config: this.effectiveConfig(),
-            account: {
-              equity: input.account.equity,
-              availableBalance: input.account.availableBalance,
-              marginUsed: input.account.marginUsed,
-              /* 回执这一轮不开仓，持仓数只用于引擎内部的通用判据。 */
-              positionCount: positionStore.open(traderId).length,
-            },
-            positions: new Map(
-              positionStore.open(traderId).map((p) => [p.symbol, this.toPositionView(p, input.snapshots)]),
-            ),
-            snapshots: input.snapshots,
-            minNotionalOf: (symbol) => this.deps.registry.minNotional(symbol),
-            quantityFor: (symbol, notionalUsd, price) =>
-              this.deps.registry.notionalToQuantity(symbol, notionalUsd, price),
-            quantityUpFor: (symbol, quantity) => this.deps.registry.roundQuantityUp(symbol, quantity),
-            tickSizeOf: (symbol) => this.deps.registry.get(symbol)?.tickSize ?? null,
-            entriesThisCycle: 0,
-            entriesLastHour: 0,
-            /* 回执不涉及"入场"这一类判据，费率给 null 走引擎的兜底。 */
-            roundTripFeeRate: null,
-            managedGuard: input.managedGuard,
-          })
-        : { approved: [], rejected: [] };
-
-    /* 被风控拒掉的调整要留痕 —— 模型下一轮能看见，操作员也能看见。 */
-    for (const rejection of adjustVerdict.rejected) {
-      followed.push({
-        action: rejection.decision.action,
-        symbol: rejection.decision.symbol,
-        status: 'rejected',
-        detail: rejection.reason,
-      } as ExecutionLogEntry);
-    }
-
-    /*
-     * ⚠️ **只执行风控放行的那一份** —— 与主路径同一个形状（`verdict.approved`），
-     * 而不是原始 `parsed.decisions`。
-     */
-    const hasExecutableFollowUp =
-      adjustVerdict.approved.some((d) => isAdjustAction(d.action)) ||
-      parsed.decisions.some((d) => !isAdjustAction(d.action) && isCancelPendingAction(d.action));
-    if (hasExecutableFollowUp) {
+    const cancelDecisions = parsed.decisions.filter(
+      (d) => !isAdjustAction(d.action) && isCancelPendingAction(d.action),
+    );
+    if (adjustDecisions.length > 0 || cancelDecisions.length > 0) {
       await this.withExchangeWriteLock(async () => {
+        const effConfig = this.effectiveConfig();
+        const freshAccount = await this.deps.broker.getAccountState().catch(() => input.account);
+        const freshPositions = positionStore.open(traderId);
+
+        let freshManagedGuard = input.managedGuard;
+        if (this.deps.trader.mode === 'ai_managed' && input.managedGuard) {
+          const wideTrailFloorBySymbol = this.computeManagedWideTrailFloors(
+            traderId,
+            effConfig,
+            freshPositions,
+            input.snapshots,
+          );
+          freshManagedGuard = {
+            ...input.managedGuard,
+            wideTrailFloorBySymbol,
+          };
+        }
+
+        const adjustVerdict =
+          adjustDecisions.length > 0
+            ? this.risk.review(adjustDecisions, {
+                config: effConfig,
+                account: {
+                  equity: freshAccount.equity,
+                  availableBalance: freshAccount.availableBalance,
+                  marginUsed: freshAccount.marginUsed,
+                  positionCount: freshPositions.length,
+                },
+                positions: new Map(
+                  freshPositions.map((p) => [p.symbol, this.toPositionView(p, input.snapshots)]),
+                ),
+                snapshots: input.snapshots,
+                minNotionalOf: (symbol) => this.deps.registry.minNotional(symbol),
+                quantityFor: (symbol, notionalUsd, price) =>
+                  this.deps.registry.notionalToQuantity(symbol, notionalUsd, price),
+                quantityUpFor: (symbol, quantity) =>
+                  this.deps.registry.roundQuantityUp(symbol, quantity),
+                tickSizeOf: (symbol) => this.deps.registry.get(symbol)?.tickSize ?? null,
+                entriesThisCycle: 0,
+                entriesLastHour: 0,
+                roundTripFeeRate: null,
+                managedGuard: freshManagedGuard,
+              })
+            : { approved: [], rejected: [] };
+
+        for (const rejection of adjustVerdict.rejected) {
+          followed.push({
+            action: rejection.decision.action,
+            symbol: rejection.decision.symbol,
+            status: 'rejected',
+            detail: rejection.reason,
+          } as ExecutionLogEntry);
+        }
+
         for (const decision of adjustVerdict.approved) {
           if (isAdjustAction(decision.action)) {
             followed.push(await this.executeAdjust(decision));
           }
         }
 
-        for (const decision of parsed.decisions) {
-          if (isAdjustAction(decision.action)) continue;
-          if (isCancelPendingAction(decision.action)) {
-            followed.push(await this.executeCancelPending(decision));
-          }
+        for (const decision of cancelDecisions) {
+          followed.push(await this.executeCancelPending(decision));
         }
       });
     }
@@ -9519,6 +9474,15 @@ export class AutoTrader {
         symbol,
         status: 'skipped',
         detail: '该标的没有可用的行情快照。',
+      };
+    }
+
+    if (this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'rejected',
+        detail: `同账户其它机器人已持有或挂单 ${symbol}，单向持仓模式下禁止共享同一标的开仓。`,
       };
     }
 
@@ -9961,8 +9925,13 @@ export class AutoTrader {
        * 要连着挂止损和止盈，在内部撤会把刚挂好的止损一起撤掉（实测报过
        * 「没有可触发的止损单」）。
        */
-      await this.deps.broker.cancelAllOrders(symbol).catch((error) => {
-        this.emit('warn', `${symbol} 挂保护单前撤旧单失败（不影响后续尝试）：${(error as Error).message}`);
+      await this.cancelSymbolOrdersRespectingPeers(symbol, 'model_adjust', (otherOwned, msg) => {
+        this.emit(
+          'warn',
+          otherOwned
+            ? `${symbol} 挂保护单前撤本机旧单失败（不影响后续尝试）：${msg}`
+            : `${symbol} 挂保护单前撤旧单失败（不影响后续尝试）：${msg}`,
+        );
       });
 
       let stopOrderId: string | null = null;
@@ -10054,6 +10023,11 @@ export class AutoTrader {
             'warn',
             `${symbol} 的紧急平仓未获确认，本轮不记账（本地持仓保留），交给下一轮对账处理。`,
           );
+        } else if (flatten) {
+          this.emit(
+            'info',
+            `${symbol} 保护失败后的紧急平仓已由对账干净结清本地账本。`,
+          );
         } else {
           this.emit(
             'error',
@@ -10080,7 +10054,32 @@ export class AutoTrader {
           traderId,
           quantity: filledQty,
         });
-        if (tpRes) {
+        if (tpRes?.filledImmediately) {
+          const immediate = await this.trySettleImmediateMakerTp({
+            symbol,
+            tpRes,
+            expectedQty: filledQty,
+            storedStop,
+            cancelStopFirst: Boolean(stopOrderId),
+            fallbackPrice: decision.takeProfit,
+          });
+          if (immediate.settled) {
+            tradeEvents.record(traderId, symbol, 'entry');
+            this.emit(
+              'info',
+              `已开仓 ${symbol} ${isLong ? '多头' : '空头'} ${filledQty} @ ${entryPrice}，GTC 限价止盈立即成交 @ ${immediate.fillPrice}，已结清平仓。`,
+            );
+            return {
+              action: decision.action,
+              symbol,
+              status: 'ok',
+              detail: `已开仓 ${filledQty} @ ${entryPrice} 且止盈限价单立即成交 @ ${immediate.fillPrice}，已结清回合。`,
+              orderId: filled.id,
+              notionalUsd: notional,
+              ...(decision.adjustments.length > 0 ? { adjustments: decision.adjustments } : {}),
+            };
+          }
+        } else if (tpRes) {
           tpOrderId = tpRes.id;
           storedTarget = tpRes.price ?? tpRes.triggerPrice ?? decision.takeProfit;
         }
@@ -10178,10 +10177,17 @@ export class AutoTrader {
     purpose: 'stop_loss' | 'take_profit';
     traderId: number;
     quantity: number;
+    skipPreCancel?: boolean;
     onFailure?: (reason: string) => void;
-  }): Promise<{ id: string; triggerPrice: number | null; price: number | null } | null> {
+  }): Promise<{
+    id: string;
+    triggerPrice: number | null;
+    price: number | null;
+    filledImmediately?: boolean;
+    executedQty?: number;
+    avgPrice?: number;
+  } | null> {
     const isStop = input.purpose === 'stop_loss';
-    await this.cancelAllProtection(input.symbol, { stop: isStop, target: !isStop });
 
     const useMakerTp =
       !isStop &&
@@ -10202,6 +10208,9 @@ export class AutoTrader {
     let lastClientOrderId = makeClientId(input.purpose, input.symbol);
     let lastAttemptType: 'STOP_MARKET' | 'TAKE_PROFIT_MARKET' | 'LIMIT' = useMakerTp ? 'LIMIT' : input.type;
     try {
+      if (!input.skipPreCancel) {
+        await this.cancelAllProtection(input.symbol, { stop: isStop, target: !isStop }, true);
+      }
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const clientOrderId = makeClientId(input.purpose, input.symbol);
         lastClientOrderId = clientOrderId;
@@ -10246,6 +10255,40 @@ export class AutoTrader {
                   : makerLimitPrice)
               : null;
 
+          if (isLimitMaker && placed.terminal && !(placed.executedQty > 0)) {
+            if (attempt === 0) {
+              throw new Error(
+                `Post Only maker TP canceled immediately (${placed.status || 'CANCELED'})`,
+              );
+            }
+            const terminalStatus = placed.status || 'CANCELED';
+            this.recordOrder({
+              traderId: input.traderId,
+              exchangeOrderId: placed.id || null,
+              clientOrderId,
+              symbol: input.symbol,
+              side: input.side,
+              type: attemptType,
+              purpose: input.purpose,
+              quantity: input.quantity,
+              price: authoritativePrice,
+              triggerPrice: authoritativeTrigger,
+              status: terminalStatus,
+              avgPrice: null,
+              filledQty: 0,
+              raw: placed.raw,
+              error: `Maker 止盈单被交易所直接终结（${terminalStatus}，成交量 0）`,
+            });
+            input.onFailure?.(`Maker 止盈被交易所直接终结（${terminalStatus}）`);
+            return null;
+          }
+
+          /* 仅 GTC 兜底回合（attempt > 0）才可能挂单瞬间穿透盘口直接成交；GTX Post-Only 按交易所撮合规则不可能在挂单瞬间成交。 */
+          const isFilledImmediately =
+            isLimitMaker &&
+            attempt > 0 &&
+            (placed.status === 'FILLED' || (placed.terminal && placed.executedQty > 0));
+
           this.recordOrder({
             traderId: input.traderId,
             exchangeOrderId: placed.id,
@@ -10267,11 +10310,20 @@ export class AutoTrader {
             id: placed.id,
             triggerPrice: authoritativeTrigger,
             price: authoritativePrice,
+            ...(isFilledImmediately
+              ? {
+                  filledImmediately: true,
+                  executedQty: placed.executedQty > 0 ? placed.executedQty : input.quantity,
+                  avgPrice:
+                    placed.avgPrice > 0
+                      ? placed.avgPrice
+                      : (authoritativePrice ?? input.triggerPrice),
+                }
+              : {}),
           };
         } catch (attemptError) {
           const msg = (attemptError as Error).message;
-          const isPostOnlyReject =
-            isLimitMaker && (exchangeErrorCode(msg) === '-5022' || /-5022\b|Post Only/i.test(msg));
+          const isPostOnlyReject = isLimitMaker && isPostOnlyRejectError(msg);
           if (isPostOnlyReject && attempt === 0) {
             this.emit(
               'info',
@@ -10285,8 +10337,7 @@ export class AutoTrader {
       return null;
     } catch (error) {
       const reason = (error as Error).message;
-      const isNoPosition =
-        exchangeErrorCode(reason) === '-4509' || /-4509\b|can only be used with open positions/i.test(reason);
+      const isNoPosition = isNoPositionError(reason);
       this.emit(
         isNoPosition ? 'warn' : 'error',
         `为 ${input.symbol} 挂 ${input.purpose === 'stop_loss' ? '止损' : '止盈'}（${lastAttemptType === 'LIMIT' ? `限价 ${makerLimitPrice}` : `触发价 ${input.triggerPrice}`}）失败：${reason}${isNoPosition ? '（交易所仓位可能已触发止盈/止损平仓）' : ''}`,
@@ -10358,6 +10409,47 @@ export class AutoTrader {
       };
     }
 
+    const wantedLeverage =
+      Number.isFinite(decision.leverage) && decision.leverage > 0
+        ? decision.leverage
+        : local.leverage;
+    let effectiveLeverage = local.leverage;
+    if (wantedLeverage !== local.leverage) {
+      const leverageResult = await this.deps.broker.setLeverage(decision.symbol, wantedLeverage);
+      if (leverageResult.note) this.emit('warn', leverageResult.note);
+      if (!leverageResult.ok) {
+        return {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'skipped',
+          detail:
+            `${decision.symbol} 加仓需将杠杆设为风控核定的 ${wantedLeverage}x，但交易所设置失败` +
+            `${leverageResult.note ? `（${leverageResult.note}）` : ''}，为防高杠杆超过强平安全线已跳过本次加仓。`,
+        };
+      }
+      const actualLeverage = Number(leverageResult.leverage);
+      effectiveLeverage =
+        Number.isFinite(actualLeverage) && actualLeverage > 0 ? actualLeverage : wantedLeverage;
+      if (effectiveLeverage < wantedLeverage) {
+        const cached = this.leverageCapCache.get(decision.symbol);
+        if (cached === undefined || effectiveLeverage < cached) {
+          this.leverageCapCache.set(decision.symbol, effectiveLeverage);
+        }
+        const ratio = effectiveLeverage / wantedLeverage;
+        const scaled: Decision = {
+          ...decision,
+          leverage: effectiveLeverage,
+          positionSizeUsd: decision.positionSizeUsd * ratio,
+        };
+        delete scaled.quantity;
+        decision = scaled;
+        this.emit(
+          'warn',
+          `${decision.symbol} 加仓杠杆被交易所进一步钳至 ${effectiveLeverage}x（风控批准 ${wantedLeverage}x），拟加名义等比缩至 $${decision.positionSizeUsd.toFixed(2)}。`,
+        );
+      }
+    }
+
     // P1-2：优先采用 RiskEngine 按交易所 stepSize 精确核准的 decision.quantity，避免市价微抖重算造成超额加仓或跳单
     const addQty =
       typeof decision.quantity === 'number' && Number.isFinite(decision.quantity) && decision.quantity > 0
@@ -10377,31 +10469,26 @@ export class AutoTrader {
     }
 
     /* ① 先撤旧保护单 —— 它们只覆盖旧数量。 */
-    /*
-     * ⚠️ **撤不掉就不要往下走。**
-     *
-     * `cancelAllOrders()` 的失败形态是**抛错**（它内部把 `-2011`「单子已经不在交易所了」
-     * 当成功，其余失败一律抛）。这里原来写的是 `.catch(() => undefined)` ——
-     * **把失败整个吞掉，然后照样加仓**：
-     *
-     *   · 旧止损单还在，而它覆盖的是**加仓前**的数量 → 加完之后多出来的那部分
-     *     **没有任何保护**（§2.6 最糟的形状之一）；
-     *   · 接着按新数量重挂保护单，必然吃 `-4130`（同一仓位不允许重复挂条件单）。
-     *
-     * `executeAdjust()` 里早就是显式判断了 —— 这与它是**同一条纪律**：
-     * 适配层用"返回值 / 异常"表达失败，调用方必须**看得见**它。
-     */
     try {
-      await this.deps.broker.cancelAllOrders(decision.symbol);
-      orderStore.cancelOpenProtectionBySymbol(
-        this.deps.trader.id,
-        decision.symbol,
-        {
-          stop: true,
-          target: true,
-        },
-        'model_adjust',
-      );
+      if (!this.isDryRun && this.otherTraderOpenSymbolsOnAccount().has(decision.symbol)) {
+        await this.cancelAllProtection(
+          decision.symbol,
+          { stop: true, target: true },
+          true,
+          'model_adjust',
+        );
+      } else {
+        await this.deps.broker.cancelAllOrders(decision.symbol);
+        orderStore.cancelOpenProtectionBySymbol(
+          this.deps.trader.id,
+          decision.symbol,
+          {
+            stop: true,
+            target: true,
+          },
+          'model_adjust',
+        );
+      }
     } catch (error) {
       return {
         action: decision.action,
@@ -10481,12 +10568,7 @@ export class AutoTrader {
      * 与开仓同一处口径：手续费要另外查成交明细（下单响应里没有）。
      */
     const addFee = await this.entryFeeFor(decision.symbol, filledId);
-    /*
-     * 这一笔加仓**自己**占用的保证金（与开仓同一口径：成交价 × 成交数量 ÷ 杠杆，
-     * 用 `local.leverage` —— 加仓不改杠杆）。不是加完之后整个持仓的保证金：
-     * 订单记录里每一行说的是**这一张单**，几张单各自的数加起来才是持仓那一行。
-     */
-    const addMargin = marginOf(fillPrice, filledAddQty, local.leverage);
+    const addMargin = marginOf(fillPrice, filledAddQty, effectiveLeverage);
     this.recordOrder({
       traderId,
       exchangeOrderId: filledId,
@@ -10505,12 +10587,23 @@ export class AutoTrader {
       marginUsed: addMargin,
     });
 
-    /* ③ 更新本地持仓：数量与**加权均价**一起改。 */
+    /* ③ 更新本地持仓：数量、加权均价与降档后的杠杆一起同步。 */
     positionStore.resize(traderId, decision.symbol, {
       quantity: newQty,
       entryPrice: newEntry,
-      marginUsed: (newQty * newEntry) / Math.max(local.leverage, 1),
+      marginUsed: (newQty * newEntry) / Math.max(effectiveLeverage, 1),
     });
+    if (effectiveLeverage !== local.leverage) {
+      try {
+        getDb().run('UPDATE positions SET leverage = ? WHERE id = ?', effectiveLeverage, local.id);
+      } catch {
+        /* 非 sqlite 桩环境忽略 */
+      }
+      this.emit(
+        'info',
+        `${decision.symbol} 加仓已按风控同步降低杠杆：${local.leverage}x → ${effectiveLeverage}x。`,
+      );
+    }
 
     /*
      * ⚠️ **加仓也要写"入场事件"。**
@@ -10637,11 +10730,30 @@ export class AutoTrader {
       };
     }
 
+    const otherTraderOwns = !this.isDryRun && this.otherTraderOpenSymbolsOnAccount().has(decision.symbol);
+    let liveCapQty = local.quantity;
+    if (!this.isDryRun) {
+      const liveBefore = await this.deps.broker.getPositions(decision.symbol).catch(() => null);
+      if (liveBefore !== null && liveBefore.length === 0) {
+        await this.bookVanishedPosition(local);
+        await this.settleStaleOrders(decision.symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+        return {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'ok',
+          detail: `${decision.symbol} 减仓前核查交易所已无持仓，已按干净平仓对账结清本地记录。`,
+        };
+      }
+      if (liveBefore && liveBefore[0] && liveBefore[0].quantity > 0 && !otherTraderOwns) {
+        liveCapQty = Math.min(local.quantity, liveBefore[0].quantity);
+      }
+    }
+
     const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
     const refPrice = mark > 0 ? mark : local.entry_price;
 
     // P1-2：优先采用 RiskEngine.reviewReduce 按 stepSize 与余仓 minQty 精确核准的 decision.quantity，防粉尘残仓或静默跳单
-    const reduceQty =
+    const rawReduceQty =
       typeof decision.quantity === 'number' &&
       Number.isFinite(decision.quantity) &&
       decision.quantity > 0 &&
@@ -10652,7 +10764,8 @@ export class AutoTrader {
             decision.positionSizeUsd,
             refPrice > 0 ? refPrice : local.entry_price,
           );
-    if (!(reduceQty > 0) || reduceQty >= local.quantity) {
+    const reduceQty = Math.min(rawReduceQty, liveCapQty);
+    if (!(reduceQty > 0) || (reduceQty >= local.quantity && liveCapQty >= local.quantity)) {
       const detail =
         `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行，当前持仓数量 100% 未变（仍持有 ${local.quantity}）` +
         `—— 要全部平掉请用 close_${local.side}。`;
@@ -10666,25 +10779,26 @@ export class AutoTrader {
     }
 
     /* ① 先撤保护单：它们覆盖的是全部数量。 */
-    /*
-     * ⚠️ **撤不掉就不要往下走** —— 与加仓那一处同一条纪律（见上面的长注释）。
-     *
-     * 减仓这条的后果稍有不同：旧保护单覆盖的是**全部**数量，减完之后仓位变小，
-     * 那张单的 `closePosition` 语义还成立（它平的是当前持仓）—— 但紧接着按
-     * **剩余数量**重挂保护单会吃 `-4130`，那条路会走到 §2.6「没有有效止损 → 立刻平仓」，
-     * 把一笔本来有保护的仓位平掉。所以失败时**什么都不做**最安全。
-     */
     try {
-      await this.deps.broker.cancelAllOrders(decision.symbol);
-      orderStore.cancelOpenProtectionBySymbol(
-        this.deps.trader.id,
-        decision.symbol,
-        {
-          stop: true,
-          target: true,
-        },
-        'model_adjust',
-      );
+      if (otherTraderOwns) {
+        await this.cancelAllProtection(
+          decision.symbol,
+          { stop: true, target: true },
+          true,
+          'model_adjust',
+        );
+      } else {
+        await this.deps.broker.cancelAllOrders(decision.symbol);
+        orderStore.cancelOpenProtectionBySymbol(
+          this.deps.trader.id,
+          decision.symbol,
+          {
+            stop: true,
+            target: true,
+          },
+          'model_adjust',
+        );
+      }
     } catch (error) {
       return {
         action: decision.action,
@@ -10815,13 +10929,23 @@ export class AutoTrader {
      * 所以日志里不要把它写成光秃秃的「净 X USDT」（会让人以为已扣开仓费，
      * 和账户对上时会发现差一点点）。这里明确标成"本笔平仓净额"。
      */
-    const remaining = local.quantity - filledReduceQty;
+    let remaining = local.quantity - filledReduceQty;
     const minStepQty = this.deps.registry.get(decision.symbol)?.minQty ?? 0;
-    const effectivelyFlat = remaining <= 1e-12 || (minStepQty > 0 && remaining < minStepQty);
+    let exchangeNowFlat = false;
+    if (!this.isDryRun && !otherTraderOwns) {
+      const liveAfter = await this.deps.broker.getPositions(decision.symbol).catch(() => null);
+      if (liveAfter !== null && liveAfter.length === 0) {
+        exchangeNowFlat = true;
+      } else if (liveAfter && liveAfter[0] && liveAfter[0].quantity > 0 && liveAfter[0].quantity < remaining) {
+        remaining = liveAfter[0].quantity;
+      }
+    }
+    const effectivelyFlat =
+      exchangeNowFlat || remaining <= 1e-12 || (minStepQty > 0 && remaining < minStepQty);
     if (effectivelyFlat) {
       /*
-       * 若实际成交量已覆盖整笔持仓（或剩余已低于交易所最小下单量），直接走
-       * `bookClosedPosition` 结清仓位并记账，绝不留下 `quantity <= 0` 的僵尸 `open` 行。
+       * 若实际成交量已覆盖整笔持仓（或剩余已低于交易所最小下单量 / 交易所已空仓），
+       * 直接走 `bookClosedPosition` 结清仓位并传 `exitOrderId`，绝不留下僵尸 `open` 行或撞 `-4509` 误强平。
        */
       const booked = await this.bookClosedPosition(
         local,
@@ -10829,7 +10953,10 @@ export class AutoTrader {
         exitPrice,
         exitFee,
         new Date().toISOString(),
-        this.entryFeeExtra(paperEntryFee),
+        { ...this.entryFeeExtra(paperEntryFee), exitOrderId: filledId },
+      );
+      await this.settleStaleOrders(decision.symbol, { ignoreGraceWindow: true }).catch(
+        () => undefined,
       );
       return {
         action: decision.action,
@@ -11013,8 +11140,11 @@ export class AutoTrader {
         failures.push(`止盈：${(error as Error).message}`);
         return null;
       });
-      tpOrderId = tpRes?.id ?? null;
-      placedTargetPrice = tpRes ? (tpRes.price ?? tpRes.triggerPrice ?? input.target) : null;
+      tpOrderId = tpRes && !tpRes.filledImmediately ? tpRes.id : null;
+      placedTargetPrice =
+        tpRes && !tpRes.filledImmediately
+          ? (tpRes.price ?? tpRes.triggerPrice ?? input.target)
+          : null;
     }
 
     const storedStop =
@@ -11133,7 +11263,7 @@ export class AutoTrader {
       };
     }
 
-    const newStop = decision.stopLoss;
+    let newStop = decision.stopLoss;
     const newTarget = decision.takeProfit;
     const prevStop = local.stop_loss;
     const prevTarget = local.take_profit;
@@ -11146,6 +11276,37 @@ export class AutoTrader {
         status: 'skipped',
         detail: '既没给止损也没给止盈，没有可执行的变化。',
       };
+    }
+
+    /*
+     * P0-1 内建「只紧不松」棘轮兜底：
+     * 即使上游风控因并发未看到最新守卫止损（Step 7 思考期间保本/移动止损已推高 `local.stop_loss`），
+     * 执行层面对最新权威 `local.stop_loss` 绝不倒松止损。
+     */
+    if (newStop !== null && prevStop !== null && Number.isFinite(prevStop) && prevStop > 0) {
+      const isLongPos = local.side === 'long';
+      const loosened = isLongPos ? newStop < prevStop - 1e-12 : newStop > prevStop + 1e-12;
+      if (loosened) {
+        const targetUnchanged =
+          newTarget === null ||
+          (prevTarget !== null && Number.isFinite(prevTarget) && Math.abs(newTarget - prevTarget) <= 1e-12);
+        if (targetUnchanged) {
+          return {
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'rejected',
+            detail: `执行层只紧不松棘轮拦截：${decision.symbol} ${isLongPos ? '多头' : '空头'}当前止损 ${prevStop}，拒绝倒松至 ${newStop}。`,
+            previousStopLoss: prevStop,
+            previousTakeProfit: prevTarget,
+            entryPrice,
+          };
+        }
+        this.emit(
+          'warn',
+          `${decision.symbol} 调整止损（${newStop}）比本地已有止损（${prevStop}）更松，棘轮兜底保持原止损 ${prevStop} 仅继续更新止盈。`,
+        );
+        newStop = prevStop;
+      }
     }
 
     /*
@@ -11258,6 +11419,13 @@ export class AutoTrader {
         }
       }
 
+      if (openAlgos !== null && liveStopId === null) {
+        skipStop = false;
+      }
+      if (openAlgos !== null && openRegular !== null && liveTargetId === null && newTarget !== null) {
+        skipTarget = false;
+      }
+
       if (newStop !== null && liveStopPrice !== null && liveStopPrice > 0) {
         const tol = Math.max(tick * 0.51, liveStopPrice * 5e-5, 1e-12);
         if (Math.abs(newStop - liveStopPrice) <= tol) {
@@ -11353,6 +11521,7 @@ export class AutoTrader {
         purpose: 'stop_loss',
         traderId,
         quantity: local.quantity,
+        skipPreCancel: true,
         onFailure: (reason) => failed.push(`止损：${reason}`),
       }).catch((error) => {
         failed.push(`止损：${(error as Error).message}`);
@@ -11392,6 +11561,7 @@ export class AutoTrader {
             purpose: 'stop_loss',
             traderId,
             quantity: local.quantity,
+            skipPreCancel: true,
             onFailure: (reason) => failed.push(`恢复原止损：${reason}`),
           }).catch(() => null);
           if (restoredRes) {
@@ -11418,12 +11588,36 @@ export class AutoTrader {
         purpose: 'take_profit',
         traderId,
         quantity: local.quantity,
+        skipPreCancel: true,
         onFailure: (reason) => failed.push(`止盈：${reason}`),
       }).catch((error) => {
         failed.push(`止盈：${(error as Error).message}`);
         return null;
       });
-      if (tpRes) {
+      if (tpRes?.filledImmediately) {
+        const immediate = await this.trySettleImmediateMakerTp({
+          symbol: decision.symbol,
+          tpRes,
+          expectedQty: local.quantity,
+          storedStop: stopOrderId ? (effectiveStop ?? newStop) : local.stop_loss,
+          cancelStopFirst: true,
+          fallbackPrice: newTarget,
+        });
+        if (immediate.settled) {
+          return {
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'ok',
+            detail: `止盈调整以 GTC 限价立即成交 @ ${immediate.fillPrice}（${immediate.filledQty}），已直接按止盈平仓结清（不写入失效止盈单号或误强平）。`,
+            previousStopLoss: prevStop,
+            previousTakeProfit: prevTarget,
+            entryPrice,
+          };
+        }
+        tpOrderId = null;
+        effectiveTarget = null;
+        placed.push(`止盈部分立即成交 @ ${immediate.fillPrice}`);
+      } else if (tpRes) {
         tpOrderId = tpRes.id;
         effectiveTarget = tpRes.price ?? tpRes.triggerPrice ?? newTarget;
         if (prevTarget !== null && Number.isFinite(prevTarget) && prevTarget > 0) {
@@ -11639,19 +11833,28 @@ export class AutoTrader {
         const local = positionStore.getOpenBySymbol(traderId, symbol);
         if (!local) return null;
 
-        // ① 先撤单 —— 这一条不能颠倒，见上面的说明。
+        // ① 先撤单 —— 这一条不能颠倒，见上面的说明；若同账户他机持有/挂单同标的，仅撤本机保护单。
         let cancelFailed = false;
-        await this.deps.broker.cancelAllOrders(symbol).catch((error) => {
-          /*
-           * 撤单失败**不阻断平仓**：一个撤不掉的保护单是麻烦，
-           * 而一个平不掉的亏损仓位是危险。**两害相权，先平。**
-           */
+        if (
+          !(await this.cancelSymbolOrdersRespectingPeers(
+            symbol,
+            'manual',
+            (otherOwned, msg) => {
+              /*
+               * 撤单失败**不阻断平仓**：一个撤不掉的保护单是麻烦，
+               * 而一个平不掉的亏损仓位是危险。**两害相权，先平。**
+               */
+              this.emit(
+                'warn',
+                otherOwned
+                  ? `${symbol} 手工平仓前撤本机保护单失败（${msg}），仍然继续平仓。`
+                  : `${symbol} 手工平仓前撤单失败（${msg}），仍然继续平仓。`,
+              );
+            },
+          ))
+        ) {
           cancelFailed = true;
-          this.emit(
-            'warn',
-            `${symbol} 手工平仓前撤单失败（${(error as Error).message}），仍然继续平仓。`,
-          );
-        });
+        }
 
         if (!cancelFailed) {
           const cleared = orderStore.cancelOpenBySymbol(traderId, symbol);
@@ -11764,7 +11967,7 @@ export class AutoTrader {
           };
         }
         if (livePositions && livePositions[0] && livePositions[0].quantity > 0) {
-          targetQty = livePositions[0].quantity;
+          targetQty = Math.min(quantity, livePositions[0].quantity);
         }
       }
 
@@ -11790,8 +11993,7 @@ export class AutoTrader {
         } catch (attemptError) {
           lastError = (attemptError as Error).message;
           /* P1-8：捕获 -2022 时立即查交易所持仓，确认已空仓则路由干净平仓对账，绝不调用 restoreProtection 或报致命故障。 */
-          const isReduceOnlyRejected =
-            exchangeErrorCode(lastError) === '-2022' || /ReduceOnly Order is rejected|-2022/i.test(lastError);
+          const isReduceOnlyRejected = isReduceOnlyRejectError(lastError);
           if (isReduceOnlyRejected && !this.isDryRun) {
             const liveAfter = await this.deps.broker.getPositions(symbol).catch(() => null);
             if (liveAfter !== null && liveAfter.length === 0) {
@@ -11922,10 +12124,12 @@ export class AutoTrader {
       }
 
       const avgPrice = totalFilled > 0 && weightedNotional > 0 ? weightedNotional / totalFilled : lastAvgPrice;
-      await this.deps.broker.cancelAllOrders(symbol).catch((error) => {
+      await this.cancelSymbolOrdersRespectingPeers(symbol, 'system_guard', (otherOwned, msg) => {
         this.emit(
           'warn',
-          `${symbol} 已市价平掉，但残余挂单未能撤净（${(error as Error).message}）—— 需要留意交易所侧。`,
+          otherOwned
+            ? `${symbol} 已市价平掉，但本机残余挂单未能撤净（${msg}）—— 需要留意交易所侧。`
+            : `${symbol} 已市价平掉，但残余挂单未能撤净（${msg}）—— 需要留意交易所侧。`,
         );
       });
       this.emit(
@@ -11941,8 +12145,7 @@ export class AutoTrader {
       };
     } catch (error) {
       const errMsg = (error as Error).message;
-      const isReduceOnlyRejected =
-        exchangeErrorCode(errMsg) === '-2022' || /ReduceOnly Order is rejected|-2022/i.test(errMsg);
+      const isReduceOnlyRejected = isReduceOnlyRejectError(errMsg);
       if (isReduceOnlyRejected && !this.isDryRun) {
         const liveAfter = await this.deps.broker.getPositions(symbol).catch(() => null);
         if (liveAfter !== null && liveAfter.length === 0) {
@@ -11979,6 +12182,157 @@ export class AutoTrader {
   /* ---------------------------------------------------------------------- */
   /*  Helpers                                                                */
   /* ---------------------------------------------------------------------- */
+
+  private async verifyPostCancelPending(
+    row: PositionRow,
+    orderId: string,
+    contextLabel: string,
+  ): Promise<
+    | { outcome: 'close' }
+    | { outcome: 'preserve'; detail: string }
+    | { outcome: 'promoted'; qty: number; price: number }
+  > {
+    let postCancelOrder: Awaited<ReturnType<BrokerPort['getOrder']>> | undefined;
+    try {
+      postCancelOrder = await this.deps.broker.getOrder(row.symbol, orderId);
+    } catch (verifyError) {
+      const detail = `${contextLabel}后回查 ${row.symbol}#${orderId} 状态异常（${(verifyError as Error).message}），保守保留 pending。`;
+      this.emit('warn', detail);
+      return { outcome: 'preserve', detail };
+    }
+    const postExecuted = Number(postCancelOrder?.executedQty ?? 0) || 0;
+    if (postExecuted > 0) {
+      const fillPrice = Number(postCancelOrder?.avgPrice) || row.entry_price;
+      await this.promotePendingEntry(row, postExecuted, fillPrice);
+      return { outcome: 'promoted', qty: postExecuted, price: fillPrice };
+    }
+    if (postCancelOrder === null && !this.isDryRun) {
+      const livePos = await this.deps.broker.getPositions(row.symbol).catch(() => null);
+      if (livePos === null) {
+        const detail = `${contextLabel}后 ${row.symbol}#${orderId} 查询返回空且无法核实交易所无持仓，保守保留 pending。`;
+        this.emit('warn', detail);
+        return { outcome: 'preserve', detail };
+      }
+      const matchedLive = livePos.find((p) => p.side === row.side && p.quantity > 0);
+      if (matchedLive && !this.otherTraderOpenSymbolsOnAccount().has(row.symbol)) {
+        const fillPrice = matchedLive.entryPrice > 0 ? matchedLive.entryPrice : row.entry_price;
+        await this.promotePendingEntry(row, matchedLive.quantity, fillPrice);
+        return { outcome: 'promoted', qty: matchedLive.quantity, price: fillPrice };
+      }
+    }
+    return { outcome: 'close' };
+  }
+
+  private async trySettleImmediateMakerTp(input: {
+    symbol: string;
+    tpRes: {
+      id: string;
+      triggerPrice: number | null;
+      price: number | null;
+      executedQty?: number;
+      avgPrice?: number;
+    };
+    expectedQty: number;
+    storedStop: number | null;
+    cancelStopFirst: boolean;
+    fallbackPrice: number;
+  }): Promise<{ settled: boolean; fillPrice: number; filledQty: number }> {
+    const filledTpQty = input.tpRes.executedQty ?? input.expectedQty;
+    const tpFillPrice = input.tpRes.avgPrice ?? input.tpRes.price ?? input.fallbackPrice;
+    const liveAfterTp = !this.isDryRun
+      ? await this.deps.broker.getPositions(input.symbol).catch(() => null)
+      : null;
+    const isFlatNow =
+      (liveAfterTp !== null && liveAfterTp.length === 0) ||
+      filledTpQty >= input.expectedQty * (1 - 1e-4);
+    if (!isFlatNow) {
+      return { settled: false, fillPrice: tpFillPrice, filledQty: filledTpQty };
+    }
+    const traderId = this.deps.trader.id;
+    if (input.cancelStopFirst) {
+      await this.cancelAllProtection(
+        input.symbol,
+        { stop: true, target: true },
+        false,
+        'system_reconcile',
+      ).catch(() => undefined);
+    }
+    positionStore.setProtection(traderId, input.symbol, input.storedStop, null, null, null);
+    const openNow = positionStore.getOpenBySymbol(traderId, input.symbol);
+    if (openNow) {
+      const tpFee = !this.isDryRun
+        ? await this.feeForOrder(input.symbol, input.tpRes.id)
+        : this.dryRunRoundTripFee(tpFillPrice, openNow.quantity).exitFee;
+      const paperEntry = this.isDryRun
+        ? this.dryRunRoundTripFee(openNow.entry_price, openNow.quantity).entryFee
+        : undefined;
+      await this.bookClosedPosition(
+        openNow,
+        'take_profit',
+        tpFillPrice,
+        tpFee,
+        new Date().toISOString(),
+        { ...this.entryFeeExtra(paperEntry), exitOrderId: input.tpRes.id },
+      );
+    }
+    await this.settleStaleOrders(input.symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+    return { settled: true, fillPrice: tpFillPrice, filledQty: filledTpQty };
+  }
+
+  private computeManagedWideTrailFloors(
+    traderId: number,
+    config: StrategyConfig,
+    localPositions: readonly PositionRow[],
+    snapshots: Map<string, MarketSnapshot>,
+  ): Map<string, ManagedWideTrailFloor> {
+    const out = new Map<string, ManagedWideTrailFloor>();
+    if (
+      this.deps.trader.mode !== 'ai_managed' ||
+      config.riskControl.breakevenTriggerPercent <= 0 ||
+      localPositions.length === 0
+    ) {
+      return out;
+    }
+    const beParams = resolveManagedBreakevenParams(config, config.riskControl.trailingStopPercent);
+    const activeThesesBySymbol = new Map(
+      managedThesisStore.listActive(traderId).map((t) => [t.symbol, t]),
+    );
+    for (const localPos of localPositions) {
+      const thesis = activeThesesBySymbol.get(localPos.symbol);
+      const initialSl =
+        thesis && thesis.initialStopLoss > 0 ? thesis.initialStopLoss : localPos.stop_loss;
+      const initialRiskDist =
+        initialSl !== null && initialSl > 0
+          ? Math.abs(localPos.entry_price - initialSl)
+          : 0;
+      const posView = this.toPositionView(localPos, snapshots);
+      const mark = posView.markPrice > 0 ? posView.markPrice : localPos.entry_price;
+      const favorableDist =
+        localPos.side === 'long' ? mark - localPos.entry_price : localPos.entry_price - mark;
+      const curR = initialRiskDist > 0 ? favorableDist / initialRiskDist : 0;
+      const peakR = Math.max(thesis?.peakR ?? 0, curR);
+      if (peakR + 1e-9 >= beParams.trailTriggerR) {
+        const atr15mPct =
+          this.lastManagedRadarBySymbol.get(localPos.symbol)?.atr15mPct ??
+          this.lastAtr15mBySymbol.get(localPos.symbol) ??
+          0;
+        const minTrailDistPct = Math.max(
+          Math.max(0, atr15mPct) * beParams.trailAtrMultiplier,
+          beParams.trailFloorPct,
+        );
+        if (minTrailDistPct > 0) {
+          out.set(localPos.symbol, {
+            peakR,
+            trailTriggerR: beParams.trailTriggerR,
+            minTrailDistPct,
+            trailAtrMultiplier: beParams.trailAtrMultiplier,
+            trailFloorPct: beParams.trailFloorPct,
+          });
+        }
+      }
+    }
+    return out;
+  }
 
   private isInCooldown(symbol: string): boolean {
     /* ⚠️ 同上 —— 节流参数在 JEV 模式下也可能被覆盖。 */

@@ -69,10 +69,35 @@ export async function reconcilePositionsForTrader(input: {
   const traderId = input.traderId;
   const exchangeBySymbol = new Map(input.exchangePositions.map((p) => [p.symbol, p]));
   const localOpen = positionStore.open(traderId);
+  const accountId = input.exchangeAccountId;
+  const otherTraderOpenSymbols =
+    typeof accountId === 'number' && accountId > 0
+      ? positionStore.openSymbolsForOtherTradersOnAccount(accountId, traderId)
+      : new Set<string>();
+  const replacedOppositeSymbols = new Set<string>();
 
   for (const local of localOpen) {
     const live = exchangeBySymbol.get(local.symbol);
     if (live) {
+      if (live.side !== local.side) {
+        if (otherTraderOpenSymbols.has(local.symbol)) {
+          input.emit(
+            'warn',
+            `${local.symbol} 方向发生漂移（本地 ${local.side} vs 交易所 ${live.side}），但同账户其它机器人持有该标的，暂不自动结清旧方向或收养新方向。`,
+          );
+          continue;
+        }
+        input.emit(
+          'warn',
+          `${local.symbol} 持仓方向漂移（本地 ${local.side} → 交易所 ${live.side}），先结清旧方向账本再收养新持仓。`,
+        );
+        await input.bookVanishedPosition(local);
+        if (!positionStore.getOpenBySymbol(traderId, local.symbol)) {
+          replacedOppositeSymbols.add(local.symbol);
+        }
+        continue;
+      }
+
       // Still open: ratchet the peak profit used by the drawdown guard.
       positionStore.updatePeak(traderId, local.symbol, live.unrealizedPnlPercent);
       /* P0-3：检测并同步交易所实际持仓数量 / 入场均价漂移至本地 positions（若有未结清 PARTIALLY_FILLED 平仓尝试，保留局部数量待历史对账核销，避免丢腿）。 */
@@ -95,7 +120,7 @@ export async function reconcilePositionsForTrader(input: {
       const entryDrifted =
         live.entryPrice > 0 &&
         Math.abs(live.entryPrice - local.entry_price) > Math.max(1e-9, local.entry_price * 1e-4);
-      if (live.side === local.side && (qtyDrifted || entryDrifted)) {
+      if (qtyDrifted || entryDrifted) {
         const nextQty = qtyDrifted ? live.quantity : local.quantity;
         const nextMargin =
           live.marginUsed > 0 && qtyDrifted
@@ -121,14 +146,10 @@ export async function reconcilePositionsForTrader(input: {
   // ignored: the model should manage what is actually there.
   // 多机器人共用同一交易所账户时，先排除已被同账户其它机器人持有的标的，
   // 绝不抢占他机仓位或撤改其保护单。
-  const accountId = input.exchangeAccountId;
-  const otherTraderOpenSymbols =
-    typeof accountId === 'number' && accountId > 0
-      ? positionStore.openSymbolsForOtherTradersOnAccount(accountId, traderId)
-      : new Set<string>();
-
   for (const live of input.exchangePositions) {
-    if (localOpen.some((p) => p.symbol === live.symbol)) continue;
+    if (!replacedOppositeSymbols.has(live.symbol) && localOpen.some((p) => p.symbol === live.symbol)) {
+      continue;
+    }
     if (otherTraderOpenSymbols.has(live.symbol)) continue;
 
     /*

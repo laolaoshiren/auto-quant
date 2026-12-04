@@ -415,7 +415,17 @@ export async function applyBreakevenGuardForTrader(input: {
      * ⚠️ **撤"该标的全部止损"，而不是"DB 里记的那一张"**：
      * 只撤止损、不碰止盈（止盈本函数不重挂，撤掉就永久没了）。
      */
-    const oldStopCount = await input.cancelAllStopProtection(local.symbol);
+    let oldStopCount = 0;
+    try {
+      oldStopCount = await input.cancelAllStopProtection(local.symbol);
+    } catch (error) {
+      input.emitOnChange(
+        `breakeven-cancel-fail:${local.id}`,
+        'warn',
+        `${local.symbol} 移动止损前撤旧止损失败（${(error as Error).message}）—— 原止损仍然有效，本轮跳过以免撞 -4130 误强平。`,
+      );
+      continue;
+    }
     if (oldStopCount === 0 && oldStopId && oldStopId.length > 0) {
       /*
        * 交易所侧查不到任何止损 —— 回退到"按 DB 里的单号撤一次"。

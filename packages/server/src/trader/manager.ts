@@ -1735,6 +1735,11 @@ export class TraderManager {
    */
   private readonly stoppingTraders = new Map<number, Promise<void>>();
   /**
+   * 正在执行中的手动停机后操作（`reconcileTrader` / `closePosition` / `closeAllPositions`）串行锁。
+   * 避免多个一次性 `AutoTrader` 并发各自新建 `exchangeWriteQueue` 产生双写锁，并与 `stoppingTraders` 互斥。
+   */
+  private readonly manualOps = new Map<number, Promise<void>>();
+  /**
    * 每个机器人的生命周期代次号（每次 `stopTrader` 与每次新启动自增）。
    * `stopTrader` 异步排空完毕清理 `researchRefresher` / `userStreams` / `connections` 时，
    * 仅当当前代次仍等于本次停机代次时才执行清理，绝不拆毁新实例已建好的连接。
@@ -2079,7 +2084,14 @@ export class TraderManager {
     let dropped = 0;
     for (const trader of traders.list()) {
       if (trader.exchangeAccountId !== exchangeAccountId) continue;
-      if (this.running.has(trader.id) || this.starting.has(trader.id)) continue;
+      if (
+        this.running.has(trader.id) ||
+        this.starting.has(trader.id) ||
+        this.stoppingTraders.has(trader.id) ||
+        this.manualOps.has(trader.id)
+      ) {
+        continue;
+      }
       dropConnections(this.connections, trader.id);
       dropped += 1;
     }
@@ -3175,9 +3187,15 @@ export class TraderManager {
        * 若该机器人正处于上一次 `stopTrader()` 的异步排空中，必须等旧实例彻底停稳后再继续，
        * 防止两个 `AutoTrader` 并行下单或旧停机流程在后台拆毁新实例的连接。
        */
-      const pendingStop = this.stoppingTraders.get(traderId);
-      if (pendingStop) {
-        await pendingStop.catch(() => undefined);
+      while (this.stoppingTraders.has(traderId) || this.manualOps.has(traderId)) {
+        const pendingStop = this.stoppingTraders.get(traderId);
+        if (pendingStop) {
+          await pendingStop.catch(() => undefined);
+        }
+        const pendingManual = this.manualOps.get(traderId);
+        if (pendingManual) {
+          await pendingManual.catch(() => undefined);
+        }
       }
       if (this.shutdownInProgress) {
         return { ok: false, error: '服务器正在停机清理中，拒绝启动新机器人。', preflight: [] };
@@ -4472,6 +4490,34 @@ export class TraderManager {
    * fill history and never consults an LLM, so making that structural means a
    * broken API key can never block the books from being corrected.
    */
+  /** 等待指定机器人正在进行的停机排空收尾，避免排空结束前提前构造一次性并发实例。 */
+  private async waitForStopDrain(traderId: number): Promise<void> {
+    const pendingStop = this.stoppingTraders.get(traderId);
+    if (pendingStop) {
+      await pendingStop.catch(() => undefined);
+    }
+  }
+
+  /** 按机器人维度串行化一次性手工对账/平仓操作，避免各自持有独立写锁队列造成双实例竞争。 */
+  private async withManualOpLock<T>(traderId: number, fn: () => Promise<T>): Promise<T> {
+    const prev = this.manualOps.get(traderId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    this.manualOps.set(traderId, chained);
+    await prev.catch(() => undefined);
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.manualOps.get(traderId) === chained) {
+        this.manualOps.delete(traderId);
+      }
+    }
+  }
+
   async reconcileTrader(
     traderId: number,
   ): Promise<{
@@ -4528,36 +4574,40 @@ export class TraderManager {
      * while the bot was down), and keeps the structural guarantee that
      * reconciliation never depends on an LLM.
      */
-    const live = this.running.get(traderId);
-    if (live) return live.runReconcile();
+    return this.withManualOpLock(traderId, async () => {
+      await this.waitForStopDrain(traderId);
 
-    const connection = this.requireTradingConnection(
-      await this.connectionFor(traderId, trader.exchangeAccountId, this.effectiveDryRun(traderId, trader)),
-      '对账',
-    );
-    /* `null` = 不依赖策略（AI 托管）；这里本来就已容错，只是要接受空值。 */
-    const strategyRecord =
-      trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
-    const parsed = strategyRecord
-      ? StrategyConfigSchema.safeParse(strategyRecord.config)
-      : null;
-    const config: StrategyConfig = parsed?.success
-      ? parsed.data
-      : StrategyConfigSchema.parse({});
+      const live = this.running.get(traderId);
+      if (live) return live.runReconcile();
 
-    const autoTrader = new AutoTrader({
-      trader,
-      config,
-      registry: connection.registry,
-      market: connection.market,
-      marketData: this.marketDataFor(connection),
-      broker: connection.broker,
-      model: {
-        complete: () => Promise.reject(new Error('对账不调用模型')),
-      },
+      const connection = this.requireTradingConnection(
+        await this.connectionFor(traderId, trader.exchangeAccountId, this.effectiveDryRun(traderId, trader)),
+        '对账',
+      );
+      /* `null` = 不依赖策略（AI 托管）；这里本来就已容错，只是要接受空值。 */
+      const strategyRecord =
+        trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
+      const parsed = strategyRecord
+        ? StrategyConfigSchema.safeParse(strategyRecord.config)
+        : null;
+      const config: StrategyConfig = parsed?.success
+        ? parsed.data
+        : StrategyConfigSchema.parse({});
+
+      const autoTrader = new AutoTrader({
+        trader,
+        config,
+        registry: connection.registry,
+        market: connection.market,
+        marketData: this.marketDataFor(connection),
+        broker: connection.broker,
+        model: {
+          complete: () => Promise.reject(new Error('对账不调用模型')),
+        },
+      });
+
+      return autoTrader.reconcileTradeHistory();
     });
-
-    return autoTrader.reconcileTradeHistory();
   }
   /**
    * 操作员手工平掉一个持仓。**无论机器人在跑还是已停止，都必须能用。**
@@ -4581,6 +4631,18 @@ export class TraderManager {
    * @returns 成交结果与"机器人是否仍在运行"
    */
   async closePosition(
+    traderId: number,
+    symbol: string,
+  ): Promise<{ avgPrice: number; fee: number; stillRunning: boolean }> {
+    const trader = traders.get(traderId);
+    if (!trader) throw new Error('机器人不存在。');
+    return this.withManualOpLock(traderId, async () => {
+      await this.waitForStopDrain(traderId);
+      return this.closePositionLocked(traderId, symbol);
+    });
+  }
+
+  private async closePositionLocked(
     traderId: number,
     symbol: string,
   ): Promise<{ avgPrice: number; fee: number; stillRunning: boolean }> {
@@ -4669,58 +4731,62 @@ export class TraderManager {
     const trader = traders.get(traderId);
     if (!trader) throw new Error('机器人不存在。');
 
-    const failed: Array<{ symbol: string; error: string }> = [];
+    return this.withManualOpLock(traderId, async () => {
+      await this.waitForStopDrain(traderId);
 
-    /*
-     * ① 先撤挂单。**放在平仓之前** —— 与 `closeManually` 里"先撤单再平仓"
-     * 同一个顺序理由：一个挂单在平仓之后成交，就留下一个没有本地记录的仓位。
-     */
-    let cancelledPending = 0;
-    try {
-      const running = this.running.get(traderId);
-      if (running) {
-        cancelledPending = await running.cancelAllPendingEntries();
-      } else {
-        /*
-         * 已停止：建一个一次性实例（与 `closePosition` 同一条路径）。
-         * 模型换成"永远拒绝"的桩 —— 撤单绝不该调用 LLM。
-         */
-        const connection = this.requireTradingConnection(
-          await this.connectionFor(traderId, trader.exchangeAccountId, this.effectiveDryRun(traderId, trader)),
-          '撤销挂单',
-        );
-        const strategyRecord =
-          trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
-        const config: StrategyConfig = this.configOf(strategyRecord);
-        const autoTrader = new AutoTrader({
-          trader,
-          config,
-          registry: connection.registry,
-          market: connection.market,
-          marketData: this.marketDataFor(connection),
-          broker: connection.broker,
-          model: { complete: () => Promise.reject(new Error('撤单不调用模型')) },
-        });
-        cancelledPending = await autoTrader.cancelAllPendingEntries();
-      }
-    } catch (error) {
-      failed.push({ symbol: '(挂单)', error: (error as Error).message });
-    }
+      const failed: Array<{ symbol: string; error: string }> = [];
 
-    /* ② 再平已成交的持仓。 */
-    const symbols = [...new Set(positions.open(traderId).map((p) => p.symbol))];
-    const closed: string[] = [];
-
-    for (const symbol of symbols) {
+      /*
+       * ① 先撤挂单。**放在平仓之前** —— 与 `closeManually` 里"先撤单再平仓"
+       * 同一个顺序理由：一个挂单在平仓之后成交，就留下一个没有本地记录的仓位。
+       */
+      let cancelledPending = 0;
       try {
-        const result = await this.closePosition(traderId, symbol);
-        if (result) closed.push(symbol);
+        const running = this.running.get(traderId);
+        if (running) {
+          cancelledPending = await running.cancelAllPendingEntries();
+        } else {
+          /*
+           * 已停止：建一个一次性实例（与 `closePosition` 同一条路径）。
+           * 模型换成"永远拒绝"的桩 —— 撤单绝不该调用 LLM。
+           */
+          const connection = this.requireTradingConnection(
+            await this.connectionFor(traderId, trader.exchangeAccountId, this.effectiveDryRun(traderId, trader)),
+            '撤销挂单',
+          );
+          const strategyRecord =
+            trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
+          const config: StrategyConfig = this.configOf(strategyRecord);
+          const autoTrader = new AutoTrader({
+            trader,
+            config,
+            registry: connection.registry,
+            market: connection.market,
+            marketData: this.marketDataFor(connection),
+            broker: connection.broker,
+            model: { complete: () => Promise.reject(new Error('撤单不调用模型')) },
+          });
+          cancelledPending = await autoTrader.cancelAllPendingEntries();
+        }
       } catch (error) {
-        failed.push({ symbol, error: (error as Error).message });
+        failed.push({ symbol: '(挂单)', error: (error as Error).message });
       }
-    }
 
-    return { closed, cancelledPending, failed, stillRunning: this.running.has(traderId) };
+      /* ② 再平已成交的持仓（复用锁内路径，避免与 withManualOpLock 重入死锁）。 */
+      const symbols = [...new Set(positions.open(traderId).map((p) => p.symbol))];
+      const closed: string[] = [];
+
+      for (const symbol of symbols) {
+        try {
+          const result = await this.closePositionLocked(traderId, symbol);
+          if (result) closed.push(symbol);
+        } catch (error) {
+          failed.push({ symbol, error: (error as Error).message });
+        }
+      }
+
+      return { closed, cancelledPending, failed, stillRunning: this.running.has(traderId) };
+    });
   }
 
 
@@ -4965,7 +5031,14 @@ export class TraderManager {
        * 所以轮到它时**重新看一次实时状态**再决定。这里到 `startTrader` 的占位
        * 之间没有 await，不会再留竞争窗口。
        */
-      if (this.running.has(trader.id) || this.starting.has(trader.id)) continue;
+      if (
+        this.running.has(trader.id) ||
+        this.starting.has(trader.id) ||
+        this.stoppingTraders.has(trader.id) ||
+        this.manualOps.has(trader.id)
+      ) {
+        continue;
+      }
       const current = traders.get(trader.id);
       if (!current || !resumable.has(current.status)) continue;
 
