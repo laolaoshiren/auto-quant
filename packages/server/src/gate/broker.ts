@@ -1170,6 +1170,7 @@ export class GateBroker {
     symbol?: string;
     startTime: number;
     endTime?: number;
+    incomeType?: string;
     limit?: number;
   }): Promise<BinanceIncome[]> {
     /*
@@ -1188,6 +1189,13 @@ export class GateBroker {
     const toCeil = Math.max(fromFloor, Math.ceil(endTime / 1000));
     const fromSec = String(fromFloor);
     const toSec = String(toCeil);
+    const gateTypeByIncome: Record<string, string> = {
+      TRANSFER: 'dnw',
+      FUNDING_FEE: 'fund',
+      COMMISSION: 'fee',
+      REALIZED_PNL: 'pnl',
+    };
+    const requestedType = options.incomeType ? gateTypeByIncome[options.incomeType.toUpperCase()] : undefined;
     const out: BinanceIncome[] = [];
     const seen = new Set<string>();
 
@@ -1197,6 +1205,7 @@ export class GateBroker {
         to: toSec,
         limit: String(pageSize),
         ...(page > 0 ? { offset: String(page * pageSize) } : {}),
+        ...(requestedType ? { type: requestedType } : {}),
       };
       if (options.symbol) params.contract = symbolToGateContract(options.symbol);
       const books = await this.rest.signed<GateFuturesAccountBook[]>('GET', '/futures/usdt/account_book', { params });
@@ -1209,6 +1218,7 @@ export class GateBroker {
       if (books.length === 0) break;
       for (const book of books) {
         const mapped = gateBookToIncome(book);
+        if (options.incomeType && mapped.incomeType !== options.incomeType.toUpperCase()) continue;
         if (mapped.time < options.startTime) continue;
         if (options.endTime !== undefined && mapped.time > options.endTime) continue;
         const key = `${book.id ?? ''}:${mapped.time}:${mapped.incomeType}:${mapped.symbol}:${mapped.income}`;

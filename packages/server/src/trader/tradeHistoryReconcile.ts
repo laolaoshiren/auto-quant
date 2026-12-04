@@ -8,7 +8,7 @@ import type { CloseReason, Trader } from '@aq/shared';
 import type { ExchangePosition } from '../binance/broker.js';
 import type { AccountState } from '../binance/account.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
-import type { BinanceUserTrade } from '../binance/types.js';
+import type { BinanceIncome, BinanceUserTrade } from '../binance/types.js';
 import {
   commissionsInFills,
   commissionsInWindow,
@@ -79,6 +79,8 @@ export interface TradeHistoryReconcileContext {
   settleStaleOrders: (onlySymbol?: string, options?: { ignoreGraceWindow?: boolean }) => Promise<number>;
   bookVanishedPosition: (local: PositionRow) => Promise<void>;
   recordEquity: (account: AccountState, positions: ExchangePosition[]) => void;
+  /** 可选：将本轮已拉取的交易所 `TRANSFER` 流水回调给调用方，零额外权重同步出入金高水位。 */
+  onTransferEvents?: (events: readonly BinanceIncome[], account: AccountState | null) => void;
 }
 
 export async function reconcileTradeHistoryForTrader(
@@ -1148,9 +1150,11 @@ export async function reconcileTradeHistoryForTrader(
    * 归属口径从 `trades` 现算权益，这一遍刚补录的成交立刻就会出现在控制台上，
    * 根本不需要一条新快照。
    */
+  let reconciledAccount: AccountState | null = null;
   if (ctx.isRunning() || ctx.isCycleInFlight()) {
     try {
       const account = await ctx.getAccountState();
+      reconciledAccount = account;
       const livePositions = await ctx.getPositions().catch(() => []);
       /*
        * ⚠️ **走 `recordEquity()`，不要直接 `equityStore.insert()`。**
@@ -1166,6 +1170,17 @@ export async function reconcileTradeHistoryForTrader(
       await ctx.recordEquity(account, livePositions);
     } catch (error) {
       log.debug(`[${ctx.trader.name}] 对账后写入权益快照失败：${(error as Error).message}`);
+    }
+  }
+
+  if (!incomeReadFailed && ctx.onTransferEvents) {
+    const transferEvents = incomeEvents.filter((e) => e.incomeType === 'TRANSFER');
+    if (transferEvents.length > 0) {
+      try {
+        ctx.onTransferEvents(transferEvents, reconciledAccount);
+      } catch (error) {
+        log.debug(`[${ctx.trader.name}] 同步对账出入金高水位失败：${(error as Error).message}`);
+      }
     }
   }
 

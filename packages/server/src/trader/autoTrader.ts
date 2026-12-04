@@ -39,7 +39,7 @@ import type { AccountState } from '../binance/account.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
 import type { MarketPort } from '../market/port.js';
 import { getDb } from '../db/index.js';
-import { BinanceApiError, type BinanceUserTrade } from '../binance/types.js';
+import { BinanceApiError, type BinanceIncome, type BinanceUserTrade } from '../binance/types.js';
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
 import { LlmError } from '../llm/errors.js';
@@ -59,6 +59,14 @@ import {
   type ManagedEntryGuardContext,
   type ManagedWideTrailFloor,
 } from '../risk/engine.js';
+import {
+  applyTransfersToHighWaterState,
+  computeTransferScanStartMs,
+  initHighWaterState,
+  normalizeResetAt,
+  type PersistedHighWaterState,
+  type TransferIncomeEvent,
+} from '../risk/highWaterMark.js';
 import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
 import { selectCandidates } from '../strategy/coins.js';
 import { parseDecisionResponse, hasDecisionBlock, sortDecisions } from '../strategy/parser.js';
@@ -3259,6 +3267,164 @@ export class AutoTrader {
     };
   }
 
+  private loadOrInitHighWaterState(
+    resetAt: string | null | undefined,
+    currentRealized: number,
+    nowMs: number,
+  ): { state: PersistedHighWaterState; initialized: boolean; baselinePeak: number } {
+    const traderId = this.deps.trader.id;
+    const normalizedReset = normalizeResetAt(resetAt);
+    const existing = equityStore.readHighWaterState(traderId);
+    if (existing && existing.resetAt === normalizedReset) {
+      return { state: existing, initialized: false, baselinePeak: existing.hwm };
+    }
+    const { peak, peakTimestamp } = equityStore.realizedHighWaterMarkWithTimestamp(
+      traderId,
+      normalizedReset,
+    );
+    const parsedPeakMs = peakTimestamp ? Date.parse(peakTimestamp) : NaN;
+    const peakTimestampMs = Number.isFinite(parsedPeakMs) && parsedPeakMs > 0 ? parsedPeakMs : null;
+    const state = initHighWaterState({
+      baselinePeak: peak,
+      peakTimestampMs,
+      currentRealized,
+      resetAt: normalizedReset,
+      nowMs,
+    });
+    return { state, initialized: true, baselinePeak: peak };
+  }
+
+  private emitTransferHighWaterNotice(
+    appliedCount: number,
+    deltaUsd: number,
+    previousHwm: number,
+    nextHwm: number,
+  ): void {
+    if (appliedCount <= 0 || Math.abs(nextHwm - previousHwm) <= 1e-6) return;
+    if (deltaUsd < 0) {
+      this.emit(
+        'info',
+        `检测到账户出金 ${deltaUsd.toFixed(2)} USDT，已自动按比例校正熔断高水位：$${previousHwm.toFixed(2)} → $${nextHwm.toFixed(2)}（避免提现误触回撤熔断或缩仓）。`,
+      );
+    } else if (deltaUsd > 0) {
+      this.emit(
+        'info',
+        `检测到账户入金 +${deltaUsd.toFixed(2)} USDT，已自动同步熔断高水位：$${previousHwm.toFixed(2)} → $${nextHwm.toFixed(2)}。`,
+      );
+    }
+  }
+
+  /**
+   * 获取经交易所 `TRANSFER`（出入金）校正后的已实现高水位，供熔断与 CPPI 回撤计算统一使用。
+   * 仅在冷启动存在潜在出金、已实现余额实质变动或临近 CPPI/熔断线时按需查询 `/income?incomeType=TRANSFER`，
+   * 平稳周期零额外 API 权重，且异常降级不中断主循环。
+   */
+  private async resolveCircuitBreakerHighWater(
+    config: StrategyConfig,
+    account: AccountState,
+    options?: { allowNetworkSync?: boolean },
+  ): Promise<number> {
+    const traderId = this.deps.trader.id;
+    const nowMs = Date.now();
+    const rawRealized = account.equity - account.unrealizedPnl;
+    const currentRealized = Number.isFinite(rawRealized)
+      ? Math.max(0, rawRealized)
+      : Math.max(0, Number.isFinite(account.equity) ? account.equity : 0);
+
+    const { state, initialized, baselinePeak } = this.loadOrInitHighWaterState(
+      config.circuitBreaker.watermarkResetAt,
+      currentRealized,
+      nowMs,
+    );
+    const postSince =
+      state.lastAdjustmentMs > 0 ? new Date(state.lastAdjustmentMs + 1).toISOString() : state.resetAt;
+    const postPeak = equityStore.realizedHighWaterMark(traderId, postSince);
+    const prelimHwm = Math.max(state.hwm, postPeak, currentRealized);
+    const prelimDdPct =
+      prelimHwm > 0 && Number.isFinite(account.equity)
+        ? Math.max(0, ((prelimHwm - account.equity) / prelimHwm) * 100)
+        : 0;
+    const maxDd = config.circuitBreaker.maxTotalDrawdownPercent;
+    const balanceJump = Math.abs(currentRealized - state.lastRealizedBalance);
+    const jumpThreshold = Math.max(0.5, Math.abs(state.lastRealizedBalance) * 0.005);
+
+    const needsTransferSync =
+      !this.isDryRun &&
+      options?.allowNetworkSync !== false &&
+      typeof this.deps.broker.getIncome === 'function' &&
+      ((initialized && baselinePeak > currentRealized + 0.5) ||
+        (!initialized && balanceJump > jumpThreshold) ||
+        (maxDd > 0 && prelimDdPct >= maxDd * 0.35));
+
+    let transfers: TransferIncomeEvent[] = [];
+    let fetchSucceeded = false;
+    if (needsTransferSync) {
+      const startTime = computeTransferScanStartMs(state, nowMs);
+      try {
+        transfers = await this.deps.broker.getIncome({
+          startTime,
+          incomeType: 'TRANSFER',
+        });
+        fetchSucceeded = true;
+      } catch (error) {
+        log.debug(
+          `[${this.deps.trader.name}] 查询出入金流水失败，暂沿用既有高水位：${(error as Error).message}`,
+        );
+      }
+    }
+
+    const res = applyTransfersToHighWaterState(state, {
+      currentRealized,
+      snapshotPeakAfterAdjustment: postPeak,
+      transfers,
+      fetchSucceeded,
+      nowMs,
+    });
+    if (initialized || res.changed) {
+      equityStore.writeHighWaterState(traderId, res.nextState);
+    }
+    this.emitTransferHighWaterNotice(res.appliedCount, res.deltaUsd, res.previousHwm, res.nextHwm);
+    return res.nextHwm;
+  }
+
+  /** 将对账阶段已顺带拉取的交易所 `TRANSFER` 流水幂等同步至高水位状态（零额外 API 权重）。 */
+  private applyReconciledTransfers(
+    events: readonly BinanceIncome[],
+    account: AccountState | null,
+  ): void {
+    if (this.isDryRun || events.length === 0) return;
+    const traderId = this.deps.trader.id;
+    const nowMs = Date.now();
+    const config = this.effectiveConfig();
+    const latestSnap = account ? null : equityStore.latest(traderId);
+    const rawRealized = account
+      ? account.equity - account.unrealizedPnl
+      : latestSnap
+        ? latestSnap.accountEquity - latestSnap.accountUnrealizedPnl
+        : NaN;
+    if (!Number.isFinite(rawRealized) || rawRealized < 0) return;
+
+    const { state, initialized } = this.loadOrInitHighWaterState(
+      config.circuitBreaker.watermarkResetAt,
+      rawRealized,
+      nowMs,
+    );
+    const postSince =
+      state.lastAdjustmentMs > 0 ? new Date(state.lastAdjustmentMs + 1).toISOString() : state.resetAt;
+    const postPeak = equityStore.realizedHighWaterMark(traderId, postSince);
+    const res = applyTransfersToHighWaterState(state, {
+      currentRealized: rawRealized,
+      snapshotPeakAfterAdjustment: postPeak,
+      transfers: events,
+      fetchSucceeded: true,
+      nowMs,
+    });
+    if (initialized || res.changed) {
+      equityStore.writeHighWaterState(traderId, res.nextState);
+    }
+    this.emitTransferHighWaterNotice(res.appliedCount, res.deltaUsd, res.previousHwm, res.nextHwm);
+  }
+
   /**
    * **本轮真正生效的配置** —— 所有地方都该读它，而不是 `activeConfig`。
    *
@@ -4072,10 +4238,7 @@ export class AutoTrader {
      * the account bleed through a single losing position. What must not inflate
      * the peak is unrealised *profit*.
      */
-    const highWater = equityStore.realizedHighWaterMark(
-      traderId,
-      config.circuitBreaker.watermarkResetAt,
-    );
+    const highWater = await this.resolveCircuitBreakerHighWater(config, account);
     const dailyRealizedPnl = tradeStore.realizedPnlToday(traderId);
     const breaker = checkCircuitBreakers(config, account.equity, {
       dailyRealizedPnl,
@@ -5985,10 +6148,7 @@ export class AutoTrader {
       const freshPendingRows = positionStore.pending(traderId);
       const freshEntriesLastHour = tradeEvents.entriesThisHour(traderId);
       const freshDailyRealizedPnl = tradeStore.realizedPnlToday(traderId);
-      const freshHighWater = equityStore.realizedHighWaterMark(
-        traderId,
-        config.circuitBreaker.watermarkResetAt,
-      );
+      const freshHighWater = await this.resolveCircuitBreakerHighWater(config, freshAccount);
       const freshBreaker = checkCircuitBreakers(config, freshAccount.equity, {
         dailyRealizedPnl: freshDailyRealizedPnl,
         highWaterEquity: freshHighWater,
@@ -7841,11 +8001,13 @@ export class AutoTrader {
         leverageFor: (symbol) => this.leverageFor(symbol),
         getAccountState: () => this.deps.broker.getAccountState(),
         getPositions: (symbol) => this.deps.broker.getPositions(symbol),
-        getUserTrades: (symbol, limit) => this.deps.broker.getUserTrades(symbol, limit),
+        getUserTrades: (symbol, limit, startTime) =>
+          this.deps.broker.getUserTrades(symbol, limit, startTime),
         getIncome: (opts) => this.deps.broker.getIncome(opts),
         settleStaleOrders: (onlySymbol, options) => this.settleStaleOrders(onlySymbol, options),
         bookVanishedPosition: (local) => this.bookVanishedPosition(local),
         recordEquity: (account, positions) => this.recordEquity(account, positions),
+        onTransferEvents: (events, account) => this.applyReconciledTransfers(events, account),
       },
       full,
     );

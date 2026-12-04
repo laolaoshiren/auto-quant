@@ -587,7 +587,7 @@ export function makeAgentPorts(deps: AgentPortDeps): OrchestratorPorts {
           const cfg = readConfig();
           return checkCircuitBreakers(cfg, latest?.accountEquity ?? 0, {
             dailyRealizedPnl: trades.realizedPnlToday(traderId),
-            highWaterEquity: equity.realizedHighWaterMark(
+            highWaterEquity: equity.effectiveHighWaterMark(
               traderId,
               cfg.circuitBreaker.watermarkResetAt,
             ),

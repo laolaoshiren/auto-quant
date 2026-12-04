@@ -10,7 +10,7 @@ import {
   type StrategyConfig,
 } from '@aq/shared';
 import type { BinanceBroker, ExchangePosition, PlacedOrder } from '../binance/broker.js';
-import type { BinanceAlgoOrderResponse, BinanceOrderResponse, BinanceUserTrade } from '../binance/types.js';
+import type { BinanceAlgoOrderResponse, BinanceIncome, BinanceOrderResponse, BinanceUserTrade } from '../binance/types.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
 import { closeDb, getDb, initDb } from '../db/index.js';
 import { setLogSink } from '../logger.js';
@@ -19,6 +19,7 @@ import { computeDynamicRiskThrottle, summarizeEffectiveTradeStreak } from '../ri
 import {
   aiModels,
   decisions as decisionStore,
+  equity as equityStore,
   exchanges,
   orders as orderStore,
   positions as positionStore,
@@ -281,7 +282,7 @@ class ExecBrokerMock {
   async getUserTrades() {
     return this.userTrades;
   }
-  async getIncome() {
+  async getIncome(): Promise<BinanceIncome[]> {
     return [];
   }
   async cancelOrder(symbol: string, id: string, kind: 'order' | 'algo' = 'order') {
@@ -2515,4 +2516,101 @@ test('★ 集成回归：resolveModelTokenPricing 尊重 models.dev 显式 0/0 �
   // Unknown cost (cost: null) must still fall back to built-in reference pricing
   const fallbackPricing = resolveModelTokenPricing('deepseek/deepseek-chat', zeroCostLookup);
   assert.ok(fallbackPricing && fallbackPricing.input > 0, 'cost=null 必须回退到内置参考定价');
+});
+
+test('★★★ 出入金高水位端到端回归：盈利后转出 50% 至现货绝不误触总回撤熔断，后续真实亏损仍准确熔断', async () => {
+  const row = traders.get(traderId)!;
+  const strat = strategyStore.get(row.strategyId!)!;
+  strategyStore.update(strat.id, {
+    config: {
+      ...strat.config,
+      circuitBreaker: {
+        ...strat.config.circuitBreaker,
+        maxDailyLossPercent: 0,
+        maxTotalDrawdownPercent: 30,
+      },
+    },
+  });
+
+  // 历史高点快照：账户曾盈利至 2000 U
+  const peakMs = Date.now() - 120_000;
+  equityStore.insert({
+    traderId,
+    timestamp: new Date(peakMs).toISOString(),
+    equity: 2000,
+    availableBalance: 2000,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+    openPositions: 0,
+    accountEquity: 2000,
+    accountUnrealizedPnl: 0,
+  });
+
+  let currentWallet = 1000;
+  let incomeFeed: BinanceIncome[] = [
+    {
+      symbol: '',
+      incomeType: 'TRANSFER',
+      income: '-1000',
+      asset: 'USDT',
+      time: peakMs + 30_000,
+      info: 'TRANSFER',
+      tranId: 90001,
+      tradeId: '',
+    },
+  ];
+  const broker = new ExecBrokerMock();
+  broker.getAccountState = async () => ({
+    equity: currentWallet,
+    walletBalance: currentWallet,
+    availableBalance: currentWallet,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+    openOrderMargin: 0,
+  });
+  broker.getIncome = async () => incomeFeed;
+
+  const model: DecisionModel = {
+    async complete() {
+      return {
+        text: '<decision>[]</decision>',
+        latencyMs: 5,
+        usage: { promptTokens: 1, completionTokens: 1 },
+      };
+    },
+  };
+
+  const trader = buildTrader(broker, model, 'strategy');
+  const logs: Array<{ level: string; message: string }> = [];
+  const origEmit = (trader as unknown as { emit: (l: 'info' | 'warn' | 'error', m: string) => void }).emit.bind(trader);
+  (trader as unknown as { emit: (l: 'info' | 'warn' | 'error', m: string) => void }).emit = (l, m) => {
+    logs.push({ level: l, message: m });
+    origEmit(l, m);
+  };
+
+  // 第 1 轮：刚转出 1000 U（2000 → 1000），若无出入金感知会误算 50% 回撤直接熔断
+  await trader.runOnce();
+  const reading1 = trader.circuitBreakerReading();
+  assert.equal(reading1.blocked, false, '提现利润后不得误触总回撤熔断');
+  assert.equal(reading1.drawdownPercent, 0, '盈利高点提现后回撤必须归零');
+  assert.ok(
+    logs.some((l) => l.level === 'info' && l.message.includes('检测到账户出金 -1000.00 USDT')),
+    '必须留下可读的出金高水位校正日志',
+  );
+  assert.ok(Math.abs(equityStore.effectiveHighWaterMark(traderId) - 1000) < 1e-6);
+
+  // 第 2 轮：即便老的 2000 U 快照仍在库里且本轮无新流水，高水位仍保持 1000 U
+  incomeFeed = [];
+  await trader.runOnce();
+  const reading2 = trader.circuitBreakerReading();
+  assert.equal(reading2.blocked, false);
+  assert.equal(reading2.drawdownPercent, 0);
+
+  // 第 3 轮：后续真实交易亏损 35%（1000 → 650，无出金流水），必须准确触发 30% 总回撤熔断
+  currentWallet = 650;
+  await trader.runOnce();
+  const reading3 = trader.circuitBreakerReading();
+  assert.equal(reading3.blocked, true, '后续真实交易亏损超过 30% 必须准确触发总回撤熔断');
+  assert.equal(reading3.kind, 'total_drawdown');
+  assert.ok(Math.abs(reading3.drawdownPercent - 35) < 0.01);
 });

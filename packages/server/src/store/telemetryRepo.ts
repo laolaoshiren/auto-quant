@@ -1,5 +1,11 @@
 import type { EquitySnapshot, TraderStats } from '@aq/shared';
 import { getDb } from '../db/index.js';
+import {
+  HIGH_WATER_STATE_KEY_PREFIX,
+  normalizeResetAt,
+  parsePersistedHighWaterState,
+  type PersistedHighWaterState,
+} from '../risk/highWaterMark.js';
 import { traders } from './configRepos.js';
 import { positions } from './positionsRepo.js';
 import { clampPageLimit, orders } from './ordersRepo.js';
@@ -249,6 +255,68 @@ export const equity = {
     const savedRaw = settings.get(`${EQUITY_PRUNED_HWM_PREFIX}${traderId}`);
     const saved = savedRaw !== undefined ? Number(savedRaw) : NaN;
     return Number.isFinite(saved) ? Math.max(row.peak, saved) : row.peak;
+  },
+
+  /** 与 `realizedHighWaterMark` 同口径，同时返回该历史高点所在时间戳（用于出入金增量起点）。 */
+  realizedHighWaterMarkWithTimestamp(
+    traderId: number,
+    sinceIso?: string | null,
+  ): { peak: number; peakTimestamp: string | null } {
+    const normalized = normalizeResetAt(sinceIso);
+    if (normalized) {
+      const row = getDb().get<{ realized: number | null; timestamp: string | null }>(
+        'SELECT (account_equity - account_unrealized_pnl) AS realized, timestamp FROM equity_snapshots WHERE trader_id = ? AND timestamp >= ? ORDER BY (account_equity - account_unrealized_pnl) DESC, id DESC LIMIT 1',
+        traderId,
+        normalized,
+      );
+      if (row && typeof row.realized === 'number' && Number.isFinite(row.realized)) {
+        return { peak: row.realized, peakTimestamp: row.timestamp ?? null };
+      }
+      return { peak: 0, peakTimestamp: null };
+    }
+
+    const row = getDb().get<{ realized: number | null; timestamp: string | null }>(
+      'SELECT (account_equity - account_unrealized_pnl) AS realized, timestamp FROM equity_snapshots WHERE trader_id = ? ORDER BY (account_equity - account_unrealized_pnl) DESC, id DESC LIMIT 1',
+      traderId,
+    );
+    const savedRaw = settings.get(`${EQUITY_PRUNED_HWM_PREFIX}${traderId}`);
+    const saved = savedRaw !== undefined ? Number(savedRaw) : NaN;
+    const snapPeak = row && typeof row.realized === 'number' && Number.isFinite(row.realized) ? row.realized : null;
+    if (snapPeak === null) {
+      return Number.isFinite(saved) ? { peak: saved, peakTimestamp: null } : { peak: 0, peakTimestamp: null };
+    }
+    if (Number.isFinite(saved) && saved > snapPeak) {
+      const earliest = getDb().get<{ timestamp: string | null }>(
+        'SELECT timestamp FROM equity_snapshots WHERE trader_id = ? ORDER BY timestamp ASC, id ASC LIMIT 1',
+        traderId,
+      );
+      return { peak: saved, peakTimestamp: earliest?.timestamp ?? row?.timestamp ?? null };
+    }
+    return { peak: snapPeak, peakTimestamp: row?.timestamp ?? null };
+  },
+
+  readHighWaterState(traderId: number): PersistedHighWaterState | null {
+    return parsePersistedHighWaterState(settings.get(`${HIGH_WATER_STATE_KEY_PREFIX}${traderId}`));
+  },
+
+  writeHighWaterState(traderId: number, state: PersistedHighWaterState): void {
+    settings.set(`${HIGH_WATER_STATE_KEY_PREFIX}${traderId}`, JSON.stringify(state));
+  },
+
+  /**
+   * 经出入金（`TRANSFER`）校正后的有效已实现高水位；
+   * 尚未初始化或手动重置起点变化时自动回落 `realizedHighWaterMark`。
+   */
+  effectiveHighWaterMark(traderId: number, sinceIso?: string | null): number {
+    const normalized = normalizeResetAt(sinceIso);
+    const state = this.readHighWaterState(traderId);
+    if (state && state.resetAt === normalized) {
+      const postSince =
+        state.lastAdjustmentMs > 0 ? new Date(state.lastAdjustmentMs + 1).toISOString() : normalized;
+      const postPeak = this.realizedHighWaterMark(traderId, postSince);
+      return Math.max(state.hwm, postPeak);
+    }
+    return this.realizedHighWaterMark(traderId, normalized);
   },
 
   latest(traderId: number): EquitySnapshot | undefined {

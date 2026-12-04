@@ -819,10 +819,12 @@ test('★★★ #154 P1 #13/#14/#17/#18/#19 & P2 #13：marginMode/oneWay/getOrde
   const tradeCall = calls.find((c) => c.path === '/futures/usdt/my_trades_timerange');
   assert.equal(tradeCall?.params?.from, '1700000000');
 
-  /* P1 #17：getIncome 非数组必抛 */
+  /* P1 #17：getIncome 非数组必抛；incomeType='TRANSFER' 映射 type='dnw' */
   await assert.rejects(() => b.getIncome({ startTime: 1_700_000_000_000 }), /返回的不是数组/);
   incomeShouldCorrupt = false;
-  assert.deepEqual(await b.getIncome({ startTime: 1_700_000_000_000 }), []);
+  assert.deepEqual(await b.getIncome({ startTime: 1_700_000_000_000, incomeType: 'TRANSFER' }), []);
+  const transferIncomeCall = calls.filter((c) => c.path === '/futures/usdt/account_book').at(-1);
+  assert.equal(transferIncomeCall?.params?.type, 'dnw', 'Gate getIncome(TRANSFER) 必须传递 type=dnw');
 
   /* P2 #13：LIMIT price <= 0 拒单；order_size_max 封顶 */
   await assert.rejects(() => b.placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT', quantity: 0.01, price: 0 }), /缺少合法价格/);
