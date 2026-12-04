@@ -102,6 +102,8 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
       nowSec,
     );
     assert.ok(String(sent[0]?.body.text).includes('量化一号'));
+    assert.ok(String(sent[0]?.body.text).includes('总盈亏'));
+    assert.ok(String(sent[0]?.body.text).includes('模拟盘汇总'));
 
     // 4. 点击停止回调 → 先弹出二次确认，绝不直接停机
     sent.length = 0;

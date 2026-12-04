@@ -23,6 +23,7 @@ import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { env } from '../env.js';
 import { createLogger } from '../logger.js';
 import {
+  computeTraderStats,
   equity as equityStore,
   positions as positionStore,
   settings,
@@ -128,6 +129,11 @@ function renderWelcome(): { text: string; replyMarkup: TelegramReplyMarkup } {
   return { text, replyMarkup: TELEGRAM_MAIN_KEYBOARD };
 }
 
+function fmtSignedPct(v: number): string {
+  const sign = v >= 0 ? '+' : '-';
+  return `${sign}${Math.abs(v).toFixed(2)}%`;
+}
+
 function renderOverview(deps: TelegramBotDeps): { text: string; replyMarkup: TelegramReplyMarkup } {
   const list = traderStore.list();
   if (list.length === 0) {
@@ -138,27 +144,73 @@ function renderOverview(deps: TelegramBotDeps): { text: string; replyMarkup: Tel
   }
 
   const todayStart = beijingDayStartIso();
+  const rows = list.map((t) => {
+    const running = deps.manager.isRunning(t.id);
+    const st = deps.manager.statusOf(t.id);
+    const stats = computeTraderStats(t.id);
+    const initial =
+      stats.initialEquity > 0
+        ? stats.initialEquity
+        : t.paperStartingBalance > 0
+          ? t.paperStartingBalance
+          : 0;
+    const totalPnl = stats.realizedPnl + stats.unrealizedPnl;
+    const equity = initial > 0 ? initial + totalPnl : stats.equity;
+    const returnPct = initial > 0 ? (totalPnl / initial) * 100 : 0;
+    const openCount = positionStore.open(t.id).length;
+    const todayTrades = tradeStore.list(t.id, 100).filter((tr) => tr.closedAt >= todayStart);
+    const todayNet = todayTrades.reduce((s, tr) => s + tr.netPnl, 0);
+    return {
+      trader: t,
+      isLive: t.dryRun === false,
+      running,
+      st,
+      stats,
+      initial,
+      equity,
+      totalPnl,
+      returnPct,
+      openCount,
+      todayCount: todayTrades.length,
+      todayNet,
+    };
+  });
+
   const lines: string[] = [
     `<b>📊 AutoQuant 账户总览</b>`,
     `更新时间：${escapeTelegramHtml(fmtBeijingTime(Date.now(), 'full'))}（北京时间）`,
   ];
 
-  for (const t of list) {
-    const running = deps.manager.isRunning(t.id);
-    const st = deps.manager.statusOf(t.id);
-    const latest = equityStore.latest(t.id);
-    const eq = latest?.equity ?? (t.paperStartingBalance > 0 ? t.paperStartingBalance : t.initialEquity);
-    const upnl = latest?.unrealizedPnl ?? 0;
-    const openCount = positionStore.open(t.id).length;
-    const todayTrades = tradeStore.list(t.id, 100).filter((tr) => tr.closedAt >= todayStart);
-    const todayNet = todayTrades.reduce((s, tr) => s + tr.netPnl, 0);
-    const modeLabel = MODE_CN[t.mode] ?? t.mode;
-
+  // 实盘与模拟盘分口径汇总，严禁将模拟资金混入实盘总盈亏
+  for (const group of [
+    { label: '💼 实盘汇总', items: rows.filter((r) => r.isLive) },
+    { label: '🧪 模拟盘汇总', items: rows.filter((r) => !r.isLive) },
+  ]) {
+    if (group.items.length === 0) continue;
+    const gInitial = group.items.reduce((s, r) => s + r.initial, 0);
+    const gEquity = group.items.reduce((s, r) => s + r.equity, 0);
+    const gTotalPnl = group.items.reduce((s, r) => s + r.totalPnl, 0);
+    const gTodayNet = group.items.reduce((s, r) => s + r.todayNet, 0);
+    const gRetPct = gInitial > 0 ? (gTotalPnl / gInitial) * 100 : 0;
     lines.push(
-      `\n${statusEmoji(st, running)} <b>#${t.id} ${escapeTelegramHtml(t.name)}</b>` +
-        `（${tradeModeTag(t)} · ${modeLabel} · ${traderStatusLabel(st)}）\n` +
-        `权益：<code>${eq.toFixed(2)} U</code>（浮盈 ${fmtSigned(upnl)}）· 持仓 <b>${openCount}</b> 笔\n` +
-        `今日已实现：<b>${fmtSigned(todayNet)}</b>（${todayTrades.length} 笔）· 周期 ${t.cycleIntervalMinutes}m`,
+      `\n<b>${group.label}（${group.items.length} 台）</b>\n` +
+        `总盈亏：<b>${fmtSigned(gTotalPnl)}（${fmtSignedPct(gRetPct)}）</b>｜今日 ${fmtSigned(gTodayNet)}\n` +
+        `总权益：<code>${gEquity.toFixed(2)} U</code>（本金 ${gInitial.toFixed(2)} U）`,
+    );
+  }
+
+  for (const r of rows) {
+    const modeLabel = MODE_CN[r.trader.mode] ?? r.trader.mode;
+    const wrPart =
+      r.stats.totalTrades > 0
+        ? `${r.stats.totalTrades}笔 · 胜率 ${Math.round(r.stats.winRatePercent)}%`
+        : '0笔';
+    lines.push(
+      `\n${statusEmoji(r.st, r.running)} <b>#${r.trader.id} ${escapeTelegramHtml(r.trader.name)}</b>` +
+        `（${tradeModeTag(r.trader)} · ${modeLabel} · ${traderStatusLabel(r.st)}）\n` +
+        `总盈亏：<b>${fmtSigned(r.totalPnl)}（${fmtSignedPct(r.returnPct)}）</b>· 权益 <code>${r.equity.toFixed(2)} U</code>\n` +
+        `构成：已实现 ${fmtSigned(r.stats.realizedPnl)}（${wrPart}）+ 浮盈 ${fmtSigned(r.stats.unrealizedPnl)}\n` +
+        `今日：<b>${fmtSigned(r.todayNet)}</b>（${r.todayCount} 笔）· 持仓 <b>${r.openCount}</b> 笔 · ${r.trader.cycleIntervalMinutes}m`,
     );
   }
 
@@ -376,13 +428,20 @@ function renderTodayReport(deps: TelegramBotDeps): { text: string; replyMarkup: 
     const fee = todayTrades.reduce((s, tr) => s + tr.fee + tr.entryFee, 0);
     const wins = todayTrades.filter((tr) => tr.netPnl > 0).length;
     const wr = todayTrades.length > 0 ? Math.round((wins / todayTrades.length) * 100) : 0;
-    const latest = equityStore.latest(t.id);
-    const eq = latest?.equity ?? (t.paperStartingBalance > 0 ? t.paperStartingBalance : t.initialEquity);
-    const upnl = latest?.unrealizedPnl ?? 0;
+    const stats = computeTraderStats(t.id);
+    const initial =
+      stats.initialEquity > 0
+        ? stats.initialEquity
+        : t.paperStartingBalance > 0
+          ? t.paperStartingBalance
+          : 0;
+    const totalPnl = stats.realizedPnl + stats.unrealizedPnl;
+    const eq = initial > 0 ? initial + totalPnl : stats.equity;
+    const retPct = initial > 0 ? (totalPnl / initial) * 100 : 0;
     lines.push(
       `\n<b>#${t.id} ${escapeTelegramHtml(t.name)}</b>（${tradeModeTag(t)} · ${MODE_CN[t.mode] ?? t.mode}）\n` +
         `今日已平：<b>${fmtSigned(net)}</b>（${todayTrades.length} 笔 · 胜率 ${wr}% · 手续费 ${fee.toFixed(2)} U）\n` +
-        `当前权益：<code>${eq.toFixed(2)} U</code>（浮盈 ${fmtSigned(upnl)}）· 持仓 ${openPos.length} 笔`,
+        `累计总盈亏：<b>${fmtSigned(totalPnl)}（${fmtSignedPct(retPct)}）</b>· 权益 <code>${eq.toFixed(2)} U</code>（浮盈 ${fmtSigned(stats.unrealizedPnl)}）· 持仓 ${openPos.length} 笔`,
     );
   }
   if (!any) {

@@ -23,7 +23,7 @@ import type { Vault } from '../crypto/vault.js';
 import { fetchGuarded } from '../llm/http.js';
 import { createLogger } from '../logger.js';
 import {
-  equity as equityStore,
+  computeTraderStats,
   positions as positionStore,
   settings,
   traders as traderStore,
@@ -579,13 +579,22 @@ export class TelegramNotifier {
       const fees = recentTrades.reduce((s, t) => s + t.fee + t.entryFee, 0);
       const wins = recentTrades.filter((t) => t.netPnl > 0).length;
       const wr = recentTrades.length > 0 ? Math.round((wins / recentTrades.length) * 100) : 0;
-      const latestEq = equityStore.latest(trader.id);
-      const eq = latestEq?.equity ?? trader.initialEquity;
+      const stats = computeTraderStats(trader.id);
+      const initial =
+        stats.initialEquity > 0
+          ? stats.initialEquity
+          : trader.paperStartingBalance > 0
+            ? trader.paperStartingBalance
+            : 0;
+      const totalPnl = stats.realizedPnl + stats.unrealizedPnl;
+      const eq = initial > 0 ? initial + totalPnl : stats.equity;
+      const retPct = initial > 0 ? (totalPnl / initial) * 100 : 0;
+      const retSign = retPct >= 0 ? '+' : '-';
       const tag = trader.dryRun ? '模拟' : '实盘';
       lines.push(
         `\n<b>${escapeTelegramHtml(trader.name)}</b>（${tag} · ${trader.mode}）\n` +
           `昨日：<b>${fmtSignedUsd(net)}</b>（${recentTrades.length} 笔 · 胜率 ${wr}% · 手续费 ${fees.toFixed(2)} U）\n` +
-          `现净值：<code>${eq.toFixed(2)} U</code> · 持仓 ${openPos.length} 笔`,
+          `累计总盈亏：<b>${fmtSignedUsd(totalPnl)}（${retSign}${Math.abs(retPct).toFixed(2)}%）</b>· 现净值 <code>${eq.toFixed(2)} U</code> · 持仓 ${openPos.length} 笔`,
       );
     }
 
