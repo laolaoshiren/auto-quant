@@ -20,7 +20,7 @@ import {
   type StrategyConfig,
 } from '@aq/shared';
 
-import { applyAgentPatch } from './patch.js';
+import { applyAgentPatch } from './configPatch.js';
 
 /*
  * ⚠️ 夹具必须**过一遍 zod**。

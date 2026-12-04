@@ -32,33 +32,6 @@ import { codeOnlyCss as codeOnly } from '../testUtils/cssText.js';
 
 const SRC = readFileSync(new URL('./DecisionFeed.tsx', import.meta.url), 'utf8');
 
-/** 验收里的下限（一条最简决策行 72px + 标题 + 提示）；期望值独立写死，不从实现派生。 */
-const MIN_HEIGHT_FLOOR_PX = 168;
-
-test('★★★ 团队模式必须按 `pane` 二选一 —— 两块不能同时渲染', () => {
-  const code = codeOnly(SRC);
-
-  /*
-   * 决策区必须有 `pane` 条件（否则它就和工作流区同时存在于 DOM 里 ⇒ 回到"争高度"）。
-   * 两种合法写法都在代码里出现过：
-   *   `!(mode === 'ai_team' && pane !== 'decisions')`  —— 早一版
-   *   `pane === 'decisions'`                            —— 现版
-   * 这里断言的是**语义**：代码里必须出现 `pane` 这个变量参与决策区的条件。
-   */
-  assert.ok(
-    /pane\s*[!=]==\s*'decisions'/.test(code),
-    '★ 决策区的渲染条件里必须出现 `pane` —— 否则它会和工作流区同时渲染，回到"两块争高度"',
-  );
-});
-
-test('★★★ 团队模式的工作流区必须有反向条件 —— 否则两块同时渲染', () => {
-  const code = codeOnly(SRC);
-  assert.ok(
-    /pane\s*[!=]==\s*'workflow'/.test(code),
-    '★ 工作流区的渲染条件里必须出现 `pane` —— 否则它和决策区会一起渲染',
-  );
-});
-
 test('★★★ 旧的纯 `max-h-[10%]` / `max-h-[max(10%` 形态不得回来（那是 UI-02 的缺陷形态）', () => {
   const code = codeOnly(SRC);
   /*
@@ -198,20 +171,17 @@ test('★★ 判据必须真的能报出缺陷形态 —— 用人造源码校�
    */
   const badSamples = [
     // ① 纯百分比（900px 视口上 56px）
-    `className={cn('min-h-0 space-y-2.5 overflow-y-auto p-2.5', mode === 'ai_team' ? 'flex-none max-h-[10%]' : 'flex-1')}`,
+    `className={cn('min-h-0 space-y-2.5 overflow-y-auto p-2.5', 'flex-none max-h-[10%]')}`,
     // ② 中间形态（180px / 32%）
-    `className={cn('min-h-0', mode === 'ai_team' ? 'flex-none min-h-[180px] max-h-[max(10%,180px)]' : 'flex-1')}`,
-    // ③ 没有 pane 条件（两块同时渲染）
-    `{mode === 'ai_team' && (<div>工作流</div>)}<div className="flex-1">决策</div>`,
+    `className={cn('min-h-0', 'flex-none min-h-[180px] max-h-[max(10%,180px)]')}`,
   ];
 
   for (const bad of badSamples) {
     const code = codeOnly(bad);
     const hasOldPercent = code.includes('max-h-[10%]') || code.includes('max-h-[max(10%');
     const hasFlexNone = /'flex-none[^']*'/.test(code);
-    const hasPane = /pane\s*[!=]==\s*'decisions'/.test(code);
     assert.ok(
-      hasOldPercent || hasFlexNone || !hasPane,
+      hasOldPercent || hasFlexNone,
       `★★ 人造缺陷没有被任何判据拒绝 —— 判据失效了：\n${bad}`,
     );
   }

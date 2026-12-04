@@ -18,7 +18,6 @@ import {
   type DecisionRecord,
   type ExecutionLogEntry,
   type TokenPricingPerMillion,
-  type TraderMode,
   type TraderTokenBillingSummary,
 } from '@aq/shared';
 import type { MarketSymbol } from '../../lib/api';
@@ -238,14 +237,12 @@ export function isQuietDecisionCycle(
 export function CycleBlock({
   record,
   symbols,
-  mode = 'strategy',
   pricing = null,
   isLatest = false,
   onSelectSymbol,
 }: {
   record: DecisionRecord;
   symbols: MarketSymbol[];
-  mode?: TraderMode;
   pricing?: TokenPricingPerMillion | null;
   /** 是否为当前决策流最新一轮（第 1 条）：最新空仓轮展示前 2 条紧凑 wait，skip 永远折叠。 */
   isLatest?: boolean;
@@ -656,27 +653,10 @@ export function CycleBlock({
         })()}
       </div>
 
-      {/*
-        ⚠️ **团队模式不显示这两个按钮**（用户 2026-10-12 的反馈）。
-
-        用户的原话：
-        > 「为什么还原封不动保留了**思考过程、提示词查看功能**（这模式不是团队了吗？
-        >  这个就很莫名其妙，如之前我所说应该是**上面固定展示各智能体工作状态和摘要**，
-        >  用户**有需要可以手动点击打开查看详情**）」
-
-        **他说得对**：团队模式该看的是"谁在干什么、结论是什么"，
-        而"某个模型这一轮的思维链"是**排查用的原料**，不是主视图。
-
-        它并没有丢 —— 团队的 `<team>` 审计块里**每个角色都有自己的产出**
-        （见 `TeamTraceBlock`），那才是团队模式下"打开详情"该看到的东西。
-        融合两种模式的原料视图会让主视图永远停在"怎么做出来的"而不是"做了什么"。
-      */}
-      {mode !== 'ai_team' && (
-        <CycleDetails
-          record={record}
-          counts={{ failed, rejected, skipped }}
-        />
-      )}
+      <CycleDetails
+        record={record}
+        counts={{ failed, rejected, skipped }}
+      />
     </article>
   );
 }

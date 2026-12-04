@@ -242,18 +242,11 @@ export const TraderInputSchema = z.object({
   /**
    * 运行模式。
    *
-   * `'ai_managed'` 表示由 **AI 智能体托管**：参数由它自己设定并持续调整，
-   * 存在 `agent_config_json`（按机器人隔离），**策略参数被忽略**。
-   *
-   * `'ai_team'` 表示由 **AI 团队托管**（2026-10-12 新增的多智能体模式）：
-   * 7×24 事件驱动、多个角色分工协作、辩论与裁决。**与 `ai_managed` 是两套独立的
-   * 代码路径** —— 用户明确要求「不要影响我现在实盘跑的机器人」。
-   *
-   * 两种 AI 模式都**不引用策略**（参数由 AI 自己管），所以下面的校验对它们同等生效。
-   *
-   * 默认 `'strategy'`，所以既有调用点（前端与脚本）行为完全不变。
+   * `'ai_managed'` 表示由 **AI 智能托管 2.0** 驱动：不引用策略表，
+   * 风险护栏配置存在 `agent_config_json`（按机器人隔离）。
+   * 默认 `'strategy'`（固定策略）。
    */
-  mode: z.enum(['strategy', 'ai_managed', 'ai_team']).default('strategy'),
+  mode: z.enum(['strategy', 'ai_managed']).default('strategy'),
   /**
    * 智能托管 2.0 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
    * 仅对 `mode === 'ai_managed'` 生效，默认 `'balanced'`；支持运行中热切换。

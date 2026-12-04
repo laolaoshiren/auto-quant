@@ -25,7 +25,6 @@ import {
   traders as traderStore,
   trades as tradeStore,
 } from '../store/repositories.js';
-import { AgentRuntime } from '../trader/agent/runtime.js';
 import { adaptClientChatResult } from '../trader/manager.js';
 import { runManagedAgenticLoop } from './engine.js';
 import { managedNotesStore } from './notes.js';
@@ -82,24 +81,11 @@ test('★ BUG-1 源码不变量：manager.ts 构造 AutoTrader 必须传 effecti
   assert.ok(syncIdx > 0 && guardIdx > syncIdx, 'AutoTrader.start() 必须在 startGuardWatch() 之前调用 syncManagedConfigFromDb()');
 });
 
-test('★ BUG-2：ai_managed 即使 agent_config_json 非空，disableLegacyStrategist=true 也必须令 AgentRuntime.isEnabled() 返回 false', () => {
-  const { trader } = createManagedTrader('bug2-iso');
-  const managedCfg = unboundedAiManagedConfig('aggressive');
-  traderStore.setAgentConfig(trader.id, JSON.stringify(managedCfg));
-
-  const runtime = new AgentRuntime({
-    traderId: trader.id,
-    strategyConfig: () => defaultStrategyConfig(),
-    isAiStrategy: () => false,
-    disableLegacyStrategist: () => true,
-    allowTradeReview: () => true,
-    model: { complete: async () => ({ text: '', latencyMs: 1, usage: { promptTokens: 0, completionTokens: 0 } }) },
-    equityNow: () => 100,
-    priceChangeSince: async () => null,
-  });
-
-  assert.equal(runtime.isEnabled(), false, 'ai_managed 下旧 1.0 AgentRuntime.isEnabled() 必须为 false');
-  assert.equal(runtime.configOverride(), null, 'ai_managed 不再经由旧 AgentRuntime.configOverride() 读配置');
+test('★ BUG-2：manager.ts 已彻底移除旧 1.0 AgentRuntime，仅保留轻量平仓复盘器 createTradeReviewer', () => {
+  const managerSrc = readFileSync(new URL('../trader/manager.ts', import.meta.url), 'utf8');
+  assert.ok(!/AgentRuntime/.test(managerSrc), 'manager.ts 不得再依赖已退役的旧 1.0 AgentRuntime');
+  assert.match(managerSrc, /createTradeReviewer\(/, 'manager.ts 必须保留 ai_managed 平仓复盘通道 createTradeReviewer');
+  assert.match(managerSrc, /configOverride:\s*\(\)\s*=>\s*null/, 'ai_managed 不再经由旧 configOverride 后台覆盖配置');
 });
 
 test('★ BUG-4：readiness.ts 不得双计 entry_fee，且必须按独立持仓回合聚合分批成交行', () => {

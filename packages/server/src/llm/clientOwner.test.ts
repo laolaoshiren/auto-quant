@@ -223,44 +223,43 @@ test('★★★ 生产链路上的归属必须真的接上，而**共享实例�
   /*
    * ## 这条防两件事（方向相反，都要红）
    *
-   * ① **静默失效**：`client.ts` 支持归属，但**没人传** ⇒ 线上那 14 条仍然是 `null`，
+   * ① **静默失效**：`client.ts` 支持归属，但**没人传** ⇒ 线上日志的 `traderId` 仍然是 `null`，
    *    而所有单测照样绿。这种"能力在、没人用"在本仓库反复出现过。
-   * ② **修过头**：给 `buildSelfCheckAsk()` 那个**跨机器人共享**的工厂加构造级
+   * ② **修过头**：给 `buildSelfCheckAsk()` 那个**跨机器人共享**的实例加构造级
    *    `traderId` ⇒ 把 A 的空内容记到 B 头上 —— **错误归因比 `null` 更糟**。
    *
-   * 判据：把 `manager.ts` 里两处 `createMagpieCallFactory({…})` 分别取出来，
-   * 断言**第一处（团队模型，每机器人一个）传了 `traderId`**、
-   * **第二处（自检，sweep 共享）没有传**。
+   * 判据：把 `manager.ts` 里每处 `new LlmClient({…})` 取出来，
+   * 断言前两处（每机器人一个的 `buildAiManagedModel` / `buildModel`）传了 `traderId`、
+   * 最后一处（`buildSelfCheckAsk`，sweep 跨机器人共享）故意不传。
    */
-  const magpie = codeOnly(readFileSync(new URL('../trader/magpieGateway.ts', import.meta.url), 'utf8'));
-  assert.match(
-    magpie,
-    /traderId: gateway\.traderId/,
-    '★★★ magpieGateway 必须把 traderId 传给 LlmClient —— 否则归属到不了日志',
-  );
-
   const manager = codeOnly(readFileSync(new URL('../trader/manager.ts', import.meta.url), 'utf8'));
-  const blocks = manager.split('createMagpieCallFactory({').slice(1);
+  const blocks = manager.split('new LlmClient({').slice(1);
   assert.ok(
-    blocks.length >= 2,
-    `★ 只找到 ${blocks.length} 处 createMagpieCallFactory 调用 —— 判据失效了（实测有 2 处）`,
+    blocks.length >= 3,
+    `★ 只找到 ${blocks.length} 处 new LlmClient 调用 —— 判据失效了（实测有 3 处）`,
   );
-  const teamBlock = blocks[0]!.slice(0, 400);
-  const selfCheckBlock = blocks[1]!.slice(0, 400);
+  const managedBlock = blocks[0]!.slice(0, 450);
+  const strategyBlock = blocks[1]!.slice(0, 450);
+  const selfCheckBlock = blocks[blocks.length - 1]!.slice(0, 450);
 
   assert.match(
-    teamBlock,
+    managedBlock,
     /\btraderId\b/,
-    '★★★ 团队模型那个工厂是**每机器人一个**，必须传 traderId（否则线上 14 条仍是 null）',
+    '★★★ 智能托管模型的 LlmClient 是**每机器人一个**，必须传 traderId',
+  );
+  assert.match(
+    strategyBlock,
+    /\btraderId\b/,
+    '★★★ 固定策略模型的 LlmClient 是**每机器人一个**，必须传 traderId',
   );
   assert.ok(
     !/\btraderId\b/.test(selfCheckBlock),
-    '★★★ 自检那个工厂**跨多个机器人共享**，绝不能传构造级 traderId —— ' +
+    '★★★ 自检那个 LlmClient **跨多个机器人共享**，绝不能传构造级 traderId —— ' +
       '那会把 A 的空内容记到 B 头上（错误归因比 null 更糟）',
   );
 
-  /* ★ 探针：把两处对调之后，同一套判据必须报出相反的结果。 */
-  assert.ok(/\btraderId\b/.test(teamBlock.replace('traderId', 'traderId')), '★ 探针：识别本身要有效');
+  /* ★ 探针：识别本身要有效。 */
+  assert.ok(/\btraderId\b/.test(managedBlock), '★ 探针：识别本身要有效');
 });
 
 test('★★★ client.ts 里每一处 log.* 都带归属 —— 漏一处就是一个新的"查不出是谁"', () => {

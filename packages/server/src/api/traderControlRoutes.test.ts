@@ -266,16 +266,11 @@ test('traderControlRoutes: 创建/列表/启停/平仓/立即执行/对账/审�
   });
   assert.equal(closeAllErr.statusCode, 400);
 
-  // POST /run-once & /reconcile & /agent-review
+  // POST /run-once & /reconcile
   const runOnce = await app.inject({ method: 'POST', url: `/api/traders/${botId}/run-once`, headers: auth() });
   assert.equal(runOnce.statusCode, 200);
   const reconcile = await app.inject({ method: 'POST', url: `/api/traders/${botId}/reconcile`, headers: auth() });
   assert.equal(reconcile.statusCode, 200);
-
-  reviewBehavior = () => ({ accepted: false, note: '正在运行审视中' });
-  const reviewRejected = await app.inject({ method: 'POST', url: `/api/traders/${botId}/agent-review`, headers: auth() });
-  assert.equal(reviewRejected.statusCode, 409);
-  assert.equal((reviewRejected.json() as { error: string }).error, '正在运行审视中');
 
   // DELETE /api/traders/:id
   const del = await app.inject({ method: 'DELETE', url: `/api/traders/${botId}`, headers: auth() });
@@ -283,8 +278,8 @@ test('traderControlRoutes: 创建/列表/启停/平仓/立即执行/对账/审�
   assert.equal(traders.get(botId), undefined);
 });
 
-test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed/ai_team 按决策实际记录模型或预设模型计费', async () => {
-  // 占位模型是昂贵的 claude-opus（$15/$75），以前会污染 ai_managed 与 ai_team 的计费
+test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按预设模型计费、strategy 按绑定模型计费', async () => {
+  // 占位模型是昂贵的 claude-opus（$15/$75），绝不能污染 ai_managed 的计费
   const placeholderOpusId = seedModel('claude-opus-4-5', 'placeholder-opus');
 
   const managed = traders.create({
@@ -323,64 +318,6 @@ test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed/ai_te
   const managedBilling = managedBillingRes.json() as { model: string; totalCostUsd: number | null };
   assert.equal(managedBilling.model, AI_MANAGED_PRESET_MODEL);
   assert.ok(managedBilling.totalCostUsd !== null && managedBilling.totalCostUsd < 2, '绝不能按占位 Opus ($90) 计费');
-
-  // ai_team：1）尚无决策记录时回落到预设模型，不用占位 Opus
-  const teamEmpty = traders.create({
-    name: 'team-empty',
-    exchangeAccountId: null,
-    aiModelId: placeholderOpusId,
-    strategyId: null,
-    cycleIntervalMinutes: 15,
-    initialEquity: 1000,
-    mode: 'ai_team',
-    dryRun: true,
-  });
-  const emptyRes = await app.inject({
-    method: 'GET',
-    url: `/api/traders/${teamEmpty.id}/token-billing`,
-    headers: auth(),
-  });
-  assert.equal((emptyRes.json() as { model: string }).model, AI_MANAGED_PRESET_MODEL);
-
-  // ai_team：2）有决策记录时读取实际记录模型（例如免费模型 opencode-zen-free/space-bunny-free）
-  const teamRecorded = traders.create({
-    name: 'team-recorded',
-    exchangeAccountId: null,
-    aiModelId: placeholderOpusId,
-    strategyId: null,
-    cycleIntervalMinutes: 15,
-    initialEquity: 1000,
-    mode: 'ai_team',
-    dryRun: true,
-  });
-  decisions.log({
-    traderId: teamRecorded.id,
-    cycleNumber: 1,
-    systemPrompt: 'S',
-    userPrompt: 'U',
-    cotTrace:
-      '## 各角色产出\n- market_analyst（opencode-zen-free/space-bunny-free）：分析\n- judge（opencode-zen-free/space-bunny-free）：[]',
-    decisions: [],
-    rawResponse: '',
-    executionLog: [],
-    candidateSymbols: ['BTCUSDT'],
-    success: true,
-    error: null,
-    aiLatencyMs: 300,
-    promptTokens: 500_000,
-    completionTokens: 200_000,
-  });
-
-  const recordedRes = await app.inject({
-    method: 'GET',
-    url: `/api/traders/${teamRecorded.id}/token-billing`,
-    headers: auth(),
-  });
-  assert.equal(recordedRes.statusCode, 200);
-  const recordedBody = recordedRes.json() as { model: string; totalCostUsd: number | null; pricing: { free?: boolean } | null };
-  assert.equal(recordedBody.model, 'opencode-zen-free/space-bunny-free');
-  assert.equal(recordedBody.pricing?.free, true);
-  assert.equal(recordedBody.totalCostUsd, 0);
 
   // strategy 模式仍按自身绑定的 aiModelId 计费
   const strat = strategies.create({

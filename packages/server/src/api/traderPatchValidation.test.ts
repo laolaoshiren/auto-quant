@@ -4,8 +4,6 @@
  *  · #3  `PATCH /api/traders/:id` 必须复用创建时的模式/策略/模型规则：
  *        传 `mode` 不能静默 200；AI 驱动模式不能绑回策略；固定策略不能置空策略；
  *        不存在的策略 / 模型给出可读的 400，而不是 SQLite 外键错误。
- *  · #21 `POST /api/traders/:id/agent-review` 被拒时，原因必须放进 `error`
- *        （前端 `request()` 以 `error` 为准，只给 `note` 时页面只显示「HTTP 409」）。
  */
 
 import assert from 'node:assert/strict';
@@ -34,8 +32,6 @@ let app: FastifyInstance;
 let token = '';
 let modelId = 0;
 let strategyId = 0;
-/** 桩 manager 的审视结果 —— 每条用例自己设定。 */
-let reviewBehaviour: () => { accepted: boolean; note: string } = () => ({ accepted: true, note: 'ok' });
 
 /** 桩 manager 是否报告"正在启动途中" —— 每条用例自己设定。 */
 let starting = false;
@@ -53,7 +49,6 @@ function stubDependencies(): ApiDependencies {
       isStarting: () => starting,
       invalidateConnectionsForAccount: () => 0,
       stopTrader: async () => {},
-      requestAgentReview: () => reviewBehaviour(),
       applyLiveUpdate: (traderId: number, patch: Record<string, unknown>) => {
         liveUpdates.push({ traderId, patch });
         return running;
@@ -101,7 +96,6 @@ beforeEach(async () => {
     config: defaultStrategyConfig(),
     presetId: null,
   }).id;
-  reviewBehaviour = () => ({ accepted: true, note: 'ok' });
   starting = false;
   running = false;
   liveUpdates = [];
@@ -188,31 +182,6 @@ test('#3 固定策略换成另一个存在的策略 → 照常成功', async () 
   const res = await patch(id, { strategyId: other.id });
   assert.equal(res.status, 200, res.body);
   assert.equal(traders.get(id)?.strategyId, other.id);
-});
-
-/* ---------------------------------- #21 --------------------------------- */
-
-test('#21 agent-review 被拒（409）时原因放在 error 字段', async () => {
-  const id = await createTrader('ai_managed');
-  reviewBehaviour = () => ({ accepted: false, note: '机器人没有在运行 —— 先启动它。' });
-  const res = await app.inject({ method: 'POST', url: `/api/traders/${id}/agent-review`, headers: auth() });
-  assert.equal(res.statusCode, 409);
-  const body = res.json() as { ok: boolean; error?: string; note?: string };
-  assert.equal(body.ok, false);
-  assert.equal(body.error, '机器人没有在运行 —— 先启动它。');
-  assert.equal(body.note, '机器人没有在运行 —— 先启动它。', 'note 保留，兼容既有读者');
-});
-
-test('#21 agent-review 抛错（400）时原因放在 error 字段', async () => {
-  const id = await createTrader('ai_managed');
-  reviewBehaviour = () => {
-    throw new Error('只有智能托管模式支持审视');
-  };
-  const res = await app.inject({ method: 'POST', url: `/api/traders/${id}/agent-review`, headers: auth() });
-  assert.equal(res.statusCode, 400);
-  const body = res.json() as { ok: boolean; error?: string; note?: string };
-  assert.equal(body.error, '只有智能托管模式支持审视');
-  assert.equal(body.note, '只有智能托管模式支持审视');
 });
 
 /* ------------------------- 2026-11-11：启动途中的守卫 ------------------------- */

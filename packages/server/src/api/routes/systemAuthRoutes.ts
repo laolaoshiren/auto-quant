@@ -6,7 +6,6 @@ import {
   MANAGED_RISK_PROFILES,
   STRATEGY_PRESETS,
   TIMEFRAMES,
-  defaultAiTeamConfig,
   defaultStrategyConfig,
   providerDefaults,
 } from '@aq/shared';

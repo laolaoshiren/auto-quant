@@ -4,7 +4,6 @@ import {
   MANAGED_RISK_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
-  defaultAiTeamConfig,
   inferManagedRiskProfile,
   isAiDriven,
   unboundedAiManagedConfig,
@@ -400,8 +399,6 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (parsed.data.mode === 'ai_managed') {
       initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
       traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
-    } else if (parsed.data.mode === 'ai_team') {
-      traders.setAgentConfig(trader.id, JSON.stringify(defaultAiTeamConfig()));
     }
 
     const fresh = traders.get(trader.id) ?? trader;
@@ -685,38 +682,6 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       return { ok: true, summary };
     } catch (error) {
       return reply.code(400).send({ ok: false, error: (error as Error).message });
-    }
-  });
-
-  /**
-   * 让 AI **现在**审视一次策略（不等事件、不等兜底超时）。
-   *
-   * ## 与 `/run-once` 的区别（别混）
-   *
-   *   `/run-once`      跑一个**决策周期** —— 机器人按当前参数决策一次
-   *   `/agent-review`  跑一次**策略审视** —— AI 反思并决定要不要改参数
-   *
-   * ## 为什么不受全局熔断限制
-   *
-   * 审视**不下任何订单** —— 它只读绩效、复盘与实验记录，然后可能写一份新参数。
-   * 而"交易被禁用时正该能做的事"恰恰包括"让 AI 想想我们哪里做错了"，
-   * 与 `/reconcile` 同一条理由。
-   *
-   * 参数写回后**不会**立刻变成订单：下单是决策周期的事，而周期在熔断下不跑。
-   */
-  app.post('/api/traders/:id/agent-review', authed, async (request, reply) => {
-    const id = idOf(request);
-    try {
-      const result = deps.manager.requestAgentReview(id);
-      /*
-       * 拒绝原因同时放进 `error`（审计 #21）：前端 `request()` 以 `error` 为准，
-       * 只给 `note` 时页面只能显示「请求失败：HTTP 409」，操作员看不到原因。
-       */
-      if (!result.accepted) return reply.code(409).send({ ok: false, error: result.note, ...result });
-      return { ok: true, ...result };
-    } catch (error) {
-      const note = (error as Error).message;
-      return reply.code(400).send({ ok: false, error: note, note });
     }
   });
 

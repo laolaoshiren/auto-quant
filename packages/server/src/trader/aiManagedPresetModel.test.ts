@@ -22,7 +22,6 @@ test('★ 共享契约：智能托管预设模型为 workbuddy/deepseek-v4.1-fla
   assert.equal(AI_MANAGED_PRESET_MODEL, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(usesModelPicker('strategy'), true);
   assert.equal(usesModelPicker('ai_managed'), false);
-  assert.equal(usesModelPicker('ai_team'), false);
 });
 
 function fakePaperConnection(): ExchangeConnection {

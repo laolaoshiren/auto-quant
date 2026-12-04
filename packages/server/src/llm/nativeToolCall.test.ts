@@ -33,7 +33,26 @@ import * as anthropic from '../llm/anthropic.js';
 import * as gemini from '../llm/gemini.js';
 import * as openai from '../llm/openaiCompatible.js';
 import type { ChatMessage, ToolSpec } from '../llm/types.js';
-import { AGENT_TOOL_SPECS } from '../trader/agent/tools.js';
+
+const EDGE_TOOL_SPECS: ToolSpec[] = [
+  {
+    name: 'get_current_params',
+    description: '读取当前参数',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    name: 'set_params',
+    description: '修改策略参数补丁',
+    parameters: {
+      type: 'object',
+      properties: {
+        patch: { type: 'object', description: '自由键值补丁对象' },
+        reason: { type: 'string', description: '修改原因' },
+      },
+      required: ['patch', 'reason'],
+    },
+  },
+];
 
 const TOOLS: ToolSpec[] = [
   {
@@ -446,13 +465,12 @@ test('★★★ Anthropic：tool_use.input 解析出非纯对象（数组/原始
   assert.deepEqual(blocks[3]?.['input'], { ok: true });
 });
 
-test('★★★ Gemini：AGENT_TOOL_SPECS 转换后不含非法空 OBJECT（get_current_params / set_params.patch）', () => {
+test('★★★ Gemini：无参工具与自由对象参数转换后不含非法空 OBJECT（get_current_params / set_params.patch）', () => {
   /*
    * 防 bug：Gemini 拒绝所有 `type: 'OBJECT'` 但缺 `properties` 或 `properties: {}` 的 schema
    * (`properties: should be non-empty for OBJECT type`)。
-   * 覆盖全部真实智能体工具声明，确保无参工具省略 `parameters`，自由对象 `set_params.patch` 不产生空 OBJECT。
    */
-  const body = gemini.buildBody([{ role: 'user', content: 'hi' }], { tools: AGENT_TOOL_SPECS });
+  const body = gemini.buildBody([{ role: 'user', content: 'hi' }], { tools: EDGE_TOOL_SPECS });
   const decls = (body['tools'] as Array<{ functionDeclarations: Array<Record<string, unknown>> }>)[0]!
     .functionDeclarations;
 

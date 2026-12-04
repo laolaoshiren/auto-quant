@@ -69,46 +69,16 @@ To update to the latest version later, **still the same one command**.
 
 ---
 
-## 🎛️ Four operating modes
+## 🎛️ Two active operating modes
 
-One engine, four answers to "who decides":
+One engine, two clear answers to "who decides":
 
-| Mode | Who decides | Cost per symbol | Best for |
+| Mode | Who decides | Highlights | Best for |
 | --- | --- | --- | --- |
-| **Fixed strategy** | Code executes parameters mechanically | 0 | You already have explicit rules and want full predictability |
-| **AI managed** | One general model reads the whole prompt and acts freely | High (thousands of tokens per call) | The task needs the model to grasp complex context |
-| **Multi-agent team** | Several roles (analyst / risk officer / trader) collaborate | Highest | You want multiple perspectives cross-checked |
-| **JEV mode** | A dedicated classifier picks point by point; every number is precomputed | **Very low** (~1.2k tokens per call) | High frequency, cost-sensitive, auditable |
+| **AI Managed 2.0 (`ai_managed`)** | Zero-config AI500 radar + 3-stage reasoning + hard thesis checks + 30s local mechanical guard | Uses the system preset model gateway with hot-switchable risk profiles (conservative / balanced / aggressive) | Hands-free autonomous symbol selection, trend riding, and risk protection |
+| **Fixed Strategy (`strategy`)** | Calls your chosen AI model on a fixed interval with your explicit strategy parameters and custom prompts | Explicit rule control across any configured model provider | Well-defined rules or live A/B baseline comparison |
 
-### Why JEV mode is cheap — and where its limits are
-
-It is not "a weaker AI"; it is **a different division of labour**:
-
-```
-General model : give it raw data → it computes size, stop, leverage → it emits numbers
-                ⚠️ if it computes wrong, nobody notices
-
-JEV           : code computes every candidate first (3 size tiers / 3 stop tiers /
-                3 target tiers / a leverage range), then lays "A=5U  B=6.4U  C=9U"
-                in front of the classifier → it only answers "B"
-                ⚠️ the numbers cannot be wrong, because it did not compute them
-```
-
-**The cost of this division**: it cannot handle situations that require inference
-(e.g. "this looks like a head-and-shoulders, so flip").  
-**The payoff**: ~360 ms per call at ~1.2k input tokens — two orders of magnitude cheaper than a
-general model — and **every decision traces back to exactly which question was answered how**.
-
-### JEV mode knobs (all hot-applied, no restart)
-
-| Group | Knobs |
-| --- | --- |
-| Coin selection | Selection mode (code filter / Jev judges) |
-| Entry | Entry type, leverage (manual slider / Jev judges), margin mode (isolated / crossed / Jev judges) |
-| Risk | Risk per trade (1–50%), max concurrent positions, margin-usage ceiling, daily-loss circuit breaker |
-| Throttling | Max entries per cycle, max entries per hour, how often held positions are re-examined |
-| Protection | Breakeven trigger, trailing-stop distance, allow shorts / resize / trailing, risk-reward floor |
-| Thresholds | Minimum confidence, how many symbols to consider per cycle |
+> Legacy experimental modes (`jev` and `ai_team`) have been retired and removed; historical database rows degrade cleanly to `strategy` on read.
 
 ---
 

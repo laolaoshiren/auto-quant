@@ -70,7 +70,6 @@
  * 本脚本**不会真的调用任何模型** —— 模型行只是数据（凭据是空的/加密的假串）。
  */
 import {
-  defaultAiTeamConfig,
   defaultStrategyConfig,
   isAiDriven,
   STRATEGY_PRESETS,
@@ -405,31 +404,6 @@ const TRADER_SPECS: TraderSpec[] = [
     tradeCount: 72,
     aiProfile: 'managed',
     intelProfile: 'mixed',
-  },
-  {
-    name: 'AI 团队 · 多角色交易台',
-    mode: 'ai_team',
-    accountIndex: null,
-    dryRun: true,
-    status: 'stopped',
-    initialEquity: 5000,
-    cycleIntervalMinutes: 15,
-    tradeCount: 96,
-    aiProfile: 'team',
-    intelProfile: 'mixed',
-  },
-  {
-    name: 'AI 团队 · 深池（绑定账户）',
-    mode: 'ai_team',
-    accountIndex: 1,
-    dryRun: true,
-    status: 'stopped',
-    initialEquity: 3000,
-    cycleIntervalMinutes: 20,
-    tradeCount: 44,
-    aiProfile: 'team',
-    intelProfile: 'mixed',
-    lastError: '连续 3 次调用模型失败：HTTP 429 rate limit exceeded（示例数据）',
   },
   {
     /*
@@ -1774,17 +1748,16 @@ function insertDecisionAtTime(input: DecisionRecordInput, rng: () => number): nu
  * ⚠️ 必须过 `StrategyConfigSchema` 的形状（读取点会 `safeParse`，不通过就
  * **静默回落到策略配置**）—— 所以这里从 shared 的工厂函数出发，只改**有界**字段。
  */
-function aiConfigFor(mode: TraderMode, rng: () => number): StrategyConfig {
-  const base = mode === 'ai_team' ? defaultAiTeamConfig() : unboundedAiManagedConfig();
+function aiConfigFor(_mode: TraderMode, rng: () => number): StrategyConfig {
+  const base = unboundedAiManagedConfig();
   return {
     ...base,
     riskControl: {
       ...base.riskControl,
-      maxPositions: mode === 'ai_team' ? intBetween(rng, 8, 20) : intBetween(rng, 3, 8),
-      btcEthMaxLeverage: mode === 'ai_team' ? intBetween(rng, 20, 125) : intBetween(rng, 5, 25),
-      altcoinMaxLeverage: mode === 'ai_team' ? intBetween(rng, 10, 50) : intBetween(rng, 3, 15),
-      /* AI 托管/团队模式按设计把门槛交给模型，但参数是"它自己改过的"，所以有值。 */
-      minConfidence: mode === 'ai_team' ? 0 : intBetween(rng, 20, 50),
+      maxPositions: intBetween(rng, 2, 6),
+      btcEthMaxLeverage: intBetween(rng, 5, 20),
+      altcoinMaxLeverage: intBetween(rng, 3, 10),
+      minConfidence: intBetween(rng, 20, 50),
     },
   };
 }

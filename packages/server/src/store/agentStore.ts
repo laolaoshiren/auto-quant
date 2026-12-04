@@ -20,18 +20,8 @@
 
 import { getDb } from '../db/index.js';
 import type { AgentRunKind, AgentRunOutcome, WakeTrigger } from '@aq/shared';
-/*
- * ⚠️ **`Intensity` 从 `loop.ts` 引入，而不是在这里再定义一份**（t61）。
- *
- * 那份联合的唯一权威是 `trader/agent/loop.ts`（`export type Intensity = 'single' | 'panel'`），
- * 而"档位"这个概念不属于存储层 —— 存储层只是把它的一个字符串写进一列。
- * 在这里重抄一份正是本仓库反复吃亏的「两处各定义一份」：分叉那天没人会发现，
- * 因为两边的取值都只是 `string`。
- *
- * 这是一条**纯类型导入**（`import type`，编译后整行消失），所以
- * `store → trader` 不产生任何运行时依赖，也不改变模块加载顺序。
- */
-import type { Intensity } from '../trader/agent/loop.js';
+/** 历史 `agent_runs.intensity` 列兼容枚举。 */
+export type Intensity = 'single' | 'panel';
 
 /* -------------------------------------------------------------------------- */
 /*  行类型                                                                     */

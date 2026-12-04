@@ -1,6 +1,5 @@
 import { AI_MANAGED_PRESET_MODEL, type Trader, type TraderStatus } from '@aq/shared';
 import { recentCycleStats, staleThresholdMs } from './staleThreshold.js';
-import { agentRuns as agentStoreRuns } from '../store/agentStore.js';
 import { aiModels, decisions, decisions as decisionStore, traders } from '../store/repositories.js';
 import { DEFAULT_MAGPIE_URL } from '../trader/teamGateway.js';
 
@@ -107,116 +106,6 @@ export function healthContext(now: number = Date.now()): HealthContext {
     }
   }
   return { statsByTrader, pendingAtByTrader };
-}
-
-/* -------------------------------------------------------------------------- */
-/*  团队岗位出勤：从日志文本里认出"谁干了活"（2026-10-17 · t111）                  */
-/* -------------------------------------------------------------------------- */
-
-/**
- * 从一条团队步骤日志里抽出 `{ role, phase, note }`。
- *
- * 形如 `[dispatch] supervisor：派出 4 个分析师并行调研`
- * （由 `manager.ts` 的 `onStep` 写成 `[${phase}] ${role}：${note}`）。
- *
- * 解析不出返回 `null` —— **不猜**。
- *
- * ## ⚠️ 为什么 `role` 段必须限定成 `[a-z][a-z_]*`
- *
- * 角色 id 全是小写下划线（`market_analyst` / `risk_officer`）。
- * 若用 `.+?`，中文也会被吃进去 —— 而 `runtime_logs` 里**另有**一种以 `[` 开头的行：
- * ```
- *   [调研] 新闻未产出：<原因>            ← manager.ts 的猎手日志
- *   [自检/ai] 模型输出未能解析…          ← selfcheckRunner
- * ```
- * 用宽判据会把它们认成"一个叫「新闻未产出」的角色"，然后**点亮编制表上不存在的一行**。
- * 那是凭空造出一次假出勤，比漏报更糟。
- */
-export function parseTeamStepLine(
-  message: string,
-): { phase: string; role: string; note: string } | null {
-  const m = /^\[([a-z_]+)\] ([a-z][a-z_]*)[：:]([\s\S]*)$/.exec(message);
-  if (m === null) return null;
-  /*
-   * `note` 去首尾空白：中文冒号写法（`role：note`）本来就没有空格，
-   * 而英文冒号写法（`role: note`）会留下一个 —— 那个前导空格到了界面上
-   * 会让 `[阶段] 产出` 之间多一个缝。两种写法都该得到同一个形状。
-   */
-  return { phase: m[1]!, role: m[2]!, note: m[3]!.trim() };
-}
-
-/**
- * 从 `cot_trace` 里抽出各角色行的角色名。
- *
- * 形如 `- technical（group/team-grunt）：…`（`agent/deskOutput.ts` 造的格式）。
- *
- * ⚠️ **与前端 `roster.ts` 的 `lastSeenOf` 是同一个正则，但刻意各写一遍**：
- * `@aq/web` 与 `@aq/server` 之间没有依赖方向（谁 import 谁都是错的），
- * 所以没法共用。两边各有一条测试钉住这个格式 —— 改格式时两边都会红。
- */
-export function parseCotTraceRoles(trace: string): string[] {
-  const roles: string[] = [];
-  for (const m of trace.matchAll(/^- ([a-z_]+)（[^）]*）：/gm)) roles.push(m[1]!);
-  return roles;
-}
-
-/** 一个岗位最近一次被观察到干活的时刻（含来源，便于核对）。 */
-export interface RoleLastSeen {
-  role: string;
-  at: string;
-  source: 'log' | 'cot';
-}
-
-/**
- * 把两路数据源**合并**成"每个岗位最后一次露面"。
- *
- * ## 为什么要两路（这是 t111 那条用户投诉的根因）
- *
- * ```
- *   cot_trace        → 只有进了 <team> 块的角色：分析师 / bull / bear / judge
- *   runtime_logs     → supervisor / risk_officer / reporter / system_engineer
- * ```
- * 只读前者，那后三个角色在界面上**永远显示"待命"** ——
- * 而线上实测 `supervisor` 在 team 域出现 **31 次**（全系统最多）。
- *
- * ## 合并规则：**取较晚者**，同一时刻偏好 `log`
- *
- * `log` 是服务端直写的出勤证据（精确到步）；`cot` 是渲染进审计块的文本（精确到轮）。
- * 同一时刻时用 `log` 更准确。
- *
- * ⚠️ **不能"log 无条件覆盖 cot"**：`runtime_logs` 表只有 500 行上限，
- * 里面可能混着比 `cot` 更旧的行 —— 无条件覆盖会把"刚刚活跃"改写成"3 天前"，
- * 症状与本次要修的完全一样，只是方向相反。
- *
- * @param logs  `runtime_logs` 里与**这一个机器人**相关的行（调用方负责过滤 traderId/scope）
- * @param cots  `[{ trace, at }]` —— 每条决策记录的 cotTrace 与时刻
- * @param systemEngineerAt 自检行的时刻（自检日志没有角色名，但确实是 `system_engineer` 在干活）。
- *   由调用方从 `scope='selfcheck'` 的行里取最大时刻；`null` = 没有自检记录。
- */
-export function mergeRoleLastSeen(
-  logs: ReadonlyArray<{ message: string; createdAt: string }>,
-  cots: ReadonlyArray<{ trace: string; timestamp: string }>,
-  systemEngineerAt: string | null = null,
-): RoleLastSeen[] {
-  const latest = new Map<string, RoleLastSeen>();
-  const bump = (role: string, at: string, source: 'log' | 'cot'): void => {
-    const prev = latest.get(role);
-    if (prev === undefined || at > prev.at || (at === prev.at && source === 'log')) {
-      latest.set(role, { role, at, source });
-    }
-  };
-
-  for (const line of logs) {
-    const step = parseTeamStepLine(line.message);
-    if (step !== null) bump(step.role, line.createdAt, 'log');
-  }
-  if (systemEngineerAt !== null) bump('system_engineer', systemEngineerAt, 'log');
-
-  for (const c of cots) {
-    for (const role of parseCotTraceRoles(c.trace)) bump(role, c.timestamp, 'cot');
-  }
-
-  return [...latest.values()].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
 }
 
 export interface TraderHealth {

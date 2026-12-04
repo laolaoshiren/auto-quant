@@ -121,7 +121,6 @@ function managerStub(): TraderManager {
     closeAllPositions: async () => ({ closed: [], cancelledPending: 0, failed: [], stillRunning: false }),
     closePosition: async () => ({ avgPrice: 0, fee: 0, stillRunning: false }),
     runCycleNow: async () => 'stub-cycle',
-    requestAgentReview: () => ({ accepted: true, note: 'stub' }),
     reconcileTrader: async () => ({ recovered: 0, corrected: 0 }),
   };
 
@@ -247,13 +246,6 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
       url: `/api/traders/${traderId}/reconcile`,
       expectsManagerCall: 'reconcileTrader',
       why: '重建账本（改本地记录）',
-    },
-    {
-      method: 'POST',
-      route: '/api/traders/:id/agent-review',
-      url: `/api/traders/${traderId}/agent-review`,
-      expectsManagerCall: 'requestAgentReview',
-      why: '真实模型调用 + 可能改参数',
     },
     {
       method: 'DELETE',

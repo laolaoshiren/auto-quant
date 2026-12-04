@@ -174,6 +174,9 @@ export interface ModelsDevMatch {
   score: number;
 }
 
+/** 运行期 models.dev 模型目录查询回调（供单价估算等调用方使用）。 */
+export type ModelsDevLookup = (gatewayId: string) => ModelsDevMatch | null;
+
 /* -------------------------------------------------------------------------- */
 /*  名字归一化                                                                  */
 /* -------------------------------------------------------------------------- */

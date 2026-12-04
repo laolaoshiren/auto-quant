@@ -6,7 +6,6 @@ import {
 } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
-  Brain,
   ChevronLeft,
   CircleStop,
   Clock,
@@ -32,7 +31,7 @@ import { api, extractStartConflict, type StartConflict, type TraderRow } from '.
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries } from '../lib/summaries';
 import { useDocumentTitle, usePolled, useTabVisible } from '../lib/hooks';
-import { useRunOnce, useAgentReview } from '../lib/actions';
+import { useRunOnce } from '../lib/actions';
 import { pickPositions } from '../lib/pickPositions';
 import { displayAvailable, displayMarginUsed } from '../lib/accountDisplay';
 /*
@@ -42,12 +41,10 @@ import { displayAvailable, displayMarginUsed } from '../lib/accountDisplay';
  */
 import { isLedgerSuspect } from '../lib/fleetTotals';
 import { Badge, Button, ErrorNote, Panel, SegmentedControl, Spinner3, cn } from '../components/ui';
-import { TraderStatusBadge } from '../components/Badges';
+import { ModeBadge, TraderStatusBadge } from '../components/Badges';
 import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
-import { ModeBadge } from '../components/TeamRoster';
 import { DecisionFeed } from '../components/DecisionFeed';
-import { AgentAuditPanel } from '../components/AgentAuditPanel';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
 import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
@@ -199,7 +196,6 @@ export function TraderPage() {
    */
   const [feedFocusOverride, setFeedFocusOverride] = useState<boolean | null>(null);
   const { runOnce, busyId: runOnceBusyId } = useRunOnce();
-  const { requestReview, busyId: reviewBusyId } = useAgentReview();
 
   const tradersQuery = usePolled((signal) => api.traders(signal), {
     intervalMs: socketOpen ? 8000 : 4000,
@@ -1183,24 +1179,6 @@ export function TraderPage() {
    * 永远不会发生的审视。
    */
   /*
-   * 旧 1.0 `AgentRuntime` 后台自审仅对暂缓中的 `ai_team` 模式生效；
-   * 智能托管 2.0（`ai_managed`）已由独立 `radar/` + `managed/` 接管且后端直接跳过旧自审，
-   * 故不再在 `ai_managed` 面板头渲染无实际效果的「AI 审视」空炮按钮。
-   */
-  const reviewAction =
-    running && trader.mode === 'ai_team' ? (
-      <Button
-        size="sm"
-        busy={reviewBusyId === trader.id}
-        title="让 AI 团队审视一次策略参数（仅多智能体模式有效）。"
-        onClick={() => void requestReview(trader.id, trader.name)}
-      >
-        <Brain aria-hidden className="h-3.5 w-3.5" />
-        AI 审视
-      </Button>
-    ) : null;
-
-  /*
    * B. 指标行：4 个关键数字，**横排卡片**（`LAYOUT.md` §0 规则 3）。
    *
    * 旧版是 280px 的竖排左指标栏，八段同权重的文字分成三组堆了一列。竖排的代价是
@@ -1716,15 +1694,7 @@ export function TraderPage() {
         |
       </span>
 
-      {trader.mode === 'ai_team' ? (
-        <span
-          className="flex shrink-0 items-center gap-1 whitespace-nowrap"
-          title="团队模式的模型由独立 magpie 网关按角色调度，与「AI 模型」列表无关。"
-        >
-          <span className="text-ink-faint">模型</span>
-          <span className="text-accent">magpie 网关</span>
-        </span>
-      ) : trader.mode === 'ai_managed' ? (
+      {trader.mode === 'ai_managed' ? (
         <span
           className="flex min-w-0 items-center gap-1"
           title={`智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`}
@@ -1819,18 +1789,12 @@ export function TraderPage() {
             <DecisionFeed
               traderId={traderId}
               running={running}
-              mode={trader?.mode ?? 'strategy'}
               exchange={exchangeAccount?.exchange}
               nextCycleAt={trader?.nextCycleAt ?? null}
               onToggleFocus={() => setFeedFocusOverride(false)}
               onSelectSymbol={selectChartSymbol}
               focusMode
-              actions={
-                <>
-                  {runNowAction}
-                  {reviewAction}
-                </>
-              }
+              actions={runNowAction}
             />
           </div>
         </div>
@@ -2158,12 +2122,6 @@ export function TraderPage() {
               )}
             </Panel>
 
-            {trader.mode === 'ai_team' && (
-              <div className="shrink-0">
-                <AgentAuditPanel traderId={traderId} />
-              </div>
-            )}
-
             {/* D. 单一交易数据表工作区 */}
             <div className="min-h-0 shrink-0">
               <TraderTables
@@ -2265,17 +2223,11 @@ export function TraderPage() {
                 <DecisionFeed
                   traderId={traderId}
                   running={running}
-                  mode={trader?.mode ?? 'strategy'}
                   exchange={exchangeAccount?.exchange}
                   nextCycleAt={trader?.nextCycleAt ?? null}
                   onToggleFocus={() => setFeedFocusOverride(true)}
                   onSelectSymbol={selectChartSymbol}
-                  actions={
-                    <>
-                      {runNowAction}
-                      {reviewAction}
-                    </>
-                  }
+                  actions={runNowAction}
                 />
               )}
             </div>

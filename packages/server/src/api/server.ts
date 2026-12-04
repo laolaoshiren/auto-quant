@@ -43,14 +43,10 @@ export {
 export {
   evaluateTraderHealth,
   healthContext,
-  mergeRoleLastSeen,
-  parseCotTraceRoles,
-  parseTeamStepLine,
   STARTUP_GRACE_MS,
   STALE_CYCLE_MULTIPLIER,
   type HealthContext,
   type HealthVerdict,
-  type RoleLastSeen,
   type TraderHealth,
 } from './health.js';
 

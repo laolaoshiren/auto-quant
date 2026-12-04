@@ -53,31 +53,6 @@ test('★ 下拉框 disabled 不等于请求里没有 —— 这正是当初踩�
   }
 });
 
-test('★★ ai_team 也必须传 null —— 复核发现的 P0（前端原本漏了它）', () => {
-  /*
-   * 用户 2026-10-12 加了「AI 团队（多智能体）」模式。而 `strategyIdFor`
-   * 原来写死 `mode === 'ai_managed' ? null : selected` —— 于是：
-   *
-   *     strategy   -> 9
-   *     ai_managed -> null
-   *     ai_team    -> 9        ← ★ 把真实策略 id 提交上去
-   *
-   * 而服务端对所有 AI 驱动模式都拒绝非 null 的 `strategyId`：
-   *
-   *     throw new Error('AI 托管模式不引用任何策略 —— 请不要为它选择策略。')
-   *
-   * **后果：`ai_team` 机器人在界面上根本创建不出来**，而且报错指向"策略"，
-   * 与用户实际做的事完全对不上。
-   *
-   * 这与上面那条 `ai_managed` 的 bug **是同一个**，只是换到了新模式的路径上 ——
-   * 根因是"哪些模式由 AI 驱动"这条规则被**各自写了一遍模式名**。
-   *
-   * 修法是让它用共享的 `isAiDriven()`（`packages/shared/src/domain.ts`）——
-   * **一处定义，处处生效**。这条测试就是那个承诺的执行者。
-   */
-  assert.equal(strategyIdFor('ai_team', 9), null, '★ ai_team 必须传 null（否则服务端拒绝）');
-});
-
 test('★ 所有 AI 驱动模式都必须传 null（加新模式时这条会红，提醒你登记）', () => {
   /*
    * 防的是"又加了一个 AI 模式、又漏改这里"。

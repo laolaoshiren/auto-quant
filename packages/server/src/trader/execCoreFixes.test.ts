@@ -40,7 +40,7 @@ import {
   lastFillForSymbol,
   reconcilePositionsForTrader,
 } from './positionReconcile.js';
-import type { ModelsDevLookup } from '../llm/modelDiscovery.js';
+import type { ModelsDevLookup } from '../llm/modelsDev.js';
 import { resolveModelTokenPricing } from './manager.js';
 import { reconcileTradeHistoryForTrader, RECONCILE_WINDOW_MS } from './tradeHistoryReconcile.js';
 

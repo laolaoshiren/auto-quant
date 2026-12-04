@@ -273,10 +273,6 @@ export function TraderConfigModal({
                   每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。
                 </p>
               </div>
-            ) : isAiDriven(trader.mode) ? (
-              <div className="rounded-lg border border-base-750 bg-base-850/40 px-3 py-2.5 text-xs leading-relaxed text-ink-lo">
-                AI 团队模式由 magpie 网关统一按角色调度，不引用固定策略与「AI 模型」列表。
-              </div>
             ) : (
               <div className="space-y-3 rounded-lg border border-base-750 bg-base-850/40 p-3">
                 <Field label="策略">

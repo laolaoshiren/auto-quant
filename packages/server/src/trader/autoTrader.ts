@@ -114,7 +114,7 @@ import {
   trades as tradeStore,
 } from '../store/repositories.js';
 import { rankPlatformHistory } from '../strategy/platformHistory.js';
-import { applyAgentPatch } from './agent/patch.js';
+import { applyAgentPatch } from './configPatch.js';
 import { rankConsensus } from '../strategy/consensus.js';
 import { pickAtrSeries } from '../strategy/atrPeriod.js';
 import {
@@ -223,12 +223,6 @@ import {
   countFundingSettlements,
   estimatePaperFundingFee,
 } from '../binance/paperWallet.js';
-import {
-  SIGNAL_HEALTH_WINDOW_DAYS,
-  signalHealthReportFor,
-  signalHealthStateKey,
-} from './intel/signalHealthReport.js';
-import { SIGNAL_LIMITS } from './intel/signalHealth.js';
 import {
   AI500_DEFAULTS,
   computeReturnPct,
@@ -348,16 +342,6 @@ export const PARAM_CHANGE_MIN_INTERVAL_MS = 30 * 60_000;
 
 /** 一小时内最多改几次参数。 */
 export const PARAM_CHANGE_MAX_PER_HOUR = 2;
-
-/**
- * **信号健康度复盘的最小间隔**（毫秒）。
- *
- * 见 `observeSignalHealth()`。10 分钟与"一轮 5–35 分钟"同量级：一个周期里最多跑
- * 一次，而**跨周期**（模型把下一次排到 120 分钟后）时仍能保证每 10 分钟有一次观测。
- * 这个查询是只读 SQL（窗口 + 条数上限），但没有任何理由每轮都跑 ——
- * 信号健康度的判据本身是按"20 笔样本"积累的，10 分钟已经完全够密。
- */
-const SIGNAL_HEALTH_INTERVAL_MS = 10 * 60_000;
 
 /**
  * 账本对账的容差 —— **绝对下限 + 权益的 0.1%，取较大者**。
@@ -902,195 +886,7 @@ const MARKET_DATA_UNAVAILABLE_MESSAGE =
  *   9. persist the decision, the orders, the trades and an equity point
  */
 
-/**
- * **事件驱动唤醒**的目标延迟 —— 收到重要事件后大约多久重新评估。
- *
- * 45 秒而不是"立刻"：成交推送会在几秒内来好几帧（部分成交、保护单触发、
- * 仓位更新），而**账本要先对齐**（`manager.scheduleFillReconcile` 有 5 秒防抖）。
- * 给一点时间让状态稳定，再让团队看 —— 否则它会基于"半更新的账本"做判断。
- */
-const EARLY_WAKE_DELAY_MS = 45_000;
-
-/**
- * 两次事件驱动唤醒之间的**最小间隔**。
- *
- * ⚠️ 这是防死循环的闸门，不是性能优化。
- *
- * 调研里 MAST 分类法的实测数据：**步骤重复占 15.7%**。
- * 而"成交 → 唤醒 → 决策 → 又成交 → 又唤醒"正是最典型的重复形状。
- * 3 分钟意味着：即使行情剧烈到连续成交，团队最多每 3 分钟重新评估一次，
- * 而**不会**陷入"刚决策完又被唤醒"的紧循环。
- */
-const EARLY_WAKE_MIN_GAP_MS = 3 * 60_000;
-
-/**
- * **进程关闭时**等一轮跑完的上限（毫秒）。
- *
- * ## 为什么比"操作员点停止"的 60 秒长得多
- *
- * 两种意图的等待成本完全不同（见 `stop()` 里的说明）：
- *
- * | 场景 | 谁在等 | 上限 |
- * |---|---|---|
- * | 操作员点停止 | **人**在屏幕前等 | 60 秒（再长就是"点了没反应"）|
- * | 部署 / 进程关闭 | **没人**在等 | 3 分钟（一轮实测 1–5 分钟）|
- *
- * ## 为什么是 3 分钟
- *
- * 实测一轮团队决策 1–5 分钟（见设计文档的性能记录），而**大部分轮次在 1 分钟内**。
- * 3 分钟覆盖了绝大多数轮次，同时把最坏情况（卡住的轮次）限制在部署脚本
- * 能接受的范围里。
- *
- * ⚠️ **这个值要与 systemd 的 `TimeoutStopSec` 匹配** —— 如果 systemd 在 90 秒时
- * 就 SIGKILL，那这里写 3 分钟也不会真的等到。deploy 脚本会设置它。
- */
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 3 * 60_000;
-
-/**
- * **该不该因为一个事件提前唤醒** —— 纯函数，四条闸门都在这里。
- *
- * ## 为什么抽成纯函数
- *
- * 这四条闸门全是**防死循环**的（MAST 实测：步骤重复占 15.7%），
- * 而它们嵌在一个需要真实数据库、交易所、模型的类里**几乎没法测**。
- * 抽出来之后每一条都能被单独钉住 —— 而"少一条闸门"的后果是
- * **机器人自己把自己唤醒到死循环**，那是灾难性的。
- *
- * @param input.mode          机器人模式（只有 `ai_team` 开启）
- * @param input.running       是否在跑
- * @param input.cycleInFlight 是否有一轮正在执行
- * @param input.nextCycleAt   原定下一次的时刻（`null` = 没有排期）
- * @param input.lastEarlyWakeAt 上次唤醒生效的时刻（`null` = 从未）
- * @param input.now           当前时刻（注入，便于测试）
- */
-export function shouldEarlyWake(input: {
-  mode: string;
-  running: boolean;
-  cycleInFlight: boolean;
-  nextCycleAt: number | null;
-  lastEarlyWakeAt: number | null;
-  now: number;
-}): { wake: boolean; reason: string } {
-  /* 闸门 0：没在跑 → 什么都不做。 */
-  if (!input.running) return { wake: false, reason: '机器人未在运行' };
-
-  /*
-   * 闸门 1：**只对 AI 团队模式**。
-   *
-   * 用户硬约束：「你现在的更新迭代**不要影响我现在实盘跑的机器人**：赚大钱」
-   *（`#10` 是 `ai_managed`）。对它在成交后插一次额外决策会**改变它的行为** ——
-   * 那正是用户说不要的。
-   */
-  if (input.mode !== 'ai_team') return { wake: false, reason: '只有 AI 团队模式使用事件驱动唤醒' };
-
-  /* 闸门 2：正在跑一轮 → 让它跑完（它本来就会重新评估）。 */
-  if (input.cycleInFlight) return { wake: false, reason: '上一轮仍在执行' };
-
-  /* 闸门 3：**最小间隔** —— 防"成交 → 唤醒 → 决策 → 成交"的紧循环。 */
-  if (
-    input.lastEarlyWakeAt !== null &&
-    input.now - input.lastEarlyWakeAt < EARLY_WAKE_MIN_GAP_MS
-  ) {
-    return { wake: false, reason: '距上次唤醒太近（防死循环）' };
-  }
-
-  /*
-   * 闸门 4：**只提前不推后** —— 已经排在更早的时刻就不动它。
-   *
-   * ⚠️ `nextCycleAt === null` 是**唤醒**而不是挡下（实测时被这条测试抓到）。
-   *
-   * `null` 的含义是"**当前没有下一次排期**"（`scheduleNextCycle` 排出定时器时写它，
-   * 定时器触发时清它）。而"没有排期"意味着**没有任何人会来看这个账户** ——
-   * 那时候收到成交事件，最该做的是**叫醒它**，而不是按"快到了"挡掉。
-   *
-   * 第一版写成 `null → remaining = 0 → 挡下`，方向正好反了。
-   */
-  if (input.nextCycleAt !== null && input.nextCycleAt - input.now <= EARLY_WAKE_DELAY_MS) {
-    return { wake: false, reason: '原定周期本来就快到了' };
-  }
-
-  return { wake: true, reason: 'ok' };
-}
-
-/**
- * **持仓剧变的触发阈值**（百分比，2026-10-13）。
- *
- * ## 为什么是 3%
- *
- * 它必须同时满足两个约束：
- * ```
- *   ① 明显大于正常的分钟级波动 —— 否则震荡市里天天触发（那不是信号）；
- *   ② 小于"一个值得重新评估"的幅度 —— 否则错过机会。
- * ```
- * 3% 是这两个约束的**保守交集**。
- *
- * ⚠️ 可由 `AQ_SHARP_MOVE_PERCENT` 覆盖 ——
- * "多大的波动值得看一眼"取决于标的与周期，硬编码一个值不合适。
- */
-const SHARP_MOVE_THRESHOLD_PERCENT = 3;
-
-/**
- * **候选池异动的阈值**（2026-10-14 加）—— 比持仓那条高。
- *
- * ## 为什么两者必须不同
- *
- * 它们要回答的问题不一样：
- * ```
- *   持仓（3%）：「我这个仓位是不是要出事了」  → 该早看
- *   候选（5%）：「市场里是不是出现了新机会」  → 值得打断当前节奏才看
- * ```
- * 用一个阈值会让**空仓的机器人被大量无关波动反复唤醒** ——
- * 而每次唤醒都是一次真实调用 + 真实 token（`DEFAULT_WAKE_POLICY.hourlyBudget`
- * 就是为这件事设的上限）。
- *
- * ⚠️ 可由 `AQ_CANDIDATE_MOVE_PERCENT` 覆盖（"多大的波动算机会"取决于行情）。
- */
-const CANDIDATE_MOVE_THRESHOLD_PERCENT = 5;
-
-/**
- * **行情剧变检测**（2026-10-13 加）—— "持续工作"缺的最后一块。
- *
- * ## 之前缺的是什么
- *
- * 已有的提前唤醒只有**一个**触发源：
- * ```
- *   manager.ts   autoTrader.requestEarlyCycle('有成交')
- * ```
- * 也就是说：**只有在【成交】之后**团队才会提前醒来。
- *
- * 而真正需要"立刻看一眼"的情形里，**大多数没有成交**：
- * ```
- *   · 持仓标的突然拉升 8% —— 该考虑止盈/移动止损，但没成交就不唤醒
- *   · 大盘急跌 —— 该考虑减仓，但没成交就不唤醒
- *   · 一个候选突破 —— 该考虑开仓，但没成交就不唤醒
- * ```
- * 于是团队**只能等到下一个周期**（最长 120 分钟）。
- *
- * ## 判据：**相对基准价的变动幅度**
- *
- * 用"上次评估时的价格"作基准，而不是"前一分钟价格"——
- * 后者会在震荡市里疯狂触发（1 分钟的噪音不是信号）。
- *
- * ⚠️ **必须配一道冷却期**（调用方负责）：行情单边时价格会**持续**偏离基准，
- * 若只看幅度，每轮都会触发 —— 而那是"同一件事重复唤醒"。
- *
- * @param input.moves     各标的相对基准价的百分比变动
- * @param input.threshold 触发阈值（百分比，取绝对值）
- * @returns 触发原因（`null` = 不触发）
- */
-export function detectSharpMove(input: {
-  moves: ReadonlyArray<{ symbol: string; changePercent: number }>;
-  threshold: number;
-}): string | null {
-  const hits = input.moves
-    .filter((m) => Number.isFinite(m.changePercent) && Math.abs(m.changePercent) >= input.threshold)
-    .sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent));
-  if (hits.length === 0) return null;
-  const top = hits[0]!;
-  const dir = top.changePercent > 0 ? '涨' : '跌';
-  const more = hits.length > 1 ? `（另有 ${hits.length - 1} 个标的同向剧变）` : '';
-  return `${top.symbol} ${dir} ${Math.abs(top.changePercent).toFixed(2)}%${more}`;
-}
 
 /**
  * **安全解析 `positions.intel_keys`**（2026-10-12）。
@@ -1408,23 +1204,6 @@ export class AutoTrader {
   private manualCloseInFlight = new Set<string>();
   /** M3.4：三段式 `finalize` 附带的新开仓初始论点暂存，成交后即时绑定 `managed_theses`。 */
   private pendingThesisPlans = new Map<string, PendingThesisPlan>();
-  /**
-   * **持仓剧变监控的定时器**（2026-10-13 加）。
-   *
-   * 与 `timer`（决策循环）**完全分开** —— 它的职责只有一个：
-   * 每隔一段时间问一次"我手上的仓位是不是发生了值得重新评估的变化"，
-   * 是就调 `requestEarlyCycle()` 把决策循环提前叫醒。
-   *
-   * ## 为什么必须是独立循环
-   *
-   * 决策循环的间隔**由模型自己定**（1–120 分钟）。而"持仓突然跌了 8%"
-   * 这件事**不等模型排期** —— 它可能发生在刚排完 120 分钟之后。
-   * 若等下一轮才发现，**止损可能已经被打掉了，而团队还在按"持有"思考**。
-   *
-   * ⚠️ 它**只在 `ai_team` 模式启动**（见 `startMoveWatch`）——
-   * 用户硬约束：不能改变现有实盘机器人（`#10 赚大钱` 是 `ai_managed`）。
-   */
-  private moveWatchTimer: NodeJS.Timeout | null = null;
 
   /**
    * **回撤守卫实时监控**（2026-11-10 用户服务器实测后新增，每 30 秒）。
@@ -1458,27 +1237,6 @@ export class AutoTrader {
   private pendingAnomalyForcedSymbols = new Set<string>();
   /** 观察笔记价位直连触发唤醒缓存的标的（单轮消费，同时并入 forcedSymbols 展开三周期 K 线）。 */
   private pendingNoteTriggeredSymbols = new Set<string>();
-  /**
-   * **各标的的基准价**（`symbol → 价格`）—— 上次评估时记下的。
-   *
-   * ⚠️ 基准要"跟着评估走"，而不是"跟着时间走"：
-   * 用"1 分钟前的价格"做基准会在震荡市里疯狂触发，
-   * 而**1 分钟的噪音不是要重新评估的理由**。
-   */
-  private moveBaseline = new Map<string, number>();
-  /**
-   * **上一个周期算出来的候选池**（2026-10-14 加）—— 供 `candidateWatchSymbols()` 用。
-   *
-   * ⚠️ 为什么复用"上一轮算过的"而不是每 60 秒重算一次：
-   * 候选池的算法要拉币池成交额 + 持仓量（多次请求 + 排序），
-   * 而**"哪些标的值得看"在 15 分钟内几乎不会变**。
-   * 每 60 秒重算一次买不到任何新信息，只会烧权重
-   *（`rest.ts` 的 `weightLimitPerMinute` 是所有请求共享的）。
-   *
-   * ⚠️ 它是**快照、不是结论**：机器人刚启动时是空数组，
-   * 那时 `candidateWatchSymbols()` 会退回配置里的 `staticCoins`。
-   */
-  private lastCandidateSymbols: readonly string[] = [];
   private running = false;
   /**
    * 模型这一轮要求的"下次什么时候再看盘"（分钟）。
@@ -1491,16 +1249,6 @@ export class AutoTrader {
    */
   private requestedNextCheckMinutes: number | undefined;
   private cycleInFlight = false;
-  /**
-   * 上一次**事件驱动唤醒**真的生效的时刻。
-   *
-   * ⚠️ 只在"真的重排了"时才更新 —— 否则被忽略的请求会不断刷新这个时间戳，
-   * 把后续真正的唤醒也一起挡掉（那会表现为"偶尔不唤醒"，很难查）。
-   *
-   * 作用见 `requestEarlyCycle()` 的第一道闸：防"成交 → 唤醒 → 决策 → 成交"
-   * 这种紧循环（MAST 实测：步骤重复占 15.7%）。
-   */
-  private lastEarlyWakeAt: number | null = null;
   /**
    * 当前那一轮的 `AbortController`。
    *
@@ -1565,13 +1313,6 @@ export class AutoTrader {
    * 这样操作者既不会被重复刷屏，也不会漏掉数值的实质变化。
    */
   private stateNotices = new Map<string, string>();
-
-  /**
-   * 上一次算**信号健康度复盘**的时刻（毫秒；节流用）。
-   *
-   * 见 `observeSignalHealth()`。0 = 还没算过（启动后第一轮就算一次）。
-   */
-  private signalHealthCheckedAt = 0;
 
   /**
    * 已经设过的**保证金模式**（symbol → 模式）。
@@ -1877,11 +1618,6 @@ export class AutoTrader {
     const cycleMs = Math.max(1, this.deps.trader.cycleIntervalMinutes) * 60_000;
     const elapsedMs = lastCycleAtMs === null ? Number.POSITIVE_INFINITY : Date.now() - lastCycleAtMs;
 
-    /*
-     * **持仓剧变监控**（2026-10-13 加）—— 见 `moveWatchTimer` 的说明。
-     * 只对 `ai_team` 启动（用户硬约束：不改现有实盘机器人的行为）。
-     */
-    void this.startMoveWatch();
     /* 回撤守卫实时监控（每 30 秒）—— 见 `guardWatchTimer` 的说明。 */
     this.startGuardWatch();
     /* 智能托管 2.0 轻量异动雷达监控（每 3 分钟）—— 重大行情提前唤醒。 */
@@ -2063,101 +1799,6 @@ export class AutoTrader {
    *   ② **只提前不推后** —— 已经排在更早的时刻时什么都不做；
    *   ③ **在飞轮次不打断** —— `cycleInFlight` 时不重排（否则会把正在跑的轮次切碎）。
    */
-  requestEarlyCycle(reason: string): void {
-    /*
-     * 读数据库而不是内存里的快照 —— **模式是可以被操作员改的**，
-     * 而"改完模式之后事件驱动还按旧模式跑"会是一个很难查的偏差。
-     */
-    let mode: string = this.deps.trader.mode;
-    try {
-      const fresh = traderStore.get(this.deps.trader.id);
-      if (fresh) mode = fresh.mode;
-    } catch {
-      /* 读失败就用启动时那份 */
-    }
-
-    const verdict = shouldEarlyWake({
-      mode,
-      running: this.running,
-      cycleInFlight: this.cycleInFlight,
-      nextCycleAt: this.nextCycleAt,
-      lastEarlyWakeAt: this.lastEarlyWakeAt,
-      now: Date.now(),
-    });
-    if (!verdict.wake) {
-      /*
-       * 被挡下时**不写日志** —— 这条路径在行情剧烈时会被频繁触发，
-       * 每次都写会把自己的日志刷掉（而"闸门挡下了"本身不是异常）。
-       */
-      return;
-    }
-
-    this.lastEarlyWakeAt = Date.now();
-    this.emit('info', `收到重要事件（${reason}）—— 提前重新评估，不等原定周期`);
-    /*
-     * `requestedMinutes` 传 1（`MIN_NEXT_CHECK_MINUTES` 的下界）——
-     * 走同一个调度入口，于是"界面倒计时""AI 请求优先"这些行为都一致。
-     */
-    this.scheduleNextCycle(false, 1);
-  }
-
-  /**
-   * **启动持仓剧变监控**（2026-10-13 加）—— "持续工作"缺的最后一块。
-   *
-   * ## 为什么需要它（与 `requestEarlyCycle` 的分工）
-   *
-   * 已有的提前唤醒只有一个触发源：**成交**。而真正需要"立刻看一眼"的情形里，
-   * **大多数没有成交**：
-   * ```
-   *   · 持仓标的突然拉升 8% —— 该考虑止盈/移动止损，但没成交就不唤醒
-   *   · 大盘急跌 —— 该考虑减仓，但没成交就不唤醒
-   * ```
-   * 于是团队**只能等到下一个周期**（最长 120 分钟）——
-   * 而**止损可能已经被打掉了，团队还在按"持有"思考**。
-   *
-   * ## 边界（刻意收窄，理由都是实测）
-   *
-   * · **只对 `ai_team`** —— 用户硬约束：不改现有实盘机器人（`#10` 是 `ai_managed`）；
-   * · **只看【已持仓】的标的** —— 请求数有界（持仓数通常 0–3），
-   *   而不是"扫描 500 个候选"（那会变成另一个行情轮询器）；
-   * · **基准价跟着【评估】走，不跟着时间走** —— 见 `moveBaseline` 的说明。
-   *
-   * ⚠️ 间隔可用 `AQ_MOVE_WATCH_SECONDS` 覆盖（默认 60 秒）——
-   * 留这个口子是为了**能验证它真的在跑**（否则要等一分钟才看到一次效果）。
-   */
-  private async startMoveWatch(): Promise<void> {
-    if (this.moveWatchTimer !== null) return;
-    /* 只对 AI 团队模式 —— 见上面"边界"。 */
-    let mode: string = this.deps.trader.mode;
-    try {
-      const fresh = traderStore.get(this.deps.trader.id);
-      if (fresh) mode = fresh.mode;
-    } catch {
-      /* 读失败就用启动时那份 */
-    }
-    if (mode !== 'ai_team') return;
-
-    const raw = Number(process.env.AQ_MOVE_WATCH_SECONDS ?? '');
-    const seconds = Number.isFinite(raw) && raw >= 10 ? Math.min(raw, 3600) : 60;
-
-    const timer = setInterval(() => {
-      void this.checkPositionMoves();
-    }, seconds * 1000);
-    /* 不因为这个定时器把进程吊住 —— 它是可丢弃的。 */
-    timer.unref();
-    this.moveWatchTimer = timer;
-    this.emit('info', `持仓剧变监控已启动（每 ${seconds} 秒检查一次，只在 AI 团队模式）。`);
-  }
-
-  /** 停止监控（`stop()` 时调用）。 */
-  private stopMoveWatch(): void {
-    if (this.moveWatchTimer !== null) {
-      clearInterval(this.moveWatchTimer);
-      this.moveWatchTimer = null;
-    }
-    this.moveBaseline.clear();
-  }
-
   /* ---------------------------------------------------------------------- */
   /*  回撤守卫实时监控                                                        */
   /* ---------------------------------------------------------------------- */
@@ -2473,183 +2114,6 @@ export class AutoTrader {
   }
 
   /**
-   * **这一轮该盯哪些候选标的**（2026-10-14 加）。
-   *
-   * ## 取哪个来源
-   *
-   * 优先用**上一个周期真正算过的候选池**（`lastCandidateSymbols`）——
-   * 那是"团队此刻认为值得看"的标的，比重新查一遍币池更准也更便宜。
-   *
-   * 装不满时再用配置里的 `staticCoins` 兜底：机器人**刚启动、还没跑过一轮**
-   * 时前者是空的，而那时恰恰需要盯住"配置里点名的标的"。
-   *
-   * ⚠️ **上限 20 个**：这不是性能约束（一次 `premiumIndex` 就能覆盖全市场），
-   * 而是**噪音约束** —— 盯 500 个标的时，任何一个涨 5% 都会唤醒团队，
-   * 而那种唤醒绝大多数没有价值。真正的候选池（`coinPoolLimit`）本来就 ≤15。
-   */
-  private candidateWatchSymbols(): string[] {
-    const seen = new Set<string>();
-    for (const s of this.lastCandidateSymbols) {
-      if (s.length > 0) seen.add(s);
-      if (seen.size >= 20) break;
-    }
-    if (seen.size === 0) {
-      for (const s of this.deps.config.coinSource?.staticCoins ?? []) {
-        if (s.length > 0) seen.add(s);
-        if (seen.size >= 20) break;
-      }
-    }
-    return [...seen];
-  }
-
-  /**
-   * **检查一次持仓剧变** —— 有的话把决策循环提前叫醒。
-   *
-   * ⚠️ **不抛错**：这是一个后台监控，它失败不该影响任何东西
-   *（下一轮决策仍会照常评估）。
-   */
-  private async checkPositionMoves(): Promise<void> {
-    try {
-      if (!this.running) return;
-      const traderId = this.deps.trader.id;
-      const open = positionStore.open(traderId);
-
-      /*
-       * ══════════════════════════════════════════════════════════════════════
-       *  ⚠️⚠️ **一次调用拿全市场价格，同时盯【持仓】与【候选池】**
-       *      （2026-10-14 扩展 —— 补上"持续工作"缺的那一半）
-       * ══════════════════════════════════════════════════════════════════════
-       *
-       * ## 原来缺的是什么
-       *
-       * 原来这里在**没有持仓时直接 `return`**：
-       * ```
-       *   if (open.length === 0) { this.moveBaseline.clear(); return; }
-       * ```
-       * 理由是"没持仓就没有持仓剧变可言" —— 那句话本身对，但它**默认了
-       * 唯一值得唤醒的事就是"已有仓位的价格动了"**。
-       *
-       * 而这个文件上面的注释（`detectSharpMove` 的文件头）**自己就点出了相反的例子**：
-       * ```
-       *   · 一个候选突破 —— 该考虑开仓，但没成交就不唤醒
-       * ```
-       * 于是就出现了一个**结构性盲区**：
-       * ```
-       *   空仓时（最该找机会的时候）→ 监控什么都不做
-       *   → 只能等 15 分钟定时器 → 而"7×24 持续找机会"恰恰要求它别干等
-       * ```
-       *
-       * ## 为什么现在这样做是【零额外成本】的
-       *
-       * 实测（2026-10-14）：`GET /fapi/v1/premiumIndex` **不带 `symbol` 时
-       * 一次返回全市场 930 个标的**的标记价与资金费率（`market.ts` 的注释
-       * 也写着 "With no symbol, Binance returns the whole universe in one weighted call"）。
-       *
-       * 所以：
-       * ```
-       *   改前：逐个持仓调 getMarkPrice → N 次请求（N = 持仓数）
-       *   改后：一次 premiumIndex()     → 1 次请求（覆盖持仓 + 候选池 + 全市场）
-       * ```
-       * **盯的标的变多了，请求数反而变少了** —— 这是这次改动能成立的关键。
-       *
-       * ## 盯谁
-       *
-       * ```
-       *   · 已持仓的标的  → 阈值用 `SHARP_MOVE_THRESHOLD_PERCENT`（3%）—— 保护仓位
-       *   · 候选池的标的  → 阈值用 `AQ_CANDIDATE_MOVE_PERCENT`（默认 5%，更高）
-       * ```
-       * ⚠️ **候选的阈值必须比持仓高**，因为两者要回答的问题不同：
-       * ```
-       *   持仓："我这个仓位是不是要出事了"     → 3% 就该看一眼
-       *   候选："市场里是不是出现了新机会"     → 5% 才值得打断当前节奏
-       * ```
-       * 用同一个阈值会让空仓的机器人**被大量无关波动反复唤醒**（那是噪音，
-       * 而噪音的代价是真实调用 + 真实 token）。
-       *
-       * ⚠️ 无持仓时不再 `return` —— 但仍要清掉**已离场标的**的基准，
-       * 否则下次再持有它时会拿一个很旧的价格比对（那会误报"剧变"）。
-       */
-      const held = new Set(open.map((p) => p.symbol));
-      const watch = new Set<string>(held);
-      for (const s of this.candidateWatchSymbols()) watch.add(s);
-
-      /* 已不在盯的标的：清基准（避免下次持有它时拿旧价比对）。 */
-      for (const symbol of [...this.moveBaseline.keys()]) {
-        if (!watch.has(symbol)) this.moveBaseline.delete(symbol);
-      }
-      if (watch.size === 0) return;
-
-      /*
-       * ⚠️ 读全市场（一次请求）。失败时**什么都不做** —— 下一轮会重试，
-       * 而"用空价格表当成价格没动"会把基准悄悄清掉。
-       */
-      const universe = await this.deps.market.premiumIndex().catch(() => []);
-      if (universe.length === 0) return;
-      const priceOf = new Map<string, number>();
-      for (const row of universe) {
-        const price = Number(row.markPrice);
-        if (Number.isFinite(price) && price > 0) priceOf.set(row.symbol, price);
-      }
-
-      const heldMoves: Array<{ symbol: string; changePercent: number }> = [];
-      const candidateMoves: Array<{ symbol: string; changePercent: number }> = [];
-      for (const symbol of watch) {
-        const price = priceOf.get(symbol);
-        if (price === undefined) continue;
-        const base = this.moveBaseline.get(symbol);
-        /*
-         * 第一次见到这个标的：只记基准，**不判断** ——
-         * 否则"刚开仓/刚进候选"会被误判成"剧变"（因为没有基准可比）。
-         */
-        if (base === undefined || !(base > 0)) {
-          this.moveBaseline.set(symbol, price);
-          continue;
-        }
-        const changePercent = ((price - base) / base) * 100;
-        (held.has(symbol) ? heldMoves : candidateMoves).push({ symbol, changePercent });
-      }
-
-      const heldReason = detectSharpMove({
-        moves: heldMoves,
-        threshold: Number(process.env.AQ_SHARP_MOVE_PERCENT ?? '') || SHARP_MOVE_THRESHOLD_PERCENT,
-      });
-      const candidateReason = detectSharpMove({
-        moves: candidateMoves,
-        threshold: Number(process.env.AQ_CANDIDATE_MOVE_PERCENT ?? '') || CANDIDATE_MOVE_THRESHOLD_PERCENT,
-      });
-      const reason = heldReason ?? candidateReason;
-      if (reason === null) return;
-
-      /*
-       * ⚠️ **触发后立刻重置基准** —— 否则价格持续偏离时会**反复触发**
-       *（那是"同一件事重复唤醒"，而 `EARLY_WAKE_MIN_GAP_MS` 只能挡住其中一部分）。
-       */
-      for (const symbol of watch) {
-        const price = priceOf.get(symbol);
-        if (price !== undefined) this.moveBaseline.set(symbol, price);
-      }
-      this.requestEarlyCycle(
-        `${heldReason !== null ? '持仓剧变' : '候选异动'}：${reason}`,
-      );
-    } catch (error) {
-      /* 后台监控失败不该影响任何东西 —— 下一轮决策仍会照常评估。 */
-      this.emit('warn', `持仓剧变监控失败（不影响决策）：${(error as Error).message}`);
-    }
-  }
-
-  /**
-   * **记下这一轮各标的的价格作为剧变基准**（`tick` 成功拿到行情后调用）。
-   *
-   * ⚠️ 基准必须**跟着评估走** —— 那正是"重新评估过了，从现在开始算"的语义。
-   * 若基准不更新，一个持续偏离的价格会让监控每轮都触发。
-   */
-  private rememberMoveBaseline(snapshots: ReadonlyArray<{ symbol: string; price: number }>): void {
-    for (const s of snapshots) {
-      if (Number.isFinite(s.price) && s.price > 0) this.moveBaseline.set(s.symbol, s.price);
-    }
-  }
-
-  /**
    * Stop the loop and **wait for the cycle already running** to finish.
    *
    * Returning while a cycle is mid-flight is what let a shutdown land between
@@ -2680,8 +2144,6 @@ export class AutoTrader {
     this.running = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    /* 持仓剧变监控也要停 —— 否则它会对已停止的机器人调用 requestEarlyCycle。 */
-    this.stopMoveWatch();
     this.stopGuardWatch();
     this.stopAnomalyWatch();
     /*
@@ -4865,12 +4327,6 @@ export class AutoTrader {
     this.annotateTradability(snapshots, account.equity);
 
     progress.candidateSymbols = snapshots.map((s) => s.symbol);
-    /*
-     * ⚠️ 同时记给**后台监控**用（`candidateWatchSymbols()`）——
-     * 它每 60 秒跑一次，而候选池每 15 分钟才算一次，所以这里存一份快照。
-     * 见 `lastCandidateSymbols` 的说明（为什么复用而不是重算）。
-     */
-    this.lastCandidateSymbols = progress.candidateSymbols;
 
     if (snapshots.length === 0) {
       await this.recordEquity(account, livePositions);
@@ -4913,13 +4369,6 @@ export class AutoTrader {
     }
 
     const snapshotBySymbol = new Map(snapshots.map((s) => [s.symbol, s]));
-    /*
-     * **把这一轮的价格记成剧变基准**（2026-10-13）。
-     *
-     * ⚠️ 基准必须**跟着评估走** —— 语义是"从现在开始，涨跌多少才值得再看一眼"。
-     * 若不更新，一个持续偏离的价格会让监控每轮都触发（同一件事重复唤醒）。
-     */
-    this.rememberMoveBaseline(snapshots.map((s) => ({ symbol: s.symbol, price: s.price })));
 
     /* --- 7. Ask the model ------------------------------------------------ */
     const promptPositions = this.buildPromptPositions(localPositions, snapshotBySymbol);
@@ -5152,7 +4601,7 @@ export class AutoTrader {
        * ```
        * ⚠️ **`strategy` 模式的行为逐字节不变** —— 那是写死策略的人真的选了那一档。
        */
-      aiManaged: this.deps.trader.mode === 'ai_managed' || this.deps.trader.mode === 'ai_team',
+      aiManaged: this.deps.trader.mode === 'ai_managed',
       account: {
         equity: account.equity,
         availableBalance: account.availableBalance,
@@ -6558,83 +6007,7 @@ export class AutoTrader {
     const rejectedCount = parsed.rejected.length + riskRejectedCount;
     if (rejectedCount > 0) parts.push(`${rejectedCount} 条被拒绝`);
 
-    /*
-     * --- 12.5 消息面信号健康度复盘（只观测，不参与决策） -------------------
-     *
-     * 排在最后一步、摘要返回之前：本轮所有交易动作都已经完成，它**只读库、只写日志**，
-     * 不 await 任何东西、内部吞掉异常 —— 所以对它唯一的正确期待是"不改变这一轮"。
-     * 为什么现在才接：`assessSignal()` 从写出来那天起只有测试引用，详见方法注释。
-     */
-    this.observeSignalHealth();
-
     return parts.join('，');
-  }
-
-  /**
-   * **消息面信号健康度复盘** —— 把 `signalHealth.assessSignal()` 接到真实数据上。
-   *
-   * ## 它接的是哪条断链（2026-11-09 审计）
-   *
-   * `intel/signalHealth.ts` 的 `assessSignal()`、`intel/attribution.ts` 的
-   * `tradesForSignal()` / `signalsWithEnoughSamples()` 从写出来那天起**只有测试引用**；
-   * `trades.intel_keys` 只写不读。于是"消息面策略失效检测"从未生效过 ——
-   * 与 `clerk` / `funnelUniverseLimit` 是同一类缺口（见
-   * `docs/archive/FINDING-clerk-unwired.md` 的更正）。
-   *
-   * 现在每个周期（节流后）读一次归因成交、算出每个信号的健康度，只写**一条**日志：
-   * 操作员在控制台的日志与周期步骤里能看到"哪个信号失效了、为什么"。
-   *
-   * ## ⚠️ 它**不改变任何交易行为**
-   *
-   * · 不降权、不拦单、不改决策，也不进提示词 —— 报告只进日志（审计流）；
-   * · 整段 try/catch：附属观测失败绝不让一轮交易失败；
-   * · `emitOnChange`：结论不变（只有胜率/样本数在动）就不重复写，避免"每轮都响的
-   *   告警"（`emitOnChange` 的注释里记录过"上百条 error 把真告警埋掉"的事故）。
-   *
-   * ## 为什么没有进提示词
-   *
-   * 那会改变模型输入（进而可能改变交易行为），超出"可观测接线"的范围 ——
-   * 方案与取舍留给 Lead 决策（见汇报），落地前不擅自改。
-   */
-  private observeSignalHealth(): void {
-    const nowMs = Date.now();
-    if (nowMs - this.signalHealthCheckedAt < SIGNAL_HEALTH_INTERVAL_MS) return;
-    this.signalHealthCheckedAt = nowMs;
-
-    try {
-      const report = signalHealthReportFor(this.deps.trader.id, {
-        windowStart: new Date(nowMs - SIGNAL_HEALTH_WINDOW_DAYS * 86_400_000).toISOString(),
-      });
-
-      if (report.summary === null) {
-        /*
-         * 样本不足 = **没有结论**，不是"健康"（§3.2）。固定 stateKey 让它只记一次；
-         * 等某个信号攒够样本（状态变化）时才会再写一条。
-         */
-        this.emitOnChange(
-          'signal-health',
-          'info',
-          `消息面信号健康度：最近 ${SIGNAL_HEALTH_WINDOW_DAYS} 天窗口内还不够样本` +
-            `（每个信号需 ≥${SIGNAL_LIMITS.MIN_SAMPLES} 笔），失效检测暂不下结论` +
-            `（窗口内情报驱动成交 ${report.attributedTrades} 笔）。`,
-          'insufficient',
-        );
-        return;
-      }
-
-      const hasFailed = report.signals.some((s) => s.verdict.health === 'failed');
-      this.emitOnChange(
-        'signal-health',
-        hasFailed ? 'warn' : 'info',
-        report.summary,
-        signalHealthStateKey(report),
-      );
-    } catch (error) {
-      /* 附属观测失败只记 warn：**不能让一轮交易因为它失败**。 */
-      log.warn(
-        `[${this.deps.trader.name}] 信号健康度复盘失败（不影响本轮交易）：${(error as Error).message}`,
-      );
-    }
   }
 
   /* ---------------------------------------------------------------------- */

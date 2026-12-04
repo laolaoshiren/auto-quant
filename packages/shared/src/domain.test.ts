@@ -671,10 +671,10 @@ test('出厂默认值本身不变 —— 传统策略模式仍然有它自己的
   assert.equal(rc.minConfidence, 75, '传统策略的默认置信度门槛仍是 75');
 });
 
-test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev 与未知模式码', () => {
+test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev / ai_team 与未知模式码', () => {
   assert.equal(normalizeTraderMode('strategy'), 'strategy');
   assert.equal(normalizeTraderMode('ai_managed'), 'ai_managed');
-  assert.equal(normalizeTraderMode('ai_team'), 'ai_team');
+  assert.equal(normalizeTraderMode('ai_team'), 'strategy');
   assert.equal(normalizeTraderMode('jev'), 'strategy');
   assert.equal(normalizeTraderMode(''), 'strategy');
   assert.equal(normalizeTraderMode(null), 'strategy');
@@ -705,7 +705,7 @@ test('★★★ P2 #11：LOG_SCOPE_LABELS / LOG_SCOPE_ICONS / logScopeKind 覆�
       scopes.add(m[1]!);
     }
   }
-  assert.ok(scopes.size >= 20, `应扫出全部服务端 logger scope，实得 ${scopes.size}`);
+  assert.ok(scopes.size >= 15, `应扫出全部服务端 logger scope，实得 ${scopes.size}`);
 
   for (const scope of scopes) {
     assert.ok(
@@ -722,5 +722,6 @@ test('★★★ P2 #11：LOG_SCOPE_LABELS / LOG_SCOPE_ICONS / logScopeKind 覆�
   assert.equal(logScopeKind('gate:broker'), 'exchange');
   assert.equal(logScopeKind('routed-model'), 'ai');
   assert.equal(logScopeKind('managed:cycle'), 'runtime');
+  assert.equal(logScopeKind('managed:review'), 'runtime');
   assert.equal(logScopeKind('radar:pulse'), 'runtime');
 });

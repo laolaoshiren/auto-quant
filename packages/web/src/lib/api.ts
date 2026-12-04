@@ -9,8 +9,6 @@
  * consume it, which keeps polling/refresh logic out of the render tree.
  */
 import type {
-  AgentRunKind,
-  AgentRunOutcome,
   AiModelConfig,
   Decision,
   DecisionRecord,
@@ -32,84 +30,12 @@ import type {
   TraderStats,
   TraderTokenBillingSummary,
   User,
-  WakeTrigger,
 } from '@aq/shared';
 
 /* -------------------------------------------------------------------------- */
 /*  Session                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/**
- * 智能体审计的响应（三张表合成一次返回）。
- *
- * ## 为什么一次返回三张表
- *
- * 界面上那一块面板要**同时**显示"这一轮做了什么 + 学到了什么 + 之前试过什么" ——
- * 分三个请求会让面板出现三次加载闪烁，而且它们天然属于同一件事（这个智能体在干什么）。
- *
- * ⚠️ 字段用**可选**（`?`）而不是必填：这三张表是后来才加进前端的，
- * 老服务端（或某张表为空）不该让整个面板崩掉 —— 与决策看板那个
- * "一条坏数据白屏"的教训一致。
- */
-export interface AgentAudit {
-  /** 每次角色运行（字段与 `AgentRunRow` 一一对应）。 */
-  runs?: Array<{
-    id: number;
-    /*
-     * ⚠️ **三个字段都用 `@aq/shared` 的联合类型收窄，而不是裸 `string`**
-     * （2026-10-17 · t53，队长裁定 3）。
-     *
-     * 理由：界面要**穷举**这三个码域并给出中文标签，而"裸 string"既不能穷举、
-     * 也不能测试（`agentRunLabels.test.ts` 的穷尽断言必须有一个有限的取值集合
-     * 可遍历）。收窄之后，标签表的 `Record<Union, string>` 才真的有约束力。
-     *
-     * ⚠️ **服务端仍然写 `string`**（`orchestrator.ts` 的 `recordRun` 端口签名），
-     * 那半边的收口归另一个任务。所以这里的收窄是"**前端消费端的契约**"，
-     * 不是"服务端保证只会发这几个值" —— 因此**运行时兜底（`?? 原码`）必须保留**：
-     * 真收到联合之外的码时，界面显示原码而不是崩掉。
-     */
-    kind: AgentRunKind;
-    trigger: WakeTrigger;
-    intensity: string;
-    steps: number;
-    /** 这一步的结果分类。 */
-    outcome: AgentRunOutcome;
-    /** 给人看的说明。 */
-    detail: string;
-    tokensIn: number;
-    tokensOut: number;
-    latencyMs: number;
-    createdAt: string;
-  }>;
-  /** 参数实验：改了什么 + 真实结果。**这是"自我迭代"的审计线索。** */
-  experiments?: Array<{
-    id: number;
-    trigger: string;
-    /** AI 给出的改参理由。 */
-    reason: string;
-    /** 改了什么（JSON 字符串）。 */
-    patchJson: string;
-    /** 实际生效的（可能被结构不变量夹过）。 */
-    appliedJson: string;
-    /** 回填前是 `null`。 */
-    outcomeTrades: number | null;
-    outcomeNetPnl: number | null;
-    outcomeEvaluatedAt: string | null;
-    createdAt: string;
-  }>;
-  /** 教训记忆（一笔平仓一条）。 */
-  memory?: Array<{
-    id: number;
-    symbol: string;
-    closeReason: string;
-    netPnl: number;
-    /** 复盘出的教训。 */
-    lesson: string;
-    createdAt: string;
-  }>;
-  pendingExperiments?: number;
-  runCount?: number;
-}
 const TOKEN_KEY = 'aq.token';
 const USER_KEY = 'aq.user';
 
@@ -1191,20 +1117,6 @@ export const api = {
       body: {},
       timeoutMs: 180_000,
     }),
-  /**
-   * 让 AI **现在**审视一次策略 —— 与 `runTraderOnce` 是两件事。
-   *
-   *   `runTraderOnce`  跑一个**决策周期**：机器人按当前参数决策一次
-   *   这个             跑一次**策略审视**：AI 反思绩效与复盘，决定要不要改参数
-   *
-   * 它下不了单，但确实会改参数（受结构守卫约束）。返回的是"请求已发出"
-   * 而不是结果 —— 审视异步执行，且仍可能被每小时预算挡下。
-   */
-  agentReview: (id: number) =>
-    request<{ ok: boolean; accepted: boolean; note: string }>(`/traders/${id}/agent-review`, {
-      method: 'POST',
-      body: {},
-    }),
   /** Rebuild the books from the exchange's fill history — never places an order. */
   reconcileTrader: (id: number) =>
     request<ReconcileResult>(`/traders/${id}/reconcile`, { method: 'POST', body: {}, timeoutMs: 90_000 }),
@@ -1270,52 +1182,6 @@ export const api = {
   traderPositions: (id: number, signal?: AbortSignal) =>
     request<PositionView[]>(`/traders/${id}/positions`, { signal }),
 
-  /**
-   * **智能体审计**（运行轨迹 / 参数实验 / 教训记忆）。
-   *
-   * 用户 2026-10-12 要求团队看板显示「有哪些智能体、都是什么分工、都在做什么」，
-   * 而这三张表此前**前端完全不可见**（仓储层有、API 没有）。
-   */
-  traderAgentAudit: (id: number, limit = 20, signal?: AbortSignal) =>
-    request<AgentAudit>(`/traders/${id}/agent-audit?limit=${limit}`, { signal }),
-  /**
-   * **各岗位"最近一次露面"的时刻**（2026-10-17 · t111）。
-   *
-   * ## 为什么需要这个端点（用户实测报的问题）
-   *
-   * 用户原话：「很多岗位，似乎**从未真正运行过**，页面上也没有显示他们**最新运行时间**」。
-   *
-   * 界面原来只从 `decision_records.cot_trace` 抽角色时刻，而那里**只有进了
-   * `<team>` 块的角色**（分析师 / bull / bear / judge）。`supervisor` /
-   * `risk_officer` / `reporter` 的出勤记在 `runtime_logs`（`scope='team'`）——
-   * 线上 supervisor 出现 31 次，界面上却写"待命"。
-   *
-   * ## 为什么不做成"每个角色一个请求"
-   *
-   * 编制表有 21 个岗位。21 个请求会把这个每次轮询都渲染的组件变成自我 DDoS。
-   * 一次拿全表，前端在内存里按 role 查。
-   */
-  traderAgentLastSeen: (id: number, signal?: AbortSignal) =>
-    request<{ roles: Array<{ role: string; at: string; source: 'log' | 'cot' }> }>(
-      `/traders/${id}/agent/last-seen`,
-      { signal },
-    ),
-  /**
-   * **一个岗位的历史工作详情**（用户要的"可点击按钮 → 看他历史工作详情"）。
-   *
-   * `total` 是**未截断的总数** —— 界面据此如实说"还有 N 条更早的"，
-   * 而不是把 `limit` 截断后的条数当成全部（那是微型的谎）。
-   */
-  traderAgentSteps: (id: number, role: string, limit = 50, signal?: AbortSignal) =>
-    request<{
-      role: string;
-      total: number;
-      steps: Array<{ at: string; phase: string | null; message: string; source: 'log' | 'cot' }>;
-      lastSeenAt: string | null;
-    }>(`/traders/${id}/agent/${encodeURIComponent(role)}/steps`, {
-      query: { limit },
-      signal,
-    }),
   traderAccount: (id: number, signal?: AbortSignal) =>
     request<{
       live: boolean;

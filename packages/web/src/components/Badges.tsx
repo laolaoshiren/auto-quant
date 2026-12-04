@@ -8,7 +8,7 @@
 import type { ReactNode } from 'react';
 import clsx from 'clsx';
 import { Check, TriangleAlert, X } from 'lucide-react';
-import type { TraderStatus } from '@aq/shared';
+import type { TraderMode, TraderStatus } from '@aq/shared';
 import { traderStatusLabel } from '@aq/shared';
 import { Badge, Dot, type Tone } from './ui';
 import type { PreflightCheck } from '../lib/api';
@@ -76,6 +76,39 @@ export function TraderStatusBadge({ status, live }: { status: TraderStatus; live
 export function SideBadge({ side }: { side: string }) {
   const long = side === 'long' || side === 'BUY';
   return <Badge tone={long ? 'up' : 'down'}>{long ? '多' : '空'}</Badge>;
+}
+
+/** 每种运行模式对应的标签文案与徽章样式（`Record<TraderMode, ...>` 保证编译期穷尽）。 */
+export const MODE_BADGE: Record<TraderMode, { text: string; className: string }> = {
+  ai_managed: { text: '智能托管', className: 'bg-up/15 text-up' },
+  strategy: { text: '固定策略', className: 'bg-base-700/80 text-ink-soft' },
+};
+
+const MODE_INLINE_CLASS: Record<TraderMode, string> = {
+  ai_managed: 'text-up',
+  strategy: 'text-ink-lo',
+};
+
+export function ModeBadge({
+  mode,
+  variant = 'pill',
+}: {
+  mode: TraderMode;
+  variant?: 'pill' | 'inline';
+}) {
+  const badge = MODE_BADGE[mode] ?? MODE_BADGE.strategy;
+  if (variant === 'inline') {
+    return (
+      <span className={`inline-flex shrink-0 whitespace-nowrap text-xs font-medium ${MODE_INLINE_CLASS[mode] ?? MODE_INLINE_CLASS.strategy}`}>
+        {badge.text}
+      </span>
+    );
+  }
+  return (
+    <span className={`inline-flex shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-medium ${badge.className}`}>
+      {badge.text}
+    </span>
+  );
 }
 
 /**

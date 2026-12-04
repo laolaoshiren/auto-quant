@@ -155,10 +155,6 @@ test('★★★ P2 #7：非团队失败轮不套用「裁决官」观望文案�
 });
 
 test('★★ P1 #11/#12 & 死代码清理源码守卫', () => {
-  const auditSrc = readFileSync(new URL('../../components/AgentAuditPanel.tsx', import.meta.url), 'utf8');
-  assert.ok(auditSrc.includes('deps: [traderId]'), 'AgentAuditPanel 必须补 deps: [traderId]');
-  assert.ok(auditSrc.includes('paused: !open || !tabVisible'), 'AgentAuditPanel 折叠或后台页签应暂停轮询');
-
   const strategySrc = readFileSync(new URL('../StrategyEditorPage.tsx', import.meta.url), 'utf8');
   assert.ok(strategySrc.includes('if (saving || savingRef.current) return null;'), 'StrategyEditorPage save 必须防重入');
   assert.ok(strategySrc.includes('routeChanged || state.kind !== \'ready\''), '切往 /strategy/new 必须重置旧策略状态');

@@ -10,7 +10,7 @@ import {
   type ManagedRiskProfileId,
   type TraderMode,
 } from '@aq/shared';
-import { Bot, Check, Flame, Scale, Shield, Users, Cpu } from 'lucide-react';
+import { Bot, Check, Flame, Scale, Shield, Cpu } from 'lucide-react';
 import {
   api,
   type AiModelRow,
@@ -248,13 +248,6 @@ const MODE_OPTIONS: ReadonlyArray<{
     desc: '按选定策略规则运行',
     badge: null,
     icon: Bot,
-  },
-  {
-    id: 'ai_team',
-    label: MODE_LABEL.ai_team,
-    desc: '多智能体协作（暂缓）',
-    badge: null,
-    icon: Users,
   },
 ];
 
@@ -563,7 +556,7 @@ export function NewTraderModal({
             </Field>
 
             <Field label="智能体运行模式">
-              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {MODE_OPTIONS.map((option) => {
                   const active = mode === option.id;
                   const Icon = option.icon;
@@ -729,13 +722,6 @@ export function NewTraderModal({
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
                 />
-              </div>
-            )}
-
-            {mode === 'ai_team' && (
-              <div className="rounded-lg border border-base-750 bg-base-850/40 px-3 py-2.5 text-xs leading-relaxed text-ink-lo">
-                <span className="font-medium text-ink-hi">模型由系统 magpie 网关统一调度</span>
-                {' · '}不使用「AI 模型」列表。
               </div>
             )}
 

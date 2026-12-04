@@ -160,26 +160,24 @@ export interface DiscoveredModel {
  * >  更新迭代**不要影响我现在实盘跑的机器人**……等这个更新做完以后新建机器人就应该
  * >  有**除了智能托管外**这次更新的模式」
  *
- * | 模式 | 是什么 | 谁在跑 |
- * |---|---|---|
- * | `strategy` | 固定策略：参数由人对策略配置决定 | — |
- * | `ai_managed` | **智能托管**：单智能体 + 定时轮询，AI 自己调参 | 实盘机器人 #10 `赚大钱` |
- * | `ai_team` | **多智能体团队**：7×24 事件驱动、分工协作、辩论裁决 | `[团队测试] 多智能体` #11 |
+ * | 模式 | 是什么 |
+ * |---|---|
+ * | `strategy` | 固定策略：参数由人对策略配置决定 |
+ * | `ai_managed` | **智能托管**：AI500 雷达 + 三段式原生工具循环 + 不可绕过硬风控 |
  *
- * ⚠️ **隔离纪律**：每个新加入的模式必须走**独立代码路径**。
- * 前几个模式的语义一个字都不能改 —— 它们上面挂着用户的真金白银。
+ * ⚠️ **隔离纪律**：每个模式必须走**独立代码路径**。
  */
-export const TRADER_MODES = ['strategy', 'ai_managed', 'ai_team'] as const;
+export const TRADER_MODES = ['strategy', 'ai_managed'] as const;
 export type TraderMode = (typeof TRADER_MODES)[number];
 
 /**
  * 将数据库/外部输入中的历史或未知模式码安全归一化为受支持的 {@link TraderMode}。
  *
- * 历史 SQLite 数据库中可能仍存有已退役的 `mode = 'jev'` 记录；
+ * 历史 SQLite 数据库中可能仍存有已退役的 `mode = 'jev'` 或 `'ai_team'` 记录；
  * 读库反序列化时统一降级为 `'strategy'`，确保服务启动与列表读取绝不抛出异常。
  */
 export function normalizeTraderMode(raw: string | null | undefined): TraderMode {
-  if (raw === 'ai_managed' || raw === 'ai_team' || raw === 'strategy') {
+  if (raw === 'ai_managed' || raw === 'strategy') {
     return raw;
   }
   return 'strategy';
@@ -188,7 +186,7 @@ export function normalizeTraderMode(raw: string | null | undefined): TraderMode 
 /**
  * 需要 AI 自己决策（而不是按固定策略执行）的模式 —— 加新模式时**必须**在这里登记。
  */
-export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed', 'ai_team'];
+export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed'];
 
 /** 这个模式是不是由 AI 驱动。 */
 export function isAiDriven(mode: TraderMode): boolean {
@@ -207,8 +205,7 @@ export const AI_MANAGED_PRESET_MODEL = 'workbuddy/deepseek-v4.1-flash';
  * 这个模式在创建/编辑机器人时，是否需要从「AI 模型」列表里挑选模型。
  *
  * - `strategy`（固定策略）：需要从「AI 模型」列表挑选；
- * - `ai_managed`（智能托管）：统一走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}；
- * - `ai_team`（AI 团队）：统一走系统 magpie 网关按角色路由。
+ * - `ai_managed`（智能托管）：统一走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}。
  */
 export function usesModelPicker(mode: TraderMode): boolean {
   return mode === 'strategy';
@@ -975,6 +972,7 @@ export const LOG_SCOPE_LABELS: Record<string, string> = {
   market: '行情',
   'market:service': '行情服务',
   'managed:cycle': '智能托管 · 周期',
+  'managed:review': '智能托管 · 复盘',
   'managed:anomaly': '智能托管 · 异动唤醒',
   'radar:pulse': '雷达 · 市场脉搏',
   'radar:derivativesFlow': '雷达 · 衍生品资金流',
@@ -1062,6 +1060,7 @@ export const LOG_SCOPE_ICONS: Record<string, string> = {
   market: '📈',
   'market:service': '📈',
   'managed:cycle': '🤖',
+  'managed:review': '📝',
   'managed:anomaly': '⚡',
   'radar:pulse': '📡',
   'radar:derivativesFlow': '🌊',

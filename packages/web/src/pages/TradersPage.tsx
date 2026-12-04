@@ -39,7 +39,7 @@ import {
 import { TraderStatusBadge } from '../components/Badges';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
 import { StartConflictModal } from '../components/StartConflictModal';
-import { ModeBadge } from '../components/TeamRoster';
+import { ModeBadge } from '../components/Badges';
 import { ManagedRiskBadge } from '../components/ManagedRiskProfileControl';
 import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
