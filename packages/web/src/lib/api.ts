@@ -783,10 +783,52 @@ export interface PreflightCheck {
   severity?: 'ok' | 'warn' | 'error';
 }
 
+export interface StartConflictPosition {
+  traderId: number;
+  traderName: string;
+  symbol: string;
+  side: 'long' | 'short';
+  quantity: number;
+  entryPrice: number;
+  leverage: number;
+  status: 'open' | 'pending';
+  stopLoss: number | null;
+  takeProfit: number | null;
+}
+
+export interface StartConflict {
+  kind: 'active_peer' | 'stopped_peer_positions';
+  peerTraderId: number;
+  peerTraderName: string;
+  positions?: StartConflictPosition[];
+}
+
 export interface StartResult {
   ok: boolean;
   preflight: PreflightCheck[];
   error?: string;
+  conflict?: StartConflict;
+}
+
+/**
+ * 从 `startTrader()` 抛出的 HTTP 409 `ApiError` 中提取结构化同钱包冲突明细；
+ * 非 409 或格式不完整时返回 `null`，回落到普通错误文案。
+ */
+export function extractStartConflict(error: unknown): StartConflict | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  const payload = error.payload;
+  if (!payload || typeof payload !== 'object') return null;
+  const conflict = (payload as { conflict?: unknown }).conflict;
+  if (!conflict || typeof conflict !== 'object') return null;
+  const c = conflict as Record<string, unknown>;
+  if (c.kind !== 'active_peer' && c.kind !== 'stopped_peer_positions') return null;
+  if (typeof c.peerTraderId !== 'number' || typeof c.peerTraderName !== 'string') return null;
+  return {
+    kind: c.kind,
+    peerTraderId: c.peerTraderId,
+    peerTraderName: c.peerTraderName,
+    positions: Array.isArray(c.positions) ? (c.positions as StartConflictPosition[]) : undefined,
+  };
 }
 
 export interface ExchangeTestResult {
@@ -1123,8 +1165,12 @@ export const api = {
    * 启动接口**不接受**这个选择，也不再有 `dryRun` 参数：服务端读 `traders.dry_run`。
    * 老数据（`dry_run = NULL`）由服务端在首次启动时用请求体补写一次，属于一次性迁移。
    */
-  startTrader: (id: number) =>
-    request<StartResult>(`/traders/${id}/start`, { method: 'POST', body: {} }),
+  startTrader: (id: number, options?: { handoffPositions?: boolean }) =>
+    request<StartResult>(`/traders/${id}/start`, {
+      method: 'POST',
+      body: options?.handoffPositions ? { handoffPositions: true } : {},
+      timeoutMs: 30_000,
+    }),
   stopTrader: (id: number) => request<{ ok: boolean }>(`/traders/${id}/stop`, { method: 'POST', body: {} }),
   /*
    * ⚠️ 这里**曾经**有一个 `resumeTrader(id)`，它 POST `/traders/${id}/resume`

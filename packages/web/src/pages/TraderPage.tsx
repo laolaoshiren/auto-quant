@@ -28,7 +28,7 @@ import {
   type ManagedRiskProfileId,
   type OrderRecord,
 } from '@aq/shared';
-import { api, type TraderRow } from '../lib/api';
+import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries } from '../lib/summaries';
 import { useDocumentTitle, usePolled, useTabVisible } from '../lib/hooks';
@@ -61,6 +61,7 @@ import {
 } from '../components/equityCurve';
 import { buildSymbolChartPriceLines } from '../components/chartPriceLines';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
+import { StartConflictModal } from '../components/StartConflictModal';
 import { TraderConfigModal } from '../components/TraderConfigModal';
 import { MoneyBadge } from './overviewParts';
 import {
@@ -132,6 +133,9 @@ export function TraderPage() {
    * 此前这个按钮**单击即停**，而列表页同一个操作是有确认的。
    */
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
+  const [startConflict, setStartConflict] = useState<StartConflict | null>(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [conflictError, setConflictError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [riskProfileBusy, setRiskProfileBusy] = useState(false);
   const [riskProfileFeedback, setRiskProfileFeedback] = useState<string | null>(null);
@@ -275,6 +279,8 @@ export function TraderPage() {
     setActionError(null);
     setConfigOpen(false);
     setStopConfirmOpen(false);
+    setStartConflict(null);
+    setConflictError(null);
     setPendingRiskProfile(null);
     setRiskProfileFeedback(null);
   }, [traderId]);
@@ -955,12 +961,23 @@ export function TraderPage() {
     }
   };
 
-  const startNow = async () => {
+  const scheduleStartFollowup = (targetId: number) => {
+    if (startFollowupTimerRef.current !== null) {
+      window.clearTimeout(startFollowupTimerRef.current);
+    }
+    startFollowupTimerRef.current = window.setTimeout(() => {
+      startFollowupTimerRef.current = null;
+      void tradersQuery.reload();
+      void fetchStats(targetId);
+    }, 1500);
+  };
+
+  const startNow = async (options?: { handoffPositions?: boolean }) => {
     if (!trader) return;
     setBusy(true);
     setActionError(null);
     try {
-      const result = await api.startTrader(trader.id);
+      const result = await api.startTrader(trader.id, options);
       const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
       if (!result.ok || blocking.length > 0) {
         setActionError(
@@ -970,19 +987,77 @@ export function TraderPage() {
       tradersQuery.reload();
       void fetchStats(trader.id);
       /* 异步启动（stopped → starting → running）：1.5 秒后再对齐一次状态（卸载时自动清理）。 */
-      if (startFollowupTimerRef.current !== null) {
-        window.clearTimeout(startFollowupTimerRef.current);
-      }
-      const targetId = trader.id;
-      startFollowupTimerRef.current = window.setTimeout(() => {
-        startFollowupTimerRef.current = null;
-        void tradersQuery.reload();
-        void fetchStats(targetId);
-      }, 1500);
+      scheduleStartFollowup(trader.id);
     } catch (err) {
-      setActionError((err as Error).message);
+      const conflict = extractStartConflict(err);
+      if (conflict) {
+        setConflictError(null);
+        setStartConflict(conflict);
+      } else {
+        setActionError((err as Error).message);
+      }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleStopPeerAndStart = async (peerTraderId: number) => {
+    if (!trader || conflictBusy) return;
+    setConflictBusy(true);
+    setConflictError(null);
+    try {
+      await api.stopTrader(peerTraderId);
+      const result = await api.startTrader(trader.id);
+      const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
+      if (!result.ok || blocking.length > 0) {
+        setConflictError(
+          '未通过预检：' + (blocking.map((check) => check.name).join('、') || result.error || '启动被拒绝。'),
+        );
+      } else {
+        setStartConflict(null);
+        scheduleStartFollowup(trader.id);
+      }
+      tradersQuery.reload();
+      void fetchStats(trader.id);
+    } catch (err) {
+      const nextConflict = extractStartConflict(err);
+      if (nextConflict) {
+        setStartConflict(nextConflict);
+        tradersQuery.reload();
+      } else {
+        setConflictError((err as Error).message);
+      }
+    } finally {
+      setConflictBusy(false);
+    }
+  };
+
+  const handleConfirmHandoff = async () => {
+    if (!trader || conflictBusy) return;
+    setConflictBusy(true);
+    setConflictError(null);
+    try {
+      const result = await api.startTrader(trader.id, { handoffPositions: true });
+      const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
+      if (!result.ok || blocking.length > 0) {
+        setConflictError(
+          '未通过预检：' + (blocking.map((check) => check.name).join('、') || result.error || '启动被拒绝。'),
+        );
+      } else {
+        setStartConflict(null);
+        scheduleStartFollowup(trader.id);
+      }
+      tradersQuery.reload();
+      void fetchStats(trader.id);
+    } catch (err) {
+      const nextConflict = extractStartConflict(err);
+      if (nextConflict) {
+        setStartConflict(nextConflict);
+      } else {
+        setConflictError((err as Error).message);
+      }
+    } finally {
+      setConflictBusy(false);
     }
   };
 
@@ -2220,6 +2295,25 @@ export function TraderPage() {
         onConfirm={() => {
           setStopConfirmOpen(false);
           void stop();
+        }}
+      />
+
+      <StartConflictModal
+        open={startConflict !== null}
+        targetTrader={trader}
+        conflict={startConflict}
+        busy={conflictBusy}
+        error={conflictError}
+        onClose={() => {
+          setStartConflict(null);
+          setConflictError(null);
+        }}
+        onStopPeerAndStart={(peerId) => void handleStopPeerAndStart(peerId)}
+        onConfirmHandoff={() => void handleConfirmHandoff()}
+        onViewPeer={(peerId) => {
+          setStartConflict(null);
+          setConflictError(null);
+          navigate(`/traders/${peerId}`);
         }}
       />
 

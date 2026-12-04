@@ -27,7 +27,7 @@ import {
   TriangleAlert,
   X,
 } from 'lucide-react';
-import { api, type PreflightCheck, type TraderRow } from '../lib/api';
+import { api, extractStartConflict, type PreflightCheck, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { usePolled } from '../lib/hooks';
 import { useRunOnce } from '../lib/actions';
@@ -196,14 +196,26 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       }
       onOpenChange(false);
     } catch (error) {
-      // 预检失败会以 4xx + preflight 列表返回，列表比一句错误信息有用得多。
-      const payload = (error as Error & { payload?: { preflight?: PreflightCheck[] } }).payload;
-      const blocking = (payload?.preflight ?? []).filter((check) => !check.ok && check.blocking);
-      notify({
-        kind: 'error',
-        title: `「${trader.name}」启动失败`,
-        body: blocking.length > 0 ? blocking.map((check) => `${check.name}：${check.detail}`).join('；') : (error as Error).message,
-      });
+      const conflict = extractStartConflict(error);
+      if (conflict) {
+        notify({
+          kind: 'info',
+          title:
+            conflict.kind === 'active_peer'
+              ? `同钱包已有「${conflict.peerTraderName}」在运行`
+              : `旧机器人「${conflict.peerTraderName}」仍有未平持仓`,
+          body: `${(error as Error).message}（请前往机器人页一键切换或过户接管）`,
+        });
+      } else {
+        // 预检失败会以 4xx + preflight 列表返回，列表比一句错误信息有用得多。
+        const payload = (error as Error & { payload?: { preflight?: PreflightCheck[] } }).payload;
+        const blocking = (payload?.preflight ?? []).filter((check) => !check.ok && check.blocking);
+        notify({
+          kind: 'error',
+          title: `「${trader.name}」启动失败`,
+          body: blocking.length > 0 ? blocking.map((check) => `${check.name}：${check.detail}`).join('；') : (error as Error).message,
+        });
+      }
     } finally {
       setBusy(false);
       setActionBusyId(null);

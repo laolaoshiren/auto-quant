@@ -116,6 +116,7 @@ function managerStub(): TraderManager {
     readCircuitBreaker: () => null,
     // 副作用成员
     startTraderAsync: () => ({ ok: true as const, preflight: [] }),
+    prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
     stopTrader: async () => undefined,
     closeAllPositions: async () => ({ closed: [], cancelledPending: 0, failed: [], stillRunning: false }),
     closePosition: async () => ({ avgPrice: 0, fee: 0, stillRunning: false }),
@@ -209,7 +210,7 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
        * 改成 `?? false`，那条方向反转会让"误调用即实盘"。
        */
       payload: { dryRun: false },
-      expectsManagerCall: 'startTraderAsync',
+      expectsManagerCall: 'prepareAndStartTraderAsync',
       why: '可以让机器人以**实盘**模式启动（真实资金下单）',
     },
     {
@@ -581,7 +582,7 @@ describe('未认证请求打敏感端点：一律 401 且零副作用', () => {
 /* -------------------------------------------------------------------------- */
 
 describe('接线证明（带有效令牌时必须真的走到业务层 —— 否则上面的 401 是恒真的）', () => {
-  it('POST /api/traders/:id/start + dryRun:false 会真的调用 manager.startTraderAsync', async () => {
+  it('POST /api/traders/:id/start + dryRun:false 会真的调用 manager.prepareAndStartTraderAsync', async () => {
     const result = await inject('POST', `/api/traders/${traderId}/start`, {
       token: validToken,
       payload: { dryRun: false },
@@ -589,8 +590,8 @@ describe('接线证明（带有效令牌时必须真的走到业务层 —— �
 
     assert.equal(result.statusCode, 200, JSON.stringify(result.body));
     assert.ok(
-      ledger.calls.includes('startTraderAsync'),
-      `带有效令牌的 start 没有触达 manager.startTraderAsync（记账：${ledger.calls.join('、') || '空'}）` +
+      ledger.calls.includes('prepareAndStartTraderAsync'),
+      `带有效令牌的 start 没有触达 manager.prepareAndStartTraderAsync（记账：${ledger.calls.join('、') || '空'}）` +
         ' —— 那说明这个端点根本没接上，上面的 401 断言就是恒真的',
     );
   });

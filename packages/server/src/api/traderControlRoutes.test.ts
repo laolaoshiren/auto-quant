@@ -26,7 +26,11 @@ let token = '';
 
 let runningSet = new Set<number>();
 let startingSet = new Set<number>();
-let startBehavior: (id: number, dryRun: boolean) => { ok: boolean; error?: string; preflight: unknown[] } = () => ({
+let startBehavior: (
+  id: number,
+  dryRun: boolean,
+  options?: { handoffPositions?: boolean },
+) => { ok: boolean; error?: string; preflight: unknown[]; conflict?: unknown; handedOffFromTraderIds?: number[] } = () => ({
   ok: true,
   preflight: [],
 });
@@ -54,6 +58,11 @@ function stubDependencies(withStaticDir: string): ApiDependencies {
       dryRunOf: () => null,
       invalidateConnectionsForAccount: () => 0,
       startTraderAsync: (id: number, dryRun: boolean) => startBehavior(id, dryRun),
+      prepareAndStartTraderAsync: async (
+        id: number,
+        dryRun: boolean,
+        options?: { handoffPositions?: boolean },
+      ) => startBehavior(id, dryRun, options),
       stopTrader: async (id: number) => {
         stopCalls.push(id);
         runningSet.delete(id);
@@ -194,6 +203,39 @@ test('traderControlRoutes: 创建/列表/启停/平仓/立即执行/对账/审�
   startBehavior = () => ({ ok: false, error: '缺少 API Key', preflight: [] });
   const startFail = await app.inject({ method: 'POST', url: `/api/traders/${botId}/start`, headers: auth() });
   assert.equal(startFail.statusCode, 400);
+
+  // 同钱包冲突返回 HTTP 409 并透传 conflict；确认 handoffPositions: true 正确透传
+  let capturedHandoff = false;
+  startBehavior = (_id, _dryRun, opts) => {
+    capturedHandoff = opts?.handoffPositions === true;
+    if (!capturedHandoff) {
+      return {
+        ok: false,
+        error: '旧机有未平持仓',
+        preflight: [],
+        conflict: {
+          kind: 'stopped_peer_positions',
+          peerTraderId: 99,
+          peerTraderName: 'old-bot',
+          positions: [],
+        },
+      };
+    }
+    return { ok: true, preflight: [], handedOffFromTraderIds: [99] };
+  };
+  const startConflict = await app.inject({ method: 'POST', url: `/api/traders/${botId}/start`, headers: auth() });
+  assert.equal(startConflict.statusCode, 409);
+  assert.equal((startConflict.json() as { conflict?: { kind?: string } }).conflict?.kind, 'stopped_peer_positions');
+  assert.equal(capturedHandoff, false);
+
+  const startWithHandoff = await app.inject({
+    method: 'POST',
+    url: `/api/traders/${botId}/start`,
+    headers: auth(),
+    payload: { handoffPositions: true },
+  });
+  assert.equal(startWithHandoff.statusCode, 200);
+  assert.equal(capturedHandoff, true);
 
   // POST /stop
   const stopped = await app.inject({ method: 'POST', url: `/api/traders/${botId}/stop`, headers: auth() });

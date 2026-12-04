@@ -593,7 +593,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      */
     const current = traders.get(id);
     if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}`, preflight: [] });
-    const body = (request.body ?? {}) as { dryRun?: unknown };
+    const body = (request.body ?? {}) as { dryRun?: unknown; handoffPositions?: unknown };
     let dryRun = current.dryRun;
     if (dryRun === undefined) {
       /* 严格只认布尔值，防止传 0 / "" 等 falsy 非布尔值把老机器人意外固化为实盘。 */
@@ -603,10 +603,19 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         `机器人 #${id} 的运行模式在本次启动时固定为「${dryRun ? '模拟盘' : '实盘'}」（老数据一次性补写；之后不再由启动决定）。`,
       );
     }
+    const handoffPositions = body.handoffPositions === true;
     /* ⚠️ 同步返回，不等启动跑完 —— 建连接/拉持仓/对账都要等，界面会像"点了没反应"（2026-10-10）。 */
     invalidateLiveView(id);
-    const result = deps.manager.startTraderAsync(id, dryRun);
-    if (!result.ok) return reply.code(400).send(result);
+    const result =
+      typeof deps.manager.prepareAndStartTraderAsync === 'function'
+        ? await deps.manager.prepareAndStartTraderAsync(id, dryRun, { handoffPositions })
+        : deps.manager.startTraderAsync(id, dryRun);
+    if (result.handedOffFromTraderIds) {
+      for (const peerId of result.handedOffFromTraderIds) invalidateLiveView(peerId);
+    }
+    if (!result.ok) {
+      return reply.code(result.conflict ? 409 : 400).send(result);
+    }
     return result;
   });
 

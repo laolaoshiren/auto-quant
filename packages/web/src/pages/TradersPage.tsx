@@ -18,7 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import type { EquitySnapshot, TraderStatus } from '@aq/shared';
-import { api, type TraderRow } from '../lib/api';
+import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries, type TraderSummary } from '../lib/summaries';
@@ -38,6 +38,7 @@ import {
 } from '../components/ui';
 import { TraderStatusBadge } from '../components/Badges';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
+import { StartConflictModal } from '../components/StartConflictModal';
 import { ModeBadge } from '../components/TeamRoster';
 import { ManagedRiskBadge } from '../components/ManagedRiskProfileControl';
 import { TraderAvatar } from '../components/TraderAvatar';
@@ -117,6 +118,9 @@ export function TradersPage() {
   const [newOpen, setNewOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<TraderRow | null>(null);
   const [pending, setPending] = useState<PendingAction>(null);
+  const [startConflict, setStartConflict] = useState<{ trader: TraderRow; conflict: StartConflict } | null>(null);
+  const [conflictBusy, setConflictBusy] = useState(false);
+  const [conflictError, setConflictError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [optimisticStarting, setOptimisticStarting] = useState<
     ReadonlyMap<number, { startedAt: number; sawStarting: boolean }>
@@ -161,8 +165,8 @@ export function TradersPage() {
     }
   };
 
-  /** 点击「启动」立即启动（无确认弹窗），同步激活乐观「启动中」防误触状态。 */
-  const startNow = async (trader: TraderRow) => {
+  /** 点击「启动」立即启动（无确认弹窗），同钱包冲突/旧机遗留仓位自动弹引导窗。 */
+  const startNow = async (trader: TraderRow, options?: { handoffPositions?: boolean }) => {
     if (optimisticStarting.has(trader.id)) return;
     setOptimisticStarting((prev) => {
       const next = new Map(prev);
@@ -179,7 +183,7 @@ export function TradersPage() {
         return next;
       });
     try {
-      const result = await api.startTrader(trader.id);
+      const result = await api.startTrader(trader.id, options);
       const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
       if (!result.ok || blocking.length > 0) {
         clearOptimistic();
@@ -192,9 +196,88 @@ export function TradersPage() {
       refreshSystem();
     } catch (err) {
       clearOptimistic();
-      setActionError((err as Error).message);
+      const conflict = extractStartConflict(err);
+      if (conflict) {
+        setConflictError(null);
+        setStartConflict({ trader, conflict });
+      } else {
+        setActionError((err as Error).message);
+      }
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleStopPeerAndStart = async (peerTraderId: number) => {
+    if (!startConflict || conflictBusy) return;
+    const target = startConflict.trader;
+    setConflictBusy(true);
+    setConflictError(null);
+    try {
+      await api.stopTrader(peerTraderId);
+      const result = await api.startTrader(target.id);
+      const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
+      if (!result.ok || blocking.length > 0) {
+        setConflictError(
+          `「${target.name}」未通过预检：` +
+            (blocking.map((check) => check.name).join('、') || result.error || '启动被拒绝。'),
+        );
+      } else {
+        setStartConflict(null);
+        setOptimisticStarting((prev) => {
+          const next = new Map(prev);
+          next.set(target.id, { startedAt: Date.now(), sawStarting: false });
+          return next;
+        });
+      }
+      reloadTraders();
+      refreshSystem();
+    } catch (err) {
+      const nextConflict = extractStartConflict(err);
+      if (nextConflict) {
+        setStartConflict({ trader: target, conflict: nextConflict });
+        reloadTraders();
+        refreshSystem();
+      } else {
+        setConflictError((err as Error).message);
+      }
+    } finally {
+      setConflictBusy(false);
+    }
+  };
+
+  const handleConfirmHandoff = async () => {
+    if (!startConflict || conflictBusy) return;
+    const target = startConflict.trader;
+    setConflictBusy(true);
+    setConflictError(null);
+    try {
+      const result = await api.startTrader(target.id, { handoffPositions: true });
+      const blocking = (result.preflight ?? []).filter((check) => !check.ok && check.blocking);
+      if (!result.ok || blocking.length > 0) {
+        setConflictError(
+          `「${target.name}」未通过预检：` +
+            (blocking.map((check) => check.name).join('、') || result.error || '启动被拒绝。'),
+        );
+      } else {
+        setStartConflict(null);
+        setOptimisticStarting((prev) => {
+          const next = new Map(prev);
+          next.set(target.id, { startedAt: Date.now(), sawStarting: false });
+          return next;
+        });
+      }
+      reloadTraders();
+      refreshSystem();
+    } catch (err) {
+      const nextConflict = extractStartConflict(err);
+      if (nextConflict) {
+        setStartConflict({ trader: target, conflict: nextConflict });
+      } else {
+        setConflictError((err as Error).message);
+      }
+    } finally {
+      setConflictBusy(false);
     }
   };
 
@@ -1035,7 +1118,7 @@ export function TradersPage() {
       )}
 
       <p className="text-xs leading-relaxed text-ink-faint">
-        启动机器人时总会先执行预检；阻断性失败会以红色显示，并阻止该循环交易。停止前会弹出确认提示，且不会自动平仓。
+        同一实盘钱包同时仅运行 1 个机器人；换机器人时若旧机留有未平持仓，可一键过户无缝接管。启动前自动预检，停止不会自动平仓。
         {system?.tradingDisabled ? ' 当前服务端已设置 GLOBAL_TRADING_DISABLED，所有启动请求都会被拒绝。' : ''}
       </p>
 
@@ -1045,6 +1128,25 @@ export function TradersPage() {
         busy={busyId !== null}
         onCancel={() => (busyId === null ? setPending(null) : undefined)}
         onConfirm={() => void runPending()}
+      />
+
+      <StartConflictModal
+        open={startConflict !== null}
+        targetTrader={startConflict?.trader ?? null}
+        conflict={startConflict?.conflict ?? null}
+        busy={conflictBusy}
+        error={conflictError}
+        onClose={() => {
+          setStartConflict(null);
+          setConflictError(null);
+        }}
+        onStopPeerAndStart={(peerId) => void handleStopPeerAndStart(peerId)}
+        onConfirmHandoff={() => void handleConfirmHandoff()}
+        onViewPeer={(peerId) => {
+          setStartConflict(null);
+          setConflictError(null);
+          navigate(`/traders/${peerId}`);
+        }}
       />
 
       <Modal

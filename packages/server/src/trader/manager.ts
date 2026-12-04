@@ -566,6 +566,7 @@ const PERMANENT_START_FAILURES = [
   /找不到 AI 模型/,
   /找不到机器人/,
   /还没有配置/,
+  /同一实盘钱包/,
 ];
 
 function isPermanentStartFailure(message: string): boolean {
@@ -576,10 +577,34 @@ function isPermanentStartFailure(message: string): boolean {
 /*  Manager                                                                    */
 /* -------------------------------------------------------------------------- */
 
+export interface StartConflictPosition {
+  traderId: number;
+  traderName: string;
+  symbol: string;
+  side: 'long' | 'short';
+  quantity: number;
+  entryPrice: number;
+  leverage: number;
+  status: 'open' | 'pending';
+  stopLoss: number | null;
+  takeProfit: number | null;
+}
+
+export interface StartConflict {
+  kind: 'active_peer' | 'stopped_peer_positions';
+  peerTraderId: number;
+  peerTraderName: string;
+  positions?: StartConflictPosition[];
+}
+
 export interface StartResult {
   ok: boolean;
   error?: string;
   preflight: PreflightCheck[];
+  /** 同实盘钱包互斥或旧机遗留未平持仓冲突明细（供控制台弹窗引导一键停旧或一键过户）。 */
+  conflict?: StartConflict;
+  /** 本次启动前已执行一键过户的原机器人 ID 列表（供路由层顺手失效旧机实时视图缓存）。 */
+  handedOffFromTraderIds?: number[];
   /**
    * 这次结果是**操作员的「停止」叠在启动过程中**产生的，而不是启动自己失败。
    *
@@ -1716,6 +1741,8 @@ export class TraderManager {
    * 都能凑成这个组合。所以启动必须**先占位、再干活**。
    */
   private readonly starting = new Set<number>();
+  /** 同实盘交易所账户的启动期互斥占位（`exchangeAccountId → traderId`），跨 await 防止并发点启动双开。 */
+  private readonly startingLiveAccounts = new Map<number, number>();
   private readonly connections = new Map<string, AnyExchangeConnection>();
   /**
    * 跨机器人共享的公开行情服务（按 `exchange:environment` 分桶）。
@@ -3180,6 +3207,25 @@ export class TraderManager {
 
     if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
 
+    const liveAccountId = !dryRun && trader.exchangeAccountId !== null ? trader.exchangeAccountId : null;
+    if (liveAccountId !== null) {
+      const peer = this.activeLivePeerOnAccount(liveAccountId, traderId);
+      if (peer) {
+        return {
+          ok: false,
+          error:
+            `同一实盘钱包同时只能运行 1 个机器人：当前「${peer.name}」正在${peer.state === 'starting' ? '启动' : '运行'}中，请先停止它再切换。`,
+          preflight: [],
+          conflict: {
+            kind: 'active_peer',
+            peerTraderId: peer.id,
+            peerTraderName: peer.name,
+          },
+        };
+      }
+      this.startingLiveAccounts.set(liveAccountId, traderId);
+    }
+
     /*
      * 占位必须在**第一个 await 之前**，否则并发 start 会双双通过上面那道检查
      * （见 `starting` 的说明）。`finally` 保证任何出口都释放 —— 启动失败时
@@ -3264,6 +3310,9 @@ export class TraderManager {
       }
     } finally {
       this.starting.delete(traderId);
+      if (liveAccountId !== null && this.startingLiveAccounts.get(liveAccountId) === traderId) {
+        this.startingLiveAccounts.delete(liveAccountId);
+      }
       /*
        * 启动循环已经结束 —— 把那面"取消启动"的旗子**收掉**。
        *
@@ -4188,6 +4237,23 @@ export class TraderManager {
     if (!guard.ok) return { ok: false, error: guard.error, preflight: [] };
     if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
 
+    if (!dryRun && trader.exchangeAccountId !== null) {
+      const peer = this.activeLivePeerOnAccount(trader.exchangeAccountId, traderId);
+      if (peer) {
+        return {
+          ok: false,
+          error:
+            `同一实盘钱包同时只能运行 1 个机器人：当前「${peer.name}」正在${peer.state === 'starting' ? '启动' : '运行'}中，请先停止它再切换。`,
+          preflight: [],
+          conflict: {
+            kind: 'active_peer',
+            peerTraderId: peer.id,
+            peerTraderName: peer.name,
+          },
+        };
+      }
+    }
+
     /*
      * ⚠️ **清掉上一轮「停止」留下的取消旗标**（2026-11-10 回归实测的真实 BUG）。
      *
@@ -4292,6 +4358,226 @@ export class TraderManager {
         this.setTraderStatus(traderId, 'error', message);
       });
     return { ok: true, preflight: [] };
+  }
+
+  /** 查找同一实盘交易所钱包下正在运行或启动中的其它实盘机器人（模拟盘/纯纸面盘豁免）。 */
+  private activeLivePeerOnAccount(
+    accountId: number,
+    excludeTraderId: number,
+  ): { id: number; name: string; state: 'running' | 'starting' } | null {
+    const reserved = this.startingLiveAccounts.get(accountId);
+    if (reserved !== undefined && reserved !== excludeTraderId) {
+      const row = traders.get(reserved);
+      return { id: reserved, name: row?.name ?? `#${reserved}`, state: 'starting' };
+    }
+    for (const [id] of this.running) {
+      if (id === excludeTraderId) continue;
+      const row = traders.get(id);
+      if (!row || row.exchangeAccountId !== accountId) continue;
+      if (this.effectiveDryRun(id, row)) continue;
+      return { id, name: row.name, state: 'running' };
+    }
+    for (const id of this.starting) {
+      if (id === excludeTraderId) continue;
+      const row = traders.get(id);
+      if (!row || row.exchangeAccountId !== accountId) continue;
+      if (this.effectiveDryRun(id, row)) continue;
+      return { id, name: row.name, state: 'starting' };
+    }
+    return null;
+  }
+
+  /** 等待同一实盘钱包下正在异步停机排空的其它实盘机器人彻底停稳。 */
+  private async waitForPeerStopDrainsOnAccount(accountId: number, excludeTraderId: number): Promise<void> {
+    for (;;) {
+      const pending: Promise<void>[] = [];
+      for (const [id, drain] of this.stoppingTraders) {
+        if (id === excludeTraderId) continue;
+        const row = traders.get(id);
+        if (!row || row.exchangeAccountId !== accountId) continue;
+        if (this.effectiveDryRun(id, row)) continue;
+        pending.push(drain.catch(() => undefined));
+      }
+      if (pending.length === 0) break;
+      await Promise.all(pending);
+    }
+  }
+
+  /**
+   * 实盘启动前置闸门（单钱包单活 + 停机旧机遗留仓位自动清理 / 显式一键过户）并异步拉起机器人。
+   *
+   * - 模拟盘（`dryRun = true`）或无交易所账户机器人直接走 `startTraderAsync`，零额外开销；
+   * - 同实盘钱包已有运行/启动中的实盘机器人 → 返回 `conflict.kind = 'active_peer'`；
+   * - 同实盘钱包仅有已停机机器人且留有 DB `open`/`pending` 行：
+   *   1) 先自动替旧机跑一次对账，将在交易所已平掉的僵死行干净记账结清；
+   *   2) 若交易所仍有真实未平仓位/挂单：
+   *      · `handoffPositions !== true` → 返回 `conflict.kind = 'stopped_peer_positions'` 供操作员确认；
+   *      · `handoffPositions === true` → 原子过户持仓/保护单/论点给当前机器人并立即启动。
+   */
+  async prepareAndStartTraderAsync(
+    traderId: number,
+    dryRun: boolean,
+    options: { handoffPositions?: boolean } = {},
+  ): Promise<StartResult> {
+    const trader = traders.get(traderId);
+    const guard = startGuard({
+      traderId,
+      globalTradingDisabled: env.globalTradingDisabled,
+      traderExists: trader !== undefined,
+      running: this.running.has(traderId),
+      starting: this.starting.has(traderId),
+      shuttingDown: this.shutdownInProgress,
+    });
+    if (!guard.ok) return { ok: false, error: guard.error, preflight: [] };
+    if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
+
+    if (dryRun || trader.exchangeAccountId === null) {
+      return this.startTraderAsync(traderId, dryRun);
+    }
+
+    const accountId = trader.exchangeAccountId;
+    if (this.startingLiveAccounts.get(accountId) === traderId) {
+      return { ok: false, error: '该机器人正在启动中，请稍候。', preflight: [] };
+    }
+    const immediatePeer = this.activeLivePeerOnAccount(accountId, traderId);
+    if (immediatePeer) {
+      return {
+        ok: false,
+        error:
+          `同一实盘钱包同时只能运行 1 个机器人：当前「${immediatePeer.name}」正在${immediatePeer.state === 'starting' ? '启动' : '运行'}中，请先停止它再切换。`,
+        preflight: [],
+        conflict: {
+          kind: 'active_peer',
+          peerTraderId: immediatePeer.id,
+          peerTraderName: immediatePeer.name,
+        },
+      };
+    }
+
+    // 同步抢占该实盘钱包的启动锁，防止两次并发点击跨 await 双开，并清掉旧取消旗标。
+    this.cancelledStarts.delete(traderId);
+    this.startingLiveAccounts.set(accountId, traderId);
+    let handedOffFromTraderIds: number[] | undefined;
+    let handedToAsyncStart = false;
+    try {
+      await this.waitForPeerStopDrainsOnAccount(accountId, traderId);
+      if (this.cancelledStarts.has(traderId) || this.shutdownInProgress) {
+        return { ok: false, cancelled: true, error: '启动已在准备阶段被取消。', preflight: [] };
+      }
+
+      // 等完停机排空后再确认一次没有别的实盘机器人抢先启动
+      const peerAfterWait = this.activeLivePeerOnAccount(accountId, traderId);
+      if (peerAfterWait) {
+        return {
+          ok: false,
+          error:
+            `同一实盘钱包同时只能运行 1 个机器人：当前「${peerAfterWait.name}」正在${peerAfterWait.state === 'starting' ? '启动' : '运行'}中，请先停止它再切换。`,
+          preflight: [],
+          conflict: {
+            kind: 'active_peer',
+            peerTraderId: peerAfterWait.id,
+            peerTraderName: peerAfterWait.name,
+          },
+        };
+      }
+
+      let peerRows = positions.openByOtherTradersOnAccount(accountId, traderId);
+      if (peerRows.length > 0) {
+        // 先替已停机旧机跑一遍对账，将在交易所其实已经平掉的僵死持仓干净结清
+        const peerIds = [...new Set(peerRows.map((r) => r.trader_id))];
+        for (const peerId of peerIds) {
+          if (this.running.has(peerId) || this.starting.has(peerId)) continue;
+          try {
+            await this.reconcileTrader(peerId);
+          } catch (error) {
+            log.warn(
+              `启动前清理已停机机器人 #${peerId} 的遗留持仓对账失败（将按既有记录拦截/提示）：${(error as Error).message}`,
+            );
+          }
+        }
+        if (this.cancelledStarts.has(traderId) || this.shutdownInProgress) {
+          return { ok: false, cancelled: true, error: '启动已在准备阶段被取消。', preflight: [] };
+        }
+        peerRows = positions.openByOtherTradersOnAccount(accountId, traderId);
+      }
+
+      if (peerRows.length > 0) {
+        if (!options.handoffPositions) {
+          const uniquePeerNames = [...new Set(peerRows.map((r) => r.trader_name))];
+          const uniqueSymbols = [...new Set(peerRows.map((r) => r.symbol))];
+          const conflictPositions: StartConflictPosition[] = peerRows.map((r) => ({
+            traderId: r.trader_id,
+            traderName: r.trader_name,
+            symbol: r.symbol,
+            side: r.side,
+            quantity: r.quantity,
+            entryPrice: r.entry_price,
+            leverage: r.leverage,
+            status: r.status === 'pending' ? 'pending' : 'open',
+            stopLoss: r.stop_loss,
+            takeProfit: r.take_profit,
+          }));
+          return {
+            ok: false,
+            error:
+              `同一实盘钱包的已停机机器人「${uniquePeerNames.join('、')}」仍持有 ${peerRows.length} 笔未平持仓/挂单（${uniqueSymbols.join('、')}）。请先平仓，或确认「一键过户持仓并启动」由当前机器人无缝接管。`,
+            preflight: [],
+            conflict: {
+              kind: 'stopped_peer_positions',
+              peerTraderId: peerRows[0]!.trader_id,
+              peerTraderName: peerRows[0]!.trader_name,
+              positions: conflictPositions,
+            },
+          };
+        }
+
+        const handoff = positions.handoffFromAccountPeers({
+          accountId,
+          targetTraderId: traderId,
+          targetTraderName: trader.name,
+          excludedTraderIds: [...this.running.keys(), ...this.starting.keys()],
+        });
+        if (handoff.transferred.length > 0) {
+          handedOffFromTraderIds = handoff.sourceTraders.map((s) => s.traderId);
+          for (const src of handoff.sourceTraders) {
+            runtimeLogs.write(
+              src.traderId,
+              'info',
+              'manager',
+              `已将 ${src.symbols.length} 笔未平持仓/挂单（${src.symbols.join('、')}）原样过户交接给「${trader.name}」。`,
+            );
+          }
+          const srcLabels = handoff.sourceTraders.map((s) => `「${s.traderName}」`).join('、');
+          const allSymbols = [...new Set(handoff.transferred.map((t) => t.symbol))];
+          runtimeLogs.write(
+            traderId,
+            'info',
+            'manager',
+            `已从 ${srcLabels} 过户接管 ${handoff.transferred.length} 笔持仓/挂单（${allSymbols.join('、')}），保留原入场价与交易所保护单并继续管理。`,
+          );
+        }
+      }
+
+      // 释放前置占位前紧接同步进入 startTraderAsync（中间无 await，startTrader 会立即重新占位）
+      if (this.startingLiveAccounts.get(accountId) === traderId) {
+        this.startingLiveAccounts.delete(accountId);
+      }
+      handedToAsyncStart = true;
+      const started = this.startTraderAsync(traderId, dryRun);
+      return handedOffFromTraderIds && handedOffFromTraderIds.length > 0
+        ? { ...started, handedOffFromTraderIds }
+        : started;
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+        preflight: [],
+      };
+    } finally {
+      if (!handedToAsyncStart && this.startingLiveAccounts.get(accountId) === traderId) {
+        this.startingLiveAccounts.delete(accountId);
+      }
+    }
   }
 
   async stopTrader(traderId: number): Promise<void> {

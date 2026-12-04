@@ -71,6 +71,28 @@ export interface PeakVsRealisedRow {
   profitable: number;
 }
 
+export interface AccountPeerPositionRow extends PositionRow {
+  trader_name: string;
+}
+
+export interface PositionHandoffSummary {
+  transferred: Array<{
+    positionId: number;
+    fromTraderId: number;
+    fromTraderName: string;
+    symbol: string;
+    side: 'long' | 'short';
+    quantity: number;
+    entryPrice: number;
+    status: 'open' | 'pending';
+  }>;
+  sourceTraders: Array<{
+    traderId: number;
+    traderName: string;
+    symbols: string[];
+  }>;
+}
+
 export const positions = {
   /**
    * **峰值浮盈 → 实际落袋**的对照，**按平仓原因分组**。
@@ -178,20 +200,168 @@ export const positions = {
    */
   openSymbolsForOtherTradersOnAccount(accountId: number, excludeTraderId: number): Set<string> {
     return new Set(
-      getDb()
-        .all<{ symbol: string }>(
-          `SELECT DISTINCT p.symbol
-             FROM positions p
-             JOIN traders t ON t.id = p.trader_id
-            WHERE t.exchange_account_id = ?
-              AND p.trader_id != ?
-              AND COALESCE(t.dry_run, 0) = 0
-              AND p.status IN ('open', 'pending')`,
-          accountId,
-          excludeTraderId,
-        )
-        .map((r) => r.symbol),
+      this.openByOtherTradersOnAccount(accountId, excludeTraderId).map((r) => r.symbol),
     );
+  },
+
+  /**
+   * 同一实盘交易所账户下，其它实盘机器人当前处于 `open` 或 `pending` 状态的完整持仓行（含原机器人名称）。
+   * 供单钱包单活守卫检测旧机遗留仓位与一键过户交接使用。
+   */
+  openByOtherTradersOnAccount(accountId: number, excludeTraderId: number): AccountPeerPositionRow[] {
+    return getDb().all<AccountPeerPositionRow>(
+      `SELECT p.*, t.name AS trader_name
+         FROM positions p
+         JOIN traders t ON t.id = p.trader_id
+        WHERE t.exchange_account_id = ?
+          AND p.trader_id != ?
+          AND COALESCE(t.dry_run, 0) = 0
+          AND p.status IN ('open', 'pending')
+        ORDER BY p.opened_at, p.id`,
+      accountId,
+      excludeTraderId,
+    );
+  },
+
+  /**
+   * 原子过户交接：将同一实盘账户下已停机机器人的未平仓位/待成交挂单，连同在途保护单、
+   * 开仓手续费关联订单行及活跃 `managed_theses`，一次性迁入 `targetTraderId`。
+   *
+   * 历史已平仓成交与旧订单全部原样留在原机器人账本里，确保双方历史绩效干净隔离、
+   * 且新机器人平仓时能准确读到开仓费与保护单意图（`take_profit` / `stop_loss`）。
+   */
+  handoffFromAccountPeers(input: {
+    accountId: number;
+    targetTraderId: number;
+    targetTraderName: string;
+    excludedTraderIds?: readonly number[];
+  }): PositionHandoffSummary {
+    const excluded = new Set(input.excludedTraderIds ?? []);
+    return getDb().transaction(() => {
+      const db = getDb();
+      const rows = this.openByOtherTradersOnAccount(input.accountId, input.targetTraderId);
+      if (rows.length === 0) {
+        return { transferred: [], sourceTraders: [] };
+      }
+
+      for (const row of rows) {
+        if (excluded.has(row.trader_id)) {
+          throw new Error(
+            `机器人「${row.trader_name}」仍在运行或启动中，请先停止后再过户交接持仓。`,
+          );
+        }
+      }
+
+      const targetActiveSymbols = new Set(
+        db
+          .all<{ symbol: string }>(
+            "SELECT symbol FROM positions WHERE trader_id = ? AND status IN ('open', 'pending')",
+            input.targetTraderId,
+          )
+          .map((r) => r.symbol),
+      );
+      const handedSymbols = new Set<string>();
+      for (const row of rows) {
+        if (targetActiveSymbols.has(row.symbol) || handedSymbols.has(row.symbol)) {
+          throw new Error(
+            `目标机器人「${input.targetTraderName}」已存在或发生重复的 ${row.symbol} 持仓/挂单冲突，无法自动过户，请先手工核对。`,
+          );
+        }
+        handedSymbols.add(row.symbol);
+      }
+
+      const transferred: PositionHandoffSummary['transferred'] = [];
+      const bySource = new Map<number, { traderName: string; symbols: Set<string> }>();
+      const stamp = now();
+
+      for (const row of rows) {
+        const tag = `[过户接管] 由「${row.trader_name}」原样交接给「${input.targetTraderName}」`;
+        const nextReasoning = row.open_reasoning.includes(tag)
+          ? row.open_reasoning
+          : `${row.open_reasoning ? `${row.open_reasoning}\n` : ''}${tag}`;
+
+        db.run(
+          'UPDATE positions SET trader_id = ?, open_reasoning = ? WHERE id = ?',
+          input.targetTraderId,
+          nextReasoning,
+          row.id,
+        );
+
+        // 1) 同步过户挂在交易所上的保护单/入场挂单（按单号精确匹配）
+        const linkedIds = [row.stop_order_id, row.tp_order_id, row.entry_order_id].filter(
+          (v): v is string => typeof v === 'string' && v.trim().length > 0,
+        );
+        for (const oid of linkedIds) {
+          db.run(
+            'UPDATE orders SET trader_id = ? WHERE trader_id = ? AND exchange_order_id = ?',
+            input.targetTraderId,
+            row.trader_id,
+            oid,
+          );
+        }
+
+        // 2) 同步过户该持仓周期内尚未终结的委托及已成交开仓费订单（供平仓记账查 entryFee 与对账 ownOrders）
+        db.run(
+          `UPDATE orders
+              SET trader_id = ?
+            WHERE trader_id = ?
+              AND symbol = ?
+              AND (
+                status IN ('NEW', 'PARTIALLY_FILLED')
+                OR (purpose = 'entry' AND julianday(created_at) >= julianday(?) - 0.0007)
+              )`,
+          input.targetTraderId,
+          row.trader_id,
+          row.symbol,
+          row.opened_at,
+        );
+
+        // 3) 若存在活跃持仓论点且目标机器人同标的尚无活跃论点，一并交接（保留 MAE/时间止损/归因）
+        if (row.status === 'open') {
+          const targetHasActiveThesis =
+            db.get<{ id: number }>(
+              "SELECT id FROM managed_theses WHERE trader_id = ? AND symbol = ? AND status = 'active' LIMIT 1",
+              input.targetTraderId,
+              row.symbol,
+            ) !== undefined;
+          if (!targetHasActiveThesis) {
+            db.run(
+              "UPDATE managed_theses SET trader_id = ?, updated_at = ? WHERE trader_id = ? AND symbol = ? AND status = 'active'",
+              input.targetTraderId,
+              stamp,
+              row.trader_id,
+              row.symbol,
+            );
+          }
+        }
+
+        const statusNorm: 'open' | 'pending' = row.status === 'pending' ? 'pending' : 'open';
+        transferred.push({
+          positionId: row.id,
+          fromTraderId: row.trader_id,
+          fromTraderName: row.trader_name,
+          symbol: row.symbol,
+          side: row.side,
+          quantity: row.quantity,
+          entryPrice: row.entry_price,
+          status: statusNorm,
+        });
+
+        let bucket = bySource.get(row.trader_id);
+        if (!bucket) {
+          bucket = { traderName: row.trader_name, symbols: new Set<string>() };
+          bySource.set(row.trader_id, bucket);
+        }
+        bucket.symbols.add(row.symbol);
+      }
+
+      const sourceTraders = [...bySource.entries()].map(([traderId, info]) => ({
+        traderId,
+        traderName: info.traderName,
+        symbols: [...info.symbols],
+      }));
+      return { transferred, sourceTraders };
+    });
   },
 
   /**
