@@ -60,6 +60,35 @@ export const MAX_NEXT_CHECK_MINUTES = 120;
 export const MANAGED_MIN_NEXT_CHECK_MINUTES = 3;
 export const MANAGED_MAX_NEXT_CHECK_MINUTES = 15;
 
+/** 纯量化模式对齐 K 线收盘后的固定缓冲（+3 秒，确保交易所已完成该根 K 线收盘归档）。 */
+export const QUANT_BAR_CLOSE_OFFSET_MS = 3_000;
+
+/** 纯量化整点对齐的最小间隔下限（10 秒），避免定时器微抖早触发几毫秒导致同一根 K 线连跑两轮。 */
+export const QUANT_MIN_ALIGNED_GAP_MS = 10_000;
+
+/**
+ * 计算纯量化模式对齐下一根周期 K 线收盘（+offsetMs）所需的等待毫秒数。
+ *
+ * 例：15m 周期在 `20:11:00` 调用 → 对齐到 `20:15:03`（等待 4m03s）；
+ *     在 `20:15:03.005` 刚跑完（耗时 1ms）调用 → 对齐到 `20:30:03`（等待 14m59.995s）；
+ *     若定时器早触发 20ms 在 `20:15:02.980` 跑完 → 距 `20:15:03` 不足 10 秒，自动顺延至 `20:30:03` 杜绝双发。
+ */
+export function alignDelayToBarCloseMs(
+  nowMs: number,
+  intervalMinutes: number,
+  offsetMs = QUANT_BAR_CLOSE_OFFSET_MS,
+): number {
+  const safeMinutes = Number.isFinite(intervalMinutes) && intervalMinutes >= 1 ? Math.round(intervalMinutes) : 1;
+  const intervalMs = safeMinutes * 60_000;
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const baseBoundary = Math.floor(safeNow / intervalMs) * intervalMs + offsetMs;
+  let target = baseBoundary > safeNow ? baseBoundary : baseBoundary + intervalMs;
+  if (target - safeNow < QUANT_MIN_ALIGNED_GAP_MS) {
+    target += intervalMs;
+  }
+  return Math.max(QUANT_MIN_ALIGNED_GAP_MS, target - safeNow);
+}
+
 export interface NextCheckBounds {
   minMinutes?: number;
   maxMinutes?: number;
@@ -112,6 +141,8 @@ export function nextCycleDelayMs(input: {
   cycleIntervalMinutes: number;
   requestedMinutes?: number;
   mode?: string;
+  /** 可选当前时间戳（毫秒），纯量化对齐 K 线收盘时刻时使用（便于确定性单测注入）。 */
+  nowMs?: number;
 }): number {
   /*
    * 下限 1 分钟，且**必须先挡住 `NaN`**：
@@ -125,7 +156,10 @@ export function nextCycleDelayMs(input: {
   const configuredMinutes = Number.isFinite(configured) && configured > 1 ? configured : 1;
   const requested = clampNextCheckMinutes(input.requestedMinutes, nextCheckBoundsForMode(input.mode));
   const targetMinutes = requested ?? configuredMinutes;
-  const normalMs = targetMinutes * 60_000;
+  const normalMs =
+    input.mode === 'quant'
+      ? alignDelayToBarCloseMs(input.nowMs ?? Date.now(), targetMinutes)
+      : targetMinutes * 60_000;
   if (!input.failed) return normalMs;
   return Math.min(FAILED_CYCLE_RETRY_MS, normalMs);
 }

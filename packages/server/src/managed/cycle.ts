@@ -259,6 +259,10 @@ export interface ManagedCycleInput {
   activeNotes?: readonly ManagedNote[];
   /** 可选由异动唤醒预先传递的笔记价位触发标的（单轮消费，与本轮实时检测结果取并集）。 */
   noteTriggeredSymbols?: readonly string[] | ReadonlySet<string>;
+  /** 纯量化模式专用：解除 LLM 6 标的上下文截断，将全 30 扫描池中所有顺势达标/强关注候选一并展开。 */
+  expandAllActionableForQuant?: boolean;
+  /** 纯量化模式专用：跳过不使用的 1m K 线 REST 拉取，进一步压降单轮延迟与接口权重。 */
+  skip1mKlines?: boolean;
   nowMs?: number;
 }
 
@@ -772,6 +776,29 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       expandOrder.push(c.symbol);
     }
   }
+  if (input.expandAllActionableForQuant) {
+    const strongFloor = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
+    const extraQuantPicks = rankResult.ranked
+      .filter(
+        (c) =>
+          !seen.has(c.symbol) &&
+          c.bias !== 'neutral' &&
+          c.archetype !== 'compression' &&
+          c.wallBlocked !== true &&
+          c.counterMacro !== true &&
+          (c.qualified === true || c.score >= strongFloor),
+      )
+      .sort((a, b) => {
+        const qa = a.qualified ? 1 : 0;
+        const qb = b.qualified ? 1 : 0;
+        if (qa !== qb) return qb - qa;
+        return b.score - a.score;
+      });
+    for (const c of extraQuantPicks) {
+      seen.add(c.symbol);
+      expandOrder.push(c.symbol);
+    }
+  }
 
   const derivativesFlowBySymbol = new Map<string, SymbolDerivativesFlow>();
   const skipPublicRest =
@@ -792,12 +819,12 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     }
   };
 
-  // 4) 仅对展开标的并发补拉 1m(30) K 线 + 确保对应 MarketSnapshot 就绪 + P2.2 衍生品流（优雅降级）
+  // 4) 仅对展开标的并发补拉 1m(30) K 线（纯量化跳过）+ 确保对应 MarketSnapshot 就绪 + P2.2 衍生品流（优雅降级）
   const dossiers = await mapConcurrent(expandOrder, CONCURRENCY, async (sym) => {
     const item = rawInputs.get(sym)!;
     const radar = scoreBySym.get(sym)!;
     const [k1m, ensuredSnap, derivFlow] = await Promise.all([
-      safeGetKlines(sym, '1m', MANAGED_KLINE_BARS),
+      input.skip1mKlines ? Promise.resolve<Kline[]>([]) : safeGetKlines(sym, '1m', MANAGED_KLINE_BARS),
       snapshotBySymbol.has(sym)
         ? Promise.resolve(snapshotBySymbol.get(sym)!)
         : typeof input.marketData.buildSnapshot === 'function'

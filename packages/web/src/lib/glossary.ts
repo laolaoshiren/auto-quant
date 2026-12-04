@@ -52,6 +52,7 @@ export const PAGE_LABEL = {
   overview: '总览',
   traders: '机器人',
   strategy: '策略工作室',
+  backtest: 'WFO 回测台',
   market: '行情',
   models: 'AI 模型',
   exchanges: '交易所',

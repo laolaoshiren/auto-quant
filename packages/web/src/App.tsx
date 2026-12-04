@@ -19,6 +19,9 @@ const StrategyListPage = lazy(() => import('./pages/StrategyListPage').then((m) 
 const StrategyEditorPage = lazy(() =>
   import('./pages/StrategyEditorPage').then((m) => ({ default: m.StrategyEditorPage })),
 );
+const BacktestPage = lazy(() =>
+  import('./pages/BacktestPage').then((m) => ({ default: m.BacktestPage })),
+);
 const MarketPage = lazy(() => import('./pages/MarketPage').then((m) => ({ default: m.MarketPage })));
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const DataPage = lazy(() => import('./pages/DataPage').then((m) => ({ default: m.DataPage })));
@@ -125,6 +128,14 @@ export function App() {
             element={
               <Lazy>
                 <StrategyEditorPage />
+              </Lazy>
+            }
+          />
+          <Route
+            path="/backtest"
+            element={
+              <Lazy>
+                <BacktestPage />
               </Lazy>
             }
           />

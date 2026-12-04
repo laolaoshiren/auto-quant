@@ -251,3 +251,14 @@ test('runQuantDecisionCycle 对已有持仓一律输出 HOLD 且永不触发主�
   assert.equal(result.decisions[0]!.action, 'hold');
   assert.equal(result.decisions[0]!.symbol, 'BTCUSDT');
 });
+
+test('★★★ managed/cycle.ts 解除纯量化 6 标的截断并跳过无用 1m K 线拉取（结构守卫）', async () => {
+  const { readFileSync } = await import('node:fs');
+  const cycleSrc = readFileSync(new URL('../managed/cycle.ts', import.meta.url), 'utf8');
+  const autoSrc = readFileSync(new URL('../trader/autoTrader.ts', import.meta.url), 'utf8');
+
+  assert.match(cycleSrc, /if \(input\.expandAllActionableForQuant\)/);
+  assert.match(cycleSrc, /input\.skip1mKlines \? Promise\.resolve<Kline\[\]>\(\[\]\)/);
+  assert.match(autoSrc, /expandAllActionableForQuant:\s*this\.deps\.trader\.mode === 'quant'/);
+  assert.match(autoSrc, /skip1mKlines:\s*this\.deps\.trader\.mode === 'quant'/);
+});

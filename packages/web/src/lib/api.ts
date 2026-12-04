@@ -34,6 +34,9 @@ import type {
   TraderStats,
   TraderTokenBillingSummary,
   User,
+  WfoBacktestJobSnapshot,
+  WfoBacktestPresetCatalog,
+  WfoBacktestRequest,
 } from '@aq/shared';
 
 /* -------------------------------------------------------------------------- */
@@ -1366,6 +1369,16 @@ export const api = {
       query: { symbol, interval, limit, exchange },
       signal,
     }),
+
+  /* --- backtest (WFO) --- */
+  backtestPresets: (signal?: AbortSignal) =>
+    request<WfoBacktestPresetCatalog>('/backtest/presets', { signal }),
+  backtestJobs: (signal?: AbortSignal) =>
+    request<{ running: boolean; jobs: WfoBacktestJobSnapshot[] }>('/backtest/jobs', { signal }),
+  backtestJob: (id: string, signal?: AbortSignal) =>
+    request<WfoBacktestJobSnapshot>(`/backtest/jobs/${encodeURIComponent(id)}`, { signal }),
+  startBacktestWfo: (body: WfoBacktestRequest) =>
+    request<WfoBacktestJobSnapshot>('/backtest/wfo', { method: 'POST', body }),
 };
 
 /** M3.4：智能托管 2.0 雷达评分、持仓论点与反例衰减笔记视图。 */

@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { hashPassword } from '../crypto/vault.js';
 import { env, webDistDir } from '../env.js';
 import { eventBus } from '../events.js';
+import { WfoBacktestService } from '../backtest/wfoService.js';
 import { createLogger, setLogSink } from '../logger.js';
 import { runtimeLogs, users } from '../store/repositories.js';
 import {
@@ -25,6 +26,7 @@ import {
   type ApiDependencies,
   type RouteContext,
 } from './routes/context.js';
+import { registerBacktestRoutes } from './routes/backtestRoutes.js';
 import { registerExchangeModelRoutes } from './routes/exchangeModelRoutes.js';
 import { registerMarketEventsRoutes } from './routes/marketEventsRoutes.js';
 import { registerSystemAuthRoutes } from './routes/systemAuthRoutes.js';
@@ -248,6 +250,21 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
   const authed = { preHandler: requireAuth(deps.jwtSecret, tokenRevoked) };
 
 
+  const wfoBacktest =
+    deps.wfoBacktest ??
+    new WfoBacktestService(() => {
+      const m = deps.publicConnection?.market;
+      if (!m || typeof m.klinesInRange !== 'function' || typeof m.fundingRateHistory !== 'function') {
+        return null;
+      }
+      return {
+        klinesInRange: (symbol, interval, startTime, endTime, limit) =>
+          m.klinesInRange(symbol, interval, startTime, endTime, limit),
+        fundingRateHistory: (symbol, startTime, endTime, limit) =>
+          m.fundingRateHistory(symbol, startTime, endTime, limit),
+      };
+    });
+
   const routeCtx: RouteContext = {
     app,
     deps,
@@ -260,6 +277,7 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
     liveView: createLiveViewCache(deps),
     getPublicGateMarket: createPublicGateMarketLoader(),
     telegramNotifier: deps.telegramNotifier ?? new TelegramNotifier(deps.vault),
+    wfoBacktest,
   };
 
   registerSystemAuthRoutes(routeCtx);
@@ -267,6 +285,7 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
   registerTraderControlRoutes(routeCtx);
   registerTraderDataRoutes(routeCtx);
   registerMarketEventsRoutes(routeCtx);
+  registerBacktestRoutes(routeCtx);
 
   /* --- Server logs to the console ---------------------------------------- */
 

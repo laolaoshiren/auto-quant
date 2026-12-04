@@ -119,6 +119,7 @@ import { applyAgentPatch } from './configPatch.js';
 import { rankConsensus } from '../strategy/consensus.js';
 import { pickAtrSeries } from '../strategy/atrPeriod.js';
 import {
+  alignDelayToBarCloseMs,
   clampNextCheckMinutes,
   nextCheckBoundsForMode,
   nextCycleDelayMs,
@@ -1639,13 +1640,20 @@ export class AutoTrader {
        * 日志要说清"为什么没有立刻跑"，否则操作员会以为启动卡住了
        *（这正是原来那句注释想避免的体验问题）。
        */
-      const waitMs = cycleMs - elapsedMs;
+      const isQuant = this.deps.trader.mode === 'quant';
+      const nowMs = Date.now();
+      const waitMs = isQuant
+        ? alignDelayToBarCloseMs(nowMs, this.deps.trader.cycleIntervalMinutes)
+        : cycleMs - elapsedMs;
+      const targetIso = new Date(nowMs + waitMs).toISOString().slice(11, 19);
       this.emit(
         'info',
-        `距上次决策仅 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟（周期 ${this.deps.trader.cycleIntervalMinutes} 分钟）` +
-          ` —— 不重复分析，约 ${Math.ceil(waitMs / 60_000)} 分钟后进行下一轮。`,
+        isQuant
+          ? `纯量化按 ${this.deps.trader.cycleIntervalMinutes}m K 线收盘对齐（+3s）—— 距上次决策 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟，约 ${Math.ceil(waitMs / 60_000)} 分钟后（UTC ${targetIso}）执行下一轮。`
+          : `距上次决策仅 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟（周期 ${this.deps.trader.cycleIntervalMinutes} 分钟）` +
+              ` —— 不重复分析，约 ${Math.ceil(waitMs / 60_000)} 分钟后进行下一轮。`,
       );
-      this.nextCycleAt = Date.now() + waitMs;
+      this.nextCycleAt = nowMs + waitMs;
       this.timer = setTimeout(() => {
         this.timer = null;
         this.nextCycleAt = null;
@@ -4042,6 +4050,8 @@ export class AutoTrader {
         calibration: managedCalibration,
         activeNotes: activeNotesForCycle,
         noteTriggeredSymbols: wakeNoteSymbols,
+        expandAllActionableForQuant: this.deps.trader.mode === 'quant',
+        skip1mKlines: this.deps.trader.mode === 'quant',
       });
       if (managedRadar.snapshots.length > 0) {
         snapshots = managedRadar.snapshots;

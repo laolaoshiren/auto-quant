@@ -991,6 +991,7 @@ export const LOG_SCOPE_LABELS: Record<string, string> = {
   'managed:review': '智能托管 · 复盘',
   'managed:anomaly': '智能托管 · 异动唤醒',
   quant: '纯量化引擎',
+  'backtest:wfo': 'WFO 回测引擎',
   'notify:telegram': 'Telegram 推送',
   analytics: '交易诊断',
   'radar:pulse': '雷达 · 市场脉搏',
@@ -1082,6 +1083,7 @@ export const LOG_SCOPE_ICONS: Record<string, string> = {
   'managed:review': '📝',
   'managed:anomaly': '⚡',
   quant: '📐',
+  'backtest:wfo': '🧪',
   'notify:telegram': '✈️',
   analytics: '🔬',
   'radar:pulse': '📡',
@@ -1169,6 +1171,7 @@ export function logScopeKind(scope: string | null | undefined): LogScopeKind {
     scope.startsWith('market:') ||
     scope.startsWith('managed:') ||
     scope === 'quant' ||
+    scope.startsWith('backtest:') ||
     scope.startsWith('notify:') ||
     scope === 'analytics' ||
     scope.startsWith('radar:') ||
@@ -2139,4 +2142,170 @@ export interface TradeQualityReport {
   counterfactualSummary: CounterfactualSummary;
   counterfactuals: TradeCounterfactualView[];
   insights: TradeQualityInsight[];
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Quant Walk-Forward Out-of-Sample (WFO) Backtest Workbench                 */
+/* -------------------------------------------------------------------------- */
+
+export type WfoUniversePresetId = 'core_majors' | 'set_a_12' | 'set_b_12' | 'custom';
+
+export type WfoCompareMode = 'baseline_vs_variant' | 'three_profiles';
+
+export type WfoMacroRegimeMode = 'block_counter' | 'half_risk' | 'off';
+
+export interface WfoBacktestParams {
+  riskPerTradePercent: number;
+  maxPositions: number;
+  minScoreThreshold: number;
+  stopLossAtrMultiple: number;
+  takeProfitRMultiple: number;
+  breakevenTriggerR: number;
+  trailingStartR: number;
+  timeStopHours: number;
+  enableDynamicDrawdownThrottle: boolean;
+  btcMacroRegimeMode: WfoMacroRegimeMode;
+}
+
+export interface WfoBacktestRequest {
+  compareMode: WfoCompareMode;
+  baseProfile: ManagedRiskProfileId;
+  universePreset: WfoUniversePresetId;
+  customSymbols?: string[];
+  days: number;
+  folds: number;
+  initialEquity: number;
+  variant?: Partial<WfoBacktestParams>;
+}
+
+export interface WfoUniversePresetView {
+  id: Exclude<WfoUniversePresetId, 'custom'>;
+  name: string;
+  description: string;
+  symbols: string[];
+  estimatedSeconds: number;
+}
+
+export interface WfoFalsifiedGuardHint {
+  field: keyof WfoBacktestParams;
+  rule: string;
+  reason: string;
+}
+
+export interface WfoBacktestPresetCatalog {
+  universes: WfoUniversePresetView[];
+  baselines: Record<ManagedRiskProfileId, WfoBacktestParams>;
+  falsifiedHints: WfoFalsifiedGuardHint[];
+}
+
+export interface WfoFoldView {
+  foldIndex: number;
+  startTime: number;
+  endTime: number;
+  days: number;
+  totalReturnPct: number;
+  maxDrawdownPct: number;
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  sharpe: number;
+  calmar: number;
+  avgR: number;
+  totalFees: number;
+  totalFundingFee: number;
+  liquidationCount: number;
+}
+
+export interface WfoCurvePoint {
+  time: number;
+  equity: number;
+  returnPct: number;
+  drawdownPct: number;
+}
+
+export interface WfoTradeSample {
+  id: number;
+  symbol: string;
+  side: PositionSide;
+  entryTime: number;
+  exitTime: number;
+  holdingHours: number;
+  entryPrice: number;
+  exitPrice: number;
+  leverage: number;
+  netPnl: number;
+  fee: number;
+  fundingFee: number;
+  rMultiple: number;
+  entryScore: number;
+  entryArchetype?: string;
+  closeReason: string;
+}
+
+export interface WfoProfileResultView {
+  id: string;
+  name: string;
+  isBaseline: boolean;
+  params: WfoBacktestParams;
+  totalDays: number;
+  foldsCount: number;
+  positiveFolds: number;
+  compoundedReturnPct: number;
+  meanFoldReturnPct: number;
+  annualizedReturnPct: number;
+  stitchedMaxDrawdownPct: number;
+  worstFoldMaxDrawdownPct: number;
+  calmar: number;
+  sharpe: number;
+  dsr: number;
+  tStat: number;
+  totalTrades: number;
+  winRatePct: number;
+  profitFactor: number;
+  avgR: number;
+  totalFees: number;
+  totalFundingFee: number;
+  liquidationCount: number;
+  closeReasonCounts: Record<string, number>;
+  folds: WfoFoldView[];
+  equityCurve: WfoCurvePoint[];
+  recentTrades: WfoTradeSample[];
+}
+
+export interface WfoOverfitVerdict {
+  level: 'passed' | 'caution' | 'rejected';
+  headline: string;
+  reasons: string[];
+  warnings: string[];
+}
+
+export interface WfoBacktestResult {
+  compareMode: WfoCompareMode;
+  baseProfile: ManagedRiskProfileId;
+  universeLabel: string;
+  symbolsLoaded: string[];
+  skippedSymbols: string[];
+  days: number;
+  folds: number;
+  initialEquity: number;
+  dataStartTime: number;
+  dataEndTime: number;
+  cacheHitRatio: number;
+  durationMs: number;
+  profiles: WfoProfileResultView[];
+  verdict: WfoOverfitVerdict;
+}
+
+export type WfoJobStatus = 'queued' | 'fetching' | 'running' | 'done' | 'failed';
+
+export interface WfoBacktestJobSnapshot {
+  id: string;
+  status: WfoJobStatus;
+  progressPct: number;
+  progressMessage: string;
+  createdAt: string;
+  finishedAt: string | null;
+  request: WfoBacktestRequest;
+  result: WfoBacktestResult | null;
+  error: string | null;
 }

@@ -62,6 +62,41 @@ export class BinanceMarketData {
   }
 
   /**
+   * 按起止时间戳拉取历史 8h 资金费率序列（用于纯量化 WFO 回测还原真实持仓资金费现金流）。
+   */
+  async fundingRateHistory(
+    symbol: string,
+    startTime: number,
+    endTime: number,
+    limit = 1000,
+  ): Promise<Array<{ fundingTime: number; fundingRate: number }>> {
+    try {
+      const rows = await this.rest.publicGet<
+        Array<{ symbol: string; fundingRate: string; fundingTime: number }>
+      >('/fapi/v1/fundingRate', {
+        symbol: normalizeSymbol(symbol),
+        startTime: Math.max(0, Math.trunc(startTime)),
+        endTime: Math.max(0, Math.trunc(endTime)),
+        limit: Math.min(Math.max(1, Math.trunc(limit)), 1000),
+      });
+      if (!Array.isArray(rows)) return [];
+      const out: Array<{ fundingTime: number; fundingRate: number }> = [];
+      for (const r of rows) {
+        if (!r || typeof r !== 'object') continue;
+        const fundingTime = Number(r.fundingTime);
+        const fundingRate = Number(r.fundingRate);
+        if (!Number.isFinite(fundingTime) || !Number.isFinite(fundingRate)) continue;
+        out.push({ fundingTime, fundingRate });
+      }
+      out.sort((a, b) => a.fundingTime - b.fundingTime);
+      return out;
+    } catch (error) {
+      log.debug(`fundingRateHistory failed for ${symbol}: ${(error as Error).message}`);
+      return [];
+    }
+  }
+
+  /**
    * Klines with the live, unfinished candle removed.
    *
    * Feeding a partial candle into EMA/RSI/MACD makes indicators jitter on every

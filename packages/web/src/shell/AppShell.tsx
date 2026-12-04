@@ -11,6 +11,7 @@ import {
   CircleHelp,
   FlaskConical,
   LayoutDashboard,
+  LineChart,
   LogOut,
   Menu,
   Moon,
@@ -43,6 +44,7 @@ const PRIMARY_LINKS = [
   { to: '/', label: PAGE_LABEL.overview, icon: LayoutDashboard, end: true },
   { to: '/traders', label: PAGE_LABEL.traders, icon: Bot, end: false },
   { to: '/strategy', label: PAGE_LABEL.strategy, icon: FlaskConical, end: false },
+  { to: '/backtest', label: PAGE_LABEL.backtest, icon: LineChart, end: false },
   { to: '/market', label: PAGE_LABEL.market, icon: ChartCandlestick, end: false },
   { to: '/data', label: PAGE_LABEL.data, icon: ScrollText, end: false },
 ] as const;

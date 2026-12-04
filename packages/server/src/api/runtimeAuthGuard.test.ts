@@ -325,6 +325,20 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
       payload: {},
       why: '触发向 Telegram 出站测试消息（未配 Token 时直接本地返回 200，不触网）',
     },
+    {
+      method: 'POST',
+      route: '/api/backtest/wfo',
+      url: '/api/backtest/wfo',
+      payload: {
+        compareMode: 'baseline_vs_variant',
+        baseProfile: 'aggressive',
+        universePreset: 'core_majors',
+        days: 30,
+        folds: 3,
+        initialEquity: 100,
+      },
+      why: '启动消耗 CPU 与公共行情权重的后台 WFO 样本外回测任务（必须鉴权，防未认证 DoS）',
+    },
   ];
 }
 

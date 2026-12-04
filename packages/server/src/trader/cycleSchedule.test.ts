@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  alignDelayToBarCloseMs,
   clampNextCheckMinutes,
   FAILED_CYCLE_RETRY_MS,
   MANAGED_MAX_NEXT_CHECK_MINUTES,
@@ -8,6 +9,7 @@ import {
   MAX_NEXT_CHECK_MINUTES,
   MIN_NEXT_CHECK_MINUTES,
   nextCycleDelayMs,
+  QUANT_BAR_CLOSE_OFFSET_MS,
 } from './cycleSchedule.js';
 
 /* -------------------------------------------------------------------------- */
@@ -192,5 +194,40 @@ test('★ ai_managed 2.0 动态间隔严格钳在 3–15 分钟（只许加速�
   assert.equal(
     nextCycleDelayMs({ failed: true, cycleIntervalMinutes: 15, requestedMinutes: 3, mode: 'ai_managed' }),
     3 * 60_000,
+  );
+});
+
+test('★★★ quant 模式精准对齐周期 K 线收盘后 +3s，且防早触发抖动双发', () => {
+  // 20:11:00 UTC → 下一根 15m 收盘对齐 20:15:03（等待 4m03s）
+  const at2011 = Date.parse('2026-12-04T12:11:00.000Z');
+  const delay1 = nextCycleDelayMs({
+    failed: false,
+    cycleIntervalMinutes: 15,
+    mode: 'quant',
+    nowMs: at2011,
+  });
+  assert.equal(at2011 + delay1, Date.parse('2026-12-04T12:15:03.000Z'));
+
+  // 刚在 12:15:03.005 跑完（耗时 1ms）→ 下一轮对齐 12:30:03.000
+  const justAfterClose = Date.parse('2026-12-04T12:15:03.005Z');
+  const delay2 = alignDelayToBarCloseMs(justAfterClose, 15);
+  assert.equal(justAfterClose + delay2, Date.parse('2026-12-04T12:30:03.000Z'));
+
+  // 定时器早触发 20ms 在 12:15:02.980 跑完 → 距 12:15:03 不足 10s，必须顺延到 12:30:03 杜绝同棒双发
+  const earlyJitter = Date.parse('2026-12-04T12:15:02.980Z');
+  const delay3 = alignDelayToBarCloseMs(earlyJitter, 15);
+  assert.equal(earlyJitter + delay3, Date.parse('2026-12-04T12:30:03.000Z'));
+
+  // 失败轮次仍按 min(5m, alignedDelay) 短重试
+  const at1201 = Date.parse('2026-12-04T12:01:00.000Z');
+  assert.equal(
+    nextCycleDelayMs({ failed: true, cycleIntervalMinutes: 15, mode: 'quant', nowMs: at1201 }),
+    FAILED_CYCLE_RETRY_MS,
+  );
+  // 若距下次整点收盘比 5m 还短（如 12:13:00 → 2m03s），保持更短的整点对齐
+  const at1213 = Date.parse('2026-12-04T12:13:00.000Z');
+  assert.equal(
+    nextCycleDelayMs({ failed: true, cycleIntervalMinutes: 15, mode: 'quant', nowMs: at1213 }),
+    2 * 60_000 + QUANT_BAR_CLOSE_OFFSET_MS,
   );
 });

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { PositionView } from '@aq/shared';
+import type { WfoBacktestService } from '../../backtest/wfoService.js';
 import type { ExchangeConnection } from '../../binance/bootstrap.js';
 import type { Vault } from '../../crypto/vault.js';
 import { maskSecret } from '../../crypto/vault.js';
@@ -63,6 +64,8 @@ export interface ApiDependencies {
   webDistDir?: string;
   /** 可选传入共享的 Telegram 通知服务（生产由 `index.ts` 注入，单测缺省时按当前 `vault` 独立创建）。 */
   telegramNotifier?: TelegramNotifier;
+  /** 可选传入 WFO 回测服务（测试可注入假数据集加载器）。 */
+  wfoBacktest?: WfoBacktestService;
 }
 
 /**
@@ -222,4 +225,5 @@ export interface RouteContext {
   liveView: LiveViewCache;
   getPublicGateMarket: () => Promise<PublicGateMarketHandle>;
   telegramNotifier: TelegramNotifier;
+  wfoBacktest: WfoBacktestService;
 }
