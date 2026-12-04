@@ -7,15 +7,39 @@ import { after, before, beforeEach, test } from 'node:test';
 
 import { Vault } from '../crypto/vault.js';
 import { closeDb, initDb } from '../db/index.js';
-import { settings } from '../store/repositories.js';
+import { aiModels, settings, traders } from '../store/repositories.js';
 import {
   TelegramNotifier,
   beijingDateKeyOf,
   beijingHourOf,
   escapeTelegramHtml,
+  fmtTgHoldMinutes,
+  fmtTgPrice,
+  fmtTgSignedPct,
+  fmtTgSignedUsd,
   isWithinBeijingQuietHours,
   maskTelegramToken,
+  tgModeLabel,
+  tgPnlDot,
 } from './telegramNotifier.js';
+
+/** 校验 Telegram HTML 标签严格配对，杜绝 `can't parse entities` 400 报错。 */
+function assertBalancedTelegramHtml(html: string): void {
+  const stack: string[] = [];
+  const tagRe = /<\/?(b|i|code|pre|blockquote|u|s)>/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(html)) !== null) {
+    const token = m[0];
+    const name = m[1]!;
+    if (token.startsWith('</')) {
+      const top = stack.pop();
+      assert.equal(top, name, `标签未配对：期望 </${top ?? 'none'}>，实际遇到 ${token}\n${html}`);
+    } else {
+      stack.push(name);
+    }
+  }
+  assert.deepEqual(stack, [], `存在未闭合标签：${stack.join(', ')}\n${html}`);
+}
 
 let workDir = '';
 let vault: Vault;
@@ -33,13 +57,38 @@ after(() => {
 
 beforeEach(() => {
   const db = initDb(path.join(workDir, 'test.sqlite'));
-  db.exec('DELETE FROM settings;');
+  db.exec('DELETE FROM trades; DELETE FROM positions; DELETE FROM traders; DELETE FROM ai_models; DELETE FROM settings;');
 });
 
-test('maskTelegramToken / escapeTelegramHtml / isWithinBeijingQuietHours 纯函数边界准确', () => {
+test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 格式化辅助函数边界准确', () => {
   assert.equal(maskTelegramToken('123456789:ABCDEFGH_1234'), '123456•••1234');
   assert.equal(maskTelegramToken('short'), '••••••');
   assert.equal(escapeTelegramHtml('<script>&"a"'), '&lt;script&gt;&amp;"a"');
+
+  // 价格格式化：绝不出现 JS 浮点长尾或科学计数法
+  assert.equal(fmtTgPrice(68421.5), '68421.50');
+  assert.equal(fmtTgPrice(142.35), '142.35');
+  assert.equal(fmtTgPrice(65.96467644846301), '65.9647');
+  assert.equal(fmtTgPrice(2.15), '2.15');
+  assert.equal(fmtTgPrice(0.1642), '0.1642');
+  assert.equal(fmtTgPrice(0.00001234), '0.00001234');
+  assert.equal(fmtTgPrice(null), '—');
+  assert.equal(fmtTgPrice(0), '—');
+
+  // 金额/百分比消除 -0.00 伪负号
+  assert.equal(fmtTgSignedUsd(-0.0001), '+0.00 U');
+  assert.equal(fmtTgSignedUsd(5.32), '+5.32 U');
+  assert.equal(fmtTgSignedUsd(-1.24), '-1.24 U');
+  assert.equal(fmtTgSignedPct(-0.0001), '+0.00%');
+  assert.equal(tgPnlDot(1.2), '🟢');
+  assert.equal(tgPnlDot(-0.5), '🔴');
+  assert.equal(tgPnlDot(0), '⚪');
+  assert.equal(fmtTgHoldMinutes(42), '42m');
+  assert.equal(fmtTgHoldMinutes(195), '3.3h');
+  assert.equal(fmtTgHoldMinutes(36 * 60), '1d 12h');
+  assert.equal(tgModeLabel('ai_managed'), '智能托管');
+  assert.equal(tgModeLabel('quant'), '纯量化');
+  assert.equal(tgModeLabel('strategy'), '固定策略');
 
   // 2026-12-04 00:30 Beijing = 2026-12-03 16:30 UTC
   const bj0030 = Date.parse('2026-12-03T16:30:00.000Z');
@@ -106,4 +155,142 @@ test('TelegramNotifier 加密保存 Token、不回显明文、支持留空保旧
   assert.equal(notifier.notifyCriticalAlert('cb:21', '触发单日亏损熔断', '亏损超 12%', now + 30_000), false);
   await notifier.flushForTest();
   assert.equal(sent.length, 2);
+  assertBalancedTelegramHtml(String(sent[0]!.body.text));
+  assertBalancedTelegramHtml(String(sent[1]!.body.text));
+});
+
+test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中文模式名与 HTML 严格配对', async () => {
+  const sent: Array<{ text: string }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init?.body ?? '{}') as { text?: string };
+      sent.push({ text: String(body.text ?? '') });
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:TEST_SECRET_TOKEN_XYZ',
+    chatId: '987654321',
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+
+  // 1. 开仓通知：价格干净、带止盈止损距入场百分比与 R 倍数
+  assert.equal(
+    notifier.notifyPositionOpen({
+      traderName: '印钞机 <A&B>',
+      dryRun: false,
+      symbol: 'SOLUSDT',
+      side: 'short',
+      leverage: 15,
+      entryPrice: 65.96467644846301,
+      notionalUsd: 185.4,
+      stopLoss: 67.2839,
+      takeProfit: 60.0,
+      equity: 42.85,
+    }),
+    true,
+  );
+
+  // 2. 平仓通知
+  assert.equal(
+    notifier.notifyTradeClosed({
+      traderName: '印钞机',
+      dryRun: false,
+      symbol: 'BTCUSDT',
+      side: 'short',
+      leverage: 17,
+      netPnl: 5.32,
+      fee: 0.185,
+      closeReason: 'take_profit',
+      holdMinutes: 192,
+      equity: 48.17,
+    }),
+    true,
+  );
+
+  // 3. 入金校准通知
+  assert.equal(
+    notifier.notifyFundTransfer({
+      traderName: '印钞机',
+      netTransfer: 60,
+      previousHwm: 42.85,
+      nextHwm: 102.85,
+      equity: 102.85,
+    }),
+    true,
+  );
+
+  // 4. 每日早报：实盘/模拟分区，且输出中文模式名（不再泄漏 ai_managed / quant）
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+  const liveTrader = traders.create({
+    name: '印钞机',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 40,
+    dryRun: false,
+    mode: 'ai_managed',
+  });
+  const paperTrader = traders.create({
+    name: '纯量化对照',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 100,
+    dryRun: true,
+    mode: 'quant',
+  });
+  traders.setStatus(liveTrader.id, 'running');
+  traders.setStatus(paperTrader.id, 'running');
+
+  const bj0900 = Date.parse('2026-12-05T01:00:00.000Z');
+  assert.equal(await notifier.maybeSendDailyReport(bj0900), true);
+  await notifier.flushForTest();
+
+  assert.equal(sent.length, 4);
+  for (const msg of sent) {
+    assertBalancedTelegramHtml(msg.text);
+    assert.ok(msg.text.includes('<blockquote>'), '消息应使用卡片区块分区');
+  }
+
+  // 开仓校验
+  assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
+  assert.ok(!sent[0]!.text.includes('65.96467644846301'));
+  assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));
+  assert.ok(sent[0]!.text.includes('R）'), '开仓止盈应显示盈亏比 R 倍数');
+
+  // 平仓校验
+  assert.ok(sent[1]!.text.includes('💰 盈利平仓'));
+  assert.ok(sent[1]!.text.includes('+5.32 U'));
+
+  // 入金校验
+  assert.ok(sent[2]!.text.includes('📥 外部入金校准'));
+  assert.ok(sent[2]!.text.includes('42.85 U'));
+  assert.ok(sent[2]!.text.includes('102.85 U'));
+
+  // 早报校验：实盘/模拟独立分区 + 中文模式名
+  const dailyText = sent[3]!.text;
+  assert.ok(dailyText.includes('💼 实盘'));
+  assert.ok(dailyText.includes('🧪 模拟盘'));
+  assert.ok(dailyText.includes('智能托管'));
+  assert.ok(dailyText.includes('纯量化'));
+  assert.ok(!dailyText.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
+  assert.ok(!dailyText.includes('· quant'), '早报不得输出原始机器码 quant');
 });
