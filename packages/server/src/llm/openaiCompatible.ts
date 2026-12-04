@@ -1,6 +1,6 @@
 import type { LlmProviderId } from '@aq/shared';
 import { joinUrl } from './http.js';
-import { LlmError, emptyCompletionError } from './errors.js';
+import { LlmError, classifyErrorEnvelope, emptyCompletionError } from './errors.js';
 import {
   normalizeUsage,
   splitSystem,
@@ -485,6 +485,9 @@ export function parseResponse(
   body: unknown,
   fallbackModel: string,
 ): OpenAiParsedResponse {
+  const envelopeErr = classifyErrorEnvelope(provider, body, 200);
+  if (envelopeErr) throw envelopeErr;
+
   const root = asObject(body);
   if (!root) throw emptyCompletionError(provider, body);
 

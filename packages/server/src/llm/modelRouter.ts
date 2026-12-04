@@ -20,6 +20,8 @@
  *（`workbuddy-ai` 3.13/350、`cline` $0.50），所以**固定模型 = 定时停摆**。
  */
 
+import { LlmError, abortError } from './errors.js';
+import { isTimeoutErrorLike } from './http.js';
 import {
   ladderForTier,
   profileOf,
@@ -336,7 +338,7 @@ export class ModelRouter {
 
     const attempts: RouterCallResult['attempts'] = [];
     const tried: string[] = [];
-    let previousModel: string | null = null;
+    let pendingFallback: { from: string; verdict: FailureVerdict } | null = null;
     /*
      * 被 token 上限截断时**放大预算原地重试**用的标记；`null` = 还没用过这个额度。
      * 只允许一次（见空内容分支里的说明：防止"预算越大、思维链越长"的死循环）。
@@ -373,6 +375,9 @@ export class ModelRouter {
     let fallbackCount = 0;
 
     for (let i = 0; ; i += 1) {
+      if (options.signal?.aborted && !isTimeoutErrorLike(options.signal.reason)) {
+        throw abortError('router', options.signal.reason);
+      }
       /*
        * 退出条件写在循环内（因为"截断重试"不增加 `fallbackCount`）：
        * 换候选次数用完 ⇒ 停。
@@ -390,6 +395,15 @@ export class ModelRouter {
           `档位 ${tier} 的候选链全部处于冷却期（${ladder.length} 个模型）—— ` +
             `已尝试：${attempts.map((a) => `${a.modelId}(${a.note})`).join('；')}`,
         );
+      }
+
+      if (pendingFallback !== null) {
+        this.options.onFallback?.({
+          from: pendingFallback.from,
+          to: modelId,
+          verdict: pendingFallback.verdict,
+        });
+        pendingFallback = null;
       }
 
       tried.push(modelId);
@@ -465,30 +479,16 @@ export class ModelRouter {
             const firstBudget = budgetFor(profile, options.baseMaxTokens);
             budgetBoosted = firstBudget * EMPTY_CONTENT_RETRY_MULTIPLIER;
             tried.pop(); /* 允许重选同一个模型 */
-            previousModel = modelId;
             /*
              * ⚠️ **不增加 `fallbackCount`**：截断重试不是"降级到下一个候选"，
-             * 而是"同一个候选换个预算再来一次"。它由 `budgetBoosted` 单次标记
+             *而是"同一个候选换个预算再来一次"。它由 `budgetBoosted` 单次标记
              * 自己收敛（第二次走到这里时标记已非空，进不来）。
              */
             continue;
           }
 
-          /*
-           * ⚠️ **`endpoint_down` 是【供应商级】事实，要熔断整个供应商**
-           *（2026-10-12 实测：T1 前 5 位全是同一家已耗尽额度的供应商，
-           *  各失败 1 次都不到冷却阈值 → 每轮白烧 4 次调用）。
-           *
-           * 判据：`endpoint is unavailable` / `insufficient` / `credits exhausted`
-           * 说的都是**那家供应商的账或端点**，不是某个模型坏了。
-           *
-           * 详见 `ModelHealthRegistry.recordProviderFailure`。
-           */
-          if (verdict.kind === 'endpoint_down') {
-            this.health.recordProviderFailure(modelId, verdict.reason, ladder);
-          }
           this.health.recordFailure(modelId, verdict.reason);
-          previousModel = modelId;
+          pendingFallback = { from: modelId, verdict };
           /*
            * 切换到下一个候选模型时必须重置 `budgetBoosted` 并递增 `fallbackCount`：
            * 否则上一候选的放大重试预算会串到新候选上，新候选也失去自己的截断重试机会，
@@ -518,6 +518,12 @@ export class ModelRouter {
           ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
         };
       } catch (error) {
+        if (
+          (options.signal?.aborted && !isTimeoutErrorLike(options.signal.reason)) ||
+          (error instanceof LlmError && error.kind === 'abort')
+        ) {
+          throw error;
+        }
         const ms = Date.now() - started;
         const verdict = classifyFailure({
           status: statusOf(error),
@@ -527,8 +533,7 @@ export class ModelRouter {
 
         if (verdict.shouldFallback) {
           this.health.recordFailure(modelId, verdict.reason);
-          this.options.onFallback?.({ from: previousModel, to: modelId, verdict });
-          previousModel = modelId;
+          pendingFallback = { from: modelId, verdict };
           budgetBoosted = null;
           /* 换候选 = 一次降级。 */
           fallbackCount += 1;
@@ -536,7 +541,7 @@ export class ModelRouter {
         }
         if (verdict.shouldRetry) {
           /* 可重试：不退避（退避在 LlmClient 内部已做），换下一个候选继续试。 */
-          previousModel = modelId;
+          pendingFallback = { from: modelId, verdict };
           budgetBoosted = null;
           fallbackCount += 1;
           continue;

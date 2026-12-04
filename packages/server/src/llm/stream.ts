@@ -24,6 +24,8 @@
  * **不会碰到解析逻辑** —— 风险小得多。
  */
 
+import { LlmError, classifyErrorEnvelope, extractMessage } from './errors.js';
+
 /** 流里累计出来的一个工具调用（OpenAI 的 `tool_calls` 是增量给的）。 */
 interface PartialToolCall {
   index: number;
@@ -37,6 +39,90 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+/**
+ * 统一遍历 SSE `data:` 分片：追踪 `event:` 帧类型，显式捕获并抛出流内 `error` 事件
+ * （`event: error`、`chunk.type === 'error'` 或非空 `chunk.error`）以及伪装成 HTTP 200 的 HTML 页，
+ * 避免半截流式输出或错误帧被静默吞成成功或 `emptyCompletionError`。
+ */
+function iterateSseChunks(
+  lines: readonly string[],
+  provider: string,
+  onChunk: (chunk: Record<string, unknown>) => void,
+): void {
+  let pendingEvent: string | null = null;
+  let sawValidJson = false;
+
+  const raiseStreamError = (errBody: unknown): never => {
+    const classified = classifyErrorEnvelope(provider, errBody, 200);
+    if (classified) throw classified;
+    throw new LlmError(extractMessage(errBody, `Stream error from ${provider}`), 200, provider, false, errBody, {
+      kind: 'unknown',
+    });
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line === '') {
+      pendingEvent = null;
+      continue;
+    }
+    if (line.startsWith(':') || line.startsWith('id:') || line.startsWith('retry:')) {
+      continue;
+    }
+    if (line.startsWith('event:')) {
+      pendingEvent = line.slice(6).trim().toLowerCase();
+      continue;
+    }
+
+    const payload = line.startsWith('data:') ? line.slice(5).trim() : line;
+    if (payload === '' || payload === '[DONE]') {
+      pendingEvent = null;
+      continue;
+    }
+
+    let chunk: Record<string, unknown> | null;
+    try {
+      chunk = asRecord(JSON.parse(payload));
+    } catch {
+      if (pendingEvent === 'error') {
+        raiseStreamError({ error: { message: payload } });
+      }
+      /* 坏分片：跳过，但已经拼好的内容不动。 */
+      continue;
+    }
+
+    if (chunk === null) {
+      if (pendingEvent === 'error') {
+        raiseStreamError({ error: { message: payload } });
+      }
+      continue;
+    }
+
+    sawValidJson = true;
+    const isErrorEvent =
+      pendingEvent === 'error' ||
+      chunk['type'] === 'error' ||
+      ('error' in chunk &&
+        chunk['error'] !== undefined &&
+        chunk['error'] !== null &&
+        chunk['error'] !== false);
+    pendingEvent = null;
+
+    if (isErrorEvent) {
+      const errBody =
+        'error' in chunk || chunk['type'] === 'error' ? chunk : { error: chunk };
+      raiseStreamError(errBody);
+    }
+
+    onChunk(chunk);
+  }
+
+  if (!sawValidJson && lines.length > 0) {
+    const htmlErr = classifyErrorEnvelope(provider, lines.join('\n'), 200);
+    if (htmlErr) throw htmlErr;
+  }
 }
 
 function parseSseDataRecord(rawLine: string): Record<string, unknown> | null {
@@ -79,12 +165,26 @@ function mergeUsageRecord(
  *     那些内容可能已经是一份完整的决策；
  *   · `reasoning_content` 也拼（丢掉它会让"思考过程"在页面上变空）。
  */
-export function mergeOpenAiStreamChunks(lines: readonly string[]): unknown {
+function isNonZeroMinimaxBaseResp(baseResp: Record<string, unknown> | null): boolean {
+  if (!baseResp) return false;
+  const code = baseResp['status_code'] ?? baseResp['statusCode'];
+  const numeric = typeof code === 'number' ? code : typeof code === 'string' ? Number(code) : NaN;
+  return Number.isFinite(numeric) && numeric !== 0;
+}
+
+export function mergeOpenAiStreamChunks(
+  lines: readonly string[],
+  provider = 'openai',
+): unknown {
   let model: string | null = null;
   let finishReason: string | null = null;
   let content = '';
+  let refusal = '';
   let reasoning = '';
-  let usage: unknown = undefined;
+  let usage: Record<string, unknown> | undefined = undefined;
+  let baseResp: Record<string, unknown> | undefined = undefined;
+  let rootOutputSensitive = false;
+  let messageOutputSensitive = false;
   const tools = new Map<number, PartialToolCall>();
   const idToSlot = new Map<string, number>();
   let lastUnindexedSlot = -1;
@@ -95,44 +195,42 @@ export function mergeOpenAiStreamChunks(lines: readonly string[]): unknown {
     return slot;
   };
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line === '' || line.startsWith(':')) continue;
-
-    /* 允许调用方传"整行"或"已去掉 data: 前缀"的内容。 */
-    const payload = line.startsWith('data:') ? line.slice(5).trim() : line;
-    if (payload === '' || payload === '[DONE]') continue;
-
-    let chunk: Record<string, unknown> | null;
-    try {
-      chunk = asRecord(JSON.parse(payload));
-    } catch {
-      /* 坏分片：跳过，但已经拼好的内容不动。 */
-      continue;
-    }
-    if (chunk === null) continue;
-
+  iterateSseChunks(lines, provider, (chunk) => {
     if (typeof chunk['model'] === 'string' && chunk['model'] !== '') {
       model = chunk['model'];
     }
-    if (chunk['usage'] !== undefined && chunk['usage'] !== null) {
-      /* 多数网关只在最后一个 chunk 带 usage（OpenAI 需要 stream_options）。 */
-      usage = chunk['usage'];
+    usage = mergeUsageRecord(usage, asRecord(chunk['usage']));
+
+    const chunkBaseResp = asRecord(chunk['base_resp']);
+    if (chunkBaseResp !== null) {
+      if (baseResp === undefined || isNonZeroMinimaxBaseResp(chunkBaseResp)) {
+        baseResp = chunkBaseResp;
+      }
+    }
+    if (chunk['output_sensitive'] === true) {
+      rootOutputSensitive = true;
     }
 
     const choices = chunk['choices'];
-    if (!Array.isArray(choices) || choices.length === 0) continue;
+    if (!Array.isArray(choices) || choices.length === 0) return;
     const choice = asRecord(choices[0]);
-    if (choice === null) continue;
+    if (choice === null) return;
 
-    if (typeof choice['finish_reason'] === 'string') {
+    if (choice['output_sensitive'] === true) {
+      messageOutputSensitive = true;
+    }
+    if (typeof choice['finish_reason'] === 'string' && choice['finish_reason'] !== '') {
       finishReason = choice['finish_reason'];
     }
 
     const delta = asRecord(choice['delta']) ?? asRecord(choice['message']);
-    if (delta === null) continue;
+    if (delta === null) return;
 
+    if (delta['output_sensitive'] === true) {
+      messageOutputSensitive = true;
+    }
     if (typeof delta['content'] === 'string') content += delta['content'];
+    if (typeof delta['refusal'] === 'string') refusal += delta['refusal'];
     if (typeof delta['reasoning_content'] === 'string') reasoning += delta['reasoning_content'];
 
     const toolCalls = delta['tool_calls'];
@@ -187,9 +285,11 @@ export function mergeOpenAiStreamChunks(lines: readonly string[]): unknown {
         tools.set(index, existing);
       }
     }
-  }
+  });
 
   const message: Record<string, unknown> = { role: 'assistant', content };
+  if (refusal !== '') message['refusal'] = refusal;
+  if (messageOutputSensitive) message['output_sensitive'] = true;
   /*
    * `reasoning_content` 只在**真的有内容**时挂上：很多解析器把"存在但为空"
    * 当成"有推理"，那会让页面显示一个空的思考段。
@@ -210,6 +310,8 @@ export function mergeOpenAiStreamChunks(lines: readonly string[]): unknown {
   };
   if (model !== null) out['model'] = model;
   if (usage !== undefined) out['usage'] = usage;
+  if (baseResp !== undefined) out['base_resp'] = baseResp;
+  if (rootOutputSensitive) out['output_sensitive'] = true;
   return out;
 }
 
@@ -242,6 +344,7 @@ export function hasOpenAiStreamOutputDelta(rawLine: string): boolean {
   const delta = asRecord(choice['delta']) ?? asRecord(choice['message']);
   if (delta === null) return false;
   if (typeof delta['content'] === 'string' && delta['content'].length > 0) return true;
+  if (typeof delta['refusal'] === 'string' && delta['refusal'].length > 0) return true;
   if (typeof delta['reasoning_content'] === 'string' && delta['reasoning_content'].length > 0) {
     return true;
   }
@@ -271,7 +374,10 @@ export function hasOpenAiStreamOutputDelta(rawLine: string): boolean {
  *   - `message_delta`：更新 `stop_reason` / `stop_sequence` 并合并增量 `usage`（如 `output_tokens`）
  *   - `message_stop` / `ping` / 注释行 / 坏 JSON 分片：安全跳过，已拿到的内容全部保留
  */
-export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
+export function mergeAnthropicStreamChunks(
+  lines: readonly string[],
+  provider = 'anthropic',
+): unknown {
   type PartialBlock =
     | { kind: 'text'; index: number; text: string }
     | { kind: 'thinking'; index: number; thinking: string; signature?: string }
@@ -298,15 +404,12 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
     return idx;
   };
 
-  for (const rawLine of lines) {
-    const chunk = parseSseDataRecord(rawLine);
-    if (chunk === null) continue;
-
+  iterateSseChunks(lines, provider, (chunk) => {
     const eventType = typeof chunk['type'] === 'string' ? chunk['type'] : '';
 
     if (eventType === 'message_start') {
       const msg = asRecord(chunk['message']);
-      if (msg === null) continue;
+      if (msg === null) return;
       if (typeof msg['id'] === 'string' && msg['id'] !== '') id = msg['id'];
       if (typeof msg['model'] === 'string' && msg['model'] !== '') model = msg['model'];
       if (typeof msg['stop_reason'] === 'string' && msg['stop_reason'] !== '') {
@@ -314,7 +417,7 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
       }
       if ('stop_sequence' in msg) stopSequence = msg['stop_sequence'];
       usage = mergeUsageRecord(usage, asRecord(msg['usage']));
-      continue;
+      return;
     }
 
     if (eventType === 'content_block_start') {
@@ -323,7 +426,7 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
           ? chunk['index']
           : nextFreeIndex();
       const cb = asRecord(chunk['content_block']);
-      if (cb === null) continue;
+      if (cb === null) return;
       const blockType = typeof cb['type'] === 'string' ? cb['type'] : '';
       if (blockType === 'text') {
         blocks.set(index, {
@@ -350,7 +453,7 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
       } else {
         blocks.set(index, { kind: 'raw', index, block: { ...cb } });
       }
-      continue;
+      return;
     }
 
     if (eventType === 'content_block_delta') {
@@ -361,7 +464,7 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
             ? Math.max(...blocks.keys())
             : 0;
       const delta = asRecord(chunk['delta']);
-      if (delta === null) continue;
+      if (delta === null) return;
       const deltaType = typeof delta['type'] === 'string' ? delta['type'] : '';
 
       if (deltaType === 'text_delta') {
@@ -397,7 +500,7 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
           slot.partialJson += delta['partial_json'];
         }
       }
-      continue;
+      return;
     }
 
     if (eventType === 'message_delta') {
@@ -409,13 +512,13 @@ export function mergeAnthropicStreamChunks(lines: readonly string[]): unknown {
         if ('stop_sequence' in delta) stopSequence = delta['stop_sequence'];
       }
       usage = mergeUsageRecord(usage, asRecord(chunk['usage']));
-      continue;
+      return;
     }
 
     if (eventType === 'message_stop') {
-      continue;
+      return;
     }
-  }
+  });
 
   const content: Record<string, unknown>[] = [...blocks.values()]
     .sort((a, b) => a.index - b.index)
@@ -524,7 +627,10 @@ export function hasAnthropicStreamOutputDelta(rawLine: string): boolean {
  *   - 保留 `functionCall` 与 part 级 `thoughtSignature` 完整原样；
  *   - 合并最新 `finishReason`、`modelVersion`、`promptFeedback` 与 `usageMetadata`。
  */
-export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
+export function mergeGeminiStreamChunks(
+  lines: readonly string[],
+  provider = 'gemini',
+): unknown {
   let modelVersion: string | null = null;
   let promptFeedback: Record<string, unknown> | undefined = undefined;
   let usageMetadata: Record<string, unknown> | undefined = undefined;
@@ -538,10 +644,7 @@ export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
     part['thoughtSignature'] === undefined &&
     part['thought_signature'] === undefined;
 
-  for (const rawLine of lines) {
-    const chunk = parseSseDataRecord(rawLine);
-    if (chunk === null) continue;
-
+  iterateSseChunks(lines, provider, (chunk) => {
     if (typeof chunk['modelVersion'] === 'string' && chunk['modelVersion'] !== '') {
       modelVersion = chunk['modelVersion'];
     }
@@ -550,9 +653,9 @@ export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
     usageMetadata = mergeUsageRecord(usageMetadata, asRecord(chunk['usageMetadata']));
 
     const candidates = chunk['candidates'];
-    if (!Array.isArray(candidates) || candidates.length === 0) continue;
+    if (!Array.isArray(candidates) || candidates.length === 0) return;
     const cand = asRecord(candidates[0]);
-    if (cand === null) continue;
+    if (cand === null) return;
     hasCandidate = true;
 
     if (typeof cand['finishReason'] === 'string' && cand['finishReason'] !== '') {
@@ -560,7 +663,7 @@ export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
     }
     const content = asRecord(cand['content']);
     const chunkParts = content?.['parts'];
-    if (!Array.isArray(chunkParts)) continue;
+    if (!Array.isArray(chunkParts)) return;
 
     for (const rawPart of chunkParts) {
       const part = asRecord(rawPart);
@@ -575,7 +678,7 @@ export function mergeGeminiStreamChunks(lines: readonly string[]): unknown {
       }
       parts.push({ ...part });
     }
-  }
+  });
 
   const out: Record<string, unknown> = {};
   if (hasCandidate) {

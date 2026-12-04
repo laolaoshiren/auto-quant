@@ -44,7 +44,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { after, before, describe, it } from 'node:test';
 import { fetch as undiciFetch } from 'undici';
 
-import { guardedDispatcher, GUARDED_RESPONSE_TIMEOUT_MS } from './http.js';
+import { guardedDispatcher, GUARDED_RESPONSE_TIMEOUT_MS, responseTimeoutFor } from './http.js';
 
 /** 线上实测的模型超时（`ai_models.timeout_seconds`，`#10` = 600 秒）。 */
 const LIVE_MODEL_TIMEOUT_MS = 600_000;
@@ -61,6 +61,11 @@ describe('undici 响应超时：必须晚于应用层', () => {
     assert.ok(
       GUARDED_RESPONSE_TIMEOUT_MS <= 60 * 60_000,
       '★ 它该是有限上界，不该被设成"永远等"',
+    );
+    assert.equal(GUARDED_RESPONSE_TIMEOUT_MS, 3_600_000, '★ 默认上限解除 900s 限制并对齐 3600s');
+    assert.ok(
+      responseTimeoutFor(4_000_000) > 4_000_000,
+      '★ 即使配置超过 3600s，undici responseTimeoutFor 仍必须严格大于应用超时',
     );
   });
 });

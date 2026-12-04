@@ -22,7 +22,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { kindForStatus, setUnrecognizedErrorSink } from './errors.js';
+import {
+  classifyErrorEnvelope,
+  classifyHttpError,
+  kindForStatus,
+  redactApiKey,
+  setUnrecognizedErrorSink,
+} from './errors.js';
 
 test('★★★ 没注册 sink 时零副作用（默认行为逐字不变）', () => {
   /*
@@ -76,4 +82,67 @@ test('★★ 非 4xx 不触发（5xx / 429 / 401 各有明确归类）', () => {
   assert.equal(seen.length, 0, '★ 只有 4xx（除已归类的那几个）才需要"文案不认识"这条信号');
 
   setUnrecognizedErrorSink(null);
+});
+
+test('★★★ P1 #16：HTTP 402 与额度耗尽文案（credits exhausted / 余额 / 额度）直判 quota_exhausted 且不重试', () => {
+  const seen: Array<{ status: number; body: string }> = [];
+  setUnrecognizedErrorSink((d) => seen.push(d));
+  try {
+    const e402 = classifyHttpError('openai', 402, { error: { message: 'Payment required' } });
+    assert.equal(e402.kind, 'quota_exhausted');
+    assert.equal(e402.retryable, false);
+
+    for (const phrase of [
+      'WorkBuddy AI: Credits exhausted.',
+      'Your account is out of credits',
+      'Usage limit exceeded for this billing cycle',
+      '账户余额不足，请充值',
+      '当前额度已用完',
+    ]) {
+      for (const status of [400, 403, 429]) {
+        const err = classifyHttpError('magpie', status, { error: { message: phrase } }, phrase);
+        assert.equal(err.kind, 'quota_exhausted', `status=${status} phrase=${phrase}`);
+        assert.equal(err.retryable, false, `status=${status} phrase=${phrase} 不应重试`);
+      }
+    }
+    assert.equal(seen.length, 0, '额度文案已被显式识别，不应掉进未归类 sink');
+  } finally {
+    setUnrecognizedErrorSink(null);
+  }
+});
+
+test('★★★ P1 #16：classifyErrorEnvelope 识别 HTTP 200 {error}/{type:error} 与反代 HTML 页面并禁止重试', () => {
+  assert.equal(classifyErrorEnvelope('openai', { id: 'ok', error: null, choices: [] }), null);
+
+  const e200Quota = classifyErrorEnvelope('openai', {
+    error: { message: 'Credits exhausted on upstream', type: 'billing_error', code: 402 },
+  });
+  assert.ok(e200Quota !== null);
+  assert.equal(e200Quota.kind, 'quota_exhausted');
+  assert.equal(e200Quota.retryable, false);
+
+  const e200TypeErr = classifyErrorEnvelope('anthropic', {
+    type: 'error',
+    error: { type: 'invalid_request_error', message: 'bad parameter' },
+  });
+  assert.ok(e200TypeErr !== null);
+  assert.equal(e200TypeErr.kind, 'bad_request');
+  assert.equal(e200TypeErr.retryable, false);
+
+  const eHtml = classifyErrorEnvelope(
+    'gemini',
+    '<!DOCTYPE html><html><body>502 Bad Gateway - sign in required</body></html>',
+    200,
+  );
+  assert.ok(eHtml !== null);
+  assert.equal(eHtml.retryable, false);
+});
+
+test('★★ P2 #18：redactApiKey 脱敏 URL ?key= 参数与原样/编码密钥', () => {
+  const secret = 'AIzaSy+Secret/Key=123';
+  const raw = `GET https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(secret)} failed for ${secret}`;
+  const redacted = redactApiKey(raw, secret);
+  assert.ok(!redacted.includes(secret));
+  assert.ok(!redacted.includes(encodeURIComponent(secret)));
+  assert.ok(redacted.includes('?key=***'));
 });

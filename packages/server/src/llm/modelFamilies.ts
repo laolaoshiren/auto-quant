@@ -123,6 +123,14 @@ export function parseModelId(id: string): ModelIdentity {
   let version: number[] | null = null;
   const familyParts: string[] = [];
   for (const p of parts) {
+    /*
+     * ⚠️ 若版本号出现在中间（`deepseek-v4-flash-0731` 的 `0731` 是日期），
+     * 那个日期段不该被当版本 —— 判据：**纯数字且 ≥ 4 位**视为日期/序号，跳过。
+     */
+    if (/^\d{4,}$/.test(p)) {
+      familyParts.push(p);
+      continue;
+    }
     /* `v4.1` / `v4` / `4.1` / `5` 都算版本；`k3` 这种"单字母+数字"也算。 */
     const m = /^(?:v)?(\d+(?:\.\d+)*)$/.exec(p) ?? /^[a-z](\d+)$/.exec(p);
     if (m && version === null) {
@@ -131,10 +139,6 @@ export function parseModelId(id: string): ModelIdentity {
     }
     familyParts.push(p);
   }
-  /*
-   * ⚠️ 若版本号出现在中间（`deepseek-v4-flash-0731` 的 `0731` 是日期），
-   * 那个日期段不该被当版本 —— 判据：**纯数字且 ≥ 4 位**视为日期/序号，跳过。
-   */
   return {
     family: familyParts.join('-') || bare,
     variant,

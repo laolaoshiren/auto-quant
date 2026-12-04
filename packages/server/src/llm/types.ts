@@ -201,7 +201,9 @@ export interface WireUsage {
   /** The typedoc name for Gemini's output-token count; either name may arrive. */
   responseTokenCount?: number | null;
   promptTokenCount?: number | null;
+  prompt_token_count?: number | null;
   totalTokenCount?: number | null;
+  total_token_count?: number | null;
   /** Gemini Context Caching & Thinking token 统计字段。 */
   cachedContentTokenCount?: number | null;
   cached_content_token_count?: number | null;
@@ -272,12 +274,12 @@ export function splitSystem(messages: ChatMessage[]): ConversationParts {
   };
 }
 
-/** Provider counters are optional and sometimes strings; keep `null` for "not reported". */
+/** Provider counters are optional and sometimes strings; keep `null` for "not reported" and reject negatives. */
 export function toTokenCount(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
   if (typeof value === 'string' && value.trim() !== '') {
     const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
   }
   return null;
 }
@@ -288,7 +290,9 @@ export function normalizeUsage(usage: WireUsage | null | undefined): ChatUsage {
 
   const rawPromptTokens = toTokenCount(usage.prompt_tokens ?? null);
   const rawInputTokens = toTokenCount(usage.input_tokens ?? null);
-  const rawGeminiPromptTokens = toTokenCount(usage.promptTokenCount ?? null);
+  const rawGeminiPromptTokens = toTokenCount(
+    usage.promptTokenCount ?? usage.prompt_token_count ?? null,
+  );
   const anthropicCacheRead = toTokenCount(usage.cache_read_input_tokens ?? null);
   const anthropicCacheCreation = toTokenCount(usage.cache_creation_input_tokens ?? null);
 
@@ -307,17 +311,18 @@ export function normalizeUsage(usage: WireUsage | null | undefined): ChatUsage {
       : rawInputTokens
     : (rawPromptTokens ?? rawInputTokens ?? rawGeminiPromptTokens ?? null);
 
-  const completion = toTokenCount(
-    usage.completion_tokens ??
-      usage.output_tokens ??
-      usage.candidatesTokenCount ??
+  const rawOpenAiCompletion = toTokenCount(usage.completion_tokens ?? usage.output_tokens ?? null);
+  const rawGeminiCandidates = toTokenCount(
+    usage.candidatesTokenCount ??
       usage.candidates_token_count ??
       // Gemini's own docs disagree on this name, so both are accepted rather
       // than hard-coding one and silently reporting null.
       usage.responseTokenCount ??
       null,
   );
-  const total = toTokenCount(usage.total_tokens ?? usage.totalTokenCount ?? null);
+  const total = toTokenCount(
+    usage.total_tokens ?? usage.totalTokenCount ?? usage.total_token_count ?? null,
+  );
 
   /*
    * **缓存命中与思考 token。**
@@ -346,12 +351,24 @@ export function normalizeUsage(usage: WireUsage | null | undefined): ChatUsage {
       usage.cached_content_token_count ??
       null,
   );
-  const reasoning = toTokenCount(
-    usage.completion_tokens_details?.reasoning_tokens ??
-      usage.thoughtsTokenCount ??
-      usage.thoughts_token_count ??
-      null,
+  const rawOpenAiReasoning = toTokenCount(usage.completion_tokens_details?.reasoning_tokens ?? null);
+  const rawGeminiThoughts = toTokenCount(
+    usage.thoughtsTokenCount ?? usage.thoughts_token_count ?? null,
   );
+  const reasoning = rawOpenAiReasoning ?? rawGeminiThoughts ?? null;
+
+  /*
+   * Gemini 口径对齐：
+   * Gemini `usageMetadata.candidatesTokenCount` 不含 `thoughtsTokenCount`
+   * （实测 `totalTokenCount = prompt + candidates + thoughts`）。若不计入
+   * `completionTokens`，下游计费 `Math.min(completionTokens, reasoningTokens)` 会把
+   * 全部思考 token 截掉并系统性少算输出费用，缺 `totalTokenCount` 时也会漏算。
+   */
+  const isGeminiDialect =
+    rawOpenAiCompletion === null && (rawGeminiCandidates !== null || rawGeminiThoughts !== null);
+  const completion = isGeminiDialect
+    ? (rawGeminiCandidates ?? 0) + (rawGeminiThoughts ?? 0)
+    : rawOpenAiCompletion;
 
   return {
     promptTokens: prompt,

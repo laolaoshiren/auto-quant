@@ -1,5 +1,5 @@
 import { joinUrl } from './http.js';
-import { emptyCompletionError, LlmError } from './errors.js';
+import { classifyErrorEnvelope, emptyCompletionError, LlmError } from './errors.js';
 import {
   normalizeUsage,
   splitSystem,
@@ -551,6 +551,9 @@ export function extractToolCalls(content: unknown): ToolCall[] | undefined {
 }
 
 export function parseResponse(body: unknown, fallbackModel: string): GeminiParsedResponse {
+  const envelopeErr = classifyErrorEnvelope('gemini', body, 200);
+  if (envelopeErr) throw envelopeErr;
+
   const root = asObject(body);
   if (!root) throw emptyCompletionError('gemini', body);
 

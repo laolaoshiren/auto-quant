@@ -20,8 +20,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { executeJsonRequest, executeStreamRequest } from './http.js';
-import { isRetryable } from './errors.js';
-import { LlmError } from './errors.js';
+import { LlmError, isRetryable } from './errors.js';
 import type { OutboundRequest } from './types.js';
 
 /** 一个 body 在传输中途失败的响应：headers 已到（429 + Retry-After），流被 error。 */
@@ -190,5 +189,76 @@ test('★★ 流式：非 2xx 提前抛出时必须清理 idleTimer，不泄漏�
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test('★★★ P1 #12：非 AbortError 取消原因（abort("lifecycle") / abort(new Error(...))）在 JSON 与流式路径均判 abortError 不重试', async () => {
+  const original = globalThis.fetch;
+
+  try {
+    // 1) JSON fetch 阶段收到字符串 abort reason
+    const c1 = new AbortController();
+    globalThis.fetch = (async () => {
+      c1.abort('lifecycle');
+      throw 'lifecycle';
+    }) as typeof globalThis.fetch;
+    await assert.rejects(
+      () => executeJsonRequest('openai', req, { signal: c1.signal, timeoutMs: 5_000 }),
+      (err: unknown) => {
+        assert.ok(err instanceof LlmError);
+        assert.equal(err.kind, 'abort');
+        assert.equal(isRetryable(err), false);
+        assert.match(err.message, /lifecycle/);
+        return true;
+      },
+    );
+
+    // 2) JSON response.text() 读取中途被非 AbortError Error 取消
+    const c2 = new AbortController();
+    globalThis.fetch = (async () => {
+      const body = new ReadableStream({
+        pull() {
+          c2.abort(new Error('user stopped loop'));
+          throw new Error('user stopped loop');
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as typeof globalThis.fetch;
+    await assert.rejects(
+      () => executeJsonRequest('openai', req, { signal: c2.signal, timeoutMs: 5_000 }),
+      (err: unknown) => {
+        assert.ok(err instanceof LlmError);
+        assert.equal(err.kind, 'abort');
+        assert.equal(isRetryable(err), false);
+        assert.match(err.message, /user stopped loop/);
+        return true;
+      },
+    );
+
+    // 3) 流式读取中途收到 abort('lifecycle')
+    const c3 = new AbortController();
+    globalThis.fetch = (async () => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n'));
+        },
+        pull() {
+          c3.abort('lifecycle');
+          throw 'lifecycle';
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }) as typeof globalThis.fetch;
+    await assert.rejects(
+      () => executeStreamRequest('openai', req, { signal: c3.signal, timeoutMs: 5_000 }),
+      (err: unknown) => {
+        assert.ok(err instanceof LlmError);
+        assert.equal(err.kind, 'abort');
+        assert.equal(isRetryable(err), false);
+        return true;
+      },
+    );
+  } finally {
+    globalThis.fetch = original;
   }
 });

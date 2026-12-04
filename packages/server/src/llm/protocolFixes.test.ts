@@ -337,7 +337,7 @@ test('★★★ Fix 2 (Gemini SSE)：mergeGeminiStreamChunks 合并多片 text/t
   assert.equal(parsed.toolCalls?.[0]?.thoughtSignature, 'sig_999');
   assert.deepEqual(parsed.usage, {
     promptTokens: 1000,
-    completionTokens: 50,
+    completionTokens: 80,
     totalTokens: 1080,
     cachedTokens: 800,
     reasoningTokens: 30,
@@ -649,7 +649,7 @@ test('★★★ Fix 3 (normalizeUsage)：Anthropic/Gemini/OpenAI/DeepSeek 全口
     }),
     {
       promptTokens: 1000,
-      completionTokens: 200,
+      completionTokens: 500,
       totalTokens: 1500,
       cachedTokens: 750,
       reasoningTokens: 300,
@@ -888,6 +888,263 @@ test('★★★ Fix 6b：未实际发送 reasoning_effort（probe 请求或非 O
     assert.equal(res.text, 'ok');
     assert.equal(calls, 2);
     assert.equal(lastBody?.['reasoning_effort'], 'high', '实例 reasoningEffort 不得被未发送该字段的 probe 400 误清');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('★★★ P1 #14 & P2 #16：normalizeUsage 支持 Gemini snake_case thoughts_token_count 且拒绝负数 token', () => {
+  assert.deepEqual(
+    normalizeUsage({
+      prompt_token_count: 100,
+      candidates_token_count: 40,
+      thoughts_token_count: 25,
+      total_token_count: 165,
+      cached_content_token_count: -1,
+    } as never),
+    {
+      promptTokens: 100,
+      completionTokens: 65,
+      totalTokens: 165,
+      cachedTokens: null,
+      reasoningTokens: 25,
+    },
+  );
+  assert.deepEqual(
+    normalizeUsage({
+      prompt_tokens: -10,
+      completion_tokens: 12,
+      total_tokens: -1,
+    }),
+    {
+      promptTokens: null,
+      completionTokens: 12,
+      totalTokens: null,
+      cachedTokens: null,
+      reasoningTokens: null,
+    },
+  );
+});
+
+test('★★★ P1 #13 & #16：三家适配器识别 HTTP 200 {error:...} 与 HTML，LlmClient 对 402/余额/content_filter/abort("lifecycle") 立即停止重试', async () => {
+  assert.throws(
+    () => openai.parseResponse('openai', { error: { message: '余额不足', code: 402 } }, 'm'),
+    (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && !err.retryable,
+  );
+  assert.throws(
+    () => anthropic.parseResponse({ type: 'error', error: { message: 'Credits exhausted' } }, 'm'),
+    (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && !err.retryable,
+  );
+  assert.throws(
+    () => gemini.parseResponse('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>', 'm'),
+    (err: unknown) => err instanceof LlmError && !err.retryable,
+  );
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) HTTP 402 & HTTP 200 {error:...} 不得重试
+    for (const respFactory of [
+      () => new Response(JSON.stringify({ error: { message: 'Payment required' } }), { status: 402 }),
+      () => new Response(JSON.stringify({ error: { message: '当前额度已耗尽' } }), { status: 200 }),
+    ]) {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        return respFactory();
+      }) as typeof globalThis.fetch;
+      const client = new LlmClient({
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        maxRetries: 3,
+      });
+      await assert.rejects(
+        () => client.chat([{ role: 'user', content: 'hi' }]),
+        (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && !err.retryable,
+      );
+      assert.equal(calls, 1, 'quota_exhausted 必须立即停止，绝不重试');
+    }
+
+    // 2) content_filter 空响应不重试
+    {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        return new Response(
+          JSON.stringify({ choices: [{ finish_reason: 'content_filter', message: { content: '' } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof globalThis.fetch;
+      const client = new LlmClient({
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        maxRetries: 3,
+      });
+      await assert.rejects(
+        () => client.chat([{ role: 'user', content: 'hi' }]),
+        (err: unknown) => err instanceof LlmError && err.kind === 'content_filter' && !err.retryable,
+      );
+      assert.equal(calls, 1, 'content_filter 空内容不应重试');
+    }
+
+    // 3) MiniMax 默认流式响应校验 base_resp 与 output_sensitive
+    {
+      globalThis.fetch = (async () =>
+        new Response(
+          [
+            'data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}',
+            'data: {"base_resp":{"status_code":1008,"status_msg":"insufficient balance"}}',
+          ].join('\n'),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )) as typeof globalThis.fetch;
+      const mmClient = new LlmClient({
+        provider: 'minimax',
+        apiKey: 'mm-key',
+        baseUrl: 'https://api.minimax.chat/v1',
+        model: 'MiniMax-M2',
+        maxRetries: 2,
+      });
+      await assert.rejects(
+        () => mmClient.chat([{ role: 'user', content: 'hi' }]),
+        (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && !err.retryable,
+      );
+
+      globalThis.fetch = (async () =>
+        new Response(
+          'data: {"choices":[{"index":0,"delta":{"content":""},"output_sensitive":true,"finish_reason":"stop"}]}\n',
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )) as typeof globalThis.fetch;
+      await assert.rejects(
+        () => mmClient.chat([{ role: 'user', content: 'hi' }]),
+        (err: unknown) => err instanceof LlmError && err.kind === 'content_filter' && !err.retryable,
+      );
+    }
+
+    // 4) OpenAI 流式兼容 application/json 兜底 + testConnection redactApiKey + 空 tools 不误降 namedToolChoiceDisabled
+    {
+      let calls = 0;
+      const seenBodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+        calls += 1;
+        seenBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (calls === 1) {
+          return new Response(
+            JSON.stringify({
+              model: 'gpt-4o',
+              choices: [{ finish_reason: 'stop', message: { content: 'json-fallback-ok' } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (calls === 2) {
+          return new Response(
+            JSON.stringify({ error: { message: 'unsupported tool_choice' } }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'gpt-4o',
+            choices: [{ finish_reason: 'stop', message: { content: 'named-preserved' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof globalThis.fetch;
+
+      const client = new LlmClient({
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o',
+        maxRetries: 0,
+      });
+      const r1 = await client.chat([{ role: 'user', content: 'hi' }]);
+      assert.equal(r1.text, 'json-fallback-ok');
+
+      await assert.rejects(() =>
+        client.chat([{ role: 'user', content: 'hi' }], {
+          tools: [],
+          toolChoice: { type: 'function', name: 'decide' },
+        }),
+      );
+      await client.chat([{ role: 'user', content: 'hi' }], {
+        tools: [{ name: 'decide', description: 'd', parameters: { type: 'object' } }],
+        toolChoice: { type: 'function', name: 'decide' },
+      });
+      assert.deepEqual(
+        seenBodies[2]?.['tool_choice'],
+        { type: 'function', function: { name: 'decide' } },
+        'tools 为空时没有实际发送 tool_choice，不得误禁后续定向 toolChoice',
+      );
+    }
+
+    // 5) Gemini testConnection 错误消息必须打码 apiKey 与 ?key=
+    {
+      const gemKey = 'AIzaSyTestLeakSecret999';
+      globalThis.fetch = (async (u: unknown) => {
+        throw new Error(`network down at ${String(u)}?key=${gemKey} secret=${gemKey}`);
+      }) as typeof globalThis.fetch;
+      const gClient = new LlmClient({
+        provider: 'gemini',
+        apiKey: gemKey,
+        model: 'gemini-2.5-flash',
+        maxRetries: 0,
+      });
+      const probe = await gClient.testConnection();
+      assert.equal(probe.ok, false);
+      assert.ok(!probe.message.includes(gemKey));
+      assert.match(probe.message, /key=\*\*\*/);
+    }
+
+    // 6) Anthropic 流式 abort('lifecycle') 立即中止不重试 + Retry-After 退避被 totalBudgetMs 截断
+    {
+      let anthropicCalls = 0;
+      const ac = new AbortController();
+      globalThis.fetch = (async () => {
+        anthropicCalls += 1;
+        ac.abort('lifecycle');
+        throw 'lifecycle';
+      }) as typeof globalThis.fetch;
+      const antClient = new LlmClient({
+        provider: 'anthropic',
+        apiKey: 'sk-ant',
+        model: 'claude-3-7-sonnet',
+        maxRetries: 3,
+      });
+      await assert.rejects(
+        () => antClient.chat([{ role: 'user', content: 'hi' }], { signal: ac.signal }),
+        (err: unknown) => err instanceof LlmError && err.kind === 'abort' && !err.retryable,
+      );
+      assert.equal(anthropicCalls, 1, 'Anthropic 流式遇 abort("lifecycle") 绝不重试');
+
+      let budgetCalls = 0;
+      globalThis.fetch = (async () => {
+        budgetCalls += 1;
+        return new Response(JSON.stringify({ error: { message: 'slow down' } }), {
+          status: 429,
+          headers: { 'content-type': 'application/json', 'retry-after': '10' },
+        });
+      }) as typeof globalThis.fetch;
+      const budgetClient = new LlmClient({
+        provider: 'openai',
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        timeoutSeconds: 0.08,
+        maxRetries: 1,
+      });
+      const started = Date.now();
+      await assert.rejects(
+        () => budgetClient.chat([{ role: 'user', content: 'hi' }]),
+        (err: unknown) => err instanceof LlmError && err.kind === 'timeout',
+      );
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 1000, `★ Retry-After 10s 必须被 totalBudgetMs 截断而非傻等 10s（实际 ${elapsed}ms）`);
+      assert.ok(budgetCalls >= 1 && budgetCalls <= 2, `期望 1..2 次调用后截断超时（实际 ${budgetCalls}）`);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }

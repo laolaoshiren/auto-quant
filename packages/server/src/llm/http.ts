@@ -1,7 +1,9 @@
 import { lookup } from 'node:dns';
 import { Agent, type Dispatcher } from 'undici';
 import {
+  LlmError,
   abortError,
+  classifyErrorEnvelope,
   classifyHttpError,
   classifyMinimaxBaseResp,
   connectionError,
@@ -68,7 +70,19 @@ const MAX_REDIRECTS = 5;
  *   · 真正的"这次调用最多等多久"仍由应用层的 `AbortSignal.timeout` 决定，
  *     而这个值只负责"别比应用层先动手"。
  */
-export const GUARDED_RESPONSE_TIMEOUT_MS = 900_000;
+export const GUARDED_RESPONSE_TIMEOUT_MS = 3_600_000;
+
+/**
+ * Compute the undici response header/body timeout from a caller's configured timeout:
+ * always stay strictly above the application timeout (at least `GUARDED_RESPONSE_TIMEOUT_MS`)
+ * so the caller's signal / stall detector always wins instead of undici dropping first.
+ */
+export function responseTimeoutFor(timeoutMs?: number): number {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.max(GUARDED_RESPONSE_TIMEOUT_MS, timeoutMs + 60_000);
+  }
+  return GUARDED_RESPONSE_TIMEOUT_MS;
+}
 
 /**
  * **连接层校验：DNS rebinding 的正解**（外部 issue #126）。
@@ -241,14 +255,20 @@ function lookupAll(
  * 跳到 `169.254.169.254` 或 `127.0.0.1` 时，它们会被一起带过去。
  * 同主机的 http→https 归一（同一组端点）保留鉴权头，否则那一跳会直接 401。
  */
-export async function fetchGuarded(url: string, init: RequestInit): Promise<Response> {
+export async function fetchGuarded(
+  url: string,
+  init: RequestInit,
+  options: { responseTimeoutMs?: number } = {},
+): Promise<Response> {
   const allowPrivateHosts = parseHostAllowlist(env.allowPrivateLlmHosts);
   /*
    * ⚠️ **每一次跳转都要带上这个 dispatcher**（外部 issue #126）——
    * 它在**连接层**校验解析结果，那才是 DNS rebinding 唯一封得死的位置。
    * 少了它，`checkOutboundUrl` 的字面校验对"公开域名解析到内网"完全无效。
    */
-  const dispatcher = guardedDispatcher(allowPrivateHosts);
+  const dispatcher = guardedDispatcher(allowPrivateHosts, {
+    responseTimeoutMs: options.responseTimeoutMs,
+  });
   let current = url;
   let headers = init.headers;
 
@@ -372,12 +392,45 @@ export function parseRetryAfter(value: string | null, maxMs = 60_000): number | 
   return null;
 }
 
-function isTimeoutErrorLike(value: unknown): boolean {
+export function isTimeoutErrorLike(value: unknown): boolean {
   return (
     typeof value === 'object' &&
     value !== null &&
     (value as { name?: unknown }).name === 'TimeoutError'
   );
+}
+
+/**
+ * Shared transport error classification across JSON and SSE paths: timeouts remain
+ * retryable, caller signal aborts (regardless of abort reason, e.g. `abort('lifecycle')`)
+ * map to non-retryable `abortError`, and genuine socket drops map to `connectionError`.
+ */
+export function classifyTransportError(
+  provider: LlmProviderId | string,
+  error: unknown,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    stallSignal?: AbortSignal;
+    idleMs?: number;
+  } = {},
+): LlmError {
+  if (options.stallSignal?.aborted) {
+    return timeoutError(String(provider), options.idleMs ?? STREAM_IDLE_TIMEOUT_MS);
+  }
+  if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
+    return timeoutError(String(provider), options.timeoutMs ?? 0);
+  }
+  if (
+    options.signal?.aborted ||
+    (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError')
+  ) {
+    return abortError(
+      String(provider),
+      options.signal?.aborted ? (options.signal.reason ?? error) : error,
+    );
+  }
+  return connectionError(String(provider), error);
 }
 
 /**
@@ -414,37 +467,39 @@ export async function executeJsonRequest(
   let response: Response;
   let rawText: string;
   try {
-    response = await fetchGuarded(request.url, {
-      method: 'POST',
-      headers: request.headers,
-      body: JSON.stringify(request.body),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    response = await fetchGuarded(
+      request.url,
+      {
+        method: 'POST',
+        headers: request.headers,
+        body: JSON.stringify(request.body),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+      { responseTimeoutMs: responseTimeoutFor(options.timeoutMs) },
+    );
   } catch (error) {
-    // An abort raised by our own timeout is a retryable slow generation; an
-    // abort raised by the caller is a cancellation and must not be retried.
-    if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
-      throw timeoutError(String(provider), options.timeoutMs ?? 0);
-    }
-    if (error instanceof Error && error.name === 'AbortError') {
-      throw abortError(String(provider), error);
-    }
-    throw connectionError(String(provider), error);
+    throw classifyTransportError(provider, error, {
+      signal: options.signal,
+      timeoutMs: options.timeoutMs,
+    });
   }
 
   try {
     rawText = await response.text();
   } catch (error) {
     const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
-    /*
-     * 优先判超时（`TimeoutError` 或 `AbortSignal.timeout` 的 `signal.reason`）：
-     * 读响应体中途触发超时属于可重试超时，不能因 `options.signal.aborted === true`
-     * 就一刀切误判成不可重试的调用方主动取消（`abortError`）。
-     */
     if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
       throw timeoutError(String(provider), options.timeoutMs ?? 0);
     }
-    if (options.signal?.aborted) throw abortError(String(provider), error);
+    if (
+      options.signal?.aborted ||
+      (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError')
+    ) {
+      throw abortError(
+        String(provider),
+        options.signal?.aborted ? (options.signal.reason ?? error) : error,
+      );
+    }
     if (!response.ok) {
       const classified = classifyHttpError(String(provider), response.status, null, '');
       classified.retryAfterMs = retryAfterMs;
@@ -519,6 +574,7 @@ export async function executeStreamRequest(
   options: {
     signal?: AbortSignal;
     timeoutMs?: number;
+    failFastOnMinimaxBaseResp?: boolean;
   } = {},
 ): Promise<JsonResponse> {
   /*
@@ -542,27 +598,30 @@ export async function executeStreamRequest(
    * 非 2xx 分支提前 throw 会泄漏 `idleTimer` 直到 180s 后触发。
    */
   let response: Response;
-  let lines: string[];
+  let lines: string[] | null = null;
+  let jsonBody: unknown = undefined;
+  let rawText = '';
   const requestStartedAt = Date.now();
   let ttftMs: number | null = null;
   try {
     try {
-      response = await fetchGuarded(request.url, {
-        method: 'POST',
-        headers: { ...request.headers, accept: 'text/event-stream' },
-        body: JSON.stringify(request.body),
-        signal,
-      });
+      response = await fetchGuarded(
+        request.url,
+        {
+          method: 'POST',
+          headers: { ...request.headers, accept: 'text/event-stream' },
+          body: JSON.stringify(request.body),
+          signal,
+        },
+        { responseTimeoutMs: responseTimeoutFor(idleMs) },
+      );
     } catch (error) {
-      /* 我们自己因为"卡住"而中止的算**可重试的超时**（它是慢，不是坏）。 */
-      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
-      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
-        throw timeoutError(String(provider), options.timeoutMs ?? 0);
-      }
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw abortError(String(provider), error);
-      }
-      throw connectionError(String(provider), error);
+      throw classifyTransportError(provider, error, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        stallSignal: stall.signal,
+        idleMs,
+      });
     }
 
     /*
@@ -570,50 +629,90 @@ export async function executeStreamRequest(
      * 那条路解析与分类 —— 错误分类逻辑必须只有一份。
      */
     if (!response.ok) {
-      const rawText = await response.text().catch(() => '');
-      const error = classifyHttpError(String(provider), response.status, safeJsonParse(rawText), rawText);
+      let errText = '';
+      try {
+        errText = await response.text();
+      } catch (error) {
+        if (
+          stall.signal.aborted ||
+          isTimeoutErrorLike(error) ||
+          isTimeoutErrorLike(options.signal?.reason) ||
+          options.signal?.aborted ||
+          (typeof error === 'object' && error !== null && (error as { name?: unknown }).name === 'AbortError')
+        ) {
+          throw classifyTransportError(provider, error, {
+            signal: options.signal,
+            timeoutMs: options.timeoutMs,
+            stallSignal: stall.signal,
+            idleMs,
+          });
+        }
+      }
+      const error = classifyHttpError(String(provider), response.status, safeJsonParse(errText), errText);
       error.retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       throw error;
     }
 
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    const isJsonOrHtml =
+      contentType.includes('application/json') ||
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml+xml');
     try {
-      /* 每收到一块数据就重置"卡住"计时器，并在首个真实输出分片到达时锁定 TTFT。 */
-      lines = await readOpenAiStreamLines(response, bumpIdle, undefined, () => {
-        if (ttftMs === null) {
-          ttftMs = Math.max(1, Date.now() - requestStartedAt);
-        }
-      });
+      if (isJsonOrHtml) {
+        rawText = await response.text();
+        bumpIdle();
+        jsonBody = safeJsonParse(rawText);
+        ttftMs = Math.max(1, Date.now() - requestStartedAt);
+      } else {
+        /* 每收到一块数据就重置"卡住"计时器，并在首个真实输出分片到达时锁定 TTFT。 */
+        lines = await readOpenAiStreamLines(response, bumpIdle, undefined, () => {
+          if (ttftMs === null) {
+            ttftMs = Math.max(1, Date.now() - requestStartedAt);
+          }
+        });
+      }
     } catch (error) {
-      /*
-       * ⚠️ **2xx 流式在读取过程中失败，要与非流式共用同一套分类。**
-       *
-       * 原来这里只认"卡住"（`stall.signal.aborted`），其余一律 `throw error` 裸抛 ——
-       * 于是"头部已 200、SSE 读到一半连接被重置"抛的是原生 `TypeError`，
-       * `isRetryable()` 认不出，一次可重试的抖动被判成永久失败
-       * （外部实测确认：流式 200 + body 读失败 → `isRetryable=false`）。
-       *
-       * 补法与上面 fetch 的 catch **完全同构**：卡住→可重试超时；调用方取消→不重试；
-       * 其余（连接重置）→可重试连接错误。三条路径的错误分类只有一份逻辑。
-       */
-      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
-      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
-        throw timeoutError(String(provider), options.timeoutMs ?? 0);
-      }
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw abortError(String(provider), error);
-      }
-      throw connectionError(String(provider), error);
+      throw classifyTransportError(provider, error, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        stallSignal: stall.signal,
+        idleMs,
+      });
     }
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
   }
-  const merged = mergeOpenAiStreamChunks(lines);
+  const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+  let merged: unknown;
+  try {
+    merged = lines !== null ? mergeOpenAiStreamChunks(lines, String(provider)) : jsonBody;
+  } catch (error) {
+    if (error instanceof LlmError && error.retryAfterMs === null) {
+      error.retryAfterMs = retryAfterMs;
+    }
+    throw error;
+  }
+  if (options.failFastOnMinimaxBaseResp === true) {
+    const baseRespError = classifyMinimaxBaseResp(String(provider), merged, response.status);
+    if (baseRespError) {
+      baseRespError.retryAfterMs = retryAfterMs;
+      throw baseRespError;
+    }
+  }
+  if (lines === null) {
+    const envelopeError = classifyErrorEnvelope(String(provider), merged, response.status);
+    if (envelopeError) {
+      envelopeError.retryAfterMs = retryAfterMs;
+      throw envelopeError;
+    }
+  }
   return {
     status: response.status,
     ok: response.ok,
     body: merged,
-    rawText: '',
-    retryAfterMs: parseRetryAfter(response.headers.get('retry-after')),
+    rawText,
+    retryAfterMs,
     ttftMs,
   };
 }

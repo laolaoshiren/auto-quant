@@ -5,17 +5,20 @@ import {
   LlmError,
   abortError,
   classifyHttpError,
-  connectionError,
   emptyCompletionError,
   isRetryable,
+  redactApiKey,
   timeoutError,
 } from './errors.js';
 import {
   STREAM_IDLE_TIMEOUT_MS,
+  classifyTransportError,
   executeJsonRequest,
   executeStreamRequest,
   fetchGuarded,
+  isTimeoutErrorLike,
   parseRetryAfter,
+  responseTimeoutFor,
   safeJsonParse,
   type JsonResponse,
 } from './http.js';
@@ -304,14 +307,6 @@ function isToolChoiceBadRequest(error: LlmError): boolean {
   );
 }
 
-function isTimeoutErrorLike(value: unknown): boolean {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    (value as { name?: unknown }).name === 'TimeoutError'
-  );
-}
-
 /**
  * Anthropic / Gemini 原生 SSE 流式请求执行器（与 `http.ts:executeStreamRequest` 同构：
  * 复用 `fetchGuarded` 连接层防线、空闲超时重置、非 2xx 错误分类与精准 TTFT 测量）。
@@ -350,33 +345,57 @@ async function executeDialectStreamRequest(
   let ttftMs: number | null = null;
   try {
     try {
-      response = await fetchGuarded(request.url, {
-        method: 'POST',
-        headers: { ...request.headers, accept: 'text/event-stream' },
-        body: JSON.stringify(request.body),
-        signal,
-      });
+      response = await fetchGuarded(
+        request.url,
+        {
+          method: 'POST',
+          headers: { ...request.headers, accept: 'text/event-stream' },
+          body: JSON.stringify(request.body),
+          signal,
+        },
+        { responseTimeoutMs: responseTimeoutFor(idleMs) },
+      );
     } catch (error) {
-      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
-      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
-        throw timeoutError(String(provider), options.timeoutMs ?? 0);
-      }
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw abortError(String(provider), error);
-      }
-      throw connectionError(String(provider), error);
+      throw classifyTransportError(provider, error, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        stallSignal: stall.signal,
+        idleMs,
+      });
     }
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '');
+      let errText = '';
+      try {
+        errText = await response.text();
+      } catch (error) {
+        if (
+          stall.signal.aborted ||
+          isTimeoutErrorLike(error) ||
+          isTimeoutErrorLike(options.signal?.reason) ||
+          options.signal?.aborted ||
+          (error instanceof Error && error.name === 'AbortError')
+        ) {
+          throw classifyTransportError(provider, error, {
+            signal: options.signal,
+            timeoutMs: options.timeoutMs,
+            stallSignal: stall.signal,
+            idleMs,
+          });
+        }
+      }
       const error = classifyHttpError(String(provider), response.status, safeJsonParse(errText), errText);
       error.retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
       throw error;
     }
 
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    const isJsonOrHtml =
+      contentType.includes('application/json') ||
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml+xml');
     try {
-      if (contentType.includes('application/json')) {
+      if (isJsonOrHtml) {
         rawText = await response.text();
         bumpIdle();
         jsonBody = safeJsonParse(rawText);
@@ -395,26 +414,33 @@ async function executeDialectStreamRequest(
         );
       }
     } catch (error) {
-      if (stall.signal.aborted) throw timeoutError(String(provider), idleMs);
-      if (isTimeoutErrorLike(error) || isTimeoutErrorLike(options.signal?.reason)) {
-        throw timeoutError(String(provider), options.timeoutMs ?? 0);
-      }
-      if (error instanceof Error && error.name === 'AbortError') {
-        throw abortError(String(provider), error);
-      }
-      throw connectionError(String(provider), error);
+      throw classifyTransportError(provider, error, {
+        signal: options.signal,
+        timeoutMs: options.timeoutMs,
+        stallSignal: stall.signal,
+        idleMs,
+      });
     }
   } finally {
     if (idleTimer) clearTimeout(idleTimer);
   }
 
-  const body = lines !== null ? mergeChunks(lines) : jsonBody;
+  const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+  let body: unknown;
+  try {
+    body = lines !== null ? mergeChunks(lines, String(provider)) : jsonBody;
+  } catch (error) {
+    if (error instanceof LlmError && error.retryAfterMs === null) {
+      error.retryAfterMs = retryAfterMs;
+    }
+    throw error;
+  }
   return {
     status: response.status,
     ok: response.ok,
     body,
     rawText,
-    retryAfterMs: parseRetryAfter(response.headers.get('retry-after')),
+    retryAfterMs,
     ttftMs,
   };
 }
@@ -675,7 +701,8 @@ export class LlmClient {
         modelEcho: result.model,
       };
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const message = redactApiKey(rawMessage, this.apiKey);
       /* ⚠️ 探测也会打 llm 域日志 —— 归属走构造级（探测没有"按调用"的上下文）。 */
       log.warn(`${this.provider} 的连通性探测失败`, {
         ...this.logOwner(),
@@ -759,6 +786,9 @@ export class LlmClient {
         this.protocolDialect() === 'openai' &&
         nextReasoningEffort(this.reasoningEffort, this.timeoutCount) !== undefined;
       const attemptedWithNamedToolChoice =
+        options.probe !== true &&
+        options.tools !== undefined &&
+        options.tools.length > 0 &&
         typeof options.toolChoice === 'object' &&
         options.toolChoice !== null &&
         !this.namedToolChoiceDisabled;
@@ -854,7 +884,7 @@ export class LlmClient {
           retryable,
           willRetry: canRetry,
           elapsedMs: Date.now() - startedAt,
-          error: error instanceof Error ? error.message : String(error),
+          error: redactApiKey(error instanceof Error ? error.message : String(error), this.apiKey),
         };
 
         if (!canRetry) {
@@ -875,9 +905,27 @@ export class LlmClient {
           this.timeoutCount += 1;
         }
 
-        // Prefer the server's Retry-After over our own backoff when present.
+        // Prefer the server's Retry-After over our own backoff when present,
+        // and clamp by the remaining total chat budget so sleep never overshoots.
         const retryAfterMs = error instanceof LlmError ? error.retryAfterMs : null;
-        const delayMs = retryAfterMs ?? backoffDelayMs(attempt);
+        const rawDelayMs = retryAfterMs ?? backoffDelayMs(attempt);
+        const remainingBudgetMs = totalBudgetMs - (Date.now() - startedAt);
+        if (remainingBudgetMs <= 0) {
+          const totalElapsedMs = Date.now() - startedAt;
+          log.warn(`模型调用已达本次总时长上界，不再重试：${this.provider} / ${this.model}`, {
+            ...this.logOwner(options.context),
+            provider: this.provider,
+            model: this.model,
+            elapsedMs: totalElapsedMs,
+            totalBudgetMs,
+            attempts: attempt + 1,
+            maxRetries: this.maxRetries,
+            perAttemptTimeoutMs: this.timeoutMs,
+            hint: '单次超时 × 重试次数 = 实际总时长；这是刻意封顶的，不是失控。',
+          });
+          throw timeoutError(this.provider, totalElapsedMs);
+        }
+        const delayMs = Math.min(rawDelayMs, remainingBudgetMs);
         log.warn(`第 ${attempt + 1}/${this.maxRetries} 次重试 ${this.provider}，等待 ${delayMs}ms 后开始`, {
           ...detail,
           retryAfterMs,
@@ -1091,6 +1139,7 @@ export class LlmClient {
         ? await executeStreamRequest(this.provider, request, {
             signal,
             timeoutMs: this.timeoutMs,
+            failFastOnMinimaxBaseResp: this.provider === 'minimax',
           })
         : await executeDialectStreamRequest(this.provider, dialect, request, {
             signal,
@@ -1106,6 +1155,17 @@ export class LlmClient {
 
     const parsed = this.parse(response.body);
     const latencyMs = Date.now() - startedAt;
+
+    if (parsed.isEmpty && parsed.finishReason === 'content_filter') {
+      throw new LlmError(
+        `Output blocked by ${this.provider} content filter`,
+        200,
+        this.provider,
+        false,
+        response.body,
+        { kind: 'content_filter' },
+      );
+    }
 
     // An empty answer is only acceptable when the provider says the output was
     // capped; otherwise it is a degenerate completion worth retrying.

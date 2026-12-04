@@ -223,3 +223,78 @@ test('★★ 安全加固：所有探针显式设置 redirect: "manual" 且不�
     assert.equal(call.redirect, 'manual', `${call.url} 必须设置 redirect: "manual" 防止鉴权头被重定向泄露`);
   }
 });
+
+test('★★ P2 #17：/v1/magpie/quotas 校验 JSON 形态，且非 2xx 时 cancel res.body 防连接泄漏', async () => {
+  let cancelledModelsBody = false;
+  let cancelledQuotasBody = false;
+
+  const nonOkFetch = (async (url: string | URL | Request) => {
+    const s = String(url);
+    if (s.endsWith('/v1/models')) {
+      return {
+        ok: false,
+        status: 502,
+        body: {
+          cancel: async () => {
+            cancelledModelsBody = true;
+          },
+        },
+      } as never;
+    }
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        cancel: async () => {
+          cancelledQuotasBody = true;
+        },
+      },
+    } as never;
+  }) as unknown as typeof fetch;
+
+  await probeGatewayContract({
+    baseUrl: BASE,
+    apiKey: KEY,
+    ladderIds: ['a/b'],
+    fetchImpl: nonOkFetch,
+  });
+  assert.equal(cancelledModelsBody, true, '★ /v1/models 非 2xx 应释放 res.body');
+  assert.equal(cancelledQuotasBody, true, '★ /v1/magpie/quotas 非 2xx 应释放 res.body');
+
+  const badJsonReport = await probeGatewayContract({
+    baseUrl: BASE,
+    apiKey: KEY,
+    ladderIds: ['a/b'],
+    fetchImpl: (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (s.endsWith('/v1/models')) return { ok: true, status: 200, json: async () => goodModels(['a/b']) } as never;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError('Unexpected token <');
+        },
+      } as never;
+    }) as unknown as typeof fetch,
+  });
+  assert.equal(badJsonReport.ok, true, 'quotas.shape 仅 warn，不阻断整体契约 ok');
+  assert.ok(
+    badJsonReport.mismatches.some((m) => m.probe === 'quotas.shape' && m.severity === 'warn'),
+    '★ /v1/magpie/quotas 200 返回非法 JSON 必须产出 quotas.shape 警告',
+  );
+
+  const errorObjReport = await probeGatewayContract({
+    baseUrl: BASE,
+    apiKey: KEY,
+    ladderIds: ['a/b'],
+    fetchImpl: (async (url: string | URL | Request) => {
+      const s = String(url);
+      if (s.endsWith('/v1/models')) return { ok: true, status: 200, json: async () => goodModels(['a/b']) } as never;
+      return { ok: true, status: 200, json: async () => ({ error: 'quotas disabled' }) } as never;
+    }) as unknown as typeof fetch,
+  });
+  assert.ok(
+    errorObjReport.mismatches.some((m) => m.probe === 'quotas.shape' && m.severity === 'warn'),
+    '★ /v1/magpie/quotas 200 返回 {error:...} 必须产出 quotas.shape 警告',
+  );
+});

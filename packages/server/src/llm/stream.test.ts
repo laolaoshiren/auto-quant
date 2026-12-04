@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { LlmError } from './errors.js';
 import {
   MAX_STREAM_BYTES,
   hasOpenAiStreamOutputDelta,
+  mergeAnthropicStreamChunks,
+  mergeGeminiStreamChunks,
   mergeOpenAiStreamChunks,
   readOpenAiStreamLines,
 } from './stream.js';
@@ -249,4 +252,73 @@ test('★ 首字延迟检测（TTFT）：跳过 ping 与空握手包，在首个
   });
   assert.equal(firstHits, 1, 'onFirstOutput 必须且只能触发一次');
   assert.equal(lineCountAtFirstHit, 3, '必须在第 3 块（首个真实 reasoning_content）到达时触发，而非前两块');
+});
+
+test('★★★ P1 #13：OpenAI / Anthropic / Gemini 三家 SSE 流内 error 事件与 HTML 响应必须显式抛错', () => {
+  assert.throws(
+    () =>
+      mergeOpenAiStreamChunks([
+        'event: error',
+        'data: {"error":{"message":"Credits exhausted mid-stream","code":402}}',
+      ]),
+    (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && err.retryable === false,
+  );
+
+  assert.throws(
+    () =>
+      mergeOpenAiStreamChunks([
+        'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        'data: {"type":"error","error":{"type":"rate_limit_error","message":"too fast"}}',
+      ]),
+    (err: unknown) => err instanceof LlmError && err.kind === 'rate_limit',
+  );
+
+  assert.throws(
+    () =>
+      mergeAnthropicStreamChunks([
+        'event: message_start',
+        'data: {"type":"message_start","message":{"id":"m1","model":"claude"}}',
+        'event: error',
+        'data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+      ]),
+    (err: unknown) => err instanceof LlmError && err.kind === 'overloaded',
+  );
+
+  assert.throws(
+    () =>
+      mergeGeminiStreamChunks([
+        'data: {"error":{"code":429,"message":"当前额度已用完"}}',
+      ]),
+    (err: unknown) => err instanceof LlmError && err.kind === 'quota_exhausted' && err.retryable === false,
+  );
+
+  assert.throws(
+    () => mergeOpenAiStreamChunks(['<!doctype html><html><body>502 Bad Gateway</body></html>']),
+    (err: unknown) => err instanceof LlmError && err.retryable === false,
+  );
+});
+
+test('★★ P1 #13 & P2 #16：OpenAI 流式 merge 合并 usage、忽略空 finish_reason、保留 refusal / base_resp / output_sensitive', () => {
+  const merged = mergeOpenAiStreamChunks(
+    [
+      'data: {"model":"minimax-m2","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}',
+      'data: {"choices":[{"index":0,"delta":{"refusal":"blocked"},"finish_reason":""}],"usage":{"prompt_tokens":120}}',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":null,"output_sensitive":true}],"usage":{"prompt_tokens":null,"completion_tokens":35},"base_resp":{"status_code":1008,"status_msg":"余额不足"}}',
+      'data: {"base_resp":{"status_code":0,"status_msg":"success"}}',
+    ],
+    'minimax',
+  ) as {
+    model?: string;
+    choices: Array<{ finish_reason: string | null; message: Record<string, unknown> }>;
+    usage: Record<string, unknown>;
+    base_resp: Record<string, unknown>;
+  };
+
+  assert.equal(merged.model, 'minimax-m2');
+  assert.equal(merged.choices[0]!.finish_reason, 'stop', '空字符串 finish_reason 不得覆盖先前的 stop');
+  assert.equal(merged.choices[0]!.message['refusal'], 'blocked');
+  assert.equal(merged.choices[0]!.message['output_sensitive'], true);
+  assert.equal(merged.usage['prompt_tokens'], 120, '后续 null 不得擦除已合并的 prompt_tokens');
+  assert.equal(merged.usage['completion_tokens'], 35);
+  assert.equal(merged.base_resp['status_code'], 1008, '非零 MiniMax base_resp 不得被后续 status_code=0 覆盖');
 });

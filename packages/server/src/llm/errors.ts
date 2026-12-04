@@ -19,6 +19,7 @@ export type LlmErrorKind =
   | 'server'
   | 'timeout'
   | 'content_filter'
+  | 'abort'
   | 'unknown';
 
 export class LlmError extends Error {
@@ -73,10 +74,22 @@ const QUOTA_MARKERS = [
   'spend_limit_exceeded',
   'insufficient_balance',
   'insufficient_quota',
+  'insufficient_credits',
+  'insufficient credits',
   'exceeded_current_quota_error',
   'payment_required',
   'quota_exceeded',
+  'quota exceeded',
   'billing_error',
+  'credits exhausted',
+  'credit exhausted',
+  'out of credits',
+  'out of credit',
+  'usage limit exceeded',
+  'credit balance',
+  'not an available free model',
+  '余额',
+  '额度',
 ];
 
 /** MiniMax `base_resp.status_code` values that map onto a canonical kind. */
@@ -167,19 +180,20 @@ export function setUnrecognizedErrorSink(
 
 export function kindForStatus(status: number | null, haystack = ''): LlmErrorKind {
   if (status === null) return 'unknown';
+  const lower = haystack.toLowerCase();
+  if (status === 402) return 'quota_exhausted';
+  if (status >= 400 && lower.length > 0 && QUOTA_MARKERS.some((m) => lower.includes(m))) {
+    return 'quota_exhausted';
+  }
   if (status === 401) return 'auth';
   if (status === 403) return 'permission';
   if (status === 404) return 'not_found';
   if (status === 408) return 'timeout';
   if (status === 504) return 'timeout';
-  if (status === 429) {
-    return haystack.length > 0 && QUOTA_MARKERS.some((m) => haystack.includes(m))
-      ? 'quota_exhausted'
-      : 'rate_limit';
-  }
+  if (status === 429) return 'rate_limit';
   if (status === 529) return 'overloaded';
   if (status === 503 || status === 502) {
-    return haystack.includes('overload') || haystack.includes('no provider')
+    return lower.includes('overload') || lower.includes('no provider')
       ? 'overloaded'
       : 'server';
   }
@@ -188,7 +202,6 @@ export function kindForStatus(status: number | null, haystack = ''): LlmErrorKin
   if (status === 501 || status === 505) return 'bad_request';
   if (status >= 500) return 'server';
   if (status >= 400) {
-    const lower = haystack.toLowerCase();
     const transient = TRANSIENT_BAD_REQUEST_MARKERS.some((m) => lower.includes(m.toLowerCase()));
     if (transient) return 'overloaded';
     /*
@@ -221,6 +234,7 @@ export function isRetryableKind(kind: LlmErrorKind): boolean {
     case 'not_found':
     case 'quota_exhausted':
     case 'content_filter':
+    case 'abort':
       return false;
     case 'unknown':
       // Ambiguous. Default to not retrying so an unrecognised permanent
@@ -348,8 +362,139 @@ export function connectionError(provider: string, cause: unknown): LlmError {
   });
 }
 
+/** 打码任何可能混进异常或响应里的明文 API Key（尤其是 Gemini `?key=...`）。 */
+export function redactApiKey(text: string, apiKey: string): string {
+  let out = text.replace(/([?&]key=)[^&\s'"`)]+/gi, '$1***');
+  if (apiKey) {
+    out = out.split(apiKey).join('***');
+    const encoded = encodeURIComponent(apiKey);
+    if (encoded !== apiKey) out = out.split(encoded).join('***');
+  }
+  return out;
+}
+
+function asErrorRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function parseHttpErrorStatus(value: unknown): number | null {
+  const num =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d{3}$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+  return Number.isInteger(num) && num >= 400 && num <= 599 ? num : null;
+}
+
+/**
+ * 识别并分类 HTTP 200 响应体或 SSE 流内事件中的错误信封（`{"error":...}` /
+ * `{"type":"error",...}`）及反代返回的 HTML 页面，避免它们退化为可重试的
+ * `emptyCompletionError` 并触发 10 次无效重试。
+ */
+export function classifyErrorEnvelope(
+  provider: string,
+  body: unknown,
+  httpStatus: number | null = 200,
+): LlmError | null {
+  if (typeof body === 'string') {
+    const trimmed = body.trim();
+    if (trimmed === '') return null;
+    if (/^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(trimmed)) {
+      const lower = trimmed.toLowerCase();
+      const kind: LlmErrorKind = QUOTA_MARKERS.some((m) => lower.includes(m))
+        ? 'quota_exhausted'
+        : /login|sign[\s-]?in|unauthorized|forbidden|access denied|\bauth\b/.test(lower)
+          ? 'auth'
+          : 'unknown';
+      return new LlmError(
+        `Unexpected HTML response from ${provider}: ${trimmed.slice(0, 160)}`,
+        httpStatus ?? 200,
+        provider,
+        false,
+        body,
+        { kind },
+      );
+    }
+    return null;
+  }
+
+  const root = asErrorRecord(body);
+  if (!root) return null;
+
+  const hasErrorField =
+    'error' in root &&
+    root['error'] !== undefined &&
+    root['error'] !== null &&
+    root['error'] !== false;
+  const isTypeError = root['type'] === 'error';
+  if (!hasErrorField && !isTypeError) return null;
+
+  const errObj = asErrorRecord(root['error']);
+  const inferredStatus =
+    parseHttpErrorStatus(errObj?.['status']) ??
+    parseHttpErrorStatus(errObj?.['status_code']) ??
+    parseHttpErrorStatus(errObj?.['code']) ??
+    parseHttpErrorStatus(root['status']) ??
+    parseHttpErrorStatus(root['status_code']) ??
+    parseHttpErrorStatus(root['code']);
+
+  const providerCodeRaw =
+    errObj?.['code'] ?? errObj?.['type'] ?? root['code'] ?? inferredStatus ?? httpStatus;
+  const providerCode =
+    typeof providerCodeRaw === 'string' || typeof providerCodeRaw === 'number'
+      ? providerCodeRaw
+      : null;
+
+  const haystack = bodyHaystack(body, '');
+  const typeHint = [errObj?.['type'], errObj?.['code'], errObj?.['status'], root['code']]
+    .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    .join(' ')
+    .toLowerCase();
+
+  let kind: LlmErrorKind;
+  if (inferredStatus === 402 || QUOTA_MARKERS.some((m) => haystack.includes(m))) {
+    kind = 'quota_exhausted';
+  } else if (inferredStatus !== null) {
+    kind = kindForStatus(inferredStatus, haystack);
+  } else if (/billing|quota|payment|insufficient/.test(typeHint)) {
+    kind = 'quota_exhausted';
+  } else if (/auth|unauth|invalid_api_key|invalid.*key/.test(typeHint)) {
+    kind = 'auth';
+  } else if (/permission|forbidden/.test(typeHint)) {
+    kind = 'permission';
+  } else if (/not_found/.test(typeHint)) {
+    kind = 'not_found';
+  } else if (/invalid_request|bad_request|invalid_argument|failed_precondition/.test(typeHint)) {
+    kind = kindForStatus(400, haystack);
+  } else if (/rate_limit|too_many_requests|resource_exhausted/.test(typeHint)) {
+    kind = kindForStatus(429, haystack);
+  } else if (/overload|capacity|unavailable|busy/.test(typeHint)) {
+    kind = 'overloaded';
+  } else if (/timeout|deadline_exceeded/.test(typeHint)) {
+    kind = 'timeout';
+  } else if (/content_filter|moderation|safety|refusal/.test(typeHint)) {
+    kind = 'content_filter';
+  } else if (/api_error|server_error|internal/.test(typeHint)) {
+    kind = 'server';
+  } else if (TRANSIENT_BAD_REQUEST_MARKERS.some((m) => haystack.includes(m.toLowerCase()))) {
+    kind = 'overloaded';
+  } else {
+    kind = 'unknown';
+  }
+
+  const status = inferredStatus ?? httpStatus ?? null;
+  const message = extractMessage(body, `Error response from ${provider}`);
+  return new LlmError(message, status, provider, isRetryableKind(kind), body, {
+    kind,
+    providerCode,
+  });
+}
+
 /** Aborted by the *caller*, not by our timeout: never retry a cancelled call. */
 export function abortError(provider: string, cause: unknown): LlmError {
   const message = cause instanceof Error ? cause.message : String(cause);
-  return new LlmError(`Aborted: ${message}`, null, provider, false, undefined, { kind: 'unknown' });
+  return new LlmError(`Aborted: ${message}`, null, provider, false, undefined, { kind: 'abort' });
 }

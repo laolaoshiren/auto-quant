@@ -153,3 +153,26 @@ test('★ 理由可追溯 —— 每条剔除都要说明"被谁取代"', () => 
   assert.equal(removed[0]!.by, 'trae-cn/glm-5.3');
   assert.ok(removed[0]!.reason.length > 0);
 });
+
+test('★★ P2 #18：≥4 位纯数字日期后缀不误认作版本号（deepseek-v4-flash-0731 等）', () => {
+  assert.deepEqual(parseModelId('openrouter/deepseek-v4-flash-0731'), {
+    family: 'deepseek-flash-0731',
+    variant: '',
+    version: [4],
+  });
+  assert.deepEqual(parseModelId('openrouter/deepseek-0731-v4'), {
+    family: 'deepseek-0731',
+    variant: '',
+    version: [4],
+  });
+  assert.deepEqual(parseModelId('anthropic/claude-v3.7-sonnet-20250219'), {
+    family: 'claude-sonnet-20250219',
+    variant: '',
+    version: [3, 7],
+  });
+  assert.deepEqual(parseModelId('custom/alpha-20260101'), {
+    family: 'alpha-20260101',
+    variant: '',
+    version: null,
+  });
+});

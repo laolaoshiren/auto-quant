@@ -282,23 +282,8 @@ export class ModelHealthRegistry {
     private readonly failureThreshold = 2,
     /** 冷却时长（毫秒）。默认 5 分钟。 */
     private readonly cooldownMs = 5 * 60_000,
-    /**
-     * **供应商级熔断的冷却时长**（毫秒）。默认 30 分钟。
-     *
-     * ⚠️ 必须比 `cooldownMs`（5 分钟）长得多 —— 实测（2026-10-12）：
-     * 团队模式一轮要 **7 分钟**，5 分钟的冷却**在下一轮开始前就到期了**，
-     * 于是每轮都重新撞同一家已死的供应商（每轮浪费 4 次调用 + 整轮失败）。
-     *
-     * 判据：**额度耗尽不是抖动** —— 5 分钟不会让账上多出钱。
-     */
     /** 注入时钟，便于测试。 */
     private readonly now: () => number = Date.now,
-    /*
-     * ⚠️ `providerCooldownMs` 排在**最后** —— 不能插在 `now` 之前：
-     * 现有测试用 `new ModelHealthRegistry(2, 60_000, () => now)` 三参数调用，
-     * 插在中间会让那个 `() => now` 落到这个 number 参数上（实测编译报错）。
-     */
-    private readonly providerCooldownMs = 30 * 60_000,
   ) {}
   /** 记一次成功。 */
   recordSuccess(modelId: string): void {
@@ -337,82 +322,6 @@ export class ModelHealthRegistry {
       return { coolingDown: true };
     }
     return { coolingDown: false };
-  }
-
-  /**
-   * **按供应商记一次失败**（2026-10-12 实测补上）。
-   *
-   * ## 为什么必须区分"供应商级"与"模型级"
-   *
-   * 实测（`#11` 团队模式）：`T1_fast` 档试了 **4 个模型全失败**：
-   *
-   * ```
-   *   [analysis] sentiment：失败：档位 T1_fast 试了 4 个模型都失败：
-   *              workbuddy-ai/deepseek-v4.1-flash-…
-   * ```
-   *
-   * 根因：T1 候选链前 5 位**全是 `workbuddy-ai`** —— 而那家**额度已耗尽**
-   *（自检早先报过 `WorkBuddy AI: Credits exhausted`）。
-   *
-   * 为什么 `recordFailure` 拦不住：它要**连续失败**达到 `failureThreshold`
-   * 才冷却，而这 5 个模型**各失败 1 次**就换下一个 —— 谁都没到阈值，
-   * 于是**永远不冷却**，每一轮都把那 4 次调用浪费在同一家死掉的供应商上。
-   *
-   * ## 判据：额度/配额是**供应商级**事实
-   *
-   * "credits exhausted" 说的是**那家供应商的账**，不是某个模型坏了 ——
-   * 所以同前缀的模型应当**一起**进入冷却。
-   *
-   * ⚠️ 前缀只取第一个 `/` 之前（`workbuddy-ai/deepseek-v4.1-flash` →
-   * `workbuddy-ai`）—— 那是本项目里供应商的标识方式。
-   *
-   * @returns 被一起冷却的模型数（含自己）
-   */
-  recordProviderFailure(
-    modelId: string,
-    reason: string,
-    /**
-     * **该档位的完整候选链**（调用方给）。
-     *
-     * ⚠️ 必须传它 —— 实测踩到：注册表里的条目是**按需创建**的
-     *（`isAvailable` 是纯读、不创建），所以一家供应商的其它模型
-     * **可能根本不在 `entries` 里**，只遍历 `entries` 会**一个都找不到**。
-     */
-    candidates: readonly string[] = [],
-  ): number {
-    const slash = modelId.indexOf('/');
-    if (slash <= 0) return 0;
-    const provider = modelId.slice(0, slash);
-
-    /* 候选链 ∪ 已登记的条目 —— 两处都要看，缺一个都会漏。 */
-    const ids = new Set<string>([...candidates, ...this.entries.keys()]);
-
-    let affected = 0;
-    for (const id of ids) {
-      if (!id.startsWith(`${provider}/`)) continue;
-      const e = this.entry(id);
-      /*
-       * **直接跳到冷却**，不走 `failureThreshold` ——
-       * 因为这是"账上没钱了"，不是"这个模型抖动了一下"。
-       */
-      e.consecutiveFailures = Math.max(e.consecutiveFailures, this.failureThreshold);
-      /*
-       * ⚠️ **用更长的冷却**（`providerCooldownMs`，默认 30 分钟）——
-       * 实测（2026-10-12）：团队模式一轮要 **7 分钟**，而模型级冷却是
-       * **5 分钟** → **冷却在下一轮开始之前就到期了**。
-       *
-       * 后果：每一轮都重新撞同一家已死的供应商，日志里看到的是
-       * "第 1 轮失败 → 第 2 轮失败 → 第 3 轮才成功" ——
-       * 而那两轮的代价是 **8 次模型调用 + 两轮决策失败**。
-       *
-       * 判据：**额度耗尽不是抖动** —— 5 分钟不会让一家供应商的账上多出钱。
-       * 所以这条路径用独立的、长得多的冷却时间。
-       */
-      e.cooldownUntil = this.now() + this.providerCooldownMs;
-      e.lastFailure = reason;
-      affected += 1;
-    }
-    return affected;
   }
 
   /**

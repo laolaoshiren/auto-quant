@@ -245,9 +245,16 @@ export function normalizeGatewayName(id: string): string {
   /* ④ 分隔符统一。 */
   s = s.replace(/[._\s]+/g, '-').replace(/-+/g, '-');
 
-  /* ⑤ 写法后缀（循环 —— `something-latest-free` 要剥两次）。 */
-  for (const suffix of WRITING_SUFFIXES) {
-    while (s.length > suffix.length && s.endsWith(suffix)) s = s.slice(0, -suffix.length);
+  /* ⑤ 写法后缀（收敛循环 —— `something-free-thinking` / `something-latest-free` 任意顺序都要全剥掉）。 */
+  for (;;) {
+    let stripped = false;
+    for (const suffix of WRITING_SUFFIXES) {
+      if (s.length > suffix.length && s.endsWith(suffix)) {
+        s = s.slice(0, -suffix.length);
+        stripped = true;
+      }
+    }
+    if (!stripped) break;
   }
 
   /* ⑥ 收尾。 */
@@ -359,17 +366,26 @@ function stringArray(value: unknown): string[] {
  * 结构里已给出 `cost` 但缺某个键（实测 `cache_write` 常常没有）时，那一项记 0 ——
  * 因为在"这个模型的缓存价是 0.3"这个前提下，缺 `cache_write` 只可能是"没有这个档"。
  */
+const costPresence = new WeakMap<ModelsDevCost, Record<keyof ModelsDevCost, boolean>>();
+
 function parseCost(value: unknown): ModelsDevCost | null {
   const cost = asRecord(value);
   if (!cost) return null;
   const keys = ['input', 'output', 'cache_read', 'cache_write'] as const;
   if (!keys.some((k) => typeof cost[k] === 'number')) return null;
-  return {
+  const parsed: ModelsDevCost = {
     input: num(cost['input']),
     output: num(cost['output']),
     cacheRead: num(cost['cache_read']),
     cacheWrite: num(cost['cache_write']),
   };
+  costPresence.set(parsed, {
+    input: typeof cost['input'] === 'number' && Number.isFinite(cost['input']),
+    output: typeof cost['output'] === 'number' && Number.isFinite(cost['output']),
+    cacheRead: typeof cost['cache_read'] === 'number' && Number.isFinite(cost['cache_read']),
+    cacheWrite: typeof cost['cache_write'] === 'number' && Number.isFinite(cost['cache_write']),
+  });
+  return parsed;
 }
 
 /**
@@ -525,14 +541,20 @@ function mergeGroup(entries: readonly ModelsDevEntry[]): ModelsDevEntry {
   if (entries.length === 1) return first;
 
   const costs = entries.map((e) => e.cost).filter((c): c is ModelsDevCost => c !== null);
+  const pickReportedCost = (field: keyof ModelsDevCost): number => {
+    const reported = costs
+      .filter((c) => costPresence.get(c)?.[field] ?? true)
+      .map((c) => c[field]);
+    return reported.length > 0 ? modeNumber(reported, 0) : 0;
+  };
   const cost: ModelsDevCost | null =
     costs.length === 0
       ? null
       : {
-          input: modeNumber(costs.map((c) => c.input), 0),
-          output: modeNumber(costs.map((c) => c.output), 0),
-          cacheRead: modeNumber(costs.map((c) => c.cacheRead), 0),
-          cacheWrite: modeNumber(costs.map((c) => c.cacheWrite), 0),
+          input: pickReportedCost('input'),
+          output: pickReportedCost('output'),
+          cacheRead: pickReportedCost('cacheRead'),
+          cacheWrite: pickReportedCost('cacheWrite'),
         };
 
   return {

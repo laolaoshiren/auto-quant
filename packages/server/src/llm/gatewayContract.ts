@@ -231,6 +231,7 @@ export async function probeGatewayContract(input: ProbeInput): Promise<ContractR
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
       mismatches.push({
         probe: 'models.shape',
         severity: 'error',
@@ -304,12 +305,27 @@ export async function probeGatewayContract(input: ProbeInput): Promise<ContractR
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
+      void res.body?.cancel().catch(() => undefined);
       mismatches.push({
         probe: 'quotas.shape',
         severity: 'warn',
         detail: `GET /v1/magpie/quotas 返回 HTTP ${res.status}。`,
         hint: '这个端点没了只影响提示词里的额度提示，不影响交易。',
       });
+    } else {
+      const json = (await res.json().catch(() => null)) as unknown;
+      const valid =
+        json !== null &&
+        typeof json === 'object' &&
+        (!('error' in json) || (json as { error?: unknown }).error === undefined || (json as { error?: unknown }).error === null);
+      if (!valid) {
+        mismatches.push({
+          probe: 'quotas.shape',
+          severity: 'warn',
+          detail: 'GET /v1/magpie/quotas 返回体不是合法的额度 JSON 对象。',
+          hint: '这个端点返回结构变化只影响提示词里的额度提示，不影响交易。',
+        });
+      }
     }
   } catch {
     mismatches.push({

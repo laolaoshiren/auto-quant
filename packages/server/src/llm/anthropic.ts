@@ -1,5 +1,5 @@
 import { joinUrl } from './http.js';
-import { emptyCompletionError } from './errors.js';
+import { classifyErrorEnvelope, emptyCompletionError } from './errors.js';
 import {
   normalizeUsage,
   splitSystem,
@@ -471,6 +471,9 @@ export function parseResponse(
   body: unknown,
   fallbackModel: string,
 ): AnthropicParsedResponse {
+  const envelopeErr = classifyErrorEnvelope('anthropic', body, 200);
+  if (envelopeErr) throw envelopeErr;
+
   const root = asObject(body);
   if (!root) throw emptyCompletionError('anthropic', body);
 

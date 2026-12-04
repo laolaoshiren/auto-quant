@@ -1,7 +1,7 @@
 import { getProvider, type DiscoveredModel, type LlmProviderId } from '@aq/shared';
 import { createLogger } from '../logger.js';
-import { classifyHttpError } from './errors.js';
-import { fetchGuarded } from './http.js';
+import { classifyHttpError, redactApiKey } from './errors.js';
+import { fetchGuarded, safeJsonParse } from './http.js';
 import { checkOutboundUrl, parseHostAllowlist } from './urlGuard.js';
 import { env } from '../env.js';
 
@@ -50,30 +50,6 @@ interface GeminiModelsBody {
 /* -------------------------------------------------------------------------- */
 /*  Discovery                                                                  */
 /* -------------------------------------------------------------------------- */
-
-/**
- * Ask a provider which models the given API key can actually use.
- *
- * This is the primary way the console learns about models, and it exists because
- * static lists rot: a hardcoded default silently becomes an invalid model id that
- * only fails once a trader tries to make a decision. Asking the provider is
- * always current, and it also catches a key that is valid but not entitled to
- * the model the user typed.
- *
- * On any failure we fall back to the built-in hints so the user still has
- * something to click — but the result is labelled `fallback` so the UI never
- * pretends a guess is authoritative.
- */
-/** 打码任何可能混进异常或响应里的明文 API Key（尤其是 Gemini `?key=...`）。 */
-function redactApiKey(text: string, apiKey: string): string {
-  let out = text.replace(/([?&]key=)[^&\s'"`)]+/gi, '$1***');
-  if (apiKey) {
-    out = out.split(apiKey).join('***');
-    const encoded = encodeURIComponent(apiKey);
-    if (encoded !== apiKey) out = out.split(encoded).join('***');
-  }
-  return out;
-}
 
 export async function discoverModels(options: {
   provider: LlmProviderId;
@@ -147,7 +123,7 @@ export async function discoverModels(options: {
     const text = await response.text();
 
     if (!response.ok) {
-      const error = classifyHttpError(descriptor.id, response.status, text, text);
+      const error = classifyHttpError(descriptor.id, response.status, safeJsonParse(text), text);
       // A 401/403 here is genuinely useful information: the key is wrong, and
       // saying so now saves a confusing cycle failure later.
       const hint =

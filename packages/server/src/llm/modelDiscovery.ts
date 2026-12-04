@@ -274,7 +274,7 @@ export function parsePluginLimits(payload: unknown): MemberLimits {
 
   for (const raw of providers) {
     const p = raw as PluginProvider;
-    const providerId = typeof p.id === 'string' ? p.id : null;
+    const providerId = typeof p.id === 'string' ? p.id.trim().toLowerCase() : null;
     if (!providerId || !Array.isArray(p.models)) continue;
     for (const rawModel of p.models) {
       const m = rawModel as PluginModel;
@@ -369,7 +369,7 @@ export function mergeDiscovered(
 
   return wire.map((m) => {
     const slash = m.id.indexOf('/');
-    const providerPart = slash >= 0 ? m.id.slice(0, slash) : '';
+    const providerPart = slash >= 0 ? m.id.slice(0, slash).trim().toLowerCase() : '';
     const modelPart = slash >= 0 ? m.id.slice(slash + 1) : m.id;
 
     /*

@@ -539,3 +539,18 @@ test('★ 没有路由组时排序不受影响（回归）', () => {
   );
   assert.equal(cat.byTier.T1_fast.length, 2, '两个都该在 T1');
 });
+
+test('★★ P2 #18：plugin-providers 与 wire 模型的 provider 大小写不一致时仍应精确命中', () => {
+  const limits = parsePluginLimits([
+    {
+      id: 'WorkBuddy-AI',
+      models: [{ id: 'deepseek-v4.1-flash', free: true, rate: 10, released: '2026-01', fast: true }],
+    },
+  ]);
+  const wire = parseWireModels(
+    wirePayload([{ id: 'workbuddy-ai/deepseek-v4.1-flash', reasoning: false, ctx: 128_000, out: 16_000 }]),
+  );
+  const merged = mergeDiscovered(wire, limits);
+  assert.equal(merged[0]?.free, 'all');
+  assert.equal(merged[0]?.fast, true);
+});

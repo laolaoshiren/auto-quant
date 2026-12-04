@@ -1489,3 +1489,38 @@ test('★ 重入守卫：并发刷新只打一次网络', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('★★★ P1 #15：多后缀 -free-thinking 收敛剥离、缺失 cache_read 不填 0 拉偏众数、0/0 免费模型保留 0 费率', () => {
+  assert.equal(normalizeGatewayName('group/auto-glm-4.5-free-thinking'), 'glm-4-5');
+  assert.equal(normalizeGatewayName('provider/kimi-k3-thinking-free-latest'), 'kimi-k3');
+
+  const index = parseModelsDev({
+    pa: {
+      id: 'pa',
+      models: {
+        'model-x': { id: 'model-x', cost: { input: 1, output: 2, cache_read: 0.2 }, limit: { context: 128_000, output: 8_192 } },
+        'free-m': { id: 'free-m', cost: { input: 0, output: 0 }, limit: { context: 128_000, output: 8_192 } },
+      },
+    },
+    pb: {
+      id: 'pb',
+      models: {
+        'model-x': { id: 'model-x', cost: { input: 1, output: 2 }, limit: { context: 128_000, output: 8_192 } },
+      },
+    },
+    pc: {
+      id: 'pc',
+      models: {
+        'model-x': { id: 'model-x', cost: { input: 1, output: 2 }, limit: { context: 128_000, output: 8_192 } },
+      },
+    },
+  });
+
+  const merged = matchModel('gw/model-x', index);
+  assert.equal(merged?.entry.cost?.cacheRead, 0.2, '★ 缺失 cache_read 的条目绝不能投出 0 票压倒唯一上报的 0.2');
+  assert.deepEqual(
+    index.byId.get('pa/free-m')?.cost,
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    '★ 0/0 免费模型在 modelsDev 中必须保留 0 费率而非 null',
+  );
+});

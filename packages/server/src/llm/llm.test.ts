@@ -1038,6 +1038,17 @@ test('★★ discoverModels：custom 提供商允许无 apiKey 拉取清单，�
     assert.equal(geminiRes.ok, false);
     assert.ok(!geminiRes.message.includes(secret), `★ 错误信息不得泄露 Gemini 密钥：${geminiRes.message}`);
     assert.match(geminiRes.message, /key=\*\*\*/, '★ query-key 必须被打码成 key=***');
+
+    // P2 #18: discovery.ts 非 2xx 应传 safeJsonParse(text) 而非原始 JSON 字符串，且打码明文密钥
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: `bad key AIzaSyLeakInJson999` } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof globalThis.fetch;
+    const gemBad = await discoverModels({ provider: 'gemini', apiKey: 'AIzaSyLeakInJson999' });
+    assert.equal(gemBad.ok, false);
+    assert.ok(!gemBad.message.includes('AIzaSyLeakInJson999'));
+    assert.match(gemBad.message, /bad key \*\*\*/);
   } finally {
     globalThis.fetch = origFetch;
   }

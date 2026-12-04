@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createLogger } from '../logger.js';
 import { fetchBalanceSnapshot, type AccountBalanceSnapshot } from '../binance/account.js';
 import { BinanceRest, type BinanceRestOptions } from '../binance/rest.js';
@@ -9,6 +10,10 @@ import type { Vault } from '../crypto/vault.js';
 import { exchanges } from '../store/repositories.js';
 
 const log = createLogger('balance');
+
+function secretDigest(secret: string): string {
+  return createHash('sha256').update(secret).digest('hex');
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Result                                                                     */
@@ -45,6 +50,8 @@ export class BalanceService {
   /** Long-lived REST client per Gate account. */
   private readonly gateClients = new Map<number, { reader: GateAccountReader; fingerprint: string }>();
   private readonly cache = new Map<number, { at: number; result: BalanceResult }>();
+  private globalEpoch = 0;
+  private readonly accountEpochs = new Map<number, number>();
 
   constructor(
     private readonly vault: Vault,
@@ -65,13 +72,21 @@ export class BalanceService {
       return cached.result.ok ? { ...cached.result, cached: true } : cached.result;
     }
 
+    const startGlobalEpoch = this.globalEpoch;
+    const startAccountEpoch = this.accountEpochs.get(accountId) ?? 0;
     const result = await this.read(accountId);
-    this.cache.set(accountId, { at: Date.now(), result });
+    if (
+      this.globalEpoch === startGlobalEpoch &&
+      (this.accountEpochs.get(accountId) ?? 0) === startAccountEpoch
+    ) {
+      this.cache.set(accountId, { at: Date.now(), result });
+    }
     return result;
   }
 
   /** Drop a cached reading, e.g. after the credential is edited. */
   invalidate(accountId: number): void {
+    this.accountEpochs.set(accountId, (this.accountEpochs.get(accountId) ?? 0) + 1);
     this.cache.delete(accountId);
     // The stored key may have changed, so the client must be rebuilt too.
     this.clients.delete(accountId);
@@ -79,6 +94,7 @@ export class BalanceService {
   }
 
   invalidateAll(): void {
+    this.globalEpoch += 1;
     this.cache.clear();
     this.clients.clear();
     this.gateClients.clear();
@@ -97,7 +113,7 @@ export class BalanceService {
     }
     if (!apiSecret) return null;
 
-    const fingerprint = `gate:${row.api_key}:${apiSecret.length}:${row.testnet}`;
+    const fingerprint = `gate:${row.api_key}:${secretDigest(apiSecret)}:${row.testnet}`;
     const existing = this.gateClients.get(accountId);
     if (existing && existing.fingerprint === fingerprint) return existing.reader;
 
@@ -126,7 +142,7 @@ export class BalanceService {
     if (!apiSecret) return null;
 
     // Rebuild only when the key material or environment actually changed.
-    const fingerprint = `${row.api_key}:${apiSecret.length}:${row.testnet}`;
+    const fingerprint = `${row.api_key}:${secretDigest(apiSecret)}:${row.testnet}`;
     const existing = this.clients.get(accountId);
     if (existing && existing.fingerprint === fingerprint) return existing.rest;
 

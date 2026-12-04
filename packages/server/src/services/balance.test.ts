@@ -78,3 +78,95 @@ test('★★★ 读取 Gate 账户余额走 GateRest，绝不把 Gate 凭据发�
     globalThis.fetch = origFetch;
   }
 });
+
+test('★★★ P2 #17：并发 invalidate / invalidateAll 阻止在途旧读取回写缓存，且同长度密钥轮换会重建客户端', async () => {
+  const acc = exchanges.create({
+    exchange: 'gate',
+    label: 'Gate 轮换测试',
+    apiKey: 'same-gate-key',
+    apiSecretEnc: vault.encrypt('gate-secret-111'),
+    testnet: true,
+    canTrade: true,
+  });
+
+  const origFetch = globalThis.fetch;
+  let releaseFirstRead!: () => void;
+  const firstReadGate = new Promise<void>((resolve) => {
+    releaseFirstRead = resolve;
+  });
+  let fetchCount = 0;
+  const seenSigns: string[] = [];
+
+  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    fetchCount += 1;
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const sign = headers['SIGN'] ?? headers['sign'] ?? '';
+    if (sign) seenSigns.push(sign);
+    if (fetchCount === 1) {
+      await firstReadGate;
+      return new Response(
+        JSON.stringify({ total: '100.00', unrealised_pnl: '0', available: '100.00', margin: '0' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ total: String(fetchCount * 100), unrealised_pnl: '0', available: '100.00', margin: '0' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const svc = new BalanceService(vault, 60_000);
+
+    // 1) 在途 read() 尚未完成时 invalidate(acc.id)，旧结果不得污染后续缓存
+    const inflight = svc.get(acc.id);
+    await Promise.resolve();
+    svc.invalidate(acc.id);
+    releaseFirstRead();
+    const stale = await inflight;
+    assert.equal(stale.ok, true);
+
+    const freshAfterInvalidate = await svc.get(acc.id);
+    assert.equal(freshAfterInvalidate.ok, true);
+    if (freshAfterInvalidate.ok) {
+      assert.equal(freshAfterInvalidate.cached, false, '★ 在途期间发生 invalidate，后续 get() 不得命中过期缓存');
+      assert.equal(freshAfterInvalidate.balance.equity, 200);
+    }
+
+    // 2) invalidateAll() 在途同样阻止回写缓存
+    let releaseSecondRead!: () => void;
+    const secondReadGate = new Promise<void>((resolve) => {
+      releaseSecondRead = resolve;
+    });
+    const origMock = globalThis.fetch;
+    let interceptThird = true;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (interceptThird) {
+        interceptThird = false;
+        await secondReadGate;
+      }
+      return origMock(input, init);
+    }) as typeof fetch;
+
+    const inflightAll = svc.get(acc.id, { force: true });
+    await Promise.resolve();
+    svc.invalidateAll();
+    releaseSecondRead();
+    await inflightAll;
+
+    const freshAfterAll = await svc.get(acc.id);
+    assert.equal(freshAfterAll.ok, true);
+    if (freshAfterAll.ok) {
+      assert.equal(freshAfterAll.cached, false, '★ 在途期间发生 invalidateAll，后续 get() 不得命中过期缓存');
+    }
+
+    // 3) 不调用 invalidate 时，更换为**相同长度**的新密钥（仅靠 SHA-256 指纹也能检测并重建客户端）
+    exchanges.update(acc.id, { apiSecretEnc: vault.encrypt('gate-secret-222') });
+    const afterRotate = await svc.get(acc.id, { force: true });
+    assert.equal(afterRotate.ok, true);
+    assert.ok(seenSigns.length >= 4);
+    assert.notEqual(seenSigns[seenSigns.length - 1], seenSigns[0], '★ 同长度不同 apiSecret 必须触发重建并改变签名');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

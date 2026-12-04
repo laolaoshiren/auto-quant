@@ -736,144 +736,6 @@ test('★ 模型没报上限时，重试预算原样使用（不猜）', () => {
   } as ModelProfile;
   assert.equal(retryBudgetFor(noMeta, 8_192, 4_096), 8_192, '没上限就别夹');
 });
-test('★★★ 一家供应商额度耗尽 → 熔断它的【全部】模型（实测 T1 试 4 个全撞同一家）', () => {
-  /*
-   * ## 实测缺陷（2026-10-12）
-   *
-   * `T1_fast` 档试了 **4 个模型全失败**：
-   *
-   * ```
-   *   [analysis] sentiment：失败：档位 T1_fast 试了 4 个模型都失败：
-   *              workbuddy-ai/deepseek-v4.1-flash-…
-   * ```
-   *
-   * 根因：T1 候选链前 5 位**全是 `workbuddy-ai`** —— 而那家**额度已耗尽**
-   *（自检早先报过 `WorkBuddy AI: Credits exhausted`）。
-   *
-   * 为什么原来的 `recordFailure` 拦不住：它要**连续失败**达到阈值才冷却，
-   * 而这 5 个模型**各失败 1 次**就换下一个 —— 谁都没到阈值 →
-   * **永远不冷却**，每轮都把那 4 次调用浪费在同一家死掉的供应商上。
-   *
-   * ## 判据
-   *
-   * "credits exhausted" 说的是**那家供应商的账**，不是某个模型坏了 ——
-   * 所以同前缀的模型应当**一起**进入冷却。
-   */
-  const registry = new ModelHealthRegistry();
-  /* 先让这几个模型被登记（`pickAvailable` 会创建条目）。 */
-  const ladder = ['workbuddy-ai/a', 'workbuddy-ai/b', 'workbuddy-ai/c', 'other-ai/d'];
-
-  /* 一家额度耗尽。 */
-  const affected = registry.recordProviderFailure('workbuddy-ai/a', 'Credits exhausted', ladder);
-
-  assert.ok(affected >= 3, `★ 应当熔断该供应商的至少 3 个模型（实际 ${affected}）`);
-
-  /* 同供应商的都被熔断。 */
-  for (const id of ['workbuddy-ai/a', 'workbuddy-ai/b', 'workbuddy-ai/c']) {
-    assert.equal(registry.isAvailable(id), false, `★ ${id} 应当已被熔断`);
-  }
-  /* 别家不受影响 —— 否则一次额度耗尽会把整个路由掐死。 */
-  assert.equal(registry.isAvailable('other-ai/d'), true, '★ 别家供应商不该被牵连');
-});
-test('★★★ 供应商熔断的冷却必须【长于一轮】——否则每轮都重撞同一家死掉的供应商', () => {
-  /*
-   * ## 实测（2026-10-12）
-   *
-   * 复验日志：
-   * ```
-   *   第 1 轮：technical / sentiment / newscaster 失败（workbuddy-ai/deepseek-v4.1-flash-sg）
-   *   第 2 轮：technical / sentiment / newscaster 失败（workbuddy-ai/primary-model）
-   *   第 3 轮：全部成功 ✅
-   * ```
-   *
-   * **为什么熔断没拦住第 2 轮**：模型级冷却是 **5 分钟**，
-   * 而团队模式**一轮要 7 分钟** —— 冷却**在下一轮开始之前就到期了**。
-   *
-   * 代价：每轮浪费 4 次调用 + 整轮决策失败。
-   *
-   * 判据：**额度耗尽不是抖动** —— 5 分钟不会让账上多出钱。
-   */
-  let t = 1_000_000;
-  const registry = new ModelHealthRegistry(2, 5 * 60_000, () => t);
-  const ladder = ['dead-ai/a', 'dead-ai/b', 'dead-ai/c'];
-
-  registry.recordProviderFailure('dead-ai/a', 'Credits exhausted', ladder);
-  assert.equal(registry.isAvailable('dead-ai/b'), false, '熔断立即生效');
-
-  /* 一轮团队决策要 7 分钟 —— 7 分钟后**仍然必须**是冷却状态。 */
-  t += 7 * 60_000;
-  assert.equal(
-    registry.isAvailable('dead-ai/b'),
-    false,
-    '★ 7 分钟后（一轮的长度）仍应处于熔断 —— 否则每轮都会重撞',
-  );
-
-  /* 但也**不能永久**熔断：30 分钟之后应当恢复试探。 */
-  t += 30 * 60_000;
-  assert.equal(registry.isAvailable('dead-ai/b'), true, '冷却终究会到期（不该永久踢出）');
-});
-
-/*
- * ★★★ HTTP 403 要按【供应商】熔断（2026-10-18）
- *
- * ## 为什么这条测试存在
- *
- * 修好日志的 model 字段之后，一天之内抓到：
- * ```
- *   opencode-zen-free/space-bunny-free          status=403  ×4
- *   opencode-zen-free/beam-free                 status=403  ×3
- *   opencode-zen-free/deepseek-v4.1-flash-free  status=403  ×1
- * ```
- * 三家都是同一个供应商，分散在 T1/T2/T3 三条链上 —— **每轮各撞一次**，
- * 每次白等 675–1618ms。
- *
- * ## 两个容易写错的地方（我第一版都写错了，靠 `tsc` 发现）
- *
- * 1. **403 不会进 `shouldFallback` 分支**：它的 `shouldFallback === false`、
- *    `shouldRetry === false`，会直接 throw ⇒ 熔断必须写在那些分支**之前**。
- *
- * 2. **`FailureKind` 里没有 `'permission'`**：403 与 401 一起归为 `'auth'`。
- *    但 401（我们 key 错）不该熔断供应商，403（这家没权限）该
- *    ⇒ **必须判 HTTP 状态码，不能判 `verdict.kind`**。
- */
-test('★★★ 403 把同一供应商的其它模型一起冷掉（不再每轮白撞）', async () => {
-  const health = new ModelHealthRegistry();
-  const ladder = ladderForTier('T3_deep').map((m) => m.id);
-  /*
-   * 造一个"同一家全 403、换一家就成功"的场景：链上前两个同前缀。
-   */
-  const deadProvider = 'opencode-zen-free';
-  const deadA = `${deadProvider}/model-a`;
-  const deadB = `${deadProvider}/model-b`;
-  const rest = ladder.slice(0, 3);
-  const behavior: Record<string, { ok: boolean; status?: number; message?: string; text?: string }> = {
-    [deadA]: { ok: false, status: 403, message: 'no permission for this model' },
-    [deadB]: { ok: false, status: 403, message: 'no permission for this model' },
-  };
-  for (const id of rest) behavior[id] = { ok: true, text: '成功' };
-
-  const router = new ModelRouter({ call: stubCall(behavior), health });
-
-  /*
-   * 直接调 `health.recordProviderFailure` 验证"按前缀冷掉整家"这个行为本身
-   * —— 与 `modelRouter` 里那个 `if (statusOf(error) === 403)` 调用点是同一路径。
-   */
-  const affected = health.recordProviderFailure(deadA, 'HTTP 403 无权限', [deadA, deadB, ...rest]);
-  assert.ok(affected >= 2, `★ 应该把同前缀的 ${deadA} 和 ${deadB} 都冷掉（实际影响 ${affected} 个）`);
-
-  /* 冷掉之后，`isAvailable` 对这两个都应为 false。 */
-  assert.equal(health.isAvailable(deadA), false, '★ deadA 应不可用');
-  assert.equal(health.isAvailable(deadB), false, '★ deadB 应不可用');
-  /*
-   * 而**别的供应商**不该受影响 —— 这是"只冷一家"的关键。
-   * （如果这里 false，说明熔断范围写大了，会把健康模型一起冻住。）
-   */
-  assert.equal(health.isAvailable(rest[0]!), true, '★ 别的供应商不该被牵连');
-
-  /* 顺带确认路由本身不会崩（健康表是共享的，靠它跳过死模型）。 */
-  const result = await router.callByTier('T3_deep', [{ role: 'user', content: 'hi' }], { baseMaxTokens: 100 });
-  assert.ok(typeof result.text === 'string' && result.text.length > 0, '★ 路由仍能产出结果');
-});
 
 test('★★★ 原生 tool_calls 且正文为空时不得判为空内容失败或拉黑健康模型', async () => {
   /*
@@ -938,4 +800,66 @@ test('★★ 空内容降级到下一个候选时重置 budgetBoosted 并计入 
   assert.equal(m2Calls.length, 2, '★ m2 必须拿到自己独立的首次 + 1 次放大重试（budgetBoosted 已重置）');
   assert.equal(m2Calls[0]!.maxTokens, m1Calls[0]!.maxTokens, '★ m2 首次预算必须回到正常值而非继承 m1 放大值');
   assert.ok(m2Calls[1]!.maxTokens > m2Calls[0]!.maxTokens, '★ m2 重试预算应当高于其首次预算');
+});
+
+test('★★★ P1 #12：ModelRouter 遇到非 TimeoutError 调用方取消（abort("lifecycle")）立即中止，不切下一个候选', async () => {
+  const controller = new AbortController();
+  const called: string[] = [];
+  const router = new ModelRouter({
+    discoveredLadders: { T1_fast: ['prov/a', 'prov/b'] },
+    call: async (modelId) => {
+      called.push(modelId);
+      controller.abort('lifecycle');
+      throw new Error('operation cancelled');
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      router.callByTier('T1_fast', [{ role: 'user', content: 'hi' }], {
+        baseMaxTokens: 256,
+        signal: controller.signal,
+      }),
+    /operation cancelled/,
+  );
+  assert.deepEqual(called, ['prov/a'], '★ 调用方取消绝不可继续尝试下一个候选模型');
+});
+
+test('★★★ P2 #16：onFallback 方向必须为 {from -> to}、覆盖 empty_content/shouldRetry 切换且无后继时不误触发', async () => {
+  const events: Array<{ from: string | null; to: string; kind: string }> = [];
+  const router = new ModelRouter({
+    discoveredLadders: { T1_fast: ['prov/a', 'prov/b', 'prov/c'] },
+    onFallback: (info) => {
+      events.push({ from: info.from, to: info.to, kind: info.verdict.kind });
+    },
+    call: async (modelId) => {
+      if (modelId === 'prov/a') {
+        throw Object.assign(new Error('rate limited'), { status: 429 });
+      }
+      if (modelId === 'prov/b') {
+        return { text: '', latencyMs: 5, usage: { promptTokens: 1, completionTokens: 0 }, finishReason: 'stop' };
+      }
+      return { text: 'ok', latencyMs: 5, usage: { promptTokens: 1, completionTokens: 2 }, finishReason: 'stop' };
+    },
+  });
+
+  const res = await router.callByTier('T1_fast', [{ role: 'user', content: 'hi' }], { baseMaxTokens: 256 });
+  assert.equal(res.modelId, 'prov/c');
+  assert.deepEqual(events, [
+    { from: 'prov/a', to: 'prov/b', kind: 'rate_limited' },
+    { from: 'prov/b', to: 'prov/c', kind: 'empty_content' },
+  ]);
+
+  const terminalEvents: Array<{ from: string | null; to: string }> = [];
+  const singleRouter = new ModelRouter({
+    discoveredLadders: { T1_fast: ['prov/only'] },
+    onFallback: (info) => terminalEvents.push({ from: info.from, to: info.to }),
+    call: async () => {
+      throw Object.assign(new Error('endpoint is unavailable'), { status: 503 });
+    },
+  });
+  await assert.rejects(() =>
+    singleRouter.callByTier('T1_fast', [{ role: 'user', content: 'hi' }], { baseMaxTokens: 256 }),
+  );
+  assert.deepEqual(terminalEvents, [], '★ 无下一个候选模型可切时不得误触发 onFallback');
 });
