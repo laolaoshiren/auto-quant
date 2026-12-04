@@ -78,6 +78,8 @@ const ANOMALY_DISQUALIFYING_WARNING_RE =
   /高波动警示|日内透支警示|放量反砸警惕|追单风险|OI背离|贴墙无空间|逆势诱多|逆势诱空/;
 
 export const ANOMALY_SHOCK_ATR_MULTIPLE = 2.0;
+/** 同一根 15m K 线已唤醒后，仅当盘中冲击烈度继续扩大 ≥ +1.0×ATR 才允许二次紧急唤醒（防同 K 线每 6 分钟重复轰炸）。 */
+export const ANOMALY_SHOCK_ESCALATION_DELTA = 1.0;
 export const ANOMALY_BTC_MIN_SHOCK_PCT = 1.2;
 export const ANOMALY_ALT_MIN_SHOCK_PCT = 2.0;
 
@@ -94,6 +96,13 @@ export interface BarShockResult {
   movePct: number;
   rangePct: number;
   direction: 'up' | 'down';
+  /** 触发该冲击读数的 15m K 线开盘时间戳（ms），用于按 K 线去重防同根 K 线重复唤醒。 */
+  barOpenTime?: number;
+}
+
+export interface ShockWakeRecord {
+  barOpenTime: number;
+  multiple: number;
 }
 
 export interface LiveBarShockContext {
@@ -115,6 +124,9 @@ export interface ManagedAnomalyTrigger {
   reason: string;
   score?: number;
   bias?: Ai500Candidate['bias'];
+  /** 仅 `position_shock` / `btc_shock` 携带：对应的 15m K 线开盘时间戳与 ATR 倍数，供运行期按 K 线去重。 */
+  shockBarOpenTime?: number;
+  shockMultiple?: number;
 }
 
 export interface ManagedAnomalyScanGateInput {
@@ -136,6 +148,8 @@ export interface ManagedAnomalyScanInput {
   heldSymbols: readonly string[];
   pendingSymbols: readonly string[];
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
+  /** 可选：已触发过 `position_shock`/`btc_shock` 唤醒的 15m K 线记录（按标的去重，防同一根 K 线每 6 分钟连环重复唤醒）。 */
+  handledShockBySymbol?: ReadonlyMap<string, ShockWakeRecord>;
   /** 可选：平仓后再入场冷却截止时间（仅屏蔽新开仓类唤醒 note_price_trigger / breakout_ignition，不影响持仓与 BTC 急变保护）。 */
   reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 可选活跃观察笔记：用于提取结构价位条件并在 3 分钟扫描中零 Token 触发直连唤醒。 */
@@ -232,6 +246,7 @@ function evaluateSingleBarShock(
     movePct: Math.round(movePct * 100) / 100,
     rangePct: Math.round(rangePct * 100) / 100,
     direction: movePct >= 0 ? 'up' : 'down',
+    barOpenTime: current.openTime,
   };
 }
 
@@ -289,6 +304,8 @@ export function detectBarShock(
     // 无未收盘 K 线接口或调用降级时，以末根已收盘 K 线收盘价为盘中开盘锚实时感知现价急拉/急砸
     const syntheticLive: Kline = {
       ...lastClosed,
+      openTime: lastClosed.openTime + 15 * 60_000,
+      closeTime: lastClosed.closeTime + 15 * 60_000,
       open: lastClosed.close,
       high: Math.max(lastClosed.close, livePrice),
       low: Math.min(lastClosed.close, livePrice),
@@ -314,6 +331,8 @@ export function evaluateAnomalyCandidates(input: {
   heldSymbols: ReadonlySet<string>;
   pendingSymbols: ReadonlySet<string>;
   cooldownUntilBySymbol: ReadonlyMap<string, number>;
+  /** 可选：已触发过 `position_shock`/`btc_shock` 的 15m K 线去重记录。 */
+  handledShockBySymbol?: ReadonlyMap<string, ShockWakeRecord>;
   /** 可选：平仓后再入场冷却截止时间（仅作用于新开仓类唤醒，不拦截持仓/BTC 急变保护）。 */
   reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 可选：仓位槽已满（持仓 + 挂单 >= maxPositions），此时仅保留持仓/BTC 急变保护，跳过新开仓类唤醒。 */
@@ -334,28 +353,44 @@ export function evaluateAnomalyCandidates(input: {
     return reentryUntil !== undefined && reentryUntil > input.nowMs;
   };
 
+  const isShockAlreadyHandled = (symbol: string, shock: BarShockResult): boolean => {
+    if (shock.barOpenTime === undefined || !input.handledShockBySymbol) return false;
+    const prev = input.handledShockBySymbol.get(symbol);
+    if (!prev) return false;
+    if (shock.barOpenTime < prev.barOpenTime) return true;
+    if (shock.barOpenTime === prev.barOpenTime) {
+      return shock.multiple < prev.multiple + ANOMALY_SHOCK_ESCALATION_DELTA;
+    }
+    return false;
+  };
+
   // 1) 最高优先级：当前持仓标的突发急拉/急砸（第一时间锁利或风控止损）
-  // 紧急保护解耦 35m 新开仓冷却 ANOMALY_SYMBOL_COOLDOWN_MS：即使刚唤醒开仓，盘中急跌/急拉仍必须立刻护盘。
+  // 紧急保护解耦 35m 新开仓冷却 ANOMALY_SYMBOL_COOLDOWN_MS：即使刚唤醒开仓，盘中急跌/急拉仍必须立刻护盘；
+  // 但同一根 15m K 线已唤醒过的除非烈度再扩大 ≥ +1.0×ATR，否则绝不重复轰炸 LLM。
   for (const sym of input.heldSymbols) {
     const shock = input.shockBySymbol.get(sym);
-    if (shock?.shocked) {
+    if (shock?.shocked && !isShockAlreadyHandled(sym, shock)) {
       const dirCn = shock.direction === 'up' ? '急拉' : '急砸';
       return {
         kind: 'position_shock',
         symbol: sym,
         reason: `持仓 ${sym} 15m 突发${dirCn} ${shock.movePct >= 0 ? '+' : ''}${shock.movePct.toFixed(2)}%（振幅 ${shock.rangePct.toFixed(2)}%，达 ${shock.multiple.toFixed(1)}×ATR）`,
+        ...(shock.barOpenTime !== undefined ? { shockBarOpenTime: shock.barOpenTime } : {}),
+        shockMultiple: shock.multiple,
       };
     }
   }
 
-  // 2) 次优先级：大盘 BTC 突发剧烈异动（同样作为全局急变保护解耦 35m 标的入场冷却）
+  // 2) 次优先级：大盘 BTC 突发剧烈异动（同样作为全局急变保护解耦 35m 标的入场冷却，按 K 线去重）
   const btcShock = input.shockBySymbol.get('BTCUSDT');
-  if (btcShock?.shocked) {
+  if (btcShock?.shocked && !isShockAlreadyHandled('BTCUSDT', btcShock)) {
     const dirCn = btcShock.direction === 'up' ? '急拉' : '急砸';
     return {
       kind: 'btc_shock',
       symbol: 'BTCUSDT',
       reason: `大盘 BTCUSDT 15m 突发${dirCn} ${btcShock.movePct >= 0 ? '+' : ''}${btcShock.movePct.toFixed(2)}%（振幅 ${btcShock.rangePct.toFixed(2)}%，达 ${btcShock.multiple.toFixed(1)}×ATR）`,
+      ...(btcShock.barOpenTime !== undefined ? { shockBarOpenTime: btcShock.barOpenTime } : {}),
+      shockMultiple: btcShock.multiple,
     };
   }
 
@@ -521,6 +556,7 @@ export async function scanManagedAnomaly(
       heldSymbols: heldSet,
       pendingSymbols: pendingSet,
       cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+      handledShockBySymbol: input.handledShockBySymbol,
       reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
       slotsFull,
       entryWakeSuppressed: suppressEntryWakes,
@@ -619,6 +655,7 @@ export async function scanManagedAnomaly(
     heldSymbols: heldSet,
     pendingSymbols: pendingSet,
     cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+    handledShockBySymbol: input.handledShockBySymbol,
     nowMs,
   });
   if (urgentProtection) {
@@ -994,6 +1031,7 @@ export async function scanManagedAnomaly(
     heldSymbols: heldSet,
     pendingSymbols: pendingSet,
     cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+    handledShockBySymbol: input.handledShockBySymbol,
     reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
     nowMs,
   });

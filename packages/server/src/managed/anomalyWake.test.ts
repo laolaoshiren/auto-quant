@@ -1188,3 +1188,71 @@ test('★★★ #153 P1 #8 & P2 #11：缺行情 note_price_trigger 绝不旁路 
   assert.ok(!cooledSyms.some((s) => oiFetchedFor.includes(s)), '处于冷却中的标的不得浪费 Top-6 OI 配额');
   assert.ok(oiFetchedFor.includes('ACTIONUSDT'), `真正可开仓候补 ACTIONUSDT 必须拿到 OI 补拉，实际=${oiFetchedFor.join(',')}`);
 });
+
+test('★★★ 实盘巡检防刷屏守卫：同一根 15m 急变 K 线仅唤醒 1 次（防 4 连重复唤醒），仅烈度再扩 ≥+1.0×ATR 或新 K 线放行', () => {
+  const barT0 = 1_796_370_000_000;
+  const barT1 = barT0 + 15 * 60_000;
+  const now = barT0 + 8 * 60_000;
+
+  const baseShock: BarShockResult = {
+    shocked: true,
+    multiple: 2.3,
+    movePct: 1.58,
+    rangePct: 3.13,
+    direction: 'up',
+    barOpenTime: barT0,
+  };
+
+  // 1) 首次遇到该根 K 线 → 立即唤醒并带回 shockBarOpenTime
+  const first = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([['BTCUSDT', baseShock]]),
+    heldSymbols: new Set(['BTCUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.equal(first?.kind, 'position_shock');
+  assert.equal(first?.shockBarOpenTime, barT0);
+  assert.equal(first?.shockMultiple, 2.3);
+
+  const handled = new Map([['BTCUSDT', { barOpenTime: barT0, multiple: 2.3 }]]);
+
+  // 2) 6 分钟后仍扫到同一根 15m K 线（或收盘回退同一根 barT0），烈度未显著扩大 → 必须抑制，不再连环轰炸 LLM
+  const dupSameBar = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([['BTCUSDT', { ...baseShock, multiple: 2.4 }]]),
+    heldSymbols: new Set(['BTCUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: handled,
+    nowMs: now + 6 * 60_000,
+  });
+  assert.equal(dupSameBar, null, '同一根 15m 异动 K 线已唤醒过且未剧烈恶化时必须抑制重复唤醒');
+
+  // 3) 同一根 K 线盘中剧烈恶化（+1.0×ATR 以上，如 2.3 → 3.4）→ 仍必须立即二次紧急护盘
+  const escalated = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([['BTCUSDT', { ...baseShock, multiple: 3.4 }]]),
+    heldSymbols: new Set(['BTCUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: handled,
+    nowMs: now + 6 * 60_000,
+  });
+  assert.equal(escalated?.kind, 'position_shock', '同一根 K 线冲击剧烈扩大 ≥ +1.0×ATR 时必须允许二次紧急保护');
+
+  // 4) 下一根全新 15m K 线（barT1 > barT0）再次突发急变 → 必须正常唤醒
+  const nextBar = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([['BTCUSDT', { ...baseShock, barOpenTime: barT1, multiple: 2.1 }]]),
+    heldSymbols: new Set(['BTCUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: handled,
+    nowMs: barT1 + 3 * 60_000,
+  });
+  assert.equal(nextBar?.kind, 'position_shock', '全新 15m K 线的急变必须正常唤醒');
+  assert.equal(nextBar?.shockBarOpenTime, barT1);
+});

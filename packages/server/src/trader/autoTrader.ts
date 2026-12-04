@@ -243,6 +243,7 @@ import {
   scanManagedAnomaly,
   shouldRunAnomalyScan,
   type ManagedAnomalyTrigger,
+  type ShockWakeRecord,
 } from '../managed/anomalyWake.js';
 import { runQuantDecisionCycle } from '../quant/decider.js';
 import {
@@ -1235,6 +1236,8 @@ export class AutoTrader {
   private lastAnomalyWakeAtMs = 0;
   private lastEntryAnomalyWakeAtMs = 0;
   private anomalyCooldownBySymbol = new Map<string, number>();
+  /** 记录已唤醒过的 15m 冲击 K 线（防同一根急拉/急砸 K 线每 6 分钟重复轰炸 LLM）。 */
+  private anomalyShockHandledBySymbol = new Map<string, ShockWakeRecord>();
   /** 异动雷达触发唤醒时缓存的标的，下一轮雷达扫描强制展开（防吞标的 BUG），用后立即清空。 */
   private pendingAnomalyForcedSymbols = new Set<string>();
   /** 观察笔记价位直连触发唤醒缓存的标的（单轮消费，同时并入 forcedSymbols 展开三周期 K 线）。 */
@@ -1841,7 +1844,7 @@ export class AutoTrader {
     } catch {
       /* 读失败用启动快照 */
     }
-    if (!usesManagedRadar(mode as Trader['mode'])) return;
+    if (mode !== 'ai_managed') return;
 
     const raw = Number(process.env.AQ_ANOMALY_WATCH_SECONDS ?? '');
     const seconds =
@@ -2028,6 +2031,7 @@ export class AutoTrader {
         heldSymbols,
         pendingSymbols,
         cooldownUntilBySymbol: this.anomalyCooldownBySymbol,
+        handledShockBySymbol: this.anomalyShockHandledBySymbol,
         reentryCooldownUntilBySymbol,
         activeNotes,
         calibration,
@@ -2055,6 +2059,18 @@ export class AutoTrader {
       this.lastEntryAnomalyWakeAtMs = now;
     }
     const triggerSym = normalizeSymbol(trigger.symbol);
+    if (
+      (trigger.kind === 'position_shock' || trigger.kind === 'btc_shock') &&
+      trigger.shockBarOpenTime !== undefined
+    ) {
+      for (const [sym, rec] of this.anomalyShockHandledBySymbol) {
+        if (now - rec.barOpenTime > 6 * 3_600_000) this.anomalyShockHandledBySymbol.delete(sym);
+      }
+      this.anomalyShockHandledBySymbol.set(triggerSym, {
+        barOpenTime: trigger.shockBarOpenTime,
+        multiple: trigger.shockMultiple ?? 0,
+      });
+    }
     this.anomalyCooldownBySymbol.set(triggerSym, now + ANOMALY_SYMBOL_COOLDOWN_MS);
     this.pendingAnomalyForcedSymbols.add(triggerSym);
     if (trigger.kind === 'note_price_trigger') {
