@@ -250,6 +250,7 @@ test('EventRadarService 故障隔离（LLM 宕机降级确定性规则）、观�
         };
       }
       if (url.includes('binance.com')) {
+        assert.ok(url.includes('pageSize=10'), '币安 CMS 接口仅接受 5/10/15/20 等步长，pageSize=8 会返回 HTTP 400');
         return { ok: true, status: 200, text: async () => '{"data":{"catalogs":[]}}' };
       }
       if (url.includes('cointelegraph')) {

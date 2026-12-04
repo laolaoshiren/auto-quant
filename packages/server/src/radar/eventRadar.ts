@@ -49,7 +49,7 @@ const PROMPT_SUMMARY_MAX_CHARS = 320;
 
 const FAIRECONOMY_THIS_WEEK_URL = 'https://nfs.faireconomy.media/ff_calendar_thisweek.json';
 const FAIRECONOMY_NEXT_WEEK_URL = 'https://nfs.faireconomy.media/ff_calendar_nextweek.json';
-const BINANCE_CMS_URL = (catalogId: number, pageSize = 8): string =>
+const BINANCE_CMS_URL = (catalogId: number, pageSize = 10): string =>
   `https://www.binance.com/bapi/composite/v1/public/cms/article/list/query?type=1&catalogId=${catalogId}&pageNo=1&pageSize=${pageSize}`;
 const COINDESK_RSS_URL = 'https://www.coindesk.com/arc/outboundfeeds/rss/';
 const COINTELEGRAPH_RSS_URL = 'https://cointelegraph.com/rss';
@@ -1154,7 +1154,7 @@ export class EventRadarService {
         const results = await Promise.all(
           catalogs.map(async (catId) => ({
             catId,
-            raw: await this.fetchTextWithTimeout(BINANCE_CMS_URL(catId, 8)),
+            raw: await this.fetchTextWithTimeout(BINANCE_CMS_URL(catId, 10)),
           })),
         );
         let anyBnOk = false;
