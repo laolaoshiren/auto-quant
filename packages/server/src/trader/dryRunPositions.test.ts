@@ -115,7 +115,7 @@ test('★★★ 模拟盘的保护单必须真的会触发（不能永远停在 
     '★ settleDryRunPositions 必须委托给 paperPositions.ts 的 settleDryRunPositionsForTrader',
   );
   assert.ok(
-    /this\.bookClosedPosition\(local, reason, exitPrice, exitFee, undefined, \{ entryFeeFallback \}\)/.test(
+    /this\.bookClosedPosition\(local, reason, exitPrice, exitFee, undefined, \{[\s\S]*?entryFeeFallback/.test(
       delegateBody,
     ),
     '★ 必须走唯一的平仓记账路径（§2.3），不能自己写 trades',
@@ -138,8 +138,14 @@ test('★★★ 模拟盘的保护单必须真的会触发（不能永远停在 
     '★ 成交价必须是【触发价】而不是标记价 —— 否则"止损距离"的归因会被污染',
   );
   assert.ok(
-    /await input\.bookClosedPosition\(local, reason, exitPrice, exitFee, entryFee\)/.test(body),
+    /await input\.bookClosedPosition\(\s*local,\s*reason,\s*exitPrice,\s*exitFee,\s*entryFee(?:,\s*triggeredOrderId)?,?\s*\)/.test(
+      body,
+    ),
     '★ 必须通过回调进入唯一的平仓记账路径',
+  );
+  assert.ok(
+    /status:\s*'FILLED'/.test(body) && /cancelOpenProtectionBySymbol\(/.test(body),
+    '★ 模拟盘止损/止盈触发后必须立即将触发保护单标为 FILLED 并撤销对侧保护单，不能留待对账误标 CANCELED',
   );
 });
 

@@ -8,6 +8,7 @@ import {
   normalizeMarginMode,
   orders as orderStore,
   positions as positionStore,
+  TERMINAL_ORDER_STATUSES,
 } from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
 
@@ -91,6 +92,7 @@ export async function settleDryRunPositionsForTrader(input: {
     exitPrice: number,
     exitFee: number,
     entryFeeFallback: number,
+    exitOrderId?: string | null,
   ) => Promise<unknown>;
   onInfo: (message: string) => void;
   onWarn: (message: string) => void;
@@ -128,6 +130,7 @@ export async function settleDryRunPositionsForTrader(input: {
 
     const reason: CloseReason = hitStop ? 'stop_loss' : 'take_profit';
     const exitPrice = hitStop ? (stop as number) : (target as number);
+    const triggeredOrderId = hitStop ? local.stop_order_id : local.tp_order_id;
 
     input.onInfo(
       `[模拟盘] ${local.symbol} ${isLong ? '多头' : '空头'} 的` +
@@ -135,7 +138,46 @@ export async function settleDryRunPositionsForTrader(input: {
     );
 
     const { entryFee, exitFee } = input.dryRunRoundTripFee(exitPrice, local.quantity);
-    await input.bookClosedPosition(local, reason, exitPrice, exitFee, entryFee);
+    await input.bookClosedPosition(
+      local,
+      reason,
+      exitPrice,
+      exitFee,
+      entryFee,
+      triggeredOrderId,
+    );
+
+    try {
+      /*
+       * 模拟盘保护单触发后必须立即结清本地 orders 表（2026-12-04 巡检 #4 在 #22 HUSDT 实测抓获）：
+       * 1) 触发的那张止损/止盈单标记为 FILLED 并回填成交均价/数量/平仓手续费，
+       *    避免随后的 `settleStaleOrdersForTrader` 把已真实触发的保护单误覆写为 CANCELED；
+       * 2) 同标的对侧未触发保护单立即标为 CANCELED（system_reconcile），
+       *    消除平仓后长达 15 分钟的「空仓仍残留 2 张活跃挂单」幽灵委托。
+       */
+      if (triggeredOrderId) {
+        const triggeredRow = orderStore.findByExchangeOrderId(
+          input.traderId,
+          String(triggeredOrderId),
+        );
+        if (triggeredRow && !TERMINAL_ORDER_STATUSES.includes(triggeredRow.status)) {
+          orderStore.update(triggeredRow.id, {
+            status: 'FILLED',
+            avgPrice: exitPrice,
+            filledQty: local.quantity,
+            fee: exitFee,
+          });
+        }
+      }
+      orderStore.cancelOpenProtectionBySymbol(
+        input.traderId,
+        local.symbol,
+        { stop: true, target: true },
+        'system_reconcile',
+      );
+    } catch {
+      /* 本地保护单展示态回写失败不阻断已入账的平仓主流程 */
+    }
   }
 
   return marks;

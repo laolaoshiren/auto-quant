@@ -7119,8 +7119,11 @@ export class AutoTrader {
       traderId: this.deps.trader.id,
       broker: this.deps.broker,
       dryRunRoundTripFee: (exitPrice, quantity) => this.dryRunRoundTripFee(exitPrice, quantity),
-      bookClosedPosition: (local, reason, exitPrice, exitFee, entryFeeFallback) =>
-        this.bookClosedPosition(local, reason, exitPrice, exitFee, undefined, { entryFeeFallback }),
+      bookClosedPosition: (local, reason, exitPrice, exitFee, entryFeeFallback, exitOrderId) =>
+        this.bookClosedPosition(local, reason, exitPrice, exitFee, undefined, {
+          entryFeeFallback,
+          ...(exitOrderId ? { exitOrderId } : {}),
+        }),
       onInfo: (msg) => this.emit('info', msg),
       onWarn: (msg) => this.emit('warn', msg),
     });

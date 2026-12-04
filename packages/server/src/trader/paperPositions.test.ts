@@ -1,0 +1,248 @@
+/**
+ * 模拟盘保护单触发结算行为测试（2026-12-04 巡检 #4 在 #22 HUSDT 实测抓获的 BUG 回归护栏）：
+ *
+ * 验证 `settleDryRunPositionsForTrader` 在标记价触发止损或止盈后：
+ *   1. 将触发的那张保护单立即标记为 `FILLED` 并回填 `avgPrice` / `filledQty` / `fee`；
+ *   2. 将同标的对侧未触发保护单立即标记为 `CANCELED`（`system_reconcile`），零幽灵 `NEW` 残留；
+ *   3. 向 `bookClosedPosition` 透传 `triggeredOrderId`（写入 `trades.exit_order_id`）；
+ *   4. 同轮同时穿过止损与止盈时保守止损优先（止损单 `FILLED`、止盈单 `CANCELED`）。
+ */
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { after, before, beforeEach, test } from 'node:test';
+
+import { closeDb, initDb } from '../db/index.js';
+import {
+  aiModels,
+  orders as orderStore,
+  positions as positionStore,
+  traders as traderStore,
+} from '../store/repositories.js';
+import type { BrokerPort } from './brokerPort.js';
+import { settleDryRunPositionsForTrader } from './paperPositions.js';
+
+let workDir = '';
+let traderId = 0;
+let modelId = 0;
+
+before(() => {
+  workDir = mkdtempSync(path.join(tmpdir(), 'aq-paper-pos-'));
+  initDb(path.join(workDir, 'test.sqlite'));
+  const mod = aiModels.create({
+    provider: 'deepseek',
+    label: 'paper-test-model',
+    model: 'deepseek-chat',
+    baseUrl: 'https://example.invalid',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 1,
+  });
+  modelId = mod.id;
+});
+
+after(() => {
+  closeDb();
+  rmSync(workDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  const created = traderStore.create({
+    name: `PaperTest-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    mode: 'quant',
+    initialEquity: 100,
+    paperStartingBalance: 100,
+    dryRun: true,
+    cycleIntervalMinutes: 15,
+  });
+  traderId = created.id;
+});
+
+function fakeBrokerWithMarks(marks: Record<string, number>): BrokerPort {
+  return {
+    getMarkPrice: async (symbol: string) => marks[symbol] ?? 0,
+  } as unknown as BrokerPort;
+}
+
+function seedPaperPositionWithProtections(input: {
+  symbol: string;
+  side: 'long' | 'short';
+  quantity: number;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  stopOrderId: string;
+  tpOrderId: string;
+}) {
+  const closeSide: 'BUY' | 'SELL' = input.side === 'long' ? 'SELL' : 'BUY';
+  positionStore.insert({
+    traderId,
+    symbol: input.symbol,
+    side: input.side,
+    quantity: input.quantity,
+    entryPrice: input.entryPrice,
+    leverage: 9,
+    liquidationPrice: null,
+    marginUsed: (input.entryPrice * input.quantity) / 9,
+    stopLoss: input.stopLoss,
+    takeProfit: input.takeProfit,
+    stopOrderId: input.stopOrderId,
+    tpOrderId: input.tpOrderId,
+    entryOrderId: `entry-${input.symbol}`,
+    openReasoning: 'test',
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: input.stopOrderId,
+    clientOrderId: `sl-${input.stopOrderId}`,
+    symbol: input.symbol,
+    side: closeSide,
+    type: 'STOP_MARKET',
+    purpose: 'stop_loss',
+    quantity: input.quantity,
+    price: null,
+    stopPrice: input.stopLoss,
+    status: 'NEW',
+  });
+  orderStore.insert({
+    traderId,
+    exchangeOrderId: input.tpOrderId,
+    clientOrderId: `tp-${input.tpOrderId}`,
+    symbol: input.symbol,
+    side: closeSide,
+    type: 'LIMIT',
+    purpose: 'take_profit',
+    quantity: input.quantity,
+    price: input.takeProfit,
+    stopPrice: null,
+    status: 'NEW',
+  });
+}
+
+test('★★★ 模拟盘空头止损触发：止损单立刻标 FILLED 并回填价/量/费，止盈单立刻标 CANCELED，零 NEW 残留', async () => {
+  seedPaperPositionWithProtections({
+    symbol: 'HUSDT',
+    side: 'short',
+    quantity: 15070,
+    entryPrice: 0.005635,
+    stopLoss: 0.00528,
+    takeProfit: 0.00459,
+    stopOrderId: '179637959828804',
+    tpOrderId: '179636275039403',
+  });
+
+  const bookedCalls: Array<{ reason: string; exitPrice: number; exitOrderId?: string | null }> = [];
+  const remainingMarks = await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ HUSDT: 0.0052853 }),
+    dryRunRoundTripFee: (exitPrice, qty) => {
+      const total = exitPrice * qty * 0.001;
+      return { entryFee: total / 2, exitFee: total / 2 };
+    },
+    bookClosedPosition: async (local, reason, exitPrice, _exitFee, _entryFee, exitOrderId) => {
+      bookedCalls.push({ reason, exitPrice, exitOrderId });
+      positionStore.close(local.id);
+    },
+    onInfo: () => undefined,
+    onWarn: () => undefined,
+  });
+
+  assert.equal(remainingMarks.length, 0);
+  assert.equal(bookedCalls.length, 1);
+  assert.equal(bookedCalls[0]!.reason, 'stop_loss');
+  assert.equal(bookedCalls[0]!.exitPrice, 0.00528);
+  assert.equal(bookedCalls[0]!.exitOrderId, '179637959828804');
+
+  const slOrder = orderStore.findByExchangeOrderId(traderId, '179637959828804');
+  const tpOrder = orderStore.findByExchangeOrderId(traderId, '179636275039403');
+  assert.ok(slOrder && tpOrder);
+  assert.equal(slOrder.status, 'FILLED');
+  assert.equal(slOrder.avgPrice, 0.00528);
+  assert.equal(slOrder.filledQty, 15070);
+  assert.ok(Math.abs(slOrder.fee - 0.00528 * 15070 * 0.0005) < 1e-9);
+  assert.equal(tpOrder.status, 'CANCELED');
+  assert.equal(tpOrder.cancelSource, 'system_reconcile');
+
+  const stillOpen = orderStore.list(traderId, 20).filter((o) => o.status === 'NEW');
+  assert.equal(stillOpen.length, 0, '平仓后不应残留任何 NEW 保护单');
+});
+
+test('★★★ 模拟盘多头止盈触发：止盈单立刻标 FILLED，止损单立刻标 CANCELED，并透传 tpOrderId', async () => {
+  seedPaperPositionWithProtections({
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.01,
+    entryPrice: 50000,
+    stopLoss: 48500,
+    takeProfit: 54000,
+    stopOrderId: 'paper-sl-1',
+    tpOrderId: 'paper-tp-1',
+  });
+
+  const bookedCalls: Array<{ reason: string; exitPrice: number; exitOrderId?: string | null }> = [];
+  await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ BTCUSDT: 54120 }),
+    dryRunRoundTripFee: (exitPrice, qty) => {
+      const total = exitPrice * qty * 0.001;
+      return { entryFee: total / 2, exitFee: total / 2 };
+    },
+    bookClosedPosition: async (local, reason, exitPrice, _exitFee, _entryFee, exitOrderId) => {
+      bookedCalls.push({ reason, exitPrice, exitOrderId });
+      positionStore.close(local.id);
+    },
+    onInfo: () => undefined,
+    onWarn: () => undefined,
+  });
+
+  assert.equal(bookedCalls.length, 1);
+  assert.equal(bookedCalls[0]!.reason, 'take_profit');
+  assert.equal(bookedCalls[0]!.exitPrice, 54000);
+  assert.equal(bookedCalls[0]!.exitOrderId, 'paper-tp-1');
+
+  const slOrder = orderStore.findByExchangeOrderId(traderId, 'paper-sl-1');
+  const tpOrder = orderStore.findByExchangeOrderId(traderId, 'paper-tp-1');
+  assert.ok(slOrder && tpOrder);
+  assert.equal(tpOrder.status, 'FILLED');
+  assert.equal(tpOrder.avgPrice, 54000);
+  assert.equal(tpOrder.filledQty, 0.01);
+  assert.equal(slOrder.status, 'CANCELED');
+  assert.equal(slOrder.cancelSource, 'system_reconcile');
+});
+
+test('★★★ 模拟盘同时穿过止损与止盈：保守止损优先（止损单 FILLED，止盈单 CANCELED）', async () => {
+  seedPaperPositionWithProtections({
+    symbol: 'ETHUSDT',
+    side: 'short',
+    quantity: 0.2,
+    entryPrice: 3000,
+    stopLoss: 2950,
+    takeProfit: 2960,
+    stopOrderId: 'paper-sl-both',
+    tpOrderId: 'paper-tp-both',
+  });
+
+  const bookedCalls: Array<{ reason: string; exitOrderId?: string | null }> = [];
+  await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ ETHUSDT: 2955 }),
+    dryRunRoundTripFee: () => ({ entryFee: 0.3, exitFee: 0.3 }),
+    bookClosedPosition: async (local, reason, _exitPrice, _exitFee, _entryFee, exitOrderId) => {
+      bookedCalls.push({ reason, exitOrderId });
+      positionStore.close(local.id);
+    },
+    onInfo: () => undefined,
+    onWarn: () => undefined,
+  });
+
+  assert.equal(bookedCalls[0]!.reason, 'stop_loss');
+  assert.equal(bookedCalls[0]!.exitOrderId, 'paper-sl-both');
+  assert.equal(orderStore.findByExchangeOrderId(traderId, 'paper-sl-both')?.status, 'FILLED');
+  assert.equal(orderStore.findByExchangeOrderId(traderId, 'paper-tp-both')?.status, 'CANCELED');
+});
