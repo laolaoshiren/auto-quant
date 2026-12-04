@@ -56,7 +56,7 @@ test('evaluatePostExitKlines 准确区分 cut_winner / saved_loss / neutral', ()
   assert.equal(res2.verdict, 'saved_loss');
   assert.ok((res2.delta12hPct ?? 0) <= -4.5);
 
-  // 已经触发 take_profit 的单子，即使后续再涨也不应误判为 cut_winner
+  // 已经触发 take_profit 或分批锁利 manual_partial（底仓仍持有）的单子，后续继续顺行不应误判为 cut_winner
   const resTp = evaluatePostExitKlines(
     { side: 'long', exitPrice: 100, closedAt: new Date(closedMs).toISOString(), closeReason: 'take_profit' },
     bullBars,
@@ -64,6 +64,14 @@ test('evaluatePostExitKlines 准确区分 cut_winner / saved_loss / neutral', ()
   );
   assert.ok(resTp);
   assert.equal(resTp.verdict, 'neutral');
+
+  const resPartial = evaluatePostExitKlines(
+    { side: 'long', exitPrice: 100, closedAt: new Date(closedMs).toISOString(), closeReason: 'manual_partial' },
+    bullBars,
+    nowMs,
+  );
+  assert.ok(resPartial);
+  assert.equal(resPartial.verdict, 'neutral');
 });
 
 test('computeTradeQualityReport 精准定位平仓漏水口与 LIMIT 逆向选择', () => {

@@ -148,8 +148,10 @@ export function evaluatePostExitKlines(
 
   const anchor = delta12hPct ?? delta4hPct ?? 0;
   let verdict: CounterfactualVerdict = 'neutral';
+  // 触发止盈（take_profit）与分批减仓锁利（manual_partial，底仓仍继续持盈）均不判定为「过早下车」
   if (
     trade.closeReason !== 'take_profit' &&
+    trade.closeReason !== 'manual_partial' &&
     (anchor >= 1.5 || (mfeAfter12hPct !== null && mfeAfter12hPct >= 2.5 && anchor >= 0.5))
   ) {
     verdict = 'cut_winner';
