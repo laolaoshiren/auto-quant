@@ -560,8 +560,15 @@ export async function bookClosedPositionForTrader(
 
   const recentTrades = tradeStore.list(traderId, 200);
   const record = recentTrades.find((t) => t.id === tradeId);
+  let reviewInitialStopLoss: number | null = null;
+  let reviewRoundNetPnl: number | null = null;
+  let reviewRealizedR: number | null = null;
   if (usesManagedRadar(ctx.trader.mode)) {
     try {
+      const activeThesis = managedThesisStore.getActive(traderId, local.symbol);
+      if (activeThesis && Number.isFinite(activeThesis.initialStopLoss) && activeThesis.initialStopLoss > 0) {
+        reviewInitialStopLoss = activeThesis.initialStopLoss;
+      }
       /* 归因按整笔仓位回合合计净盈亏（含此前的分批止盈/减仓），防止尾仓微亏反向惩罚高胜率因子。 */
       const roundTrades = recentTrades.filter(
         (t) => t.symbol === local.symbol && t.openedAt === local.opened_at,
@@ -570,22 +577,29 @@ export async function bookClosedPositionForTrader(
         roundTrades.length > 0
           ? roundTrades.reduce((sum, t) => sum + t.netPnl, 0)
           : (record?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee }));
+      if (roundTrades.length > 1) {
+        reviewRoundNetPnl = roundNetPnl;
+      }
       /*
        * BUG-3B 修复：分批平仓回合同时按整笔回合净盈亏 ÷ 初始总风险额计算加权 realizedR，
        * 确保 `managed_theses.realized_r` 与 `realized_net_pnl` 始终同口径闭合。
        */
       let roundRealizedR: number | null = null;
-      if (roundTrades.length > 1) {
-        const activeThesis = managedThesisStore.getActive(traderId, local.symbol);
-        const totalRoundQty = roundTrades.reduce((sum, t) => sum + t.quantity, 0);
-        if (activeThesis && totalRoundQty > 0) {
-          const initialRiskPerUnit = Math.abs(
-            activeThesis.entryPrice - activeThesis.initialStopLoss,
-          );
-          const totalInitialRiskUsd = initialRiskPerUnit * totalRoundQty;
-          if (totalInitialRiskUsd > 0) {
-            roundRealizedR = roundNetPnl / totalInitialRiskUsd;
+      if (activeThesis) {
+        const initialRiskPerUnit = Math.abs(
+          activeThesis.entryPrice - activeThesis.initialStopLoss,
+        );
+        const totalRoundQty =
+          roundTrades.length > 1
+            ? roundTrades.reduce((sum, t) => sum + t.quantity, 0)
+            : local.quantity;
+        const totalInitialRiskUsd = initialRiskPerUnit * totalRoundQty;
+        if (totalInitialRiskUsd > 0) {
+          const computedR = roundNetPnl / totalInitialRiskUsd;
+          if (roundTrades.length > 1) {
+            roundRealizedR = computedR;
           }
+          reviewRealizedR = computedR;
         }
       }
       managedThesisStore.markClosedWithOutcome(traderId, local.symbol, {
@@ -633,8 +647,7 @@ export async function bookClosedPositionForTrader(
    * Log the **net** figure: it is what actually moved the balance, and the
    * gross number was what made the console disagree with the account.
    */
-  /* ⚠️ 用 
-etPnlOf —— 见它的注释（资金费的符号）。 */
+  /* ⚠️ 用 netPnlOf —— 见它的注释（资金费的符号）。 */
   const net = record?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee });
   const sign = net >= 0 ? '+' : '';
   const costNote =
@@ -675,10 +688,22 @@ etPnlOf —— 见它的注释（资金费的符号）。 */
     const agent = ctx.agent;
     // 部分分批减仓（manual_partial）不属于完整一笔交易闭环，跳过单笔复盘以避免噪音与多余模型调用。
     if (reason !== 'manual_partial') {
+      // 30 秒轮询峰值浮盈可能漏掉两帧之间的止盈成交极值；用平仓实际顺向幅度的杠杆口径做下界兜底。
+      const favorableExitPct =
+        local.entry_price > 0
+          ? ((isLong ? exitPrice - local.entry_price : local.entry_price - exitPrice) /
+              local.entry_price) *
+            100
+          : 0;
+      const effectivePeakPnlPercent = Math.max(
+        local.peak_pnl_percent,
+        favorableExitPct > 0 ? favorableExitPct * Math.max(1, local.leverage) : 0,
+      );
       // 两个调用都不阻塞平仓路径：复盘要调模型，可能几秒到几十秒。
       agent.reviewTrade({
         tradeId,
         symbol: local.symbol,
+        side: local.side,
         closeReason: reason,
         netPnl: net,
         grossPnl,
@@ -691,26 +716,21 @@ etPnlOf —— 见它的注释（资金费的符号）。 */
          * 「正常波动的保护性离场」与「止盈过晚导致利润回吐」，
          * 而这两者的改法完全相反。
          */
-        peakPnlPercent: local.peak_pnl_percent,
+        peakPnlPercent: effectivePeakPnlPercent,
         leverage: local.leverage,
         holdMinutes: Math.max(0, (Date.now() - new Date(local.opened_at).getTime()) / 60_000),
         entryPrice: local.entry_price,
         exitPrice,
         openedAt: local.opened_at,
         /*
-         * **开仓时计划的保护位** —— 复盘员要靠它区分"止损设错/挂错"与
-         * "方向就错"，而以前它拿不到，只能在同标的历史记忆里找一个数，
-         * 于是 `#104` 把上一笔（`#275`）的 0.544 当成了本笔的止损。
-         * 详见 `ReviewTradeFacts.stopLoss` 的说明。
-         *
-         * ⚠️ 取**开仓时**的值，而不是当前的：`local` 是平仓那一刻的持仓行，
-         * 而移动止损会改写 `stop_loss`（`#280` 就是被改写过的例子）——
-         * 但复盘要回答的是"这一笔的保护位是怎么被触发的"，用平仓时的值才是对的
-         * （它就是**实际挂在交易所上的那个价**）。开仓原值另有用途，
-         * 由 `entry.adjustments` 那条"风控当时记下的调整"覆盖。
+         * 同时传递 `initialStopLoss`（开仓初始计划止损）与 `stopLoss`（平仓时生效止损，含保本/锁利/宽追踪演进），
+         * 避免复盘员看到移动后的止损与入场理由里的原始止损不一致时误报「数据矛盾」污染长期记忆。
          */
+        initialStopLoss: reviewInitialStopLoss,
         stopLoss: local.stop_loss,
         takeProfit: local.take_profit,
+        roundNetPnl: reviewRoundNetPnl,
+        realizedR: reviewRealizedR,
       });
     }
     agent.settleOnly();

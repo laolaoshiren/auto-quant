@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseReviewJson, reviewClosedTrade } from './tradeReview.js';
+import { formatTradeReviewFacts, parseReviewJson, reviewClosedTrade } from './tradeReview.js';
 
 test('parseReviewJson 支持纯 JSON 与 markdown 代码块围栏输出', () => {
   assert.deepEqual(parseReviewJson('{"lesson":"顺势入场","tags":["顺势"]}'), {
@@ -50,4 +50,72 @@ test('reviewClosedTrade 解析复盘结论、附加决策质量标签并写入�
   });
   assert.equal(failed.ok, false);
   assert.match(failed.error ?? '', /gateway timeout/);
+});
+
+test('formatTradeReviewFacts 清晰区分初始计划止损与移动后生效止损并展示整笔回合口径', () => {
+  const moved = formatTradeReviewFacts(
+    {
+      tradeId: 1029,
+      symbol: 'SOLUSDT',
+      side: 'short',
+      closeReason: 'take_profit',
+      netPnl: 5.3862,
+      grossPnl: 5.4131,
+      fee: 0.0345,
+      peakPnlPercent: 106.6282,
+      leverage: 10,
+      holdMinutes: 521.9,
+      entryPrice: 65.93,
+      exitPrice: 58.9,
+      openedAt: '2026-12-04T14:04:02.464Z',
+      initialStopLoss: 67.1,
+      stopLoss: 61.74,
+      takeProfit: 58.9,
+      roundNetPnl: 7.5702,
+      realizedR: 5.48,
+    },
+    {
+      kind: 'found',
+      cycle: 1050,
+      action: 'open_short',
+      confidence: 80,
+      reasoning: '三周期空头共振做空，SL 67.10。',
+      adjustments: [],
+    },
+    [],
+  );
+
+  assert.match(moved, /标的：SOLUSDT（空头）/);
+  assert.match(moved, /保护位演进：初始计划止损 67\.1 → 平仓时生效止损 61\.74/);
+  assert.match(moved, /绝非数据矛盾/);
+  assert.match(moved, /含此前分批止盈\/减仓合计净盈亏 \+7\.5702（按初始止损折算实现 \+5\.48R）/);
+
+  const unmoved = formatTradeReviewFacts(
+    {
+      tradeId: 1025,
+      symbol: 'BTCUSDT',
+      side: 'short',
+      closeReason: 'stop_loss',
+      netPnl: -1.3926,
+      grossPnl: -1.3413,
+      fee: 0.0519,
+      peakPnlPercent: 4.5,
+      leverage: 10,
+      holdMinutes: 391.7,
+      entryPrice: 51249.2,
+      exitPrice: 52590.5,
+      openedAt: '2026-12-04T07:10:00.000Z',
+      initialStopLoss: 52580,
+      stopLoss: 52580,
+      takeProfit: 48000,
+      roundNetPnl: null,
+      realizedR: -1.04,
+    },
+    { kind: 'missing' },
+    [],
+  );
+
+  assert.match(unmoved, /计划保护位：止损 52580、止盈 48000/);
+  assert.doesNotMatch(unmoved, /保护位演进/);
+  assert.match(unmoved, /按初始止损折算实现 -1\.04R/);
 });

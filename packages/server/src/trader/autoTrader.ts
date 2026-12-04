@@ -793,6 +793,14 @@ export interface ReviewTradeFacts {
   stopLoss: number | null;
   /** **开仓时计划的**止盈价（`positions.take_profit`）。用途见 {@link stopLoss}。 */
   takeProfit: number | null;
+  /** 持仓方向（多头 / 空头）。 */
+  side?: 'long' | 'short';
+  /** 开仓初始计划止损（`managed_theses.initial_stop_loss`），与移动止损后的平仓生效止损区分，避免复盘误判数据矛盾。 */
+  initialStopLoss?: number | null;
+  /** 含此前分批止盈/减仓在内的整笔仓位回合合计净盈亏（仅存在分批平仓时提供）。 */
+  roundNetPnl?: number | null;
+  /** 按初始止损折算的整笔回合实现 R 倍数（正负号与净盈亏一致）。 */
+  realizedR?: number | null;
 }
 
 /**

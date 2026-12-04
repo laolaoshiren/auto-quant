@@ -78,13 +78,99 @@ export function parseReviewJson(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-/** 组装单笔平仓复盘素材（含入场决策回查、计划保护位、峰值浮盈双口径与同标的历史记忆）。 */
-export function buildTradeReviewFacts(traderId: number, input: ReviewTradeFacts): string {
-  const recent = agentMemory.forSymbol(traderId, input.symbol, 5);
+export type ReviewEntryLookup =
+  | {
+      kind: 'found';
+      cycle: number;
+      action: string;
+      confidence: number | null;
+      reasoning: string;
+      adjustments: string[];
+    }
+  | { kind: 'missing' }
+  | { kind: 'failed' };
+
+/** 纯格式化单笔平仓复盘素材（无数据库副作用，便于单元测试精确锁定口径）。 */
+export function formatTradeReviewFacts(
+  input: ReviewTradeFacts,
+  entry: ReviewEntryLookup,
+  recentLessons: string[],
+): string {
   const feeShare = input.grossPnl !== 0 ? (input.fee / Math.abs(input.grossPnl)) * 100 : null;
   const priceMove = input.entryPrice > 0 ? ((input.exitPrice - input.entryPrice) / input.entryPrice) * 100 : 0;
+  const sideLabel = input.side === 'long' ? '多头' : input.side === 'short' ? '空头' : null;
 
-  const entry = (() => {
+  const initSl =
+    typeof input.initialStopLoss === 'number' && Number.isFinite(input.initialStopLoss) && input.initialStopLoss > 0
+      ? input.initialStopLoss
+      : null;
+  const finalSl =
+    typeof input.stopLoss === 'number' && Number.isFinite(input.stopLoss) && input.stopLoss > 0
+      ? input.stopLoss
+      : null;
+  const slMoved = initSl !== null && finalSl !== null && Math.abs(initSl - finalSl) > 1e-9;
+
+  const protectionLine = slMoved
+    ? `保护位演进：初始计划止损 ${initSl} → 平仓时生效止损 ${finalSl}（持仓期间已由机械保本/阶梯锁利/宽追踪动态推进，两者不同属正常保护演进，绝非数据矛盾）、平仓时止盈 ${input.takeProfit ?? '（未设置）'}（价格口径；对比入场/平仓价即可判定是否按计划离场）`
+    : `计划保护位：止损 ${initSl ?? finalSl ?? '（未设置）'}、止盈 ${input.takeProfit ?? '（未设置）'}` +
+      '（价格口径。对比它们与入场价/平仓价即可判断这次离场是"按计划被打掉"还是"保护位挂错了" —— 不要再从同标的的历史记忆里找止损价，那是别的交易的值）';
+
+  const hasRoundNet = typeof input.roundNetPnl === 'number' && Number.isFinite(input.roundNetPnl);
+  const hasRealizedR = typeof input.realizedR === 'number' && Number.isFinite(input.realizedR);
+  const roundSummaryLine =
+    hasRoundNet || hasRealizedR
+      ? `整笔回合口径：${
+          hasRoundNet
+            ? `含此前分批止盈/减仓合计净盈亏 ${input.roundNetPnl! >= 0 ? '+' : ''}${input.roundNetPnl!.toFixed(4)}`
+            : `本笔净盈亏 ${input.netPnl >= 0 ? '+' : ''}${input.netPnl.toFixed(4)}`
+        }${
+          hasRealizedR
+            ? `（按初始止损折算实现 ${input.realizedR! >= 0 ? '+' : ''}${input.realizedR!.toFixed(2)}R）`
+            : ''
+        }`
+      : null;
+
+  const lines = [
+    `标的：${input.symbol}${sideLabel ? `（${sideLabel}）` : ''}`,
+    `方向与价位：${sideLabel ? `${sideLabel} ` : ''}开仓 ${input.entryPrice} → 平仓 ${input.exitPrice}（价格变动 ${priceMove.toFixed(3)}%）`,
+    `本笔平仓盈亏：毛盈亏 ${input.grossPnl.toFixed(4)}　手续费 ${input.fee.toFixed(4)}　净盈亏 ${input.netPnl.toFixed(4)}`,
+    ...(roundSummaryLine ? [roundSummaryLine] : []),
+    feeShare === null
+      ? '成本占比：毛盈亏为 0，无法计算占比。'
+      : `成本占比：手续费占毛盈亏绝对值的 ${feeShare.toFixed(1)}%` +
+        (feeShare >= 50 ? ' —— 成本吃掉了大部分毛收益，这笔交易在扣费前就已经很薄。' : ''),
+    `持仓时长：${input.holdMinutes.toFixed(1)} 分钟（${input.openedAt} 开仓）`,
+    `平仓原因：${closeReasonLabel(input.closeReason, input.netPnl)}`,
+    protectionLine,
+    `浮盈轨迹：持仓期间最大浮盈 ${input.peakPnlPercent.toFixed(3)}%` +
+      `（对保证金的口径，含 ${input.leverage}x 杠杆 —— 折合价格约 ${marginPercentToPricePercent(input.peakPnlPercent, input.leverage).toFixed(3)}%；上一行的「价格变动」是价格口径，两个数不是一个东西，别拿这个去和止盈/止损价比较）` +
+      (input.peakPnlPercent > 0 && input.netPnl <= 0
+        ? ' —— 曾经浮盈但最终没赚到，请结合持仓时长与结构判断是否入场位置不佳或离场失当。'
+        : ''),
+    entry.kind === 'found'
+      ? `入场理由（第 #${entry.cycle} 轮，动作 ${entry.action}，置信度 ${entry.confidence}）：${entry.reasoning}` +
+        (entry.adjustments.length > 0 ? `\n  风控当时记下的调整：${entry.adjustments.join('；')}` : '')
+      : entry.kind === 'failed'
+        ? '入场理由：回查决策记录时出错（这不等于"当时没有理由"，别据此判断）。'
+        : input.closeReason === 'external'
+          ? '入场理由：这个仓位不是本平台开的（外部交易 / 手工下单），所以本来就没有我们的入场理由 —— 这不是数据缺失，别据此认为记录丢了。'
+          : '入场理由：查不到对应那一轮的决策记录（可能已被轮转清理）。缺少入场理由时无法区分"止损设得过紧"与"入场方向本就错误" —— 请以此为限下结论。',
+  ];
+
+  return (
+    lines.join('\n') +
+    '\n' +
+    (recentLessons.length > 0
+      ? `\n这个标的历史上的记录：\n${recentLessons.map((l) => `- ${l}`).join('\n')}`
+      : '\n这个标的历史上没有记录。')
+  );
+}
+
+/** 组装单笔平仓复盘素材（含入场决策回查、保护位演进、峰值浮盈双口径与同标的历史记忆）。 */
+export function buildTradeReviewFacts(traderId: number, input: ReviewTradeFacts): string {
+  const recent = agentMemory.forSymbol(traderId, input.symbol, 5);
+
+  const entry: ReviewEntryLookup = (() => {
     try {
       const openedMs = new Date(input.openedAt).getTime();
       if (!Number.isFinite(openedMs)) return { kind: 'missing' as const };
@@ -117,39 +203,10 @@ export function buildTradeReviewFacts(traderId: number, input: ReviewTradeFacts)
     }
   })();
 
-  const lines = [
-    `标的：${input.symbol}`,
-    `方向与价位：开仓 ${input.entryPrice} → 平仓 ${input.exitPrice}（价格变动 ${priceMove.toFixed(3)}%）`,
-    `毛盈亏 ${input.grossPnl.toFixed(4)}　手续费 ${input.fee.toFixed(4)}　净盈亏 ${input.netPnl.toFixed(4)}`,
-    feeShare === null
-      ? '成本占比：毛盈亏为 0，无法计算占比。'
-      : `成本占比：手续费占毛盈亏绝对值的 ${feeShare.toFixed(1)}%` +
-        (feeShare >= 50 ? ' —— 成本吃掉了大部分毛收益，这笔交易在扣费前就已经很薄。' : ''),
-    `持仓时长：${input.holdMinutes.toFixed(1)} 分钟（${input.openedAt} 开仓）`,
-    `平仓原因：${closeReasonLabel(input.closeReason, input.netPnl)}`,
-    `计划保护位：止损 ${input.stopLoss ?? '（未设置）'}、止盈 ${input.takeProfit ?? '（未设置）'}` +
-      '（价格口径。对比它们与入场价/平仓价即可判断这次离场是"按计划被打掉"还是"保护位挂错了" —— 不要再从同标的的历史记忆里找止损价，那是别的交易的值）',
-    `浮盈轨迹：持仓期间最大浮盈 ${input.peakPnlPercent.toFixed(3)}%` +
-      `（对保证金的口径，含 ${input.leverage}x 杠杆 —— 折合价格约 ${marginPercentToPricePercent(input.peakPnlPercent, input.leverage).toFixed(3)}%；上一行的「价格变动」是价格口径，两个数不是一个东西，别拿这个去和止盈/止损价比较）` +
-      (input.peakPnlPercent > 0 && input.netPnl <= 0
-        ? ' —— 曾经浮盈但最终没赚到，请结合持仓时长与结构判断是否入场位置不佳或离场失当。'
-        : ''),
-    entry.kind === 'found'
-      ? `入场理由（第 #${entry.cycle} 轮，动作 ${entry.action}，置信度 ${entry.confidence}）：${entry.reasoning}` +
-        (entry.adjustments.length > 0 ? `\n  风控当时记下的调整：${entry.adjustments.join('；')}` : '')
-      : entry.kind === 'failed'
-        ? '入场理由：回查决策记录时出错（这不等于"当时没有理由"，别据此判断）。'
-        : input.closeReason === 'external'
-          ? '入场理由：这个仓位不是本平台开的（外部交易 / 手工下单），所以本来就没有我们的入场理由 —— 这不是数据缺失，别据此认为记录丢了。'
-          : '入场理由：查不到对应那一轮的决策记录（可能已被轮转清理）。缺少入场理由时无法区分"止损设得过紧"与"入场方向本就错误" —— 请以此为限下结论。',
-  ];
-
-  return (
-    lines.join('\n') +
-    '\n' +
-    (recent.length > 0
-      ? `\n这个标的历史上的记录：\n${recent.map((m) => `- ${m.lesson}`).join('\n')}`
-      : '\n这个标的历史上没有记录。')
+  return formatTradeReviewFacts(
+    input,
+    entry,
+    recent.map((m) => m.lesson),
   );
 }
 
