@@ -13,6 +13,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Send,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -35,17 +36,19 @@ import { Badge, Panel, SegmentedControl, Toggle, cn } from '../components/ui';
 import { ModelsPage } from './ModelsPage';
 import { ExchangesPage } from './ExchangesPage';
 import { AccountPage } from './AccountPage';
+import { NotificationsSection } from '../components/settings/NotificationsSection';
 
-export type SettingsTab = 'models' | 'exchanges' | 'account' | 'appearance';
+export type SettingsTab = 'models' | 'exchanges' | 'notifications' | 'account' | 'appearance';
 
 const TAB_TITLES: Record<SettingsTab, string> = {
   models: 'AI 模型',
   exchanges: '交易所账户',
+  notifications: '通知推送',
   account: '操作员账户',
   appearance: '外观与偏好',
 };
 
-const VALID_TABS = new Set<SettingsTab>(['models', 'exchanges', 'account', 'appearance']);
+const VALID_TABS = new Set<SettingsTab>(['models', 'exchanges', 'notifications', 'account', 'appearance']);
 
 function tabFromLocation(pathname: string, queryTab: string | null, fallback: SettingsTab): SettingsTab {
   if (pathname.startsWith('/models')) return 'models';
@@ -67,6 +70,7 @@ export function SettingsPage({ defaultTab = 'models' }: { defaultTab?: SettingsT
   const handleTabChange = (next: SettingsTab) => {
     if (next === 'models') navigate('/models');
     else if (next === 'exchanges') navigate('/exchanges');
+    else if (next === 'notifications') navigate('/settings?tab=notifications');
     else if (next === 'account') navigate('/account');
     else navigate('/settings?tab=appearance');
   };
@@ -90,6 +94,16 @@ export function SettingsPage({ defaultTab = 'models' }: { defaultTab?: SettingsT
             <ArrowLeftRight aria-hidden className="hidden h-3.5 w-3.5 sm:inline" />
             <span className="sm:hidden">交易所</span>
             <span className="hidden sm:inline">交易所账户</span>
+          </span>
+        ),
+      },
+      {
+        value: 'notifications' as SettingsTab,
+        label: (
+          <span className="inline-flex items-center gap-1.5">
+            <Send aria-hidden className="hidden h-3.5 w-3.5 sm:inline" />
+            <span className="sm:hidden">通知</span>
+            <span className="hidden sm:inline">通知推送</span>
           </span>
         ),
       },
@@ -131,7 +145,7 @@ export function SettingsPage({ defaultTab = 'models' }: { defaultTab?: SettingsT
             )}
           </div>
           <p className="mt-1 text-xs text-ink-lo">
-            统一管理模型网关与密钥、交易所 API 凭据、操作员账户安全与终端外观密度偏好。
+            统一管理模型网关与密钥、交易所 API 凭据、Telegram 主动通知、操作员账户安全与终端外观偏好。
           </p>
         </div>
 
@@ -144,6 +158,7 @@ export function SettingsPage({ defaultTab = 'models' }: { defaultTab?: SettingsT
       <div className="min-w-0">
         {activeTab === 'models' && <ModelsPage embedded />}
         {activeTab === 'exchanges' && <ExchangesPage embedded />}
+        {activeTab === 'notifications' && <NotificationsSection />}
         {activeTab === 'account' && <AccountPage embedded />}
         {activeTab === 'appearance' && <AppearancePanel />}
       </div>

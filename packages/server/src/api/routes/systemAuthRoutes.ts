@@ -27,7 +27,12 @@ import { readLlmHealth } from '../../trader/manager.js';
 import { signToken, type AuthedRequest } from '../auth.js';
 import { evaluateTraderHealth, healthContext } from '../health.js';
 import { FailureThrottle, IP_THROTTLE_OPTIONS, USERNAME_THROTTLE_OPTIONS } from '../loginThrottle.js';
-import { CredentialsSchema, UpdateAccountSchema } from '../schemas.js';
+import {
+  CredentialsSchema,
+  TelegramNotifySettingsInputSchema,
+  TelegramTestInputSchema,
+  UpdateAccountSchema,
+} from '../schemas.js';
 import { getUnhandledRejectionCount, type RouteContext } from './context.js';
 
 const log = createLogger('api');
@@ -532,6 +537,32 @@ export function registerSystemAuthRoutes(ctx: RouteContext): void {
      */
     const limit = Number((request.query as { limit?: string }).limit ?? RUNTIME_LOG_PAGE_DEFAULT);
     return { logs: runtimeLogs.list(limit) };
+  });
+
+  /* --- Telegram notification center ------------------------------------- */
+
+  app.get('/api/notifications/telegram', authed, async () => {
+    return ctx.telegramNotifier.getSettings();
+  });
+
+  app.put('/api/notifications/telegram', authed, async (request, reply) => {
+    const parsed = TelegramNotifySettingsInputSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: parsed.error.issues[0]?.message ?? '通知设置格式无效。' });
+    }
+    return ctx.telegramNotifier.saveSettings(parsed.data);
+  });
+
+  app.post('/api/notifications/telegram/test', authed, async (request, reply) => {
+    const parsed = TelegramTestInputSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: parsed.error.issues[0]?.message ?? '测试请求格式无效。' });
+    }
+    return ctx.telegramNotifier.sendTestMessage(parsed.data);
   });
 
 }

@@ -8,6 +8,7 @@
 import {
   clampAiManagedHardLimits,
   StrategyConfigSchema,
+  usesManagedRadar,
   type CloseReason,
   type Decision,
   type PositionView,
@@ -57,7 +58,7 @@ export async function runMechanicalGuardTick(input: {
   }
   const closed = await input.applyDrawdownGuard();
   if (closed > 0) input.emit('info', `回撤守卫（实时检查）平仓 ${closed} 笔`);
-  if (input.mode === 'ai_managed') {
+  if (usesManagedRadar(input.mode)) {
     const thesisClosed = await input.applyThesisHardGuard();
     if (thesisClosed > 0) input.emit('info', `持仓论点硬检查（实时守卫）平仓 ${thesisClosed} 笔`);
   }
@@ -157,7 +158,7 @@ export async function applyThesisHardGuardForTrader(input: {
   closePosition: (decision: Decision, reason: CloseReason) => Promise<unknown>;
   emit: (level: GuardEmitLevel, message: string) => void;
 }): Promise<number> {
-  if (input.mode !== 'ai_managed') return 0;
+  if (!usesManagedRadar(input.mode)) return 0;
   const traderId = input.traderId;
   const openLocals = positionStore.open(traderId);
   if (openLocals.length === 0) return 0;
@@ -336,7 +337,7 @@ export async function applyBreakevenGuardForTrader(input: {
       unrealizedPnlPercent: live.unrealizedPnlPercent,
     };
 
-    const isManagedV2 = input.mode === 'ai_managed';
+    const isManagedV2 = input.mode ? usesManagedRadar(input.mode) : false;
     const activeThesis = isManagedV2 ? managedThesisStore.getActive(traderId, local.symbol) : null;
     const configuredTrail = input.getTrailPercent();
     const managedParams = isManagedV2

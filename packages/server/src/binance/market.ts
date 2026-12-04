@@ -37,6 +37,30 @@ export class BinanceMarketData {
     return out;
   }
 
+  /** 按起止时间戳拉取历史 K 线（用于平仓后 +4h/+12h 反事实复盘回验）。 */
+  async klinesInRange(
+    symbol: string,
+    interval: Timeframe,
+    startTime: number,
+    endTime: number,
+    limit = 24,
+  ): Promise<Kline[]> {
+    const rows = await this.rest.publicGet<BinanceKlineTuple[]>('/fapi/v1/klines', {
+      symbol: normalizeSymbol(symbol),
+      interval,
+      startTime: Math.max(0, Math.trunc(startTime)),
+      endTime: Math.max(0, Math.trunc(endTime)),
+      limit: Math.min(Math.max(1, Math.trunc(limit)), 1500),
+    });
+    if (!Array.isArray(rows)) return [];
+    const out: Kline[] = [];
+    for (const row of rows) {
+      const parsed = parseBinanceKline(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+
   /**
    * Klines with the live, unfinished candle removed.
    *

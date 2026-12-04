@@ -42,6 +42,7 @@ import { getDb } from '../db/index.js';
 import { BinanceApiError, type BinanceIncome, type BinanceUserTrade } from '../binance/types.js';
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
+import { getTelegramNotifier } from '../services/telegramNotifier.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
 import {
@@ -91,7 +92,7 @@ import {
   type PromptRejection,
 } from '../strategy/prompt.js';
 import { last } from '../market/indicators.js';
-import { isAiDriven, isMajorSymbol, type DecisionAction, type TradeRecord } from '@aq/shared';
+import { isAiDriven, isMajorSymbol, usesManagedRadar, type DecisionAction, type TradeRecord } from '@aq/shared';
 import { agentMemory } from '../store/agentStore.js';
 import {
   attributedEquity,
@@ -243,6 +244,7 @@ import {
   shouldRunAnomalyScan,
   type ManagedAnomalyTrigger,
 } from '../managed/anomalyWake.js';
+import { runQuantDecisionCycle } from '../quant/decider.js';
 import {
   ALT_SCAN_MIN_OI_USD,
   ALT_SCAN_MIN_QUOTE_VOLUME_24H,
@@ -1498,7 +1500,7 @@ export class AutoTrader {
    * 不再经由旧 1.0 `AgentRuntime.configOverride()`（避免被旧 1.0 隔离开关误伤或启动竞态回退）。
    */
   private syncManagedConfigFromDb(): void {
-    if (this.deps.trader.mode !== 'ai_managed') return;
+    if (!usesManagedRadar(this.deps.trader.mode)) return;
     try {
       const raw = traderStore.get(this.deps.trader.id)?.agentConfigJson;
       if (typeof raw === 'string' && raw.length > 0) {
@@ -1513,7 +1515,7 @@ export class AutoTrader {
   }
 
   private refreshAgentState(): void {
-    if (this.deps.trader.mode === 'ai_managed') {
+    if (usesManagedRadar(this.deps.trader.mode)) {
       this.syncManagedConfigFromDb();
       return;
     }
@@ -1839,7 +1841,7 @@ export class AutoTrader {
     } catch {
       /* 读失败用启动快照 */
     }
-    if (mode !== 'ai_managed') return;
+    if (!usesManagedRadar(mode as Trader['mode'])) return;
 
     const raw = Number(process.env.AQ_ANOMALY_WATCH_SECONDS ?? '');
     const seconds =
@@ -2761,6 +2763,7 @@ export class AutoTrader {
     deltaUsd: number,
     previousHwm: number,
     nextHwm: number,
+    currentEquity: number,
   ): void {
     if (appliedCount <= 0 || Math.abs(nextHwm - previousHwm) <= 1e-6) return;
     if (deltaUsd < 0) {
@@ -2774,6 +2777,13 @@ export class AutoTrader {
         `检测到账户入金 +${deltaUsd.toFixed(2)} USDT，已自动同步熔断高水位：$${previousHwm.toFixed(2)} → $${nextHwm.toFixed(2)}。`,
       );
     }
+    getTelegramNotifier()?.notifyFundTransfer({
+      traderName: this.deps.trader.name,
+      netTransfer: deltaUsd,
+      previousHwm,
+      nextHwm,
+      equity: currentEquity,
+    });
   }
 
   /**
@@ -2845,7 +2855,13 @@ export class AutoTrader {
     if (initialized || res.changed) {
       equityStore.writeHighWaterState(traderId, res.nextState);
     }
-    this.emitTransferHighWaterNotice(res.appliedCount, res.deltaUsd, res.previousHwm, res.nextHwm);
+    this.emitTransferHighWaterNotice(
+      res.appliedCount,
+      res.deltaUsd,
+      res.previousHwm,
+      res.nextHwm,
+      account.equity,
+    );
     return res.nextHwm;
   }
 
@@ -2884,7 +2900,13 @@ export class AutoTrader {
     if (initialized || res.changed) {
       equityStore.writeHighWaterState(traderId, res.nextState);
     }
-    this.emitTransferHighWaterNotice(res.appliedCount, res.deltaUsd, res.previousHwm, res.nextHwm);
+    this.emitTransferHighWaterNotice(
+      res.appliedCount,
+      res.deltaUsd,
+      res.previousHwm,
+      res.nextHwm,
+      account?.equity ?? latestSnap?.accountEquity ?? rawRealized,
+    );
   }
 
   /**
@@ -2904,7 +2926,7 @@ export class AutoTrader {
    *   `activeConfig` 只在"装配期"用，运行期一律走这里。
    */
   private effectiveConfig(): StrategyConfig {
-    if (this.deps.trader.mode === 'ai_managed') return clampAiManagedHardLimits(this.activeConfig);
+    if (usesManagedRadar(this.deps.trader.mode)) return clampAiManagedHardLimits(this.activeConfig);
     return this.activeConfig;
   }
 
@@ -2930,7 +2952,7 @@ export class AutoTrader {
     if (patch.strategyId !== undefined) this.deps.trader.strategyId = patch.strategyId;
     if (patch.config !== undefined) {
       const next =
-        this.deps.trader.mode === 'ai_managed' ? clampAiManagedHardLimits(patch.config) : patch.config;
+        usesManagedRadar(this.deps.trader.mode) ? clampAiManagedHardLimits(patch.config) : patch.config;
       this.activeConfig = next;
     }
     if (patch.note) {
@@ -2963,6 +2985,12 @@ export class AutoTrader {
    * "请求已经发出、去哪里看结果"，**不能说"它正在审视"** —— 那是编造。
    */
   requestAgentReview(): { accepted: boolean; note: string } {
+    if (this.deps.trader.mode === 'quant') {
+      return {
+        accepted: false,
+        note: '纯量化模式由确定性规则引擎执行，零 LLM 调用，无需触发 AI 策略审视。',
+      };
+    }
     if (this.deps.trader.mode === 'ai_managed') {
       return {
         accepted: false,
@@ -3356,6 +3384,11 @@ export class AutoTrader {
         // a model outage. Stop opening new positions until something changes.
         this.setStatus('safe_mode', message);
         this.emit('error', `连续失败 ${this.consecutiveFailures} 次，已进入安全模式`);
+        getTelegramNotifier()?.notifyCriticalAlert(
+          `safe_mode:${traderId}`,
+          `机器人进入安全模式（${this.deps.trader.name}）`,
+          `连续失败 ${this.consecutiveFailures} 轮，已暂停开新仓。最近错误：${message.slice(0, 180)}`,
+        );
       } else {
         this.setStatus('error', message);
       }
@@ -3664,7 +3697,7 @@ export class AutoTrader {
 
       /* --- 3. Mechanical protections --------------------------------------- */
       let nextClosedByGuard = await this.applyDrawdownGuard();
-      if (this.deps.trader.mode === 'ai_managed') {
+      if (usesManagedRadar(this.deps.trader.mode)) {
         const thesisClosed = await this.applyThesisHardGuard().catch((error) => {
           log.warn(`[${this.deps.trader.name}] 持仓论点硬检查失败（不影响本周期交易）：${(error as Error).message}`);
           return 0;
@@ -3712,8 +3745,16 @@ export class AutoTrader {
      */
     this.lastBreakerInput = { equity: account.equity, highWater };
     if (breaker.blocked) {
+      const wasBlocked = this.stateNotices.has('circuit-breaker');
       // 每轮都成立的**状态**，按 breaker.kind 去重（避免浮盈每跳 0.01% 重复刷屏同一条熔断告警）。
       this.emitOnChange('circuit-breaker', 'warn', breaker.reason, breaker.kind);
+      if (!wasBlocked) {
+        getTelegramNotifier()?.notifyCriticalAlert(
+          `breaker:${traderId}:${breaker.kind ?? 'tripped'}`,
+          `触发风控熔断（${this.deps.trader.name}）`,
+          `${breaker.reason}\n当前权益：${account.equity.toFixed(2)} U（高水位 ${highWater.toFixed(2)} U）`,
+        );
+      }
     } else {
       // 解除：先记一条"恢复"，再清掉状态，这样"什么时候恢复的"也有记录。
       if (this.stateNotices.has('circuit-breaker')) {
@@ -3725,7 +3766,7 @@ export class AutoTrader {
     // 机构级动态回撤与连亏自适应降档风控（CPPI，仅 ai_managed 生效）：
     // 禁止满风险一路撞向日亏/总回撤硬熔断墙，按 35%/60% 熔断线或 3/5 连亏平滑缩容至 80%/65%。
     let managedDynamicThrottle: DynamicRiskThrottleResult | null = null;
-    if (this.deps.trader.mode === 'ai_managed') {
+    if (usesManagedRadar(this.deps.trader.mode)) {
       const dailyLossPercent =
         account.equity > 0 && dailyRealizedPnl < 0
           ? (Math.abs(dailyRealizedPnl) / account.equity) * 100
@@ -3866,7 +3907,7 @@ export class AutoTrader {
     const pendingEntriesPre = positionStore.pending(traderId);
     const pendingSymbolsPre = pendingEntriesPre.map((p) => p.symbol);
 
-    const useManagedRadar = this.deps.trader.mode === 'ai_managed';
+    const useManagedRadar = usesManagedRadar(this.deps.trader.mode);
     const canScanManagedUniverse =
       useManagedRadar &&
       config.coinSource.sourceType !== 'static' &&
@@ -4204,16 +4245,19 @@ export class AutoTrader {
           item.counterMacro !== true &&
           item.archetype !== 'compression',
       ).length;
-      const llmGate = evaluateManagedLlmGate({
-        openPositionsCount: livePositions.length + localPositions.length,
-        pendingEntriesCount: pendingCountNow,
-        isAnomalyWake: managedForcedSymbols.length > 0,
-        topRadarScore,
-        qualifiedRadarCount: tradableQualifiedCount,
-        noteTriggeredCount: managedNoteTriggeredSymbols.size,
-        lastLlmAtMs: this.lastManagedLlmAtMs,
-        nowMs: Date.now(),
-      });
+      const llmGate =
+        this.deps.trader.mode === 'quant'
+          ? { runLlm: true, reason: 'open_positions' as const, nextHeartbeatInMs: 0 }
+          : evaluateManagedLlmGate({
+              openPositionsCount: livePositions.length + localPositions.length,
+              pendingEntriesCount: pendingCountNow,
+              isAnomalyWake: managedForcedSymbols.length > 0,
+              topRadarScore,
+              qualifiedRadarCount: tradableQualifiedCount,
+              noteTriggeredCount: managedNoteTriggeredSymbols.size,
+              lastLlmAtMs: this.lastManagedLlmAtMs,
+              nowMs: Date.now(),
+            });
       if (!llmGate.runLlm) {
         const nextHbMin = Math.max(1, Math.ceil(llmGate.nextHeartbeatInMs / 60_000));
         const skipDetail =
@@ -4372,7 +4416,7 @@ export class AutoTrader {
 
     /* --- 7. Ask the model ------------------------------------------------ */
     const promptPositions = this.buildPromptPositions(localPositions, snapshotBySymbol);
-    const isManagedMode = this.deps.trader.mode === 'ai_managed';
+    const isManagedMode = usesManagedRadar(this.deps.trader.mode);
     // 智能托管 2.0 提示词不消费 oiRanking 与传统撤单回溯 5×500 K 线，直接跳过省掉每轮 6 次串行 REST 延迟
     const oiRanking =
       !isManagedMode && config.indicators.enableOiRanking
@@ -4702,8 +4746,44 @@ export class AutoTrader {
     let volatilePrompt: string;
     let userPrompt: string;
     let managedRenderedDossierSymbols: string[] = [];
+    let quantCycleResult: ReturnType<typeof runQuantDecisionCycle> | null = null;
 
-    if (this.deps.trader.mode === 'ai_managed' && managedRadar) {
+    if (this.deps.trader.mode === 'quant' && managedRadar) {
+      const cooldownSymbols = new Set<string>();
+      for (const d of managedRadar.dossiers) {
+        if (!d.isHeld && this.isInCooldown(d.symbol)) {
+          cooldownSymbols.add(d.symbol);
+        }
+      }
+      quantCycleResult = runQuantDecisionCycle({
+        cycleNumber,
+        now: promptContext.now,
+        config: promptContext.config,
+        accountEquity: promptContext.account.equity,
+        availableBalance: promptContext.account.availableBalance,
+        openPositions: promptContext.positions.map((p) => p.position),
+        pendingSymbols: promptContext.pendingEntries.map((p) => p.symbol),
+        dossiers: managedRadar.dossiers,
+        radarLeaderboard: managedRadar.radarLeaderboard,
+        btcMacroRegime: managedRadar.btcMacroRegime ?? null,
+        btcBenchmarkLine: managedRadar.btcBenchmarkLine,
+        dynamicRiskThrottle: managedDynamicThrottle,
+        cooldownSymbols,
+        roundTripFeeRate:
+          memory.performance.roundTripFeeRate ?? config.riskControl.fallbackRoundTripFeeRate,
+        strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
+        minNotionalOf: (symbol) => this.deps.registry.minNotional(symbol),
+        exchangeMaxLeverageOf: (symbol) => this.leverageCapCache.get(symbol) ?? null,
+      });
+      systemPrompt = quantCycleResult.systemPrompt;
+      stablePrompt = '';
+      volatilePrompt = quantCycleResult.userPrompt;
+      userPrompt = quantCycleResult.userPrompt;
+      this.emit(
+        'info',
+        `[纯量化引擎] 确定性评估完成（${quantCycleResult.latencyMs}ms · 0 Token · 产出 ${quantCycleResult.decisions.length} 条记录）`,
+      );
+    } else if (this.deps.trader.mode === 'ai_managed' && managedRadar) {
       const thesesBySymbol = new Map(
         managedThesisStore.listActive(traderId).map((t) => [t.symbol, t]),
       );
@@ -4869,7 +4949,21 @@ export class AutoTrader {
 
     let usedManagedAgenticLoop = false;
     let deferredThesisUpdates = new Map<string, PendingThesisUpdate>();
-    if (useManagedAgenticEngine && this.deps.model.chat && managedRadar) {
+    if (quantCycleResult !== null) {
+      usedManagedAgenticLoop = true;
+      this.pendingThesisPlans = quantCycleResult.pendingThesisPlans;
+      response = {
+        text: quantCycleResult.rawResponse,
+        latencyMs: quantCycleResult.latencyMs,
+        ttftMs: null,
+        usage: {
+          promptTokens: 0,
+          completionTokens: 0,
+          cachedTokens: 0,
+          reasoningTokens: 0,
+        },
+      };
+    } else if (useManagedAgenticEngine && this.deps.model.chat && managedRadar) {
       usedManagedAgenticLoop = true;
       const heldSetForEngine = new Set(held);
       const pendingSymbolsForEngine = positionStore.pending(traderId).map((row) => row.symbol);
@@ -5646,7 +5740,7 @@ export class AutoTrader {
       );
 
       const managedGuard: ManagedEntryGuardContext | undefined =
-        this.deps.trader.mode === 'ai_managed'
+        usesManagedRadar(this.deps.trader.mode)
           ? {
               radarBySymbol: this.lastManagedRadarBySymbol,
               atr15mBySymbol: this.lastAtr15mBySymbol,
@@ -5712,8 +5806,9 @@ export class AutoTrader {
         tickSizeOf: (symbol) => this.deps.registry.get(symbol)?.tickSize ?? null,
         entriesThisCycle: 0,
         entriesLastHour: freshEntriesLastHour,
-        roundTripFeeRate: memory.performance.roundTripFeeRate,
-        minRiskBudgetRatio: this.deps.trader.mode === 'ai_managed' ? 0.35 : 0.5,
+        roundTripFeeRate:
+          memory.performance.roundTripFeeRate ?? config.riskControl.fallbackRoundTripFeeRate,
+        minRiskBudgetRatio: usesManagedRadar(this.deps.trader.mode) ? 0.35 : 0.5,
         managedGuard,
         exchangeMaxLeverageOf: (symbol) => this.leverageCapCache.get(symbol) ?? null,
       });
@@ -7552,7 +7647,7 @@ export class AutoTrader {
     stopLoss: number | null;
     reasoning: string;
   }): void {
-    if (this.deps.trader.mode !== 'ai_managed') return;
+    if (!usesManagedRadar(this.deps.trader.mode)) return;
     try {
       const sym = normalizeSymbol(params.symbol);
       const plan = this.pendingThesisPlans.get(sym);
@@ -7589,7 +7684,7 @@ export class AutoTrader {
     stopLoss: number | null;
     reasoning: string;
   }): void {
-    if (this.deps.trader.mode !== 'ai_managed') return;
+    if (!usesManagedRadar(this.deps.trader.mode)) return;
     try {
       const sym = normalizeSymbol(params.symbol);
       const plan = this.pendingThesisPlans.get(sym);
@@ -7978,7 +8073,7 @@ export class AutoTrader {
       return raw;
     };
     const limitPrice = roundLimit(rawLimitPrice);
-    const usePostOnly = this.deps.trader.mode === 'ai_managed';
+    const usePostOnly = usesManagedRadar(this.deps.trader.mode);
 
     /*
      * M1.3（2026-11-24）：挂限价入场单前同样核验当前标记价是否已穿越计划止损位，
@@ -8651,6 +8746,7 @@ export class AutoTrader {
      * 当智能托管当前既无任何持仓也无任何挂单时（例如空仓新开仓被止血 B 或 Switch B 风控拒单），
      * 模型在这一轮物理上什么都做不了，直接跳过避免白耗 30–120s 延迟与全价输入 Token。
      */
+    if (this.deps.trader.mode === 'quant') return [];
     if (this.deps.trader.mode === 'ai_managed') {
       const openNow = positionStore.open(traderId);
       const pendingNow = positionStore.pending(traderId);
@@ -8896,7 +8992,7 @@ export class AutoTrader {
         const freshPositions = positionStore.open(traderId);
 
         let freshManagedGuard = input.managedGuard;
-        if (this.deps.trader.mode === 'ai_managed' && input.managedGuard) {
+        if (usesManagedRadar(this.deps.trader.mode) && input.managedGuard) {
           const wideTrailFloorBySymbol = this.computeManagedWideTrailFloors(
             traderId,
             effConfig,
@@ -9636,6 +9732,19 @@ export class AutoTrader {
         `已开仓 ${symbol} ${isLong ? '多头' : '空头'} ${filledQty} @ ${entryPrice}（${decision.leverage}x，$${notional.toFixed(2)}）止损 ${storedStop ?? '无'} 止盈 ${(tpOrderId ? storedTarget : null) ?? '无'}`,
       );
 
+      getTelegramNotifier()?.notifyPositionOpen({
+        traderName: this.deps.trader.name,
+        dryRun: this.isDryRun,
+        symbol,
+        side: isLong ? 'long' : 'short',
+        leverage: decision.leverage,
+        entryPrice,
+        notionalUsd: notional,
+        stopLoss: storedStop ?? null,
+        takeProfit: tpOrderId ? (storedTarget ?? null) : null,
+        equity: equityStore.latest(traderId)?.equity ?? this.deps.trader.initialEquity,
+      });
+
       const adjustments =
         decision.adjustments.length > 0 ? ` 运行时调整：${decision.adjustments.join(' ')}` : '';
 
@@ -9726,7 +9835,7 @@ export class AutoTrader {
 
     const useMakerTp =
       !isStop &&
-      this.deps.trader.mode === 'ai_managed' &&
+      usesManagedRadar(this.deps.trader.mode) &&
       input.quantity > 0;
     const roundMakerPrice = (raw: number): number => {
       if (typeof this.deps.registry?.roundLimitPrice === 'function') {
@@ -10223,7 +10332,7 @@ export class AutoTrader {
       };
     }
 
-    if (this.deps.trader.mode === 'ai_managed') {
+    if (usesManagedRadar(this.deps.trader.mode)) {
       /* 加仓并重挂保护成功后同步更新活跃论点的加权均价与基准风险单元（initialStopLoss）。 */
       managedThesisStore.updateOnAdd(traderId, decision.symbol, newEntry, stopForProtection);
     }
@@ -11822,7 +11931,7 @@ export class AutoTrader {
   ): Map<string, ManagedWideTrailFloor> {
     const out = new Map<string, ManagedWideTrailFloor>();
     if (
-      this.deps.trader.mode !== 'ai_managed' ||
+      !usesManagedRadar(this.deps.trader.mode) ||
       config.riskControl.breakevenTriggerPercent <= 0 ||
       localPositions.length === 0
     ) {

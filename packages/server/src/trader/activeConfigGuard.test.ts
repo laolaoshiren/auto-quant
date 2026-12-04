@@ -45,8 +45,8 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
   ['private activeConfig: StrategyConfig;', '字段声明。'],
   ['if (override) this.activeConfig = override;', '`refreshAgentState()`：装配期刷新。'],
   [
-    'if (this.deps.trader.mode === \'ai_managed\') return clampAiManagedHardLimits(this.activeConfig);',
-    '`effectiveConfig()` 自身实现：智能托管模式强制钳制在物理安全硬底线内。',
+    'if (usesManagedRadar(this.deps.trader.mode)) return clampAiManagedHardLimits(this.activeConfig);',
+    '`effectiveConfig()` 自身实现：智能托管与纯量化模式均强制钳制在物理安全硬底线内。',
   ],
   [
     'return this.activeConfig;',

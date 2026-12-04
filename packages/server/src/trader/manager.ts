@@ -5,6 +5,7 @@ import {
   defaultStrategyConfig,
   isAiDriven,
   resolveFallbackTokenPricing,
+  usesManagedRadar,
   type CircuitBreakerReading,
   type StrategyConfig,
   type StrategyRecord,
@@ -30,6 +31,7 @@ import { createTradeReviewer } from '../managed/tradeReview.js';
 import { AutoTrader, type DecisionModel } from './autoTrader.js';
 import { resolveTeamGateway } from './teamGateway.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
+import { getTelegramNotifier } from '../services/telegramNotifier.js';
 import { runSelfCheck } from './selfcheckRunner.js';
 
 const log = createLogger('manager');
@@ -2006,7 +2008,23 @@ export class TraderManager {
       let modelMaxTokens: number | undefined;
       let modelInputTokenLimit: number | undefined;
 
-      if (trader.mode === 'ai_managed') {
+      if (trader.mode === 'quant') {
+        const quantNoopError = (): never => {
+          throw new Error('纯量化模式（quant）禁止调用 LLM 客户端');
+        };
+        client = {
+          complete: async () => quantNoopError(),
+          chat: async () => quantNoopError(),
+          testConnection: async () => ({ ok: true, message: '纯量化确定性引擎（零 LLM）', latencyMs: 0 }),
+        } as unknown as LlmClient;
+        checks.push({
+          name: '量化引擎',
+          severity: 'ok',
+          ok: true,
+          detail: '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
+          blocking: false,
+        });
+      } else if (trader.mode === 'ai_managed') {
         const managedBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
         modelMaxTokens = managedBuild.maxTokens;
         modelInputTokenLimit = managedBuild.inputTokenLimit;
@@ -2146,7 +2164,7 @@ export class TraderManager {
           try {
             const parsedAi = StrategyConfigSchema.safeParse(JSON.parse(raw));
             if (parsedAi.success) {
-              return trader.mode === 'ai_managed'
+              return usesManagedRadar(trader.mode)
                 ? clampAiManagedHardLimits(parsedAi.data)
                 : parsedAi.data;
             }
@@ -3131,7 +3149,7 @@ export class TraderManager {
         const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
         if (parsed.success) {
           config =
-            trader.mode === 'ai_managed' ? clampAiManagedHardLimits(parsed.data) : parsed.data;
+            usesManagedRadar(trader.mode) ? clampAiManagedHardLimits(parsed.data) : parsed.data;
         }
       } catch {
         // 坏 JSON 与 schema 不通过都回落到策略配置 —— 与可达性检查保持一致。
@@ -4052,6 +4070,13 @@ export class TraderManager {
       if (this.staleNotices.get(notice.traderId) === notice.level) continue;
       this.staleNotices.set(notice.traderId, notice.level);
       log[notice.level](notice.message, { traderId: notice.traderId, raw: notice.message });
+      if (notice.level === 'error') {
+        getTelegramNotifier()?.notifyCriticalAlert(
+          `stale:${notice.traderId}`,
+          `实盘机器人疑似停摆（#${notice.traderId}）`,
+          notice.message,
+        );
+      }
     }
   }
 
@@ -4130,6 +4155,9 @@ export class TraderManager {
        * 与 `settleStaleOrderRecords` 那种"改账"的动作不同。
        */
       await this.auditStaleTraders();
+      void getTelegramNotifier()
+        ?.maybeSendDailyReport()
+        .catch(() => undefined);
 
       for (const id of ids) {
         /*

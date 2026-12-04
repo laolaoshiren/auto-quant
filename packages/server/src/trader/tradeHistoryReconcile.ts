@@ -4,7 +4,7 @@
  * - 修正已有交易的交易所权威手续费/资金费/净盈亏，并执行归属闸门隔离多机器人/外部手工成交
  * - 汇总总账差额（`ledger_check`）与外部活动（`foreign_activity`）供控制台展示
  */
-import type { CloseReason, Trader } from '@aq/shared';
+import { usesManagedRadar, type CloseReason, type Trader } from '@aq/shared';
 import type { ExchangePosition } from '../binance/broker.js';
 import type { AccountState } from '../binance/account.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
@@ -1031,7 +1031,7 @@ export async function reconcileTradeHistoryForTrader(
    * 若本轮对账按交易所权威口径修正了某笔已平仓成交（`applyExchangeFigures.applied`），
    * 同步回填该成交绑定的 `managed_theses` 归因与 AI500 因子统计，杜绝 `trades` 已修正但论点/归因残留旧值。
    */
-  if (ctx.trader.mode === 'ai_managed' && correctedTradeIds.size > 0) {
+  if (usesManagedRadar(ctx.trader.mode) && correctedTradeIds.size > 0) {
     try {
       const recentTrades = tradeStore.list(traderId, 200);
       let anyThesisUpdated = false;

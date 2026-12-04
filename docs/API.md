@@ -22,14 +22,14 @@
 
 | 分组 | 说明 |
 |---|---|
-| [系统](#系统) | 健康检查、运行环境、日志 |
+| [系统](#系统) | 健康检查、运行环境、日志、Telegram 通知中心 |
 | [认证](#认证) | 登录、修改账户凭据 |
 | [目录](#目录catalog) | 枚举框、策略预设、平仓原因等前端所需的静态数据 |
 | [交易所凭据](#交易所凭据) | CRUD、连接测试、**实时余额** |
 | [AI 模型](#ai-模型) | CRUD、连接测试、**模型列表实时发现** |
 | [策略](#策略) | CRUD、**策略体检** |
 | [机器人](#机器人) | CRUD、启停、单次运行、**对账** |
-| [机器人数据](#机器人数据) | 统计、持仓、委托、成交、决策、净值曲线 |
+| [机器人数据](#机器人数据) | 统计、持仓、委托、成交、决策、净值曲线、交易质量与反事实复盘 |
 | [行情](#行情) | 合约列表、K 线 |
 | [事件流](#事件流) | WebSocket |
 
@@ -750,6 +750,33 @@ P95 ≈ 20.9 分钟）**每一轮都判红**，所以阈值跟着真实分布走
 | `openPositions` | 本机器人自己的未平仓合约数 |
 | `accountEquity` / `accountUnrealizedPnl` | 所属**账户**（共享钱包）的两个数 |
 | `availableBalance` / `marginUsed` | 账户级：自由保证金无法按机器人拆分，交易所也不提供这个口径 |
+
+### `GET /api/traders/:id/trade-quality` — 交易质量与反事实复盘诊断
+
+返回该机器人在指定窗口内的交易质量归因报告（`TradeQualityReport`）：按平仓原因拆解（自动标出显著漏水口）、按入场委托类型（`MARKET` vs `LIMIT`）对比、标的净盈亏排行、手续费吞噬比、自动中文诊断结论，以及平仓后 +4h / +12h 公开 1h K 线反事实回验明细（缓存在 `trade_counterfactuals` 表）。
+
+| 参数 | 说明 |
+|---|---|
+| `days` | 可选统计窗口天数（1–365）；省略表示统计全部历史成交 |
+| `refresh` | 传 `1` 或 `true` 时，对最多 10 笔平仓满 4 小时仍未回验的成交拉取公开 1h K 线并补齐缓存 |
+
+---
+
+## 通知中心（Telegram）
+
+全部需要认证。Bot Token 后端使用 `Vault`（AES-256-GCM）加密存储，永不回显明文；所有出站请求走 `fetchGuarded` 访问官方 `https://api.telegram.org`。
+
+### `GET /api/notifications/telegram`
+
+读取当前 Telegram 通知配置（仅返回脱敏掩码 `botTokenMasked` 与 `hasBotToken`、事件开关、早报时间、免打扰时段与最近送达/报错状态）。
+
+### `PUT /api/notifications/telegram`
+
+保存 Telegram 通知配置。`botToken` 留空时沿用库内已加密存储的 Token；传 `clearBotToken: true` 显式清除。
+
+### `POST /api/notifications/telegram/test`
+
+立即发送一条测试消息以验证 Bot Token、Chat ID 与网络连通性。请求体可选传未保存的 `{ botToken?, chatId? }` 进行保存前预检，返回 `{ ok, message, latencyMs }`。
 
 ---
 

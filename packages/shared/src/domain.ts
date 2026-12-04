@@ -164,10 +164,11 @@ export interface DiscoveredModel {
  * |---|---|
  * | `strategy` | 固定策略：参数由人对策略配置决定 |
  * | `ai_managed` | **智能托管**：AI500 雷达 + 三段式原生工具循环 + 不可绕过硬风控 |
+ * | `quant` | **纯量化**：零 LLM 确定性代码引擎（AI500 v3 雷达 + WFO 4 切分验证护栏 + 30s 机械守卫） |
  *
  * ⚠️ **隔离纪律**：每个模式必须走**独立代码路径**。
  */
-export const TRADER_MODES = ['strategy', 'ai_managed'] as const;
+export const TRADER_MODES = ['strategy', 'ai_managed', 'quant'] as const;
 export type TraderMode = (typeof TRADER_MODES)[number];
 
 /**
@@ -177,20 +178,35 @@ export type TraderMode = (typeof TRADER_MODES)[number];
  * 读库反序列化时统一降级为 `'strategy'`，确保服务启动与列表读取绝不抛出异常。
  */
 export function normalizeTraderMode(raw: string | null | undefined): TraderMode {
-  if (raw === 'ai_managed' || raw === 'strategy') {
+  if (raw === 'ai_managed' || raw === 'strategy' || raw === 'quant') {
     return raw;
   }
   return 'strategy';
 }
 
 /**
- * 需要 AI 自己决策（而不是按固定策略执行）的模式 —— 加新模式时**必须**在这里登记。
+ * 独立于用户自建策略表（`strategyId === null`）的托管/量化模式 —— 加新模式时**必须**在这里登记。
  */
-export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed'];
+export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed', 'quant'];
 
-/** 这个模式是不是由 AI 驱动。 */
+/** 这个模式是不是独立运行（不引用用户策略表）。 */
 export function isAiDriven(mode: TraderMode): boolean {
   return AI_DRIVEN_MODES.includes(mode);
+}
+
+/** 是否复用 AI500 v3 全市场雷达、CPPI 回撤降档、30s 机械保护与论点/归因闭环。 */
+export function usesManagedRadar(mode: TraderMode): boolean {
+  return mode === 'ai_managed' || mode === 'quant';
+}
+
+/** 是否使用稳健 / 均衡 / 进取三档托管护栏配置。 */
+export function usesManagedRiskProfile(mode: TraderMode): boolean {
+  return mode === 'ai_managed' || mode === 'quant';
+}
+
+/** 是否依赖 LLM 推理（`quant` 纯量化模式完全零 LLM、零 Token 消耗）。 */
+export function usesLlm(mode: TraderMode): boolean {
+  return mode !== 'quant';
 }
 
 /**
@@ -974,6 +990,9 @@ export const LOG_SCOPE_LABELS: Record<string, string> = {
   'managed:cycle': '智能托管 · 周期',
   'managed:review': '智能托管 · 复盘',
   'managed:anomaly': '智能托管 · 异动唤醒',
+  quant: '纯量化引擎',
+  'notify:telegram': 'Telegram 推送',
+  analytics: '交易诊断',
   'radar:pulse': '雷达 · 市场脉搏',
   'radar:derivativesFlow': '雷达 · 衍生品资金流',
   binance: '币安',
@@ -1062,6 +1081,9 @@ export const LOG_SCOPE_ICONS: Record<string, string> = {
   'managed:cycle': '🤖',
   'managed:review': '📝',
   'managed:anomaly': '⚡',
+  quant: '📐',
+  'notify:telegram': '✈️',
+  analytics: '🔬',
   'radar:pulse': '📡',
   'radar:derivativesFlow': '🌊',
   binance: '🔌',
@@ -1146,6 +1168,9 @@ export function logScopeKind(scope: string | null | undefined): LogScopeKind {
     scope === 'market' ||
     scope.startsWith('market:') ||
     scope.startsWith('managed:') ||
+    scope === 'quant' ||
+    scope.startsWith('notify:') ||
+    scope === 'analytics' ||
     scope.startsWith('radar:') ||
     scope === 'simulate' ||
     scope.startsWith('sim:') ||
@@ -1956,4 +1981,162 @@ export function fmtBeijingTime(
     default:
       return `${y}-${mo}-${da} ${hh}:${mi}:${ss}`;
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Telegram 通知中心                                                           */
+/* -------------------------------------------------------------------------- */
+
+export interface TelegramNotifyEvents {
+  /** 开仓 / 平仓成交通知（受夜间免打扰约束）。 */
+  fills: boolean;
+  /** 高危风控告警：日亏/总回撤熔断、保护单异常、连续报错与异常停机（强制穿透免打扰）。 */
+  alerts: boolean;
+  /** 检测到手动充值/提现并自动校正熔断高水位。 */
+  transfers: boolean;
+  /** 每日北京时间早报（汇总昨日盈亏、胜率、手续费、当前持仓与净值）。 */
+  dailyReport: boolean;
+}
+
+export interface TelegramNotifySettings {
+  enabled: boolean;
+  hasBotToken: boolean;
+  botTokenMasked: string;
+  chatId: string;
+  events: TelegramNotifyEvents;
+  dailyReportHourBeijing: number;
+  quietHoursEnabled: boolean;
+  quietStartHourBeijing: number;
+  quietEndHourBeijing: number;
+  lastSentAt: string | null;
+  lastError: string | null;
+}
+
+export interface TelegramNotifySettingsInput {
+  enabled: boolean;
+  /** 留空表示沿用库内已加密保存的 Token；非空则重新加密覆盖。 */
+  botToken?: string;
+  /** 显式清除已保存的 Bot Token。 */
+  clearBotToken?: boolean;
+  chatId: string;
+  events: TelegramNotifyEvents;
+  dailyReportHourBeijing: number;
+  quietHoursEnabled: boolean;
+  quietStartHourBeijing: number;
+  quietEndHourBeijing: number;
+}
+
+export interface TelegramTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  交易质量与反事实复盘诊断                                                     */
+/* -------------------------------------------------------------------------- */
+
+export type CounterfactualVerdict = 'saved_loss' | 'cut_winner' | 'neutral';
+
+export interface TradeCounterfactualView {
+  tradeId: number;
+  symbol: string;
+  side: 'long' | 'short';
+  closeReason: string;
+  netPnl: number;
+  exitPrice: number;
+  closedAt: string;
+  price4h: number | null;
+  price12h: number | null;
+  /** 平仓后 4h 朝原持仓方向的涨跌幅（%：正值表示平早了，负值表示躲过继续逆向）。 */
+  delta4hPct: number | null;
+  /** 平仓后 12h 朝原持仓方向的涨跌幅（%）。 */
+  delta12hPct: number | null;
+  /** 平仓后 12h 内朝原方向最大有利波动（%）。 */
+  mfeAfter12hPct: number | null;
+  /** 平仓后 12h 内逆原方向最大不利波动（%）。 */
+  maeAfter12hPct: number | null;
+  verdict: CounterfactualVerdict;
+  detail: string;
+  evaluatedAt: string;
+}
+
+export interface CloseReasonBreakdown {
+  reason: string;
+  label: string;
+  count: number;
+  wins: number;
+  winRatePct: number;
+  netPnl: number;
+  avgNetPnl: number;
+  totalFee: number;
+  /** 是否触发显著漏损高亮（如胜率极低且累计显著亏损）。 */
+  isLeak: boolean;
+}
+
+export interface EntryTypeBreakdown {
+  entryType: 'MARKET' | 'LIMIT' | 'UNKNOWN';
+  label: string;
+  count: number;
+  wins: number;
+  winRatePct: number;
+  netPnl: number;
+  avgNetPnl: number;
+  totalFee: number;
+}
+
+export interface SymbolLeakRow {
+  symbol: string;
+  count: number;
+  wins: number;
+  winRatePct: number;
+  netPnl: number;
+  totalFee: number;
+  avgHoldHours: number;
+}
+
+export interface CounterfactualSummary {
+  evaluatedCount: number;
+  pendingCount: number;
+  savedLossCount: number;
+  cutWinnerCount: number;
+  neutralCount: number;
+  /** 仅针对 `model_decision`（AI 主动平仓）的反事实汇总。 */
+  modelCloseEvaluated: number;
+  modelCloseSavedLoss: number;
+  modelCloseCutWinner: number;
+}
+
+export interface TradeQualityInsight {
+  level: 'good' | 'warn' | 'bad';
+  title: string;
+  detail: string;
+}
+
+export interface TradeQualityReport {
+  traderId: number;
+  windowDays: number | null;
+  generatedAt: string;
+  summary: {
+    totalTrades: number;
+    wins: number;
+    losses: number;
+    winRatePct: number;
+    grossPnl: number;
+    totalFee: number;
+    totalFunding: number;
+    netPnl: number;
+    avgWin: number;
+    avgLoss: number;
+    payoffRatio: number;
+    profitFactor: number;
+    /** 手续费占毛盈亏绝对值与手续费之和的比例（0–100%）。 */
+    feeDragPct: number;
+  };
+  byCloseReason: CloseReasonBreakdown[];
+  byEntryType: EntryTypeBreakdown[];
+  symbolRanking: SymbolLeakRow[];
+  counterfactualSummary: CounterfactualSummary;
+  counterfactuals: TradeCounterfactualView[];
+  insights: TradeQualityInsight[];
 }

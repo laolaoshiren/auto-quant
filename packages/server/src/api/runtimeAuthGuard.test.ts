@@ -303,6 +303,28 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
       payload: { testnet: false },
       why: '可把凭据切成实盘（`testnet: false`）或换密钥',
     },
+    {
+      method: 'PUT',
+      route: '/api/notifications/telegram',
+      url: '/api/notifications/telegram',
+      payload: {
+        enabled: false,
+        chatId: '',
+        events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+        dailyReportHourBeijing: 8,
+        quietHoursEnabled: false,
+        quietStartHourBeijing: 23,
+        quietEndHourBeijing: 8,
+      },
+      why: '改写 Telegram 推送 Bot Token 与 Chat ID（涉及加密凭据与通知去向）',
+    },
+    {
+      method: 'POST',
+      route: '/api/notifications/telegram/test',
+      url: '/api/notifications/telegram/test',
+      payload: {},
+      why: '触发向 Telegram 出站测试消息（未配 Token 时直接本地返回 200，不触网）',
+    },
   ];
 }
 

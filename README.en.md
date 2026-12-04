@@ -58,7 +58,9 @@ To update to the latest version later, **still the same one command**.
 | | |
 | --- | --- |
 | 🧠 **Natural-language strategy** | Describe trading logic in prose — no code. Coin selection, indicators, risk limits and prompts are all configurable from the console |
-| ⚡ **JEV mode (experimental)** | Each decision point is delegated to a purpose-built classifier: it only **chooses** (direction / size tier / stop tier / leverage / margin mode), while every number is computed by code beforehand. Roughly two orders of magnitude cheaper |
+| ⚡ **Pure Quant mode (`quant`)** | Zero-LLM, 0-token, <10ms deterministic engine reusing the AI500 radar, WFO-verified 2.2×ATR stops, 4.5R Maker take-profits, and 30s mechanical breakeven/trail guards |
+| ✈️ **Telegram notification center** | Vault-encrypted Bot Token with non-blocking delivery for fills, critical risk alerts (bypassing quiet hours), transfer HWM calibrations, and daily morning reports |
+| 🩺 **Trade quality & counterfactual diagnostics** | Breaks down PnL leaks by close reason, MARKET vs LIMIT fill quality, symbol bleeder/winner ranking, fee drag, and post-exit +4h/+12h K-line counterfactual verdicts |
 | 🛡️ **Hard risk engine** | Leverage, position caps, mandatory stop/target, risk-reward floor, drawdown protection, circuit breakers and throttling are adjudicated by a separate layer. **The model cannot bypass it** |
 | 🔍 **Full decision audit** | Every cycle persists: the full prompt, the raw model response, the reasoning trace, and each clamp and rejection the risk engine applied — with reasons |
 | 📊 **Books that reconcile with the exchange** | PnL is computed on the exchange's own accounting, and missing records can be rebuilt from fill history |
@@ -69,14 +71,15 @@ To update to the latest version later, **still the same one command**.
 
 ---
 
-## 🎛️ Two active operating modes
+## 🎛️ Three active operating modes
 
-One engine, two clear answers to "who decides":
+One engine, three clear answers to "who decides":
 
 | Mode | Who decides | Highlights | Best for |
 | --- | --- | --- | --- |
-| **AI Managed 2.0 (`ai_managed`)** | Zero-config AI500 radar + 3-stage reasoning + hard thesis checks + 30s local mechanical guard | Uses the system preset model gateway with hot-switchable risk profiles (conservative / balanced / aggressive) | Hands-free autonomous symbol selection, trend riding, and risk protection |
-| **Fixed Strategy (`strategy`)** | Calls your chosen AI model on a fixed interval with your explicit strategy parameters and custom prompts | Explicit rule control across any configured model provider | Well-defined rules or live A/B baseline comparison |
+| **AI Managed 2.0 (`ai_managed`)** | Zero-config AI500 radar + 3-stage reasoning + hard thesis checks + 30s local mechanical guard | Uses the system preset model gateway with hot-switchable risk profiles (conservative / balanced / aggressive) | Hands-free autonomous symbol selection, trend riding, and AI semantic judgment |
+| **Pure Quant (`quant`)** | Deterministic code-only engine (AI500 radar + WFO-verified structural rules + 30s mechanical protection) | Zero LLM calls, 0 tokens, <10ms latency, hot-switchable risk profiles, fully reproducible | Zero inference cost, no emotional mid-trade cuts, or head-to-head benchmarking against AI |
+| **Fixed Strategy (`strategy`)** | Calls your chosen AI model on a fixed interval with your explicit strategy parameters and custom prompts | Explicit rule control across any configured model provider | Well-defined rules or custom prompt experimentation |
 
 > Legacy experimental modes (`jev` and `ai_team`) have been retired and removed; historical database rows degrade cleanly to `strategy` on read.
 

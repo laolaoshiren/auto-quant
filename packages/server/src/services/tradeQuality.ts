@@ -1,0 +1,832 @@
+/**
+ * 交易质量诊断 & 平仓后反事实行情复盘引擎（`packages/server/src/services/tradeQuality.ts`）
+ *
+ * 目标：用真实账本与客观 K 线回答「钱到底是怎么赚的、怎么亏的」——
+ *   1. 按平仓原因归因（定位最大漏水口，例如过早主动平仓 / 频繁止损 / 时间止损）；
+ *   2. 按入场订单类型归因（MARKET vs LIMIT 实盘表现对比）；
+ *   3. 按标的净盈亏与平均持仓时长排行（揪出反复失血的黑洞币与真正能赚钱的强势币）；
+ *   4. 手续费吞噬比、盈亏比（Payoff Ratio）与盈利因子（Profit Factor）；
+ *   5. 平仓后 +4h / +12h 反事实 K 线回验（判断离场是「及时躲坑」还是「过早下车」，并单独统计 AI 主动平仓命中率）。
+ */
+
+import {
+  closeReasonLabel,
+  type CloseReasonBreakdown,
+  type CounterfactualSummary,
+  type CounterfactualVerdict,
+  type EntryTypeBreakdown,
+  type Kline,
+  type PositionSide,
+  type SymbolLeakRow,
+  type TradeCounterfactualView,
+  type TradeQualityInsight,
+  type TradeQualityReport,
+} from '@aq/shared';
+
+import { getDb } from '../db/index.js';
+import { createLogger } from '../logger.js';
+
+const log = createLogger('analytics');
+
+const FOUR_HOURS_MS = 4 * 3_600_000;
+const TWELVE_HOURS_MS = 12 * 3_600_000;
+
+export interface CounterfactualEvaluation {
+  price4h: number | null;
+  price12h: number | null;
+  delta4hPct: number | null;
+  delta12hPct: number | null;
+  mfeAfter12hPct: number | null;
+  maeAfter12hPct: number | null;
+  verdict: CounterfactualVerdict;
+}
+
+export interface PostExitTradeInput {
+  side: PositionSide;
+  exitPrice: number;
+  closedAt: string;
+  closeReason: string;
+}
+
+export interface DiagnosticTradeRow {
+  id: number;
+  symbol: string;
+  side: PositionSide;
+  pnl: number;
+  fee: number;
+  entryFee: number;
+  fundingFee: number;
+  netPnl: number;
+  closeReason: string;
+  openedAt: string;
+  closedAt: string;
+  entryOrderType?: string | null;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10_000) / 10_000;
+}
+
+/** 计算相对离场价的方向性涨跌幅（正数 = 原方向继续有利运行；负数 = 反向走坏）。 */
+function directionalDeltaPct(side: PositionSide, exitPrice: number, targetPrice: number): number {
+  if (!(exitPrice > 0) || !Number.isFinite(targetPrice)) return 0;
+  const raw = ((targetPrice - exitPrice) / exitPrice) * 100;
+  return side === 'long' ? raw : -raw;
+}
+
+function formatCounterfactualDetail(
+  verdict: CounterfactualVerdict,
+  delta4hPct: number | null,
+  delta12hPct: number | null,
+): string {
+  const fmt = (v: number | null): string =>
+    v === null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+  if (verdict === 'cut_winner') {
+    return `离场后继续顺行（+4h ${fmt(delta4hPct)} / +12h ${fmt(delta12hPct)}），疑似过早下车`;
+  }
+  if (verdict === 'saved_loss') {
+    return `离场后行情逆转（+4h ${fmt(delta4hPct)} / +12h ${fmt(delta12hPct)}），成功躲过继续回撤`;
+  }
+  return `离场后横盘震荡（+4h ${fmt(delta4hPct)} / +12h ${fmt(delta12hPct)}），离场时机中性`;
+}
+
+/**
+ * 纯函数：基于平仓后 `[closedAt, closedAt + 12h]` 的 1h K 线计算 +4h/+12h 反事实表现与裁决。
+ */
+export function evaluatePostExitKlines(
+  trade: PostExitTradeInput,
+  klines1h: readonly Kline[],
+  nowMs: number = Date.now(),
+): CounterfactualEvaluation | null {
+  const closedMs = Date.parse(trade.closedAt);
+  if (!Number.isFinite(closedMs) || !(trade.exitPrice > 0)) return null;
+  if (nowMs - closedMs < FOUR_HOURS_MS) return null;
+
+  const afterBars = klines1h
+    .filter((k) => k.closeTime > closedMs && k.openTime <= closedMs + TWELVE_HOURS_MS + 3_600_000)
+    .sort((a, b) => a.openTime - b.openTime);
+
+  if (afterBars.length === 0) return null;
+
+  const target4h = closedMs + FOUR_HOURS_MS;
+  const target12h = closedMs + TWELVE_HOURS_MS;
+
+  const bar4h =
+    afterBars.find((k) => k.closeTime >= target4h) ??
+    (afterBars.length >= 4 ? afterBars[3] : afterBars[afterBars.length - 1]);
+
+  const has12hElapsed = nowMs - closedMs >= TWELVE_HOURS_MS;
+  const bar12h = has12hElapsed
+    ? afterBars.find((k) => k.closeTime >= target12h) ??
+      (afterBars.length >= 12 ? afterBars[11] : afterBars[afterBars.length - 1])
+    : undefined;
+
+  const windowBars = afterBars.filter((k) => k.openTime <= target12h);
+  let maxFav = 0;
+  let maxAdv = 0;
+  for (const bar of windowBars) {
+    if (trade.side === 'long') {
+      maxFav = Math.max(maxFav, ((bar.high - trade.exitPrice) / trade.exitPrice) * 100);
+      maxAdv = Math.max(maxAdv, ((trade.exitPrice - bar.low) / trade.exitPrice) * 100);
+    } else {
+      maxFav = Math.max(maxFav, ((trade.exitPrice - bar.low) / trade.exitPrice) * 100);
+      maxAdv = Math.max(maxAdv, ((bar.high - trade.exitPrice) / trade.exitPrice) * 100);
+    }
+  }
+
+  const price4h = bar4h ? bar4h.close : null;
+  const price12h = bar12h ? bar12h.close : null;
+  const delta4hPct = price4h !== null ? round2(directionalDeltaPct(trade.side, trade.exitPrice, price4h)) : null;
+  const delta12hPct =
+    price12h !== null ? round2(directionalDeltaPct(trade.side, trade.exitPrice, price12h)) : null;
+  const mfeAfter12hPct = windowBars.length > 0 ? round2(Math.max(0, maxFav)) : null;
+  const maeAfter12hPct = windowBars.length > 0 ? round2(Math.max(0, maxAdv)) : null;
+
+  const anchor = delta12hPct ?? delta4hPct ?? 0;
+  let verdict: CounterfactualVerdict = 'neutral';
+  if (
+    trade.closeReason !== 'take_profit' &&
+    (anchor >= 1.5 || (mfeAfter12hPct !== null && mfeAfter12hPct >= 2.5 && anchor >= 0.5))
+  ) {
+    verdict = 'cut_winner';
+  } else if (
+    anchor <= -1.5 ||
+    (maeAfter12hPct !== null && maeAfter12hPct >= 2.5 && anchor <= -0.5)
+  ) {
+    verdict = 'saved_loss';
+  }
+
+  return {
+    price4h,
+    price12h,
+    delta4hPct,
+    delta12hPct,
+    mfeAfter12hPct,
+    maeAfter12hPct,
+    verdict,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  SQLite Store (`trade_counterfactuals`)                                     */
+/* -------------------------------------------------------------------------- */
+
+interface CounterfactualDbRow {
+  trade_id: number;
+  trader_id: number;
+  symbol: string;
+  side: string;
+  exit_price: number;
+  closed_at: string;
+  price_4h: number | null;
+  price_12h: number | null;
+  delta_4h_pct: number | null;
+  delta_12h_pct: number | null;
+  mfe_after_12h_pct: number | null;
+  mae_after_12h_pct: number | null;
+  verdict: string;
+  evaluated_at: string;
+  close_reason: string;
+  net_pnl: number;
+}
+
+interface PendingTradeDbRow {
+  id: number;
+  symbol: string;
+  side: string;
+  exit_price: number;
+  closed_at: string;
+  close_reason: string;
+}
+
+export const tradeCounterfactualsStore = {
+  listByTrader(traderId: number, sinceIso?: string, limit = 60): TradeCounterfactualView[] {
+    const db = getDb();
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200);
+    const rows = sinceIso
+      ? db.all<CounterfactualDbRow>(
+          `SELECT cf.trade_id, cf.trader_id, cf.symbol, cf.side, cf.exit_price, cf.closed_at,
+                  cf.price_4h, cf.price_12h, cf.delta_4h_pct, cf.delta_12h_pct,
+                  cf.mfe_after_12h_pct, cf.mae_after_12h_pct, cf.verdict, cf.evaluated_at,
+                  t.close_reason, t.net_pnl
+             FROM trade_counterfactuals cf
+             JOIN trades t ON t.id = cf.trade_id
+            WHERE cf.trader_id = ? AND cf.closed_at >= ?
+            ORDER BY cf.closed_at DESC, cf.trade_id DESC
+            LIMIT ?`,
+          traderId,
+          sinceIso,
+          safeLimit,
+        )
+      : db.all<CounterfactualDbRow>(
+          `SELECT cf.trade_id, cf.trader_id, cf.symbol, cf.side, cf.exit_price, cf.closed_at,
+                  cf.price_4h, cf.price_12h, cf.delta_4h_pct, cf.delta_12h_pct,
+                  cf.mfe_after_12h_pct, cf.mae_after_12h_pct, cf.verdict, cf.evaluated_at,
+                  t.close_reason, t.net_pnl
+             FROM trade_counterfactuals cf
+             JOIN trades t ON t.id = cf.trade_id
+            WHERE cf.trader_id = ?
+            ORDER BY cf.closed_at DESC, cf.trade_id DESC
+            LIMIT ?`,
+          traderId,
+          safeLimit,
+        );
+
+    return rows.map((r) => {
+      const verdict: CounterfactualVerdict =
+        r.verdict === 'saved_loss' || r.verdict === 'cut_winner' ? r.verdict : 'neutral';
+      return {
+        tradeId: r.trade_id,
+        symbol: r.symbol,
+        side: r.side === 'short' ? 'short' : 'long',
+        closeReason: r.close_reason,
+        netPnl: r.net_pnl,
+        exitPrice: r.exit_price,
+        closedAt: r.closed_at,
+        price4h: r.price_4h,
+        price12h: r.price_12h,
+        delta4hPct: r.delta_4h_pct,
+        delta12hPct: r.delta_12h_pct,
+        mfeAfter12hPct: r.mfe_after_12h_pct,
+        maeAfter12hPct: r.mae_after_12h_pct,
+        verdict,
+        detail: formatCounterfactualDetail(verdict, r.delta_4h_pct, r.delta_12h_pct),
+        evaluatedAt: r.evaluated_at,
+      };
+    });
+  },
+
+  upsert(input: {
+    tradeId: number;
+    traderId: number;
+    symbol: string;
+    side: PositionSide;
+    exitPrice: number;
+    closedAt: string;
+    evaluation: CounterfactualEvaluation;
+    evaluatedAt?: string;
+  }): void {
+    const db = getDb();
+    db.run(
+      `INSERT INTO trade_counterfactuals (
+         trade_id, trader_id, symbol, side, exit_price, closed_at,
+         price_4h, price_12h, delta_4h_pct, delta_12h_pct,
+         mfe_after_12h_pct, mae_after_12h_pct, verdict, evaluated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(trade_id) DO UPDATE SET
+         price_4h = excluded.price_4h,
+         price_12h = excluded.price_12h,
+         delta_4h_pct = excluded.delta_4h_pct,
+         delta_12h_pct = excluded.delta_12h_pct,
+         mfe_after_12h_pct = excluded.mfe_after_12h_pct,
+         mae_after_12h_pct = excluded.mae_after_12h_pct,
+         verdict = excluded.verdict,
+         evaluated_at = excluded.evaluated_at`,
+      input.tradeId,
+      input.traderId,
+      input.symbol,
+      input.side,
+      input.exitPrice,
+      input.closedAt,
+      input.evaluation.price4h,
+      input.evaluation.price12h,
+      input.evaluation.delta4hPct,
+      input.evaluation.delta12hPct,
+      input.evaluation.mfeAfter12hPct,
+      input.evaluation.maeAfter12hPct,
+      input.evaluation.verdict,
+      input.evaluatedAt ?? new Date().toISOString(),
+    );
+  },
+
+  /** 查找平仓满 4 小时仍未回验，或满 12 小时仍缺 12h 数据的成交行。 */
+  findPendingTrades(
+    traderId: number,
+    nowMs: number = Date.now(),
+    sinceIso?: string,
+    limit = 12,
+  ): PendingTradeDbRow[] {
+    const db = getDb();
+    const cutoff4h = new Date(nowMs - FOUR_HOURS_MS).toISOString();
+    const cutoff12h = new Date(nowMs - TWELVE_HOURS_MS).toISOString();
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 50);
+
+    if (sinceIso) {
+      return db.all<PendingTradeDbRow>(
+        `SELECT t.id, t.symbol, t.side, t.exit_price, t.closed_at, t.close_reason
+           FROM trades t
+           LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+          WHERE t.trader_id = ?
+            AND t.closed_at >= ?
+            AND t.closed_at <= ?
+            AND (cf.trade_id IS NULL OR (cf.price_12h IS NULL AND t.closed_at <= ?))
+          ORDER BY t.closed_at DESC, t.id DESC
+          LIMIT ?`,
+        traderId,
+        sinceIso,
+        cutoff4h,
+        cutoff12h,
+        safeLimit,
+      );
+    }
+
+    return db.all<PendingTradeDbRow>(
+      `SELECT t.id, t.symbol, t.side, t.exit_price, t.closed_at, t.close_reason
+         FROM trades t
+         LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+        WHERE t.trader_id = ?
+          AND t.closed_at <= ?
+          AND (cf.trade_id IS NULL OR (cf.price_12h IS NULL AND t.closed_at <= ?))
+        ORDER BY t.closed_at DESC, t.id DESC
+        LIMIT ?`,
+      traderId,
+      cutoff4h,
+      cutoff12h,
+      safeLimit,
+    );
+  },
+
+  countPending(traderId: number, nowMs: number = Date.now(), sinceIso?: string): number {
+    const db = getDb();
+    const cutoff4h = new Date(nowMs - FOUR_HOURS_MS).toISOString();
+    const cutoff12h = new Date(nowMs - TWELVE_HOURS_MS).toISOString();
+    const row = sinceIso
+      ? db.get<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt
+             FROM trades t
+             LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+            WHERE t.trader_id = ?
+              AND t.closed_at >= ?
+              AND t.closed_at <= ?
+              AND (cf.trade_id IS NULL OR (cf.price_12h IS NULL AND t.closed_at <= ?))`,
+          traderId,
+          sinceIso,
+          cutoff4h,
+          cutoff12h,
+        )
+      : db.get<{ cnt: number }>(
+          `SELECT COUNT(*) AS cnt
+             FROM trades t
+             LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+            WHERE t.trader_id = ?
+              AND t.closed_at <= ?
+              AND (cf.trade_id IS NULL OR (cf.price_12h IS NULL AND t.closed_at <= ?))`,
+          traderId,
+          cutoff4h,
+          cutoff12h,
+        );
+    return Number(row?.cnt ?? 0);
+  },
+};
+
+export type FetchKlines1hInRange = (
+  symbol: string,
+  startTime: number,
+  endTime: number,
+) => Promise<Kline[]>;
+
+/**
+ * 对待评估的平仓成交执行有界异步回填（单笔隔离错误，绝不抛穿）。
+ */
+export async function backfillTradeCounterfactuals(
+  traderId: number,
+  fetchKlines1h: FetchKlines1hInRange,
+  options?: { maxTrades?: number; nowMs?: number; sinceIso?: string },
+): Promise<{ evaluated: number; failed: number }> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const pending = tradeCounterfactualsStore.findPendingTrades(
+    traderId,
+    nowMs,
+    options?.sinceIso,
+    options?.maxTrades ?? 10,
+  );
+  let evaluated = 0;
+  let failed = 0;
+  for (const row of pending) {
+    const closedMs = Date.parse(row.closed_at);
+    if (!Number.isFinite(closedMs)) continue;
+    try {
+      const klines = await fetchKlines1h(
+        row.symbol,
+        closedMs - 3_600_000,
+        Math.min(nowMs, closedMs + TWELVE_HOURS_MS + 3_600_000),
+      );
+      const evaluation = evaluatePostExitKlines(
+        {
+          side: row.side === 'short' ? 'short' : 'long',
+          exitPrice: row.exit_price,
+          closedAt: row.closed_at,
+          closeReason: row.close_reason,
+        },
+        klines,
+        nowMs,
+      );
+      if (evaluation) {
+        tradeCounterfactualsStore.upsert({
+          tradeId: row.id,
+          traderId,
+          symbol: row.symbol,
+          side: row.side === 'short' ? 'short' : 'long',
+          exitPrice: row.exit_price,
+          closedAt: row.closed_at,
+          evaluation,
+        });
+        evaluated += 1;
+      }
+    } catch (error) {
+      failed += 1;
+      log.debug(
+        `反事实回验跳过 trader=#${traderId} trade=#${row.id} ${row.symbol}：${(error as Error).message}`,
+      );
+    }
+  }
+  return { evaluated, failed };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Pure Trade Quality Attribution Calculator                                  */
+/* -------------------------------------------------------------------------- */
+
+function normalizeEntryOrderType(raw: string | null | undefined): 'MARKET' | 'LIMIT' | 'UNKNOWN' {
+  if (!raw) return 'UNKNOWN';
+  const up = raw.toUpperCase();
+  if (up === 'MARKET') return 'MARKET';
+  if (up === 'LIMIT') return 'LIMIT';
+  return 'UNKNOWN';
+}
+
+export function computeTradeQualityReport(input: {
+  traderId: number;
+  windowDays: number | null;
+  trades: readonly DiagnosticTradeRow[];
+  counterfactuals: readonly TradeCounterfactualView[];
+  pendingCounterfactualCount: number;
+  generatedAt?: string;
+}): TradeQualityReport {
+  const { trades, counterfactuals, pendingCounterfactualCount } = input;
+
+  let wins = 0;
+  let losses = 0;
+  let sumGross = 0;
+  let totalFee = 0;
+  let totalFunding = 0;
+  let netPnl = 0;
+  let sumWins = 0;
+  let sumLossesAbs = 0;
+
+  const reasonMap = new Map<
+    string,
+    { count: number; wins: number; totalFee: number; netPnl: number }
+  >();
+  const entryMap = new Map<
+    'MARKET' | 'LIMIT' | 'UNKNOWN',
+    { count: number; wins: number; totalFee: number; netPnl: number }
+  >();
+  const symbolMap = new Map<
+    string,
+    { count: number; wins: number; totalFee: number; netPnl: number; totalHoldHours: number }
+  >();
+
+  for (const t of trades) {
+    const fee = Math.max(0, (t.fee ?? 0) + (t.entryFee ?? 0));
+    sumGross += t.pnl;
+    totalFee += fee;
+    totalFunding += t.fundingFee ?? 0;
+    netPnl += t.netPnl;
+    const isWin = t.netPnl > 0;
+    if (isWin) {
+      wins += 1;
+      sumWins += t.netPnl;
+    } else {
+      losses += 1;
+      sumLossesAbs += Math.abs(t.netPnl);
+    }
+
+    const rKey = t.closeReason || 'unknown';
+    const rBucket = reasonMap.get(rKey) ?? { count: 0, wins: 0, totalFee: 0, netPnl: 0 };
+    rBucket.count += 1;
+    if (isWin) rBucket.wins += 1;
+    rBucket.totalFee += fee;
+    rBucket.netPnl += t.netPnl;
+    reasonMap.set(rKey, rBucket);
+
+    const eType = normalizeEntryOrderType(t.entryOrderType);
+    const eBucket = entryMap.get(eType) ?? { count: 0, wins: 0, totalFee: 0, netPnl: 0 };
+    eBucket.count += 1;
+    if (isWin) eBucket.wins += 1;
+    eBucket.totalFee += fee;
+    eBucket.netPnl += t.netPnl;
+    entryMap.set(eType, eBucket);
+
+    const openedMs = Date.parse(t.openedAt);
+    const closedMs = Date.parse(t.closedAt);
+    const holdHours =
+      Number.isFinite(openedMs) && Number.isFinite(closedMs) && closedMs > openedMs
+        ? (closedMs - openedMs) / 3_600_000
+        : 0;
+    const sBucket = symbolMap.get(t.symbol) ?? {
+      count: 0,
+      wins: 0,
+      totalFee: 0,
+      netPnl: 0,
+      totalHoldHours: 0,
+    };
+    sBucket.count += 1;
+    if (isWin) sBucket.wins += 1;
+    sBucket.totalFee += fee;
+    sBucket.netPnl += t.netPnl;
+    sBucket.totalHoldHours += holdHours;
+    symbolMap.set(t.symbol, sBucket);
+  }
+
+  const totalTrades = trades.length;
+  const winRatePct = totalTrades > 0 ? round2((wins / totalTrades) * 100) : 0;
+  const avgWin = wins > 0 ? round4(sumWins / wins) : 0;
+  const avgLoss = losses > 0 ? round4(sumLossesAbs / losses) : 0;
+  const payoffRatio = avgLoss > 0 ? round2(avgWin / avgLoss) : wins > 0 ? 9.99 : 0;
+  const profitFactor = sumLossesAbs > 0 ? round2(sumWins / sumLossesAbs) : wins > 0 ? 9.99 : 0;
+  const feeDragPct =
+    totalFee > 0
+      ? round2((totalFee / Math.max(Math.abs(sumGross) + totalFee, 1e-6)) * 100)
+      : 0;
+
+  const byCloseReason: CloseReasonBreakdown[] = [...reasonMap.entries()]
+    .map(([reason, b]) => ({
+      reason,
+      label: closeReasonLabel(reason, b.netPnl),
+      count: b.count,
+      wins: b.wins,
+      winRatePct: b.count > 0 ? round2((b.wins / b.count) * 100) : 0,
+      netPnl: round4(b.netPnl),
+      avgNetPnl: b.count > 0 ? round4(b.netPnl / b.count) : 0,
+      totalFee: round4(b.totalFee),
+      isLeak: b.netPnl < 0 && (b.count >= 3 || Math.abs(b.netPnl) >= 3),
+    }))
+    .sort((a, b) => a.netPnl - b.netPnl);
+
+  const ENTRY_LABELS: Record<'MARKET' | 'LIMIT' | 'UNKNOWN', string> = {
+    MARKET: '市价单（MARKET）',
+    LIMIT: '限价单（LIMIT）',
+    UNKNOWN: '未知/历史对账',
+  };
+  const byEntryType: EntryTypeBreakdown[] = (['MARKET', 'LIMIT', 'UNKNOWN'] as const)
+    .filter((k) => entryMap.has(k))
+    .map((k) => {
+      const b = entryMap.get(k)!;
+      return {
+        entryType: k,
+        label: ENTRY_LABELS[k],
+        count: b.count,
+        wins: b.wins,
+        winRatePct: b.count > 0 ? round2((b.wins / b.count) * 100) : 0,
+        netPnl: round4(b.netPnl),
+        avgNetPnl: b.count > 0 ? round4(b.netPnl / b.count) : 0,
+        totalFee: round4(b.totalFee),
+      };
+    });
+
+  const allSymbols: SymbolLeakRow[] = [...symbolMap.entries()]
+    .map(([symbol, b]) => ({
+      symbol,
+      count: b.count,
+      wins: b.wins,
+      winRatePct: b.count > 0 ? round2((b.wins / b.count) * 100) : 0,
+      netPnl: round4(b.netPnl),
+      totalFee: round4(b.totalFee),
+      avgHoldHours: b.count > 0 ? round2(b.totalHoldHours / b.count) : 0,
+    }))
+    .sort((a, b) => a.netPnl - b.netPnl);
+
+  const symbolRanking =
+    allSymbols.length > 10
+      ? [...allSymbols.slice(0, 6), ...allSymbols.slice(-4)]
+      : allSymbols;
+
+  const evaluatedCount = counterfactuals.length;
+  const savedLossCount = counterfactuals.filter((c) => c.verdict === 'saved_loss').length;
+  const cutWinnerCount = counterfactuals.filter((c) => c.verdict === 'cut_winner').length;
+  const neutralCount = evaluatedCount - savedLossCount - cutWinnerCount;
+  const modelCloseList = counterfactuals.filter((c) => c.closeReason === 'model_decision');
+  const modelCloseEvaluated = modelCloseList.length;
+  const modelCloseSavedLoss = modelCloseList.filter((c) => c.verdict === 'saved_loss').length;
+  const modelCloseCutWinner = modelCloseList.filter((c) => c.verdict === 'cut_winner').length;
+
+  const counterfactualSummary: CounterfactualSummary = {
+    evaluatedCount,
+    pendingCount: pendingCounterfactualCount,
+    savedLossCount,
+    cutWinnerCount,
+    neutralCount,
+    modelCloseEvaluated,
+    modelCloseSavedLoss,
+    modelCloseCutWinner,
+  };
+
+  /* --- Auto-generated plain-Chinese insights ------------------------------ */
+  const insights: TradeQualityInsight[] = [];
+
+  if (totalTrades === 0) {
+    insights.push({
+      level: 'warn',
+      title: '暂无已平仓样本',
+      detail: '等机器人完成至少 3–5 笔平仓后，系统将自动拆解亏损漏水口、手续费占比与平仓后 12h 反事实走势。',
+    });
+  } else {
+    const worstReason = byCloseReason[0];
+    if (worstReason && worstReason.netPnl < -0.5) {
+      insights.push({
+        level: 'bad',
+        title: `最大亏损来源：${worstReason.label}`,
+        detail: `共 ${worstReason.count} 笔，胜率 ${worstReason.winRatePct}%，净亏 ${worstReason.netPnl.toFixed(2)} U（笔均 ${worstReason.avgNetPnl.toFixed(2)} U）。优先核查该类离场是否过密或过早。`,
+      });
+    }
+
+    const marketRow = byEntryType.find((r) => r.entryType === 'MARKET');
+    const limitRow = byEntryType.find((r) => r.entryType === 'LIMIT');
+    if (marketRow && limitRow && marketRow.count >= 3 && limitRow.count >= 3) {
+      if (limitRow.avgNetPnl < marketRow.avgNetPnl - 0.15 && limitRow.netPnl < 0) {
+        insights.push({
+          level: 'warn',
+          title: '限价单（LIMIT）实盘表现明显弱于市价单',
+          detail: `限价单 ${limitRow.count} 笔净额 ${limitRow.netPnl.toFixed(2)} U（笔均 ${limitRow.avgNetPnl.toFixed(2)} U），市价单 ${marketRow.count} 笔净额 ${marketRow.netPnl.toFixed(2)} U（笔均 ${marketRow.avgNetPnl.toFixed(2)} U）—— 典型逆向选择（好行情踏空、弱行情全接）。`,
+        });
+      } else if (marketRow.avgNetPnl < limitRow.avgNetPnl - 0.15 && marketRow.netPnl < 0) {
+        insights.push({
+          level: 'warn',
+          title: '市价单（MARKET）追价滑点损耗偏高',
+          detail: `市价单 ${marketRow.count} 笔净额 ${marketRow.netPnl.toFixed(2)} U，明显弱于限价单 ${limitRow.netPnl.toFixed(2)} U。`,
+        });
+      }
+    }
+
+    if (totalFee >= 0.5 && feeDragPct >= 35) {
+      insights.push({
+        level: 'warn',
+        title: `手续费吞噬偏重（累计 ${totalFee.toFixed(2)} U，占比 ${feeDragPct.toFixed(1)}%）`,
+        detail: `双边手续费显著稀释收益。建议保持低频高盈亏比、减少短线反复换手，并充分利用 Maker 限价止盈。`,
+      });
+    }
+
+    const worstSymbol = allSymbols.find((s) => s.count >= 3 && s.netPnl < -2);
+    if (worstSymbol) {
+      insights.push({
+        level: 'warn',
+        title: `反复失血标的：${worstSymbol.symbol}`,
+        detail: `累计 ${worstSymbol.count} 笔，胜率 ${worstSymbol.winRatePct}%，净亏 ${worstSymbol.netPnl.toFixed(2)} U（均持 ${worstSymbol.avgHoldHours}h），留意高插针假突破风险。`,
+      });
+    }
+
+    if (evaluatedCount >= 4) {
+      const cutPct = round2((cutWinnerCount / evaluatedCount) * 100);
+      const savedPct = round2((savedLossCount / evaluatedCount) * 100);
+      if (cutPct >= 40) {
+        insights.push({
+          level: 'bad',
+          title: `反事实回验警示：${cutPct}% 的平仓疑似「过早下车」`,
+          detail: `在 ${evaluatedCount} 笔 +4h/+12h 回验中，${cutWinnerCount} 笔平仓后价格继续顺着原方向大幅运行，说明止损偏紧或盘中提前砍单。`,
+        });
+      } else if (savedPct >= 50) {
+        insights.push({
+          level: 'good',
+          title: `反事实回验健康：${savedPct}% 的离场成功躲过继续回撤`,
+          detail: `${evaluatedCount} 笔已回验成交中，${savedLossCount} 笔平仓后行情继续反向恶化，止损与追踪保护机制整体有效。`,
+        });
+      }
+    }
+
+    if (netPnl > 0 && payoffRatio >= 1.2) {
+      insights.push({
+        level: 'good',
+        title: `正期望运行中（盈亏比 ${payoffRatio} : 1）`,
+        detail: `累计净盈亏 +${netPnl.toFixed(2)} U，平均盈利 +${avgWin.toFixed(2)} U 高于平均亏损 -${avgLoss.toFixed(2)} U，继续坚持截断亏损、让利润奔跑。`,
+      });
+    }
+  }
+
+  return {
+    traderId: input.traderId,
+    windowDays: input.windowDays,
+    generatedAt: input.generatedAt ?? new Date().toISOString(),
+    summary: {
+      totalTrades,
+      wins,
+      losses,
+      winRatePct,
+      grossPnl: round4(sumGross),
+      totalFee: round4(totalFee),
+      totalFunding: round4(totalFunding),
+      netPnl: round4(netPnl),
+      avgWin,
+      avgLoss,
+      payoffRatio,
+      profitFactor,
+      feeDragPct,
+    },
+    byCloseReason,
+    byEntryType,
+    symbolRanking,
+    counterfactualSummary,
+    counterfactuals: counterfactuals.slice(0, 40),
+    insights,
+  };
+}
+
+interface JoinedTradeRow {
+  id: number;
+  symbol: string;
+  side: string;
+  pnl: number;
+  fee: number;
+  entry_fee: number;
+  funding_fee: number;
+  net_pnl: number;
+  close_reason: string;
+  opened_at: string;
+  closed_at: string;
+  entry_order_id: string | null;
+}
+
+/**
+ * 从 SQLite 读取机器人的成交、入场订单类型与反事实表，组装完整 `TradeQualityReport`。
+ */
+export function buildTradeQualityReport(
+  traderId: number,
+  options?: { days?: number | null; nowMs?: number },
+): TradeQualityReport {
+  const nowMs = options?.nowMs ?? Date.now();
+  const windowDays =
+    typeof options?.days === 'number' && Number.isFinite(options.days) && options.days > 0
+      ? Math.min(365, Math.trunc(options.days))
+      : null;
+  const sinceIso =
+    windowDays !== null ? new Date(nowMs - windowDays * 86_400_000).toISOString() : undefined;
+
+  const db = getDb();
+  const rawTrades = sinceIso
+    ? db.all<JoinedTradeRow>(
+        `SELECT id, symbol, side, pnl, fee, entry_fee, funding_fee, net_pnl,
+                close_reason, opened_at, closed_at, entry_order_id
+           FROM trades
+          WHERE trader_id = ? AND closed_at >= ?
+          ORDER BY closed_at DESC, id DESC
+          LIMIT 2000`,
+        traderId,
+        sinceIso,
+      )
+    : db.all<JoinedTradeRow>(
+        `SELECT id, symbol, side, pnl, fee, entry_fee, funding_fee, net_pnl,
+                close_reason, opened_at, closed_at, entry_order_id
+           FROM trades
+          WHERE trader_id = ?
+          ORDER BY closed_at DESC, id DESC
+          LIMIT 2000`,
+        traderId,
+      );
+
+  const orderRows = db.all<{ exchange_order_id: string; type: string }>(
+    `SELECT exchange_order_id, type
+       FROM orders
+      WHERE trader_id = ? AND purpose = 'entry' AND exchange_order_id IS NOT NULL`,
+    traderId,
+  );
+  const entryTypeMap = new Map<string, string>();
+  for (const row of orderRows) {
+    if (row.exchange_order_id) {
+      entryTypeMap.set(String(row.exchange_order_id), row.type);
+    }
+  }
+
+  const diagnosticTrades: DiagnosticTradeRow[] = rawTrades.map((r) => ({
+    id: r.id,
+    symbol: r.symbol,
+    side: r.side === 'short' ? 'short' : 'long',
+    pnl: Number(r.pnl ?? 0),
+    fee: Number(r.fee ?? 0),
+    entryFee: Number(r.entry_fee ?? 0),
+    fundingFee: Number(r.funding_fee ?? 0),
+    netPnl: Number(r.net_pnl ?? 0),
+    closeReason: r.close_reason || 'unknown',
+    openedAt: r.opened_at,
+    closedAt: r.closed_at,
+    entryOrderType: r.entry_order_id ? (entryTypeMap.get(String(r.entry_order_id)) ?? null) : null,
+  }));
+
+  const counterfactuals = tradeCounterfactualsStore.listByTrader(traderId, sinceIso, 60);
+  const pendingCounterfactualCount = tradeCounterfactualsStore.countPending(
+    traderId,
+    nowMs,
+    sinceIso,
+  );
+
+  return computeTradeQualityReport({
+    traderId,
+    windowDays,
+    trades: diagnosticTrades,
+    counterfactuals,
+    pendingCounterfactualCount,
+  });
+}

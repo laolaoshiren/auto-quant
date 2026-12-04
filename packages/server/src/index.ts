@@ -7,6 +7,7 @@ import { createLogger } from './logger.js';
 import { setUnrecognizedErrorSink } from './llm/errors.js';
 import { buildServer, bootstrapOwnerAccount, recordUnhandledRejection } from './api/server.js';
 import { BalanceService } from './services/balance.js';
+import { initTelegramNotifier } from './services/telegramNotifier.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
 import { TraderManager } from './trader/manager.js';
@@ -123,7 +124,8 @@ async function main(): Promise<void> {
   /* --- Services --------------------------------------------------------- */
   const manager = new TraderManager(vault);
   const balance = new BalanceService(vault);
-  const app = await buildServer({ vault, manager, jwtSecret, publicConnection, balance });
+  const telegramNotifier = initTelegramNotifier(vault);
+  const app = await buildServer({ vault, manager, jwtSecret, publicConnection, balance, telegramNotifier });
 
   /* --- HTTP ------------------------------------------------------------- */
   await app.listen({ port: env.port, host: env.host });

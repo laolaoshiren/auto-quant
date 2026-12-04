@@ -24,6 +24,10 @@ import type {
   StrategyConfig,
   StrategyPreset,
   StrategyRecord,
+  TelegramNotifySettings,
+  TelegramNotifySettingsInput,
+  TelegramTestResult,
+  TradeQualityReport,
   TradeRecord,
   Trader,
   TraderMode,
@@ -218,7 +222,7 @@ function withQuery(path: string, query?: Query): string {
 const REQUEST_TIMEOUT_MS = 12_000;
 
 interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   query?: Query;
   /** Skip the Authorization header (login/register/health). */
@@ -999,6 +1003,14 @@ export const api = {
   logs: (limit = 200, signal?: AbortSignal) =>
     request<{ logs: LogLine[] }>('/logs', { query: { limit }, signal }),
 
+  /* --- notifications (Telegram) --- */
+  telegramSettings: (signal?: AbortSignal) =>
+    request<TelegramNotifySettings>('/notifications/telegram', { signal }),
+  saveTelegramSettings: (body: TelegramNotifySettingsInput) =>
+    request<TelegramNotifySettings>('/notifications/telegram', { method: 'PUT', body }),
+  testTelegramSettings: (body?: { botToken?: string; chatId?: string }) =>
+    request<TelegramTestResult>('/notifications/telegram/test', { method: 'POST', body: body ?? {} }),
+
   /* --- exchange accounts --- */
   exchangeAccounts: (signal?: AbortSignal) =>
     request<ExchangeAccountRow[]>('/exchange-accounts', { signal }),
@@ -1328,6 +1340,17 @@ export const api = {
     request<EquitySnapshot[]>(`/traders/${id}/equity`, { query: { limit }, signal }),
   traderManagedIntel: (id: number, signal?: AbortSignal) =>
     request<ManagedIntelView>(`/traders/${id}/managed-intel`, { signal }),
+  traderTradeQuality: (
+    id: number,
+    options?: { days?: number | null; refresh?: boolean; signal?: AbortSignal },
+  ) =>
+    request<TradeQualityReport>(`/traders/${id}/trade-quality`, {
+      query: {
+        ...(options?.days ? { days: options.days } : {}),
+        ...(options?.refresh ? { refresh: '1' } : {}),
+      },
+      signal: options?.signal,
+    }),
 
   /* --- market --- */
   marketSymbols: (signal?: AbortSignal, exchange?: ExchangeId) =>

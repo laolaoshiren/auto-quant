@@ -17,7 +17,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import type { EquitySnapshot, TraderStatus } from '@aq/shared';
+import { usesManagedRiskProfile, type EquitySnapshot, type TraderStatus } from '@aq/shared';
 import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
 import { useApp, useEvents } from '../lib/store';
@@ -757,7 +757,7 @@ export function TradersPage() {
                         <td className="td">
                           <div className="flex flex-col gap-0.5">
                             <ModeBadge mode={trader.mode} variant="inline" />
-                            {trader.mode === 'ai_managed' ? (
+                            {usesManagedRiskProfile(trader.mode) ? (
                               <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
                             ) : (
                               <span className="num text-[11px] text-ink-faint">
@@ -975,7 +975,7 @@ export function TradersPage() {
                       <div className="text-[10.5px] text-ink-faint">模式 / 档位</div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                         <ModeBadge mode={trader.mode} variant="inline" />
-                        {trader.mode === 'ai_managed' ? (
+                        {usesManagedRiskProfile(trader.mode) ? (
                           <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
                         ) : (
                           <span className="num text-[11px] text-ink-faint">

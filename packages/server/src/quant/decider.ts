@@ -1,0 +1,460 @@
+/**
+ * 纯量化确定性决策引擎（`packages/server/src/quant/decider.ts`）
+ *
+ * 设计原则（对齐 `ADR-0006` 4 切分 90d 跨宇宙 WFO 验证体系）：
+ *   1. **零 LLM、零 Token、零 I/O**：纯确定性规则函数，单轮耗时 < 10ms，彻底消除上游网关延迟与主观早割；
+ *   2. **与离线回测 `managedReplay.ts` 1:1 同口径**：
+ *      - 选币：复用 `ai500.ts` 6 维评分 + 四原型（起爆/回踩/挤压）+ 筹码墙空间过滤 + 60m 再入冷却；
+ *      - 止损：波动率自适应 `2.2×ATR15m`（落在 4 切分验证 `2.0–2.5×ATR` 全正高原，严格 ≥ `1.25×ATR15m` 防微结构秒扫）并温和锚定筹码墙外侧；
+ *      - 止盈：远端 `4.5R` Maker 限价止盈（吃满右尾肥尾 + 低 Maker 费率，遇 `2.2R–5.5R` 区间清算磁吸顺延对齐）；
+ *      - 仓位与杠杆：档位单笔风险 × BTC 4h 逆势半仓系数 × CPPI 回撤降档 × Switch A 强平距 ≥ 2.5×SL 安全杠杆帽；
+ *      - 持仓管理：绝不中途主观割肉，全部交由 30s 本地机械守卫（`1.5R` 保本 → `1.8R` 锁利 `+0.6R` → `2.5R+` 宽追踪）+ `24h` 时间止损；
+ *   3. **全程中文审计透明**：输出与 LLM 模式同格式的 `Decision[]`、`cotTrace` 与 `rawResponse`，无缝融入现有决策流与 `RiskEngine`。
+ */
+
+import {
+  isMajorSymbol,
+  normalizeSymbol,
+  type Decision,
+  type PositionSide,
+  type PositionView,
+  type StrategyConfig,
+} from '@aq/shared';
+
+import {
+  AI500_ARCHETYPE_LABELS,
+  AI500_DEFAULTS,
+  type Ai500Candidate,
+} from '../radar/ai500.js';
+import { formatCompactPrice, type VolumeProfileResult } from '../radar/volumeProfile.js';
+import type { DynamicRiskThrottleResult } from '../risk/drawdownThrottle.js';
+import type { BtcMacroRegimeResult } from '../managed/eventGate.js';
+import type { PendingThesisPlan } from '../managed/engine.js';
+import type { ManagedSymbolDossier } from '../managed/prompt.js';
+
+/* -------------------------------------------------------------------------- */
+/*  Constants (ADR-0006 4-Split WFO Verified Plateau)                          */
+/* -------------------------------------------------------------------------- */
+
+/** 初始止损 ATR15m 倍数（ADR-0006 4 切分全正高原 2.0–2.5×ATR 中位值）。 */
+export const QUANT_STOP_LOSS_ATR_MULTIPLE = 2.2;
+
+/** 初始止盈 R 倍数（ADR-0006 右尾凸性高原 4.0R–5.0R，配合 Maker reduceOnly TP）。 */
+export const QUANT_TAKE_PROFIT_R_MULTIPLE = 4.5;
+
+/** Switch A 强平距相对初始止损距最小安全倍数（自动封顶杠杆，杜绝止损前强平）。 */
+export const QUANT_MIN_LIQ_TO_SL_MULTIPLE = 2.5;
+
+/** 论点时间止损小时数（ADR-0006 清晰倒 U 峰值 24h）。 */
+export const QUANT_TIME_STOP_HOURS = 24;
+
+/** 时间止损到期要求最低有效进展 R。 */
+export const QUANT_TIME_STOP_MIN_PROGRESS_R = 0.3;
+
+/* -------------------------------------------------------------------------- */
+/*  Public Types                                                               */
+/* -------------------------------------------------------------------------- */
+
+export interface QuantStructuralLevels {
+  stopLoss: number;
+  takeProfit: number;
+  stopDistancePct: number;
+  rrRatio: number;
+  anchoredToWall: boolean;
+  extendedToLiqMagnet: boolean;
+}
+
+export interface QuantCycleInput {
+  cycleNumber: number;
+  now: Date;
+  config: StrategyConfig;
+  accountEquity: number;
+  availableBalance: number;
+  openPositions: readonly PositionView[];
+  pendingSymbols: readonly string[];
+  dossiers: readonly ManagedSymbolDossier[];
+  radarLeaderboard: readonly Ai500Candidate[];
+  btcMacroRegime: BtcMacroRegimeResult | null;
+  btcBenchmarkLine: string | null;
+  dynamicRiskThrottle: DynamicRiskThrottleResult | null;
+  cooldownSymbols: ReadonlySet<string>;
+  roundTripFeeRate: number;
+  strongThreshold?: number;
+  /** 是否与生产 RiskEngine 一致硬拦截逆 BTC 4h 趋势方向（默认 true；false 时走半风险缩放）。 */
+  blockCounterMacroRegime?: boolean;
+  minNotionalOf?: (symbol: string) => number;
+  exchangeMaxLeverageOf?: (symbol: string) => number | null;
+}
+
+export interface QuantCycleResult {
+  decisions: Decision[];
+  pendingThesisPlans: Map<string, PendingThesisPlan>;
+  systemPrompt: string;
+  userPrompt: string;
+  cotTrace: string;
+  rawResponse: string;
+  latencyMs: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Pure Structural Level & Leverage Math                                      */
+/* -------------------------------------------------------------------------- */
+
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+/**
+ * 与 `managedReplay.ts` 同口径的结构化止损/止盈推导纯函数（严格零前视）。
+ */
+export function deriveQuantStructuralLevels(input: {
+  side: PositionSide;
+  entryPrice: number;
+  atr15m: number;
+  volumeProfile: VolumeProfileResult | null;
+  roundTripFeeRate: number;
+  stopLossAtrMultiple?: number;
+  takeProfitRMultiple?: number;
+}): QuantStructuralLevels {
+  const { side, entryPrice, atr15m, volumeProfile, roundTripFeeRate } = input;
+  const isLong = side === 'long';
+  const slAtrMult = input.stopLossAtrMultiple ?? QUANT_STOP_LOSS_ATR_MULTIPLE;
+  const tpRMult = Math.max(2.0, input.takeProfitRMultiple ?? QUANT_TAKE_PROFIT_R_MULTIPLE);
+
+  const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
+  // 严格保证高于 0.9%、4×双边手续费，且 ≥ 1.25×ATR15m（给 1.2×ATR 风控地板留足取整余量）
+  const minSlPct = Math.max(0.9, roundTripFeeRate * 100 * 4, atr15mPct * 1.25);
+  const maxSlPct = Math.max(minSlPct, 6.0);
+
+  let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
+  let anchoredToWall = false;
+
+  if (volumeProfile) {
+    const wall = isLong ? volumeProfile.lowerWall : volumeProfile.upperWall;
+    if (wall && Number.isFinite(wall.offsetPct)) {
+      const wallDistPct = Math.abs(wall.offsetPct) + 0.25;
+      if (wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
+        slPct = clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
+        anchoredToWall = true;
+      }
+    }
+  }
+
+  const slDist = entryPrice * (slPct / 100);
+  const stopLoss = isLong ? Math.max(1e-12, entryPrice - slDist) : entryPrice + slDist;
+
+  let tpDist = slDist * tpRMult;
+  let extendedToLiqMagnet = false;
+  if (volumeProfile) {
+    const liqTarget = isLong ? volumeProfile.nearestShortLiq : volumeProfile.nearestLongLiq;
+    if (liqTarget && Number.isFinite(liqTarget.price) && liqTarget.price > 0) {
+      const liqDist = Math.abs(liqTarget.price - entryPrice);
+      const isRightSide = isLong ? liqTarget.price > entryPrice : liqTarget.price < entryPrice;
+      if (isRightSide && liqDist >= slDist * 2.2 && liqDist <= slDist * 5.5 && liqDist > tpDist) {
+        tpDist = liqDist;
+        extendedToLiqMagnet = true;
+      }
+    }
+  }
+
+  const takeProfit = isLong
+    ? entryPrice + tpDist
+    : Math.max(entryPrice * 0.05, entryPrice - tpDist);
+  const rrRatio = slDist > 0 ? round2(tpDist / slDist) : tpRMult;
+
+  return {
+    stopLoss,
+    takeProfit,
+    stopDistancePct: round2(slPct),
+    rrRatio,
+    anchoredToWall,
+    extendedToLiqMagnet,
+  };
+}
+
+/**
+ * Switch A 安全杠杆计算：取档位上限、交易所标的授信上限与「强平距 ≥ 2.5×SL」安全帽三者最小值。
+ */
+export function computeQuantSafeLeverage(input: {
+  symbol: string;
+  stopDistancePct: number;
+  config: StrategyConfig;
+  exchangeMaxLeverage?: number | null;
+  minLiqToSlMultiple?: number;
+}): number {
+  const profileCap = isMajorSymbol(input.symbol)
+    ? input.config.riskControl.btcEthMaxLeverage
+    : input.config.riskControl.altcoinMaxLeverage;
+  const exCap =
+    input.exchangeMaxLeverage && input.exchangeMaxLeverage > 0
+      ? Math.floor(input.exchangeMaxLeverage)
+      : profileCap;
+  const mult = input.minLiqToSlMultiple ?? QUANT_MIN_LIQ_TO_SL_MULTIPLE;
+  const safeLiqCap =
+    input.stopDistancePct > 0
+      ? Math.floor(100 / (input.stopDistancePct * mult + 0.5))
+      : profileCap;
+  return Math.max(1, Math.min(profileCap, exCap, Math.max(1, safeLiqCap)));
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Deterministic Cycle Evaluator                                              */
+/* -------------------------------------------------------------------------- */
+
+function describeArchetype(candidate: Ai500Candidate): string {
+  if (!candidate.archetype || candidate.archetype === 'none') return '顺滑主趋势';
+  return AI500_ARCHETYPE_LABELS[candidate.archetype] ?? candidate.archetype;
+}
+
+export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult {
+  const startedAt = Date.now();
+  const {
+    cycleNumber,
+    config,
+    accountEquity,
+    openPositions,
+    pendingSymbols,
+    dossiers,
+    btcMacroRegime,
+    btcBenchmarkLine,
+    dynamicRiskThrottle,
+    cooldownSymbols,
+    roundTripFeeRate,
+  } = input;
+
+  const strongThreshold = input.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
+  const maxPositions = Math.max(1, config.riskControl.maxPositions);
+  const heldSet = new Set(openPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
+  const pendingSet = new Set(pendingSymbols.map((s) => normalizeSymbol(s) ?? s));
+
+  const decisions: Decision[] = [];
+  const pendingThesisPlans = new Map<string, PendingThesisPlan>();
+  const auditLines: string[] = [];
+
+  const cppiScale = dynamicRiskThrottle?.scale ?? 1.0;
+  const macroSummary = btcMacroRegime?.summary ?? 'BTC 4h 宏观格局：中性（无逆势降权）';
+  auditLines.push(`【纯量化引擎 · 周期 #${cycleNumber}】零 LLM 确定性执行（ADR-0006 4 切分 WFO 基线）`);
+  if (btcBenchmarkLine) auditLines.push(`- 大盘基准：${btcBenchmarkLine}`);
+  auditLines.push(`- 宏观格局：${macroSummary}`);
+  auditLines.push(
+    `- 仓位与风控：已占 ${openPositions.length + pendingSymbols.length}/${maxPositions} 槽 · 单笔基准风险 ${config.riskControl.riskPerTradePercent}% · CPPI 系数 ×${cppiScale.toFixed(2)}`,
+  );
+
+  // 1. 已有持仓一律由 30s 机械三段式保本/锁利/宽追踪 + 24h 时间止损守护，绝不主观提前割肉
+  for (const pos of openPositions) {
+    const slText = pos.stopLoss ? formatCompactPrice(pos.stopLoss) : '待补挂';
+    const tpText = pos.takeProfit ? formatCompactPrice(pos.takeProfit) : '待补挂';
+    decisions.push({
+      symbol: pos.symbol,
+      action: 'hold',
+      leverage: pos.leverage,
+      positionSizeUsd: Math.round(pos.notional * 100) / 100,
+      stopLoss: pos.stopLoss,
+      takeProfit: pos.takeProfit,
+      confidence: 100,
+      riskUsd: 0,
+      reducePercent: null,
+      reduceQuantity: null,
+      setupScore: null,
+      setupScoreBasis: '',
+      adjustments: [],
+      reasoning: `纯量化持仓守护中（SL=${slText} / TP=${tpText}）：交由 30s 机械保本追踪与 24h 时间止损执行，禁止情绪早割。`,
+    });
+    auditLines.push(
+      `  · [HOLD] ${pos.symbol} ${pos.side.toUpperCase()} ${pos.leverage}x · 未实现 ${pos.unrealizedPnlPercent >= 0 ? '+' : ''}${pos.unrealizedPnlPercent.toFixed(2)}%（机械守护中）`,
+    );
+  }
+
+  // 2. 评估新开仓机会
+  let remainingSlots = Math.max(0, maxPositions - (openPositions.length + pendingSymbols.length));
+  const candidateDossiers = dossiers
+    .filter((d) => !heldSet.has(d.symbol) && !pendingSet.has(d.symbol))
+    .sort((a, b) => {
+      // 优先达标原型，其次按综合分降序
+      const qa = a.radar.qualified ? 1 : 0;
+      const qb = b.radar.qualified ? 1 : 0;
+      if (qa !== qb) return qb - qa;
+      return b.radar.score - a.radar.score;
+    });
+
+  if (candidateDossiers.length === 0) {
+    auditLines.push('- 候选评估：当前无新展开候选标的。');
+  } else {
+    auditLines.push(`- 候选评估（共 ${candidateDossiers.length} 个，剩余可开槽位 ${remainingSlots}）：`);
+  }
+
+  for (const dossier of candidateDossiers) {
+    const r = dossier.radar;
+    const sym = dossier.symbol;
+
+    const pushSkip = (action: 'skip' | 'wait', reason: string): void => {
+      decisions.push({
+        symbol: sym,
+        action,
+        leverage: 1,
+        positionSizeUsd: 0,
+        stopLoss: null,
+        takeProfit: null,
+        confidence: Math.round(r.score),
+        riskUsd: 0,
+        reducePercent: null,
+        reduceQuantity: null,
+        setupScore: Math.round(r.score),
+        setupScoreBasis: `AI500=${r.score.toFixed(0)}`,
+        adjustments: [],
+        reasoning: reason,
+      });
+      auditLines.push(`  · [${action.toUpperCase()}] ${sym}（AI500=${r.score.toFixed(0)} ${r.bias} ${describeArchetype(r)}）：${reason}`);
+    };
+
+    if (remainingSlots <= 0) {
+      pushSkip('wait', `已达并发上限 ${maxPositions} 仓，保持精选集中不稀释槽位。`);
+      continue;
+    }
+
+    if (!(accountEquity > 0)) {
+      pushSkip('skip', '账户可用权益不足，跳过开仓。');
+      continue;
+    }
+
+    if (cooldownSymbols.has(sym)) {
+      pushSkip('skip', '处于平仓后 60 分钟再入冷却期内，防止同标的频繁扫损。');
+      continue;
+    }
+
+    if (r.bias === 'neutral') {
+      pushSkip('skip', '方向中性（无明确多空共振），跳过。');
+      continue;
+    }
+
+    if (r.archetype === 'compression') {
+      pushSkip('wait', '处于箱体波动压缩观察态（compression），等待真实放量突破后再入场。');
+      continue;
+    }
+
+    if (r.wallBlocked) {
+      pushSkip('skip', '顺向贴近筹码阻力/支撑墙（净空间 < 0.8×ATR15m），赔率不足阻断。');
+      continue;
+    }
+
+    const meetsEntry = r.qualified === true || r.score >= strongThreshold;
+    if (!meetsEntry) {
+      pushSkip(
+        'wait',
+        `AI500 评分 ${r.score.toFixed(0)} < ${strongThreshold} 且无达标原型，继续观望。`,
+      );
+      continue;
+    }
+
+    const side: PositionSide = r.bias;
+    const isCounterMacro =
+      btcMacroRegime !== null &&
+      ((btcMacroRegime.regime === 'bull_trend' && side === 'short') ||
+        (btcMacroRegime.regime === 'bear_trend' && side === 'long'));
+    if (isCounterMacro && input.blockCounterMacroRegime !== false) {
+      pushSkip('skip', `逆 BTC 4h 宏观主趋势（${btcMacroRegime!.regime}），不逆势开${side === 'long' ? '多' : '空'}。`);
+      continue;
+    }
+
+    const entryPrice = r.metrics.price;
+    if (!(entryPrice > 0)) {
+      pushSkip('skip', '最新标的价格无效，跳过。');
+      continue;
+    }
+
+    const atr15m =
+      r.metrics.atr15mPct > 0 ? (entryPrice * r.metrics.atr15mPct) / 100 : entryPrice * 0.012;
+    const levels = deriveQuantStructuralLevels({
+      side,
+      entryPrice,
+      atr15m,
+      volumeProfile: dossier.volumeProfile,
+      roundTripFeeRate,
+    });
+
+    const macroScale = btcMacroRegime ? btcMacroRegime.riskMultiplierFor(side) : 1.0;
+    const effectiveRiskPct = config.riskControl.riskPerTradePercent * macroScale * cppiScale;
+    const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
+    const slDist = Math.abs(entryPrice - levels.stopLoss);
+    const rawNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
+    const minNotional = Math.max(
+      config.riskControl.minPositionSize ?? 0,
+      dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5,
+    );
+    const positionSizeUsd = Math.round(Math.max(rawNotional, minNotional * 1.05) * 100) / 100;
+
+    const leverage = computeQuantSafeLeverage({
+      symbol: sym,
+      stopDistancePct: levels.stopDistancePct,
+      config,
+      exchangeMaxLeverage: dossier.maxLeverage ?? input.exchangeMaxLeverageOf?.(sym) ?? null,
+    });
+
+    const action = side === 'long' ? 'open_long' : 'open_short';
+    const archText = describeArchetype(r);
+    const slAnchorNote = levels.anchoredToWall ? '（锚定筹码墙外）' : '';
+    const tpAnchorNote = levels.extendedToLiqMagnet ? '（顺延清算磁吸）' : '';
+    const macroNote = macroScale < 1 ? ` · 逆BTC4h×${macroScale}` : '';
+    const cppiNote = cppiScale < 1 ? ` · CPPI×${cppiScale.toFixed(2)}` : '';
+    const reasoning =
+      `纯量化信号命中：AI500=${r.score.toFixed(0)}（${archText}），` +
+      `SL=${formatCompactPrice(levels.stopLoss)}（${levels.stopDistancePct.toFixed(2)}%${slAnchorNote}），` +
+      `TP=${formatCompactPrice(levels.takeProfit)}（${levels.rrRatio.toFixed(1)}R Maker${tpAnchorNote}），` +
+      `风险预算 ${effectiveRiskPct.toFixed(2)}%（${leverage}x${macroNote}${cppiNote}）。`;
+
+    decisions.push({
+      symbol: sym,
+      action,
+      entryType: 'market',
+      leverage,
+      positionSizeUsd,
+      stopLoss: levels.stopLoss,
+      takeProfit: levels.takeProfit,
+      confidence: Math.min(99, Math.max(60, Math.round(r.score))),
+      riskUsd: Math.round(riskUsd * 100) / 100,
+      reducePercent: null,
+      reduceQuantity: null,
+      setupScore: Math.round(r.score),
+      setupScoreBasis: `AI500=${r.score.toFixed(0)} ${archText}`,
+      adjustments: [],
+      reasoning,
+    });
+
+    pendingThesisPlans.set(sym, {
+      entryBasis: `纯量化 ${archText}（AI500=${r.score.toFixed(0)}）`,
+      invalidation: `价格跌破/突破结构止损 ${formatCompactPrice(levels.stopLoss)}`,
+      timeStopHours: QUANT_TIME_STOP_HOURS,
+      minProgressR: QUANT_TIME_STOP_MIN_PROGRESS_R,
+      maxAdverseExcursionPct: round2(Math.min(15, levels.stopDistancePct * 2.0)),
+    });
+
+    remainingSlots -= 1;
+    auditLines.push(
+      `  · [${action.toUpperCase()}] ${sym} @ ${formatCompactPrice(entryPrice)} · ${leverage}x · $${positionSizeUsd.toFixed(1)} · SL ${formatCompactPrice(levels.stopLoss)} / TP ${formatCompactPrice(levels.takeProfit)} (${levels.rrRatio.toFixed(1)}R)`,
+    );
+  }
+
+  // 保底：若空仓且无任何候选，留一条可审计记录
+  if (decisions.length === 0) {
+    auditLines.push('- 本轮无持仓且无满足条件候选，保持空仓观望。');
+  }
+
+  const cotTrace = auditLines.join('\n');
+  const rawResponse = `<reasoning>\n${cotTrace}\n</reasoning>\n<decision>\n${JSON.stringify(decisions, null, 2)}\n</decision>`;
+  // ⚠️ 必须 ≥ 1ms：health.ts / decisionPending.ts 会把 ai_latency_ms === 0 视作在途 pending 占位行！
+  const latencyMs = Math.max(1, Date.now() - startedAt);
+
+  return {
+    decisions,
+    pendingThesisPlans,
+    systemPrompt: '纯量化确定性规则引擎（ADR-0006 4 切分 WFO 验证基线，零 LLM 调用）。',
+    userPrompt: `周期 #${cycleNumber} · 权益 ${accountEquity.toFixed(2)} USDT · 持仓 ${openPositions.length}/${maxPositions} · 候选 ${candidateDossiers.length} 个`,
+    cotTrace,
+    rawResponse,
+    latencyMs,
+  };
+}

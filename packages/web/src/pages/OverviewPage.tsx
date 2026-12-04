@@ -29,7 +29,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import { fmtBeijingTime, type DecisionRecord, type EquitySnapshot } from '@aq/shared';
+import { fmtBeijingTime, usesManagedRadar, type DecisionRecord, type EquitySnapshot } from '@aq/shared';
 import {
   api,
   type ManagedIntelView,
@@ -236,8 +236,8 @@ export function OverviewPage() {
 
   const primaryManagedTrader = useMemo(() => {
     return (
-      traders.find((t) => t.isRunning && t.mode === 'ai_managed') ??
-      traders.find((t) => t.mode === 'ai_managed') ??
+      traders.find((t) => t.isRunning && usesManagedRadar(t.mode)) ??
+      traders.find((t) => usesManagedRadar(t.mode)) ??
       null
     );
   }, [traders]);

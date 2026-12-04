@@ -6,6 +6,7 @@ import { maskSecret } from '../../crypto/vault.js';
 import type { GateContractRegistry } from '../../gate/account.js';
 import type { GateMarket } from '../../gate/market.js';
 import type { BalanceService } from '../../services/balance.js';
+import type { TelegramNotifier } from '../../services/telegramNotifier.js';
 import type { TraderManager } from '../../trader/manager.js';
 import type { AuthedRequest, requireAuth, TokenPayload } from '../auth.js';
 
@@ -58,10 +59,10 @@ export interface ApiDependencies {
    * 需测试缓存本身时可显式传入正数。
    */
   liveViewCacheTtlMs?: number;
-  /**
-   * 仅测试用：覆盖静态控制台目录，使单测能够覆盖 `webDistDir` 存在时的缓存策略分支。
-   */
+  /** 仅测试用：覆盖静态控制台目录，使单测能够覆盖 `webDistDir` 存在时的缓存策略分支。 */
   webDistDir?: string;
+  /** 可选传入共享的 Telegram 通知服务（生产由 `index.ts` 注入，单测缺省时按当前 `vault` 独立创建）。 */
+  telegramNotifier?: TelegramNotifier;
 }
 
 /**
@@ -220,4 +221,5 @@ export interface RouteContext {
   disconnectUserSockets: (userId: number) => void;
   liveView: LiveViewCache;
   getPublicGateMarket: () => Promise<PublicGateMarketHandle>;
+  telegramNotifier: TelegramNotifier;
 }

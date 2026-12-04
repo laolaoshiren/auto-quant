@@ -242,14 +242,14 @@ export const TraderInputSchema = z.object({
   /**
    * 运行模式。
    *
-   * `'ai_managed'` 表示由 **AI 智能托管 2.0** 驱动：不引用策略表，
-   * 风险护栏配置存在 `agent_config_json`（按机器人隔离）。
+   * `'ai_managed'` 表示由 **AI 智能托管 2.0** 驱动；`'quant'` 表示 **纯量化确定性引擎**（零 LLM）；
+   * 两者均不引用策略表，风险护栏配置存在 `agent_config_json`（按机器人隔离）。
    * 默认 `'strategy'`（固定策略）。
    */
-  mode: z.enum(['strategy', 'ai_managed']).default('strategy'),
+  mode: z.enum(['strategy', 'ai_managed', 'quant']).default('strategy'),
   /**
-   * 智能托管 2.0 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
-   * 仅对 `mode === 'ai_managed'` 生效，默认 `'balanced'`；支持运行中热切换。
+   * 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
+   * 对 `ai_managed` 与 `quant` 生效，默认 `'balanced'`；支持运行中热切换。
    */
   managedRiskProfile: ManagedRiskProfileSchema.optional(),
 });
@@ -278,4 +278,28 @@ export const TraderPatchSchema = TraderInputSchema.extend({
   cycleIntervalMinutes: TraderInputSchema.shape.cycleIntervalMinutes.unwrap(),
   mode: TraderInputSchema.shape.mode.unwrap(),
 }).partial();
+
+export const TelegramNotifySettingsInputSchema = z.object({
+  enabled: z.boolean(),
+  botToken: z.string().max(256).optional(),
+  clearBotToken: z.boolean().optional(),
+  chatId: z.string().max(128).default(''),
+  events: z.object({
+    fills: z.boolean(),
+    alerts: z.boolean(),
+    transfers: z.boolean(),
+    dailyReport: z.boolean(),
+  }),
+  dailyReportHourBeijing: z.number().int().min(0).max(23),
+  quietHoursEnabled: z.boolean(),
+  quietStartHourBeijing: z.number().int().min(0).max(23),
+  quietEndHourBeijing: z.number().int().min(0).max(23),
+});
+
+export const TelegramTestInputSchema = z
+  .object({
+    botToken: z.string().max(256).optional(),
+    chatId: z.string().max(128).optional(),
+  })
+  .optional();
 

@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  Activity,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -31,8 +32,9 @@ import { ClosePositionModal } from './ClosePositionModal';
 import { PositionsTable } from './PositionsTable';
 import { ORDER_MERGE_OPTIONS, OrdersTable } from './OrdersTable';
 import { TradesTable } from './TradesTable';
+import { TradeQualityPanel } from './TradeQualityPanel';
 
-export type TraderTabId = 'positions' | 'orders' | 'trades' | 'history';
+export type TraderTabId = 'positions' | 'orders' | 'trades' | 'history' | 'diagnostics';
 
 const DOCK_HEIGHT_STORAGE_KEY = 'aq.traderDockBodyHeight';
 const DOCK_MIN_BODY_H = 72;
@@ -342,6 +344,12 @@ export function TraderTables({
       shortLabel: '订单',
       icon: <FileText aria-hidden className="h-3.5 w-3.5" />,
     },
+    {
+      id: 'diagnostics',
+      label: '交易诊断',
+      shortLabel: '诊断',
+      icon: <Activity aria-hidden className="h-3.5 w-3.5" />,
+    },
   ];
 
   const toggleDockCollapse = () => {
@@ -561,6 +569,14 @@ export function TraderTables({
             fillHeight={hasManualHeight}
             paging={filteredTradesPaging}
             liveMarginModes={liveMarginModes}
+          />
+        )}
+        {tab === 'diagnostics' && (
+          <TradeQualityPanel
+            traderId={traderId}
+            refreshToken={token}
+            onSelectSymbol={onSelectSymbol}
+            fillHeight={hasManualHeight}
           />
         )}
       </div>

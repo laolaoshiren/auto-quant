@@ -20,7 +20,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { fmtBeijingTime, type ExchangeId } from '@aq/shared';
+import { fmtBeijingTime, usesManagedRadar, type ExchangeId } from '@aq/shared';
 import { api, type ManagedIntelView, type ManagedRadarItemView, type MarketSymbol } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { useDocumentTitle, usePolled } from '../lib/hooks';
@@ -145,8 +145,8 @@ export function MarketPage() {
   // 非阻塞增强：若存在智能托管机器人，附带拉取 AI500 雷达评分与形态标签。
   const managedTrader = useMemo(
     () =>
-      traders.find((t) => t.isRunning && t.mode === 'ai_managed') ??
-      traders.find((t) => t.mode === 'ai_managed') ??
+      traders.find((t) => t.isRunning && usesManagedRadar(t.mode)) ??
+      traders.find((t) => usesManagedRadar(t.mode)) ??
       null,
     [traders],
   );

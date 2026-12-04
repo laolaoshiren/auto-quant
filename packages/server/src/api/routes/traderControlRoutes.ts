@@ -7,6 +7,7 @@ import {
   inferManagedRiskProfile,
   isAiDriven,
   unboundedAiManagedConfig,
+  usesManagedRiskProfile,
   usesModelPicker,
   type ManagedRiskProfileId,
   type StrategyConfig,
@@ -77,7 +78,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
   }
 
   function managedRiskProfileOf(trader: Pick<Trader, 'mode' | 'agentConfigJson'>): ManagedRiskProfileId | null {
-    if (trader.mode !== 'ai_managed') return null;
+    if (!usesManagedRiskProfile(trader.mode)) return null;
     return inferManagedRiskProfile(parseAgentConfig(trader.agentConfigJson));
   }
 
@@ -396,7 +397,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      *   · `ai_team`    → `defaultAiTeamConfig()`（含**动态标的池**）
      */
     let initialManagedProfile: ManagedRiskProfileId | null = null;
-    if (parsed.data.mode === 'ai_managed') {
+    if (usesManagedRiskProfile(parsed.data.mode)) {
       initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
       traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
     }
@@ -447,9 +448,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         if (!strategies.get(requestedStrategyId)) throw new AppError('未知的策略', 400);
       }
     }
-    if (parsed.data.managedRiskProfile !== undefined && current.mode !== 'ai_managed') {
+    if (parsed.data.managedRiskProfile !== undefined && !usesManagedRiskProfile(current.mode)) {
       return reply.code(400).send({
-        error: '只有智能托管（ai_managed）模式支持风险护栏档位。',
+        error: '只有智能托管（ai_managed）与纯量化（quant）模式支持风险护栏档位。',
       });
     }
     /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响。 */
@@ -457,9 +458,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (modelChanged) {
       if (!usesModelPicker(current.mode)) {
         const modeHint =
-          current.mode === 'ai_managed'
-            ? `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`
-            : '当前模式统一由系统 magpie 网关调度模型，不支持单独修改 AI 模型。';
+          current.mode === 'quant'
+            ? '纯量化模式不依赖 AI 模型，不支持修改 AI 模型。'
+            : `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`;
         throw new AppError(modeHint, 400);
       }
       if (isCurrentlyRunning) {
@@ -493,7 +494,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     let nextLiveConfig: StrategyConfig | undefined;
     const notes: string[] = [];
 
-    if (managedRiskProfile !== undefined && current.mode === 'ai_managed') {
+    if (managedRiskProfile !== undefined && usesManagedRiskProfile(current.mode)) {
       const baseCfg = parseAgentConfig(current.agentConfigJson) ?? unboundedAiManagedConfig(managedRiskProfile);
       const updatedCfg = applyManagedRiskProfile(baseCfg, managedRiskProfile);
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));

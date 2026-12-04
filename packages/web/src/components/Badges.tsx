@@ -81,11 +81,13 @@ export function SideBadge({ side }: { side: string }) {
 /** 每种运行模式对应的标签文案与徽章样式（`Record<TraderMode, ...>` 保证编译期穷尽）。 */
 export const MODE_BADGE: Record<TraderMode, { text: string; className: string }> = {
   ai_managed: { text: '智能托管', className: 'bg-up/15 text-up' },
+  quant: { text: '纯量化', className: 'bg-accent/15 text-accent' },
   strategy: { text: '固定策略', className: 'bg-base-700/80 text-ink-soft' },
 };
 
 const MODE_INLINE_CLASS: Record<TraderMode, string> = {
   ai_managed: 'text-up',
+  quant: 'text-accent',
   strategy: 'text-ink-lo',
 };
 

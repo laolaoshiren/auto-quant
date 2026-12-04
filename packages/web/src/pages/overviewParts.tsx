@@ -15,7 +15,7 @@
  */
 import { Link, type NavigateFunction } from 'react-router-dom';
 import { ArrowRight } from 'lucide-react';
-import type { TraderStats, TradeRecord, TraderStatus } from '@aq/shared';
+import { usesManagedRiskProfile, type TraderStats, type TradeRecord, type TraderStatus } from '@aq/shared';
 import { api, type TraderRow } from '../lib/api';
 import { closeReasonLabel } from '../lib/summaries';
 import type { FleetTotals } from '../lib/fleetTotals';
@@ -365,7 +365,7 @@ export function TradersSnapshotTable({
                       <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                         <MoneyBadge dryRun={trader.dryRun} />
                         <ModeBadge mode={trader.mode} variant="inline" />
-                        {trader.mode === 'ai_managed' && (
+                        {usesManagedRiskProfile(trader.mode) && (
                           <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
                         )}
                       </div>

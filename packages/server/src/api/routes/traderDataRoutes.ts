@@ -39,6 +39,10 @@ import {
 import { resolveModelTokenPricing } from '../../trader/manager.js';
 import { runSelfCheck } from '../../trader/selfcheckRunner.js';
 import {
+  backfillTradeCounterfactuals,
+  buildTradeQualityReport,
+} from '../../services/tradeQuality.js';
+import {
   idParamOf,
   type ExchangeAccountState,
   type LiveAccountViewResult,
@@ -54,6 +58,7 @@ const log = createLogger('api');
  * - `strategy`：按机器人绑定的 `trader.aiModelId` 解析。
  */
 export function resolveBillingModelName(trader: Trader): string {
+  if (trader.mode === 'quant') return '';
   if (trader.mode === 'ai_managed') {
     return AI_MANAGED_PRESET_MODEL;
   }
@@ -1054,6 +1059,32 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const raw = Number((request.query as { limit?: string }).limit ?? 500);
     const limit = Number.isFinite(raw) ? Math.min(Math.max(Math.trunc(raw), 1), 5000) : 500;
     return equityStore.list(idOf(request), limit);
+  });
+
+  app.get('/api/traders/:id/trade-quality', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    const trader = traders.get(traderId);
+    if (!trader) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const query = request.query as { days?: string; refresh?: string };
+    const rawDays = query.days !== undefined && query.days !== '' ? Number(query.days) : null;
+    const days =
+      rawDays !== null && Number.isFinite(rawDays) && rawDays > 0
+        ? Math.min(365, Math.trunc(rawDays))
+        : null;
+    const wantsRefresh = query.refresh === '1' || query.refresh === 'true';
+    if (wantsRefresh && typeof deps.publicConnection.market?.klinesInRange === 'function') {
+      const sinceIso =
+        days !== null ? new Date(Date.now() - days * 86_400_000).toISOString() : undefined;
+      await backfillTradeCounterfactuals(
+        traderId,
+        (symbol, startTime, endTime) =>
+          deps.publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 24),
+        { maxTrades: 10, sinceIso },
+      ).catch(() => undefined);
+    }
+    return buildTradeQualityReport(traderId, { days });
   });
 
 }

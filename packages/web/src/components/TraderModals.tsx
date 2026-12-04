@@ -6,11 +6,12 @@ import {
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
   isAiDriven,
+  usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
   type TraderMode,
 } from '@aq/shared';
-import { Bot, Check, Flame, Scale, Shield, Cpu } from 'lucide-react';
+import { Activity, Bot, Check, Flame, Scale, Shield, Cpu } from 'lucide-react';
 import {
   api,
   type AiModelRow,
@@ -241,6 +242,13 @@ const MODE_OPTIONS: ReadonlyArray<{
     desc: 'AI 自主选币与调参',
     badge: '推荐',
     icon: Cpu,
+  },
+  {
+    id: 'quant',
+    label: MODE_LABEL.quant,
+    desc: '零 LLM · 毫秒级量化引擎',
+    badge: '0 Token',
+    icon: Activity,
   },
   {
     id: 'strategy',
@@ -480,7 +488,7 @@ export function NewTraderModal({
         ...(resolvedModelId !== undefined ? { aiModelId: resolvedModelId } : {}),
         strategyId: strategyIdFor(mode, Number(strategyId)),
         mode,
-        ...(mode === 'ai_managed' ? { managedRiskProfile } : {}),
+        ...(usesManagedRiskProfile(mode) ? { managedRiskProfile } : {}),
         cycleIntervalMinutes,
         ...(manualEquity !== undefined ? { initialEquity: manualEquity } : {}),
         ...(exchangeAccountId === '' && paperAmount > 0
@@ -556,7 +564,7 @@ export function NewTraderModal({
             </Field>
 
             <Field label="智能体运行模式">
-              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                 {MODE_OPTIONS.map((option) => {
                   const active = mode === option.id;
                   const Icon = option.icon;
@@ -707,21 +715,36 @@ export function NewTraderModal({
               )}
             </Field>
 
-            {mode === 'ai_managed' && (
+            {usesManagedRiskProfile(mode) && (
               <div className="space-y-2.5 rounded-lg border border-base-750 bg-base-850/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-ink-hi">智能托管护栏档位对比（运行中可随时热切换）</span>
-                  <span className="inline-flex items-center gap-1.5 text-ink-lo">
-                    预设模型
-                    <Badge tone="accent" className="num">
-                      {AI_MANAGED_PRESET_MODEL}
-                    </Badge>
+                  <span className="font-medium text-ink-hi">
+                    {mode === 'quant'
+                      ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
+                      : '智能托管护栏档位对比（运行中可随时热切换）'}
                   </span>
+                  {mode === 'quant' ? (
+                    <Badge tone="up" className="num">
+                      零 LLM · 确定性引擎
+                    </Badge>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-ink-lo">
+                      预设模型
+                      <Badge tone="accent" className="num">
+                        {AI_MANAGED_PRESET_MODEL}
+                      </Badge>
+                    </span>
+                  )}
                 </div>
                 <RiskProfileComparisonCards
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
                 />
+                {mode === 'quant' && (
+                  <p className="text-[11px] leading-relaxed text-ink-lo">
+                    复用 AI500 雷达与 WFO 验证的 2.2×ATR 止损 / 4.5R Maker 止盈 / 30s 机械保本追踪，不调用任何大模型，延迟 &lt;10ms、零 Token 成本。
+                  </p>
+                )}
               </div>
             )}
 

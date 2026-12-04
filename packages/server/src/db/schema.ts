@@ -1160,6 +1160,33 @@ CREATE INDEX IF NOT EXISTS idx_trades_source_trader_symbol
   ON trades(source, trader_id, symbol);
 `;
 
+/**
+ * Migration 27: 交易质量与平仓后反事实行情复盘表（+4h / +12h）。
+ *
+ * 严格增量追加：按 `trade_id` 唯一缓存平仓后 4 小时与 12 小时行情表现（MFE/MAE 与裁决），
+ * 随 `trades` / `traders` 删除自动级联清理，不改动任何既有账本表。
+ */
+const M27_TRADE_COUNTERFACTUALS = /* sql */ `
+CREATE TABLE IF NOT EXISTS trade_counterfactuals (
+  trade_id          INTEGER PRIMARY KEY REFERENCES trades(id) ON DELETE CASCADE,
+  trader_id         INTEGER NOT NULL REFERENCES traders(id) ON DELETE CASCADE,
+  symbol            TEXT    NOT NULL,
+  side              TEXT    NOT NULL,
+  exit_price        REAL    NOT NULL,
+  closed_at         TEXT    NOT NULL,
+  price_4h          REAL,
+  price_12h         REAL,
+  delta_4h_pct      REAL,
+  delta_12h_pct     REAL,
+  mfe_after_12h_pct REAL,
+  mae_after_12h_pct REAL,
+  verdict           TEXT    NOT NULL,
+  evaluated_at      TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_trade_cf_trader_closed
+  ON trade_counterfactuals(trader_id, closed_at DESC);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1199,4 +1226,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 24, name: 'decision-ttft', sql: M24_DECISION_TTFT },
   { version: 25, name: 'position-booked-entry-fee', sql: M25_POSITION_BOOKED_ENTRY_FEE },
   { version: 26, name: 'security-and-hot-indexes', sql: M26_SECURITY_AND_HOT_INDEXES },
+  { version: 27, name: 'trade-counterfactuals', sql: M27_TRADE_COUNTERFACTUALS },
 ];

@@ -8,6 +8,7 @@
  */
 import {
   closeReasonLabel,
+  usesManagedRadar,
   type CloseReason,
   type StrategyConfig,
   type Trader,
@@ -27,7 +28,9 @@ import { createLogger } from '../logger.js';
 import { managedNotesStore } from '../managed/notes.js';
 import { managedThesisStore } from '../managed/thesis.js';
 import { managedAttributionStore } from '../radar/attribution.js';
+import { getTelegramNotifier } from '../services/telegramNotifier.js';
 import {
+  equity as equityStore,
   orders as orderStore,
   positions as positionStore,
   runInTransaction,
@@ -461,7 +464,7 @@ export async function bookClosedPositionForTrader(
     });
     const recentTrades = tradeStore.list(traderId, 200);
     const existing = recentTrades.find((t) => t.id === alreadyBooked);
-    if (ctx.trader.mode === 'ai_managed') {
+    if (usesManagedRadar(ctx.trader.mode)) {
       try {
         /* 归因按整笔仓位回合合计净盈亏（含此前的分批止盈/减仓），防止尾仓微亏反向惩罚高胜率因子。 */
         const roundTrades = recentTrades.filter(
@@ -557,7 +560,7 @@ export async function bookClosedPositionForTrader(
 
   const recentTrades = tradeStore.list(traderId, 200);
   const record = recentTrades.find((t) => t.id === tradeId);
-  if (ctx.trader.mode === 'ai_managed') {
+  if (usesManagedRadar(ctx.trader.mode)) {
     try {
       /* 归因按整笔仓位回合合计净盈亏（含此前的分批止盈/减仓），防止尾仓微亏反向惩罚高胜率因子。 */
       const roundTrades = recentTrades.filter(
@@ -602,6 +605,29 @@ export async function bookClosedPositionForTrader(
     }
   }
   if (record) eventBus.publish({ type: 'trade', traderId, trade: record });
+
+  if (booked.created) {
+    const netForNotify = record?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee });
+    const openedMs = Date.parse(local.opened_at);
+    const closedMs = Date.parse(closedAt);
+    const holdMinutes =
+      Number.isFinite(openedMs) && Number.isFinite(closedMs) && closedMs > openedMs
+        ? (closedMs - openedMs) / 60_000
+        : 1;
+    const latestEq = equityStore.latest(traderId)?.equity;
+    getTelegramNotifier()?.notifyTradeClosed({
+      traderName: ctx.trader.name,
+      dryRun: ctx.isDryRun,
+      symbol: local.symbol,
+      side: isLong ? 'long' : 'short',
+      leverage: local.leverage,
+      netPnl: netForNotify,
+      fee: entryFee + exitFee,
+      closeReason: reason,
+      holdMinutes,
+      ...(latestEq !== undefined ? { equity: latestEq } : {}),
+    });
+  }
 
   /*
    * Log the **net** figure: it is what actually moved the balance, and the

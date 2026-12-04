@@ -23,6 +23,8 @@ import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   beijingDayStartMs,
+  usesManagedRadar,
+  usesManagedRiskProfile,
   type EquitySnapshot,
   type ManagedRiskProfileId,
   type OrderRecord,
@@ -265,7 +267,7 @@ export function TraderPage() {
     (signal) => api.traderManagedIntel(traderId, signal),
     {
       intervalMs: 25_000,
-      enabled: Number.isFinite(traderId) && trader?.mode === 'ai_managed',
+      enabled: Number.isFinite(traderId) && Boolean(trader && usesManagedRadar(trader.mode)),
       paused: !tabVisible,
       deps: [traderId, trader?.mode],
     },
@@ -1694,7 +1696,17 @@ export function TraderPage() {
         |
       </span>
 
-      {trader.mode === 'ai_managed' ? (
+      {trader.mode === 'quant' ? (
+        <span
+          className="flex min-w-0 items-center gap-1"
+          title="纯量化确定性引擎：复用 AI500 雷达 + WFO 验证参数 + 30s 机械保护，零 LLM 消耗。"
+        >
+          <span className="shrink-0 rounded border border-accent/40 bg-accent/10 px-1.5 py-px text-[11px] leading-tight text-accent">
+            0 Token
+          </span>
+          <span className="min-w-0 truncate text-ink-mid">纯量化引擎</span>
+        </span>
+      ) : trader.mode === 'ai_managed' ? (
         <span
           className="flex min-w-0 items-center gap-1"
           title={`智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`}
@@ -1740,7 +1752,7 @@ export function TraderPage() {
           </Link>
         </>
       )}
-      {trader.mode === 'ai_managed' && (
+      {usesManagedRiskProfile(trader.mode) && (
         <>
           <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
             |
@@ -2139,7 +2151,7 @@ export function TraderPage() {
                 positionSymbols={ownPositions.map((p) => p.symbol)}
                 onOpenOrdersChange={setSyncedOpenOrders}
                 positions={positions}
-                theses={trader.mode === 'ai_managed' ? managedIntelQuery.data?.theses : undefined}
+                theses={usesManagedRadar(trader.mode) ? managedIntelQuery.data?.theses : undefined}
                 onPositionsChanged={() => {
                   void api
                     .traderPositions(traderId)
@@ -2155,7 +2167,7 @@ export function TraderPage() {
 
           {/* 右侧终端情报轨：ai_managed 模式聚合决策流 / AI500 雷达 & 笔记 / 持仓论点 */}
           <aside className="flex min-h-0 w-full shrink-0 flex-col gap-2 xl:h-full xl:w-[400px] 2xl:w-[430px]">
-            {trader.mode === 'ai_managed' && (
+            {usesManagedRadar(trader.mode) && (
               <div className="flex shrink-0 items-center rounded-lg border border-base-700 bg-base-900 p-1 shadow-panel">
                 <SegmentedControl
                   size="xs"
@@ -2168,7 +2180,9 @@ export function TraderPage() {
                       label: (
                         <>
                           <span className="sm:hidden">决策流</span>
-                          <span className="hidden sm:inline">AI 决策流</span>
+                          <span className="hidden sm:inline">
+                            {trader.mode === 'quant' ? '量化决策流' : 'AI 决策流'}
+                          </span>
                         </>
                       ),
                     },
@@ -2203,7 +2217,7 @@ export function TraderPage() {
             )}
 
             <div className="flex min-h-0 flex-1 flex-col">
-              {trader.mode === 'ai_managed' && rightTab === 'radar_notes' ? (
+              {usesManagedRadar(trader.mode) && rightTab === 'radar_notes' ? (
                 <ManagedIntelPanel
                   traderId={traderId}
                   view="radar_notes"
@@ -2211,7 +2225,7 @@ export function TraderPage() {
                   onSelectSymbol={selectChartSymbol}
                   fillHeight
                 />
-              ) : trader.mode === 'ai_managed' && rightTab === 'theses' ? (
+              ) : usesManagedRadar(trader.mode) && rightTab === 'theses' ? (
                 <ManagedIntelPanel
                   traderId={traderId}
                   view="theses"

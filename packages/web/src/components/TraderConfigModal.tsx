@@ -3,6 +3,7 @@ import {
   AI_MANAGED_PRESET_MODEL,
   DEFAULT_MANAGED_RISK_PROFILE,
   isAiDriven,
+  usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
 } from '@aq/shared';
@@ -131,7 +132,7 @@ export function TraderConfigModal({
         name: name.trim(),
         ...(usesModelPicker && !trader.isRunning ? { aiModelId } : {}),
         strategyId: strategyId ?? undefined,
-        ...(trader.mode === 'ai_managed' ? { managedRiskProfile } : {}),
+        ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile } : {}),
         cycleIntervalMinutes,
         ...(manualEquity !== undefined ? { initialEquity: manualEquity } : {}),
       });
@@ -257,20 +258,32 @@ export function TraderConfigModal({
               </div>
             </Field>
 
-            {trader.mode === 'ai_managed' ? (
+            {usesManagedRiskProfile(trader.mode) ? (
               <div className="space-y-2.5 rounded-lg border border-base-750 bg-base-850/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-medium text-ink-hi">智能托管护栏档位对比（保存后下一轮立即生效）</span>
-                  <Badge tone="accent" className="num">
-                    {AI_MANAGED_PRESET_MODEL}
-                  </Badge>
+                  <span className="font-medium text-ink-hi">
+                    {trader.mode === 'quant'
+                      ? '纯量化护栏档位对比（保存后下一轮立即生效）'
+                      : '智能托管护栏档位对比（保存后下一轮立即生效）'}
+                  </span>
+                  {trader.mode === 'quant' ? (
+                    <Badge tone="up" className="num">
+                      零 LLM · 确定性引擎
+                    </Badge>
+                  ) : (
+                    <Badge tone="accent" className="num">
+                      {AI_MANAGED_PRESET_MODEL}
+                    </Badge>
+                  )}
                 </div>
                 <RiskProfileComparisonCards
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
                 />
                 <p className="text-[11px] text-ink-faint">
-                  每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。
+                  {trader.mode === 'quant'
+                    ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
+                    : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}
                 </p>
               </div>
             ) : (
