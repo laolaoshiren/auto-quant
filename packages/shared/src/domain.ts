@@ -996,6 +996,7 @@ export const LOG_SCOPE_LABELS: Record<string, string> = {
   analytics: '交易诊断',
   'radar:pulse': '雷达 · 市场脉搏',
   'radar:derivativesFlow': '雷达 · 衍生品资金流',
+  'radar:events': '雷达 · 事件排雷',
   binance: '币安',
   'binance:bootstrap': '币安 · 启动检查',
   'binance:account': '币安 · 账户',
@@ -1088,6 +1089,7 @@ export const LOG_SCOPE_ICONS: Record<string, string> = {
   analytics: '🔬',
   'radar:pulse': '📡',
   'radar:derivativesFlow': '🌊',
+  'radar:events': '🛡️',
   binance: '🔌',
   'binance:bootstrap': '🔌',
   'binance:account': '💰',
@@ -2308,4 +2310,101 @@ export interface WfoBacktestJobSnapshot {
   request: WfoBacktestRequest;
   result: WfoBacktestResult | null;
   error: string | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  AI500 旁路事件排雷 & 宏观情报雷达（严格观察模式 · Fail-Open）                 */
+/* -------------------------------------------------------------------------- */
+
+export type EventRadarSeverity = 'critical' | 'warn' | 'info';
+
+export type EventRadarCategory =
+  | 'macro_calendar'
+  | 'exchange_delist'
+  | 'exchange_listing'
+  | 'security_hack'
+  | 'regulatory'
+  | 'catalyst';
+
+export type EventRadarSource =
+  | 'faireconomy'
+  | 'binance_cms'
+  | 'coindesk_rss'
+  | 'cointelegraph_rss';
+
+export interface EventRadarItem {
+  id: string;
+  category: EventRadarCategory;
+  severity: EventRadarSeverity;
+  scope: 'macro' | 'symbol';
+  /** 受影响的 USDT 永续合约代码（宏观事件为空数组）。 */
+  symbols: string[];
+  /** 附加到 AI500 候选标签栏的紧凑短标（例如 `⚠下架风险`、`⚠宏观:非农25m`）。 */
+  tag: string;
+  /** 简短中文标题（≤ 42 字）。 */
+  title: string;
+  /** 1 行事实摘要（≤ 96 字）。 */
+  detail: string;
+  source: EventRadarSource;
+  /** 原始数据源逐字标题（防幻觉铁证，绝不由 LLM 编造）。 */
+  evidenceTitle: string;
+  evidenceUrl: string | null;
+  verifiedBy: 'deterministic' | 'llm_evidence_verified';
+  /** 事件发生或公布时刻 ISO。 */
+  eventAt: string;
+  /** 严格 TTL 过期时刻 ISO（到期自动清零，绝不长期残留噪音）。 */
+  expiresAt: string;
+  detectedAt: string;
+}
+
+export interface UpcomingMacroEvent {
+  id: string;
+  title: string;
+  titleCn: string;
+  eventAt: string;
+  minutesUntil: number;
+  forecast: string;
+  previous: string;
+}
+
+export interface EventRadarSourcesConfig {
+  macroCalendar: boolean;
+  binanceAnnouncements: boolean;
+  cryptoNewsRss: boolean;
+}
+
+export interface EventRadarSettings {
+  /** 总开关（仅影响观察提示与排雷标签；关闭或异常时 AI500 100% 照常纯数学运行）。 */
+  enabled: boolean;
+  /** 是否对突发高危 RSS 快讯启用轻量 LLM 结构化研判（严格原文证据核验，失败自动退回纯规则）。 */
+  llmTriageEnabled: boolean;
+  /** 指定用于快讯研判的模型 ID；`null` 表示自动选择已配置的最快模型。 */
+  llmModelId: number | null;
+  /** 是否将高危宏观倒计时（T-30m）/ 币安下架 / 黑天鹅快讯推送至 Telegram（观察提醒）。 */
+  telegramNotifyEnabled: boolean;
+  sources: EventRadarSourcesConfig;
+}
+
+export type EventRadarSettingsInput = EventRadarSettings;
+
+export interface EventRadarSnapshot {
+  /** 架构红线锁定：始终为 `observe_only`，永不拦截下单或篡改 AI500 数学评分。 */
+  mode: 'observe_only';
+  settings: EventRadarSettings;
+  activeEvents: EventRadarItem[];
+  upcomingMacro: UpcomingMacroEvent[];
+  status: {
+    running: boolean;
+    lastPollAt: string | null;
+    lastLlmAt: string | null;
+    llmModelLabel: string | null;
+    lastError: string | null;
+    stats: {
+      polls: number;
+      llmCalls: number;
+      llmRejectedHallucinations: number;
+      deterministicCount: number;
+      telegramNotified: number;
+    };
+  };
 }

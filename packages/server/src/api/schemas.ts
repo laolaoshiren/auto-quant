@@ -303,3 +303,15 @@ export const TelegramTestInputSchema = z
   })
   .optional();
 
+export const EventRadarSettingsInputSchema = z.object({
+  enabled: z.boolean(),
+  llmTriageEnabled: z.boolean(),
+  llmModelId: z.number().int().positive().nullable(),
+  telegramNotifyEnabled: z.boolean(),
+  sources: z.object({
+    macroCalendar: z.boolean(),
+    binanceAnnouncements: z.boolean(),
+    cryptoNewsRss: z.boolean(),
+  }),
+});
+

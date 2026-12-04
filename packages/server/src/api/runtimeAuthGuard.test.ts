@@ -50,6 +50,7 @@ import { defaultStrategyConfig } from '@aq/shared';
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { Vault, hashPassword } from '../crypto/vault.js';
 import { closeDb, initDb } from '../db/index.js';
+import { EventRadarService } from '../radar/eventRadar.js';
 import type { BalanceService } from '../services/balance.js';
 import { aiModels, exchanges, strategies, traders, users } from '../store/repositories.js';
 import type { TraderManager } from '../trader/manager.js';
@@ -339,6 +340,30 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
       },
       why: '启动消耗 CPU 与公共行情权重的后台 WFO 样本外回测任务（必须鉴权，防未认证 DoS）',
     },
+    {
+      method: 'PUT',
+      route: '/api/radar/events/settings',
+      url: '/api/radar/events/settings',
+      payload: {
+        enabled: true,
+        llmTriageEnabled: false,
+        llmModelId: null,
+        telegramNotifyEnabled: true,
+        sources: {
+          macroCalendar: true,
+          binanceAnnouncements: true,
+          cryptoNewsRss: true,
+        },
+      },
+      why: '改写 AI500 旁路事件排雷雷达配置（含 LLM 开关与 Telegram 通知开关，必须鉴权）',
+    },
+    {
+      method: 'POST',
+      route: '/api/radar/events/refresh',
+      url: '/api/radar/events/refresh',
+      payload: {},
+      why: '触发事件排雷雷达外部抓取与可选 LLM 研判（必须鉴权，防未认证滥用出站抓取）',
+    },
   ];
 }
 
@@ -375,12 +400,17 @@ before(async () => {
   initDb(path.join(workDir, 'test.sqlite'));
 
   vault = new Vault(randomBytes(32));
+  const eventRadarStub = new EventRadarService({
+    vault,
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => '[]' }),
+  });
   const dependencies: ApiDependencies = {
     vault,
     manager: managerStub(),
     jwtSecret: JWT_SECRET,
     publicConnection: { environment: 'demo' } as unknown as ExchangeConnection,
     balance: balanceStub(),
+    eventRadar: eventRadarStub,
   };
   app = await buildServer(dependencies);
   await app.ready();

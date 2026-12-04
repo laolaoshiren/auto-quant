@@ -41,11 +41,8 @@ import {
   type RadarUniverseRow,
 } from '../radar/ai500.js';
 import type { RadarDeltaTracker } from '../radar/deltaTracker.js';
-import {
-  getSharedDerivativesFlow,
-  type DerivativesFlowProvider,
-  type SymbolDerivativesFlow,
-} from '../radar/derivativesFlow.js';
+import { getSharedDerivativesFlow, type DerivativesFlowProvider, type SymbolDerivativesFlow } from '../radar/derivativesFlow.js';
+import { getSharedEventRadar } from '../radar/eventRadar.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import {
   computeVolumeProfile,
@@ -708,6 +705,22 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     strongThreshold: input.calibration?.strongThreshold,
     watchThreshold: input.calibration?.watchThreshold,
   });
+
+  // 旁路事件排雷标签（观察模式 · 0ms 读内存缓存，绝不修改 score / tier / qualified / wallBlocked）
+  const eventRadar = getSharedEventRadar();
+  if (eventRadar) {
+    for (const cand of rankResult.ranked) {
+      const evTags = eventRadar.getSymbolEventTags(cand.symbol);
+      if (evTags.length > 0) {
+        for (const tag of evTags) {
+          if (!cand.tags.includes(tag)) {
+            cand.tags.unshift(tag);
+          }
+        }
+      }
+    }
+  }
+
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
   const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
 

@@ -20,6 +20,7 @@ import {
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { env } from '../env.js';
 import { createLogger } from '../logger.js';
+import { getSharedEventRadar } from '../radar/eventRadar.js';
 import {
   computeTraderStats,
   positions as positionStore,
@@ -225,6 +226,18 @@ function renderOverview(deps: TelegramBotDeps): InlineView {
   rows.sort((a, b) => Number(b.isLive) - Number(a.isLive) || a.trader.id - b.trader.id);
 
   const lines: string[] = [`<b>📊 账户总览</b>  <i>${timeTag}</i>`];
+
+  // 仅当存在当前活跃的高危宏观/排雷事件时附加 1 行观察提示，平时 0 噪音
+  const activeAlerts = (getSharedEventRadar()?.getActiveEvents() ?? []).filter(
+    (ev) => ev.severity === 'critical' || (ev.scope === 'macro' && ev.severity === 'warn'),
+  );
+  if (activeAlerts.length > 0) {
+    const topEv = activeAlerts[0]!;
+    const more = activeAlerts.length > 1 ? `（+${activeAlerts.length - 1} 条）` : '';
+    lines.push(
+      `${topEv.severity === 'critical' ? '🚨' : '⚠️'} <i>事件提示：${escapeTelegramHtml(topEv.title)}${more}</i>`,
+    );
+  }
 
   // 实盘与模拟盘分口径汇总，严禁将模拟资金混入实盘总盈亏
   for (const group of [

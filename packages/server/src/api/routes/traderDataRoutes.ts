@@ -902,6 +902,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       notes: managedNotesStore.listActive(trader.id),
       attribution: managedAttributionStore.get(trader.id),
       readiness: evaluateTraderManagedReadiness(trader.id),
+      externalEvents: ctx.eventRadar.getActiveEvents(),
     };
   });
 

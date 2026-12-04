@@ -30,6 +30,7 @@ import {
   TextInput,
   Toggle,
 } from '../ui';
+import { EventRadarCard } from './EventRadarCard';
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -398,6 +399,9 @@ export function NotificationsSection() {
           发送测试消息
         </Button>
       </div>
+
+      {/* AI500 旁路事件排雷雷达（严格观察模式） */}
+      <EventRadarCard />
     </div>
   );
 }

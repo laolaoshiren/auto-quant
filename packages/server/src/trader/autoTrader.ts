@@ -271,6 +271,7 @@ import {
 import { buildManagedPrompts } from '../managed/prompt.js';
 import { managedRadarStore } from '../managed/radarStore.js';
 import { managedThesisStore } from '../managed/thesis.js';
+import { getSharedEventRadar } from '../radar/eventRadar.js';
 import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 
 const log = createLogger('trader');
@@ -4833,6 +4834,14 @@ export class AutoTrader {
           cooldownSymbols.add(d.symbol);
         }
       }
+      const relevantEventSymbols = Array.from(
+        new Set([
+          ...managedRadar.dossiers.map((d) => d.symbol),
+          ...promptContext.positions.map((p) => p.position.symbol),
+        ]),
+      );
+      const externalEventCtx = getSharedEventRadar()?.buildPromptEventContext(relevantEventSymbols) ?? null;
+
       const managedBundle = buildManagedPrompts({
         traderName: promptContext.traderName,
         cycleNumber: promptContext.cycleNumber,
@@ -4856,6 +4865,8 @@ export class AutoTrader {
         derivativesFlowBySymbol: managedRadar.derivativesFlowBySymbol,
         dynamicRiskThrottle: managedDynamicThrottle,
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
+        externalEventSummary: externalEventCtx?.summaryLine ?? null,
+        externalEventTagsBySymbol: externalEventCtx?.perSymbolTag,
         forcedSymbols: managedForcedSymbols,
         noteTriggeredSymbols: managedNoteTriggeredSymbols,
         cooldownSymbols,

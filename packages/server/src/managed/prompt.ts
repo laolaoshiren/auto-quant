@@ -121,6 +121,10 @@ export interface ManagedPromptContext {
   btcBenchmarkLine: string | null;
   /** 开关 D：BTC 4h 宏观 Regime 单行摘要（可选；非空时在变动段顶部呈现大盘宏观方向与逆势降权提示）。 */
   macroRegimeSummary?: string | null;
+  /** 旁路事件排雷雷达（严格观察模式）：有活跃事件时给 1 行简短事实提示，平时为 null（0 字符噪音）。 */
+  externalEventSummary?: string | null;
+  /** 旁路事件排雷雷达按合约映射的简短限时标签（例如 `SOLUSDT → ⚠下架风险:...`）。 */
+  externalEventTagsBySymbol?: ReadonlyMap<string, string>;
   /** 异动唤醒强制展开标的列表（可选，与 dossier.isForced 共同确保压缩分级不被裁掉）。 */
   forcedSymbols?: readonly string[];
   /** 本轮观察笔记价位已触达标的集合（可选，与 dossier.isNoteTriggered 共同保护压缩并在档案头标注）。 */
@@ -454,6 +458,7 @@ function renderDossierBlock(
   derivativesFlow?: SymbolDerivativesFlow | null,
   isNoteTriggered = false,
   cooldownMinutes = 0,
+  externalEventTag?: string | null,
 ): string {
   const r = d.radar;
   const m = r.metrics;
@@ -568,9 +573,10 @@ function renderDossierBlock(
     headerMeta.push(`空间 ${r.headroomToWallAtr.toFixed(1)}×ATR`);
   }
   const noteBadge = isNoteTriggered ? ' · ★笔记触发已到位' : '';
+  const eventBadge = externalEventTag ? ` · [${externalEventTag}]` : '';
 
   const header = [
-    `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${headerMeta.join(' · ')})${noteBadge}`,
+    `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${headerMeta.join(' · ')})${noteBadge}${eventBadge}`,
     `- 维度拆解：趋势 ${dim.trend}/${rawMax.trend} · 突破量能 ${dim.breakout}/${rawMax.breakout} · OI流 ${dim.oiFlow}/${rawMax.oiFlow} · Taker ${dim.takerFlow}/${rawMax.takerFlow} · 费率 ${dim.funding}/${rawMax.funding} · Alpha/位置 ${dim.alphaPosition}/${rawMax.alphaPosition}`,
     `- 预计算指标：现价 ${formatCompactPrice(m.price)} · 1h ${fmtSignedPct(m.change1hPct, 1)} / 4h ${fmtSignedPct(m.change4hPct, 1)} / 24h ${fmtSignedPct(m.change24hPct, 1)} · ${rsLabel} · 24h额 ${fmtUsd(m.quoteVolume24h)} · 15m量比 ${m.volRatio15m}x · 实体比 ${Math.round(m.bodyRatio15m * 100)}% · ATR15m ${m.atr15mPct}% · 距EMA20 ${m.distEma20Atr}×ATR`,
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
@@ -684,6 +690,12 @@ function renderVolatileSection(
     parts.push(`- BTC 4h 宏观 Regime：${ctx.macroRegimeSummary.trim()}`);
   }
 
+  if (ctx.externalEventSummary && ctx.externalEventSummary.trim().length > 0) {
+    parts.push(
+      `- 外部事件观察（限时参考·不拦截，请结合盘面自主判断）：${ctx.externalEventSummary.trim()}`,
+    );
+  }
+
   const noteTriggeredSet = new Set(
     Array.from(ctx.noteTriggeredSymbols ?? [])
       .map((s) => normalizeSymbol(s))
@@ -731,6 +743,7 @@ function renderVolatileSection(
           ctx.derivativesFlowBySymbol?.get(d.symbol) ?? null,
           d.isNoteTriggered === true || noteTriggeredSet.has(normalizeSymbol(d.symbol)),
           cooldownSet.has(normalizeSymbol(d.symbol)) ? cooldownMin : 0,
+          ctx.externalEventTagsBySymbol?.get(normalizeSymbol(d.symbol)) ?? null,
         ),
       ),
     );

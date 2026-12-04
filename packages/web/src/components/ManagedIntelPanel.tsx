@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useState } from 'react';
-import { ChevronDown, ChevronRight, Radar, ShieldCheck, StickyNote, Target } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Radar, ShieldCheck, StickyNote, Target } from 'lucide-react';
 import { fmtBeijingTime } from '@aq/shared';
 
 import {
@@ -527,6 +527,7 @@ export function ManagedIntelPanel({
   const notes = data?.notes ?? [];
   const attribution = data?.attribution ?? null;
   const readiness = data?.readiness ?? null;
+  const externalEvents = data?.externalEvents ?? [];
 
   /* 1) 右栏「持仓论点」专属视图 */
   if (view === 'theses') {
@@ -606,6 +607,29 @@ export function ManagedIntelPanel({
                   <div className="font-medium text-ink-hi">{radar.btcBenchmark}</div>
                 )}
                 {radar.summary && <div className="mt-0.5 text-ink-lo">{radar.summary}</div>}
+              </div>
+            )}
+
+            {/* 旁路事件排雷提示（仅活跃 TTL 内显示，平时 0 噪音） */}
+            {externalEvents.length > 0 && (
+              <div className="rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2 text-[11px] text-ink-hi">
+                <div className="mb-1 flex items-center justify-between gap-1.5">
+                  <span className="inline-flex items-center gap-1 font-medium text-warn">
+                    <AlertTriangle aria-hidden className="h-3.5 w-3.5" />
+                    <span>外部事件提示（观察模式·不拦截）</span>
+                  </span>
+                  <Badge tone="warn">{externalEvents.length}</Badge>
+                </div>
+                <div className="space-y-1">
+                  {externalEvents.slice(0, 3).map((ev) => (
+                    <div key={ev.id} className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      <Badge tone={ev.severity === 'critical' ? 'down' : ev.severity === 'warn' ? 'warn' : 'accent'}>
+                        {ev.tag}
+                      </Badge>
+                      <span className="text-ink-hi">{ev.title}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 

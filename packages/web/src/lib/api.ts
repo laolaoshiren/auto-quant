@@ -13,6 +13,9 @@ import type {
   Decision,
   DecisionRecord,
   EquitySnapshot,
+  EventRadarItem,
+  EventRadarSettingsInput,
+  EventRadarSnapshot,
   ExecutionLogEntry,
   ExchangeAccount,
   ExchangeId,
@@ -1014,6 +1017,14 @@ export const api = {
   testTelegramSettings: (body?: { botToken?: string; chatId?: string }) =>
     request<TelegramTestResult>('/notifications/telegram/test', { method: 'POST', body: body ?? {} }),
 
+  /* --- AI500 sidecar event radar (observe-only) --- */
+  eventRadar: (signal?: AbortSignal) =>
+    request<EventRadarSnapshot>('/radar/events', { signal }),
+  saveEventRadarSettings: (body: EventRadarSettingsInput) =>
+    request<EventRadarSnapshot>('/radar/events/settings', { method: 'PUT', body }),
+  refreshEventRadar: () =>
+    request<EventRadarSnapshot>('/radar/events/refresh', { method: 'POST', body: {} }),
+
   /* --- exchange accounts --- */
   exchangeAccounts: (signal?: AbortSignal) =>
     request<ExchangeAccountRow[]>('/exchange-accounts', { signal }),
@@ -1522,6 +1533,7 @@ export interface ManagedIntelView {
   notes: ManagedNoteView[];
   attribution?: ManagedAttributionView | null;
   readiness?: ManagedReadinessView | null;
+  externalEvents?: EventRadarItem[];
 }
 
 /** Absolute WebSocket URL for the live event stream. */

@@ -13,6 +13,7 @@ import {
   beijingDayStartIso,
   closeReasonLabel,
   fmtBeijingTime,
+  type EventRadarItem,
   type TelegramNotifyEvents,
   type TelegramNotifySettings,
   type TelegramNotifySettingsInput,
@@ -39,6 +40,7 @@ const MAX_QUEUE_SIZE = 50;
 const SEND_SPACING_MS = 150;
 const REQUEST_TIMEOUT_MS = 8_000;
 const ALERT_DEDUP_MS = 5 * 60_000;
+const MARKET_EVENT_DEDUP_MS = 6 * 3_600_000;
 
 /** 常驻在 Telegram 输入框下方的 6 枚快捷操作按钮（2 行 × 3 列）。 */
 export const TELEGRAM_MAIN_KEYBOARD = {
@@ -691,6 +693,50 @@ export class TelegramNotifier {
       ]),
     ].join('\n');
     return this.enqueue(text, true);
+  }
+
+  /**
+   * 4.5 AI500 旁路事件排雷提醒（严格观察模式：仅作风险提示，绝不干涉自动下单；同事件 6h 去重防刷屏）。
+   */
+  notifyMarketEvent(event: EventRadarItem, nowMs: number = Date.now()): boolean {
+    const stored = this.readStored();
+    if (!stored.enabled || !stored.events.alerts) return false;
+    const dedupKey = `market_event:${event.id}`;
+    const lastAt = this.recentAlerts.get(dedupKey);
+    if (lastAt !== undefined && nowMs - lastAt < MARKET_EVENT_DEDUP_MS) return false;
+    this.recentAlerts.set(dedupKey, nowMs);
+
+    const headIcon =
+      event.category === 'macro_calendar'
+        ? '📆 宏观高危倒计时'
+        : event.category === 'exchange_delist'
+          ? '🚨 币安下架排雷'
+          : event.category === 'security_hack'
+            ? '🚨 黑天鹅安全预警'
+            : event.category === 'regulatory'
+              ? '⚠️ 监管风险预警'
+              : '⚡ 外部事件观察';
+    const symLine =
+      event.symbols.length > 0
+        ? `涉及  <code>${escapeTelegramHtml(event.symbols.map((s) => s.replace(/USDT$/, '')).join(' / '))}</code>`
+        : `范围  <b>全市场宏观</b>`;
+    const verifyLabel = event.verifiedBy === 'deterministic' ? '官方直采 · 确定性校验' : '快讯研判 · 原文证据已锚定';
+    const expShort = fmtTgShortTime(event.expiresAt);
+
+    const text = [
+      `<b>${headIcon}</b>  <i>${escapeTelegramHtml(fmtTgShortTime(nowMs))}</i>`,
+      '',
+      tgCard([
+        `<b>${escapeTelegramHtml(event.title)}</b>`,
+        symLine,
+        `摘要  ${escapeTelegramHtml(event.detail)}`,
+        `来源  <i>${escapeTelegramHtml(verifyLabel)}</i>`,
+        `有效至  <code>${escapeTelegramHtml(expShort)}</code>（到期自动清除）`,
+      ]),
+      `<i>观察模式 · 仅附加提示，不拦截或修改 AI500 交易</i>`,
+    ].join('\n');
+
+    return this.enqueue(text, event.severity === 'critical', nowMs);
   }
 
   /**

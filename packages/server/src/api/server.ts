@@ -32,6 +32,7 @@ import { registerMarketEventsRoutes } from './routes/marketEventsRoutes.js';
 import { registerSystemAuthRoutes } from './routes/systemAuthRoutes.js';
 import { registerTraderControlRoutes } from './routes/traderControlRoutes.js';
 import { registerTraderDataRoutes } from './routes/traderDataRoutes.js';
+import { EventRadarService } from '../radar/eventRadar.js';
 import { TelegramNotifier } from '../services/telegramNotifier.js';
 
 // Barrel re-exports — keep all existing imports from `api/server.js` working with zero churn.
@@ -265,6 +266,15 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
       };
     });
 
+  const telegramNotifier = deps.telegramNotifier ?? new TelegramNotifier(deps.vault);
+  const eventRadar =
+    deps.eventRadar ??
+    new EventRadarService({
+      vault: deps.vault,
+      registry: deps.publicConnection?.registry,
+      telegramNotifier,
+    });
+
   const routeCtx: RouteContext = {
     app,
     deps,
@@ -276,7 +286,8 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
     disconnectUserSockets,
     liveView: createLiveViewCache(deps),
     getPublicGateMarket: createPublicGateMarketLoader(),
-    telegramNotifier: deps.telegramNotifier ?? new TelegramNotifier(deps.vault),
+    telegramNotifier,
+    eventRadar,
     wfoBacktest,
   };
 

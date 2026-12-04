@@ -29,6 +29,7 @@ import { evaluateTraderHealth, healthContext } from '../health.js';
 import { FailureThrottle, IP_THROTTLE_OPTIONS, USERNAME_THROTTLE_OPTIONS } from '../loginThrottle.js';
 import {
   CredentialsSchema,
+  EventRadarSettingsInputSchema,
   TelegramNotifySettingsInputSchema,
   TelegramTestInputSchema,
   UpdateAccountSchema,
@@ -563,6 +564,27 @@ export function registerSystemAuthRoutes(ctx: RouteContext): void {
         .send({ error: parsed.error.issues[0]?.message ?? '测试请求格式无效。' });
     }
     return ctx.telegramNotifier.sendTestMessage(parsed.data);
+  });
+
+  /* --- AI500 sidecar event radar (observe-only) ------------------------- */
+
+  app.get('/api/radar/events', authed, async () => {
+    return ctx.eventRadar.getSnapshot();
+  });
+
+  app.put('/api/radar/events/settings', authed, async (request, reply) => {
+    const parsed = EventRadarSettingsInputSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: parsed.error.issues[0]?.message ?? '事件雷达配置格式无效。' });
+    }
+    ctx.eventRadar.saveSettings(parsed.data);
+    return ctx.eventRadar.getSnapshot();
+  });
+
+  app.post('/api/radar/events/refresh', authed, async () => {
+    return ctx.eventRadar.pollNow({ forceMacroRefresh: true });
   });
 
 }

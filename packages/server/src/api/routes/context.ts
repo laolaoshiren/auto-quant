@@ -7,6 +7,7 @@ import { maskSecret } from '../../crypto/vault.js';
 import type { GateContractRegistry } from '../../gate/account.js';
 import type { GateMarket } from '../../gate/market.js';
 import type { BalanceService } from '../../services/balance.js';
+import type { EventRadarService } from '../../radar/eventRadar.js';
 import type { TelegramNotifier } from '../../services/telegramNotifier.js';
 import type { TraderManager } from '../../trader/manager.js';
 import type { AuthedRequest, requireAuth, TokenPayload } from '../auth.js';
@@ -64,6 +65,8 @@ export interface ApiDependencies {
   webDistDir?: string;
   /** 可选传入共享的 Telegram 通知服务（生产由 `index.ts` 注入，单测缺省时按当前 `vault` 独立创建）。 */
   telegramNotifier?: TelegramNotifier;
+  /** 可选传入共享的 AI500 旁路事件排雷雷达（严格观察模式，单测缺省时按需创建）。 */
+  eventRadar?: EventRadarService;
   /** 可选传入 WFO 回测服务（测试可注入假数据集加载器）。 */
   wfoBacktest?: WfoBacktestService;
 }
@@ -225,5 +228,6 @@ export interface RouteContext {
   liveView: LiveViewCache;
   getPublicGateMarket: () => Promise<PublicGateMarketHandle>;
   telegramNotifier: TelegramNotifier;
+  eventRadar: EventRadarService;
   wfoBacktest: WfoBacktestService;
 }

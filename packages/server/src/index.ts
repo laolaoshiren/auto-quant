@@ -11,6 +11,7 @@ import { TelegramBotController } from './services/telegramBot.js';
 import { initTelegramNotifier } from './services/telegramNotifier.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
+import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
 import { TraderManager } from './trader/manager.js';
 import { runtimeLogs, strategies } from './store/repositories.js';
 import { defaultStrategyConfig } from '@aq/shared';
@@ -126,9 +127,23 @@ async function main(): Promise<void> {
   const manager = new TraderManager(vault);
   const balance = new BalanceService(vault);
   const telegramNotifier = initTelegramNotifier(vault);
+  const eventRadar = initSharedEventRadar({
+    vault,
+    registry: publicConnection.registry,
+    telegramNotifier,
+  });
   const telegramBot = new TelegramBotController(telegramNotifier, { manager, publicConnection });
-  const app = await buildServer({ vault, manager, jwtSecret, publicConnection, balance, telegramNotifier });
+  const app = await buildServer({
+    vault,
+    manager,
+    jwtSecret,
+    publicConnection,
+    balance,
+    telegramNotifier,
+    eventRadar,
+  });
   telegramBot.start();
+  eventRadar.start();
 
   /* --- HTTP ------------------------------------------------------------- */
   await app.listen({ port: env.port, host: env.host });
@@ -210,6 +225,7 @@ async function main(): Promise<void> {
        * exchange call delays shutdown rather than hanging it permanently.
        */
       await telegramBot.stop();
+      await stopSharedEventRadar();
       await manager.stopAll(signal);
       await stopSharedMarketPulse();
       await stopSharedDerivativesFlow();
