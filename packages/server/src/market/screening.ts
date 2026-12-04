@@ -69,7 +69,12 @@ export function screenSymbols(input: {
     ) {
       return false;
     }
-    if (c.maxAmplitudePercent !== undefined && s.amplitudePercent > c.maxAmplitudePercent) return false;
+    if (
+      c.maxAmplitudePercent !== undefined &&
+      (!Number.isFinite(s.amplitudePercent) || s.amplitudePercent > c.maxAmplitudePercent)
+    ) {
+      return false;
+    }
     return true;
   });
 

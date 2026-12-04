@@ -662,3 +662,172 @@ test('★★★ Switch B & P1-1：GateBroker 将 GTX 映射为 poc，并回传�
   });
   assert.equal(trig.triggerPrice, 73_650, 'PlacedOrder 必须回传权威取整后的 triggerPrice');
 });
+
+test('★★★ #154 P0 #8：Gate HTTP 200 finish_as=poc 或 GTX 未成交撤单必须显式抛 Post Only (-5022) 错误', async () => {
+  for (const payload of [
+    { id: 1001, contract: 'BTC_USDT', size: 100, left: 100, price: '70000', tif: 'poc', status: 'finished', finish_as: 'poc', fill_price: '0', create_time: '1700000000' },
+    { id: 1002, contract: 'BTC_USDT', size: 100, left: 100, price: '70000', tif: 'poc', status: 'finished', finish_as: 'cancelled', fill_price: '0', create_time: '1700000000' },
+  ]) {
+    const rest = {
+      signed: async () => payload,
+      publicGet: async () => [],
+    } as unknown as ConstructorParameters<typeof GateBroker>[0];
+    const b = new GateBroker(rest, fakeContracts());
+    await assert.rejects(
+      () => b.placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT', quantity: 0.01, price: 70000, timeInForce: 'GTX' }),
+      (err: Error) => /-5022:\s*Post Only/.test(err.message),
+      'HTTP 200 poc 撤单不得静默返回死单号',
+    );
+  }
+});
+
+test('★★★ #154 P1 #12：price_orders succeeded 白名单与 trade_id / actualPrice / actualQty 映射及 getAlgoOrder 补全', async () => {
+  const algoRaw = {
+    id: 2120981814880239616,
+    trade_id: 987654321,
+    status: 'finished',
+    finish_as: 'succeeded',
+    fill_price: '71234.5',
+    create_time: 1700000000,
+    finish_time: 1700000010,
+    initial: { contract: 'BTC_USDT', size: -100, price: '0', tif: 'ioc', text: 't-sl-1', is_close: true, reduce_only: true },
+    trigger: { price: '71200', rule: 2 },
+  };
+  const mapped = gatePriceOrderToAlgoResponse(algoRaw as never, BTC);
+  assert.equal(mapped.algoStatus, 'FINISHED', 'finish_as=succeeded 必须映射为 FINISHED');
+  assert.equal(mapped.actualOrderId, '987654321', 'actualOrderId 必须取真实成交单号 trade_id');
+  assert.equal(mapped.actualPrice, '71234.5');
+  assert.equal(mapped.actualQty, '0.01');
+
+  /* getAlgoOrder 当 price_orders 缺 fill_price 时，按 trade_id 查询真实委托补全 actualPrice/actualQty */
+  const rest = {
+    signed: async (_m: string, path: string) => {
+      if (path === '/futures/usdt/price_orders/555') {
+        return { ...algoRaw, id: 555, fill_price: undefined };
+      }
+      if (path === '/futures/usdt/orders/987654321') {
+        return { id: 987654321, contract: 'BTC_USDT', size: -100, left: 0, fill_price: '71250', status: 'finished', finish_as: 'filled' };
+      }
+      throw new Error(`unexpected ${path}`);
+    },
+    publicGet: async () => [],
+  } as unknown as ConstructorParameters<typeof GateBroker>[0];
+  const b = new GateBroker(rest, fakeContracts());
+  const detail = await b.getAlgoOrder('555');
+  assert.ok(detail && detail !== 'not-found');
+  assert.equal(detail.algoStatus, 'FINISHED');
+  assert.equal(detail.actualOrderId, '987654321');
+  assert.equal(detail.actualPrice, '71250');
+  assert.equal(detail.actualQty, '0.01');
+});
+
+test('★★★ #154 P1 #13/#14/#17/#18/#19 & P2 #13：marginMode/oneWay/getOrder/getUserTrades/getIncome/order_size_max/LIMIT price>0', async () => {
+  const calls: Array<{ method: string; path: string; body?: unknown; params?: Record<string, string> }> = [];
+  let postOrderAttempts = 0;
+  let getOrderStatus: 'ok' | 'not_found' | '500' = 'not_found';
+  let incomeShouldCorrupt = true;
+
+  const rest = {
+    signed: async (method: string, path: string, opts?: { body?: unknown; params?: Record<string, string> }) => {
+      calls.push({ method, path, body: opts?.body, params: opts?.params });
+      if (path === '/futures/usdt/positions/cross_mode') return {};
+      if (path.endsWith('/leverage')) {
+        const lev = Number(opts?.params?.leverage ?? opts?.params?.cross_leverage_limit ?? '10');
+        return { leverage: opts?.params?.leverage ?? '0', cross_leverage_limit: opts?.params?.cross_leverage_limit ?? String(lev) };
+      }
+      if (path === '/futures/usdt/accounts') return { in_dual_mode: true };
+      if (path === '/futures/usdt/positions') return [{ contract: 'BTC_USDT', size: '10', entry_price: '70000', mark_price: '70000', leverage: '0', cross_leverage_limit: '10' }];
+      if (path === '/futures/usdt/orders' && method === 'POST') {
+        postOrderAttempts += 1;
+        const body = opts?.body as Record<string, unknown>;
+        if (postOrderAttempts === 1 && body?.text === 't-ambig-1') {
+          const err = new Error('timeout') as Error & { status?: number };
+          err.status = 504;
+          throw err;
+        }
+        return { id: 888, contract: 'BTC_USDT', size: body?.size ?? 1, left: 0, price: String(body?.price ?? '0'), status: 'finished', finish_as: 'filled', create_time: '1700000000' };
+      }
+      if (path === '/futures/usdt/orders/t-ambig-1') {
+        return { id: 999, text: 't-ambig-1', contract: 'BTC_USDT', size: 100, left: 0, price: '70000', status: 'finished', finish_as: 'filled', fill_price: '70000', create_time: '1700000000' };
+      }
+      if (path === '/futures/usdt/orders/12345') {
+        if (getOrderStatus === 'not_found') {
+          const err = new Error('Gate API failed (HTTP 404 · ORDER_NOT_FOUND)') as Error & { status?: number; label?: string };
+          err.status = 404;
+          err.label = 'ORDER_NOT_FOUND';
+          throw err;
+        }
+        const err = new Error('Gate API failed (HTTP 500 · INTERNAL)') as Error & { status?: number };
+        err.status = 500;
+        throw err;
+      }
+      if (path === '/futures/usdt/my_trades_timerange') {
+        return [{ id: 1, create_time: 1700000500, contract: 'BTC_USDT', order_id: '999', size: 10, price: '70000', fee: '-0.02', role: 'maker' }];
+      }
+      if (path === '/futures/usdt/account_book') {
+        return incomeShouldCorrupt ? { error: 'unexpected object' } : [];
+      }
+      return [];
+    },
+    publicGet: async () => [],
+  } as unknown as ConstructorParameters<typeof GateBroker>[0];
+
+  const cappedContracts = {
+    get: async (name: string) => {
+      if (name !== 'BTC_USDT') throw new Error(`unknown ${name}`);
+      return { ...BTC, order_size_max: '500' };
+    },
+    all: async () => new Map([[BTC.name, { ...BTC, order_size_max: '500' }]]),
+  } as unknown as ConstructorParameters<typeof GateBroker>[1];
+
+  const b = new GateBroker(rest, cappedContracts);
+
+  /* setMarginType 落位 + setLeverage 随动 */
+  assert.equal(await b.setMarginType('BTCUSDT', 'ISOLATED'), true);
+  assert.deepEqual(
+    calls.find((c) => c.path === '/futures/usdt/positions/cross_mode')?.body,
+    { mode: 'ISOLATED', contract: 'BTC_USDT' },
+  );
+  await b.setLeverage('BTCUSDT', 8);
+  const isoCall = calls.filter((c) => c.path.endsWith('/leverage')).at(-1);
+  assert.equal(isoCall?.params?.leverage, '8', 'ISOLATED 后 setLeverage 传正整数杠杆');
+
+  assert.equal(await b.setMarginType('BTCUSDT', 'CROSSED'), true);
+  await b.setLeverage('BTCUSDT', 6);
+  const crossCall = calls.filter((c) => c.path.endsWith('/leverage')).at(-1);
+  assert.equal(crossCall?.params?.leverage, '0', 'CROSSED 后 setLeverage 保持 leverage=0 + cross_leverage_limit');
+  assert.equal(crossCall?.params?.cross_leverage_limit, '6');
+
+  /* ensureOneWayMode 已有仓位不抛异常 */
+  const modeRes = await b.ensureOneWayMode();
+  assert.equal(modeRes.changed, false);
+  assert.ok(modeRes.warning && /双向持仓/.test(modeRes.warning));
+
+  /* P1 #14：504 异常后按 text 回查恢复 */
+  const recovered = await b.placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: 0.01, clientOrderId: 'ambig-1' });
+  assert.equal(recovered.id, '999');
+
+  /* P1 #18：getOrder 404 返回 null，500 必须抛错 */
+  getOrderStatus = 'not_found';
+  assert.equal(await b.getOrder('BTCUSDT', '12345'), null);
+  getOrderStatus = '500';
+  await assert.rejects(() => b.getOrder('BTCUSDT', '12345'), /HTTP 500/);
+
+  /* P1 #19：getUserTrades(symbol, limit, startTime) 透传至 my_trades_timerange */
+  const trades = await b.getUserTrades('BTCUSDT', 20, 1_700_000_000_000);
+  assert.equal(trades.length, 1);
+  const tradeCall = calls.find((c) => c.path === '/futures/usdt/my_trades_timerange');
+  assert.equal(tradeCall?.params?.from, '1700000000');
+
+  /* P1 #17：getIncome 非数组必抛 */
+  await assert.rejects(() => b.getIncome({ startTime: 1_700_000_000_000 }), /返回的不是数组/);
+  incomeShouldCorrupt = false;
+  assert.deepEqual(await b.getIncome({ startTime: 1_700_000_000_000 }), []);
+
+  /* P2 #13：LIMIT price <= 0 拒单；order_size_max 封顶 */
+  await assert.rejects(() => b.placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'LIMIT', quantity: 0.01, price: 0 }), /缺少合法价格/);
+  const capped = await b.placeOrder({ symbol: 'BTCUSDT', side: 'BUY', type: 'MARKET', quantity: 100 });
+  const cappedCall = calls.filter((c) => c.path === '/futures/usdt/orders' && c.method === 'POST').at(-1);
+  assert.equal((cappedCall?.body as { size: number }).size, 500, 'order_size_max=500 必须对超大张数封顶');
+  assert.ok(capped.id);
+});

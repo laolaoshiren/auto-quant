@@ -66,6 +66,7 @@ export function rankUniverse(input: {
   const usable = input.tickers.filter(
     (t) =>
       /* 下架中的合约会给出 price = 0 —— 把它当成"涨 0%"混进榜里就是假事实。 */
+      Number.isFinite(t.price) &&
       t.price > 0 &&
       Number.isFinite(t.changePercent24h) &&
       Number.isFinite(t.quoteVolume24h) &&
@@ -76,7 +77,13 @@ export function rankUniverse(input: {
     symbol: t.symbol,
     changePercent24h: t.changePercent24h,
     quoteVolume24h: t.quoteVolume24h,
-    amplitude: t.low24h > 0 ? (t.high24h - t.low24h) / t.low24h : 0,
+    amplitude:
+      Number.isFinite(t.low24h) &&
+      Number.isFinite(t.high24h) &&
+      t.low24h > 0 &&
+      t.high24h >= t.low24h
+        ? (t.high24h - t.low24h) / t.low24h
+        : 0,
     fundingRate: Number.isFinite(t.fundingRate) ? t.fundingRate : 0,
   }));
 

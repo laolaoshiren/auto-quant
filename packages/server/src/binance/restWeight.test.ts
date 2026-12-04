@@ -483,7 +483,9 @@ test('★★★ 安全 P1 #4：权重软限速休眠期间不占并发槽，高�
   assert.equal(isTradingPriorityRequest('POST', '/fapi/v1/leverage'), true);
   assert.equal(isTradingPriorityRequest('POST', '/fapi/v1/marginType'), true);
   assert.equal(isTradingPriorityRequest('GET', '/fapi/v1/klines'), false);
-  assert.equal(isTradingPriorityRequest('GET', '/fapi/v1/order'), false);
+  assert.equal(isTradingPriorityRequest('GET', '/fapi/v1/premiumIndex'), true);
+  assert.equal(isTradingPriorityRequest('GET', '/fapi/v1/order'), true);
+  assert.equal(isTradingPriorityRequest('GET', '/fapi/v1/algoOrder'), true);
   assert.equal(isTradingPriorityRequest('POST', '/fapi/v1/listenKey'), false);
 
   /*

@@ -495,8 +495,9 @@ export function commissionsInWindow(
      */
     if (!isSettlementAsset(event.asset)) continue;
     if (!(event.time >= from && event.time <= to)) continue;
-    /* income 里的 COMMISSION 是负数（支出），而本仓库的 fee 是正数。 */
-    const amount = Math.abs(Number(event.income) || 0);
+    /* income 里的 COMMISSION 通常是负数（支出），若交易所（如 Gate）产生 Maker 返佣则为正数，保留符号取反避免把返佣当成手续费支出。 */
+    const raw = Number(event.income) || 0;
+    const amount = raw === 0 ? 0 : -raw;
     if (event.time <= mid) entryFee += amount;
     else exitFee += amount;
   }
@@ -532,7 +533,8 @@ export function commissionsInFills(
     if (id.length === 0 || !wanted.has(id)) continue;
     if (claimed?.has(id)) continue;
     claimed?.add(id);
-    const amount = Math.abs(Number(event.income) || 0);
+    const raw = Number(event.income) || 0;
+    const amount = raw === 0 ? 0 : -raw;
     matched += 1;
     if (Number.isFinite(mid) && event.time <= mid) entryFee += amount;
     else exitFee += amount;

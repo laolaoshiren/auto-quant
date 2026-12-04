@@ -66,18 +66,20 @@ export function stepDecimals(step: string): number {
  * The `1e-9` nudge absorbs binary-float noise such as `0.1 * 3 = 0.30000000000000004`.
  */
 export function roundDownToStep(value: number, step: number, decimals: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(step) || step <= 0) return 0;
+  const safeDecimals = Math.max(0, Math.min(20, Math.trunc(decimals)));
   const ratio = value / step;
   const floored = Math.floor(ratio + 1e-9);
-  return Number((floored * step).toFixed(decimals));
+  return Number((floored * step).toFixed(safeDecimals));
 }
 
 /** Round to the nearest multiple of `step` — the right choice for prices. */
 export function roundToStep(value: number, step: number, decimals: number): number {
-  if (!Number.isFinite(value)) return 0;
+  if (!Number.isFinite(value) || !Number.isFinite(step) || step <= 0) return 0;
+  const safeDecimals = Math.max(0, Math.min(20, Math.trunc(decimals)));
   const ratio = value / step;
   const rounded = Math.round(ratio);
-  return Number((rounded * step).toFixed(decimals));
+  return Number((rounded * step).toFixed(safeDecimals));
 }
 
 /**
@@ -95,10 +97,11 @@ export function roundPrice(
   decimals: number,
   direction: 'up' | 'down' | 'nearest' = 'nearest',
 ): number {
-  if (!Number.isFinite(value) || value <= 0) return 0;
+  if (!Number.isFinite(value) || value <= 0 || !Number.isFinite(tickSize) || tickSize <= 0) return 0;
+  const safeDecimals = Math.max(0, Math.min(20, Math.trunc(decimals)));
   const ratio = value / tickSize;
   const factor = direction === 'up' ? Math.ceil(ratio - 1e-9) : direction === 'down' ? Math.floor(ratio + 1e-9) : Math.round(ratio);
-  return Number((factor * tickSize).toFixed(decimals));
+  return Number((factor * tickSize).toFixed(safeDecimals));
 }
 
 /* -------------------------------------------------------------------------- */
@@ -160,10 +163,17 @@ export class SymbolRegistry {
   }
 
   static fromExchangeInfo(info: BinanceExchangeInfo): SymbolRegistry {
-    const tradable = info.symbols.filter(
-      (s) => s.contractType === 'PERPETUAL' && s.status === 'TRADING' && s.quoteAsset === 'USDT',
-    );
-    return new SymbolRegistry(tradable.map(toSymbolInfo));
+    const tradable = info.symbols
+      .filter((s) => s.contractType === 'PERPETUAL' && s.status === 'TRADING' && s.quoteAsset === 'USDT')
+      .map(toSymbolInfo)
+      .filter(
+        (s) =>
+          Number.isFinite(s.tickSize) &&
+          s.tickSize > 0 &&
+          Number.isFinite(s.stepSize) &&
+          s.stepSize > 0,
+      );
+    return new SymbolRegistry(tradable);
   }
 
   get size(): number {
@@ -241,7 +251,8 @@ export class SymbolRegistry {
   roundQuantityUp(symbol: string, quantity: number): number {
     if (!Number.isFinite(quantity) || quantity <= 0) return 0;
     const info = this.require(symbol);
-    const decimals = stepDecimals(String(info.stepSize));
+    if (!Number.isFinite(info.stepSize) || info.stepSize <= 0) return 0;
+    const decimals = Math.max(0, Math.min(20, stepDecimals(String(info.stepSize))));
     const ratio = quantity / info.stepSize;
     /*
      * ⚠️ **`floor + 1`，不是 `ceil`。**

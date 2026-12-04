@@ -128,3 +128,17 @@ test('数据无效的标的被跳过，而不是当成 0 混进结果', () => {
   });
   assert.equal(rows.length, 0, '涨跌幅是 NaN 的标的不能混进来');
 });
+
+test('★★★ #154 P2 #16：maxAmplitudePercent 同样拦截 NaN / Infinity 振幅，不放行脏数据', () => {
+  const rows = screenSymbols({
+    symbols: [
+      s('NANAMPUSDT', 2.0, 500_000_000, Number.NaN),
+      s('INFAMPUSDT', 2.0, 500_000_000, Number.POSITIVE_INFINITY),
+      s('VALIDUSDT', 2.0, 500_000_000, 3.5),
+    ],
+    criteria: { maxAmplitudePercent: 10 },
+    defaultLimit: 10,
+    maxLimit: 50,
+  });
+  assert.deepEqual(rows.map((r) => r.symbol), ['VALIDUSDT']);
+});

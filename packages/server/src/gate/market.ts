@@ -475,7 +475,10 @@ export class GateMarket {
   async fetchClosedKlines(symbol: string, interval: Timeframe, limit = 100): Promise<Kline[]> {
     const rows = await this.klines(symbol, interval, limit + 1);
     if (rows.length === 0) return [];
-    const now = Date.now();
+    const now =
+      typeof (this.rest as { serverNowMs?: () => number }).serverNowMs === 'function'
+        ? (this.rest as { serverNowMs: () => number }).serverNowMs()
+        : Date.now();
     return rows.filter((k) => k.closeTime < now);
   }
 

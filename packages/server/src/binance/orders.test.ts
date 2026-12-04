@@ -11,10 +11,11 @@ import {
 import { roundDownToStep, roundPrice, stepDecimals, SymbolRegistry } from './symbols.js';
 import type { BinanceRest } from './rest.js';
 import type { BinanceMarketData } from './market.js';
-import type {
-  BinanceAlgoOrderResponse,
-  BinanceExchangeInfo,
-  BinanceOrderResponse,
+import {
+  BinanceApiError,
+  type BinanceAlgoOrderResponse,
+  type BinanceExchangeInfo,
+  type BinanceOrderResponse,
 } from './types.js';
 
 /* -------------------------------------------------------------------------- */
@@ -800,6 +801,227 @@ test('★ 标记价取不到时，条件单放行（而不是被误判成「会�
     true,
     '订单已经发出：取不到标记价时由交易所做权威判定（-2021），不由本地臆断',
   );
+});
+
+test('★★★ #154 P2 #13：Binance LIMIT 缺少或非正 price 入口拦阻，BUY 限价先向下取整再复验 minNotional', async () => {
+  const registry = SymbolRegistry.fromExchangeInfo(exchangeInfo({ tickSize: '1', minNotional: '100' }));
+  const { rest, calls } = fakeRest({ orderId: '1' });
+  const b = new BinanceBroker(rest, fakeMarket, registry);
+
+  for (const badPrice of [undefined, 0, -5, Number.NaN]) {
+    await assert.rejects(
+      () =>
+        b.placeOrder({
+          symbol: 'BTCUSDT',
+          side: 'BUY',
+          type: 'LIMIT',
+          quantity: 1,
+          price: badPrice,
+        }),
+      /缺少有效的正限价/,
+    );
+  }
+
+  const regStrict = SymbolRegistry.fromExchangeInfo(
+    exchangeInfo({ tickSize: '5', stepSize: '1', minNotional: '102' }),
+  );
+  const { rest: restStrict, calls: callsStrict } = fakeRest({ orderId: '1' });
+  const bStrict = new BinanceBroker(restStrict, fakeMarket, regStrict);
+  await assert.rejects(
+    () =>
+      bStrict.placeOrder({
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        type: 'LIMIT',
+        quantity: 1,
+        price: 103, // 取整前 1 * 103 = 103 >= 102，BUY 按 tick=5 向下取整得 100，100 < 102 必须被拒
+      }),
+    /名义价值不足/,
+    'BUY LIMIT 必须按取整后的限价重算 minNotional',
+  );
+  assert.equal(calls.length + callsStrict.length, 0);
+});
+
+test('★★★ #154 P1 #14：Binance 下单超时/5xx/重复 clientOrderId 自动按 origClientOrderId / clientAlgoId 恢复真实订单', async () => {
+  const calls: Array<{ method: string; path: string; params: Record<string, unknown> }> = [];
+  const rest = {
+    hasCredentials: true,
+    serverNowMs: () => 1_700_000_000_000,
+    async signedRequest(method: string, path: string, params: Record<string, unknown> = {}) {
+      calls.push({ method, path, params });
+      if (method === 'POST' && path === '/fapi/v1/order') {
+        throw new BinanceApiError(-1007, 'Timeout waiting for response', 504, null, path);
+      }
+      if (method === 'GET' && path === '/fapi/v1/order' && params.origClientOrderId === 'cid-std-1') {
+        return {
+          orderId: '8389766285736312345',
+          clientOrderId: 'cid-std-1',
+          symbol: 'BTCUSDT',
+          side: 'BUY',
+          type: 'MARKET',
+          status: 'FILLED',
+          avgPrice: '68000',
+          executedQty: '0.01',
+          origQty: '0.01',
+        } satisfies Partial<BinanceOrderResponse>;
+      }
+      if (method === 'POST' && path === '/fapi/v1/algoOrder') {
+        throw new Error('network reset during send');
+      }
+      if (method === 'GET' && path === '/fapi/v1/algoOrder' && params.clientAlgoId === 'cid-algo-1') {
+        return {
+          algoId: '9876543210987654321',
+          clientAlgoId: 'cid-algo-1',
+          algoType: 'CONDITIONAL',
+          orderType: 'STOP_MARKET',
+          symbol: 'BTCUSDT',
+          side: 'SELL',
+          positionSide: 'BOTH',
+          quantity: '0.01',
+          algoStatus: 'NEW',
+          timeInForce: 'GTC',
+          triggerPrice: '66000',
+          price: '0',
+          closePosition: true,
+          reduceOnly: false,
+          workingType: 'MARK_PRICE',
+          priceProtect: true,
+          createTime: 0,
+          updateTime: 0,
+          triggerTime: 0,
+        } satisfies BinanceAlgoOrderResponse;
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    },
+  } as unknown as BinanceRest;
+
+  const reg = SymbolRegistry.fromExchangeInfo(exchangeInfo());
+  const b = new BinanceBroker(rest, fakeMarket, reg);
+
+  const std = await b.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    type: 'MARKET',
+    quantity: 0.01,
+    clientOrderId: 'cid-std-1',
+  });
+  assert.equal(std.id, '8389766285736312345');
+  assert.equal(std.status, 'FILLED');
+
+  const algo = await b.placeOrder({
+    symbol: 'BTCUSDT',
+    side: 'SELL',
+    type: 'STOP_MARKET',
+    triggerPrice: 66_000,
+    closePosition: true,
+    clientOrderId: 'cid-algo-1',
+  });
+  assert.equal(algo.id, '9876543210987654321');
+  assert.equal(algo.kind, 'algo');
+});
+
+test('★★★ #154 P1 #18/#19 & 高危方法：getOrder 区分 -2013 与 500、getUserTrades 透传/分段 startTime、ensureOneWayMode/setLeverage/cancelAllOrders', async () => {
+  const calls: Array<{ method: string; path: string; params: Record<string, unknown> }> = [];
+  const DAY = 24 * 60 * 60 * 1000;
+  const fixedNow = 1_700_900_000_000;
+  let orderQueryMode: 'not_found' | 'server_err' = 'not_found';
+  let dualMode = true;
+  let cancelAlgoShouldFail = false;
+
+  const rest = {
+    hasCredentials: true,
+    serverNowMs: () => fixedNow,
+    async signedRequest(method: string, path: string, params: Record<string, unknown> = {}) {
+      calls.push({ method, path, params });
+      if (method === 'GET' && path === '/fapi/v1/order') {
+        if (orderQueryMode === 'not_found') {
+          throw new BinanceApiError(-2013, 'Order does not exist.', 400, null, path);
+        }
+        throw new BinanceApiError(-1000, 'Internal error', 500, null, path);
+      }
+      if (method === 'GET' && path === '/fapi/v1/userTrades') {
+        return [
+          {
+            symbol: 'BTCUSDT',
+            id: Number(params.startTime ?? 1),
+            orderId: '10',
+            side: 'BUY',
+            positionSide: 'BOTH',
+            price: '68000',
+            qty: '0.01',
+            quoteQty: '680',
+            realizedPnl: '0',
+            commission: '0.1',
+            commissionAsset: 'USDT',
+            time: Number(params.startTime ?? 1),
+            maker: false,
+            buyer: true,
+          },
+        ];
+      }
+      if (method === 'GET' && path === '/fapi/v1/positionSide/dual') {
+        return { dualSidePosition: dualMode };
+      }
+      if (method === 'GET' && path === '/fapi/v2/positionRisk') return [];
+      if (method === 'GET' && path === '/fapi/v1/openOrders') return [];
+      if (method === 'GET' && path === '/fapi/v1/openAlgoOrders') return [];
+      if (method === 'POST' && path === '/fapi/v1/positionSide/dual') {
+        dualMode = false;
+        return { code: 200, msg: 'success' };
+      }
+      if (method === 'POST' && path === '/fapi/v1/marginType') {
+        throw new BinanceApiError(-4046, 'No need to change margin type.', 400, null, path);
+      }
+      if (method === 'POST' && path === '/fapi/v1/leverage') {
+        const lev = Number(params.leverage);
+        if (lev > 5) {
+          throw new BinanceApiError(-4421, 'Subaccounts are restricted from using leverage greater than 5x.', 400, null, path);
+        }
+        return { symbol: 'BTCUSDT', leverage: lev };
+      }
+      if (method === 'DELETE' && path === '/fapi/v1/allOpenOrders') return {};
+      if (method === 'DELETE' && path === '/fapi/v1/algoOpenOrders') {
+        if (cancelAlgoShouldFail) throw new BinanceApiError(-1000, 'algo cancel down', 500, null, path);
+        throw new BinanceApiError(-2011, 'Unknown order sent.', 400, null, path);
+      }
+      return {};
+    },
+  } as unknown as BinanceRest;
+
+  const b = new BinanceBroker(rest, fakeMarket, SymbolRegistry.fromExchangeInfo(exchangeInfo()));
+
+  /* getOrder: -2013 返回 null，500 必须抛错 */
+  orderQueryMode = 'not_found';
+  assert.equal(await b.getOrder('BTCUSDT', '999'), null);
+  orderQueryMode = 'server_err';
+  await assert.rejects(() => b.getOrder('BTCUSDT', '999'), /Internal error/);
+
+  /* getUserTrades: <7d 单次透传 startTime；>7d 分段切片并按时间升序合并 */
+  const recentFrom = fixedNow - 2 * DAY;
+  const recent = await b.getUserTrades('BTCUSDT', 25, recentFrom);
+  assert.equal(recent.length, 1);
+  assert.equal(calls.at(-1)?.params.startTime, recentFrom);
+
+  const callsBeforeLong = calls.length;
+  const longFrom = fixedNow - 10 * DAY;
+  const longTrades = await b.getUserTrades('BTCUSDT', 50, longFrom);
+  assert.equal(calls.slice(callsBeforeLong).filter((c) => c.path === '/fapi/v1/userTrades').length, 2, '>7d 窗口须自动切分请求');
+  assert.equal(longTrades.length, 2);
+  assert.ok(longTrades[0]!.time < longTrades[1]!.time);
+
+  /* ensureOneWayMode + setMarginType + setLeverage(-4421 降级) + cancelAllOrders */
+  const oneWay = await b.ensureOneWayMode();
+  assert.equal(oneWay.changed, true);
+  assert.equal(await b.setMarginType('BTCUSDT', 'CROSSED'), true);
+
+  const levRes = await b.setLeverage('BTCUSDT', 20);
+  assert.equal(levRes.ok, true);
+  assert.equal(levRes.leverage, 5, '-4421 提示 5x 上限时应直接按 5x 成功落地');
+
+  cancelAlgoShouldFail = false;
+  await b.cancelAllOrders('BTCUSDT');
+  cancelAlgoShouldFail = true;
+  await assert.rejects(() => b.cancelAllOrders('BTCUSDT'), /挂单失败/);
 });
 
 /*

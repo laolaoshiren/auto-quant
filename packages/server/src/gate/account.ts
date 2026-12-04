@@ -15,6 +15,7 @@
  * 这里会先坏）。把 HTTP 与映射分开：`GateAccountReader` 只负责取数，
  * `mapBalance` / `mapPosition` 是纯函数，测试不需要 mock 网络。
  */
+import { normalizeSymbol } from '@aq/shared';
 import type { AccountState } from '../binance/account.js';
 import type { ExchangePosition } from '../binance/broker.js';
 import type { GateFuturesAccount, GateFuturesContract, GateFuturesPosition } from './types.js';
@@ -25,10 +26,10 @@ export function gateContractToSymbol(contract: string): string {
   return contract.replace(/_/g, '').toUpperCase();
 }
 
-/** `BTCUSDT` → `BTC_USDT`。 */
+/** `BTCUSDT` / `btc/usdt` / `BTC_USDT` → `BTC_USDT`。 */
 export function symbolToGateContract(symbol: string): string {
-  const upper = symbol.toUpperCase();
-  if (upper.endsWith('USDT')) return `${upper.slice(0, -4)}_USDT`;
+  const upper = normalizeSymbol(symbol);
+  if (upper.endsWith('USDT') && upper.length > 4) return `${upper.slice(0, -4)}_USDT`;
   return upper;
 }
 
@@ -152,7 +153,7 @@ export class GateContractRegistry {
     return found;
   }
 
-  /** 币数 → 张数（**向下取整到 step**，且不小于最小张数；转换不出可交易数量时返回 0）。 */
+  /** 币数 → 张数（**向下取整到 step**，且不小于最小张数、不超过单笔最大张数；转换不出可交易数量时返回 0）。 */
   async quantityToSize(contract: string, quantity: number): Promise<number> {
     const info = await this.get(contract);
     const multiplier = num(info.quanto_multiplier);
@@ -162,7 +163,13 @@ export class GateContractRegistry {
     const raw = quantity / multiplier;
     const stepped = Math.floor(raw / step + 1e-9) * step;
     const minSize = num(info.order_size_min ?? '1') > 0 ? num(info.order_size_min ?? '1') : 1;
-    return stepped >= minSize ? stepped : 0;
+    if (stepped < minSize) return 0;
+    const maxSize = num(info.order_size_max);
+    if (maxSize > 0 && stepped > maxSize) {
+      const capped = Math.floor(maxSize / step + 1e-9) * step;
+      return capped >= minSize ? capped : 0;
+    }
+    return stepped;
   }
 }
 

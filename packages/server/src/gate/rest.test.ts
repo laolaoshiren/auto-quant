@@ -228,3 +228,83 @@ test('★★★ Gate 64 位订单/条件单 ID（17-19 位）必须逐位保真�
   });
   assert.equal(list[0]?.id, '2120981814880239616');
 });
+
+test('★★★ #154 P0 #8 & P1 #13：Gate 错误语义翻译注入 -5022 / -2022 / -4509 与双仓 -4061', async () => {
+  const cases: Array<{ path: string; label: string; expectedCode: RegExp }> = [
+    { path: '/futures/usdt/orders', label: 'ORDER_POC_IMMEDIATE', expectedCode: /-5022: Post Only/ },
+    { path: '/futures/usdt/orders', label: 'POSITION_NOT_FOUND', expectedCode: /-2022:/ },
+    { path: '/futures/usdt/price_orders', label: 'POSITION_NOT_FOUND', expectedCode: /-4509:/ },
+    { path: '/futures/usdt/orders', label: 'DUAL_MODE_NOT_SUPPORTED', expectedCode: /-4061:/ },
+  ];
+  for (const c of cases) {
+    const rest = new GateRest({
+      apiKey: 'k',
+      apiSecret: 's',
+      fetchImpl: fakeFetch(() =>
+        new Response(JSON.stringify({ label: c.label, message: `${c.label} details` }), { status: 400 }),
+      ),
+    });
+    await assert.rejects(
+      () => rest.signed('POST', c.path, { body: {} }),
+      (err: unknown) => err instanceof GateApiError && c.expectedCode.test(err.message),
+      `${c.path} ${c.label} 必须映射为 ${c.expectedCode}`,
+    );
+  }
+});
+
+test('★★★ #154 P1 #13：REQUEST_EXPIRED 触发 /spot/time 校时并重签重试，Date 响应头同步 serverNowMs', async () => {
+  let orderAttempts = 0;
+  let spotTimeCalls = 0;
+  const serverFutureMs = Date.now() + 120_000;
+  const rest = new GateRest({
+    apiKey: 'k',
+    apiSecret: 's',
+    fetchImpl: fakeFetch((url) => {
+      if (url.includes('/spot/time')) {
+        spotTimeCalls += 1;
+        return new Response(JSON.stringify({ server_time: serverFutureMs }), { status: 200 });
+      }
+      orderAttempts += 1;
+      if (orderAttempts === 1) {
+        return new Response(JSON.stringify({ label: 'REQUEST_EXPIRED', message: 'timestamp expired' }), {
+          status: 400,
+        });
+      }
+      return new Response(JSON.stringify({ id: '777', status: 'finished' }), {
+        status: 200,
+        headers: { Date: new Date(serverFutureMs + 1000).toUTCString() },
+      });
+    }),
+  });
+
+  const order = await rest.signed<{ id: string }>('POST', '/futures/usdt/orders', { body: { contract: 'BTC_USDT' } });
+  assert.equal(order.id, '777');
+  assert.equal(spotTimeCalls, 1, '收到 REQUEST_EXPIRED 时必须调 /spot/time 校时');
+  assert.equal(orderAttempts, 2, '校时后必须重签并成功重发');
+  assert.ok(Math.abs(rest.serverNowMs() - serverFutureMs) < 10_000, 'serverNowMs 应吸收服务器时钟偏移');
+});
+
+test('★★★ #154 P1 #13：HTTP 429 触发限流退避重试且不长期占并发槽位', async () => {
+  let attempts = 0;
+  const rest = new GateRest({
+    apiKey: 'k',
+    apiSecret: 's',
+    fetchImpl: fakeFetch(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ label: 'TOO_MANY_REQUESTS', message: 'rate limit' }), {
+          status: 429,
+          headers: { 'Retry-After': '0', 'X-Gate-RateLimit-Remaining': '5' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'X-Gate-RateLimit-Remaining': '99' },
+      });
+    }),
+  });
+
+  const res = await rest.signed<{ ok: boolean }>('GET', '/futures/usdt/accounts');
+  assert.equal(res.ok, true);
+  assert.equal(attempts, 2, '429 后应释放槽位等待并自动重试成功');
+});

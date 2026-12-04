@@ -466,3 +466,30 @@ test('latestIndicatorSnapshot: reads the tail of every series', () => {
   assert.deepEqual(empty.ema, { '20': null, '50': null });
   assert.equal(empty.macd?.line, null);
 });
+
+test('★★★ #154 P2 #16：单根 K 线 NaN / Infinity 局部隔离，不污染后续序列与 last()', () => {
+  const closes = [100, 102, 104, Number.NaN, 106, 108, Number.POSITIVE_INFINITY, 110, 112, 114];
+  const emaSeries = ema(closes, 3);
+  const smaSeries = sma(closes, 3);
+  const rsiSeries = rsi(closes, 3);
+  const macdSeries = macd(closes, 2, 4, 2);
+
+  assert.equal(emaSeries.length, closes.length);
+  assert.equal(smaSeries.length, closes.length);
+  assert.equal(rsiSeries.length, closes.length);
+  assert.equal(emaSeries[3], null);
+  assert.equal(emaSeries[6], null);
+  assert.ok(typeof emaSeries[9] === 'number' && Number.isFinite(emaSeries[9]), 'EMA 末项必须恢复为有限数值');
+  assert.equal(smaSeries[3], null);
+  assert.ok(typeof smaSeries[9] === 'number' && Math.abs(smaSeries[9] - 112) < 1e-12, 'SMA 在脏 bar 滑出窗口后必须精确恢复');
+  assert.ok(typeof rsiSeries[9] === 'number' && Number.isFinite(rsiSeries[9]), 'RSI 不得被单根 NaN 永久锁死');
+  assert.ok(typeof macdSeries.line[9] === 'number' && Number.isFinite(macdSeries.line[9]));
+
+  const klines = closes.map((c, idx) =>
+    Number.isFinite(c) ? bar(c, c + 1, c - 1, 10 + idx) : bar(Number.NaN, Number.NaN, Number.NaN, 10),
+  );
+  const atrSeries = atr(klines, 3);
+  assert.equal(atrSeries[3], null);
+  assert.ok(typeof atrSeries[9] === 'number' && Number.isFinite(atrSeries[9]) && atrSeries[9] > 0);
+  assert.equal(last([1, 2, Number.NaN, 4, Number.POSITIVE_INFINITY]), 4, 'last() 必须跳过尾部非有限数');
+});

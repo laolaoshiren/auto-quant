@@ -47,12 +47,14 @@ export interface GateFuturesContract {
   name: string;
   /** 一张等于多少个币（字符串）。 */
   quanto_multiplier: string;
-  /** 最小下单张数（字符串，通常是 1）。 */
-  order_size_min: string;
+  /** 最小下单张数（字符串，实测亦可能为数字）。 */
+  order_size_min: string | number;
+  /** 最大下单张数。 */
+  order_size_max?: string | number;
   /** 最大杠杆（字符串）。 */
   leverage_max?: string;
   /** 张数步长（字符串，通常是 1）。 */
-  order_size_step?: string;
+  order_size_step?: string | number;
   /** 价格最小变动（字符串）。 */
   order_price_round: string;
   /** 是否已下线。 */
@@ -136,8 +138,14 @@ export interface GateFuturesOrder {
     close?: boolean;
     text?: string;
   };
+  /** 条件单触发后产生的真实订单 ID（Gate 命名为 `trade_id`，未触发时为 0 或缺失）。 */
+  trade_id?: number | string;
   /** 是否自动平仓（止盈止损生成的单）。 */
   finish_as?: string;
+  /** 条件单结束原因补充说明。 */
+  reason?: string;
+  /** 条件单类型（如 close-long-order）。 */
+  order_type?: string;
 }
 
 /** 成交（`GET /futures/usdt/my_trades`）。 */

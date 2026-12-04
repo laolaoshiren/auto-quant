@@ -241,3 +241,84 @@ test('★ P0-4 getKlines 复切未过期大缓存：先拉 80 根再拉 40 根�
   assert.equal(klineCalls, 1, '15s 内请求更小 limit 必须切片复用大缓存');
   assert.equal(bars40[0]!.openTime, bars80[40]!.openTime, '切片必须取尾部最新 40 根');
 });
+
+test('★★★ #154 P1 #16 & P2 #16：getUniverse 失败绝不把空快照写入 20s 缓存，getOiRanking 按成交额排序后采样并规范化 symbol', async () => {
+  let tickerFail = true;
+  let tickerCalls = 0;
+  const market: MarketPort = {
+    ticker24h: async () => {
+      tickerCalls += 1;
+      if (tickerFail) throw new Error('upstream 503');
+      return [
+        {
+          symbol: 'LOWVOLUSDT',
+          priceChange: '1',
+          priceChangePercent: '1.0',
+          weightedAvgPrice: '10',
+          lastPrice: '10',
+          lastQty: '1',
+          openPrice: '9.9',
+          highPrice: '11',
+          lowPrice: '9',
+          volume: '100',
+          quoteVolume: '1000',
+          openTime: 0,
+          closeTime: 0,
+          count: 0,
+        },
+        {
+          symbol: 'BTCUSDT',
+          priceChange: '100',
+          priceChangePercent: '2.0',
+          weightedAvgPrice: '70000',
+          lastPrice: '70000',
+          lastQty: '1',
+          openPrice: '69900',
+          highPrice: '71000',
+          lowPrice: '69000',
+          volume: '10000',
+          quoteVolume: '700000000',
+          openTime: 0,
+          closeTime: 0,
+          count: 0,
+        },
+      ];
+    },
+    premiumIndex: async () => [
+      { symbol: 'LOWVOLUSDT', markPrice: '10', indexPrice: '10', estimatedSettlePrice: '0', lastFundingRate: '0.0001', nextFundingTime: 0, interestRate: '0', time: 0 },
+      { symbol: 'BTCUSDT', markPrice: '70000', indexPrice: '70000', estimatedSettlePrice: '0', lastFundingRate: '0.0002', nextFundingTime: 0, interestRate: '0', time: 0 },
+    ],
+    klines: async () => makeKlines(10, 0.5),
+    fetchClosedKlines: async () => makeKlines(10, 0.5),
+    openInterest: async () => null,
+    openInterestHist: async (sym) => [
+      { symbol: sym, sumOpenInterest: '100', sumOpenInterestValue: '1000', timestamp: 1 },
+      { symbol: sym, sumOpenInterest: sym === 'BTCUSDT' ? '120' : '110', sumOpenInterestValue: '1200', timestamp: 2 },
+    ],
+    takerBuySellVolume: async () => [],
+    longShortRatio: async () => [],
+  };
+
+  const service = new MarketDataService(market, makeRegistry(['LOWVOLUSDT', 'BTCUSDT']));
+
+  /* 第 1 次 ticker24h 失败：返回空，但绝对不能写入 20s 缓存 */
+  const failedOverview = await service.getUniverseOverview();
+  assert.equal(failedOverview.length, 0);
+  assert.equal(tickerCalls, 1);
+
+  /* 第 2 次恢复正常：立即重新拉取而不是命中 20s 空缓存 */
+  tickerFail = false;
+  const recoveredOverview = await service.getUniverseOverview();
+  assert.equal(tickerCalls, 2, '上次失败不得被缓存 20s，下一次调用须立即恢复');
+  assert.equal(recoveredOverview.length, 2);
+
+  /* symbol 规范化查询标记价 & K 线缓存 */
+  const markMap = await service.markPricesOf(['btc_usdt', 'BTCUSDT']);
+  assert.equal(markMap.get('btc_usdt'), 70000);
+  assert.equal(markMap.get('BTCUSDT'), 70000);
+
+  /* getOiRanking 正常返回有限数值 */
+  const oiRows = await service.getOiRanking(1);
+  assert.equal(oiRows.length, 1);
+  assert.equal(oiRows[0]!.symbol, 'BTCUSDT');
+});

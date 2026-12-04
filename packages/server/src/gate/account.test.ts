@@ -19,11 +19,13 @@ const BTC: GateFuturesContract = {
   order_price_round: '0.1',
 };
 
-test('symbol 互转：BTC_USDT ↔ BTCUSDT', () => {
+test('symbol 互转：BTC_USDT ↔ BTCUSDT（含斜杠与分隔符规范化）', () => {
   assert.equal(gateContractToSymbol('BTC_USDT'), 'BTCUSDT');
   assert.equal(gateContractToSymbol('1000PEPE_USDT'), '1000PEPEUSDT');
   assert.equal(symbolToGateContract('BTCUSDT'), 'BTC_USDT');
   assert.equal(symbolToGateContract('btcusdt'), 'BTC_USDT');
+  assert.equal(symbolToGateContract('BTC/USDT'), 'BTC_USDT');
+  assert.equal(symbolToGateContract('btc-usdt'), 'BTC_USDT');
   assert.equal(symbolToGateContract('ETHBTC'), 'ETHBTC');
 });
 
@@ -168,4 +170,15 @@ test('账户读取器：余额与持仓都走同一套映射', async () => {
   assert.equal(positions.length, 1);
   assert.equal(positions[0]!.quantity, 0.005);
   assert.equal(positions[0]!.symbol, 'BTCUSDT');
+});
+
+test('★★★ #154 P2 #13：GateContractRegistry.quantityToSize 受 order_size_max 封顶约束', async () => {
+  const cappedContract: GateFuturesContract = {
+    ...BTC,
+    order_size_max: '500',
+  };
+  const registry = new GateContractRegistry(
+    { publicGet: async () => [cappedContract] } as unknown as ConstructorParameters<typeof GateContractRegistry>[0],
+  );
+  assert.equal(await registry.quantityToSize('BTC_USDT', 100), 500, '超大数量须受 order_size_max 封顶');
 });

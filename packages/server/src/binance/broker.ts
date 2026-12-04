@@ -626,6 +626,30 @@ export class BinanceBroker {
 
     const normalised: PlaceOrderRequest = { ...request, symbol };
 
+    // 限价单入口即拦截非正/非有限价格；BUY 向上、SELL 向下取整先于名义价值校验，
+    // 确保 BUY 限价向下取整后仍满足 minNotional（#154 P2 #13）。
+    if (!isConditional) {
+      if (request.type === 'LIMIT') {
+        if (!(typeof request.price === 'number' && Number.isFinite(request.price) && request.price > 0)) {
+          throw new Error(`${symbol} 的 LIMIT 委托缺少有效的正限价（price=${String(request.price)}）`);
+        }
+      }
+      if (typeof request.price === 'number' && Number.isFinite(request.price) && request.price > 0) {
+        // A buy limit must not round up into a worse price, nor a sell limit down.
+        const roundedPrice = this.registry.roundLimitPrice(
+          symbol,
+          request.price,
+          request.side === 'BUY' ? 'down' : 'up',
+        );
+        if (request.type === 'LIMIT' && !(Number.isFinite(roundedPrice) && roundedPrice > 0)) {
+          throw new Error(
+            `${symbol} 的限价 ${request.price} 按步长 ${this.registry.require(symbol).tickSize} 取整后为 0`,
+          );
+        }
+        normalised.price = roundedPrice;
+      }
+    }
+
     // Quantity: always floor, so rounding can never ask for more than intended.
     if (typeof request.quantity === 'number' && request.quantity > 0) {
       const rounded = this.registry.roundQuantity(symbol, request.quantity);
@@ -691,7 +715,8 @@ export class BinanceBroker {
       const exemptFromMinNotional =
         request.closePosition === true || request.reduceOnly === true;
 
-      let refPrice = request.price && request.price > 0 ? request.price : request.triggerPrice ?? 0;
+      let refPrice =
+        normalised.price && normalised.price > 0 ? normalised.price : request.triggerPrice ?? 0;
       if (!(refPrice > 0) && !exemptFromMinNotional) {
         refPrice = await this.getMarkPrice(symbol).catch(() => 0);
       }
@@ -762,13 +787,6 @@ export class BinanceBroker {
           `${symbol} 的 ${request.type} 触发价 ${normalised.triggerPrice} 会立即触发（当前标记价 ${markPrice}），已拒绝下单`,
         );
       }
-    } else if (typeof request.price === 'number' && request.price > 0) {
-      // A buy limit must not round up into a worse price, nor a sell limit down.
-      normalised.price = this.registry.roundLimitPrice(
-        symbol,
-        request.price,
-        request.side === 'BUY' ? 'down' : 'up',
-      );
     }
 
     if (isConditional) return this.placeAlgoOrder(normalised as PlaceOrderRequest & { symbol: string });
@@ -798,25 +816,36 @@ export class BinanceBroker {
 
     if (this.dryRun) return this.simulateStandard(request);
 
-    const response = await this.rest.signedRequest<BinanceOrderResponse>(
-      'POST',
-      '/fapi/v1/order',
-      params,
-      /*
-       * ⚠️ **下单请求绝不因为"结果未知"而重发。**
-       *
-       * 类注释（见文件头）承诺的是 "Never blind-retry an order" —— 而这条承诺
-       * 原来只停在注释里：`signedRequest` 对所有请求一视同仁地重试 3 次，
-       * 于是**一次传输超时（`AbortSignal.timeout`）就会把同一张市价单再发一遍**。
-       * 若第一张其实已经成交，`newClientOrderId` 不会挡住它（币安只要求该 id 在
-       * **未成交委托**中唯一）→ **仓位翻倍，而且多出来的那一半没有保护单**。
-       *
-       * `avoidAmbiguousRetry` 只屏蔽"结果未知"的重试（传输层错误、5xx）；
-       * `-1021` 时钟漂移与 `429` 限流仍然重试 —— 那两个是**明确未被接受**，
-       * 重发是安全的，而时钟漂移的重试正是下单能正常工作所依赖的。
-       */
-      { avoidAmbiguousRetry: true },
-    );
+    let response: BinanceOrderResponse;
+    try {
+      response = await this.rest.signedRequest<BinanceOrderResponse>(
+        'POST',
+        '/fapi/v1/order',
+        params,
+        /*
+         * ⚠️ **下单请求绝不因为"结果未知"而重发。**
+         *
+         * 类注释（见文件头）承诺的是 "Never blind-retry an order" —— 而这条承诺
+         * 原来只停在注释里：`signedRequest` 对所有请求一视同仁地重试 3 次，
+         * 于是**一次传输超时（`AbortSignal.timeout`）就会把同一张市价单再发一遍**。
+         * 若第一张其实已经成交，`newClientOrderId` 不会挡住它（币安只要求该 id 在
+         * **未成交委托**中唯一）→ **仓位翻倍，而且多出来的那一半没有保护单**。
+         *
+         * `avoidAmbiguousRetry` 只屏蔽"结果未知"的重试（传输层错误、5xx）；
+         * `-1021` 时钟漂移与 `429` 限流仍然重试 —— 那两个是**明确未被接受**，
+         * 重发是安全的，而时钟漂移的重试正是下单能正常工作所依赖的。
+         */
+        { avoidAmbiguousRetry: true },
+      );
+    } catch (error) {
+      if (!request.clientOrderId || !isAmbiguousPlacementError(error)) throw error;
+      const recovered = await this.recoverStandardOrder(request.symbol, request.clientOrderId);
+      if (!recovered) throw error;
+      log.warn(
+        `recovered ${request.symbol} order via origClientOrderId=${request.clientOrderId} → orderId=${recovered.orderId}`,
+      );
+      response = recovered;
+    }
     log.debug(`order ${request.type} ${request.side} ${request.symbol} → ${response.status}`, {
       orderId: response.orderId,
       qty: response.origQty,
@@ -858,13 +887,24 @@ export class BinanceBroker {
 
     if (this.dryRun) return this.simulateAlgo(request);
 
-    const response = await this.rest.signedRequest<BinanceAlgoOrderResponse>(
-      'POST',
-      '/fapi/v1/algoOrder',
-      params,
-      // 与普通下单同理：条件单「结果未知」时重发，可能挂出两张保护单。
-      { avoidAmbiguousRetry: true },
-    );
+    let response: BinanceAlgoOrderResponse;
+    try {
+      response = await this.rest.signedRequest<BinanceAlgoOrderResponse>(
+        'POST',
+        '/fapi/v1/algoOrder',
+        params,
+        // 与普通下单同理：条件单「结果未知」时重发，可能挂出两张保护单。
+        { avoidAmbiguousRetry: true },
+      );
+    } catch (error) {
+      if (!request.clientOrderId || !isAmbiguousPlacementError(error)) throw error;
+      const recovered = await this.recoverAlgoOrder(request.clientOrderId);
+      if (!recovered) throw error;
+      log.warn(
+        `recovered ${request.symbol} algo order via clientAlgoId=${request.clientOrderId} → algoId=${recovered.algoId}`,
+      );
+      response = recovered;
+    }
     log.debug(
       `algo ${request.type} ${request.side} ${request.symbol} trigger=${response.triggerPrice} → ${response.algoStatus}`,
       { algoId: response.algoId, closePosition: response.closePosition },
@@ -942,7 +982,41 @@ export class BinanceBroker {
         orderId,
       });
     } catch (error) {
-      log.debug(`getOrder(${symbol}, ${orderId}) failed: ${(error as Error).message}`);
+      const message = (error as Error).message ?? '';
+      const isNotFound =
+        (error instanceof BinanceApiError && (error.httpStatus === 404 || error.code === -2013)) ||
+        /-2013\b/.test(message) ||
+        /order does not exist/i.test(message);
+      if (isNotFound) {
+        log.debug(`getOrder(${symbol}, ${orderId}) not found: ${message}`);
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  private async recoverStandardOrder(
+    symbol: string,
+    origClientOrderId: string,
+  ): Promise<BinanceOrderResponse | null> {
+    try {
+      const found = await this.rest.signedRequest<BinanceOrderResponse>('GET', '/fapi/v1/order', {
+        symbol,
+        origClientOrderId,
+      });
+      return found && found.orderId ? found : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async recoverAlgoOrder(clientAlgoId: string): Promise<BinanceAlgoOrderResponse | null> {
+    try {
+      const found = await this.rest.signedRequest<BinanceAlgoOrderResponse>('GET', '/fapi/v1/algoOrder', {
+        clientAlgoId,
+      });
+      return found && found.algoId ? found : null;
+    } catch {
       return null;
     }
   }
@@ -1192,10 +1266,40 @@ export class BinanceBroker {
   /* ---------------------------------------------------------------------- */
 
   /** Recent fills for a symbol, used to reconcile fees and realised PnL. */
-  async getUserTrades(symbol: string, limit = 50): Promise<BinanceUserTrade[]> {
+  async getUserTrades(symbol: string, limit = 50, startTime?: number): Promise<BinanceUserTrade[]> {
     if (this.dryRun) return [];
+    const normSymbol = normalizeSymbol(symbol);
+    if (typeof startTime === 'number' && Number.isFinite(startTime) && startTime > 0) {
+      const from = Math.trunc(startTime);
+      const serverNowFn = (this.rest as { serverNowMs?: () => number }).serverNowMs;
+      const now = typeof serverNowFn === 'function' ? serverNowFn.call(this.rest) : Date.now();
+      const maxWindowMs = 7 * 24 * 60 * 60 * 1000 - 1;
+      if (now - from <= maxWindowMs) {
+        return this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
+          symbol: normSymbol,
+          limit,
+          startTime: from,
+        });
+      }
+      const seen = new Map<string, BinanceUserTrade>();
+      for (let cursor = from; cursor <= now; cursor += maxWindowMs + 1) {
+        const endTime = Math.min(cursor + maxWindowMs, now);
+        const chunk = await this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
+          symbol: normSymbol,
+          limit,
+          startTime: cursor,
+          endTime,
+        });
+        for (const trade of chunk) {
+          seen.set(`${String(trade.id)}:${String(trade.orderId)}:${trade.time}`, trade);
+        }
+      }
+      return [...seen.values()]
+        .sort((a, b) => a.time - b.time)
+        .slice(0, Math.max(0, limit));
+    }
     return this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
-      symbol: normalizeSymbol(symbol),
+      symbol: normSymbol,
       limit,
     });
   }
@@ -1281,6 +1385,9 @@ export class BinanceBroker {
     const at = Date.now();
     const quantity = request.quantity ?? 0;
     const limitPrice = request.price ?? 0;
+    if (!(Number.isFinite(limitPrice) && limitPrice > 0)) {
+      throw new Error(`${request.symbol} 的 LIMIT 模拟委托缺少有效的正限价（price=${String(request.price)}）`);
+    }
     const markPrice = (await this.getMarkPrice(request.symbol)) || 0;
     const tif = request.timeInForce ?? 'GTC';
     const touched =
@@ -1515,6 +1622,11 @@ export function normalizeAlgo(response: BinanceAlgoOrderResponse): PlacedOrder {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isAmbiguousPlacementError(error: unknown): boolean {
+  if (!(error instanceof BinanceApiError)) return true;
+  return error.httpStatus === 0 || error.httpStatus >= 500 || error.isDuplicateClientId;
 }
 
 /**

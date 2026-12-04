@@ -121,10 +121,38 @@ export function preserveBigIds(text: string): string {
 }
 
 /**
+ * 将有限数字格式化为不含科学计数法的十进制字符串。
+ * JS 的 `String(7e-7)` 会输出 `"7e-7"`，币安接口按 `-1100`/`-1111` 拒单。
+ */
+export function formatPlainNumber(value: number): string {
+  const str = String(value);
+  const match = /^(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)$/.exec(str);
+  if (!match) return str;
+  const sign = match[1] ?? '';
+  const intPart = match[2] ?? '';
+  const fracPart = match[3] ?? '';
+  const exp = Number(match[4]);
+  const digits = `${intPart}${fracPart}`;
+  if (exp < 0) {
+    const zeros = -exp - intPart.length;
+    if (zeros >= 0) return `${sign}0.${'0'.repeat(zeros)}${digits}`;
+    const splitAt = intPart.length + exp;
+    return `${sign}${digits.slice(0, splitAt)}.${digits.slice(splitAt)}`;
+  }
+  const pad = exp - fracPart.length;
+  if (pad >= 0) return `${sign}${digits}${'0'.repeat(pad)}`;
+  const splitAt = intPart.length + exp;
+  return `${sign}${digits.slice(0, splitAt)}.${digits.slice(splitAt)}`;
+}
+
+/**
  * 高优先级交易/风控请求：跳过 75% 行情软限速（仍严格遵守 429/418 退避），
- * 避免行情 K 线/OI 轮询把权重打到 75% 后阻塞止损、撤单与紧急平仓。
+ * 避免行情 K 线/OI 轮询把权重打到 75% 后阻塞止损、撤单、紧急平仓及下单前置查询。
  */
 export function isTradingPriorityRequest(method: HttpMethod, path: string): boolean {
+  if (method === 'GET') {
+    return /^\/fapi\/v\d+\/(?:premiumIndex|order|algoOrder)(?:$|\?)/i.test(path);
+  }
   if (method !== 'POST' && method !== 'DELETE') return false;
   return /^\/fapi\/v\d+\/(?:order|algoOrder|allOpenOrders|algoOpenOrders|leverage|marginType|positionSide\/dual)(?:$|\?)/i.test(
     path,
@@ -299,6 +327,11 @@ export class BinanceRest {
    */
   currentUsedWeight1m(nowMs = Date.now()): number {
     return Math.round(decayWeight(this.usedWeight1m, this.weightWindowStart, nowMs));
+  }
+
+  /** 按币安服务端时钟偏移校正后的当前毫秒时间戳。 */
+  serverNowMs(): number {
+    return Date.now() + this.timeOffset;
   }
 
   /* ---------------------------------------------------------------------- */
@@ -568,7 +601,14 @@ export class BinanceRest {
 
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined || value === null) continue;
-      search.append(key, String(value));
+      if (typeof value === 'number') {
+        if (!Number.isFinite(value)) {
+          throw new Error(`Binance 请求参数 ${key} 非有限数值：${String(value)}`);
+        }
+        search.append(key, formatPlainNumber(value));
+      } else {
+        search.append(key, String(value));
+      }
     }
 
     if (signed) {

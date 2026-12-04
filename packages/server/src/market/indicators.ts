@@ -84,22 +84,29 @@ export function ema(values: number[], period: number): Array<number | null> {
   const out = emptySeries(values.length);
   if (!isUsablePeriod(period) || values.length < period) return out;
 
-  let seed = 0;
-  for (let i = 0; i < period; i += 1) {
-    const v = values[i];
-    if (v === undefined) return out; // dense input: unreachable
-    seed += v;
-  }
-
   const k = 2 / (period + 1);
-  let previous = seed / period;
-  out[period - 1] = previous;
+  let seedSum = 0;
+  let seedCount = 0;
+  let previous: number | null = null;
 
-  for (let i = period; i < values.length; i += 1) {
+  for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
-    if (v === undefined) return out;
-    previous = v * k + previous * (1 - k);
-    out[i] = previous;
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+
+    if (previous === null) {
+      seedSum += v;
+      seedCount += 1;
+      if (seedCount === period) {
+        previous = seedSum / period;
+        out[i] = previous;
+      }
+      continue;
+    }
+
+    const next: number = v * k + previous * (1 - k);
+    if (!Number.isFinite(next)) continue;
+    previous = next;
+    out[i] = next;
   }
 
   return out;
@@ -109,8 +116,8 @@ export function ema(values: number[], period: number): Array<number | null> {
  * Simple moving average over a trailing window of exactly `period` values.
  *
  * Runs a rolling sum (add the entering value, subtract the leaving one) so the
- * cost stays O(n) regardless of period. The first window is summed directly,
- * which keeps the float error from compounding over a long series.
+ * cost stays O(n) regardless of period. Non-finite elements are excluded from
+ * the sum and suppress output only for the `period` windows overlapping them.
  *
  * Indices `0 .. period - 2` are `null`.
  */
@@ -119,17 +126,27 @@ export function sma(values: number[], period: number): Array<number | null> {
   if (!isUsablePeriod(period) || values.length < period) return out;
 
   let sum = 0;
+  let invalidInWindow = 0;
   for (let i = 0; i < values.length; i += 1) {
     const v = values[i];
-    if (v === undefined) return out;
-    sum += v;
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      sum += v;
+    } else {
+      invalidInWindow += 1;
+    }
 
     if (i >= period) {
       const leaving = values[i - period];
-      if (leaving === undefined) return out;
-      sum -= leaving;
+      if (typeof leaving === 'number' && Number.isFinite(leaving)) {
+        sum -= leaving;
+      } else {
+        invalidInWindow -= 1;
+      }
     }
-    if (i >= period - 1) out[i] = sum / period;
+    if (i >= period - 1 && invalidInWindow === 0) {
+      const mean = sum / period;
+      if (Number.isFinite(mean)) out[i] = mean;
+    }
   }
 
   return out;
@@ -152,29 +169,40 @@ export function rsi(values: number[], period: number): Array<number | null> {
   const out = emptySeries(values.length);
   if (!isUsablePeriod(period) || values.length <= period) return out;
 
-  // Seed: simple mean of the first `period` changes (closes[0] → closes[period]).
   let avgGain = 0;
   let avgLoss = 0;
-  for (let i = 1; i <= period; i += 1) {
-    const current = values[i];
-    const previous = values[i - 1];
-    if (current === undefined || previous === undefined) return out;
-    const change = current - previous;
-    if (change > 0) avgGain += change;
-    else avgLoss -= change;
-  }
-  avgGain /= period;
-  avgLoss /= period;
-  out[period] = rsiFromAverages(avgGain, avgLoss);
+  let lastValid: number | null = null;
+  let seedChanges = 0;
+  let seeded = false;
 
-  for (let i = period + 1; i < values.length; i += 1) {
+  for (let i = 0; i < values.length; i += 1) {
     const current = values[i];
-    const previous = values[i - 1];
-    if (current === undefined || previous === undefined) return out;
-    const change = current - previous;
+    if (typeof current !== 'number' || !Number.isFinite(current)) continue;
+
+    if (lastValid === null) {
+      lastValid = current;
+      continue;
+    }
+
+    const change = current - lastValid;
+    lastValid = current;
+    if (!Number.isFinite(change)) continue;
+
+    if (!seeded) {
+      if (change > 0) avgGain += change;
+      else avgLoss -= change;
+      seedChanges += 1;
+      if (seedChanges === period) {
+        avgGain /= period;
+        avgLoss /= period;
+        seeded = true;
+        out[i] = rsiFromAverages(avgGain, avgLoss);
+      }
+      continue;
+    }
+
     const gain = change > 0 ? change : 0;
     const loss = change < 0 ? -change : 0;
-
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
     out[i] = rsiFromAverages(avgGain, avgLoss);
@@ -199,38 +227,47 @@ export function atr(klines: Kline[], period: number): Array<number | null> {
   const out = emptySeries(klines.length);
   if (!isUsablePeriod(period) || klines.length <= period) return out;
 
-  // True range for every bar, including bar 0's high-low special case.
-  const trueRange = new Array<number>(klines.length).fill(0);
+  const trueRange = new Array<number | null>(klines.length).fill(null);
+  let lastValidClose: number | null = null;
   for (let i = 0; i < klines.length; i += 1) {
     const bar = klines[i];
-    if (bar === undefined) return out;
-    const range = bar.high - bar.low;
-    if (i === 0) {
-      trueRange[i] = range;
+    if (
+      !bar ||
+      !Number.isFinite(bar.high) ||
+      !Number.isFinite(bar.low) ||
+      !Number.isFinite(bar.close)
+    ) {
       continue;
     }
-    const previous = klines[i - 1];
-    if (previous === undefined) return out;
-    trueRange[i] = Math.max(
-      range,
-      Math.abs(bar.high - previous.close),
-      Math.abs(bar.low - previous.close),
-    );
+    const range = bar.high - bar.low;
+    const tr =
+      i === 0 || lastValidClose === null
+        ? range
+        : Math.max(range, Math.abs(bar.high - lastValidClose), Math.abs(bar.low - lastValidClose));
+    lastValidClose = bar.close;
+    if (Number.isFinite(tr) && tr >= 0) {
+      trueRange[i] = tr;
+    }
   }
 
-  let previousAtr = 0;
-  for (let i = 1; i <= period; i += 1) {
+  let seedSum = 0;
+  let seedCount = 0;
+  let previousAtr: number | null = null;
+  for (let i = 1; i < klines.length; i += 1) {
     const tr = trueRange[i];
-    if (tr === undefined) return out;
-    previousAtr += tr;
-  }
-  previousAtr /= period;
-  out[period] = previousAtr;
-
-  for (let i = period + 1; i < klines.length; i += 1) {
-    const tr = trueRange[i];
-    if (tr === undefined) return out;
-    previousAtr = (previousAtr * (period - 1) + tr) / period;
+    if (tr === null || tr === undefined || !Number.isFinite(tr)) continue;
+    if (previousAtr === null) {
+      seedSum += tr;
+      seedCount += 1;
+      if (seedCount === period) {
+        previousAtr = seedSum / period;
+        if (Number.isFinite(previousAtr)) out[i] = previousAtr;
+      }
+      continue;
+    }
+    const nextAtr: number = (previousAtr * (period - 1) + tr) / period;
+    if (!Number.isFinite(nextAtr)) continue;
+    previousAtr = nextAtr;
     out[i] = previousAtr;
   }
 
@@ -267,8 +304,11 @@ export function macd(
   for (let i = 0; i < values.length; i += 1) {
     const f = fastLine[i];
     const s = slowLine[i];
-    if (f === null || f === undefined || s === null || s === undefined) continue;
+    if (typeof f !== 'number' || !Number.isFinite(f) || typeof s !== 'number' || !Number.isFinite(s)) {
+      continue;
+    }
     const value = f - s;
+    if (!Number.isFinite(value)) continue;
     line[i] = value;
     dense.push(value);
     denseIndices.push(i);
@@ -278,12 +318,13 @@ export function macd(
   for (let j = 0; j < denseIndices.length; j += 1) {
     const index = denseIndices[j];
     const value = denseSignal[j];
-    if (index === undefined || value === null || value === undefined) continue;
+    if (index === undefined || typeof value !== 'number' || !Number.isFinite(value)) continue;
     signalLine[index] = value;
 
     const lineValue = line[index];
-    if (lineValue !== null && lineValue !== undefined) {
-      histogram[index] = lineValue - value;
+    if (typeof lineValue === 'number' && Number.isFinite(lineValue)) {
+      const hist = lineValue - value;
+      if (Number.isFinite(hist)) histogram[index] = hist;
     }
   }
 
@@ -298,7 +339,9 @@ export function macd(
 export function last<T>(series: Array<T | null>): T | null {
   for (let i = series.length - 1; i >= 0; i -= 1) {
     const value = series[i];
-    if (value !== null && value !== undefined) return value;
+    if (value !== null && value !== undefined && (typeof value !== 'number' || Number.isFinite(value))) {
+      return value;
+    }
   }
   return null;
 }

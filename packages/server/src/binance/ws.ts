@@ -5,7 +5,7 @@ import {
   stalenessThresholdMs,
   type BinanceEndpoints,
 } from './endpoints.js';
-import type { BinanceRest } from './rest.js';
+import { preserveBigIds, type BinanceRest } from './rest.js';
 import { BinanceApiError } from './types.js';
 import type {
   BinanceWsAccountConfigUpdateEvent,
@@ -38,6 +38,13 @@ function fullJitterBackoff(attempt: number): number {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 保留 WS 推送里的 15 位以上整数 id（包含 Binance ORDER_TRADE_UPDATE 的短字段 `o.i` / `o.t`）。
+ */
+export function preserveWsBigIds(text: string): string {
+  return preserveBigIds(text).replace(/"(i|t|[A-Za-z]*[Ii]d)":\s*(\d{15,})/g, '"$1":"$2"');
 }
 
 /* -------------------------------------------------------------------------- */
@@ -73,6 +80,10 @@ export interface ResilientStreamOptions {
   idleSilenceExpected?: boolean;
   /** 可选覆盖看门狗巡检周期（仅测试加速使用，默认 10,000ms）。 */
   watchdogIntervalMs?: number;
+  /** 主动 WS ping 保活间隔（毫秒，默认 30,000ms；传 0 关闭主动 ping）。 */
+  heartbeatIntervalMs?: number;
+  /** 等待 pong 响应超时阈值（毫秒，默认 15,000ms）。 */
+  heartbeatTimeoutMs?: number;
   /** Called once per successfully received data message. */
   onData?: (stream: string, payload: unknown) => void;
   /** Called when the connection becomes live, and again when it is lost. */
@@ -109,6 +120,9 @@ export class ResilientStream {
   private openedAt = 0;
   private lastMessageAt = 0;
   private lastPingAt = 0;
+  private lastSentPingAt = 0;
+  private lastPongAt = 0;
+  private pendingPongSince = 0;
   private connectGen = 0;
   private lastDataByStream = new Map<string, number>();
   private watchdog: NodeJS.Timeout | null = null;
@@ -120,6 +134,9 @@ export class ResilientStream {
   /** Proactive reconnect at 23h, safely inside Binance's 24-hour cap. */
   private static readonly ROTATE_AFTER_MS = 23 * 60 * 60 * 1000;
   private static readonly WATCHDOG_INTERVAL_MS = 10_000;
+  private static readonly HEARTBEAT_INTERVAL_MS = 30_000;
+  private static readonly HEARTBEAT_TIMEOUT_MS = 15_000;
+  private static readonly CLEAN_CLOSE_MIN_UPTIME_MS = 10_000;
   /** Binance Futures 约每 3 分钟发送一次 WS ping；10 分钟内收到过即视为传输层存活。 */
   private static readonly IDLE_HEARTBEAT_MAX_AGE_MS = 10 * 60 * 1000;
 
@@ -193,7 +210,8 @@ export class ResilientStream {
       return;
     }
 
-    await this.teardown();
+    const forceTerminate = /^(?:heartbeat-|watchdog-)/.test(reason);
+    await this.teardown(forceTerminate);
     if (this.stopped || gen !== this.connectGen) return;
 
     const socket = new WebSocket(url, {
@@ -206,6 +224,9 @@ export class ResilientStream {
     this.openedAt = 0;
     this.lastMessageAt = 0;
     this.lastPingAt = 0;
+    this.lastSentPingAt = 0;
+    this.lastPongAt = 0;
+    this.pendingPongSince = 0;
 
     socket.on('open', () => {
       if (this.socket !== socket) return;
@@ -229,7 +250,7 @@ export class ResilientStream {
 
       let envelope: { stream?: string; data?: unknown };
       try {
-        envelope = JSON.parse(raw.toString()) as { stream?: string; data?: unknown };
+        envelope = JSON.parse(preserveWsBigIds(raw.toString())) as { stream?: string; data?: unknown };
       } catch {
         log.debug(`[${this.options.name}] ignored unparseable frame`);
         return;
@@ -250,7 +271,9 @@ export class ResilientStream {
 
     socket.on('pong', () => {
       if (this.socket !== socket) return;
-      this.lastPingAt = Date.now();
+      const now = Date.now();
+      this.lastPongAt = now;
+      this.pendingPongSince = 0;
     });
 
     /*
@@ -277,9 +300,13 @@ export class ResilientStream {
       const detail = `close ${code}${reason.length ? ` ${reason.toString()}` : ''}`;
       if (this.stopped) return;
 
-      // A clean close or a planned rotation deserves an immediate retry;
-      // anything else is a fault and backs off.
-      const immediate = code === 1000;
+      // 只有稳定运行后的干净关闭才立即重连；握手未稳或短时闪断的 1000 一律退避，避免无上限热循环。
+      const uptimeMs = this.openedAt > 0 ? Date.now() - this.openedAt : 0;
+      const prematureCleanClose =
+        this.openedAt === 0 ||
+        uptimeMs < ResilientStream.CLEAN_CLOSE_MIN_UPTIME_MS ||
+        (this.lastMessageAt === 0 && !this.options.idleSilenceExpected && uptimeMs < 30_000);
+      const immediate = code === 1000 && !prematureCleanClose;
       log.warn(`[${this.options.name}] 连接已断开：${detail}`);
       this.setState('reconnecting', detail);
       if (immediate) {
@@ -320,10 +347,53 @@ export class ResilientStream {
     this.watchdog = setInterval(() => {
       if (this.stopped) return;
 
+      const now = Date.now();
+      const hbInterval = this.options.heartbeatIntervalMs ?? ResilientStream.HEARTBEAT_INTERVAL_MS;
+      const hbTimeout = Math.max(20, this.options.heartbeatTimeoutMs ?? ResilientStream.HEARTBEAT_TIMEOUT_MS);
+
+      if (this.socket?.readyState === WebSocket.OPEN && this.openedAt > 0 && hbInterval > 0) {
+        if (this.pendingPongSince > 0 && now - this.pendingPongSince > hbTimeout) {
+          log.error(
+            `[${this.options.name}] WS 心跳 pong 超时（>${hbTimeout}ms），判定半开断连；强制重连`,
+          );
+          this.attempt += 1;
+          void this.connect('heartbeat-timeout');
+          return;
+        }
+        const lastProbe = Math.max(this.openedAt, this.lastSentPingAt, this.lastPongAt);
+        if (this.pendingPongSince === 0 && now - lastProbe >= hbInterval) {
+          try {
+            this.socket.ping();
+            this.lastSentPingAt = now;
+            this.pendingPongSince = now;
+          } catch (error) {
+            log.warn(`[${this.options.name}] 发送 WS ping 失败：${(error as Error).message}`);
+            this.attempt += 1;
+            void this.connect('heartbeat-send-failed');
+            return;
+          }
+        }
+      }
+
       const hasRecentHeartbeat =
         this.options.idleSilenceExpected === true &&
         this.lastPingAt > 0 &&
-        Date.now() - this.lastPingAt < ResilientStream.IDLE_HEARTBEAT_MAX_AGE_MS;
+        now - this.lastPingAt < ResilientStream.IDLE_HEARTBEAT_MAX_AGE_MS;
+
+      if (
+        this.options.idleSilenceExpected === true &&
+        this.socket?.readyState === WebSocket.OPEN &&
+        this.openedAt > 0 &&
+        now - Math.max(this.openedAt, this.lastPingAt, this.lastMessageAt) >
+          ResilientStream.IDLE_HEARTBEAT_MAX_AGE_MS
+      ) {
+        log.error(
+          `[${this.options.name}] 超过 ${Math.round(ResilientStream.IDLE_HEARTBEAT_MAX_AGE_MS / 60_000)} 分钟未收到服务端 ping 或业务帧；判定静默断连并重连`,
+        );
+        this.attempt += 1;
+        void this.connect('watchdog-heartbeat-lost');
+        return;
+      }
 
       /*
        * ⚠️ **也要盯住「握手成功但从未收到首帧」的静默僵尸连接（2026-11-23 P1 修复）**。
@@ -339,7 +409,7 @@ export class ResilientStream {
        */
       if (this.state !== 'live') {
         if (this.socket?.readyState === WebSocket.OPEN && this.openedAt > 0) {
-          const openSilence = Date.now() - this.openedAt;
+          const openSilence = now - this.openedAt;
           if (openSilence > this.stalenessWindowMs()) {
             if (hasRecentHeartbeat) {
               log.info(
@@ -358,7 +428,7 @@ export class ResilientStream {
         return;
       }
 
-      const silence = Date.now() - this.lastMessageAt;
+      const silence = now - this.lastMessageAt;
       if (silence > this.stalenessWindowMs()) {
         if (hasRecentHeartbeat) {
           log.info(
@@ -381,18 +451,18 @@ export class ResilientStream {
         const last = this.lastDataByStream.get(stream);
         if (last === undefined) continue;
         const threshold = stalenessThresholdMs(stream) * 3;
-        if (Date.now() - last > threshold) {
+        if (now - last > threshold) {
           log.warn(
-            `[${this.options.name}] stream ${stream} silent for ${Math.round((Date.now() - last) / 1000)}s`,
+            `[${this.options.name}] stream ${stream} silent for ${Math.round((now - last) / 1000)}s`,
           );
-          this.lastDataByStream.set(stream, Date.now());
+          this.lastDataByStream.set(stream, now);
         }
       }
     }, intervalMs);
   }
 
   /** Close the current socket and wait for it to actually terminate. */
-  private async teardown(): Promise<void> {
+  private async teardown(forceTerminate = false): Promise<void> {
     if (this.rotationTimer) {
       clearTimeout(this.rotationTimer);
       this.rotationTimer = null;
@@ -416,8 +486,17 @@ export class ResilientStream {
         resolve();
       });
       try {
-        socket.close(1000, 'reconnect');
+        if (forceTerminate || socket.readyState === WebSocket.CONNECTING) {
+          socket.terminate();
+        } else {
+          socket.close(1000, 'reconnect');
+        }
       } catch {
+        try {
+          socket.terminate();
+        } catch {
+          /* already gone */
+        }
         clearTimeout(timer);
         resolve();
       }

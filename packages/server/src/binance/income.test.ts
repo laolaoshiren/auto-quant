@@ -457,3 +457,31 @@ test('★ commissionsInFills 按 tradeId 精确匹配结算资产手续费并去
   assert.equal(dup.matched, 0);
   assert.equal(dup.entryFee + dup.exitFee, 0);
 });
+
+test('★★★ #154 P1 #17：commissionsInWindow / commissionsInFills 保留 Gate 正值返佣符号（不为 Math.abs 误转为正手续费支出）', () => {
+  const rebateEvents = [
+    income({ incomeType: 'COMMISSION', income: '-0.05', asset: 'USDT', time: 1000, tradeId: 'open1' }),
+    income({ incomeType: 'COMMISSION', income: '0.02', asset: 'USDT', time: 2000, tradeId: 'close1' }),
+  ];
+
+  const win = commissionsInWindow(
+    rebateEvents,
+    'POWERUSDT',
+    new Date(1000).toISOString(),
+    new Date(2000).toISOString(),
+  );
+  assert.ok(Math.abs(win.entryFee - 0.05) < 1e-12);
+  assert.ok(Math.abs(win.exitFee - -0.02) < 1e-12, `Maker 返佣应记为负手续费 -0.02，实得 ${win.exitFee}`);
+
+  const claimed = new Set<string>();
+  const fills = commissionsInFills(
+    rebateEvents,
+    ['open1', 'close1'],
+    new Date(1000).toISOString(),
+    new Date(2000).toISOString(),
+    claimed,
+  );
+  assert.equal(fills.matched, 2);
+  assert.ok(Math.abs(fills.entryFee - 0.05) < 1e-12);
+  assert.ok(Math.abs(fills.exitFee - -0.02) < 1e-12, `Maker 返佣不得被 Math.abs 反转为 +0.02，实得 ${fills.exitFee}`);
+});

@@ -48,6 +48,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { roundPrice, stepDecimals, SymbolRegistry } from './symbols.js';
+import { formatPlainNumber } from './rest.js';
 import type { BinanceExchangeInfo } from './types.js';
 
 test('★★★ stepDecimals 必须认得科学计数法 —— String(1e-7) 是 "1e-7" 而不是小数', () => {
@@ -200,4 +201,67 @@ test('★★ 所有实际 tickSize 取值都要能取整出非零价格 —— �
       `★★ tickSize=${tickSize} 时触发价必须是正数`,
     );
   }
+});
+
+test('★★★ #154 P2 #12：formatPlainNumber 展开极小科学计数法为纯十进制串；fromExchangeInfo 过滤 tickSize<=0/stepSize<=0', () => {
+  assert.equal(formatPlainNumber(7e-7), '0.0000007');
+  assert.equal(formatPlainNumber(1.23e-8), '0.0000000123');
+  assert.equal(formatPlainNumber(-5e-7), '-0.0000005');
+  assert.equal(formatPlainNumber(0.00125), '0.00125');
+
+  const brokenInfo = {
+    exchangeFilters: [],
+    rateLimits: [],
+    serverTime: 0,
+    symbols: [
+      {
+        symbol: 'BADTICKUSDT',
+        pair: 'BADTICKUSDT',
+        contractType: 'PERPETUAL',
+        deliveryDate: 0,
+        status: 'TRADING',
+        baseAsset: 'BAD',
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        pricePrecision: 4,
+        quantityPrecision: 1,
+        baseAssetPrecision: 8,
+        quotePrecision: 8,
+        underlyingType: 'COIN',
+        orderTypes: [],
+        timeInForce: [],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0' },
+          { filterType: 'LOT_SIZE', stepSize: '0.1', minQty: '0.1', maxQty: '100' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      },
+      {
+        symbol: 'GOODUSDT',
+        pair: 'GOODUSDT',
+        contractType: 'PERPETUAL',
+        deliveryDate: 0,
+        status: 'TRADING',
+        baseAsset: 'GOOD',
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 3,
+        baseAssetPrecision: 8,
+        quotePrecision: 8,
+        underlyingType: 'COIN',
+        orderTypes: [],
+        timeInForce: [],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0.01' },
+          { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      },
+    ],
+  } as unknown as BinanceExchangeInfo;
+
+  const reg = SymbolRegistry.fromExchangeInfo(brokenInfo);
+  assert.equal(reg.get('BADTICKUSDT'), undefined, 'tickSize<=0 的异常合约不得进入可用表');
+  assert.ok(reg.get('GOODUSDT'));
 });

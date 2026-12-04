@@ -130,3 +130,32 @@ test('数据缺失的标的被跳过，而不是当成 0 混进榜里', () => {
   assert.equal(r.quoteVolume.length, 1, '价格无效的标的该被跳过');
   assert.equal(r.quoteVolume[0]!.symbol, 'OKUSDT');
 });
+
+test('★★★ #154 P2 #16：price 为 NaN/Infinity 被过滤，high/low 异常时振幅不产生 NaN', () => {
+  const nanPrice: RankableTicker = {
+    symbol: 'NANPRICEUSDT',
+    price: Number.NaN,
+    low24h: 10,
+    high24h: 12,
+    changePercent24h: 5,
+    quoteVolume24h: 500_000_000,
+    fundingRate: 0,
+  };
+  const nanHigh: RankableTicker = {
+    symbol: 'NANHIGHUSDT',
+    price: 100,
+    low24h: 90,
+    high24h: Number.NaN,
+    changePercent24h: 1,
+    quoteVolume24h: 200_000_000,
+    fundingRate: 0,
+  };
+  const r = rankUniverse({
+    tickers: [nanPrice, nanHigh, ticker('OKUSDT', { changePercent24h: 2, quoteVolume24h: 100_000_000, amplitudePercent: 5 })],
+    limit: 5,
+    minQuoteVolume24h: 10_000_000,
+  });
+  assert.equal(r.quoteVolume.some((x) => x.symbol === 'NANPRICEUSDT'), false);
+  const badRow = r.volatility.find((x) => x.symbol === 'NANHIGHUSDT');
+  assert.ok(badRow && Number.isFinite(badRow.value) && badRow.value === 0);
+});

@@ -28,7 +28,13 @@ export class BinanceMarketData {
       interval,
       limit: Math.min(limit, 1500),
     });
-    return rows.map(toKline);
+    if (!Array.isArray(rows)) return [];
+    const out: Kline[] = [];
+    for (const row of rows) {
+      const parsed = parseBinanceKline(row);
+      if (parsed) out.push(parsed);
+    }
+    return out;
   }
 
   /**
@@ -40,7 +46,8 @@ export class BinanceMarketData {
   async fetchClosedKlines(symbol: string, interval: Timeframe, limit = 100): Promise<Kline[]> {
     const rows = await this.klines(symbol, interval, limit + 1);
     if (rows.length === 0) return [];
-    const now = Date.now();
+    const serverNowFn = (this.rest as { serverNowMs?: () => number }).serverNowMs;
+    const now = typeof serverNowFn === 'function' ? serverNowFn.call(this.rest) : Date.now();
     return rows.filter((k) => k.closeTime < now);
   }
 
@@ -49,7 +56,11 @@ export class BinanceMarketData {
       '/fapi/v1/ticker/24hr',
       symbol ? { symbol: normalizeSymbol(symbol) } : {},
     );
-    return Array.isArray(response) ? response : [response];
+    const list = Array.isArray(response) ? response : response && typeof response === 'object' ? [response] : [];
+    return list.filter(
+      (row): row is BinanceTicker24h =>
+        Boolean(row && typeof row === 'object' && typeof row.symbol === 'string' && row.symbol.length > 0),
+    );
   }
 
   /**
@@ -61,7 +72,11 @@ export class BinanceMarketData {
       '/fapi/v1/premiumIndex',
       symbol ? { symbol: normalizeSymbol(symbol) } : {},
     );
-    return Array.isArray(response) ? response : [response];
+    const list = Array.isArray(response) ? response : response && typeof response === 'object' ? [response] : [];
+    return list.filter(
+      (row): row is BinancePremiumIndex =>
+        Boolean(row && typeof row === 'object' && typeof row.symbol === 'string' && row.symbol.length > 0),
+    );
   }
 
   async openInterest(symbol: string): Promise<number | null> {
@@ -88,11 +103,18 @@ export class BinanceMarketData {
     limit = 48,
   ): Promise<BinanceOpenInterestHist[]> {
     try {
-      return await this.rest.publicGet<BinanceOpenInterestHist[]>('/futures/data/openInterestHist', {
+      const rows = await this.rest.publicGet<BinanceOpenInterestHist[]>('/futures/data/openInterestHist', {
         symbol: normalizeSymbol(symbol),
         period,
         limit: Math.min(limit, 500),
       });
+      if (!Array.isArray(rows)) return [];
+      return rows.filter(
+        (r) =>
+          Boolean(r && typeof r === 'object') &&
+          Number.isFinite(Number(r.sumOpenInterest)) &&
+          Number.isFinite(Number(r.timestamp)),
+      );
     } catch (error) {
       log.debug(`openInterestHist failed for ${symbol}: ${(error as Error).message}`);
       return [];
@@ -117,15 +139,21 @@ export class BinanceMarketData {
         period,
         limit: Math.min(limit, 500),
       });
-      return rows.map((r) => {
+      if (!Array.isArray(rows)) return [];
+      const out: Array<{ buyVol: number; sellVol: number; timestamp: number }> = [];
+      for (const r of rows) {
+        if (!r || typeof r !== 'object') continue;
+        const ts = Number(r.timestamp);
+        if (!Number.isFinite(ts)) continue;
         const buyVol = Number(r.buyVol);
         const sellVol = Number(r.sellVol);
-        return {
-          buyVol: Number.isFinite(buyVol) ? buyVol : 0,
-          sellVol: Number.isFinite(sellVol) ? sellVol : 0,
-          timestamp: r.timestamp,
-        };
-      });
+        out.push({
+          buyVol: Number.isFinite(buyVol) && buyVol >= 0 ? buyVol : 0,
+          sellVol: Number.isFinite(sellVol) && sellVol >= 0 ? sellVol : 0,
+          timestamp: ts,
+        });
+      }
+      return out;
     } catch (error) {
       log.debug(`takerBuySellVolume failed for ${symbol}: ${(error as Error).message}`);
       return [];
@@ -148,11 +176,19 @@ export class BinanceMarketData {
         period,
         limit: Math.min(limit, 500),
       });
-      return rows.map((r) => ({
-        longAccount: Number(r.longAccount),
-        shortAccount: Number(r.shortAccount),
-        timestamp: r.timestamp,
-      }));
+      if (!Array.isArray(rows)) return [];
+      const out: Array<{ longAccount: number; shortAccount: number; timestamp: number }> = [];
+      for (const r of rows) {
+        if (!r || typeof r !== 'object') continue;
+        const longAccount = Number(r.longAccount);
+        const shortAccount = Number(r.shortAccount);
+        const timestamp = Number(r.timestamp);
+        if (!Number.isFinite(longAccount) || !Number.isFinite(shortAccount) || !Number.isFinite(timestamp)) {
+          continue;
+        }
+        out.push({ longAccount, shortAccount, timestamp });
+      }
+      return out;
     } catch (error) {
       log.debug(`longShortRatio failed for ${symbol}: ${(error as Error).message}`);
       return [];
@@ -160,18 +196,75 @@ export class BinanceMarketData {
   }
 }
 
+function parseBinanceKline(row: unknown): Kline | null {
+  if (!Array.isArray(row) || row.length < 11) return null;
+  const openTime = Number(row[0]);
+  const open = Number(row[1]);
+  const high = Number(row[2]);
+  const low = Number(row[3]);
+  const close = Number(row[4]);
+  const volume = Number(row[5]);
+  const closeTime = Number(row[6]);
+  const quoteVolume = Number(row[7]);
+  const trades = Number(row[8]);
+  const takerBuyBase = Number(row[9]);
+  const takerBuyQuote = Number(row[10]);
+
+  if (
+    !Number.isFinite(openTime) ||
+    !Number.isFinite(closeTime) ||
+    openTime <= 0 ||
+    closeTime < openTime ||
+    !Number.isFinite(open) ||
+    !Number.isFinite(high) ||
+    !Number.isFinite(low) ||
+    !Number.isFinite(close) ||
+    open <= 0 ||
+    high <= 0 ||
+    low <= 0 ||
+    close <= 0 ||
+    high < low ||
+    !Number.isFinite(volume) ||
+    volume < 0 ||
+    !Number.isFinite(quoteVolume) ||
+    quoteVolume < 0 ||
+    !Number.isFinite(trades) ||
+    trades < 0 ||
+    !Number.isFinite(takerBuyBase) ||
+    takerBuyBase < 0 ||
+    !Number.isFinite(takerBuyQuote) ||
+    takerBuyQuote < 0
+  ) {
+    return null;
+  }
+
+  return {
+    openTime,
+    open,
+    high,
+    low,
+    close,
+    volume,
+    closeTime,
+    quoteVolume,
+    trades,
+    takerBuyBase,
+    takerBuyQuote,
+  };
+}
+
 /** Positional kline tuple → named object. */
 export function toKline(row: BinanceKlineTuple): Kline {
   return {
-    openTime: row[0],
+    openTime: Number(row[0]),
     open: Number(row[1]),
     high: Number(row[2]),
     low: Number(row[3]),
     close: Number(row[4]),
     volume: Number(row[5]),
-    closeTime: row[6],
+    closeTime: Number(row[6]),
     quoteVolume: Number(row[7]),
-    trades: row[8],
+    trades: Number(row[8]),
     takerBuyBase: Number(row[9]),
     takerBuyQuote: Number(row[10]),
   };

@@ -95,24 +95,53 @@ export class MarketDataService {
     }
 
     const pending = (async (): Promise<UniverseSnapshot> => {
-      const [tickers, premiums] = await Promise.all([
-        this.market.ticker24h().catch((error) => {
-          log.warn(`拉取全市场行情快照失败：${(error as Error).message}`);
-          return [] as BinanceTicker24h[];
-        }),
-        this.market.premiumIndex().catch((error) => {
-          log.warn(`拉取全市场标记价与资金费率失败：${(error as Error).message}`);
-          return [] as BinancePremiumIndex[];
-        }),
+      const [tickersRes, premiumsRes] = await Promise.allSettled([
+        this.market.ticker24h(),
+        this.market.premiumIndex(),
       ]);
 
-      const snapshot: UniverseSnapshot = {
-        fetchedAt: Date.now(),
-        tickers: new Map(tickers.map((t) => [t.symbol, t])),
-        premiums: new Map(premiums.map((p) => [p.symbol, p])),
+      const tickersMap = new Map<string, BinanceTicker24h>();
+      let tickersOk = false;
+      if (tickersRes.status === 'fulfilled') {
+        for (const t of tickersRes.value) {
+          if (t && typeof t.symbol === 'string' && t.symbol.length > 0) {
+            tickersMap.set(normalizeSymbol(t.symbol), t);
+          }
+        }
+        tickersOk = tickersMap.size > 0;
+      } else {
+        log.warn(`拉取全市场行情快照失败：${(tickersRes.reason as Error).message}`);
+      }
+
+      const premiumsMap = new Map<string, BinancePremiumIndex>();
+      let premiumsOk = false;
+      if (premiumsRes.status === 'fulfilled') {
+        for (const p of premiumsRes.value) {
+          if (p && typeof p.symbol === 'string' && p.symbol.length > 0) {
+            premiumsMap.set(normalizeSymbol(p.symbol), p);
+          }
+        }
+        premiumsOk = premiumsMap.size > 0;
+      } else {
+        log.warn(`拉取全市场标记价与资金费率失败：${(premiumsRes.reason as Error).message}`);
+      }
+
+      // 任一数据源拉取失败或为空时绝不把空/残缺快照写入 20s 缓存，避免短暂抖动阻塞下一轮重试。
+      if (tickersOk && premiumsOk) {
+        const snapshot: UniverseSnapshot = {
+          fetchedAt: Date.now(),
+          tickers: tickersMap,
+          premiums: premiumsMap,
+        };
+        this.universe = snapshot;
+        return snapshot;
+      }
+
+      return {
+        fetchedAt: this.universe?.fetchedAt ?? 0,
+        tickers: tickersOk ? tickersMap : (this.universe?.tickers ?? tickersMap),
+        premiums: premiumsOk ? premiumsMap : (this.universe?.premiums ?? premiumsMap),
       };
-      this.universe = snapshot;
-      return snapshot;
     })();
 
     this.universeInFlight = pending;
@@ -153,7 +182,8 @@ export class MarketDataService {
     try {
       const universe = await this.getUniverse();
       for (const symbol of symbols) {
-        const premium = universe.premiums.get(symbol);
+        const normalized = normalizeSymbol(symbol);
+        const premium = universe.premiums.get(normalized);
         const value = premium ? Number(premium.markPrice) : NaN;
         if (Number.isFinite(value) && value > 0) out.set(symbol, value);
       }
@@ -190,7 +220,8 @@ export class MarketDataService {
    * 公开：`get_skipped_outcomes` 要用它算"被否掉的标的后来走了多少" ——
    * 那是 AI 唯一能校准入场标准的反馈，而它需要历史价格。
    */
-  async getKlines(symbol: string, timeframe: Timeframe, count: number): Promise<Kline[]> {
+  async getKlines(symbolInput: string, timeframe: Timeframe, count: number): Promise<Kline[]> {
+    const symbol = normalizeSymbol(symbolInput);
     const key = `${symbol}:${timeframe}:${count}`;
     const now = Date.now();
     const cached = this.klineCache.get(key);
@@ -293,7 +324,8 @@ export class MarketDataService {
     const ticker = universe.tickers.get(symbol);
     const premium = universe.premiums.get(symbol);
 
-    const lastClose = primary.klines[primary.klines.length - 1]?.close ?? 0;
+    const lastCloseRaw = primary.klines[primary.klines.length - 1]?.close ?? 0;
+    const lastClose = Number.isFinite(lastCloseRaw) ? lastCloseRaw : 0;
     const markPrice = premium ? Number(premium.markPrice) : NaN;
     const price = Number.isFinite(markPrice) && markPrice > 0 ? markPrice : lastClose;
 
@@ -339,10 +371,10 @@ export class MarketDataService {
       symbol,
       sources,
       price,
-      quoteVolume24h: Number(ticker?.quoteVolume ?? 0),
-      priceChangePercent24h: Number(ticker?.priceChangePercent ?? 0),
-      high24h: Number(ticker?.highPrice ?? 0),
-      low24h: Number(ticker?.lowPrice ?? 0),
+      quoteVolume24h: finiteOr(ticker?.quoteVolume, 0),
+      priceChangePercent24h: finiteOr(ticker?.priceChangePercent, 0),
+      high24h: finiteOr(ticker?.highPrice, 0),
+      low24h: finiteOr(ticker?.lowPrice, 0),
       primary,
       isMajor: this.registry.isMajor(symbol),
       timeframes: computed,
@@ -374,15 +406,20 @@ export class MarketDataService {
     premium: BinancePremiumIndex | undefined,
     config: IndicatorConfig,
   ): Promise<DerivativeContext> {
+    const fundingRaw = premium ? Number(premium.lastFundingRate) : Number.NaN;
+    const markRaw = premium ? Number(premium.markPrice) : Number.NaN;
+    const indexRaw = premium ? Number(premium.indexPrice) : Number.NaN;
+    const nextFundingRaw = premium?.nextFundingTime;
     const context: DerivativeContext = {
       openInterest: null,
       openInterestUsd: null,
       openInterestAvg: null,
       openInterestChangePercent: {},
-      fundingRate: premium ? Number(premium.lastFundingRate) : null,
-      nextFundingTime: premium?.nextFundingTime ?? null,
-      markPrice: premium ? Number(premium.markPrice) : null,
-      indexPrice: premium ? Number(premium.indexPrice) : null,
+      fundingRate: Number.isFinite(fundingRaw) ? fundingRaw : null,
+      nextFundingTime:
+        typeof nextFundingRaw === 'number' && Number.isFinite(nextFundingRaw) ? nextFundingRaw : null,
+      markPrice: Number.isFinite(markRaw) ? markRaw : null,
+      indexPrice: Number.isFinite(indexRaw) ? indexRaw : null,
     };
 
     if (!config.enableFundingRate) context.fundingRate = null;
@@ -525,10 +562,10 @@ export class MarketDataService {
       rows.push({
         symbol,
         price,
-        quoteVolume24h: Number(ticker.quoteVolume ?? 0),
-        changePercent24h: Number(ticker.priceChangePercent ?? 0),
-        high24h: Number(ticker.highPrice ?? price),
-        low24h: Number(ticker.lowPrice ?? price),
+        quoteVolume24h: finiteOr(ticker.quoteVolume, 0),
+        changePercent24h: finiteOr(ticker.priceChangePercent, 0),
+        high24h: finiteOr(ticker.highPrice, price),
+        low24h: finiteOr(ticker.lowPrice, price),
         fundingRate: Number.isFinite(fundingRaw) ? fundingRaw : null,
       });
     }
@@ -628,7 +665,10 @@ export class MarketDataService {
           score = -changePercent;
           break;
         case 'volatility':
-          score = low > 0 ? (high - low) / low : 0;
+          score =
+            Number.isFinite(low) && Number.isFinite(high) && low > 0 && high >= low
+              ? (high - low) / low
+              : 0;
           break;
         case 'funding_extreme': {
           const funding = Number(universe.premiums.get(symbol)?.lastFundingRate ?? 0);
@@ -749,7 +789,10 @@ export class MarketDataService {
         symbol,
         changePercent24h: Number(t.priceChangePercent),
         quoteVolume24h: Number(t.quoteVolume),
-        amplitudePercent: low > 0 ? ((high - low) / low) * 100 : 0,
+        amplitudePercent:
+          Number.isFinite(low) && Number.isFinite(high) && low > 0 && high >= low
+            ? ((high - low) / low) * 100
+            : Number.NaN,
       });
     }
     return screenSymbols({
@@ -850,6 +893,11 @@ export class MarketDataService {
     const symbols = [...universe.tickers.keys()]
       .filter((s) => this.registry.get(s))
       .filter((s) => !excludeMajor || !this.registry.isMajor(s))
+      .sort(
+        (a, b) =>
+          finiteOr(universe.tickers.get(b)?.quoteVolume, 0) -
+          finiteOr(universe.tickers.get(a)?.quoteVolume, 0),
+      )
       .slice(0, 40);
 
     const history = await Promise.all(
@@ -858,13 +906,18 @@ export class MarketDataService {
         if (hist.length < 2) return null;
         const first = Number(hist[0]?.sumOpenInterest ?? 0);
         const last = Number(hist[hist.length - 1]?.sumOpenInterest ?? 0);
-        if (first <= 0) return null;
-        const price = Number(universe.tickers.get(symbol)?.lastPrice ?? 0);
+        if (!Number.isFinite(first) || !Number.isFinite(last) || first <= 0) return null;
+        const ticker = universe.tickers.get(symbol);
+        const price = Number(ticker?.lastPrice ?? 0);
+        if (!Number.isFinite(price) || price <= 0) return null;
+        const openInterestUsd = last * price;
+        const changePercent = ((last - first) / first) * 100;
+        if (!Number.isFinite(openInterestUsd) || !Number.isFinite(changePercent)) return null;
         return {
           symbol,
-          openInterestUsd: last * price,
-          changePercent: ((last - first) / first) * 100,
-          priceChangePercent: Number(universe.tickers.get(symbol)?.priceChangePercent ?? 0),
+          openInterestUsd,
+          changePercent,
+          priceChangePercent: finiteOr(ticker?.priceChangePercent, 0),
         } satisfies OiRankRow;
       }),
     );
@@ -875,6 +928,11 @@ export class MarketDataService {
 
     return rows.sort((a, b) => b.changePercent - a.changePercent).slice(0, limit);
   }
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
 }
 
 /** Bars per hour for a timeframe, used to size rolling windows. */

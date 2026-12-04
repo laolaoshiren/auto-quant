@@ -396,14 +396,16 @@ export interface BinanceWsOrderTradeEvent {
     sp: string;
     x: string;
     X: BinanceOrderStatus;
-    i: number;
+    /** 同 `BinanceOrderResponse.orderId`：19 位大整数以字符串保真，不要 `Number()`。 */
+    i: number | string;
     l: string;
     z: string;
     L: string;
     n: string;
     N: string;
     T: number;
-    t: number;
+    /** 19 位成交 ID 以字符串保真。 */
+    t: number | string;
     b: string;
     a: string;
     m: boolean;
