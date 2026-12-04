@@ -157,7 +157,10 @@ function modelsDevLookup(): ModelsDevLookup | null {
  * 2. 优先使用运行期已装载的 `models.dev` 目录实时单价；
  * 3. 未命中时退回共享的内置参考价表；仍不认识则返回 `null`（不编造）。
  */
-export function resolveModelTokenPricing(modelName: string | null | undefined): TokenPricingPerMillion | null {
+export function resolveModelTokenPricing(
+  modelName: string | null | undefined,
+  lookupOverride?: ModelsDevLookup | null,
+): TokenPricingPerMillion | null {
   const raw = (modelName ?? '').trim();
   if (!raw) return null;
   if (/(?:^|[-/])free(?:$|[-/])/i.test(raw)) {
@@ -169,15 +172,23 @@ export function resolveModelTokenPricing(modelName: string | null | undefined): 
       free: true,
     };
   }
-  const lookup = modelsDevLookup();
+  const lookup = lookupOverride !== undefined ? lookupOverride : modelsDevLookup();
   const match = lookup?.(raw);
   const cost = match?.entry.cost;
-  if (cost && (cost.input > 0 || cost.output > 0)) {
+  if (
+    cost &&
+    Number.isFinite(cost.input) &&
+    Number.isFinite(cost.output) &&
+    cost.input >= 0 &&
+    cost.output >= 0
+  ) {
+    const isFree = cost.input === 0 && cost.output === 0;
     return {
       input: cost.input,
-      cacheRead: cost.cacheRead > 0 ? cost.cacheRead : cost.input,
+      cacheRead: isFree ? 0 : (cost.cacheRead > 0 ? cost.cacheRead : cost.input),
       output: cost.output,
       source: `models.dev (${match.entry.canonicalId ?? match.entry.id ?? raw})`,
+      ...(isFree ? { free: true } : {}),
     };
   }
   return resolveFallbackTokenPricing(raw);

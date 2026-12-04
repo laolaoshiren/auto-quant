@@ -65,5 +65,3 @@ export function aggregateBalance(
 
   return { total, wallet, available, unrealized, readAt, asset, counted, failed, skippedAsset };
 }
-
-export type BalanceTotals = ReturnType<typeof aggregateBalance>;

@@ -39,7 +39,9 @@ import {
   lastFillForSymbol,
   reconcilePositionsForTrader,
 } from './positionReconcile.js';
-import { reconcileTradeHistoryForTrader } from './tradeHistoryReconcile.js';
+import type { ModelsDevLookup } from '../llm/modelDiscovery.js';
+import { resolveModelTokenPricing } from './manager.js';
+import { reconcileTradeHistoryForTrader, RECONCILE_WINDOW_MS } from './tradeHistoryReconcile.js';
 
 let workDir: string;
 let traderId = 0;
@@ -2380,4 +2382,137 @@ test('★ 2026-12-03 回归：移动止损遇仓位刚被平仓（-4509）时，
     emitted.every((e) => e.level !== 'error'),
     `已触发止盈平仓场景不得报 error，实际：${JSON.stringify(emitted)}`,
   );
+});
+
+test('★ 集成回归：reconcileTradeHistoryForTrader 在常规与深扫路径均向 getUserTrades 透传 startTime（since）', async () => {
+  // 让 trader 创建于 45 天前，以确保 routine (30d 窗口) 与 deep (createdSince) 有明确区分
+  const createdMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+  getDb().run('UPDATE traders SET created_at = ? WHERE id = ?', new Date(createdMs).toISOString(), traderId);
+  const row = traders.get(traderId)!;
+
+  positionStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.01,
+    entryPrice: 60000,
+    leverage: 10,
+    liquidationPrice: null,
+    marginUsed: 60,
+    stopLoss: 58000,
+    takeProfit: 64000,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'test',
+  });
+
+  const capturedStartTimes: Array<{ sym: string; limit?: number; startTime?: number }> = [];
+  const broker = new ExecBrokerMock();
+  const baseCtx = {
+    trader: row,
+    isDryRun: false,
+    registry: registryStub,
+    reversedTripNotices: new Set<string>(),
+    isRunning: () => true,
+    isCycleInFlight: () => false,
+    getReconcilePasses: () => 1, // non-zero so full=false stays routine
+    incrementReconcilePasses: () => undefined,
+    emit: () => undefined,
+    emitOnChange: () => undefined,
+    clearStateNotice: () => undefined,
+    reportForeignFees: () => undefined,
+    leverageFor: () => 10,
+    getAccountState: () => broker.getAccountState(),
+    getPositions: () => Promise.resolve([]),
+    getUserTrades: async (sym: string, limit?: number, startTime?: number) => {
+      capturedStartTimes.push({ sym, limit, startTime });
+      return [];
+    },
+    getIncome: async () => [],
+    settleStaleOrders: async () => 0,
+    bookVanishedPosition: async () => undefined,
+    recordEquity: () => undefined,
+  };
+
+  await reconcileTradeHistoryForTrader(baseCtx, false);
+  await reconcileTradeHistoryForTrader(baseCtx, true);
+
+  assert.equal(capturedStartTimes.length, 2);
+  const routineCall = capturedStartTimes[0]!;
+  const deepCall = capturedStartTimes[1]!;
+  assert.equal(routineCall.limit, 500);
+  assert.equal(deepCall.limit, 500);
+  assert.equal(typeof routineCall.startTime, 'number');
+  assert.equal(typeof deepCall.startTime, 'number');
+  assert.ok(Number.isFinite(routineCall.startTime!));
+  assert.ok(Number.isFinite(deepCall.startTime!));
+  // Routine uses 30d window, deep uses createdSince (45d ago)
+  assert.ok(
+    routineCall.startTime! > deepCall.startTime! + 10 * 24 * 60 * 60 * 1000,
+    `routine startTime (${routineCall.startTime}) 应显著晚于 45 天前的 deep startTime (${deepCall.startTime})`,
+  );
+  assert.ok(
+    Math.abs(routineCall.startTime! - (Date.now() - RECONCILE_WINDOW_MS)) < 60_000,
+  );
+  assert.ok(Math.abs(deepCall.startTime! - (createdMs - 60_000)) < 5_000);
+});
+
+test('★ 集成回归：resolveModelTokenPricing 尊重 models.dev 显式 0/0 免费定价且 cost=null 时仍走内置回退', () => {
+  const zeroCostLookup: ModelsDevLookup = (name) => {
+    if (name === 'vendor/custom-chat-zero-cost') {
+      return {
+        source: 'exact',
+        score: 1,
+        entry: {
+          provider: 'vendor',
+          id: 'custom-chat-zero-cost',
+          name: 'Custom Chat',
+          contextTokens: 128000,
+          maxOutputTokens: 8192,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          knowledge: '2026-01',
+          toolCall: true,
+          structuredOutput: true,
+          reasoning: false,
+          canonicalId: 'vendor/custom-chat-zero-cost',
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      };
+    }
+    if (name === 'deepseek/deepseek-chat') {
+      return {
+        source: 'exact',
+        score: 1,
+        entry: {
+          provider: 'deepseek',
+          id: 'deepseek-chat',
+          name: 'DeepSeek Chat',
+          contextTokens: 64000,
+          maxOutputTokens: 8192,
+          cost: null,
+          knowledge: '2025-10',
+          toolCall: true,
+          structuredOutput: true,
+          reasoning: false,
+          canonicalId: 'deepseek/deepseek-chat',
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      };
+    }
+    return null;
+  };
+
+  // Explicit 0/0 free model without "-free" suffix must return free: true
+  const freePricing = resolveModelTokenPricing('vendor/custom-chat-zero-cost', zeroCostLookup);
+  assert.deepEqual(freePricing, {
+    input: 0,
+    cacheRead: 0,
+    output: 0,
+    source: 'models.dev (vendor/custom-chat-zero-cost)',
+    free: true,
+  });
+
+  // Unknown cost (cost: null) must still fall back to built-in reference pricing
+  const fallbackPricing = resolveModelTokenPricing('deepseek/deepseek-chat', zeroCostLookup);
+  assert.ok(fallbackPricing && fallbackPricing.input > 0, 'cost=null 必须回退到内置参考定价');
 });

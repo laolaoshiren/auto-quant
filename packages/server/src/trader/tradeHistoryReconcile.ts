@@ -372,7 +372,7 @@ export async function reconcileTradeHistoryForTrader(
     if (!ctx.registry.get(symbol)) continue;
     let fills;
     try {
-      fills = await ctx.getUserTrades(symbol, 500);
+      fills = await ctx.getUserTrades(symbol, 500, since);
     } catch {
       continue; // a symbol we cannot read must not abort the whole pass
     }
