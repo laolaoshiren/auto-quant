@@ -116,7 +116,7 @@ P95 ≈ 20.9 分钟）**每一轮都判红**，所以阈值跟着真实分布走
   "runningTraders": [1, 2],
   "failedTraders": [],
   "build": null,                  // build-info.json 的内容；没有就是 null（= 不知道跑的是哪一版）
-  "version": "0.2.0"              // 产品版本，来自 package.json
+  "version": "0.3.0"              // 产品版本，来自 package.json
 }
 ```
 
@@ -481,8 +481,8 @@ P95 ≈ 20.9 分钟）**每一轮都判红**，所以阈值跟着真实分布走
 
 > 起始权益是收益率的基准，填错会让之后所有绩效数字都错，所以默认是**读取**而不是手填。
 >
-> `aiModelId` 在 `mode: 'ai_team'` / `'jev'` 下**被忽略**（这两种模式的模型出口不来自「AI 模型」列表），
-> 但请求体里仍然需要一个真实存在的 id 来满足外键。
+> `aiModelId` 在 `mode: 'ai_managed'` / `'ai_team'` 下**可省略且会被忽略**（`ai_managed` 与 `ai_team` 统一走系统 magpie 网关路由），
+> 仅 `mode: 'strategy'` 要求传入一个真实存在的 AI 模型 id（`traders.ai_model_id` 列因历史建表为 `NOT NULL`，AI 驱动模式由服务端写入占位值）。
 
 ### `PATCH /api/traders/:id`
 
@@ -846,48 +846,7 @@ AI 托管 / 团队模式的审计数据，一次返回三张表：
 }
 ```
 
-### `GET /api/traders/:id/control` / `POST /api/traders/:id/control/:key`
-
-**实时生效**的布尔开关（JEV 初筛开关等）。开关是**进程级/全局**的（不属于某台机器人），
-路径里的 `:id` 只用来校验 id 合法。
-
-```jsonc
-// GET → { "switches": [{ "key": "jev_prefilter", "label": "...", "effect": "...", "on": true, "source": "ui" }] }
-// POST /api/traders/:id/control/jev_prefilter  { "on": false }
-// → { "switches": [ ... ] }   ← 写入后回读，界面不用再发一次 GET
-```
-
-`source` 说明当前值的来源：`ui` = 界面上设过（重启保持）、`env` = `.env` 初始值、
-`default` = 代码默认值。未知 `key` 返回 **400**；`on` 不是布尔返回 **400**。
-
-### `GET /api/traders/:id/jev-options` / `POST /api/traders/:id/jev-options/:key`
-
-JEV 模式专属的枚举 / 数字 / 布尔配置（**只影响 `mode === 'jev'` 的机器人**）。
-GET 同时返回预设：
-
-```jsonc
-{
-  "options": [
-    {
-      "key": "min_confidence", "label": "最低置信度", "why": "...",
-      "kind": "number", "range": { "min": 0, "max": 100, "step": 1, "unit": "分" },
-      "value": "55", "source": "ui"     // source: 'ui' = 界面设过；'default' = 代码默认
-    }
-  ],
-  "presets": [ { "id": "balanced", "label": "均衡（推荐）", "summary": "...", "values": { /* … */ } } ]
-}
-```
-
-写一个选项：`POST /api/traders/:id/jev-options/min_confidence`，body `{ "value": 55 }`。
-服务端**逐类型校验**（枚举必须在候选里、数字必须在 `range` 内、布尔只认 `on`/`off`），
-非法 → **400 + 中文原因**；未知 key → **400**。写入后回读整个选项表。
-
-### `POST /api/traders/:id/jev-presets/:presetId`
-
-一键套用一个内置预设（一次调用原子写入整组参数，避免"一半新一半旧"的自相矛盾配置）。
-
-→ `{ "applied": 23, "options": [ ... ] }`；预设 id 未知或含非法参数时返回 **400**
-（`unknown` 里列出是哪几项）。
+> 注：历史版本曾存在的 `/api/traders/:id/control`、`/api/traders/:id/jev-options`、`/api/traders/:id/jev-presets/:presetId` 端点已随 `jev` 模式于 2026-11-26 彻底移除。
 
 ---
 

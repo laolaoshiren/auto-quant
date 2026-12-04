@@ -31,29 +31,47 @@ trap 'rm -f "$FLAG"' EXIT
 echo "提交前检查…"
 
 # ===========================================================================
-# 一、路径检查：新增的文件本身是否是禁区
+# 一、路径检查：新增 / 复制 / 重命名 / 修改的文件本身是否是禁区
 # ===========================================================================
-ADDED_FILES=$(git diff --cached --name-only --diff-filter=A 2>/dev/null || true)
-
-for f in $ADDED_FILES; do
+(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true) | while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    base=${f##*/}
     case "$f" in
-        .env|.env.local|.env.*|deploy.local.ps1|sensitive-patterns.txt)
-            # .env.example 是模板，必须允许
-            if [ "$f" != ".env.example" ]; then
+        AGENTS.md)
+            echo "  ✗ 禁止提交的文件: $f"
+            echo "x" >> "$FLAG"
+            continue
+            ;;
+        data/*|*/data/*|docs/research/vendor/*|logs/*|*/logs/*)
+            echo "  ✗ 禁止提交的目录下的文件: $f"
+            echo "x" >> "$FLAG"
+            continue
+            ;;
+        .dsh/*|*/.dsh/*|.agent-teams/*|*/.agent-teams/*|.claude/*|*/.claude/*|.cursor/*|*/.cursor/*|.continue/*|*/.continue/*|.codeium/*|*/.codeium/*|.windsurf/*|*/.windsurf/*|copilot/*|*/copilot/*|.ui-lab/*|*/.ui-lab/*|.aqtest/*|*/.aqtest/*|packages/server/src/tmpprobe/*)
+            echo "  ✗ 禁止提交的本地会话/协作/临时目录文件: $f"
+            echo "x" >> "$FLAG"
+            continue
+            ;;
+        .aws/*|*/.aws/*|.ssh/*|*/.ssh/*|.gnupg/*|*/.gnupg/*|packages/web/ui-smoke/*|packages/web/ui-audit/*)
+            echo "  ✗ 禁止提交的凭据或临时产物目录文件: $f"
+            echo "x" >> "$FLAG"
+            continue
+            ;;
+    esac
+    case "$base" in
+        .env|.env.local|.env.*|deploy.local.ps1|deploy.local.sh|deploy.local.*|sensitive-patterns.txt)
+            # .env.example（含 deploy/.env.example）是模板，必须允许
+            if [ "$base" != ".env.example" ]; then
                 echo "  ✗ 禁止提交的文件: $f"
                 echo "x" >> "$FLAG"
             fi
             ;;
-        data/*|docs/research/vendor/*)
-            echo "  ✗ 禁止提交的目录下的文件: $f"
-            echo "x" >> "$FLAG"
-            ;;
-        *.sqlite|*.sqlite-wal|*.sqlite-shm|*.master.key|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore)
+        *.sqlite|*.sqlite-*|*.db|*.master.key|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore)
             echo "  ✗ 数据库或密钥文件: $f"
             echo "x" >> "$FLAG"
             ;;
-        id_rsa*|id_ed25519*|known_hosts|.npmrc|credentials.json)
-            echo "  ✗ 凭据文件: $f"
+        id_rsa*|id_ed25519*|known_hosts|.npmrc|.pypirc|credentials.json|service-account*.json|.aider*|*.chatlog|*.session.json|*.log|_deploy*.tar.gz)
+            echo "  ✗ 凭据或本地日志/会话文件: $f"
             echo "x" >> "$FLAG"
             ;;
     esac
@@ -62,7 +80,7 @@ done
 # ===========================================================================
 # 二、内容检查：只针对高精度的凭据格式
 # ===========================================================================
-ADDED=$(git diff --cached --unified=0 --no-color 2>/dev/null | grep -E '^\+' | grep -v '^+++' || true)
+ADDED=$(git -c core.quotePath=false -c diff.noprefix=false diff --cached --unified=0 --no-color 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+ (b/|/dev/null)' || true)
 
 if [ -n "$ADDED" ]; then
     check_content() {
@@ -96,7 +114,7 @@ if [ -n "$ADDED" ]; then
     # -----------------------------------------------------------------------
     if [ -f "$CUSTOM_FILE" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
-            line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            line=$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
             [ -z "$line" ] && continue
             case "$line" in \#*) continue ;; esac
 

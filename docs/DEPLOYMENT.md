@@ -276,19 +276,16 @@ RestartSec=5
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
-# ⚠️ **日志走 journald —— 不要在这里写 `StandardOutput=append:…`。**
-#
-# 原来这两行指向 `/opt/autoquant/data/server.log`，而那份文件**只会增长**：
-# 部署机上的 `/etc/logrotate.d/` 里没有它的配置，unit 也不做轮转。
-# 实测 5 天 2.1 MB —— 本身不算大，但**一次刷屏就能把它推上去**
-# （例如同一条状态被每个周期播报一遍），而**磁盘写满会让服务直接崩掉**。
-#
-# 更要紧的是**不一致**：本文件下面的排查步骤写的全是 `journalctl -u autoquant`，
-# 而 `append:` 让应用日志根本不进 journal —— 照着文档排查的人会发现那里是空的。
-#
-# 删掉那两行就是 systemd 的默认行为（journal），它自带按容量与时间的轮转
-# （见 `journalctl --disk-usage` 与 `/etc/systemd/journald.conf` 的 `SystemMaxUse`）。
-# 于是"文档说的"与"实际发生的"终于是同一件事。
+# 日志落盘与轮转（由 scripts/deploy.ps1 自动配置 drop-in + logrotate）：
+#   1) /etc/systemd/system/autoquant.service.d/logging.conf：
+#      StandardOutput=append:/opt/autoquant/data/server.log
+#      StandardError=append:/opt/autoquant/data/server.log
+#      保留 /opt/autoquant/data/server.log 固定文件输出，便于 tail 与运维巡检脚本读取。
+#   2) /etc/logrotate.d/autoquant：
+#      daily + maxsize 20M + rotate 7 + compress + delaycompress + copytruncate + su autoquant autoquant
+#      通过 copytruncate 定期截断轮转，避免日志无限增长打满磁盘，且轮转期间无需重启交易进程。
+#   注：启用 logging.conf 后应用 stdout/stderr 写入 server.log，journalctl -u autoquant 仅含单元生命周期事件；
+#   若手工部署未配置 logging.conf，日志会默认进入 systemd journal。
 
 # 基础加固
 NoNewPrivileges=true
@@ -304,6 +301,12 @@ WantedBy=multi-user.target
 > **注意 `ExecStart` 直接调 node + tsx 的 CLI，而不是走 `npm start`。**
 > systemd 里的 `npm` 会引入一层不必要的进程包装，信号传递也会变得不直接，
 > 导致 `systemctl stop` 不能干净地触发优雅关闭。
+>
+> **使用 `scripts/deploy.ps1` 部署时**，脚本会自动维护三份 drop-in（`/etc/systemd/system/autoquant.service.d/`）与日志轮转：
+> - `logging.conf`：将 stdout/stderr 追加至 `/opt/autoquant/data/server.log`（兼容巡检脚本与 `tail`）；
+> - `/etc/logrotate.d/autoquant`：`daily`、`maxsize 20M`、`rotate 7`、`compress`、`copytruncate`、`su autoquant autoquant`；
+> - `timeout.conf`：`TimeoutStopSec=210`（匹配应用侧 3 分钟优雅排空窗口，避免在途轮次被中途强杀）；
+> - `network.conf`：`NODE_OPTIONS=--dns-result-order=ipv4first`（避免 IPv6 无路由机器上 `fetch` 间歇失败）。
 
 创建用户并启动：
 
@@ -320,6 +323,9 @@ sudo systemctl status autoquant
 ### 首次启动
 
 ```bash
+# 使用 deploy.ps1（启用 logging.conf）时查看应用日志文件：
+tail -n 40 /opt/autoquant/data/server.log
+# 若未启用 logging.conf（走默认 journald），查看 journal：
 journalctl -u autoquant -n 40 --no-pager
 ```
 
@@ -425,11 +431,11 @@ Caddy 会自动申请并续期 Let's Encrypt 证书。**若域名挂在 Cloudfla
 ## 7. 运维
 
 ```bash
-systemctl status autoquant        # 状态
-systemctl restart autoquant       # 重启
-systemctl stop autoquant          # 停止
-journalctl -u autoquant -f        # 实时日志
-tail -f /opt/autoquant/data/server.log
+systemctl status autoquant                  # 状态
+systemctl restart autoquant                 # 重启
+systemctl stop autoquant                    # 停止
+tail -f /opt/autoquant/data/server.log      # 实时应用日志（deploy.ps1 logging.conf 落盘位置）
+journalctl -u autoquant -f                  # systemd 单元事件（未启用 logging.conf 时含应用日志）
 ```
 
 ### 升级
@@ -442,7 +448,7 @@ sudo -u autoquant npm ci --no-audit --no-fund
 sudo -u autoquant npm run build
 # 数据库迁移在启动时自动执行（PRAGMA user_version 跟踪，可安全重复运行）
 sudo systemctl start autoquant
-journalctl -u autoquant -n 30 --no-pager   # 确认迁移与启动无异常
+tail -n 30 /opt/autoquant/data/server.log  # 确认迁移与启动无异常（若走 journald 则看 journalctl -u autoquant -n 30）
 ```
 
 **升级前建议备份 `data/`**：

@@ -10,16 +10,14 @@
  * 为什么是脚本而不是手写清单：依赖会变。手写的清单几天后就会与现实不符，
  * 而不符的合规文件比没有更糟（它声称已经覆盖，实际漏了）。
  *
- * ## ⚠️ CI 目前**没有**校验这个产物
+ * ## CI 与本地校验
  *
- * 脚本以前的注释声称「CI 会检查本文件与当前依赖一致」，并指向
- * `.github/workflows/ci.yml` —— 那是**不成立的**：那份 workflow 里没有这一步。
- * 所以现在提供 `--check`，把"产物是否过期"变成一条本地可执行的判据：
+ * `.github/workflows/ci.yml` 每次 PR / push main 都会运行 `node scripts/generate-notices.mjs --check`
+ * 校验 `THIRD-PARTY-NOTICES.md` 是否与当前 lockfile 的运行时依赖一致。
+ * 本地改过依赖后请提前跑一遍生成与校验：
  *
  *   node scripts/generate-notices.mjs           # 重新生成
  *   node scripts/generate-notices.mjs --check   # 只校验（过期则退出码 1）
- *
- * CI 是否接入这一步由维护者决定；接入之后，这里就不再依赖"人记得跑一次"。
  *
  * ## 依赖闭包按 **lockfile 的真实解析位置** 算，不是只看仓库根 `node_modules`
  *

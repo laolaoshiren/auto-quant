@@ -23,7 +23,7 @@
 | 监控日志 | `MONITORING-LOG.md`、`MONITORING-REPORT.md` | 过渡期监控台账 |
 | 一次性操作 | `ONEOFF-*.md`、`TRIAGE-20261013-external-issues.md`、`REPORT-TRIAGE-20260926.md`、`VERIFY-constraints-and-orders.md` | 已执行完的数据/账本/外部 issue 处理记录 |
 | 提案（未实现或已被取代） | `PROPOSAL-*.md` | 当时待评审的方案；**不是当前实现** |
-| JEV 实验 | `JEV-EXPERIMENT.md`、`JEV-FINAL-CONCLUSION.md`、`JEV-MONITOR-LOG.md`、`JEV-RISK-CHASING.md`、`JEV-README.md` | JEV 实验的完整过程与结论。JEV 模式本身保留，设计见 [`../JEV-MODE-DESIGN.md`](../JEV-MODE-DESIGN.md) |
+| JEV 实验 | `JEV-EXPERIMENT.md`、`JEV-FINAL-CONCLUSION.md`、`JEV-MONITOR-LOG.md`、`JEV-RISK-CHASING.md`、`JEV-README.md` | JEV 实验的完整过程与结论（`jev` 模式已于 2026-11-26 彻底移除，原设计稿 [`../JEV-MODE-DESIGN.md`](../JEV-MODE-DESIGN.md) 已标注为历史存档） |
 | 其它 | `给用户的说明.md`、`团队模式-进度看板.md` | 一次性说明 / 自述已过时的状态快照 |
 
 ## 新增归档的流程

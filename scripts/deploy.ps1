@@ -83,15 +83,39 @@ if ($LASTEXITCODE -ne 0) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
-$excludes = @(    '--exclude=./.env',                 # ← 关键：绝不覆盖服务器的环境配置
-    '--exclude=./.env.local',
+$excludes = @(
+    '--exclude=.env',                    # ← 关键：绝不覆盖服务器的环境配置
+    '--exclude=.env.local',
     '--exclude=.env.*',
     '--exclude=./deploy.local.ps1',
+    '--exclude=./deploy.local.sh',
     '--exclude=deploy.local.*',
-    '--exclude=AGENTS.md',
+    '--exclude=sensitive-patterns.txt',
+    '--exclude=./AGENTS.md',
     '--exclude=./node_modules',
     '--exclude=./packages/*/node_modules',
     '--exclude=./data',                 # 数据库、主密钥、JWT 密钥、日志
+    '--exclude=*.sqlite',
+    '--exclude=*.sqlite*',
+    '--exclude=*.db',
+    '--exclude=*.master.key',
+    '--exclude=*.pem',
+    '--exclude=*.key',
+    '--exclude=*.p12',
+    '--exclude=*.pfx',
+    '--exclude=*.jks',
+    '--exclude=*.keystore',
+    '--exclude=id_rsa*',
+    '--exclude=id_ed25519*',
+    '--exclude=known_hosts',
+    '--exclude=.npmrc',
+    '--exclude=.pypirc',
+    '--exclude=credentials.json',
+    '--exclude=service-account*.json',
+    '--exclude=./logs',
+    '--exclude=*.log',
+    '--exclude=npm-debug.log*',
+    '--exclude=yarn-error.log*',
     '--exclude=./docs/research/vendor', # 大体积可再生的供应商文档副本
     '--exclude=./.git',
     # ⚠️ **`.dsh` 与 `.agent-teams` 必须排除** —— 2026-10-03 实测发现的问题：
@@ -102,12 +126,43 @@ $excludes = @(    '--exclude=./.env',                 # ← 关键：绝不覆�
     # 那里累积到 **87 个 · 247 MB**，而磁盘只剩 11 GB。
     #
     # 服务器需要的是**运行代码**，备份留在本地就够（它本来就是"本地完整"的保险）。
-    '--exclude=./.dsh', '--exclude=./.agent-teams',   # 团队协作状态：含凭 brief 生成的 team.json 与 inbox，其中有部署者环境信息
+    '--exclude=.dsh',
+    '--exclude=.agent-teams',           # 团队协作状态：含凭 brief 生成的 team.json 与 inbox，其中有部署者环境信息
+    '--exclude=.claude',
+    '--exclude=.cursor',
+    '--exclude=.continue',
+    '--exclude=.aider*',
+    '--exclude=.codeium',
+    '--exclude=.windsurf',
+    '--exclude=./copilot',
+    '--exclude=*.chatlog',
+    '--exclude=*.session.json',
+    '--exclude=./.aws',
+    '--exclude=./.ssh',
+    '--exclude=./.gnupg',
+    '--exclude=./.vscode',
+    '--exclude=./.idea',
+    '--exclude=*.swp',
+    '--exclude=*~',
+    '--exclude=.DS_Store',
+    '--exclude=Thumbs.db',
+    '--exclude=desktop.ini',
+    '--exclude=./.ui-lab',
+    '--exclude=./.aqtest',
+    '--exclude=./packages/server/src/tmpprobe',
+    '--exclude=probe*.ts',
+    '--exclude=probe*.mjs',
+    '--exclude=./_ui-directions.html',
+    '--exclude=./.dsh_tmp_*',
+    '--exclude=*.tsbuildinfo',
     '--exclude=./packages/web/ui-audit',
     '--exclude=./packages/web/ui-smoke',
+    '--exclude=*.tar.gz',
     '--exclude=./_deploy.tar.gz',
     '--exclude=./_deploy-*.tar.gz',
-    '--exclude=./_deploy.*.tar.gz'
+    '--exclude=./_deploy.*.tar.gz',
+    '--exclude=./.deploy-stage.*',
+    '--exclude=./.deploy-backup.*'
     # 注意：dist **不排除** —— 本地构建好一起传，见文件顶部说明。
 )
 
@@ -141,7 +196,7 @@ $excludes = @(    '--exclude=./.env',                 # ← 关键：绝不覆�
 # ---------------------------------------------------------------------------
 Write-Host "==> 检查工作树是否干净" -ForegroundColor Cyan
 if (-not $AllowDirty) {
-    $dirtyPaths = @(& git -C $repoRoot status --porcelain)
+    $dirtyPaths = @(& git -C $repoRoot -c core.quotePath=false status --porcelain)
     if ($dirtyPaths.Count -gt 0) {
         Write-Host ""
         Write-Host "    ✗ 工作树不干净，共 $($dirtyPaths.Count) 项：" -ForegroundColor Red
@@ -170,27 +225,36 @@ $needsWebBuild = $true
 $replaceWebDist = $true
 
 function Test-DeployExcludedPath([string]$relPath) {
-    $norm = $relPath.Replace('\', '/').TrimStart('./')
-    if ($norm -eq '.env' -or $norm -eq '.env.local' -or $norm -like '.env.*' -or $norm -like '*/.env' -or $norm -like '*/.env.*') { return $true }
-    if ($norm -eq 'deploy.local.ps1' -or $norm -like 'deploy.local.*' -or $norm -eq 'AGENTS.md') { return $true }
+    $norm = ($relPath.Replace('\', '/') -replace '^\./', '')
+    $leaf = $norm.Split('/')[-1]
+    if ($norm -eq '.env.example' -or $norm -like '*/.env.example') { return $false }
+    if ($leaf -eq '.env' -or $leaf -eq '.env.local' -or $leaf -like '.env.*') { return $true }
+    if ($leaf -eq 'deploy.local.ps1' -or $leaf -eq 'deploy.local.sh' -or $leaf -like 'deploy.local.*') { return $true }
+    if ($leaf -eq 'sensitive-patterns.txt' -or $norm -eq 'AGENTS.md') { return $true }
     if ($norm -like 'node_modules/*' -or $norm -like 'packages/*/node_modules/*') { return $true }
-    if ($norm -like 'data/*' -or $norm -like 'docs/research/vendor/*' -or $norm -like '.git/*' -or $norm -like '.dsh/*' -or $norm -like '.agent-teams/*') { return $true }
-    if ($norm -like 'packages/web/ui-audit/*' -or $norm -like 'packages/web/ui-smoke/*') { return $true }
+    if ($norm -like 'data/*' -or $norm -like '*/data/*' -or $norm -like 'logs/*' -or $norm -like '*/logs/*' -or $norm -like 'docs/research/vendor/*') { return $true }
+    if ($norm -like '.git/*' -or $norm -like '.dsh/*' -or $norm -like '*/.dsh/*' -or $norm -like '.agent-teams/*' -or $norm -like '*/.agent-teams/*') { return $true }
+    if ($norm -like '.claude/*' -or $norm -like '*/.claude/*' -or $norm -like '.cursor/*' -or $norm -like '*/.cursor/*' -or $norm -like '.continue/*' -or $norm -like '*/.continue/*' -or $norm -like '.aider*' -or $norm -like '*/.aider*' -or $norm -like '.codeium/*' -or $norm -like '*/.codeium/*' -or $norm -like '.windsurf/*' -or $norm -like '*/.windsurf/*' -or $norm -like 'copilot/*' -or $norm -like '*/copilot/*') { return $true }
+    if ($norm -like '.aws/*' -or $norm -like '*/.aws/*' -or $norm -like '.ssh/*' -or $norm -like '*/.ssh/*' -or $norm -like '.gnupg/*' -or $norm -like '*/.gnupg/*' -or $norm -like '.vscode/*' -or $norm -like '*/.vscode/*' -or $norm -like '.idea/*' -or $norm -like '*/.idea/*') { return $true }
+    if ($norm -like '.ui-lab/*' -or $norm -like '.aqtest/*' -or $norm -like 'packages/server/src/tmpprobe/*' -or $norm -like 'packages/web/ui-audit/*' -or $norm -like 'packages/web/ui-smoke/*' -or $norm -eq '_ui-directions.html' -or $norm -like '.dsh_tmp_*') { return $true }
+    if ($leaf -like '*.sqlite' -or $leaf -like '*.sqlite*' -or $leaf -like '*.db' -or $leaf -like '*.master.key' -or $leaf -like '*.pem' -or $leaf -like '*.key' -or $leaf -like '*.p12' -or $leaf -like '*.pfx' -or $leaf -like '*.jks' -or $leaf -like '*.keystore') { return $true }
+    if ($leaf -like 'id_rsa*' -or $leaf -like 'id_ed25519*' -or $leaf -eq 'known_hosts' -or $leaf -eq '.npmrc' -or $leaf -eq '.pypirc' -or $leaf -eq 'credentials.json' -or $leaf -like 'service-account*.json') { return $true }
+    if ($leaf -like '*.log' -or $leaf -like 'npm-debug.log*' -or $leaf -like 'yarn-error.log*' -or $leaf -like '*.chatlog' -or $leaf -like '*.session.json' -or $leaf -like '*.swp' -or $leaf -like '*~' -or $leaf -eq '.DS_Store' -or $leaf -eq 'Thumbs.db' -or $leaf -eq 'desktop.ini' -or $leaf -like '*.tsbuildinfo' -or $leaf -like '*.tar.gz' -or $leaf -like 'probe*.ts' -or $leaf -like 'probe*.mjs') { return $true }
     return $false
 }
 
 if (-not $Full -and -not $AllowDirty) {
     Write-Host "==> 探测远端基线（自动判断是否走增量极速部署）" -ForegroundColor Cyan
-    $remoteInfoRaw = (& ssh -o BatchMode=yes -o ConnectTimeout=10 $Server "cat $RemoteDir/build-info.json 2>/dev/null || true" 2>$null) -join "`n"
+    $remoteInfoRaw = (& ssh -o BatchMode=yes -o ConnectTimeout=10 $Server "cat '$RemoteDir/build-info.json' 2>/dev/null || true" 2>$null) -join "`n"
     if ($LASTEXITCODE -eq 0 -and $remoteInfoRaw.Trim().StartsWith('{')) {
         try {
             $remoteInfo = $remoteInfoRaw | ConvertFrom-Json
             $remoteCommit = [string]$remoteInfo.commit
             $remoteDirty = [bool]$remoteInfo.dirty
             if (-not $remoteDirty -and $remoteCommit -match '^[0-9a-f]{40}$') {
-                & git -C $repoRoot cat-file -e "$remoteCommit^{commit}" 2>$null
+                & git -C $repoRoot merge-base --is-ancestor $remoteCommit $gitSha 2>$null
                 if ($LASTEXITCODE -eq 0) {
-                    $diffLines = @(& git -C $repoRoot diff --name-status --no-renames "$remoteCommit..$gitSha")
+                    $diffLines = @(& git -C $repoRoot -c core.quotePath=false diff --name-status --no-renames "$remoteCommit..$gitSha")
                     if ($LASTEXITCODE -eq 0 -and $diffLines.Count -le 120) {
                         $webTouched = $false
                         foreach ($line in $diffLines) {
@@ -224,7 +288,7 @@ if (-not $Full -and -not $AllowDirty) {
         }
     }
     if ($deployMode -eq 'full') {
-        Write-Host "    → 回退全量部署（远端无干净基线或变更超过 120 文件）" -ForegroundColor DarkGray
+        Write-Host "    → 回退全量部署（远端无干净可追溯基线或变更超过 120 文件）" -ForegroundColor DarkGray
     }
 } elseif ($Full) {
     Write-Host "==> 已指定 -Full，执行全量部署" -ForegroundColor Yellow
@@ -236,7 +300,7 @@ if (-not $Full -and -not $AllowDirty) {
 if (-not $SkipBuild) {
     $tcLog = Join-Path $env:TEMP 'aq-typecheck.log'
     Write-Host "==> 类型检查（全仓）" -ForegroundColor Cyan
-    & npm run typecheck *> $tcLog
+    & npm.cmd run typecheck *> $tcLog
     if ($LASTEXITCODE -ne 0) {
         Get-Content $tcLog | Select-String -Pattern 'error TS' | Select-Object -First 12 | ForEach-Object { Write-Host "    $($_.Line.Trim())" -ForegroundColor Red }
         throw "类型检查失败，已中止部署（服务端的错误 build 抓不到，只有这一步能拦）"
@@ -247,7 +311,7 @@ if (-not $SkipBuild) {
         Write-Host "==> 本地构建前端" -ForegroundColor Cyan
         $env:VITE_BUILD_COMMIT = (& git -C $repoRoot rev-parse --short HEAD).Trim()
         $env:VITE_BUILD_TIME = (Get-Date).ToString('MM-dd HH:mm')
-        & npm run build *> $buildLog
+        & npm.cmd run build *> $buildLog
         if ($LASTEXITCODE -ne 0) {
             Get-Content $buildLog | Select-String -Pattern 'error|✗' | Select-Object -First 12 | ForEach-Object { Write-Host "    $($_.Line.Trim())" -ForegroundColor Red }
             throw "本地构建失败，已中止部署（不会把陈旧产物传上去）"
@@ -276,7 +340,7 @@ $buildInfo = [ordered]@{
     committedAt = (& git -C $repoRoot log -1 --format=%cI).Trim()
     deployedAt  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss'Z'")
     dirty       = [bool](& git -C $repoRoot status --porcelain)
-    repository  = ((& git -C $repoRoot remote get-url origin) -replace '\.git$', '').Trim()
+    repository  = ((& git -C $repoRoot remote get-url origin) -replace '^(https?://)[^/@]+@', '$1' -replace '\.git$', '').Trim()
 }
 [System.IO.File]::WriteAllText(
     $buildInfoPath,
@@ -335,25 +399,200 @@ $remote = @"
 set -e
 
 export PATH=/usr/local/node22/bin:`$PATH
-cd $RemoteDir
+REMOTE_DIR="$RemoteDir"
+cd "`$REMOTE_DIR"
 
 # 解压前先看一眼 .env 是否还在，避免把它弄丢
 HAD_ENV=`$( [ -f .env ] && echo yes || echo no )
 
-# 解压前先校验归档完整性，避免损坏包把现有 dist 删掉
-tar -tzf /tmp/aq.tar.gz >/dev/null
+STAGE_DIR="`$REMOTE_DIR/.deploy-stage.`$`$"
+BACKUP_DIR="`$REMOTE_DIR/.deploy-backup.`$`$"
+NEW_FILES_LIST="/tmp/aq-newfiles.`$`$"
+ROLLBACK_ARMED=0
+DEPLOY_SUCCEEDED=0
+SERVICE_RESTARTED=0
+NPM_INSTALLED=0
+DIST_REPLACED=0
 
-if [ "$replaceDistFlag" = "yes" ]; then
-  rm -rf packages/web/dist
+rollback_deploy() {
+  if [ -s "`$NEW_FILES_LIST" ]; then
+    while IFS= read -r rel <&3 || [ -n "`$rel" ]; do
+      [ -n "`$rel" ] && rm -rf -- "`$REMOTE_DIR/`$rel" 2>/dev/null || true
+    done 3< "`$NEW_FILES_LIST"
+  fi
+  if [ "`$DIST_REPLACED" -eq 1 ]; then
+    rm -rf -- "`$REMOTE_DIR/packages/web/dist" 2>/dev/null || true
+    if [ -d "`$BACKUP_DIR/packages/web/dist" ]; then
+      mkdir -p "`$REMOTE_DIR/packages/web" 2>/dev/null || true
+      mv -- "`$BACKUP_DIR/packages/web/dist" "`$REMOTE_DIR/packages/web/dist" 2>/dev/null || true
+    fi
+  fi
+  if [ "`$NPM_INSTALLED" -eq 1 ]; then
+    rm -rf -- "`$REMOTE_DIR/node_modules" 2>/dev/null || true
+    if [ -d "`$BACKUP_DIR/node_modules" ]; then
+      mv -- "`$BACKUP_DIR/node_modules" "`$REMOTE_DIR/node_modules" 2>/dev/null || true
+    fi
+    for ws in shared server web; do
+      rm -rf -- "`$REMOTE_DIR/packages/`$ws/node_modules" 2>/dev/null || true
+      if [ -d "`$BACKUP_DIR/packages/`$ws/node_modules" ]; then
+        mkdir -p "`$REMOTE_DIR/packages/`$ws" 2>/dev/null || true
+        mv -- "`$BACKUP_DIR/packages/`$ws/node_modules" "`$REMOTE_DIR/packages/`$ws/node_modules" 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ -d "`$BACKUP_DIR" ] && [ -n "`$(ls -A "`$BACKUP_DIR" 2>/dev/null)" ]; then
+    (cd "`$BACKUP_DIR" && tar -cf - .) | tar -xf - -C "`$REMOTE_DIR" 2>/dev/null || true
+  fi
+  chown -R autoquant:autoquant "`$REMOTE_DIR" 2>/dev/null || true
+  chmod 600 "`$REMOTE_DIR/.env" 2>/dev/null || true
+  if [ "`$SERVICE_RESTARTED" -eq 1 ]; then
+    systemctl restart autoquant 2>/dev/null || true
+  fi
+}
+
+on_exit() {
+  rc=`$?
+  set +e
+  trap - EXIT
+  if [ "`$DEPLOY_SUCCEEDED" -ne 1 ] && [ "`$ROLLBACK_ARMED" -eq 1 ]; then
+    echo "    ⚠️  部署中止，正在回滚到上一版本..."
+    rollback_deploy
+  fi
+  rm -rf -- "`$STAGE_DIR" "`$BACKUP_DIR" "`$NEW_FILES_LIST" /tmp/aq.tar.gz 2>/dev/null || true
+  exit "`$rc"
+}
+trap on_exit EXIT
+
+# 解压前先校验归档完整性，再解到隔离暂存区，避免损坏包或 npm ci 失败撕裂运行中的 dist 与代码
+tar -tzf /tmp/aq.tar.gz >/dev/null
+mkdir -p "`$STAGE_DIR"
+tar -xzf /tmp/aq.tar.gz -C "`$STAGE_DIR"
+rm -f /tmp/aq.tar.gz
+
+if [ "$replaceDistFlag" = "yes" ] && [ ! -f "`$STAGE_DIR/packages/web/dist/index.html" ]; then
+  echo "    ✗ 暂存包缺少 packages/web/dist/index.html，中止部署（未改动运行目录）"
+  exit 1
+fi
+"@
+
+$remote += @"
+
+# ---------------------------------------------------------------------------
+# 先在暂存区完成依赖校验与安装，再原子切换到运行目录
+# ---------------------------------------------------------------------------
+# 依赖仍然要在服务器上装 —— node_modules 不适合跨平台传输。
+# 用 --omit=dev：服务器通过 tsx 直接跑 TypeScript，不需要 typescript / @types 这些。
+#
+# 只在 package-lock 变了的时候装，且在暂存区运行 ``npm ci``：若装包失败，
+# 运行中目录与 ``packages/web/dist`` 完全未被改动，服务保持原状不撕裂。
+#
+# HOME 必须指向可写目录：autoquant 的 shell 是 nologin，npm 写 ~/.npm/_logs 会失败，
+# 报出来是 "Log files were not written"，看着像权限问题、其实是这个用户没有可写的 home。
+LOCK_SRC="`$REMOTE_DIR/package-lock.json"
+if [ -f "`$STAGE_DIR/package-lock.json" ]; then
+  LOCK_SRC="`$STAGE_DIR/package-lock.json"
+fi
+LOCK_HASH=`$(md5sum "`$LOCK_SRC" | cut -d' ' -f1)
+STAMP_FILE="`$REMOTE_DIR/.deploy-lock-hash"
+if [ "`$(cat "`$STAMP_FILE" 2>/dev/null)" != "`$LOCK_HASH" ]; then
+    echo "==> 依赖有变化，正在暂存区预安装（npm ci --omit=dev）"
+    mkdir -p /tmp/aqhome
+    chown autoquant:autoquant /tmp/aqhome 2>/dev/null || true
+    for pkgrel in package.json package-lock.json packages/shared/package.json packages/server/package.json packages/web/package.json; do
+        if [ ! -f "`$STAGE_DIR/`$pkgrel" ] && [ -f "`$REMOTE_DIR/`$pkgrel" ]; then
+            mkdir -p "`$(dirname "`$STAGE_DIR/`$pkgrel")"
+            cp -a -- "`$REMOTE_DIR/`$pkgrel" "`$STAGE_DIR/`$pkgrel"
+        fi
+    done
+    chown -R autoquant:autoquant "`$STAGE_DIR" 2>/dev/null || true
+    # ⚠️ **不能用 ``npm ci … 2>&1 | tail -2`` 放在 if 里（2026-10-11 审查发现）。**
+    #
+    # 管道的退出码是 ``tail`` 的 0，于是**安装失败也走 then 分支**、把 lock hash 写进 stamp，
+    # 下次部署直接"依赖未变化，跳过安装" —— 服务带着缺包重启，而本地照常打印「完成」。
+    #
+    # 修法是**先落到文件、再看退出码**，而不是给整个脚本加 ``set -o pipefail``：
+    # 后者会改变脚本里**所有**管道的语义（实测直接把部署打断：``tail: option used in
+    # invalid context -- 2``，而本地不检查 ssh 退出码、照样打印「完成」）。
+    # **只改有问题的那一行，别动全局语义。**
+    if (cd "`$STAGE_DIR" && sudo -u autoquant env PATH=/usr/local/node22/bin:"`$PATH" HOME=/tmp/aqhome npm ci --omit=dev --no-audit --no-fund > /tmp/aq-npm.log 2>&1); then
+        tail -n 2 /tmp/aq-npm.log
+        NPM_INSTALLED=1
+    else
+        echo "    ✗ 依赖安装失败（运行中目录与 dist 未受影响）。npm 输出："
+        tail -n 20 /tmp/aq-npm.log
+        # **必须让部署失败**，不能带着缺包重启：写 stamp 的下一次会跳过安装。
+        exit 1
+    fi
+else
+    echo "==> 依赖未变化，跳过安装"
 fi
 
-tar -xzf /tmp/aq.tar.gz -C $RemoteDir
-rm -f /tmp/aq.tar.gz
+# ---------------------------------------------------------------------------
+# 原子备份并切换暂存内容到运行目录（失败可自动回滚）
+# ---------------------------------------------------------------------------
+mkdir -p "`$BACKUP_DIR"
+: > "`$NEW_FILES_LIST"
+ROLLBACK_ARMED=1
+
+if [ "$replaceDistFlag" = "yes" ]; then
+  if [ -d "`$REMOTE_DIR/packages/web/dist" ]; then
+    mkdir -p "`$BACKUP_DIR/packages/web"
+    mv -- "`$REMOTE_DIR/packages/web/dist" "`$BACKUP_DIR/packages/web/dist"
+  fi
+  mkdir -p "`$REMOTE_DIR/packages/web"
+  mv -- "`$STAGE_DIR/packages/web/dist" "`$REMOTE_DIR/packages/web/dist"
+  DIST_REPLACED=1
+fi
+
+if [ "`$NPM_INSTALLED" -eq 1 ]; then
+  if [ -d "`$REMOTE_DIR/node_modules" ]; then
+    mv -- "`$REMOTE_DIR/node_modules" "`$BACKUP_DIR/node_modules"
+  fi
+  mv -- "`$STAGE_DIR/node_modules" "`$REMOTE_DIR/node_modules"
+  for ws in shared server web; do
+    if [ -d "`$REMOTE_DIR/packages/`$ws/node_modules" ]; then
+      mkdir -p "`$BACKUP_DIR/packages/`$ws"
+      mv -- "`$REMOTE_DIR/packages/`$ws/node_modules" "`$BACKUP_DIR/packages/`$ws/node_modules"
+    fi
+    if [ -d "`$STAGE_DIR/packages/`$ws/node_modules" ]; then
+      mkdir -p "`$REMOTE_DIR/packages/`$ws"
+      mv -- "`$STAGE_DIR/packages/`$ws/node_modules" "`$REMOTE_DIR/packages/`$ws/node_modules"
+    fi
+  done
+fi
 
 if [ -n "$deletedB64" ]; then
   echo "$deletedB64" | base64 -d | while IFS= read -r f; do
-    [ -n "`$f" ] && rm -f -- "`$f"
+    [ -z "`$f" ] && continue
+    if [ -e "`$REMOTE_DIR/`$f" ] || [ -L "`$REMOTE_DIR/`$f" ]; then
+      mkdir -p "`$(dirname "`$BACKUP_DIR/`$f")"
+      mv -f -- "`$REMOTE_DIR/`$f" "`$BACKUP_DIR/`$f"
+    fi
   done
+fi
+
+(cd "`$STAGE_DIR" && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./||') | while IFS= read -r rel; do
+  [ -z "`$rel" ] && continue
+  case "`$rel" in
+    .env|.env.local|.deploy-lock-hash) continue ;;
+  esac
+  if [ -e "`$REMOTE_DIR/`$rel" ] || [ -L "`$REMOTE_DIR/`$rel" ]; then
+    mkdir -p "`$(dirname "`$BACKUP_DIR/`$rel")"
+    cp -a -- "`$REMOTE_DIR/`$rel" "`$BACKUP_DIR/`$rel"
+  else
+    printf '%s\n' "`$rel" >> "`$NEW_FILES_LIST"
+  fi
+  mkdir -p "`$(dirname "`$REMOTE_DIR/`$rel")"
+  mv -f -- "`$STAGE_DIR/`$rel" "`$REMOTE_DIR/`$rel"
+done
+
+if [ "`$NPM_INSTALLED" -eq 1 ]; then
+  if [ -f "`$STAMP_FILE" ]; then
+    cp -a -- "`$STAMP_FILE" "`$BACKUP_DIR/.deploy-lock-hash"
+  else
+    printf '%s\n' ".deploy-lock-hash" >> "`$NEW_FILES_LIST"
+  fi
+  echo "`$LOCK_HASH" > "`$STAMP_FILE"
 fi
 
 if [ "`$HAD_ENV" = "no" ]; then
@@ -362,7 +601,7 @@ else
   echo "  .env 保持不变：`$(grep -E '^BINANCE_USE_TESTNET' .env || echo '未设置')"
 fi
 
-chown -R autoquant:autoquant $RemoteDir 2>/dev/null || true
+chown -R autoquant:autoquant "`$REMOTE_DIR" 2>/dev/null || true
 chmod 600 .env 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
@@ -391,9 +630,9 @@ if [ ! -d "`$MAGPIE_DIR" ]; then
 fi
 
 MAGPIE_KEY_SRC=`$MAGPIE_DIR/caller-keys.json
-MAGPIE_KEY_DST=$RemoteDir/data/magpie-caller-keys.json
+MAGPIE_KEY_DST="`$REMOTE_DIR/data/magpie-caller-keys.json"
 if [ -r "`$MAGPIE_KEY_SRC" ]; then
-  mkdir -p $RemoteDir/data
+  mkdir -p "`$REMOTE_DIR/data"
   cp "`$MAGPIE_KEY_SRC" "`$MAGPIE_KEY_DST" 2>/dev/null && chown autoquant:autoquant "`$MAGPIE_KEY_DST" 2>/dev/null || true
   chmod 600 "`$MAGPIE_KEY_DST" 2>/dev/null || true
   echo "  magpie 网关 key 已同步"
@@ -417,9 +656,9 @@ fi
 #
 # ⚠️ 复制失败**不阻断部署**（读不到版本不是交易问题）。
 MAGPIE_VER_SRC=`$MAGPIE_DIR/last-version
-MAGPIE_VER_DST=$RemoteDir/data/magpie-last-version
+MAGPIE_VER_DST="`$REMOTE_DIR/data/magpie-last-version"
 if [ -r "`$MAGPIE_VER_SRC" ]; then
-  mkdir -p $RemoteDir/data
+  mkdir -p "`$REMOTE_DIR/data"
   cp "`$MAGPIE_VER_SRC" "`$MAGPIE_VER_DST" 2>/dev/null && chown autoquant:autoquant "`$MAGPIE_VER_DST" 2>/dev/null || true
   chmod 644 "`$MAGPIE_VER_DST" 2>/dev/null || true
   echo "  magpie 版本号已同步（`$(cat "`$MAGPIE_VER_DST" 2>/dev/null)）"
@@ -450,61 +689,14 @@ fi
 # ⚠️ 复制失败**不阻断部署** —— 那只是让免费标注退化（``free: 'unknown'``），
 # 团队模式仍能用静态档案跑，只是少了"优先用免费模型"这一层优化。
 MAGPIE_SRC=`$MAGPIE_DIR/plugin-providers.json
-MAGPIE_DST=$RemoteDir/data/magpie-plugin-providers.json
+MAGPIE_DST="`$REMOTE_DIR/data/magpie-plugin-providers.json"
 if [ -r "`$MAGPIE_SRC" ]; then
-  mkdir -p $RemoteDir/data
+  mkdir -p "`$REMOTE_DIR/data"
   cp "`$MAGPIE_SRC" "`$MAGPIE_DST" 2>/dev/null && chown autoquant:autoquant "`$MAGPIE_DST" 2>/dev/null || true
   chmod 640 "`$MAGPIE_DST" 2>/dev/null || true
   echo "  magpie 模型档案已同步：`$(wc -c < "`$MAGPIE_DST" 2>/dev/null || echo 0) 字节"
 else
   echo "  ⚠️  读不到 magpie 档案（`$MAGPIE_SRC）—— 免费/付费标注将退化为"未知""
-fi
-"@
-
-$remote += @"
-
-# ---------------------------------------------------------------------------
-# 远端只做"装依赖"，**不再构建前端**
-# ---------------------------------------------------------------------------
-# 前端产物（packages/web/dist）在本地构建、随包一起传过来。原因见文件顶部：
-# 目标机常常是 2 GB 且无 swap 的小机器，``vite build`` 会把它打死。
-#
-# 依赖仍然要在服务器上装 —— node_modules 不适合跨平台传输。
-# 用 --omit=dev：服务器通过 tsx 直接跑 TypeScript，不需要 typescript / @types 这些。
-#
-# 只在 package-lock 变了的时候装。没有这一步时，项目一新增依赖服务器就缺包，
-# 而报错来自 vite（``Rollup failed to resolve import "@radix-ui/react-collapsible"``），
-# 完全指不到"依赖没装"这个真正的原因 —— UI 重设计加了一批 Radix 包之后就这么炸过。
-#
-# HOME 必须指向可写目录：autoquant 的 shell 是 nologin，npm 写 ~/.npm/_logs 会失败，
-# 报出来是 "Log files were not written"，看着像权限问题、其实是这个用户没有可写的 home。
-LOCK_HASH=`$(md5sum package-lock.json | cut -d' ' -f1)
-STAMP_FILE=.deploy-lock-hash
-if [ "`$(cat `$STAMP_FILE 2>/dev/null)" != "`$LOCK_HASH" ]; then
-    echo "==> 依赖有变化，正在安装（npm ci --omit=dev）"
-    mkdir -p /tmp/aqhome
-    chown autoquant:autoquant /tmp/aqhome 2>/dev/null || true
-    # ⚠️ **不能用 ``npm ci … 2>&1 | tail -2`` 放在 if 里（2026-10-11 审查发现）。**
-    #
-    # 管道的退出码是 ``tail`` 的 0，于是**安装失败也走 then 分支**、把 lock hash 写进 stamp，
-    # 下次部署直接"依赖未变化，跳过安装" —— 服务带着缺包重启，而本地照常打印「完成」。
-    #
-    # 修法是**先落到文件、再看退出码**，而不是给整个脚本加 ``set -o pipefail``：
-    # 后者会改变脚本里**所有**管道的语义（实测直接把部署打断：``tail: option used in
-    # invalid context -- 2``，而本地不检查 ssh 退出码、照样打印「完成」）。
-    # **只改有问题的那一行，别动全局语义。**
-    if sudo -u autoquant env PATH=/usr/local/node22/bin:`$PATH HOME=/tmp/aqhome npm ci --omit=dev --no-audit --no-fund > /tmp/aq-npm.log 2>&1; then
-        tail -n 2 /tmp/aq-npm.log
-        echo "`$LOCK_HASH" > `$STAMP_FILE
-        chown autoquant:autoquant `$STAMP_FILE 2>/dev/null || true
-    else
-        echo "    ✗ 依赖安装失败 —— 服务会起不来。npm 输出："
-        tail -n 20 /tmp/aq-npm.log
-        # **必须让部署失败**，不能带着缺包重启：写 stamp 的下一次会跳过安装。
-        exit 1
-    fi
-else
-    echo "==> 依赖未变化，跳过安装"
 fi
 "@
 
@@ -523,17 +715,37 @@ echo "==> 重启服务"
 # 用 **drop-in** 而不是改主单元文件：不猜原文件是谁写的，升级也不丢。
 #
 # 幂等：内容一样就不重写（避免每次部署都 daemon-reload）。
+LOGFILE="`$REMOTE_DIR/data/server.log"
 LOGUNIT=/etc/systemd/system/autoquant.service.d/logging.conf
-if ! grep -q "append:/opt/autoquant/data/server.log" "`$LOGUNIT" 2>/dev/null; then
+if ! grep -qF "append:`$LOGFILE" "`$LOGUNIT" 2>/dev/null; then
     mkdir -p /etc/systemd/system/autoquant.service.d
-    cat > "`$LOGUNIT" <<'LOGCONF'
+    cat > "`$LOGUNIT" <<LOGCONF
 [Service]
-# 日志追加到固定文件，而不是交给 journald —— 见 deploy.ps1 里的说明。
-StandardOutput=append:/opt/autoquant/data/server.log
-StandardError=append:/opt/autoquant/data/server.log
+# 日志追加到固定文件，兼容巡检脚本读取，并配合 /etc/logrotate.d/autoquant 做轮转截断。
+StandardOutput=append:`$LOGFILE
+StandardError=append:`$LOGFILE
 LOGCONF
     systemctl daemon-reload
     echo "    已配置日志落盘（drop-in）"
+fi
+
+LOGROTATE_CONF=/etc/logrotate.d/autoquant
+if [ ! -f "`$LOGROTATE_CONF" ] || ! grep -q "copytruncate" "`$LOGROTATE_CONF" 2>/dev/null || ! grep -qF "`$LOGFILE" "`$LOGROTATE_CONF" 2>/dev/null; then
+    cat > "`$LOGROTATE_CONF" <<LOGROTATE
+`$LOGFILE {
+    daily
+    maxsize 20M
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su autoquant autoquant
+}
+LOGROTATE
+    chmod 644 "`$LOGROTATE_CONF" 2>/dev/null || true
+    echo "    已配置日志轮转（logrotate: daily / maxsize 20M / rotate 7 / copytruncate）"
 fi
 
 #
@@ -617,7 +829,10 @@ NETCONF
     echo "    已配置 IPv4 优先（drop-in）"
 fi
 
-# 值写错了等于没写 —— 启动后核对**进程实际拿到的**环境变量。
+SERVICE_RESTARTED=1
+systemctl restart autoquant
+
+# 值写错了等于没写 —— 重启后核对**新进程实际拿到的**环境变量。
 if [ -f "`$NETUNIT" ]; then
     MAINPID=`$(systemctl show autoquant -p MainPID --value)
     ACTUAL=`$(tr '\0' '\n' < /proc/`$MAINPID/environ 2>/dev/null | grep '^NODE_OPTIONS=' || true)
@@ -626,26 +841,47 @@ if [ -f "`$NETUNIT" ]; then
     fi
 fi
 
-systemctl restart autoquant
-
 # 服务绑定在 Docker 网桥网关（供反向代理容器访问），公网无法直接路由到它。
-BIND=`$(grep -E '^HOST=' .env | cut -d= -f2)
+parse_env_val() {
+    key="`$1"
+    if [ ! -f .env ]; then
+        return 0
+    fi
+    grep -E "^[[:space:]]*`${key}=" .env 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed -E 's/[[:space:]]+#.*`$//; s/^[[:space:]]*//; s/[[:space:]]*`$//; s/^"(.*)"`$/\1/; s/^'\''(.*)'\''`$/\1/'
+}
+BIND=`$(parse_env_val HOST)
 BIND=`${BIND:-172.17.0.1}
-PORT=`$(grep -E '^PORT=' .env | cut -d= -f2)
+PORT=`$(parse_env_val PORT)
 PORT=`${PORT:-27137}
+HEALTH_HOST="`$BIND"
+if [ "`$HEALTH_HOST" = "0.0.0.0" ] || [ "`$HEALTH_HOST" = "::" ]; then
+    HEALTH_HOST="127.0.0.1"
+fi
 
-# 智能健康轮询（最快 2 秒放行，最多等 25 秒），替代固定 sleep 15
+# 智能健康轮询（最快 2 秒放行，最多等 25 秒）；禁止用 || true 吞掉 503 或超时
 HEALTH=""
 for _i in `$(seq 1 25); do
-    HEALTH=`$(curl -sf --max-time 3 http://`$BIND:`$PORT/api/health 2>/dev/null || true)
-    if [ -n "`$HEALTH" ]; then
-        break
+    if HEALTH=`$(curl -sf --max-time 3 "http://`$HEALTH_HOST:`$PORT/api/health" 2>/dev/null); then
+        if [ -n "`$HEALTH" ]; then
+            break
+        fi
     fi
+    HEALTH=""
     sleep 1
 done
 
+if [ -z "`$HEALTH" ]; then
+    echo "    ✗ 健康检查失败（25 秒内未返回 HTTP 200，可能为 503 或超时）"
+    if ! HEALTH_DIAG=`$(curl -sS --max-time 3 -w "\nHTTP_STATUS=%{http_code}" "http://`$HEALTH_HOST:`$PORT/api/health" 2>&1); then
+        echo "    诊断输出: `$HEALTH_DIAG"
+    else
+        echo "    诊断响应: `$HEALTH_DIAG"
+    fi
+    exit 1
+fi
+
 echo -n "    服务状态: "; systemctl is-active autoquant
-echo -n "    日志文件: "; ls -la /opt/autoquant/data/server.log 2>/dev/null | awk '{print `$5" 字节  最后写入 "`$6" "`$7" "`$8}'
+echo -n "    日志文件: "; ls -la "`$LOGFILE" 2>/dev/null | awk '{print `$5" 字节  最后写入 "`$6" "`$7" "`$8}'
 echo -n "    监听地址: `$BIND:`$PORT"
 echo ""
 echo "    健康检查: `$HEALTH"
@@ -654,10 +890,15 @@ echo "    健康检查: `$HEALTH"
 if ($PublicUrl) {
     $remote += @"
 
-echo -n "    公网访问: "; curl -s -o /dev/null -w "HTTP %{http_code}" --max-time 10 $PublicUrl || echo "（不可达）"
+echo -n "    公网访问: "; curl -s -o /dev/null -w "HTTP %{http_code}" --max-time 10 "$PublicUrl" || echo "（不可达）"
 echo ""
 "@
 }
+
+$remote += @"
+
+DEPLOY_SUCCEEDED=1
+"@
 
 Write-Host "==> 远端执行" -ForegroundColor Cyan
 $output = ssh -o BatchMode=yes $Server $remote 2>&1

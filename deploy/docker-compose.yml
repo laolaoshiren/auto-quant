@@ -14,7 +14,7 @@
 services:
   autoquant:
     # 镜像地址可在 .env 里覆盖，用于锁定版本或使用自建镜像仓库：
-    #   AUTOQUANT_IMAGE=ghcr.io/<owner>/auto-quant:v0.2.0
+    #   AUTOQUANT_IMAGE=ghcr.io/<owner>/auto-quant:v0.3.0
     image: ${AUTOQUANT_IMAGE:-ghcr.io/laolaoshiren/auto-quant:latest}
 
     container_name: autoquant
@@ -76,7 +76,8 @@ services:
 
     # 优雅关闭：给正在跑的决策周期留出收尾时间，
     # 避免在"已下单但还没记账"的窗口里被强杀。
-    stop_grace_period: 30s
+    # 需覆盖应用侧 3 分钟（180s）SHUTDOWN_DRAIN_TIMEOUT_MS + 收尾余量（与 systemd TimeoutStopSec=210 一致）。
+    stop_grace_period: 220s
 
 volumes:
   autoquant-data:

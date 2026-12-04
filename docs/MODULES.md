@@ -21,9 +21,9 @@
 
 | 包 | 名字 | 角色 | 有测试吗 |
 | --- | --- | --- | --- |
-| `packages/shared` | `@aq/shared` | 跨端契约：zod schema、领域类型、指标数学、LLM 供应商目录、符号工具 | ❌ 由 server/web 的测试间接覆盖 |
-| `packages/server` | `@aq/server` | Fastify API、币安适配、LLM 客户端、策略引擎、风控引擎、交易运行时、SQLite 存储 | ✅ 有测试（文件数与用例数以 `npm test` 为准，不要写死） |
-| `packages/web` | `@aq/web` | React 18 + Vite + Tailwind 控制台 | ❌ 无测试脚本 |
+| `packages/shared` | `@aq/shared` | 跨端契约：zod schema、领域类型、指标数学、LLM 供应商目录、符号工具 | ✅ 有单测（`src/*.test.ts`，文件数与用例数以 `npm test` 为准） |
+| `packages/server` | `@aq/server` | Fastify API、Binance/Gate 适配、LLM 客户端、策略/托管引擎、风控引擎、交易运行时、SQLite 存储 | ✅ 有单测（`src/**/*.test.ts`，文件数与用例数以 `npm test` 为准） |
+| `packages/web` | `@aq/web` | React 18 + Vite + Tailwind 控制台 | ✅ 有单测（`src/**/*.test.ts` + 根 `npm run test:feed` 决策流 SSR 检查，文件数与用例数以 `npm test` 为准） |
 
 `@aq/shared` 通过 `exports: { ".": "./src/index.ts" }` 直接暴露 **TypeScript 源码**，
 没有构建步骤：server 用 `tsx` 跑、web 用 Vite 编译，两边都直接消费 `.ts`。
@@ -45,7 +45,7 @@ export * from './indicators.js'; export * from './symbols.js';
 | --- | --- | --- | --- | --- |
 | `strategy.ts` | **整个策略配置的形状**，zod 定义 + 三个预设 | `StrategyConfigSchema` / `StrategyConfig` / `StrategyConfigInput`、`defaultStrategyConfig()`、`STRATEGY_PRESETS` / `StrategyPreset`、`CoinSourceConfigSchema`、`IndicatorConfigSchema`、`RiskControlConfigSchema`、`DrawdownGuardSchema`、`ThrottleConfigSchema`、`CircuitBreakerConfigSchema`、`PromptSectionsSchema`、`TIMEFRAMES` / `Timeframe`、`TradingModeSchema` | `zod` | **加一个策略配置项**：在这里加字段（**必须带 `.default()`**，否则老策略会读取失败）。新增技术指标、风控规则、策略预设都从这里开始 |
 | `domain.ts` | 枚举、持久化实体的形状、中文标签表、事件总线契约 | `ExchangeIdSchema` / `ExchangeId` / `EXCHANGES`、`LlmProviderIdSchema` / `LlmProviderId` / `LlmProviderDescriptor`、`CLOSE_REASONS`（`as const`）/ `CloseReason`、`CLOSE_REASON_LABELS` / `closeReasonLabel()`、`TRADING_MODE_LABELS`、`TRADER_STATUS_LABELS`、`Trader` / `TraderStatus`、`PositionView`、`OrderRecord`、`TradeRecord`、`DecisionRecord` / `ExecutionLogEntry`、`EquitySnapshot`、`TraderStats`、`ServerEvent` | `zod`、`./strategy.js`、`./decision.js` | **加平仓原因**、**加交易所**：本文件。`TraderStats.winRatePercent` 这类带单位的字段名也在这里定义，改名前先看注释里的历史事故 |
-| `llm.ts` | LLM 供应商目录 + 推理默认值 | `LLM_PROVIDERS`（10 家）、`getProvider()`、`providerDefaults()`、`AUTH_STYLE_LABELS` / `authStyleLabel()`、`JSON_MODE_LABELS` / `jsonModeLabel()` | `./domain.js` | **加 LLM 提供商**：本文件 |
+| `llm.ts` | LLM 供应商目录 + 推理默认值 | `LLM_PROVIDERS`（12 家）、`getProvider()`、`providerDefaults()`、`AUTH_STYLE_LABELS` / `authStyleLabel()`、`JSON_MODE_LABELS` / `jsonModeLabel()` | `./domain.js` | **加 LLM 提供商**：本文件 |
 | `indicators.ts` | 指标数学的**输出形状**（不是算法） | `Kline`、`SymbolInfo`、`TimeframeIndicators`、`DerivativeContext`、`QuantContext`、`MarketSnapshot`、`OiRankRow` | `./strategy.js` | **加技术指标**：在 `TimeframeIndicators` 加序列字段 |
 | `decision.ts` | 模型必须说的那门语言 | `DecisionActionSchema` / `DecisionAction`（`open_long`/`open_short`/`close_long`/`close_short`/`hold`/`wait`）、`OPEN_ACTIONS` / `CLOSE_ACTIONS`、`isOpenAction()` / `isCloseAction()`、`RawDecisionSchema` / `RawDecision`、`Decision`、`RejectedDecision`、`ParsedDecisionSet` | `zod` | **加一个模型动作**：在 `DecisionActionSchema` 加值，并检查 `isOpenAction`/`isCloseAction` 与 `strategy/parser.ts` 的 `ACTION_PRIORITY` |
 | `symbols.ts` | 符号规范化与"是否大票" | `normalizeSymbol()`、`baseAssetOf()`、`isMajorSymbol()`、`MAJOR_BASE_ASSETS` | 无 | 改大票定义（目前 `BTC`/`ETH`）：`MAJOR_BASE_ASSETS` |
@@ -152,6 +152,21 @@ bootstrap ──► broker ──► symbols, market, account, income, rest, typ
 
 ---
 
+### 3b. `packages/server/src/gate/` —— Gate.io 合约连接层
+
+与 `binance/` 对齐的双交易所适配层，通过 `connection.ts` 向 `TraderManager` 提供同构连接与 `PlacedOrder` 契约：
+
+| 文件 | 一句话职责 |
+| --- | --- |
+| `endpoints.ts` / `types.ts` | Gate Futures 正式网/测试网基址与线格式类型 |
+| `rest.ts` | Gate APIv4 HMAC-SHA512 签名、请求级时间戳与限流重试 |
+| `account.ts` / `symbols.ts` | 合约列表缓存（`GateContractRegistry`）与统一 `SymbolRegistry` 映射 |
+| `market.ts` | 公开 K 线、标记价、资金费、持仓量与深度读取 |
+| `broker.ts` | 下单、条件单（price-triggered orders）、止损止盈、撤单与成交查询 |
+| `connection.ts` | Gate 连接集中创建点与启动预检（`preflight()`） |
+
+---
+
 ## 4. `packages/server/src/llm/` —— 提供商无关的模型客户端
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
@@ -228,6 +243,17 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 ---
 
+### 6b. `packages/server/src/managed/` & `radar/` & `backtest/` —— 智能托管 2.0、量化雷达与回测
+
+| 目录 / 文件 | 一句话职责 |
+| --- | --- |
+| `managed/engine.ts`、`cycle.ts`、`prompt.ts` | 智能托管 2.0 三段式 Agentic 循环（`plan` → `update_notes`/`update_thesis`/`get_klines` → `finalize`）与提示词组装 |
+| `managed/thesis.ts`、`notes.ts`、`noteTrigger.ts`、`tactics.ts`、`anomalyWake.ts`、`eventGate.ts`、`radarStore.ts`、`readiness.ts` | 持仓论点/时间止损、反例衰减笔记、战术护栏、每 3 分钟异动唤醒、事件门控与线上就绪度评估 |
+| `radar/ai500.ts`、`attribution.ts`、`deltaTracker.ts`、`derivativesFlow.ts`、`marketPulse.ts`、`rankIc.ts`、`volumeProfile.ts` | AI500 v3 多原型（`ignition`/`pullback`/`squeeze`/`compression`）量化评分、横截面百分位、量价分布、衍生品流与 RankIC 因子归因 |
+| `backtest/managedReplay.ts`、`ai500Benchmark.ts` | 零前视偏差历史 K 线回放引擎与多市场 Regime 离线 WFO 基准审计 |
+
+---
+
 ## 7. `packages/server/src/risk/engine.ts` —— 硬风控引擎
 
 | 导出 | 职责 |
@@ -271,6 +297,7 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 | `positionReconcile.ts` | **持仓对账与保护单巡检恢复**：实盘持仓对账、外部仓位收养、缺失止损/止盈巡检补挂、消失持仓归因与兜底止损公式（由 `autoTrader.ts` 委托调用） | `reconcilePositionsForTrader()`、`ensureStopsOnOpenPositionsForTrader()`、`bookVanishedPositionForTrader()`、`detectCloseReasonForPosition()`、`reasonFromPrice()`、`lastFillForSymbol()`、`fallbackStopPrice()` | `@aq/shared`、`binance/broker.js`、`binance/types.js`、`store/repositories.js` |
 | `manager.ts` | **多机器人生命周期**：每个机器人独立的交易所连接 / 行情缓存 / 模型客户端；启动预检；停止；单次运行；对账；重启恢复；用户数据流（**只告警**） | `TraderManager`（`startTrader`/`stopTrader`/`runCycleNow`/`reconcileTrader`/`reconcileAllTraders`/`stopAll`/`resumePersisted`/`isRunning`/`runningIds`/`statusOf`）、`StartResult` | 大多数上层模块 |
 | `roundTrips.ts` | **从交易所成交历史重建完整回合**（净盈亏口径与对账的基础）；本地/交易所回合的匹配键 | `reconstructRoundTrips()`、`roundTripKey()`（含 `entryOrderId`，同标同价同量的两个回合不冲突）、`roundTripQueryKey()`（仅用于「本地行没记入口订单号」的回退查找）、`ReconstructedTrade` | `binance/types.js` |
+| `closeBooking.ts`、`tradeHistoryReconcile.ts`、`selfcheck.ts`、`selfcheckRunner.ts` | 独立拆分出的平仓记账（含双侧手续费与资金费归集）、成交历史深扫对账（每 24 轮深扫 + 归属闸门）与确定性/AI 运维自检执行器 | `bookClosedPositionForTrader()`、`reconcileTradeHistoryForTrader()`、`findDeterministicProblems()`、`runSelfCheck()` | `store/repositories.js`、`store/agentStore.js`、`binance/*` |
 
 `DecisionModel` 是**结构化声明**的接口（只有 `complete()`），不是导入具体客户端——
 这是为了让交易循环可以用桩测试、并且不耦合任何提供商。`manager.ts` 在组装时把 `LlmClient` 包一层塞进去。
@@ -289,7 +316,8 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
 | --- | --- | --- | --- |
-| `repositories.ts` | **所有仓储**（每个都是一组函数/对象）+ 统计聚合。行字段的 snake_case ↔ 领域对象 camelCase 在这里转换 | `users`、`exchanges`、`aiModels`、`strategies`、`traders`、`positions`、`orders`、`trades`、`decisions`、`equity`、`tradeEvents`、`settings`、`runtimeLogs`、`computeTraderStats()` | `@aq/shared`、`../db/index.js` |
+| `repositories.ts` | **领域仓储统一出口（Barrel）**，向下 re-export 6 个无循环依赖的仓储子模块，保持调用方兼容 | `users`、`exchanges`、`aiModels`、`strategies`、`traders`、`positions`、`orders`、`trades`、`decisions`、`equity`、`tradeEvents`、`settings`、`runtimeLogs`、`computeTraderStats()` | `./configRepos.js`、`./positionsRepo.js`、`./ordersRepo.js`、`./tradesRepo.js`、`./decisionsRepo.js`、`./telemetryRepo.js` |
+| `configRepos.ts` / `positionsRepo.ts` / `ordersRepo.ts` / `tradesRepo.ts` / `decisionsRepo.ts` / `telemetryRepo.ts` / `agentStore.ts` | 按表拆分的实体实现：配置与事务、持仓、订单、成交与归因统计、决策记录、净值/日志/节流遥测，以及智能体独立存储（`agent_runs` / `agent_experiments` / `agent_memory`） | 各表仓储对象、`runInTransaction()`、`agentRuns`、`agentExperiments`、`agentMemory` | `@aq/shared`、`../db/index.js` |
 
 ### 几个必须知道的行为
 
@@ -359,7 +387,9 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
 | --- | --- | --- | --- |
-| `server.ts` | **全部 HTTP 路由 + WebSocket 事件流 + 静态控制台托管**。含请求 zod schema、错误处理、`guard()` 包装、实时交易所视图 | `buildServer()`、`ApiDependencies`、`bootstrapOwnerAccount()`、`publicAccount()`（把账户行里的密钥剥掉再序列化；提成模块级纯函数就是为了能直接单测） | 几乎全部 server 模块 |
+| `server.ts` | **Fastify 应用装配与安全中间件**：`trustProxy`、CORS、安全响应头、JSON 兜底解析、错误处理、`guard()` 包装、日志 sink 与静态控制台托管；具体路由已按域拆至 `routes/` | `buildServer()`、`ApiDependencies`、`bootstrapOwnerAccount()`、`publicAccount()` | 几乎全部 server 模块、`./routes/*` |
+| `schemas.ts` / `health.ts` / `staleThreshold.ts` / `corsOrigin.ts` | 请求体 zod 校验集合、健康度判定、P95 动态新鲜度阈值与 CORS 来源白名单校验 | `CredentialsSchema`、`TraderInputSchema`、`evaluateTraderHealth()`、`staleThresholdMs()`、`isCorsOriginAllowed()` | `@aq/shared`、`zod`、`../llm/urlGuard.js` |
+| `routes/*.ts` | 按资源拆分的路由注册：`context.ts`、`systemAuthRoutes.ts`、`exchangeModelRoutes.ts`、`traderControlRoutes.ts`、`traderDataRoutes.ts`、`marketEventsRoutes.ts` | `registerSystemAuthRoutes()`、`registerExchangeModelRoutes()`、`registerTraderControlRoutes()`、`registerTraderDataRoutes()`、`registerMarketEventsRoutes()` | `../schemas.js`、`../auth.js`、`../health.js` |
 | `auth.ts` | 手写 HS256 JWT（签发/校验，`timingSafeEqual` 比较签名）+ Fastify preHandler 守卫 + 首启密码生成 + **令牌撤销判定**（`credAt` 与库中"凭据变更时间"等值比较）；`extractToken()` 默认只认 `Authorization` 头 | `signToken()`、`verifyToken()`、`isTokenRevoked()`、`TOKEN_TTL_SECONDS`、`TokenPayload`、`requireAuth()`、`extractToken()`、`generatePassword()`、`generateUsername()`、`AuthedRequest` | `node:crypto`、`fastify` |
 | `loginThrottle.ts` | 登录失败节流：按**用户名**与**来源 IP** 两个维度计数、指数锁定，`Map` 有 LRU + 过期双重上限（没有上限的节流器本身就是一条内存耗尽路径） | `FailureThrottle`、`USERNAME_THROTTLE_OPTIONS`、`IP_THROTTLE_OPTIONS` | 无（刻意零依赖） |
 | `serialize.test.ts` | `publicAccount()` 的回归测试：**密钥必须被剥掉**，其余字段原样透传（多一个字段不该被静默丢掉，也不该把 `api_secret_enc` 漏出去） | —— | `node:test`、`./server.js` |
@@ -392,7 +422,7 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 ## 13. `packages/web/src/` —— React 控制台
 
 技术栈：React 18 + Vite 6 + Tailwind + `zustand`（状态）+ `recharts` / `lightweight-charts`（图表），
-路由是 `react-router-dom` v6。
+路由是 `react-router-dom` v7（`^7.18.4`）。
 
 ### 入口与路由
 
@@ -478,20 +508,20 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 ---
 
-### 配方 1 · 新增一个交易所（目前只有币安）
+### 配方 1 · 新增一个交易所（当前已支持币安与 Gate.io）
 
-目前 `ExchangeIdSchema` 是 `z.enum(['binance'])`，只有一支。好消息是分派点少，坏消息是
+目前 `ExchangeIdSchema` 是 `z.enum(['binance', 'gate'])`。好消息是分派点少，坏消息是
 `ExchangeId` 是**编译期约束**，少改一处 `tsc` 就会报错——这反而是好事。
 
 | # | 文件 | 改什么 |
 | --- | --- | --- |
-| 1 | `packages/shared/src/domain.ts` | `ExchangeIdSchema = z.enum(['binance', '<新id>'])`，并在 `EXCHANGES` 数组里加一条描述（`id`/`label`/`market`/`available`）。`ExchangeId` 类型自动扩展 |
-| 2 | `packages/server/src/api/server.ts` | `ExchangeAccountInputSchema.exchange` 目前是 `z.enum(['binance']).default('binance')`——**这里必须加**，否则前端提交新交易所 id 会被 zod 拒绝 |
-| 3 | 新目录 `packages/server/src/<venue>/` | 实现等价于 `src/binance/` 的连接层，满足第 3 节那张 `PlacedOrder` 语义契约表。最低要求：`getAccountState` / `getPositions` / `setLeverage` / `placeOrder`（返回归一化 `PlacedOrder`）/ `waitForFill` / `cancelAllOrders` / `getUserTrades` / `getIncome` / `getAlgoOrder` / `getMarkPrice`，以及一个 `SymbolRegistry` 等价物（数量步长、价格 tick、最小名义价值） |
-| 4 | 新文件 `packages/server/src/<venue>/bootstrap.ts` | 仿 `connectExchange()` 返回一个 bundle，并提供这个交易所自己的 `preflight()`（返回 `PreflightCheck[]`） |
-| 5 | `packages/server/src/trader/manager.ts` | `connectionFor()` 目前硬编码 `connectExchange()`。在这里按 `account.exchange` 分派；`startTrader()` 里的预检调用点也要跟着分派 |
-| 6 | `packages/server/src/api/server.ts` | `test-draft` 与 `:id/test` 两个端点里各有一处 `connectExchange()` 动态导入——**两处都要分派**，否则"测试连接"永远测的是币安 |
-| 7 | `packages/server/src/services/balance.ts` | `clientFor()` 建的是 `BinanceRest`；余额展示要支持新交易所就得在这里分派（否则凭据列表里新交易所那一行的余额永远是错的） |
+| 1 | `packages/shared/src/domain.ts` | `ExchangeIdSchema` 加入 `'<新id>'`，并在 `EXCHANGES` 数组里加一条描述（`id`/`label`/`market`/`available`）。`ExchangeId` 类型自动扩展 |
+| 2 | `packages/server/src/api/schemas.ts` | `ExchangeAccountInputSchema.exchange` 已直接复用 `ExchangeIdSchema`；`StrategyCheckInputSchema.exchange` 若需按交易所选体检行情需同步扩展 |
+| 3 | 新目录 `packages/server/src/<venue>/` | 实现等价于 `src/binance/` / `src/gate/` 的连接层，满足第 3 节那张 `PlacedOrder` 语义契约表。最低要求：`getAccountState` / `getPositions` / `setLeverage` / `placeOrder`（返回归一化 `PlacedOrder`）/ `waitForFill` / `cancelAllOrders` / `getUserTrades` / `getIncome` / `getAlgoOrder` / `getMarkPrice`，以及一个 `SymbolRegistry` 等价物（数量步长、价格 tick、最小名义价值） |
+| 4 | 新文件 `packages/server/src/<venue>/connection.ts`（或 `bootstrap.ts`） | 仿 `connectExchange()` 返回一个 bundle，并提供这个交易所自己的 `preflight()`（返回 `PreflightCheck[]`） |
+| 5 | `packages/server/src/trader/manager.ts` | `connectionFor()` 按 `account.exchange` 分派；`startTrader()` 里的预检调用点也按交易所分派 |
+| 6 | `packages/server/src/api/routes/exchangeModelRoutes.ts` | `test-draft` 与 `:id/test` 两个端点按 `exchange` 分派连接与预检——**两处都要覆盖**，否则"测试连接"只会走默认交易所 |
+| 7 | `packages/server/src/services/balance.ts` | `clientFor()` 按 `exchange` 分派 REST/余额查询，否则凭据列表里新交易所那一行的余额读不出来 |
 | 8 | 前端：`packages/web/src/components/settings/ExchangeAccountsSection.tsx` | 交易所下拉来自 `GET /api/catalog` 的 `exchanges`，所以只要第 1 步做完就会自动出现。但如果新交易所有额外凭据字段（passphrase 等），要在这里补表单 |
 | 9 | 数据库 | `exchange_accounts.exchange` 是自由 TEXT，不用迁移。`passphrase_enc` 字段已经存在（默认空字符串），可以直接用 |
 | 10 | 验证 | `npm run typecheck`，然后写 `packages/server/src/<venue>/orders.test.ts`，照 `binance/orders.test.ts` 的做法用 `fakeRest()` 断言**走了哪个端点、参数叫什么名字** |
@@ -589,7 +619,7 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | # | 文件 | 改什么 |
 | --- | --- | --- |
-| 1 | `packages/server/src/api/server.ts` | 在 `buildServer()` 内注册。放在 `const authed = { preHandler: requireAuth(deps.jwtSecret) };` **之后**就自动需要登录；放在之前（或显式不传 `authed`）就是公开端点。需要 body 校验就写一个 zod schema 放在文件顶部的 "Request schemas" 区，并用 `guard()` 包一层让抛出的错误变成干净的 400 |
+| 1 | `packages/server/src/api/routes/*.ts` + `schemas.ts` | 在对应域的 `routes/*.ts` 注册路由，带上 `authed` preHandler（公开端点不传）；需要 body 校验则在 `schemas.ts` 加 zod schema，并用 `guard()` 包一层让抛出的错误变成干净的 400 |
 | 2 | 同上 | 想清楚**失败形式**：是 `4xx` 还是 `200 + { ok: false }`？（见第 12 节。）选定后要在 `docs/API.md` 里写明 |
 | 3 | `packages/server/src/store/repositories.ts` | 如果端点要查/改数据，优先在这里加方法而不是在路由里写 SQL。仓储是行字段 ↔ 领域对象的唯一转换点 |
 | 4 | `packages/web/src/lib/api.ts` | 加对应方法 + 返回类型。类型尽量复用 `@aq/shared` 的领域类型；确实超出时在文件里声明 interface（现有 `Health`/`Catalog`/`PreflightCheck` 等都是这么放的） |

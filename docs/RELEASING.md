@@ -354,13 +354,8 @@ CI（类型检查 / Lint / 文档链接 / 接口一致性 / 测试 / 构建 / �
       它覆盖的是"接缝"：保护单是否真的挂上、触发后是否真的记账、风控是否真的在路径上。
 - [ ] `npm run verify` —— 用**真实行情**跑通「选币 → 指标 → 提示词 → 解析 → 风控」，
       不需要密钥、不下单；30 秒内给出这条链路是否还通。
-- [ ] 本次改了前端 → `npm run ui:smoke`（**必须**先准备 `AQ_BASE` / `AQ_TOKEN` / `AQ_CHROME`
-      三个环境变量与一个**真实浏览器**；**它不能在 CI 里跑**）：
-      检查渲染、控制台错误、以及 150% 缩放下有无横向滚动。
+- [ ] 本次改了前端 → 按 [`HOWTO-ui-verification.md`](HOWTO-ui-verification.md) 用**内置真实浏览器**直连目标页核验渲染、控制台 0 Error、深浅主题及响应布局（旧版 `ui:smoke` 脚本已废止，见 [`PROJECT-GOALS.md`](PROJECT-GOALS.md) §4.1）；
       编译通过不等于能用（见 [`AGENTS.md`](AGENTS.md) §3.2）。
-      ⚠️ 缺环境变量时它会红 —— 那是**环境缺失**，不是代码问题；
-      一个因为环境缺失而变红的校验会训练人忽略红色（`npm run sim` 那条已经吃过这个教训）。
-      所以要么把前提准备好，要么明确记录"本项未执行及原因"，**不要**把它当成通过。
 - [ ] 本次改动是否触及下单路径（`packages/server/src/binance/`、`risk/`、`trader/`，
       以及 `packages/shared/src/strategy.ts` 的风控配置）？
       如果是，**发布前必须做一次实盘冒烟测试**：
@@ -387,8 +382,8 @@ CI（类型检查 / Lint / 文档链接 / 接口一致性 / 测试 / 构建 / �
 
 ```bash
 git switch main && git pull
-git tag -a v0.2.0 -m "v0.2.0：<一行中文摘要>"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "v0.3.0：<一行中文摘要>"
+git push origin v0.3.0
 ```
 
 > **为什么明确推送标签，而不是靠"发布草稿时自动创建标签"**：
@@ -403,7 +398,7 @@ git push origin v0.2.0
 
 | 触发 | 产出的镜像标签 |
 | --- | --- |
-| 推送 `v0.2.0` | `ghcr.io/<owner>/<repo>:0.2.0`、`:0.2`、`:sha-<短哈希>` |
+| 推送 `v0.3.0` | `ghcr.io/<owner>/<repo>:0.3.0`、`:0.3`、`:sha-<短哈希>` |
 | 合入 `main`（CI 通过后） | `ghcr.io/<owner>/<repo>:latest`、`:sha-<短哈希>` |
 
 > ⚠️ **实测修正（旧文档描述的是一条已经被改掉的配置）**：`docker-publish.yml` 里 `latest` 是
@@ -412,7 +407,7 @@ git push origin v0.2.0
 > 含义：`:latest` 可能在你打标签的那一刻指向新版本，于是"一台机器固定版本、另一台用
 > `latest`"的做法更危险（下一节那条注意事项因此是硬要求）。
 
-构建完成后在仓库的 **Packages** 页面确认 `0.2.0` 与 `0.2` 都已出现（**看一次，不轮询**）。
+构建完成后在仓库的 **Packages** 页面确认 `0.3.0` 与 `0.3` 都已出现（**看一次，不轮询**）。
 
 ### 3.4 发布草稿
 
@@ -436,7 +431,7 @@ cd <部署目录>/deploy && ./up.sh
 要**固定版本**（典型场景是回滚、或先在一台机器上验证），在 `deploy/.env` 里覆盖镜像地址：
 
 ```bash
-AUTOQUANT_IMAGE=ghcr.io/<owner>/<repo>:0.2.0
+AUTOQUANT_IMAGE=ghcr.io/<owner>/<repo>:0.3.0
 ```
 
 `AUTOQUANT_IMAGE` 的优先级高于脚本内置的默认值，改完再跑一次 `./up.sh` 生效。

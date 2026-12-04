@@ -156,7 +156,7 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 
 ## 3. 命令表
 
-根 `package.json` 的脚本就是下面这 21 条，没有更多。它们全是对各 workspace 脚本或 `scripts/` 下
+根 `package.json` 的脚本就是下面这 17 条，没有更多。它们全是对各 workspace 脚本或 `scripts/` 下
 单文件脚本的转发：
 
 | 命令 | 实际执行 | 什么时候用 |
@@ -173,7 +173,7 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 | `npm run demo` | `tsx packages/server/src/scripts/demoCycle.ts` | 往**真实数据库**写入一轮带 `[DEMO]` 前缀的完整决策审计数据，让控制台的审计界面立刻有东西可看。加 `--clean` 清除 |
 | `npm run sim` | `tsx packages/server/src/scripts/simulate.ts` | **完整交易生命周期模拟**：确定性 K 线夹具 + 会真正触发止损止盈的模拟交易所 + 脚本化模型，80 轮，逐项校验（**当前全部通过**；`--real-market` 可换回真实行情）。写临时数据库 |
 | `npm run sim:live` | `tsx packages/server/src/scripts/simulate.ts --live --loose --cycles 12` | 同上，但模型换成**真实 LLM**（需要 `SIM_LLM_KEY`），策略放宽（`--loose`）以便真的有可能下单 |
-| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.dsh/demo-data`）灌一批**多形态**的确定性数据：4 种运行模式、模拟/实盘、持仓/条件单/被拒单、决策审计、团队角色输出、intel 归因、告警读数、UI 边界样例。默认模型固定为本机 magpie 网关 |
+| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.dsh/demo-data`）灌一批**多形态**的确定性数据：3 种运行模式（`strategy` / `ai_managed` / `ai_team`）、模拟/实盘、持仓/条件单/被拒单、决策审计、团队角色输出、intel 归因、告警读数、UI 边界样例。默认模型固定为本机 magpie 网关 |
 | `npm run seed:demo:clean` | 同上加 `--clean` | 清掉 `seed:demo` 灌入的演示库数据（真实 `data/` 不受影响） |
 | `npm run notices` | `node scripts/generate-notices.mjs` | 重新生成 `THIRD-PARTY-NOTICES.md`。**改过任何依赖之后必须跑**；`node scripts/generate-notices.mjs --check` 可校验产物是否过期；**CI 每次都会跑这一步**（依赖变了却没重新生成会红） |
 | `npm run check:links` | `node scripts/check-links.mjs` | 检查文档里的**站内链接**是否都解析得到（外链不查，别人家站点挂了不该让本项目变红）。**CI 每次都会跑**；本地改过文档路径/标题时先跑一次，省得推上去才发现 |
@@ -268,7 +268,7 @@ secret 是加密后的占位符；示例模型行也只是一个"配置"。**默
 
 | 形态 | 页面/接口 | 你能在这一档看到什么 |
 | --- | --- | --- |
-| 4 种运行模式 | `/traders`、`/traders/:id` | `strategy` / `ai_managed` / `ai_team` / `jev` 的徽章、面板与专属配置区 |
+| 3 种运行模式 | `/traders`、`/traders/:id` | `strategy` / `ai_managed` / `ai_team` 的徽章、面板与专属配置区（`jev` 模式已于 2026-11-26 移除） |
 | 模拟盘 / 实盘 / 未指定 | 列表与详情页顶部 | `dryRun` 三态文案与颜色（示例默认全部 `stopped`，实盘形态用已停止的机器人演示） |
 | 持仓 / 挂单 / 条件单 | 机器人详情「当前持仓」「当前委托」 | `STOP_MARKET` / `TAKE_PROFIT_MARKET` 保护单、限价待成交 |
 | 订单边界 | 「订单记录」 | `REJECTED`（带 `-2019` 原因与 `raw_response`）/ `CANCELED` / `EXPIRED` / `PARTIALLY_FILLED` |
@@ -284,8 +284,7 @@ secret 是加密后的占位符；示例模型行也只是一个"配置"。**默
 #### 用它做开发/验收的推荐流程
 
 1. `npm run seed:demo` → 起后端与前端（见上）。
-2. 按上面的表逐页看一眼；改 UI 后**用真实无头浏览器**复核（`npm run ui:smoke` /
-   `npm run ui:check`，用法见 §3 命令表），不要只靠编译通过。
+2. 按上面的表逐页看一眼；改 UI 后用**内置真实浏览器**直连目标页核验（见 [`HOWTO-ui-verification.md`](HOWTO-ui-verification.md)，旧版 `ui:smoke` / `ui:check` 已废止），不要只靠编译通过。
 3. 要验证某个接口时直接打演示实例的 API（先登录拿 token）：
 
    ```bash
@@ -428,9 +427,9 @@ ERROR [trader] 为 BTCUSDT 挂 止盈（触发价 79033.592）失败：
 
 ### 当前规模（实测）
 
-全量 `npm test`：**全部用例通过**。用例数**以命令自己打印的 `# tests` 为准，不要手写在这里** ——
-它一直在长（同一棵树上的真实观测：194 → 199 → 280），写死必然过时。
-下表的"用例数"同理，只是量级参考：它是长期存在的那些套件，新增套件不一定会及时补进来。
+全量 `npm test`：**全部用例通过**（覆盖 `@aq/shared`、`@aq/server`、`@aq/web` 与 `test:feed`）。用例数与测试文件数**以命令自己打印的 `# tests` 为准，不要手写在这里** ——
+它一直在长，写死必然过时。
+下表只是长期存在的部分核心套件参考（新增套件与跨包测试请直接按目录检索 `*.test.ts`）：
 
 | 测试文件 | 用例数 | 覆盖什么 |
 | --- | --- | --- |
