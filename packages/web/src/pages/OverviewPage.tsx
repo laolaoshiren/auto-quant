@@ -786,7 +786,7 @@ export function OverviewPage() {
                 </div>
               </div>
               <div className="px-1.5 py-1.5 xl:py-2">
-                <div className="font-sans text-[10px] text-ink-lo">在跑舰队</div>
+                <div className="font-sans text-[10px] text-ink-lo">运行中</div>
                 <div className="num mt-0.5 text-xs font-bold text-up">
                   {runningCount}/{traders.length} · 仓{totalOpen}
                 </div>

@@ -69,9 +69,9 @@ type TradersFilter = 'all' | 'running' | 'stopped' | 'live' | 'paper';
 type PendingAction = { kind: 'stop' | 'delete'; trader: TraderRow } | null;
 
 /**
- * 机器人舰队控制台（Fleet Command Console）。
+ * 机器人管理页（实盘与模拟盘统一视图）。
  *
- * - 顶部 4 栏 KPI：账户总权益 / 舰队浮盈 / 已实现净盈亏 / 运行中机器人；
+ * - 顶部 4 栏 KPI：账户总权益 / 持仓浮盈 / 已实现净盈亏 / 运行中机器人；
  * - 快捷筛选胶囊：全部 / 运行中 / 已停止 / 实盘 / 模拟盘 + 名称检索；
  * - 桌面端（md+）：高密度可扫描数据表（点击行直达详情）；移动端（< md）：触控友好卡片列表；
  * - 「启动」点击立即发起预检并乐观切「启动中」；「停止」复用共享 `ConfirmStopTrader`。
@@ -482,7 +482,7 @@ export function TradersPage() {
   return (
     <div className="page-pad flex w-full flex-col gap-4">
       <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-        <h1 className="truncate text-xl font-semibold tracking-tight text-ink-hi">机器人舰队控制台</h1>
+        <h1 className="truncate text-xl font-semibold tracking-tight text-ink-hi">机器人管理</h1>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button variant="primary" size="sm" onClick={() => setNewOpen(true)}>
             <Plus aria-hidden className="h-3.5 w-3.5" />
@@ -517,7 +517,7 @@ export function TradersPage() {
 
         <div className="rounded-lg border border-base-700 bg-base-900 px-3 py-2.5 shadow-panel sm:px-4 sm:py-3">
           <div className="flex items-center justify-between gap-2 text-xs text-ink-lo">
-            <span>舰队浮盈</span>
+            <span>持仓浮盈</span>
             <Layers
               aria-hidden
               className={cn(

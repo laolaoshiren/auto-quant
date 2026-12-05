@@ -208,8 +208,8 @@ export function AppShell() {
           <Tooltip
             content={
               shell.fleetLive.totalEquity !== null
-                ? `舰队实时总净值${shell.fleetLive.isPaper ? '（模拟口径）' : ''}，点击跳转主力机器人`
-                : '点击查看机器人舰队'
+                ? `账户实时总净值${shell.fleetLive.isPaper ? '（模拟口径）' : ''}，点击跳转主力机器人`
+                : '点击查看机器人列表'
             }
           >
             <Link
@@ -482,7 +482,7 @@ export function AppShell() {
           >
             <DialogPrimitive.Title className="sr-only">导航菜单</DialogPrimitive.Title>
             <DialogPrimitive.Description className="sr-only">
-              AutoQuant 移动端导航与舰队状态面板
+              AutoQuant 移动端导航与运行状态面板
             </DialogPrimitive.Description>
 
             <div className="flex items-center justify-between border-b border-base-700 pb-2.5">
@@ -524,7 +524,7 @@ export function AppShell() {
                 </span>
               </div>
               <div className="mt-1 flex items-center justify-between">
-                <span className="text-ink-lo">舰队总净值</span>
+                <span className="text-ink-lo">账户总净值</span>
                 <span className="tabular-nums font-mono font-semibold text-ink-strong">
                   {shell.fleetLive.totalEquity !== null
                     ? fmtUsd(shell.fleetLive.totalEquity)
@@ -533,7 +533,7 @@ export function AppShell() {
               </div>
               {pnl !== null && (
                 <div className="mt-1 flex items-center justify-between">
-                  <span className="text-ink-lo">舰队浮盈</span>
+                  <span className="text-ink-lo">持仓浮盈</span>
                   <span className={cn('tabular-nums font-mono font-medium', pnlTone)}>
                     {fmtUsdSigned(pnl)}
                   </span>
