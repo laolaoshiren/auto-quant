@@ -811,7 +811,7 @@ export function TradersPage() {
                           >
                             {stats ? (
                               <span className={pnlTip ? 'cursor-help' : undefined} data-aq-tip={pnlTip}>
-                                净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
+                                {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
                               </span>
                             ) : (
                               '—'
@@ -843,7 +843,7 @@ export function TradersPage() {
                                 : 'text-ink-faint',
                             )}
                           >
-                            {stats ? `浮 ${fmtUsdSigned(stats.unrealizedPnl, 2)}` : '—'}
+                            {stats ? fmtUsdSigned(stats.unrealizedPnl, 2) : '—'}
                           </div>
                         </td>
                         <td className="td num hidden text-right lg:table-cell">
@@ -1028,7 +1028,7 @@ export function TradersPage() {
                       >
                         {stats ? (
                           <span className={pnlTip ? 'cursor-help' : undefined} data-aq-tip={pnlTip}>
-                            净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
+                            {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
                           </span>
                         ) : (
                           '—'
