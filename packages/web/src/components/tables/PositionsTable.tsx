@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { PositionView } from '@aq/shared';
+import type { MarginMode, PositionView } from '@aq/shared';
 import { api, type ManagedThesisView } from '../../lib/api';
 import { useEvents } from '../../lib/store';
 import { usePolled, type QueryState } from '../../lib/hooks';
@@ -66,14 +66,59 @@ function computeRMultiple(
   return risk > 0 && pos.markPrice > 0 ? move / risk : null;
 }
 
+/**
+ * 杠杆徽章按风险梯度着色（深浅主题均达 WCAG AA 对比度）：
+ * ≤5x 青蓝稳健、6x–12x 琥珀中高倍、≥15x 警示红。
+ */
+function leverageBadgeStyle(leverage: number): { tone: Tone; className?: string } {
+  if (leverage >= 15) return { tone: 'down' };
+  if (leverage >= 6) {
+    return {
+      tone: 'warn',
+      className:
+        "border-amber-400/40 bg-amber-500/12 text-amber-300 [[data-skin='light']_&]:border-amber-700/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800",
+    };
+  }
+  return {
+    tone: 'accent',
+    className:
+      "border-sky-500/40 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
+  };
+}
+
+/**
+ * 保证金模式徽章着色（与杠杆色相错开，一眼区分风险边界）：
+ * 逐仓 = 淡紫隔离舱；全仓 = 橙红共享风险警示；未知 = 低调灰。
+ */
+function marginModeBadgeStyle(mode: MarginMode | null | undefined): { tone: Tone; className?: string } {
+  if (mode === 'isolated') {
+    return {
+      tone: 'accent',
+      className:
+        "border-violet-400/40 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/35 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800",
+    };
+  }
+  if (mode === 'cross') {
+    return {
+      tone: 'warn',
+      className:
+        "border-orange-400/45 bg-orange-500/15 text-orange-300 [[data-skin='light']_&]:border-orange-700/40 [[data-skin='light']_&]:bg-orange-500/15 [[data-skin='light']_&]:text-orange-800",
+    };
+  }
+  return { tone: 'muted' };
+}
+
+const HARD_STOP_BADGE_CLASS =
+  "border-cyan-400/40 bg-cyan-500/12 text-cyan-300 [[data-skin='light']_&]:border-cyan-700/35 [[data-skin='light']_&]:bg-cyan-500/12 [[data-skin='light']_&]:text-cyan-800";
+
 function resolveProtectionState(
   pos: PositionView,
   rMultiple: number | null,
-): { label: string; tone: Tone; title: string; missingStop: boolean } {
+): { label: string; tone: Tone; className?: string; title: string; missingStop: boolean } {
   if (pos.protectionPending === true) {
     return {
       label: '挂单中',
-      tone: 'muted',
+      tone: 'warn',
       title: '刚开仓，止损/止盈单正在发往交易所（实测约 2 秒）。这不是「没有保护」，而是还没挂完。',
       missingStop: false,
     };
@@ -116,7 +161,8 @@ function resolveProtectionState(
   }
   return {
     label: '硬止损',
-    tone: 'neutral',
+    tone: 'accent',
+    className: HARD_STOP_BADGE_CLASS,
     title: '交易所侧已挂载硬止损保护单。',
     missingStop: false,
   };
@@ -309,24 +355,37 @@ export function PositionsTable({
 
                     <td className="td whitespace-nowrap">
                       <div className="flex items-center gap-1">
-                        <Badge tone="muted" title="该持仓在交易所使用的杠杆倍数。">
-                          {position.leverage}x
-                        </Badge>
-                        <Badge
-                          tone="muted"
-                          title={
-                            position.marginType
-                              ? `该持仓在交易所的保证金模式：${marginModeLabel(position.marginType)}。实时读自交易所。`
-                              : '暂时读不到该持仓的保证金模式（机器人未运行、或交易所未返回该字段）。'
-                          }
-                        >
-                          {position.marginType ? marginModeLabel(position.marginType) : '—'}
-                        </Badge>
+                        {(() => {
+                          const levStyle = leverageBadgeStyle(position.leverage);
+                          const modeStyle = marginModeBadgeStyle(position.marginType);
+                          return (
+                            <>
+                              <Badge
+                                tone={levStyle.tone}
+                                className={levStyle.className}
+                                title="该持仓在交易所使用的杠杆倍数。"
+                              >
+                                {position.leverage}x
+                              </Badge>
+                              <Badge
+                                tone={modeStyle.tone}
+                                className={modeStyle.className}
+                                title={
+                                  position.marginType
+                                    ? `该持仓在交易所的保证金模式：${marginModeLabel(position.marginType)}。实时读自交易所。`
+                                    : '暂时读不到该持仓的保证金模式（机器人未运行、或交易所未返回该字段）。'
+                                }
+                              >
+                                {position.marginType ? marginModeLabel(position.marginType) : '—'}
+                              </Badge>
+                            </>
+                          );
+                        })()}
                       </div>
                     </td>
 
                     <td className="td whitespace-nowrap">
-                      <Badge tone={protection.tone} title={protection.title}>
+                      <Badge tone={protection.tone} className={protection.className} title={protection.title}>
                         {protection.label}
                       </Badge>
                     </td>
@@ -587,11 +646,21 @@ export function PositionsTable({
               </div>
 
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
-                <Badge tone="muted">{position.leverage}x</Badge>
-                <Badge tone="muted">
-                  {position.marginType ? marginModeLabel(position.marginType) : '—'}
-                </Badge>
-                <Badge tone={protection.tone} title={protection.title}>
+                {(() => {
+                  const levStyle = leverageBadgeStyle(position.leverage);
+                  const modeStyle = marginModeBadgeStyle(position.marginType);
+                  return (
+                    <>
+                      <Badge tone={levStyle.tone} className={levStyle.className}>
+                        {position.leverage}x
+                      </Badge>
+                      <Badge tone={modeStyle.tone} className={modeStyle.className}>
+                        {position.marginType ? marginModeLabel(position.marginType) : '—'}
+                      </Badge>
+                    </>
+                  );
+                })()}
+                <Badge tone={protection.tone} className={protection.className} title={protection.title}>
                   {protection.label}
                 </Badge>
                 <span className="num ml-auto text-[11px] text-ink-lo">持仓 {heldText}</span>
