@@ -311,3 +311,28 @@ test('★★★ P1 #10：纳入 marginBasedLimit 与 <$300 托管小资金豁免
     }
   }
 });
+
+test('★★★ P1-1 回归：floorToStep 抵抗 IEEE-754 误差（0.29×100）并正确取整非 10^-k 步长（stepSize=10 / 0.5）', () => {
+  // price=17.30, stepSize=0.01, minNotional=5 → ceil(5/17.30/0.01)=29 → 29*0.01=0.29 (0.29*100=28.999999999999996!)
+  // 修复前 floorToStep 把 0.29 截成 0.28 → effectiveFloor=4.844 < 5 误报不可交易
+  const ieee = checkConfigReachability(
+    live({
+      equity: 20,
+      symbols: [{ symbol: 'LINKUSDT', isMajor: false, price: 17.3, minNotional: 5, stepSize: 0.01 }],
+    }),
+  );
+  assert.equal(verdict(ieee, 'LINKUSDT').tradable, true, '0.29*100 浮点误差绝不可误杀可交易标的');
+
+  // 非 10^-k 步长（如 meme 币 stepSize=10, price=0.55 → 最小 10 枚=$5.5；max=200*0.8*5/10 必须按 10 整数倍取整）
+  const meme = checkConfigReachability(
+    live({
+      equity: 20,
+      symbols: [{ symbol: 'MEMEUSDT', isMajor: false, price: 0.55, minNotional: 5, stepSize: 10 }],
+    }),
+  );
+  assert.equal(verdict(meme, 'MEMEUSDT').tradable, true);
+  assert.ok(
+    Math.abs((verdict(meme, 'MEMEUSDT').range?.min ?? 0) - 5.5) < 1e-6,
+    'stepSize=10 最小下单 10 枚应对应 $5.50',
+  );
+});

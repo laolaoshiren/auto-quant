@@ -229,7 +229,7 @@ interface HeatclockPrecomputed {
 
 export function HeatclockCanvas({
   accountEquity,
-  realizedPnl,
+  totalPnl,
   returnPct,
   winRatePct,
   wins,
@@ -240,7 +240,7 @@ export function HeatclockCanvas({
   paperOnly,
 }: {
   accountEquity: number;
-  realizedPnl: number;
+  totalPnl: number;
   returnPct: number;
   winRatePct: number | null;
   wins: number;
@@ -299,7 +299,7 @@ export function HeatclockCanvas({
 
   const dataRef = useRef({
     accountEquity,
-    realizedPnl,
+    totalPnl,
     returnPct,
     winRatePct,
     wins,
@@ -310,7 +310,7 @@ export function HeatclockCanvas({
   });
   dataRef.current = {
     accountEquity,
-    realizedPnl,
+    totalPnl,
     returnPct,
     winRatePct,
     wins,
@@ -486,10 +486,10 @@ export function HeatclockCanvas({
           else ctx.lineTo(x, y);
         }
         ctx.strokeStyle = light
-          ? d.realizedPnl >= 0
+          ? d.totalPnl >= 0
             ? 'rgba(5, 150, 105, 0.90)'
             : 'rgba(220, 38, 38, 0.90)'
-          : d.realizedPnl >= 0
+          : d.totalPnl >= 0
             ? 'rgba(14, 203, 129, 0.88)'
             : 'rgba(246, 70, 93, 0.88)';
         ctx.lineWidth = 1.5;
@@ -542,15 +542,15 @@ export function HeatclockCanvas({
       );
 
       ctx.fillStyle = light
-        ? d.realizedPnl >= 0
+        ? d.totalPnl >= 0
           ? '#059669'
           : '#dc2626'
-        : d.realizedPnl >= 0
+        : d.totalPnl >= 0
           ? '#0ecb81'
           : '#f6465d';
       ctx.font = `700 ${pnlFs}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.fillText(
-        `${fmtUsdSigned(d.realizedPnl, 2)} (${fmtPercent(d.returnPct)})`,
+        `${fmtUsdSigned(d.totalPnl, 2)} (${fmtPercent(d.returnPct)})`,
         cx,
         cy + 14 * scale,
         innerR * 1.72,
@@ -564,7 +564,7 @@ export function HeatclockCanvas({
           : fmtBeijingTime(nowMs, 'hms');
       ctx.fillText(wrText, cx, cy + 29 * scale, innerR * 1.46);
     },
-    [isLight, accountEquity, realizedPnl, returnPct, winRatePct, wins, losses, paperOnly, precomputed],
+    [isLight, accountEquity, totalPnl, returnPct, winRatePct, wins, losses, paperOnly, precomputed],
   );
 
   return (
@@ -1164,6 +1164,8 @@ export function NeuralPipelineCanvas({
   totalSymbols,
   radarItems,
   runningCount,
+  liveRunningCount = 0,
+  paperOnly = false,
   latestCycle,
   openPositions,
 }: {
@@ -1171,6 +1173,8 @@ export function NeuralPipelineCanvas({
   totalSymbols: number;
   radarItems: ManagedRadarItemView[];
   runningCount: number;
+  liveRunningCount?: number;
+  paperOnly?: boolean;
   latestCycle: number | null;
   openPositions: number;
 }) {
@@ -1179,8 +1183,26 @@ export function NeuralPipelineCanvas({
   const lightRef = useRef(isLight);
   lightRef.current = isLight;
 
-  const dataRef = useRef({ symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions });
-  dataRef.current = { symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions };
+  const dataRef = useRef({
+    symbols,
+    totalSymbols,
+    radarItems,
+    runningCount,
+    liveRunningCount,
+    paperOnly,
+    latestCycle,
+    openPositions,
+  });
+  dataRef.current = {
+    symbols,
+    totalSymbols,
+    radarItems,
+    runningCount,
+    liveRunningCount,
+    paperOnly,
+    latestCycle,
+    openPositions,
+  };
 
   useCanvasRunner(
     canvasRef,
@@ -1205,11 +1227,17 @@ export function NeuralPipelineCanvas({
       const usableH = Math.max(140, h - bottomReserve);
       const midY = usableH * 0.5;
 
+      const executorSub =
+        d.runningCount === 0
+          ? '待机中'
+          : !d.paperOnly && d.liveRunningCount > 0
+            ? '实盘在线'
+            : '模拟在线';
       const rightNodes = [
         { title: 'AI500 六维引擎', sub: `${d.radarItems.length} 个焦点标的`, color: light ? '#2563eb' : '#60a5fa', halo: light ? 'rgba(37, 99, 235, 0.22)' : 'rgba(96, 165, 250, 0.28)' },
         { title: 'LLM 三段式大脑', sub: d.latestCycle ? `周期 #${d.latestCycle}` : '待命中', color: light ? '#1d4ed8' : '#3b82f6', halo: light ? 'rgba(29, 78, 216, 0.22)' : 'rgba(59, 130, 246, 0.28)' },
         { title: '硬风控闸门', sub: `持仓 ${d.openPositions} · 强校验`, color: light ? '#d97706' : '#f59e0b', halo: light ? 'rgba(217, 119, 6, 0.22)' : 'rgba(245, 158, 11, 0.28)' },
-        { title: '交易所执行器', sub: d.runningCount > 0 ? '实盘在线' : '待机中', color: light ? '#059669' : '#0ecb81', halo: light ? 'rgba(5, 150, 105, 0.22)' : 'rgba(14, 203, 129, 0.28)' },
+        { title: '交易所执行器', sub: executorSub, color: light ? '#059669' : '#0ecb81', halo: light ? 'rgba(5, 150, 105, 0.22)' : 'rgba(14, 203, 129, 0.28)' },
       ];
 
       const rowY = (idx: number, total: number) => usableH * 0.16 + (idx / Math.max(1, total - 1)) * (usableH * 0.68);
@@ -1371,7 +1399,7 @@ export function NeuralPipelineCanvas({
         : '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.fillText(`${d.totalSymbols || d.symbols.length} 永续`, centerX, midY + 9);
     },
-    [isLight, symbols, totalSymbols, radarItems, runningCount, latestCycle, openPositions],
+    [isLight, symbols, totalSymbols, radarItems, runningCount, liveRunningCount, paperOnly, latestCycle, openPositions],
   );
 
   return (

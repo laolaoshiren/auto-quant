@@ -230,6 +230,7 @@ const REAL_PATH_MUST_REACH_BOOKING: ReadonlyMap<string, string> = new Map([
 const DRY_RUN_ONLY: ReadonlySet<string> = new Set([
   'settleDryRunPositions',
   'promotePendingEntry',
+  'trySettleImmediateMakerTp',
 ]);
 
 /** 跑一遍全部判据，返回问题清单（`行号：说明`）。 */

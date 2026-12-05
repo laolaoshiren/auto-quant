@@ -1522,3 +1522,177 @@ test('★★★ #153 P2 #4/#5 & #154 P2 #9：closeReasonLabel 传 netPnl、!qual
   assert.doesNotMatch(bundle.volatilePrompt, /旧的多头条件已穿破失效/);
   assert.ok(Array.isArray(bundle.renderedKlineTfsBySymbol?.['IGNLOWUSDT']));
 });
+
+test('★★★ P0/P1：临近下架标的仅排除非持仓候选、冷却映射屏蔽笔记触发、压缩保护器排除冷却期标的', async () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const nowMs = Date.UTC(2026, 11, 5, 4, 0, 0);
+  const delistSoonMs = nowMs + 3 * 24 * 60 * 60 * 1000;
+
+  const mkSymInfo = (name: string, deliveryDate: number): BinanceExchangeInfo['symbols'][number] => ({
+    symbol: name,
+    pair: name,
+    contractType: 'PERPETUAL',
+    deliveryDate,
+    status: 'TRADING',
+    baseAsset: name.replace('USDT', ''),
+    quoteAsset: 'USDT',
+    marginAsset: 'USDT',
+    pricePrecision: 4,
+    quantityPrecision: 3,
+    baseAssetPrecision: 8,
+    quotePrecision: 8,
+    underlyingType: 'COIN',
+    orderTypes: [],
+    timeInForce: [],
+    filters: [
+      { filterType: 'PRICE_FILTER', tickSize: '0.001' },
+      { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100000' },
+      { filterType: 'MIN_NOTIONAL', notional: '5' },
+    ],
+  });
+
+  const registry = SymbolRegistry.fromExchangeInfo({
+    exchangeFilters: [],
+    rateLimits: [],
+    serverTime: nowMs,
+    symbols: [
+      mkSymInfo('BTCUSDT', 4133404800000),
+      mkSymInfo('ETHUSDT', 4133404800000),
+      mkSymInfo('DELISTNEWUSDT', delistSoonMs),
+      mkSymInfo('DELISTHELDUSDT', delistSoonMs),
+      mkSymInfo('COOLNOTEUSDT', 0),
+    ],
+  });
+
+  const sBtc15 = makeSeries(96, 68000, 0.0005, 15 * 60_000, 80_000_000, 0.56);
+  const sBtc4h = makeSeries(60, 66000, 0.001, 4 * 3600_000, 500_000_000, 0.56);
+  const sEth15 = makeSeries(96, 3200, 0.0006, 15 * 60_000, 40_000_000, 0.56);
+  const sEth4h = makeSeries(60, 3100, 0.0015, 4 * 3600_000, 200_000_000, 0.56);
+  const sDel15 = makeSeries(96, 10, 0.0012, 15 * 60_000, 3_000_000, 0.62);
+  const sDel4h = makeSeries(60, 9, 0.002, 4 * 3600_000, 15_000_000, 0.6);
+  const sCool15 = makeSeries(96, 5, 0.0008, 15 * 60_000, 2_500_000, 0.6);
+  const sCool4h = makeSeries(60, 4.5, 0.002, 4 * 3600_000, 15_000_000, 0.58);
+  const coolPrice = sCool15[sCool15.length - 1]!.close;
+
+  const universe: RadarUniverseRow[] = [
+    { symbol: 'BTCUSDT', price: sBtc15[95]!.close, quoteVolume24h: 8_000_000_000, changePercent24h: 1.5, high24h: 72000, low24h: 67000, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+    { symbol: 'ETHUSDT', price: sEth15[95]!.close, quoteVolume24h: 4_000_000_000, changePercent24h: 2.0, high24h: 3500, low24h: 3100, fundingRate: 0.0001, openInterestUsd: 2_000_000_000 },
+    { symbol: 'DELISTNEWUSDT', price: sDel15[95]!.close, quoteVolume24h: 200_000_000, changePercent24h: 12.0, high24h: 12, low24h: 9, fundingRate: 0.0001, openInterestUsd: 50_000_000 },
+    { symbol: 'DELISTHELDUSDT', price: sDel15[95]!.close, quoteVolume24h: 200_000_000, changePercent24h: 12.0, high24h: 12, low24h: 9, fundingRate: 0.0001, openInterestUsd: 50_000_000 },
+    { symbol: 'COOLNOTEUSDT', price: coolPrice, quoteVolume24h: 80_000_000, changePercent24h: 5.0, high24h: coolPrice * 1.03, low24h: coolPrice * 0.95, fundingRate: 0.0001, openInterestUsd: 25_000_000 },
+  ];
+  const kMap: Record<string, { '15m': Kline[]; '4h': Kline[]; '1m': Kline[] }> = {
+    BTCUSDT: { '15m': sBtc15, '4h': sBtc4h, '1m': sBtc15.slice(-30) },
+    ETHUSDT: { '15m': sEth15, '4h': sEth4h, '1m': sEth15.slice(-30) },
+    DELISTNEWUSDT: { '15m': sDel15, '4h': sDel4h, '1m': sDel15.slice(-30) },
+    DELISTHELDUSDT: { '15m': sDel15, '4h': sDel4h, '1m': sDel15.slice(-30) },
+    COOLNOTEUSDT: { '15m': sCool15, '4h': sCool4h, '1m': sCool15.slice(-30) },
+  };
+
+  // 1) runManagedRadarCycle：非持仓 DELISTNEWUSDT 被排除，已持仓 DELISTHELDUSDT 必须保留；
+  //    且处于 reentryCooldownUntilBySymbol 冷却中的 COOLNOTEUSDT 不得触发 noteTriggeredSymbols！
+  const cycleRes = await runManagedRadarCycle({
+    config: cfg,
+    market: {
+      openInterest: async () => 500_000,
+      openInterestHist: async () => [
+        { sumOpenInterest: '450000' },
+        { sumOpenInterest: '470000' },
+        { sumOpenInterest: '490000' },
+        { sumOpenInterest: '500000' },
+        { sumOpenInterest: '520000' },
+      ],
+    } as unknown as MarketPort,
+    marketData: {
+      getUniverseOverview: async () => universe,
+      getKlines: async (sym: string, tf: '4h' | '15m' | '1m', count: number) => (kMap[sym]?.[tf] ?? []).slice(-count),
+      buildSnapshot: async () => null,
+    } as unknown as MarketDataService,
+    registry,
+    deltaTracker: new RadarDeltaTracker(),
+    heldSymbols: ['DELISTHELDUSDT'],
+    watchedSymbols: ['DELISTNEWUSDT'],
+    existingSnapshots: [],
+    activeNotes: [
+      {
+        id: 99,
+        traderId: 1,
+        symbol: 'COOLNOTEUSDT',
+        note: '冷却中笔记',
+        triggerCondition: `回踩 ${(coolPrice * 0.995).toFixed(3)}-${(coolPrice * 1.005).toFixed(3)} 低吸`,
+        bias: 'long',
+        confidence: 85,
+        counterexamples: 0,
+        effectiveWeight: 1,
+        lastSeenInPoolAt: new Date(nowMs).toISOString(),
+        expiresAt: new Date(nowMs + 86_400_000).toISOString(),
+        createdAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+      },
+    ],
+    reentryCooldownUntilBySymbol: new Map([['COOLNOTEUSDT', nowMs + 30 * 60_000]]),
+    nowMs,
+  });
+
+  assert.ok(!cycleRes.dossiers.some((d) => d.symbol === 'DELISTNEWUSDT'), '非持仓临近下架标的必须被候选池排除');
+  assert.ok(!cycleRes.radarLeaderboard.some((c) => c.symbol === 'DELISTNEWUSDT'), '非持仓临近下架标的不得进雷达榜');
+  assert.ok(cycleRes.dossiers.some((d) => d.symbol === 'DELISTHELDUSDT' && d.isHeld), '已持仓临近下架标的必须保留展开以供管理/平仓');
+  assert.ok(!cycleRes.noteTriggeredSymbols.includes('COOLNOTEUSDT'), '处于再入冷却期内的标的不得被笔记触发');
+
+  // 2) selectDossiersForCompaction（通过 buildManagedPrompts）：
+  //    在多候选超额（8 个非持仓，Lv0 maxNonHeld=6）时，处于 cooldownSymbols 的强关注龙头与笔记触发标的
+  //    不得进入 passiveNoteTriggered / topQualifiedLeaders 保护桶挤掉真正可交易的候选！
+  const mkQual = (symbol: string, score: number, extra: Partial<ManagedSymbolDossier> = {}): ManagedSymbolDossier => {
+    const base = makeDossier(symbol, 10, false);
+    return {
+      ...base,
+      radar: {
+        ...base.radar,
+        score,
+        tier: 'strong',
+        qualified: true,
+        wallBlocked: false,
+        counterMacro: false,
+        archetype: 'ignition',
+        archetypeScore: score,
+      },
+      ...extra,
+    };
+  };
+
+  const bundle = buildManagedPrompts({
+    traderName: 'cooldown-compaction-check',
+    cycleNumber: 401,
+    now: new Date(nowMs),
+    config: cfg,
+    account: { equity: 200, availableBalance: 200, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [
+      mkQual('COOLNOTE1USDT', 95, { isNoteTriggered: true }),
+      mkQual('COOLLEAD1USDT', 94),
+      mkQual('COOLLEAD2USDT', 93),
+      mkQual('BTCUSDT', 76, { isCoreMajor: true }),
+      mkQual('ETHUSDT', 75, { isCoreMajor: true }),
+      mkQual('LIVELEAD1USDT', 86),
+      mkQual('LIVELEAD2USDT', 84),
+      mkQual('LIVENOTE1USDT', 80, { isNoteTriggered: true }),
+      mkQual('LIVENOTE2USDT', 79, { isNoteTriggered: true }),
+    ],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 68000',
+    cooldownSymbols: new Set(['COOLNOTE1USDT', 'COOLLEAD1USDT', 'COOLLEAD2USDT']),
+    noteTriggeredSymbols: new Set(['COOLNOTE1USDT', 'LIVENOTE1USDT', 'LIVENOTE2USDT']),
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+
+  // 保护席位应完整留给 2 主流 (BTC/ETH) + 2 可交易强龙头 (LIVELEAD1/2) + 2 可交易笔记触发 (LIVENOTE1/2) = 6 个，
+  // 处于冷却期的 COOLNOTE1/COOLLEAD1/COOLLEAD2 不得挤掉上述任何一个！
+  assert.ok(bundle.volatilePrompt.includes('LIVELEAD1USDT'), '可交易强龙头 LIVELEAD1USDT 必须进入保护桶');
+  assert.ok(bundle.volatilePrompt.includes('LIVELEAD2USDT'), '可交易强龙头 LIVELEAD2USDT 必须进入保护桶');
+  assert.ok(bundle.volatilePrompt.includes('LIVENOTE1USDT'), '可交易笔记触发 LIVENOTE1USDT 必须进入保护桶');
+  assert.ok(bundle.volatilePrompt.includes('LIVENOTE2USDT'), '可交易笔记触发 LIVENOTE2USDT 必须进入保护桶');
+  assert.ok(!bundle.volatilePrompt.includes('COOLNOTE1USDT'), '冷却期笔记标的不得占用 passiveNoteTriggered 保护位');
+  assert.ok(!bundle.volatilePrompt.includes('COOLLEAD1USDT'), '冷却期高分标的不得占用 topQualifiedLeaders 保护位');
+});

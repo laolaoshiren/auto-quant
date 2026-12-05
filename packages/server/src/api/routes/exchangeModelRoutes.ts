@@ -1,4 +1,5 @@
 import type { FastifyReply } from 'fastify';
+import { z } from 'zod';
 import {
   AI_MANAGED_PRESET_MODEL,
   ExchangeIdSchema,
@@ -499,12 +500,29 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     return message;
   }
 
+  const CreateAiModelBodySchema = AiModelInputSchema.extend({
+    inheritKeyFromModelId: z.number().int().positive().optional(),
+  });
+
   app.post('/api/ai-models', authed, guard(async (body: unknown) => {
-    const parsed = AiModelInputSchema.safeParse(body);
+    const parsed = CreateAiModelBodySchema.safeParse(body);
     if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid input', 400);
     const descriptor = LLM_PROVIDERS.find((p) => p.id === parsed.data.provider);
     const baseUrl = parsed.data.baseUrl || descriptor?.baseUrl || '';
     if (!baseUrl) throw new AppError('自定义提供商必须填写基础 URL。', 400);
+
+    let apiKeyEnc = deps.vault.encryptOptional(parsed.data.apiKey);
+    if (!parsed.data.apiKey && parsed.data.inheritKeyFromModelId !== undefined) {
+      const source = aiModels.getWithSecret(parsed.data.inheritKeyFromModelId);
+      if (!source) throw new AppError('找不到用于复用密钥的来源 AI 模型。', 400);
+      if (source.provider !== parsed.data.provider) {
+        throw new AppError('仅允许从同一模型提供商复用 API Key。', 400);
+      }
+      if (!source.api_key_enc) {
+        throw new AppError('来源 AI 模型尚未配置可用的 API Key。', 400);
+      }
+      apiKeyEnc = source.api_key_enc;
+    }
 
     // Anything the user left alone falls back to the provider's own defaults, so
     // the common path really is just name + key + model id.
@@ -515,7 +533,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       label: parsed.data.label,
       model: parsed.data.model,
       baseUrl,
-      apiKeyEnc: deps.vault.encryptOptional(parsed.data.apiKey),
+      apiKeyEnc,
       /*
        * 四个参数**一律**取 provider 的默认值 —— 见 `AiModelInputSchema` 上的说明。
        * 控制台的「高级设置」面板已删掉，这里也不再接受客户端传入。

@@ -367,3 +367,103 @@ test('PATCH /api/auth/account 用户名冲突返 409 且原子事务不部分落
   });
   assert.equal(reLogin.statusCode, 200);
 });
+
+test('★★★ P0-3: POST /api/ai-models 支持 inheritKeyFromModelId 复用同厂商密文且拦截跨厂商/空密钥', async () => {
+  // 1) 创建带有效密钥的来源模型
+  const sourceRes = await app.inject({
+    method: 'POST',
+    url: '/api/ai-models',
+    headers: auth(),
+    payload: {
+      provider: 'deepseek',
+      label: 'DeepSeek 主模型',
+      model: 'deepseek-chat',
+      baseUrl: '',
+      apiKey: 'demo-deepseek-key-fixture-987654',
+    },
+  });
+  assert.equal(sourceRes.statusCode, 200, sourceRes.payload);
+  const sourceModel = sourceRes.json() as { id: number };
+  const sourceSecretRow = aiModels.getWithSecret(sourceModel.id);
+  assert.ok(sourceSecretRow?.api_key_enc, '来源模型必须已加密落库 api_key_enc');
+
+  // 2) apiKey 留空 + 传同厂商 inheritKeyFromModelId → 直接复制密文，不暴露明文
+  const inheritedRes = await app.inject({
+    method: 'POST',
+    url: '/api/ai-models',
+    headers: auth(),
+    payload: {
+      provider: 'deepseek',
+      label: 'DeepSeek · deepseek-reasoner',
+      model: 'deepseek-reasoner',
+      baseUrl: '',
+      apiKey: '',
+      inheritKeyFromModelId: sourceModel.id,
+    },
+  });
+  assert.equal(inheritedRes.statusCode, 200, inheritedRes.payload);
+  assert.ok(
+    !inheritedRes.payload.includes('demo-deepseek-key-fixture-987654'),
+    '响应体绝不能泄露明文 API Key',
+  );
+  const inheritedModel = inheritedRes.json() as { id: number };
+  const inheritedSecretRow = aiModels.getWithSecret(inheritedModel.id);
+  assert.equal(
+    inheritedSecretRow?.api_key_enc,
+    sourceSecretRow.api_key_enc,
+    '★ 必须复用来源模型的密文 api_key_enc',
+  );
+
+  // 3) 跨厂商复用 → 返 400
+  const crossProvider = await app.inject({
+    method: 'POST',
+    url: '/api/ai-models',
+    headers: auth(),
+    payload: {
+      provider: 'openai',
+      label: 'OpenAI 越权复用',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKey: '',
+      inheritKeyFromModelId: sourceModel.id,
+    },
+  });
+  assert.equal(crossProvider.statusCode, 400);
+
+  // 4) 来源模型无密钥 → 返 400
+  const emptySourceId = seedModel('');
+  const emptyInherit = await app.inject({
+    method: 'POST',
+    url: '/api/ai-models',
+    headers: auth(),
+    payload: {
+      provider: 'deepseek',
+      label: '空来源复用',
+      model: 'deepseek-reasoner',
+      baseUrl: '',
+      apiKey: '',
+      inheritKeyFromModelId: emptySourceId,
+    },
+  });
+  assert.equal(emptyInherit.statusCode, 400);
+
+  // 5) 显式填写 apiKey 时优先使用新密钥，不覆盖为来源密文
+  const explicitRes = await app.inject({
+    method: 'POST',
+    url: '/api/ai-models',
+    headers: auth(),
+    payload: {
+      provider: 'deepseek',
+      label: 'DeepSeek 独立密钥',
+      model: 'deepseek-reasoner',
+      baseUrl: '',
+      apiKey: 'demo-independent-key-fixture-111111',
+      inheritKeyFromModelId: sourceModel.id,
+    },
+  });
+  assert.equal(explicitRes.statusCode, 200, explicitRes.payload);
+  const explicitId = (explicitRes.json() as { id: number }).id;
+  const explicitRow = aiModels.getWithSecret(explicitId);
+  assert.ok(explicitRow?.api_key_enc);
+  assert.notEqual(explicitRow?.api_key_enc, sourceSecretRow.api_key_enc);
+});

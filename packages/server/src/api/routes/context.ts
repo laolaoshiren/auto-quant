@@ -165,6 +165,7 @@ export interface LiveViewCache {
   liveAccountInFlight: Map<number, Promise<LiveAccountViewResult>>;
   livePositionsCache: Map<number, { at: number; value: LivePositionsViewResult }>;
   livePositionsInFlight: Map<number, Promise<LivePositionsViewResult>>;
+  getLiveViewEpoch: (traderId: number) => number;
   invalidateLiveView: (traderId: number) => void;
 }
 
@@ -175,9 +176,14 @@ export function createLiveViewCache(deps: ApiDependencies): LiveViewCache {
   const liveAccountInFlight = new Map<number, Promise<LiveAccountViewResult>>();
   const livePositionsCache = new Map<number, { at: number; value: LivePositionsViewResult }>();
   const livePositionsInFlight = new Map<number, Promise<LivePositionsViewResult>>();
+  const liveViewEpoch = new Map<number, number>();
+  const getLiveViewEpoch = (traderId: number): number => liveViewEpoch.get(traderId) ?? 0;
   const invalidateLiveView = (traderId: number): void => {
+    liveViewEpoch.set(traderId, getLiveViewEpoch(traderId) + 1);
     liveAccountCache.delete(traderId);
     livePositionsCache.delete(traderId);
+    liveAccountInFlight.delete(traderId);
+    livePositionsInFlight.delete(traderId);
   };
   return {
     liveViewCacheTtlMs,
@@ -185,6 +191,7 @@ export function createLiveViewCache(deps: ApiDependencies): LiveViewCache {
     liveAccountInFlight,
     livePositionsCache,
     livePositionsInFlight,
+    getLiveViewEpoch,
     invalidateLiveView,
   };
 }

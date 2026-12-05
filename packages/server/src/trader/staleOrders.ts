@@ -98,6 +98,10 @@ export async function settleStaleOrdersForTrader(input: {
     if (position.stop_order_id) activeProtectionIds.add(String(position.stop_order_id));
     if (position.tp_order_id) activeProtectionIds.add(String(position.tp_order_id));
   }
+  // 正在挂单等待成交的入场单同样属于活跃挂单，绝不可被模拟盘 2 分钟清理误标为 CANCELED
+  for (const pending of positionStore.pending(traderId)) {
+    if (pending.entry_order_id) activeProtectionIds.add(String(pending.entry_order_id));
+  }
 
   /*
    * ⚠️⚠️ **模拟盘：本地账就是唯一真相**（2026-10-14 线上实测抓到的死锁）：
@@ -336,9 +340,15 @@ export async function resolveFinalOrderStatus(input: {
    * ⚠️ **限价单必须问交易所，不能靠"下单时拿到过的数字"判。**
    */
   if (row.type === 'LIMIT') {
-    const limit = await input.getOrder(row.symbol, exchangeOrderId).catch(() => null);
-    // 读不到 = 不知道，这一轮不下结论。
-    if (!limit) return null;
+    // 区分「交易所明确返回 -2013 / 404 不存在（resolve 为 null）」与「网络/5xx 瞬时异常（throw）」：
+    // 已被交易所清理归档且已不在 openOrders 列表里的历史 LIMIT 单明确返回 null 时应结清为 CANCELED，避免永久死锁 NEW。
+    let limit: Awaited<ReturnType<typeof input.getOrder>>;
+    try {
+      limit = await input.getOrder(row.symbol, exchangeOrderId);
+    } catch {
+      return null;
+    }
+    if (!limit) return { status: 'CANCELED' };
 
     const executed = Number(limit.executedQty) || 0;
     const avgPrice = Number(limit.avgPrice) || 0;

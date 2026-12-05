@@ -1794,7 +1794,7 @@ export class TraderManager {
           await pendingManual.catch(() => undefined);
         }
       }
-      if (this.shutdownInProgress) {
+      if (this.shutdownInProgress || this.stopping) {
         return { ok: false, error: '服务器正在停机清理中，拒绝启动新机器人。', preflight: [] };
       }
       if (this.cancelledStarts.has(traderId)) {
@@ -2463,16 +2463,24 @@ export class TraderManager {
        * "停止"会被重试机制重新拉起来 —— 等于**停止请求被系统否决**。
        */
       if (this.cancelledStarts.has(traderId) || this.stopping) {
+        const isOperatorCancel = this.cancelledStarts.has(traderId) && !this.stopping;
         dropConnections(this.connections, traderId);
-        this.setTraderStatus(traderId, 'stopped', null);
-        runtimeLogs.write(
-          traderId,
-          'info',
-          'manager',
-          '启动过程中收到「停止」—— 已放弃本次启动，不会起交易循环。',
-        );
+        if (isOperatorCancel) {
+          this.setTraderStatus(traderId, 'stopped', null);
+          runtimeLogs.write(
+            traderId,
+            'info',
+            'manager',
+            '启动过程中收到「停止」—— 已放弃本次启动，不会起交易循环。',
+          );
+          return {
+            result: { ok: false, error: '启动过程中被操作员取消。', preflight: checks, cancelled: true },
+            permanent: true,
+          };
+        }
+        // 服务器停机/重启中断启动：绝不把数据库状态改写为 stopped，否则重启后永不自动恢复
         return {
-          result: { ok: false, error: '启动过程中被操作员取消。', preflight: checks, cancelled: true },
+          result: { ok: false, error: '服务器正在停机清理，中止本次启动。', preflight: checks },
           permanent: true,
         };
       }
@@ -2492,19 +2500,29 @@ export class TraderManager {
        * 停止意图丢掉，下一次部署或重启就把这台机器人又拉起来。
        */
       if (this.cancelledStarts.has(traderId) || this.stopping) {
-        await autoTrader.stop('操作员在启动过程中请求停止', true);
+        const isOperatorCancel = this.cancelledStarts.has(traderId) && !this.stopping;
+        await autoTrader.stop(
+          isOperatorCancel ? '操作员在启动过程中请求停止' : '服务器关闭，中止启动',
+          isOperatorCancel,
+        );
         this.running.delete(traderId);
         this.startedAt.delete(traderId);
         dropConnections(this.connections, traderId);
-        this.setTraderStatus(traderId, 'stopped', null);
-        runtimeLogs.write(
-          traderId,
-          'info',
-          'manager',
-          '启动完成后立刻收到「停止」—— 交易循环已停下。',
-        );
+        if (isOperatorCancel) {
+          this.setTraderStatus(traderId, 'stopped', null);
+          runtimeLogs.write(
+            traderId,
+            'info',
+            'manager',
+            '启动完成后立刻收到「停止」—— 交易循环已停下。',
+          );
+          return {
+            result: { ok: false, error: '启动完成后被操作员取消。', preflight: checks, cancelled: true },
+            permanent: true,
+          };
+        }
         return {
-          result: { ok: false, error: '启动完成后被操作员取消。', preflight: checks, cancelled: true },
+          result: { ok: false, error: '服务器正在停机清理，中止本次启动。', preflight: checks },
           permanent: true,
         };
       }
@@ -2766,6 +2784,7 @@ export class TraderManager {
         clearWatchdog();
         if (this.startGeneration.get(traderId) !== generation) return;
         if (result.ok) return;
+        if (this.stopping || this.shutdownInProgress) return;
         if (result.cancelled) {
           /* 兜底确保 DB 状态落为 stopped，防止取消竞态下残留 starting/error 导致重启后复活下单。 */
           this.setTraderStatus(traderId, 'stopped', null);

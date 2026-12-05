@@ -16,6 +16,16 @@ const log = createLogger('binance:market');
 export class BinanceMarketData {
   constructor(private readonly rest: BinanceRest) {}
 
+  /** 按币安服务端时钟偏移校正后的当前毫秒时间戳（供 K 线分桶缓存与纯量化收盘对齐复用）。 */
+  serverNowMs(): number {
+    const fn = (this.rest as { serverNowMs?: () => number }).serverNowMs;
+    if (typeof fn === 'function') {
+      const t = fn.call(this.rest);
+      if (Number.isFinite(t) && t > 0) return t;
+    }
+    return Date.now();
+  }
+
   /**
    * Candlesticks. Binance caps `limit` at 1500 and returns them oldest-first.
    *

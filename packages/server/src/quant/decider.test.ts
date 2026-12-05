@@ -262,3 +262,84 @@ test('★★★ managed/cycle.ts 解除纯量化 6 标的截断并跳过无用 1
   assert.match(autoSrc, /expandAllActionableForQuant:\s*this\.deps\.trader\.mode === 'quant'/);
   assert.match(autoSrc, /skip1mKlines:\s*this\.deps\.trader\.mode === 'quant'/);
 });
+
+test('★★★ P0：runQuantDecisionCycle 与 RiskEngine 对齐 effectiveMin（小账户/marginBasedLimit 豁免），物理不可开标的跳过不强行膨胀也不耗槽位', () => {
+  // 场景 A：小账户 equity=$50（<300），即使 marginBasedLimit=false 且 minPositionSize=100，
+  // 有效门槛应与 RiskEngine 一致退回 exchangeMin；
+  // BTCUSDT（exchangeMin=$100）按 3.5% 风险 / 2.2% SL 算出 rawNotional≈$79.55 < $100 → 必须 skip 且不扣 remainingSlots，
+  // 让排在后面的 SOLUSDT & DOGEUSDT（exchangeMin=$5）顺延占满 2 个槽位！
+  const baseCfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'aggressive');
+  const smallAcctCfg = {
+    ...baseCfg,
+    riskControl: {
+      ...baseCfg.riskControl,
+      marginBasedLimit: false,
+      minPositionSize: 100,
+      maxPositions: 2,
+      riskPerTradePercent: 3.5,
+    },
+  };
+
+  const smallRes = runQuantDecisionCycle({
+    cycleNumber: 51,
+    now: new Date('2026-12-05T00:00:00.000Z'),
+    config: smallAcctCfg,
+    accountEquity: 50,
+    availableBalance: 50,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(makeCandidate({ symbol: 'BTCUSDT', score: 92, bias: 'long' }), { minNotionalUsd: 100 }),
+      makeDossier(makeCandidate({ symbol: 'SOLUSDT', score: 86, bias: 'long' }), { minNotionalUsd: 5 }),
+      makeDossier(makeCandidate({ symbol: 'DOGEUSDT', score: 84, bias: 'long' }), { minNotionalUsd: 5 }),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+
+  const btcDec = smallRes.decisions.find((d) => d.symbol === 'BTCUSDT')!;
+  assert.equal(btcDec.action, 'skip', '小账户 rawNotional<$100 时 BTCUSDT 必须跳过，绝不强行膨胀至 $105');
+  assert.equal(btcDec.positionSizeUsd, 0);
+
+  const smallOpens = smallRes.decisions.filter((d) => d.action === 'open_long' || d.action === 'open_short');
+  assert.deepEqual(
+    smallOpens.map((d) => d.symbol),
+    ['SOLUSDT', 'DOGEUSDT'],
+    'BTCUSDT 跳过不得消耗 remainingSlots，且 equity<300 豁免人为 minPositionSize=100 后 SOL/DOGE 必须开满 2 槽',
+  );
+  for (const op of smallOpens) {
+    assert.ok(op.positionSizeUsd < 90, `不得强行膨胀至 minPositionSize=100，实际 $${op.positionSizeUsd}`);
+  }
+
+  // 场景 B：大账户 equity=$1000 且 marginBasedLimit=false、minPositionSize=500，风险仅 0.5% → rawNotional≈$227 < $500 必须 skip
+  const strictCfg = {
+    ...baseCfg,
+    riskControl: {
+      ...baseCfg.riskControl,
+      marginBasedLimit: false,
+      minPositionSize: 500,
+      riskPerTradePercent: 0.5,
+    },
+  };
+  const strictRes = runQuantDecisionCycle({
+    cycleNumber: 52,
+    now: new Date('2026-12-05T00:15:00.000Z'),
+    config: strictCfg,
+    accountEquity: 1000,
+    availableBalance: 1000,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [makeDossier(makeCandidate({ symbol: 'SOLUSDT', score: 85, bias: 'long' }), { minNotionalUsd: 5 })],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(strictRes.decisions[0]!.action, 'skip', '非小账户且未开 marginBasedLimit 时必须遵守 minPositionSize');
+});

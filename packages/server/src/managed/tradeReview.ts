@@ -171,21 +171,42 @@ export function buildTradeReviewFacts(traderId: number, input: ReviewTradeFacts)
   const recent = agentMemory.forSymbol(traderId, input.symbol, 5);
 
   const entry: ReviewEntryLookup = (() => {
+    // 外部/手工开仓本来就没有平台入场决策，绝不可回查历史 200 轮错绑其他交易的入场理由
+    if (input.closeReason === 'external') return { kind: 'missing' as const };
     try {
       const openedMs = new Date(input.openedAt).getTime();
       if (!Number.isFinite(openedMs)) return { kind: 'missing' as const };
+      const expectedAction =
+        input.side === 'long' ? 'open_long' : input.side === 'short' ? 'open_short' : null;
+      // 最多向前匹配 2 小时（覆盖限价挂单等待期），避免同轮未落库时误绑多天前的旧单理由
+      const maxLookbackMs = 2 * 60 * 60 * 1000;
       const candidates = decisionStore
         .list(traderId, 200)
         .filter((d) => {
           const t = new Date(d.timestamp).getTime();
-          return Number.isFinite(t) && t <= openedMs + 1000;
+          return Number.isFinite(t) && t <= openedMs + 5_000 && openedMs - t <= maxLookbackMs;
         })
         .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
       for (const rec of candidates) {
-        const hit = rec.decisions.find(
-          (dec) => dec.symbol === input.symbol && /^(open_long|open_short)$/.test(dec.action),
-        );
+        const hit = rec.decisions.find((dec) => {
+          if (dec.symbol !== input.symbol) return false;
+          if (expectedAction !== null) {
+            if (dec.action !== expectedAction) return false;
+          } else if (!/^(open_long|open_short)$/.test(dec.action)) {
+            return false;
+          }
+          // 若存在 executionLog，则排除被风控/交易所明确拒绝（rejected/error/skipped）的未成交提案
+          if (Array.isArray(rec.executionLog) && rec.executionLog.length > 0) {
+            const logEntry = rec.executionLog.find(
+              (entryLog) => entryLog.symbol === dec.symbol && entryLog.action === dec.action,
+            );
+            if (logEntry && logEntry.status !== 'ok' && logEntry.status !== 'submitted') {
+              return false;
+            }
+          }
+          return true;
+        });
         if (hit) {
           return {
             kind: 'found' as const,

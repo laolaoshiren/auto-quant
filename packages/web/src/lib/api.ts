@@ -866,6 +866,8 @@ export interface AiModelInput {
   model: string;
   baseUrl: string;
   apiKey?: string;
+  /** 当 apiKey 为空时，由服务端从同提供商已有模型记录直接复制加密后的 api_key_enc。 */
+  inheritKeyFromModelId?: number;
   /*
    * ⚠️ **不再有 temperature / maxTokens / timeoutSeconds / maxRetries。**
    *

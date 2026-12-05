@@ -5,7 +5,7 @@
  * 紧扣盈利核心：直接用实盘/模拟账本拆解「亏损漏水口」「LIMIT vs MARKET」「标的失血榜」
  * 与「离场后行情有没有打脸」，帮助操作员一眼分辨问题在选币、入场还是平仓。
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -19,7 +19,7 @@ import {
   type TradeQualityReport,
 } from '@aq/shared';
 import { api } from '../../lib/api';
-import { fmtTime, fmtUsd, fmtUsdSigned, pnlColor } from '../../lib/format';
+import { fmtPercent, fmtProfitFactor, fmtTime, fmtUsd, fmtUsdSigned, pnlColor } from '../../lib/format';
 import { Badge, Button, Empty, ErrorNote, Spinner3, cn } from '../ui';
 import { SideBadge } from '../Badges';
 
@@ -36,8 +36,16 @@ const VERDICT_META: Record<CounterfactualVerdict, { label: string; tone: 'up' | 
 };
 
 function fmtPctSigned(v: number | null): string {
-  if (v === null || !Number.isFinite(v)) return '—';
-  return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+  return fmtPercent(v, 2);
+}
+
+function fmtPostExcursions(mfe: number | null | undefined, mae: number | null | undefined): string {
+  const hasMfe = typeof mfe === 'number' && Number.isFinite(mfe);
+  const hasMae = typeof mae === 'number' && Number.isFinite(mae);
+  if (!hasMfe && !hasMae) return '—';
+  const mfeText = hasMfe ? `+${Math.abs(mfe).toFixed(1)}%` : '—';
+  const maeText = hasMae ? `-${Math.abs(mae).toFixed(1)}%` : '—';
+  return `${mfeText} / ${maeText}`;
 }
 
 export function TradeQualityPanel({
@@ -57,8 +65,26 @@ export function TradeQualityPanel({
   const [refreshingCf, setRefreshingCf] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
   const load = useCallback(
-    async (opts?: { refresh?: boolean; signal?: AbortSignal }) => {
+    async (opts?: { refresh?: boolean }) => {
+      abortRef.current?.abort();
+      const ac = new AbortController();
+      abortRef.current = ac;
+      const seq = ++requestSeqRef.current;
+
       if (opts?.refresh) setRefreshingCf(true);
       else setLoading(true);
       setError(null);
@@ -66,13 +92,22 @@ export function TradeQualityPanel({
         const data = await api.traderTradeQuality(traderId, {
           days,
           refresh: opts?.refresh,
-          signal: opts?.signal,
+          signal: ac.signal,
         });
-        if (!opts?.signal?.aborted) setReport(data);
+        if (!mountedRef.current || requestSeqRef.current !== seq || ac.signal.aborted) return;
+        setReport(data);
       } catch (err) {
-        if (!opts?.signal?.aborted) setError((err as Error).message);
+        if (
+          !mountedRef.current ||
+          requestSeqRef.current !== seq ||
+          ac.signal.aborted ||
+          (err as { name?: string }).name === 'AbortError'
+        ) {
+          return;
+        }
+        setError((err as Error).message);
       } finally {
-        if (!opts?.signal?.aborted) {
+        if (mountedRef.current && requestSeqRef.current === seq) {
           setLoading(false);
           setRefreshingCf(false);
         }
@@ -82,9 +117,10 @@ export function TradeQualityPanel({
   );
 
   useEffect(() => {
-    const ac = new AbortController();
-    void load({ signal: ac.signal });
-    return () => ac.abort();
+    void load();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load, refreshToken]);
 
   if (loading && !report) {
@@ -180,7 +216,7 @@ export function TradeQualityPanel({
         />
         <KpiCell
           label="盈利因子 (PF)"
-          value={summary.totalTrades > 0 ? summary.profitFactor.toFixed(2) : '—'}
+          value={summary.totalTrades > 0 ? fmtProfitFactor(summary.profitFactor) : '—'}
           valueClass={summary.profitFactor >= 1.2 ? 'text-up' : summary.profitFactor > 0 && summary.profitFactor < 1 ? 'text-down' : undefined}
           sub={`资金费 ${fmtUsdSigned(summary.totalFunding)}`}
         />
@@ -475,7 +511,7 @@ export function TradeQualityPanel({
                             {fmtPctSigned(row.delta12hPct)}
                           </td>
                           <td className="num whitespace-nowrap px-2 py-1.5 text-right text-ink-lo">
-                            +{row.mfeAfter12hPct?.toFixed(1) ?? '—'}% / -{row.maeAfter12hPct?.toFixed(1) ?? '—'}%
+                            {fmtPostExcursions(row.mfeAfter12hPct, row.maeAfter12hPct)}
                           </td>
                           <td className="px-3 py-1.5 text-right">
                             <Badge tone={v.tone}>{v.label}</Badge>

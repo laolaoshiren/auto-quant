@@ -381,11 +381,25 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
     const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
     const slDist = Math.abs(entryPrice - levels.stopLoss);
     const rawNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
-    const minNotional = Math.max(
-      config.riskControl.minPositionSize ?? 0,
-      dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5,
-    );
-    const positionSizeUsd = Math.round(Math.max(rawNotional, minNotional * 1.05) * 100) / 100;
+    const rawExchangeMin = dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5;
+    const exchangeMin = Number.isFinite(rawExchangeMin) && rawExchangeMin >= 0 ? rawExchangeMin : 5;
+    const bypassArtificialMin =
+      config.riskControl.marginBasedLimit === true || accountEquity < 300;
+    const configuredMin =
+      Number.isFinite(config.riskControl.minPositionSize) && config.riskControl.minPositionSize > 0
+        ? config.riskControl.minPositionSize
+        : 0;
+    const effectiveMin = bypassArtificialMin ? exchangeMin : Math.max(configuredMin, exchangeMin);
+
+    if (!Number.isFinite(rawNotional) || rawNotional < effectiveMin) {
+      pushSkip(
+        'skip',
+        `按单笔风险预算算得名义 $${Number.isFinite(rawNotional) ? rawNotional.toFixed(2) : '0.00'} 低于${bypassArtificialMin ? '交易所最小下单名义' : '最低名义要求'} $${effectiveMin.toFixed(2)}，跳过以保留槽位。`,
+      );
+      continue;
+    }
+
+    const positionSizeUsd = Math.round(rawNotional * 100) / 100;
 
     const leverage = computeQuantSafeLeverage({
       symbol: sym,

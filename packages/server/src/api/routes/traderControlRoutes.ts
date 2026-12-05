@@ -621,7 +621,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const id = idOf(request);
     invalidateLiveView(id);
     /* ⚠️ 不 await：stopTrader 已先把状态翻成 stopped 并掐断在途 AI 请求（2026-10-10）。 */
-    void deps.manager.stopTrader(id);
+    void deps.manager.stopTrader(id).catch((err) => {
+      log.error(`后台停止机器人 #${id} 失败：${(err as Error).message}`);
+    });
     return { ok: true };
   });
 

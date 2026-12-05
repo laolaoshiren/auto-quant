@@ -26,6 +26,7 @@ import test from 'node:test';
 import {
   clamp,
   elapsedMinutesSince,
+  fmtCompact,
   fmtDateTime,
   fmtDeltaUsd,
   fmtDrawdownPercent,
@@ -36,6 +37,7 @@ import {
   fmtProfitFactor,
   fmtSigned,
   fmtTime,
+  fmtUsd,
   fmtUsdSigned,
   formatCandlePrice,
   isNum,
@@ -122,17 +124,30 @@ test('★ 回撤永远显示为负，但极小值必须显示 0.00% 而不是 -0
 /*  符号                                                                        */
 /* -------------------------------------------------------------------------- */
 
-test('正数永远带 + —— 颜色不是所有人都能分辨', () => {
+test('正数永远带 +，且四舍五入为零时不显示 -0.00 / +0.00', () => {
   assert.equal(fmtSigned(1.5), '+1.50');
   assert.equal(fmtSigned(-1.5), '-1.50');
   assert.equal(fmtSigned(0), '0.00', '零不带符号');
+  assert.equal(fmtSigned(-0.004), '0.00', '四舍五入为零不带负号');
+  assert.equal(fmtSigned(0.004), '0.00', '四舍五入为零不带正号');
+
+  assert.equal(fmtUsd(5), '$5.00');
+  assert.equal(fmtUsd(-5), '-$5.00', '★ fmtUsd 负号必须在 $ 之前，不能是 $-5.00');
+  assert.equal(fmtUsd(-120_000), '-$120.0K');
+  assert.equal(fmtUsd(-0.004), '$0.00', '四舍五入为零不显示 -$0.00');
 
   assert.equal(fmtUsdSigned(1.5), '+$1.50');
   assert.equal(fmtUsdSigned(-1.5), '-$1.50');
   assert.equal(fmtUsdSigned(0), '$0.00');
+  assert.equal(fmtUsdSigned(-0.004), '$0.00', '四舍五入为零不显示 -$0.00');
+  assert.equal(fmtUsdSigned(0.004), '$0.00');
 
   assert.equal(fmtDeltaUsd(1.5), '+$1.50');
-  assert.equal(fmtDeltaUsd(-0.004), '-$0.00', '负零附近的差值仍按负号走（它不是"零"）');
+  assert.equal(fmtDeltaUsd(-0.004), '$0.00', '★ 负零附近四舍五入为零不显示 -$0.00');
+
+  assert.equal(fmtPercent(-0.004), '0.00%', '★ 四舍五入为零不显示 -0.00%');
+  assert.equal(fmtPercent(0.004), '0.00%');
+  assert.equal(fmtPercent(-0.005), '-0.01%');
 });
 
 test('美元符号在正负号之后 —— `-$1.50` 而不是 `$-1.50`', () => {
@@ -171,16 +186,16 @@ test('★ pnlColor：零是中性色 —— 保本平仓绝不能被染成绿色
 /*  盈利因子                                                                    */
 /* -------------------------------------------------------------------------- */
 
-test('★ 盈利因子的 null 是"还没有亏损成交"，必须显示 ∞ 而不是 0', () => {
+test('★ 盈利因子：null / +Infinity 显示 ∞，undefined / NaN / -Infinity 显示 —', () => {
   /*
    * API 把 `Infinity` 序列化成 `null`（JSON 没有 Infinity）。所以 `null` 在这里
-   * 的含义是"只赢过、没输过"，**不是"没有盈利"**。
-   *
-   * 显示成 `0.00` 会把一个最好的结果画成最差的 —— 这是双向的误导。
+   * 的含义是"只赢过、没输过"，**不是"没有盈利"**；而 `undefined` / `NaN` 则是缺失/非法值。
    */
   assert.equal(fmtProfitFactor(null), '∞');
-  assert.equal(fmtProfitFactor(undefined), '∞');
   assert.equal(fmtProfitFactor(Infinity), '∞', '直接传 Infinity 也一样');
+  assert.equal(fmtProfitFactor(undefined), '—', '★ undefined 缺失值应显示 —，不能误报 ∞');
+  assert.equal(fmtProfitFactor(Number.NaN), '—', '★ NaN 应显示 —，不能误报 ∞');
+  assert.equal(fmtProfitFactor(Number.NEGATIVE_INFINITY), '—');
 
   assert.equal(fmtProfitFactor(0), '0.00', '真的 0 就是 0.00');
   assert.equal(fmtProfitFactor(1.5), '1.50');
@@ -285,6 +300,16 @@ test('★★★ fmtNum 的四舍五入必须先于量级判断 —— 否则显�
   assert.equal(fmtNum(1_000_000), '1.00M');
   assert.equal(fmtNum(1_000_000_000), '1.00B');
   assert.equal(fmtNum(99_999), '99,999.00', '10 万以下仍走千分位');
+  assert.equal(fmtNum(-0.004), '0.00', '负微小值四舍五入为零不带负号');
+});
+
+test('★★★ P1-4 fmtCompact：进位边界不出现 1000.0K / 1000.00M，且无 -0.00', () => {
+  assert.equal(fmtCompact(999_949), '999.9K');
+  assert.equal(fmtCompact(999_950), '1.00M', '★ 999_950 必须进位到 1.00M');
+  assert.equal(fmtCompact(-999_950), '-1.00M');
+  assert.equal(fmtCompact(999_995_000), '1.00B', '★ 999_995_000 必须进位到 1.00B');
+  assert.equal(fmtCompact(999.995), '1.0K');
+  assert.equal(fmtCompact(-0.004), '0.00');
 });
 
 /* -------------------------------------------------------------------------- */

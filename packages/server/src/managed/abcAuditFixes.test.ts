@@ -955,3 +955,58 @@ test('★★★ #153 P2 #3：managedNotesStore.upsertNote 方向反转（long <-
     assert.equal(flipped.note.effectiveWeight, 1);
   }
 });
+
+test('★★★ P1：tactics.ts 暴露 effectiveAddStop 并在面板行统一渲染，与止损棘轮 / breakevenBufferAtr / guidance 零矛盾', () => {
+  // 多头 entry=100, mark=110 (+2.5R), currentSl 已由追踪棘轮上移至 106（严于合并保本价 ~103.46）
+  const pos: PositionView = {
+    id: 701,
+    traderId: 1,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    markPrice: 110,
+    leverage: 5,
+    liquidationPrice: 80,
+    unrealizedPnl: 100,
+    unrealizedPnlPercent: 50,
+    peakPnlPercent: 50,
+    marginUsed: 200,
+    notional: 1100,
+    stopLoss: 106,
+    takeProfit: 125,
+    openedAt: new Date(Date.UTC(2026, 11, 1, 0, 0, 0)).toISOString(),
+    openReasoning: 'test',
+  };
+  const thesis = {
+    entryPrice: 100,
+    initialStopLoss: 96,
+    peakR: 2.5,
+    entryRadarScore: 80,
+    entryOiUsd: 100_000_000,
+    entryTakerBuyRatio: 0.58,
+    timeStopAt: null,
+    minProgressR: 0.3,
+    maxAdverseExcursionPct: 5,
+    entryBasis: '突破',
+    addTrigger: null,
+    reduceTarget: null,
+    invalidation: null,
+  } as unknown as Parameters<typeof computePositionTactics>[0]['thesis'];
+
+  const tactics = computePositionTactics({
+    position: pos,
+    thesis,
+    radar: null,
+    atr15m: 2.0,
+    partialCloseCount: 0,
+  });
+
+  // mergedEntry = (100 + 55)/1.5 = 103.333..., zeroRiskBreakevenStop ≈ 103.457, effectiveAddStop = max(106, 103.457) = 106
+  assert.ok(tactics.pyramid50.zeroRiskBreakevenStop < 104);
+  assert.equal(tactics.pyramid50.effectiveAddStop, 106, '止损已上移至 106 时 effectiveAddStop 必须服从棘轮 106');
+  assert.equal(tactics.pyramid50.breakevenBufferAtr, 2, '缓冲应按 (110 - 106) / 2 = 2×ATR 计算');
+
+  const rendered = formatPositionTacticsLines(tactics, thesis).join('\n');
+  assert.match(rendered, /保本SL 106\b/, '战术面板必须渲染 effectiveAddStop (106) 而非已被棘轮超越的 zeroRiskBreakevenStop');
+});

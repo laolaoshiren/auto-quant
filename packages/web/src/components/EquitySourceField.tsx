@@ -21,6 +21,8 @@ export interface EquitySourceState {
   error: string | null;
   /** True when `value` came from a successful exchange read. */
   verified: boolean;
+  /** Exchange wallet balance fetched in this modal session (`null` if not fetched or switched to manual). */
+  fetched: number | null;
   /** ISO timestamp of the reading currently in the field. */
   readAt: string | null;
   /** Margin asset the reading is denominated in. */
@@ -62,9 +64,11 @@ export function useExchangeEquity({
   const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(fallbackError ?? null);
   const [verified, setVerified] = useState(false);
+  const [fetched, setFetched] = useState<number | null>(null);
   const [readAt, setReadAt] = useState<string | null>(null);
   const [asset, setAsset] = useState(DEFAULT_SETTLE_ASSET);
   const [readId, setReadId] = useState(0);
+  const hasStoredPrefill = typeof prefill === 'number' && Number.isFinite(prefill) && prefill > 0;
 
   // The dialog opens with a stored baseline in edit mode; the operator may type
   // over it, and a failed read must not clobber that typed value.
@@ -97,7 +101,10 @@ export function useExchangeEquity({
     // Choosing "type it myself" retracts any read we had, and vice versa: the
     // caption must never claim a number is exchange-verified while the operator
     // is editing it by hand.
-    if (next) setVerified(false);
+    if (next) {
+      setVerified(false);
+      setFetched(null);
+    }
   }, []);
 
   // Open / credential change: drop everything read for the previous account and
@@ -105,20 +112,24 @@ export function useExchangeEquity({
   useEffect(() => {
     if (lastKey.current === resetKey) return;
     lastKey.current = resetKey;
+    setReadId(0);
     if (!open) return;
     touched.current = false;
     setValue(prefillRef.current);
     setManual(false);
     setVerified(false);
+    setFetched(null);
     setReadAt(null);
     setError(fallbackError ?? null);
   }, [resetKey, open, fallbackError]);
 
-  // On open, show the exchange number straight away rather than an empty field.
+  // On open: in create mode or when stored baseline is missing (0), show the
+  // exchange number straight away; in edit mode with a positive stored baseline,
+  // keep the existing baseline until the operator clicks "重新读取".
   useEffect(() => {
-    if (!open || manual) return;
+    if (!open || manual || hasStoredPrefill) return;
     setReadId((n) => n + 1);
-  }, [open, exchangeAccountId, manual]);
+  }, [open, exchangeAccountId, manual, hasStoredPrefill]);
 
   useEffect(() => {
     if (!open || manual || readId === 0 || !Number.isFinite(exchangeAccountId) || exchangeAccountId <= 0) return;
@@ -133,6 +144,7 @@ export function useExchangeEquity({
           // HTTP 200 with `ok: false` — the status code is never the signal.
           setError(result.error);
           setVerified(false);
+          setFetched(null);
           // Keep a stored baseline visible, but never invent one.
           if (!touched.current && prefillRef.current <= 0) applyRead(0);
           return;
@@ -141,12 +153,14 @@ export function useExchangeEquity({
         setAsset(balance.asset?.trim() || DEFAULT_SETTLE_ASSET);
         setReadAt(balance.readAt);
         applyRead(balance.walletBalance);
+        setFetched(balance.walletBalance);
         setVerified(true);
       })
       .catch((err: Error) => {
         if (!alive) return;
         setError(err.message);
         setVerified(false);
+        setFetched(null);
       })
       .finally(() => {
         if (alive) setReading(false);
@@ -170,9 +184,15 @@ export function useExchangeEquity({
     // dialog; treating that as loading keeps a stale "0" off the screen.
     loading:
       !manual &&
-      (reading || (readId === 0 && open && Number.isFinite(exchangeAccountId) && exchangeAccountId > 0)),
+      (reading ||
+        (readId === 0 &&
+          !hasStoredPrefill &&
+          open &&
+          Number.isFinite(exchangeAccountId) &&
+          exchangeAccountId > 0)),
     error,
     verified,
+    fetched,
     readAt,
     asset,
     refresh,

@@ -262,3 +262,64 @@ test('★ 持久化解析容错与扫描游标 10 分钟安全重叠', () => {
     '扫描游标应保留至少 10 分钟安全重叠窗口以防交易所流水索引延迟',
   );
 });
+
+test('★★★ P0-1 回归：入金后已写快照（snapshotPeakAfterAdjustment 含新入金）绝不可双重累加 HWM 误触熔断', () => {
+  const init = initHighWaterState({
+    baselinePeak: 1000,
+    peakTimestampMs: T0,
+    currentRealized: 1000,
+    resetAt: null,
+    nowMs: T0 + 10_000,
+  });
+
+  // 入金 +1000 后余额 2000，且快照表已落库一条 2000（snapshotPeakAfterAdjustment=2000）
+  const res = applyTransfersToHighWaterState(init, {
+    currentRealized: 2000,
+    snapshotPeakAfterAdjustment: 2000,
+    transfers: [
+      { incomeType: 'TRANSFER', income: '1000', asset: 'USDT', time: T0 + 60_000, tranId: 201 },
+    ],
+    fetchSucceeded: true,
+    nowMs: T0 + 120_000,
+  });
+
+  assert.ok(
+    Math.abs(res.nextHwm - 2000) < 1e-6,
+    `期望 HWM=2000（0% 回撤），修复前会双计成 3000 制造 33.3% 假回撤，实得 ${res.nextHwm}`,
+  );
+});
+
+test('★★★ P0-1 回归：/income 延迟 1 轮（30s 监控先抬高 state.hwm）后补到 TRANSFER，通过检查点精确回溯不双计', () => {
+  const init = initHighWaterState({
+    baselinePeak: 50,
+    peakTimestampMs: T0,
+    currentRealized: 25,
+    resetAt: null,
+    nowMs: T0 + 10_000,
+  });
+
+  // T0+60s 充值 +500（余额 525）；T0+70s 监控先以 allowNetworkSync=false 跑了一次，把 state.hwm 暂抬到 525
+  const mid = applyTransfersToHighWaterState(init, {
+    currentRealized: 525,
+    snapshotPeakAfterAdjustment: 525,
+    transfers: [],
+    fetchSucceeded: false,
+    nowMs: T0 + 70_000,
+  });
+  assert.equal(mid.nextHwm, 525);
+
+  // T0+120s 正常周期拉到了 T0+60s 的 TRANSFER +500：必须回溯到 T0+60s 之前的检查点 HWM=50，算出 50+500=550，而非 525+500=1025
+  const final = applyTransfersToHighWaterState(mid.nextState, {
+    currentRealized: 525,
+    snapshotPeakAfterAdjustment: 525,
+    transfers: [
+      { incomeType: 'TRANSFER', income: '500', asset: 'USDT', time: T0 + 60_000, tranId: 202 },
+    ],
+    fetchSucceeded: true,
+    nowMs: T0 + 120_000,
+  });
+  assert.ok(
+    Math.abs(final.nextHwm - 550) < 1e-6,
+    `期望回溯转账前 HWM=50 再平移至 550，绝不可双计为 1025，实得 ${final.nextHwm}`,
+  );
+});

@@ -1994,3 +1994,139 @@ test('★★★ #153 P2 #9：未四舍五入的 headroomToWallAtr < 0.8 精准�
   });
   assert.ok(Number.isFinite(safeCand.score) && Number.isFinite(safeCand.metrics.volRatio15m));
 });
+
+test('★★★ P0/P1：停盘/零振幅冻结盘直接归零拦截、selectMultiArchetypeCandidates 精确控制 blockedCoreAdded、NaN K线全链路隔离', () => {
+  const k15 = makeTrendKlines({
+    count: 80,
+    startPrice: 100,
+    stepPct: 0.002,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 2_000_000,
+    takerBuyRatio: 0.62,
+    lastVolMultiplier: 2.0,
+  });
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 90,
+    stepPct: 0.004,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 15_000_000,
+    takerBuyRatio: 0.6,
+  });
+
+  // 1) 最近 3 根 15m 全部零振幅（high === low）或全部零成交量 → 立即返回 score=0, bias='neutral', qualified=false
+  const frozenRangeK15 = k15.map((k, idx) =>
+    idx >= 77 ? { ...k, open: 120, high: 120, low: 120, close: 120 } : k,
+  );
+  const frozenRangeRes = scoreAi500Symbol({
+    symbol: 'HALTED1USDT',
+    price: 120,
+    quoteVolume24h: 100_000_000,
+    changePercent24h: 5,
+    fundingRate: 0.0001,
+    klines15m: frozenRangeK15,
+    klines4h: k4h,
+  });
+  assert.equal(frozenRangeRes.score, 0);
+  assert.equal(frozenRangeRes.bias, 'neutral');
+  assert.equal(frozenRangeRes.qualified, false);
+  assert.equal(frozenRangeRes.metrics.atr15mPct, 0);
+  assert.equal(frozenRangeRes.metrics.volRatio15m, 0);
+
+  const frozenVolK15 = k15.map((k, idx) =>
+    idx >= 77 ? { ...k, volume: 0, quoteVolume: 0, takerBuyBase: 0, takerBuyQuote: 0 } : k,
+  );
+  const frozenVolRes = scoreAi500Symbol({
+    symbol: 'HALTED2USDT',
+    price: frozenVolK15[79]!.close,
+    quoteVolume24h: 100_000_000,
+    changePercent24h: 5,
+    fundingRate: 0.0001,
+    klines15m: frozenVolK15,
+    klines4h: k4h,
+  });
+  assert.equal(frozenVolRes.score, 0);
+  assert.equal(frozenVolRes.bias, 'neutral');
+  assert.equal(frozenVolRes.qualified, false);
+
+  // 2) selectMultiArchetypeCandidates：blockedPool 中有 4 个低分贴墙主流币 + 1 个高分贴墙山寨，
+  //    guaranteedCoreMajors=2 且 cleanPool 已有 1 个主流币时，仅允许再补 1 个贴墙主流币，剩余配额给高分贴墙山寨！
+  const mkCand = (
+    symbol: string,
+    score: number,
+    wallBlocked: boolean,
+  ): Ai500Candidate => ({
+    symbol,
+    score,
+    tier: score >= 75 ? 'strong' : score >= 65 ? 'watch' : 'skip',
+    bias: 'long',
+    archetype: 'none',
+    archetypeScore: 0,
+    headroomToWallAtr: wallBlocked ? 0.4 : 3.0,
+    wallBlocked,
+    qualified: !wallBlocked && score >= 75,
+    dimensions: { trend: 12, breakout: 12, oiFlow: 12, takerFlow: 10, funding: 8, alphaPosition: 12 },
+    metrics: {
+      price: 100,
+      quoteVolume24h: 100_000_000,
+      change1hPct: 1,
+      change4hPct: 2,
+      change24hPct: 4,
+      rsAlpha4hPct: 1,
+      volRatio15m: 1.5,
+      bodyRatio15m: 0.6,
+      atr15mPct: 1.0,
+      distEma20Atr: 0.8,
+      takerBuyRatio1h: 0.55,
+      takerBuyRatio4h: 0.54,
+      cvdTrend: 'rising',
+      openInterestUsd: 50_000_000,
+      oiChange1hPct: 2,
+      oiChange4hPct: 4,
+      fundingRatePct: 0.01,
+    },
+    tags: [],
+  });
+  const selected = selectMultiArchetypeCandidates(
+    [
+      mkCand('BTCUSDT', 76, false), // cleanPool 核心主流 1 个
+      mkCand('ALTBLOCKEDUSDT', 82, true), // 高分贴墙山寨
+      mkCand('ETHUSDT', 60, true), // 贴墙核心主流 #1（应补进凑满 guaranteedCoreMajors=2）
+      mkCand('SOLUSDT', 58, true), // 贴墙核心主流 #2（已达 2，不得挤掉 ALTBLOCKEDUSDT）
+      mkCand('BNBUSDT', 56, true), // 贴墙核心主流 #3
+    ],
+    {
+      topN: 3,
+      guaranteedCoreMajors: 2,
+      maxWallBlocked: 2,
+    },
+  );
+  const pickedSyms = selected.map((c) => c.symbol);
+  assert.deepEqual(
+    pickedSyms,
+    ['BTCUSDT', 'ETHUSDT', 'ALTBLOCKEDUSDT'],
+    `贴墙主流只应补 1 个缺口(ETHUSDT)，剩余 1 个贴墙配额须留给更高分的 ALTBLOCKEDUSDT，实际 ${pickedSyms.join(',')}`,
+  );
+
+  // 3) K 线中间/尾段混入 NaN high/low/close/quoteVolume 不得污染最终分数或指标为 NaN
+  const nanInjected15 = k15.map((k, idx) => {
+    if (idx === 65) return { ...k, high: Number.NaN, low: Number.NaN };
+    if (idx === 70) return { ...k, close: Number.NaN };
+    if (idx === 78) return { ...k, quoteVolume: Number.NaN };
+    return k;
+  });
+  const nanRes = scoreAi500Symbol({
+    symbol: 'NANSAFEUSDT',
+    price: k15[79]!.close,
+    quoteVolume24h: 120_000_000,
+    changePercent24h: 6,
+    fundingRate: 0.0001,
+    klines15m: nanInjected15,
+    klines4h: k4h,
+  });
+  assert.ok(Number.isFinite(nanRes.score));
+  assert.ok(Number.isFinite(nanRes.metrics.atr15mPct));
+  assert.ok(Number.isFinite(nanRes.metrics.volRatio15m));
+  assert.ok(Number.isFinite(nanRes.dimensions.breakout));
+  assert.ok(Number.isFinite(nanRes.dimensions.trend));
+});

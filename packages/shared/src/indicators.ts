@@ -35,6 +35,8 @@ export interface SymbolInfo {
   minNotional: number;
   /** Contract multiplier; 1 for standard USDT-M perps. */
   contractSize: number;
+  /** Scheduled delivery/delisting epoch ms (`0` or far-future placeholder for standard perps). */
+  deliveryDate?: number;
 }
 
 /** Everything derived for one timeframe of one symbol. */

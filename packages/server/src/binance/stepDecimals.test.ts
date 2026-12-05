@@ -265,3 +265,64 @@ test('★★★ #154 P2 #12：formatPlainNumber 展开极小科学计数法为�
   assert.equal(reg.get('BADTICKUSDT'), undefined, 'tickSize<=0 的异常合约不得进入可用表');
   assert.ok(reg.get('GOODUSDT'));
 });
+
+test('★★★ P0：fromExchangeInfo 保留临近下架的 TRADING 永续并填充 deliveryDate，避免已有持仓失去平仓/取整元数据', () => {
+  const soonDeliveryMs = Date.now() + 2 * 24 * 60 * 60 * 1000;
+  const info = {
+    exchangeFilters: [],
+    rateLimits: [],
+    serverTime: 0,
+    symbols: [
+      {
+        symbol: 'DELISTUSDT',
+        pair: 'DELISTUSDT',
+        contractType: 'PERPETUAL',
+        deliveryDate: soonDeliveryMs,
+        status: 'TRADING',
+        baseAsset: 'DELIST',
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        pricePrecision: 4,
+        quantityPrecision: 1,
+        baseAssetPrecision: 8,
+        quotePrecision: 8,
+        underlyingType: 'COIN',
+        orderTypes: [],
+        timeInForce: [],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0.0001' },
+          { filterType: 'LOT_SIZE', stepSize: '0.1', minQty: '0.1', maxQty: '100000' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' },
+        ],
+      },
+      {
+        symbol: 'BTCUSDT',
+        pair: 'BTCUSDT',
+        contractType: 'PERPETUAL',
+        deliveryDate: 4133404800000,
+        status: 'TRADING',
+        baseAsset: 'BTC',
+        quoteAsset: 'USDT',
+        marginAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 3,
+        baseAssetPrecision: 8,
+        quotePrecision: 8,
+        underlyingType: 'COIN',
+        orderTypes: [],
+        timeInForce: [],
+        filters: [
+          { filterType: 'PRICE_FILTER', tickSize: '0.1' },
+          { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '1000' },
+          { filterType: 'MIN_NOTIONAL', notional: '100' },
+        ],
+      },
+    ],
+  } as unknown as BinanceExchangeInfo;
+
+  const reg = SymbolRegistry.fromExchangeInfo(info);
+  const delist = reg.get('DELISTUSDT');
+  assert.ok(delist, '临近下架的 TRADING 永续必须保留在 SymbolRegistry 中以保障已有持仓平仓');
+  assert.equal(delist.deliveryDate, soonDeliveryMs);
+  assert.equal(reg.get('BTCUSDT')?.deliveryDate, 4133404800000);
+});

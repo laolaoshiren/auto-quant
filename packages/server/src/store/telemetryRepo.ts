@@ -646,7 +646,8 @@ export function computeTraderStats(traderId: number): TraderStats {
    * 浮盈取最近一条快照里**本机器人自己的**那个数（标记价只有周期才会重新读到），
    * 不是账户的总浮盈。
    */
-  const unrealizedPnl = latest?.unrealizedPnl ?? 0;
+  // 若所有持仓均已平仓（openPositions.length === 0），浮盈强制归零，避免在下一条快照落库前与已实现盈亏重复计入同一笔成交。
+  const unrealizedPnl = openPositions.length > 0 ? (latest?.unrealizedPnl ?? 0) : 0;
   const equityNow = attributedEquity(initial, realizedPnl, unrealizedPnl);
 
   // Sharpe over **net** returns, matching the headline number.

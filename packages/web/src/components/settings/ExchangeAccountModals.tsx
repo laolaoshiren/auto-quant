@@ -41,6 +41,7 @@ export function ExchangeAccountFormModal({
   onSubmit: () => void;
 }) {
   const testingStoredKey = editing !== null && !draft.apiKey.trim() && !draft.apiSecret;
+  const draftPassed = draftChecks !== null && checksPassed(draftChecks, draftError);
   return (
     <Modal
       open={open}
@@ -62,8 +63,8 @@ export function ExchangeAccountFormModal({
             {testingStoredKey ? '测试已存密钥' : '测试连接'}
           </Button>
           <span className="mr-auto text-xs text-ink-faint">
-            {draftChecks
-              ? `${checksPassed(draftChecks) ? '检查通过' : '存在阻断项'}${
+            {draftChecks || draftError
+              ? `${draftPassed ? '检查通过' : draftError ? '测试失败' : '存在阻断项'}${
                   draftTestedAt ? ` · 测试于 ${fmtTime(new Date(draftTestedAt).toISOString())}` : ''
                 }`
               : testingStoredKey
@@ -209,8 +210,8 @@ export function ExchangeAccountFormModal({
             <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
               <span className="flex items-center gap-2">
                 <span className="panel-title">连接测试</span>
-                <Badge tone={checksPassed(draftChecks) ? 'up' : 'down'}>
-                  {checksPassed(draftChecks) ? '通过' : '未通过'}
+                <Badge tone={draftPassed ? 'up' : 'down'}>
+                  {draftPassed ? '通过' : '未通过'}
                 </Badge>
               </span>
               {draftTestedAt && (

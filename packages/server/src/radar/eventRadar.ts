@@ -43,6 +43,7 @@ const POLL_INTERVAL_MS = 20 * 60_000;
 const MACRO_CACHE_TTL_MS = 6 * 3_600_000;
 const FETCH_TIMEOUT_MS = 9_000;
 const MAX_SEEN_HEADLINES = 500;
+const MAX_NOTIFIED_EVENT_IDS = 500;
 const MAX_RSS_AGE_MS = 4 * 3_600_000;
 const MAX_LLM_BATCH_SIZE = 6;
 const PROMPT_SUMMARY_MAX_CHARS = 320;
@@ -702,10 +703,10 @@ export function verifyLlmTriageItems(
   batchHeadlines: readonly RssHeadline[],
   knownBaseToSymbol: ReadonlyMap<string, string>,
   nowMs: number,
-): { verified: EventRadarItem[]; rejectedHallucinations: number } {
+): { verified: EventRadarItem[]; rejectedHallucinations: number; parseOk: boolean } {
   const parsed = extractJsonObject(rawLlmContent);
   if (!parsed || !Array.isArray(parsed.items)) {
-    return { verified: [], rejectedHallucinations: 0 };
+    return { verified: [], rejectedHallucinations: 0, parseOk: false };
   }
 
   const verified: EventRadarItem[] = [];
@@ -716,11 +717,16 @@ export function verifyLlmTriageItems(
     const rec = rawItem as Record<string, unknown>;
     if (rec.relevant === false) continue;
 
-    const idx = Number(rec.headlineIndex);
-    if (!Number.isInteger(idx) || idx < 0 || idx >= batchHeadlines.length) {
+    if (
+      typeof rec.headlineIndex !== 'number' ||
+      !Number.isInteger(rec.headlineIndex) ||
+      rec.headlineIndex < 0 ||
+      rec.headlineIndex >= batchHeadlines.length
+    ) {
       rejectedHallucinations += 1;
       continue;
     }
+    const idx = rec.headlineIndex;
     const sourceHeadline = batchHeadlines[idx]!;
     const evidenceText = `${sourceHeadline.title} ${sourceHeadline.summary}`;
 
@@ -798,7 +804,7 @@ export function verifyLlmTriageItems(
     });
   }
 
-  return { verified, rejectedHallucinations };
+  return { verified, rejectedHallucinations, parseOk: true };
 }
 
 const LLM_TRIAGE_SYSTEM_PROMPT = [
@@ -849,6 +855,7 @@ export class EventRadarService {
   private dynamicEvents = new Map<string, EventRadarItem>();
   private seenHeadlineIds: string[] = [];
   private seenHeadlineSet = new Set<string>();
+  private notifiedEventIdQueue: string[] = [];
   private notifiedEventIds = new Set<string>();
 
   private lastPollAt: string | null = null;
@@ -1012,6 +1019,16 @@ export class EventRadarService {
     }
   }
 
+  private rememberNotifiedEvent(id: string): void {
+    if (this.notifiedEventIds.has(id)) return;
+    this.notifiedEventIds.add(id);
+    this.notifiedEventIdQueue.push(id);
+    while (this.notifiedEventIdQueue.length > MAX_NOTIFIED_EVENT_IDS) {
+      const oldest = this.notifiedEventIdQueue.shift();
+      if (oldest) this.notifiedEventIds.delete(oldest);
+    }
+  }
+
   private resolveLlmCaller(cfg: EventRadarSettings): EventRadarLlmCaller | null {
     if (this.deps.llmCaller) return this.deps.llmCaller;
     const allModels = aiModels.list();
@@ -1034,7 +1051,7 @@ export class EventRadarService {
         apiKey,
         baseUrl: chosen.baseUrl || undefined,
         temperature: 0.1,
-        maxTokens: 450,
+        maxTokens: 1200,
         timeoutSeconds: 20,
         maxRetries: 0,
       });
@@ -1092,7 +1109,7 @@ export class EventRadarService {
         (ev.severity === 'critical' && (ev.scope === 'macro' || hitsHeldOrMajor));
 
       if (!shouldPush) continue;
-      this.notifiedEventIds.add(ev.id);
+      this.rememberNotifiedEvent(ev.id);
       const queued = this.deps.telegramNotifier.notifyMarketEvent(ev);
       if (queued) {
         this.stats.telegramNotified += 1;
@@ -1123,7 +1140,7 @@ export class EventRadarService {
       if (
         cfg.sources.macroCalendar &&
         (options?.forceMacroRefresh ||
-          this.macroEntries.length === 0 ||
+          this.macroFetchedAtMs === 0 ||
           nowMs - this.macroFetchedAtMs >= MACRO_CACHE_TTL_MS)
       ) {
         const thisWeekRaw = await this.fetchTextWithTimeout(FAIRECONOMY_THIS_WEEK_URL);
@@ -1192,17 +1209,21 @@ export class EventRadarService {
                 const llmRes = await caller(LLM_TRIAGE_SYSTEM_PROMPT, buildLlmTriageUserPrompt(unseen));
                 this.lastLlmAt = new Date(nowMs).toISOString();
                 this.llmModelLabel = llmRes.modelLabel;
-                const { verified, rejectedHallucinations } = verifyLlmTriageItems(
+                const { verified, rejectedHallucinations, parseOk } = verifyLlmTriageItems(
                   llmRes.content,
                   unseen,
                   knownBaseToSymbol,
                   nowMs,
                 );
                 this.stats.llmRejectedHallucinations += rejectedHallucinations;
-                for (const ev of verified) {
-                  this.upsertDynamicEvent(ev, nowMs);
+                if (parseOk) {
+                  for (const ev of verified) {
+                    this.upsertDynamicEvent(ev, nowMs);
+                  }
+                  llmHandled = true;
+                } else {
+                  errors.push('LLM 研判输出非合法 JSON/疑似截断，已降级确定性规则');
                 }
-                llmHandled = true;
               } catch (err) {
                 // Fail-Open：LLM 异常绝不抛穿，静默退回确定性规则兜底
                 errors.push(`LLM 研判降级：${clampText((err as Error).message, 60)}`);

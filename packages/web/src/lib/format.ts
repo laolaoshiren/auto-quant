@@ -87,7 +87,9 @@ export function fmtNum(value: number | null | undefined, digits = 2): string {
     if (Math.abs(Number(rendered)) >= 1000) return `${(value / 1_000_000).toFixed(2)}M`;
     return `${rendered}K`;
   }
-  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const formatted = abs.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  if (/^0(?:\.0+)?$/.test(formatted)) return formatted;
+  return `${value < 0 ? '-' : ''}${formatted}`;
 }
 
 /** `fmtNum` 的语义别名：调用处用来表明"这是一个数量，单位在别处"。 */
@@ -214,10 +216,12 @@ export function orderMarginMode(
 /*  金额                                                                       */
 /* -------------------------------------------------------------------------- */
 
-/** `$1,015.50` — 美元计价金额。 */
+/** `$1,015.50` / `-$5.00` — 美元计价金额（负号在 `$` 之前，且四舍五入为零时不带 `-`）。 */
 export function fmtUsd(value: number | null | undefined, digits = 2): string {
   if (!isNum(value)) return '—';
-  return `$${fmtNum(value, digits)}`;
+  const absStr = fmtNum(Math.abs(value), digits);
+  if (/^0(?:\.0+)?$/.test(absStr)) return `$${absStr}`;
+  return `${value < 0 ? '-' : ''}$${absStr}`;
 }
 
 /** `1,015.50 USDT` — money with its settlement unit spelled out. */
@@ -249,8 +253,10 @@ export function fmtCompactAmount(
  */
 export function fmtDeltaUsd(value: number | null | undefined, digits = 2): string {
   if (!isNum(value)) return '—';
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}$${fmtNum(Math.abs(value), digits)}`;
+  const absStr = fmtNum(Math.abs(value), digits);
+  if (/^0(?:\.0+)?$/.test(absStr)) return `$${absStr}`;
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}$${absStr}`;
 }
 
 /** Unsigned magnitude, for labels that already say `未实现`. */
@@ -259,26 +265,32 @@ export function fmtSigned(
   digits = 2,
 ): string {
   if (!isNum(value)) return '—';
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}${fmtNum(Math.abs(value), digits)}`;
+  const absStr = fmtNum(Math.abs(value), digits);
+  if (/^0(?:\.0+)?$/.test(absStr)) return absStr;
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}${absStr}`;
 }
 
 /** Signed money — used for every PnL figure, so the sign is never implied. */
 export function fmtUsdSigned(value: number | null | undefined, digits = 2): string {
   if (!isNum(value)) return '—';
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}$${fmtNum(Math.abs(value), digits)}`;
+  const absStr = fmtNum(Math.abs(value), digits);
+  if (/^0(?:\.0+)?$/.test(absStr)) return `$${absStr}`;
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}$${absStr}`;
 }
 
 /* -------------------------------------------------------------------------- */
 /*  比率与价格                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/** 百分比。**永远带正负号** —— 颜色不是所有人都能分辨。 */
+/** 百分比。**永远带正负号**（四舍五入为零时无符号，避免 `-0.00%`） —— 颜色不是所有人都能分辨。 */
 export function fmtPercent(value: number | null | undefined, digits = 2): string {
   if (!isNum(value)) return '—';
-  const sign = value > 0 ? '+' : value < 0 ? '-' : '';
-  return `${sign}${Math.abs(value).toFixed(digits)}%`;
+  const absStr = Math.abs(value).toFixed(digits);
+  if (Number(absStr) === 0) return `${absStr}%`;
+  const sign = value > 0 ? '+' : '-';
+  return `${sign}${absStr}%`;
 }
 
 /**
@@ -362,9 +374,20 @@ export function fmtCompact(value: number | null | undefined, digits = 2): string
   if (!isNum(value)) return '—';
   const abs = Math.abs(value);
   if (abs >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(digits)}B`;
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(digits)}M`;
-  if (abs >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
-  return value.toFixed(digits);
+  if (abs >= 1_000_000) {
+    const rendered = (value / 1_000_000).toFixed(digits);
+    if (Math.abs(Number(rendered)) >= 1000) return `${(value / 1_000_000_000).toFixed(digits)}B`;
+    return `${rendered}M`;
+  }
+  if (abs >= 1_000) {
+    const rendered = (value / 1_000).toFixed(1);
+    if (Math.abs(Number(rendered)) >= 1000) return `${(value / 1_000_000).toFixed(digits)}M`;
+    return `${rendered}K`;
+  }
+  const rendered = abs.toFixed(digits);
+  if (Number(rendered) >= 1000) return `${(value / 1_000).toFixed(1)}K`;
+  if (Number(rendered) === 0) return rendered;
+  return `${value < 0 ? '-' : ''}${rendered}`;
 }
 
 /** Tailwind text colour for a signed number. Zero is neutral. */
@@ -504,11 +527,14 @@ export function tradingEnvTitle(testnet: boolean): string {
 
 /**
  * Profit factor. The API serialises `Infinity` to `null` — that means "no losing
- * trades closed yet", which must read as ∞ and not as zero.
+ * trades closed yet", which must read as ∞ and not as zero. `undefined` / `NaN`
+ * / `-Infinity` mean missing or invalid and must read as `—`.
  */
 export function fmtProfitFactor(value: number | null | undefined): string {
-  if (value === null || value === undefined) return '∞';
-  if (!Number.isFinite(value)) return '∞';
+  if (value === undefined) return '—';
+  if (value === null) return '∞';
+  if (Number.isNaN(value)) return '—';
+  if (!Number.isFinite(value)) return value > 0 ? '∞' : '—';
   return value.toFixed(2);
 }
 

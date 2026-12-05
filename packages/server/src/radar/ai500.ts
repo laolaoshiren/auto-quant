@@ -328,8 +328,8 @@ function timeframeTrendSignal(
   klines: readonly Kline[],
   options: { reduceSlowLag?: boolean } = {},
 ): number {
-  if (klines.length < 10) return 0;
-  const closes = klines.map((k) => k.close);
+  const closes = klines.map((k) => k.close).filter((c) => Number.isFinite(c) && c > 0);
+  if (closes.length < 10) return 0;
   const price = closes[closes.length - 1]!;
   const fastPeriod = Math.min(9, Math.max(3, Math.floor(closes.length / 3)));
   const midPeriod = Math.min(20, Math.max(5, Math.floor(closes.length / 2)));
@@ -604,6 +604,84 @@ export function scoreAi500Symbol(
       : (last15?.close ?? k4h[k4h.length - 1]?.close ?? 0);
   const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0;
 
+  // 停盘 / 零波动冻结市场前置拦截：若最近 3 根已收盘 15m K 线全为零振幅（high <= low 或非有限）
+  // 或全为零成交量/成交额，立即返回中性未达标（score=0），杜绝伪造 atrNow=1% / volRatio=1.0 / brokeDir=true 幽灵信号。
+  const isBarFrozen = (k: Kline): boolean => {
+    const zeroRange = !Number.isFinite(k.high) || !Number.isFinite(k.low) || k.high <= k.low;
+    const zeroVol =
+      !(Number.isFinite(k.quoteVolume) && k.quoteVolume > 0) &&
+      !(Number.isFinite(k.volume) && k.volume > 0);
+    return zeroRange || zeroVol;
+  };
+  const recentClosed15m = k15.slice(-3);
+  if (recentClosed15m.length >= 3 && recentClosed15m.every((k) => isBarFrozen(k))) {
+    const safeChange24h = Number.isFinite(input.changePercent24h) ? round1(input.changePercent24h) : 0;
+    const safeQuoteVol24h = Number.isFinite(input.quoteVolume24h) ? input.quoteVolume24h : 0;
+    const frozenOiUsd =
+      input.openInterestUsd !== undefined &&
+      input.openInterestUsd !== null &&
+      Number.isFinite(input.openInterestUsd)
+        ? input.openInterestUsd
+        : null;
+    const frozenOiCh1h =
+      input.oiChange1hPct !== undefined &&
+      input.oiChange1hPct !== null &&
+      Number.isFinite(input.oiChange1hPct)
+        ? round1(input.oiChange1hPct)
+        : null;
+    const frozenOiCh4h =
+      input.oiChange4hPct !== undefined &&
+      input.oiChange4hPct !== null &&
+      Number.isFinite(input.oiChange4hPct)
+        ? round1(input.oiChange4hPct)
+        : null;
+    const frozenFrPct =
+      input.fundingRate !== null && Number.isFinite(input.fundingRate)
+        ? Math.round(input.fundingRate * 100 * 10000) / 10000
+        : null;
+    return {
+      symbol: input.symbol,
+      score: 0,
+      tier: 'skip',
+      bias: 'neutral',
+      archetype: 'none',
+      archetypeScore: 0,
+      headroomToWallAtr: null,
+      wallBlocked: false,
+      qualified: false,
+      dimensions: {
+        trend: 0,
+        breakout: 0,
+        oiFlow: 0,
+        takerFlow: 0,
+        funding: 0,
+        alphaPosition: 0,
+      },
+      metrics: {
+        price,
+        quoteVolume24h: safeQuoteVol24h,
+        change1hPct: 0,
+        change4hPct: 0,
+        change24hPct: safeChange24h,
+        rsAlpha1hPct: null,
+        rsAlpha4hPct: null,
+        volRatio15m: 0,
+        bodyRatio15m: 0,
+        atr15mPct: 0,
+        distEma20Atr: 0,
+        overextendedPenalty: 0,
+        takerBuyRatio1h: 0.5,
+        takerBuyRatio4h: 0.5,
+        cvdTrend: 'flat',
+        openInterestUsd: frozenOiUsd,
+        oiChange1hPct: frozenOiCh1h,
+        oiChange4hPct: frozenOiCh4h,
+        fundingRatePct: frozenFrPct,
+      },
+      tags: ['停盘/无波动警示'],
+    };
+  }
+
   const change1hPct = computeReturnPct(k15, 4);
   const change4hPct = k15.length >= 17 ? computeReturnPct(k15, 16) : computeReturnPct(k4h, 1);
 
@@ -660,17 +738,21 @@ export function scoreAi500Symbol(
       : null;
 
   // 最近 12–16 根 15m 波动压缩箱体特征（用于 compression 原型及横盘蓄势方向归属）
+  const finiteBarRange = (k: Kline): number =>
+    Number.isFinite(k.high) && Number.isFinite(k.low) ? Math.max(k.high - k.low, 0) : 0;
   const compWindowLen = k15.length >= 16 ? 16 : k15.length >= 12 ? k15.length : 0;
   const compWindow = compWindowLen >= 12 ? k15.slice(-compWindowLen) : [];
-  const compHigh = compWindow.length > 0 ? Math.max(...compWindow.map((k) => k.high)) : price;
-  const compLow = compWindow.length > 0 ? Math.min(...compWindow.map((k) => k.low)) : price;
+  const compHighs = compWindow.map((k) => k.high).filter((v) => Number.isFinite(v));
+  const compLows = compWindow.map((k) => k.low).filter((v) => Number.isFinite(v));
+  const compHigh = compHighs.length > 0 ? Math.max(...compHighs) : price;
+  const compLow = compLows.length > 0 ? Math.min(...compLows) : price;
   const compSpan = Math.max(0, compHigh - compLow);
   const compBoxWidthPct = price > 0 ? (compSpan / price) * 100 : 99;
   const compBoxWidthAtr = effectiveAtr > 0 ? compSpan / effectiveAtr : 99;
   const compPos = compSpan > 0 ? clamp((price - compLow) / compSpan, 0, 1) : 0.5;
   const compAvgRange =
     compWindow.length > 0
-      ? compWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / compWindow.length
+      ? compWindow.reduce((s, k) => s + finiteBarRange(k), 0) / compWindow.length
       : 0;
   const compRefWindow =
     compWindowLen >= 12 && k15.length >= compWindowLen + 8
@@ -678,7 +760,7 @@ export function scoreAi500Symbol(
       : [];
   const compRefAvgRange =
     compRefWindow.length >= 8
-      ? compRefWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / compRefWindow.length
+      ? compRefWindow.reduce((s, k) => s + finiteBarRange(k), 0) / compRefWindow.length
       : compAvgRange;
   const compRangeContraction =
     compRefAvgRange > 0 && compAvgRange > 0 ? compAvgRange / compRefAvgRange : 1;
@@ -696,19 +778,31 @@ export function scoreAi500Symbol(
     (oiCh4h !== null && oiCh4h >= 1.5) || (oiCh1h !== null && oiCh1h >= 0.8);
 
   // 最新 15m 与前一根影线比例（兼用于 badRejection 与 squeeze 扫损回收确认）
-  const lastRange = last15 ? Math.max(last15.high - last15.low, 1e-12) : 1;
-  const upperWickRatio = last15
-    ? (last15.high - Math.max(last15.open, last15.close)) / lastRange
+  const last15OhlcValid =
+    last15 !== undefined &&
+    Number.isFinite(last15.open) &&
+    Number.isFinite(last15.high) &&
+    Number.isFinite(last15.low) &&
+    Number.isFinite(last15.close);
+  const prev15OhlcValid =
+    prev15 !== undefined &&
+    Number.isFinite(prev15.open) &&
+    Number.isFinite(prev15.high) &&
+    Number.isFinite(prev15.low) &&
+    Number.isFinite(prev15.close);
+  const lastRange = last15OhlcValid ? Math.max(last15.high - last15.low, 1e-12) : 1;
+  const upperWickRatio = last15OhlcValid
+    ? clamp((last15.high - Math.max(last15.open, last15.close)) / lastRange, 0, 1)
     : 0;
-  const lowerWickRatio = last15
-    ? (Math.min(last15.open, last15.close) - last15.low) / lastRange
+  const lowerWickRatio = last15OhlcValid
+    ? clamp((Math.min(last15.open, last15.close) - last15.low) / lastRange, 0, 1)
     : 0;
-  const prevRange = prev15 ? Math.max(prev15.high - prev15.low, 1e-12) : 1;
-  const prevUpperWickRatio = prev15
-    ? (prev15.high - Math.max(prev15.open, prev15.close)) / prevRange
+  const prevRange = prev15OhlcValid ? Math.max(prev15.high - prev15.low, 1e-12) : 1;
+  const prevUpperWickRatio = prev15OhlcValid
+    ? clamp((prev15.high - Math.max(prev15.open, prev15.close)) / prevRange, 0, 1)
     : 0;
-  const prevLowerWickRatio = prev15
-    ? (Math.min(prev15.open, prev15.close) - prev15.low) / prevRange
+  const prevLowerWickRatio = prev15OhlcValid
+    ? clamp((Math.min(prev15.open, prev15.close) - prev15.low) / prevRange, 0, 1)
     : 0;
 
   // --- 确定主导顺势方向（多空对称；加大 1h + 15m 结构共振与动量加速权重，降低 4h EMA50 滞后权重）---
@@ -822,8 +916,18 @@ export function scoreAi500Symbol(
     // 区间位置 / 突破判断（相对前 20 根高低点）
     const baseHighs = baseWindow.map((k) => k.high).filter((v) => Number.isFinite(v));
     const baseLows = baseWindow.map((k) => k.low).filter((v) => Number.isFinite(v));
-    const priorHigh = baseHighs.length > 0 ? Math.max(...baseHighs) : last15.high;
-    const priorLow = baseLows.length > 0 ? Math.min(...baseLows) : last15.low;
+    const priorHigh =
+      baseHighs.length > 0
+        ? Math.max(...baseHighs)
+        : Number.isFinite(last15.high)
+          ? last15.high
+          : price;
+    const priorLow =
+      baseLows.length > 0
+        ? Math.min(...baseLows)
+        : Number.isFinite(last15.low)
+          ? last15.low
+          : price;
     const priorSpan = Math.max(priorHigh - priorLow, price * 0.005);
 
     const brokeDir =
@@ -842,15 +946,31 @@ export function scoreAi500Symbol(
     // 近期放量反砸/派发检测：最近 3 根 15m 出现放量逆向大实体砸盘/拉盘，且现价距 3 根极值已回吐 ≥1.2×ATR
     if (dir !== 0 && k15.length >= 8 && effectiveAtr > 0) {
       const recent3 = k15.slice(-3);
+      const recent3Highs = recent3.map((k) => k.high).filter((v) => Number.isFinite(v));
+      const recent3Lows = recent3.map((k) => k.low).filter((v) => Number.isFinite(v));
       const recent3Extreme =
-        dir > 0 ? Math.max(...recent3.map((k) => k.high)) : Math.min(...recent3.map((k) => k.low));
+        dir > 0
+          ? recent3Highs.length > 0
+            ? Math.max(...recent3Highs)
+            : price
+          : recent3Lows.length > 0
+            ? Math.min(...recent3Lows)
+            : price;
       const pullOff = dir > 0 ? recent3Extreme - price : price - recent3Extreme;
       const hasHeavyCounterBar = recent3.some((bar) => {
+        if (
+          !Number.isFinite(bar.open) ||
+          !Number.isFinite(bar.high) ||
+          !Number.isFinite(bar.low) ||
+          !Number.isFinite(bar.close)
+        ) {
+          return false;
+        }
         const bRange = Math.max(bar.high - bar.low, 1e-12);
         const bBody = Math.abs(bar.close - bar.open);
         const bBodyRatio = bBody / bRange;
         const bDir = bar.close >= bar.open ? 1 : -1;
-        const bVolRatio = avgVol > 0 ? bar.quoteVolume / avgVol : 1;
+        const bVolRatio = avgVol > 0 ? safeQv(bar) / avgVol : 1;
         const reclaimed = dir > 0 ? price > bar.open : price < bar.open;
         return (
           bDir === -dir &&
@@ -864,19 +984,29 @@ export function scoreAi500Symbol(
     }
 
     // 突破后黄金缩量回踩确认（前一根放量实体真突破 + 当前根缩量窄幅回踩守住突破位，防误杀最佳二次上车点）
-    if (dir !== 0 && k15.length >= 8 && !badRejection && !distributionDump && prev15) {
+    if (
+      dir !== 0 &&
+      k15.length >= 8 &&
+      !badRejection &&
+      !distributionDump &&
+      prev15 &&
+      prev15OhlcValid &&
+      last15OhlcValid
+    ) {
       const prevBase = k15.slice(-22, -2);
-      if (prevBase.length >= 5) {
-        const prevPriorHigh = Math.max(...prevBase.map((k) => k.high));
-        const prevPriorLow = Math.min(...prevBase.map((k) => k.low));
+      const prevBaseHighs = prevBase.map((k) => k.high).filter((v) => Number.isFinite(v));
+      const prevBaseLows = prevBase.map((k) => k.low).filter((v) => Number.isFinite(v));
+      if (prevBase.length >= 5 && prevBaseHighs.length > 0 && prevBaseLows.length > 0) {
+        const prevPriorHigh = Math.max(...prevBaseHighs);
+        const prevPriorLow = Math.min(...prevBaseLows);
         const prevBodyLen = Math.abs(prev15.close - prev15.open);
         const prevBodyRatio = prevBodyLen / prevRange;
         const prevDir = prev15.close >= prev15.open ? 1 : -1;
-        const prevVolRatio = avgVol > 0 ? prev15.quoteVolume / avgVol : 1;
+        const prevVolRatio = avgVol > 0 ? safeQv(prev15) / avgVol : 1;
         const prevBroke =
           dir > 0 ? prev15.close > prevPriorHigh * 1.0002 : prev15.close < prevPriorLow * 0.9998;
         const retestPullback = candleDir !== dir || rawBody < 0.45;
-        const retestLowVol = last15.quoteVolume <= prev15.quoteVolume * 0.78;
+        const retestLowVol = safeQv(last15) <= safeQv(prev15) * 0.78;
         const retestHolding =
           dir > 0
             ? last15.close >= prevPriorHigh * 0.997 &&
@@ -920,7 +1050,7 @@ export function scoreAi500Symbol(
     // 低波蓄势箱体 → 首根放量扩张突破（抓主升/主跌第一根起爆点）
     const priorAvgRange =
       baseWindow.length > 0
-        ? baseWindow.reduce((s, k) => s + Math.max(k.high - k.low, 0), 0) / baseWindow.length
+        ? baseWindow.reduce((s, k) => s + finiteBarRange(k), 0) / baseWindow.length
         : range;
     const priorBoxPct = price > 0 ? (priorSpan / price) * 100 : 99;
     squeezeExpansion =
@@ -2035,12 +2165,19 @@ export function selectMultiArchetypeCandidates(
     let usedBlocked = 0;
 
     if (corePicks.length < guaranteedCoreMajors) {
+      let blockedCoreAdded = 0;
       for (const c of blockedPool) {
-        if (usedBlocked >= blockedBudget || corePicks.length >= guaranteedCoreMajors) break;
+        if (
+          usedBlocked >= blockedBudget ||
+          corePicks.length + blockedCoreAdded >= guaranteedCoreMajors
+        ) {
+          break;
+        }
         if (coreMajorSet.has(c.symbol) && !pickedSymbols.has(c.symbol)) {
           fallbackBlockedPicks.push(c);
           pickedSymbols.add(c.symbol);
           usedBlocked += 1;
+          blockedCoreAdded += 1;
         }
       }
     }

@@ -18,7 +18,6 @@ import {
 } from '@aq/shared';
 
 import type { ExchangeConnection } from '../binance/bootstrap.js';
-import { env } from '../env.js';
 import { createLogger } from '../logger.js';
 import { getSharedEventRadar } from '../radar/eventRadar.js';
 import {
@@ -737,6 +736,7 @@ export class TelegramBotController {
 
       try {
         await this.ensureCommandsAndWelcome(creds.token, creds.chatId);
+        if (!this.running) break;
         this.abortController = new AbortController();
         const res = await this.notifier.callBotApi<TelegramUpdate[]>(
           creds.token,
@@ -992,8 +992,11 @@ export class TelegramBotController {
       }
       await answer('请二次确认');
       const verb = action === 'stop' ? '停止' : '启动';
+      // 与 Web 控制路由（traderControlRoutes.ts）保持一致：历史 dry_run=NULL 默认固化为模拟盘，
+      // 严禁确认卡片提示「模拟盘无真实资金风险」而实际执行时按 env.dryRun=false 启动实盘。
+      const effectiveDryRun = trader.dryRun ?? true;
       const warn =
-        trader.dryRun === false
+        effectiveDryRun === false
           ? '🚨 <b>注意：该机器人为实盘资金模式！</b>'
           : '<i>模拟盘模式，无真实资金风险</i>';
       const text = [
@@ -1001,7 +1004,7 @@ export class TelegramBotController {
         '',
         tgCard([
           `目标  <b>#${trader.id} ${escapeTelegramHtml(trader.name)}</b>`,
-          `属性  ${tgAccountBadge(trader.dryRun)} · ${tgModeLabel(trader.mode)}`,
+          `属性  ${tgAccountBadge(effectiveDryRun)} · ${tgModeLabel(trader.mode)}`,
           `操作  <b>${verb}运行</b>`,
           warn,
         ]),
@@ -1043,7 +1046,10 @@ export class TelegramBotController {
       }
 
       await answer('正在启动…');
-      const dryRun = trader.dryRun ?? env.dryRun;
+      const dryRun = trader.dryRun ?? true;
+      if (trader.dryRun === undefined) {
+        traderStore.setDryRun(id, dryRun);
+      }
       const result =
         typeof this.deps.manager.prepareAndStartTraderAsync === 'function'
           ? await this.deps.manager.prepareAndStartTraderAsync(id, dryRun, { handoffPositions: false })

@@ -1463,7 +1463,7 @@ export class RiskEngine {
           managedGuard: rollingManagedGuard,
           account: { ...env.account, positionCount, marginUsed, availableBalance },
           entriesThisCycle,
-          entriesLastHour: env.entriesLastHour + entriesThisCycle,
+          entriesLastHour: env.entriesLastHour + Math.max(0, entriesThisCycle - env.entriesThisCycle),
         });
         if (verdict.ok) {
           approved.push(verdict.decision);
@@ -1575,7 +1575,7 @@ export class RiskEngine {
           managedGuard: rollingManagedGuard,
           account: { ...env.account, positionCount, marginUsed, availableBalance },
           entriesThisCycle,
-          entriesLastHour: env.entriesLastHour + entriesThisCycle,
+          entriesLastHour: env.entriesLastHour + Math.max(0, entriesThisCycle - env.entriesThisCycle),
         }, {
           reservedSymbols: openedSymbolsThisBatch,
         });
@@ -2181,7 +2181,8 @@ export class RiskEngine {
           return { ok: false, reason: '未提供止盈，且兜底止盈已被禁用。' };
         }
         const distance = entryPrice * (risk.fallbackTakeProfitPercent / 100);
-        takeProfit = isLong ? entryPrice + distance : entryPrice - distance;
+        // 空头兜底止盈下限为入场价的 5%，避免 fallbackTakeProfitPercent ≥ 100 时算出 ≤ 0 的非法价格
+        takeProfit = isLong ? entryPrice + distance : Math.max(entryPrice * 0.05, entryPrice - distance);
         adjustments.push(
           `模型未给出止盈，已按配置的 ${risk.fallbackTakeProfitPercent}% 兜底比例设为 ${takeProfit.toFixed(6)}。`,
         );
@@ -2199,6 +2200,12 @@ export class RiskEngine {
      *
      * 错误文案里说的是"未低于当前价" —— 现在它说的是**入场价**，措辞也跟着改。
      */
+    if (!(stopLoss > 0)) {
+      return {
+        ok: false,
+        reason: `止损价无效（${stopLoss}），必须为正数。`,
+      };
+    }
     if (isLong && !(stopLoss < entryPrice)) {
       return {
         ok: false,
@@ -2212,6 +2219,12 @@ export class RiskEngine {
       };
     }
     if (takeProfit !== null) {
+      if (!(takeProfit > 0)) {
+        return {
+          ok: false,
+          reason: `止盈价无效（${takeProfit}），必须为正数。`,
+        };
+      }
       if (isLong && !(takeProfit > entryPrice)) {
         return {
           ok: false,

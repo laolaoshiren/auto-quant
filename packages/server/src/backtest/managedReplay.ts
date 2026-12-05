@@ -345,7 +345,7 @@ export interface ReplayReport {
   avgHoldingHours: number;
   /** 逐仓强平触发次数（仅 `simulateLiquidation: true` 时可能 > 0）。 */
   liquidationCount: number;
-  /** 日亏熔断触发的 UTC 天数。 */
+  /** 日亏熔断触发的北京时间自然日数（UTC+8，与生产 `realizedPnlToday` 日界一致）。 */
   circuitBreakerTriggeredDays: number;
   /** 是否触发了总回撤硬熔断停机。 */
   totalDrawdownHalted: boolean;
@@ -386,6 +386,11 @@ export interface WalkForwardOptions {
   oosStartTime?: number;
   /** 可选显式指定 OOS 评测终点时间戳（ms；缺省取末根 bar）。 */
   oosEndTime?: number;
+}
+
+export interface WalkForwardAsyncOptions extends WalkForwardOptions {
+  /** 可选：每完成一折后回调（供服务端 WFO 任务按折更新进度）。 */
+  onFoldComplete?: (completedFolds: number, totalFolds: number) => void;
 }
 
 export interface WalkForwardFoldReport {
@@ -504,6 +509,7 @@ interface PendingLimitOrder {
 /* -------------------------------------------------------------------------- */
 
 const FIFTEEN_MIN_MS = 15 * 60_000;
+const BEIJING_OFFSET_MS = 8 * 3_600_000;
 const LOOKBACK_15M = 96;
 const LOOKBACK_4H = 60;
 const LOOKBACK_4H_MACRO = 80;
@@ -651,6 +657,10 @@ function round4(v: number): number {
 function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo;
   return Math.max(lo, Math.min(hi, v));
+}
+
+function beijingDayIndex(timestampMs: number): number {
+  return Math.floor((timestampMs + BEIJING_OFFSET_MS) / 86_400_000);
 }
 
 /**
@@ -1308,7 +1318,10 @@ export function runManagedReplay(
 
   for (const s of dataset.symbols) {
     const sorted15 = [...s.klines15m].sort((a, b) => a.openTime - b.openTime);
-    const sorted4h = s.klines4h ? [...s.klines4h].sort((a, b) => a.openTime - b.openTime) : null;
+    const sorted4h =
+      s.klines4h && s.klines4h.length > 0
+        ? [...s.klines4h].sort((a, b) => a.openTime - b.openTime)
+        : null;
     const sortedOi =
       s.oiSeries && s.oiSeries.length > 0
         ? [...s.oiSeries].sort((a, b) => a.timestamp - b.timestamp)
@@ -1354,15 +1367,36 @@ export function runManagedReplay(
   const equityCurve: ReplayEquityPoint[] = [];
   const trace: ReplayBarTraceEntry[] | undefined = profile.recordTrace ? [] : undefined;
 
-  let highWaterEquity = initialEquity;
+  let mtmHighWaterEquity = initialEquity;
+  let realizedHighWaterEquity = initialEquity;
   let maxDrawdownPct = 0;
-  let currentUtcDay = -1;
+  let currentBeijingDay = -1;
   let dayStartEquity = initialEquity;
-  let dailyBreakerTrippedUtcDay = -1;
+  let dailyBreakerTrippedBeijingDay = -1;
   let circuitBreakerTriggeredDays = 0;
   let totalDrawdownHalted = false;
   let lastEvaluatedTime = 0;
   let lastEvaluatedBarIdx = 0;
+
+  /**
+   * 已实现钱包权益（与生产 `account.equity - account.unrealizedPnl` 对齐）：
+   * 仅计入已平仓净盈亏、已发生入场手续费与已结算 8h 资金费，严格排除未实现浮盈，
+   * 避免盘中浮盈插针永久抬高 HWM 导致误触发总回撤熔断或 CPPI 降档。
+   */
+  const computeRealizedEquity = (): number => {
+    let eq = walletBalance;
+    for (const pos of openPositions.values()) {
+      eq += -pos.entryFee + pos.accumulatedFundingFee;
+    }
+    return eq;
+  };
+
+  const syncRealizedHighWater = (): void => {
+    const realizedEq = computeRealizedEquity();
+    if (realizedEq > realizedHighWaterEquity) {
+      realizedHighWaterEquity = realizedEq;
+    }
+  };
 
   const closePosition = (
     pos: OpenSimPosition,
@@ -1388,6 +1422,7 @@ export function runManagedReplay(
 
     walletBalance += netPnl;
     openPositions.delete(pos.symbol);
+    syncRealizedHighWater();
     cooldownUntilBar.set(pos.symbol, exitBarIndex + cooldownBars);
 
     trades.push({
@@ -1518,9 +1553,9 @@ export function runManagedReplay(
     lastEvaluatedTime = T;
     lastEvaluatedBarIdx = barStep;
 
-    const stepUtcDay = Math.floor(T / 86_400_000);
-    if (stepUtcDay !== currentUtcDay) {
-      currentUtcDay = stepUtcDay;
+    const stepBeijingDay = beijingDayIndex(T);
+    if (stepBeijingDay !== currentBeijingDay) {
+      currentBeijingDay = stepBeijingDay;
       dayStartEquity = computeMarkToMarketEquity(latestPrices);
     }
 
@@ -1702,13 +1737,16 @@ export function runManagedReplay(
     }
 
     // 2.5) 检查日亏/总回撤硬熔断（启用时仅阻断新开仓并撤挂单，现有持仓止损保护继续运作）
+    //      与生产 `autoTrader.ts` 对齐：高水位仅由已实现钱包权益推进（排除未实现浮盈虚高），
+    //      当前权益保留 MTM 口径以便及时拦截未平仓浮亏，日界按北京时间（UTC+8）切换。
+    syncRealizedHighWater();
     if (profile.enableCircuitBreaker) {
       const eqCheck = computeMarkToMarketEquity(latestPrices);
       const dailyLossPct =
         dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - eqCheck) / dayStartEquity) * 100) : 0;
       const totalDdPct =
-        highWaterEquity > 0
-          ? Math.max(0, ((highWaterEquity - eqCheck) / highWaterEquity) * 100)
+        realizedHighWaterEquity > 0
+          ? Math.max(0, ((realizedHighWaterEquity - eqCheck) / realizedHighWaterEquity) * 100)
           : 0;
       if (!totalDrawdownHalted && cbMaxTotalDdPct > 0 && totalDdPct >= cbMaxTotalDdPct) {
         totalDrawdownHalted = true;
@@ -1717,9 +1755,9 @@ export function runManagedReplay(
       if (
         cbMaxDailyLossPct > 0 &&
         dailyLossPct >= cbMaxDailyLossPct &&
-        dailyBreakerTrippedUtcDay !== stepUtcDay
+        dailyBreakerTrippedBeijingDay !== stepBeijingDay
       ) {
-        dailyBreakerTrippedUtcDay = stepUtcDay;
+        dailyBreakerTrippedBeijingDay = stepBeijingDay;
         circuitBreakerTriggeredDays += 1;
         pendingLimits.clear();
       }
@@ -1886,7 +1924,7 @@ export function runManagedReplay(
 
     const breakerActive =
       profile.enableCircuitBreaker === true &&
-      (totalDrawdownHalted || dailyBreakerTrippedUtcDay === stepUtcDay);
+      (totalDrawdownHalted || dailyBreakerTrippedBeijingDay === stepBeijingDay);
 
     for (const opp of opportunities) {
       const { symbol, cursor, bar, visible15m, candidate } = opp;
@@ -2090,8 +2128,8 @@ export function runManagedReplay(
         const dailyLossPct =
           dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - equityNow) / dayStartEquity) * 100) : 0;
         const totalDdPct =
-          highWaterEquity > 0
-            ? Math.max(0, ((highWaterEquity - equityNow) / highWaterEquity) * 100)
+          realizedHighWaterEquity > 0
+            ? Math.max(0, ((realizedHighWaterEquity - equityNow) / realizedHighWaterEquity) * 100)
             : 0;
         const recentClosedDesc = trades
           .slice(-12)
@@ -2297,10 +2335,10 @@ export function runManagedReplay(
       }
     }
 
-    // 4) 记录本根收盘时的逐 bar 盯市净值与最大回撤
+    // 4) 记录本根收盘时的逐 bar 盯市净值与最大回撤（曲线报告保留 MTM 峰谷回撤口径）
     const mtmEquity = computeMarkToMarketEquity(latestPrices);
-    if (mtmEquity > highWaterEquity) highWaterEquity = mtmEquity;
-    const ddPct = highWaterEquity > 0 ? ((highWaterEquity - mtmEquity) / highWaterEquity) * 100 : 0;
+    if (mtmEquity > mtmHighWaterEquity) mtmHighWaterEquity = mtmEquity;
+    const ddPct = mtmHighWaterEquity > 0 ? ((mtmHighWaterEquity - mtmEquity) / mtmHighWaterEquity) * 100 : 0;
     if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
     equityCurve.push({
       time: T,
@@ -2325,8 +2363,8 @@ export function runManagedReplay(
   pendingLimits.clear();
 
   // 更新最终净值点与最大回撤
-  if (walletBalance > highWaterEquity) highWaterEquity = walletBalance;
-  const finalDd = highWaterEquity > 0 ? ((highWaterEquity - walletBalance) / highWaterEquity) * 100 : 0;
+  if (walletBalance > mtmHighWaterEquity) mtmHighWaterEquity = walletBalance;
+  const finalDd = mtmHighWaterEquity > 0 ? ((mtmHighWaterEquity - walletBalance) / mtmHighWaterEquity) * 100 : 0;
   if (finalDd > maxDrawdownPct) maxDrawdownPct = finalDd;
   if (equityCurve.length > 0) {
     equityCurve[equityCurve.length - 1] = {
@@ -2769,19 +2807,22 @@ function computeCalmarRatio(annualizedReturnPct: number, maxDrawdownPct: number)
   return 0;
 }
 
-/**
- * 机构级滚动多折 Walk-Forward Out-of-Sample（WFO）回放验证：
- *   - 将 OOS 区间切分为 `folds` 个互不重叠的连续样本外窗口；
- *   - 每一折严格截断未来数据（仅喂入 `<= foldEnd` 的 K 线 / OI / 资金费率），
- *     并以 `evaluationStartTime = foldStart` 利用历史前缀完成 15m/4h EMA50 零前视预热；
- *   - 输出各折 OOS 收益、MaxDD、Calmar、年化 Sharpe、均 R、`t`-stat，
- *     并在跨折拼接的完整 OOS 收益曲线上用 Bailey & López de Prado (2014) 公式计算多重比较校正 DSR。
- */
-export function runWalkForwardReplay(
+interface WalkForwardPlan {
+  trials: number;
+  effectiveFolds: number;
+  foldWindows: Array<{ foldStart: number; foldEnd: number }>;
+}
+
+interface WalkForwardFoldExecution {
+  foldReport: WalkForwardFoldReport;
+  dailyEntries: Array<{ utcDay: number; ret: number }>;
+}
+
+function prepareWalkForwardPlan(
   dataset: ReplayDataset,
   profile: ReplayProfileConfig,
-  options: WalkForwardOptions = {},
-): WalkForwardReplayResult {
+  options: WalkForwardOptions,
+): WalkForwardPlan {
   const requestedFolds = Math.max(1, Math.round(options.folds ?? 3));
   const trials = Math.max(1, Math.round(options.trials ?? 1));
   const warmupBars = Math.max(20, profile.warmupBars15m ?? 64);
@@ -2801,8 +2842,7 @@ export function runWalkForwardReplay(
   const oosTimeline = timeline.filter((t) => t >= oosStart && t <= oosEnd);
 
   const effectiveFolds = Math.min(requestedFolds, Math.max(1, oosTimeline.length));
-  const foldReports: WalkForwardFoldReport[] = [];
-  const foldDailyEntryLists: Array<Array<{ utcDay: number; ret: number }>> = [];
+  const foldWindows: Array<{ foldStart: number; foldEnd: number }> = [];
 
   for (let f = 0; f < effectiveFolds; f += 1) {
     const startIdx = Math.floor((f * oosTimeline.length) / effectiveFolds);
@@ -2812,39 +2852,55 @@ export function runWalkForwardReplay(
     );
     const foldStart = oosTimeline[startIdx] ?? oosStart;
     const foldEnd = oosTimeline[endIdx] ?? oosEnd;
+    foldWindows.push({ foldStart, foldEnd });
+  }
 
-    // 严格因果截断：只传入 <= foldEnd 的 K 线、OI 与资金费率，物理杜绝跨折前视泄漏
-    const foldDataset: ReplayDataset = {
-      label: `${dataset.label ?? 'WFO'} [Fold ${f + 1}/${effectiveFolds}]`,
-      symbols: dataset.symbols.map((s) => ({
-        ...s,
-        klines15m: s.klines15m.filter((k) => k.closeTime <= foldEnd),
-        ...(s.klines4h ? { klines4h: s.klines4h.filter((k) => k.closeTime <= foldEnd) } : {}),
-        ...(s.oiSeries ? { oiSeries: s.oiSeries.filter((p) => p.timestamp <= foldEnd) } : {}),
-        ...(s.fundingSeries
-          ? { fundingSeries: s.fundingSeries.filter((p) => p.fundingTime <= foldEnd) }
-          : {}),
-      })),
-    };
+  return { trials, effectiveFolds, foldWindows };
+}
 
-    const report = runManagedReplay(foldDataset, {
-      ...profile,
-      evaluationStartTime: foldStart,
-      evaluationEndTime: foldEnd,
-    });
+function executeWalkForwardFold(params: {
+  dataset: ReplayDataset;
+  profile: ReplayProfileConfig;
+  foldIdx: number;
+  effectiveFolds: number;
+  foldStart: number;
+  foldEnd: number;
+}): WalkForwardFoldExecution {
+  const { dataset, profile, foldIdx, effectiveFolds, foldStart, foldEnd } = params;
 
-    const spanDays = Math.max(1 / 24, (foldEnd - foldStart + FIFTEEN_MIN_MS) / 86_400_000);
-    const eqMult = report.initialEquity > 0 ? report.finalEquity / report.initialEquity : 1;
-    const annRet = computeAnnualizedReturnPct(eqMult, spanDays);
-    const calmar = computeCalmarRatio(annRet, report.maxDrawdownPct);
-    const dailyEntries = extractUtcDailyReturnEntries(report.equityCurve, report.initialEquity);
-    const dailyReturns = dailyEntries.map((e) => e.ret);
-    foldDailyEntryLists.push(dailyEntries);
-    const sharpe = computeAnnualizedSharpe(dailyReturns);
-    const tStat = computeRMultipleTStat(report.trades);
+  // 严格因果截断：只传入 <= foldEnd 的 K 线、OI 与资金费率，物理杜绝跨折前视泄漏
+  const foldDataset: ReplayDataset = {
+    label: `${dataset.label ?? 'WFO'} [Fold ${foldIdx + 1}/${effectiveFolds}]`,
+    symbols: dataset.symbols.map((s) => ({
+      ...s,
+      klines15m: s.klines15m.filter((k) => k.closeTime <= foldEnd),
+      ...(s.klines4h ? { klines4h: s.klines4h.filter((k) => k.closeTime <= foldEnd) } : {}),
+      ...(s.oiSeries ? { oiSeries: s.oiSeries.filter((p) => p.timestamp <= foldEnd) } : {}),
+      ...(s.fundingSeries
+        ? { fundingSeries: s.fundingSeries.filter((p) => p.fundingTime <= foldEnd) }
+        : {}),
+    })),
+  };
 
-    foldReports.push({
-      foldIndex: f + 1,
+  const report = runManagedReplay(foldDataset, {
+    ...profile,
+    evaluationStartTime: foldStart,
+    evaluationEndTime: foldEnd,
+  });
+
+  const spanDays = Math.max(1 / 24, (foldEnd - foldStart + FIFTEEN_MIN_MS) / 86_400_000);
+  const eqMult = report.initialEquity > 0 ? report.finalEquity / report.initialEquity : 1;
+  const annRet = computeAnnualizedReturnPct(eqMult, spanDays);
+  const calmar = computeCalmarRatio(annRet, report.maxDrawdownPct);
+  const dailyEntries = extractUtcDailyReturnEntries(report.equityCurve, report.initialEquity);
+  const dailyReturns = dailyEntries.map((e) => e.ret);
+  const sharpe = computeAnnualizedSharpe(dailyReturns);
+  const tStat = computeRMultipleTStat(report.trades);
+
+  return {
+    dailyEntries,
+    foldReport: {
+      foldIndex: foldIdx + 1,
       startTime: foldStart,
       endTime: foldEnd,
       days: round2(spanDays),
@@ -2863,8 +2919,17 @@ export function runWalkForwardReplay(
       liquidationCount: report.liquidationCount,
       dailyReturns,
       report,
-    });
-  }
+    },
+  };
+}
+
+function aggregateWalkForwardFolds(params: {
+  profile: ReplayProfileConfig;
+  trials: number;
+  foldReports: WalkForwardFoldReport[];
+  foldDailyEntryLists: Array<Array<{ utcDay: number; ret: number }>>;
+}): WalkForwardReplayResult {
+  const { profile, trials, foldReports, foldDailyEntryLists } = params;
 
   // 拼接所有 OOS 折的复利净值曲线与逐日收益
   let compoundedScale = 1.0;
@@ -2967,6 +3032,83 @@ export function runWalkForwardReplay(
     totalFundingFee,
     liquidationCount,
   };
+}
+
+/**
+ * 机构级滚动多折 Walk-Forward Out-of-Sample（WFO）回放验证（同步版，供 CLI 与单测调用）：
+ *   - 将 OOS 区间切分为 `folds` 个互不重叠的连续样本外窗口；
+ *   - 每一折严格截断未来数据（仅喂入 `<= foldEnd` 的 K 线 / OI / 资金费率），
+ *     并以 `evaluationStartTime = foldStart` 利用历史前缀完成 15m/4h EMA50 零前视预热；
+ *   - 输出各折 OOS 收益、MaxDD、Calmar、年化 Sharpe、均 R、`t`-stat，
+ *     并在跨折拼接的完整 OOS 收益曲线上用 Bailey & López de Prado (2014) 公式计算多重比较校正 DSR。
+ */
+export function runWalkForwardReplay(
+  dataset: ReplayDataset,
+  profile: ReplayProfileConfig,
+  options: WalkForwardOptions = {},
+): WalkForwardReplayResult {
+  const plan = prepareWalkForwardPlan(dataset, profile, options);
+  const foldReports: WalkForwardFoldReport[] = [];
+  const foldDailyEntryLists: Array<Array<{ utcDay: number; ret: number }>> = [];
+
+  for (let f = 0; f < plan.foldWindows.length; f += 1) {
+    const win = plan.foldWindows[f]!;
+    const { foldReport, dailyEntries } = executeWalkForwardFold({
+      dataset,
+      profile,
+      foldIdx: f,
+      effectiveFolds: plan.effectiveFolds,
+      foldStart: win.foldStart,
+      foldEnd: win.foldEnd,
+    });
+    foldReports.push(foldReport);
+    foldDailyEntryLists.push(dailyEntries);
+  }
+
+  return aggregateWalkForwardFolds({
+    profile,
+    trials: plan.trials,
+    foldReports,
+    foldDailyEntryLists,
+  });
+}
+
+/**
+ * 异步礼让事件循环版多折 WFO 回放验证（供服务端共享事件循环调用）：
+ * 与同步 `runWalkForwardReplay` 计算结果逐字段完全一致，但在每折执行前通过
+ * `setImmediate` 交出事件循环，防止多折回测阻塞线上实盘 30s 止损巡检与健康检查。
+ */
+export async function runWalkForwardReplayAsync(
+  dataset: ReplayDataset,
+  profile: ReplayProfileConfig,
+  options: WalkForwardAsyncOptions = {},
+): Promise<WalkForwardReplayResult> {
+  const plan = prepareWalkForwardPlan(dataset, profile, options);
+  const foldReports: WalkForwardFoldReport[] = [];
+  const foldDailyEntryLists: Array<Array<{ utcDay: number; ret: number }>> = [];
+
+  for (let f = 0; f < plan.foldWindows.length; f += 1) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const win = plan.foldWindows[f]!;
+    const { foldReport, dailyEntries } = executeWalkForwardFold({
+      dataset,
+      profile,
+      foldIdx: f,
+      effectiveFolds: plan.effectiveFolds,
+      foldStart: win.foldStart,
+      foldEnd: win.foldEnd,
+    });
+    foldReports.push(foldReport);
+    foldDailyEntryLists.push(dailyEntries);
+    options.onFoldComplete?.(f + 1, plan.effectiveFolds);
+  }
+
+  return aggregateWalkForwardFolds({
+    profile,
+    trials: plan.trials,
+    foldReports,
+    foldDailyEntryLists,
+  });
 }
 
 export { FIFTEEN_MIN_MS };

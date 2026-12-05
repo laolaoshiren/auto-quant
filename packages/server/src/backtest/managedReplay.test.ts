@@ -26,6 +26,7 @@ import {
   formatReplayComparisonTable,
   runManagedReplay,
   runWalkForwardReplay,
+  runWalkForwardReplayAsync,
   type ReplayDataset,
   type ReplayFundingPoint,
   type ReplayOiPoint,
@@ -1549,5 +1550,355 @@ test('★★★ #153 P1 #9/#10 & P2 #13：auto 限价 <75 不被 0c 误杀、默
     wfo.dsrDetails.samples,
     distinctUtcDays.size,
     `跨折拼接的日收益样本数(${wfo.dsrDetails.samples}) 必须严格等于唯一 UTC 日数(${distinctUtcDays.size})`,
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 12: Async Walk-Forward Event-Loop Yield & Parity with Sync Version    */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ runWalkForwardReplayAsync 与同步版逐字段等价，且在多折之间礼让事件循环不阻塞实盘', async () => {
+  const bars = 420;
+  const dataset: ReplayDataset = {
+    label: 'Async WFO Parity',
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: buildFlatBenchmarkSeries(bars) },
+      { symbol: 'SOLUSDT', klines15m: buildBullTrendSeries(bars, 100) },
+      { symbol: 'XMRUSDT', klines15m: buildBearTrendSeries(bars, 200) },
+    ],
+  };
+
+  const profile = makeTestProfile({
+    minScoreThreshold: 70,
+    allowWatchTier: true,
+    entryMode: 'market',
+    simulateLiquidation: true,
+    enableCircuitBreaker: true,
+    makerTakeProfit: true,
+  });
+
+  const syncResult = runWalkForwardReplay(dataset, profile, { folds: 3, trials: 4 });
+
+  let immediateTicks = 0;
+  let finished = false;
+  const pump = () => {
+    if (finished) return;
+    immediateTicks += 1;
+    setImmediate(pump);
+  };
+  setImmediate(pump);
+
+  const foldProgress: Array<[number, number]> = [];
+  const asyncResult = await runWalkForwardReplayAsync(dataset, profile, {
+    folds: 3,
+    trials: 4,
+    onFoldComplete: (doneFolds, totalFolds) => {
+      foldProgress.push([doneFolds, totalFolds]);
+    },
+  });
+  finished = true;
+
+  assert.deepEqual(asyncResult, syncResult, '异步 WFO 结果必须与同步版逐字段完全一致');
+  assert.deepEqual(
+    foldProgress,
+    [
+      [1, 3],
+      [2, 3],
+      [3, 3],
+    ],
+    'onFoldComplete 必须按折顺序回调',
+  );
+  assert.ok(
+    immediateTicks >= 3,
+    `3 折异步 WFO 执行期间至少应礼让事件循环 3 次，实际=${immediateTicks}`,
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 13: Realized-Only HWM & Beijing Day Boundary Parity with Live         */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ 已实现高水位（排除盘中未实现浮盈虚高）与总回撤/CPPI 实盘口径对齐', () => {
+  const bars = 210;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const bull = buildBullTrendSeries(bars, 100);
+
+  const probeProfile = makeTestProfile({
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+    riskPerTradePercent: 4.0,
+    maxLeverage: 15,
+    slippageBps: 0,
+    breakevenTriggerR: 0,
+    timeStopHours: 0,
+    maeMultipleOfSl: 0,
+    takeProfitRMultiple: 25,
+    roundTripFeeRate: 0.001,
+  });
+
+  const probe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: bull },
+      ],
+    },
+    probeProfile,
+  );
+  const firstLong = probe.trades.find((t) => t.symbol === 'SOLUSDT' && t.side === 'long');
+  assert.ok(firstLong, '应产出首笔 SOLUSDT 多单');
+
+  const slDist = firstLong.entryPrice - firstLong.initialStopLoss;
+  assert.ok(slDist > 0);
+
+  // 场景 A：盘中浮盈飙升 +5R（≈ +20% 权益，未触及 25R TP，未平仓），下一根回落至入场价附近（仍在持仓中）
+  // MTM 峰谷回撤 ≈ 16.7% > 10%，但已实现高水位仍为 100，绝不得误触发 10% 总回撤硬熔断！
+  const spikeClose = firstLong.entryPrice + slDist * 5.0;
+  const unrealizedSpikeScenario = bull.map((k, idx) => {
+    if (idx === firstLong.entryBarIndex + 1) {
+      return {
+        ...k,
+        open: firstLong.entryPrice,
+        low: firstLong.entryPrice,
+        high: spikeClose * 1.005,
+        close: spikeClose,
+      };
+    }
+    if (idx >= firstLong.entryBarIndex + 2) {
+      return {
+        ...k,
+        open: firstLong.entryPrice,
+        high: firstLong.entryPrice * 1.002,
+        low: firstLong.entryPrice * 0.998,
+        close: firstLong.entryPrice,
+      };
+    }
+    return { ...k };
+  });
+
+  const unrealizedRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: unrealizedSpikeScenario },
+      ],
+    },
+    {
+      ...probeProfile,
+      enableCircuitBreaker: true,
+      enableDynamicDrawdownThrottle: true,
+      maxTotalDrawdownPercent: 10.0,
+      maxDailyLossPercent: 50.0,
+      recordTrace: true,
+    },
+  );
+
+  assert.ok(
+    unrealizedRep.maxDrawdownPct >= 10,
+    `MTM 净值曲线最大回撤应保留并如实反映盘中浮盈回撤（实际=${unrealizedRep.maxDrawdownPct}%）`,
+  );
+  assert.equal(
+    unrealizedRep.totalDrawdownHalted,
+    false,
+    '未实现浮盈峰值不得抬高风控 HWM，回落至成本价附近绝不可误触发 10% 总回撤熔断',
+  );
+  assert.equal(
+    unrealizedRep.trace!.some((t) => t.reason === 'total_dd_circuit_breaker'),
+    false,
+    '未实现浮盈回撤不得在轨迹中产生 total_dd_circuit_breaker 误拦截',
+  );
+
+  // 场景 B（正对照）：首单真止盈平仓实现 +20% 收益（已实现 HWM 抬升至 ~120），
+  // 随后在后续新开仓暴跌产生 >10% 回撤时，必须基于已实现高水位触发总回撤硬熔断！
+  const realizedTpProfile = {
+    ...probeProfile,
+    takeProfitRMultiple: 5.0,
+    reentryCooldownBars: 0,
+    enableCircuitBreaker: true,
+    maxTotalDrawdownPercent: 10.0,
+    maxDailyLossPercent: 50.0,
+    recordTrace: true,
+  };
+  const realizedProbe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        {
+          symbol: 'SOLUSDT',
+          klines15m: bull.map((k, idx) =>
+            idx === firstLong.entryBarIndex + 1
+              ? {
+                  ...k,
+                  open: firstLong.entryPrice,
+                  low: firstLong.entryPrice,
+                  high: spikeClose * 1.05,
+                  close: spikeClose * 1.02,
+                }
+              : { ...k },
+          ),
+        },
+      ],
+    },
+    realizedTpProfile,
+  );
+  const closedWin = realizedProbe.trades.find((t) => t.entryBarIndex === firstLong.entryBarIndex);
+  const secondLong = realizedProbe.trades.find((t) => t.entryBarIndex > firstLong.entryBarIndex + 1);
+  assert.ok(closedWin && closedWin.closeReason === 'take_profit' && closedWin.netPnl > 15);
+  assert.ok(secondLong, '首单止盈落袋后应产生第二笔开仓');
+
+  const realizedCrashScenario = bull.map((k, idx) => {
+    if (idx === firstLong.entryBarIndex + 1) {
+      return {
+        ...k,
+        open: firstLong.entryPrice,
+        low: firstLong.entryPrice,
+        high: spikeClose * 1.05,
+        close: spikeClose * 1.02,
+      };
+    }
+    if (idx === secondLong.entryBarIndex + 1) {
+      // 跳空跌穿止损导致较已实现高水位（~120）回撤超过 10%
+      return {
+        ...k,
+        open: secondLong.entryPrice * 0.8,
+        high: secondLong.entryPrice * 0.81,
+        low: secondLong.entryPrice * 0.79,
+        close: secondLong.entryPrice * 0.8,
+      };
+    }
+    return { ...k };
+  });
+
+  const realizedRep = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: realizedCrashScenario },
+      ],
+    },
+    realizedTpProfile,
+  );
+  assert.equal(
+    realizedRep.totalDrawdownHalted,
+    true,
+    '已实现收益抬高 HWM 后若发生 >10% 真实回撤，必须触发总回撤硬熔断',
+  );
+});
+
+test('★★★ 日亏熔断按北京时间日界（16:00 UTC = 00:00 UTC+8）重置，跨 00:00 UTC 不提前解除', () => {
+  const bars = 260;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const bull = buildBullTrendSeries(bars, 100);
+
+  const baseProfile = makeTestProfile({
+    minScoreThreshold: 75,
+    allowWatchTier: false,
+    entryMode: 'market',
+    riskPerTradePercent: 6.0,
+    slippageBps: 0,
+    breakevenTriggerR: 0,
+    timeStopHours: 0,
+    maeMultipleOfSl: 0,
+    reentryCooldownBars: 0,
+    enableCircuitBreaker: true,
+    maxDailyLossPercent: 4.0,
+    maxTotalDrawdownPercent: 50.0,
+    recordTrace: true,
+  });
+
+  const probe = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: btc },
+        { symbol: 'SOLUSDT', klines15m: bull },
+      ],
+    },
+    baseProfile,
+  );
+  const firstLong = probe.trades.find((t) => t.symbol === 'SOLUSDT' && t.side === 'long');
+  assert.ok(firstLong, '应产出首笔 SOLUSDT 多单');
+
+  const crashIdx = firstLong.entryBarIndex + 1;
+  assert.ok(crashIdx + 8 < bars);
+
+  const shiftSeries = (ks: readonly Kline[], deltaMs: number): Kline[] =>
+    ks.map((k) => ({
+      ...k,
+      openTime: k.openTime + deltaMs,
+      closeTime: k.closeTime + deltaMs,
+    }));
+
+  const buildCrashSol = (ks: readonly Kline[]): Kline[] =>
+    ks.map((k, idx) =>
+      idx === crashIdx
+        ? {
+            ...k,
+            open: firstLong.entryPrice * 0.85,
+            high: firstLong.entryPrice * 0.86,
+            low: firstLong.entryPrice * 0.84,
+            close: firstLong.entryPrice * 0.85,
+          }
+        : { ...k },
+    );
+
+  // 场景 A：暴跌止损发生在 15:15–15:29:59 UTC（北京时间 23:15–23:29:59）；
+  // 15:30/15:45 UTC 仍属同一北京日应拦截，16:00–16:14:59 UTC（北京时间次日 00:00，但 UTC 仍未跨日！）必须解除日亏熔断！
+  const targetOpenA = Date.UTC(2026, 9, 5, 15, 15, 0);
+  const deltaA = targetOpenA - bull[crashIdx]!.openTime;
+  const repA = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: shiftSeries(btc, deltaA) },
+        { symbol: 'SOLUSDT', klines15m: shiftSeries(buildCrashSol(bull), deltaA) },
+      ],
+    },
+    baseProfile,
+  );
+
+  const traceSameBeijingDay = repA.trace!.filter(
+    (t) =>
+      t.symbol === 'SOLUSDT' &&
+      (t.barIndex === crashIdx + 1 || t.barIndex === crashIdx + 2),
+  );
+  assert.ok(traceSameBeijingDay.length === 2, '15:30/15:45 UTC 应有轨迹记录');
+  assert.ok(
+    traceSameBeijingDay.every((t) => t.reason === 'daily_circuit_breaker'),
+    '北京时间 23:30/23:45（15:30/15:45 UTC）仍在当日内，必须维持 daily_circuit_breaker 拦截',
+  );
+
+  const traceAfterBeijingMidnight = repA.trace!.filter(
+    (t) => t.symbol === 'SOLUSDT' && t.barIndex === crashIdx + 3,
+  );
+  assert.ok(traceAfterBeijingMidnight.length >= 1, '16:00 UTC（北京 00:00）应有轨迹记录');
+  assert.ok(
+    traceAfterBeijingMidnight.every((t) => t.reason !== 'daily_circuit_breaker'),
+    '16:00 UTC 即北京时间次日 00:00，即使 UTC 尚未跨日也必须重置日亏熔断',
+  );
+
+  // 场景 B：暴跌止损发生在 23:30–23:44:59 UTC（北京时间 07:30–07:44:59）；
+  // 跨过 00:00 UTC（北京时间 08:00）后仍属同一北京日，绝不得在 UTC 零点提前解除日亏熔断！
+  const targetOpenB = Date.UTC(2026, 9, 5, 23, 30, 0);
+  const deltaB = targetOpenB - bull[crashIdx]!.openTime;
+  const repB = runManagedReplay(
+    {
+      symbols: [
+        { symbol: 'BTCUSDT', klines15m: shiftSeries(btc, deltaB) },
+        { symbol: 'SOLUSDT', klines15m: shiftSeries(buildCrashSol(bull), deltaB) },
+      ],
+    },
+    baseProfile,
+  );
+
+  // crashIdx+2 是 00:00–00:14:59 UTC（已跨 UTC 日界，但北京时间才 08:00–08:14:59，属同一北京日）
+  const traceAfterUtcMidnight = repB.trace!.filter(
+    (t) =>
+      t.symbol === 'SOLUSDT' &&
+      (t.barIndex === crashIdx + 2 || t.barIndex === crashIdx + 3),
+  );
+  assert.ok(traceAfterUtcMidnight.length === 2, '00:00/00:15 UTC 应有轨迹记录');
+  assert.ok(
+    traceAfterUtcMidnight.every((t) => t.reason === 'daily_circuit_breaker'),
+    '跨过 00:00 UTC（北京时间 08:00）仍属同一北京自然日，不得提前解除日亏熔断',
   );
 });

@@ -293,4 +293,12 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
   assert.ok(dailyText.includes('纯量化'));
   assert.ok(!dailyText.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
   assert.ok(!dailyText.includes('· quant'), '早报不得输出原始机器码 quant');
+
+  // P1-5 回归：超 4096 字符告警自动退回纯文本安全截断，绝不触发 HTTP 400 整条丢失
+  sent.length = 0;
+  notifier.notifyCriticalAlert('long-alert-test', '超长日志测试', 'X'.repeat(5000));
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.length <= 4096, `超长消息必须截断在 4096 字符内，实际 ${sent[0]!.text.length}`);
+  assert.ok(sent[0]!.text.includes('已自动截断'));
 });

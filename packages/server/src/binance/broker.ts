@@ -1281,22 +1281,33 @@ export class BinanceBroker {
           startTime: from,
         });
       }
+      const safeLimit = Math.max(0, limit);
+      if (safeLimit === 0) return [];
       const seen = new Map<string, BinanceUserTrade>();
       for (let cursor = from; cursor <= now; cursor += maxWindowMs + 1) {
         const endTime = Math.min(cursor + maxWindowMs, now);
-        const chunk = await this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
-          symbol: normSymbol,
-          limit,
-          startTime: cursor,
-          endTime,
-        });
-        for (const trade of chunk) {
-          seen.set(`${String(trade.id)}:${String(trade.orderId)}:${trade.time}`, trade);
+        // 单个 7 天窗口若超过 limit 条成交，顺时间向前翻页避免丢弃该窗口后半段最新成交
+        let pageCursor = cursor;
+        for (let page = 0; page < 10 && pageCursor <= endTime; page += 1) {
+          const chunk = await this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
+            symbol: normSymbol,
+            limit: safeLimit,
+            startTime: pageCursor,
+            endTime,
+          });
+          let maxTime = pageCursor;
+          for (const trade of chunk) {
+            seen.set(`${String(trade.id)}:${String(trade.orderId)}:${trade.time}`, trade);
+            if (trade.time > maxTime) maxTime = trade.time;
+          }
+          if (chunk.length < safeLimit || maxTime >= endTime) break;
+          pageCursor = maxTime + 1;
         }
       }
+      // 必须截尾（最新 limit 条），绝不能 .slice(0, limit) 把最新成交全部丢弃
       return [...seen.values()]
         .sort((a, b) => a.time - b.time)
-        .slice(0, Math.max(0, limit));
+        .slice(-safeLimit);
     }
     return this.rest.signedRequest<BinanceUserTrade[]>('GET', '/fapi/v1/userTrades', {
       symbol: normSymbol,

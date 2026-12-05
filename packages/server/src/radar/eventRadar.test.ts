@@ -306,3 +306,135 @@ test('EventRadarService 故障隔离（LLM 宕机降级确定性规则）、观�
   assert.equal(det.length, 1);
   assert.deepEqual(det[0]!.symbols, ['ARBUSDT']);
 });
+
+test('★★★ P0/P1：LLM 截断/非合法 JSON 返回 parseOk=false 降级确定性规则、拒收 null headlineIndex、空宏观周守 6h 缓存、notifiedEventIds 有界', async () => {
+  const nowMs = Date.parse('2026-12-04T14:00:00.000Z');
+  const batch: RssHeadline[] = [
+    {
+      id: 'h-null-check',
+      source: 'coindesk_rss',
+      title: 'Solana Bridge Exploited for $40 Million',
+      summary: 'Solana DeFi protocol halted withdrawals.',
+      url: 'https://www.coindesk.com/sol-exploit',
+      publishedAtMs: nowMs - 10 * 60_000,
+    },
+  ];
+
+  // 1) 截断/损坏 JSON 返回 parseOk: false
+  const truncated = verifyLlmTriageItems('{"items":[{"headlineIndex":0,"relevant":tru', batch, KNOWN_MAP, nowMs);
+  assert.equal(truncated.parseOk, false);
+  assert.equal(truncated.verified.length, 0);
+
+  // 2) headlineIndex 为 null / "" / "0" / false 必须被拒收，绝不能靠 Number(null)===0 绕过防幻觉锚定！
+  const badIndices = verifyLlmTriageItems(
+    JSON.stringify({
+      items: [
+        {
+          headlineIndex: null,
+          relevant: true,
+          category: 'security_hack',
+          severity: 'critical',
+          symbols: ['SOLUSDT'],
+          titleCn: 'null 索引幻觉注入',
+          detailCn: '不应锚定到 0',
+        },
+        {
+          headlineIndex: '',
+          relevant: true,
+          category: 'security_hack',
+          severity: 'critical',
+          symbols: ['SOLUSDT'],
+          titleCn: '空串索引幻觉注入',
+          detailCn: '不应锚定到 0',
+        },
+        {
+          headlineIndex: '0',
+          relevant: true,
+          category: 'security_hack',
+          severity: 'critical',
+          symbols: ['SOLUSDT'],
+          titleCn: '字符串索引不应通过',
+          detailCn: '必须是数字整数',
+        },
+        {
+          headlineIndex: false,
+          relevant: true,
+          category: 'security_hack',
+          severity: 'critical',
+          symbols: ['SOLUSDT'],
+          titleCn: '布尔索引不应通过',
+          detailCn: '不应锚定到 0',
+        },
+      ],
+    }),
+    batch,
+    KNOWN_MAP,
+    nowMs,
+  );
+  assert.equal(badIndices.parseOk, true);
+  assert.equal(badIndices.verified.length, 0);
+  assert.equal(badIndices.rejectedHallucinations, 4);
+
+  // 3) pollNow 遇到 LLM 截断 JSON 时必须降级 extractDeterministicNewsEvents()，且空宏观周尊重 6h TTL 不重复拉取
+  let fakeNow = nowMs;
+  let macroFetchCount = 0;
+  const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <rss><channel>
+      <item>
+        <title>Arbitrum Bridge Hacked for $50M</title>
+        <link>https://cointelegraph.com/news/arb-hack-trunc</link>
+        <pubDate>${new Date(nowMs - 10 * 60_000).toUTCString()}</pubDate>
+        <description>Arbitrum bridge exploit confirmed.</description>
+      </item>
+    </channel></rss>`;
+
+  const radar = new EventRadarService({
+    vault,
+    nowFn: () => fakeNow,
+    fetchImpl: async (url) => {
+      if (url.includes('faireconomy')) {
+        macroFetchCount += 1;
+        return { ok: true, status: 200, text: async () => '[]' }; // 安静宏观周：0 条高危 USD 宏观事件
+      }
+      if (url.includes('binance.com')) {
+        return { ok: true, status: 200, text: async () => '{"data":{"catalogs":[]}}' };
+      }
+      if (url.includes('cointelegraph')) {
+        return { ok: true, status: 200, text: async () => rssXml };
+      }
+      return { ok: false, status: 503, text: async () => '' };
+    },
+    // 返回被 maxTokens 截断的半截 JSON
+    llmCaller: async () => ({
+      content: '{"items":[{"headlineIndex":0,"relevant":true,"category":"security_hack"',
+      modelLabel: 'mock-flash',
+    }),
+  });
+
+  const snap1 = await radar.pollNow();
+  assert.ok(
+    snap1.activeEvents.some((e) => e.verifiedBy === 'deterministic' && e.symbols.includes('ARBUSDT')),
+    'LLM 输出截断 JSON 时必须降级执行 extractDeterministicNewsEvents，严禁静默吞掉黑天鹅快讯',
+  );
+  // 20 分钟后（< 6h TTL）再次轮询：安静宏观周不得重复拉取 faireconomy
+  const firstMacroCalls = macroFetchCount;
+  fakeNow += 20 * 60_000;
+  await radar.pollNow();
+  assert.equal(macroFetchCount, firstMacroCalls, '安静宏观周（0 条）在 6h TTL 内不得每次 20m 重复拉取');
+
+  // 4) notifiedEventIds FIFO 封顶 500 防内存无限增长 + 源码确认 maxTokens: 1200
+  const svcAny = radar as unknown as {
+    rememberNotifiedEvent: (id: string) => void;
+    notifiedEventIds: Set<string>;
+  };
+  for (let i = 0; i < 650; i += 1) {
+    svcAny.rememberNotifiedEvent(`ev-${i}`);
+  }
+  assert.equal(svcAny.notifiedEventIds.size, 500, 'notifiedEventIds 必须受 FIFO 500 上限约束');
+  assert.equal(svcAny.notifiedEventIds.has('ev-0'), false, '最旧事件 ID 应按 FIFO 淘汰');
+  assert.equal(svcAny.notifiedEventIds.has('ev-649'), true, '最新事件 ID 应保留');
+
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./eventRadar.ts', import.meta.url), 'utf8');
+  assert.match(src, /maxTokens:\s*1200/);
+});

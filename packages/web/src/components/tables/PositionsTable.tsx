@@ -33,8 +33,12 @@ import {
 function distancePercent(basePrice: number, level: number | null): string | null {
   if (level === null || !Number.isFinite(basePrice) || basePrice <= 0) return null;
   const percent = ((level - basePrice) / basePrice) * 100;
-  return `${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`;
+  return fmtPercent(percent, 2);
 }
+
+const FOREIGN_BADGE_TIP = '该持仓由同交易所账户下的其他机器人或手动在交易所开立，不属于本机器人管理。';
+const FOREIGN_PROTECTION_TIP = '他机/手动持仓：不由本机器人管理止损单，请前往所属机器人或交易所查看保护状态。';
+const FOREIGN_CLOSE_TIP = '该持仓属于同账户其他机器人或交易所手动仓位，不支持从本机器人平仓。';
 
 function formatPartialRealizedPnl(value: number): string {
   const abs = Math.abs(value);
@@ -314,8 +318,9 @@ export function PositionsTable({
           </thead>
           <tbody>
             {shown.map((position) => {
-              const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
-              const rMultiple = computeRMultiple(position, thesis);
+              const isForeign = position.id === 0;
+              const thesis = isForeign ? undefined : thesisMap.get(`${position.symbol}:${position.side}`);
+              const rMultiple = isForeign ? null : computeRMultiple(position, thesis);
               const partialCloses = position.partialCloses ?? [];
               const partialQty = position.partialClosedQty ?? 0;
               const origQty = position.quantity + partialQty;
@@ -325,19 +330,25 @@ export function PositionsTable({
                 Number.isFinite(position.realizedPnl);
               const rowKey = String(position.id || `${position.symbol}:${position.side}`);
               const isExpanded = expandedIds.has(rowKey);
-              const protection = resolveProtectionState(position, rMultiple);
-              const protectionPending = position.protectionPending === true;
+              const protection = isForeign ? null : resolveProtectionState(position, rMultiple);
+              const protectionPending = !isForeign && position.protectionPending === true;
               const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
               const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
               const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
-              const heldText = fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
-              const stopTextColor = protection.missingStop
-                ? 'font-semibold text-down'
-                : protection.tone === 'up'
-                  ? 'text-up'
-                  : protection.tone === 'accent'
-                    ? 'text-accent'
-                    : 'text-down';
+              const heldText = isForeign
+                ? '—'
+                : fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
+              const stopTextColor = isForeign
+                ? position.stopLoss
+                  ? 'text-ink-mid'
+                  : 'text-ink-faint'
+                : protection!.missingStop
+                  ? 'font-semibold text-down'
+                  : protection!.tone === 'up'
+                    ? 'text-up'
+                    : protection!.tone === 'accent'
+                      ? 'text-accent'
+                      : 'text-down';
 
               return (
                 <Fragment key={rowKey}>
@@ -350,6 +361,11 @@ export function PositionsTable({
                           tone={symbolTones.get(position.symbol)}
                         />
                         <SideBadge side={position.side} />
+                        {isForeign && (
+                          <Badge tone="muted" title={FOREIGN_BADGE_TIP}>
+                            他机/手动
+                          </Badge>
+                        )}
                       </div>
                     </td>
 
@@ -385,12 +401,24 @@ export function PositionsTable({
                     </td>
 
                     <td className="td whitespace-nowrap">
-                      <Badge tone={protection.tone} className={protection.className} title={protection.title}>
-                        {protection.label}
-                      </Badge>
+                      {isForeign ? (
+                        <span
+                          className="cursor-help text-ink-faint"
+                          title={FOREIGN_PROTECTION_TIP}
+                          data-aq-tip={FOREIGN_PROTECTION_TIP}
+                        >
+                          —
+                        </span>
+                      ) : (
+                        <Badge tone={protection!.tone} className={protection!.className} title={protection!.title}>
+                          {protection!.label}
+                        </Badge>
+                      )}
                     </td>
 
-                    <td className="td num whitespace-nowrap text-ink-mid">{heldText}</td>
+                    <td className={cn('td num whitespace-nowrap', isForeign ? 'text-ink-faint' : 'text-ink-mid')}>
+                      {heldText}
+                    </td>
 
                     <td className="td num whitespace-nowrap text-right text-ink-hi">
                       <div>{fmtQty(position.quantity)}</div>
@@ -417,12 +445,14 @@ export function PositionsTable({
                     <td className="td num whitespace-nowrap text-right text-ink-hi">{fmtPrice(position.markPrice)}</td>
 
                     <td className="td num whitespace-nowrap text-right">
-                      <div className="text-base text-up">
+                      <div className={cn('text-base', isForeign && !position.takeProfit ? 'text-ink-faint' : 'text-up')}>
                         {position.takeProfit
                           ? fmtPrice(position.takeProfit)
-                          : protectionPending
-                            ? '挂单中'
-                            : '无'}
+                          : isForeign
+                            ? '—'
+                            : protectionPending
+                              ? '挂单中'
+                              : '无'}
                       </div>
                       {targetDistance && (
                         <div className="text-xs text-ink-lo" title="止盈距当前标记价幅度">
@@ -435,9 +465,11 @@ export function PositionsTable({
                       <div className={cn('text-base', stopTextColor)}>
                         {position.stopLoss
                           ? fmtPrice(position.stopLoss)
-                          : protectionPending
-                            ? '挂单中'
-                            : '无'}
+                          : isForeign
+                            ? '—'
+                            : protectionPending
+                              ? '挂单中'
+                              : '无'}
                       </div>
                       {stopDistance && (
                         <div className="text-xs text-ink-lo" title="止损距当前标记价幅度">
@@ -492,15 +524,27 @@ export function PositionsTable({
 
                     <td className="td col-action-sticky whitespace-nowrap">
                       <div className="flex items-center justify-end">
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          className="btn-row-danger"
-                          onClick={() => onCloseRequest(position.symbol)}
-                          data-aq-tip="手工平仓该持仓"
-                        >
-                          平仓
-                        </Button>
+                        {isForeign ? (
+                          <span
+                            className="inline-flex cursor-not-allowed"
+                            data-aq-tip={FOREIGN_CLOSE_TIP}
+                            title={FOREIGN_CLOSE_TIP}
+                          >
+                            <Button size="sm" variant="danger" className="btn-row-danger" disabled>
+                              平仓
+                            </Button>
+                          </span>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            className="btn-row-danger"
+                            onClick={() => onCloseRequest(position.symbol)}
+                            data-aq-tip="手工平仓该持仓"
+                          >
+                            平仓
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -598,8 +642,9 @@ export function PositionsTable({
       {/* 移动端响应式卡片视图（< md 自然展开，确保单张持仓卡片完整可见不被腰斩） */}
       <div className="space-y-2 p-2.5 md:hidden">
         {shown.map((position) => {
-          const thesis = thesisMap.get(`${position.symbol}:${position.side}`);
-          const rMultiple = computeRMultiple(position, thesis);
+          const isForeign = position.id === 0;
+          const thesis = isForeign ? undefined : thesisMap.get(`${position.symbol}:${position.side}`);
+          const rMultiple = isForeign ? null : computeRMultiple(position, thesis);
           const partialCloses = position.partialCloses ?? [];
           const partialQty = position.partialClosedQty ?? 0;
           const origQty = position.quantity + partialQty;
@@ -609,19 +654,25 @@ export function PositionsTable({
             Number.isFinite(position.realizedPnl);
           const rowKey = String(position.id || `${position.symbol}:${position.side}`);
           const isExpanded = expandedIds.has(rowKey);
-          const protection = resolveProtectionState(position, rMultiple);
-          const protectionPending = position.protectionPending === true;
+          const protection = isForeign ? null : resolveProtectionState(position, rMultiple);
+          const protectionPending = !isForeign && position.protectionPending === true;
           const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
           const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
           const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
-          const heldText = fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
-          const stopTextColor = protection.missingStop
-            ? 'font-semibold text-down'
-            : protection.tone === 'up'
-              ? 'text-up'
-              : protection.tone === 'accent'
-                ? 'text-accent'
-                : 'text-down';
+          const heldText = isForeign
+            ? '—'
+            : fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
+          const stopTextColor = isForeign
+            ? position.stopLoss
+              ? 'text-ink-mid'
+              : 'text-ink-faint'
+            : protection!.missingStop
+              ? 'font-semibold text-down'
+              : protection!.tone === 'up'
+                ? 'text-up'
+                : protection!.tone === 'accent'
+                  ? 'text-accent'
+                  : 'text-down';
 
           return (
             <div
@@ -635,14 +686,31 @@ export function PositionsTable({
                   tone={symbolTones.get(position.symbol)}
                 />
                 <SideBadge side={position.side} />
-                <Button
-                  size="sm"
-                  variant="danger"
-                  className="btn-row-danger ml-auto"
-                  onClick={() => onCloseRequest(position.symbol)}
-                >
-                  平仓
-                </Button>
+                {isForeign && (
+                  <Badge tone="muted" title={FOREIGN_BADGE_TIP}>
+                    他机/手动
+                  </Badge>
+                )}
+                {isForeign ? (
+                  <span
+                    className="ml-auto inline-flex cursor-not-allowed"
+                    data-aq-tip={FOREIGN_CLOSE_TIP}
+                    title={FOREIGN_CLOSE_TIP}
+                  >
+                    <Button size="sm" variant="danger" className="btn-row-danger" disabled>
+                      平仓
+                    </Button>
+                  </span>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    className="btn-row-danger ml-auto"
+                    onClick={() => onCloseRequest(position.symbol)}
+                  >
+                    平仓
+                  </Button>
+                )}
               </div>
 
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs">
@@ -660,10 +728,22 @@ export function PositionsTable({
                     </>
                   );
                 })()}
-                <Badge tone={protection.tone} className={protection.className} title={protection.title}>
-                  {protection.label}
-                </Badge>
-                <span className="num ml-auto text-[11px] text-ink-lo">持仓 {heldText}</span>
+                {isForeign ? (
+                  <span
+                    className="cursor-help text-[11px] text-ink-faint"
+                    title={FOREIGN_PROTECTION_TIP}
+                    data-aq-tip={FOREIGN_PROTECTION_TIP}
+                  >
+                    保护 —
+                  </span>
+                ) : (
+                  <Badge tone={protection!.tone} className={protection!.className} title={protection!.title}>
+                    {protection!.label}
+                  </Badge>
+                )}
+                <span className={cn('num ml-auto text-[11px]', isForeign ? 'text-ink-faint' : 'text-ink-lo')}>
+                  持仓 {heldText}
+                </span>
               </div>
 
               <div className="num mt-2 grid grid-cols-2 gap-3 border-y border-base-750 py-2">
@@ -720,15 +800,27 @@ export function PositionsTable({
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <span className="text-[11px] text-ink-lo">止盈</span>
-                  <span className="font-medium text-up">
-                    {position.takeProfit ? fmtPrice(position.takeProfit) : protectionPending ? '挂单中' : '无'}
+                  <span className={cn('font-medium', isForeign && !position.takeProfit ? 'text-ink-faint' : 'text-up')}>
+                    {position.takeProfit
+                      ? fmtPrice(position.takeProfit)
+                      : isForeign
+                        ? '—'
+                        : protectionPending
+                          ? '挂单中'
+                          : '无'}
                     {targetDistance ? <span className="ml-1 text-ink-lo">{targetDistance}</span> : null}
                   </span>
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <span className="text-[11px] text-ink-lo">止损</span>
                   <span className={cn('font-medium', stopTextColor)}>
-                    {position.stopLoss ? fmtPrice(position.stopLoss) : protectionPending ? '挂单中' : '无'}
+                    {position.stopLoss
+                      ? fmtPrice(position.stopLoss)
+                      : isForeign
+                        ? '—'
+                        : protectionPending
+                          ? '挂单中'
+                          : '无'}
                     {stopDistance ? <span className="ml-1 text-ink-lo">{stopDistance}</span> : null}
                   </span>
                 </div>

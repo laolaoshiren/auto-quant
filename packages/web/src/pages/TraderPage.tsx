@@ -531,7 +531,7 @@ export function TraderPage() {
       at: latest.timestamp,
       account: {
         equity: latest.accountEquity,
-        walletBalance: latest.accountEquity,
+        walletBalance: latest.accountEquity - latest.accountUnrealizedPnl,
         availableBalance: latest.availableBalance,
         unrealizedPnl: latest.accountUnrealizedPnl,
         marginUsed: latest.marginUsed,
@@ -745,10 +745,12 @@ export function TraderPage() {
   );
 
   /*
-   * 当日盈亏：实盘与模拟盘统一采用本机器人已校准归属权益 calibratedEquity，
-   * 避免共享账户入金/他机盈亏污染单机器人今日表现。
+   * 当日盈亏：快照 `todayBaseline.equity` 落库口径为本地未校准归属权益
+   * (`initialEquity + trades.net_pnl + unrealizedPnl`)。当 `ledgerSuspect` 为真时，
+   * 必须用同一未校准口径相减，否则历史差额 `-ledger.gap` 会被永久注入每一天的「今日盈亏」。
    */
-  const todayCurrentEquity = calibratedEquity;
+  const uncalibratedEquity = initialEquity + (stats?.realizedPnl ?? 0) + unrealized;
+  const todayCurrentEquity = ledgerSuspect ? uncalibratedEquity : calibratedEquity;
   const todayPnl = todayBaseline === undefined ? 0 : todayCurrentEquity - todayBaseline.equity;
 
   /*
@@ -880,7 +882,7 @@ export function TraderPage() {
    */
   const windowLast =
     curveMetric === 'attributed'
-      ? (lastSnap?.equity ?? equity)
+      ? (running ? calibratedEquity : (lastSnap?.equity ?? equity))
       : (liveAccountEquityForCurve ??
         ((lastSnap?.accountEquity ?? 0) > 0 ? lastSnap?.accountEquity : undefined) ??
         lastSnap?.equity ??
@@ -1410,21 +1412,30 @@ export function TraderPage() {
         <div className="num mt-2 space-y-0.5 border-t border-base-800/80 pt-1.5 text-[11px] text-ink-faint">
           {stats ? (
             <>
-              <div
-                className={cn('flex items-center justify-between gap-1', statsCost && 'cursor-help')}
-                data-aq-tip={statsCost ? pnlFormulaText(statsCost) : undefined}
-              >
-                <span
-                  className={cn(
-                    statsCost && 'underline decoration-dotted decoration-ink-faint/50 underline-offset-2',
-                  )}
-                >
-                  已实现
-                </span>
-                <span className={cn('font-medium', pnlColor(realized))}>
-                  {fmtUsdSigned(realized, 2)}
-                </span>
-              </div>
+              {(() => {
+                const realizedTip = ledgerSuspect
+                  ? '按交易所实际成交流水口径计算，暂不展示本地账本毛利与费用拆分。'
+                  : statsCost
+                    ? pnlFormulaText(statsCost)
+                    : undefined;
+                return (
+                  <div
+                    className={cn('flex items-center justify-between gap-1', realizedTip && 'cursor-help')}
+                    data-aq-tip={realizedTip}
+                  >
+                    <span
+                      className={cn(
+                        realizedTip && 'underline decoration-dotted decoration-ink-faint/50 underline-offset-2',
+                      )}
+                    >
+                      已实现
+                    </span>
+                    <span className={cn('font-medium', pnlColor(realized))}>
+                      {fmtUsdSigned(realized, 2)}
+                    </span>
+                  </div>
+                );
+              })()}
               <div className="flex items-center justify-between gap-1">
                 <span>今日</span>
                 <span className={pnlColor(todayPnl)}>{fmtUsdSigned(todayPnl, 2)}</span>
@@ -1905,8 +1916,8 @@ export function TraderPage() {
 
             {status === 'safe_mode' && (
               <div className="rounded-md border border-warn/60 bg-warn/10 px-3 py-2 text-base text-warn">
-                <span className="font-semibold">已进入安全模式。</span> 连续的模型或执行失败超过了熔断阈值。循环仍在运行，
-                但只会每隔几个周期探测一次模型，直到再次成功。
+                <span className="font-semibold">已进入安全模式。</span> 连续的模型或执行失败超过了熔断阈值，当前已阻断新开仓，
+                已有持仓的交易所止损与保护监控仍保持运行；请排查故障后重启或等待恢复。
               </div>
             )}
 

@@ -39,7 +39,7 @@ import {
 } from '../quant/decider.js';
 import { AI500_DEFAULTS } from '../radar/ai500.js';
 import {
-  runWalkForwardReplay,
+  runWalkForwardReplayAsync,
   type ReplayDataset,
   type ReplayFundingPoint,
   type ReplayProfileConfig,
@@ -50,7 +50,9 @@ import {
 const log = createLogger('backtest:wfo');
 
 const FIFTEEN_MIN_MS = 15 * 60_000;
+const FOUR_HOUR_MS = 4 * 3_600_000;
 const WARMUP_BARS_15M = 120;
+const WARMUP_BARS_4H = 60;
 const FETCH_CONCURRENCY = 3;
 const CACHE_TTL_MS = 30 * 60_000;
 const MAX_CACHE_ENTRIES = 72;
@@ -488,7 +490,7 @@ function toProfileResultView(input: {
 export interface WfoHistoricalMarketReader {
   klinesInRange(
     symbol: string,
-    interval: '15m',
+    interval: '15m' | '4h',
     startTime: number,
     endTime: number,
     limit?: number,
@@ -657,10 +659,40 @@ export class WfoBacktestService {
       return { series: null, cacheHit: false };
     }
 
+    // 同步拉取 60 根 4h 预热 K 线（对齐 scripts/backtest-managed.ts），
+    // 确保 Fold 1 首根 bar 即具备 ≥50 根已收盘 4h K 线供 BTC 4h 宏观 Regime EMA20/EMA50 与 AI500 4h 指标使用
+    const startTimeMs4h = Math.max(0, startTimeMs - WARMUP_BARS_4H * FOUR_HOUR_MS);
+    const totalBars4hNeeded = Math.ceil((endTimeMs - startTimeMs4h) / FOUR_HOUR_MS) + 2;
+    const klines4hRaw: Kline[] = [];
+    let cursor4h = startTimeMs4h;
+    const maxPages4h = Math.ceil(totalBars4hNeeded / 1400) + 2;
+
+    try {
+      for (let page = 0; page < maxPages4h && cursor4h < endTimeMs; page += 1) {
+        const batch = await reader.klinesInRange(symbol, '4h', cursor4h, endTimeMs, 1500);
+        if (batch.length === 0) break;
+        for (const bar of batch) {
+          if (bar.closeTime <= endTimeMs) klines4hRaw.push(bar);
+        }
+        const lastBar = batch[batch.length - 1]!;
+        const nextCursor = lastBar.closeTime + 1;
+        if (nextCursor <= cursor4h || batch.length < 1500) break;
+        cursor4h = nextCursor;
+        await sleepMs(35);
+      }
+    } catch (error) {
+      log.warn(`WFO 拉取 ${symbol} 4h 预热 K 线失败，将回退至 15m 聚合：${(error as Error).message}`);
+    }
+
+    const byOpen4h = new Map<number, Kline>();
+    for (const k of klines4hRaw) byOpen4h.set(k.openTime, k);
+    const sortedKlines4h = [...byOpen4h.values()].sort((a, b) => a.openTime - b.openTime);
+
     const fundingSeries = await reader.fundingRateHistory(symbol, startTimeMs, endTimeMs, 1000);
     const series: ReplaySymbolSeries = {
       symbol,
       klines15m: sortedKlines,
+      ...(sortedKlines4h.length > 0 ? { klines4h: sortedKlines4h } : {}),
       ...(fundingSeries.length > 0 ? { fundingSeries } : {}),
     };
 
@@ -841,11 +873,17 @@ export class WfoBacktestService {
           params: spec.params,
         });
 
-        const wfo = runWalkForwardReplay(dataset, replayCfg, {
+        const profileSlice = 40 / Math.max(1, profilesToRun.length);
+        const wfo = await runWalkForwardReplayAsync(dataset, replayCfg, {
           folds: request.folds,
           trials: profilesToRun.length,
           oosStartTime,
           oosEndTime: lastTime,
+          onFoldComplete: (doneFolds, totalFolds) => {
+            const pct = 55 + i * profileSlice + (doneFolds / Math.max(1, totalFolds)) * profileSlice;
+            job.progressPct = Math.min(95, Math.round(pct));
+            job.progressMessage = `正在执行 ${totalFolds} 折 WFO 样本外回测（${i + 1}/${profilesToRun.length} · ${spec.name} · 第 ${doneFolds}/${totalFolds} 折）…`;
+          },
         });
 
         results.push(

@@ -1300,6 +1300,7 @@ export class AutoTrader {
   private anomalyWatchTimer: NodeJS.Timeout | null = null;
   private anomalyScanInFlight = false;
   private lastCycleFinishedAtMs = 0;
+  private lastCycleFinishedServerMs: number | null = null;
   private lastManagedLlmAtMs = 0;
   private lastAnomalyWakeAtMs = 0;
   private lastEntryAnomalyWakeAtMs = 0;
@@ -1396,7 +1397,13 @@ export class AutoTrader {
    *
    * 只活在进程内：**重启后重新设一遍是对的** —— 交易所侧可能被别的东西改回去。
    */
+  /**
+   * 仅用于本地订单记录补齐「保证金模式」显示列的缓存（启动时从历史 orders 表预热）。
+   * 绝不拿它跳过交易所侧 `setMarginType()` 调用 —— 进程重启后必须以 `verifiedExchangeMarginMode` 为准。
+   */
   private marginSet = new Map<string, string>();
+  /** 本进程内已向交易所真实确认过的保证金模式（重启归零，确保 Gate/Binance 均先确认模式再设杠杆）。 */
+  private verifiedExchangeMarginMode = new Map<string, string>();
 
   /**
    * 已经**告警过**的"方向反了的重建回合"（键 = `入场单→出场单`）。
@@ -1687,6 +1694,7 @@ export class AutoTrader {
       : null;
     if (lastCycleAtMs !== null && Number.isFinite(lastCycleAtMs)) {
       this.lastCycleFinishedAtMs = lastCycleAtMs;
+      this.lastCycleFinishedServerMs = lastCycleAtMs;
     }
     const cycleMs = Math.max(1, this.deps.trader.cycleIntervalMinutes) * 60_000;
     const elapsedMs = lastCycleAtMs === null ? Number.POSITIVE_INFINITY : Date.now() - lastCycleAtMs;
@@ -1708,11 +1716,17 @@ export class AutoTrader {
        *（这正是原来那句注释想避免的体验问题）。
        */
       const isQuant = this.deps.trader.mode === 'quant';
-      const nowMs = Date.now();
+      const localNowMs = Date.now();
+      const alignNowMs = isQuant ? this.marketNowMs() : localNowMs;
       const waitMs = isQuant
-        ? alignDelayToBarCloseMs(nowMs, this.deps.trader.cycleIntervalMinutes)
+        ? alignDelayToBarCloseMs(
+            alignNowMs,
+            this.deps.trader.cycleIntervalMinutes,
+            undefined,
+            lastCycleAtMs,
+          )
         : cycleMs - elapsedMs;
-      const targetIso = new Date(nowMs + waitMs).toISOString().slice(11, 19);
+      const targetIso = new Date(localNowMs + waitMs).toISOString().slice(11, 19);
       this.emit(
         'info',
         isQuant
@@ -1720,7 +1734,7 @@ export class AutoTrader {
           : `距上次决策仅 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟（周期 ${this.deps.trader.cycleIntervalMinutes} 分钟）` +
               ` —— 不重复分析，约 ${Math.ceil(waitMs / 60_000)} 分钟后进行下一轮。`,
       );
-      this.nextCycleAt = nowMs + waitMs;
+      this.nextCycleAt = localNowMs + waitMs;
       this.timer = setTimeout(() => {
         this.timer = null;
         this.nextCycleAt = null;
@@ -1769,6 +1783,16 @@ export class AutoTrader {
    * 在周期比间隔还长时会**重叠执行** —— 那意味着同一时间有两个决策在跑，
    * 而它们会读同一份持仓、可能各下一单。**串行是这里唯一安全的选择。**
    */
+  /** 优先使用交易所服务端校正时钟（对齐 K 线收盘），未提供时回退本地时钟。 */
+  private marketNowMs(): number {
+    const fn = (this.deps.market as { serverNowMs?: () => number }).serverNowMs;
+    if (typeof fn === 'function') {
+      const t = fn.call(this.deps.market);
+      if (Number.isFinite(t) && t > 0) return t;
+    }
+    return Date.now();
+  }
+
   private scheduleNextCycle(retrySoon = false, requestedMinutes?: number): void {
     if (this.timer) clearTimeout(this.timer);
     /*
@@ -1823,6 +1847,12 @@ export class AutoTrader {
       failed: retrySoon,
       cycleIntervalMinutes: minutes,
       mode,
+      ...(mode === 'quant'
+        ? {
+            nowMs: this.marketNowMs(),
+            lastCycleAtMs: this.lastCycleFinishedServerMs,
+          }
+        : {}),
       ...(requestedMinutes === undefined ? {} : { requestedMinutes }),
     });
     /* 记下真实触发时刻供界面倒计时（见 `nextCycleAt` 的说明）。 */
@@ -3131,6 +3161,7 @@ export class AutoTrader {
       const requested = this.requestedNextCheckMinutes;
       this.requestedNextCheckMinutes = undefined;
       this.lastCycleFinishedAtMs = Date.now();
+      this.lastCycleFinishedServerMs = this.marketNowMs();
       if (this.running) {
         this.scheduleNextCycle(false, requested);
       }
@@ -3514,6 +3545,7 @@ export class AutoTrader {
       const requested = this.requestedNextCheckMinutes;
       this.requestedNextCheckMinutes = undefined;
       this.lastCycleFinishedAtMs = Date.now();
+      this.lastCycleFinishedServerMs = this.marketNowMs();
       if (this.running) {
         this.scheduleNextCycle(failed, requested);
       }
@@ -4108,6 +4140,20 @@ export class AutoTrader {
       );
       managedForcedSymbols = forcedSymbols;
       this.pendingAnomalyForcedSymbols.clear();
+      const cycleReentryCooldownUntil = new Map<string, number>();
+      const cycleReentryMinutes = config.throttle.reentryCooldownMinutes;
+      if (cycleReentryMinutes > 0 && activeNotesForCycle.length > 0) {
+        const nowTs = Date.now();
+        for (const n of activeNotesForCycle) {
+          const sym = normalizeSymbol(n.symbol);
+          const lastExit = tradeEvents.lastFor(traderId, sym, 'exit');
+          if (!lastExit) continue;
+          const untilMs = new Date(lastExit).getTime() + cycleReentryMinutes * 60_000;
+          if (Number.isFinite(untilMs) && untilMs > nowTs) {
+            cycleReentryCooldownUntil.set(sym, untilMs);
+          }
+        }
+      }
       managedRadar = await runManagedRadarCycle({
         config,
         market: this.deps.market,
@@ -4123,6 +4169,7 @@ export class AutoTrader {
         calibration: managedCalibration,
         activeNotes: activeNotesForCycle,
         noteTriggeredSymbols: wakeNoteSymbols,
+        reentryCooldownUntilBySymbol: cycleReentryCooldownUntil,
         expandAllActionableForQuant: this.deps.trader.mode === 'quant',
         skip1mKlines: this.deps.trader.mode === 'quant',
       });
@@ -4193,7 +4240,7 @@ export class AutoTrader {
           priceBySymbol: priceBySym,
           heldSymbols: new Set(held),
           pendingSymbols: new Set(pendingSymbolsPre),
-          cooldownUntilBySymbol: new Map(),
+          cooldownUntilBySymbol: cycleReentryCooldownUntil,
           nowMs: Date.now(),
         });
         for (const m of liveMatches) {
@@ -4310,12 +4357,20 @@ export class AutoTrader {
         for (const pos of localPositions) {
           if (!managedThesisStore.getActive(traderId, pos.symbol)) {
             const r = this.lastManagedRadarBySymbol.get(pos.symbol);
+            const posSide: 'long' | 'short' = pos.side === 'short' ? 'short' : 'long';
+            const lossSideInitialSl =
+              pos.stop_loss !== null &&
+              Number.isFinite(pos.stop_loss) &&
+              pos.stop_loss > 0 &&
+              (posSide === 'long' ? pos.stop_loss < pos.entry_price : pos.stop_loss > pos.entry_price)
+                ? pos.stop_loss
+                : pos.entry_price;
             managedThesisStore.upsertActive({
               traderId,
               symbol: pos.symbol,
-              side: pos.side === 'short' ? 'short' : 'long',
+              side: posSide,
               entryPrice: pos.entry_price,
-              initialStopLoss: pos.stop_loss ?? pos.entry_price,
+              initialStopLoss: lossSideInitialSl,
               entryBasis: pos.open_reasoning || '既有持仓自动补建论点',
               entryRadarScore: r?.score ?? null,
               entryOiUsd: r?.oiUsd ?? null,
@@ -4387,6 +4442,20 @@ export class AutoTrader {
      * 读失败不影响任何事（引擎退回只用配置上限）。
      */
     await this.prefetchLeverageCaps(snapshots.map((s) => s.symbol));
+    // 预取完交易所真实杠杆上限后，同步回填本轮新上榜标的的档案 maxLeverage，避免首轮 Prompt 仍展示配置虚高杠杆
+    if (managedRadar) {
+      for (const dossier of managedRadar.dossiers) {
+        const cap = this.leverageCapCache.get(dossier.symbol);
+        if (cap !== undefined && Number.isFinite(cap) && cap > 0) {
+          dossier.maxLeverage =
+            dossier.maxLeverage !== null &&
+            dossier.maxLeverage !== undefined &&
+            Number.isFinite(dossier.maxLeverage)
+              ? Math.min(dossier.maxLeverage, cap)
+              : cap;
+        }
+      }
+    }
 
     /*
      * ⚠️ **把"交易所对这个账户的实际授信"交给模型**（不只是喂给风控钳制）。
@@ -7307,10 +7376,9 @@ export class AutoTrader {
           if (!kind) continue;
           const canceled = await this.deps.broker
             .cancelOrder(local.symbol, protId, kind)
-            .then(() => true)
             .catch((err) => {
               log.warn(
-                `[${this.deps.trader.name}] 仓位已消失但撤残留保护单 ${local.symbol}#${protId} 失败：${(err as Error).message}`,
+                `[${this.deps.trader.name}] 仓位已消失但撤残留保护单 ${local.symbol}#${protId} 异常：${(err as Error).message}`,
               );
               return false;
             });
@@ -7322,6 +7390,10 @@ export class AutoTrader {
                 cancelSource: 'system_reconcile',
               });
             }
+          } else {
+            log.warn(
+              `[${this.deps.trader.name}] 仓位已消失但交易所未确认撤销残留保护单 ${local.symbol}#${protId}，保留本地状态待后续核对。`,
+            );
           }
         }
         /*
@@ -9229,25 +9301,31 @@ export class AutoTrader {
       };
     }
 
+    /* --- Margin mode FIRST (before setLeverage, critical for Gate & post-restart safety) --- */
+    const wantedMode =
+      decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
+    if (this.verifiedExchangeMarginMode.get(symbol) !== wantedMode) {
+      const ok = await this.deps.broker.setMarginType(
+        symbol,
+        wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
+      );
+      if (ok) {
+        this.verifiedExchangeMarginMode.set(symbol, wantedMode);
+        this.marginSet.set(symbol, wantedMode);
+      } else {
+        this.emit(
+          'warn',
+          `${symbol} 的保证金模式未能设为${wantedMode === 'isolated' ? '逐仓' : '全仓'}（该标的可能已有持仓或挂单）—— 本次开仓继续，但这一仓的损失上限按当前模式计算。`,
+        );
+      }
+    }
+
     /* --- Leverage -------------------------------------------------------- */
     const leverageResult = await this.deps.broker.setLeverage(symbol, decision.leverage);
     if (leverageResult.note) this.emit('warn', leverageResult.note);
 
     /*
      * ⚠️ **交易所给的杠杆不是风控批的那个时，仓位必须跟着缩**（2026-11-10 修复）。
-     *
-     * 风控按"名义 ÷ 批准杠杆 = 保证金"定额度（`maxMarginUsage` / 可用余额）。
-     * 子账户被币安钳在 5x（`-4421`）、或档位不允许（`-4203/-4205/-4209`）时，
-     * broker 会降杠杆重试并返回**实际**杠杆 —— 以前这里只打一条 warn，
-     * 仍按批准杠杆的名义下单，于是实际保证金 = 批准值 × (批准杠杆 ÷ 实际杠杆)，
-     * 要么被交易所以保证金不足拒单（每轮重复），要么吃掉超出预算的余额；
-     * 本地记账（marginUsed / leverage / ROE）也全部按批准杠杆失真。
-     *
-     * 处置（只收紧）：
-     *   · 实际杠杆更低 → 名义与数量按 `实际 ÷ 批准` 等比缩小，保证金不超过风控核定值；
-     *     本地按实际杠杆记账；并把实际杠杆写进 `leverageCapCache`，下一轮风控直接按它钳制。
-     *   · `ok:false`（`-4168` 有挂单 / 已有持仓）→ 交易所杠杆**不可知或不是批准值**，
-     *     无法确认保证金占用，本笔放弃（不在不知道杠杆的情况下开杠杆仓）。
      */
     if (!leverageResult.ok) {
       return {
@@ -9274,64 +9352,9 @@ export class AutoTrader {
           `名义已按比例从 $${decision.positionSizeUsd.toFixed(2)} 缩到 $${scaledUsd.toFixed(2)}，` +
           '保证金占用不超过风控核定值。',
       );
-      /*
-       * 引擎算好的 `quantity` 是按批准名义取整的 —— 作废它，让下面的回退路径按
-       * 缩小后的名义重新取整（含"差一档就进位"的兜底）。
-       */
       const scaled: Decision = { ...decision, leverage: actualLeverage, positionSizeUsd: scaledUsd };
       delete scaled.quantity;
       decision = scaled;
-    }
-
-    /*
-     * --- Margin mode -----------------------------------------------------
-     *
-     * ⚠️ **在下第一单之前设保证金模式 —— 而这一步以前完全缺失。**
-     *
-     * 币安官方明文「All contracts and positions are defaulted to the Cross Margin
-     * mode」：**不管它，账户就是全仓**。而全仓意味着**任何一笔判断错到底都可能
-     * 把其他仓位的钱一起带走** —— 爆仓清空整个钱包，而不是亏掉那一笔。
-     *
-     * 硬约束是它**只能在零持仓、零挂单时改**（`-4047`/`-4048`）—— 所以只能在这里
-     * 设，而且只对新标的生效。已经存在的仓位保持原样：**为了改模式去平掉一个正在
-     * 跑的仓，比全仓本身更危险**（§2.6：一个没有保护的杠杆敞口是最糟的状态）。
-     *
-     * `marginSet` 是进程内的"这个标的已经设过"缓存。跨进程重启会重新设一次 ——
-     * 那正是我们要的：交易所侧可能被别的东西改回去。
-     */
-    /*
-     * ⚠️ **模式来源：模型给了就用模型的，没给才用策略配置**（2026-10-18 新增）。
-     *
-     * 用户的原话：「② 不能写死，用什么模式 AI 决定」。
-     * 在此之前这里只有 `activeConfig.riskControl.marginMode` 一个来源，
-     * 于是线上 #11 的 335 张单**全部逐仓** —— 不是因为每笔都该逐仓，
-     * 而是因为模型根本没有这个旋钮。
-     *
-     * ## 为什么"不写时回落配置"是安全的
-     *
-     * `decision.marginMode` 是 `optional`，解析器对认不出的值也归一成 `undefined`
-     * ⇒ **模型不写 / 写错 = 行为与改动前逐字一致**。这条保证很重要：
-     * 团队模式在持续盈利，任何一次发版都不该悄悄改变它的风险特征。
-     */
-    const wantedMode =
-      decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
-    if (this.marginSet.get(symbol) !== wantedMode) {
-      const ok = await this.deps.broker.setMarginType(
-        symbol,
-        wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
-      );
-      if (ok) {
-        this.marginSet.set(symbol, wantedMode);
-      } else {
-        /*
-         * 设不上不算开仓失败：**它只影响"这笔最多亏多少"，不影响这笔该不该做**。
-         * 失败通常有明确原因（该标的已有持仓或挂单），下一轮会再试。
-         */
-        this.emit(
-          'warn',
-          `${symbol} 的保证金模式未能设为${wantedMode === 'isolated' ? '逐仓' : '全仓'}（该标的可能已有持仓或挂单）—— 本次开仓继续，但这一仓的损失上限按当前模式计算。`,
-        );
-      }
     }
 
     /* --- Size ------------------------------------------------------------ */
@@ -10429,6 +10452,15 @@ export class AutoTrader {
       traderId,
     });
 
+    if (protection.settledImmediately) {
+      return {
+        action: decision.action,
+        symbol: decision.symbol,
+        status: 'ok',
+        detail: `加仓 ${filledAddQty} @ ${fillPrice} 后止盈单当场穿越盘口成交，整仓已自动止盈结清并撤销残留止损单。`,
+      };
+    }
+
     if (!protection.stopPlaced) {
       /*
        * 加仓成功但保护挂不上 —— 敞口变大了却没有止损。
@@ -10818,6 +10850,15 @@ export class AutoTrader {
       traderId,
     });
 
+    if (protection.settledImmediately) {
+      return {
+        action: decision.action,
+        symbol: decision.symbol,
+        status: 'ok',
+        detail: `减仓 ${filledReduceQty} @ ${exitPrice} 后剩余仓位止盈单当场穿越盘口成交，已全部止盈结清。`,
+      };
+    }
+
     if (!protection.stopPlaced) {
       await this.flattenAndBook(decision.symbol, remaining, local.side === 'long' ? 'long' : 'short', traderId, exitPrice);
       return {
@@ -10855,7 +10896,12 @@ export class AutoTrader {
     preserveStop?: { stop: number | null; stopOrderId: string | null };
     /** 仅补挂止损时保留本地既有止盈价与单号，不覆盖也不撤改交易所活止盈。 */
     preserveTarget?: { target: number | null; tpOrderId: string | null };
-  }): Promise<{ stopPlaced: boolean; targetPlaced: boolean; failures: string[] }> {
+  }): Promise<{
+    stopPlaced: boolean;
+    targetPlaced: boolean;
+    settledImmediately?: boolean;
+    failures: string[];
+  }> {
     const exitSide: 'BUY' | 'SELL' = input.side === 'long' ? 'SELL' : 'BUY';
     let stopOrderId: string | null = input.preserveStop?.stopOrderId ?? null;
     let tpOrderId: string | null = input.preserveTarget?.tpOrderId ?? null;
@@ -10896,6 +10942,28 @@ export class AutoTrader {
         failures.push(`止盈：${(error as Error).message}`);
         return null;
       });
+      if (tpRes?.filledImmediately) {
+        const storedStopForSettle =
+          input.stop !== null && input.stop > 0
+            ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
+            : (input.preserveStop?.stop ?? input.stop);
+        const immediate = await this.trySettleImmediateMakerTp({
+          symbol: input.symbol,
+          tpRes,
+          expectedQty: input.quantity,
+          storedStop: storedStopForSettle,
+          cancelStopFirst: Boolean(stopOrderId),
+          fallbackPrice: input.target,
+        });
+        if (immediate.settled) {
+          return {
+            stopPlaced: true,
+            targetPlaced: true,
+            settledImmediately: true,
+            failures,
+          };
+        }
+      }
       tpOrderId = tpRes && !tpRes.filledImmediately ? tpRes.id : null;
       placedTargetPrice =
         tpRes && !tpRes.filledImmediately
@@ -10924,6 +10992,7 @@ export class AutoTrader {
     return {
       stopPlaced: Boolean(stopOrderId),
       targetPlaced: Boolean(tpOrderId),
+      settledImmediately: false,
       failures,
     };
   }
@@ -11589,6 +11658,17 @@ export class AutoTrader {
         const local = positionStore.getOpenBySymbol(traderId, symbol);
         if (!local) return null;
 
+        // 模拟盘先核验标记价再撤本地挂单，避免读价失败时把仍在持仓的本地保护单误标为 CANCELED
+        let paperMark = 0;
+        if (this.isDryRun) {
+          paperMark = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
+          if (!(paperMark > 0)) {
+            throw new Error(
+              `${symbol} 手工平仓失败：模拟盘读不到标记价，无法结算（不会编造价格）。请稍后重试。`,
+            );
+          }
+        }
+
         // ① 先撤单 —— 这一条不能颠倒，见上面的说明；若同账户他机持有/挂单同标的，仅撤本机保护单。
         let cancelFailed = false;
         if (
@@ -11627,12 +11707,7 @@ export class AutoTrader {
 
         let flatten: { avgPrice: number; fee: number; entryFee?: number } | null;
         if (this.isDryRun) {
-          const mark = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
-          if (!(mark > 0)) {
-            throw new Error(
-              `${symbol} 手工平仓失败：模拟盘读不到标记价，无法结算（不会编造价格）。请稍后重试。`,
-            );
-          }
+          const mark = paperMark;
           const estimate = this.dryRunRoundTripFee(mark, local.quantity);
           flatten = { avgPrice: mark, fee: estimate.exitFee, entryFee: estimate.entryFee };
           // AQ-2008：模拟盘手工平仓同步写 exit 订单行，确保 orders 表与 trades.fee 总账一致
@@ -11657,7 +11732,20 @@ export class AutoTrader {
         } else {
           flatten = await this.emergencyFlatten(symbol, local.quantity, exitSide, traderId, 'manual');
           if (!flatten) {
-            throw new Error(`${symbol} 手工平仓失败：交易所没有接受平仓单。`);
+            // 保护单已在步骤①撤销：若平仓失败且仓位仍在，必须立即恢复原止损/止盈保护，绝不可让杠杆仓裸奔！
+            const stillOpen = positionStore.getOpenBySymbol(traderId, symbol);
+            if (stillOpen) {
+              const liveNow = await this.deps.broker.getPositions(symbol).catch(() => null);
+              if (liveNow === null || liveNow.length > 0) {
+                await this.restoreProtection(stillOpen, traderId, symbol).catch((restoreErr) => {
+                  this.emit(
+                    'error',
+                    `${symbol} 手工平仓失败后恢复保护单同样失败（${(restoreErr as Error).message}），请立刻前往交易所手动核查！`,
+                  );
+                });
+              }
+            }
+            throw new Error(`${symbol} 手工平仓失败：交易所没有接受平仓单（已尝试恢复原保护单）。`);
           }
         }
 
@@ -12055,12 +12143,19 @@ export class AutoTrader {
     );
     for (const localPos of localPositions) {
       const thesis = activeThesesBySymbol.get(localPos.symbol);
-      const initialSl =
-        thesis && thesis.initialStopLoss > 0 ? thesis.initialStopLoss : localPos.stop_loss;
+      const isLossSideSl = (sl: number | null | undefined): sl is number =>
+        sl !== undefined &&
+        sl !== null &&
+        Number.isFinite(sl) &&
+        sl > 0 &&
+        (localPos.side === 'long' ? sl < localPos.entry_price : sl > localPos.entry_price);
+      const initialSl = isLossSideSl(thesis?.initialStopLoss)
+        ? thesis!.initialStopLoss
+        : isLossSideSl(localPos.stop_loss)
+          ? localPos.stop_loss
+          : null;
       const initialRiskDist =
-        initialSl !== null && initialSl > 0
-          ? Math.abs(localPos.entry_price - initialSl)
-          : 0;
+        initialSl !== null ? Math.abs(localPos.entry_price - initialSl) : 0;
       const posView = this.toPositionView(localPos, snapshots);
       const mark = posView.markPrice > 0 ? posView.markPrice : localPos.entry_price;
       const favorableDist =

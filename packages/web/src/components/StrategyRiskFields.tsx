@@ -294,7 +294,7 @@ export function ProtectionSection({
 
       <Section
         title="熔断器"
-        hint="最后一道防线：停止新开仓并降低模型调用频率。触发后只能等人工处理。"
+        hint="最后一道防线：达限后阻断新开仓，同时保持已有持仓的止损与保护监控继续运行。"
         right={<Badge tone="warn">风控触发</Badge>}
       >
         <NumField
@@ -321,15 +321,8 @@ export function ProtectionSection({
           onChange={(v) => onChange({ circuitBreaker: { ...circuitBreaker, safeModeAfterFailures: v } })}
           min={1}
           max={50}
+          hint="触发后阻断新开仓，已有持仓保护监控仍保持运行"
           error={errors['circuitBreaker.safeModeAfterFailures']}
-        />
-        <NumField
-          label="安全模式探测间隔（周期）"
-          value={circuitBreaker.safeModeProbeCycles}
-          onChange={(v) => onChange({ circuitBreaker: { ...circuitBreaker, safeModeProbeCycles: v } })}
-          min={1}
-          max={100}
-          error={errors['circuitBreaker.safeModeProbeCycles']}
         />
       </Section>
     </div>

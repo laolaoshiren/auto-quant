@@ -138,7 +138,12 @@ export function ExchangeAccountsSection() {
   const openCreate = (exchangeId?: ExchangeId) => {
     const picked = exchangeId ? exchanges.find((row) => row.id === exchangeId) : undefined;
     const usable = picked ?? exchanges.find((row) => row.available) ?? exchanges[0];
-    setDraft({ ...EMPTY_ACCOUNT, exchange: usable?.id ?? 'binance' });
+    const nextExchange = usable?.id ?? 'binance';
+    setDraft({
+      ...EMPTY_ACCOUNT,
+      exchange: nextExchange,
+      testnet: resolveDraftTestnet(nextExchange, EMPTY_ACCOUNT.testnet, envTestnet, false),
+    });
     setError(null);
     setSubmitError(null);
     setDraftChecks(null);
@@ -173,8 +178,9 @@ export function ExchangeAccountsSection() {
     setDraftError(null);
   };
 
-  const draftTestnet = resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet);
-  const buildPayload = () => buildExchangeAccountCreatePayload(draft, envTestnet);
+  const isEditing = editing !== null;
+  const draftTestnet = resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet, isEditing);
+  const buildPayload = () => buildExchangeAccountCreatePayload(draft, envTestnet, isEditing);
 
   const runDraftTest = async () => {
     setDraftError(null);
@@ -194,6 +200,7 @@ export function ExchangeAccountsSection() {
       try {
         const result = await api.testExchangeAccount(editing.id);
         setDraftChecks(result.checks ?? []);
+        if (result.error) setDraftError(result.error);
       } catch (err) {
         const payload = (err as Error & { payload?: { checks?: PreflightCheck[] } }).payload;
         setDraftChecks(payload?.checks ?? []);
@@ -218,6 +225,7 @@ export function ExchangeAccountsSection() {
     try {
       const result = await api.testExchangeDraft(buildPayload());
       setDraftChecks(result.checks ?? []);
+      if (result.error) setDraftError(result.error);
     } catch (err) {
       const payload = (err as Error & { payload?: { checks?: PreflightCheck[] } }).payload;
       setDraftChecks(payload?.checks ?? []);
@@ -275,7 +283,10 @@ export function ExchangeAccountsSection() {
     setError(null);
     try {
       const result = await api.testExchangeAccount(row.id);
-      setTests((current) => ({ ...current, [row.id]: { at: Date.now(), checks: result.checks ?? [], error: null } }));
+      setTests((current) => ({
+        ...current,
+        [row.id]: { at: Date.now(), checks: result.checks ?? [], error: result.error ?? null },
+      }));
     } catch (err) {
       const payload = (err as Error & { payload?: { checks?: PreflightCheck[] } }).payload;
       setTests((current) => ({

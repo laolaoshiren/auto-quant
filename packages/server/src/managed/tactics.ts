@@ -31,6 +31,8 @@ export interface PyramidSimulation {
   mergedEntryPrice: number;
   /** 覆盖双边手续费后的零风险保本止损价（触发后整笔合并仓位净盈亏 ≥ 0）。 */
   zeroRiskBreakevenStop: number;
+  /** 与风控止损只紧不松棘轮对齐后的实际生效加仓止损位（`max/min(currentSl, zeroRiskBreakevenStop)`）。 */
+  effectiveAddStop: number;
   /** 新保本止损距现价的 ATR 倍数（正数 = 处于安全锁盈侧）。 */
   breakevenBufferAtr: number | null;
   /** 若执行顺势金字塔加仓，建议顺延拓展的新止盈目标价（打破旧静态 TP 对剩余 RR 的束缚）。 */
@@ -359,6 +361,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     pyramid50: {
       mergedEntryPrice,
       zeroRiskBreakevenStop,
+      effectiveAddStop,
       breakevenBufferAtr,
       suggestedExtendedTp,
       canZeroRiskPyramid,
@@ -411,7 +414,7 @@ export function formatPositionTacticsLines(
   }
 
   const lines: string[] = [
-    `  · 战术面板[${stageCn[tactics.stage]}]：R=${tactics.currentR >= 0 ? '+' : ''}${tactics.currentR.toFixed(2)}R (峰值 ${tactics.peakR.toFixed(2)}R${tactics.partialCloseCount > 0 ? `, 已减仓${tactics.partialCloseCount}次` : ''})${atrParts.length > 0 ? ` · ${atrParts.join(' / ')}` : ''} · +50%加仓模拟(均价 ${formatCompactPrice(tactics.pyramid50.mergedEntryPrice)} → 保本SL ${formatCompactPrice(tactics.pyramid50.zeroRiskBreakevenStop)}${tactics.pyramid50.breakevenBufferAtr !== null ? `, 缓冲 ${tactics.pyramid50.breakevenBufferAtr}×ATR` : ''}${tactics.pyramid50.canZeroRiskPyramid ? `, 可顺延TP→${formatCompactPrice(tactics.pyramid50.suggestedExtendedTp)}` : ''})${decayParts.length > 0 ? ` · 入场至今变化(${decayParts.join(', ')}${tactics.decay.isFading ? ' ⚠️衰减' : ''})` : ''}`,
+    `  · 战术面板[${stageCn[tactics.stage]}]：R=${tactics.currentR >= 0 ? '+' : ''}${tactics.currentR.toFixed(2)}R (峰值 ${tactics.peakR.toFixed(2)}R${tactics.partialCloseCount > 0 ? `, 已减仓${tactics.partialCloseCount}次` : ''})${atrParts.length > 0 ? ` · ${atrParts.join(' / ')}` : ''} · +50%加仓模拟(均价 ${formatCompactPrice(tactics.pyramid50.mergedEntryPrice)} → 保本SL ${formatCompactPrice(tactics.pyramid50.effectiveAddStop)}${tactics.pyramid50.breakevenBufferAtr !== null ? `, 缓冲 ${tactics.pyramid50.breakevenBufferAtr}×ATR` : ''}${tactics.pyramid50.canZeroRiskPyramid ? `, 可顺延TP→${formatCompactPrice(tactics.pyramid50.suggestedExtendedTp)}` : ''})${decayParts.length > 0 ? ` · 入场至今变化(${decayParts.join(', ')}${tactics.decay.isFading ? ' ⚠️衰减' : ''})` : ''}`,
   ];
 
   if (thesis) {

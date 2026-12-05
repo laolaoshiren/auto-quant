@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { BEIJING_OFFSET_MS, fmtBeijingTime } from '@aq/shared';
 
 import {
   axisTicks,
@@ -43,21 +44,7 @@ function pointAt(iso: string) {
   return { t: new Date(iso).getTime(), equity: 21, unrealizedPnl: 0, openPositions: 0 };
 }
 
-test('★ 多天范围：刻度钉在本地日界上，不按数值均匀摊', () => {
-  /*
-   * Why this test exists —— 用户的原话：「归属权益曲线上查看历史的时候，
-   * 显示不正确」。
-   *
-   * 我先核了数据：服务器上那条快照 `2026-09-22T01:33:18.427Z` 的权益是
-   * `22.12549787`，换算到用户时区正是 tooltip 里的 `09:33:18 / 22.13` ——
-   * **数值没有错**。错的是**刻度的位置**：图表库默认把刻度按数值均匀摊开，
-   * 再把每个刻度格式化成日期，于是 `09-20 21:12 / 09-21 12:33 / 09-22 03:55`
-   * 变成 `09-20 / 09-21 / 09-22` —— **每一个都不在那一天的开始**，
-   * 于是按标签定位历史会系统性偏一天。
-   *
-   * 这个用例钉的就是那件事：这一串刻度里，只要有一个不是本地 00:00，
-   * 时间轴就又在骗人。
-   */
+test('★ 多天范围：刻度钉在北京时间日界（UTC+8 00:00）上，不依赖宿主本地时区', () => {
   const ticks = axisTicks(
     [pointAt('2026-09-20T21:12:15+08:00'), pointAt('2026-09-23T03:26:10+08:00')],
     'ALL',
@@ -65,15 +52,56 @@ test('★ 多天范围：刻度钉在本地日界上，不按数值均匀摊', (
 
   assert.ok(ticks.length >= 2, `跨度两天多应当至少有两天日界，实际 ${ticks.length}`);
   for (const t of ticks) {
-    const d = new Date(t);
-    assert.equal(d.getHours(), 0, `刻度必须落在本地日界，实际是 ${d.toLocaleString('en-GB')}`);
-    assert.equal(d.getMinutes(), 0);
-    assert.equal(d.getSeconds(), 0);
+    assert.equal(
+      fmtBeijingTime(t, 'hms'),
+      '00:00:00',
+      `刻度必须落在北京时间 00:00:00，实际是 ${fmtBeijingTime(t, 'full')}`,
+    );
+    assert.equal((t + BEIJING_OFFSET_MS) % 86_400_000, 0);
   }
-  // 且必须落在数据跨度**之内** —— 画到曲线外面去会凭空多出一段时间。
   const from = new Date('2026-09-20T21:12:15+08:00').getTime();
   const to = new Date('2026-09-23T03:26:10+08:00').getTime();
   for (const t of ticks) assert.ok(t > from && t <= to, `刻度 ${new Date(t).toISOString()} 跑到跨度外了`);
+});
+
+test('★★★ P1-2 1D/1M/3M 动态步长：右半区必须完整覆盖，不再在第 10 个刻度后截断空白', () => {
+  const from1d = Date.parse('2026-09-22T00:10:00+08:00');
+  const to1d = Date.parse('2026-09-22T23:50:00+08:00');
+  const ticks1d = axisTicks(
+    [{ t: from1d, equity: 100 }, { t: to1d, equity: 105 }],
+    '1D',
+  );
+  assert.ok(ticks1d.length >= 6 && ticks1d.length <= 10, `1D 刻度数量应为 6..10，实际 ${ticks1d.length}`);
+  assert.ok(
+    ticks1d[ticks1d.length - 1]! > (from1d + to1d) / 2 + 6 * 3600_000,
+    '★ 1D 末刻度必须覆盖右半区（接近终点），不能停在第 10 小时',
+  );
+
+  const from1m = Date.parse('2026-09-01T01:00:00+08:00');
+  const to1m = Date.parse('2026-10-01T01:00:00+08:00');
+  const ticks1m = axisTicks(
+    [{ t: from1m, equity: 100 }, { t: to1m, equity: 120 }],
+    '1M',
+  );
+  assert.ok(ticks1m.length >= 6 && ticks1m.length <= 10, `1M 刻度数量应为 6..10，实际 ${ticks1m.length}`);
+  assert.ok(
+    ticks1m[ticks1m.length - 1]! > from1m + 24 * 86_400_000,
+    '★ 1M 末刻度必须覆盖 24 天之后，不能停在第 10 天',
+  );
+  for (const t of ticks1m) assert.equal(fmtBeijingTime(t, 'hms'), '00:00:00');
+
+  const from3m = Date.parse('2026-07-01T01:00:00+08:00');
+  const to3m = Date.parse('2026-09-29T01:00:00+08:00');
+  const ticks3m = axisTicks(
+    [{ t: from3m, equity: 100 }, { t: to3m, equity: 150 }],
+    '3M',
+  );
+  assert.ok(ticks3m.length >= 6 && ticks3m.length <= 10, `3M 刻度数量应为 6..10，实际 ${ticks3m.length}`);
+  assert.ok(
+    ticks3m[ticks3m.length - 1]! > from3m + 75 * 86_400_000,
+    '★ 3M 末刻度必须覆盖 75 天之后，不能停在第 10 天',
+  );
+  for (const t of ticks3m) assert.equal(fmtBeijingTime(t, 'hms'), '00:00:00');
 });
 
 test('一天半以内：刻度落在整点（时钟轴）', () => {

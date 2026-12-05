@@ -14,8 +14,8 @@ import {
 } from '../../lib/format';
 import type { FreshRead } from './exchangeBalance';
 
-export function checksPassed(checks: PreflightCheck[]): boolean {
-  return checks.every((check) => check.ok || !check.blocking);
+export function checksPassed(checks: PreflightCheck[], error?: string | null): boolean {
+  return !error && checks.length > 0 && checks.every((check) => check.ok || !check.blocking);
 }
 
 function severityOf(check: PreflightCheck): 'ok' | 'warn' | 'error' {
@@ -59,7 +59,7 @@ export function ExchangeAccountCard({
   onRefresh: () => void;
   onToggleTest: (open: boolean) => void;
 }) {
-  const passed = outcome ? checksPassed(outcome.checks) : false;
+  const passed = outcome ? checksPassed(outcome.checks, outcome.error) : false;
   const balance = fresh ? (fresh.result.ok ? fresh.result.balance : null) : row.balance;
   const balanceError = fresh ? (fresh.result.ok ? null : fresh.result.error) : row.balanceError;
   const asset = balance?.asset?.trim() || DEFAULT_SETTLE_ASSET;

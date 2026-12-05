@@ -71,22 +71,41 @@ export const QUANT_MIN_ALIGNED_GAP_MS = 10_000;
  *
  * 例：15m 周期在 `20:11:00` 调用 → 对齐到 `20:15:03`（等待 4m03s）；
  *     在 `20:15:03.005` 刚跑完（耗时 1ms）调用 → 对齐到 `20:30:03`（等待 14m59.995s）；
- *     若定时器早触发 20ms 在 `20:15:02.980` 跑完 → 距 `20:15:03` 不足 10 秒，自动顺延至 `20:30:03` 杜绝双发。
+ *     若定时器早触发 20ms 在 `20:15:02.980` 跑完 → 距 `20:15:03` 不足 10 秒，自动顺延至 `20:30:03` 杜绝双发；
+ *     若重启/启动于 `12:14:55`（或 `lastCycleAtMs` 属于上一根 K 线）→ 下一根未跑的 `12:15:03` 即使距今不足 10 秒也精准对齐到 `12:15:03`，绝不白跳过一整根 15m K 线。
  */
 export function alignDelayToBarCloseMs(
   nowMs: number,
   intervalMinutes: number,
   offsetMs = QUANT_BAR_CLOSE_OFFSET_MS,
+  lastCycleAtMs?: number | null,
 ): number {
   const safeMinutes = Number.isFinite(intervalMinutes) && intervalMinutes >= 1 ? Math.round(intervalMinutes) : 1;
   const intervalMs = safeMinutes * 60_000;
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
-  const baseBoundary = Math.floor(safeNow / intervalMs) * intervalMs + offsetMs;
+  const safeOffset = Number.isFinite(offsetMs) && offsetMs >= 0 ? offsetMs : QUANT_BAR_CLOSE_OFFSET_MS;
+  const baseBoundary = Math.floor(safeNow / intervalMs) * intervalMs + safeOffset;
   let target = baseBoundary > safeNow ? baseBoundary : baseBoundary + intervalMs;
+  const targetBarClose = target - safeOffset;
+
   if (target - safeNow < QUANT_MIN_ALIGNED_GAP_MS) {
-    target += intervalMs;
+    // 区分「上一根 K 线遗留的重启/未跑新棒」与「同一根 K 线早触发微抖双发」：
+    //   1) 明确提供 lastCycleAtMs === null（从未跑过）或 lastCycleAtMs 落在上一根 K 线（< targetBarClose 且距 target ≥ 10s）→ 本棒未跑，直接对齐 target；
+    //   2) 未提供 lastCycleAtMs 但 safeNow 仍严格在收盘时刻之前（如 12:14:55 < 12:15:00 且距 target ≥ 1s）→ 新棒尚未收盘，绝非同棒早触发，对齐 target；
+    //   3) 其余情况（如 12:15:02.980 位于 [12:15:00, 12:15:03) 抖动窗且本棒已跑或未知）→ 顺延至下一周期杜绝双发。
+    const hasExplicitLast = lastCycleAtMs !== undefined;
+    const isUnrunUpcomingBar = hasExplicitLast
+      ? lastCycleAtMs === null ||
+        (Number.isFinite(lastCycleAtMs) &&
+          lastCycleAtMs < targetBarClose &&
+          target - lastCycleAtMs >= QUANT_MIN_ALIGNED_GAP_MS)
+      : safeNow < targetBarClose && target - safeNow >= 1_000;
+
+    if (!isUnrunUpcomingBar) {
+      target += intervalMs;
+    }
   }
-  return Math.max(QUANT_MIN_ALIGNED_GAP_MS, target - safeNow);
+  return Math.max(1, target - safeNow);
 }
 
 export interface NextCheckBounds {
@@ -143,6 +162,8 @@ export function nextCycleDelayMs(input: {
   mode?: string;
   /** 可选当前时间戳（毫秒），纯量化对齐 K 线收盘时刻时使用（便于确定性单测注入）。 */
   nowMs?: number;
+  /** 可选上一轮执行时间戳（毫秒），用于区分重启未跑新棒与同棒早触发抖动双发。 */
+  lastCycleAtMs?: number | null;
 }): number {
   /*
    * 下限 1 分钟，且**必须先挡住 `NaN`**：
@@ -158,7 +179,12 @@ export function nextCycleDelayMs(input: {
   const targetMinutes = requested ?? configuredMinutes;
   const normalMs =
     input.mode === 'quant'
-      ? alignDelayToBarCloseMs(input.nowMs ?? Date.now(), targetMinutes)
+      ? alignDelayToBarCloseMs(
+          input.nowMs ?? Date.now(),
+          targetMinutes,
+          QUANT_BAR_CLOSE_OFFSET_MS,
+          input.lastCycleAtMs,
+        )
       : targetMinutes * 60_000;
   if (!input.failed) return normalMs;
   return Math.min(FAILED_CYCLE_RETRY_MS, normalMs);

@@ -98,6 +98,9 @@ export const AI500_ARCHETYPE_SHORT_LABELS: Readonly<Record<Ai500Archetype, strin
   none: '',
 } as const;
 
+/** 临近下架永续（deliveryDate 落在未来 7 天内）在候选预筛期自动排除（已有持仓/挂单始终豁免）。 */
+const DELISTING_EXCLUDE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** 1h 强平偏斜有效总强平额底线（与 `derivativesFlow.ts` 保持同一去噪口径）。 */
 const MIN_LIQ_IMBALANCE_TOTAL_USD = 50_000;
 
@@ -256,6 +259,8 @@ export interface ManagedCycleInput {
   activeNotes?: readonly ManagedNote[];
   /** 可选由异动唤醒预先传递的笔记价位触发标的（单轮消费，与本轮实时检测结果取并集）。 */
   noteTriggeredSymbols?: readonly string[] | ReadonlySet<string>;
+  /** 可选再入冷却截止时间映射（symbol → epoch ms），传递给 `evaluateNotePriceTriggers` 避免冷却期内被笔记反复触发。 */
+  reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 纯量化模式专用：解除 LLM 6 标的上下文截断，将全 30 扫描池中所有顺势达标/强关注候选一并展开。 */
   expandAllActionableForQuant?: boolean;
   /** 纯量化模式专用：跳过不使用的 1m K 线 REST 拉取，进一步压降单轮延迟与接口权重。 */
@@ -336,16 +341,26 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const heldSet = new Set(heldList);
   const pendingSet = new Set(pendingList);
   const forcedSet = new Set(forcedList);
+  // 临近下架永续（deliveryDate 落在未来 7 天内）仅排除非持仓/非挂单的新开仓候选，已有持仓/挂单始终保留可管理与平仓
+  const delistingCutoffMs = nowMs + DELISTING_EXCLUDE_WINDOW_MS;
+  const isDelistingCandidate = (sym: string): boolean => {
+    if (heldSet.has(sym) || pendingSet.has(sym)) return false;
+    const deliveryDate = input.registry.get(sym)?.deliveryDate;
+    return (
+      typeof deliveryDate === 'number' &&
+      Number.isFinite(deliveryDate) &&
+      deliveryDate > 0 &&
+      deliveryDate < delistingCutoffMs
+    );
+  };
   // 轨 1（核心主流常驻池）6 币 + 持仓 + 挂单 + 异动强制展开 + 观察名单 永远无条件进初筛并打分；
   // 观察笔记标的（noteWatchedSet / preNoteTriggeredList）在全市场扫描时必须仍过山寨流动性硬底线（Vol ≥ $20M 且 OI ≥ $8M，或 WS 脉冲达标），
   // 严防陈旧笔记将 $7M 级别薄盘小币走后门带入实盘扫描与交易池。
-  const alwaysSet = new Set<string>([
-    ...heldList,
-    ...pendingList,
-    ...forcedList,
-    ...watchedList,
-    ...CORE_MAJOR_SYMBOLS,
-  ]);
+  const alwaysSet = new Set<string>(
+    [...heldList, ...pendingList, ...forcedList, ...watchedList, ...CORE_MAJOR_SYMBOLS].filter(
+      (sym) => !isDelistingCandidate(sym),
+    ),
+  );
   const exemptOiSet = new Set<string>([
     ...heldList,
     ...pendingList,
@@ -446,12 +461,14 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const pulseEligibleSet = new Set<string>();
 
   if (universeRows.length > 0) {
+    // 排除非持仓/非挂单的临近下架永续，防止 7×24 雷达被下架前异动吸引误开新仓
+    const tradableUniverseRows = universeRows.filter((r) => !isDelistingCandidate(normalizeSymbol(r.symbol)));
     // 双轨独立门槛：彻底脱离旧 config.coinSource.minQuoteVolume24h（100M）的继承！
     //   · 轨 1（核心主流常驻池）：CORE_MAJOR_SYMBOLS 6 币永远无条件进初筛并打分；
     //   · 轨 2（山寨起爆池）：常规扫描 Vol24h ≥ $20M 且 OI ≥ $8M（剔除稳定币与非加密资产），
     //     WS 脉冲通道 Vol24h ≥ $15M 且 OI ≥ $5M。
     const excludeStables = input.config.coinSource.excludeStablecoins ?? true;
-    const rawRowBySym = new Map(universeRows.map((r) => [r.symbol, r]));
+    const rawRowBySym = new Map(tradableUniverseRows.map((r) => [r.symbol, r]));
     const rawPulseSymbols = getSharedMarketPulse().getHotSymbols({
       limit: 8,
       minQuoteVolume24h: PULSE_MIN_QUOTE_VOLUME_24H,
@@ -459,6 +476,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     });
     const pulseSymbols: string[] = [];
     for (const sym of rawPulseSymbols) {
+      if (isDelistingCandidate(sym)) continue;
       const row = rawRowBySym.get(sym);
       if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
       if (excludeStables && isStableBaseAsset(sym)) continue;
@@ -478,6 +496,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
 
     // 仅将满足流动性硬底线的活跃笔记标的并入 alwaysSet（防止陈旧薄盘小币如 $7.5M 绕过 $20M/$8M 门槛）
     for (const sym of new Set([...noteWatchedSet, ...preNoteTriggeredList])) {
+      if (isDelistingCandidate(sym)) continue;
       if (alwaysSet.has(sym) || pulseEligibleSet.has(sym)) {
         alwaysSet.add(sym);
         continue;
@@ -500,7 +519,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       alwaysSet.add(sym);
     }
 
-    const liquid = filterRadarUniverse(universeRows, {
+    const liquid = filterRadarUniverse(tradableUniverseRows, {
       minQuoteVolume24h: ALT_SCAN_MIN_QUOTE_VOLUME_24H,
       minOpenInterestUsd: ALT_SCAN_MIN_OI_USD,
       excludeStablecoins: excludeStables,
@@ -539,6 +558,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   } else {
     // 静态 / 降级路径：直接复用 existingSnapshots
     for (const snap of input.existingSnapshots) {
+      if (isDelistingCandidate(normalizeSymbol(snap.symbol))) continue;
       const [k15, k4h] = await Promise.all([
         safeGetKlines(snap.symbol, '15m', 96),
         safeGetKlines(snap.symbol, '4h', 60),
@@ -610,7 +630,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       priceBySymbol,
       heldSymbols: heldSet,
       pendingSymbols: pendingSet,
-      cooldownUntilBySymbol: new Map(),
+      cooldownUntilBySymbol: input.reentryCooldownUntilBySymbol ?? new Map(),
       nowMs,
     });
     for (const m of inCycleNoteMatches) {

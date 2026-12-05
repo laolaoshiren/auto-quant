@@ -8,7 +8,7 @@
  * dragged the library back into the landing chunk — which is the one thing the
  * split exists to prevent.
  */
-import type { EquitySnapshot } from '@aq/shared';
+import { beijingDayStartMs, type EquitySnapshot } from '@aq/shared';
 
 /* -------------------------------------------------------------------------- */
 /*  Chart palette                                                              */
@@ -288,26 +288,49 @@ export const HOURLY_AXIS_MAX_MS = 36 * 3600 * 1000;
  * 而"刻度落在哪"只能有一个定义 —— 两处各写一套，同一个区间在两个页面上
  * 会长出两条不一样的时间轴（`hasEquityVariation` 的注释写着同一条道理）。
  */
+const MAX_AXIS_TICKS = 10;
+const HOURLY_STRIDES = [1, 2, 3, 4, 6, 8, 12] as const;
+const DAILY_STRIDES = [1, 2, 3, 5, 7, 10, 14, 15, 30] as const;
+
 export function axisTicks(points: EquityPoint[], range: string): number[] {
   if (points.length < 2) return [];
   const from = points[0]!.t;
   const to = points[points.length - 1]!.t;
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return [];
+
   const hourly = rangeSpanMs(range) <= HOURLY_AXIS_MAX_MS;
-  const step = hourly ? 3600 * 1000 : 24 * 3600 * 1000;
+  const baseStep = hourly ? 3600 * 1000 : 24 * 3600 * 1000;
 
-  const cursor = new Date(from);
-  cursor.setMinutes(0, 0, 0);
-  if (!hourly) cursor.setHours(0);
-
-  const ticks: number[] = [];
-  let t = cursor.getTime() + step;
   /*
-   * 上限 10 个：`3M` / `ALL` 那种跨度下日界可能有几十个，全画出来会糊成一片
-   * （图表库的 `minTickGap` 也会再剔一遍，但先从源头限住更省事）。
+   * 按北京时间（UTC+8）对齐整点或日界（与 tickFormatter 的 fmtTime / fmtBeijingTime 严格一致）：
+   * - UTC+8 为整小时偏移，整点边界与 UTC 整点重合；
+   * - 日界由 `beijingDayStartMs` 算得，不依赖浏览器本地时区。
    */
-  while (t <= to && ticks.length < 10) {
+  const firstBoundary = hourly
+    ? (Math.floor(from / baseStep) + 1) * baseStep
+    : (() => {
+        const dayStart = beijingDayStartMs(from);
+        return dayStart > from ? dayStart : dayStart + baseStep;
+      })();
+
+  if (firstBoundary > to) return [];
+
+  /*
+   * 按跨度动态计算步长（stride），确保刻度均匀覆盖整个时间轴（含右半段），
+   * 避免固定步长 + `ticks.length < 10` 硬截断导致 `1D`/`1M`/`3M` 右侧大片无刻度标签。
+   */
+  const totalUnits = Math.floor((to - firstBoundary) / baseStep) + 1;
+  let strideMult = 1;
+  if (totalUnits > MAX_AXIS_TICKS) {
+    const minMult = Math.ceil(totalUnits / MAX_AXIS_TICKS);
+    const ladder = hourly ? HOURLY_STRIDES : DAILY_STRIDES;
+    strideMult = ladder.find((candidate) => candidate >= minMult) ?? Math.ceil(minMult / 10) * 10;
+  }
+
+  const step = baseStep * strideMult;
+  const ticks: number[] = [];
+  for (let t = firstBoundary; t <= to && ticks.length < MAX_AXIS_TICKS; t += step) {
     ticks.push(t);
-    t += step;
   }
   return ticks;
 }

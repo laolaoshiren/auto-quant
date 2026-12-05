@@ -575,3 +575,82 @@ test('★★★ P0 #3 kpiTradersOf：混合舰队下 Card 2/3 遵循实盘优先
     '纯模拟盘舰队时才汇总模拟盘',
   );
 });
+
+test('★★★ P0-4 无快照兜底：绝不取 Math.max，而是运行中优先 → 最新 lastCycleAt → 最新 updatedAt', () => {
+  // 1) 运行中的机器人权益更低（真实亏损后余额），不能被已停止机器人的旧高点覆盖
+  const stoppedOldHigh = trader({
+    id: 1,
+    exchangeAccountId: 5,
+    isRunning: false,
+    status: 'stopped',
+    lastCycleAt: '2026-12-01T10:00:00.000Z',
+    updatedAt: '2026-12-01T10:00:00.000Z',
+  });
+  const runningCurrent = trader({
+    id: 2,
+    exchangeAccountId: 5,
+    isRunning: true,
+    status: 'running',
+    lastCycleAt: '2026-12-01T08:00:00.000Z',
+    updatedAt: '2026-12-01T08:00:00.000Z',
+  });
+  const t1 = fleetTotals({
+    traders: [stoppedOldHigh, runningCurrent],
+    stats: {
+      1: stats({ traderId: 1, accountEquity: 150 }),
+      2: stats({ traderId: 2, accountEquity: 92.5 }),
+    },
+  });
+  assert.equal(t1.accounts[0]?.accountEquity, 92.5, '★ 运行中机器人的读数必须优先于已停机机器人的旧高点');
+  assert.equal(t1.accounts[0]?.equitySource, 'stats');
+
+  // 2) 全部已停止时，取 lastCycleAt 最新的读数（即使数值更低）
+  const stoppedEarlier = trader({
+    id: 3,
+    exchangeAccountId: 6,
+    isRunning: false,
+    status: 'stopped',
+    lastCycleAt: '2026-11-20T00:00:00.000Z',
+    updatedAt: '2026-11-20T00:00:00.000Z',
+  });
+  const stoppedNewer = trader({
+    id: 4,
+    exchangeAccountId: 6,
+    isRunning: false,
+    status: 'stopped',
+    lastCycleAt: '2026-12-02T00:00:00.000Z',
+    updatedAt: '2026-12-02T00:00:00.000Z',
+  });
+  const t2 = fleetTotals({
+    traders: [stoppedEarlier, stoppedNewer],
+    stats: {
+      3: stats({ traderId: 3, accountEquity: 200 }),
+      4: stats({ traderId: 4, accountEquity: 118.4 }),
+    },
+  });
+  assert.equal(t2.accounts[0]?.accountEquity, 118.4, '★ 全部停机时应选 lastCycleAt 最新的，而非 Math.max');
+
+  // 3) 跳过 accountEquity <= 0 的机器人（例如刚启动尚未拿到有效余额的运行中机器人）
+  const runningZero = trader({
+    id: 5,
+    exchangeAccountId: 7,
+    isRunning: true,
+    status: 'running',
+    lastCycleAt: '2026-12-03T00:00:00.000Z',
+  });
+  const stoppedPositive = trader({
+    id: 6,
+    exchangeAccountId: 7,
+    isRunning: false,
+    status: 'stopped',
+    lastCycleAt: '2026-12-02T00:00:00.000Z',
+  });
+  const t3 = fleetTotals({
+    traders: [runningZero, stoppedPositive],
+    stats: {
+      5: stats({ traderId: 5, accountEquity: 0 }),
+      6: stats({ traderId: 6, accountEquity: 88 }),
+    },
+  });
+  assert.equal(t3.accounts[0]?.accountEquity, 88, 'accountEquity <= 0 不得覆盖正值读数');
+});

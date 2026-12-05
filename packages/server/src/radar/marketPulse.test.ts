@@ -185,3 +185,37 @@ test('★★★ #153 P2 #8：乱序跨分钟帧不回退 lastPrice，且稀疏�
   const oooHot = tracker.getHotSignals({ minQuoteVolume24h: 30_000_000, nowMs: tNew + 1_000 });
   assert.ok(oooHot.some((s) => s.symbol === 'OOOUSDT' && s.ret5mPct >= 2.9));
 });
+
+test('★★★ P0：跨分钟跳空新桶纳入 openPrice 计入高低区间且 efficiency 严格钳在 [0,1]，杜绝 range=1e-12 引爆 pulseScore', () => {
+  const tracker = new MarketPulseTracker();
+  const baseMin = Math.floor(BASE_MS / 60_000) * 60_000;
+
+  // m=0 在 10.00，m=1 一次性跳空至 10.30（+3%），随后 m=2、m=3 恒定 10.30；
+  // 旧实现新桶忽略 openPrice 令 m=1..3 的 high=low=10.30 → range5=1e-12 → efficiency5m=3e11 劫持 pulseScore！
+  tracker.ingestBatch(
+    [{ s: 'GAPUSDT', c: '10.00', o: '10.00', h: '10.00', l: '10.00', q: '60000000', E: baseMin }],
+    baseMin,
+  );
+  for (let m = 1; m <= 3; m += 1) {
+    const t = baseMin + m * 60_000;
+    tracker.ingestBatch(
+      [{ s: 'GAPUSDT', c: '10.30', o: '10.00', h: '10.30', l: '10.00', q: String(60_000_000 + m * 250_000), E: t }],
+      t,
+    );
+  }
+  // 把 m=0 推到 5m 窗之外（nowMinute = baseMin/60_000 + 5，win5 为 m=1..3，open5=10.00, closeNow=10.30）
+  tracker.ingestBatch(
+    [{ s: 'GAPUSDT', c: '10.30', o: '10.00', h: '10.30', l: '10.00', q: '61000000', E: baseMin + 5 * 60_000 }],
+    baseMin + 5 * 60_000,
+  );
+
+  const signals = tracker.getHotSignals({
+    minQuoteVolume24h: 30_000_000,
+    nowMs: baseMin + 5 * 60_000 + 5_000,
+  });
+  const gapSig = signals.find((s) => s.symbol === 'GAPUSDT');
+  assert.ok(gapSig, '跳空 +3% 高流动标的仍可正常产出合理脉冲信号');
+  assert.ok(gapSig.efficiency5m >= 0 && gapSig.efficiency5m <= 1, `efficiency5m 必须 ∈ [0,1]，实际 ${gapSig.efficiency5m}`);
+  assert.ok(gapSig.efficiency15m >= 0 && gapSig.efficiency15m <= 1, `efficiency15m 必须 ∈ [0,1]，实际 ${gapSig.efficiency15m}`);
+  assert.ok(gapSig.pulseScore < 50, `pulseScore 必须处于合理量级而非被 1e12 劫持，实际 ${gapSig.pulseScore}`);
+});

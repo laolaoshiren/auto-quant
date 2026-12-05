@@ -153,10 +153,10 @@ export function useShellData(): ShellState {
     return {
       totalEquity,
       unrealizedPnl,
-      isPaper: showPaper || dryRun,
+      isPaper: showPaper,
       primaryTraderId: primary?.id ?? null,
     };
-  }, [traders, running, equityByTrader, stats, dryRun, system?.dryRun]);
+  }, [traders, running, equityByTrader, stats, system?.dryRun]);
 
   return {
     user,

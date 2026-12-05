@@ -648,7 +648,13 @@ export const managedThesisStore = {
     const active = this.getActive(traderId, norm);
     if (!active) return;
 
-    const origRisk = Math.abs(active.entryPrice - active.initialStopLoss);
+    const origOnRiskSide =
+      Number.isFinite(active.initialStopLoss) &&
+      active.initialStopLoss > 0 &&
+      (active.side === 'long'
+        ? active.initialStopLoss < active.entryPrice
+        : active.initialStopLoss > active.entryPrice);
+    const origRisk = origOnRiskSide ? Math.abs(active.entryPrice - active.initialStopLoss) : 0;
     let nextInitialStop = active.initialStopLoss;
     if (newStopLoss !== undefined && newStopLoss !== null && Number.isFinite(newStopLoss) && newStopLoss > 0) {
       const onRiskSide =
@@ -731,7 +737,13 @@ export const managedThesisStore = {
     const norm = normalizeSymbol(symbol);
     const active = this.getActive(traderId, norm);
     if (!active) return;
-    const initialRisk = Math.abs(active.entryPrice - active.initialStopLoss);
+    const hasLossSideSl =
+      Number.isFinite(active.initialStopLoss) &&
+      active.initialStopLoss > 0 &&
+      (active.side === 'long'
+        ? active.initialStopLoss < active.entryPrice
+        : active.initialStopLoss > active.entryPrice);
+    const initialRisk = hasLossSideSl ? Math.abs(active.entryPrice - active.initialStopLoss) : 0;
     const favorableMove =
       active.side === 'long'
         ? outcome.exitPrice - active.entryPrice
@@ -739,7 +751,7 @@ export const managedThesisStore = {
     const computedR =
       initialRisk > 0 && Number.isFinite(outcome.exitPrice) && outcome.exitPrice > 0
         ? round2(favorableMove / initialRisk)
-        : 0;
+        : null;
     const realizedR =
       outcome.realizedR !== undefined &&
       outcome.realizedR !== null &&
@@ -792,7 +804,13 @@ export const managedThesisStore = {
     );
     if (!row) return false;
 
-    const initialRisk = Math.abs(row.entry_price - row.initial_stop_loss);
+    const hasLossSideSl =
+      Number.isFinite(row.initial_stop_loss) &&
+      row.initial_stop_loss > 0 &&
+      (row.side === 'long'
+        ? row.initial_stop_loss < row.entry_price
+        : row.initial_stop_loss > row.entry_price);
+    const initialRisk = hasLossSideSl ? Math.abs(row.entry_price - row.initial_stop_loss) : 0;
     const favorableMove =
       row.side === 'long'
         ? outcome.exitPrice - row.entry_price
@@ -809,7 +827,7 @@ export const managedThesisStore = {
         ? weightedRoundR
         : initialRisk > 0 && Number.isFinite(outcome.exitPrice) && outcome.exitPrice > 0
           ? round2(favorableMove / initialRisk)
-          : 0;
+          : null;
     const nextR =
       outcome.realizedR !== undefined &&
       outcome.realizedR !== null &&
@@ -820,11 +838,14 @@ export const managedThesisStore = {
 
     const prevNet = row.realized_net_pnl ?? Number.NaN;
     const prevR = row.realized_r ?? Number.NaN;
+    const sameR =
+      nextR === null
+        ? row.realized_r === null
+        : Number.isFinite(prevR) && Math.abs(prevR - nextR) < 0.005;
     if (
       Number.isFinite(prevNet) &&
-      Number.isFinite(prevR) &&
       Math.abs(prevNet - nextNet) < 0.005 &&
-      Math.abs(prevR - nextR) < 0.005
+      sameR
     ) {
       return false;
     }

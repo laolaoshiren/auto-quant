@@ -162,47 +162,65 @@ export async function reconcilePositionsForTrader(input: {
     if (pendingMatch) {
       let finalQty = live.quantity;
       let actualEntry = live.entryPrice > 0 ? live.entryPrice : pendingMatch.entry_price;
+      let shouldPromotePending = true;
       if (pendingMatch.entry_order_id && input.getOrder) {
         const ord = await input.getOrder(live.symbol, String(pendingMatch.entry_order_id)).catch(() => null);
-        if (ord?.status === 'PARTIALLY_FILLED') {
-          await input.cancelOrder?.(live.symbol, String(pendingMatch.entry_order_id), 'order').catch(() => false);
+        const execQty = ord ? Number(ord.executedQty) || 0 : 0;
+        if (ord?.status === 'NEW' && execQty === 0) {
+          // 交易所上的同向仓位是外部/手工开的，本地 LIMIT 挂单仍 0 成交挂在盘口！
+          // 绝不可把未成交挂单误标为 FILLED 转正（否则盘口挂单继续存活，后续触价会直接翻倍加仓）。
+          shouldPromotePending = false;
+          input.emit(
+            'warn',
+            `仓位对账发现 ${live.symbol} 存在同向交易所持仓，但本地限价入场单 #${pendingMatch.entry_order_id} 仍为 NEW（0 成交）—— 不将其误转正，改按独立持仓收养保护。`,
+          );
+        } else if (ord?.status === 'PARTIALLY_FILLED') {
+          const canceled = await input.cancelOrder?.(live.symbol, String(pendingMatch.entry_order_id), 'order').catch(() => false);
+          if (!canceled) {
+            input.emit(
+              'warn',
+              `${live.symbol} 部分成交入场单 #${pendingMatch.entry_order_id} 撤余单未确认成功，按交易所当前实仓数量同步保护。`,
+            );
+          }
           const finalOrd = await input.getOrder(live.symbol, String(pendingMatch.entry_order_id)).catch(() => null);
           if (finalOrd && Number(finalOrd.executedQty) > 0) {
-            finalQty = Number(finalOrd.executedQty);
+            finalQty = Math.max(live.quantity, Number(finalOrd.executedQty));
             actualEntry = Number(finalOrd.avgPrice) || actualEntry;
           }
-        } else if (ord && Number(ord.executedQty) > 0) {
-          finalQty = Number(ord.executedQty);
+        } else if (ord && execQty > 0) {
+          finalQty = Math.max(live.quantity, execQty);
           actualEntry = Number(ord.avgPrice) || actualEntry;
         }
       }
-      if (input.promotePendingEntry) {
-        await input.promotePendingEntry(pendingMatch, finalQty, actualEntry);
-      } else {
-        const actualMargin =
-          live.marginUsed > 0
-            ? live.marginUsed
-            : (finalQty * actualEntry) / Math.max(1, pendingMatch.leverage);
-        positionStore.promote(
-          traderId,
-          live.symbol,
-          { quantity: finalQty, entryPrice: actualEntry, marginUsed: actualMargin },
-          pendingMatch.id,
-        );
-        input.emit(
-          'info',
-          `仓位对账命中本地待成交限价单 ${live.symbol}，已按预设保护位（止损 ${pendingMatch.stop_loss ?? '无'} / 止盈 ${pendingMatch.take_profit ?? '无'}）转正并挂单。`,
-        );
-        await input.replacePositionProtection({
-          symbol: live.symbol,
-          side: live.side,
-          quantity: finalQty,
-          stop: pendingMatch.stop_loss,
-          target: pendingMatch.take_profit,
-          traderId,
-        });
+      if (shouldPromotePending) {
+        if (input.promotePendingEntry) {
+          await input.promotePendingEntry(pendingMatch, finalQty, actualEntry);
+        } else {
+          const actualMargin =
+            live.marginUsed > 0
+              ? live.marginUsed
+              : (finalQty * actualEntry) / Math.max(1, pendingMatch.leverage);
+          positionStore.promote(
+            traderId,
+            live.symbol,
+            { quantity: finalQty, entryPrice: actualEntry, marginUsed: actualMargin },
+            pendingMatch.id,
+          );
+          input.emit(
+            'info',
+            `仓位对账命中本地待成交限价单 ${live.symbol}，已按预设保护位（止损 ${pendingMatch.stop_loss ?? '无'} / 止盈 ${pendingMatch.take_profit ?? '无'}）转正并挂单。`,
+          );
+          await input.replacePositionProtection({
+            symbol: live.symbol,
+            side: live.side,
+            quantity: finalQty,
+            stop: pendingMatch.stop_loss,
+            target: pendingMatch.take_profit,
+            traderId,
+          });
+        }
+        continue;
       }
-      continue;
     }
 
     let existingStop: { price: number; orderId: string } | null = null;

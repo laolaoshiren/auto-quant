@@ -166,6 +166,11 @@ export function StrategyEditorPage() {
 
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const updateDirty = useCallback((next: boolean) => {
+    dirtyRef.current = next;
+    setDirty(next);
+  }, []);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -189,7 +194,7 @@ export function StrategyEditorPage() {
     const routeChanged = prevParamIdRef.current !== params.id;
     if (routeChanged) {
       prevParamIdRef.current = params.id;
-      setDirty(false);
+      updateDirty(false);
       setError(null);
       setNotice(null);
       setShowErrors(false);
@@ -222,6 +227,7 @@ export function StrategyEditorPage() {
     }
 
     if (recordQuery.data) {
+      if (!routeChanged && dirtyRef.current) return;
       const record = recordQuery.data;
       setState({
         kind: 'ready',
@@ -235,11 +241,12 @@ export function StrategyEditorPage() {
           description: record.description,
         },
       });
-      setDirty(false);
+      updateDirty(false);
     } else if (recordQuery.error) {
+      if (!routeChanged && dirtyRef.current) return;
       setState({ kind: 'missing' });
     }
-  }, [params.id, isNew, catalog, loadCatalog, recordQuery.data, recordQuery.error, state.kind]);
+  }, [params.id, isNew, catalog, loadCatalog, recordQuery.data, recordQuery.error, state.kind, updateDirty]);
 
   const ready = state.kind === 'ready';
   const currentPath = ready && state.id > 0 ? `/strategy/${state.id}` : '/strategy/new';
@@ -259,9 +266,9 @@ export function StrategyEditorPage() {
         ? { ...current, presetId: null, config: { ...current.config, ...patch } }
         : current,
     );
-    setDirty(true);
+    updateDirty(true);
     setNotice(null);
-  }, []);
+  }, [updateDirty]);
 
   const patchHeader = useCallback((patch: Partial<Pick<StrategyConfig, 'name' | 'description' | 'tradingMode'>>) => {
     setState((current) =>
@@ -275,9 +282,9 @@ export function StrategyEditorPage() {
           }
         : current,
     );
-    setDirty(true);
+    updateDirty(true);
     setNotice(null);
-  }, []);
+  }, [updateDirty]);
 
   const onCoinSource = useCallback((next: StrategyConfig['coinSource']) => patchConfig({ coinSource: next }), [patchConfig]);
   const onIndicators = useCallback((next: StrategyConfig['indicators']) => patchConfig({ indicators: next }), [patchConfig]);
@@ -341,7 +348,7 @@ export function StrategyEditorPage() {
       /* 与底部保存按钮文案共同遵守 isNew && state.id === 0（strategyEditorSave.test.ts） */
       if (isNew && state.id === 0) {
         const created = await api.createStrategy(payload);
-        setDirty(false);
+        updateDirty(false);
         setState((current) =>
           current.kind === 'ready'
             ? { ...current, id: created.id, presetId: created.presetId ?? current.presetId }
@@ -353,7 +360,7 @@ export function StrategyEditorPage() {
       }
 
       await api.updateStrategy(state.id, payload);
-      setDirty(false);
+      updateDirty(false);
       setNotice(`已于 ${fmtBeijingTime(Date.now(), 'hms')} 保存。`);
       recordQuery.reload();
       listQuery.reload();
@@ -412,7 +419,7 @@ export function StrategyEditorPage() {
       description: nextDescription,
       config: { ...next, name: nextName, description: nextDescription },
     });
-    setDirty(true);
+    updateDirty(true);
     setNotice(`已把草稿替换为预设“${presetLabel(preset.id)}”的完整定义（未在模板里的字段回到默认值）。`);
   };
 

@@ -218,8 +218,8 @@ export class MarketPulseTracker {
         st.buckets.push({
           minute,
           open: openPrice,
-          high: price,
-          low: price,
+          high: Math.max(openPrice, price),
+          low: Math.min(openPrice, price),
           close: price,
           deltaQuoteVol: deltaVol,
         });
@@ -276,15 +276,17 @@ export class MarketPulseTracker {
       const ret5mPct = ((closeNow - open5) / open5) * 100;
       const ret15mPct = ((closeNow - open15) / open15) * 100;
 
-      const high5 = Math.max(...win5.map((b) => b.high));
-      const low5 = Math.min(...win5.map((b) => b.low));
-      const range5 = Math.max(high5 - low5, 1e-12);
-      const efficiency5m = Math.abs(closeNow - open5) / range5;
+      const high5 = Math.max(open5, closeNow, ...win5.map((b) => b.high));
+      const low5 = Math.min(open5, closeNow, ...win5.map((b) => b.low));
+      const range5 = high5 - low5;
+      const efficiency5m =
+        range5 > 0 ? Math.min(1, Math.max(0, Math.abs(closeNow - open5) / range5)) : 0;
 
-      const high15 = Math.max(...win15.map((b) => b.high));
-      const low15 = Math.min(...win15.map((b) => b.low));
-      const range15 = Math.max(high15 - low15, 1e-12);
-      const efficiency15m = Math.abs(closeNow - open15) / range15;
+      const high15 = Math.max(open15, closeNow, ...win15.map((b) => b.high));
+      const low15 = Math.min(open15, closeNow, ...win15.map((b) => b.low));
+      const range15 = high15 - low15;
+      const efficiency15m =
+        range15 > 0 ? Math.min(1, Math.max(0, Math.abs(closeNow - open15) / range15)) : 0;
 
       // 成交额脉冲倍率：按窗口真实跨越的分钟跨度（含空档前的上一桶）计算均量分母，防止稀疏冷清盘在多分钟静默后爆发单笔增量时 volSurge5m 虚高放大
       const win5StartMin = nowMinute - 4;
@@ -331,7 +333,7 @@ export class MarketPulseTracker {
       const primaryRet =
         Math.abs(ret5mPct) * 1.4 >= Math.abs(ret15mPct) ? ret5mPct : ret15mPct;
       const bestSurge = Math.max(volSurge5m, volSurge15m);
-      const bestEff = Math.max(efficiency5m, efficiency15m);
+      const bestEff = Math.min(1, Math.max(0, efficiency5m, efficiency15m));
       const pulseScore =
         Math.max(Math.abs(ret5mPct) * 1.4, Math.abs(ret15mPct)) *
         (1 + Math.min(bestSurge, 6) * 0.25) *

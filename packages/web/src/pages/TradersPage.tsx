@@ -107,13 +107,21 @@ export function TradersPage() {
     },
     { intervalMs: 60_000, enabled: traders.length > 0, deps: [traders.map((t) => t.id).join(',')] },
   );
-  const equitySnapshots: Record<number, EquitySnapshot[]> = {};
-  for (const trader of traders) {
-    equitySnapshots[trader.id] = [
-      ...(equityQuery.data?.[trader.id] ?? []),
-      ...(liveByTrader[trader.id]?.equity ?? []),
-    ];
-  }
+  const equitySnapshots = useMemo<Record<number, EquitySnapshot[]>>(() => {
+    const out: Record<number, EquitySnapshot[]> = {};
+    for (const trader of traders) {
+      const merged = new Map<string, EquitySnapshot>();
+      for (const row of equityQuery.data?.[trader.id] ?? []) merged.set(row.timestamp, row);
+      for (const row of liveByTrader[trader.id]?.equity ?? []) merged.set(row.timestamp, row);
+      out[trader.id] = [...merged.values()].sort((a, b) => {
+        const ta = Date.parse(a.timestamp);
+        const tb = Date.parse(b.timestamp);
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return a.timestamp.localeCompare(b.timestamp);
+      });
+    }
+    return out;
+  }, [traders, equityQuery.data, liveByTrader]);
 
   const [newOpen, setNewOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<TraderRow | null>(null);

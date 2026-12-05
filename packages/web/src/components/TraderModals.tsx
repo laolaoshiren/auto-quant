@@ -82,6 +82,16 @@ export function resolveNewModelBaseUrl(
 }
 
 /**
+ * 为同提供商自动创建的 `new:<modelId>` 模型记录挑选可复用密文 API Key 的来源模型 id。
+ */
+export function inheritKeyModelIdFor(
+  providerId: string,
+  existingModels: ReadonlyArray<Pick<AiModelRow, 'id' | 'provider' | 'hasKey'>>,
+): number | undefined {
+  return existingModels.find((m) => m.provider === providerId && m.hasKey)?.id;
+}
+
+/**
  * 选中交易所凭证后，运行模式（模拟盘 / 实盘）的默认与约束规则。
  */
 export function accountDryRunPolicy(account: Pick<ExchangeAccountRow, 'exchange' | 'testnet'> | null): {
@@ -468,12 +478,14 @@ export function NewTraderModal({
             resolvedModelId = existingSame.id;
           } else {
             const resolvedBaseUrl = resolveNewModelBaseUrl(providerId, descriptor?.baseUrl, models ?? []);
+            const inheritFromId = inheritKeyModelIdFor(providerId, models ?? []);
             const created = await api.createAiModel({
               provider: providerId,
               label: `${descriptor?.label ?? providerId} · ${modelId}`,
               model: modelId,
               baseUrl: resolvedBaseUrl,
               apiKey: '',
+              ...(inheritFromId !== undefined ? { inheritKeyFromModelId: inheritFromId } : {}),
             });
             resolvedModelId = created.id;
             createdModelsRef.current = { ...createdModelsRef.current, [modelChoice]: created.id };

@@ -421,16 +421,40 @@ export class TelegramNotifier {
     }
   }
 
+  /** 同步回读最新配置再打补丁，避免跨 await 写回陈旧配置把并发保存的开关/Token/日报日期覆盖掉。 */
+  private patchStoredMeta(
+    patch: Partial<Pick<StoredTelegramConfig, 'lastSentAt' | 'lastError' | 'lastDailyReportDate'>>,
+  ): void {
+    const fresh = this.readStored();
+    this.writeStored({ ...fresh, ...patch });
+  }
+
+  /** Telegram Bot API 单条消息硬上限 4096 字符；超限时安全退回纯文本截断，避免 HTTP 400 整条丢弃。 */
+  private normalizePayloadForTelegram(htmlText: string): { text: string; parseMode: 'HTML' | null } {
+    if (htmlText.length <= 4096) {
+      return { text: htmlText, parseMode: 'HTML' };
+    }
+    const plain = htmlText
+      .replace(/<[^>]+>/g, '')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+    const maxLen = 4000;
+    const truncated = plain.length > maxLen ? `${plain.slice(0, maxLen)}\n…（内容过长已自动截断）` : plain;
+    return { text: truncated, parseMode: null };
+  }
+
   private async deliverRaw(
     token: string,
     chatId: string,
     htmlText: string,
     replyMarkup?: TelegramReplyMarkup,
   ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+    const payload = this.normalizePayloadForTelegram(htmlText);
     const res = await this.callBotApi(token, 'sendMessage', {
       chat_id: chatId,
-      text: htmlText,
-      parse_mode: 'HTML',
+      text: payload.text,
+      ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
       disable_web_page_preview: true,
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
@@ -446,8 +470,7 @@ export class TelegramNotifier {
   ): Promise<{ ok: boolean; error?: string }> {
     const res = await this.deliverRaw(token, chatId, htmlText, replyMarkup);
     if (res.ok) {
-      const stored = this.readStored();
-      this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
+      this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
     }
     return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
   }
@@ -463,17 +486,17 @@ export class TelegramNotifier {
     htmlText: string,
     replyMarkup?: { inline_keyboard: TelegramInlineButton[][] },
   ): Promise<{ ok: boolean; notModified?: boolean; error?: string }> {
+    const payload = this.normalizePayloadForTelegram(htmlText);
     const res = await this.callBotApi(token, 'editMessageText', {
       chat_id: chatId,
       message_id: messageId,
-      text: htmlText,
-      parse_mode: 'HTML',
+      text: payload.text,
+      ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
       disable_web_page_preview: true,
       ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
     if (res.ok) {
-      const stored = this.readStored();
-      this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
+      this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true };
     }
     if (res.error && res.error.toLowerCase().includes('message is not modified')) {
@@ -513,10 +536,10 @@ export class TelegramNotifier {
 
     const res = await this.deliverRaw(token, chatId, text, TELEGRAM_MAIN_KEYBOARD);
     if (res.ok) {
-      this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
+      this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true, message: `测试消息已送达（耗时 ${res.latencyMs}ms）`, latencyMs: res.latencyMs };
     }
-    this.writeStored({ ...stored, lastError: res.error ?? '发送失败' });
+    this.patchStoredMeta({ lastError: res.error ?? '发送失败' });
     return { ok: false, message: `发送失败：${res.error ?? '未知错误'}`, latencyMs: res.latencyMs };
   }
 
@@ -551,10 +574,10 @@ export class TelegramNotifier {
         if (!token) continue;
         const res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup);
         if (res.ok) {
-          this.writeStored({ ...stored, lastSentAt: new Date().toISOString(), lastError: null });
+          this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
         } else {
           log.warn(`Telegram 推送失败：${res.error}`);
-          this.writeStored({ ...stored, lastError: res.error ?? '发送失败' });
+          this.patchStoredMeta({ lastError: res.error ?? '发送失败' });
         }
         if (this.queue.length > 0) {
           await new Promise((r) => setTimeout(r, SEND_SPACING_MS));
@@ -821,8 +844,8 @@ export class TelegramNotifier {
       }
     }
 
-    // 先标记当日已发，防止重启或并发重入重复推送
-    this.writeStored({ ...stored, lastDailyReportDate: todayKey });
+    // 先标记当日已发（通过 patchStoredMeta 避免覆盖并发配置变更），防止重启或并发重入重复推送
+    this.patchStoredMeta({ lastDailyReportDate: todayKey });
     this.enqueue(lines.join('\n'), true, nowMs);
     return true;
   }

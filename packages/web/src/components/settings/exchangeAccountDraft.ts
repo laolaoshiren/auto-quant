@@ -25,15 +25,19 @@ export const EMPTY_ACCOUNT: AccountDraft = {
 
 /**
  * 解析凭证最终保存的 `testnet` 环境标记：
- * - 币安：环境由进程级 `BINANCE_ENV`（`envTestnet`）决定；
- * - Gate：没有进程级环境开关，必须保留账户草稿自己的 `draftTestnet` ——
- *   在生产服务器上编辑 Gate 测试网凭证时，绝不能被 `envTestnet = false` 静默覆写成正式网。
+ * - 编辑已有凭证（`isEditing === true`）：无论是币安还是 Gate，都必须保留草稿自身的 `draftTestnet`，
+ *   绝不能被进程级 `envTestnet` 静默覆写（防止把测试网凭据改名保存后变成正式网，或反之）；
+ * - 新建凭证（`isEditing === false`）：
+ *   - 币安：默认跟随进程级 `BINANCE_ENV`（`envTestnet`）；
+ *   - Gate：没有进程级环境开关，使用表单草稿选择的 `draftTestnet`。
  */
 export function resolveDraftTestnet(
   exchange: ExchangeId,
   draftTestnet: boolean,
   envTestnet: boolean,
+  isEditing = false,
 ): boolean {
+  if (isEditing) return draftTestnet;
   return exchange === 'gate' ? draftTestnet : envTestnet;
 }
 
@@ -41,18 +45,19 @@ export function resolveDraftTestnet(
 export function buildExchangeAccountCreatePayload(
   draft: AccountDraft,
   envTestnet: boolean,
+  isEditing = false,
 ): ExchangeAccountInput {
   return {
     exchange: draft.exchange,
     label: draft.label.trim() || draft.exchange,
     apiKey: draft.apiKey.trim(),
     apiSecret: draft.apiSecret,
-    testnet: resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet),
-    canTrade: true,
+    testnet: resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet, isEditing),
+    canTrade: draft.canTrade,
   };
 }
 
-/** 编辑已有凭证时的 PATCH 载荷：密钥留空保持原样，且 Gate 保留自身的 `testnet` 选择。 */
+/** 编辑已有凭证时的 PATCH 载荷：密钥留空保持原样，严格保留自身的 `testnet` 与 `canTrade` 权限位。 */
 export function buildExchangeAccountUpdatePayload(
   draft: AccountDraft,
   envTestnet: boolean,
@@ -62,7 +67,7 @@ export function buildExchangeAccountUpdatePayload(
     label: draft.label.trim(),
     apiKey: draft.apiKey.trim() || undefined,
     ...(draft.apiSecret ? { apiSecret: draft.apiSecret } : {}),
-    testnet: resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet),
-    canTrade: true,
+    testnet: resolveDraftTestnet(draft.exchange, draft.testnet, envTestnet, true),
+    canTrade: draft.canTrade,
   };
 }

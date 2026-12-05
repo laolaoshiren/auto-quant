@@ -782,7 +782,6 @@ function selectDossiersForCompaction(
       .map((s) => normalizeSymbol(s))
       .filter(Boolean),
   );
-  const cooldownMin = Math.max(0, Math.round(ctx.config.throttle.reentryCooldownMinutes ?? 0));
   const isMajorDossier = (d: ManagedSymbolDossier): boolean =>
     d.isCoreMajor === true || CORE_MAJOR_SYMBOL_SET.has(normalizeSymbol(d.symbol));
 
@@ -800,7 +799,7 @@ function selectDossiersForCompaction(
       pending.push(d);
     } else if (d.isForced === true || forcedSet.has(sym)) {
       explicitForced.push(d);
-    } else if (d.isNoteTriggered === true || noteTriggeredSet.has(sym)) {
+    } else if ((d.isNoteTriggered === true || noteTriggeredSet.has(sym)) && !cooldownSet.has(sym)) {
       passiveNoteTriggered.push(d);
     } else {
       restNonHeld.push(d);
@@ -830,11 +829,12 @@ function selectDossiersForCompaction(
     }
   }
 
-  // 保护 Top 2 全市场可交易强关注/原型达标龙头（剔除贴墙/逆宏观/波动压缩被硬拦标的），严防挤掉真机会
+  // 保护 Top 2 全市场可交易强关注/原型达标龙头（剔除冷却期/贴墙/逆宏观/波动压缩被硬拦标的），严防挤掉真机会
   const regularPool = restNonHeld.filter((d) => !protectedMajorSet.has(normalizeSymbol(d.symbol)));
   const topQualifiedLeaders = regularPool
     .filter(
       (d) =>
+        !cooldownSet.has(normalizeSymbol(d.symbol)) &&
         d.radar.wallBlocked !== true &&
         d.radar.counterMacro !== true &&
         d.radar.archetype !== 'compression' &&
@@ -843,6 +843,12 @@ function selectDossiersForCompaction(
     .slice(0, 2);
   const leaderSet = new Set(topQualifiedLeaders.map((d) => normalizeSymbol(d.symbol)));
   const remainingRegular = regularPool.filter((d) => !leaderSet.has(normalizeSymbol(d.symbol)));
+  const nonCooldownRemaining = remainingRegular.filter(
+    (d) => !cooldownSet.has(normalizeSymbol(d.symbol)),
+  );
+  const cooldownRemaining = remainingRegular.filter((d) =>
+    cooldownSet.has(normalizeSymbol(d.symbol)),
+  );
 
   // 被动笔记触发保护上限 2 个（若强关注龙头与显式强制展开后仍有富余，可从 regular 继续补入）
   const protectedNotePicks = passiveNoteTriggered.slice(0, 2);
@@ -856,7 +862,7 @@ function selectDossiersForCompaction(
     ...protectedNotePicks,
   ];
   const extraSlots = Math.max(0, maxNonHeld - protectedNonHeld.length);
-  const tailPool = [...remainingRegular, ...overflowNotePicks];
+  const tailPool = [...nonCooldownRemaining, ...overflowNotePicks, ...cooldownRemaining];
   const selectedNonHeld = [...protectedNonHeld, ...tailPool.slice(0, extraSlots)];
   return [...held, ...selectedNonHeld];
 }

@@ -224,3 +224,35 @@ test('★★★ #153 P2 #6：缺失/NaN 成交量或开盘价的 K 线不得污�
     assert.ok(Number.isFinite(z.price) && Number.isFinite(z.weight));
   }
 });
+
+test('★★★ P0/P1：全零成交量 K 线返回 null（绝不伪造 volume=1）；缺失 quoteVolume 按 volume×typicalPrice 换算统一 USDT 单位', () => {
+  // 1) 全零成交量（有波动或平盘）均须返回 null，禁止凭空造 POC/筹码墙
+  const zeroVolRange: Kline[] = [
+    { ...bar(0, 100, 102, 99, 101, 0), volume: 0, quoteVolume: 0 },
+    { ...bar(1, 101, 105, 100, 104, 0), volume: 0, quoteVolume: 0 },
+    { ...bar(2, 104, 106, 102, 103, 0), volume: 0, quoteVolume: 0 },
+  ];
+  assert.equal(computeVolumeProfile(zeroVolRange, 103), null, '全零成交量波动盘必须返回 null');
+
+  const zeroVolFlat: Kline[] = [
+    { ...bar(0, 50, 50, 50, 50, 0), volume: 0, quoteVolume: 0 },
+    { ...bar(1, 50, 50, 50, 50, 0), volume: 0, quoteVolume: 0 },
+    { ...bar(2, 50, 50, 50, 50, 0), volume: 0, quoteVolume: 0 },
+  ];
+  assert.equal(computeVolumeProfile(zeroVolFlat, 50), null, '全零成交量平盘必须返回 null');
+
+  // 2) 高价币（$10,000）缺失 quoteVolume 时必须乘以 typicalPrice（10 × 10,000 = $100,000），
+  //    而不能把裸基础量 10 直接与其它 K 线的 $20,000 USDT 成交额混算！
+  const mixedUnit: Kline[] = [
+    { ...bar(0, 9980, 10020, 9960, 10000, 0), volume: 10, quoteVolume: 0 }, // ≈ $100,000 真实成交额
+    { ...bar(1, 9990, 10030, 9970, 10010, 0), volume: 10, quoteVolume: 0 }, // ≈ $100,000 真实成交额
+    bar(2, 9490, 9520, 9470, 9500, 20_000), // $20,000 成交额
+    bar(3, 9480, 9510, 9460, 9490, 20_000), // $20,000 成交额
+  ];
+  const vpMixed = computeVolumeProfile(mixedUnit, 9750);
+  assert.ok(vpMixed !== null);
+  assert.ok(
+    vpMixed.poc > 9900,
+    `按 volume×typicalPrice 换算后 10,000 价带成交额($200K)远大于 9,500($40K)，POC 必须落在 10,000 附近，实际 ${vpMixed.poc}`,
+  );
+});

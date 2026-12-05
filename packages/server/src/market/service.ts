@@ -49,6 +49,21 @@ interface UniverseSnapshot {
 /** The universe-wide ticker/premium pair is reused for every symbol in a cycle. */
 const UNIVERSE_TTL_MS = 20_000;
 
+/** Candle durations in ms so `klineCache` never serves a pre-close fetch across a bar boundary. */
+const KLINE_TIMEFRAME_MS: Record<Timeframe, number> = {
+  '1m': 60_000,
+  '3m': 180_000,
+  '5m': 300_000,
+  '15m': 900_000,
+  '30m': 1_800_000,
+  '1h': 3_600_000,
+  '2h': 7_200_000,
+  '4h': 14_400_000,
+  '6h': 21_600_000,
+  '12h': 43_200_000,
+  '1d': 86_400_000,
+};
+
 /**
  * 模型用 `screen_symbols` 一次最多能要几个。
  *
@@ -214,6 +229,15 @@ export class MarketDataService {
    * The live candle is always excluded: feeding a partial candle into EMA/RSI
    * makes indicators jitter on every poll and manufactures phantom crossovers.
    */
+  private nowMs(): number {
+    const serverNowFn = (this.market as { serverNowMs?: () => number }).serverNowMs;
+    if (typeof serverNowFn === 'function') {
+      const t = serverNowFn.call(this.market);
+      if (Number.isFinite(t) && t > 0) return t;
+    }
+    return Date.now();
+  }
+
   /**
    * 拉某个周期的原始 K 线。
    *
@@ -223,40 +247,52 @@ export class MarketDataService {
   async getKlines(symbolInput: string, timeframe: Timeframe, count: number): Promise<Kline[]> {
     const symbol = normalizeSymbol(symbolInput);
     const key = `${symbol}:${timeframe}:${count}`;
-    const now = Date.now();
-    const cached = this.klineCache.get(key);
-    // A candle closes at most once per timeframe; 15s is safely within that.
-    if (cached && now - cached.at < 15_000) return cached.klines;
+    const now = this.nowMs();
+    const tfMs = KLINE_TIMEFRAME_MS[timeframe] ?? 60_000;
+    const currentBucket = Math.floor(now / tfMs);
+    const isSameCandleFresh = (entry: { at: number }): boolean =>
+      now >= entry.at &&
+      now - entry.at < 15_000 &&
+      Math.floor(entry.at / tfMs) === currentBucket;
 
-    // 复用同一标的同一周期已缓存的更长 K 线切片（例如雷达刚拉过 15m:96，buildSnapshot 要 15m:60 时直接零网络切片复用）
+    const cached = this.klineCache.get(key);
+    // A candle closes once per timeframe bucket; 15s TTL is only valid within the SAME candle bucket.
+    if (cached && isSameCandleFresh(cached)) return cached.klines;
+
+    // 复用同一标的同一周期同一根 K 线桶内已缓存的更长 K 线切片（例如雷达刚拉过 15m:96，buildSnapshot 要 15m:60 时直接零网络切片复用）
     const prefix = `${symbol}:${timeframe}:`;
     for (const [k, entry] of this.klineCache) {
-      if (k.startsWith(prefix) && now - entry.at < 15_000 && entry.klines.length >= count) {
+      if (k.startsWith(prefix) && isSameCandleFresh(entry) && entry.klines.length >= count) {
         return entry.klines.slice(-count);
       }
     }
 
-    const existing = this.klineInFlight.get(key);
+    const inFlightKey = `${key}:${currentBucket}`;
+    const existing = this.klineInFlight.get(inFlightKey);
     if (existing) return existing;
 
+    const requestStartedAt = now;
     const pending = this.market.fetchClosedKlines(symbol, timeframe, count).then((klines) => {
-      const storedAt = Date.now();
-      this.klineCache.set(key, { at: storedAt, klines });
+      const existingCached = this.klineCache.get(key);
+      if (!existingCached || requestStartedAt >= existingCached.at) {
+        this.klineCache.set(key, { at: requestStartedAt, klines });
+      }
       /* 多机器人共享缓存时防止长期运行无限膨胀：超过阈值时清掉 60 秒前的旧条目。 */
+      const pruneNow = this.nowMs();
       if (this.klineCache.size > 1500) {
         for (const [k, entry] of this.klineCache) {
-          if (storedAt - entry.at > 60_000) this.klineCache.delete(k);
+          if (pruneNow - entry.at > 60_000) this.klineCache.delete(k);
         }
       }
       return klines;
     });
 
-    this.klineInFlight.set(key, pending);
+    this.klineInFlight.set(inFlightKey, pending);
     try {
       return await pending;
     } finally {
-      if (this.klineInFlight.get(key) === pending) {
-        this.klineInFlight.delete(key);
+      if (this.klineInFlight.get(inFlightKey) === pending) {
+        this.klineInFlight.delete(inFlightKey);
       }
     }
   }

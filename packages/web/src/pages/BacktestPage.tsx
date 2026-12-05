@@ -19,28 +19,36 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
-import type {
-  ManagedRiskProfileId,
-  WfoBacktestJobSnapshot,
-  WfoBacktestParams,
-  WfoBacktestPresetCatalog,
-  WfoCompareMode,
-  WfoCurvePoint,
-  WfoMacroRegimeMode,
-  WfoProfileResultView,
-  WfoUniversePresetId,
+import {
+  MANAGED_RISK_PROFILES,
+  MANAGED_RISK_PROFILE_IDS,
+  fmtBeijingTime,
+  type ManagedRiskProfileId,
+  type WfoBacktestJobSnapshot,
+  type WfoBacktestParams,
+  type WfoBacktestPresetCatalog,
+  type WfoCompareMode,
+  type WfoCurvePoint,
+  type WfoMacroRegimeMode,
+  type WfoProfileResultView,
+  type WfoUniversePresetId,
 } from '@aq/shared';
 
 import { api } from '../lib/api';
+import { fmtPercent } from '../lib/format';
 import { useDocumentTitle } from '../lib/hooks';
 import { PAGE_LABEL } from '../lib/glossary';
 import { Badge, Button, ErrorNote, Spinner3, cn, type Tone } from '../components/ui';
 
-const TIER_OPTIONS: ReadonlyArray<{ id: ManagedRiskProfileId; label: string; hint: string }> = [
-  { id: 'conservative', label: '稳健档', hint: '2.0% 风险 · 10/5x' },
-  { id: 'balanced', label: '平衡档', hint: '2.0% 风险 · 20/10x' },
-  { id: 'aggressive', label: '进取档', hint: '3.5% 风险 · 20/15x' },
-];
+const TIER_OPTIONS: ReadonlyArray<{ id: ManagedRiskProfileId; label: string; hint: string }> =
+  MANAGED_RISK_PROFILE_IDS.map((id) => {
+    const spec = MANAGED_RISK_PROFILES[id];
+    return {
+      id,
+      label: `${spec.label}档`,
+      hint: `${spec.riskPerTradePercent.toFixed(1)}% 风险 · ${spec.btcEthMaxLeverage}/${spec.altcoinMaxLeverage}x`,
+    };
+  });
 
 const DAY_OPTIONS = [14, 30, 60, 90] as const;
 const FOLD_OPTIONS = [2, 3, 5] as const;
@@ -104,23 +112,15 @@ const FALLBACK_BASELINES: Record<ManagedRiskProfileId, WfoBacktestParams> = {
 };
 
 function fmtSignedPct(v: number, digits = 1): string {
-  return `${v >= 0 ? '+' : ''}${v.toFixed(digits)}%`;
+  return fmtPercent(v, digits);
 }
 
 function fmtShortDate(ms: number): string {
-  const d = new Date(ms);
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${m}-${day}`;
+  return fmtBeijingTime(ms, 'md');
 }
 
 function fmtDateTimeShort(ms: number): string {
-  const d = new Date(ms);
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${m}-${day} ${hh}:${mm}`;
+  return fmtBeijingTime(ms, 'mdhm');
 }
 
 function getClientWarnings(params: WfoBacktestParams): string[] {
@@ -320,19 +320,35 @@ export function BacktestPage() {
   const [variant, setVariant] = useState<WfoBacktestParams>(FALLBACK_BASELINES.aggressive);
   const [activeTradeTab, setActiveTradeTab] = useState<'folds' | 'reasons' | 'trades'>('folds');
 
+  const mountedRef = useRef(true);
   const pollTimerRef = useRef<number | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollSeqRef = useRef(0);
 
   const stopPolling = useCallback(() => {
+    pollSeqRef.current += 1;
     if (pollTimerRef.current !== null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    if (pollAbortRef.current !== null) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
   }, []);
 
-  const refreshJobList = useCallback(async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, [stopPolling]);
+
+  const refreshJobList = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await api.backtestJobs();
-      setJobs(res.jobs);
+      const res = await api.backtestJobs(signal);
+      if (mountedRef.current && !signal?.aborted) setJobs(res.jobs);
     } catch {
       /* 静默刷新列表 */
     }
@@ -341,17 +357,30 @@ export function BacktestPage() {
   const pollJob = useCallback(
     async (jobId: string) => {
       stopPolling();
+      const seq = pollSeqRef.current;
+      const ac = new AbortController();
+      pollAbortRef.current = ac;
       try {
-        const snap = await api.backtestJob(jobId);
+        const snap = await api.backtestJob(jobId, ac.signal);
+        if (!mountedRef.current || pollSeqRef.current !== seq || ac.signal.aborted) return;
         setSelectedJob(snap);
         if (snap.status === 'done' || snap.status === 'failed') {
           void refreshJobList();
           return;
         }
         pollTimerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current || pollSeqRef.current !== seq) return;
           void pollJob(jobId);
         }, 900);
       } catch (err) {
+        if (
+          !mountedRef.current ||
+          pollSeqRef.current !== seq ||
+          ac.signal.aborted ||
+          (err as { name?: string }).name === 'AbortError'
+        ) {
+          return;
+        }
         setError((err as Error).message || '查询回测状态失败');
       }
     },
@@ -361,29 +390,37 @@ export function BacktestPage() {
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
+    const initSeq = pollSeqRef.current;
     Promise.all([api.backtestPresets(controller.signal), api.backtestJobs(controller.signal)])
       .then(([cat, jobList]) => {
-        if (!active) return;
+        if (!active || !mountedRef.current) return;
         setCatalog(cat);
         setVariant(cat.baselines.aggressive);
         setJobs(jobList.jobs);
         const latest = jobList.jobs[0];
-        if (latest) {
+        if (latest && pollSeqRef.current === initSeq) {
           if (latest.status === 'queued' || latest.status === 'fetching' || latest.status === 'running') {
             void pollJob(latest.id);
           } else {
-            void api.backtestJob(latest.id).then((full) => {
-              if (active) setSelectedJob(full);
-            });
+            void api
+              .backtestJob(latest.id, controller.signal)
+              .then((full) => {
+                if (active && mountedRef.current && pollSeqRef.current === initSeq) {
+                  setSelectedJob(full);
+                }
+              })
+              .catch(() => {
+                /* 初始化读取历史详情失败或被取消时静默跳过 */
+              });
           }
         }
       })
       .catch((err) => {
-        if (!active || (err as { name?: string }).name === 'AbortError') return;
+        if (!active || !mountedRef.current || (err as { name?: string }).name === 'AbortError') return;
         setError((err as Error).message || '加载回测预设失败');
       })
       .finally(() => {
-        if (active) setLoadingInit(false);
+        if (active && mountedRef.current) setLoadingInit(false);
       });
     return () => {
       active = false;
@@ -414,6 +451,7 @@ export function BacktestPage() {
     (selectedJob.status === 'queued' || selectedJob.status === 'fetching' || selectedJob.status === 'running');
 
   const handleStart = async () => {
+    stopPolling();
     setError(null);
     setSubmitting(true);
     try {
@@ -434,25 +472,39 @@ export function BacktestPage() {
         initialEquity,
         ...(compareMode === 'baseline_vs_variant' ? { variant } : {}),
       });
+      if (!mountedRef.current) return;
       setSelectedJob(snap);
       void refreshJobList();
       void pollJob(snap.id);
     } catch (err) {
-      setError((err as Error).message || '启动回测任务失败');
+      if (mountedRef.current) setError((err as Error).message || '启动回测任务失败');
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 
   const handleSelectHistory = async (jobId: string) => {
+    stopPolling();
+    const seq = pollSeqRef.current;
+    const ac = new AbortController();
+    pollAbortRef.current = ac;
     setError(null);
     try {
-      const full = await api.backtestJob(jobId);
+      const full = await api.backtestJob(jobId, ac.signal);
+      if (!mountedRef.current || pollSeqRef.current !== seq || ac.signal.aborted) return;
       setSelectedJob(full);
       if (full.status === 'queued' || full.status === 'fetching' || full.status === 'running') {
         void pollJob(full.id);
       }
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        pollSeqRef.current !== seq ||
+        ac.signal.aborted ||
+        (err as { name?: string }).name === 'AbortError'
+      ) {
+        return;
+      }
       setError((err as Error).message || '加载历史回测失败');
     }
   };

@@ -134,11 +134,11 @@ function limitsFor(input: ReachabilityInput, c: SymbolConstraint): { floor: numb
  * 风控校验的是取整**之前**的值。
  */
 function floorToStep(quantity: number, stepSize: number): number {
-  if (!(stepSize > 0)) return quantity;
-  // 用整数刻度避免浮点误差累积（0.1 的整数倍算出来会是 0.30000000000000004）。
-  const decimals = Math.max(0, Math.ceil(-Math.log10(stepSize)));
-  const factor = 10 ** decimals;
-  return Math.floor(quantity * factor) / factor;
+  if (!Number.isFinite(quantity) || quantity <= 0) return 0;
+  if (!Number.isFinite(stepSize) || !(stepSize > 0)) return quantity;
+  // 按 stepSize 整数步向下取整并吸收二进制浮点误差（如 0.29 / 0.01 = 28.999999999999996），同时支持 stepSize = 0.5 / 10 等非 10^-k 步长
+  const units = Math.floor((quantity + 1e-12) / stepSize);
+  return Number((units * stepSize).toPrecision(12));
 }
 
 function judge(input: ReachabilityInput, c: SymbolConstraint): SymbolVerdict {

@@ -479,9 +479,15 @@ export async function bookClosedPositionForTrader(
           const activeThesis = managedThesisStore.getActive(traderId, local.symbol);
           const totalRoundQty = roundTrades.reduce((sum, t) => sum + t.quantity, 0);
           if (activeThesis && totalRoundQty > 0) {
-            const initialRiskPerUnit = Math.abs(
-              activeThesis.entryPrice - activeThesis.initialStopLoss,
-            );
+            const hasLossSideSl =
+              Number.isFinite(activeThesis.initialStopLoss) &&
+              activeThesis.initialStopLoss > 0 &&
+              (activeThesis.side === 'long'
+                ? activeThesis.initialStopLoss < activeThesis.entryPrice
+                : activeThesis.initialStopLoss > activeThesis.entryPrice);
+            const initialRiskPerUnit = hasLossSideSl
+              ? Math.abs(activeThesis.entryPrice - activeThesis.initialStopLoss)
+              : 0;
             const totalInitialRiskUsd = initialRiskPerUnit * totalRoundQty;
             if (totalInitialRiskUsd > 0) {
               roundRealizedR = roundNetPnl / totalInitialRiskUsd;
@@ -586,9 +592,15 @@ export async function bookClosedPositionForTrader(
        */
       let roundRealizedR: number | null = null;
       if (activeThesis) {
-        const initialRiskPerUnit = Math.abs(
-          activeThesis.entryPrice - activeThesis.initialStopLoss,
-        );
+        const hasLossSideSl =
+          Number.isFinite(activeThesis.initialStopLoss) &&
+          activeThesis.initialStopLoss > 0 &&
+          (activeThesis.side === 'long'
+            ? activeThesis.initialStopLoss < activeThesis.entryPrice
+            : activeThesis.initialStopLoss > activeThesis.entryPrice);
+        const initialRiskPerUnit = hasLossSideSl
+          ? Math.abs(activeThesis.entryPrice - activeThesis.initialStopLoss)
+          : 0;
         const totalRoundQty =
           roundTrades.length > 1
             ? roundTrades.reduce((sum, t) => sum + t.quantity, 0)

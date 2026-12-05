@@ -185,13 +185,13 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
     return { move: false, newStop: null, reason: '价格数据不完整，本轮不调整止损。' };
   }
 
-  if (input.currentStop === null) {
+  if (input.currentStop === null || !Number.isFinite(input.currentStop) || input.currentStop <= 0) {
     /*
-     * 没有止损是一个**独立的问题**（§2.6：没有保护的杠杆仓位是最糟的状态），
+     * 没有止损（或止损价非正/非有限数）是一个**独立的问题**（§2.6：没有保护的杠杆仓位是最糟的状态），
      * 不该由保本逻辑顺手补一个 —— 那会把"缺止损"这个信号掩盖掉。
      * 交给既有的保护单路径处理。
      */
-    return { move: false, newStop: null, reason: '该仓位没有止损，应由保护单路径处理，不由保本逻辑代劳。' };
+    return { move: false, newStop: null, reason: '该仓位没有有效止损，应由保护单路径处理，不由保本逻辑代劳。' };
   }
 
   const profileSpec =
@@ -218,13 +218,21 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
       ? ((input.markPrice - input.entryPrice) / input.entryPrice) * 100
       : ((input.entryPrice - input.markPrice) / input.entryPrice) * 100;
 
-  const initialStopRef =
-    input.initialStopLoss !== undefined &&
-    input.initialStopLoss !== null &&
-    Number.isFinite(input.initialStopLoss) &&
-    input.initialStopLoss > 0
-      ? input.initialStopLoss
-      : input.currentStop;
+  // 只有严格位于开仓价「亏损侧」的止损才能定义 1R 基准：
+  // 若初始止损缺失且 currentStop 已被移到盈利侧（如保本位 +0.12%），绝不可拿盈利侧止损当 1R，
+  // 否则 1R 会塌缩十余倍、导致微幅波动即误解锁 Stage 1.5/2 追踪扼杀趋势。
+  const isLossSideStop = (stop: number | null | undefined): stop is number =>
+    stop !== undefined &&
+    stop !== null &&
+    Number.isFinite(stop) &&
+    stop > 0 &&
+    (input.side === 'long' ? stop < input.entryPrice : stop > input.entryPrice);
+
+  const initialStopRef = isLossSideStop(input.initialStopLoss)
+    ? input.initialStopLoss
+    : isLossSideStop(input.currentStop)
+      ? input.currentStop
+      : null;
   const initialRiskDist =
     initialStopRef !== null && Math.abs(input.entryPrice - initialStopRef) > 0
       ? Math.abs(input.entryPrice - initialStopRef)

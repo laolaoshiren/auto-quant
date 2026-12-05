@@ -147,6 +147,8 @@ export function computeVolumeProfile(
     if (k.high > maxHigh) maxHigh = k.high;
   }
 
+  if (!valid.some((k) => barQuoteVolume(k) > 0)) return null;
+
   // 全平盘防御：构造微幅区间
   if (maxHigh - minLow < price * 1e-6) {
     return {
@@ -176,6 +178,7 @@ export function computeVolumeProfile(
 
   for (const k of valid) {
     const vol = barQuoteVolume(k);
+    if (!(vol > 0)) continue;
     totalVol += vol;
 
     const fullStart = binOf(k.low);
@@ -329,8 +332,19 @@ function clampWeight(v: number, lo: number, hi: number): number {
 
 function barQuoteVolume(k: Kline): number {
   if (Number.isFinite(k.quoteVolume) && k.quoteVolume > 0) return k.quoteVolume;
-  if (Number.isFinite(k.volume) && k.volume > 0) return k.volume;
-  return 1;
+  if (Number.isFinite(k.volume) && k.volume > 0) {
+    const typicalPrice =
+      Number.isFinite(k.high) && Number.isFinite(k.low) && Number.isFinite(k.close)
+        ? (k.high + k.low + k.close) / 3
+        : Number.isFinite(k.close) && k.close > 0
+          ? k.close
+          : 0;
+    if (Number.isFinite(typicalPrice) && typicalPrice > 0) {
+      const est = k.volume * typicalPrice;
+      if (Number.isFinite(est) && est > 0) return est;
+    }
+  }
+  return 0;
 }
 
 /**

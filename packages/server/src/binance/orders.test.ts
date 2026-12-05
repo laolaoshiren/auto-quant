@@ -1009,6 +1009,18 @@ test('★★★ #154 P1 #18/#19 & 高危方法：getOrder 区分 -2013 与 500�
   assert.equal(longTrades.length, 2);
   assert.ok(longTrades[0]!.time < longTrades[1]!.time);
 
+  /* P0-4 回归：跨 7 天合并成交超出 limit 时必须截尾保留最新成交，绝不可 .slice(0, limit) 丢弃最新成交 */
+  const threeChunkFrom = fixedNow - 16 * DAY;
+  const allThree = await b.getUserTrades('BTCUSDT', 50, threeChunkFrom);
+  assert.equal(allThree.length, 3);
+  const newestTwo = await b.getUserTrades('BTCUSDT', 2, threeChunkFrom);
+  assert.equal(newestTwo.length, 2);
+  assert.deepEqual(
+    newestTwo.map((t) => t.time),
+    allThree.slice(-2).map((t) => t.time),
+    '超过 limit 时必须截尾保留最新的 2 条成交，绝不可截头留最老成交',
+  );
+
   /* ensureOneWayMode + setMarginType + setLeverage(-4421 降级) + cancelAllOrders */
   const oneWay = await b.ensureOneWayMode();
   assert.equal(oneWay.changed, true);

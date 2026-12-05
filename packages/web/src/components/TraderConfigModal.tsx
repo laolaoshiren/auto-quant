@@ -128,13 +128,19 @@ export function TraderConfigModal({
     setBusy(true);
     try {
       const manualEquity = equityPayload(equity);
+      const nextInitialEquity =
+        manualEquity !== undefined
+          ? manualEquity
+          : !equity.manual && equity.fetched !== null
+            ? equity.fetched
+            : undefined;
       const updated = await api.updateTrader(trader.id, {
         name: name.trim(),
         ...(usesModelPicker && !trader.isRunning ? { aiModelId } : {}),
         strategyId: strategyId ?? undefined,
         ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile } : {}),
         cycleIntervalMinutes,
-        ...(manualEquity !== undefined ? { initialEquity: manualEquity } : {}),
+        ...(nextInitialEquity !== undefined ? { initialEquity: nextInitialEquity } : {}),
       });
 
       if (updated.initialEquity <= 0) {

@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { baselineWarningFor, reusableModelId } from './TraderModals.js';
+import { baselineWarningFor, inheritKeyModelIdFor, reusableModelId } from './TraderModals.js';
 
 test('#2 纯模拟盘的基准警告不提交易所', () => {
   const paper = baselineWarningFor(true);
@@ -31,4 +31,15 @@ test('#2 同一个「厂商建议」模型在本次弹窗里只建一次记录',
   assert.equal(reusableModelId(created, 'new:other'), undefined, '别的模型照常新建');
   assert.equal(reusableModelId(created, '7'), undefined, '已有记录（纯数字）不走这条路');
   assert.equal(reusableModelId({}, 'new:deepseek-chat'), undefined);
+});
+
+test('★★★ P0-3 inheritKeyModelIdFor：只从同提供商且已保存密钥的模型记录复用 key', () => {
+  const rows = [
+    { id: 1, provider: 'openai', hasKey: true },
+    { id: 2, provider: 'deepseek', hasKey: false },
+    { id: 3, provider: 'deepseek', hasKey: true },
+  ] as const;
+  assert.equal(inheritKeyModelIdFor('deepseek', rows), 3);
+  assert.equal(inheritKeyModelIdFor('openai', rows), 1);
+  assert.equal(inheritKeyModelIdFor('gemini', rows), undefined);
 });

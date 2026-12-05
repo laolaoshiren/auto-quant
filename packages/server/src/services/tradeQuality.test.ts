@@ -80,7 +80,8 @@ test('computeTradeQualityReport 精准定位平仓漏水口与 LIMIT 逆向选�
     symbol: 'ZECUSDT',
     side: 'long',
     pnl: -2,
-    fee: 0.1,
+    // 与真实 trades 表一致：fee 存往返总手续费（entryFee + exitFee），entryFee 为其中的开仓侧拆分
+    fee: 0.2,
     entryFee: 0.1,
     fundingFee: 0,
     netPnl: -2.2,
@@ -178,8 +179,43 @@ test('backfillTradeCounterfactuals 落库 M27 并被 buildTradeQualityReport 读
     assert.equal(report.counterfactualSummary.savedLossCount, 1);
     assert.equal(report.counterfactualSummary.pendingCount, 0);
     assert.equal(report.counterfactuals[0]?.verdict, 'saved_loss');
+    // P1-3 回归：entryFee=1 + exitFee=1 → trades.fee=2，总手续费必须为 2 而非重复累加的 3
+    assert.equal(report.summary.totalFee, 2);
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('★★★ P1-4 回归：evaluatePostExitKlines 不把平仓所在 1h K 线「平仓前」高低点混入平仓后 MFE/MAE', () => {
+  const bar0Open = Date.parse('2026-12-01T10:00:00.000Z');
+  const closedMs = Date.parse('2026-12-01T10:55:00.000Z'); // 该小时第 55 分钟平仓
+  const nowMs = closedMs + 14 * 3_600_000;
+  // 第 0 根 10:00-11:00 在平仓前（10:15）曾冲高 120，平仓后（11:00 起）一路横在 100
+  const bars: Kline[] = [
+    {
+      openTime: bar0Open,
+      open: 105,
+      high: 120, // 平仓前的尖峰！
+      low: 99,
+      close: 100,
+      volume: 100,
+      quoteVolume: 10000,
+      trades: 10,
+      takerBuyBase: 50,
+      takerBuyQuote: 5000,
+      closeTime: bar0Open + 3_600_000 - 1,
+    },
+    ...makeBars(bar0Open + 3_600_000, [100, 100.2, 100.1, 100.3, 100.0, 100.1, 100.2, 100.0, 100.1, 100.0, 100.2, 100.1]),
+  ];
+  const res = evaluatePostExitKlines(
+    { side: 'long', exitPrice: 100, closedAt: new Date(closedMs).toISOString(), closeReason: 'stop_loss' },
+    bars,
+    nowMs,
+  );
+  assert.ok(res);
+  assert.ok(
+    (res.mfeAfter12hPct ?? 99) < 2,
+    `平仓前 10:15 的高点 120 绝不可污染平仓后 MFE，实得 ${res.mfeAfter12hPct}%`,
+  );
 });

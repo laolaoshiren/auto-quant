@@ -143,6 +143,7 @@ function toSymbolInfo(symbol: BinanceSymbol): SymbolInfo {
     maxQty: Number(maxQty),
     minNotional: minNotionalOf(symbol),
     contractSize: 1,
+    deliveryDate: Number.isFinite(symbol.deliveryDate) ? symbol.deliveryDate : 0,
   };
 }
 
@@ -163,8 +164,15 @@ export class SymbolRegistry {
   }
 
   static fromExchangeInfo(info: BinanceExchangeInfo): SymbolRegistry {
+    // 保留全部 TRADING USDT 永续（含刚宣布临近下架的合约），确保已开持仓仍可正常取整、管理与平仓；
+    // 临近下架（deliveryDate 落在未来 7 天内）的新开仓预筛排除放在 managed/cycle.ts 候选池层执行。
     const tradable = info.symbols
-      .filter((s) => s.contractType === 'PERPETUAL' && s.status === 'TRADING' && s.quoteAsset === 'USDT')
+      .filter(
+        (s) =>
+          s.contractType === 'PERPETUAL' &&
+          s.status === 'TRADING' &&
+          s.quoteAsset === 'USDT',
+      )
       .map(toSymbolInfo)
       .filter(
         (s) =>

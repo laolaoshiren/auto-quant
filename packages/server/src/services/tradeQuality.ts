@@ -125,7 +125,11 @@ export function evaluatePostExitKlines(
       (afterBars.length >= 12 ? afterBars[11] : afterBars[afterBars.length - 1])
     : undefined;
 
-  const windowBars = afterBars.filter((k) => k.openTime <= target12h);
+  // MFE/MAE 严格只统计平仓之后才开盘的完整 K 线（k.openTime >= closedMs），
+  // 避免平仓所在那根 1h K 线的「平仓前 59 分钟」高低点污染平仓后反事实极值。
+  const strictPostBars = afterBars.filter((k) => k.openTime >= closedMs && k.openTime <= target12h);
+  const windowBars =
+    strictPostBars.length > 0 ? strictPostBars : afterBars.filter((k) => k.openTime <= target12h);
   let maxFav = 0;
   let maxAdv = 0;
   for (const bar of windowBars) {
@@ -494,7 +498,8 @@ export function computeTradeQualityReport(input: {
   >();
 
   for (const t of trades) {
-    const fee = Math.max(0, (t.fee ?? 0) + (t.entryFee ?? 0));
+    // trades.fee 已按全往返（entryFee + exitFee）落库，绝不可再叠加 t.entryFee（否则手续费吞噬比虚高 ~50%）
+    const fee = Math.max(0, t.fee > 0 ? t.fee : (t.entryFee ?? 0));
     sumGross += t.pnl;
     totalFee += fee;
     totalFunding += t.fundingFee ?? 0;

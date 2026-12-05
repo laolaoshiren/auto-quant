@@ -738,3 +738,43 @@ test('★★★ P2 #5：极端高波动 adaptiveTrail >= 50% 应封顶至 50%，
     `极端高波动应按封顶 50% 追踪至 110（不得骤缩回 3.5% 的 212.3），实得 ${highVol.newStop}`,
   );
 });
+
+test('★★★ P0-4 回归：无 initialStopLoss 且 currentStop 已在盈利侧（保本位）时，绝不可拿盈利侧止损当 1R 提前解锁宽追踪', () => {
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  // 多单开仓 100，止损已移至保本位 100.12（盈利侧），缺失 initialStopLoss；
+  // 现价仅微涨至 100.5（+0.5%）：修复前把 |100-100.12|=0.12 当 1R → currentR=+4.17R 误解锁 Stage 1.5/2！
+  const v = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: null,
+      currentStop: 100.12,
+      markPrice: 100.5,
+      unrealizedPnlPercent: 5,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.0,
+    }),
+  );
+  assert.equal(v.move, false, '盈利侧保本止损绝不可当 1R 基准把 +0.5% 误判为 +4.17R');
+
+  // 非正/NaN currentStop 必须直接拒绝，不可误判空头 0 已优于保本位
+  const badShort = shouldMoveStopToBreakeven(
+    base({
+      side: 'short',
+      entryPrice: 100,
+      currentStop: 0,
+      markPrice: 95,
+      unrealizedPnlPercent: 25,
+    }),
+  );
+  assert.equal(badShort.move, false);
+  assert.match(badShort.reason, /有效止损/);
+});

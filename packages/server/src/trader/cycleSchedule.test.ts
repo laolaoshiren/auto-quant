@@ -231,3 +231,47 @@ test('★★★ quant 模式精准对齐周期 K 线收盘后 +3s，且防早触
     2 * 60_000 + QUANT_BAR_CLOSE_OFFSET_MS,
   );
 });
+
+test('★★★ P0：quant 重启落在收盘前 <10s（如 12:14:55）或上一棒遗留（12:15:01）时精准对齐 12:15:03，不白跳 15 分钟到 12:30:03', () => {
+  const prevBarRun = Date.parse('2026-12-04T12:00:03.000Z');
+  const expected121503 = Date.parse('2026-12-04T12:15:03.000Z');
+  const expected123003 = Date.parse('2026-12-04T12:30:03.000Z');
+
+  // 1) 12:14:55（距 12:15:03 仅 8s < 10s）：无论是否传入上一棒 lastCycleAtMs，均应精准对齐 12:15:03
+  const at121455 = Date.parse('2026-12-04T12:14:55.000Z');
+  assert.equal(
+    at121455 + alignDelayToBarCloseMs(at121455, 15),
+    expected121503,
+    '12:14:55 新棒尚未收盘，必须对齐 12:15:03 而非跳过一整根 15m K 线',
+  );
+  assert.equal(
+    at121455 + alignDelayToBarCloseMs(at121455, 15, QUANT_BAR_CLOSE_OFFSET_MS, prevBarRun),
+    expected121503,
+  );
+  assert.equal(
+    at121455 +
+      nextCycleDelayMs({
+        failed: false,
+        cycleIntervalMinutes: 15,
+        mode: 'quant',
+        nowMs: at121455,
+        lastCycleAtMs: prevBarRun,
+      }),
+    expected121503,
+  );
+
+  // 2) 12:15:01 启动且 lastCycleAtMs 属于上一棒 12:00:03：本棒未跑过，必须等待 2s 对齐 12:15:03
+  const at121501 = Date.parse('2026-12-04T12:15:01.000Z');
+  assert.equal(
+    at121501 + alignDelayToBarCloseMs(at121501, 15, QUANT_BAR_CLOSE_OFFSET_MS, prevBarRun),
+    expected121503,
+  );
+
+  // 3) 同一棒 12:15:02.970 已跑完（早触发 30ms 微抖）→ 12:15:02.980 重排时必须顺延到 12:30:03 杜绝双发
+  const sameBarJitterRun = Date.parse('2026-12-04T12:15:02.970Z');
+  const at121502980 = Date.parse('2026-12-04T12:15:02.980Z');
+  assert.equal(
+    at121502980 + alignDelayToBarCloseMs(at121502980, 15, QUANT_BAR_CLOSE_OFFSET_MS, sameBarJitterRun),
+    expected123003,
+  );
+});

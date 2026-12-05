@@ -264,6 +264,46 @@ export interface FleetInputs {
  *
  * 所以调用方需要知道时刻，才能说"读数过期"而不是冒充实时值。
  */
+function parseIsoMs(iso: string | null | undefined): number {
+  if (!iso) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * 快照缺失时，从共享账户的各机器人 `stats.accountEquity` 中挑选最可信的单条读数：
+ * 绝不取 `Math.max`（账户亏损时会把旧高点当成当前余额），而是按
+ * 「运行中优先 → 最新 `lastCycleAt` → 最新 `updatedAt` → 最新 `createdAt` / 最大 id」
+ * 挑出最新读数且 `accountEquity > 0` 的那一台。
+ */
+function bestStatsAccountEquity(
+  group: readonly TraderRow[],
+  stats: Record<number, TraderStats>,
+): number | null {
+  const candidates = group.filter((trader) => {
+    const val = stats[trader.id]?.accountEquity;
+    return typeof val === 'number' && Number.isFinite(val) && val > 0;
+  });
+  if (candidates.length === 0) return null;
+
+  const isActive = (t: TraderRow): number =>
+    t.isRunning || t.status === 'running' || t.status === 'safe_mode' ? 1 : 0;
+
+  candidates.sort((a, b) => {
+    const activeDiff = isActive(b) - isActive(a);
+    if (activeDiff !== 0) return activeDiff;
+    const cycleDiff = parseIsoMs(b.lastCycleAt) - parseIsoMs(a.lastCycleAt);
+    if (cycleDiff !== 0) return cycleDiff;
+    const updatedDiff = parseIsoMs(b.updatedAt) - parseIsoMs(a.updatedAt);
+    if (updatedDiff !== 0) return updatedDiff;
+    const createdDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
+    if (createdDiff !== 0) return createdDiff;
+    return b.id - a.id;
+  });
+
+  return stats[candidates[0]!.id]!.accountEquity;
+}
+
 function latestAccountReading(
   group: readonly TraderRow[],
   snapshots: Record<number, EquitySnapshot[]> | undefined,
@@ -531,11 +571,8 @@ export function fleetTotals({ traders, stats, snapshots, dryRun }: FleetInputs):
     let accountEquityAtMs: number | null = reading === null ? null : reading.atMs;
 
     if (accountEquity === null) {
-      const fromStats = group.reduce(
-        (max, trader) => Math.max(max, stats[trader.id]?.accountEquity ?? 0),
-        0,
-      );
-      if (fromStats > 0) {
+      const fromStats = bestStatsAccountEquity(group, stats);
+      if (fromStats !== null && fromStats > 0) {
         accountEquity = fromStats;
         equitySource = 'stats';
       }

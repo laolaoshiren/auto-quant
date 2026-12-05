@@ -74,6 +74,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     liveAccountInFlight,
     livePositionsCache,
     livePositionsInFlight,
+    getLiveViewEpoch,
   } = ctx.liveView;
 
   /* --- Trader data ------------------------------------------------------- */
@@ -558,6 +559,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       if (inFlight) return inFlight;
     }
 
+    const startEpoch = getLiveViewEpoch(traderId);
     const run = async (): Promise<LivePositionsViewResult> => {
       try {
         const connection = await openReadOnlyFor(trader);
@@ -578,7 +580,8 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           positionsSource: (paper ? 'local_mirror' : 'exchange') as PositionsSource,
           error: undefined,
         };
-        if (liveViewCacheTtlMs > 0) {
+        // 若请求在途期间发生平仓/停机/对账（epoch 已推进），绝不把陈旧持仓写回缓存
+        if (liveViewCacheTtlMs > 0 && getLiveViewEpoch(traderId) === startEpoch) {
           livePositionsCache.set(traderId, { at: Date.now(), value: result });
         }
         return result;
@@ -655,6 +658,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       if (inFlight) return inFlight;
     }
 
+    const startEpoch = getLiveViewEpoch(traderId);
     const run = async (): Promise<LiveAccountViewResult> => {
       try {
         /*
@@ -713,7 +717,8 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           openOrderCount,
           error: undefined as string | undefined,
         };
-        if (liveViewCacheTtlMs > 0) {
+        // 若请求在途期间发生平仓/停机/对账（epoch 已推进），绝不把陈旧账户/持仓写回缓存
+        if (liveViewCacheTtlMs > 0 && getLiveViewEpoch(traderId) === startEpoch) {
           const ts = Date.now();
           liveAccountCache.set(traderId, { at: ts, value: result });
           livePositionsCache.set(traderId, {

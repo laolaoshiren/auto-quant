@@ -29,6 +29,7 @@ import { isSettlementAsset } from '../binance/income.js';
 
 export const HIGH_WATER_STATE_KEY_PREFIX = 'hwm_state:';
 const MAX_SEEN_TRANSFER_KEYS = 200;
+const MAX_HWM_CHECKPOINTS = 24;
 /** 扫描游标相对当前时刻保留 10 分钟安全重叠，吸收交易所 `/income` 索引短暂延迟。 */
 export const TRANSFER_SCAN_SAFETY_LAG_MS = 10 * 60 * 1000;
 /** 常规补扫最长回看 30 天，避免冷启动时翻扫过长历史。 */
@@ -61,6 +62,10 @@ export interface PersistedHighWaterState {
   seenTransferKeys: string[];
   /** 累计感知到的结算资产净出入金（USDT，仅用于可观测性）。 */
   netTransferUsd: number;
+  /** 最近一次 HWM 上升时刻（ms）；用于判断 HWM 是否已在 `/income` 延迟到达前被入金后余额提前抬升。 */
+  hwmUpdatedAtMs?: number;
+  /** 历史 HWM 检查点（按时间升序保留最近 24 条），当 `/income` 延迟到达时回溯转账前真实 HWM，杜绝入金双计。 */
+  hwmCheckpoints?: Array<{ atMs: number; hwm: number }>;
   updatedAt: string;
 }
 
@@ -119,6 +124,22 @@ export function parsePersistedHighWaterState(raw: string | undefined): Persisted
       : [];
     const resetAt = normalizeResetAt(typeof parsed.resetAt === 'string' ? parsed.resetAt : null);
     const updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date(0).toISOString();
+    const rawHwmUpdatedAtMs = Number(parsed.hwmUpdatedAtMs);
+    const hwmUpdatedAtMs =
+      Number.isFinite(rawHwmUpdatedAtMs) && rawHwmUpdatedAtMs >= 0 ? rawHwmUpdatedAtMs : 0;
+    const hwmCheckpoints = Array.isArray(parsed.hwmCheckpoints)
+      ? parsed.hwmCheckpoints
+          .filter(
+            (c): c is { atMs: number; hwm: number } =>
+              Boolean(c) &&
+              typeof c === 'object' &&
+              Number.isFinite(Number((c as { atMs?: unknown }).atMs)) &&
+              Number.isFinite(Number((c as { hwm?: unknown }).hwm)) &&
+              Number((c as { hwm?: unknown }).hwm) >= 0,
+          )
+          .map((c) => ({ atMs: Math.trunc(Number(c.atMs)), hwm: Number(c.hwm) }))
+          .slice(-MAX_HWM_CHECKPOINTS)
+      : [];
     return {
       hwm,
       lastRealizedBalance,
@@ -128,6 +149,8 @@ export function parsePersistedHighWaterState(raw: string | undefined): Persisted
       scanCursorMs,
       seenTransferKeys,
       netTransferUsd,
+      ...(hwmUpdatedAtMs > 0 ? { hwmUpdatedAtMs } : {}),
+      ...(hwmCheckpoints.length > 0 ? { hwmCheckpoints } : {}),
       updatedAt,
     };
   } catch {
@@ -166,6 +189,8 @@ export function initHighWaterState(input: {
     scanCursorMs: baselineTimestampMs,
     seenTransferKeys: [],
     netTransferUsd: 0,
+    hwmUpdatedAtMs: baselineTimestampMs,
+    hwmCheckpoints: [{ atMs: baselineTimestampMs, hwm }],
     updatedAt: new Date(nowMs).toISOString(),
   };
 }
@@ -226,6 +251,11 @@ export function applyTransfersToHighWaterState(
   fresh.sort((a, b) => a.time - b.time);
 
   const previousHwm = state.hwm;
+  const prevCheckpoints = Array.isArray(state.hwmCheckpoints) ? state.hwmCheckpoints : [];
+  const prevHwmUpdatedAtMs =
+    typeof state.hwmUpdatedAtMs === 'number' && Number.isFinite(state.hwmUpdatedAtMs)
+      ? state.hwmUpdatedAtMs
+      : 0;
   let nextHwm: number;
   let deltaUsd = 0;
   let lastAdjustmentMs = state.lastAdjustmentMs;
@@ -234,6 +264,7 @@ export function applyTransfersToHighWaterState(
   if (fresh.length === 0) {
     nextHwm = Math.max(state.hwm, safeRealized, safePostPeak);
   } else {
+    const firstTransferMs = fresh[0]!.time;
     for (const item of fresh) {
       deltaUsd += item.amount;
       nextSeenKeys.push(item.key);
@@ -242,7 +273,23 @@ export function applyTransfersToHighWaterState(
 
     // 反推本批次转账前的已实现余额：E_pre = E_post - Σ(ΔC)
     let bal = Math.max(0, safeRealized - deltaUsd);
-    let hwm = Math.max(state.hwm, safePostPeak, bal);
+    // ⚠️ 严禁把转账后快照峰值 `safePostPeak` 混入转账前 `hwm`（否则入金后会把 +ΔC 双重计入，
+    // 瞬间制造 33%–50% 幽灵回撤永久触发总回撤熔断）。
+    // 若在 `/income` 到达前（如 30s 监控 `allowNetworkSync:false` 或索引延迟）`state.hwm` 已被入金后余额抬高，
+    // 优先从 `hwmCheckpoints` 回溯严格早于 `firstTransferMs` 的真实 HWM。
+    let preTransferStateHwm = state.hwm;
+    if (deltaUsd > 0 && prevHwmUpdatedAtMs >= firstTransferMs) {
+      const priorCheckpoint = [...prevCheckpoints]
+        .reverse()
+        .find((cp) => cp.atMs < firstTransferMs);
+      if (priorCheckpoint) {
+        preTransferStateHwm = priorCheckpoint.hwm;
+      } else {
+        // 兼容老状态无检查点：最多按「转账前余额」与「原高水位扣回净入金」较高者保底，绝不双计
+        preTransferStateHwm = Math.max(bal, Math.max(0, state.hwm - deltaUsd));
+      }
+    }
+    let hwm = Math.max(preTransferStateHwm, bal);
 
     for (const item of fresh) {
       if (item.amount > 0) {
@@ -257,6 +304,25 @@ export function applyTransfersToHighWaterState(
 
     nextHwm = Math.max(hwm, safeRealized);
   }
+
+  // 维护 HWM 检查点：保留转账前历史基线；若本次应用了转账校正，清理 >= firstTransferMs 的未校准临时点
+  let nextCheckpoints =
+    fresh.length > 0
+      ? prevCheckpoints.filter((cp) => cp.atMs < fresh[0]!.time)
+      : [...prevCheckpoints];
+  const lastCp = nextCheckpoints[nextCheckpoints.length - 1];
+  if (!lastCp || Math.abs(lastCp.hwm - nextHwm) > 1e-6 || fresh.length > 0) {
+    nextCheckpoints.push({ atMs: nowMs, hwm: nextHwm });
+  }
+  if (nextCheckpoints.length > MAX_HWM_CHECKPOINTS) {
+    nextCheckpoints = nextCheckpoints.slice(-MAX_HWM_CHECKPOINTS);
+  }
+  const nextHwmUpdatedAtMs =
+    fresh.length > 0 || nextHwm > previousHwm + 1e-9
+      ? nowMs
+      : prevHwmUpdatedAtMs > 0
+        ? prevHwmUpdatedAtMs
+        : state.baselineTimestampMs;
 
   let nextScanCursorMs = state.scanCursorMs;
   if (input.fetchSucceeded) {
@@ -284,6 +350,8 @@ export function applyTransfersToHighWaterState(
       scanCursorMs: nextScanCursorMs,
       seenTransferKeys: trimmedSeen,
       netTransferUsd: nextNetTransfer,
+      hwmUpdatedAtMs: nextHwmUpdatedAtMs,
+      hwmCheckpoints: nextCheckpoints,
       updatedAt: new Date(nowMs).toISOString(),
     },
     appliedCount: fresh.length,

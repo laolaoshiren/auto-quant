@@ -304,6 +304,16 @@ export function OverviewPage() {
     [traders, liveByTrader],
   );
 
+  const liveRunningCount = useMemo(
+    () =>
+      traders.filter((t) => {
+        if (dryRunById[t.id]) return false;
+        const liveStatusNow = liveByTrader[t.id]?.status;
+        return liveStatusNow ? liveStatusNow === 'running' || liveStatusNow === 'safe_mode' : t.isRunning;
+      }).length,
+    [traders, liveByTrader, dryRunById],
+  );
+
   const fleet = useMemo(
     () =>
       fleetTotals({
@@ -332,6 +342,7 @@ export function OverviewPage() {
   const totalOpen = paperOnlyFleet ? fleet.paper.openPositions : fleet.openPositionsFleet;
   const unrealized = paperOnlyFleet ? fleet.paper.unrealizedPnl : fleet.unrealizedPnlFleet;
   const realizedPnl = paperOnlyFleet ? fleet.paper.realizedPnl : fleet.realizedPnlFleet;
+  const totalPnl = committedCapital > 0 ? accountEquity - committedCapital : realizedPnl + unrealized;
   const totalWins = paperOnlyFleet ? fleet.paper.wins : fleet.winsFleet;
   const totalLosses = paperOnlyFleet ? fleet.paper.losses : fleet.lossesFleet;
   const totalClosed = totalWins + totalLosses;
@@ -760,7 +771,7 @@ export function OverviewPage() {
             <div className="relative h-[205px] p-1 sm:h-[225px] xl:h-auto xl:min-h-[210px] xl:flex-1">
               <HeatclockCanvas
                 accountEquity={accountEquity}
-                realizedPnl={realizedPnl}
+                totalPnl={totalPnl}
                 returnPct={totalReturnPercent}
                 winRatePct={fleetWinRate}
                 wins={totalWins}
@@ -924,6 +935,8 @@ export function OverviewPage() {
                   totalSymbols={marketSymbols.length || system?.tradableSymbols || 0}
                   radarItems={radarItems}
                   runningCount={runningCount}
+                  liveRunningCount={liveRunningCount}
+                  paperOnly={paperOnlyFleet}
                   latestCycle={latestDecision?.cycleNumber ?? null}
                   openPositions={totalOpen}
                 />
@@ -1193,8 +1206,7 @@ export function OverviewPage() {
                             : 'text-white',
                         )}
                       >
-                        {pct >= 0 ? '+' : ''}
-                        {Math.abs(pct) >= 10 ? pct.toFixed(0) : pct.toFixed(1)}%
+                        {fmtPercent(pct, Math.abs(pct) >= 10 ? 0 : 1)}
                       </span>
                     </Link>
                   );

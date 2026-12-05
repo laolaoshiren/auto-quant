@@ -322,3 +322,59 @@ test('★★★ #154 P1 #16 & P2 #16：getUniverse 失败绝不把空快照写�
   assert.equal(oiRows.length, 1);
   assert.equal(oiRows[0]!.symbol, 'BTCUSDT');
 });
+
+test('★★★ P0：klineCache 跨 K 线周期桶边界立即失效（12:14:52 缓存绝不喂给 12:15:03 唤醒的 quant）', async () => {
+  let fakeNowMs = Date.parse('2026-12-04T12:14:52.000Z');
+  let fetchCalls = 0;
+
+  const market = {
+    serverNowMs: () => fakeNowMs,
+    ticker24h: async () => [],
+    premiumIndex: async () => [],
+    klines: async (_s: string, _tf: unknown, limit?: number) => makeKlines(limit ?? 30, 0.55),
+    fetchClosedKlines: async (_s: string, _tf: unknown, limit?: number) => {
+      fetchCalls += 1;
+      const bars = makeKlines(limit ?? 30, 0.55);
+      // 标记批次号便于断言拿到的是新桶数据
+      bars[bars.length - 1]!.close = 100 + fetchCalls;
+      return bars;
+    },
+    openInterest: async () => null,
+    openInterestHist: async () => [],
+    takerBuySellVolume: async () => [],
+    longShortRatio: async () => [],
+  } as unknown as MarketPort;
+
+  const service = new MarketDataService(market, makeRegistry(['BTCUSDT']));
+
+  // 1) 12:14:52 拉取 15m:96
+  const preClose = await service.getKlines('BTCUSDT', '15m', 96);
+  assert.equal(fetchCalls, 1);
+  assert.equal(preClose[preClose.length - 1]!.close, 101);
+
+  // 2) 12:14:58（同一 15m 桶、仅隔 6s）：应命中缓存与更小切片复用
+  fakeNowMs = Date.parse('2026-12-04T12:14:58.000Z');
+  const sameBucketSlice = await service.getKlines('BTCUSDT', '15m', 60);
+  assert.equal(fetchCalls, 1, '同一 15m 桶 15s 内必须复用切片缓存');
+  assert.equal(sameBucketSlice[sameBucketSlice.length - 1]!.close, 101);
+
+  // 3) 12:15:03（仅隔 11s < 15s TTL，但已跨过 12:15:00 15m 桶边界！）：精确 key 与切片都必须重新拉取
+  fakeNowMs = Date.parse('2026-12-04T12:15:03.000Z');
+  const postCloseSlice = await service.getKlines('BTCUSDT', '15m', 60);
+  assert.equal(fetchCalls, 2, '跨过 15m 整点后切片复用不得命中 12:14:52 旧桶缓存');
+  assert.equal(postCloseSlice[postCloseSlice.length - 1]!.close, 102);
+
+  const postCloseExact = await service.getKlines('BTCUSDT', '15m', 96);
+  assert.equal(fetchCalls, 3, '跨过 15m 整点后精确 key 不得命中 12:14:52 旧桶缓存');
+  assert.equal(postCloseExact[postCloseExact.length - 1]!.close, 103);
+
+  // 4) 12:15:10（同一新桶内 7s 后）：精确 key 60 命中 102，更大切片 80 复用 96（103），零额外请求
+  fakeNowMs = Date.parse('2026-12-04T12:15:10.000Z');
+  const reusedExact60 = await service.getKlines('BTCUSDT', '15m', 60);
+  assert.equal(fetchCalls, 3, '新桶内 15s 精确 key 应命中缓存');
+  assert.equal(reusedExact60[reusedExact60.length - 1]!.close, 102);
+
+  const reusedSlice80 = await service.getKlines('BTCUSDT', '15m', 80);
+  assert.equal(fetchCalls, 3, '新桶内 15s 请求 80 根应切片复用 96 根新缓存');
+  assert.equal(reusedSlice80[reusedSlice80.length - 1]!.close, 103);
+});
