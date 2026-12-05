@@ -806,14 +806,6 @@ export function TradersPage() {
                           <div
                             className={cn(
                               'font-semibold',
-                              stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
-                            )}
-                          >
-                            {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
-                          </div>
-                          <div
-                            className={cn(
-                              'text-xs',
                               stats ? pnlColor(calibratedOf(trader, stats).realizedPnl) : 'text-ink-faint',
                             )}
                           >
@@ -824,6 +816,14 @@ export function TradersPage() {
                             ) : (
                               '—'
                             )}
+                          </div>
+                          <div
+                            className={cn(
+                              'text-xs',
+                              stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
+                            )}
+                          >
+                            {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
                           </div>
                         </td>
                         <td className="td num text-right">
@@ -1023,17 +1023,22 @@ export function TradersPage() {
                       <div
                         className={cn(
                           'num mt-0.5 text-xl font-bold',
-                          stats ? pnlColor(calibratedOf(trader, stats).returnPercent) : 'text-ink-faint',
+                          stats ? pnlColor(calibratedOf(trader, stats).realizedPnl) : 'text-ink-faint',
                         )}
                       >
-                        {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
+                        {stats ? (
+                          <span className={pnlTip ? 'cursor-help' : undefined} data-aq-tip={pnlTip}>
+                            净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
                       </div>
                       {stats && (
                         <div
-                          className={cn('num mt-0.5 text-xs font-medium', pnlColor(calibratedOf(trader, stats).realizedPnl))}
-                          data-aq-tip={pnlTip}
+                          className={cn('num mt-0.5 text-xs font-medium', pnlColor(calibratedOf(trader, stats).returnPercent))}
                         >
-                          净 {fmtUsdSigned(calibratedOf(trader, stats).realizedPnl, 2)}
+                          {fmtPercent(calibratedOf(trader, stats).returnPercent)}
                         </div>
                       )}
                     </div>
