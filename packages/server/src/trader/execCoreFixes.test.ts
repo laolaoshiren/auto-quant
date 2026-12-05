@@ -29,7 +29,13 @@ import {
   traders,
   trades as tradeStore,
 } from '../store/repositories.js';
-import { AutoTrader, buildCppiStreakSamples, type DecisionModel } from './autoTrader.js';
+import {
+  AutoTrader,
+  buildCppiStreakSamples,
+  selectPersistedAtr15m,
+  touchAtr15mCache,
+  type DecisionModel,
+} from './autoTrader.js';
 import { bookClosedPositionForTrader } from './closeBooking.js';
 import { applyBreakevenGuardForTrader } from './mechanicalGuards.js';
 import { managedThesisStore } from '../managed/thesis.js';
@@ -2613,4 +2619,28 @@ test('★★★ 出入金高水位端到端回归：盈利后转出 50% 至现�
   assert.equal(reading3.blocked, true, '后续真实交易亏损超过 30% 必须准确触发总回撤熔断');
   assert.equal(reading3.kind, 'total_drawdown');
   assert.ok(Math.abs(reading3.drawdownPercent - 35) < 0.01);
+});
+
+test('★★★ 2026-12-05 回归：ATR15m 缓存采用真实 LRU 并置顶持仓标的，绝不被轮询山寨币挤出导致重启后宽追踪退化为 3.5%', () => {
+  const cache = new Map<string, number>();
+  // 模拟最早扫描进缓存的持仓币与核心币
+  touchAtr15mCache(cache, 'RIVERUSDT', 4.9);
+  touchAtr15mCache(cache, 'ETHUSDT', 2.1);
+
+  // 随后 AI500 连续轮询 130 个不同山寨币
+  for (let i = 0; i < 130; i += 1) {
+    touchAtr15mCache(cache, `ALT${i}USDT`, 1.5);
+  }
+  // RIVERUSDT 再次刷新 → 真实 LRU 必须移至队尾
+  touchAtr15mCache(cache, 'riverusdt', 4.85);
+
+  // 即使 ETHUSDT 未在最近 120 个内刷新，只要仍在持仓/挂单清单中，persist 仍必须置顶保留
+  const persisted = selectPersistedAtr15m(cache, ['ETHUSDT', 'RIVERUSDT'], 80);
+  assert.equal(Object.keys(persisted).length, 80);
+  assert.equal(persisted.RIVERUSDT, 4.85, '持仓高波动币 RIVERUSDT 必须保留真实 4.85% ATR15m');
+  assert.equal(persisted.ETHUSDT, 2.1, '已持仓但未进最近 80 轮榜的 ETHUSDT 也必须置顶保留');
+  // 即使不靠 pin，刚刷新过的 RIVERUSDT 也在 LRU 队尾得以保留
+  const lruOnly = selectPersistedAtr15m(cache, [], 10);
+  assert.equal(lruOnly.RIVERUSDT, 4.85, 'touchAtr15mCache 必须把刷新过的旧键移到 Map 尾部（真 LRU）');
+  assert.equal(lruOnly.ETHUSDT, undefined, '未刷新且未置顶的旧键才按 LRU 淘汰');
 });

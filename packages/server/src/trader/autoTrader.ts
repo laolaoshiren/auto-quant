@@ -931,6 +931,64 @@ export function parseIntelKeysOf(raw: string | null | undefined): string[] {
 }
 
 /**
+ * 更新 15m ATR% 真实 LRU 缓存：
+ * JS `Map.set` 对已有键原地更新不改插入顺序，必须先 `delete` 再 `set`，
+ * 否则最早扫描的核心币/持仓币会在截断持久化时被后来的山寨币挤出，导致重启后宽追踪退化为固定 3.5%。
+ */
+export function touchAtr15mCache(
+  cache: Map<string, number>,
+  symbol: string,
+  val: number,
+  maxSize = 200,
+): void {
+  if (!Number.isFinite(val) || val <= 0) return;
+  const sym = normalizeSymbol(symbol);
+  cache.delete(sym);
+  cache.set(sym, val);
+  if (cache.size > maxSize) {
+    const excess = cache.size - maxSize;
+    let dropped = 0;
+    for (const k of cache.keys()) {
+      cache.delete(k);
+      dropped += 1;
+      if (dropped >= excess) break;
+    }
+  }
+}
+
+/**
+ * 组装要持久化到 settings 的 15m ATR% 字典：
+ * 1) 强制置顶固定所有当前持仓与挂单标的，绝不被轮询山寨币挤出；
+ * 2) 其余名额按最近更新顺序（LRU 尾部）补满至 `maxEntries`。
+ */
+export function selectPersistedAtr15m(
+  cache: ReadonlyMap<string, number>,
+  pinnedSymbols: Iterable<string>,
+  maxEntries = 120,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  const pinnedSet = new Set<string>();
+  for (const raw of pinnedSymbols) {
+    const sym = normalizeSymbol(raw);
+    const val = cache.get(sym);
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      out[sym] = val;
+      pinnedSet.add(sym);
+    }
+  }
+  const remaining = Math.max(0, maxEntries - pinnedSet.size);
+  if (remaining > 0) {
+    const tail = Array.from(cache.entries())
+      .filter(([sym, val]) => !pinnedSet.has(sym) && Number.isFinite(val) && val > 0)
+      .slice(-remaining);
+    for (const [sym, val] of tail) {
+      out[sym] = val;
+    }
+  }
+  return out;
+}
+
+/**
  * P1-9：将同一仓位的 `manual_partial` 与终平按 `entryOrderId`（或同标连续开平窗）
  * 归并为完整 Round-Trip 净盈亏，并关联 `managed_theses.realized_r`（或 `netPnl / actualRiskUsd`）
  * 喂给 `summarizeEffectiveTradeStreak`，避免分批减仓拆散连胜/R 倍数导致防御档 `steppedUp` 失效。
@@ -1898,7 +1956,7 @@ export class AutoTrader {
     return `managed_atr15m:${this.deps.trader.id}`;
   }
 
-  /** 启动时恢复持久化 15m ATR 缓存，防止服务重启后首轮前追踪止损退化为固定 2.5%。 */
+  /** 启动时恢复持久化 15m ATR 缓存，防止服务重启后首轮前追踪止损退化为固定 3.5%。 */
   private loadPersistedAtr15m(): void {
     try {
       const raw = settings.get(this.atr15mCacheKey());
@@ -1906,7 +1964,7 @@ export class AutoTrader {
       const parsed = JSON.parse(raw) as Record<string, number>;
       for (const [sym, val] of Object.entries(parsed)) {
         if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-          this.lastAtr15mBySymbol.set(normalizeSymbol(sym), val);
+          touchAtr15mCache(this.lastAtr15mBySymbol, sym, val);
         }
       }
     } catch {
@@ -1917,10 +1975,16 @@ export class AutoTrader {
   private persistAtr15m(): void {
     try {
       if (this.lastAtr15mBySymbol.size === 0) return;
-      const out: Record<string, number> = {};
-      for (const [sym, val] of Array.from(this.lastAtr15mBySymbol.entries()).slice(-80)) {
-        if (Number.isFinite(val) && val > 0) out[sym] = val;
+      const traderId = this.deps.trader.id;
+      const pinned: string[] = [];
+      try {
+        for (const p of positionStore.open(traderId)) pinned.push(p.symbol);
+        for (const p of positionStore.pending(traderId)) pinned.push(p.symbol);
+      } catch {
+        /* 查持仓失败时仍按 LRU 尾部落盘 */
       }
+      const out = selectPersistedAtr15m(this.lastAtr15mBySymbol, pinned, 120);
+      if (Object.keys(out).length === 0) return;
       settings.set(this.atr15mCacheKey(), JSON.stringify(out));
     } catch {
       /* 持久化失败不阻断交易 */
@@ -4182,7 +4246,7 @@ export class AutoTrader {
               atr15mPct: Number.isFinite(d.radar.metrics.atr15mPct) ? d.radar.metrics.atr15mPct : null,
             });
             if (Number.isFinite(d.radar.metrics.atr15mPct) && d.radar.metrics.atr15mPct > 0) {
-              this.lastAtr15mBySymbol.set(d.symbol, d.radar.metrics.atr15mPct);
+              touchAtr15mCache(this.lastAtr15mBySymbol, d.symbol, d.radar.metrics.atr15mPct);
             }
           }
           for (const c of managedRadar.radarLeaderboard) {
@@ -4201,7 +4265,7 @@ export class AutoTrader {
               atr15mPct: Number.isFinite(c.metrics.atr15mPct) ? c.metrics.atr15mPct : null,
             });
             if (Number.isFinite(c.metrics.atr15mPct) && c.metrics.atr15mPct > 0) {
-              this.lastAtr15mBySymbol.set(c.symbol, c.metrics.atr15mPct);
+              touchAtr15mCache(this.lastAtr15mBySymbol, c.symbol, c.metrics.atr15mPct);
             }
           }
         }
@@ -5565,7 +5629,7 @@ export class AutoTrader {
             atr15mPct: Number.isFinite(hotScored.metrics.atr15mPct) ? hotScored.metrics.atr15mPct : null,
           });
           if (Number.isFinite(hotScored.metrics.atr15mPct) && hotScored.metrics.atr15mPct > 0) {
-            this.lastAtr15mBySymbol.set(sym, hotScored.metrics.atr15mPct);
+            touchAtr15mCache(this.lastAtr15mBySymbol, sym, hotScored.metrics.atr15mPct);
           }
         }
         snapshots.push(snap);
@@ -12006,7 +12070,7 @@ export class AutoTrader {
       if (peakR + 1e-9 >= beParams.trailTriggerR) {
         const atr15mPct =
           this.lastManagedRadarBySymbol.get(localPos.symbol)?.atr15mPct ??
-          this.lastAtr15mBySymbol.get(localPos.symbol) ??
+          this.lastAtr15mBySymbol.get(normalizeSymbol(localPos.symbol)) ??
           0;
         const minTrailDistPct = Math.max(
           Math.max(0, atr15mPct) * beParams.trailAtrMultiplier,
