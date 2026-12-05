@@ -29,6 +29,7 @@ import {
   accountExchangeKind,
   createExchangeConnection,
   isGateConnection,
+  resolvePaperPublicEnvironment,
   type CreateConnectionInput,
   type ExchangeConnectionFactories,
 } from './manager.js';
@@ -222,4 +223,17 @@ test('★★ dryRun 时才把 paperAccount 传给币安工厂（实盘不传）'
     recordingFactories(live),
   );
   assert.equal(live.binance[0]!.paperAccount, undefined, '实盘绝不能读本地台账冒充交易所余额');
+});
+
+test('★★★ 无账户纯模拟盘行情环境跟随全局 BINANCE_USE_TESTNET（生产必须连主网公开行情，避开 demo-fapi 僵尸合约）', () => {
+  assert.equal(
+    resolvePaperPublicEnvironment(false),
+    'production',
+    '生产环境（BINANCE_USE_TESTNET=false）下纯模拟盘必须读 fapi.binance.com 真实主网公开行情，避免 demo-fapi 下架僵尸币与百倍假量',
+  );
+  assert.equal(
+    resolvePaperPublicEnvironment(true),
+    'demo',
+    '显式开启 BINANCE_USE_TESTNET=true 时与 publicConnection 一致走 demo 公开行情',
+  );
 });

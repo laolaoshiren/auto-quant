@@ -13,6 +13,7 @@ import {
   type TraderStatus,
 } from '@aq/shared';
 import { connectExchange, preflight, type ExchangeConnection, type PreflightCheck } from '../binance/bootstrap.js';
+import type { BinanceEnvironment } from '../binance/endpoints.js';
 import type { AccountState } from '../binance/account.js';
 import { connectGate, gateEnvironmentOf, gateStartupChecks, type GateConnection } from '../gate/connection.js';
 import { BinanceUserDataStream } from '../binance/ws.js';
@@ -466,6 +467,18 @@ export async function createExchangeConnection(
     `暂不支持的交易所「${input.exchange}」—— 目前只接了 binance 与 gate。` +
       '不会回落到币安：拿别的交易所的凭据去币安下单是危险的行为。',
   );
+}
+
+/**
+ * 无绑定账户的纯模拟盘公开行情环境：与 `index.ts` 的 `publicConnection` 保持同一环境口径。
+ *
+ * 禁止硬编码 `'demo'`：`demo-fapi.binance.com` 存在数十个主网已下架（`SETTLING`）的僵尸合约
+ * （如 `QUICKUSDT`）与 4×–100× 虚假测试网成交量，会令 AI500 选币失真、并与主网 WS 脉冲流脑裂。
+ * `production` 公开行情（`/fapi/v1/*`）无需任何 API Key，配合 `dryRun: true` 与 `paperAccount`
+ * 100% 本地撮合记账，零实盘下单风险。
+ */
+export function resolvePaperPublicEnvironment(binanceUseTestnet: boolean): BinanceEnvironment {
+  return binanceUseTestnet ? 'demo' : 'production';
 }
 
 function connectionCacheKey(traderId: number, dryRun: boolean): string {
@@ -1292,8 +1305,8 @@ export class TraderManager {
         );
       }
       const connection = await connectExchange({
-        /* 模拟盘没有账户，就用 Demo 的公开行情端点（它不需要任何凭据）。 */
-        environment: 'demo',
+        /* 模拟盘无账户时与全局公开行情保持同一环境（生产默认连主网公开行情，避免 demo-fapi 僵尸合约与虚假成交量失真）。 */
+        environment: resolvePaperPublicEnvironment(env.binanceUseTestnet),
         dryRun: true,
         quiet: true,
         paperAccount: () => this.paperAccountStateOf(traderId),
