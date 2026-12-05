@@ -19,8 +19,10 @@ import {
   fmtTgSignedUsd,
   isWithinBeijingQuietHours,
   maskTelegramToken,
+  tgAccountTag,
   tgModeLabel,
   tgPnlDot,
+  tgShortSymbol,
 } from './telegramNotifier.js';
 
 /** 校验 Telegram HTML 标签严格配对，杜绝 `can't parse entities` 400 报错。 */
@@ -89,6 +91,11 @@ test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 格式化辅助函�
   assert.equal(tgModeLabel('ai_managed'), '智能托管');
   assert.equal(tgModeLabel('quant'), '纯量化');
   assert.equal(tgModeLabel('strategy'), '固定策略');
+  assert.equal(tgAccountTag(false), '实盘');
+  assert.equal(tgAccountTag(true), '模拟');
+  assert.equal(tgShortSymbol('BTCUSDT'), 'BTC');
+  assert.equal(tgShortSymbol('1000PEPEUSDT'), '1000PEPE');
+  assert.equal(tgShortSymbol('BTCUSDC'), 'BTCUSDC');
 
   // 2026-12-04 00:30 Beijing = 2026-12-03 16:30 UTC
   const bj0030 = Date.parse('2026-12-03T16:30:00.000Z');
@@ -270,19 +277,20 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
     assert.ok(msg.text.includes('<blockquote>'), '消息应使用卡片区块分区');
   }
 
-  // 开仓校验
+  // 开仓校验（结论置顶：短币种 + 价格去长尾 + 盈亏比 R）
+  assert.ok(sent[0]!.text.includes('开空 SOL'), '开仓首行应直出方向与精简币种名');
   assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
   assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));
-  assert.ok(sent[0]!.text.includes('R）'), '开仓止盈应显示盈亏比 R 倍数');
+  assert.ok(sent[0]!.text.includes('R)'), '开仓止盈应显示盈亏比 R 倍数');
 
-  // 平仓校验
-  assert.ok(sent[1]!.text.includes('💰 盈利平仓'));
-  assert.ok(sent[1]!.text.includes('+5.32 U'));
+  // 平仓校验（首行直出盈亏金额与币种）
+  assert.ok(sent[1]!.text.includes('💰 平仓 +5.32 U'), '平仓首行应直出净盈亏金额');
+  assert.ok(sent[1]!.text.includes('BTC 空 17x'));
 
-  // 入金校验
-  assert.ok(sent[2]!.text.includes('📥 外部入金校准'));
-  assert.ok(sent[2]!.text.includes('42.85 U'));
+  // 入金校验（首行直出变动金额）
+  assert.ok(sent[2]!.text.includes('📥 入金 +60.00 U'));
+  assert.ok(sent[2]!.text.includes('42.85'));
   assert.ok(sent[2]!.text.includes('102.85 U'));
 
   // 早报校验：实盘/模拟独立分区 + 中文模式名
