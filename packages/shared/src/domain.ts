@@ -2079,6 +2079,14 @@ export interface CloseReasonBreakdown {
   totalFee: number;
   /** 是否触发显著漏损高亮（如胜率极低且累计显著亏损）。 */
   isLeak: boolean;
+  /** 该平仓原因下已完成反事实回验的笔数。 */
+  cfEvaluated?: number;
+  /** 该平仓原因下判定为「及时躲坑」的笔数。 */
+  cfSavedLoss?: number;
+  /** 该平仓原因下判定为「过早下车」的笔数。 */
+  cfCutWinner?: number;
+  /** 该平仓原因下平仓后 +12h（不足 12h 用 +4h）平均顺向波动（%）。 */
+  cfAvgDelta12hPct?: number | null;
 }
 
 export interface EntryTypeBreakdown {
@@ -2112,6 +2120,14 @@ export interface CounterfactualSummary {
   modelCloseEvaluated: number;
   modelCloseSavedLoss: number;
   modelCloseCutWinner: number;
+  /** 仅针对亏损触发止损（`stop_loss` 且 `netPnl <= 0`）的反事实汇总。 */
+  stopLossEvaluated?: number;
+  stopLossSavedLoss?: number;
+  stopLossCutWinner?: number;
+  /** 仅针对移动/保本止损锁盈（`stop_loss` 且 `netPnl > 0`）的反事实汇总。 */
+  trailStopEvaluated?: number;
+  trailStopSavedLoss?: number;
+  trailStopCutWinner?: number;
 }
 
 export interface TradeQualityInsight {

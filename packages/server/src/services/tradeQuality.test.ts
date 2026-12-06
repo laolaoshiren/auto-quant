@@ -9,6 +9,7 @@ import {
   backfillTradeCounterfactuals,
   buildTradeQualityReport,
   computeTradeQualityReport,
+  createTradeCounterfactualScheduler,
   evaluatePostExitKlines,
   type DiagnosticTradeRow,
 } from './tradeQuality.js';
@@ -218,4 +219,179 @@ test('★★★ P1-4 回归：evaluatePostExitKlines 不把平仓所在 1h K 线
     (res.mfeAfter12hPct ?? 99) < 2,
     `平仓前 10:15 的高点 120 绝不可污染平仓后 MFE，实得 ${res.mfeAfter12hPct}%`,
   );
+});
+
+test('computeTradeQualityReport 拆分真止损与移动保本锁盈，并附带分原因反事实与超 60 笔全量统计', () => {
+  const mkTrade = (id: number, closeReason: string, netPnl: number): DiagnosticTradeRow => ({
+    id,
+    symbol: 'ETHUSDT',
+    side: 'short',
+    pnl: netPnl + 0.1,
+    fee: 0.1,
+    entryFee: 0.05,
+    fundingFee: 0,
+    netPnl,
+    closeReason,
+    openedAt: '2026-12-01T00:00:00.000Z',
+    closedAt: '2026-12-01T02:00:00.000Z',
+    entryOrderType: 'MARKET',
+  });
+
+  // 构造 65 笔已回验样本，验证 counterfactualSummary 不被 60 条前端展示截断
+  const tradesList: DiagnosticTradeRow[] = [];
+  const cfs = [];
+  for (let i = 1; i <= 65; i += 1) {
+    const isTrailWin = i <= 5;
+    const isRealSl = i > 5 && i <= 10;
+    const closeReason = isTrailWin || isRealSl ? 'stop_loss' : 'model_decision';
+    const netPnl = isTrailWin ? 1.5 : -1.0;
+    tradesList.push(mkTrade(i, closeReason, netPnl));
+    cfs.push({
+      tradeId: i,
+      symbol: 'ETHUSDT',
+      side: 'short' as const,
+      closeReason,
+      netPnl,
+      exitPrice: 2000,
+      closedAt: '2026-12-01T02:00:00.000Z',
+      price4h: isTrailWin ? 1940 : 2080,
+      price12h: isTrailWin ? 1900 : 2100,
+      delta4hPct: isTrailWin ? 3.0 : -4.0,
+      delta12hPct: isTrailWin ? 5.0 : -5.0,
+      mfeAfter12hPct: isTrailWin ? 5.5 : 0.2,
+      maeAfter12hPct: isTrailWin ? 0.3 : 5.2,
+      verdict: isTrailWin ? ('cut_winner' as const) : ('saved_loss' as const),
+      detail: 'test',
+      evaluatedAt: '2026-12-02T00:00:00.000Z',
+    });
+  }
+
+  const report = computeTradeQualityReport({
+    traderId: 21,
+    windowDays: null,
+    trades: tradesList,
+    counterfactuals: cfs,
+    pendingCounterfactualCount: 0,
+  });
+
+  // 汇总覆盖全量 65 笔，明细仅截断前 60 笔控制包体
+  assert.equal(report.counterfactualSummary.evaluatedCount, 65);
+  assert.equal(report.counterfactuals.length, 60);
+
+  // 真止损（亏）与移动保本锁盈（盈）严格分桶
+  const realSl = report.byCloseReason.find((r) => r.reason === 'stop_loss');
+  const trailWin = report.byCloseReason.find((r) => r.reason === 'trailing_stop_profit');
+  assert.ok(realSl, '应存在真止损分桶');
+  assert.ok(trailWin, '应存在移动保本锁盈分桶');
+  assert.equal(realSl.count, 5);
+  assert.equal(realSl.cfEvaluated, 5);
+  assert.equal(realSl.cfSavedLoss, 5);
+  assert.equal(realSl.cfCutWinner, 0);
+  assert.equal(trailWin.count, 5);
+  assert.equal(trailWin.cfEvaluated, 5);
+  assert.equal(trailWin.cfCutWinner, 5);
+  assert.equal(report.counterfactualSummary.stopLossSavedLoss, 5);
+  assert.equal(report.counterfactualSummary.trailStopCutWinner, 5);
+  assert.ok(report.insights.some((i) => i.title.includes('移动保本止损疑似锁利偏早')));
+  assert.ok(report.insights.some((i) => i.title.includes('真止损截断有效')));
+});
+
+test('createTradeCounterfactualScheduler 自动追平待回验成交并冷却坏标避免卡死队列', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-cf-sched-'));
+  try {
+    initDb(join(dir, 'test.sqlite'));
+    const model = aiModels.create({
+      provider: 'openai',
+      label: 'm',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+    const trader = traders.create({
+      name: '自动回填测试',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 100,
+      dryRun: true,
+      mode: 'quant',
+    });
+
+    const nowMs = Date.parse('2026-12-06T12:00:00.000Z');
+    const closedBad = nowMs - 14 * 3_600_000;
+    const closedGood = nowMs - 16 * 3_600_000;
+    // 较新的一笔是已下架/无 K 线坏标，较旧的一笔是正常标的；单轮预算=1 时第 2 轮必须跳过坏标追平正常标
+    trades.insert({
+      traderId: trader.id,
+      symbol: 'DELISTEDUSDT',
+      side: 'long',
+      quantity: 10,
+      entryPrice: 1,
+      exitPrice: 0.95,
+      leverage: 5,
+      grossPnl: -0.5,
+      entryFee: 0.01,
+      exitFee: 0.01,
+      fundingFee: 0,
+      closeReason: 'stop_loss',
+      openedAt: new Date(closedBad - 3_600_000).toISOString(),
+      closedAt: new Date(closedBad).toISOString(),
+      source: 'bot',
+      entryOrderId: null,
+      exitOrderId: null,
+    });
+    trades.insert({
+      traderId: trader.id,
+      symbol: 'BTCUSDT',
+      side: 'short',
+      quantity: 0.01,
+      entryPrice: 50000,
+      exitPrice: 49500,
+      leverage: 10,
+      grossPnl: 5,
+      entryFee: 0.2,
+      exitFee: 0.2,
+      fundingFee: 0,
+      closeReason: 'stop_loss',
+      openedAt: new Date(closedGood - 3_600_000).toISOString(),
+      closedAt: new Date(closedGood).toISOString(),
+      source: 'bot',
+      entryOrderId: null,
+      exitOrderId: null,
+    });
+
+    const scheduler = createTradeCounterfactualScheduler(
+      async (symbol, startTime) => {
+        if (symbol === 'DELISTEDUSDT') return [];
+        return makeBars(startTime + 3_600_000, [
+          49600, 49700, 49900, 50100, 50300, 50500, 50600, 50700, 50800, 50900, 51000, 51200,
+        ]);
+      },
+      { maxTradesPerTick: 1, requestDelayMs: 0, failureCooldownMs: 3_600_000 },
+    );
+
+    try {
+      const r1 = await scheduler.runOnce(nowMs);
+      assert.equal(r1.evaluated, 0, '第 1 轮命中坏标无 K 线不应入库');
+      assert.equal(r1.remainingPending, 1, '扣除冷却坏标后仍剩 1 笔有效待回验');
+
+      const r2 = await scheduler.runOnce(nowMs + 10_000);
+      assert.equal(r2.evaluated, 1, '第 2 轮必须跳过冷却中的坏标，成功回填 BTCUSDT');
+      assert.equal(r2.remainingPending, 0);
+
+      const report = buildTradeQualityReport(trader.id, { nowMs: nowMs + 10_000 });
+      assert.equal(report.counterfactualSummary.evaluatedCount, 1);
+      assert.equal(report.counterfactualSummary.trailStopSavedLoss, 1);
+    } finally {
+      scheduler.stop();
+    }
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1087,7 +1087,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         traderId,
         (symbol, startTime, endTime) =>
           deps.publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 24),
-        { maxTrades: 10, sinceIso },
+        { maxTrades: 25, sinceIso, delayMs: 80 },
       ).catch(() => undefined);
     }
     return buildTradeQualityReport(traderId, { days });

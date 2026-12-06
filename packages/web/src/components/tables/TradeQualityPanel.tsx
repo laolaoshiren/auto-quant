@@ -185,7 +185,7 @@ export function TradeQualityPanel({
             variant="ghost"
             busy={refreshingCf}
             onClick={() => void load({ refresh: true })}
-            title="拉取平仓后 +4h / +12h 公开 1h K 线，补齐最多 10 笔反事实回验结果"
+            title="拉取平仓后 +4h / +12h 公开 1h K 线，立即补齐最多 25 笔反事实回验（后台每 30 分钟自动回填）"
           >
             <RefreshCw aria-hidden className={cn('h-3 w-3', refreshingCf && 'animate-spin')} />
             刷新反事实回验
@@ -231,12 +231,14 @@ export function TradeQualityPanel({
           value={
             counterfactualSummary.evaluatedCount > 0
               ? `躲坑 ${counterfactualSummary.savedLossCount} / 早下车 ${counterfactualSummary.cutWinnerCount}`
-              : '未回验'
+              : counterfactualSummary.pendingCount > 0
+                ? `自动回填中 (${counterfactualSummary.pendingCount})`
+                : '暂无满 4h 成交'
           }
           sub={
             counterfactualSummary.evaluatedCount > 0
-              ? `中性 ${counterfactualSummary.neutralCount} · 共 ${counterfactualSummary.evaluatedCount} 笔`
-              : '点击右上角刷新回验'
+              ? `中性 ${counterfactualSummary.neutralCount} · 共 ${counterfactualSummary.evaluatedCount} 笔 · 30m 自动回填`
+              : '后台每 30 分钟自动拉取 +4h/+12h K 线'
           }
         />
       </div>
@@ -293,7 +295,8 @@ export function TradeQualityPanel({
                       <th className="px-2 py-1.5 text-right font-medium">笔数</th>
                       <th className="px-2 py-1.5 text-right font-medium">胜率</th>
                       <th className="px-2 py-1.5 text-right font-medium">笔均</th>
-                      <th className="px-3 py-1.5 text-right font-medium">净盈亏</th>
+                      <th className="px-2 py-1.5 text-right font-medium">净盈亏</th>
+                      <th className="px-3 py-1.5 text-right font-medium">反事实(躲/早)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-base-800/70">
@@ -316,8 +319,28 @@ export function TradeQualityPanel({
                         <td className={cn('num px-2 py-1.5 text-right', pnlColor(row.avgNetPnl))}>
                           {fmtUsdSigned(row.avgNetPnl)}
                         </td>
-                        <td className={cn('num px-3 py-1.5 text-right font-semibold', pnlColor(row.netPnl))}>
+                        <td className={cn('num px-2 py-1.5 text-right font-semibold', pnlColor(row.netPnl))}>
                           {fmtUsdSigned(row.netPnl)}
+                        </td>
+                        <td
+                          className="num whitespace-nowrap px-3 py-1.5 text-right text-ink-lo"
+                          title={
+                            row.cfAvgDelta12hPct != null
+                              ? `平仓后 +12h 均值顺向变化 ${fmtPctSigned(row.cfAvgDelta12hPct)}`
+                              : undefined
+                          }
+                        >
+                          {(row.cfEvaluated ?? 0) > 0 ? (
+                            <span>
+                              <span className="text-up">{row.cfSavedLoss ?? 0}</span>
+                              <span className="mx-0.5 text-ink-faint">/</span>
+                              <span className={(row.cfCutWinner ?? 0) > 0 ? 'text-down' : 'text-ink-mid'}>
+                                {row.cfCutWinner ?? 0}
+                              </span>
+                            </span>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -431,14 +454,44 @@ export function TradeQualityPanel({
               </span>
             </div>
 
+            {counterfactualSummary.evaluatedCount > 0 &&
+              ((counterfactualSummary.stopLossEvaluated ?? 0) > 0 ||
+                (counterfactualSummary.trailStopEvaluated ?? 0) > 0 ||
+                counterfactualSummary.modelCloseEvaluated > 0) && (
+                <div className="flex flex-wrap items-center gap-2 border-b border-base-800/70 bg-base-950/50 px-3 py-1.5 text-[11px] text-ink-mid">
+                  <span className="text-ink-faint">按离场类型归因：</span>
+                  {(counterfactualSummary.stopLossEvaluated ?? 0) > 0 && (
+                    <span className="num rounded border border-base-750 bg-base-900 px-2 py-0.5">
+                      触发止损({counterfactualSummary.stopLossEvaluated}) ·{' '}
+                      <span className="text-up">躲坑 {counterfactualSummary.stopLossSavedLoss ?? 0}</span> /{' '}
+                      <span className="text-down">早下车 {counterfactualSummary.stopLossCutWinner ?? 0}</span>
+                    </span>
+                  )}
+                  {(counterfactualSummary.trailStopEvaluated ?? 0) > 0 && (
+                    <span className="num rounded border border-base-750 bg-base-900 px-2 py-0.5">
+                      移动锁盈({counterfactualSummary.trailStopEvaluated}) ·{' '}
+                      <span className="text-up">躲坑 {counterfactualSummary.trailStopSavedLoss ?? 0}</span> /{' '}
+                      <span className="text-down">早下车 {counterfactualSummary.trailStopCutWinner ?? 0}</span>
+                    </span>
+                  )}
+                  {counterfactualSummary.modelCloseEvaluated > 0 && (
+                    <span className="num rounded border border-base-750 bg-base-900 px-2 py-0.5">
+                      AI 主动平({counterfactualSummary.modelCloseEvaluated}) ·{' '}
+                      <span className="text-up">躲坑 {counterfactualSummary.modelCloseSavedLoss}</span> /{' '}
+                      <span className="text-down">早下车 {counterfactualSummary.modelCloseCutWinner}</span>
+                    </span>
+                  )}
+                </div>
+              )}
+
             {counterfactuals.length === 0 ? (
               <div className="px-3 py-4 text-center text-ink-lo">
                 {counterfactualSummary.pendingCount > 0 ? (
                   <span>
-                    已有 <strong className="num text-ink-hi">{counterfactualSummary.pendingCount}</strong> 笔满 4 小时的平仓成交等待回验，点击右上角「刷新反事实回验」即可拉取历史 K 线生成报告。
+                    已有 <strong className="num text-ink-hi">{counterfactualSummary.pendingCount}</strong> 笔满 4 小时的平仓成交等待回验（后台将自动逐批回填，也可点右上角「刷新反事实回验」立即执行）。
                   </span>
                 ) : (
-                  <span>暂无满足回验条件的成交（平仓满 4 小时后自动可回验）。</span>
+                  <span>暂无满足回验条件的成交（平仓满 4 小时后后台自动拉取 K 线回验）。</span>
                 )}
               </div>
             ) : (

@@ -210,9 +210,9 @@ interface PendingTradeDbRow {
 }
 
 export const tradeCounterfactualsStore = {
-  listByTrader(traderId: number, sinceIso?: string, limit = 60): TradeCounterfactualView[] {
+  listByTrader(traderId: number, sinceIso?: string, limit = 2000): TradeCounterfactualView[] {
     const db = getDb();
-    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200);
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 2000);
     const rows = sinceIso
       ? db.all<CounterfactualDbRow>(
           `SELECT cf.trade_id, cf.trader_id, cf.symbol, cf.side, cf.exit_price, cf.closed_at,
@@ -309,6 +309,31 @@ export const tradeCounterfactualsStore = {
     );
   },
 
+  /**
+   * 找出所有存在待回验平仓成交的机器人 ID（运行中机器人优先），供后台调度器逐个追平。
+   */
+  listTradersWithPending(nowMs: number = Date.now(), limit = 50): Array<{ traderId: number; pendingCount: number }> {
+    const db = getDb();
+    const cutoff4h = new Date(nowMs - FOUR_HOURS_MS).toISOString();
+    const cutoff12h = new Date(nowMs - TWELVE_HOURS_MS).toISOString();
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 200);
+    const rows = db.all<{ trader_id: number; cnt: number }>(
+      `SELECT t.trader_id, COUNT(*) AS cnt
+         FROM trades t
+         JOIN traders tr ON tr.id = t.trader_id
+         LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+        WHERE t.closed_at <= ?
+          AND (cf.trade_id IS NULL OR (cf.price_12h IS NULL AND t.closed_at <= ?))
+        GROUP BY t.trader_id
+        ORDER BY CASE WHEN tr.status = 'running' THEN 0 ELSE 1 END ASC, MAX(t.closed_at) DESC
+        LIMIT ?`,
+      cutoff4h,
+      cutoff12h,
+      safeLimit,
+    );
+    return rows.map((r) => ({ traderId: r.trader_id, pendingCount: Number(r.cnt ?? 0) }));
+  },
+
   /** 查找平仓满 4 小时仍未回验，或满 12 小时仍缺 12h 数据的成交行。 */
   findPendingTrades(
     traderId: number,
@@ -319,7 +344,7 @@ export const tradeCounterfactualsStore = {
     const db = getDb();
     const cutoff4h = new Date(nowMs - FOUR_HOURS_MS).toISOString();
     const cutoff12h = new Date(nowMs - TWELVE_HOURS_MS).toISOString();
-    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 50);
+    const safeLimit = Math.min(Math.max(1, Math.trunc(limit)), 100);
 
     if (sinceIso) {
       return db.all<PendingTradeDbRow>(
@@ -395,26 +420,61 @@ export type FetchKlines1hInRange = (
   endTime: number,
 ) => Promise<Kline[]>;
 
+export interface BackfillCounterfactualsResult {
+  evaluated: number;
+  failed: number;
+  skippedEmpty: number;
+  failedTradeIds: number[];
+}
+
 /**
  * 对待评估的平仓成交执行有界异步回填（单笔隔离错误，绝不抛穿）。
+ *
+ * `skipTradeIds` 用于跳过近期拉取失败/已下架无 K 线的标的，防止单笔死标永远卡住队列头。
  */
 export async function backfillTradeCounterfactuals(
   traderId: number,
   fetchKlines1h: FetchKlines1hInRange,
-  options?: { maxTrades?: number; nowMs?: number; sinceIso?: string },
-): Promise<{ evaluated: number; failed: number }> {
+  options?: {
+    maxTrades?: number;
+    nowMs?: number;
+    sinceIso?: string;
+    delayMs?: number;
+    skipTradeIds?: ReadonlySet<number>;
+  },
+): Promise<BackfillCounterfactualsResult> {
   const nowMs = options?.nowMs ?? Date.now();
-  const pending = tradeCounterfactualsStore.findPendingTrades(
+  const maxTrades = Math.min(Math.max(1, Math.trunc(options?.maxTrades ?? 10)), 100);
+  const skipSet = options?.skipTradeIds;
+  const fetchLimit = skipSet && skipSet.size > 0 ? Math.min(100, maxTrades + skipSet.size) : maxTrades;
+  const rawPending = tradeCounterfactualsStore.findPendingTrades(
     traderId,
     nowMs,
     options?.sinceIso,
-    options?.maxTrades ?? 10,
+    fetchLimit,
   );
+  const pending = (skipSet && skipSet.size > 0
+    ? rawPending.filter((r) => !skipSet.has(r.id))
+    : rawPending
+  ).slice(0, maxTrades);
+
+  const delayMs = Math.max(0, Math.trunc(options?.delayMs ?? 0));
   let evaluated = 0;
   let failed = 0;
-  for (const row of pending) {
+  let skippedEmpty = 0;
+  const failedTradeIds: number[] = [];
+
+  for (let i = 0; i < pending.length; i += 1) {
+    const row = pending[i]!;
     const closedMs = Date.parse(row.closed_at);
-    if (!Number.isFinite(closedMs)) continue;
+    if (!Number.isFinite(closedMs)) {
+      skippedEmpty += 1;
+      failedTradeIds.push(row.id);
+      continue;
+    }
+    if (i > 0 && delayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    }
     try {
       const klines = await fetchKlines1h(
         row.symbol,
@@ -442,15 +502,174 @@ export async function backfillTradeCounterfactuals(
           evaluation,
         });
         evaluated += 1;
+      } else {
+        skippedEmpty += 1;
+        failedTradeIds.push(row.id);
       }
     } catch (error) {
       failed += 1;
+      failedTradeIds.push(row.id);
       log.debug(
         `反事实回验跳过 trader=#${traderId} trade=#${row.id} ${row.symbol}：${(error as Error).message}`,
       );
     }
   }
-  return { evaluated, failed };
+  return { evaluated, failed, skippedEmpty, failedTradeIds };
+}
+
+export interface TradeCounterfactualScheduler {
+  start(): void;
+  stop(): void;
+  runOnce(nowMs?: number): Promise<{ evaluated: number; failed: number; remainingPending: number }>;
+}
+
+/**
+ * 后台定时反事实回填调度器：
+ * - 启动后短暂延迟（默认 15s）开始自动追平所有满 +4h/+12h 的平仓成交；
+ * - 若单轮受 `maxTradesPerTick` 截断且仍有待回验成交，自动在 `catchUpDelayMs`（默认 90s）后续跑，
+ *   直到历史全量追平后转入低频 `intervalMs`（默认 30m）常态巡检；
+ * - 单笔拉取失败或下架无 K 线标的进入内存冷却（6h，上限 500 条），绝不阻塞新成交回填。
+ */
+export function createTradeCounterfactualScheduler(
+  fetchKlines1h: FetchKlines1hInRange,
+  options?: {
+    initialDelayMs?: number;
+    intervalMs?: number;
+    catchUpDelayMs?: number;
+    maxTradesPerTick?: number;
+    requestDelayMs?: number;
+    failureCooldownMs?: number;
+  },
+): TradeCounterfactualScheduler {
+  const initialDelayMs = Math.max(0, options?.initialDelayMs ?? 15_000);
+  const intervalMs = Math.max(5_000, options?.intervalMs ?? 30 * 60_000);
+  const catchUpDelayMs = Math.max(1_000, options?.catchUpDelayMs ?? 90_000);
+  const maxTradesPerTick = Math.min(Math.max(1, Math.trunc(options?.maxTradesPerTick ?? 25)), 100);
+  const requestDelayMs = Math.max(0, options?.requestDelayMs ?? 120);
+  const failureCooldownMs = Math.max(60_000, options?.failureCooldownMs ?? 6 * 3_600_000);
+
+  let started = false;
+  let stopped = false;
+  let inFlight = false;
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
+  let periodicTimer: ReturnType<typeof setInterval> | null = null;
+  const failedCooldownUntil = new Map<number, number>();
+
+  const activeSkipSet = (nowMs: number): Set<number> => {
+    const skip = new Set<number>();
+    for (const [tradeId, until] of failedCooldownUntil.entries()) {
+      if (until > nowMs) skip.add(tradeId);
+      else failedCooldownUntil.delete(tradeId);
+    }
+    return skip;
+  };
+
+  const recordFailures = (ids: readonly number[], nowMs: number): void => {
+    for (const id of ids) {
+      if (failedCooldownUntil.size >= 500 && !failedCooldownUntil.has(id)) {
+        const oldest = failedCooldownUntil.keys().next().value;
+        if (oldest !== undefined) failedCooldownUntil.delete(oldest);
+      }
+      failedCooldownUntil.set(id, nowMs + failureCooldownMs);
+    }
+  };
+
+  const runOnce = async (
+    nowMs: number = Date.now(),
+  ): Promise<{ evaluated: number; failed: number; remainingPending: number }> => {
+    if (stopped || inFlight) {
+      return { evaluated: 0, failed: 0, remainingPending: 0 };
+    }
+    inFlight = true;
+    let totalEvaluated = 0;
+    let totalFailed = 0;
+    let remainingBudget = maxTradesPerTick;
+    let totalRemaining = 0;
+
+    try {
+      const candidates = tradeCounterfactualsStore.listTradersWithPending(nowMs, 50);
+      const skipSet = activeSkipSet(nowMs);
+      for (const item of candidates) {
+        if (stopped || remainingBudget <= 0) break;
+        const res = await backfillTradeCounterfactuals(item.traderId, fetchKlines1h, {
+          maxTrades: remainingBudget,
+          nowMs,
+          delayMs: requestDelayMs,
+          skipTradeIds: skipSet,
+        });
+        totalEvaluated += res.evaluated;
+        totalFailed += res.failed;
+        if (res.failedTradeIds.length > 0) {
+          recordFailures(res.failedTradeIds, nowMs);
+          for (const fid of res.failedTradeIds) skipSet.add(fid);
+        }
+        remainingBudget -= res.evaluated + res.failed + res.skippedEmpty;
+      }
+
+      if (!stopped) {
+        const after = tradeCounterfactualsStore.listTradersWithPending(nowMs, 50);
+        const rawRemaining = after.reduce((sum, r) => sum + r.pendingCount, 0);
+        totalRemaining = Math.max(0, rawRemaining - activeSkipSet(nowMs).size);
+      }
+
+      if (totalEvaluated > 0 || totalFailed > 0) {
+        log.info(
+          `[counterfactual] 自动反事实回填完成：回验 ${totalEvaluated} 笔` +
+            `${totalFailed > 0 ? `、失败 ${totalFailed} 笔` : ''}` +
+            `${totalRemaining > 0 ? `（仍有 ${totalRemaining} 笔待续跑）` : '（已全部追平）'}`,
+        );
+      }
+    } catch (error) {
+      log.warn(`[counterfactual] 自动反事实回填异常（下轮重试）：${(error as Error).message}`);
+    } finally {
+      inFlight = false;
+    }
+
+    if (!stopped && started && totalRemaining > 0 && totalEvaluated > 0 && !catchUpTimer) {
+      catchUpTimer = setTimeout(() => {
+        catchUpTimer = null;
+        void runOnce();
+      }, catchUpDelayMs);
+      catchUpTimer.unref();
+    }
+
+    return { evaluated: totalEvaluated, failed: totalFailed, remainingPending: totalRemaining };
+  };
+
+  return {
+    start() {
+      if (started) return;
+      started = true;
+      stopped = false;
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        void runOnce();
+      }, initialDelayMs);
+      initialTimer.unref();
+      periodicTimer = setInterval(() => {
+        void runOnce();
+      }, intervalMs);
+      periodicTimer.unref();
+    },
+    stop() {
+      stopped = true;
+      started = false;
+      if (initialTimer) {
+        clearTimeout(initialTimer);
+        initialTimer = null;
+      }
+      if (catchUpTimer) {
+        clearTimeout(catchUpTimer);
+        catchUpTimer = null;
+      }
+      if (periodicTimer) {
+        clearInterval(periodicTimer);
+        periodicTimer = null;
+      }
+    },
+    runOnce,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -463,6 +682,19 @@ function normalizeEntryOrderType(raw: string | null | undefined): 'MARKET' | 'LI
   if (up === 'MARKET') return 'MARKET';
   if (up === 'LIMIT') return 'LIMIT';
   return 'UNKNOWN';
+}
+
+function normalizeReasonBucketKey(closeReason: string, netPnl: number): string {
+  const raw = closeReason || 'unknown';
+  // 将「真止损（亏损）」与「移动/保本止损（盈利）」分开归因，避免两者盈亏相抵掩盖真实止损漏损与锁盈卖飞
+  if (raw === 'stop_loss' && netPnl > 0) return 'trailing_stop_profit';
+  return raw;
+}
+
+function labelForReasonBucket(bucketKey: string, netPnl: number): string {
+  if (bucketKey === 'trailing_stop_profit') return '移动止损（保本/锁盈）';
+  if (bucketKey === 'stop_loss') return '触发止损';
+  return closeReasonLabel(bucketKey, netPnl);
 }
 
 export function computeTradeQualityReport(input: {
@@ -513,7 +745,7 @@ export function computeTradeQualityReport(input: {
       sumLossesAbs += Math.abs(t.netPnl);
     }
 
-    const rKey = t.closeReason || 'unknown';
+    const rKey = normalizeReasonBucketKey(t.closeReason, t.netPnl);
     const rBucket = reasonMap.get(rKey) ?? { count: 0, wins: 0, totalFee: 0, netPnl: 0 };
     rBucket.count += 1;
     if (isWin) rBucket.wins += 1;
@@ -561,18 +793,44 @@ export function computeTradeQualityReport(input: {
       ? round2((totalFee / Math.max(Math.abs(sumGross) + totalFee, 1e-6)) * 100)
       : 0;
 
+  const cfByReason = new Map<
+    string,
+    { evaluated: number; savedLoss: number; cutWinner: number; deltaSum: number; deltaCount: number }
+  >();
+  for (const c of counterfactuals) {
+    const rKey = normalizeReasonBucketKey(c.closeReason, c.netPnl);
+    const b = cfByReason.get(rKey) ?? { evaluated: 0, savedLoss: 0, cutWinner: 0, deltaSum: 0, deltaCount: 0 };
+    b.evaluated += 1;
+    if (c.verdict === 'saved_loss') b.savedLoss += 1;
+    else if (c.verdict === 'cut_winner') b.cutWinner += 1;
+    const anchor = c.delta12hPct ?? c.delta4hPct;
+    if (typeof anchor === 'number' && Number.isFinite(anchor)) {
+      b.deltaSum += anchor;
+      b.deltaCount += 1;
+    }
+    cfByReason.set(rKey, b);
+  }
+
   const byCloseReason: CloseReasonBreakdown[] = [...reasonMap.entries()]
-    .map(([reason, b]) => ({
-      reason,
-      label: closeReasonLabel(reason, b.netPnl),
-      count: b.count,
-      wins: b.wins,
-      winRatePct: b.count > 0 ? round2((b.wins / b.count) * 100) : 0,
-      netPnl: round4(b.netPnl),
-      avgNetPnl: b.count > 0 ? round4(b.netPnl / b.count) : 0,
-      totalFee: round4(b.totalFee),
-      isLeak: b.netPnl < 0 && (b.count >= 3 || Math.abs(b.netPnl) >= 3),
-    }))
+    .map(([reason, b]) => {
+      const cf = cfByReason.get(reason);
+      return {
+        reason,
+        label: labelForReasonBucket(reason, b.netPnl),
+        count: b.count,
+        wins: b.wins,
+        winRatePct: b.count > 0 ? round2((b.wins / b.count) * 100) : 0,
+        netPnl: round4(b.netPnl),
+        avgNetPnl: b.count > 0 ? round4(b.netPnl / b.count) : 0,
+        totalFee: round4(b.totalFee),
+        isLeak: b.netPnl < 0 && (b.count >= 3 || Math.abs(b.netPnl) >= 3),
+        cfEvaluated: cf?.evaluated ?? 0,
+        cfSavedLoss: cf?.savedLoss ?? 0,
+        cfCutWinner: cf?.cutWinner ?? 0,
+        cfAvgDelta12hPct:
+          cf && cf.deltaCount > 0 ? round2(cf.deltaSum / cf.deltaCount) : null,
+      };
+    })
     .sort((a, b) => a.netPnl - b.netPnl);
 
   const ENTRY_LABELS: Record<'MARKET' | 'LIMIT' | 'UNKNOWN', string> = {
@@ -621,6 +879,14 @@ export function computeTradeQualityReport(input: {
   const modelCloseEvaluated = modelCloseList.length;
   const modelCloseSavedLoss = modelCloseList.filter((c) => c.verdict === 'saved_loss').length;
   const modelCloseCutWinner = modelCloseList.filter((c) => c.verdict === 'cut_winner').length;
+  const stopLossList = counterfactuals.filter((c) => c.closeReason === 'stop_loss' && c.netPnl <= 0);
+  const stopLossEvaluated = stopLossList.length;
+  const stopLossSavedLoss = stopLossList.filter((c) => c.verdict === 'saved_loss').length;
+  const stopLossCutWinner = stopLossList.filter((c) => c.verdict === 'cut_winner').length;
+  const trailStopList = counterfactuals.filter((c) => c.closeReason === 'stop_loss' && c.netPnl > 0);
+  const trailStopEvaluated = trailStopList.length;
+  const trailStopSavedLoss = trailStopList.filter((c) => c.verdict === 'saved_loss').length;
+  const trailStopCutWinner = trailStopList.filter((c) => c.verdict === 'cut_winner').length;
 
   const counterfactualSummary: CounterfactualSummary = {
     evaluatedCount,
@@ -631,6 +897,12 @@ export function computeTradeQualityReport(input: {
     modelCloseEvaluated,
     modelCloseSavedLoss,
     modelCloseCutWinner,
+    stopLossEvaluated,
+    stopLossSavedLoss,
+    stopLossCutWinner,
+    trailStopEvaluated,
+    trailStopSavedLoss,
+    trailStopCutWinner,
   };
 
   /* --- Auto-generated plain-Chinese insights ------------------------------ */
@@ -705,6 +977,46 @@ export function computeTradeQualityReport(input: {
       }
     }
 
+    if (stopLossEvaluated >= 4) {
+      const slCutPct = round2((stopLossCutWinner / stopLossEvaluated) * 100);
+      const slSavedPct = round2((stopLossSavedLoss / stopLossEvaluated) * 100);
+      if (slCutPct >= 45) {
+        insights.push({
+          level: 'warn',
+          title: `真止损疑似偏紧：${slCutPct}% 打损后行情又走回原方向`,
+          detail: `${stopLossEvaluated} 笔亏损止损中，${stopLossCutWinner} 笔离场后 +4h/+12h 反而按原方向走出一波主浪（仅 ${stopLossSavedLoss} 笔继续反向），可结合 /backtest 核查止损 ATR 呼吸宽度。`,
+        });
+      } else if (slSavedPct >= 50) {
+        insights.push({
+          level: 'good',
+          title: `真止损截断有效：${slSavedPct}% 打损后继续反向恶化`,
+          detail: `${stopLossEvaluated} 笔亏损止损中 ${stopLossSavedLoss} 笔成功躲过大回撤，仅 ${stopLossCutWinner} 笔被扫出后走主浪。`,
+        });
+      }
+    }
+
+    if (trailStopEvaluated >= 4) {
+      const trCutPct = round2((trailStopCutWinner / trailStopEvaluated) * 100);
+      if (trCutPct >= 45) {
+        insights.push({
+          level: 'warn',
+          title: `移动保本止损疑似锁利偏早：${trCutPct}% 扫出后继续顺行`,
+          detail: `${trailStopEvaluated} 笔盈利追踪止损中，${trailStopCutWinner} 笔被回抽扫掉后行情仍继续朝原方向运行，说明追踪呼吸距离偏窄导致趋势肥尾兑现不足。`,
+        });
+      }
+    }
+
+    if (modelCloseEvaluated >= 4) {
+      const mcCutPct = round2((modelCloseCutWinner / modelCloseEvaluated) * 100);
+      if (mcCutPct >= 40) {
+        insights.push({
+          level: 'bad',
+          title: `AI 主动平仓卖飞偏多：${modelCloseCutWinner}/${modelCloseEvaluated} 笔早下车`,
+          detail: `模型盘中主动平仓仅 ${modelCloseSavedLoss} 笔躲坑、却有 ${modelCloseCutWinner} 笔（${mcCutPct}%）错过后续顺势行情，建议减少主观中途砍单。`,
+        });
+      }
+    }
+
     if (netPnl > 0 && payoffRatio >= 1.2) {
       insights.push({
         level: 'good',
@@ -737,7 +1049,7 @@ export function computeTradeQualityReport(input: {
     byEntryType,
     symbolRanking,
     counterfactualSummary,
-    counterfactuals: counterfactuals.slice(0, 40),
+    counterfactuals: counterfactuals.slice(0, 60),
     insights,
   };
 }
@@ -822,7 +1134,8 @@ export function buildTradeQualityReport(
     entryOrderType: r.entry_order_id ? (entryTypeMap.get(String(r.entry_order_id)) ?? null) : null,
   }));
 
-  const counterfactuals = tradeCounterfactualsStore.listByTrader(traderId, sinceIso, 60);
+  // 拉取窗口内全部已回验记录参与汇总（上限 2000 与 rawTrades 对齐），避免超过 60 笔时漏统计历史反事实。
+  const counterfactuals = tradeCounterfactualsStore.listByTrader(traderId, sinceIso, 2000);
   const pendingCounterfactualCount = tradeCounterfactualsStore.countPending(
     traderId,
     nowMs,

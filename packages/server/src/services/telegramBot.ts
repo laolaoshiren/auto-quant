@@ -641,6 +641,25 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
     notes.push(
       `🧭 反事实  躲坑 <b>${counterfactualSummary.savedLossCount}</b> · 早下车 <b>${counterfactualSummary.cutWinnerCount}</b> · 中性 ${counterfactualSummary.neutralCount}`,
     );
+    const cfParts: string[] = [];
+    if ((counterfactualSummary.stopLossEvaluated ?? 0) > 0) {
+      cfParts.push(
+        `真止损 躲${counterfactualSummary.stopLossSavedLoss ?? 0}/早${counterfactualSummary.stopLossCutWinner ?? 0}`,
+      );
+    }
+    if ((counterfactualSummary.trailStopEvaluated ?? 0) > 0) {
+      cfParts.push(
+        `移动锁盈 躲${counterfactualSummary.trailStopSavedLoss ?? 0}/早${counterfactualSummary.trailStopCutWinner ?? 0}`,
+      );
+    }
+    if (counterfactualSummary.modelCloseEvaluated > 0) {
+      cfParts.push(
+        `AI平 躲${counterfactualSummary.modelCloseSavedLoss}/早${counterfactualSummary.modelCloseCutWinner}`,
+      );
+    }
+    if (cfParts.length > 0) {
+      notes.push(`   └ ${cfParts.join(' · ')}`);
+    }
   }
   for (const ins of insights.slice(0, 3)) {
     const icon = ins.level === 'bad' ? '🚨' : ins.level === 'good' ? '✨' : '⚠️';

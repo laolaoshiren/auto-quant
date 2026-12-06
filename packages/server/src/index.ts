@@ -9,6 +9,7 @@ import { buildServer, bootstrapOwnerAccount, recordUnhandledRejection } from './
 import { BalanceService } from './services/balance.js';
 import { TelegramBotController } from './services/telegramBot.js';
 import { initTelegramNotifier } from './services/telegramNotifier.js';
+import { createTradeCounterfactualScheduler } from './services/tradeQuality.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
 import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
@@ -133,6 +134,12 @@ async function main(): Promise<void> {
     telegramNotifier,
   });
   const telegramBot = new TelegramBotController(telegramNotifier, { manager, publicConnection });
+  const counterfactualScheduler =
+    typeof publicConnection.market?.klinesInRange === 'function'
+      ? createTradeCounterfactualScheduler((symbol, startTime, endTime) =>
+          publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 24),
+        )
+      : null;
   const app = await buildServer({
     vault,
     manager,
@@ -144,6 +151,7 @@ async function main(): Promise<void> {
   });
   telegramBot.start();
   eventRadar.start();
+  counterfactualScheduler?.start();
 
   /* --- HTTP ------------------------------------------------------------- */
   await app.listen({ port: env.port, host: env.host });
@@ -214,6 +222,7 @@ async function main(): Promise<void> {
     log.info(`收到 ${signal} 信号，正在关闭`);
     try {
       clearInterval(dbMaintenanceTimer);
+      counterfactualScheduler?.stop();
       /*
        * `stopAll` waits for any cycle still in flight before returning.
        *
