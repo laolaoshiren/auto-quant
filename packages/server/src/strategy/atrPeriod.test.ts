@@ -152,7 +152,7 @@ test('★ 非整数 / 重复的配置项不会导致取错 —— 按 String(per
  */
 test('★★★ 三处调用点都必须用 pickAtrSeries，且传入配置的 atrPeriods —— 不能写死 14', () => {
   const files: Array<[string, string]> = [
-    ['trader/autoTrader.ts', readFileSync(new URL('../trader/autoTrader.ts', import.meta.url), 'utf8')],
+    ['trader/pendingEntries.ts', readFileSync(new URL('../trader/pendingEntries.ts', import.meta.url), 'utf8')],
     ['strategy/prompt.ts', readFileSync(new URL('./prompt.ts', import.meta.url), 'utf8')],
   ];
 

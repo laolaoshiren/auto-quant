@@ -38,6 +38,7 @@ import test from 'node:test';
 
 const SRC = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const CLOSE_BOOKING_SRC = readFileSync(new URL('./closeBooking.ts', import.meta.url), 'utf8');
+const PENDING_ENTRIES_SRC = readFileSync(new URL('./pendingEntries.ts', import.meta.url), 'utf8');
 
 /** 剥注释但保留行号。 */
 function stripCommentsKeepLines(text: string): string {
@@ -107,24 +108,59 @@ const ALLOWED_CLOSE: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
+/** 抽取独立模块中每个 `export (async )?function` 的函数体。 */
+function exportedFunctions(code: string): Array<{ name: string; startLine: number; body: string }> {
+  const lines = code.split('\n');
+  const out: Array<{ name: string; startLine: number; body: string }> = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^export (?:async )?function ([a-zA-Z_$][\w$]*)\s*[(<]/.exec(lines[i] ?? '');
+    if (!m) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^export (?:async )?function /.test(lines[j] ?? '')) {
+        end = j;
+        break;
+      }
+    }
+    out.push({ name: m[1]!, startLine: i + 1, body: lines.slice(i, end).join('\n') });
+  }
+  return out;
+}
+
+const ALLOWED_PENDING_MODULE_CLOSE: ReadonlySet<string> = new Set([
+  'settlePendingEntriesForTrader',
+  'expireStalePendingEntriesForTrader',
+  'executeCancelPendingForTrader',
+  'cancelAllPendingEntriesForTrader',
+]);
+
 test('★★★ 每一个 `positionStore.close` 调用点都必须是"入账"或"只关挂单"', () => {
   const all = methods();
+  const pendingFns = exportedFunctions(stripCommentsKeepLines(PENDING_ENTRIES_SRC));
 
   /* 前置断言：必须真的解析出方法。 */
   assert.ok(all.length >= 20, `★ 只解析出 ${all.length} 个方法 —— 解析可能失效了`);
 
-  const closers = all.filter((m) => /positionStore\.close\(/.test(m.body));
+  const autoClosers = all.filter((m) => /positionStore\.close\(/.test(m.body));
+  const pendingClosers = pendingFns.filter((m) => /positionStore\.close\(/.test(m.body));
   assert.ok(
-    closers.length >= 4,
-    `★ 只找到 ${closers.length} 个调用 \`positionStore.close\` 的方法 —— 扫描可能失效了`,
+    autoClosers.length + pendingClosers.length >= 4,
+    `★ 只找到 ${autoClosers.length + pendingClosers.length} 个调用 \`positionStore.close\` 的方法 —— 扫描可能失效了`,
   );
 
-  const unknown = closers.filter((m) => !ALLOWED_CLOSE.has(m.name));
+  const unknown = [
+    ...autoClosers
+      .filter((m) => !ALLOWED_CLOSE.has(m.name))
+      .map((m) => `autoTrader.ts:${m.startLine} ${m.name}`),
+    ...pendingClosers
+      .filter((m) => !ALLOWED_PENDING_MODULE_CLOSE.has(m.name))
+      .map((m) => `pendingEntries.ts:${m.startLine} ${m.name}`),
+  ];
   assert.deepEqual(
-    unknown.map((m) => `${m.name}（第 ${m.startLine} 行）`),
+    unknown,
     [],
     '★★★ 这些方法调用了 `positionStore.close`，但**不在已知的两类里**：\n' +
-      unknown.map((m) => `      · ${m.name}（第 ${m.startLine} 行）`).join('\n') +
+      unknown.map((m) => `      · ${m}`).join('\n') +
       '\n    ⚠️ 这是五道闸门的第 ② 条不变量：「**每一次平仓都必须入账**」。\n' +
       '    ⚠️ `positionStore.close()` 既关**持仓行**也关**挂单行** —— 所以"有 close 调用"\n' +
       '    **不能推出**"这是一次平仓"。新增一个关仓点时必须先想清楚：\n' +

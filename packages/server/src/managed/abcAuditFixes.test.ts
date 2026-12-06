@@ -781,13 +781,15 @@ test('★ Stage 2 Track 1 生产链路闭环：manager.ts 透传 reasoningConten
   assert.equal(adapted.toolCalls?.[0]?.thoughtSignature, 'sig_gem_1');
   assert.equal(adapted.ttftMs, 95);
 
-  // 2) 源码不变量：manager.ts chat 包装走 adaptClientChatResult，autoTrader.ts DecisionModel.chat 声明 reasoningContent / thinkingBlocks / ToolChoice
+  // 2) 源码不变量：manager.ts chat 包装走 adaptClientChatResult，DecisionModel.chat 声明 reasoningContent / thinkingBlocks / ToolChoice（已抽离至 traderHelpers.ts 并由 autoTrader.ts re-export）
   const managerSrc = readFileSync(new URL('../trader/manager.ts', import.meta.url), 'utf8');
   const autoTraderSrc = readFileSync(new URL('../trader/autoTrader.ts', import.meta.url), 'utf8');
+  const traderHelpersSrc = readFileSync(new URL('../trader/traderHelpers.ts', import.meta.url), 'utf8');
   assert.match(managerSrc, /return adaptClientChatResult\(result\);/);
-  assert.match(autoTraderSrc, /reasoningContent\?: string;/);
-  assert.match(autoTraderSrc, /thinkingBlocks\?: unknown\[\];/);
-  assert.match(autoTraderSrc, /toolChoice\?: ToolChoice;/);
+  assert.match(autoTraderSrc, /type DecisionModel,/);
+  assert.match(traderHelpersSrc, /reasoningContent\?: string;/);
+  assert.match(traderHelpersSrc, /thinkingBlocks\?: unknown\[\];/);
+  assert.match(traderHelpersSrc, /toolChoice\?: ToolChoice;/);
 
   // 3) 多轮工具调用闭环验证：Round 1 返回 reasoningContent + thinkingBlocks，Round 2 收到的 messages 原样回传
   let callNum = 0;

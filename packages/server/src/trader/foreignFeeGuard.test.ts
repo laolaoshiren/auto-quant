@@ -38,8 +38,11 @@ import { codeOnly } from '../testUtils/sourceText.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const autoTraderSrc = readFileSync(join(here, 'autoTrader.ts'), 'utf8');
+const protectionFlowSrc = readFileSync(join(here, 'protectionFlow.ts'), 'utf8');
+const pendingEntriesSrc = readFileSync(join(here, 'pendingEntries.ts'), 'utf8');
 const incomeSrc = readFileSync(join(here, '..', 'binance', 'income.ts'), 'utf8');
 const autoTraderCode = codeOnly(autoTraderSrc);
+const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}`;
 const incomeCode = codeOnly(incomeSrc);
 
 test('★ autoTrader 里不能再有裸的手续费累加（§2.5 的六份副本）', () => {
@@ -48,7 +51,7 @@ test('★ autoTrader 里不能再有裸的手续费累加（§2.5 的六份副�
    * `commission` 的写法，全部必须消失 —— 结算资产与否只有 helper 能判断。
    */
   const bare = /Number\([A-Za-z_$][\w$]*\.commission\)/g;
-  const hits = [...autoTraderCode.matchAll(bare)].map((m) => m[0]);
+  const hits = [...`${autoTraderCode}\n${extractedCode}`.matchAll(bare)].map((m) => m[0]);
   assert.deepEqual(
     hits,
     [],
