@@ -9,8 +9,32 @@
  */
 
 import { existsSync } from 'node:fs';
-import { renderAsync, Resvg } from '@resvg/resvg-js';
+import { createRequire } from 'node:module';
 import { createLogger } from '../logger.js';
+
+type ResvgModule = typeof import('@resvg/resvg-js');
+
+let cachedResvgAsync: Promise<ResvgModule> | null = null;
+let cachedResvgSync: ResvgModule | null = null;
+
+/** 按需懒加载原生图形库：平时不渲染图片时不加载 `.node` 扩展，减少常驻内存与冷启动耗时。 */
+function loadResvgAsync(): Promise<ResvgModule> {
+  if (!cachedResvgAsync) {
+    cachedResvgAsync = import('@resvg/resvg-js').catch((err) => {
+      cachedResvgAsync = null;
+      throw err;
+    });
+  }
+  return cachedResvgAsync;
+}
+
+function loadResvgSync(): ResvgModule {
+  if (!cachedResvgSync) {
+    const req = createRequire(import.meta.url);
+    cachedResvgSync = req('@resvg/resvg-js') as ResvgModule;
+  }
+  return cachedResvgSync;
+}
 
 const log = createLogger('notify:telegram:card');
 
@@ -146,6 +170,7 @@ export function renderSvgToPng(svg: string): Buffer | null {
     return null;
   }
   try {
+    const { Resvg } = loadResvgSync();
     const resvg = new Resvg(svg, {
       font: {
         fontFiles: fontCfg.fontFiles,
@@ -170,6 +195,7 @@ export async function renderSvgToPngAsync(svg: string): Promise<Buffer | null> {
     return null;
   }
   try {
+    const { renderAsync } = await loadResvgAsync();
     const rendered = await renderAsync(svg, {
       font: {
         fontFiles: fontCfg.fontFiles,

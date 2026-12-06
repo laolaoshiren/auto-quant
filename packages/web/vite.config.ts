@@ -20,6 +20,9 @@ export default defineConfig({
       },
     },
   },
+  esbuild: {
+    drop: ['debugger'],
+  },
   build: {
     outDir: 'dist',
     sourcemap: false,
@@ -36,6 +39,9 @@ export default defineConfig({
             norm.includes('/node_modules/react-router')
           ) {
             return 'vendor-react';
+          }
+          if (norm.includes('/node_modules/lightweight-charts/')) {
+            return 'vendor-kline';
           }
           if (
             norm.includes('/node_modules/recharts/') ||

@@ -50,13 +50,15 @@ export interface DbMaintenanceOptions {
   checkpointMode?: 'PASSIVE' | 'TRUNCATE';
 }
 
+const MAX_STMT_CACHE = 256;
+
 /**
  * Thin, typed wrapper over `node:sqlite`. Using the built-in driver keeps the
  * project free of native build steps — there is nothing to compile on install.
  */
 export class Db {
   private readonly db: DatabaseSync;
-  /** Small prepared-statement cache: the trading loop reuses a few hot queries. */
+  /** Bounded prepared-statement cache: the trading loop reuses a few hot queries. */
   private readonly cache = new Map<string, StatementSync>();
 
   constructor(file: string) {
@@ -68,6 +70,10 @@ export class Db {
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA busy_timeout = 5000');
     this.db.exec('PRAGMA synchronous = NORMAL');
+    // 热点读性能调优：排序/聚合临时表放内存，页缓存提到 8MB，启用 64MB mmap 加速只读零拷贝
+    this.db.exec('PRAGMA temp_store = MEMORY');
+    this.db.exec('PRAGMA cache_size = -8000');
+    this.db.exec('PRAGMA mmap_size = 67108864');
   }
 
   /** Apply any migrations the database has not seen yet. */
@@ -146,6 +152,10 @@ export class Db {
   private prepare(sql: string): StatementSync {
     let stmt = this.cache.get(sql);
     if (!stmt) {
+      if (this.cache.size >= MAX_STMT_CACHE) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) this.cache.delete(oldest);
+      }
       stmt = this.db.prepare(sql);
       this.cache.set(sql, stmt);
     }

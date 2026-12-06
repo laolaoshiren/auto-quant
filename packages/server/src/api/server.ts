@@ -17,6 +17,7 @@ import {
   type AuthedRequest,
   type TokenPayload,
 } from './auth.js';
+import { registerResponseCompression } from './compression.js';
 import { isCorsOriginAllowed, parseCorsAllowedOrigins } from './corsOrigin.js';
 import {
   AppError,
@@ -89,6 +90,8 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
     logger: false,
     trustProxy,
   });
+
+  registerResponseCompression(app);
 
   const extraCorsOrigins = parseCorsAllowedOrigins(process.env.CORS_ALLOWED_ORIGINS);
   await app.register(cors, {
@@ -432,7 +435,7 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
      * 这套组合是标准做法：**入口不缓存、指纹资源永久缓存**。
      * 它同时消掉了"每次部署都要用户手动硬刷新"和"白下载没变的资源"两个问题。
      */
-    await app.register(fastifyStatic, { root: staticDir });
+    await app.register(fastifyStatic, { root: staticDir, preCompressed: true });
     /*
      * 缓存策略统一在这里下发（`@fastify/static` 的 `setHeaders` 选项在这版类型里
      * 不被接受，而 `onSend` 钩子对静态文件同样生效、类型也干净）。

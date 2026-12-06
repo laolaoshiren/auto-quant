@@ -17,7 +17,9 @@
     "dev": "npm run dev --workspace @aq/server",
     "dev:web": "npm run dev --workspace @aq/web",
     "start": "npm run start --workspace @aq/server",
-    "build": "npm run build --workspace @aq/web",
+    "build:server": "npm run build --workspace @aq/server",
+    "build:web": "npm run build --workspace @aq/web",
+    "build": "npm run build:server && npm run build:web",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "lint": "eslint packages/web/src",
     "test": "npm run test --workspace @aq/shared && npm run test --workspace @aq/server && npm run test --workspace @aq/web && npm run test:feed",
@@ -33,6 +35,7 @@
     "seed:demo:clean": "tsx packages/server/src/scripts/seedDemoData.ts --clean"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-plugin-react-hooks": "^5.2.0",
     "typescript-eslint": "^8.70.0"

@@ -223,6 +223,8 @@ $incrementalFiles = New-Object System.Collections.Generic.List[string]
 $deletedFiles = New-Object System.Collections.Generic.List[string]
 $needsWebBuild = $true
 $replaceWebDist = $true
+$needsServerBuild = $true
+$replaceServerDist = $true
 
 function Test-DeployExcludedPath([string]$relPath) {
     $norm = ($relPath.Replace('\', '/') -replace '^\./', '')
@@ -257,6 +259,7 @@ if (-not $Full -and -not $AllowDirty) {
                     $diffLines = @(& git -C $repoRoot -c core.quotePath=false diff --name-status --no-renames "$remoteCommit..$gitSha")
                     if ($LASTEXITCODE -eq 0 -and $diffLines.Count -le 120) {
                         $webTouched = $false
+                        $serverTouched = $false
                         foreach ($line in $diffLines) {
                             if ([string]::IsNullOrWhiteSpace($line)) { continue }
                             $parts = $line -split "`t", 2
@@ -264,8 +267,11 @@ if (-not $Full -and -not $AllowDirty) {
                             $status = $parts[0].Trim()
                             $path = $parts[1].Trim().Replace('\', '/')
                             if (Test-DeployExcludedPath $path) { continue }
-                            if ($path -like 'packages/web/*' -or $path -like 'packages/shared/*' -or $path -eq 'package.json' -or $path -eq 'package-lock.json') {
+                            if ($path -like 'packages/web/*' -or $path -like 'packages/shared/*' -or $path -eq 'scripts/compress-web-dist.mjs' -or $path -eq 'package.json' -or $path -eq 'package-lock.json') {
                                 $webTouched = $true
+                            }
+                            if ($path -like 'packages/server/*' -or $path -like 'packages/shared/*' -or $path -eq 'scripts/build-server.mjs' -or $path -eq 'package.json' -or $path -eq 'package-lock.json') {
+                                $serverTouched = $true
                             }
                             if ($status -eq 'D') {
                                 $deletedFiles.Add($path)
@@ -278,8 +284,10 @@ if (-not $Full -and -not $AllowDirty) {
                         $deployMode = 'incremental'
                         $needsWebBuild = $webTouched
                         $replaceWebDist = $webTouched
+                        $needsServerBuild = $serverTouched
+                        $replaceServerDist = $serverTouched
                         $remoteShort = $remoteCommit.Substring(0, 7)
-                        Write-Host "    ✓ 命中增量部署：$remoteShort → $($gitSha.Substring(0, 7))（变更 $($incrementalFiles.Count) 个，删除 $($deletedFiles.Count) 个，前端$(if ($webTouched) { '有改动→重建 dist' } else { '无改动→跳过 vite build 与 dist 传输' })）" -ForegroundColor Green
+                        Write-Host "    ✓ 命中增量部署：$remoteShort → $($gitSha.Substring(0, 7))（变更 $($incrementalFiles.Count) 个，删除 $($deletedFiles.Count) 个，后端$(if ($serverTouched) { '重建 dist' } else { '跳过' })，前端$(if ($webTouched) { '重建 dist' } else { '跳过' })）" -ForegroundColor Green
                     }
                 }
             }
@@ -306,17 +314,32 @@ if (-not $SkipBuild) {
         throw "类型检查失败，已中止部署（服务端的错误 build 抓不到，只有这一步能拦）"
     }
 
+    if ($needsServerBuild) {
+        $srvBuildLog = Join-Path $env:TEMP 'aq-build-server.log'
+        Write-Host "==> 本地预编译后端（单文件 ESM，去除生产 tsx/esbuild）" -ForegroundColor Cyan
+        & npm.cmd run build:server *> $srvBuildLog
+        if ($LASTEXITCODE -ne 0) {
+            Get-Content $srvBuildLog | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+            throw "后端预编译失败，已中止部署"
+        }
+        Get-Content $srvBuildLog | Select-String -Pattern 'built packages/server/dist' | Select-Object -First 2 | ForEach-Object { Write-Host "    $($_.Line.Trim())" }
+        $srvDistEntry = Join-Path $repoRoot 'packages/server/dist/index.mjs'
+        if (-not (Test-Path $srvDistEntry)) { throw "后端编译完成但找不到 packages/server/dist/index.mjs，已中止" }
+    } else {
+        Write-Host "==> 后端与 shared 无改动，自动跳过后端预编译" -ForegroundColor DarkGray
+    }
+
     if ($needsWebBuild) {
         $buildLog = Join-Path $env:TEMP 'aq-build.log'
-        Write-Host "==> 本地构建前端" -ForegroundColor Cyan
+        Write-Host "==> 本地构建前端（含 .br/.gz 静态预压缩）" -ForegroundColor Cyan
         $env:VITE_BUILD_COMMIT = (& git -C $repoRoot rev-parse --short HEAD).Trim()
         $env:VITE_BUILD_TIME = (Get-Date).ToString('MM-dd HH:mm')
-        & npm.cmd run build *> $buildLog
+        & npm.cmd run build:web *> $buildLog
         if ($LASTEXITCODE -ne 0) {
             Get-Content $buildLog | Select-String -Pattern 'error|✗' | Select-Object -First 12 | ForEach-Object { Write-Host "    $($_.Line.Trim())" -ForegroundColor Red }
             throw "本地构建失败，已中止部署（不会把陈旧产物传上去）"
         }
-        Get-Content $buildLog | Select-String -Pattern 'built in' | Select-Object -First 2 | ForEach-Object { Write-Host "    $($_.Line.Trim())" }
+        Get-Content $buildLog | Select-String -Pattern 'built in|pre-compressed' | Select-Object -First 3 | ForEach-Object { Write-Host "    $($_.Line.Trim())" }
 
         $distIndex = Join-Path $repoRoot 'packages/web/dist/index.html'
         if (-not (Test-Path $distIndex)) { throw "构建完成但找不到 packages/web/dist/index.html —— 产物不完整，已中止" }
@@ -325,6 +348,16 @@ if (-not $SkipBuild) {
     }
 } else {
     Write-Host "==> 跳过本地构建（-SkipBuild）" -ForegroundColor Yellow
+    if ($replaceServerDist) {
+        # 后端单文件编译仅需 ~110ms，即便传了 -SkipBuild 也自动刷新，避免把陈旧 dist/index.mjs 推上线
+        $srvBuildLog = Join-Path $env:TEMP 'aq-build-server.log'
+        & npm.cmd run build:server *> $srvBuildLog
+        if ($LASTEXITCODE -ne 0) {
+            Get-Content $srvBuildLog | Select-Object -First 20 | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+            throw "后端预编译失败，已中止部署"
+        }
+        Get-Content $srvBuildLog | Select-String -Pattern 'built packages/server/dist' | Select-Object -First 1 | ForEach-Object { Write-Host "    $($_.Line.Trim())" }
+    }
     if ($replaceWebDist -and -not (Test-Path (Join-Path $repoRoot 'packages/web/dist/index.html'))) {
         throw "packages/web/dist 不存在，无法跳过构建。去掉 -SkipBuild 或先手动构建一次。"
     }
@@ -357,6 +390,9 @@ try {
     $packList = New-Object System.Collections.Generic.List[string]
     $packList.Add('build-info.json')
     foreach ($f in $incrementalFiles) { $packList.Add($f) }
+    if ($replaceServerDist -and (Test-Path (Join-Path $repoRoot 'packages/server/dist'))) {
+      $packList.Add('packages/server/dist')
+    }
     if ($replaceWebDist -and (Test-Path (Join-Path $repoRoot 'packages/web/dist'))) {
       $packList.Add('packages/web/dist')
     }
@@ -388,6 +424,7 @@ try {
 }
 
 $replaceDistFlag = if ($replaceWebDist) { 'yes' } else { 'no' }
+$replaceServerDistFlag = if ($replaceServerDist) { 'yes' } else { 'no' }
 $safeDeleted = @($deletedFiles | Where-Object { $_ -and -not $_.StartsWith('/') -and -not $_.Contains('..') -and -not (Test-DeployExcludedPath $_) })
 $deletedB64 = if ($safeDeleted.Count -gt 0) {
     [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($safeDeleted -join "`n") + "`n"))
@@ -413,6 +450,7 @@ DEPLOY_SUCCEEDED=0
 SERVICE_RESTARTED=0
 NPM_INSTALLED=0
 DIST_REPLACED=0
+SERVER_DIST_REPLACED=0
 
 rollback_deploy() {
   if [ -s "`$NEW_FILES_LIST" ]; then
@@ -425,6 +463,13 @@ rollback_deploy() {
     if [ -d "`$BACKUP_DIR/packages/web/dist" ]; then
       mkdir -p "`$REMOTE_DIR/packages/web" 2>/dev/null || true
       mv -- "`$BACKUP_DIR/packages/web/dist" "`$REMOTE_DIR/packages/web/dist" 2>/dev/null || true
+    fi
+  fi
+  if [ "`$SERVER_DIST_REPLACED" -eq 1 ]; then
+    rm -rf -- "`$REMOTE_DIR/packages/server/dist" 2>/dev/null || true
+    if [ -d "`$BACKUP_DIR/packages/server/dist" ]; then
+      mkdir -p "`$REMOTE_DIR/packages/server" 2>/dev/null || true
+      mv -- "`$BACKUP_DIR/packages/server/dist" "`$REMOTE_DIR/packages/server/dist" 2>/dev/null || true
     fi
   fi
   if [ "`$NPM_INSTALLED" -eq 1 ]; then
@@ -473,6 +518,10 @@ if [ "$replaceDistFlag" = "yes" ] && [ ! -f "`$STAGE_DIR/packages/web/dist/index
   echo "    ✗ 暂存包缺少 packages/web/dist/index.html，中止部署（未改动运行目录）"
   exit 1
 fi
+if [ "$replaceServerDistFlag" = "yes" ] && [ ! -f "`$STAGE_DIR/packages/server/dist/index.mjs" ]; then
+  echo "    ✗ 暂存包缺少 packages/server/dist/index.mjs，中止部署（未改动运行目录）"
+  exit 1
+fi
 "@
 
 $remote += @"
@@ -492,10 +541,10 @@ LOCK_SRC="`$REMOTE_DIR/package-lock.json"
 if [ -f "`$STAGE_DIR/package-lock.json" ]; then
   LOCK_SRC="`$STAGE_DIR/package-lock.json"
 fi
-LOCK_HASH=`$(md5sum "`$LOCK_SRC" | cut -d' ' -f1)
+LOCK_HASH=`$(md5sum "`$LOCK_SRC" | cut -d' ' -f1)-srvonly
 STAMP_FILE="`$REMOTE_DIR/.deploy-lock-hash"
 if [ "`$(cat "`$STAMP_FILE" 2>/dev/null)" != "`$LOCK_HASH" ]; then
-    echo "==> 依赖有变化，正在暂存区预安装（npm ci --omit=dev）"
+    echo "==> 依赖有变化，正在暂存区预安装生产依赖（npm ci --omit=dev --workspace=@aq/server）"
     mkdir -p /tmp/aqhome
     chown autoquant:autoquant /tmp/aqhome 2>/dev/null || true
     for pkgrel in package.json package-lock.json packages/shared/package.json packages/server/package.json packages/web/package.json; do
@@ -505,16 +554,8 @@ if [ "`$(cat "`$STAMP_FILE" 2>/dev/null)" != "`$LOCK_HASH" ]; then
         fi
     done
     chown -R autoquant:autoquant "`$STAGE_DIR" 2>/dev/null || true
-    # ⚠️ **不能用 ``npm ci … 2>&1 | tail -2`` 放在 if 里（2026-10-11 审查发现）。**
-    #
-    # 管道的退出码是 ``tail`` 的 0，于是**安装失败也走 then 分支**、把 lock hash 写进 stamp，
-    # 下次部署直接"依赖未变化，跳过安装" —— 服务带着缺包重启，而本地照常打印「完成」。
-    #
-    # 修法是**先落到文件、再看退出码**，而不是给整个脚本加 ``set -o pipefail``：
-    # 后者会改变脚本里**所有**管道的语义（实测直接把部署打断：``tail: option used in
-    # invalid context -- 2``，而本地不检查 ssh 退出码、照样打印「完成」）。
-    # **只改有问题的那一行，别动全局语义。**
-    if (cd "`$STAGE_DIR" && sudo -u autoquant env PATH=/usr/local/node22/bin:"`$PATH" HOME=/tmp/aqhome npm ci --omit=dev --no-audit --no-fund > /tmp/aq-npm.log 2>&1); then
+    # 仅安装后端与 shared 生产依赖：前端已本地打包成静态资源，生产服务器绝不需要 React/Recharts/Radix/tsx/esbuild
+    if (cd "`$STAGE_DIR" && sudo -u autoquant env PATH=/usr/local/node22/bin:"`$PATH" HOME=/tmp/aqhome npm ci --omit=dev --workspace=@aq/server --workspace=@aq/shared --no-audit --no-fund > /tmp/aq-npm.log 2>&1); then
         tail -n 2 /tmp/aq-npm.log
         NPM_INSTALLED=1
     else
@@ -542,6 +583,16 @@ if [ "$replaceDistFlag" = "yes" ]; then
   mkdir -p "`$REMOTE_DIR/packages/web"
   mv -- "`$STAGE_DIR/packages/web/dist" "`$REMOTE_DIR/packages/web/dist"
   DIST_REPLACED=1
+fi
+
+if [ "$replaceServerDistFlag" = "yes" ]; then
+  if [ -d "`$REMOTE_DIR/packages/server/dist" ]; then
+    mkdir -p "`$BACKUP_DIR/packages/server"
+    mv -- "`$REMOTE_DIR/packages/server/dist" "`$BACKUP_DIR/packages/server/dist"
+  fi
+  mkdir -p "`$REMOTE_DIR/packages/server"
+  mv -- "`$STAGE_DIR/packages/server/dist" "`$REMOTE_DIR/packages/server/dist"
+  SERVER_DIST_REPLACED=1
 fi
 
 if [ "`$NPM_INSTALLED" -eq 1 ]; then
@@ -829,13 +880,40 @@ NETCONF
     echo "    已配置 IPv4 优先（drop-in）"
 fi
 
+# ── 生产运行器切换（去 tsx / esbuild，直接以 node 跑预编译单文件 JS）──────
+RUNTIMEUNIT=/etc/systemd/system/autoquant.service.d/runtime.conf
+if [ -f "`$REMOTE_DIR/packages/server/dist/index.mjs" ]; then
+    EXPECTED_EXEC="/usr/local/node22/bin/node `$REMOTE_DIR/packages/server/dist/index.mjs"
+    if ! grep -qF "ExecStart=`$EXPECTED_EXEC" "`$RUNTIMEUNIT" 2>/dev/null; then
+        mkdir -p /etc/systemd/system/autoquant.service.d
+        cat > "`$RUNTIMEUNIT" <<RTCONF
+[Service]
+# 生产直接运行预编译单文件 ESM，彻底消除 tsx 壳进程与 esbuild 常驻守护进程
+ExecStart=
+ExecStart=`$EXPECTED_EXEC
+RTCONF
+        systemctl daemon-reload
+        echo "    已切换生产运行器为预编译单进程 Node（去 tsx/esbuild）"
+    fi
+fi
+
+# 顺手清理运行目录根下历史残留的 _deploy*.tar.gz 临时包，防止磁盘堆积
+rm -f "`$REMOTE_DIR"/_deploy*.tar.gz 2>/dev/null || true
+
 SERVICE_RESTARTED=1
 systemctl restart autoquant
 
-# 值写错了等于没写 —— 重启后核对**新进程实际拿到的**环境变量。
+# 值写错了等于没写 —— 重启后核对新进程实际拿到的环境变量（等待 MainPID 就绪并用八进制 NUL 分隔防转义丢字符）。
 if [ -f "`$NETUNIT" ]; then
-    MAINPID=`$(systemctl show autoquant -p MainPID --value)
-    ACTUAL=`$(tr '\0' '\n' < /proc/`$MAINPID/environ 2>/dev/null | grep '^NODE_OPTIONS=' || true)
+    MAINPID=""
+    for _w in 1 2 3 4 5; do
+        MAINPID=`$(systemctl show autoquant -p MainPID --value 2>/dev/null || true)
+        if [ -n "`$MAINPID" ] && [ "`$MAINPID" != "0" ] && [ -r "/proc/`$MAINPID/environ" ]; then
+            break
+        fi
+        sleep 0.3
+    done
+    ACTUAL=`$(tr '\000' '\n' < "/proc/`$MAINPID/environ" 2>/dev/null | grep '^NODE_OPTIONS=' || true)
     if [ "`$ACTUAL" != "NODE_OPTIONS=--dns-result-order=ipv4first" ]; then
         echo "    ⚠️ NODE_OPTIONS 实际值不对：'`$ACTUAL'（期望 NODE_OPTIONS=--dns-result-order=ipv4first）"
     fi
