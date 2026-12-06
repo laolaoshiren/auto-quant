@@ -207,36 +207,74 @@ export function AppShell() {
           {/* Live Fleet Equity Capsule */}
           <Tooltip
             content={
-              shell.fleetLive.totalEquity !== null
-                ? `账户实时总净值${shell.fleetLive.isPaper ? '（模拟口径）' : ''}，点击跳转主力机器人`
-                : '点击查看机器人列表'
+              shell.fleetLive.totalEquity !== null ? (
+                <div className="space-y-1 text-xs leading-snug">
+                  <div className="font-medium text-ink-strong">
+                    运行中：{shell.runningCount}/{shell.totalCount} 台
+                    {shell.fleetLive.liveCount > 0 && shell.fleetLive.paperCount > 0
+                      ? `（实盘 ${shell.fleetLive.liveCount} · 模拟 ${shell.fleetLive.paperCount}）`
+                      : ''}
+                  </div>
+                  <div className="num text-ink-mid">
+                    {shell.fleetLive.isPaper ? '模拟总净值' : '实盘总净值'}：{fmtUsd(shell.fleetLive.totalEquity)}
+                    {pnl !== null ? ` · 持仓浮盈 ${fmtUsdSigned(pnl)}` : ''}
+                  </div>
+                  {!shell.fleetLive.isPaper && shell.fleetLive.paperEquity !== null && (
+                    <div className="num text-ink-lo">
+                      模拟对照净值：{fmtUsd(shell.fleetLive.paperEquity)}（未计入实盘）
+                    </div>
+                  )}
+                  <div className="text-[11px] text-ink-faint">点击跳转主力机器人</div>
+                </div>
+              ) : (
+                '点击查看机器人列表'
+              )
             }
           >
             <Link
               to={primaryTraderHref}
               className="hidden h-8 items-center gap-2 rounded-md border border-base-700 bg-base-850 px-2.5 text-xs transition-colors hover:border-base-600 hover:bg-base-800 lg:inline-flex"
             >
-              <span className="inline-flex items-center gap-1.5 text-ink-mid">
+              <span className="inline-flex items-center gap-1.5">
                 <span
                   className={cn(
-                    'h-1.5 w-1.5 rounded-full',
+                    'h-1.5 w-1.5 shrink-0 rounded-full',
                     shell.runningCount > 0 ? 'bg-up animate-pulse' : 'bg-ink-faint',
                   )}
                 />
-                <span className="tabular-nums font-medium">
+                <span className="hidden text-[11px] text-ink-lo xl:inline">运行</span>
+                <span className="tabular-nums font-semibold text-ink-hi">
                   {shell.runningCount}/{shell.totalCount}
                 </span>
               </span>
-              <span className="h-3 w-px bg-base-700" />
-              <span className="tabular-nums font-mono font-semibold text-ink-strong">
-                {shell.fleetLive.totalEquity !== null
-                  ? fmtUsd(shell.fleetLive.totalEquity)
-                  : '--'}
+              <span className="h-3.5 w-px bg-base-700/90" />
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    'rounded-[3px] px-1 py-0.5 text-[10px] font-medium leading-none',
+                    shell.fleetLive.isPaper
+                      ? 'bg-accent/15 text-accent'
+                      : 'bg-warn/15 text-warn',
+                  )}
+                >
+                  {shell.fleetLive.isPaper ? '模拟' : '实盘'}
+                </span>
+                <span className="tabular-nums font-mono font-semibold text-ink-strong">
+                  {shell.fleetLive.totalEquity !== null
+                    ? fmtUsd(shell.fleetLive.totalEquity)
+                    : '--'}
+                </span>
               </span>
               {pnl !== null && (
-                <span className={cn('tabular-nums font-mono text-[11px] font-medium', pnlTone)}>
-                  {fmtUsdSigned(pnl)}
-                </span>
+                <>
+                  <span className="h-3.5 w-px bg-base-700/90" />
+                  <span className="inline-flex items-center gap-1">
+                    <span className="text-[11px] text-ink-lo">浮盈</span>
+                    <span className={cn('tabular-nums font-mono text-xs font-semibold', pnlTone)}>
+                      {fmtUsdSigned(pnl)}
+                    </span>
+                  </span>
+                </>
               )}
             </Link>
           </Tooltip>
@@ -524,7 +562,9 @@ export function AppShell() {
                 </span>
               </div>
               <div className="mt-1 flex items-center justify-between">
-                <span className="text-ink-lo">账户总净值</span>
+                <span className="text-ink-lo">
+                  {shell.fleetLive.isPaper ? '模拟总净值' : '实盘总净值'}
+                </span>
                 <span className="tabular-nums font-mono font-semibold text-ink-strong">
                   {shell.fleetLive.totalEquity !== null
                     ? fmtUsd(shell.fleetLive.totalEquity)
@@ -536,6 +576,14 @@ export function AppShell() {
                   <span className="text-ink-lo">持仓浮盈</span>
                   <span className={cn('tabular-nums font-mono font-medium', pnlTone)}>
                     {fmtUsdSigned(pnl)}
+                  </span>
+                </div>
+              )}
+              {!shell.fleetLive.isPaper && shell.fleetLive.paperEquity !== null && (
+                <div className="mt-1 flex items-center justify-between">
+                  <span className="text-ink-lo">模拟对照净值</span>
+                  <span className="tabular-nums font-mono text-ink-mid">
+                    {fmtUsd(shell.fleetLive.paperEquity)}
                   </span>
                 </div>
               )}

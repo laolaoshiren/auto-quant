@@ -22,6 +22,9 @@ export interface FleetLiveSummary {
   totalEquity: number | null;
   unrealizedPnl: number | null;
   isPaper: boolean;
+  liveCount: number;
+  paperCount: number;
+  paperEquity: number | null;
   primaryTraderId: number | null;
 }
 
@@ -172,11 +175,17 @@ export function useShellData(): ShellState {
       : showPaper
         ? totals.paper.unrealizedPnl
         : totals.unrealizedPnlFleet;
-    const primary = running[0] ?? traders[0] ?? null;
+    const liveCount = traders.filter((t) => !dryRunMap[t.id]).length;
+    const paperCount = totals.paper.traderCount;
+    const paperEquity = !hasStats || paperCount === 0 ? null : totals.paper.equity;
+    const primary = running.find((t) => !dryRunMap[t.id]) ?? running[0] ?? traders[0] ?? null;
     return {
       totalEquity,
       unrealizedPnl,
       isPaper: showPaper,
+      liveCount,
+      paperCount,
+      paperEquity,
       primaryTraderId: primary?.id ?? null,
     };
   }, [traders, running, equityByTrader, stats, system?.dryRun]);
