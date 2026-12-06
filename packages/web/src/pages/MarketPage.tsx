@@ -39,7 +39,7 @@ import {
 import { CandlestickChart } from '../components/CandlestickChart';
 import { CoinIcon } from '../components/CoinIcon';
 import { ExchangeLogo } from '../components/ExchangeLogo';
-import { fmtCompactAmount, fmtInt, fmtPercent, fmtPriceUsd, pnlColor } from '../lib/format';
+import { fmtCompact, fmtCompactAmount, fmtInt, fmtPercent, fmtPriceUsd, pnlColor } from '../lib/format';
 
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d'] as const;
 type Interval = (typeof INTERVALS)[number];
@@ -63,12 +63,45 @@ const DEFAULT_DIR: Record<SortKey, SortDir> = {
   ai500: 'desc',
 };
 
-const SORT_LABEL: Record<Exclude<SortKey, 'ai500'>, string> = {
+const SORT_LABEL: Record<SortKey, string> = {
   symbol: '交易对',
+  ai500: 'AI500',
   price: '最新价',
   change: '24h 涨跌',
   volume: '24h 成交额',
 };
+
+const MICRO_TONE_CLASS: Record<Tone, string> = {
+  neutral: 'border-base-600/80 bg-base-800/80 text-ink-mid',
+  up: 'border-up/40 bg-up/12 text-up',
+  down: 'border-down/40 bg-down/12 text-down',
+  warn: 'border-warn/40 bg-warn/12 text-warn',
+  accent: 'border-accent/40 bg-accent/12 text-accent',
+  muted: 'border-base-700/80 bg-base-850/80 text-ink-lo',
+};
+
+function radarTierLabel(tier: ManagedRadarItemView['tier']): string {
+  if (tier === 'strong') return '强信号';
+  if (tier === 'watch') return '观察档';
+  return '常规';
+}
+
+function radarBiasLabel(bias: ManagedRadarItemView['bias']): string {
+  if (bias === 'long') return '偏多';
+  if (bias === 'short') return '偏空';
+  return '中性';
+}
+
+function formatRadarTooltip(
+  radar: ManagedRadarItemView,
+  arch: { label: string; tone: Tone } | null,
+): string {
+  const parts = [`AI500 评分 ${Math.round(radar.score)}（${radarTierLabel(radar.tier)} · ${radarBiasLabel(radar.bias)}）`];
+  if (arch) parts.push(`原型：${arch.label}`);
+  if (radar.wallBlocked) parts.push('触碰筹码墙拦截');
+  if (radar.deltaState) parts.push(radar.deltaState);
+  return parts.join(' · ');
+}
 
 function archetypeBadgeMeta(
   archetype?: ManagedRadarItemView['archetype'],
@@ -448,7 +481,14 @@ export function MarketPage() {
       </div>
 
       {/* 主分栏：左 交易对行情列表 / 右 TradingView 风格 K 线工作区 */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-[minmax(0,480px)_minmax(0,1fr)]">
+      <div
+        className={cn(
+          'grid min-h-0 flex-1 grid-cols-1 gap-3',
+          radarBySymbol.size > 0
+            ? 'xl:grid-cols-[minmax(0,520px)_minmax(0,1fr)]'
+            : 'xl:grid-cols-[minmax(0,460px)_minmax(0,1fr)]',
+        )}
+      >
         {/* 左侧交易对清单 */}
         <Panel
           title={
@@ -511,113 +551,171 @@ export function MarketPage() {
           ) : (
             <>
               <div ref={tableBoxRef} className="min-h-0 flex-1 overflow-auto">
-                <table className="w-full min-w-[280px] table-fixed border-collapse">
-                  <thead ref={theadRef} className="sticky top-0 z-10 bg-base-900">
-                    <tr className="border-b border-base-800">
-                      {(['symbol', 'price', 'change', 'volume'] as const).map((key) => (
-                        <th
-                          key={key}
-                          scope="col"
-                          aria-sort={sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
-                          className={cn(
-                            'th whitespace-nowrap px-1.5',
-                            key === 'symbol' && 'w-[44%] xl:w-[36%]',
-                            key === 'price' && 'w-[30%] text-right xl:w-[22%]',
-                            key === 'change' && 'w-[26%] text-right xl:w-[19%]',
-                            key === 'volume' && 'hidden text-right xl:table-cell xl:w-[23%]',
-                          )}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => toggleSort(key)}
-                            title={`按${SORT_LABEL[key]}排序`}
-                            className={cn(
-                              'inline-flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-ink-mid',
-                              key !== 'symbol' && 'flex-row-reverse',
-                              sortKey === key ? 'text-ink-hi' : 'text-ink-lo',
-                            )}
-                          >
-                            {SORT_LABEL[key]}
-                            {sortKey === key ? (
-                              sortDir === 'asc' ? (
-                                <ArrowUp aria-hidden className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <ArrowDown aria-hidden className="h-3 w-3 shrink-0" />
-                              )
-                            ) : (
-                              <span aria-hidden className="w-3 shrink-0" />
-                            )}
-                          </button>
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filtered.map((row) => {
-                      const isActive = row.symbol === selected;
-                      const radar = radarBySymbol.get(row.symbol.toUpperCase());
-                      const arch = radar ? archetypeBadgeMeta(radar.archetype) : null;
-                      return (
-                        <tr
-                          key={row.symbol}
-                          tabIndex={0}
-                          aria-current={isActive ? 'true' : undefined}
-                          onClick={() => selectSymbol(row.symbol)}
-                          onKeyDown={(event) => {
-                            if (event.key === 'Enter' || event.key === ' ') {
-                              event.preventDefault();
-                              selectSymbol(row.symbol);
-                            }
-                          }}
-                          className={cn(
-                            'h-10 cursor-pointer border-b border-base-800/70 transition-colors hover:bg-base-850/70 xl:h-8',
-                            isActive && 'bg-accent/12',
-                          )}
-                        >
-                          <td className="td !py-0 px-1.5">
-                            <div className="flex min-w-0 items-center gap-1.5">
-                              <CoinIcon symbol={row.symbol} className="h-4 w-4 shrink-0 text-[9px]" />
-                              <span className="truncate text-xs font-semibold text-ink-hi">
-                                {row.baseAsset}
-                                <span className="font-normal text-ink-faint">/U</span>
-                              </span>
-                              {radar && (
-                                <span className="ml-auto flex shrink-0 items-center gap-1">
-                                  <Badge
-                                    tone={radarScoreTone(radar)}
-                                    className="px-1 py-0 text-[10px]"
-                                    title={`AI500 评分 ${Math.round(radar.score)} · ${radar.tier}`}
-                                  >
-                                    {Math.round(radar.score)}
-                                  </Badge>
-                                  {arch && (
-                                    <Badge tone={arch.tone} className="hidden px-1 py-0 text-[10px] sm:inline-flex">
-                                      {arch.label}
-                                    </Badge>
-                                  )}
-                                </span>
+                {(() => {
+                  const showRadarCol = radarBySymbol.size > 0;
+                  const columns: SortKey[] = showRadarCol
+                    ? ['symbol', 'ai500', 'price', 'change', 'volume']
+                    : ['symbol', 'price', 'change', 'volume'];
+                  return (
+                    <table className="w-full min-w-[280px] table-fixed border-collapse">
+                      <thead ref={theadRef} className="sticky top-0 z-10 bg-base-900">
+                        <tr className="border-b border-base-800">
+                          {columns.map((key) => (
+                            <th
+                              key={key}
+                              scope="col"
+                              aria-sort={sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'}
+                              className={cn(
+                                'th whitespace-nowrap px-2',
+                                key === 'symbol' &&
+                                  (showRadarCol
+                                    ? 'w-[40%] text-left sm:w-[29%] xl:w-[27%]'
+                                    : 'w-[44%] text-left xl:w-[34%]'),
+                                key === 'ai500' && 'hidden text-right sm:table-cell sm:w-[21%] xl:w-[20%]',
+                                key === 'price' &&
+                                  (showRadarCol
+                                    ? 'w-[32%] text-right sm:w-[26%] xl:w-[20%]'
+                                    : 'w-[30%] text-right xl:w-[24%]'),
+                                key === 'change' &&
+                                  (showRadarCol
+                                    ? 'w-[28%] text-right sm:w-[24%] xl:w-[16%]'
+                                    : 'w-[26%] text-right xl:w-[20%]'),
+                                key === 'volume' &&
+                                  (showRadarCol
+                                    ? 'hidden text-right xl:table-cell xl:w-[17%]'
+                                    : 'hidden text-right xl:table-cell xl:w-[22%]'),
                               )}
-                            </div>
-                          </td>
-                          <td className="td num !py-0 whitespace-nowrap px-1.5 text-right text-xs text-ink-hi">
-                            {fmtPriceUsd(row.price)}
-                          </td>
-                          <td
-                            className={cn(
-                              'td num !py-0 whitespace-nowrap px-1.5 text-right text-xs font-medium',
-                              pnlColor(row.changePercent24h),
-                            )}
-                          >
-                            {fmtPercent(row.changePercent24h)}
-                          </td>
-                          <td className="td num !py-0 hidden whitespace-nowrap px-1.5 text-right text-xs text-ink-lo xl:table-cell">
-                            {fmtCompactAmount(row.quoteVolume24h, 'USDT')}
-                          </td>
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleSort(key)}
+                                title={
+                                  key === 'ai500'
+                                    ? '按 AI500 雷达综合评分排序'
+                                    : key === 'volume'
+                                      ? '按 24 小时 USDT 成交额排序'
+                                      : `按${SORT_LABEL[key]}排序`
+                                }
+                                className={cn(
+                                  'inline-flex items-center gap-0.5 rounded py-0.5 transition hover:text-ink-mid',
+                                  key === 'symbol' ? 'pl-0 pr-1' : 'justify-end pl-1 pr-0',
+                                  sortKey === key ? 'text-ink-hi' : 'text-ink-lo',
+                                )}
+                              >
+                                {key !== 'symbol' && sortKey === key && (
+                                  sortDir === 'asc' ? (
+                                    <ArrowUp aria-hidden className="h-3 w-3 shrink-0 text-accent" />
+                                  ) : (
+                                    <ArrowDown aria-hidden className="h-3 w-3 shrink-0 text-accent" />
+                                  )
+                                )}
+                                <span>{SORT_LABEL[key]}</span>
+                                {key === 'symbol' && sortKey === key && (
+                                  sortDir === 'asc' ? (
+                                    <ArrowUp aria-hidden className="h-3 w-3 shrink-0 text-accent" />
+                                  ) : (
+                                    <ArrowDown aria-hidden className="h-3 w-3 shrink-0 text-accent" />
+                                  )
+                                )}
+                              </button>
+                            </th>
+                          ))}
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
+                      </thead>
+                      <tbody>
+                        {filtered.map((row) => {
+                          const isActive = row.symbol === selected;
+                          const radar = radarBySymbol.get(row.symbol.toUpperCase());
+                          const arch = radar ? archetypeBadgeMeta(radar.archetype) : null;
+                          const radarTip = radar ? formatRadarTooltip(radar, arch) : undefined;
+                          return (
+                            <tr
+                              key={row.symbol}
+                              tabIndex={0}
+                              aria-current={isActive ? 'true' : undefined}
+                              onClick={() => selectSymbol(row.symbol)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter' || event.key === ' ') {
+                                  event.preventDefault();
+                                  selectSymbol(row.symbol);
+                                }
+                              }}
+                              className={cn(
+                                'h-10 cursor-pointer border-b border-base-800/60 transition-colors hover:bg-base-850/80 xl:h-[34px]',
+                                isActive && 'bg-accent/12 shadow-[inset_2px_0_0_var(--accent)]',
+                              )}
+                            >
+                              <td className="td !py-0 px-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <CoinIcon symbol={row.symbol} className="h-[18px] w-[18px] shrink-0 text-[9px]" />
+                                  <span className="truncate text-xs font-semibold text-ink-hi">
+                                    {row.baseAsset}
+                                    <span className="font-normal text-ink-faint">/U</span>
+                                  </span>
+                                </div>
+                              </td>
+                              {showRadarCol && (
+                                <td className="td !py-0 hidden whitespace-nowrap px-2 text-right sm:table-cell">
+                                  {radar ? (
+                                    <div
+                                      className="inline-flex items-center justify-end gap-1"
+                                      title={radarTip}
+                                    >
+                                      <span
+                                        className={cn(
+                                          'num inline-flex h-[18px] w-[26px] shrink-0 items-center justify-center rounded-[4px] border text-[10.5px] font-semibold leading-none',
+                                          MICRO_TONE_CLASS[radarScoreTone(radar)],
+                                        )}
+                                      >
+                                        {Math.round(radar.score)}
+                                      </span>
+                                      {arch ? (
+                                        <span
+                                          className={cn(
+                                            'inline-flex h-[18px] w-[34px] shrink-0 items-center justify-center rounded-[4px] border text-[10px] font-medium leading-none',
+                                            MICRO_TONE_CLASS[arch.tone],
+                                          )}
+                                        >
+                                          {arch.label}
+                                        </span>
+                                      ) : (
+                                        <span className="inline-block w-[34px] shrink-0" aria-hidden />
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <span className="num inline-flex h-[18px] w-[26px] items-center justify-center text-[11px] text-ink-faint/45">
+                                        —
+                                      </span>
+                                      <span className="inline-block w-[34px] shrink-0" aria-hidden />
+                                    </div>
+                                  )}
+                                </td>
+                              )}
+                              <td className="td num !py-0 whitespace-nowrap px-2 text-right text-xs text-ink-hi">
+                                {fmtPriceUsd(row.price)}
+                              </td>
+                              <td
+                                className={cn(
+                                  'td num !py-0 whitespace-nowrap px-2 text-right text-xs font-medium',
+                                  pnlColor(row.changePercent24h),
+                                )}
+                              >
+                                {fmtPercent(row.changePercent24h)}
+                              </td>
+                              <td
+                                className="td num !py-0 hidden whitespace-nowrap px-2 text-right text-xs text-ink-lo xl:table-cell"
+                                title={`24h 成交额 ${fmtCompactAmount(row.quoteVolume24h, 'USDT')}`}
+                              >
+                                {row.quoteVolume24h > 0 ? `$${fmtCompact(row.quoteVolume24h, 2)}` : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  );
+                })()}
               </div>
 
               {totalPages > 1 && (
@@ -677,12 +775,30 @@ export function MarketPage() {
                       {exchange === 'binance' ? '币安永续' : 'Gate 永续'}
                     </Badge>
                     {activeRadar && (
-                      <>
-                        <Badge tone={radarScoreTone(activeRadar)}>
+                      <span
+                        className="inline-flex items-center gap-1"
+                        title={formatRadarTooltip(activeRadar, activeArchetype)}
+                      >
+                        <span
+                          className={cn(
+                            'num inline-flex h-5 items-center rounded-[4px] border px-1.5 text-[11px] font-semibold leading-none',
+                            MICRO_TONE_CLASS[radarScoreTone(activeRadar)],
+                          )}
+                        >
                           AI500 {Math.round(activeRadar.score)}
-                        </Badge>
-                        {activeArchetype && <Badge tone={activeArchetype.tone}>{activeArchetype.label}</Badge>}
-                      </>
+                          {activeRadar.bias !== 'neutral' ? ` ${radarBiasLabel(activeRadar.bias)}` : ''}
+                        </span>
+                        {activeArchetype && (
+                          <span
+                            className={cn(
+                              'inline-flex h-5 items-center rounded-[4px] border px-1.5 text-[11px] font-medium leading-none',
+                              MICRO_TONE_CLASS[activeArchetype.tone],
+                            )}
+                          >
+                            {activeArchetype.label}
+                          </span>
+                        )}
+                      </span>
                     )}
                   </div>
                 </div>
