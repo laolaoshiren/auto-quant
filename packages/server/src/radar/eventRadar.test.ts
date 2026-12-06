@@ -212,7 +212,7 @@ test('EventRadarService 故障隔离（LLM 宕机降级确定性规则）、观�
   const sentTg: Array<Record<string, unknown>> = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (_url, init) => {
-      sentTg.push(JSON.parse(init?.body ?? '{}') as Record<string, unknown>);
+      sentTg.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
       return { ok: true, status: 200, text: async () => '{"ok":true}' };
     },
   });

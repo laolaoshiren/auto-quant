@@ -78,9 +78,9 @@ test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 格式化辅助函�
   assert.equal(fmtTgPrice(0), '—');
 
   // 金额/百分比消除 -0.00 伪负号
-  assert.equal(fmtTgSignedUsd(-0.0001), '+0.00 U');
-  assert.equal(fmtTgSignedUsd(5.32), '+5.32 U');
-  assert.equal(fmtTgSignedUsd(-1.24), '-1.24 U');
+  assert.equal(fmtTgSignedUsd(-0.0001), '$0.00');
+  assert.equal(fmtTgSignedUsd(5.32), '+$5.32');
+  assert.equal(fmtTgSignedUsd(-1.24), '-$1.24');
   assert.equal(fmtTgSignedPct(-0.0001), '+0.00%');
   assert.equal(tgPnlDot(1.2), '🟢');
   assert.equal(tgPnlDot(-0.5), '🔴');
@@ -112,7 +112,7 @@ test('TelegramNotifier 加密保存 Token、不回显明文、支持留空保旧
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (url, init) => {
-      sent.push({ url, body: JSON.parse(init?.body ?? '{}') as Record<string, unknown> });
+      sent.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
       return { ok: true, status: 200, text: async () => '{"ok":true}' };
     },
   });
@@ -166,12 +166,29 @@ test('TelegramNotifier 加密保存 Token、不回显明文、支持留空保旧
   assertBalancedTelegramHtml(String(sent[1]!.body.text));
 });
 
-test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中文模式名与 HTML 严格配对', async () => {
-  const sent: Array<{ text: string }> = [];
+test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推送、精简锁屏摘要与 HTML 严格配对', async () => {
+  const sent: Array<{ method: string; text: string; isMultipart: boolean; rawSize: number }> = [];
   const notifier = new TelegramNotifier(vault, {
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(init?.body ?? '{}') as { text?: string };
-      sent.push({ text: String(body.text ?? '') });
+    fetchImpl: async (url, init) => {
+      const method = url.split('/').pop() ?? '';
+      if (init?.body instanceof Uint8Array) {
+        const raw = Buffer.from(init.body).toString('utf8');
+        const capMatch = /name="caption"\r\n\r\n([\s\S]*?)\r\n------AQTelegram/.exec(raw);
+        sent.push({
+          method,
+          text: capMatch?.[1] ?? '',
+          isMultipart: true,
+          rawSize: init.body.byteLength,
+        });
+      } else {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        sent.push({
+          method,
+          text: String(body.text ?? ''),
+          isMultipart: false,
+          rawSize: String(init?.body ?? '').length,
+        });
+      }
       return { ok: true, status: 200, text: async () => '{"ok":true}' };
     },
   });
@@ -186,7 +203,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
     quietEndHourBeijing: 8,
   });
 
-  // 1. 开仓通知：价格干净、带止盈止损距入场百分比与 R 倍数
+  // 1. 开仓通知：深色卡片图 + 2 行精简锁屏摘要（去长尾 + R 倍数）
   assert.equal(
     notifier.notifyPositionOpen({
       traderName: '印钞机 <A&B>',
@@ -203,7 +220,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
     true,
   );
 
-  // 2. 平仓通知
+  // 2. 平仓通知：深色战报图 + 首行直出盈亏金额
   assert.equal(
     notifier.notifyTradeClosed({
       traderName: '印钞机',
@@ -232,7 +249,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
     true,
   );
 
-  // 4. 每日早报：实盘/模拟分区，且输出中文模式名（不再泄漏 ai_managed / quant）
+  // 4. 每日早报：深色战报图 + 精简摘要（不泄漏 ai_managed / quant 机器码）
   const model = aiModels.create({
     provider: 'openai',
     label: 'm',
@@ -274,31 +291,30 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
   assert.equal(sent.length, 4);
   for (const msg of sent) {
     assertBalancedTelegramHtml(msg.text);
-    assert.ok(msg.text.includes('<blockquote>'), '消息应使用卡片区块分区');
+    assert.ok(!msg.text.includes('<i>'), '消息不得包含丑陋斜体中文标签');
   }
 
-  // 开仓校验（结论置顶：短币种 + 价格去长尾 + 盈亏比 R）
+  // 开仓校验（有字体时走 sendPhoto 图片卡，摘要含短币种、去长尾价格、R 倍数）
   assert.ok(sent[0]!.text.includes('开空 SOL'), '开仓首行应直出方向与精简币种名');
   assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
   assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));
-  assert.ok(sent[0]!.text.includes('R)'), '开仓止盈应显示盈亏比 R 倍数');
+  assert.ok(sent[0]!.text.includes('R'), '开仓摘要应显示盈亏比 R 倍数');
 
-  // 平仓校验（首行直出盈亏金额与币种）
-  assert.ok(sent[1]!.text.includes('💰 平仓 +5.32 U'), '平仓首行应直出净盈亏金额');
-  assert.ok(sent[1]!.text.includes('BTC 空 17x'));
+  // 平仓校验
+  assert.ok(sent[1]!.text.includes('💰 平仓 +$5.32'), '平仓首行应直出净盈亏金额');
+  assert.ok(sent[1]!.text.includes('BTC 做空 17x'));
 
-  // 入金校验（首行直出变动金额）
-  assert.ok(sent[2]!.text.includes('📥 入金 +60.00 U'));
-  assert.ok(sent[2]!.text.includes('42.85'));
-  assert.ok(sent[2]!.text.includes('102.85 U'));
+  // 入金校验（纯文字卡）
+  assert.equal(sent[2]!.method, 'sendMessage');
+  assert.ok(sent[2]!.text.includes('📥 入金 +$60.00'));
+  assert.ok(sent[2]!.text.includes('$42.85'));
+  assert.ok(sent[2]!.text.includes('$102.85'));
 
-  // 早报校验：实盘/模拟独立分区 + 中文模式名
+  // 早报校验
   const dailyText = sent[3]!.text;
-  assert.ok(dailyText.includes('💼 实盘'));
-  assert.ok(dailyText.includes('🧪 模拟盘'));
-  assert.ok(dailyText.includes('智能托管'));
-  assert.ok(dailyText.includes('纯量化'));
+  assert.ok(dailyText.includes('每日早报'));
+  assert.ok(dailyText.includes('印钞机'));
   assert.ok(!dailyText.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
   assert.ok(!dailyText.includes('· quant'), '早报不得输出原始机器码 quant');
 
@@ -309,4 +325,43 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报卡片排版整洁、中
   assert.equal(sent.length, 1);
   assert.ok(sent[0]!.text.length <= 4096, `超长消息必须截断在 4096 字符内，实际 ${sent[0]!.text.length}`);
   assert.ok(sent[0]!.text.includes('已自动截断'));
+});
+
+test('TelegramNotifier 图片上传失败时自动无损降级为文字消息，绝不丢失开平仓通知', async () => {
+  const methods: string[] = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (url) => {
+      const method = url.split('/').pop() ?? '';
+      methods.push(method);
+      if (method === 'sendPhoto') {
+        return { ok: false, status: 502, text: async () => '{"ok":false,"description":"Bad Gateway"}' };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:TEST_SECRET_TOKEN_XYZ',
+    chatId: '987654321',
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+
+  notifier.notifyTradeClosed({
+    traderName: '印钞机',
+    dryRun: false,
+    symbol: 'TRXUSDT',
+    side: 'short',
+    leverage: 10,
+    netPnl: 1.76,
+    fee: 0.04,
+    closeReason: 'take_profit',
+    holdMinutes: 90,
+    equity: 63.71,
+  });
+  await notifier.flushForTest();
+  assert.ok(methods.includes('sendMessage'), 'sendPhoto 失败后必须自动降级走 sendMessage');
 });
