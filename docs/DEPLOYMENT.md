@@ -201,8 +201,9 @@ git clone <仓库地址> /opt/autoquant
 
 ```bash
 cd /opt/autoquant
-npm ci --no-audit --no-fund     # 生产用 ci，严格按 lockfile 安装
-npm run build                   # 构建控制台静态文件
+npm ci --omit=dev --workspace=@aq/server --workspace=@aq/shared --no-audit --no-fund
+# 如在构建机/本地打包，执行完整前后端构建（生产机仅需产物 + 上述服务端运行依赖）：
+# npm run build    # 依次产出 packages/server/dist/index.mjs 与 packages/web/dist（含 .br/.gz 预压缩）
 ```
 
 ---
@@ -269,7 +270,7 @@ Group=autoquant
 WorkingDirectory=/opt/autoquant
 Environment=NODE_ENV=production
 Environment=PATH=/usr/local/node22/bin:/usr/bin:/bin
-ExecStart=/usr/local/node22/bin/node /opt/autoquant/node_modules/tsx/dist/cli.mjs /opt/autoquant/packages/server/src/index.ts
+ExecStart=/usr/local/node22/bin/node /opt/autoquant/packages/server/dist/index.mjs
 Restart=always
 RestartSec=5
 # 崩溃循环保护：5 分钟内重启超过 5 次就放弃，避免无限重启掩盖真实故障
@@ -298,9 +299,9 @@ ReadWritePaths=/opt/autoquant/data /opt/autoquant
 WantedBy=multi-user.target
 ```
 
-> **注意 `ExecStart` 直接调 node + tsx 的 CLI，而不是走 `npm start`。**
-> systemd 里的 `npm` 会引入一层不必要的进程包装，信号传递也会变得不直接，
-> 导致 `systemctl stop` 不能干净地触发优雅关闭。
+> **注意 `ExecStart` 直接用 `node` 运行预编译产物 `packages/server/dist/index.mjs`（零 `tsx` / 零 `esbuild` / 单进程）**，而不是 `npm start` 或 `tsx`：
+> - 相比旧版 `tsx` 多进程包装，单进程直跑可显著降低常驻内存与冷启动开销，并确保 `systemctl stop` 干净传递 SIGTERM 触发优雅关闭；
+> - 前端与后端产物均在构建机经 `npm run build`（即 `build:server` + `build:web` 含 `.br`/`.gz` 预压缩）生成后随包下发，生产服务器只需 `npm ci --omit=dev --workspace=@aq/server --workspace=@aq/shared`。
 >
 > **使用 `scripts/deploy.ps1` 部署时**，脚本会自动维护三份 drop-in（`/etc/systemd/system/autoquant.service.d/`）与日志轮转：
 > - `logging.conf`：将 stdout/stderr 追加至 `/opt/autoquant/data/server.log`（兼容巡检脚本与 `tail`）；

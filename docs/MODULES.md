@@ -25,8 +25,8 @@
 | `packages/server` | `@aq/server` | Fastify API、Binance/Gate 适配、LLM 客户端、策略/托管引擎、风控引擎、交易运行时、SQLite 存储 | ✅ 有单测（`src/**/*.test.ts`，文件数与用例数以 `npm test` 为准） |
 | `packages/web` | `@aq/web` | React 18 + Vite + Tailwind 控制台 | ✅ 有单测（`src/**/*.test.ts` + 根 `npm run test:feed` 决策流 SSR 检查，文件数与用例数以 `npm test` 为准） |
 
-`@aq/shared` 通过 `exports: { ".": "./src/index.ts" }` 直接暴露 **TypeScript 源码**，
-没有构建步骤：server 用 `tsx` 跑、web 用 Vite 编译，两边都直接消费 `.ts`。
+`@aq/shared` 通过 `exports: { ".": "./src/index.ts" }` 直接暴露 **TypeScript 源码**：
+开发与单测阶段由 server 侧 `tsx` 与 web 侧 Vite 直接消费，生产部署时分别经 `npm run build:server`（打包进单进程 `packages/server/dist/index.mjs`，生产服务器零 `tsx`）与 `npm run build:web` 编译打包。
 所以**改 `shared` 会同时影响两端**，改完必须 `npm run typecheck`（它会检查 server + web 两边）。
 
 `packages/shared/src/index.ts` 就是六行 re-export：
@@ -291,7 +291,11 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
 | --- | --- | --- | --- |
-| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与执行/记账入口，将守卫、结清、对账等委托至独立子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js` |
+| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与订单执行/主循环入口，将守卫、结清、对账、记账、挂单入场、熔断与保护单流委托至 13 个同级子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（及各子模块全量 barrel 再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js`、`./protectionFlow.js`、`./pendingEntries.js`、`./circuitBreakerState.js`、`./traderHelpers.js` |
+| `protectionFlow.ts` | **交易所侧保护单流与紧急平仓**：止损/止盈挂单、替换、校验恢复、`flattenAndBook`、`hasLiveStop`、`emergencyFlatten`（§2.6/§2.7 核心，由 `autoTrader.ts` 委托） | `ProtectionFlowContext`、保护单挂单/替换/恢复与紧急平仓导出函数 | `@aq/shared`、`binance/broker.js`、`binance/types.js`、`store/repositories.js` |
+| `pendingEntries.ts` | **限价入场挂单生命周期**：未成交入场挂单跟踪、追价/超时撤单、部分与全量成交转持仓衔接（由 `autoTrader.ts` 委托） | `PendingEntriesContext`、挂单巡检/撤单/转仓导出函数 | `@aq/shared`、`binance/broker.js`、`store/repositories.js` |
+| `circuitBreakerState.ts` | **熔断器运行时状态机**：日内回撤/连亏熔断触发、冷却解锁与状态同步（由 `autoTrader.ts` 委托） | `CircuitBreakerContext`、熔断状态计算与落库辅助 | `@aq/shared`、`risk/engine.js`、`store/repositories.js` |
+| `traderHelpers.ts` | **交易循环纯工具与通用辅助**：持仓/价格归一化、风控摘要与无副作用计算辅助（由 `autoTrader.ts` 与子模块共用） | 通用纯函数与辅助类型 | `@aq/shared`、`binance/types.js` |
 | `mechanicalGuards.ts` | **机械保护守卫**：30s 实时守卫执行体、回撤守卫、论点硬检查、保本/移动止损与收紧校验（由 `autoTrader.ts` 委托调用） | `runMechanicalGuardTick()`、`applyDrawdownGuardForTrader()`、`applyThesisHardGuardForTrader()`、`applyBreakevenGuardForTrader()`、`tightenStop()`、`isStopTighter()` | `@aq/shared`、`risk/engine.js`、`risk/breakeven.js`、`managed/thesis.js`、`store/repositories.js` |
 | `staleOrders.ts` | **陈旧委托结清与终态判定**：模拟盘本地结清、实盘双端点挂单核对与条件单/限价单终态回读（由 `autoTrader.ts` 委托调用） | `ORDER_SETTLE_GRACE_MS`、`CONDITIONAL_ORDER_TYPES`、`ALGO_FINAL_ORDER_STATUS`、`settleStaleOrdersForTrader()`、`resolveFinalOrderStatus()` | `@aq/shared`、`binance/types.js`、`store/repositories.js` |
 | `positionReconcile.ts` | **持仓对账与保护单巡检恢复**：实盘持仓对账、外部仓位收养、缺失止损/止盈巡检补挂、消失持仓归因与兜底止损公式（由 `autoTrader.ts` 委托调用） | `reconcilePositionsForTrader()`、`ensureStopsOnOpenPositionsForTrader()`、`bookVanishedPositionForTrader()`、`detectCloseReasonForPosition()`、`reasonFromPrice()`、`lastFillForSymbol()`、`fallbackStopPrice()` | `@aq/shared`、`binance/broker.js`、`binance/types.js`、`store/repositories.js` |

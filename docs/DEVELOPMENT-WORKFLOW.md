@@ -93,8 +93,10 @@
 | --- | --- | --- |
 | 控制台前端 | `web` | `packages/web/src` |
 | 服务端运行时 | `server` | `packages/server/src`（通用改动） |
-| 团队模式 · 智能体与角色 | `agent` | `packages/server/src/trader/agent/**` |
-| 团队模式 · 编排与看板数据 | `team` | `manager.ts`、`routedModel.ts`、`firm.ts` |
+| 智能托管 2.0 | `managed` | `packages/server/src/managed/**` |
+| 纯量化 0 Token 引擎 | `quant` | `packages/server/src/quant/**` |
+| 量化雷达与排雷事件 | `radar` | `packages/server/src/radar/**` |
+| 通知与 Telegram 交互 | `notify` | `packages/server/src/notify/**` |
 | 提示词与材料 | `prompt` | `packages/server/src/strategy/prompt.ts` |
 | 交易循环 | `trader` | `packages/server/src/trader/**` |
 | 风控 | `risk` | `packages/server/src/risk/**` |
@@ -111,6 +113,7 @@
 **禁止的 scope 写法**（历史都出现过，新提交不再沿用）：
 
 - 无信息量的 scope：`misc`、`general`、把 `test` 当 scope 用；
+- 已退役模式的旧 scope：`agent`、`team`、`jev`（对应模式已彻底移除，仅历史提交保留）；
 - 组合 scope：`logs,ui`、`ui,team`、`web,server`；
 - 用 `+` 连接：`ui+manager`；
 - **同一域两个名字**：`web` 与 `ui` 只能选一个 —— **新提交统一用 `web`**（历史里的 `ui` 保留）。

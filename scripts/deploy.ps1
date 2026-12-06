@@ -127,6 +127,7 @@ $excludes = @(
     #
     # 服务器需要的是**运行代码**，备份留在本地就够（它本来就是"本地完整"的保险）。
     '--exclude=.dsh',
+    '--exclude=.agents',                # Antigravity 工作流 Skill（仅开发环境使用，不上传生产运行目录）
     '--exclude=.agent-teams',           # 团队协作状态：含凭 brief 生成的 team.json 与 inbox，其中有部署者环境信息
     '--exclude=.claude',
     '--exclude=.cursor',
@@ -235,7 +236,7 @@ function Test-DeployExcludedPath([string]$relPath) {
     if ($leaf -eq 'sensitive-patterns.txt' -or $norm -eq 'AGENTS.md') { return $true }
     if ($norm -like 'node_modules/*' -or $norm -like 'packages/*/node_modules/*') { return $true }
     if ($norm -like 'data/*' -or $norm -like '*/data/*' -or $norm -like 'logs/*' -or $norm -like '*/logs/*' -or $norm -like 'docs/research/vendor/*') { return $true }
-    if ($norm -like '.git/*' -or $norm -like '.dsh/*' -or $norm -like '*/.dsh/*' -or $norm -like '.agent-teams/*' -or $norm -like '*/.agent-teams/*') { return $true }
+    if ($norm -like '.git/*' -or $norm -like '.dsh/*' -or $norm -like '*/.dsh/*' -or $norm -like '.agents/*' -or $norm -like '*/.agents/*' -or $norm -like '.agent-teams/*' -or $norm -like '*/.agent-teams/*') { return $true }
     if ($norm -like '.claude/*' -or $norm -like '*/.claude/*' -or $norm -like '.cursor/*' -or $norm -like '*/.cursor/*' -or $norm -like '.continue/*' -or $norm -like '*/.continue/*' -or $norm -like '.aider*' -or $norm -like '*/.aider*' -or $norm -like '.codeium/*' -or $norm -like '*/.codeium/*' -or $norm -like '.windsurf/*' -or $norm -like '*/.windsurf/*' -or $norm -like 'copilot/*' -or $norm -like '*/copilot/*') { return $true }
     if ($norm -like '.aws/*' -or $norm -like '*/.aws/*' -or $norm -like '.ssh/*' -or $norm -like '*/.ssh/*' -or $norm -like '.gnupg/*' -or $norm -like '*/.gnupg/*' -or $norm -like '.vscode/*' -or $norm -like '*/.vscode/*' -or $norm -like '.idea/*' -or $norm -like '*/.idea/*') { return $true }
     if ($norm -like '.ui-lab/*' -or $norm -like '.aqtest/*' -or $norm -like 'packages/server/src/tmpprobe/*' -or $norm -like 'packages/web/ui-audit/*' -or $norm -like 'packages/web/ui-smoke/*' -or $norm -eq '_ui-directions.html' -or $norm -like '.dsh_tmp_*') { return $true }
@@ -530,7 +531,7 @@ $remote += @"
 # 先在暂存区完成依赖校验与安装，再原子切换到运行目录
 # ---------------------------------------------------------------------------
 # 依赖仍然要在服务器上装 —— node_modules 不适合跨平台传输。
-# 用 --omit=dev：服务器通过 tsx 直接跑 TypeScript，不需要 typescript / @types 这些。
+# 用 --omit=dev --workspace=@aq/server --workspace=@aq/shared：生产环境直跑预编译单进程 packages/server/dist/index.mjs，不需要 React/Vite/tsx/esbuild/typescript/@types。
 #
 # 只在 package-lock 变了的时候装，且在暂存区运行 ``npm ci``：若装包失败，
 # 运行中目录与 ``packages/web/dist`` 完全未被改动，服务保持原状不撕裂。

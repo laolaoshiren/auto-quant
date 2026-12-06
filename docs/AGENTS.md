@@ -187,7 +187,7 @@ npm run typecheck   # 必须 0 退出
 npm test            # 必须全绿（用例数看它自己打印的 `# tests`，不要在文档里写死）
 ```
 
-改了前端再加 `npm run build`。这三条是**最低门槛**，不是可选项。
+改了后端加 `npm run build:server`（验证预编译单进程产物），改了前端加 `npm run lint` 与 `npm run build:web`（或整仓 `npm run build`）。这些是**最低门槛**，不是可选项。
 
 > ⚠️ **把命令接进管道之后，`$LASTEXITCODE` 读的就不是它了。**
 >
@@ -337,7 +337,7 @@ HTTP 客户端就是内置的 `fetch`。默认答案是"自己写那 30 行"，�
 `main` 上的代码**不等于**在跑的东西：本地改完、测试通过、提交推送之后，
 线上跑的仍然是上一版。所以每次迭代的最后一个动作是部署，并且**确认它真的起来了**：
 
-1. `npm run typecheck` / `npm test`（改了前端再加 `npm run build`）
+1. `npm run typecheck` / `npm test`（改后端加 `npm run build:server`，改前端加 `npm run lint` / `npm run build:web`）
 2. 部署（本仓库是 `pwsh -File scripts/deploy.ps1`，站点参数在 gitignore 的 `deploy.local.ps1` 里）
 3. **回读一次健康检查与日志** —— "部署命令返回 0"不等于"服务在跑新版本"，
    也不等于"新代码没有让启动流程失败"
@@ -455,7 +455,7 @@ so keeping the data vocabulary consistent anchors the output contract."*
 热门的 scope（llm / store）会把冷门的（jev / team）挤死
 ```
 
-**实测（2026-10-18）：**
+**实测（2026-10-18，注：`jev`/`team` 为后续已退役的历史 scope，环形缓冲挤压机制仍适用）：**
 ```
 runtime_logs 总数 530
   llm   202  ← 一个机器人每分钟大量产出

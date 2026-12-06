@@ -1,7 +1,7 @@
 # AI 协作工作流手册：在 auto-quant 上做可持续、可审查、可回滚的迭代
 
-> **本文是"怎么干活"的操作手册**（2026-11-26 升级适配 **Antigravity + `/swarm` + 内置浏览器 + 自动增量部署**）。
-> 规则来源：`AGENTS.md`（本地协作与 GitHub 纪律，**不入库**）、`docs/AGENTS.md`（工程不变量与验证阶梯）、`docs/DEVELOPMENT-WORKFLOW.md`（闭环流程与台账）。
+> **本文是"怎么干活"的操作手册**（2026-12-06 升级适配 **Antigravity + `/swarm` + 按需 Skills + 单进程预编译部署 + 内置浏览器闭环**）。
+> 规则来源：`AGENTS.md`（本地协作、防回退红线与 GitHub 纪律，**不入库**）、`docs/AGENTS.md`（工程不变量与验证阶梯）、`docs/DEVELOPMENT-WORKFLOW.md`（闭环流程与台账）、`.agents/skills/`（按需执行手册：`autoquant-release` / `autoquant-live-patrol`）。
 >
 > 适用对象：接手本仓库的 AI 代理（单代理或 `/swarm` 多代理团队）与人类开发者。
 
@@ -31,7 +31,8 @@
 | 场景 | 推荐形态 | 关键规则 |
 |---|---|---|
 | 单点 Bug 修复、单模块小改动（1–3 文件） | 单代理直接完成 | 改完跑对应门禁，不额外开子代理空耗 |
-| UI 改动与线上页面巡检 | 内置 `browser` 子代理 | 直连目标页交互与深/浅主题核验（已废止旧 `playwright-core` 脚本） |
+| UI 改动与线上页面巡检 | 内置 `browser` 子代理 | 直连目标页交互与深/浅主题核验（已废止旧 `playwright-core` 脚本）；**验收完必须先关自己打开的调试标签页再终止子代理** |
+| 发布验收 / 线上巡检 | 按需 Workspace Skills | 分别遵循 `.agents/skills/autoquant-release/SKILL.md` 与 `.agents/skills/autoquant-live-patrol/SKILL.md` |
 | 跨多模块大清理 / 大重构（用户触发 `/swarm`） | **`/swarm` 隔离工作树并行** | 每位作者用 `workspace:"share"`、写作用域零重叠 + 配 1 名只读 `verifier` 审查 + 1 名 `integrator` 主线合入回归 |
 | 跨多目录只读深度排查 | `research` 只读子代理 | 不改文件，只回传带行号证据的报告 |
 
@@ -69,20 +70,22 @@
 | --- | --- | --- |
 | 任意代码 | `npm run typecheck` | 0 退出 |
 | 任意代码 | `npm test` | 全绿；记录 `# tests` 数，不写死 |
-| 前端 | + `npm run build` | Vite 构建 |
-| 前端 | + `npm run lint` | 目前只查 React hooks |
+| 服务端 | + `npm run build:server` | 产出单进程预编译 `packages/server/dist/index.mjs`（零 `tsx` 生产依赖） |
+| 前端 | + `npm run build:web`（或 `npm run build`） | Vite 构建 + `compress-web-dist.mjs` 生成 `.br`/`.gz` 预压缩产物 |
+| 前端 | + `npm run lint` | React hooks 与静态规则 0 error |
 | 路由/接口 | + `npm run check:routes` | 前端声明 ↔ 后端注册 |
 | 文档 | + `npm run check:links` | 站内链接 |
 | 依赖/打包 | + `node scripts/generate-notices.mjs --check` | 第三方声明 |
-| 交易链路 | + `npm run sim`（必须 18/18） | 保护单/记账/权益曲线接缝 |
+| 交易链路 | + `npm run sim`（必须 18/18） | 保护单/记账/权益曲线接缝；拆分核心模块时须同步扩展静态源码守卫 |
 | 交易链路 | + `npm run verify`（真实行情、不下单） | 选币→指标→提示词→解析→风控 |
 | 提示词/模型 | `npm run sim:live`（需 `SIM_LLM_KEY`，花 LLM 钱） | 真实模型输出 |
 | 实盘接线 | 服务器 + 子账号 `liveSmokeTest --confirm` | **动真实资金，AI 不自行运行** |
 
-**Windows PowerShell 5.1 必避三坑**：
+**Windows PowerShell 5.1 与远端操作必避四坑**：
 1. 不支持 `&&` / `||`，链式命令必须写 `; if ($LASTEXITCODE -eq 0) { ... }`；
 2. 调 npm/npx 用 `npm.cmd` / `npx.cmd`（绕开 `.ps1` 执行策略）；
-3. 管道后的 `$LASTEXITCODE` 是管道右侧的，必须重定向到文件再读退出码；复杂远端 shell 统一 base64 编码后通过 `ssh <alias> "echo <b64> | base64 -d | bash"` 执行。
+3. 管道后的 `$LASTEXITCODE` 是管道右侧的，必须重定向到文件再读退出码；
+4. 同主机最多保持 **1 条并发 SSH**（防限流）；远端多行 bash 脚本通过单引号 here-string 管道执行：`@'...'@ | ssh <server-alias> "tr -d '\r' | bash -s"`。
 
 ---
 
@@ -167,6 +170,9 @@
 | 10 | 提交信息写成一页纸会被公开 | 一行标题；过程进 `.dsh/` |
 | 11 | 环形缓冲日志会丢观测数据 | 需要跨时间的观测主动落盘 `.jsonl` |
 | 12 | CI 的 notices 校验原先不存在 | 已加；改依赖后必须 `--check` |
+| 13 | 生产跑 `tsx` 会拖入 `esbuild` 与多进程常驻开销 | 生产统一走 `build:server` 单进程 `dist/index.mjs`，重库惰性加载 |
+| 14 | 拆出 `autoTrader` 子模块后旧静态守卫可能漏扫新文件 | 每次拆分必须同步扩展所有源码守卫测试覆盖新模块 |
+| 15 | 后台标签页恢复与跨页串行拉取制造假「状态停更」与空曲线 | 切页用 `visibilitychange` 追平+宽限窗，列表/曲线共用 store 缓存并发拉取 |
 
 ---
 
