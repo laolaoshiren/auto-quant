@@ -2,7 +2,7 @@
  * 币种图标组件：优先展示主流币真实 Logo，缺失或加载失败时无感回落到确定性彩色首字母圆点
  * （「有的换、没有别硬换」，零 404 刷屏，零破图）。
  */
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { cn } from './ui';
 
 /**
@@ -29,8 +29,10 @@ const KNOWN_COIN_ICONS = new Set<string>([
   'xvs', 'ygg', 'zen', 'zeta', 'zk', 'zro',
 ]);
 
-/** 运行期加载失败缓存：同一标的失败一次后后续渲染直接走兜底，不再重复请求。 */
+/** 运行期加载结果缓存：成功过的图标下次 0ms 瞬显；失败过的直接走首字母兜底不再重复请求。 */
+const loadedIconBases = new Set<string>();
 const failedIconBases = new Set<string>();
+const ICON_LOAD_TIMEOUT_MS = 3_000;
 
 /** 剥离 USDT/USDC/BUSD 与 1000/1000000 前缀，提取标准基底币小写名。 */
 export function extractCoinBase(symbol: string): string {
@@ -69,43 +71,59 @@ export function CoinIcon({
   className?: string;
 }) {
   const base = extractCoinBase(symbol);
+  const [loadedBase, setLoadedBase] = useState<string | null>(() =>
+    loadedIconBases.has(base) ? base : null,
+  );
   const [failedBase, setFailedBase] = useState<string | null>(null);
+  const isLoaded = loadedIconBases.has(base) || loadedBase === base;
   const canTryRealIcon =
     KNOWN_COIN_ICONS.has(base) && !failedIconBases.has(base) && failedBase !== base;
 
-  if (canTryRealIcon) {
-    return (
-      <img
-        src={`https://assets.coincap.io/assets/icons/${base}@2x.png`}
-        alt=""
-        aria-hidden
-        loading="lazy"
-        decoding="async"
-        referrerPolicy="no-referrer"
-        onError={() => {
-          failedIconBases.add(base);
-          setFailedBase(base);
-        }}
-        className={cn(
-          'h-5 w-5 shrink-0 rounded-full bg-base-800 object-cover ring-1 ring-ink-hi/10',
-          className,
-        )}
-      />
-    );
-  }
+  useEffect(() => {
+    if (!canTryRealIcon || isLoaded) return;
+    const timer = window.setTimeout(() => {
+      if (!loadedIconBases.has(base)) {
+        setFailedBase(base);
+      }
+    }, ICON_LOAD_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [base, canTryRealIcon, isLoaded]);
 
   const style: CSSProperties = { backgroundColor: fallbackColor(symbol) };
   const initial = (base[0] ?? symbol[0] ?? '?').toUpperCase();
+
   return (
     <span
       aria-hidden
       style={style}
       className={cn(
-        'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold leading-none text-white/95 ring-1 ring-ink-hi/10',
+        'relative inline-flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden rounded-full text-[10px] font-bold leading-none text-white/95 ring-1 ring-ink-hi/10',
         className,
       )}
     >
-      {initial}
+      <span className={isLoaded ? 'opacity-0' : 'opacity-100'}>{initial}</span>
+      {canTryRealIcon && (
+        <img
+          src={`https://assets.coincap.io/assets/icons/${base}@2x.png`}
+          alt=""
+          aria-hidden
+          loading="lazy"
+          decoding="async"
+          referrerPolicy="no-referrer"
+          onLoad={() => {
+            loadedIconBases.add(base);
+            setLoadedBase(base);
+          }}
+          onError={() => {
+            failedIconBases.add(base);
+            setFailedBase(base);
+          }}
+          className={cn(
+            'absolute inset-0 h-full w-full rounded-full object-cover transition-opacity duration-150',
+            isLoaded ? 'opacity-100' : 'opacity-0',
+          )}
+        />
+      )}
     </span>
   );
 }

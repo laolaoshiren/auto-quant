@@ -134,6 +134,7 @@ interface WireEntry {
 export function OverviewPage() {
   useDocumentTitle(PAGE_LABEL.overview);
   const system = useApp((s) => s.system);
+  const storeTraders = useApp((s) => s.traders);
   const refreshSystem = useApp((s) => s.refreshSystem);
   const setTraders = useApp((s) => s.setTraders);
   const socketOpen = useEvents((s) => s.status) === 'open';
@@ -196,9 +197,11 @@ export function OverviewPage() {
   const tradersQuery = usePolled((signal) => api.traders(signal), {
     intervalMs: socketOpen ? 10_000 : 5_000,
   });
-  const traders = tradersQuery.data ?? NO_TRADERS;
+  const traders = tradersQuery.data ?? (storeTraders.length > 0 ? storeTraders : NO_TRADERS);
 
   const statsMap = useSummaries((s) => s.stats);
+  const cachedEquityByTrader = useSummaries((s) => s.equityByTrader);
+  const putEquityBatch = useSummaries((s) => s.putEquityBatch);
   const refreshMany = useSummaries((s) => s.refreshMany);
 
   useEffect(() => {
@@ -221,10 +224,16 @@ export function OverviewPage() {
   const equityQuery = usePolled<Record<number, EquitySnapshot[]>>(
     async (signal) => {
       const ids = traderIds ? traderIds.split(',').map(Number) : [];
-      const pairs = await Promise.all(
+      const settled = await Promise.allSettled(
         ids.map(async (id) => ({ id, rows: await api.traderEquity(id, 360, signal) })),
       );
-      return pairEquityByTrader(pairs);
+      const pairs: Array<{ id: number; rows: EquitySnapshot[] }> = [];
+      for (const item of settled) {
+        if (item.status === 'fulfilled') pairs.push(item.value);
+      }
+      const paired = pairEquityByTrader(pairs);
+      putEquityBatch(paired);
+      return paired;
     },
     { intervalMs: 60_000, enabled: traders.length > 0, deps: [traderIds] },
   );
@@ -268,13 +277,19 @@ export function OverviewPage() {
   const equitySnapshots = useMemo(() => {
     const out: Record<number, EquitySnapshot[]> = {};
     for (const trader of traders) {
-      out[trader.id] = [
-        ...(equityQuery.data?.[trader.id] ?? []),
-        ...(liveByTrader[trader.id]?.equity ?? []),
-      ];
+      const merged = new Map<string, EquitySnapshot>();
+      for (const row of cachedEquityByTrader[trader.id] ?? []) merged.set(row.timestamp, row);
+      for (const row of equityQuery.data?.[trader.id] ?? []) merged.set(row.timestamp, row);
+      for (const row of liveByTrader[trader.id]?.equity ?? []) merged.set(row.timestamp, row);
+      out[trader.id] = [...merged.values()].sort((a, b) => {
+        const ta = Date.parse(a.timestamp);
+        const tb = Date.parse(b.timestamp);
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return a.timestamp.localeCompare(b.timestamp);
+      });
     }
     return out;
-  }, [traders, equityQuery.data, liveByTrader]);
+  }, [traders, cachedEquityByTrader, equityQuery.data, liveByTrader]);
 
   const dryRunById = useMemo<Record<number, boolean>>(
     () =>

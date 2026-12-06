@@ -80,6 +80,7 @@ export function TradersPage() {
   useDocumentTitle('机器人');
   const navigate = useNavigate();
   const system = useApp((s) => s.system);
+  const storeTraders = useApp((s) => s.traders);
   const setTraders = useApp((s) => s.setTraders);
   const refreshSystem = useApp((s) => s.refreshSystem);
   const socketOpen = useEvents((s) => s.status) === 'open';
@@ -88,22 +89,33 @@ export function TradersPage() {
   const tradersQuery = usePolled((signal) => api.traders(signal), {
     intervalMs: socketOpen ? 8000 : 4000,
   });
-  const traders = useMemo(() => tradersQuery.data ?? [], [tradersQuery.data]);
+  const traders = useMemo(
+    () => tradersQuery.data ?? storeTraders,
+    [tradersQuery.data, storeTraders],
+  );
   const reloadTraders = tradersQuery.reload;
 
   const exchangeAccountsQuery = usePolled((signal) => api.exchangeAccounts(signal), { intervalMs: 20_000 });
 
   const statsMap = useSummaries((s) => s.stats);
   const summaryErrors = useSummaries((s) => s.errors);
+  const cachedEquityByTrader = useSummaries((s) => s.equityByTrader);
+  const putEquityBatch = useSummaries((s) => s.putEquityBatch);
   const refreshMany = useSummaries((s) => s.refreshMany);
 
   const equityQuery = usePolled<Record<number, EquitySnapshot[]>>(
     async (signal) => {
       const ids = traders.map((t) => t.id);
-      const pairs = await Promise.all(
-        ids.map(async (id) => ({ id, rows: await api.traderEquity(id, 360, signal) })),
+      const settled = await Promise.allSettled(
+        ids.map(async (id) => ({ id, rows: await api.traderEquity(id, 120, signal) })),
       );
-      return pairEquityByTrader(pairs);
+      const pairs: Array<{ id: number; rows: EquitySnapshot[] }> = [];
+      for (const item of settled) {
+        if (item.status === 'fulfilled') pairs.push(item.value);
+      }
+      const paired = pairEquityByTrader(pairs);
+      putEquityBatch(paired);
+      return paired;
     },
     { intervalMs: 60_000, enabled: traders.length > 0, deps: [traders.map((t) => t.id).join(',')] },
   );
@@ -111,6 +123,7 @@ export function TradersPage() {
     const out: Record<number, EquitySnapshot[]> = {};
     for (const trader of traders) {
       const merged = new Map<string, EquitySnapshot>();
+      for (const row of cachedEquityByTrader[trader.id] ?? []) merged.set(row.timestamp, row);
       for (const row of equityQuery.data?.[trader.id] ?? []) merged.set(row.timestamp, row);
       for (const row of liveByTrader[trader.id]?.equity ?? []) merged.set(row.timestamp, row);
       out[trader.id] = [...merged.values()].sort((a, b) => {
@@ -121,7 +134,7 @@ export function TradersPage() {
       });
     }
     return out;
-  }, [traders, equityQuery.data, liveByTrader]);
+  }, [traders, cachedEquityByTrader, equityQuery.data, liveByTrader]);
 
   const [newOpen, setNewOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<TraderRow | null>(null);

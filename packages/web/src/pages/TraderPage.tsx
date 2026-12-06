@@ -120,7 +120,12 @@ export function TraderPage() {
   const setLivePositions = useEvents((s) => s.setPositions);
   const live = useEvents((s) => (Number.isFinite(traderId) ? s.byTrader[traderId] : undefined));
   const liveStatus = live?.status ?? null;
+  const storeTraders = useApp((s) => s.traders);
   const statsMap = useSummaries((s) => s.stats);
+  const cachedEquity = useSummaries((s) =>
+    Number.isFinite(traderId) ? s.equityByTrader[traderId] : undefined,
+  );
+  const putEquityBatch = useSummaries((s) => s.putEquityBatch);
   const fetchStats = useSummaries((s) => s.fetchOne);
 
   const [configOpen, setConfigOpen] = useState(false);
@@ -216,11 +221,18 @@ export function TraderPage() {
     intervalMs: 300_000,
   });
 
-  const equityQuery = usePolled((signal) => api.traderEquity(traderId, 2000, signal), {
-    intervalMs: 20_000,
-    enabled: Number.isFinite(traderId),
-    deps: [traderId],
-  });
+  const equityQuery = usePolled(
+    async (signal) => {
+      const rows = await api.traderEquity(traderId, 2000, signal);
+      putEquityBatch({ [traderId]: rows });
+      return rows;
+    },
+    {
+      intervalMs: 20_000,
+      enabled: Number.isFinite(traderId),
+      deps: [traderId],
+    },
+  );
 
   // The exchange's own view of the account. `fetchAccountState` reads live from
   // the exchange, so this is polled only while the tab is visible and rarely —
@@ -262,7 +274,8 @@ export function TraderPage() {
   const rawAsset = accountQuery.data?.account?.asset;
   const settleAsset = typeof rawAsset === 'string' && rawAsset.trim() ? rawAsset.trim() : DEFAULT_SETTLE_ASSET;
 
-  const trader: TraderRow | null = tradersQuery.data?.find((row) => row.id === traderId) ?? null;
+  const trader: TraderRow | null =
+    (tradersQuery.data ?? storeTraders).find((row) => row.id === traderId) ?? null;
   const managedIntelQuery = usePolled(
     (signal) => api.traderManagedIntel(traderId, signal),
     {
@@ -492,10 +505,11 @@ export function TraderPage() {
   // are merged and de-duplicated by timestamp.
   const snapshots: EquitySnapshot[] = useMemo(() => {
     const merged = new Map<string, EquitySnapshot>();
+    for (const row of cachedEquity ?? []) merged.set(row.timestamp, row);
     for (const row of equityQuery.data ?? []) merged.set(row.timestamp, row);
     for (const row of live?.equity ?? []) merged.set(row.timestamp, row);
     return [...merged.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  }, [equityQuery.data, live?.equity]);
+  }, [cachedEquity, equityQuery.data, live?.equity]);
 
   const equity = stats?.equity ?? snapshots[snapshots.length - 1]?.equity ?? trader?.initialEquity ?? 0;
   const runtimeStartIso = running ? (trader?.startedAt ?? snapshots[0]?.timestamp ?? null) : null;

@@ -11,6 +11,7 @@ import { create } from 'zustand';
 import {
   closeReasonLabel as sharedCloseReasonLabel,
   type CircuitBreakerReading,
+  type EquitySnapshot,
   type TraderStats,
 } from '@aq/shared';
 import { api } from './api';
@@ -53,8 +54,36 @@ export type TraderSummary = TraderStats & {
   dryRun?: boolean | null;
 };
 
+const MAX_CACHED_EQUITY_POINTS = 2_000;
+
+function mergeEquitySeries(
+  prev: readonly EquitySnapshot[] | undefined,
+  incoming: readonly EquitySnapshot[],
+): EquitySnapshot[] {
+  if (!prev || prev.length === 0) {
+    return incoming.length > MAX_CACHED_EQUITY_POINTS
+      ? incoming.slice(-MAX_CACHED_EQUITY_POINTS)
+      : [...incoming];
+  }
+  if (incoming.length === 0) return [...prev];
+  const byTs = new Map<string, EquitySnapshot>();
+  for (const row of prev) byTs.set(row.timestamp, row);
+  for (const row of incoming) byTs.set(row.timestamp, row);
+  const merged = [...byTs.values()].sort((a, b) => {
+    const ta = Date.parse(a.timestamp);
+    const tb = Date.parse(b.timestamp);
+    if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+    return a.timestamp.localeCompare(b.timestamp);
+  });
+  return merged.length > MAX_CACHED_EQUITY_POINTS
+    ? merged.slice(-MAX_CACHED_EQUITY_POINTS)
+    : merged;
+}
+
 interface SummaryState {
   stats: Record<number, TraderSummary>;
+  /** 跨页面共享的权益快照缓存（总览/机器人列表/详情页切换零空白、零两点直线退化）。 */
+  equityByTrader: Record<number, EquitySnapshot[]>;
   /** Trader ids with a request currently in flight. */
   pending: Record<number, boolean>;
   lastRefresh: number | null;
@@ -62,6 +91,7 @@ interface SummaryState {
 
   fetchOne: (traderId: number) => Promise<TraderSummary | null>;
   refreshMany: (traderIds: number[]) => Promise<void>;
+  putEquityBatch: (batch: Record<number, EquitySnapshot[]>) => void;
   prune: (traderIds: number[]) => void;
   put: (stats: TraderSummary) => void;
   /** 登出 / 会话失效时清空全部缓存统计，避免残留上一会话的敏感数据。 */
@@ -70,6 +100,7 @@ interface SummaryState {
 
 export const useSummaries = create<SummaryState>((set, get) => ({
   stats: {},
+  equityByTrader: {},
   pending: {},
   lastRefresh: null,
   errors: {},
@@ -93,26 +124,41 @@ export const useSummaries = create<SummaryState>((set, get) => ({
   },
 
   refreshMany: async (traderIds) => {
-    // Plain loop: a handful of traders, and we would rather not burst the API.
-    for (const id of traderIds) {
-      await get().fetchOne(id);
-    }
+    /* 并发刷新少量机器人统计，避免海外反代链路下串行放大 RTT。 */
+    await Promise.all(traderIds.map((id) => get().fetchOne(id)));
     set({ lastRefresh: Date.now() });
   },
+
+  putEquityBatch: (batch) =>
+    set((state) => {
+      let changed = false;
+      const next = { ...state.equityByTrader };
+      for (const [key, rows] of Object.entries(batch)) {
+        const id = Number(key);
+        if (!Number.isFinite(id) || !Array.isArray(rows) || rows.length === 0) continue;
+        next[id] = mergeEquitySeries(state.equityByTrader[id], rows);
+        changed = true;
+      }
+      return changed ? { equityByTrader: next } : state;
+    }),
 
   prune: (traderIds) => {
     const keep = new Set(traderIds);
     set((state) => {
-      const next: Record<number, TraderStats> = {};
+      const next: Record<number, TraderSummary> = {};
       for (const [key, value] of Object.entries(state.stats)) {
         if (keep.has(Number(key))) next[Number(key)] = value;
       }
-      return { stats: next };
+      const nextEquity: Record<number, EquitySnapshot[]> = {};
+      for (const [key, value] of Object.entries(state.equityByTrader)) {
+        if (keep.has(Number(key))) nextEquity[Number(key)] = value;
+      }
+      return { stats: next, equityByTrader: nextEquity };
     });
   },
 
   put: (stats) => set((state) => ({ stats: { ...state.stats, [stats.traderId]: stats } })),
-  reset: () => set({ stats: {}, pending: {}, lastRefresh: null, errors: {} }),
+  reset: () => set({ stats: {}, equityByTrader: {}, pending: {}, lastRefresh: null, errors: {} }),
 }));
 
 /* -------------------------------------------------------------------------- */

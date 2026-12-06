@@ -73,21 +73,44 @@ export function useShellData(): ShellState {
    * Smart wake-up timer driven by `staleWakeDelayMs`: sleeps with zero re-renders
    * while healthy, wakes only at the 3 × pollMs staleness boundary, and ticks
    * 1s/s only while stale so operators see accurate stall duration.
+   * Returning from a background tab grants a brief 3.5s grace window while
+   * `ShellRuntime`'s immediate visibility catch-up fetch completes (still alerts
+   * immediately on any real `systemError`).
    */
   const [now, setNow] = useState(() => Date.now());
+  const [resumeGraceUntil, setResumeGraceUntil] = useState<number | null>(null);
   useEffect(() => {
-    const delay = staleWakeDelayMs(systemsLoadedAt, pollMs, now);
+    if (typeof document === 'undefined') return;
+    let wasHidden = document.visibilityState === 'hidden';
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        wasHidden = true;
+        return;
+      }
+      if (wasHidden) {
+        wasHidden = false;
+        const ts = Date.now();
+        setResumeGraceUntil(ts + 3_500);
+        setNow(ts);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+
+  useEffect(() => {
+    const delay = staleWakeDelayMs(systemsLoadedAt, pollMs, now, resumeGraceUntil);
     if (delay === null) return;
     const waitMs = delay === 0 ? 1_000 : delay;
     const timer = window.setTimeout(() => {
       setNow(Date.now());
     }, waitMs);
     return () => window.clearTimeout(timer);
-  }, [systemsLoadedAt, pollMs, now]);
+  }, [systemsLoadedAt, pollMs, now, resumeGraceUntil]);
 
   const stale = useMemo(
-    () => staleness(systemsLoadedAt, systemError, pollMs, now),
-    [systemsLoadedAt, systemError, pollMs, now],
+    () => staleness(systemsLoadedAt, systemError, pollMs, now, resumeGraceUntil),
+    [systemsLoadedAt, systemError, pollMs, now, resumeGraceUntil],
   );
 
   const traderIdsKey = useMemo(() => traders.map((t) => t.id).join(','), [traders]);

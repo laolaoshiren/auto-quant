@@ -77,3 +77,22 @@ test('★★★ staleWakeDelayMs：正常轮询期间不每秒唤醒，仅跨过
     '★ useShellData 不得再无条件调用 useTicker(1000) 驱动全壳每秒无效重渲染',
   );
 });
+
+test('★★★ 后台标签页刚切回前台的短宽限期内（无报错）不闪假停更，超时或明确报错仍立刻告警', () => {
+  const graceUntil = NOW + 3_500;
+  /* 后台静置 47 秒切回，立即补拉在途且无错 → 宽限期内不误报 */
+  const resuming = staleness(NOW - 47_000, null, 10_000, NOW, graceUntil);
+  assert.equal(resuming.stale, false, '宽限期内无报错不闪假停更');
+  assert.equal(resuming.label, null);
+  assert.equal(staleWakeDelayMs(NOW - 47_000, 10_000, NOW, graceUntil), 3_520, '应在宽限期结束时准点醒来复查');
+
+  /* 若立即补拉明确失败 → 绝不隐瞒，直接告警 */
+  const failed = staleness(NOW - 47_000, '连接失败', 10_000, NOW, graceUntil);
+  assert.equal(failed.stale, true, '明确报错时不受宽限期掩盖');
+  assert.ok(failed.label?.includes('状态停更 47 秒'));
+
+  /* 宽限期满仍未刷新成功 → 正常转入停更告警 */
+  const expired = staleness(NOW - 51_000, null, 10_000, graceUntil + 100, graceUntil);
+  assert.equal(expired.stale, true, '宽限期满仍未刷新必须告警');
+  assert.equal(staleWakeDelayMs(NOW - 51_000, 10_000, graceUntil + 100, graceUntil), 0);
+});

@@ -268,17 +268,30 @@ export function usePolled<T>(
       void run();
     }
     let timer: number | null = null;
+    let onVisibility: (() => void) | null = null;
     if (intervalMs > 0) {
       timer = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         void run();
       }, intervalMs);
+      if (typeof document !== 'undefined') {
+        onVisibility = () => {
+          if (document.visibilityState !== 'visible') return;
+          if (updatedAtRef.current === null || Date.now() - updatedAtRef.current >= intervalMs) {
+            void run();
+          }
+        };
+        document.addEventListener('visibilitychange', onVisibility);
+      }
     }
 
     return () => {
       disposed = true;
       controller.abort();
       if (timer !== null) window.clearInterval(timer);
+      if (onVisibility && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
     };
   }, [enabled, paused, intervalMs, nonce, depsKey, clear]);
 

@@ -45,16 +45,19 @@ function clockOf(at: number): string {
 }
 
 /**
- * @param loadedAt 上一次成功读到的时刻（epoch ms）；`null` = 从没成功过。
- * @param error    最近一次失败的原因；`null` = 最近一次是成功的。
- * @param pollMs   当前的轮询间隔（推送在线 10 秒 / 断开 4 秒）。
- * @param now      现在（epoch ms）—— 传进来而不是内部取，测试才能确定性地跑。
+ * @param loadedAt         上一次成功读到的时刻（epoch ms）；`null` = 从没成功过。
+ * @param error            最近一次失败的原因；`null` = 最近一次是成功的。
+ * @param pollMs           当前的轮询间隔（推送在线 10 秒 / 断开 4 秒）。
+ * @param now              现在（epoch ms）—— 传进来而不是内部取，测试才能确定性地跑。
+ * @param resumeGraceUntil 后台标签页刚切回前台时的短宽限截止时刻（epoch ms）；
+ *                         在立即补拉 `/api/system` 完成前的短暂窗口内且无明确报错时不闪假「状态停更」。
  */
 export function staleness(
   loadedAt: number | null,
   error: string | null,
   pollMs: number,
   now: number,
+  resumeGraceUntil: number | null = null,
 ): Staleness {
   const seconds = loadedAt === null ? null : Math.max(0, Math.round((now - loadedAt) / 1000));
   /*
@@ -65,7 +68,8 @@ export function staleness(
    * 会出错的地方。**显示用秒、判据用毫秒**，两者各司其职。
    */
   const elapsedMs = loadedAt === null ? 0 : Math.max(0, now - loadedAt);
-  const stale = loadedAt !== null && elapsedMs > pollMs * STALE_POLL_MULTIPLIER;
+  const inResumeGrace = resumeGraceUntil !== null && now < resumeGraceUntil && error === null;
+  const stale = !inResumeGrace && loadedAt !== null && elapsedMs > pollMs * STALE_POLL_MULTIPLIER;
   const failed = error !== null;
 
   /*
@@ -101,8 +105,12 @@ export function staleWakeDelayMs(
   loadedAt: number | null,
   pollMs: number,
   now: number,
+  resumeGraceUntil: number | null = null,
 ): number | null {
   if (loadedAt === null) return null;
-  const remaining = loadedAt + pollMs * STALE_POLL_MULTIPLIER - now;
+  const thresholdAt = loadedAt + pollMs * STALE_POLL_MULTIPLIER;
+  const effectiveThresholdAt =
+    resumeGraceUntil !== null && resumeGraceUntil > thresholdAt ? resumeGraceUntil : thresholdAt;
+  const remaining = effectiveThresholdAt - now;
   return remaining < 0 ? 0 : remaining + 20;
 }

@@ -39,7 +39,17 @@ export function ShellRuntime({ children }: { children: ReactNode }) {
       void refreshSystem();
       void refreshTraders();
     }, pollMs);
-    return () => window.clearInterval(timer);
+    /* 标签页从后台切回前台时立即补拉一次，避免干等下一轮 10s 定时器造成「状态停更」假告警。 */
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshSystem();
+      void refreshTraders();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [pollMs, refreshSystem, refreshTraders]);
 
   const data = useShellData();
