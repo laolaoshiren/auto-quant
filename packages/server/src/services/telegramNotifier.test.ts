@@ -20,9 +20,20 @@ import {
   isWithinBeijingQuietHours,
   maskTelegramToken,
   tgAccountTag,
+  tgBotStatusIcon,
+  tgCloseOutcomeMeta,
+  tgDirLabel,
+  tgFeeDragMeta,
   tgModeLabel,
+  tgPfGradeMeta,
   tgPnlDot,
+  tgProgressBar,
+  tgReturnEmoji,
+  tgRoeEmoji,
+  tgShortBotName,
   tgShortSymbol,
+  tgStopSafetyMeta,
+  tgTodayMoodEmoji,
 } from './telegramNotifier.js';
 
 /** 校验 Telegram HTML 标签严格配对，杜绝 `can't parse entities` 400 报错。 */
@@ -62,7 +73,7 @@ beforeEach(() => {
   db.exec('DELETE FROM trades; DELETE FROM positions; DELETE FROM traders; DELETE FROM ai_models; DELETE FROM settings;');
 });
 
-test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 格式化辅助函数边界准确', () => {
+test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 动态语义表情辅助函数边界准确', () => {
   assert.equal(maskTelegramToken('123456789:ABCDEFGH_1234'), '123456•••1234');
   assert.equal(maskTelegramToken('short'), '••••••');
   assert.equal(escapeTelegramHtml('<script>&"a"'), '&lt;script&gt;&amp;"a"');
@@ -96,6 +107,61 @@ test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 格式化辅助函�
   assert.equal(tgShortSymbol('BTCUSDT'), 'BTC');
   assert.equal(tgShortSymbol('1000PEPEUSDT'), '1000PEPE');
   assert.equal(tgShortSymbol('BTCUSDC'), 'BTCUSDC');
+
+  // 动态语义表情分层与配色差异化校验
+  assert.equal(tgReturnEmoji(54.6), '🚀');
+  assert.equal(tgReturnEmoji(14.2), '🔥');
+  assert.equal(tgReturnEmoji(2.1), '📈');
+  assert.equal(tgReturnEmoji(0.1), '⚖️');
+  assert.equal(tgReturnEmoji(-3.2), '📉');
+  assert.equal(tgReturnEmoji(-9.5), '🩸');
+
+  assert.equal(tgRoeEmoji(30), '🚀');
+  assert.equal(tgRoeEmoji(15), '🔥');
+  assert.equal(tgRoeEmoji(3), '🟢');
+  assert.equal(tgRoeEmoji(0), '⚪');
+  assert.equal(tgRoeEmoji(-5), '🟠');
+  assert.equal(tgRoeEmoji(-14), '🔴');
+
+  assert.equal(tgDirLabel(true), '▲ 做多');
+  assert.equal(tgDirLabel(false), '▼ 做空');
+
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'missing', slDistPct: null }), { emoji: '🚨', label: '未设止损' });
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'profit', slDistPct: 0.7 }), { emoji: '🔐', label: '已锁盈' });
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'breakeven', slDistPct: 1.0 }), { emoji: '🛡️', label: '已保本' });
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'none', slDistPct: 0.8 }), { emoji: '⚠️', label: '逼近止损' });
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'none', slDistPct: 2.2 }), { emoji: '🟡', label: '警戒' });
+  assert.deepEqual(tgStopSafetyMeta({ lockStatus: 'none', slDistPct: 4.5 }), { emoji: '✅', label: '缓冲' });
+
+  assert.deepEqual(tgCloseOutcomeMeta('take_profit', 5.3), { emoji: '🎯', label: '止盈命中' });
+  assert.deepEqual(tgCloseOutcomeMeta('stop_loss', 1.6), { emoji: '🏆', label: '锁盈落袋' });
+  assert.deepEqual(tgCloseOutcomeMeta('stop_loss', -0.08), { emoji: '🛡️', label: '保本撤退' });
+  assert.deepEqual(tgCloseOutcomeMeta('stop_loss', -2.4), { emoji: '🧯', label: '止损止血' });
+  assert.deepEqual(tgCloseOutcomeMeta('partial_tp', 2.1), { emoji: '✂️', label: '分批落袋' });
+
+  assert.equal(tgFeeDragMeta(9.3).emoji, '💎');
+  assert.equal(tgFeeDragMeta(22).emoji, '🟡');
+  assert.equal(tgFeeDragMeta(38).emoji, '💸');
+
+  assert.equal(tgPfGradeMeta(2.4, 20).emoji, '🏆');
+  assert.equal(tgPfGradeMeta(1.3, 20).emoji, '✨');
+  assert.equal(tgPfGradeMeta(1.05, 20).emoji, '⚖️');
+  assert.equal(tgPfGradeMeta(0.7, 20).emoji, '🩹');
+
+  assert.equal(tgBotStatusIcon('running', true, true), '⚡');
+  assert.equal(tgBotStatusIcon('running', true, false), '🧪');
+  assert.equal(tgBotStatusIcon('starting', false, true), '⏳');
+  assert.equal(tgBotStatusIcon('error', false, true), '🚨');
+  assert.equal(tgBotStatusIcon('stopped', false, true), '💤');
+
+  assert.equal(tgTodayMoodEmoji(3.2, 1, 0), '💰');
+  assert.equal(tgTodayMoodEmoji(-1.5, 1, 0), '🌧️');
+  assert.equal(tgTodayMoodEmoji(0, 0, 2), '🎯');
+  assert.equal(tgTodayMoodEmoji(0, 0, 0), '☕');
+
+  assert.equal(tgProgressBar(60, 10), '▰▰▰▰▰▰▱▱▱▱');
+  assert.equal(tgShortBotName('纯量化对照 · 进取'), '纯量化对照');
+  assert.equal(tgShortBotName('印钞机'), '印钞机');
 
   // 2026-12-04 00:30 Beijing = 2026-12-03 16:30 UTC
   const bj0030 = Date.parse('2026-12-03T16:30:00.000Z');
@@ -166,27 +232,26 @@ test('TelegramNotifier 加密保存 Token、不回显明文、支持留空保旧
   assertBalancedTelegramHtml(String(sent[1]!.body.text));
 });
 
-test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推送、精简锁屏摘要与 HTML 严格配对', async () => {
-  const sent: Array<{ method: string; text: string; isMultipart: boolean; rawSize: number }> = [];
+test('TelegramNotifier 开仓与早报走极速动态文字卡，平仓保留单焦点战报海报且 HTML 严格配对', async () => {
+  const sent: Array<{ method: string; text: string; markupJson: string }> = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (url, init) => {
       const method = url.split('/').pop() ?? '';
       if (init?.body instanceof Uint8Array) {
         const raw = Buffer.from(init.body).toString('utf8');
         const capMatch = /name="caption"\r\n\r\n([\s\S]*?)\r\n------AQTelegram/.exec(raw);
+        const mkMatch = /name="reply_markup"\r\n\r\n([\s\S]*?)\r\n------AQTelegram/.exec(raw);
         sent.push({
           method,
           text: capMatch?.[1] ?? '',
-          isMultipart: true,
-          rawSize: init.body.byteLength,
+          markupJson: mkMatch?.[1] ?? '',
         });
       } else {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string; reply_markup?: unknown };
         sent.push({
           method,
           text: String(body.text ?? ''),
-          isMultipart: false,
-          rawSize: String(init?.body ?? '').length,
+          markupJson: body.reply_markup ? JSON.stringify(body.reply_markup) : '',
         });
       }
       return { ok: true, status: 200, text: async () => '{"ok":true}' };
@@ -203,9 +268,10 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
     quietEndHourBeijing: 8,
   });
 
-  // 1. 开仓通知：深色卡片图 + 2 行精简锁屏摘要（去长尾 + R 倍数）
+  // 1. 开仓通知：走极速 sendMessage 动态文字卡，带精确 focus:pos:21 回调
   assert.equal(
     notifier.notifyPositionOpen({
+      traderId: 21,
       traderName: '印钞机 <A&B>',
       dryRun: false,
       symbol: 'SOLUSDT',
@@ -220,9 +286,10 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
     true,
   );
 
-  // 2. 平仓通知：深色战报图 + 首行直出盈亏金额
+  // 2. 平仓通知：保留单焦点战报海报 + 动态语义标题（🎯 止盈命中）
   assert.equal(
     notifier.notifyTradeClosed({
+      traderId: 21,
       traderName: '印钞机',
       dryRun: false,
       symbol: 'BTCUSDT',
@@ -249,7 +316,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
     true,
   );
 
-  // 4. 每日早报：深色战报图 + 精简摘要（不泄漏 ai_managed / quant 机器码）
+  // 4. 每日早报：走极速 sendMessage，聚焦主机器人并附按需简报图按钮
   const model = aiModels.create({
     provider: 'openai',
     label: 'm',
@@ -272,7 +339,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
     mode: 'ai_managed',
   });
   const paperTrader = traders.create({
-    name: '纯量化对照',
+    name: '纯量化对照 · 进取',
     exchangeAccountId: null,
     aiModelId: model.id,
     strategyId: null,
@@ -294,29 +361,33 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
     assert.ok(!msg.text.includes('<i>'), '消息不得包含丑陋斜体中文标签');
   }
 
-  // 开仓校验（有字体时走 sendPhoto 图片卡，摘要含短币种、去长尾价格、R 倍数）
-  assert.ok(sent[0]!.text.includes('开空 SOL'), '开仓首行应直出方向与精简币种名');
+  // 开仓校验（极速纯文字卡，非图片）
+  assert.equal(sent[0]!.method, 'sendMessage', '开仓推送应为毫秒级文字卡，不生成图片');
+  assert.ok(sent[0]!.text.includes('📉 开空 SOL 15x'), '开仓首行应使用动态方向图标与短币种');
   assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
   assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));
-  assert.ok(sent[0]!.text.includes('R'), '开仓摘要应显示盈亏比 R 倍数');
+  assert.ok(sent[0]!.text.includes('✨ 4.5R'), '高盈亏比应触发 ✨ 动态标注');
+  assert.ok(sent[0]!.markupJson.includes('focus:pos:21'), '开仓按钮应精准跳转该机器人持仓');
 
-  // 平仓校验
-  assert.ok(sent[1]!.text.includes('💰 平仓 +$5.32'), '平仓首行应直出净盈亏金额');
-  assert.ok(sent[1]!.text.includes('BTC 做空 17x'));
+  // 平仓校验（动态语义结果标题 + 精确跳转回调）
+  assert.ok(sent[1]!.text.includes('🎯 <b>止盈命中 +$5.32</b>'), '平仓首行应按平仓原因动态显示语义标题');
+  assert.ok(sent[1]!.text.includes('BTC ▼ 做空 17x'));
+  assert.ok(sent[1]!.markupJson.includes('focus:trades:21'));
 
-  // 入金校验（纯文字卡）
+  // 入金校验
   assert.equal(sent[2]!.method, 'sendMessage');
   assert.ok(sent[2]!.text.includes('📥 入金 +$60.00'));
   assert.ok(sent[2]!.text.includes('$42.85'));
   assert.ok(sent[2]!.text.includes('$102.85'));
 
-  // 早报校验
-  const dailyText = sent[3]!.text;
-  assert.ok(dailyText.includes('每日早报'));
-  assert.ok(dailyText.includes('印钞机'));
-  assert.ok(!dailyText.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
-  assert.ok(!dailyText.includes('· quant'), '早报不得输出原始机器码 quant');
+  // 早报校验（极速纯文字卡 + 按需简报图按钮）
+  assert.equal(sent[3]!.method, 'sendMessage', '每日早报应走极速文字卡，按需再出图');
+  assert.ok(sent[3]!.text.includes('每日早报'));
+  assert.ok(sent[3]!.text.includes('印钞机'));
+  assert.ok(!sent[3]!.text.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
+  assert.ok(!sent[3]!.text.includes('· quant'), '早报不得输出原始机器码 quant');
+  assert.ok(sent[3]!.markupJson.includes(`chart:rep:${liveTrader.id}`), '早报应附带按需简报图按钮');
 
   // P1-5 回归：超 4096 字符告警自动退回纯文本安全截断，绝不触发 HTTP 400 整条丢失
   sent.length = 0;
@@ -327,7 +398,7 @@ test('TelegramNotifier 开仓/平仓/入金/每日早报支持深色卡片图推
   assert.ok(sent[0]!.text.includes('已自动截断'));
 });
 
-test('TelegramNotifier 图片上传失败时自动无损降级为文字消息，绝不丢失开平仓通知', async () => {
+test('TelegramNotifier 平仓海报图片上传失败时自动无损降级为文字消息，绝不丢失通知', async () => {
   const methods: string[] = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (url) => {

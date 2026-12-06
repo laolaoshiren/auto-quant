@@ -9868,6 +9868,7 @@ export class AutoTrader {
       );
 
       getTelegramNotifier()?.notifyPositionOpen({
+        traderId,
         traderName: this.deps.trader.name,
         dryRun: this.isDryRun,
         symbol,

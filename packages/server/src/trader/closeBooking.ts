@@ -642,6 +642,7 @@ export async function bookClosedPositionForTrader(
         : 1;
     const latestEq = equityStore.latest(traderId)?.equity;
     getTelegramNotifier()?.notifyTradeClosed({
+      traderId,
       traderName: ctx.trader.name,
       dryRun: ctx.isDryRun,
       symbol: local.symbol,
