@@ -804,7 +804,13 @@ function SampleReport({ sample }: { sample: StrategyCheckSample }) {
                       </Badge>
                     </div>
                     <div className="num mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-ink-lo">
-                      <span>名义 {fmtUsd(decision.positionSizeUsd, 2)}</span>
+                      {decision.positionSizeUsd > 0 && decision.leverage > 0 ? (
+                        <span title={`名义价值 ${fmtUsd(decision.positionSizeUsd, 2)}`}>
+                          保证金 {fmtUsd(decision.positionSizeUsd / decision.leverage, 2)}
+                        </span>
+                      ) : (
+                        <span>名义 {fmtUsd(decision.positionSizeUsd, 2)}</span>
+                      )}
                       <span>杠杆 {decision.leverage}×</span>
                       <span>止损 {decision.stopLoss ?? '无'}</span>
                       <span>止盈 {decision.takeProfit ?? '无'}</span>

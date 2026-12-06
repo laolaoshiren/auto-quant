@@ -396,11 +396,33 @@ function DecisionOutcome({
         >
           {label}
         </Badge>
-        {entry.notionalUsd !== undefined && (
-          <span className="num text-ink-lo" data-aq-tip="实际成交名义价值（USDT）">
-            {fmtUsd(entry.notionalUsd, 2)}
-          </span>
-        )}
+        {(() => {
+          const execMargin =
+            entry.marginUsed !== undefined
+              ? entry.marginUsed
+              : entry.notionalUsd !== undefined && decision.leverage > 0
+                ? entry.notionalUsd / decision.leverage
+                : undefined;
+          if (execMargin !== undefined) {
+            const tip =
+              entry.notionalUsd !== undefined
+                ? `实际占用保证金（名义价值 ${fmtUsd(entry.notionalUsd, 2)}）`
+                : '实际占用保证金（USDT）';
+            return (
+              <span className="num text-ink-lo" data-aq-tip={tip}>
+                保证金 {fmtUsd(execMargin, 2)}
+              </span>
+            );
+          }
+          if (entry.notionalUsd !== undefined) {
+            return (
+              <span className="num text-ink-lo" data-aq-tip="历史执行名义价值（无杠杆读数，无法折算保证金）">
+                名义 {fmtUsd(entry.notionalUsd, 2)}
+              </span>
+            );
+          }
+          return null;
+        })()}
         {submittedMarketPrice && (
           <span className="num text-ink-lo" data-aq-tip="挂单当时的最新市场参考价">
             现价 {submittedMarketPrice}

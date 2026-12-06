@@ -6413,6 +6413,10 @@ export class AutoTrader {
         detail: `已按 ${exitPrice} 平掉${local.side === 'long' ? '多头' : '空头'} ${filledQty}，净盈亏 ${booked.netPnl >= 0 ? '+' : ''}${booked.netPnl.toFixed(4)} USDT。`,
         orderId: filled.id,
         notionalUsd: filledQty * exitPrice,
+        marginUsed:
+          local.margin_used > 0
+            ? local.margin_used
+            : (filledQty * exitPrice) / Math.max(local.leverage, 1),
       };
     } catch (error) {
       const errMsg = (error as Error).message;
@@ -7519,6 +7523,7 @@ export class AutoTrader {
               detail: `已开仓 ${filledQty} @ ${entryPrice} 且止盈限价单立即成交 @ ${immediate.fillPrice}，已结清回合。`,
               orderId: filled.id,
               notionalUsd: notional,
+              marginUsed: margin,
               ...(decision.adjustments.length > 0 ? { adjustments: decision.adjustments } : {}),
             };
           }
@@ -7541,7 +7546,7 @@ export class AutoTrader {
 
       this.emit(
         'info',
-        `已开仓 ${symbol} ${isLong ? '多头' : '空头'} ${filledQty} @ ${entryPrice}（${decision.leverage}x，$${notional.toFixed(2)}）止损 ${storedStop ?? '无'} 止盈 ${(tpOrderId ? storedTarget : null) ?? '无'}`,
+        `已开仓 ${symbol} ${isLong ? '多头' : '空头'} ${filledQty} @ ${entryPrice}（${decision.leverage}x，保证金 $${margin.toFixed(2)}）止损 ${storedStop ?? '无'} 止盈 ${(tpOrderId ? storedTarget : null) ?? '无'}`,
       );
 
       getTelegramNotifier()?.notifyPositionOpen({
@@ -7553,6 +7558,7 @@ export class AutoTrader {
         leverage: decision.leverage,
         entryPrice,
         notionalUsd: notional,
+        marginUsed: margin,
         stopLoss: storedStop ?? null,
         takeProfit: tpOrderId ? (storedTarget ?? null) : null,
         equity: equityStore.latest(traderId)?.equity ?? this.deps.trader.initialEquity,
@@ -7568,6 +7574,7 @@ export class AutoTrader {
         detail: `已开仓${isLong ? '多头' : '空头'} ${filledQty} @ ${entryPrice}。${adjustments}`,
         orderId: filled.id,
         notionalUsd: notional,
+        marginUsed: margin,
         ...(decision.adjustments.length > 0 ? { adjustments: decision.adjustments } : {}),
       };
     } catch (error) {
@@ -7979,6 +7986,8 @@ export class AutoTrader {
       detail:
         `加仓 ${filledAddQty} @ ${fillPrice}，均价 ${local.entry_price} → ${newEntry}，` +
         `总数量 ${newQty}，保护单已按新数量重挂。`,
+      notionalUsd: filledAddQty * fillPrice,
+      marginUsed: addMargin,
     };
   }
 

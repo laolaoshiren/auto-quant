@@ -1656,6 +1656,7 @@ export interface PositionOpenCardData {
   leverage: number;
   entryPriceText: string;
   notionalUsd: number;
+  marginUsed?: number;
   stopLossText: string;
   slPct: number | null;
   takeProfitText: string;
@@ -1677,7 +1678,7 @@ export function buildPositionOpenCardSvg(data: PositionOpenCardData): string {
       `<rect x="${PAD}" y="38" width="6" height="196" rx="3" fill="${accent}"/>`,
   );
 
-  // 顶部行：方向徽章 + 币种杠杆 + 名义价值 | 右侧机器人名与时间
+  // 顶部行：方向徽章 + 币种杠杆 + 占用保证金 | 右侧机器人名与时间
   const dirPill = renderPill(PAD + 24, 42, dirLabel, {
     bg: data.isLong ? C.greenBg : C.redBg,
     fg: data.isLong ? C.greenBright : C.redBright,
@@ -1694,15 +1695,19 @@ export function buildPositionOpenCardSvg(data: PositionOpenCardData): string {
   parts.push(
     `<text x="${PAD + 36 + dirPill.width}" y="68" fill="${C.text}" font-size="28" font-weight="700">${escXml(symStr)}</text>`,
   );
-  const notionalX = Math.round(PAD + 50 + dirPill.width + measureTextPx(symStr, 28));
-  const notPill = renderPill(notionalX, 45, `名义 ${fmtUsd(data.notionalUsd, 0)}`, {
+  const marginUsd =
+    typeof data.marginUsed === 'number' && Number.isFinite(data.marginUsed) && data.marginUsed > 0
+      ? data.marginUsed
+      : data.notionalUsd / Math.max(1, data.leverage);
+  const marginX = Math.round(PAD + 50 + dirPill.width + measureTextPx(symStr, 28));
+  const marginPill = renderPill(marginX, 45, `保证金 ${fmtUsd(marginUsd)}`, {
     bg: C.neutralBg,
     fg: C.textSec,
     border: C.neutralBorder,
     fontSize: 13,
     height: 26,
   });
-  parts.push(notPill.svg);
+  parts.push(marginPill.svg);
 
   const acctPill = renderRightPill(CARD_WIDTH - PAD - 20, 44, data.isLive ? '实盘' : '模拟', {
     bg: data.isLive ? C.amberBg : C.skyBg,

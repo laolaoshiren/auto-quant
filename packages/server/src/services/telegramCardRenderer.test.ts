@@ -216,7 +216,10 @@ test('TelegramCardRenderer 全部 8 种金融卡片均能生成合法 SVG、安�
     equity: 61.94,
     timeText: '12-06 05:58',
   };
-  assertValidSvg(buildPositionOpenCardSvg(openData), 'positionOpen');
+  const openSvg = buildPositionOpenCardSvg(openData);
+  assertValidSvg(openSvg, 'positionOpen');
+  assert.ok(openSvg.includes('保证金 $7.13'), '开仓卡片应直接展示占用保证金（57 ÷ 8 = $7.13）');
+  assert.ok(!openSvg.includes('名义 '), '开仓卡片不再默认展示名义价值');
   assertValidPngOrNull(renderPositionOpenCard(openData), 'positionOpen');
 
   const closedData = {

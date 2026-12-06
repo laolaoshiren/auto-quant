@@ -361,9 +361,11 @@ test('TelegramNotifier 开仓与早报走极速动态文字卡，平仓保留单
     assert.ok(!msg.text.includes('<i>'), '消息不得包含丑陋斜体中文标签');
   }
 
-  // 开仓校验（极速纯文字卡，非图片）
+  // 开仓校验（极速纯文字卡，直接展示占用保证金而非裸名义价值）
   assert.equal(sent[0]!.method, 'sendMessage', '开仓推送应为毫秒级文字卡，不生成图片');
   assert.ok(sent[0]!.text.includes('📉 开空 SOL 15x'), '开仓首行应使用动态方向图标与短币种');
+  assert.ok(sent[0]!.text.includes('保证金 <b>$12.36</b>'), '开仓推送应直接展示占用保证金（185.4 ÷ 15 = $12.36）');
+  assert.ok(!sent[0]!.text.includes('$185'), '开仓推送不得直接裸展示名义价值 $185');
   assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
   assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));

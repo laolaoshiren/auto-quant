@@ -547,11 +547,17 @@ export function DecisionArchiveModal({
                               );
                             })()}
                             {isOpenAction(d.action) && (
-                              <span className="num break-words text-[11px] text-ink-mid">
-                                仓位 {fmtUsd(d.positionSizeUsd, 2)}
+                              <span
+                                className="num break-words text-[11px] text-ink-mid"
+                                title={
+                                  isNum(d.positionSizeUsd) && d.positionSizeUsd > 0
+                                    ? `名义价值 ${fmtUsd(d.positionSizeUsd, 2)}`
+                                    : undefined
+                                }
+                              >
                                 {isNum(d.positionSizeUsd) && d.positionSizeUsd > 0 && isNum(d.leverage) && d.leverage > 0
-                                  ? ` · 保证金 ${fmtUsd(d.positionSizeUsd / d.leverage, 2)}`
-                                  : ''}
+                                  ? `保证金 ${fmtUsd(d.positionSizeUsd / d.leverage, 2)}`
+                                  : `名义 ${fmtUsd(d.positionSizeUsd, 2)}`}
                                 {isNum(d.stopLoss) ? ` · 止损 ${fmtPriceUsd(d.stopLoss)}` : ''}
                                 {isNum(d.takeProfit) ? ` · 止盈 ${fmtPriceUsd(d.takeProfit)}` : ''}
                                 {d.leverage > 0 ? ` · 杠杆 ${d.leverage}x` : ''}

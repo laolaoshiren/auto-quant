@@ -228,11 +228,16 @@ export function figureParts(
 
   if (decision.action === 'add_to_position') {
     const entryRef = isFiniteNum(context?.entryPrice) ? context.entryPrice : price;
-    const parts: Figure[] = [
-      { key: 'size', label: '加仓', value: fmtUsd(decision.positionSizeUsd, 2) },
-    ];
+    const parts: Figure[] = [];
     if (num(decision.positionSizeUsd) && decision.positionSizeUsd > 0 && num(decision.leverage) && decision.leverage > 0) {
-      parts.push({ key: 'margin', label: '保证金', value: fmtUsd(decision.positionSizeUsd / decision.leverage, 2) });
+      parts.push({
+        key: 'margin',
+        label: '加仓保证金',
+        value: fmtUsd(decision.positionSizeUsd / decision.leverage, 2),
+        tooltip: `本次加仓占用保证金（${decision.leverage}x · 名义价值 ${fmtUsd(decision.positionSizeUsd, 2)}）`,
+      });
+    } else if (num(decision.positionSizeUsd) && decision.positionSizeUsd > 0) {
+      parts.push({ key: 'size', label: '加仓名义', value: fmtUsd(decision.positionSizeUsd, 2) });
     }
     if (decision.leverage > 0) parts.push({ key: 'leverage', label: '杠杆', value: `${decision.leverage}x` });
     if (num(decision.stopLoss)) {
@@ -332,18 +337,19 @@ export function figureParts(
 
   const limitEntry = decision.entryType === 'limit' && num(decision.limitPrice) ? decision.limitPrice : null;
   const entryRef = limitEntry ?? (isFiniteNum(context?.entryPrice) ? context.entryPrice : price);
-  const parts: Figure[] = [
-    {
-      key: 'size',
-      label: '仓位',
-      value: fmtUsd(num(decision.positionSizeUsd) ? decision.positionSizeUsd : null, 2),
-    },
-  ];
+  const parts: Figure[] = [];
   if (num(decision.positionSizeUsd) && decision.positionSizeUsd > 0 && num(decision.leverage) && decision.leverage > 0) {
     parts.push({
       key: 'margin',
       label: '保证金',
       value: fmtUsd(decision.positionSizeUsd / decision.leverage, 2),
+      tooltip: `预计占用保证金（${decision.leverage}x · 名义价值 ${fmtUsd(decision.positionSizeUsd, 2)}）`,
+    });
+  } else {
+    parts.push({
+      key: 'size',
+      label: '名义',
+      value: fmtUsd(num(decision.positionSizeUsd) ? decision.positionSizeUsd : null, 2),
     });
   }
   if (entryRef !== null) {

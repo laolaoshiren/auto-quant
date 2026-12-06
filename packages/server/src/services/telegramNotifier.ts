@@ -945,7 +945,7 @@ export class TelegramNotifier {
     }
   }
 
-  /** 1. 开仓成交通知（毫秒级清爽动态文字卡，可复制点位，一眼看清方向/止损/盈亏比） */
+  /** 1. 开仓成交通知（毫秒级清爽动态文字卡，直接展示占用保证金，一眼看清本金投入/止损/盈亏比） */
   notifyPositionOpen(params: {
     traderId?: number;
     traderName: string;
@@ -955,6 +955,7 @@ export class TelegramNotifier {
     leverage: number;
     entryPrice: number;
     notionalUsd: number;
+    marginUsed?: number;
     stopLoss: number | null;
     takeProfit: number | null;
     equity: number;
@@ -992,8 +993,13 @@ export class TelegramNotifier {
       ? `🎯 止盈  ${tpText}${tpPct !== null ? `  (+${tpPct.toFixed(1)}%${rrTag})` : ''}`
       : `🎯 止盈  —`;
 
+    const marginUsed =
+      typeof params.marginUsed === 'number' && Number.isFinite(params.marginUsed) && params.marginUsed > 0
+        ? params.marginUsed
+        : params.notionalUsd / Math.max(1, params.leverage);
+
     const text = [
-      `<b>${sideHead} ${sym} ${params.leverage}x</b>  ·  <b>${fmtTgUsd(params.notionalUsd, 0)}</b>`,
+      `<b>${sideHead} ${sym} ${params.leverage}x</b>  ·  保证金 <b>${fmtTgUsd(marginUsed)}</b>`,
       `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)} · ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
       '',
       tgCard([

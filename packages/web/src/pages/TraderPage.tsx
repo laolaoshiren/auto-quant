@@ -1465,7 +1465,7 @@ export function TraderPage() {
       <MetricCard
         title={
           account
-            ? `交易所账户里被持仓与挂单占用的保证金。${accountTitle}`
+            ? `交易所账户里被持仓与挂单占用的保证金（当前名义敞口 ${notional > 0 ? fmtUsd(notional, 2) : '$0.00'}）。${accountTitle}`
             : '暂时读不到交易所账户读数。'
         }
       >
@@ -1494,13 +1494,18 @@ export function TraderPage() {
           {account ? (
             <>
               <div className="flex items-center justify-between gap-1">
-                <span>名义</span>
-                <span className="text-ink-mid">{notional > 0 ? fmtUsd(notional, 2) : '$0.00'}</span>
+                <span>持仓</span>
+                <span className="text-ink-mid">
+                  {(() => {
+                    const posMargin = ownPositions.reduce((sum, p) => sum + p.marginUsed, 0);
+                    return posMargin > 0 ? fmtUsd(posMargin, 2) : '$0.00';
+                  })()}
+                </span>
               </div>
               <div className="flex items-center justify-between gap-1">
                 <span>挂单</span>
                 <span className="text-ink-mid">
-                  {(account.openOrderMargin ?? 0) > 0 ? fmtNum(account.openOrderMargin ?? 0, 2) : '0.00'}
+                  {(account.openOrderMargin ?? 0) > 0 ? fmtUsd(account.openOrderMargin ?? 0, 2) : '$0.00'}
                 </span>
               </div>
             </>

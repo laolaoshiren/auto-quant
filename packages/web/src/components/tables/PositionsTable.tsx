@@ -296,7 +296,9 @@ export function PositionsTable({
               <th className="th whitespace-nowrap">保护状态</th>
               <th className="th whitespace-nowrap">持仓时长</th>
               <th className="th whitespace-nowrap text-right">数量</th>
-              <th className="th whitespace-nowrap text-right">保证金 / 名义</th>
+              <th className="th whitespace-nowrap text-right" title="该仓位占用的保证金（本金）= 名义价值 ÷ 杠杆">
+                占用保证金
+              </th>
               <th className="th whitespace-nowrap text-right">开仓价</th>
               <th className="th whitespace-nowrap text-right">标记价</th>
               <th className="th whitespace-nowrap text-right" title="止盈价及相对当前标记价的幅度">
@@ -434,10 +436,9 @@ export function PositionsTable({
 
                     <td
                       className="td num whitespace-nowrap text-right"
-                      title="上行为占用保证金（名义价值 ÷ 杠杆），下行为持仓名义价值。"
+                      title={`占用保证金 ${fmtUsd(position.marginUsed, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(position.notional, 2)}）`}
                     >
                       <div className="text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
-                      <div className="text-xs text-ink-lo">名义 {fmtUsd(position.notional, 2)}</div>
                     </td>
 
                     <td className="td num whitespace-nowrap text-right text-ink-mid">{fmtPrice(position.entryPrice)}</td>
@@ -824,12 +825,14 @@ export function PositionsTable({
                     {stopDistance ? <span className="ml-1 text-ink-lo">{stopDistance}</span> : null}
                   </span>
                 </div>
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-[11px] text-ink-lo">保证金 / 名义</span>
+                <div
+                  className="flex flex-col gap-0.5"
+                  title={`占用保证金 ${fmtUsd(position.marginUsed, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(position.notional, 2)}）`}
+                >
+                  <span className="text-[11px] text-ink-lo">占用保证金</span>
                   <span className="text-[13px] font-semibold leading-tight text-ink-hi">
                     {fmtUsd(position.marginUsed, 2)}
                   </span>
-                  <span className="text-[11px] text-ink-lo">名义 {fmtUsd(position.notional, 2)}</span>
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <span className="text-[11px] text-ink-lo">数量 / 强平价</span>

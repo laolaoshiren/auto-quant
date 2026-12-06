@@ -55,8 +55,9 @@ test('★ 加仓要显示加了多少钱，减仓要显示减了多少 —— �
     makeDecision({ action: 'add_to_position', positionSizeUsd: 30, leverage: 5 }),
     null,
   );
-  assert.equal(add.find((p) => p.key === 'size')?.label, '加仓', '加仓要标明这是"加仓"而不是"仓位"');
-  assert.match(add.find((p) => p.key === 'size')!.value, /30/);
+  assert.equal(add.find((p) => p.key === 'margin')?.label, '加仓保证金', '加仓应直接展示占用的加仓保证金（30 ÷ 5 = $6.00）');
+  assert.equal(add.find((p) => p.key === 'margin')?.value, '$6.00');
+  assert.equal(add.find((p) => p.key === 'size'), undefined, '有效杠杆下不再默认重复展示名义价值');
   assert.equal(add.find((p) => p.key === 'leverage')?.value, '5x');
 
   const reduce = figureParts(
@@ -194,7 +195,7 @@ test('★ 限价开仓必须以 limitPrice 作为入场参考价与盈亏比基�
   assert.equal(reward?.value, '1:2.29');
 });
 
-test('★ 开仓与加仓决策同时具备仓位与杠杆时显示保证金占用（仓位 ÷ 杠杆）', () => {
+test('★ 开仓与加仓决策默认首项直接展示占用保证金（仓位 ÷ 杠杆），无杠杆时才退回名义', () => {
   const openParts = figureParts(
     makeDecision({
       symbol: 'LINKUSDT',
@@ -209,9 +210,11 @@ test('★ 开仓与加仓决策同时具备仓位与杠杆时显示保证金占�
     9.19,
   );
   const margin = openParts.find((p) => p.key === 'margin');
-  assert.deepEqual(margin, { key: 'margin', label: '保证金', value: '$8.50' });
-  assert.equal(openParts[0]?.key, 'size');
-  assert.equal(openParts[1]?.key, 'margin', '保证金应紧跟仓位后面展示');
+  assert.equal(margin?.label, '保证金');
+  assert.equal(margin?.value, '$8.50');
+  assert.match(margin?.tooltip ?? '', /名义价值 \$85\.00/);
+  assert.equal(openParts[0]?.key, 'margin', '开仓首项应直接展示占用保证金');
+  assert.equal(openParts.find((p) => p.key === 'size'), undefined, '有杠杆时不再默认主显名义价值');
 
   const addParts = figureParts(
     makeDecision({
@@ -222,10 +225,9 @@ test('★ 开仓与加仓决策同时具备仓位与杠杆时显示保证金占�
     }),
     60000,
   );
-  assert.deepEqual(
-    addParts.find((p) => p.key === 'margin'),
-    { key: 'margin', label: '保证金', value: '$20.00' },
-  );
+  assert.equal(addParts[0]?.key, 'margin');
+  assert.equal(addParts[0]?.label, '加仓保证金');
+  assert.equal(addParts[0]?.value, '$20.00');
 
   const missingLev = figureParts(
     makeDecision({
@@ -237,6 +239,8 @@ test('★ 开仓与加仓决策同时具备仓位与杠杆时显示保证金占�
     2000,
   );
   assert.equal(missingLev.find((p) => p.key === 'margin'), undefined, '缺少有效杠杆时不得显示 NaN/Infinity 保证金');
+  assert.equal(missingLev[0]?.key, 'size', '缺少杠杆无法换算保证金时兜底展示名义价值');
+  assert.equal(missingLev[0]?.label, '名义');
 });
 
 test('★ 未成交限价委托识别：带括号 SL/TP 说明的挂单等待必须识别为「待成交」，空仓观望与真实持仓不得误判', () => {

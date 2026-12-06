@@ -252,11 +252,22 @@ export function ExecutionRow({ entry }: { entry: ExecutionLogEntry }) {
           {actionLabel(entry.action)}
         </span>
         <span className="num text-xs text-ink-lo">{entry.symbol}</span>
-        {entry.notionalUsd !== undefined && (
-          <span className="num ml-auto text-xs text-ink-lo" title="名义价值（USDT）">
-            {fmtUsd(entry.notionalUsd, 2)}
+        {entry.marginUsed !== undefined ? (
+          <span
+            className="num ml-auto text-xs text-ink-lo"
+            title={
+              entry.notionalUsd !== undefined
+                ? `占用保证金（名义价值 ${fmtUsd(entry.notionalUsd, 2)}）`
+                : '占用保证金（USDT）'
+            }
+          >
+            保证金 {fmtUsd(entry.marginUsed, 2)}
           </span>
-        )}
+        ) : entry.notionalUsd !== undefined ? (
+          <span className="num ml-auto text-xs text-ink-lo" title="名义价值（USDT）">
+            名义 {fmtUsd(entry.notionalUsd, 2)}
+          </span>
+        ) : null}
       </div>
       {entry.detail && (
         <p className={`mt-1 whitespace-pre-wrap text-xs leading-relaxed ${EXEC_TEXT_CLASS[entry.status] ?? 'text-ink-lo'}`}>

@@ -1645,6 +1645,8 @@ export interface ExecutionLogEntry {
   orderId?: string;
   /** Notional actually filled, when applicable. */
   notionalUsd?: number;
+  /** 实际占用的保证金（USDT，优先由服务端落库值传入，避免前端/通知层手算杠杆）。 */
+  marginUsed?: number;
   /**
    * Every place the risk engine overruled the model for this decision.
    *

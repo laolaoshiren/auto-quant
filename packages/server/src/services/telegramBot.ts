@@ -569,9 +569,12 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
         ? `🎯 止盈  ${fmtTgPrice(p.take_profit)}${s.tpDistPct !== null ? `  (距 ${s.tpDistPct.toFixed(1)}%)` : ''}`
         : `🎯 止盈  —`;
 
+    const posMargin =
+      p.margin_used > 0 ? p.margin_used : (p.quantity * p.entry_price) / Math.max(1, p.leverage);
+
     return tgCard([
       `<b>${escapeTelegramHtml(s.symShort)}</b>  ${tgDirLabel(s.isLong)} ${p.leverage}x  ·  持 ${s.holdText}`,
-      `${roeIcon} 浮盈  <b>${fmtTgSignedUsd(s.upnl)}</b>  (${fmtTgSignedPct(s.roePct, 1)})`,
+      `💼 保证金  <b>${fmtTgUsd(posMargin)}</b>  ·  ${roeIcon} <b>${fmtTgSignedUsd(s.upnl)}</b> (${fmtTgSignedPct(s.roePct, 1)})`,
       `📍 价格  ${fmtTgPrice(p.entry_price)} → ${fmtTgPrice(s.mark)}`,
       slLine,
       tpLine,
