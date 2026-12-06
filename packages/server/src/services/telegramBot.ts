@@ -12,6 +12,7 @@
  *   6. 全程非阻塞、异常隔离、优雅退避，进程关闭时立即 `AbortController` 取消在途长轮询。
  */
 
+import { randomBytes } from 'node:crypto';
 import {
   beijingDayStartIso,
   traderStatusLabel,
@@ -74,6 +75,8 @@ const POLL_TIMEOUT_SECONDS = 25;
 const POLL_HTTP_TIMEOUT_MS = 35_000;
 const STALE_MESSAGE_MAX_AGE_SECONDS = 180;
 const TYPING_HEARTBEAT_MS = 4_000;
+const CONFIRM_TTL_MS = 60_000;
+const MAX_PENDING_CONFIRMATIONS = 50;
 const MENU_BOOTSTRAPPED_KEY = 'telegram_menu_bootstrapped_chat';
 export const ACTIVE_TRADER_SETTINGS_KEY = 'telegram_active_trader_id';
 
@@ -795,8 +798,18 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
   return { text, replyMarkup: inlineMarkup(keyboard) };
 }
 
-/** 6. 机器人列表（唯一默认展示全部机器人的视图，可一键切换关注目标或安全启停） */
-async function renderTradersControl(deps: TelegramBotDeps): Promise<InlineView> {
+/**
+ * 6. 机器人列表（唯一默认展示全部机器人的视图）
+ *    防误触分层设计：
+ *    - 默认浏览态（`manageMode = false`）只放安全只读按钮（一键切换查看），零启停危险按钮；
+ *    - 仅当用户主动点击 `[ ⚙️ 启停控制 ]` 进入控制态（`manageMode = true`）才展开启停入口，
+ *      且点击后仍强制走「60 秒一次性口令二次确认 + 实盘/持仓风险提示」。
+ */
+async function renderTradersControl(
+  deps: TelegramBotDeps,
+  options?: { manageMode?: boolean },
+): Promise<InlineView> {
+  const manageMode = options?.manageMode === true;
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
@@ -813,7 +826,8 @@ async function renderTradersControl(deps: TelegramBotDeps): Promise<InlineView> 
   const runningCount = rows.filter((r) => r.running).length;
 
   const itemCards: string[] = [];
-  const keyboard: TelegramInlineButton[][] = [];
+  const viewButtons: TelegramInlineButton[] = [];
+  const manageButtons: TelegramInlineButton[][] = [];
 
   for (const r of rows.slice(0, 8)) {
     const t = r.trader;
@@ -832,25 +846,44 @@ async function renderTradersControl(deps: TelegramBotDeps): Promise<InlineView> 
     );
 
     const short = tgShortBotName(t.name);
-    keyboard.push([
-      { text: `👁 查看 ${short}`, callback_data: `pick:ov:${t.id}` },
+    viewButtons.push({
+      text: isFocused ? `✦ ${short}` : `👁 ${short}`,
+      callback_data: `pick:ov:${t.id}`,
+    });
+    manageButtons.push([
       r.running
-        ? { text: `⏸ 停止 #${t.id}`, callback_data: `ask:stop:${t.id}` }
-        : { text: `▶ 启动 #${t.id}`, callback_data: `ask:start:${t.id}` },
+        ? { text: `⏸ 停止 #${t.id} ${short}`, callback_data: `ask:stop:${t.id}` }
+        : { text: `▶ 启动 #${t.id} ${short}`, callback_data: `ask:start:${t.id}` },
     ]);
   }
 
-  keyboard.push([
-    { text: '🔄 刷新列表', callback_data: 'traders:refresh' },
-    { text: '📊 回总览', callback_data: 'tab:overview' },
-  ]);
+  const keyboard: TelegramInlineButton[][] = [];
+  if (manageMode) {
+    keyboard.push(...manageButtons);
+    keyboard.push([
+      { text: '↩️ 返回列表', callback_data: 'traders:refresh' },
+      { text: '🔄 刷新', callback_data: 'traders:manage' },
+    ]);
+  } else {
+    const perRow = viewButtons.length === 4 ? 2 : 3;
+    for (let i = 0; i < viewButtons.length; i += perRow) {
+      keyboard.push(viewButtons.slice(i, i + perRow));
+    }
+    keyboard.push([
+      { text: '🔄 刷新', callback_data: 'traders:refresh' },
+      { text: '⚙️ 启停控制', callback_data: 'traders:manage' },
+      { text: '📊 回总览', callback_data: 'tab:overview' },
+    ]);
+  }
 
-  const text = [
-    `<b>🤖 机器人列表</b>  ·  ${runningCount}/${rows.length} 运行中`,
-    `点「查看」一键切换默认关注机器人 · ${timeTag}`,
-    '',
-    itemCards.join('\n\n'),
-  ].join('\n');
+  const headerTitle = manageMode
+    ? `<b>⚙️ 机器人启停控制</b>  ·  ${runningCount}/${rows.length} 运行中`
+    : `<b>🤖 机器人列表</b>  ·  ${runningCount}/${rows.length} 运行中`;
+  const subHint = manageMode
+    ? `🔒 所有启停均需 60 秒内二次确认 · ${timeTag}`
+    : `点下方按钮一键切换查看 · 启停已收进「⚙️ 启停控制」防误触 · ${timeTag}`;
+
+  const text = [headerTitle, subHint, '', itemCards.join('\n\n')].join('\n');
 
   return { text, replyMarkup: inlineMarkup(keyboard) };
 }
@@ -974,6 +1007,12 @@ async function renderOnDemandReportChart(
 /*  Controller (Long-Polling + Update Dispatcher)                              */
 /* -------------------------------------------------------------------------- */
 
+interface PendingConfirmation {
+  action: 'start' | 'stop';
+  traderId: number;
+  expiresAtMs: number;
+}
+
 export class TelegramBotController {
   private running = false;
   private abortController: AbortController | null = null;
@@ -981,11 +1020,45 @@ export class TelegramBotController {
   private offset = 0;
   private commandsSyncedToken = '';
   private unsubConfig: (() => void) | null = null;
+  private readonly pendingConfirmations = new Map<string, PendingConfirmation>();
 
   constructor(
     private readonly notifier: TelegramNotifier,
     private readonly deps: TelegramBotDeps,
   ) {}
+
+  private createConfirmationToken(
+    action: 'start' | 'stop',
+    traderId: number,
+    nowMs: number,
+  ): string {
+    for (const [k, v] of this.pendingConfirmations) {
+      if (v.expiresAtMs <= nowMs) this.pendingConfirmations.delete(k);
+    }
+    while (this.pendingConfirmations.size >= MAX_PENDING_CONFIRMATIONS) {
+      const oldest = this.pendingConfirmations.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingConfirmations.delete(oldest);
+    }
+    const nonce = randomBytes(6).toString('hex');
+    this.pendingConfirmations.set(nonce, {
+      action,
+      traderId,
+      expiresAtMs: nowMs + CONFIRM_TTL_MS,
+    });
+    return nonce;
+  }
+
+  private consumeConfirmationToken(
+    nonce: string,
+    nowMs: number,
+  ): { ok: true; entry: PendingConfirmation } | { ok: false; expired: boolean } {
+    const entry = this.pendingConfirmations.get(nonce);
+    if (!entry) return { ok: false, expired: false };
+    this.pendingConfirmations.delete(nonce);
+    if (entry.expiresAtMs <= nowMs) return { ok: false, expired: true };
+    return { ok: true, entry };
+  }
 
   start(): void {
     if (this.running) return;
@@ -1132,7 +1205,14 @@ export class TelegramBotController {
       const cb = update.callback_query;
       const incomingChatId = cb.message ? String(cb.message.chat.id) : '';
       if (incomingChatId !== authorizedChatId) return false;
-      await this.dispatchCallback(cb.id, cb.data ?? '', token, authorizedChatId, cb.message?.message_id);
+      await this.dispatchCallback(
+        cb.id,
+        cb.data ?? '',
+        token,
+        authorizedChatId,
+        cb.message?.message_id,
+        nowSec * 1000,
+      );
       return true;
     }
 
@@ -1267,6 +1347,7 @@ export class TelegramBotController {
     token: string,
     chatId: string,
     messageId?: number,
+    nowMs: number = Date.now(),
   ): Promise<void> {
     const answer = async (text?: string) => {
       await this.notifier.callBotApi(token, 'answerCallbackQuery', {
@@ -1357,9 +1438,16 @@ export class TelegramBotController {
       }
 
       if (data === 'traders:refresh') {
-        const view = await renderTradersControl(this.deps);
+        const view = await renderTradersControl(this.deps, { manageMode: false });
         const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
         await answer(res.notModified ? '已是最新状态 ✓' : '已刷新列表 ✓');
+        return;
+      }
+
+      if (data === 'traders:manage') {
+        const view = await renderTradersControl(this.deps, { manageMode: true });
+        const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
+        await answer(res.notModified ? '已在启停控制模式' : '已展开启停控制（需二次确认）');
         return;
       }
 
@@ -1407,8 +1495,12 @@ export class TelegramBotController {
         return;
       }
 
-      // 6. 二次确认安全启停
-      if (data === 'cancel') {
+      // 6. 二次确认安全启停（一次性口令 + 60 秒硬过期 + 实时状态与持仓防误触校验）
+      const cancelMatch = /^cancel(?::([a-f0-9]+))?$/.exec(data);
+      if (cancelMatch) {
+        if (cancelMatch[1]) {
+          this.pendingConfirmations.delete(cancelMatch[1]);
+        }
         await this.editStatusOrSend(
           token,
           chatId,
@@ -1429,44 +1521,93 @@ export class TelegramBotController {
           await answer('找不到该机器人');
           return;
         }
+        const isCurrentlyRunning = this.deps.manager.isRunning(id);
+        if (action === 'stop' && !isCurrentlyRunning) {
+          await answer(`#${trader.id} 已经是停止状态`);
+          return;
+        }
+        if (action === 'start' && isCurrentlyRunning) {
+          await answer(`#${trader.id} 已经在运行中`);
+          return;
+        }
+
         const verb = action === 'stop' ? '停止' : '启动';
         // 与 Web 控制路由（traderControlRoutes.ts）保持一致：历史 dry_run=NULL 默认固化为模拟盘，
         // 严禁确认卡片提示「模拟盘无真实资金风险」而实际执行时按 env.dryRun=false 启动实盘。
         const effectiveDryRun = trader.dryRun ?? true;
+        const openPos = positionStore.open(id);
+        const openHint =
+          action === 'stop' && openPos.length > 0
+            ? `📌 持仓  当前持有 <b>${openPos.length} 笔</b>（${openPos.map((p) => escapeTelegramHtml(tgShortSymbol(p.symbol))).join(' / ')}），停机不平仓但将暂停巡检`
+            : '';
         const warn =
           effectiveDryRun === false
-            ? '🚨 提示  当前为实盘资金模式，请确认'
+            ? '🚨 风险  当前为<b>实盘资金</b>，请核对后再确认'
             : '🧪 提示  模拟盘模式，无真实资金风险';
+        const nonce = this.createConfirmationToken(action, trader.id, nowMs);
         const text = [
           `<b>⚠️ 二次确认 · ${verb} ${escapeTelegramHtml(trader.name)}</b>`,
+          `⏱️ 本次确认 60 秒内有效，超时自动作废`,
           '',
           tgCard([
             `📌 目标  #${trader.id} · ${tgAccountTag(effectiveDryRun)} · ${tgModeLabel(trader.mode)}`,
+            openHint,
             warn,
           ]),
         ].join('\n');
+        // 取消放左侧安全位，危险确认放右侧，防止拇指连点误触
         await this.notifier.sendInteractiveMessage(token, chatId, text, {
           inline_keyboard: [
             [
-              { text: `✅ 确认${verb}`, callback_data: `do:${action}:${trader.id}` },
-              { text: '❌ 取消', callback_data: 'cancel' },
+              { text: '❌ 取消操作', callback_data: `cancel:${nonce}` },
+              { text: `⚠️ 确认${verb} #${trader.id}`, callback_data: `confirm:${nonce}` },
             ],
           ],
         });
-        await answer('请确认');
+        await answer('请在 60 秒内二次确认');
         return;
       }
 
-      const doMatch = /^do:(start|stop):(\d+)$/.exec(data);
-      if (doMatch) {
-        const action = doMatch[1] as 'start' | 'stop';
-        const id = Number(doMatch[2]);
+      // 历史旧版无口令 `do:start/stop:<id>` 按钮一律拒绝，彻底杜绝翻看聊天记录误触停机
+      if (/^do:(start|stop):\d+$/.test(data)) {
+        await this.editStatusOrSend(
+          token,
+          chatId,
+          messageId,
+          '⌛ 该历史确认按钮已升级失效，未执行任何操作。如需启停请从「🤖 机器人列表 → ⚙️ 启停控制」重新发起。',
+        );
+        await answer('旧确认按钮已失效');
+        return;
+      }
+
+      const confirmMatch = /^confirm:([a-f0-9]+)$/.exec(data);
+      if (confirmMatch) {
+        const consumed = this.consumeConfirmationToken(confirmMatch[1]!, nowMs);
+        if (!consumed.ok) {
+          const reasonText = consumed.expired
+            ? '⌛ 该确认已超过 60 秒自动作废，未做任何改动。'
+            : '⌛ 该确认已使用或已失效，未做任何改动。';
+          await this.editStatusOrSend(token, chatId, messageId, reasonText);
+          await answer(consumed.expired ? '确认已超时作废' : '确认已失效');
+          return;
+        }
+        const { action, traderId: id } = consumed.entry;
         const trader = traderStore.get(id);
         if (!trader) {
           await answer('找不到该机器人');
           return;
         }
         if (action === 'stop') {
+          if (!this.deps.manager.isRunning(id)) {
+            await this.editStatusOrSend(
+              token,
+              chatId,
+              messageId,
+              `💤 <b>#${trader.id} ${escapeTelegramHtml(trader.name)} 已处于停止状态</b>，无需重复操作。`,
+            );
+            await answer('已是停止状态');
+            return;
+          }
           await answer('正在停止…');
           await this.editStatusOrSend(
             token,
@@ -1489,6 +1630,17 @@ export class TelegramBotController {
             ].join('\n'),
             TELEGRAM_MAIN_KEYBOARD,
           );
+          return;
+        }
+
+        if (this.deps.manager.isRunning(id)) {
+          await this.editStatusOrSend(
+            token,
+            chatId,
+            messageId,
+            `⚡ <b>#${trader.id} ${escapeTelegramHtml(trader.name)} 已在运行中</b>，无需重复启动。`,
+          );
+          await answer('已在运行中');
           return;
         }
 

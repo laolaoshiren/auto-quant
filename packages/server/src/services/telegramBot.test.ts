@@ -103,12 +103,14 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     });
 
     let stoppedId: number | null = null;
+    let stopCalls = 0;
     const controller = new TelegramBotController(notifier, {
       manager: {
         isRunning: () => true,
         statusOf: () => 'running',
         stopTrader: async (id: number) => {
           stoppedId = id;
+          stopCalls += 1;
         },
         prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
         startTraderAsync: () => ({ ok: true as const, preflight: [] }),
@@ -165,7 +167,7 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     assert.ok(!sent[1]!.markupJson.includes('sw:ov:'), '仅 1 台机器人时不应显示冗余切换按钮');
     assert.ok(sent[1]!.markupJson.includes(`chart:ov:${trader.id}`), '总览底部应提供按需走势图按钮');
 
-    // 4. 点击停止回调 → 先弹出二次确认，绝不直接停机
+    // 4. 点击停止回调 → 先弹出二次确认（一次性口令 + 60 秒过期 + 取消在左防连点误触），绝不直接停机
     sent.length = 0;
     await controller.handleUpdate(
       {
@@ -182,28 +184,109 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     );
     assert.equal(stoppedId, null);
     assert.equal(sent[0]?.method, 'sendChatAction');
-    assert.ok(sent.some((s) => s.method === 'sendMessage' && s.text.includes('二次确认')));
+    const askMsg = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'));
+    assert.ok(askMsg, '应弹出 60 秒二次确认卡片');
+    assert.ok(askMsg.text.includes('60 秒内有效'));
+    const askRow = (askMsg.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> })
+      .inline_keyboard[0]!;
+    assert.ok(askRow[0]!.text.includes('取消'), '取消按钮应排在左侧安全位防连点误触');
+    assert.ok(askRow[1]!.callback_data.startsWith('confirm:'), '确认按钮必须绑定一次性随机口令');
+    const confirmCb = askRow[1]!.callback_data;
 
-    // 5. 点击确认停止 → 先原地更新为「⏳ 正在停止…」，执行完毕后再原地更新为「⏸ 已停止机器人」
+    // 4.5 历史旧版无口令 do:stop:<id> 按钮一律拒收，彻底杜绝翻看聊天记录误触停机
     sent.length = 0;
     await controller.handleUpdate(
       {
-        update_id: 5,
+        update_id: 40,
         callback_query: {
-          id: 'cb-2',
+          id: 'cb-legacy',
           data: `do:stop:${trader.id}`,
-          message: { message_id: 11, chat: { id: 10001 } },
+          message: { message_id: 10, chat: { id: 10001 } },
         },
       },
       '123:TOKEN',
       '10001',
       nowSec,
     );
+    assert.equal(stoppedId, null, '旧版 do:stop 按钮绝不能触发停机');
+    assert.ok(sent.some((s) => s.method === 'editMessageText' && s.text.includes('已升级失效')));
+
+    // 4.6 超过 60 秒后误点过期确认口令 → 自动作废且绝不触发停机
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 41,
+        callback_query: {
+          id: 'cb-expired',
+          data: confirmCb,
+          message: { message_id: 11, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 65,
+    );
+    assert.equal(stoppedId, null, '超时确认口令绝不能触发停机');
+    assert.ok(sent.some((s) => s.method === 'editMessageText' && s.text.includes('超过 60 秒')));
+
+    // 5. 重新发起并在 60 秒内点击确认停止 → 原地展示进度态并停止，重复点击同一口令被拒收
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 49,
+        callback_query: {
+          id: 'cb-ask-2',
+          data: `ask:stop:${trader.id}`,
+          message: { message_id: 10, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 70,
+    );
+    const askMsg2 = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'))!;
+    const confirmCb2 = (
+      askMsg2.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }
+    ).inline_keyboard[0]![1]!.callback_data;
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 50,
+        callback_query: {
+          id: 'cb-2',
+          data: confirmCb2,
+          message: { message_id: 11, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 75,
+    );
     assert.equal(stoppedId, trader.id);
+    assert.equal(stopCalls, 1);
     assert.equal(sent[0]?.method, 'sendChatAction');
     const edits = sent.filter((s) => s.method === 'editMessageText' && s.body.message_id === 11);
     assert.ok(edits.some((e) => e.text.includes('正在停止')), '点击确认停止后应立即原地展示进度态');
     assert.ok(edits.some((e) => e.text.includes('已停止机器人')), '停止完成后应原地更新为结果卡片');
+
+    // 同一口令二次重放必须被拒收，防抖/防重复执行
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 51,
+        callback_query: {
+          id: 'cb-replay',
+          data: confirmCb2,
+          message: { message_id: 11, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 76,
+    );
+    assert.equal(stopCalls, 1, '一次性确认口令不得被二次重放');
+    assert.ok(sent.some((s) => s.method === 'editMessageText' && s.text.includes('已使用或已失效')));
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });
@@ -372,10 +455,13 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
         assert.ok(!html.includes('SOL'));
       }
       if (cmds[i] === '🤖 机器人列表') {
-        // 只有列表视图默认展示全部机器人，且高亮当前关注
+        // 只有列表视图默认展示全部机器人，且默认浏览态零启停危险按钮（收进「⚙️ 启停控制」防误触）
         assert.ok(html.includes('印钞机') && html.includes('✦ 当前关注'));
         assert.ok(html.includes('纯量化对照'));
         assert.ok(sent[1]!.markupJson.includes(`pick:ov:${paperTrader.id}`));
+        assert.ok(sent[1]!.markupJson.includes('traders:manage'), '列表底部应提供启停控制入口');
+        assert.ok(!sent[1]!.markupJson.includes('ask:stop:'), '默认列表浏览态不得直接暴露停止危险按钮');
+        assert.ok(!sent[1]!.markupJson.includes('ask:start:'), '默认列表浏览态不得直接暴露启动按钮');
       }
       if (cmds[i] === '☀️ 今日简报') {
         assert.ok(html.includes('印钞机'));
@@ -483,6 +569,43 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
       sent.some((s) => s.method === 'editMessageText' && s.body.message_id === 89 && s.text.includes('已取消操作')),
       '点击取消应原地移除确认按钮并提示已取消',
     );
+    // 主动点击「⚙️ 启停控制」（traders:manage）才原地展开启停按钮，且停止带实盘持仓时显式提示持仓风险
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 205,
+        callback_query: {
+          id: 'cb-manage',
+          data: 'traders:manage',
+          message: { message_id: 90, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const manageEdit = sent.find((s) => s.method === 'editMessageText' && s.body.message_id === 90);
+    assert.ok(manageEdit, '点击启停控制应原地展开控制按钮');
+    assert.ok(manageEdit.markupJson.includes(`ask:stop:${liveTrader.id}`));
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 206,
+        callback_query: {
+          id: 'cb-ask-live-stop',
+          data: `ask:stop:${liveTrader.id}`,
+          message: { message_id: 90, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const liveWarnMsg = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'));
+    assert.ok(liveWarnMsg);
+    assert.ok(liveWarnMsg.text.includes('实盘资金'), '实盘停机确认必须标明实盘资金风险');
+    assert.ok(liveWarnMsg.text.includes('XRP'), '持仓中停机确认必须列出未平仓标的与后果');
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });
