@@ -98,7 +98,10 @@ export function resolveTraderModelDisplay(
     const parts = splitModelId(matched.model);
     const label = matched.label.trim();
     const sub = parts.channel || (label && label !== parts.leaf ? label : matched.provider);
-    const title = label && label !== matched.model ? `${label} · ${matched.model}` : matched.model;
+    const title =
+      label && !label.includes(matched.model) && label !== matched.model
+        ? `${label} · ${matched.model}`
+        : matched.model;
     return {
       kind: 'custom',
       name: parts.leaf || label || matched.provider,

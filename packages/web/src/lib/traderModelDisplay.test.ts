@@ -53,6 +53,12 @@ describe('resolveTraderModelDisplay', () => {
     );
     assert.equal(gpt.name, 'gpt-6.2-sol');
     assert.equal(gpt.sub, 'workbuddy-ai');
+
+    const dupLabel = resolveTraderModelDisplay(
+      { mode: 'ai_native', aiModelId: 17, aiNativeUsePresetModel: false },
+      [{ id: 17, label: '自定义端点 · workbuddy/minimax-m4', model: 'workbuddy/minimax-m4', provider: 'custom' }],
+    );
+    assert.equal(dupLabel.title, 'workbuddy/minimax-m4');
   });
 
   it('shows label as sub when model id has no slash prefix', () => {

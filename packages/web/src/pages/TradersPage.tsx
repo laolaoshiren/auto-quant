@@ -718,7 +718,7 @@ export function TradersPage() {
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
             <div className="scroll-x">
-              <table className="w-full min-w-[920px] border-collapse xl:min-w-[1140px]">
+              <table className="w-full min-w-[880px] border-collapse [&_td]:px-2.5 [&_th]:px-2.5 xl:min-w-0">
                 <thead className="border-b border-base-750 bg-base-850/70">
                   <tr>
                     <th scope="col" className="th whitespace-nowrap">机器人</th>
@@ -772,7 +772,7 @@ export function TradersPage() {
                               <Link
                                 to={target}
                                 onClick={(e) => e.stopPropagation()}
-                                className="max-w-[180px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
+                                className="max-w-[148px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
                                 title={trader.name}
                               >
                                 {trader.name}
@@ -794,7 +794,7 @@ export function TradersPage() {
                           </div>
                         </td>
                         <td className="td">
-                          <div className="flex min-w-0 max-w-[172px] flex-col gap-0.5" title={modelInfo.title}>
+                          <div className="flex min-w-0 max-w-[138px] flex-col gap-0.5" title={modelInfo.title}>
                             <span
                               className={cn(
                                 'truncate text-xs font-medium',
@@ -811,7 +811,7 @@ export function TradersPage() {
                           </div>
                         </td>
                         <td className="td">
-                          <ExchangeAccountChip account={account} />
+                          <ExchangeAccountChip account={account} className="max-w-[120px]" />
                         </td>
                         <td className="td">
                           <TraderStatusBadge status={status} live={isLiveRunning} />
@@ -912,7 +912,7 @@ export function TradersPage() {
                           )}
                         </td>
                         <td className="td num hidden text-right xl:table-cell">
-                          <div className="flex items-center justify-end gap-2.5">
+                          <div className="flex items-center justify-end gap-2">
                             <TraderSparkline
                               snapshots={snapshots}
                               positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
@@ -1485,7 +1485,7 @@ function TraderSparkline({
     return sampled;
   }, [snapshots]);
 
-  const width = compact ? 88 : 240;
+  const width = compact ? 64 : 240;
   const height = compact ? 26 : 50;
   const padX = compact ? 2 : 4;
   const padY = compact ? 3 : 5;
@@ -1493,7 +1493,7 @@ function TraderSparkline({
   if (series.length < 2) {
     if (compact) {
       return (
-        <div className="flex h-[26px] w-[88px] items-center justify-center rounded border border-base-750 bg-base-950/60 px-1.5">
+        <div className="flex h-[26px] w-[64px] items-center justify-center rounded border border-base-750 bg-base-950/60 px-1.5">
           <div className="h-px w-full border-t border-dashed border-base-600" />
         </div>
       );
@@ -1540,7 +1540,7 @@ function TraderSparkline({
       <svg
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
-        className="block h-[26px] w-[88px] shrink-0 overflow-visible"
+        className="block h-[26px] w-[64px] shrink-0 overflow-visible"
         aria-hidden
       >
         <defs>
