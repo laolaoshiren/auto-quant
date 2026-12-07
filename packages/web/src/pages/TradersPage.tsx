@@ -21,6 +21,7 @@ import { usesManagedRiskProfile, type EquitySnapshot, type TraderStatus } from '
 import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
 import { resolveTraderModelDisplay } from '../lib/traderModelDisplay';
+import { buildSparklineGeometry, extractSparklineSeries } from '../lib/sparkline';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries, type TraderSummary } from '../lib/summaries';
 import { attributedEquityOf, fleetTotals, isLedgerSuspect, kpiTradersOf, realizedPnlOf } from '../lib/fleetTotals';
@@ -655,7 +656,7 @@ export function TradersPage() {
             />
           </div>
 
-          <div className="relative w-full sm:w-56">
+          <div className="relative w-full sm:w-64">
             <Search
               aria-hidden
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
@@ -718,7 +719,7 @@ export function TradersPage() {
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
             <div className="scroll-x">
-              <table className="w-full min-w-[880px] border-collapse [&_td]:px-2.5 [&_th]:px-2.5 xl:min-w-0">
+              <table className="w-full min-w-[860px] border-collapse [&_td:first-child]:pl-3 [&_td:last-child]:pr-3 [&_td]:px-2 [&_th:first-child]:pl-3 [&_th:last-child]:pr-3 [&_th]:px-2 xl:min-w-0">
                 <thead className="border-b border-base-750 bg-base-850/70">
                   <tr>
                     <th scope="col" className="th whitespace-nowrap">机器人</th>
@@ -760,7 +761,7 @@ export function TradersPage() {
                         onClick={() => navigate(target)}
                       >
                         <td className="td">
-                          <div className="flex items-center gap-2.5">
+                          <div className="flex items-center gap-2">
                             <Link
                               to={target}
                               onClick={(e) => e.stopPropagation()}
@@ -768,11 +769,11 @@ export function TradersPage() {
                             >
                               <TraderAvatar id={trader.id} size={28} className="rounded-lg" />
                             </Link>
-                            <div className="flex min-w-0 items-center gap-1.5">
+                            <div className="flex min-w-0 items-center gap-1">
                               <Link
                                 to={target}
                                 onClick={(e) => e.stopPropagation()}
-                                className="max-w-[148px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
+                                className="max-w-[126px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
                                 title={trader.name}
                               >
                                 {trader.name}
@@ -794,7 +795,7 @@ export function TradersPage() {
                           </div>
                         </td>
                         <td className="td">
-                          <div className="flex min-w-0 max-w-[138px] flex-col gap-0.5" title={modelInfo.title}>
+                          <div className="flex min-w-0 max-w-[122px] flex-col gap-0.5" title={modelInfo.title}>
                             <span
                               className={cn(
                                 'truncate text-xs font-medium',
@@ -811,7 +812,7 @@ export function TradersPage() {
                           </div>
                         </td>
                         <td className="td">
-                          <ExchangeAccountChip account={account} className="max-w-[120px]" />
+                          <ExchangeAccountChip account={account} className="max-w-[104px]" />
                         </td>
                         <td className="td">
                           <TraderStatusBadge status={status} live={isLiveRunning} />
@@ -902,7 +903,7 @@ export function TradersPage() {
                                   PF {fmtProfitFactor(stats.profitFactor)}
                                 </span>
                               </div>
-                              <div className="text-xs text-ink-faint">
+                              <div className="text-[11px] text-ink-faint">
                                 {fmtInt(stats.wins)}盈/{fmtInt(stats.losses)}亏 · 回撤{' '}
                                 {fmtDrawdownPercent(stats.maxDrawdownPercent)}
                               </div>
@@ -913,16 +914,12 @@ export function TradersPage() {
                         </td>
                         <td className="td num hidden text-right xl:table-cell">
                           <div className="flex items-center justify-end gap-2">
-                            <TraderSparkline
-                              snapshots={snapshots}
-                              positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
-                              compact
-                            />
-                            <div className="text-right">
-                              <div className="text-xs text-ink-mid">
+                            <TraderSparkline snapshots={snapshots} compact />
+                            <div className="w-[74px] shrink-0 text-right tabular-nums">
+                              <div className="text-[11.5px] leading-tight text-ink-mid">
                                 #{fmtInt(trader.lastCycleNumber)}/{trader.cycleIntervalMinutes}m
                               </div>
-                              <div className="text-[11px] text-ink-faint">
+                              <div className="mt-0.5 text-[11px] leading-tight text-ink-faint">
                                 {stats ? fmtDuration(stats.uptimeHours * 60) : timeAgo(trader.lastCycleAt)}
                               </div>
                             </div>
@@ -1111,10 +1108,7 @@ export function TradersPage() {
                   </div>
 
                   <div className="px-3.5 pb-3">
-                    <TraderSparkline
-                      snapshots={snapshots}
-                      positive={stats ? calibratedOf(trader, stats).realizedPnl >= 0 : true}
-                    />
+                    <TraderSparkline snapshots={snapshots} />
                   </div>
 
                   <div className="grid grid-cols-3 divide-x divide-base-750 border-t border-base-750 bg-base-850/40 text-center text-xs">
@@ -1455,121 +1449,160 @@ function RowMenuItem({
 
 function TraderSparkline({
   snapshots,
-  positive,
   compact = false,
 }: {
   snapshots: EquitySnapshot[];
-  positive: boolean;
   compact?: boolean;
 }) {
   const gradId = useId();
-  const series = useMemo(() => {
-    const raw: number[] = [];
-    for (const snap of snapshots) {
-      const val =
-        typeof snap.equity === 'number' && Number.isFinite(snap.equity)
-          ? snap.equity
-          : typeof snap.accountEquity === 'number' && Number.isFinite(snap.accountEquity)
-            ? snap.accountEquity
-            : null;
-      if (val !== null) raw.push(val);
-    }
-    if (raw.length <= 72) return raw;
-    const step = (raw.length - 1) / 71;
-    const sampled: number[] = [];
-    for (let i = 0; i < 72; i++) {
-      const idx = Math.min(raw.length - 1, Math.round(i * step));
-      const v = raw[idx];
-      if (v !== undefined) sampled.push(v);
-    }
-    return sampled;
-  }, [snapshots]);
-
-  const width = compact ? 64 : 240;
-  const height = compact ? 26 : 50;
-  const padX = compact ? 2 : 4;
+  const width = compact ? 60 : 240;
+  const height = compact ? 24 : 50;
+  const padX = compact ? 2.5 : 4;
   const padY = compact ? 3 : 5;
 
-  if (series.length < 2) {
+  const series = useMemo(() => extractSparklineSeries(snapshots, 72), [snapshots]);
+  const geo = useMemo(
+    () => buildSparklineGeometry(series, { width, height, padX, padY }),
+    [series, width, height, padX, padY],
+  );
+
+  const strokeColor =
+    geo.tone === 'up'
+      ? 'var(--aq-up)'
+      : geo.tone === 'down'
+        ? 'var(--aq-down)'
+        : 'var(--aq-ink-faint)';
+
+  const tip =
+    geo.status === 'empty'
+      ? '刚启动，待记录首条权益快照后绘制曲线'
+      : geo.status === 'single'
+        ? `已记录初始快照 ${fmtUsd(geo.first!, 2)}，下一周期起绘制曲线`
+        : `近 ${series.length} 条快照：${fmtUsd(geo.first!, 2)} → ${fmtUsd(geo.last!, 2)}（${fmtUsdSigned(geo.delta, 2)}${geo.deltaPct !== null ? ` / ${fmtPercent(geo.deltaPct)}` : ''}）`;
+
+  if (geo.status !== 'series') {
+    const midY = height / 2;
     if (compact) {
       return (
-        <div className="flex h-[26px] w-[64px] items-center justify-center rounded border border-base-750 bg-base-950/60 px-1.5">
-          <div className="h-px w-full border-t border-dashed border-base-600" />
-        </div>
+        <span className="inline-flex shrink-0 items-center" title={tip}>
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            className="block h-[24px] w-[60px] shrink-0 overflow-visible"
+            aria-hidden
+          >
+            <line
+              x1={padX}
+              y1={midY}
+              x2={width - padX}
+              y2={midY}
+              stroke="var(--aq-base-600)"
+              strokeOpacity={geo.status === 'single' ? '0.65' : '0.45'}
+              strokeWidth="1"
+              strokeDasharray="2 3"
+              vectorEffect="non-scaling-stroke"
+            />
+            {geo.status === 'single' && (
+              <circle
+                cx={width - padX}
+                cy={midY}
+                r="2.1"
+                fill="var(--aq-base-900)"
+                stroke="var(--aq-ink-faint)"
+                strokeWidth="1.3"
+              />
+            )}
+          </svg>
+        </span>
       );
     }
     return (
-      <div className="rounded-lg border border-base-750 bg-base-950/50 px-3 py-2">
+      <div className="rounded-lg bg-base-950/35 px-3 py-2" title={tip}>
         <div className="flex items-center justify-between text-[11px] text-ink-faint">
-          <span>权益曲线</span>
-          <span>等待快照</span>
+          <span>近期权益</span>
+          <span className="num">
+            {geo.status === 'single' ? `${fmtUsd(geo.first!, 2)} · 积累中` : '等待首条快照'}
+          </span>
         </div>
-        <div className="mt-1.5 flex h-[46px] items-center justify-center">
-          <div className="h-px w-full border-t border-dashed border-base-700" />
-        </div>
+        <svg viewBox={`0 0 ${width} ${height}`} className="mt-1.5 block h-[42px] w-full overflow-visible" aria-hidden>
+          <line
+            x1={padX}
+            y1={midY}
+            x2={width - padX}
+            y2={midY}
+            stroke="var(--aq-base-600)"
+            strokeOpacity="0.55"
+            strokeWidth="1"
+            strokeDasharray="2.5 3.5"
+            vectorEffect="non-scaling-stroke"
+          />
+          {geo.status === 'single' && (
+            <circle
+              cx={width - padX}
+              cy={midY}
+              r="2.8"
+              fill="var(--aq-base-900)"
+              stroke="var(--aq-ink-faint)"
+              strokeWidth="1.5"
+            />
+          )}
+        </svg>
       </div>
     );
   }
 
-  let min = Number.POSITIVE_INFINITY;
-  let max = Number.NEGATIVE_INFINITY;
-  for (const v of series) {
-    if (v < min) min = v;
-    if (v > max) max = v;
-  }
-  const span = max - min;
-  const innerW = width - padX * 2;
-  const innerH = height - padY * 2;
-
-  const coords = series.map((v, idx) => {
-    const x = padX + (idx / (series.length - 1)) * innerW;
-    const y = span > 1e-9 ? padY + (1 - (v - min) / span) * innerH : height / 2;
-    return { x, y };
-  });
-
-  const linePath = coords
-    .map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-    .join(' ');
-  const firstPt = coords[0]!;
-  const lastPt = coords[coords.length - 1]!;
-  const areaPath = `${linePath} L${lastPt.x.toFixed(1)},${height} L${firstPt.x.toFixed(1)},${height} Z`;
-  const strokeColor = positive ? 'var(--aq-up)' : 'var(--aq-down)';
+  const lastPt = geo.coords[geo.coords.length - 1]!;
 
   if (compact) {
     return (
-      <svg
-        viewBox={`0 0 ${width} ${height}`}
-        preserveAspectRatio="none"
-        className="block h-[26px] w-[64px] shrink-0 overflow-visible"
-        aria-hidden
-      >
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.24" />
-            <stop offset="100%" stopColor={strokeColor} stopOpacity="0.02" />
-          </linearGradient>
-        </defs>
-        <path d={areaPath} fill={`url(#${gradId})`} />
-        <path
-          d={linePath}
-          fill="none"
-          stroke={strokeColor}
-          strokeWidth="1.5"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-        />
-        <circle cx={lastPt.x} cy={lastPt.y} r="2.2" fill={strokeColor} />
-      </svg>
+      <span className="inline-flex shrink-0 items-center" title={tip}>
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          preserveAspectRatio="none"
+          className="block h-[24px] w-[60px] shrink-0 overflow-visible"
+          aria-hidden
+        >
+          {geo.tone !== 'flat' && (
+            <defs>
+              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={strokeColor} stopOpacity="0.18" />
+                <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+              </linearGradient>
+            </defs>
+          )}
+          <line
+            x1={padX}
+            y1={geo.baselineY}
+            x2={width - padX}
+            y2={geo.baselineY}
+            stroke="var(--aq-base-600)"
+            strokeOpacity="0.35"
+            strokeWidth="1"
+            strokeDasharray="1.5 2.5"
+            vectorEffect="non-scaling-stroke"
+          />
+          {geo.tone !== 'flat' && <path d={geo.areaPath} fill={`url(#${gradId})`} />}
+          <path
+            d={geo.linePath}
+            fill="none"
+            stroke={strokeColor}
+            strokeOpacity={geo.tone === 'flat' ? '0.65' : '0.95'}
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+          <circle cx={lastPt.x} cy={lastPt.y} r="2" fill={strokeColor} />
+        </svg>
+      </span>
     );
   }
 
   return (
-    <div className="rounded-lg border border-base-750 bg-base-950/50 px-3 py-2">
+    <div className="rounded-lg bg-base-950/35 px-3 py-2" title={tip}>
       <div className="flex items-center justify-between gap-2 text-[11px] text-ink-faint">
-        <span>权益曲线</span>
+        <span>近期权益</span>
         <span className="num truncate">
-          {fmtUsd(min, 2)} – {fmtUsd(max, 2)}
+          {fmtUsd(geo.min, 2)} – {fmtUsd(geo.max, 2)}
         </span>
       </div>
       <svg
@@ -1578,33 +1611,37 @@ function TraderSparkline({
         className="mt-1.5 block h-[46px] w-full overflow-visible"
         aria-hidden
       >
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={strokeColor} stopOpacity="0.26" />
-            <stop offset="100%" stopColor={strokeColor} stopOpacity="0.01" />
-          </linearGradient>
-        </defs>
+        {geo.tone !== 'flat' && (
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={strokeColor} stopOpacity="0.22" />
+              <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+            </linearGradient>
+          </defs>
+        )}
         <line
           x1={padX}
-          y1={firstPt.y}
+          y1={geo.baselineY}
           x2={width - padX}
-          y2={firstPt.y}
-          stroke="var(--aq-base-700)"
+          y2={geo.baselineY}
+          stroke="var(--aq-base-600)"
+          strokeOpacity="0.45"
           strokeWidth="1"
-          strokeDasharray="3 3"
+          strokeDasharray="2.5 3.5"
           vectorEffect="non-scaling-stroke"
         />
-        <path d={areaPath} fill={`url(#${gradId})`} />
+        {geo.tone !== 'flat' && <path d={geo.areaPath} fill={`url(#${gradId})`} />}
         <path
-          d={linePath}
+          d={geo.linePath}
           fill="none"
           stroke={strokeColor}
+          strokeOpacity={geo.tone === 'flat' ? '0.7' : '1'}
           strokeWidth="1.75"
           strokeLinecap="round"
           strokeLinejoin="round"
           vectorEffect="non-scaling-stroke"
         />
-        <circle cx={lastPt.x} cy={lastPt.y} r="3" fill={strokeColor} />
+        <circle cx={lastPt.x} cy={lastPt.y} r="2.8" fill={strokeColor} />
       </svg>
     </div>
   );
