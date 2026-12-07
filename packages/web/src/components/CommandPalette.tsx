@@ -160,10 +160,10 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       await api.stopTrader(trader.id);
       await refreshTraders();
       void refreshSystem();
-      notify({ kind: 'ok', title: `「${trader.name}」已停止`, body: '循环已退出；已开的仓位不会自动平掉。' });
+      notify({ kind: 'ok', title: '已停止', body: '循环已退出；已开的仓位不会自动平掉。', traderId: trader.id });
       onOpenChange(false);
     } catch (error) {
-      notify({ kind: 'error', title: `「${trader.name}」停止失败`, body: (error as Error).message });
+      notify({ kind: 'error', title: '停止失败', body: (error as Error).message, traderId: trader.id });
     } finally {
       setBusy(false);
       setActionBusyId(null);
@@ -184,14 +184,16 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
       if (!result.ok || blocking.length > 0) {
         notify({
           kind: 'error',
-          title: `「${trader.name}」未通过预检`,
+          title: '未通过预检',
           body: blocking.map((check) => check.name).join('、') || result.error || '启动被拒绝。',
+          traderId: trader.id,
         });
       } else {
         notify({
           kind: 'ok',
-          title: `「${trader.name}」已启动`,
+          title: '已启动',
           body: fixedDryRun ? '模拟盘：订单只在本地撮合，不涉及真实资金。' : '实盘：接下来会用真实资金下单。',
+          traderId: trader.id,
         });
       }
       onOpenChange(false);
@@ -212,8 +214,9 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
         const blocking = (payload?.preflight ?? []).filter((check) => !check.ok && check.blocking);
         notify({
           kind: 'error',
-          title: `「${trader.name}」启动失败`,
+          title: '启动失败',
           body: blocking.length > 0 ? blocking.map((check) => `${check.name}：${check.detail}`).join('；') : (error as Error).message,
+          traderId: trader.id,
         });
       }
     } finally {

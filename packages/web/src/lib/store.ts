@@ -31,11 +31,12 @@ import type {
   TraderStatus,
   User,
 } from '@aq/shared';
-import { orderPurposeLabel, orderStatusLabel, traderStatusLabel } from '@aq/shared';
+import { traderStatusLabel } from '@aq/shared';
 import { closeReasonLabel, useSummaries } from './summaries';
 import { fmtSigned, sideLabel } from './format';
 import { preferCompletedDecision } from './decisionPending';
 import { upsertLiveOrder } from './orderMerge';
+import { formatOrderToast } from './toastMeta';
 
 /* -------------------------------------------------------------------------- */
 /*  Session / REST store                                                       */
@@ -316,6 +317,12 @@ export interface Toast {
   title: string;
   body: string;
   traderId: number | null;
+  /** 入队时抓取的机器人名快照（防止改名/删除后丢归属上下文）。 */
+  traderName?: string | null;
+  /** 入队时抓取的资金模式快照（`false` 实盘 / `true` 模拟）。 */
+  traderDryRun?: boolean | null;
+  /** 成交盈亏语义着色（正盈 `up` / 亏损 `down`）。 */
+  tone?: 'up' | 'down';
   at: number;
 }
 
@@ -698,12 +705,11 @@ export const useEvents = create<EventState>((set, get) => ({
     if (event.type === 'order') {
       const order = event.order;
       if (get().liveToastsEnabled) {
+        const formatted = formatOrderToast(order);
         pushToast(set, {
           kind: 'order',
-          // 标签而不是机器码：`purpose` / `status` 是持久化在 orders 表里的英文值，
-          // 存储值不动，但界面上必须是中文（`stop_loss` → 止损，`FILLED` → 已成交）。
-          title: `${orderPurposeLabel(order.purpose)} · ${sideLabel(order.side)} ${order.symbol}`,
-          body: `${orderStatusLabel(order.status)}${order.error ? ` — ${order.error}` : ''} · 数量 ${order.quantity}`,
+          title: formatted.title,
+          body: formatted.body,
           traderId: event.traderId,
         });
       }
@@ -721,6 +727,7 @@ export const useEvents = create<EventState>((set, get) => ({
             -trade.fee,
             4,
           )} · ${closeReasonLabel(trade.closeReason, net)}`,
+          tone: net >= 0 ? 'up' : 'down',
           traderId: event.traderId,
         });
       }
@@ -925,11 +932,18 @@ function pushToast(
   set: (updater: (state: EventState) => Partial<EventState>) => void,
   input: Omit<Toast, 'id' | 'at'>,
 ): void {
-  const toast: Toast = { ...input, id: toastSeq++, at: Date.now() };
+  const matched =
+    input.traderId !== null
+      ? useApp.getState().traders.find((row) => row.id === input.traderId)
+      : undefined;
+  const toast: Toast = {
+    ...input,
+    traderName: input.traderName ?? matched?.name ?? null,
+    traderDryRun: input.traderDryRun ?? (typeof matched?.dryRun === 'boolean' ? matched.dryRun : null),
+    id: toastSeq++,
+    at: Date.now(),
+  };
   set((state) => ({ toasts: [...state.toasts, toast].slice(-3) }));
-  window.setTimeout(() => {
-    useEvents.getState().dismissToast(toast.id);
-  }, 4500);
 }
 
 /* -------------------------------------------------------------------------- */
