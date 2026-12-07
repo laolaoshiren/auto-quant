@@ -12,6 +12,7 @@ import {
   curveBaselineForTrader,
   nextBeijingMidnightDelayMs,
   ownPositionsOf,
+  resolveEquityWindowFirst,
 } from './traderPageHelpers';
 import { mergeAdjustmentNotes, resolveEmptyDecisionDisplay } from '../decisionZeroState';
 
@@ -163,5 +164,67 @@ test('★★ P1 #11/#12 & 死代码清理源码守卫', () => {
     existsSync(new URL('../../components/settings/ExchangeBalanceRail.tsx', import.meta.url)),
     false,
     '★ 死组件 ExchangeBalanceRail.tsx 必须已清理',
+  );
+});
+
+test('★★★ resolveEquityWindowFirst：「全部」视图截断或局部缓存时锚定初始本金防红线假亏', () => {
+  // 1) 未触及 5000 上限且已完成全量拉取：严格使用窗口首条快照
+  assert.deepEqual(
+    resolveEquityWindowFirst({
+      range: 'ALL',
+      firstPointValue: 50.13,
+      firstTimestamp: '2026-11-24T19:34:20.000Z',
+      snapshotCount: 2371,
+      maxPoints: 5000,
+      hasFullFetch: true,
+      traderCreatedAt: '2026-11-24T19:34:06.000Z',
+      baseline: 50.13,
+    }),
+    { value: 50.13, anchoredToBaseline: false },
+  );
+
+  // 2) 触及服务端 5000 条保留上限（早期快照被裁剪）：锚定初始本金 50.13，避免 51.35 - 53.33 误显亏损红线
+  assert.deepEqual(
+    resolveEquityWindowFirst({
+      range: 'ALL',
+      firstPointValue: 53.33,
+      firstTimestamp: '2026-11-28T05:21:05.000Z',
+      snapshotCount: 5000,
+      maxPoints: 5000,
+      hasFullFetch: true,
+      traderCreatedAt: '2026-11-24T19:34:06.000Z',
+      baseline: 50.13,
+    }),
+    { value: 50.13, anchoredToBaseline: true },
+  );
+
+  // 3) 刚从列表页切入（仅命中 120 条局部缓存，首点晚于建机 >1h）：加载期间先锚定初始本金避免红线闪烁
+  assert.deepEqual(
+    resolveEquityWindowFirst({
+      range: 'ALL',
+      firstPointValue: 56.8,
+      firstTimestamp: '2026-12-06T12:00:00.000Z',
+      snapshotCount: 120,
+      maxPoints: 5000,
+      hasFullFetch: false,
+      traderCreatedAt: '2026-11-24T19:34:06.000Z',
+      baseline: 50.13,
+    }),
+    { value: 50.13, anchoredToBaseline: true },
+  );
+
+  // 4) 非 ALL 区间（如 7D）：始终按可见窗口首条快照计算本段变化
+  assert.deepEqual(
+    resolveEquityWindowFirst({
+      range: '7D',
+      firstPointValue: 53.33,
+      firstTimestamp: '2026-11-30T00:00:00.000Z',
+      snapshotCount: 5000,
+      maxPoints: 5000,
+      hasFullFetch: true,
+      traderCreatedAt: '2026-11-24T19:34:06.000Z',
+      baseline: 50.13,
+    }),
+    { value: 53.33, anchoredToBaseline: false },
   );
 });

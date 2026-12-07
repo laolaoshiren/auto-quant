@@ -23,6 +23,7 @@ import { BEIJING_OFFSET_MS, fmtBeijingTime } from '@aq/shared';
 
 import {
   axisTicks,
+  downsampleEquityPoints,
   hasEquityVariation,
   mergeEquityCurves,
   padEquityPoints,
@@ -469,4 +470,27 @@ test('★★ mergeEquityCurves：同一桶内存在多条快照时取该桶内�
   assert.equal(pts.length, 1);
   assert.equal(pts[0]!.t, base);
   assert.equal(pts[0]!.equity, 109, '单桶/末桶有多条快照时应读到本桶内最后一条快照');
+});
+
+test('★★★ downsampleEquityPoints：超限保极值降采样且严格保留首尾与全局峰谷', () => {
+  const short = [
+    { t: 1, equity: 50 },
+    { t: 2, equity: 52 },
+    { t: 3, equity: 51 },
+  ];
+  assert.deepEqual(downsampleEquityPoints(short, 600), short, '未超限时原样保留');
+
+  const raw = Array.from({ length: 2400 }, (_, i) => ({
+    t: 1_700_000_000_000 + i * 60_000,
+    equity: i === 777 ? 64.34 : i === 1523 ? 35.15 : 50 + Math.sin(i / 25) * 4,
+  }));
+  const sampled = downsampleEquityPoints(raw, 600);
+  assert.ok(sampled.length <= 600, `降采样后点数应 <= 600（实际 ${sampled.length}）`);
+  assert.deepEqual(sampled[0], raw[0], '必须保留首点（真实起点）');
+  assert.deepEqual(sampled[sampled.length - 1], raw[raw.length - 1], '必须保留末点（实时权益）');
+  assert.equal(Math.max(...sampled.map((p) => p.equity)), 64.34, '必须保留全局峰值');
+  assert.equal(Math.min(...sampled.map((p) => p.equity)), 35.15, '必须保留全局最低点');
+  for (let i = 1; i < sampled.length; i += 1) {
+    assert.ok(sampled[i]!.t > sampled[i - 1]!.t, '输出时间轴必须严格升序');
+  }
 });

@@ -13,6 +13,7 @@ import { fmtBeijingTime, type EquitySnapshot } from '@aq/shared';
 import { fmtDateTime, fmtInt, fmtNum, fmtTime } from '../lib/format';
 import {
   axisTicks,
+  downsampleEquityPoints,
   equityAxisFormatter,
   filterByRange,
   HOURLY_AXIS_MAX_MS,
@@ -269,6 +270,7 @@ export function DashboardEquityChart({
    * "本机器人归属"），因为它回答的是另一个问题。
    */
   metric = 'account',
+  risingAnchor,
   liveEquity,
   liveUnrealizedPnl,
   liveOpenPositions,
@@ -277,6 +279,8 @@ export function DashboardEquityChart({
   range: EquityRange;
   height?: string | number;
   baseline?: number;
+  /** 涨跌着色的基准值（默认取窗口首点；「全部」视图触发截断兜底时与上方变化额共用同一锚点）。 */
+  risingAnchor?: number;
   /** Settlement unit for the readout. Defaults to USDT, the only one in practice. */
   asset?: string;
   metric?: 'account' | 'attributed';
@@ -336,7 +340,9 @@ export function DashboardEquityChart({
     ? baseline
     : (withLivePoints[0]?.equity ?? (hasValidLive ? liveEquity : 0));
   const insufficient = withLivePoints.length < 2;
-  const points = insufficient ? padEquityPoints(withLivePoints, range, padRef) : withLivePoints;
+  const points = insufficient
+    ? padEquityPoints(withLivePoints, range, padRef)
+    : downsampleEquityPoints(withLivePoints, 600);
 
   const values = points.map((p) => p.equity);
   const min = Math.min(...values);
@@ -345,7 +351,11 @@ export function DashboardEquityChart({
   const domain: [number, number] = [min - pad, max + pad];
   const first = values[0] ?? 0;
   const last = values[values.length - 1] ?? 0;
-  const rising = last >= first;
+  const colorAnchor =
+    risingAnchor !== undefined && Number.isFinite(risingAnchor) && risingAnchor > 0
+      ? risingAnchor
+      : first;
+  const rising = last >= colorAnchor;
   const stroke = rising ? ink.up : ink.down;
   const referenceValue = hasValidBaseline ? baseline : first;
   const unit = asset?.trim() || 'USDT';

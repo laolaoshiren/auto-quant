@@ -287,3 +287,22 @@ test('★★★ 曲线口径必须用 isPaperView 的三级回落，不能只读
     '★ 曲线口径必须按 `isDryRun`（三级回落）选，不能直接看 stats.dryRun',
   );
 });
+
+test('★★★ 详情页「全部」权益快照拉取与缓存上限必须对齐服务端 5000 且折线颜色同源', () => {
+  const summariesSrc = codeOnly(
+    readFileSync(new URL('../lib/summaries.ts', import.meta.url), 'utf8'),
+  );
+  const pageSrc = codeOnly(PAGE);
+  assert.ok(
+    /export const MAX_CACHED_EQUITY_POINTS = 5_000;/.test(summariesSrc),
+    '★ MAX_CACHED_EQUITY_POINTS 必须对齐服务端 EQUITY_CURVE_WINDOW（5000），避免 >2000 条后静默截断',
+  );
+  assert.ok(
+    /api\.traderEquity\(traderId,\s*MAX_CACHED_EQUITY_POINTS/.test(pageSrc),
+    '★ TraderPage 必须按 MAX_CACHED_EQUITY_POINTS 拉取快照，禁止硬编码更小的 2000 截断历史',
+  );
+  assert.ok(
+    /risingAnchor=\{windowFirst\}/.test(pageSrc),
+    '★ DashboardEquityChart 必须接收 risingAnchor={windowFirst}，确保红绿线与上方变化额正负严格一致',
+  );
+});

@@ -31,7 +31,7 @@ import {
 } from '@aq/shared';
 import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
-import { useSummaries } from '../lib/summaries';
+import { MAX_CACHED_EQUITY_POINTS, useSummaries } from '../lib/summaries';
 import { useDocumentTitle, usePolled, useTabVisible } from '../lib/hooks';
 import { useRunOnce } from '../lib/actions';
 import { pickPositions } from '../lib/pickPositions';
@@ -86,6 +86,7 @@ import {
   nextBeijingMidnightDelayMs,
   num,
   ownPositionsOf,
+  resolveEquityWindowFirst,
   toAccountState,
   useMeasuredHeight,
   type ChartTab,
@@ -223,12 +224,12 @@ export function TraderPage() {
 
   const equityQuery = usePolled(
     async (signal) => {
-      const rows = await api.traderEquity(traderId, 2000, signal);
+      const rows = await api.traderEquity(traderId, MAX_CACHED_EQUITY_POINTS, signal);
       putEquityBatch({ [traderId]: rows });
       return rows;
     },
     {
-      intervalMs: 20_000,
+      intervalMs: 30_000,
       enabled: Number.isFinite(traderId),
       deps: [traderId],
     },
@@ -868,12 +869,26 @@ export function TraderPage() {
    */
   /* `isDryRun` 已在上方通过 `isPaperView()` 三级回落算好，曲线与卡片共用同一个布尔值。 */
   const curveMetric: 'account' | 'attributed' = isDryRun ? 'attributed' : 'account';
+  const curveBaseline = useMemo(() => {
+    if (!trader) return undefined;
+    const dryRunMap = Object.fromEntries(
+      (tradersQuery.data ?? []).map((row) => [
+        row.id,
+        isPaperView({
+          runtimeDryRun: statsMap[row.id]?.dryRun,
+          persistedDryRun: row.dryRun,
+          processDryRun: system?.dryRun,
+        }),
+      ]),
+    );
+    return curveBaselineForTrader(trader, tradersQuery.data, dryRunMap, curveMetric, snapshots);
+  }, [trader, tradersQuery.data, statsMap, system?.dryRun, curveMetric, snapshots]);
   const windowAccountFirst = windowed[0]?.accountEquity ?? 0;
   /*
    * ⚠️ 首末端必须与曲线**同一个口径** —— 否则「本段变化」算的是账户口径、
    * 而线画的是归属口径（模拟盘上两者差一个恒定的钱包值）。
    */
-  const windowFirst =
+  const rawWindowFirst =
     curveMetric === 'attributed'
       ? (windowed[0]?.equity ?? equity)
       : windowAccountFirst > 0
@@ -881,6 +896,17 @@ export function TraderPage() {
         : /* 旧快照没有账户口径（迁移前回填，缺值时是 0）→ 回落到归属口径，
              否则曲线会砸到地板而看起来完全正常。 */
           (windowed[0]?.equity ?? equity);
+  const resolvedWindowFirst = resolveEquityWindowFirst({
+    range,
+    firstPointValue: rawWindowFirst,
+    firstTimestamp: windowed[0]?.timestamp,
+    snapshotCount: snapshots.length,
+    maxPoints: MAX_CACHED_EQUITY_POINTS,
+    hasFullFetch: equityQuery.data !== null,
+    traderCreatedAt: trader?.createdAt,
+    baseline: curveBaseline,
+  });
+  const windowFirst = resolvedWindowFirst.value;
   /*
    * 末端用**实时账户权益**（60 秒轮询）优先 —— 与指标卡「账户余额」同源，
    * 这样曲线末端与卡片显示的数字**严格相等**，用户不会看到"差一点"。
@@ -2103,6 +2129,14 @@ export function TraderPage() {
                           delta={windowDelta}
                           percent={windowPercent}
                           asset={settleAsset}
+                          label={range === 'ALL' ? '累计变化' : '本段变化'}
+                          labelTitle={
+                            resolvedWindowFirst.anchoredToBaseline
+                              ? `已按初始本金 ${fmtNum(windowFirst, 2)} ${settleAsset} 锚定计算（曲线展示近 ${fmtInt(snapshots.length)} 条快照）`
+                              : windowed[0]?.timestamp
+                                ? `起点 ${fmtNum(windowFirst, 2)} ${settleAsset}（${fmtDateTime(windowed[0].timestamp)}）→ 当前 ${fmtNum(windowLast, 2)} ${settleAsset}`
+                                : undefined
+                          }
                           high={high}
                           low={low}
                           maxDrawdownPct={maxDrawdownPct}
@@ -2118,22 +2152,8 @@ export function TraderPage() {
                         <DashboardEquityChart
                           snapshots={snapshots}
                           range={range}
-                          baseline={curveBaselineForTrader(
-                            trader,
-                            tradersQuery.data,
-                            Object.fromEntries(
-                              (tradersQuery.data ?? []).map((row) => [
-                                row.id,
-                                isPaperView({
-                                  runtimeDryRun: statsMap[row.id]?.dryRun,
-                                  persistedDryRun: row.dryRun,
-                                  processDryRun: system?.dryRun,
-                                }),
-                              ]),
-                            ),
-                            curveMetric,
-                            snapshots,
-                          )}
+                          baseline={curveBaseline}
+                          risingAnchor={windowFirst}
                           height={equityChartHeight}
                           metric={curveMetric}
                           liveEquity={

@@ -164,6 +164,60 @@ export const EQUITY_RANGES: Array<{ id: EquityRange; label: string; ms: number |
   { id: 'ALL', label: '全部', ms: null },
 ];
 
+/**
+ * 保极值分桶降采样：当点列超过 `maxPoints`（默认 600，如 `ALL` 拉取 2,000–5,000 条快照）时，
+ * 严格保留首尾端点以及每个桶内的最小值与最大值（按原始时间先后顺序输出），
+ * 既避免 SVG 顶点过多拖慢悬停/重绘，又完整保留真实峰值、最低点与起止高度。
+ */
+export function downsampleEquityPoints(
+  points: readonly EquityPoint[],
+  maxPoints = 600,
+): EquityPoint[] {
+  if (points.length <= maxPoints || maxPoints < 4) {
+    return [...points];
+  }
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  const interiorCount = points.length - 2;
+  const bucketCount = Math.max(1, Math.floor((maxPoints - 2) / 2));
+  const bucketSize = interiorCount / bucketCount;
+  const out: EquityPoint[] = [first];
+
+  for (let b = 0; b < bucketCount; b += 1) {
+    const start = 1 + Math.floor(b * bucketSize);
+    const end =
+      b === bucketCount - 1
+        ? points.length - 1
+        : Math.min(points.length - 1, 1 + Math.floor((b + 1) * bucketSize));
+    if (start >= end) continue;
+    let minIdx = start;
+    let maxIdx = start;
+    let minVal = points[start]!.equity;
+    let maxVal = minVal;
+    for (let i = start + 1; i < end; i += 1) {
+      const v = points[i]!.equity;
+      if (v < minVal) {
+        minVal = v;
+        minIdx = i;
+      }
+      if (v > maxVal) {
+        maxVal = v;
+        maxIdx = i;
+      }
+    }
+    if (minIdx === maxIdx) {
+      out.push(points[minIdx]!);
+    } else if (minIdx < maxIdx) {
+      out.push(points[minIdx]!, points[maxIdx]!);
+    } else {
+      out.push(points[maxIdx]!, points[minIdx]!);
+    }
+  }
+
+  out.push(last);
+  return out;
+}
+
 /** Down-sample to the selected window. `ALL` keeps everything. */
 export function filterByRange(snapshots: EquitySnapshot[], range: EquityRange): EquitySnapshot[] {
   const window = EQUITY_RANGES.find((r) => r.id === range)?.ms ?? null;

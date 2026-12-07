@@ -187,6 +187,8 @@ export function EquityWindowLine({
   delta,
   percent,
   asset,
+  label = '本段变化',
+  labelTitle,
   high,
   low,
   maxDrawdownPct,
@@ -196,6 +198,8 @@ export function EquityWindowLine({
   delta: number;
   percent: number;
   asset: string;
+  label?: string;
+  labelTitle?: string;
   high?: number;
   low?: number;
   maxDrawdownPct?: number;
@@ -213,9 +217,12 @@ export function EquityWindowLine({
     <div className="mb-2 flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
       <span
         className="text-ink-lo"
-        title="相对可见区间第一个快照的变化。与上方「账户余额」同一口径（共享钱包的真实权益）。"
+        title={
+          labelTitle ??
+          '相对可见区间第一个快照的变化。与上方「账户余额」同一口径（共享钱包的真实权益）。'
+        }
       >
-        本段变化
+        {label}
       </span>
       <span className={cn('num text-base font-semibold tracking-tight', pnlColor(delta))}>
         {fmtUsdSigned(delta, 2)} {asset}

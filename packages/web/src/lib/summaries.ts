@@ -54,7 +54,8 @@ export type TraderSummary = TraderStats & {
   dryRun?: boolean | null;
 };
 
-const MAX_CACHED_EQUITY_POINTS = 2_000;
+/** 与服务端 `EQUITY_CURVE_WINDOW` / `EQUITY_SNAPSHOT_CAP`（5000）对齐，避免详情页「全部」视图被前端静默截断。 */
+export const MAX_CACHED_EQUITY_POINTS = 5_000;
 
 function mergeEquitySeries(
   prev: readonly EquitySnapshot[] | undefined,

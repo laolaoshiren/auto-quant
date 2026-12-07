@@ -3,6 +3,7 @@ import { beijingDayStartMs, type EquitySnapshot, type PositionView } from '@aq/s
 import type { TraderRow } from '../../lib/api';
 import { committedCapitalOf, isFleetLiveTrader } from '../../lib/fleetTotals';
 import type { TraderAccountState } from '../../components/BalanceCells';
+import type { EquityRange } from '../../components/equityCurve';
 
 export type ChartTab = 'equity' | 'candles';
 
@@ -243,5 +244,53 @@ export function curveBaselineForTrader(
     peers.length > 0 ? committedCapitalOf(peers as TraderRow[]) : trader.initialEquity;
   if (committed > 0) return committed;
   return snapshots.find((s) => s.accountEquity > 0)?.accountEquity ?? trader.initialEquity;
+}
+
+const PARTIAL_CACHE_GAP_MS = 3_600_000;
+
+/**
+ * 解析权益曲线变化额与折线颜色的起点值，防止「全部」视图因历史快照截断把总盈利误算成亏损并染红：
+ * - 非 `ALL` 区间（1D / 7D / 1M / 3M）：严格取可见窗口首条快照 `firstPointValue`；
+ * - `ALL` 区间且未截断：取 `firstPointValue`（单机即初始本金；共享账户后建机器人即其首条快照）；
+ * - `ALL` 区间且已截断（条数触及服务端 `maxPoints` 保留上限，或刚从列表/总览切入仅命中 120/360 条局部缓存）：
+ *   锚定到有效 `baseline`（初始本金 / 共享账户初始投入）。
+ */
+export function resolveEquityWindowFirst(input: {
+  range: EquityRange;
+  firstPointValue: number;
+  firstTimestamp: string | null | undefined;
+  snapshotCount: number;
+  maxPoints: number;
+  hasFullFetch: boolean;
+  traderCreatedAt: string | null | undefined;
+  baseline: number | undefined;
+}): { value: number; anchoredToBaseline: boolean } {
+  const {
+    range,
+    firstPointValue,
+    firstTimestamp,
+    snapshotCount,
+    maxPoints,
+    hasFullFetch,
+    traderCreatedAt,
+    baseline,
+  } = input;
+  const hasBaseline = baseline !== undefined && Number.isFinite(baseline) && baseline > 0;
+  if (range !== 'ALL' || !hasBaseline || snapshotCount <= 0) {
+    return { value: firstPointValue, anchoredToBaseline: false };
+  }
+  const hitRetentionCap = snapshotCount >= maxPoints;
+  let partialCache = false;
+  if (!hasFullFetch && firstTimestamp && traderCreatedAt) {
+    const firstMs = Date.parse(firstTimestamp);
+    const createdMs = Date.parse(traderCreatedAt);
+    if (Number.isFinite(firstMs) && Number.isFinite(createdMs)) {
+      partialCache = firstMs - createdMs > PARTIAL_CACHE_GAP_MS;
+    }
+  }
+  if (hitRetentionCap || partialCache) {
+    return { value: baseline, anchoredToBaseline: true };
+  }
+  return { value: firstPointValue, anchoredToBaseline: false };
 }
 
