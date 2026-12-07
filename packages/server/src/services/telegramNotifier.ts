@@ -39,6 +39,27 @@ import {
   buildTradeClosedCardSvg,
   renderSvgToPngAsync,
 } from './telegramCardRenderer.js';
+import {
+  buildRichMessage,
+  hasStyledInlineButtons,
+  isTelegramNotModifiedError,
+  isTelegramStyleError,
+  isTelegramUneditableError,
+  isWithinTelegramRichLimits,
+  richDataTable,
+  richDivider,
+  richFooter,
+  richHeading,
+  richKvTable,
+  richParagraph,
+  rtBold,
+  stripInlineButtonStyles,
+  tgDisambiguatedBotNames,
+  type TelegramButtonStyle,
+  type TelegramInputRichMessage,
+} from './telegramRich.js';
+
+export type { TelegramButtonStyle, TelegramInputRichMessage } from './telegramRich.js';
 
 const log = createLogger('notify:telegram');
 
@@ -49,12 +70,13 @@ const SEND_SPACING_MS = 150;
 const REQUEST_TIMEOUT_MS = 8_000;
 const ALERT_DEDUP_MS = 5 * 60_000;
 const MARKET_EVENT_DEDUP_MS = 6 * 3_600_000;
+const RICH_FALLBACK_WARN_COOLDOWN_MS = 5 * 60_000;
 
-/** 常驻在 Telegram 输入框下方的 6 枚快捷操作按钮（2 行 × 3 列）。 */
+/** 常驻在 Telegram 输入框下方的 7 枚紧凑快捷操作按钮（4 + 3，每枚 2 字防 360px 窄屏截断）。 */
 export const TELEGRAM_MAIN_KEYBOARD = {
   keyboard: [
-    [{ text: '📊 账户总览' }, { text: '📈 当前持仓' }, { text: '🩺 交易诊断' }],
-    [{ text: '📋 最近成交' }, { text: '🤖 机器人列表' }, { text: '☀️ 今日简报' }],
+    [{ text: '📊 总览' }, { text: '📈 持仓' }, { text: '🏁 赛马' }, { text: '📋 成交' }],
+    [{ text: '🩺 诊断' }, { text: '🤖 列表' }, { text: '☀️ 简报' }],
   ],
   resize_keyboard: true,
   is_persistent: true,
@@ -63,6 +85,8 @@ export const TELEGRAM_MAIN_KEYBOARD = {
 export type TelegramInlineButton = {
   text: string;
   callback_data: string;
+  /** Bot API 9.4+ 原生按钮语义色（省略为默认中性色；若被网关拒绝会自动剥离重试）。 */
+  style?: TelegramButtonStyle;
 };
 
 export type TelegramReplyMarkup =
@@ -440,6 +464,7 @@ export function tgSection(title: string): string {
 export class TelegramNotifier {
   private readonly queue: Array<{
     text: string;
+    richMessage?: TelegramInputRichMessage;
     caption?: string;
     svg?: string;
     critical: boolean;
@@ -447,6 +472,7 @@ export class TelegramNotifier {
   }> = [];
   private draining = false;
   private readonly recentAlerts = new Map<string, number>();
+  private lastRichFallbackWarnAt = 0;
   private readonly fetchImpl: TelegramFetchLike;
   private readonly configListeners = new Set<() => void>();
 
@@ -701,20 +727,71 @@ export class TelegramNotifier {
     return { text: truncated, parseMode: null };
   }
 
+  private warnRichFallback(action: string, error?: string): void {
+    const nowMs = Date.now();
+    if (nowMs - this.lastRichFallbackWarnAt < RICH_FALLBACK_WARN_COOLDOWN_MS) return;
+    this.lastRichFallbackWarnAt = nowMs;
+    log.warn(`Telegram ${action} 降级为经典 HTML 发送：${error ?? '未知错误'}`);
+  }
+
   private async deliverRaw(
     token: string,
     chatId: string,
     htmlText: string,
     replyMarkup?: TelegramReplyMarkup,
+    richMessage?: TelegramInputRichMessage,
   ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+    let activeMarkup = replyMarkup;
+
+    if (richMessage && isWithinTelegramRichLimits(richMessage)) {
+      const richRes = await this.callBotApi(token, 'sendRichMessage', {
+        chat_id: chatId,
+        rich_message: richMessage,
+        ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
+      });
+      if (richRes.ok) {
+        return { ok: true, latencyMs: richRes.latencyMs };
+      }
+      if (richRes.status === 400 && isTelegramStyleError(richRes.error) && hasStyledInlineButtons(activeMarkup)) {
+        activeMarkup = stripInlineButtonStyles(activeMarkup);
+        const retryRich = await this.callBotApi(token, 'sendRichMessage', {
+          chat_id: chatId,
+          rich_message: richMessage,
+          ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
+        });
+        if (retryRich.ok) {
+          return { ok: true, latencyMs: retryRich.latencyMs };
+        }
+        if (retryRich.status !== 400 && retryRich.status !== 404) {
+          return { ok: false, ...(retryRich.error ? { error: retryRich.error } : {}), latencyMs: retryRich.latencyMs };
+        }
+        this.warnRichFallback('sendRichMessage', retryRich.error);
+      } else if (richRes.status === 400 || richRes.status === 404) {
+        this.warnRichFallback('sendRichMessage', richRes.error);
+      } else {
+        return { ok: false, ...(richRes.error ? { error: richRes.error } : {}), latencyMs: richRes.latencyMs };
+      }
+    }
+
     const payload = this.normalizePayloadForTelegram(htmlText, 4096);
     const res = await this.callBotApi(token, 'sendMessage', {
       chat_id: chatId,
       text: payload.text,
       ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
       disable_web_page_preview: true,
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
     });
+    if (!res.ok && res.status === 400 && isTelegramStyleError(res.error) && hasStyledInlineButtons(activeMarkup)) {
+      const stripped = stripInlineButtonStyles(activeMarkup);
+      const retry = await this.callBotApi(token, 'sendMessage', {
+        chat_id: chatId,
+        text: payload.text,
+        ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
+        disable_web_page_preview: true,
+        ...(stripped ? { reply_markup: stripped } : {}),
+      });
+      return { ok: retry.ok, ...(retry.error ? { error: retry.error } : {}), latencyMs: retry.latencyMs };
+    }
     return { ok: res.ok, ...(res.error ? { error: res.error } : {}), latencyMs: res.latencyMs };
   }
 
@@ -726,18 +803,25 @@ export class TelegramNotifier {
     replyMarkup?: TelegramReplyMarkup,
   ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
     const cap = this.normalizePayloadForTelegram(captionHtml, 1024);
-    const fields: Record<string, string> = {
-      chat_id: chatId,
-      caption: cap.text,
+    const sendOnce = (markup?: TelegramReplyMarkup) => {
+      const fields: Record<string, string> = {
+        chat_id: chatId,
+        caption: cap.text,
+      };
+      if (cap.parseMode) fields.parse_mode = cap.parseMode;
+      if (markup) fields.reply_markup = JSON.stringify(markup);
+      return this.callBotApiMultipart(
+        token,
+        'sendPhoto',
+        fields,
+        { fieldName: 'photo', filename: 'card.png', contentType: 'image/png', data: photo },
+      );
     };
-    if (cap.parseMode) fields.parse_mode = cap.parseMode;
-    if (replyMarkup) fields.reply_markup = JSON.stringify(replyMarkup);
-    const res = await this.callBotApiMultipart(
-      token,
-      'sendPhoto',
-      fields,
-      { fieldName: 'photo', filename: 'card.png', contentType: 'image/png', data: photo },
-    );
+    const res = await sendOnce(replyMarkup);
+    if (!res.ok && res.status === 400 && isTelegramStyleError(res.error) && hasStyledInlineButtons(replyMarkup)) {
+      const retry = await sendOnce(stripInlineButtonStyles(replyMarkup));
+      return { ok: retry.ok, ...(retry.error ? { error: retry.error } : {}), latencyMs: retry.latencyMs };
+    }
     return { ok: res.ok, ...(res.error ? { error: res.error } : {}), latencyMs: res.latencyMs };
   }
 
@@ -756,21 +840,22 @@ export class TelegramNotifier {
     return res.ok;
   }
 
-  /** 立即发送一条带可选键盘/行内按钮的交互回复消息。 */
+  /** 立即发送一条带可选键盘/行内按钮的交互回复消息（优先原生 `sendRichMessage`，400/404 自动无损退回经典 HTML）。 */
   async sendInteractiveMessage(
     token: string,
     chatId: string,
     htmlText: string,
     replyMarkup?: TelegramReplyMarkup,
+    richMessage?: TelegramInputRichMessage,
   ): Promise<{ ok: boolean; error?: string }> {
-    const res = await this.deliverRaw(token, chatId, htmlText, replyMarkup);
+    const res = await this.deliverRaw(token, chatId, htmlText, replyMarkup, richMessage);
     if (res.ok) {
       this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
     }
     return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
   }
 
-  /** 发送深色金融卡片 PNG 图片 + 精简摘要；若无图或上传失败，无缝回退为文字版，绝不丢失回复。 */
+  /** 发送深色金融卡片 PNG 图片 + 精简摘要；若无图或上传失败，无缝回退为原生富卡片/文字版，绝不丢失回复。 */
   async sendInteractivePhoto(
     token: string,
     chatId: string,
@@ -778,6 +863,7 @@ export class TelegramNotifier {
     captionHtml: string,
     fallbackHtml: string,
     replyMarkup?: TelegramReplyMarkup,
+    fallbackRich?: TelegramInputRichMessage,
   ): Promise<{ ok: boolean; error?: string }> {
     if (photo && photo.length > 0) {
       const res = await this.deliverPhotoRaw(token, chatId, photo, captionHtml, replyMarkup);
@@ -787,7 +873,7 @@ export class TelegramNotifier {
       }
       log.warn(`Telegram 图片卡片发送失败，自动降级为文字版：${res.error}`);
     }
-    return this.sendInteractiveMessage(token, chatId, fallbackHtml, replyMarkup);
+    return this.sendInteractiveMessage(token, chatId, fallbackHtml, replyMarkup, fallbackRich);
   }
 
   /**
@@ -809,23 +895,29 @@ export class TelegramNotifier {
       caption: cap.text,
     };
     if (cap.parseMode) mediaObj.parse_mode = cap.parseMode;
-    const fields: Record<string, string> = {
-      chat_id: chatId,
-      message_id: String(messageId),
-      media: JSON.stringify(mediaObj),
+    const sendOnce = (markup?: { inline_keyboard: TelegramInlineButton[][] }) => {
+      const fields: Record<string, string> = {
+        chat_id: chatId,
+        message_id: String(messageId),
+        media: JSON.stringify(mediaObj),
+      };
+      if (markup) fields.reply_markup = JSON.stringify(markup);
+      return this.callBotApiMultipart(
+        token,
+        'editMessageMedia',
+        fields,
+        { fieldName: 'card', filename: 'card.png', contentType: 'image/png', data: photo },
+      );
     };
-    if (replyMarkup) fields.reply_markup = JSON.stringify(replyMarkup);
-    const res = await this.callBotApiMultipart(
-      token,
-      'editMessageMedia',
-      fields,
-      { fieldName: 'card', filename: 'card.png', contentType: 'image/png', data: photo },
-    );
+    let res = await sendOnce(replyMarkup);
+    if (!res.ok && res.status === 400 && isTelegramStyleError(res.error) && hasStyledInlineButtons(replyMarkup)) {
+      res = await sendOnce(stripInlineButtonStyles(replyMarkup));
+    }
     if (res.ok) {
       this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true };
     }
-    if (res.error && res.error.toLowerCase().includes('message is not modified')) {
+    if (isTelegramNotModifiedError(res.error)) {
       return { ok: true, notModified: true };
     }
     return { ok: false, ...(res.error ? { error: res.error } : {}) };
@@ -833,7 +925,8 @@ export class TelegramNotifier {
 
   /**
    * 原地刷新已有交互卡片（仅支持 InlineKeyboardMarkup，避免点击刷新/切换时刷屏）。
-   * 若 Telegram 返回 `message is not modified` 视为成功；其他失败交由调用方回退发送新消息。
+   * 优先使用 Bot API 10.1+ `rich_message` 原地编辑（支持文本↔富消息互转）；
+   * 若返回 `message is not modified` 视为成功；400/404 自动降级经典 HTML 编辑；原消息不可编辑交由调用方补发新卡片。
    */
   async editInteractiveMessage(
     token: string,
@@ -841,21 +934,78 @@ export class TelegramNotifier {
     messageId: number,
     htmlText: string,
     replyMarkup?: { inline_keyboard: TelegramInlineButton[][] },
+    richMessage?: TelegramInputRichMessage,
   ): Promise<{ ok: boolean; notModified?: boolean; error?: string }> {
+    let activeMarkup = replyMarkup;
+
+    if (richMessage && isWithinTelegramRichLimits(richMessage)) {
+      const richRes = await this.callBotApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        rich_message: richMessage,
+        ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
+      });
+      if (richRes.ok) {
+        this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
+        return { ok: true };
+      }
+      if (isTelegramNotModifiedError(richRes.error)) {
+        return { ok: true, notModified: true };
+      }
+      if (isTelegramUneditableError(richRes.error)) {
+        return { ok: false, ...(richRes.error ? { error: richRes.error } : {}) };
+      }
+      if (richRes.status === 400 && isTelegramStyleError(richRes.error) && hasStyledInlineButtons(activeMarkup)) {
+        activeMarkup = stripInlineButtonStyles(activeMarkup);
+        const retryRich = await this.callBotApi(token, 'editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          rich_message: richMessage,
+          ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
+        });
+        if (retryRich.ok) {
+          this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
+          return { ok: true };
+        }
+        if (isTelegramNotModifiedError(retryRich.error)) {
+          return { ok: true, notModified: true };
+        }
+        if (isTelegramUneditableError(retryRich.error) || (retryRich.status !== 400 && retryRich.status !== 404)) {
+          return { ok: false, ...(retryRich.error ? { error: retryRich.error } : {}) };
+        }
+        this.warnRichFallback('editMessageText(rich)', retryRich.error);
+      } else if (richRes.status === 400 || richRes.status === 404) {
+        this.warnRichFallback('editMessageText(rich)', richRes.error);
+      } else {
+        return { ok: false, ...(richRes.error ? { error: richRes.error } : {}) };
+      }
+    }
+
     const payload = this.normalizePayloadForTelegram(htmlText, 4096);
-    const res = await this.callBotApi(token, 'editMessageText', {
+    let res = await this.callBotApi(token, 'editMessageText', {
       chat_id: chatId,
       message_id: messageId,
       text: payload.text,
       ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
       disable_web_page_preview: true,
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+      ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
     });
+    if (!res.ok && res.status === 400 && isTelegramStyleError(res.error) && hasStyledInlineButtons(activeMarkup)) {
+      const stripped = stripInlineButtonStyles(activeMarkup);
+      res = await this.callBotApi(token, 'editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        text: payload.text,
+        ...(payload.parseMode ? { parse_mode: payload.parseMode } : {}),
+        disable_web_page_preview: true,
+        ...(stripped ? { reply_markup: stripped } : {}),
+      });
+    }
     if (res.ok) {
       this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true };
     }
-    if (res.error && res.error.toLowerCase().includes('message is not modified')) {
+    if (isTelegramNotModifiedError(res.error)) {
       return { ok: true, notModified: true };
     }
     return { ok: false, ...(res.error ? { error: res.error } : {}) };
@@ -882,14 +1032,25 @@ export class TelegramNotifier {
     const nowText = fmtTgShortTime();
     const text = [
       `<b>✈️ AutoQuant 已连接</b>  ·  ${escapeTelegramHtml(nowText)}`,
-      '',
+      `实时推送、原生富卡片与快捷菜单已就绪`,
       tgCard([
         `⚡ 状态  实时推送与交互指令已就绪`,
-        `📌 提示  默认聚焦单台机器人，点按钮一键切换`,
+        `📌 提示  下拉通知直显关键数据，点进可看完整表格`,
       ]),
     ].join('\n');
 
-    const res = await this.deliverRaw(token, chatId, text, TELEGRAM_MAIN_KEYBOARD);
+    const richMessage = buildRichMessage([
+      richHeading('✈️ AutoQuant 已连接'),
+      richParagraph(`实时推送与交互指令已就绪 · ${nowText}`),
+      richKvTable([
+        ['推送摘要', rtBold('锁屏 / 下拉直显核心数字')],
+        ['卡片交互', '原生紧凑表格 · 默认聚焦单机'],
+        ['安全保护', '启停需 60 秒二次确认'],
+      ]),
+      richFooter('底部键盘已同步，随时一键查看总览与赛马'),
+    ]);
+
+    const res = await this.deliverRaw(token, chatId, text, TELEGRAM_MAIN_KEYBOARD, richMessage);
     if (res.ok) {
       this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
       return { ok: true, message: `测试消息已送达（耗时 ${res.latencyMs}ms）`, latencyMs: res.latencyMs };
@@ -903,7 +1064,7 @@ export class TelegramNotifier {
     critical: boolean,
     nowMs: number = Date.now(),
     replyMarkup?: TelegramReplyMarkup,
-    media?: { svg?: string; caption?: string },
+    media?: { svg?: string; caption?: string; richMessage?: TelegramInputRichMessage },
   ): boolean {
     const stored = this.readStored();
     if (!stored.enabled || !stored.chatId || !stored.botTokenEnc) return false;
@@ -924,6 +1085,7 @@ export class TelegramNotifier {
       ...(replyMarkup ? { replyMarkup } : {}),
       ...(media?.svg ? { svg: media.svg } : {}),
       ...(media?.caption ? { caption: media.caption } : {}),
+      ...(media?.richMessage ? { richMessage: media.richMessage } : {}),
     });
     void this.drainQueue();
     return true;
@@ -945,10 +1107,10 @@ export class TelegramNotifier {
           res = await this.deliverPhotoRaw(token, stored.chatId, photo, item.caption ?? item.text, item.replyMarkup);
           if (!res.ok) {
             log.warn(`Telegram 图片推送失败，回退文字推送：${res.error}`);
-            res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup);
+            res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup, item.richMessage);
           }
         } else {
-          res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup);
+          res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup, item.richMessage);
         }
         if (res.ok) {
           this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
@@ -1027,30 +1189,65 @@ export class TelegramNotifier {
         ? params.marginUsed
         : params.notionalUsd / Math.max(1, params.leverage);
 
+    const timeText = fmtTgShortTime(nowMs);
+    const tpPullShort = hasValidTp
+      ? `${tpText}${rr !== null ? ` (${rr.toFixed(1)}R)` : ''}`
+      : '追踪';
+    const slPullShort = hasValidSl ? slText : '未设!';
+    const pullSummary = `${acctIcon} ${params.traderName}(${tgAccountTag(params.dryRun)}) · 价 ${entryText} · 损 ${slPullShort} · 盈 ${tpPullShort} · 权 ${fmtTgUsd(params.equity)}`;
+
     const text = [
-      `<b>${sideHead} ${sym} ${params.leverage}x</b>  ·  保证金 <b>${fmtTgUsd(marginUsed)}</b>`,
-      `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)} · ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
-      '',
+      `<b>${sideHead} ${sym} ${params.leverage}x</b> · 保证金 <b>${fmtTgUsd(marginUsed)}</b>`,
+      escapeTelegramHtml(pullSummary),
       tgCard([
         `📍 开仓  <b>${entryText}</b>`,
         slLine,
         tpLine,
         playbookLine,
-        `💰 权益  <b>${fmtTgUsd(params.equity)}</b>`,
+        `💰 权益  <b>${fmtTgUsd(params.equity)}</b> · ${escapeTelegramHtml(timeText)}`,
       ]),
     ].join('\n');
+
+    const richMessage = buildRichMessage([
+      richHeading(`${sideHead} ${shortSym} ${params.leverage}x · 保证金 ${fmtTgUsd(marginUsed)}`),
+      richParagraph(pullSummary),
+      richKvTable([
+        ['开仓价', rtBold(entryText)],
+        [
+          '止损保护',
+          hasValidSl
+            ? `${slText}${slPct !== null ? ` (-${slPct.toFixed(1)}%)` : ''}`
+            : rtBold('🚨 未设止损'),
+        ],
+        [
+          '止盈目标',
+          hasValidTp
+            ? `${tpText}${tpPct !== null ? ` (+${tpPct.toFixed(1)}%${rrTag})` : ''}`
+            : TG_NO_FIXED_TP_LABEL,
+        ],
+        playbookLabel ? ['策略剧本', playbookLabel] : null,
+        ['账户权益', rtBold(fmtTgUsd(params.equity))],
+      ]),
+      richFooter(`${timeText} · 保证金口径`),
+    ]);
 
     const posCb = params.traderId ? `focus:pos:${params.traderId}` : 'nav:positions';
     const ovCb = params.traderId ? `focus:ov:${params.traderId}` : 'nav:overview';
 
-    return this.enqueue(text, false, nowMs, {
-      inline_keyboard: [
-        [
-          { text: '📈 看持仓', callback_data: posCb },
-          { text: '📊 看总览', callback_data: ovCb },
+    return this.enqueue(
+      text,
+      false,
+      nowMs,
+      {
+        inline_keyboard: [
+          [
+            { text: '📈 看持仓', callback_data: posCb, style: 'primary' },
+            { text: '📊 看总览', callback_data: ovCb },
+          ],
         ],
-      ],
-    });
+      },
+      { richMessage },
+    );
   }
 
   /** 2. 平仓成交通知（单焦点深色战报海报 + 动态语义 2 行锁屏摘要，无图自动无损退文字） */
@@ -1101,9 +1298,13 @@ export class TelegramNotifier {
       timeText: fmtTgShortTime(nowMs),
     });
 
+    const eqPull =
+      params.equity !== undefined && Number.isFinite(params.equity)
+        ? ` · 权 ${fmtTgUsd(params.equity)}`
+        : '';
     const caption = [
-      `${outcome.emoji} <b>${escapeTelegramHtml(outcome.label)} ${fmtTgSignedUsd(params.netPnl)}</b>  ·  ${sym} ${dirTag} ${params.leverage}x`,
-      `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)}${playbookSuffix} · 持 ${holdText}${eqSummary}`,
+      `${outcome.emoji} <b>${escapeTelegramHtml(outcome.label)} ${fmtTgSignedUsd(params.netPnl)}</b> · ${sym} ${dirTag} ${params.leverage}x`,
+      `${acctIcon} ${escapeTelegramHtml(params.traderName)}(${tgAccountTag(params.dryRun)})${playbookSuffix} · 持 ${holdText} · 费 ${fmtTgUsd(params.fee)}${eqPull}`,
     ].join('\n');
 
     const eqLine =
@@ -1111,13 +1312,13 @@ export class TelegramNotifier {
         ? `💰 权益  <b>${fmtTgUsd(params.equity)}</b>`
         : '';
 
+    const timeText = fmtTgShortTime(nowMs);
     const fallbackText = [
-      `${outcome.emoji} <b>${escapeTelegramHtml(outcome.label)} ${fmtTgSignedUsd(params.netPnl)}</b>  ·  ${sym} ${dirTag} ${params.leverage}x`,
-      `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)} · ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
-      '',
+      `${outcome.emoji} <b>${escapeTelegramHtml(outcome.label)} ${fmtTgSignedUsd(params.netPnl)}</b> · ${sym} ${dirTag} ${params.leverage}x`,
+      `${acctIcon} ${escapeTelegramHtml(params.traderName)}(${tgAccountTag(params.dryRun)}) · 持 ${holdText} · 费 ${fmtTgUsd(params.fee)}${eqSummary}`,
       tgCard([
         `📌 原因  ${escapeTelegramHtml(reasonLabel)}`,
-        `⏱️ 时长  ${holdText}  ·  费用 ${fmtTgUsd(params.fee)}`,
+        `⏱️ 时长  ${holdText} · 费用 ${fmtTgUsd(params.fee)} · ${escapeTelegramHtml(timeText)}`,
         eqLine,
       ]),
     ].join('\n');
@@ -1132,7 +1333,7 @@ export class TelegramNotifier {
       {
         inline_keyboard: [
           [
-            { text: '📋 看成交', callback_data: tradesCb },
+            { text: '📋 看成交', callback_data: tradesCb, style: 'primary' },
             { text: '📊 看总览', callback_data: ovCb },
           ],
         ],
@@ -1141,7 +1342,7 @@ export class TelegramNotifier {
     );
   }
 
-  /** 3. 高危风控 / 熔断 / 异常停机告警（强制穿透免打扰，同 key 5 分钟防刷屏） */
+  /** 3. 高危风控 / 熔断 / 异常停机告警（强制穿透免打扰，经典 HTML 保障锁屏/下拉通知直显原因，同 key 5 分钟防刷屏） */
   notifyCriticalAlert(dedupKey: string, title: string, detail: string, nowMs: number = Date.now()): boolean {
     const stored = this.readStored();
     if (!stored.enabled || !stored.events.alerts) return false;
@@ -1149,14 +1350,13 @@ export class TelegramNotifier {
     if (lastAt !== undefined && nowMs - lastAt < ALERT_DEDUP_MS) return false;
     this.recentAlerts.set(dedupKey, nowMs);
     const text = [
-      `<b>🚨 ${escapeTelegramHtml(title)}</b>  ·  ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
-      '',
+      `<b>🚨 ${escapeTelegramHtml(title)}</b> · ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
       tgCard([escapeTelegramHtml(detail)]),
     ].join('\n');
     return this.enqueue(text, true, nowMs);
   }
 
-  /** 4. 外部充值 / 提现自动感知通知 */
+  /** 4. 外部充值 / 提现自动感知通知（前两行专为下拉通知直显净额、余额与水位变化） */
   notifyFundTransfer(params: {
     traderName: string;
     netTransfer: number;
@@ -1166,16 +1366,27 @@ export class TelegramNotifier {
   }): boolean {
     const stored = this.readStored();
     if (!stored.enabled || !stored.events.transfers) return false;
+    const nowMs = Date.now();
     const icon = params.netTransfer >= 0 ? '📥 入金' : '📤 提现';
+    const summaryLine = `余额 ${fmtTgUsd(params.equity)} · 水位 ${fmtTgUsd(params.previousHwm)} → ${fmtTgUsd(params.nextHwm)}`;
     const text = [
-      `<b>${icon} ${fmtTgSignedUsd(params.netTransfer)}</b>  ·  ${escapeTelegramHtml(params.traderName)}`,
-      '',
+      `<b>${icon} ${fmtTgSignedUsd(params.netTransfer)}</b> · ${escapeTelegramHtml(params.traderName)}`,
+      escapeTelegramHtml(summaryLine),
       tgCard([
         `水位  ${fmtTgUsd(params.previousHwm)} → ${fmtTgUsd(params.nextHwm)}`,
         `余额  <b>${fmtTgUsd(params.equity)}</b>`,
       ]),
     ].join('\n');
-    return this.enqueue(text, true);
+    const richMessage = buildRichMessage([
+      richHeading(`${icon} ${fmtTgSignedUsd(params.netTransfer)} · ${params.traderName}`),
+      richParagraph(summaryLine),
+      richKvTable([
+        ['高水位调整', `${fmtTgUsd(params.previousHwm)} → ${fmtTgUsd(params.nextHwm)}`],
+        ['当前余额', rtBold(fmtTgUsd(params.equity))],
+      ]),
+      richFooter(fmtTgShortTime(nowMs)),
+    ]);
+    return this.enqueue(text, true, nowMs, undefined, { richMessage });
   }
 
   /**
@@ -1207,12 +1418,10 @@ export class TelegramNotifier {
     const expShort = fmtTgShortTime(event.expiresAt);
 
     const text = [
-      `<b>${headIcon}${syms}</b>  ·  ${escapeTelegramHtml(fmtTgShortTime(nowMs))}`,
-      '',
+      `<b>${headIcon}${syms}</b> · ${escapeTelegramHtml(event.title)}`,
       tgCard([
-        `<b>${escapeTelegramHtml(event.title)}</b>`,
         escapeTelegramHtml(event.detail),
-        `来源  ${verifyLabel} · 有效至 ${escapeTelegramHtml(expShort)} · 观察模式`,
+        `来源 ${verifyLabel} · 有效至 ${escapeTelegramHtml(expShort)} · 观察模式`,
       ]),
     ].join('\n');
 
@@ -1285,59 +1494,114 @@ export class TelegramNotifier {
       null;
     const others = active.filter((x) => !primary || x.trader.id !== primary.trader.id);
 
-    const lines: string[] = [
-      `<b>☀️ 每日早报</b>  ·  ${escapeTelegramHtml(todayKey)} 昨日复盘`,
-    ];
+    const nameMap = tgDisambiguatedBotNames(
+      active.map((x) => ({ id: x.trader.id, name: x.trader.name })),
+      10,
+    );
+    const shortNameOf = (id: number, fallback: string): string =>
+      nameMap.get(id) ?? tgShortBotName(fallback);
+
+    const lines: string[] = [];
+    let richMessage: TelegramInputRichMessage;
 
     if (!primary) {
-      lines.push('', tgCard(['☕ 昨日暂无活跃机器人或成交记录']));
+      lines.push(
+        `<b>☀️ 每日早报</b> · ${escapeTelegramHtml(todayKey)}`,
+        `昨日暂无活跃机器人或成交记录`,
+        tgCard(['☕ 昨日暂无活跃机器人或成交记录']),
+      );
+      richMessage = buildRichMessage([
+        richHeading(`☀️ 每日早报 · ${todayKey}`),
+        richParagraph('☕ 昨日暂无活跃机器人或成交记录'),
+      ]);
     } else {
       const mood = tgTodayMoodEmoji(primary.net, primary.recentTrades.length, primary.openPos.length);
       const retIcon = tgReturnEmoji(primary.retPct);
       const botIcon = tgBotStatusIcon(primary.trader.status, primary.trader.status === 'running', primary.isLive);
       const yTradePart =
         primary.recentTrades.length > 0
-          ? `${primary.recentTrades.length} 笔 · 胜率 ${primary.wr}% · 费 ${fmtTgUsd(primary.fees)}`
+          ? `${primary.recentTrades.length}笔 · 胜率 ${primary.wr}% · 费 ${fmtTgUsd(primary.fees)}`
           : primary.openPos.length > 0
             ? '持仓未平'
             : '暂无平仓';
+      const peerNote = others.length > 0 ? ` · 另${others.length}机运行` : '';
+      const pullLine = `${tgAccountTag(primary.trader.dryRun)} · 净值 ${fmtTgUsd(primary.eq)} (${fmtTgSignedPct(primary.retPct, 1)}) · 昨日 ${yTradePart} · ${primary.openPos.length}仓${peerNote}`;
+
       lines.push(
-        `${botIcon} <b>${escapeTelegramHtml(primary.trader.name)}</b>  ·  ${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`,
-        '',
+        `<b>☀️ 每日早报 · ${escapeTelegramHtml(primary.trader.name)} ${fmtTgSignedUsd(primary.net)}</b>`,
+        escapeTelegramHtml(pullLine),
         tgCard([
-          `${mood} 昨日  <b>${fmtTgSignedUsd(primary.net)}</b>  (${yTradePart})`,
-          `💰 净值  <b>${fmtTgUsd(primary.eq)}</b>  (${retIcon} ${fmtTgSignedPct(primary.retPct, 1)})`,
-          `📌 累计  <b>${fmtTgSignedUsd(primary.totalPnl)}</b>  ·  持仓 ${primary.openPos.length} 笔`,
+          `${botIcon} <b>${escapeTelegramHtml(primary.trader.name)}</b> · ${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`,
+          `${mood} 昨日  <b>${fmtTgSignedUsd(primary.net)}</b> (${yTradePart})`,
+          `💰 净值  <b>${fmtTgUsd(primary.eq)}</b> (${retIcon} ${fmtTgSignedPct(primary.retPct, 1)})`,
+          `📌 累计  <b>${fmtTgSignedUsd(primary.totalPnl)}</b> · 持仓 ${primary.openPos.length} 笔`,
         ]),
       );
 
       if (others.length > 0) {
-        const peerLines = others.slice(0, 3).map((o) => {
+        const peerLines = others.slice(0, 4).map((o) => {
           const oIcon = tgBotStatusIcon(o.trader.status, o.trader.status === 'running', o.isLive);
-          return `${oIcon} ${escapeTelegramHtml(tgShortBotName(o.trader.name))}  净值 ${fmtTgUsd(o.eq)}  ·  昨日 ${fmtTgSignedUsd(o.net)}`;
+          return `${oIcon} ${escapeTelegramHtml(shortNameOf(o.trader.id, o.trader.name))}  净值 ${fmtTgUsd(o.eq)} · 昨日 ${fmtTgSignedUsd(o.net)}`;
         });
-        lines.push('', tgCard(peerLines));
+        lines.push(tgCard(peerLines));
       }
+
+      const peerTable =
+        others.length > 0
+          ? richDataTable(
+              [
+                { text: '其他机器人', align: 'left' },
+                { text: '净值', align: 'right' },
+                { text: '昨日', align: 'right' },
+              ],
+              others.slice(0, 6).map((o) => {
+                const oIcon = tgBotStatusIcon(o.trader.status, o.trader.status === 'running', o.isLive);
+                return [
+                  `${oIcon} ${shortNameOf(o.trader.id, o.trader.name)}`,
+                  fmtTgUsd(o.eq),
+                  rtBold(fmtTgSignedUsd(o.net)),
+                ];
+              }),
+            )
+          : null;
+
+      richMessage = buildRichMessage([
+        richHeading(`☀️ 每日早报 · ${primary.trader.name} ${fmtTgSignedUsd(primary.net)}`),
+        richParagraph(pullLine),
+        richKvTable([
+          ['模式', `${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`],
+          ['昨日已实现', [rtBold(fmtTgSignedUsd(primary.net)), ` (${yTradePart})`]],
+          ['当前净值', [rtBold(fmtTgUsd(primary.eq)), ` (${fmtTgSignedPct(primary.retPct, 1)})`]],
+          ['累计收益', [rtBold(fmtTgSignedUsd(primary.totalPnl)), ` · ${primary.openPos.length} 仓`]],
+        ]),
+        peerTable ? richDivider() : null,
+        peerTable,
+        richFooter(`${todayKey} 昨日复盘 · 点下方切换机器人或看赛马`),
+      ]);
     }
 
     const kbRows: TelegramInlineButton[][] = [];
     if (active.length > 1) {
-      kbRows.push(
-        active.slice(0, 3).map((x) => ({
-          text: `${primary && x.trader.id === primary.trader.id ? '✦ ' : ''}${tgShortBotName(x.trader.name)}`,
+      const switchBtns: TelegramInlineButton[] = active.slice(0, 6).map((x) => {
+        const isCurrent = Boolean(primary && x.trader.id === primary.trader.id);
+        const label = shortNameOf(x.trader.id, x.trader.name);
+        return {
+          text: isCurrent ? `✦ ${label}` : label,
           callback_data: `focus:rep:${x.trader.id}`,
-        })),
-      );
+          ...(isCurrent ? { style: 'primary' as const } : {}),
+        };
+      });
+      const perRow = switchBtns.length === 4 ? 2 : 3;
+      for (let i = 0; i < switchBtns.length; i += perRow) {
+        kbRows.push(switchBtns.slice(i, i + perRow));
+      }
     }
     kbRows.push([
       {
         text: '📊 看总览',
         callback_data: primary ? `focus:ov:${primary.trader.id}` : 'nav:overview',
       },
-      {
-        text: '📈 看持仓',
-        callback_data: primary ? `focus:pos:${primary.trader.id}` : 'nav:positions',
-      },
+      ...(active.length > 1 ? [{ text: '🏁 赛马', callback_data: 'nav:race' }] : []),
       ...(primary
         ? [{ text: '🖼 简报图', callback_data: `chart:rep:${primary.trader.id}` }]
         : []),
@@ -1345,7 +1609,7 @@ export class TelegramNotifier {
 
     // 先标记当日已发（通过 patchStoredMeta 避免覆盖并发配置变更），防止重启或并发重入重复推送
     this.patchStoredMeta({ lastDailyReportDate: todayKey });
-    this.enqueue(lines.join('\n'), true, nowMs, { inline_keyboard: kbRows });
+    this.enqueue(lines.join('\n'), true, nowMs, { inline_keyboard: kbRows }, { richMessage });
     return true;
   }
 

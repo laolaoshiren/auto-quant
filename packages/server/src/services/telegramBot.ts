@@ -15,14 +15,18 @@
 import { randomBytes } from 'node:crypto';
 import {
   beijingDayStartIso,
+  isAiNative,
   traderStatusLabel,
+  type AiModelConfig,
   type Trader,
 } from '@aq/shared';
 
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { createLogger } from '../logger.js';
 import { getSharedEventRadar } from '../radar/eventRadar.js';
+import { aiSkippedOutcomes, aiTrajectories } from '../store/aiNativeStore.js';
 import {
+  aiModels,
   computeTraderStats,
   equity as equityStore,
   positions as positionStore,
@@ -30,6 +34,7 @@ import {
   traders as traderStore,
   trades as tradeStore,
 } from '../store/repositories.js';
+import { isAiNativeUsingPresetModel } from '../trader/aiNativeCycle.js';
 import type { TraderManager } from '../trader/manager.js';
 import {
   buildDailyReportCardSvg,
@@ -56,6 +61,7 @@ import {
   tgFeeDragMeta,
   tgModeLabel,
   tgPfGradeMeta,
+  tgPlaybookLabel,
   tgProgressBar,
   tgReturnEmoji,
   tgRoeEmoji,
@@ -65,9 +71,25 @@ import {
   tgStopSafetyMeta,
   tgTodayMoodEmoji,
   type TelegramInlineButton,
+  type TelegramInputRichMessage,
   type TelegramNotifier,
   type TelegramReplyMarkup,
 } from './telegramNotifier.js';
+import {
+  buildRichMessage,
+  richDataTable,
+  richDetails,
+  richDivider,
+  richFooter,
+  richHeading,
+  richKvTable,
+  richParagraph,
+  richQuote,
+  rtBold,
+  tgCompactCloseLabel,
+  tgCompactModelTag,
+  tgDisambiguatedBotNames,
+} from './telegramRich.js';
 import { buildTradeQualityReport } from './tradeQuality.js';
 
 const log = createLogger('notify:telegram');
@@ -82,13 +104,14 @@ const MENU_BOOTSTRAPPED_KEY = 'telegram_menu_bootstrapped_chat';
 export const ACTIVE_TRADER_SETTINGS_KEY = 'telegram_active_trader_id';
 
 const BOT_COMMANDS = [
-  { command: 'start', description: '呼出底部快捷操作按钮' },
-  { command: 'overview', description: '查看当前聚焦机器人总览' },
-  { command: 'positions', description: '查看当前聚焦机器人实时持仓' },
-  { command: 'diagnostics', description: '查看当前聚焦机器人交易诊断' },
-  { command: 'trades', description: '查看当前聚焦机器人最近成交' },
-  { command: 'traders', description: '查看全部机器人与安全启停' },
-  { command: 'report', description: '查看当前聚焦机器人今日简报' },
+  { command: 'start', description: '呼出底部快捷菜单' },
+  { command: 'overview', description: '当前聚焦机器人总览' },
+  { command: 'positions', description: '当前持仓与限价挂单' },
+  { command: 'race', description: '多机赛马、持仓对比与模型横评' },
+  { command: 'trades', description: '最近成交账本' },
+  { command: 'diagnostics', description: '交易质量与反事实诊断' },
+  { command: 'traders', description: '全部机器人与安全启停' },
+  { command: 'report', description: '今日实时简报' },
 ] as const;
 
 export interface TelegramUpdate {
@@ -118,14 +141,17 @@ export interface TelegramBotDeps {
 }
 
 type SingleViewKey = 'ov' | 'pos' | 'diag' | 'trades' | 'rep';
+type RaceTabKey = 'pnl' | 'pos' | 'models';
 
 type RenderedView = {
   text: string;
+  richMessage?: TelegramInputRichMessage;
   replyMarkup: TelegramReplyMarkup;
 };
 
 type InlineView = {
   text: string;
+  richMessage?: TelegramInputRichMessage;
   replyMarkup: { inline_keyboard: TelegramInlineButton[][] };
 };
 
@@ -182,6 +208,8 @@ function resolveFocusedTrader(
 
 /**
  * 生成单机器人视图底部的快速切换行（仅 1 台机器人时自动隐藏，零冗余）。
+ * 使用 `tgDisambiguatedBotNames` 消除共享前缀碰撞（如多台 `AI 原生 · *` 赛马机），
+ * 当前聚焦机器人以原生 `primary` 语义色高亮。
  */
 function buildBotSwitcherRows(
   list: Trader[],
@@ -190,11 +218,14 @@ function buildBotSwitcherRows(
 ): TelegramInlineButton[][] {
   if (list.length <= 1) return [];
   const sorted = sortTradersForDisplay(list).slice(0, 6);
+  const labels = tgDisambiguatedBotNames(sorted, 10);
   const buttons: TelegramInlineButton[] = sorted.map((t) => {
-    const short = tgShortBotName(t.name);
+    const short = labels.get(t.id) ?? tgShortBotName(t.name);
+    const active = t.id === activeId;
     return {
-      text: t.id === activeId ? `✦ ${short}` : short,
+      text: active ? `✦ ${short}` : short,
       callback_data: `sw:${viewKey}:${t.id}`,
+      ...(active ? { style: 'primary' as const } : {}),
     };
   });
   const perRow = sorted.length === 4 ? 2 : 3;
@@ -240,9 +271,12 @@ interface LiveTraderMetric {
   isLive: boolean;
   running: boolean;
   st: ReturnType<TraderManager['statusOf']>;
+  modelTag: { label: string; tiny: string; isFree: boolean };
   stats: ReturnType<typeof computeTraderStats>;
   openPositions: ReturnType<typeof positionStore.open>;
+  pendingPositions: ReturnType<typeof positionStore.pending>;
   positionSnapshots: LivePositionSnapshot[];
+  totalMarginUsed: number;
   unrealizedPnl: number;
   initial: number;
   equity: number;
@@ -253,6 +287,40 @@ interface LiveTraderMetric {
   todayFee: number;
   todayWinRatePct: number;
   sparkline: number[];
+}
+
+function loadModelMap(): Map<number, AiModelConfig> {
+  const map = new Map<number, AiModelConfig>();
+  try {
+    for (const m of aiModels.list()) map.set(m.id, m);
+  } catch {
+    /* 容错：单测或冷启动无模型记录时安全回落默认标签 */
+  }
+  return map;
+}
+
+function resolveTraderModelTag(
+  trader: Trader,
+  modelMap: ReadonlyMap<number, AiModelConfig>,
+): { label: string; tiny: string; isFree: boolean } {
+  const matched =
+    typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId)
+      ? modelMap.get(trader.aiModelId)
+      : undefined;
+  return tgCompactModelTag({
+    mode: trader.mode,
+    modelId: matched?.model ?? null,
+    aiNativeUsePresetModel: isAiNative(trader.mode) ? isAiNativeUsingPresetModel(trader.id) : false,
+  });
+}
+
+function positionMarginUsd(p: {
+  margin_used: number;
+  quantity: number;
+  entry_price: number;
+  leverage: number;
+}): number {
+  return p.margin_used > 0 ? p.margin_used : (p.quantity * p.entry_price) / Math.max(1, p.leverage);
 }
 
 /** 批量拉取实时行情价（供总览、持仓、简报、列表复用，确保各视图浮盈口径 100% 一致）。 */
@@ -285,12 +353,15 @@ async function collectLiveTraderMetrics(
   options?: { includeSparkline?: boolean },
 ): Promise<LiveTraderMetric[]> {
   const openByTrader = new Map<number, ReturnType<typeof positionStore.open>>();
+  const pendingByTrader = new Map<number, ReturnType<typeof positionStore.pending>>();
   const allOpenSymbols = new Set<string>();
   for (const t of list) {
     const open = positionStore.open(t.id);
     openByTrader.set(t.id, open);
+    pendingByTrader.set(t.id, positionStore.pending(t.id));
     for (const p of open) allOpenSymbols.add(p.symbol);
   }
+  const modelMap = loadModelMap();
   const markMap = await fetchLiveMarkPrices(deps, allOpenSymbols);
   const todayStart = beijingDayStartIso();
   const nowMs = Date.now();
@@ -298,8 +369,10 @@ async function collectLiveTraderMetrics(
   const rows = list.map((t): LiveTraderMetric => {
     const running = deps.manager.isRunning(t.id);
     const st = deps.manager.statusOf(t.id);
+    const modelTag = resolveTraderModelTag(t, modelMap);
     const stats = computeTraderStats(t.id);
     const open = openByTrader.get(t.id) ?? [];
+    const pending = pendingByTrader.get(t.id) ?? [];
 
     const positionSnapshots: LivePositionSnapshot[] = open.map((p) => {
       const isLong = p.side === 'long';
@@ -365,14 +438,19 @@ async function collectLiveTraderMetrics(
       }
     }
 
+    const totalMarginUsed = open.reduce((sum, p) => sum + positionMarginUsd(p), 0);
+
     return {
       trader: t,
       isLive: t.dryRun === false,
       running,
       st,
+      modelTag,
       stats,
       openPositions: open,
+      pendingPositions: pending,
       positionSnapshots,
+      totalMarginUsed,
       unrealizedPnl,
       initial,
       equity,
@@ -394,24 +472,54 @@ async function collectLiveTraderMetrics(
 /*  Instant Text View Renderers (Single-Bot Focus + Dynamic Semantics)         */
 /* -------------------------------------------------------------------------- */
 
+function fmtLatencyCompact(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms <= 0) return '—';
+  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms / 1000)}s`;
+}
+
+function fmtCostCompact(costUsd: number, isFree: boolean, hasCycles: boolean): string {
+  if (isFree) return '免费';
+  if (!hasCycles) return '—';
+  if (!Number.isFinite(costUsd) || costUsd <= 0) return '未计价';
+  if (costUsd < 0.01) return `$${costUsd.toFixed(3)}`;
+  return `$${costUsd.toFixed(2)}`;
+}
+
 function renderWelcome(): RenderedView {
   const text = [
     `<b>⚡ AutoQuant 交易助手</b>`,
-    `清爽秒回模式 · 默认聚焦单台机器人，底部按钮一键切换`,
-    '',
+    `原生卡片实时刷新 · 下拉通知直显核心数据`,
     tgCard([
-      `📊 总览  实时净值、累计收益、胜率条与持仓速览`,
-      `📈 持仓  逐笔浮盈热度、止损锁盈雷达与止盈距离`,
-      `🩺 诊断  盈亏比评级、费率损耗与反事实复盘`,
-      `📋 成交  最近 6 笔平仓账本与动态结果标签`,
-      `🤖 列表  全部机器人总览、切换关注与二次确认启停`,
-      `☀️ 简报  今日实时战报（支持按需生成深色走势图）`,
+      `📊 总览  净值、累计收益与持仓速览`,
+      `📈 持仓  逐仓保证金、浮盈与止盈止损`,
+      `🏁 赛马  多机收益、持仓对比与模型横评`,
+      `📋 成交  最近 8 笔平仓账本`,
+      `🩺 诊断  盈亏比、费率损耗与反事实复盘`,
+      `🤖 列表  全部机器人与安全启停`,
+      `☀️ 简报  今日实时战报与走势图`,
     ]),
   ].join('\n');
-  return { text, replyMarkup: TELEGRAM_MAIN_KEYBOARD };
+
+  const richMessage = buildRichMessage([
+    richHeading('⚡ AutoQuant 交易助手'),
+    richParagraph('默认聚焦单台机器人 · 推送下拉直显关键数字，点进可看完整表格。'),
+    richKvTable([
+      ['📊 总览', '净值、收益与持仓速览'],
+      ['📈 持仓', '保证金、浮盈与止盈止损'],
+      ['🏁 赛马', '多机收益、仓位与模型横评'],
+      ['📋 成交', '近期平仓净盈亏账本'],
+      ['🩺 诊断', '盈亏比、费率与反事实复盘'],
+      ['🤖 列表', '全部机器人与安全启停'],
+      ['☀️ 简报', '今日战报与按需走势图'],
+    ]),
+    richFooter('实盘启停收在「列表 → 启停控制」，需 60 秒二次确认'),
+  ]);
+
+  return { text, richMessage, replyMarkup: TELEGRAM_MAIN_KEYBOARD };
 }
 
-/** 1. 账户总览（单机器人聚焦，秒发文字 + 底部切换条 + 按需走势图按钮） */
+/** 1. 账户总览（单机器人聚焦，原生紧凑 KPI 表 + 持仓速览 + 折叠限价挂单） */
 async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
@@ -420,7 +528,12 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
   const focused = resolveFocusedTrader(deps, list, explicitId);
   if (!focused) {
     return {
-      text: [`<b>📊 账户总览</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
+      text: [`<b>📊 账户总览</b> · ${timeTag}`, tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('📊 账户总览'),
+        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '🔄 刷新', callback_data: 'ov:refresh' }]]),
     };
   }
@@ -428,7 +541,12 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
   if (!m) {
     return {
-      text: [`<b>📊 账户总览</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无数据'])].join('\n'),
+      text: [`<b>📊 账户总览</b> · ${timeTag}`, tgCard(['☕ 暂无数据'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('📊 账户总览'),
+        richParagraph('☕ 暂无数据'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '🔄 刷新', callback_data: 'ov:refresh' }]]),
     };
   }
@@ -454,70 +572,159 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
           : '⚖️';
   const floatLine =
     m.openPositions.length > 0
-      ? `${floatIcon} 浮盈  <b>${fmtTgSignedUsd(m.unrealizedPnl)}</b>  ·  持仓 ${m.openPositions.length} 笔`
-      : `☕ 浮盈  <b>$0.00</b>  ·  当前空仓`;
+      ? `${floatIcon} 浮盈  <b>${fmtTgSignedUsd(m.unrealizedPnl)}</b> · 持仓 ${m.openPositions.length} 笔`
+      : `☕ 浮盈  <b>$0.00</b> · 当前空仓`;
 
   const todayMood = tgTodayMoodEmoji(m.todayNet, m.todayTrades.length, m.openPositions.length);
   const todaySuffix =
     m.todayTrades.length > 0
       ? `(${m.todayTrades.length}笔 · 胜率 ${m.todayWinRatePct}%)`
       : m.openPositions.length > 0
-        ? '·  持仓运行中'
-        : '·  空仓静候';
+        ? '· 持仓中'
+        : m.pendingPositions.length > 0
+          ? `· ${m.pendingPositions.length}笔挂单`
+          : '· 空仓';
 
   const card1 = tgCard([
-    `💰 净值  <b>${fmtTgUsd(m.equity)}</b>${m.initial > 0 ? `  (初始 ${fmtTgUsd(m.initial)})` : ''}`,
-    `${retIcon} 累计  <b>${fmtTgSignedUsd(m.totalPnl)}</b>  (${fmtTgSignedPct(m.returnPct, 1)})`,
+    `💰 净值  <b>${fmtTgUsd(m.equity)}</b>${m.initial > 0 ? ` (本 ${fmtTgUsd(m.initial)})` : ''}`,
+    `${retIcon} 累计  <b>${fmtTgSignedUsd(m.totalPnl)}</b> (${fmtTgSignedPct(m.returnPct, 1)})`,
     floatLine,
-    `${todayMood} 今日  <b>${fmtTgSignedUsd(m.todayNet)}</b>  ${todaySuffix}`,
+    `${todayMood} 今日  <b>${fmtTgSignedUsd(m.todayNet)}</b> ${todaySuffix}`,
   ]);
 
   const card2Lines: string[] = [];
   if (m.stats.totalTrades > 0) {
     card2Lines.push(
-      `🎯 战绩  <b>${m.stats.winRatePercent.toFixed(1)}%</b>  ${tgProgressBar(m.stats.winRatePercent, 10)}  (${m.stats.totalTrades}笔)`,
+      `🎯 战绩  <b>${m.stats.winRatePercent.toFixed(1)}%</b> ${tgProgressBar(m.stats.winRatePercent, 10)} (${m.stats.totalTrades}笔)`,
     );
   } else {
     card2Lines.push(`🎯 战绩  暂无已平仓样本`);
   }
 
-  if (m.positionSnapshots.length > 0) {
-    const sortedPos = [...m.positionSnapshots].sort((a, b) => Math.abs(b.upnl) - Math.abs(a.upnl));
+  const sortedPos = [...m.positionSnapshots].sort((a, b) => Math.abs(b.upnl) - Math.abs(a.upnl));
+  if (sortedPos.length > 0) {
     const peek = sortedPos
       .slice(0, 3)
       .map((s) => `${escapeTelegramHtml(s.symShort)} ${tgRoeEmoji(s.roePct)} ${fmtTgSignedUsd(s.upnl)}`)
-      .join('  ·  ');
+      .join(' · ');
     const extra = sortedPos.length > 3 ? ` +${sortedPos.length - 3}` : '';
     card2Lines.push(`📌 仓位  ${peek}${extra}`);
   }
 
   const lines: string[] = [
-    `${retIcon} <b>${escapeTelegramHtml(m.trader.name)}</b>  ·  ${botIcon} ${tgAccountTag(m.trader.dryRun)} · ${tgModeLabel(m.trader.mode)}`,
-    `更新时间 ${timeTag}${stateSuffix}`,
+    `${retIcon} <b>${escapeTelegramHtml(m.trader.name)} · ${fmtTgUsd(m.equity)}</b> (${fmtTgSignedPct(m.returnPct, 1)})`,
+    `${botIcon} ${tgAccountTag(m.trader.dryRun)} · ${tgModeLabel(m.trader.mode)} · ${escapeTelegramHtml(m.modelTag.label)}${stateSuffix}`,
   ];
   if (topEv) {
     lines.push(`${topEv.severity === 'critical' ? '🚨' : '⚠️'} ${escapeTelegramHtml(`${topEv.title}${alertMore}`)}`);
   }
   lines.push('', card1, '', tgCard(card2Lines));
 
+  const wins = m.stats.wins;
+  const losses = Math.max(0, m.stats.totalTrades - wins);
+  const holdingsTable =
+    sortedPos.length > 0
+      ? richDataTable(
+          [
+            { text: '持仓标的', align: 'left' },
+            { text: '保证金', align: 'right' },
+            { text: '浮盈', align: 'right' },
+          ],
+          sortedPos.slice(0, 5).map((s) => [
+            `${s.isLong ? '▲' : '▼'} ${s.symShort} ${s.pos.leverage}x`,
+            fmtTgUsd(positionMarginUsd(s.pos)),
+            [rtBold(fmtTgSignedUsd(s.upnl)), ` ${tgRoeEmoji(s.roePct)}`],
+          ]),
+        )
+      : null;
+
+  const pendingBlock =
+    m.pendingPositions.length > 0
+      ? richDetails(`⏳ 限价挂单 (${m.pendingPositions.length})`, [
+          richDataTable(
+            [
+              { text: '标的', align: 'left' },
+              { text: '保证金', align: 'right' },
+              { text: '挂单价', align: 'right' },
+              { text: '止盈', align: 'right' },
+            ],
+            m.pendingPositions.slice(0, 6).map((p) => [
+              `${p.side === 'long' ? '▲' : '▼'} ${tgShortSymbol(p.symbol)} ${p.leverage}x`,
+              fmtTgUsd(positionMarginUsd(p)),
+              fmtTgPrice(p.entry_price),
+              p.take_profit && p.take_profit > 0 ? fmtTgPrice(p.take_profit) : '追踪',
+            ]),
+          ),
+        ])
+      : null;
+
+  const richMessage = buildRichMessage([
+    richHeading(`${retIcon} ${m.trader.name} · ${fmtTgUsd(m.equity)}`),
+    richParagraph(
+      `${botIcon} ${tgAccountTag(m.trader.dryRun)} · ${tgModeLabel(m.trader.mode)} · ${m.modelTag.label}${stateSuffix}`,
+    ),
+    topEv
+      ? richQuote([`${topEv.severity === 'critical' ? '🚨' : '⚠️'} ${topEv.title}${alertMore}`])
+      : null,
+    richKvTable([
+      [
+        '净值',
+        m.initial > 0
+          ? [rtBold(fmtTgUsd(m.equity)), ` (本 ${fmtTgUsd(m.initial)})`]
+          : rtBold(fmtTgUsd(m.equity)),
+      ],
+      ['累计收益', [rtBold(fmtTgSignedUsd(m.totalPnl)), ` (${fmtTgSignedPct(m.returnPct, 1)})`]],
+      [
+        '浮动盈亏',
+        m.openPositions.length > 0
+          ? [rtBold(fmtTgSignedUsd(m.unrealizedPnl)), ` · ${m.openPositions.length}仓 / ${fmtTgUsd(m.totalMarginUsed)}`]
+          : '$0.00 · 空仓',
+      ],
+      [
+        '今日战绩',
+        m.todayTrades.length > 0
+          ? [rtBold(fmtTgSignedUsd(m.todayNet)), ` (${m.todayTrades.length}笔 · ${m.todayWinRatePct}%)`]
+          : [rtBold(fmtTgSignedUsd(m.todayNet)), ` ${todaySuffix}`],
+      ],
+      [
+        '历史胜率',
+        m.stats.totalTrades > 0
+          ? [rtBold(`${m.stats.winRatePercent.toFixed(1)}%`), ` · ${wins}胜 ${losses}负`]
+          : '暂无已平仓',
+      ],
+    ]),
+    holdingsTable ? richDivider() : null,
+    holdingsTable,
+    pendingBlock,
+    richFooter(
+      sortedPos.length > 5
+        ? `更新 ${timeText} · 保证金口径 · 另有 ${sortedPos.length - 5} 仓请点「持仓」`
+        : `更新 ${timeText} · 保证金口径`,
+    ),
+  ]);
+
   const keyboard: TelegramInlineButton[][] = [
     ...buildBotSwitcherRows(list, m.trader.id, 'ov'),
     [
-      { text: '🔄 刷新', callback_data: 'ov:refresh' },
       { text: '📈 持仓', callback_data: 'tab:positions' },
-      { text: '🩺 诊断', callback_data: 'tab:diagnostics' },
+      ...(list.length > 1
+        ? [{ text: '🏁 赛马', callback_data: 'tab:race' }]
+        : [{ text: '🩺 诊断', callback_data: 'tab:diagnostics' }]),
+      { text: '📋 成交', callback_data: 'tab:trades' },
     ],
     [
-      { text: '📋 成交', callback_data: 'tab:trades' },
-      { text: '☀️ 简报', callback_data: 'tab:report' },
+      ...(list.length > 1
+        ? [{ text: '🩺 诊断', callback_data: 'tab:diagnostics' }]
+        : [{ text: '☀️ 简报', callback_data: 'tab:report' }]),
       { text: '🖼 走势图', callback_data: `chart:ov:${m.trader.id}` },
+      { text: '🔄 刷新', callback_data: 'ov:refresh' },
     ],
   ];
 
-  return { text: lines.join('\n'), replyMarkup: inlineMarkup(keyboard) };
+  return { text: lines.join('\n'), richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
-/** 2. 当前持仓（单机器人聚焦，每仓一张动态语义卡片，一眼看清浮盈热度与止损安全度） */
+/** 2. 当前持仓（单机器人聚焦，4 列紧凑总表 + 逐仓可展开止盈止损 + 限价挂单） */
 async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
@@ -526,14 +733,21 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
 
   if (!focused) {
     return {
-      text: [`<b>📈 当前持仓</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人'])].join('\n'),
+      text: [`<b>📈 当前持仓</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('📈 当前持仓'),
+        richParagraph('☕ 暂无机器人'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
 
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
   const snaps = m?.positionSnapshots ?? [];
+  const pending = m?.pendingPositions ?? [];
   const totalUpnl = m?.unrealizedPnl ?? 0;
+  const totalMargin = m?.totalMarginUsed ?? 0;
   const botIcon = m ? tgBotStatusIcon(m.st, m.running, m.isLive) : '⚡';
 
   const keyboard: TelegramInlineButton[][] = [
@@ -545,14 +759,61 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
     ],
   ];
 
+  const pendingBlock =
+    pending.length > 0
+      ? richDetails(
+          `⏳ 限价挂单 (${pending.length})`,
+          [
+            richDataTable(
+              [
+                { text: '标的', align: 'left' },
+                { text: '保证金', align: 'right' },
+                { text: '挂单价', align: 'right' },
+                { text: '止盈', align: 'right' },
+              ],
+              pending.slice(0, 8).map((p) => [
+                `${p.side === 'long' ? '▲' : '▼'} ${tgShortSymbol(p.symbol)} ${p.leverage}x`,
+                fmtTgUsd(positionMarginUsd(p)),
+                fmtTgPrice(p.entry_price),
+                p.take_profit && p.take_profit > 0 ? fmtTgPrice(p.take_profit) : '追踪',
+              ]),
+            ),
+          ],
+          snaps.length === 0,
+        )
+      : null;
+
   if (snaps.length === 0) {
+    const emptyTextLines = [
+      `<b>📈 ${escapeTelegramHtml(focused.name)} · 当前持仓</b>`,
+      `${botIcon} ${tgAccountTag(focused.dryRun)} · ${timeTag}`,
+      '',
+      tgCard([
+        pending.length > 0
+          ? `⏳ 当前空仓 · 等待 ${pending.length} 笔限价挂单成交`
+          : '☕ 当前空仓，正在等待高确定性信号',
+      ]),
+    ];
+    if (pending.length > 0) {
+      emptyTextLines.push(
+        tgCard(
+          pending.slice(0, 5).map(
+            (p) =>
+              `${p.side === 'long' ? '▲' : '▼'} <b>${escapeTelegramHtml(tgShortSymbol(p.symbol))}</b> ${p.leverage}x · 保 ${fmtTgUsd(positionMarginUsd(p))} · 价 ${fmtTgPrice(p.entry_price)} · 盈 ${p.take_profit && p.take_profit > 0 ? fmtTgPrice(p.take_profit) : TG_NO_FIXED_TP_LABEL}`,
+          ),
+        ),
+      );
+    }
     return {
-      text: [
-        `<b>📈 ${escapeTelegramHtml(focused.name)} · 当前持仓</b>`,
-        `${botIcon} ${tgAccountTag(focused.dryRun)} · ${timeTag}`,
-        '',
-        tgCard(['☕ 当前空仓，正在等待高确定性信号']),
-      ].join('\n'),
+      text: emptyTextLines.join('\n'),
+      richMessage: buildRichMessage([
+        richHeading(`📈 ${focused.name} · 当前空仓`),
+        richParagraph(
+          `${botIcon} ${tgAccountTag(focused.dryRun)}${pending.length > 0 ? ` · ${pending.length} 笔限价挂单等待中` : ' · 等待高确定性信号'}`,
+        ),
+        pendingBlock,
+        richFooter(`更新 ${timeText} · 保证金口径`),
+      ]),
       replyMarkup: inlineMarkup(keyboard),
     };
   }
@@ -564,19 +825,17 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
     const slLine =
       s.lockStatus === 'missing'
         ? `🚨 止损  <b>未设止损</b>`
-        : `${slMeta.emoji} 止损  ${fmtTgPrice(p.stop_loss)}  (${slMeta.label}${s.slDistPct !== null ? ` · 距 ${s.slDistPct.toFixed(1)}%` : ''})`;
+        : `${slMeta.emoji} 止损  ${fmtTgPrice(p.stop_loss)} (${slMeta.label}${s.slDistPct !== null ? ` · 距 ${s.slDistPct.toFixed(1)}%` : ''})`;
     const tpLine =
       p.take_profit !== null && Number.isFinite(p.take_profit) && p.take_profit > 0
-        ? `🎯 止盈  ${fmtTgPrice(p.take_profit)}${s.tpDistPct !== null ? `  (距 ${s.tpDistPct.toFixed(1)}%)` : ''}`
+        ? `🎯 止盈  ${fmtTgPrice(p.take_profit)}${s.tpDistPct !== null ? ` (距 ${s.tpDistPct.toFixed(1)}%)` : ''}`
         : `🎯 止盈  ${TG_NO_FIXED_TP_LABEL}`;
-
-    const posMargin =
-      p.margin_used > 0 ? p.margin_used : (p.quantity * p.entry_price) / Math.max(1, p.leverage);
+    const posMargin = positionMarginUsd(p);
 
     return tgCard([
-      `<b>${escapeTelegramHtml(s.symShort)}</b>  ${tgDirLabel(s.isLong)} ${p.leverage}x  ·  持 ${s.holdText}`,
-      `💼 保证金  <b>${fmtTgUsd(posMargin)}</b>  ·  ${roeIcon} <b>${fmtTgSignedUsd(s.upnl)}</b> (${fmtTgSignedPct(s.roePct, 1)})`,
-      `📍 价格  ${fmtTgPrice(p.entry_price)} → ${fmtTgPrice(s.mark)}`,
+      `<b>${escapeTelegramHtml(s.symShort)}</b> ${tgDirLabel(s.isLong)} ${p.leverage}x · 持 ${s.holdText}`,
+      `💼 保证金 <b>${fmtTgUsd(posMargin)}</b> · ${roeIcon} <b>${fmtTgSignedUsd(s.upnl)}</b> (${fmtTgSignedPct(s.roePct, 1)})`,
+      `📍 价格 ${fmtTgPrice(p.entry_price)} → ${fmtTgPrice(s.mark)}`,
       slLine,
       tpLine,
     ]);
@@ -584,16 +843,355 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
 
   const subHead = `${botIcon} ${tgAccountTag(focused.dryRun)} · 浮盈 <b>${fmtTgSignedUsd(totalUpnl)}</b> · ${timeTag}`;
   const text = [
-    `<b>📈 ${escapeTelegramHtml(focused.name)} · 当前持仓 (${snaps.length})</b>`,
+    `<b>📈 ${escapeTelegramHtml(focused.name)} · 持仓 (${snaps.length})</b>`,
     subHead,
     '',
     cards.join('\n\n'),
   ].join('\n');
 
-  return { text, replyMarkup: inlineMarkup(keyboard) };
+  const summaryTable = richDataTable(
+    [
+      { text: '标的', align: 'left' },
+      { text: '保证金', align: 'right' },
+      { text: '现价', align: 'right' },
+      { text: '浮盈', align: 'right' },
+    ],
+    snaps.map((s) => [
+      `${s.isLong ? '▲' : '▼'} ${s.symShort}`,
+      fmtTgUsd(positionMarginUsd(s.pos)),
+      fmtTgPrice(s.mark),
+      rtBold(fmtTgSignedUsd(s.upnl)),
+    ]),
+  );
+
+  const detailBlocks = snaps.map((s) => {
+    const p = s.pos;
+    const roeIcon = tgRoeEmoji(s.roePct);
+    const slMeta = tgStopSafetyMeta({ lockStatus: s.lockStatus, slDistPct: s.slDistPct });
+    const hasTp = p.take_profit !== null && Number.isFinite(p.take_profit) && p.take_profit > 0;
+    const slVal =
+      s.lockStatus === 'missing'
+        ? rtBold('🚨 未设止损')
+        : `${fmtTgPrice(p.stop_loss)} (${slMeta.label}${s.slDistPct !== null ? ` · 距 ${s.slDistPct.toFixed(1)}%` : ''})`;
+    const tpVal = hasTp
+      ? `${fmtTgPrice(p.take_profit)}${s.tpDistPct !== null ? ` (距 ${s.tpDistPct.toFixed(1)}%)` : ''}`
+      : TG_NO_FIXED_TP_LABEL;
+
+    return richDetails(
+      `${roeIcon} ${s.symShort} ${s.isLong ? '多' : '空'} ${p.leverage}x · ${fmtTgSignedPct(s.roePct, 1)} · ${slMeta.emoji} ${slMeta.label}`,
+      [
+        richKvTable([
+          ['占用保证金', rtBold(fmtTgUsd(positionMarginUsd(p)))],
+          ['开仓 → 现价', `${fmtTgPrice(p.entry_price)} → ${fmtTgPrice(s.mark)}`],
+          ['止损保护', slVal],
+          ['止盈目标', tpVal],
+          ['持仓时长', s.holdText],
+        ]),
+      ],
+      s.lockStatus === 'missing',
+    );
+  });
+
+  const richMessage = buildRichMessage([
+    richHeading(`📈 ${focused.name} · 持仓 (${snaps.length})`),
+    richParagraph(
+      `${botIcon} ${tgAccountTag(focused.dryRun)} · 保证金 ${fmtTgUsd(totalMargin)} · 浮盈 ${fmtTgSignedUsd(totalUpnl)}`,
+    ),
+    summaryTable,
+    richDivider(),
+    ...detailBlocks,
+    pendingBlock ? richDivider() : null,
+    pendingBlock,
+    richFooter(`更新 ${timeText} · 点击单行展开止盈止损`),
+  ]);
+
+  return { text, richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
-/** 3. 交易诊断（单机器人聚焦，PF 评级 + 胜率条 + 费率损耗 + 重点观察） */
+/** 2.5 多机赛马对比（3 个原生原地切换 Tab：收益榜 / 持仓对比 / 模型表现） */
+async function renderRace(deps: TelegramBotDeps, tab: RaceTabKey = 'pnl'): Promise<InlineView> {
+  const list = traderStore.list();
+  const timeText = fmtTgShortTime();
+  const timeTag = escapeTelegramHtml(timeText);
+
+  const tabRow: TelegramInlineButton[] = [
+    { text: '收益榜', callback_data: 'race:pnl', ...(tab === 'pnl' ? { style: 'primary' as const } : {}) },
+    { text: '持仓对比', callback_data: 'race:pos', ...(tab === 'pos' ? { style: 'primary' as const } : {}) },
+    { text: '模型表现', callback_data: 'race:models', ...(tab === 'models' ? { style: 'primary' as const } : {}) },
+  ];
+  const navRow: TelegramInlineButton[] = [
+    { text: '🔄 刷新', callback_data: `race:${tab}` },
+    { text: '🤖 列表', callback_data: 'traders:refresh' },
+    { text: '📊 回总览', callback_data: 'tab:overview' },
+  ];
+  const markup = inlineMarkup([tabRow, navRow]);
+
+  if (list.length === 0) {
+    return {
+      text: [`<b>🏁 多机赛马</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('🏁 多机赛马'),
+        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
+        richFooter(`更新 ${timeText}`),
+      ]),
+      replyMarkup: markup,
+    };
+  }
+
+  const rows = await collectLiveTraderMetrics(deps, list);
+  const nameMap = tgDisambiguatedBotNames(
+    rows.map((r) => ({ id: r.trader.id, name: r.trader.name })),
+    10,
+  );
+  const tinyNameMap = tgDisambiguatedBotNames(
+    rows.map((r) => ({ id: r.trader.id, name: r.trader.name })),
+    8,
+  );
+  const runningCount = rows.filter((r) => r.running).length;
+  const liveRows = rows.filter((r) => r.isLive).sort((a, b) => b.returnPct - a.returnPct || a.trader.id - b.trader.id);
+  const paperRows = rows.filter((r) => !r.isLive).sort((a, b) => b.returnPct - a.returnPct || a.trader.id - b.trader.id);
+  const rankedRows = [...liveRows, ...paperRows];
+
+  if (tab === 'pos') {
+    const openEntries = rankedRows.flatMap((r) =>
+      r.positionSnapshots.map((s) => ({
+        bot: tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name),
+        isLive: r.isLive,
+        snap: s,
+      })),
+    );
+    const pendingEntries = rankedRows.flatMap((r) =>
+      r.pendingPositions.map((p) => ({
+        bot: tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name),
+        pos: p,
+      })),
+    );
+    const totalMargin = openEntries.reduce((s, e) => s + positionMarginUsd(e.snap.pos), 0);
+
+    const openTable =
+      openEntries.length > 0
+        ? richDataTable(
+            [
+              { text: '机器人', align: 'left' },
+              { text: '标的', align: 'left' },
+              { text: '保证金', align: 'right' },
+              { text: '浮盈', align: 'right' },
+            ],
+            openEntries.slice(0, 14).map((e) => [
+              e.isLive ? `⚡ ${e.bot}` : e.bot,
+              `${e.snap.isLong ? '▲' : '▼'} ${e.snap.symShort}`,
+              fmtTgUsd(positionMarginUsd(e.snap.pos)),
+              rtBold(fmtTgSignedUsd(e.snap.upnl)),
+            ]),
+          )
+        : null;
+
+    const pendingTable =
+      pendingEntries.length > 0
+        ? richDataTable(
+            [
+              { text: '机器人', align: 'left' },
+              { text: '挂单', align: 'left' },
+              { text: '价格', align: 'right' },
+              { text: '止盈', align: 'right' },
+            ],
+            pendingEntries.slice(0, 12).map((e) => [
+              e.bot,
+              `${e.pos.side === 'long' ? '▲' : '▼'} ${tgShortSymbol(e.pos.symbol)}`,
+              fmtTgPrice(e.pos.entry_price),
+              e.pos.take_profit && e.pos.take_profit > 0 ? fmtTgPrice(e.pos.take_profit) : '追踪',
+            ]),
+          )
+        : null;
+
+    const fallbackLines = [
+      `<b>🏁 全站持仓对比</b> · ${openEntries.length} 仓 / ${pendingEntries.length} 挂单`,
+      `占用保证金 <b>${fmtTgUsd(totalMargin)}</b> · ${timeTag}`,
+      '',
+      openEntries.length > 0
+        ? tgCard(
+            openEntries.slice(0, 10).map(
+              (e) =>
+                `${escapeTelegramHtml(e.bot)} · ${e.snap.isLong ? '▲' : '▼'} <b>${escapeTelegramHtml(e.snap.symShort)}</b> · 保 ${fmtTgUsd(positionMarginUsd(e.snap.pos))} · <b>${fmtTgSignedUsd(e.snap.upnl)}</b>`,
+            ),
+          )
+        : tgCard(['☕ 当前全部机器人均为空仓']),
+    ];
+
+    const richMessage = buildRichMessage([
+      richHeading(`🏁 全站持仓对比 · ${openEntries.length} 仓`),
+      richParagraph(
+        `占用保证金 ${fmtTgUsd(totalMargin)} · 限价挂单 ${pendingEntries.length} 笔`,
+      ),
+      openTable ?? richParagraph('☕ 当前全部机器人均为空仓。'),
+      openTable && pendingTable ? richDivider() : null,
+      pendingTable,
+      richFooter(`更新 ${timeText} · 便于一眼发现同向扎堆仓位`),
+    ]);
+
+    return { text: fallbackLines.join('\n'), richMessage, replyMarkup: markup };
+  }
+
+  if (tab === 'models') {
+    const modelRows = rankedRows.map((r) => {
+      const bot = tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name);
+      const aiNative = isAiNative(r.trader.mode);
+      let cycles = 0;
+      let avgLatencyMs: number | null = null;
+      let totalCost = 0;
+      let skipTotal = 0;
+      if (aiNative) {
+        const summaries = aiTrajectories.listSummaries(r.trader.id, { limit: 200 });
+        cycles = summaries.length;
+        const lats = summaries
+          .map((s) => s.latencyMs)
+          .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+        avgLatencyMs = lats.length > 0 ? lats.reduce((a, b) => a + b, 0) / lats.length : null;
+        totalCost = summaries.reduce((s, x) => s + (typeof x.costUsd === 'number' && Number.isFinite(x.costUsd) ? x.costUsd : 0), 0);
+        try {
+          skipTotal = aiSkippedOutcomes.summarize(r.trader.id).total;
+        } catch {
+          skipTotal = 0;
+        }
+      }
+      return { r, bot, aiNative, cycles, avgLatencyMs, totalCost, skipTotal };
+    });
+
+    const perfTable = richDataTable(
+      [
+        { text: '机器人', align: 'left' },
+        { text: '轮次', align: 'right' },
+        { text: '均速', align: 'right' },
+        { text: '费用', align: 'right' },
+      ],
+      modelRows.slice(0, 10).map((x) => {
+        if (x.r.trader.mode === 'quant') {
+          return [x.bot, '纯量化', '0ms', '免费'];
+        }
+        if (!x.aiNative) {
+          return [`${x.r.isLive ? '⚡ ' : ''}${x.bot}`, '托管', '—', '—'];
+        }
+        return [
+          x.bot,
+          `${x.cycles}`,
+          fmtLatencyCompact(x.avgLatencyMs),
+          fmtCostCompact(x.totalCost, x.r.modelTag.isFree, x.cycles > 0),
+        ];
+      }),
+    );
+
+    const qualityDetails = richDetails('📊 成交胜率与观望记录', [
+      richDataTable(
+        [
+          { text: '机器人', align: 'left' },
+          { text: '成交 / 胜率', align: 'right' },
+          { text: '放弃考察', align: 'right' },
+        ],
+        modelRows.slice(0, 10).map((x) => [
+          x.bot,
+          x.r.stats.totalTrades > 0
+            ? `${x.r.stats.totalTrades}笔 · ${x.r.stats.winRatePercent.toFixed(0)}%`
+            : '0 笔',
+          x.aiNative ? `${x.skipTotal} 次` : '—',
+        ]),
+      ),
+    ]);
+
+    const fallbackLines = [
+      `<b>🏁 模型表现横评</b> · ${timeTag}`,
+      tgCard(
+        modelRows.slice(0, 8).map((x) =>
+          x.aiNative
+            ? `${escapeTelegramHtml(x.bot)} · ${x.cycles}轮 · 均 ${fmtLatencyCompact(x.avgLatencyMs)} · ${fmtCostCompact(x.totalCost, x.r.modelTag.isFree, x.cycles > 0)}`
+            : `${escapeTelegramHtml(x.bot)} · ${escapeTelegramHtml(x.r.modelTag.label)}`,
+        ),
+      ),
+    ];
+
+    const richMessage = buildRichMessage([
+      richHeading('🏁 模型表现横评'),
+      richParagraph(`近 200 轮决策节奏与 API 费用 · ${runningCount}/${rows.length} 运行中`),
+      perfTable,
+      qualityDetails,
+      richFooter(`更新 ${timeText} · 免费通道标「免费」，未录入定价标「未计价」`),
+    ]);
+
+    return { text: fallbackLines.join('\n'), richMessage, replyMarkup: markup };
+  }
+
+  // 默认 Tab：收益榜 (`race:pnl`)
+  const posCell = (r: LiveTraderMetric): string => {
+    const o = r.openPositions.length;
+    const p = r.pendingPositions.length;
+    if (o > 0 && p > 0) return `${o}·${p}挂`;
+    if (o > 0) return `${o}仓`;
+    if (p > 0) return `${p}挂`;
+    return '空仓';
+  };
+
+  let paperRank = 0;
+  const boardTable = richDataTable(
+    [
+      { text: '机器人', align: 'left' },
+      { text: '净值', align: 'right' },
+      { text: '收益', align: 'right' },
+      { text: '仓位', align: 'right' },
+    ],
+    rankedRows.slice(0, 10).map((r) => {
+      const label = tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name);
+      const prefix = r.isLive ? '⚡ ' : `${++paperRank}. `;
+      return [
+        `${prefix}${label}`,
+        rtBold(fmtTgUsd(r.equity)),
+        rtBold(fmtTgSignedPct(r.returnPct, 1)),
+        posCell(r),
+      ];
+    }),
+  );
+
+  const detailTable = richDetails('📌 模型与盈亏明细', [
+    richDataTable(
+      [
+        { text: '机器人', align: 'left' },
+        { text: '模型', align: 'left' },
+        { text: '累计 / 浮盈', align: 'right' },
+      ],
+      rankedRows.slice(0, 10).map((r) => [
+        nameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name),
+        r.modelTag.tiny,
+        `${fmtTgSignedUsd(r.totalPnl)} / ${fmtTgSignedUsd(r.unrealizedPnl)}`,
+      ]),
+    ),
+  ]);
+
+  const leader = paperRows[0] ?? liveRows[0];
+  const leaderHint = leader
+    ? ` · 领跑 ${fmtTgSignedPct(leader.returnPct, 1)}`
+    : '';
+  const fallbackLines = [
+    `<b>🏁 收益赛马榜</b>${leaderHint}`,
+    `${runningCount}/${rows.length} 运行中 · 实盘 ${liveRows.length} · 模拟 ${paperRows.length} · ${timeTag}`,
+    '',
+    tgCard(
+      rankedRows.slice(0, 8).map((r) => {
+        const label = nameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name);
+        return `${r.isLive ? '⚡' : '🧪'} <b>${escapeTelegramHtml(label)}</b> · ${fmtTgUsd(r.equity)} (${fmtTgSignedPct(r.returnPct, 1)}) · ${posCell(r)}`;
+      }),
+    ),
+  ];
+
+  const richMessage = buildRichMessage([
+    richHeading(`🏁 收益赛马榜${leaderHint}`),
+    richParagraph(`${runningCount}/${rows.length} 运行中 · 实盘 ${liveRows.length} · 模拟 ${paperRows.length}`),
+    boardTable,
+    detailTable,
+    richFooter(`更新 ${timeText} · ⚡ 为实盘，序号为模拟盘按收益率排序`),
+  ]);
+
+  return { text: fallbackLines.join('\n'), richMessage, replyMarkup: markup };
+}
+
+/** 3. 交易诊断（单机器人聚焦，KPI 表 + 洞察引用 + 折叠归因/剧本/反事实） */
 async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
@@ -602,7 +1200,12 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
 
   if (!focused) {
     return {
-      text: [`<b>🩺 交易诊断</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人'])].join('\n'),
+      text: [`<b>🩺 交易诊断</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('🩺 交易诊断'),
+        richParagraph('☕ 暂无机器人'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
@@ -611,12 +1214,12 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
   const st = deps.manager.statusOf(focused.id);
   const botIcon = tgBotStatusIcon(st, running, focused.dryRun === false);
   const report = buildTradeQualityReport(focused.id);
-  const { summary, byCloseReason, counterfactualSummary, insights } = report;
+  const { summary, byCloseReason, byPlaybook, counterfactualSummary, insights } = report;
   const pfMeta = tgPfGradeMeta(summary.profitFactor, summary.totalTrades);
   const feeMeta = tgFeeDragMeta(summary.feeDragPct);
 
   const lines: string[] = [
-    `${pfMeta.emoji} <b>${escapeTelegramHtml(focused.name)} · 交易诊断</b>  (${pfMeta.label})`,
+    `${pfMeta.emoji} <b>${escapeTelegramHtml(focused.name)} · 交易诊断</b> (${pfMeta.label})`,
     `${botIcon} ${tgAccountTag(focused.dryRun)} · ${tgModeLabel(focused.mode)} · ${timeTag}`,
     '',
   ];
@@ -626,19 +1229,23 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
   } else {
     lines.push(
       tgCard([
-        `💰 净利  <b>${fmtTgSignedUsd(summary.netPnl)}</b>  (共 ${summary.totalTrades} 笔)`,
-        `🎯 胜率  <b>${summary.winRatePct.toFixed(1)}%</b>  ${tgProgressBar(summary.winRatePct, 10)}  (${summary.wins}胜 ${summary.losses}负)`,
-        `⚖️ 盈亏  <b>${summary.payoffRatio.toFixed(2)}:1</b>  ·  PF <b>${summary.profitFactor.toFixed(2)}</b>`,
-        `${feeMeta.emoji} 费用  <b>${fmtTgUsd(summary.totalFee)}</b>  (吞噬 ${summary.feeDragPct.toFixed(1)}% · ${feeMeta.label})`,
+        `💰 净利  <b>${fmtTgSignedUsd(summary.netPnl)}</b> (共 ${summary.totalTrades} 笔)`,
+        `🎯 胜率  <b>${summary.winRatePct.toFixed(1)}%</b> ${tgProgressBar(summary.winRatePct, 10)} (${summary.wins}胜 ${summary.losses}负)`,
+        `⚖️ 盈亏  <b>${summary.payoffRatio.toFixed(2)}:1</b> · PF <b>${summary.profitFactor.toFixed(2)}</b>`,
+        `${feeMeta.emoji} 费用  <b>${fmtTgUsd(summary.totalFee)}</b> (吞噬 ${summary.feeDragPct.toFixed(1)}% · ${feeMeta.label})`,
       ]),
     );
   }
 
   const notes: string[] = [];
+  const plainInsights: string[] = [];
   const topLeak = byCloseReason.find((r) => r.isLeak);
   if (topLeak) {
     notes.push(
       `🕳️ 漏水口  <b>${escapeTelegramHtml(topLeak.label)}</b> (${topLeak.count}笔 · ${fmtTgSignedUsd(topLeak.netPnl)})`,
+    );
+    plainInsights.push(
+      `🕳️ 最大漏水口：${topLeak.label} (${topLeak.count}笔 · ${fmtTgSignedUsd(topLeak.netPnl)})`,
     );
   }
   if (counterfactualSummary.evaluatedCount > 0) {
@@ -668,10 +1275,115 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
   for (const ins of insights.slice(0, 3)) {
     const icon = ins.level === 'bad' ? '🚨' : ins.level === 'good' ? '✨' : '⚠️';
     notes.push(`${icon} ${escapeTelegramHtml(ins.title)}`);
+    plainInsights.push(`${icon} ${ins.title}`);
   }
   if (notes.length > 0) {
     lines.push('', tgSection('🔎 重点观察'), tgCard(notes));
   }
+
+  let skippedSummary: ReturnType<typeof aiSkippedOutcomes.summarize> | null = null;
+  if (isAiNative(focused.mode)) {
+    try {
+      const s = aiSkippedOutcomes.summarize(focused.id);
+      if (s.total > 0) skippedSummary = s;
+    } catch {
+      skippedSummary = null;
+    }
+  }
+
+  const reasonDetails =
+    byCloseReason.length > 0
+      ? richDetails('📌 按平仓原因拆解', [
+          richDataTable(
+            [
+              { text: '原因', align: 'left' },
+              { text: '笔数', align: 'right' },
+              { text: '净盈亏', align: 'right' },
+            ],
+            byCloseReason.slice(0, 8).map((r) => [
+              r.isLeak ? `🕳️ ${r.label}` : r.label,
+              `${r.count}`,
+              rtBold(fmtTgSignedUsd(r.netPnl)),
+            ]),
+          ),
+        ])
+      : null;
+
+  const playbookDetails =
+    byPlaybook && byPlaybook.length > 0
+      ? richDetails('🏷️ 策略剧本归因', [
+          richDataTable(
+            [
+              { text: '剧本', align: 'left' },
+              { text: '胜率', align: 'right' },
+              { text: '净盈亏', align: 'right' },
+            ],
+            byPlaybook.slice(0, 8).map((pb) => [
+              pb.label,
+              `${pb.winRate.toFixed(0)}% (${pb.trades})`,
+              rtBold(fmtTgSignedUsd(pb.netPnl)),
+            ]),
+          ),
+        ])
+      : null;
+
+  const cfRows: Array<[string, string] | null> = [];
+  if (counterfactualSummary.evaluatedCount > 0) {
+    cfRows.push([
+      '平仓复盘',
+      `躲坑 ${counterfactualSummary.savedLossCount} · 早下车 ${counterfactualSummary.cutWinnerCount} · 中性 ${counterfactualSummary.neutralCount}`,
+    ]);
+    if ((counterfactualSummary.stopLossEvaluated ?? 0) > 0) {
+      cfRows.push([
+        '硬止损',
+        `躲 ${counterfactualSummary.stopLossSavedLoss ?? 0} / 早 ${counterfactualSummary.stopLossCutWinner ?? 0}`,
+      ]);
+    }
+    if ((counterfactualSummary.trailStopEvaluated ?? 0) > 0) {
+      cfRows.push([
+        '移动锁盈',
+        `躲 ${counterfactualSummary.trailStopSavedLoss ?? 0} / 早 ${counterfactualSummary.trailStopCutWinner ?? 0}`,
+      ]);
+    }
+    if (counterfactualSummary.modelCloseEvaluated > 0) {
+      cfRows.push([
+        'AI 主动平',
+        `躲 ${counterfactualSummary.modelCloseSavedLoss} / 早 ${counterfactualSummary.modelCloseCutWinner}`,
+      ]);
+    }
+  }
+  if (skippedSummary) {
+    const evalDone = skippedSummary.dodgedLoss + skippedSummary.missedWinner + skippedSummary.neutral;
+    cfRows.push([
+      '放弃考察',
+      evalDone > 0
+        ? `共 ${skippedSummary.total} · 躲 ${skippedSummary.dodgedLoss} / 踏空 ${skippedSummary.missedWinner}`
+        : `共 ${skippedSummary.total} 次（待 +4h 回填）`,
+    ]);
+  }
+  const cfDetails = cfRows.length > 0 ? richDetails('🧭 反事实复盘', [richKvTable(cfRows)]) : null;
+
+  const richMessage = buildRichMessage([
+    richHeading(`${pfMeta.emoji} ${focused.name} · 交易诊断`),
+    richParagraph(`${botIcon} ${tgAccountTag(focused.dryRun)} · ${tgModeLabel(focused.mode)} · 评级 ${pfMeta.label}`),
+    summary.totalTrades === 0
+      ? richParagraph('☕ 暂无已平仓样本，成交后自动生成诊断。')
+      : richKvTable([
+          ['累计净利', [rtBold(fmtTgSignedUsd(summary.netPnl)), ` (${summary.totalTrades}笔)`]],
+          ['胜率', [rtBold(`${summary.winRatePct.toFixed(1)}%`), ` · ${summary.wins}胜 ${summary.losses}负`]],
+          ['盈亏比 · PF', [rtBold(`${summary.payoffRatio.toFixed(2)}:1`), ` · PF ${summary.profitFactor.toFixed(2)}`]],
+          [
+            '手续费',
+            [rtBold(fmtTgUsd(summary.totalFee)), ` (${summary.feeDragPct.toFixed(1)}% · ${feeMeta.label})`],
+          ],
+        ]),
+    plainInsights.length > 0 ? richQuote(plainInsights) : null,
+    reasonDetails || playbookDetails || cfDetails ? richDivider() : null,
+    reasonDetails,
+    playbookDetails,
+    cfDetails,
+    richFooter(`更新 ${timeText} · 展开下方查看归因明细`),
+  ]);
 
   const keyboard: TelegramInlineButton[][] = [
     ...buildBotSwitcherRows(list, focused.id, 'diag'),
@@ -682,10 +1394,10 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
     ],
   ];
 
-  return { text: lines.join('\n'), replyMarkup: inlineMarkup(keyboard) };
+  return { text: lines.join('\n'), richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
-/** 4. 最近成交（单机器人聚焦，最新 6 笔平仓账本 + 动态结果表情） */
+/** 4. 最近成交（单机器人聚焦，最新 8 笔原生 4 列账本表 + 折叠手续费与剧本明细） */
 async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
@@ -694,7 +1406,12 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
 
   if (!focused) {
     return {
-      text: [`<b>📋 最近成交</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人'])].join('\n'),
+      text: [`<b>📋 最近成交</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('📋 最近成交'),
+        richParagraph('☕ 暂无机器人'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
@@ -702,7 +1419,7 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
   const running = deps.manager.isRunning(focused.id);
   const st = deps.manager.statusOf(focused.id);
   const botIcon = tgBotStatusIcon(st, running, focused.dryRun === false);
-  const top = tradeStore.list(focused.id, 6);
+  const top = tradeStore.list(focused.id, 8);
 
   const keyboard: TelegramInlineButton[][] = [
     ...buildBotSwitcherRows(list, focused.id, 'trades'),
@@ -721,15 +1438,21 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
         '',
         tgCard(['☕ 暂无已平仓记录']),
       ].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading(`📋 ${focused.name} · 最近成交`),
+        richParagraph(`${botIcon} ${tgAccountTag(focused.dryRun)} · ☕ 暂无已平仓记录`),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup(keyboard),
     };
   }
 
   const sumNet = top.reduce((s, tr) => s + tr.netPnl, 0);
+  const sumFee = top.reduce((s, tr) => s + (tr.fee ?? 0), 0);
   const wins = top.filter((tr) => tr.netPnl > 0).length;
   const losses = top.length - wins;
 
-  const cards = top.map((tr) => {
+  const cards = top.slice(0, 6).map((tr) => {
     const symShort = tgShortSymbol(tr.symbol);
     const isLong = tr.side === 'long';
     const outcome = tgCloseOutcomeMeta(tr.closeReason, tr.netPnl);
@@ -737,7 +1460,7 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
     const totalFee = tr.fee ?? 0;
     const closedShort = fmtTgShortTime(tr.closedAt);
     return tgCard([
-      `${outcome.emoji} <b>${escapeTelegramHtml(symShort)}</b>  ${tgDirLabel(isLong)} ${tr.leverage}x  ·  <b>${fmtTgSignedUsd(tr.netPnl)}</b>`,
+      `${outcome.emoji} <b>${escapeTelegramHtml(symShort)}</b> ${tgDirLabel(isLong)} ${tr.leverage}x · <b>${fmtTgSignedUsd(tr.netPnl)}</b>`,
       `${escapeTelegramHtml(outcome.label)} · 费 ${fmtTgUsd(totalFee)} · ${escapeTelegramHtml(closedShort)}`,
     ]);
   });
@@ -749,10 +1472,57 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
     cards.join('\n\n'),
   ].join('\n');
 
-  return { text, replyMarkup: inlineMarkup(keyboard) };
+  const ledgerTable = richDataTable(
+    [
+      { text: '标的', align: 'left' },
+      { text: '结果', align: 'left' },
+      { text: '净盈亏', align: 'right' },
+      { text: '时间', align: 'right' },
+    ],
+    top.map((tr) => {
+      const symShort = tgShortSymbol(tr.symbol);
+      const outcome = tgCloseOutcomeMeta(tr.closeReason, tr.netPnl);
+      const shortLabel = tgCompactCloseLabel(tr.closeReason, tr.netPnl);
+      return [
+        `${tr.side === 'long' ? '▲' : '▼'} ${symShort}`,
+        `${outcome.emoji} ${shortLabel}`,
+        rtBold(fmtTgSignedUsd(tr.netPnl)),
+        fmtTgShortTime(tr.closedAt),
+      ];
+    }),
+  );
+
+  const feeDetails = richDetails(`🧾 手续费与明细（合计 ${fmtTgUsd(sumFee)}）`, [
+    richDataTable(
+      [
+        { text: '标的', align: 'left' },
+        { text: '原因 / 剧本', align: 'left' },
+        { text: '费用', align: 'right' },
+      ],
+      top.map((tr) => {
+        const outcome = tgCloseOutcomeMeta(tr.closeReason, tr.netPnl);
+        const pb = tgPlaybookLabel((tr as { playbook?: string | null }).playbook);
+        return [
+          `${tgShortSymbol(tr.symbol)} ${tr.leverage}x`,
+          pb ? `${outcome.label} · ${pb}` : outcome.label,
+          fmtTgUsd(tr.fee ?? 0),
+        ];
+      }),
+    ),
+  ]);
+
+  const richMessage = buildRichMessage([
+    richHeading(`📋 ${focused.name} · 成交 ${fmtTgSignedUsd(sumNet)}`),
+    richParagraph(`${botIcon} ${tgAccountTag(focused.dryRun)} · 近 ${top.length} 笔 · ${wins}胜 ${losses}负`),
+    ledgerTable,
+    feeDetails,
+    richFooter(`更新 ${timeText} · 净盈亏已扣双边手续费`),
+  ]);
+
+  return { text, richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
-/** 5. 今日简报（单机器人聚焦，秒发文字 + 底部切换条 + 按需简报图按钮） */
+/** 5. 今日简报（单机器人聚焦，原生 KPI 表 + 按需深色简报图按钮） */
 async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
   const timeText = fmtTgShortTime();
@@ -761,7 +1531,12 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
 
   if (!focused) {
     return {
-      text: [`<b>☀️ 今日简报</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人'])].join('\n'),
+      text: [`<b>☀️ 今日简报</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('☀️ 今日简报'),
+        richParagraph('☕ 暂无机器人'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
@@ -769,7 +1544,12 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
   if (!m) {
     return {
-      text: [`<b>☀️ 今日简报</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无数据'])].join('\n'),
+      text: [`<b>☀️ 今日简报</b> · ${timeTag}`, tgCard(['☕ 暂无数据'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('☀️ 今日简报'),
+        richParagraph('☕ 暂无数据'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
@@ -789,25 +1569,48 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
   const cardLines: string[] = [];
   if (m.todayTrades.length > 0) {
     cardLines.push(
-      `${mood} 今日  <b>${fmtTgSignedUsd(m.todayNet)}</b>  (${m.todayTrades.length}笔 · 胜率 ${m.todayWinRatePct}%)`,
+      `${mood} 今日  <b>${fmtTgSignedUsd(m.todayNet)}</b> (${m.todayTrades.length}笔 · 胜率 ${m.todayWinRatePct}%)`,
     );
-    cardLines.push(`💎 费用  <b>${fmtTgUsd(m.todayFee)}</b>  ·  当前持仓 ${m.openPositions.length} 笔`);
+    cardLines.push(`💎 费用  <b>${fmtTgUsd(m.todayFee)}</b> · 当前持仓 ${m.openPositions.length} 笔`);
   } else {
     cardLines.push(
-      `${mood} 今日  <b>$0.00</b>  ·  ${m.openPositions.length > 0 ? `暂无平仓 (持仓 ${m.openPositions.length} 笔)` : '暂无平仓 · 当前空仓'}`,
+      `${mood} 今日  <b>$0.00</b> · ${m.openPositions.length > 0 ? `暂无平仓 (持仓 ${m.openPositions.length} 笔)` : '暂无平仓 · 当前空仓'}`,
     );
   }
-  cardLines.push(`💰 净值  <b>${fmtTgUsd(m.equity)}</b>  (${retIcon} ${fmtTgSignedPct(m.returnPct, 1)})`);
+  cardLines.push(`💰 净值  <b>${fmtTgUsd(m.equity)}</b> (${retIcon} ${fmtTgSignedPct(m.returnPct, 1)})`);
   cardLines.push(
-    `${floatIcon} 浮盈  <b>${fmtTgSignedUsd(m.unrealizedPnl)}</b>  ·  累计 ${fmtTgSignedUsd(m.totalPnl)}`,
+    `${floatIcon} 浮盈  <b>${fmtTgSignedUsd(m.unrealizedPnl)}</b> · 累计 ${fmtTgSignedUsd(m.totalPnl)}`,
   );
 
   const text = [
-    `<b>☀️ ${escapeTelegramHtml(m.trader.name)} · 今日简报</b>`,
+    `<b>☀️ ${escapeTelegramHtml(m.trader.name)} · 今日 ${fmtTgSignedUsd(m.todayNet)}</b>`,
     `${botIcon} ${tgAccountTag(m.trader.dryRun)} · 00:00 至今 · ${timeTag}`,
     '',
     tgCard(cardLines),
   ].join('\n');
+
+  const richMessage = buildRichMessage([
+    richHeading(`☀️ ${m.trader.name} · 今日 ${fmtTgSignedUsd(m.todayNet)}`),
+    richParagraph(`${botIcon} ${tgAccountTag(m.trader.dryRun)} · 00:00 至今 · ${m.modelTag.label}`),
+    richKvTable([
+      [
+        '今日已实现',
+        m.todayTrades.length > 0
+          ? [rtBold(fmtTgSignedUsd(m.todayNet)), ` (${m.todayTrades.length}笔 · ${m.todayWinRatePct}%)`]
+          : '$0.00 · 暂无平仓',
+      ],
+      m.todayTrades.length > 0 ? ['今日费用', fmtTgUsd(m.todayFee)] : null,
+      ['当前净值', [rtBold(fmtTgUsd(m.equity)), ` (${fmtTgSignedPct(m.returnPct, 1)})`]],
+      [
+        '浮动盈亏',
+        m.openPositions.length > 0
+          ? [rtBold(fmtTgSignedUsd(m.unrealizedPnl)), ` · ${m.openPositions.length}仓`]
+          : '$0.00 · 空仓',
+      ],
+      ['累计收益', rtBold(fmtTgSignedUsd(m.totalPnl))],
+    ]),
+    richFooter(`更新 ${timeText} · 点「简报图」可按需生成深色海报`),
+  ]);
 
   const keyboard: TelegramInlineButton[][] = [
     ...buildBotSwitcherRows(list, m.trader.id, 'rep'),
@@ -818,15 +1621,14 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
     ],
   ];
 
-  return { text, replyMarkup: inlineMarkup(keyboard) };
+  return { text, richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
 /**
- * 6. 机器人列表（唯一默认展示全部机器人的视图）
- *    防误触分层设计：
+ * 6. 机器人列表（展示全部机器人 + 4 层防误触启停分层）
  *    - 默认浏览态（`manageMode = false`）只放安全只读按钮（一键切换查看），零启停危险按钮；
- *    - 仅当用户主动点击 `[ ⚙️ 启停控制 ]` 进入控制态（`manageMode = true`）才展开启停入口，
- *      且点击后仍强制走「60 秒一次性口令二次确认 + 实盘/持仓风险提示」。
+ *    - 仅当用户主动点击 `[ ⚙️ 启停控制 ]` 进入控制态（`manageMode = true`）才展开启停入口
+ *      （启动 `success` 绿 / 停止 `danger` 红），点击后仍强制走「60 秒一次性口令二次确认 + 取消在左」。
  */
 async function renderTradersControl(
   deps: TelegramBotDeps,
@@ -839,20 +1641,34 @@ async function renderTradersControl(
 
   if (list.length === 0) {
     return {
-      text: [`<b>🤖 机器人列表</b>  ·  ${timeTag}`, '', tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
+      text: [`<b>🤖 机器人列表</b> · ${timeTag}`, tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
+      richMessage: buildRichMessage([
+        richHeading('🤖 机器人列表'),
+        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
+        richFooter(`更新 ${timeText}`),
+      ]),
       replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
     };
   }
 
   const focused = resolveFocusedTrader(deps, list);
   const rows = await collectLiveTraderMetrics(deps, list);
+  const visible = rows.slice(0, 8);
+  const nameMap = tgDisambiguatedBotNames(
+    visible.map((r) => ({ id: r.trader.id, name: r.trader.name })),
+    10,
+  );
+  const tinyNameMap = tgDisambiguatedBotNames(
+    visible.map((r) => ({ id: r.trader.id, name: r.trader.name })),
+    8,
+  );
   const runningCount = rows.filter((r) => r.running).length;
 
   const itemCards: string[] = [];
   const viewButtons: TelegramInlineButton[] = [];
   const manageButtons: TelegramInlineButton[][] = [];
 
-  for (const r of rows.slice(0, 8)) {
+  for (const r of visible) {
     const t = r.trader;
     const isFocused = focused?.id === t.id;
     const botIcon = tgBotStatusIcon(r.st, r.running, r.isLive);
@@ -862,21 +1678,22 @@ async function renderTradersControl(
 
     itemCards.push(
       tgCard([
-        `${botIcon} <b>#${t.id} ${escapeTelegramHtml(t.name)}</b>${isFocused ? '  ✦ 当前关注' : ''}`,
-        `${tgAccountTag(t.dryRun)} · ${tgModeLabel(t.mode)} · ${t.cycleIntervalMinutes}m${stateSuffix}`,
-        `💰 <b>${fmtTgUsd(r.equity)}</b>  (${retIcon} ${fmtTgSignedPct(r.returnPct, 1)})  ·  ${r.openPositions.length} 仓${floatSuffix}`,
+        `${botIcon} <b>#${t.id} ${escapeTelegramHtml(t.name)}</b>${isFocused ? ' ✦ 当前关注' : ''}`,
+        `${tgAccountTag(t.dryRun)} · ${tgModeLabel(t.mode)} · ${escapeTelegramHtml(r.modelTag.label)} · ${t.cycleIntervalMinutes}m${stateSuffix}`,
+        `💰 <b>${fmtTgUsd(r.equity)}</b> (${retIcon} ${fmtTgSignedPct(r.returnPct, 1)}) · ${r.openPositions.length} 仓${floatSuffix}`,
       ]),
     );
 
-    const short = tgShortBotName(t.name);
+    const short = nameMap.get(t.id) ?? tgShortBotName(t.name);
     viewButtons.push({
-      text: isFocused ? `✦ ${short}` : `👁 ${short}`,
+      text: isFocused ? `✦ ${short}` : short,
       callback_data: `pick:ov:${t.id}`,
+      ...(isFocused ? { style: 'primary' as const } : {}),
     });
     manageButtons.push([
       r.running
-        ? { text: `⏸ 停止 #${t.id} ${short}`, callback_data: `ask:stop:${t.id}` }
-        : { text: `▶ 启动 #${t.id} ${short}`, callback_data: `ask:start:${t.id}` },
+        ? { text: `⏸ 停止 #${t.id} ${short}`, callback_data: `ask:stop:${t.id}`, style: 'danger' }
+        : { text: `▶ 启动 #${t.id} ${short}`, callback_data: `ask:start:${t.id}`, style: 'success' },
     ]);
   }
 
@@ -893,22 +1710,92 @@ async function renderTradersControl(
       keyboard.push(viewButtons.slice(i, i + perRow));
     }
     keyboard.push([
-      { text: '🔄 刷新', callback_data: 'traders:refresh' },
+      ...(rows.length > 1
+        ? [{ text: '🏁 赛马', callback_data: 'tab:race' }]
+        : [{ text: '📊 回总览', callback_data: 'tab:overview' }]),
       { text: '⚙️ 启停控制', callback_data: 'traders:manage' },
-      { text: '📊 回总览', callback_data: 'tab:overview' },
+      { text: '🔄 刷新', callback_data: 'traders:refresh' },
     ]);
   }
 
   const headerTitle = manageMode
-    ? `<b>⚙️ 机器人启停控制</b>  ·  ${runningCount}/${rows.length} 运行中`
-    : `<b>🤖 机器人列表</b>  ·  ${runningCount}/${rows.length} 运行中`;
+    ? `<b>⚙️ 机器人启停控制</b> · ${runningCount}/${rows.length} 运行中`
+    : `<b>🤖 机器人列表</b> · ${runningCount}/${rows.length} 运行中`;
   const subHint = manageMode
     ? `🔒 所有启停均需 60 秒内二次确认 · ${timeTag}`
-    : `点下方按钮一键切换查看 · 启停已收进「⚙️ 启停控制」防误触 · ${timeTag}`;
+    : `点下方按钮一键切换聚焦 · 启停已收进「⚙️ 启停控制」防误触 · ${timeTag}`;
 
   const text = [headerTitle, subHint, '', itemCards.join('\n\n')].join('\n');
 
-  return { text, replyMarkup: inlineMarkup(keyboard) };
+  const fleetTable = manageMode
+    ? richDataTable(
+        [
+          { text: '机器人', align: 'left' },
+          { text: '状态', align: 'left' },
+          { text: '仓位', align: 'right' },
+          { text: '净值', align: 'right' },
+        ],
+        visible.map((r) => [
+          `#${r.trader.id} ${tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name)}`,
+          r.running ? (r.isLive ? '⚡实盘' : '🧪运行') : `💤${traderStatusLabel(r.st)}`,
+          r.openPositions.length > 0 ? rtBold(`${r.openPositions.length}仓`) : '空仓',
+          fmtTgUsd(r.equity),
+        ]),
+      )
+    : richDataTable(
+        [
+          { text: '机器人', align: 'left' },
+          { text: '模型', align: 'left' },
+          { text: '净值', align: 'right' },
+          { text: '收益', align: 'right' },
+        ],
+        visible.map((r) => {
+          const isFocused = focused?.id === r.trader.id;
+          const icon = tgBotStatusIcon(r.st, r.running, r.isLive);
+          const lbl = tinyNameMap.get(r.trader.id) ?? tgShortBotName(r.trader.name);
+          return [
+            `${isFocused ? '✦' : icon} ${lbl}`,
+            r.modelTag.tiny,
+            rtBold(fmtTgUsd(r.equity)),
+            fmtTgSignedPct(r.returnPct, 1),
+          ];
+        }),
+      );
+
+  const metaDetails = !manageMode
+    ? richDetails('📌 编号、模式与持仓详情', [
+        richDataTable(
+          [
+            { text: '编号 / 名称', align: 'left' },
+            { text: '模式 · 周期', align: 'left' },
+            { text: '仓位', align: 'right' },
+          ],
+          visible.map((r) => [
+            `#${r.trader.id} ${r.trader.name}`,
+            `${tgAccountTag(r.trader.dryRun)} · ${r.trader.cycleIntervalMinutes}m`,
+            r.openPositions.length > 0
+              ? `${r.openPositions.length}仓 (${fmtTgSignedUsd(r.unrealizedPnl)})`
+              : r.pendingPositions.length > 0
+                ? `${r.pendingPositions.length}挂单`
+                : '空仓',
+          ]),
+        ),
+      ])
+    : null;
+
+  const richMessage = buildRichMessage([
+    richHeading(manageMode ? `⚙️ 启停控制 · ${runningCount}/${rows.length} 运行中` : `🤖 机器人列表 · ${runningCount}/${rows.length} 运行中`),
+    richParagraph(
+      manageMode
+        ? '🔒 绿=启动 · 红=停止 · 每次操作均需 60 秒二次确认'
+        : '✦ 为当前关注 · 点下方蓝色/灰色按钮切换，启停已隔离防误触',
+    ),
+    fleetTable,
+    metaDetails,
+    richFooter(`更新 ${timeText}`),
+  ]);
+
+  return { text, richMessage, replyMarkup: inlineMarkup(keyboard) };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -922,6 +1809,7 @@ async function renderOnDemandOverviewChart(
   photo: Buffer | null;
   caption: string;
   fallbackText: string;
+  fallbackRich?: TelegramInputRichMessage;
   replyMarkup: { inline_keyboard: TelegramInlineButton[][] };
 } | null> {
   const list = traderStore.list();
@@ -961,13 +1849,16 @@ async function renderOnDemandOverviewChart(
   );
 
   const retIcon = tgReturnEmoji(m.returnPct);
-  const caption = `${retIcon} <b>${escapeTelegramHtml(m.trader.name)} · 净值走势图</b>  ·  <b>${fmtTgUsd(m.equity)}</b> (${fmtTgSignedPct(m.returnPct, 1)})`;
+  const caption = `${retIcon} <b>${escapeTelegramHtml(m.trader.name)} · 净值走势图</b> · <b>${fmtTgUsd(m.equity)}</b> (${fmtTgSignedPct(m.returnPct, 1)})`;
   const textView = await renderOverview(deps, m.trader.id);
   return {
     photo,
     caption,
     fallbackText: textView.text,
-    replyMarkup: inlineMarkup([[{ text: '📊 回到文字总览', callback_data: `focus:ov:${m.trader.id}` }]]),
+    fallbackRich: textView.richMessage,
+    replyMarkup: inlineMarkup([
+      [{ text: '📊 回到总览', callback_data: `focus:ov:${m.trader.id}`, style: 'primary' }],
+    ]),
   };
 }
 
@@ -978,6 +1869,7 @@ async function renderOnDemandReportChart(
   photo: Buffer | null;
   caption: string;
   fallbackText: string;
+  fallbackRich?: TelegramInputRichMessage;
   replyMarkup: { inline_keyboard: TelegramInlineButton[][] };
 } | null> {
   const list = traderStore.list();
@@ -1016,13 +1908,16 @@ async function renderOnDemandReportChart(
     }),
   );
 
-  const caption = `☀️ <b>${escapeTelegramHtml(m.trader.name)} · 今日简报图</b>  ·  今日 ${fmtTgSignedUsd(m.todayNet)} · 净值 ${fmtTgUsd(m.equity)}`;
+  const caption = `☀️ <b>${escapeTelegramHtml(m.trader.name)} · 今日简报图</b> · 今日 ${fmtTgSignedUsd(m.todayNet)} · 净值 ${fmtTgUsd(m.equity)}`;
   const textView = await renderTodayReport(deps, m.trader.id);
   return {
     photo,
     caption,
     fallbackText: textView.text,
-    replyMarkup: inlineMarkup([[{ text: '☀️ 回到文字简报', callback_data: `focus:rep:${m.trader.id}` }]]),
+    fallbackRich: textView.richMessage,
+    replyMarkup: inlineMarkup([
+      [{ text: '☀️ 回到简报', callback_data: `focus:rep:${m.trader.id}`, style: 'primary' }],
+    ]),
   };
 }
 
@@ -1112,7 +2007,7 @@ export class TelegramBotController {
     });
     if (res.ok) {
       this.commandsSyncedToken = token;
-      log.info('已同步 Telegram 机器人指令菜单（7 项快捷指令）。');
+      log.info(`已同步 Telegram 机器人指令菜单（${BOT_COMMANDS.length} 项快捷指令）。`);
     }
     // 每个 chatId 首次接入交互式菜单时自动送出一次底部按钮，后续重启绝不重复打扰
     const bootstrappedFor = settings.get(MENU_BOOTSTRAPPED_KEY) ?? '';
@@ -1123,6 +2018,7 @@ export class TelegramBotController {
         chatId,
         welcome.text,
         welcome.replyMarkup,
+        welcome.richMessage,
       );
       if (sent.ok) {
         settings.set(MENU_BOOTSTRAPPED_KEY, chatId);
@@ -1284,46 +2180,57 @@ export class TelegramBotController {
     const cmd = rawText.split(/\s+/)[0]?.toLowerCase().replace(/@.+$/, '') ?? '';
 
     await this.withChatAction(token, chatId, 'typing', async () => {
-      if (cmd === '/overview' || rawText === '📊 账户总览') {
+      if (cmd === '/overview' || rawText === '📊 总览' || rawText === '📊 账户总览') {
         const view = await renderOverview(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
-      if (cmd === '/positions' || rawText === '📈 当前持仓') {
+      if (cmd === '/positions' || rawText === '📈 持仓' || rawText === '📈 当前持仓') {
         const view = await renderPositions(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
-      if (cmd === '/diagnostics' || rawText === '🩺 交易诊断') {
+      if (cmd === '/race' || rawText === '🏁 赛马' || rawText === '🏁 赛马对比') {
+        const view = await renderRace(this.deps, 'pnl');
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
+        return;
+      }
+      if (cmd === '/diagnostics' || rawText === '🩺 诊断' || rawText === '🩺 交易诊断') {
         const view = await renderDiagnostics(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
-      if (cmd === '/trades' || rawText === '📋 最近成交') {
+      if (cmd === '/trades' || rawText === '📋 成交' || rawText === '📋 最近成交') {
         const view = await renderRecentTrades(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
-      if (cmd === '/traders' || rawText === '🤖 机器人列表') {
+      if (cmd === '/traders' || rawText === '🤖 列表' || rawText === '🤖 机器人列表') {
         const view = await renderTradersControl(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
-      if (cmd === '/report' || rawText === '☀️ 今日简报') {
+      if (cmd === '/report' || rawText === '☀️ 简报' || rawText === '☀️ 今日简报') {
         const view = await renderTodayReport(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
 
       // `/start`、`/help` 或任意其它输入 → 立即弹出帮助说明并挂载常驻底部快捷按钮
       const welcome = renderWelcome();
-      await this.notifier.sendInteractiveMessage(token, chatId, welcome.text, welcome.replyMarkup);
+      await this.notifier.sendInteractiveMessage(
+        token,
+        chatId,
+        welcome.text,
+        welcome.replyMarkup,
+        welcome.richMessage,
+      );
     });
   }
 
   /**
-   * 优先原地更新当前文字卡片（`editMessageText`），零刷屏；
-   * 若原消息不可编辑（例如点击旧版图片卡上的刷新按钮），自动无缝补发新版文字卡片。
+   * 优先原地更新当前卡片（`editMessageText` 原生 `rich_message`，支持经典文本↔富卡片无缝互转），零刷屏；
+   * 若原消息不可编辑（例如点击旧版图片卡上的刷新按钮），自动无缝补发新版卡片。
    */
   private async updateInPlaceOrSend(
     token: string,
@@ -1338,12 +2245,13 @@ export class TelegramBotController {
         messageId,
         view.text,
         view.replyMarkup,
+        view.richMessage,
       );
       if (edited.ok) {
         return { ...(edited.notModified ? { notModified: true } : {}) };
       }
     }
-    await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+    await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
     return {};
   }
 
@@ -1402,6 +2310,7 @@ export class TelegramBotController {
           rendered.caption,
           rendered.fallbackText,
           rendered.replyMarkup,
+          rendered.fallbackRich,
         );
         await answer(kind === 'ov' ? '走势图已送达 ✓' : '简报图已送达 ✓');
         return;
@@ -1415,19 +2324,35 @@ export class TelegramBotController {
         const target = traderStore.get(id);
         const view = await this.renderSingleView(viewKey, id);
         const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
-        const label = target ? tgShortBotName(target.name) : `#${id}`;
+        const allNames = tgDisambiguatedBotNames(traderStore.list(), 10);
+        const label = target ? (allNames.get(target.id) ?? tgShortBotName(target.name)) : `#${id}`;
         await answer(res.notModified ? `当前已是 ${label}` : `已切换至 ${label} ✓`);
         return;
       }
 
-      // 3. 来自推送通知 / 图表消息的聚焦跳转（`focus:*`）→ 锁定该机器人并新发文字卡片，不覆盖原记录
+      // 3. 来自推送通知 / 图表消息的聚焦跳转（`focus:*`）→ 锁定该机器人并新发卡片，不覆盖原记录
       const focusMatch = /^focus:(ov|pos|diag|trades|rep):(\d+)$/.exec(data);
       if (focusMatch) {
         const viewKey = focusMatch[1] as SingleViewKey;
         const id = Number(focusMatch[2]);
         const view = await this.renderSingleView(viewKey, id);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开 ✓');
+        return;
+      }
+
+      // 3.5 多机赛马 3 Tab 原地切换（`race:pnl|pos|models` / `tab:race`）
+      const raceMatch = /^race:(pnl|pos|models)$/.exec(data);
+      if (raceMatch || data === 'tab:race') {
+        const raceTab = (raceMatch ? raceMatch[1] : 'pnl') as RaceTabKey;
+        const view = await renderRace(this.deps, raceTab);
+        const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
+        const labelMap: Record<RaceTabKey, string> = {
+          pnl: '收益榜',
+          pos: '持仓对比',
+          models: '模型表现',
+        };
+        await answer(res.notModified ? `已是最新${labelMap[raceTab]} ✓` : `已更新${labelMap[raceTab]} ✓`);
         return;
       }
 
@@ -1484,28 +2409,35 @@ export class TelegramBotController {
       // 5. 兼容历史推送消息上的 `nav:*` 与 `diag:<id>` 回调
       if (data === 'nav:overview') {
         const view = await renderOverview(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开总览');
         return;
       }
 
       if (data === 'nav:positions') {
         const view = await renderPositions(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开持仓');
+        return;
+      }
+
+      if (data === 'nav:race') {
+        const view = await renderRace(this.deps, 'pnl');
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
+        await answer('已打开赛马榜');
         return;
       }
 
       if (data === 'nav:trades') {
         const view = await renderRecentTrades(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开成交');
         return;
       }
 
       if (data === 'nav:diagnostics') {
         const view = await renderDiagnostics(this.deps);
-        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup);
+        await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开诊断');
         return;
       }
@@ -1578,15 +2510,51 @@ export class TelegramBotController {
             warn,
           ]),
         ].join('\n');
-        // 取消放左侧安全位，危险确认放右侧，防止拇指连点误触
-        await this.notifier.sendInteractiveMessage(token, chatId, text, {
-          inline_keyboard: [
+        const openSyms = openPos.map((p) => tgShortSymbol(p.symbol)).join(' / ');
+        const confirmRich = buildRichMessage([
+          richHeading(`⚠️ 二次确认 · ${verb} ${trader.name}`),
+          richParagraph(
+            effectiveDryRun === false
+              ? `🚨 实盘资金 · 本次确认 60 秒内有效，超时自动作废`
+              : `🧪 模拟盘 · 本次确认 60 秒内有效，超时自动作废`,
+          ),
+          richKvTable([
+            ['操作目标', rtBold(`#${trader.id} ${trader.name}`)],
+            ['模式', `${tgAccountTag(effectiveDryRun)} · ${tgModeLabel(trader.mode)}`],
+            action === 'stop' && openPos.length > 0
+              ? ['在持仓位', rtBold(`${openPos.length} 笔 (${openSyms})`)]
+              : null,
             [
-              { text: '❌ 取消操作', callback_data: `cancel:${nonce}` },
-              { text: `⚠️ 确认${verb} #${trader.id}`, callback_data: `confirm:${nonce}` },
+              '风险提示',
+              effectiveDryRun === false
+                ? rtBold('🚨 实盘资金，请核对后确认')
+                : '模拟盘模式，无真实资金风险',
             ],
-          ],
-        });
+          ]),
+          action === 'stop' && openPos.length > 0
+            ? richQuote(['停机不会自动平仓，但会暂停本机后续巡检与移动止损更新。'])
+            : null,
+          richFooter('安全位：左侧取消 · 右侧确认（一次性口令）'),
+        ]);
+        // 取消放左侧安全位（默认中性色），危险确认放右侧（停机 danger 红 / 启动 success 绿），防止拇指连点误触
+        await this.notifier.sendInteractiveMessage(
+          token,
+          chatId,
+          text,
+          {
+            inline_keyboard: [
+              [
+                { text: '取消操作', callback_data: `cancel:${nonce}` },
+                {
+                  text: `确认${verb} #${trader.id}`,
+                  callback_data: `confirm:${nonce}`,
+                  style: action === 'stop' ? 'danger' : 'success',
+                },
+              ],
+            ],
+          },
+          confirmRich,
+        );
         await answer('请在 60 秒内二次确认');
         return;
       }

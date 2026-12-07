@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Vault } from '../crypto/vault.js';
 import { closeDb, initDb } from '../db/index.js';
+import { aiTrajectories } from '../store/aiNativeStore.js';
 import { aiModels, positions, settings, traders, trades } from '../store/repositories.js';
 import { ACTIVE_TRADER_SETTINGS_KEY, TelegramBotController } from './telegramBot.js';
-import { TelegramNotifier } from './telegramNotifier.js';
+import { TelegramNotifier, type TelegramInputRichMessage } from './telegramNotifier.js';
+import { flattenRichMessageText } from './telegramRich.js';
 
 function assertBalancedTelegramHtml(html: string): void {
   const stack: string[] = [];
@@ -57,10 +59,11 @@ function parseMockTelegramCall(
     return { method, body, text, markupJson: field('reply_markup'), isPhoto: true };
   }
   const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+  const rich = parsed.rich_message as TelegramInputRichMessage | undefined;
   return {
     method,
     body: parsed,
-    text: String(parsed.text ?? ''),
+    text: rich ? flattenRichMessageText(rich) : String(parsed.text ?? ''),
     markupJson: parsed.reply_markup ? JSON.stringify(parsed.reply_markup) : '',
     isPhoto: false,
   };
@@ -146,10 +149,10 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     assert.equal(sent.length, 2);
     assert.equal(sent[0]?.method, 'sendChatAction');
     assert.equal(sent[0]?.body.action, 'typing');
-    assert.equal(sent[1]?.method, 'sendMessage');
+    assert.equal(sent[1]?.method, 'sendRichMessage');
     assert.ok((sent[1]?.body.reply_markup as { keyboard?: unknown[] })?.keyboard?.length === 2);
 
-    // 3. 点击「📊 账户总览」→ 走极速文字卡（typing + sendMessage），单机器人不展示多余切换按钮
+    // 3. 点击旧版「📊 账户总览」按钮文本仍完全兼容 → 走原生富卡片，单机器人不展示多余切换按钮
     sent.length = 0;
     await controller.handleUpdate(
       {
@@ -162,12 +165,12 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     );
     assert.equal(sent[0]?.method, 'sendChatAction');
     assert.equal(sent[0]?.body.action, 'typing');
-    assert.equal(sent[1]?.method, 'sendMessage', '账户总览应走毫秒级文字卡而非默认发图');
+    assert.equal(sent[1]?.method, 'sendRichMessage', '账户总览应走毫秒级原生富卡片而非默认发图');
     assert.ok(sent[1]!.text.includes('量化一号'));
     assert.ok(!sent[1]!.markupJson.includes('sw:ov:'), '仅 1 台机器人时不应显示冗余切换按钮');
     assert.ok(sent[1]!.markupJson.includes(`chart:ov:${trader.id}`), '总览底部应提供按需走势图按钮');
 
-    // 4. 点击停止回调 → 先弹出二次确认（一次性口令 + 60 秒过期 + 取消在左防连点误触），绝不直接停机
+    // 4. 点击停止回调 → 先弹出二次确认（一次性口令 + 60 秒过期 + 取消在左中性色 + 确认在右 danger 红色）
     sent.length = 0;
     await controller.handleUpdate(
       {
@@ -184,13 +187,18 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
     );
     assert.equal(stoppedId, null);
     assert.equal(sent[0]?.method, 'sendChatAction');
-    const askMsg = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'));
+    const askMsg = sent.find((s) => s.method === 'sendRichMessage' && s.text.includes('二次确认'));
     assert.ok(askMsg, '应弹出 60 秒二次确认卡片');
     assert.ok(askMsg.text.includes('60 秒内有效'));
-    const askRow = (askMsg.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> })
-      .inline_keyboard[0]!;
+    const askRow = (
+      askMsg.body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string; style?: string }>>;
+      }
+    ).inline_keyboard[0]!;
     assert.ok(askRow[0]!.text.includes('取消'), '取消按钮应排在左侧安全位防连点误触');
+    assert.equal(askRow[0]!.style, undefined, '取消按钮应保持默认中性色');
     assert.ok(askRow[1]!.callback_data.startsWith('confirm:'), '确认按钮必须绑定一次性随机口令');
+    assert.equal(askRow[1]!.style, 'danger', '停止确认按钮应标为原生 danger 红色');
     const confirmCb = askRow[1]!.callback_data;
 
     // 4.5 历史旧版无口令 do:stop:<id> 按钮一律拒收，彻底杜绝翻看聊天记录误触停机
@@ -244,7 +252,7 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
       '10001',
       nowSec + 70,
     );
-    const askMsg2 = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'))!;
+    const askMsg2 = sent.find((s) => s.method === 'sendRichMessage' && s.text.includes('二次确认'))!;
     const confirmCb2 = (
       askMsg2.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }
     ).inline_keyboard[0]![1]!.callback_data;
@@ -406,12 +414,13 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
 
     const nowSec = Math.floor(Date.now() / 1000);
     const cmds = [
-      '📊 账户总览',
-      '📈 当前持仓',
-      '🩺 交易诊断',
-      '📋 最近成交',
-      '🤖 机器人列表',
-      '☀️ 今日简报',
+      '📊 总览',
+      '📈 持仓',
+      '🏁 赛马',
+      '🩺 诊断',
+      '📋 成交',
+      '🤖 列表',
+      '☀️ 简报',
     ];
 
     for (let i = 0; i < cmds.length; i++) {
@@ -426,15 +435,17 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
         nowSec,
       );
       assert.equal(ok, true);
-      assert.equal(sent.length, 2, `${cmds[i]} 应先发 typing 再秒回文字卡`);
+      assert.equal(sent.length, 2, `${cmds[i]} 应先发 typing 再秒回原生富卡片`);
       assert.equal(sent[0]!.method, 'sendChatAction');
       assert.equal(sent[0]!.body.action, 'typing');
-      assert.equal(sent[1]!.method, 'sendMessage', `${cmds[i]} 默认应发极速文字卡而非图片`);
+      assert.equal(sent[1]!.method, 'sendRichMessage', `${cmds[i]} 默认应发极速原生富卡片而非图片`);
       const html = sent[1]!.text;
-      assertBalancedTelegramHtml(html);
-      assert.ok(!html.includes('<i>'), `${cmds[i]} 文案不得使用斜体中文标签`);
+      if (!sent[1]!.body.rich_message) {
+        assertBalancedTelegramHtml(html);
+        assert.ok(!html.includes('<i>'), `${cmds[i]} 文案不得使用斜体中文标签`);
+      }
 
-      if (cmds[i] === '📊 账户总览') {
+      if (cmds[i] === '📊 总览') {
         // 默认只聚焦实盘「印钞机」，绝不把模拟盘 BTC / +$6.00 混杂进来
         assert.ok(html.includes('印钞机'));
         assert.ok(html.includes('+$2.25'), '账户总览应使用实时行情浮盈（XRP 空单 +$2.25）');
@@ -442,28 +453,34 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
         assert.ok(!html.includes('纯量化对照'), '总览正文不得混杂未聚焦机器人');
         assert.ok(!html.includes('+$6.00'), '总览不得混入另一台机器人的浮盈');
         assert.ok(sent[1]!.markupJson.includes(`sw:ov:${paperTrader.id}`), '多机器人时底部应提供一键切换按钮');
+        assert.ok(sent[1]!.markupJson.includes('"style":"primary"'), '当前聚焦机器人按钮应标为 primary');
       }
-      if (cmds[i] === '📈 当前持仓') {
+      if (cmds[i] === '📈 持仓') {
         assert.ok(html.includes('XRP') && html.includes('+$2.25'));
         assert.ok(html.includes('🛡️') && html.includes('已保本'), '保本止损应使用动态 🛡️ 护盾标签');
         assert.ok(!html.includes('BTC'), '默认持仓只展示当前聚焦机器人，不混杂另一台持仓');
       }
-      if (cmds[i] === '📋 最近成交') {
+      if (cmds[i] === '🏁 赛马') {
+        assert.ok(html.includes('收益赛马榜'));
+        assert.ok(html.includes('印钞机') && html.includes('纯量化对照'));
+        assert.ok(sent[1]!.markupJson.includes('race:pos') && sent[1]!.markupJson.includes('race:models'));
+      }
+      if (cmds[i] === '📋 成交') {
         // 印钞机暂无平仓，不会把纯量化对照的 SOL 成交混进来
         assert.ok(html.includes('印钞机'));
         assert.ok(html.includes('暂无已平仓记录'));
         assert.ok(!html.includes('SOL'));
       }
-      if (cmds[i] === '🤖 机器人列表') {
-        // 只有列表视图默认展示全部机器人，且默认浏览态零启停危险按钮（收进「⚙️ 启停控制」防误触）
-        assert.ok(html.includes('印钞机') && html.includes('✦ 当前关注'));
+      if (cmds[i] === '🤖 列表') {
+        // 默认列表浏览态零启停危险按钮（收进「⚙️ 启停控制」防误触）
+        assert.ok(html.includes('印钞机') && html.includes('✦'));
         assert.ok(html.includes('纯量化对照'));
         assert.ok(sent[1]!.markupJson.includes(`pick:ov:${paperTrader.id}`));
         assert.ok(sent[1]!.markupJson.includes('traders:manage'), '列表底部应提供启停控制入口');
         assert.ok(!sent[1]!.markupJson.includes('ask:stop:'), '默认列表浏览态不得直接暴露停止危险按钮');
         assert.ok(!sent[1]!.markupJson.includes('ask:start:'), '默认列表浏览态不得直接暴露启动按钮');
       }
-      if (cmds[i] === '☀️ 今日简报') {
+      if (cmds[i] === '☀️ 简报') {
         assert.ok(html.includes('印钞机'));
         assert.ok(!html.includes('纯量化对照'), '今日简报默认只展示单台聚焦机器人');
         assert.ok(sent[1]!.markupJson.includes(`chart:rep:${liveTrader.id}`));
@@ -504,7 +521,7 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
       '10001',
       nowSec,
     );
-    assert.equal(sent[1]?.method, 'sendMessage');
+    assert.equal(sent[1]?.method, 'sendRichMessage');
     assert.ok(sent[1]!.text.includes('纯量化对照'));
     assert.ok(sent[1]!.text.includes('🎯') && sent[1]!.text.includes('SOL') && sent[1]!.text.includes('+$9.70'));
 
@@ -587,6 +604,7 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
     const manageEdit = sent.find((s) => s.method === 'editMessageText' && s.body.message_id === 90);
     assert.ok(manageEdit, '点击启停控制应原地展开控制按钮');
     assert.ok(manageEdit.markupJson.includes(`ask:stop:${liveTrader.id}`));
+    assert.ok(manageEdit.markupJson.includes('"style":"danger"'), '运行中机器人的停止按钮应标为 danger');
 
     sent.length = 0;
     await controller.handleUpdate(
@@ -602,10 +620,199 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
       '10001',
       nowSec,
     );
-    const liveWarnMsg = sent.find((s) => s.method === 'sendMessage' && s.text.includes('二次确认'));
+    const liveWarnMsg = sent.find((s) => s.method === 'sendRichMessage' && s.text.includes('二次确认'));
     assert.ok(liveWarnMsg);
     assert.ok(liveWarnMsg.text.includes('实盘资金'), '实盘停机确认必须标明实盘资金风险');
     assert.ok(liveWarnMsg.text.includes('XRP'), '持仓中停机确认必须列出未平仓标的与后果');
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消歧与免费/未计价/TP=追踪展示', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tgbot-race-'));
+  try {
+    initDb(join(dir, 'test.sqlite'));
+    const vault = new Vault(randomBytes(32));
+    const sent: Array<ReturnType<typeof parseMockTelegramCall>> = [];
+    const notifier = new TelegramNotifier(vault, {
+      fetchImpl: async (url, init) => {
+        sent.push(parseMockTelegramCall(url, init));
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+      },
+    });
+
+    const freeModel = aiModels.create({
+      provider: 'openai',
+      label: 'Hy4 Free',
+      model: 'workbuddy-ai/hy4flash-free',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+    const m4Model = aiModels.create({
+      provider: 'openai',
+      label: 'MiniMax M4',
+      model: 'workbuddy/minimax-m4',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+
+    const botA = traders.create({
+      name: 'AI 原生 · MiniMax M4',
+      exchangeAccountId: null,
+      aiModelId: m4Model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 50,
+      dryRun: true,
+      mode: 'ai_native',
+    });
+    const botB = traders.create({
+      name: 'AI 原生 · Hy4 Flash',
+      exchangeAccountId: null,
+      aiModelId: freeModel.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 50,
+      dryRun: true,
+      mode: 'ai_native',
+    });
+
+    // 为 botB 插入一笔 TP=null 的限价挂单（追踪止盈）
+    positions.insert({
+      traderId: botB.id,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      quantity: 0.03,
+      entryPrice: 1470,
+      leverage: 10,
+      liquidationPrice: null,
+      marginUsed: 4.41,
+      stopLoss: 1445,
+      takeProfit: null,
+      stopOrderId: null,
+      tpOrderId: null,
+      openReasoning: 'limit bid',
+      status: 'pending',
+      entryOrderId: 'ord-eth-1',
+    });
+
+    aiTrajectories.insert({
+      traderId: botA.id,
+      decisionRecordId: null,
+      cycleNumber: 1,
+      modelId: 'workbuddy/minimax-m4',
+      regime: 'range',
+      briefJson: '{}',
+      toolTrace: [],
+      reasoning: 'wait',
+      decisions: [],
+      riskVerdicts: [],
+      promptTokens: 1000,
+      completionTokens: 100,
+      reasoningTokens: 0,
+      cachedTokens: 800,
+      costUsd: 0,
+      latencyMs: 52_000,
+      toolCallCount: 8,
+      roundsUsed: 4,
+    });
+    aiTrajectories.insert({
+      traderId: botB.id,
+      decisionRecordId: null,
+      cycleNumber: 1,
+      modelId: 'workbuddy-ai/hy4flash-free',
+      regime: 'range',
+      briefJson: '{}',
+      toolTrace: [],
+      reasoning: 'wait',
+      decisions: [],
+      riskVerdicts: [],
+      promptTokens: 1000,
+      completionTokens: 100,
+      reasoningTokens: 0,
+      cachedTokens: 600,
+      costUsd: 0,
+      latencyMs: 61_000,
+      toolCallCount: 6,
+      roundsUsed: 3,
+    });
+
+    const controller = new TelegramBotController(notifier, {
+      manager: {
+        isRunning: () => true,
+        statusOf: () => 'running',
+        stopTrader: async () => undefined,
+        prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
+        startTraderAsync: () => ({ ok: true as const, preflight: [] }),
+      },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. /race 默认收益榜：同前缀机器名消歧（MiniMax M4 / Hy4 Flash）
+    await controller.handleUpdate(
+      { update_id: 301, message: { message_id: 301, date: nowSec, chat: { id: 10001 }, text: '/race' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const raceMsg = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(raceMsg.text.includes('MiniMax') && raceMsg.text.includes('Hy4'));
+    assert.ok(raceMsg.text.includes('1挂'), '限价挂单应显示 1挂');
+    const raceTabs = (
+      raceMsg.body.reply_markup as { inline_keyboard: Array<Array<{ text: string; style?: string }>> }
+    ).inline_keyboard[0]!;
+    assert.equal(raceTabs[0]!.style, 'primary');
+    assert.equal(raceTabs[1]!.style, undefined);
+
+    // 2. 切到 race:pos → 原地展示 ETH 限价挂单与 TP=追踪
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 302,
+        callback_query: { id: 'cb-rp', data: 'race:pos', message: { message_id: 301, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const posEdit = sent.find((s) => s.method === 'editMessageText')!;
+    assert.ok(posEdit.text.includes('ETH') && posEdit.text.includes('1470') && posEdit.text.includes('追踪'));
+
+    // 3. 切到 race:models → Hy4 显示「免费」，MiniMax M4 显示「未计价」，均速显示 52s / 61s
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 303,
+        callback_query: { id: 'cb-rm', data: 'race:models', message: { message_id: 301, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const modelEdit = sent.find((s) => s.method === 'editMessageText')!;
+    assert.ok(modelEdit.text.includes('52s') && modelEdit.text.includes('未计价'));
+    assert.ok(modelEdit.text.includes('61s') && modelEdit.text.includes('免费'));
+
+    // 4. 总览底部切换条消歧：不再出现两个相同的「AI 原生」按钮
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 304, message: { message_id: 304, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const ovMsg = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(ovMsg.markupJson.includes('MiniMax M4') && ovMsg.markupJson.includes('Hy4 Flash'));
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });

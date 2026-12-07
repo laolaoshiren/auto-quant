@@ -34,7 +34,9 @@ import {
   tgShortSymbol,
   tgStopSafetyMeta,
   tgTodayMoodEmoji,
+  type TelegramInputRichMessage,
 } from './telegramNotifier.js';
+import { flattenRichMessageText } from './telegramRich.js';
 
 /** 校验 Telegram HTML 标签严格配对，杜绝 `can't parse entities` 400 报错。 */
 function assertBalancedTelegramHtml(html: string): void {
@@ -227,19 +229,25 @@ test('TelegramNotifier 加密保存 Token、不回显明文、支持留空保旧
   assert.equal(testRes.ok, true);
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.body.chat_id, '987654321');
+  assert.ok(sent[0]!.url.endsWith('/sendRichMessage'), '测试消息应优先走原生 sendRichMessage');
+  assert.ok(
+    flattenRichMessageText(sent[0]!.body.rich_message as TelegramInputRichMessage).includes('AutoQuant 已连接'),
+  );
 
-  // 同一 dedupKey 的高危告警 5 分钟内只发 1 次
+  // 同一 dedupKey 的高危告警 5 分钟内只发 1 次（保持经典 HTML 保障锁屏推送）
   const now = Date.parse('2026-12-04T04:00:00.000Z');
   assert.equal(notifier.notifyCriticalAlert('cb:21', '触发单日亏损熔断', '亏损超 12%', now), true);
   assert.equal(notifier.notifyCriticalAlert('cb:21', '触发单日亏损熔断', '亏损超 12%', now + 30_000), false);
   await notifier.flushForTest();
   assert.equal(sent.length, 2);
-  assertBalancedTelegramHtml(String(sent[0]!.body.text));
+  assert.ok(sent[1]!.url.endsWith('/sendMessage'));
   assertBalancedTelegramHtml(String(sent[1]!.body.text));
+  // 下拉通知优化：标题行与告警详情之间不留空行，保证 2 行锁屏预览直显原因
+  assert.ok(!String(sent[1]!.body.text).includes('\n\n'));
 });
 
-test('TelegramNotifier 开仓与早报走极速动态文字卡，平仓保留单焦点战报海报且 HTML 严格配对', async () => {
-  const sent: Array<{ method: string; text: string; markupJson: string }> = [];
+test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适配下拉通知，平仓保留海报', async () => {
+  const sent: Array<{ method: string; text: string; markupJson: string; isHtml: boolean }> = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (url, init) => {
       const method = url.split('/').pop() ?? '';
@@ -251,13 +259,20 @@ test('TelegramNotifier 开仓与早报走极速动态文字卡，平仓保留单
           method,
           text: capMatch?.[1] ?? '',
           markupJson: mkMatch?.[1] ?? '',
+          isHtml: true,
         });
       } else {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string; reply_markup?: unknown };
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          text?: string;
+          rich_message?: TelegramInputRichMessage;
+          reply_markup?: unknown;
+        };
+        const isRich = Boolean(body.rich_message);
         sent.push({
           method,
-          text: String(body.text ?? ''),
+          text: isRich ? flattenRichMessageText(body.rich_message!) : String(body.text ?? ''),
           markupJson: body.reply_markup ? JSON.stringify(body.reply_markup) : '',
+          isHtml: !isRich,
         });
       }
       return { ok: true, status: 200, text: async () => '{"ok":true}' };
@@ -363,39 +378,53 @@ test('TelegramNotifier 开仓与早报走极速动态文字卡，平仓保留单
 
   assert.equal(sent.length, 4);
   for (const msg of sent) {
-    assertBalancedTelegramHtml(msg.text);
-    assert.ok(!msg.text.includes('<i>'), '消息不得包含丑陋斜体中文标签');
+    if (msg.isHtml) {
+      assertBalancedTelegramHtml(msg.text);
+      assert.ok(!msg.text.includes('<i>'), '消息不得包含丑陋斜体中文标签');
+    }
   }
 
-  // 开仓校验（极速纯文字卡，直接展示占用保证金而非裸名义价值）
-  assert.equal(sent[0]!.method, 'sendMessage', '开仓推送应为毫秒级文字卡，不生成图片');
-  assert.ok(sent[0]!.text.includes('📉 开空 SOL 15x'), '开仓首行应使用动态方向图标与短币种');
-  assert.ok(sent[0]!.text.includes('保证金 <b>$12.36</b>'), '开仓推送应直接展示占用保证金（185.4 ÷ 15 = $12.36）');
+  // 开仓校验（原生 sendRichMessage，直接展示占用保证金，且首 2 行锁屏下拉通知包含全部核心数字）
+  assert.equal(sent[0]!.method, 'sendRichMessage', '开仓推送应优先走原生富卡片');
+  const openLines = sent[0]!.text.split('\n');
+  assert.ok(openLines[0]!.includes('📉 开空 SOL 15x') && openLines[0]!.includes('保证金 $12.36'));
+  assert.ok(
+    openLines[1]!.includes('印钞机 <A&B>(实盘)') &&
+      openLines[1]!.includes('价 65.9647') &&
+      openLines[1]!.includes('损 67.2839') &&
+      openLines[1]!.includes('盈 60 (4.5R)') &&
+      openLines[1]!.includes('权 $42.85'),
+    '开仓第 2 行下拉通知摘要应囊括机器人、开仓价、止损、止盈、盈亏比与权益',
+  );
   assert.ok(!sent[0]!.text.includes('$185'), '开仓推送不得直接裸展示名义价值 $185');
-  assert.ok(sent[0]!.text.includes('65.9647'), '开仓价格应去除 JS 浮点长尾');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
-  assert.ok(sent[0]!.text.includes('印钞机 &lt;A&amp;B&gt;'));
   assert.ok(sent[0]!.text.includes('✨ 4.5R'), '高盈亏比应触发 ✨ 动态标注');
   assert.ok(sent[0]!.markupJson.includes('focus:pos:21'), '开仓按钮应精准跳转该机器人持仓');
+  assert.ok(sent[0]!.markupJson.includes('"style":"primary"'), '主跳转按钮应带原生 primary 着色');
 
-  // 平仓校验（动态语义结果标题 + 精确跳转回调）
+  // 平仓校验（动态语义结果标题 + 下拉第 2 行含手续费与权益 + 精确跳转回调）
   assert.ok(sent[1]!.text.includes('🎯 <b>止盈命中 +$5.32</b>'), '平仓首行应按平仓原因动态显示语义标题');
   assert.ok(sent[1]!.text.includes('BTC ▼ 做空 17x'));
+  assert.ok(
+    sent[1]!.text.includes('费 $0.18') && sent[1]!.text.includes('$48.17'),
+    `平仓下拉第 2 行应含手续费与权益，实际：${sent[1]!.text}`,
+  );
   assert.ok(sent[1]!.markupJson.includes('focus:trades:21'));
 
-  // 入金校验
-  assert.equal(sent[2]!.method, 'sendMessage');
+  // 入金校验（原生 sendRichMessage + 下拉第 2 行直显余额与水位）
+  assert.equal(sent[2]!.method, 'sendRichMessage');
   assert.ok(sent[2]!.text.includes('📥 入金 +$60.00'));
-  assert.ok(sent[2]!.text.includes('$42.85'));
-  assert.ok(sent[2]!.text.includes('$102.85'));
+  assert.ok(sent[2]!.text.includes('$42.85') && sent[2]!.text.includes('$102.85'));
 
-  // 早报校验（极速纯文字卡 + 按需简报图按钮）
-  assert.equal(sent[3]!.method, 'sendMessage', '每日早报应走极速文字卡，按需再出图');
-  assert.ok(sent[3]!.text.includes('每日早报'));
-  assert.ok(sent[3]!.text.includes('印钞机'));
+  // 早报校验（原生 sendRichMessage + 下拉首两行直显主机器人昨日盈亏与净值 + 按需简报图与赛马入口）
+  assert.equal(sent[3]!.method, 'sendRichMessage', '每日早报应优先走原生富卡片');
+  const repLines = sent[3]!.text.split('\n');
+  assert.ok(repLines[0]!.includes('每日早报') && repLines[0]!.includes('印钞机'));
+  assert.ok(repLines[1]!.includes('净值 $40.00') && repLines[1]!.includes('另1机运行'));
   assert.ok(!sent[3]!.text.includes('ai_managed'), '早报不得输出原始机器码 ai_managed');
   assert.ok(!sent[3]!.text.includes('· quant'), '早报不得输出原始机器码 quant');
   assert.ok(sent[3]!.markupJson.includes(`chart:rep:${liveTrader.id}`), '早报应附带按需简报图按钮');
+  assert.ok(sent[3]!.markupJson.includes('nav:race'), '多机早报应附带赛马快捷入口');
 
   // P1-5 回归：超 4096 字符告警自动退回纯文本安全截断，绝不触发 HTTP 400 整条丢失
   sent.length = 0;
@@ -443,4 +472,82 @@ test('TelegramNotifier 平仓海报图片上传失败时自动无损降级为文
   });
   await notifier.flushForTest();
   assert.ok(methods.includes('sendMessage'), 'sendPhoto 失败后必须自动降级走 sendMessage');
+});
+
+test('TelegramNotifier sendRichMessage 返回 400 自动无损降级为经典 HTML，style 被拒自动剥离重试', async () => {
+  const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (url, init) => {
+      const method = url.split('/').pop() ?? '';
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      calls.push({ method, body });
+      if (method === 'sendRichMessage') {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"ok":false,"description":"Bad Request: invalid rich_message"}',
+        };
+      }
+      if (method === 'sendMessage' && JSON.stringify(body.reply_markup ?? '').includes('"style"')) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"ok":false,"description":"Bad Request: can\'t parse inline keyboard button style"}',
+        };
+      }
+      if (method === 'editMessageText' && body.rich_message) {
+        return {
+          ok: false,
+          status: 400,
+          text: async () => '{"ok":false,"description":"Bad Request: unsupported rich_message"}',
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+    },
+  });
+
+  const rich: TelegramInputRichMessage = { blocks: [{ type: 'paragraph', text: 'hello' }] };
+  const styledMarkup = {
+    inline_keyboard: [[{ text: '看持仓', callback_data: 'tab:positions', style: 'primary' as const }]],
+  };
+
+  const sendRes = await notifier.sendInteractiveMessage(
+    '123:TOKEN',
+    '10001',
+    '<b>经典回退</b>',
+    styledMarkup,
+    rich,
+  );
+  assert.equal(sendRes.ok, true);
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['sendRichMessage', 'sendMessage', 'sendMessage'],
+  );
+  assert.ok(!JSON.stringify(calls[2]!.body.reply_markup).includes('"style"'), '重试 sendMessage 应已剥离 style');
+
+  // editInteractiveMessage 遇 rich 400 自动回退经典 HTML 编辑
+  calls.length = 0;
+  const editRes = await notifier.editInteractiveMessage(
+    '123:TOKEN',
+    '10001',
+    77,
+    '<b>经典编辑</b>',
+    styledMarkup,
+    rich,
+  );
+  assert.equal(editRes.ok, true);
+  assert.equal(calls.length, 2);
+  assert.ok(Boolean(calls[0]!.body.rich_message));
+  assert.equal(calls[1]!.body.text, '<b>经典编辑</b>');
+
+  // editInteractiveMessage 遇 message is not modified 视为成功不重试
+  const notModNotifier = new TelegramNotifier(vault, {
+    fetchImpl: async () => ({
+      ok: false,
+      status: 400,
+      text: async () => '{"ok":false,"description":"Bad Request: message is not modified"}',
+    }),
+  });
+  const nm = await notModNotifier.editInteractiveMessage('123:TOKEN', '10001', 77, '<b>同内容</b>', undefined, rich);
+  assert.deepEqual(nm, { ok: true, notModified: true });
 });
