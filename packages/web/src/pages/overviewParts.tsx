@@ -352,7 +352,7 @@ export function TradersSnapshotTable({
                         onClick={(event) => event.stopPropagation()}
                         className="group flex min-w-0 items-center gap-2"
                       >
-                        <TraderAvatar id={trader.id} size={24} className="shrink-0 rounded-md" />
+                        <TraderAvatar id={trader.id} size={28} className="shrink-0 rounded-md" />
                         <span className="min-w-0 flex-1 truncate text-base font-semibold text-ink-hi group-hover:text-accent">
                           {trader.name}
                         </span>

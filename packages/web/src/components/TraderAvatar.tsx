@@ -1,194 +1,113 @@
 /**
- * **机器人头像（像素 NFT 风）**（2026-11-10 用户要求）。
+ * **机器人头像（原创 Web3 NFT PFP 系列）**
  *
- * 用户原话：
- * > 「每个机器人加一个随机头像（8BIT 简约各种风格就行，可以去下载一点，
- * >   就像币圈玩的NFC那种头像）」→ 之后又反馈「头像你整点好看热门得，不要这种随意垃圾得」。
+ * 12 款高辨识度、零同质化的本地高清 `160×160` WebP 头像（总计 ~70 KB），
+ * 涵盖美漫无聊猿、3D 液态镀铬机甲、日系赛博武士、萌系胖企鹅、复古波普潮蛙、
+ * 经典加密朋克像素、盲盒手办柴犬、星月夜枭、粉彩涂鸦、钻石金牛、酷猫与极客海盗。
  *
- * ## 为什么不是纯随机像素
- *
- * 第一版是"随机对称色块"——看起来像噪点，不像头像。现在改成：
- * **一组手工设计的像素角色模板**（机器人/猫/狐狸/外星人/幽灵/骷髅/熊/鸟）
- * × **热门配色**（紫/粉/青/绿/橙/黄/蓝/红/薄荷/薰衣草）
- * × **深色渐变底**。
- *
- * 同一个 `id` 永远得到同一个头像（模板 + 配色都由 id 决定），不同机器人分布均匀。
- * 全部本地生成（无版权、无网络请求），一个头像只有几百字节 SVG。
+ * - 全部经 Vite 静态导入输出至 `/assets/*-<hash>.webp`（永久强缓存、零外链延迟、零版权风险）；
+ * - 0ms 渲染同色系底图 + 内存加载态缓存，跨页切换瞬显无闪烁；
+ * - 加载异常时静默保留底色与首字微标，绝不出现破图图标。
  */
+import { useState, type CSSProperties } from 'react';
+import { cn } from './ui';
+import { resolveTraderAvatarMeta, type TraderAvatarKey } from '../lib/traderAvatar';
 
-/** 8×8 像素模板。`.` 透明 · `#` 主色 · `o` 亮色 · `x` 暗色。 */
-const TEMPLATES: Record<string, readonly string[]> = {
-  robot: [
-    '..o..o..',
-    '..####..',
-    '.######.',
-    '.x####x.',
-    '.######.',
-    '..#..#..',
-    '..####..',
-    '..x..x..',
-  ],
-  cat: [
-    '..o..o..',
-    '..####..',
-    '.######.',
-    '.#x##x#.',
-    '.######.',
-    '..#oo#..',
-    '..####..',
-    '...##...',
-  ],
-  fox: [
-    'o......o',
-    'oo....oo',
-    '########',
-    '##x##x##',
-    '########',
-    '..#oo#..',
-    '..####..',
-    '...##...',
-  ],
-  alien: [
-    '..####..',
-    '.######.',
-    '##x##x##',
-    '#x####x#',
-    '##x##x##',
-    '.######.',
-    '..####..',
-    '...##...',
-  ],
-  ghost: [
-    '..####..',
-    '.######.',
-    '########',
-    '##x##x##',
-    '########',
-    '########',
-    '##.##.##',
-    '.#..#...',
-  ],
-  skull: [
-    '..####..',
-    '.######.',
-    '##x##x##',
-    '##x##x##',
-    '########',
-    '.#.##.#.',
-    '..#oo#..',
-    '..####..',
-  ],
-  bear: [
-    '.o....o.',
-    '..####..',
-    '.######.',
-    '.#x##x#.',
-    '.######.',
-    '..#oo#..',
-    '..####..',
-    '...##...',
-  ],
-  bird: [
-    '...##...',
-    '..####..',
-    '.#x##x#.',
-    '.######.',
-    '..oooo..',
-    '..####..',
-    '..x..x..',
-    '..o..o..',
-  ],
-  dino: [
-    '..##....',
-    '.####...',
-    '.#x##...',
-    '.####...',
-    '..####..',
-    '.##..##.',
-    '.#....#.',
-    '......#.',
-  ],
-  astronaut: [
-    '..####..',
-    '.#oooo#.',
-    '#o#xxo#.',
-    '#oooooo#',
-    '#o####o#',
-    '.#oooo#.',
-    '..####..',
-    '..#..#..',
-  ],
+/**
+ * 使用标准 `new URL(..., import.meta.url).href` 声明静态资源：
+ * - Vite 构建期自动识别静态字面量，输出带内容 hash 的 `/assets/*-<hash>.webp`（永久强缓存）；
+ * - Node `tsx --test` 环境下无需自定义 loader 即可合法求值，不触发 `ERR_UNKNOWN_FILE_EXTENSION`。
+ */
+const AVATAR_SRC: Record<TraderAvatarKey, string> = {
+  punk: new URL('../assets/avatars/00-punk.webp', import.meta.url).href,
+  mecha: new URL('../assets/avatars/01-mecha.webp', import.meta.url).href,
+  ronin: new URL('../assets/avatars/02-ronin.webp', import.meta.url).href,
+  penguin: new URL('../assets/avatars/03-penguin.webp', import.meta.url).href,
+  frog: new URL('../assets/avatars/04-frog.webp', import.meta.url).href,
+  shiba: new URL('../assets/avatars/05-shiba.webp', import.meta.url).href,
+  owl: new URL('../assets/avatars/06-owl.webp', import.meta.url).href,
+  doodle: new URL('../assets/avatars/07-doodle.webp', import.meta.url).href,
+  bull: new URL('../assets/avatars/08-bull.webp', import.meta.url).href,
+  ape: new URL('../assets/avatars/09-ape.webp', import.meta.url).href,
+  cat: new URL('../assets/avatars/10-cat.webp', import.meta.url).href,
+  hacker: new URL('../assets/avatars/11-hacker.webp', import.meta.url).href,
 };
 
-const TEMPLATE_NAMES = Object.keys(TEMPLATES);
-
-/** 热门配色：`[主色, 亮色]`。深色主题下都用高饱和度，浅色主题下也够对比。 */
-const PALETTES: ReadonlyArray<readonly [string, string]> = [
-  ['#8b5cf6', '#c4b5fd'], // 紫
-  ['#ec4899', '#f9a8d4'], // 粉
-  ['#06b6d4', '#67e8f9'], // 青
-  ['#10b981', '#6ee7b7'], // 绿
-  ['#f97316', '#fdba74'], // 橙
-  ['#fbbf24', '#fde68a'], // 黄
-  ['#3b82f6', '#93c5fd'], // 蓝
-  ['#ef4444', '#fca5a5'], // 红
-  ['#2dd4bf', '#99f6e4'], // 薄荷
-  ['#a78bfa', '#ddd6fe'], // 薰衣草
-];
-
-/** 8×8 像素网格尺寸（SVG viewBox）。 */
-const GRID = 8;
+/** 跨页切换缓存：解码完成过的头像 0ms 瞬显，不重复淡入闪烁。 */
+const loadedAvatarKeys = new Set<TraderAvatarKey>();
 
 export function TraderAvatar({
   id,
-  size = 28,
+  size = 32,
   className,
 }: {
   id: number;
-  /** 显示边长（px）。像素格数固定 8×8，靠 viewBox 缩放。 */
+  /** 显示边长（px）。底层资源为 160×160 Retina WebP。 */
   size?: number;
   className?: string;
 }) {
-  const seed = Math.floor(Math.abs(id));
-  /*
-   * ⚠️ **相邻 id 必须换色**（用户 2026-11-10：「不要全部整一样颜色（太近似得，
-   * 风格不同热门得各来一点方便区分啊）」）。
-   *
-   * 第一版用的是 `Math.floor(seed / 5) % 调色板长度` —— 于是 id 5/6/8 全都落到
-   * 同一个粉色，一排机器人看起来像同一个人。改成 `seed % 调色板长度`：
-   * id 连续时颜色逐个不同；模板用 `seed % 模板数`（10 种造型），
-   * 组合起来 10×10=100 种，单页十几台机器人足够区分。
-   */
-  const template = TEMPLATES[TEMPLATE_NAMES[seed % TEMPLATE_NAMES.length]!]!;
-  const palette = PALETTES[seed % PALETTES.length]!;
-  const [primary, bright] = palette;
-  /* 每个头像一个唯一的渐变 id（同页多个头像不能共用一个 id）。 */
-  const gradientId = `aq-avatar-${seed}`;
+  const meta = resolveTraderAvatarMeta(id);
+  const src = AVATAR_SRC[meta.key];
+  const [loadedKey, setLoadedKey] = useState<TraderAvatarKey | null>(() =>
+    loadedAvatarKeys.has(meta.key) ? meta.key : null,
+  );
+  const [failedKey, setFailedKey] = useState<TraderAvatarKey | null>(null);
+
+  const isLoaded = loadedAvatarKeys.has(meta.key) || loadedKey === meta.key;
+  const hasFailed = failedKey === meta.key;
+
+  const boxStyle: CSSProperties = {
+    width: size,
+    height: size,
+    backgroundColor: meta.bg,
+  };
+
+  const imgStyle: CSSProperties | undefined = meta.pixelated
+    ? { imageRendering: 'pixelated' }
+    : undefined;
 
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox={`0 0 ${GRID} ${GRID}`}
-      shapeRendering="crispEdges"
-      className={className}
+    <span
       aria-hidden
-      focusable="false"
-    >
-      <defs>
-        <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor={primary} stopOpacity="0.55" />
-          <stop offset="100%" stopColor="#0b0f14" stopOpacity="0.95" />
-        </linearGradient>
-      </defs>
-      <rect width={GRID} height={GRID} fill={`url(#${gradientId})`} />
-      {template.map((row, y) =>
-        [...row].map((cell, x) => {
-          if (cell === '.') return null;
-          const fill = cell === '#' ? primary : cell === 'o' ? bright : '#1b2330';
-          return <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill={fill} />;
-        }),
+      title={`${meta.label} · ${meta.style}`}
+      style={boxStyle}
+      className={cn(
+        'relative inline-flex shrink-0 select-none items-center justify-center overflow-hidden rounded-lg ring-1 ring-ink-hi/15 shadow-sm',
+        className,
       )}
-    </svg>
+    >
+      {hasFailed ? (
+        <span className="text-[11px] font-bold leading-none text-white/90">
+          {meta.label[0]}
+        </span>
+      ) : (
+        <img
+          ref={(el) => {
+            if (el?.complete && el.naturalWidth > 0 && !loadedAvatarKeys.has(meta.key)) {
+              loadedAvatarKeys.add(meta.key);
+              setLoadedKey(meta.key);
+            }
+          }}
+          src={src}
+          alt=""
+          width={size}
+          height={size}
+          decoding="async"
+          draggable={false}
+          style={imgStyle}
+          onLoad={() => {
+            loadedAvatarKeys.add(meta.key);
+            setLoadedKey(meta.key);
+          }}
+          onError={() => {
+            setFailedKey(meta.key);
+          }}
+          className={cn(
+            'h-full w-full object-cover object-top transition-opacity duration-150',
+            isLoaded ? 'opacity-100' : 'opacity-0',
+          )}
+        />
+      )}
+    </span>
   );
 }

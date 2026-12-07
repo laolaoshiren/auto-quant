@@ -1922,7 +1922,7 @@ export function TraderPage() {
 
               <span className="h-4 w-px shrink-0 bg-base-700" aria-hidden />
 
-              <TraderAvatar id={trader.id} size={30} className="shrink-0 rounded-md" />
+              <TraderAvatar id={trader.id} size={34} className="shrink-0 rounded-lg" />
 
               <h1
                 className="min-w-[5rem] flex-1 truncate text-xl font-semibold tracking-tight text-ink-strong"

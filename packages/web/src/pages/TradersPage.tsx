@@ -767,7 +767,7 @@ export function TradersPage() {
                               onClick={(e) => e.stopPropagation()}
                               className="shrink-0"
                             >
-                              <TraderAvatar id={trader.id} size={28} className="rounded-lg" />
+                              <TraderAvatar id={trader.id} size={32} className="rounded-lg" />
                             </Link>
                             <div className="flex min-w-0 items-center gap-1">
                               <Link
@@ -989,7 +989,7 @@ export function TradersPage() {
                   <div className="flex items-center justify-between gap-2.5 border-b border-base-750 px-3.5 py-2.5">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <Link to={`/traders/${trader.id}`} className="shrink-0">
-                        <TraderAvatar id={trader.id} size={32} className="rounded-lg" />
+                        <TraderAvatar id={trader.id} size={36} className="rounded-lg" />
                       </Link>
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <Link
