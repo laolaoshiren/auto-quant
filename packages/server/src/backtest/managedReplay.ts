@@ -223,6 +223,14 @@ export interface ReplayProfileConfig {
   maxAtr15mPct?: number;
   /** 可选：BTC 4h `range_chop` 震荡态下跳过 `ignition` 放量追破原型（防假突破套牢；默认 false）。 */
   blockIgnitionInChop?: boolean;
+  /** 可选（Phase 4 离线实验，默认 undefined = 1.0 关闭）：BTC 4h 处于 `range_chop` 且 `efficiencyRatio < 0.25` 时的单笔风险预算缩放 `(0, 1]`。 */
+  rangeChopRiskScale?: number;
+  /** 可选（Phase 4 离线实验，默认 undefined 关闭）：BTC 4h 处于 `range_chop` 且 `efficiencyRatio < 0.25` 时的最大并发持仓数上限（如 1）。 */
+  rangeChopMaxPositions?: number;
+  /** 可选（Phase 4 离线实验，默认 undefined = 1.0 关闭）：同方向已有 ≥1 个持仓且滚动 48 根 15m 收益 Pearson 相关性 `r >= threshold` 时的候选单笔风险预算缩放 `(0, 1]`。 */
+  sameSideCorrelationScale?: number;
+  /** 可选（Phase 4 离线实验，默认 `0.70`）：触发 `sameSideCorrelationScale` 的同向 48 根 15m 收益 Pearson 相关系数阈值。 */
+  sameSideCorrelationThreshold?: number;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -517,6 +525,10 @@ const PENDING_LIMIT_TIMEOUT_MS = 45 * 60_000;
 const ISOLATED_MMR = 0.005;
 const DEFAULT_MAKER_FEE_RATE = 0.0002;
 const EULER_GAMMA = 0.5772156649015329;
+export const RANGE_CHOP_LOW_ER_THRESHOLD = 0.25;
+export const DEFAULT_SAME_SIDE_CORR_THRESHOLD = 0.7;
+export const SAME_SIDE_CORR_WINDOW_BARS = 48;
+const SAME_SIDE_CORR_MIN_SAMPLES = 12;
 
 /**
  * 构建默认对比参数组：覆盖「旧保守 2% / 紧保本 / 0.95×SL MAE」vs
@@ -657,6 +669,92 @@ function round4(v: number): number {
 function clamp(v: number, lo: number, hi: number): number {
   if (!Number.isFinite(v)) return lo;
   return Math.max(lo, Math.min(hi, v));
+}
+
+function pearsonFromPairs(xs: readonly number[], ys: readonly number[]): number | null {
+  const n = xs.length;
+  if (n < 2 || n !== ys.length) return null;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i += 1) {
+    sumX += xs[i]!;
+    sumY += ys[i]!;
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let cov = 0;
+  let varX = 0;
+  let varY = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dx = xs[i]! - meanX;
+    const dy = ys[i]! - meanY;
+    cov += dx * dy;
+    varX += dx * dx;
+    varY += dy * dy;
+  }
+  if (!(varX > 1e-24) || !(varY > 1e-24)) return null;
+  const denom = Math.sqrt(varX * varY);
+  if (!(denom > 0) || !Number.isFinite(denom)) return null;
+  return clamp(cov / denom, -1, 1);
+}
+
+/**
+ * 计算两列 15m 已收盘 K 线在 `<= maxCloseTime` 窗口内的滚动简单收益率 Pearson 相关系数（严格零前视）。
+ *
+ * - 按 `closeTime` 精确对齐 `seriesA` 末尾 `windowReturns`（默认 48）个相邻收盘区间；
+ * - 任一侧缺少对齐 bar、价格非正、有效样本数 `< minSamples`（默认 12）或收益方差近零时返回 `null`。
+ */
+export function computeTrailingReturnCorrelation(
+  seriesA: readonly Kline[],
+  seriesB: readonly Kline[],
+  options: {
+    windowReturns?: number;
+    minSamples?: number;
+    maxCloseTime?: number;
+  } = {},
+): number | null {
+  const windowReturns = Math.max(2, Math.floor(options.windowReturns ?? SAME_SIDE_CORR_WINDOW_BARS));
+  const minSamples = Math.max(2, Math.floor(options.minSamples ?? SAME_SIDE_CORR_MIN_SAMPLES));
+  const maxCloseTime = options.maxCloseTime;
+
+  let endIdxA = seriesA.length - 1;
+  if (maxCloseTime !== undefined) {
+    while (endIdxA >= 0 && seriesA[endIdxA]!.closeTime > maxCloseTime) {
+      endIdxA -= 1;
+    }
+  }
+  if (endIdxA < 1) return null;
+
+  const indexByCloseB = new Map<number, number>();
+  for (let i = 0; i < seriesB.length; i += 1) {
+    const ct = seriesB[i]!.closeTime;
+    if (maxCloseTime !== undefined && ct > maxCloseTime) break;
+    indexByCloseB.set(ct, i);
+  }
+
+  const startIdxA = Math.max(1, endIdxA - windowReturns + 1);
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (let j = startIdxA; j <= endIdxA; j += 1) {
+    const currA = seriesA[j]!;
+    const prevA = seriesA[j - 1]!;
+    if (!(prevA.close > 0) || !(currA.close > 0)) continue;
+    const idxBCurr = indexByCloseB.get(currA.closeTime);
+    const idxBPrev = indexByCloseB.get(prevA.closeTime);
+    if (idxBCurr === undefined || idxBPrev === undefined) continue;
+    const currB = seriesB[idxBCurr]!;
+    const prevB = seriesB[idxBPrev]!;
+    if (!(prevB.close > 0) || !(currB.close > 0)) continue;
+    const retA = (currA.close - prevA.close) / prevA.close;
+    const retB = (currB.close - prevB.close) / prevB.close;
+    if (Number.isFinite(retA) && Number.isFinite(retB)) {
+      xs.push(retA);
+      ys.push(retB);
+    }
+  }
+
+  if (xs.length < minSamples) return null;
+  return pearsonFromPairs(xs, ys);
 }
 
 function beijingDayIndex(timestampMs: number): number {
@@ -1295,6 +1393,34 @@ export function runManagedReplay(
   const cbMaxDailyLossPct = profile.maxDailyLossPercent ?? baseSpec.maxDailyLossPercent;
   const cbMaxTotalDdPct = profile.maxTotalDrawdownPercent ?? baseSpec.maxTotalDrawdownPercent;
 
+  // Phase 4 默认关闭防御开关：仅在显式传入合法参数时启用，缺省/undefined 保持与基线逐比特一致
+  const rangeChopRiskScale =
+    profile.rangeChopRiskScale !== undefined &&
+    Number.isFinite(profile.rangeChopRiskScale) &&
+    profile.rangeChopRiskScale > 0 &&
+    profile.rangeChopRiskScale < 1
+      ? profile.rangeChopRiskScale
+      : null;
+  const rangeChopMaxPositions =
+    profile.rangeChopMaxPositions !== undefined &&
+    Number.isFinite(profile.rangeChopMaxPositions) &&
+    Math.floor(profile.rangeChopMaxPositions) >= 1
+      ? Math.floor(profile.rangeChopMaxPositions)
+      : null;
+  const sameSideCorrelationScale =
+    profile.sameSideCorrelationScale !== undefined &&
+    Number.isFinite(profile.sameSideCorrelationScale) &&
+    profile.sameSideCorrelationScale > 0 &&
+    profile.sameSideCorrelationScale < 1
+      ? profile.sameSideCorrelationScale
+      : null;
+  const sameSideCorrelationThreshold =
+    profile.sameSideCorrelationThreshold !== undefined &&
+    Number.isFinite(profile.sameSideCorrelationThreshold)
+      ? clamp(profile.sameSideCorrelationThreshold, -1, 1)
+      : DEFAULT_SAME_SIDE_CORR_THRESHOLD;
+  const hasLowErRangeChopSwitch = rangeChopRiskScale !== null || rangeChopMaxPositions !== null;
+
   const strategyConfig = buildStrategyConfigForProfile(profile);
   const riskEngine = new RiskEngine();
 
@@ -1491,6 +1617,48 @@ export function runManagedReplay(
     return cursor.series.fundingRate ?? null;
   };
 
+  const computeCursorCorrelationAt = (
+    cand: SymbolCursor,
+    peer: SymbolCursor,
+    maxCloseTime: number,
+  ): number | null => {
+    let candEnd = cand.lastSeen15Idx;
+    while (candEnd >= 0 && cand.klines15m[candEnd]!.closeTime > maxCloseTime) {
+      candEnd -= 1;
+    }
+    if (candEnd < 1 || peer.lastSeen15Idx < 1) return null;
+    const startIdx = Math.max(1, candEnd - SAME_SIDE_CORR_WINDOW_BARS + 1);
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (let j = startIdx; j <= candEnd; j += 1) {
+      const currA = cand.klines15m[j]!;
+      const prevA = cand.klines15m[j - 1]!;
+      if (!(prevA.close > 0) || !(currA.close > 0)) continue;
+      const idxBCurr = peer.indexByCloseTime.get(currA.closeTime);
+      const idxBPrev = peer.indexByCloseTime.get(prevA.closeTime);
+      if (
+        idxBCurr === undefined ||
+        idxBPrev === undefined ||
+        idxBCurr > peer.lastSeen15Idx ||
+        idxBPrev > peer.lastSeen15Idx
+      ) {
+        continue;
+      }
+      const currB = peer.klines15m[idxBCurr]!;
+      const prevB = peer.klines15m[idxBPrev]!;
+      if (currB.closeTime > maxCloseTime || prevB.closeTime > maxCloseTime) continue;
+      if (!(prevB.close > 0) || !(currB.close > 0)) continue;
+      const retA = (currA.close - prevA.close) / prevA.close;
+      const retB = (currB.close - prevB.close) / prevB.close;
+      if (Number.isFinite(retA) && Number.isFinite(retB)) {
+        xs.push(retA);
+        ys.push(retB);
+      }
+    }
+    if (xs.length < SAME_SIDE_CORR_MIN_SAMPLES) return null;
+    return pearsonFromPairs(xs, ys);
+  };
+
   const latestPrices = new Map<string, number>();
 
   for (let barStep = 0; barStep < timeline.length; barStep += 1) {
@@ -1566,7 +1734,8 @@ export function runManagedReplay(
       (btcMacroMode !== 'off' ||
         profile.regimeAdaptiveProfitLock ||
         profile.enableAi500V3 ||
-        profile.recordTrace)
+        profile.recordTrace ||
+        hasLowErRangeChopSwitch)
     ) {
       const btc4hVisible = btcCursor.klines4h
         ? btcCursor.klines4h.slice(
@@ -2024,6 +2193,21 @@ export function runManagedReplay(
         continue;
       }
 
+      const isLowErRangeChop =
+        hasLowErRangeChopSwitch &&
+        btcRegime !== null &&
+        btcRegime.regime === 'range_chop' &&
+        btcRegime.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
+
+      if (
+        rangeChopMaxPositions !== null &&
+        isLowErRangeChop &&
+        openPositions.size + pendingLimits.size >= rangeChopMaxPositions
+      ) {
+        pushTrace('skipped', 'range_chop_max_positions');
+        continue;
+      }
+
       const equityNow = computeMarkToMarketEquity(latestPrices);
       if (!(equityNow > 0)) break;
 
@@ -2157,6 +2341,28 @@ export function runManagedReplay(
       if (macroRiskScale < 1) {
         effectiveRiskPct *= macroRiskScale;
         effectiveMaxDirPct *= macroRiskScale;
+      }
+
+      // 可选 Phase 4 防御 1：BTC 4h 低效率震荡态（range_chop 且 ER < 0.25）单笔风险预算缩放
+      if (rangeChopRiskScale !== null && isLowErRangeChop) {
+        effectiveRiskPct *= rangeChopRiskScale;
+      }
+
+      // 可选 Phase 4 防御 2：同向持仓 48 根 15m 收益 Pearson 相关性降权（严格仅读 <= T 已收盘 bar）
+      if (sameSideCorrelationScale !== null && openPositions.size > 0) {
+        let maxSameSideCorr: number | null = null;
+        for (const openPos of openPositions.values()) {
+          if (openPos.side !== side) continue;
+          const peerCursor = cursorBySymbol.get(openPos.symbol.toUpperCase());
+          if (!peerCursor) continue;
+          const r = computeCursorCorrelationAt(cursor, peerCursor, T);
+          if (r !== null && (maxSameSideCorr === null || r > maxSameSideCorr)) {
+            maxSameSideCorr = r;
+          }
+        }
+        if (maxSameSideCorr !== null && maxSameSideCorr >= sameSideCorrelationThreshold) {
+          effectiveRiskPct *= sameSideCorrelationScale;
+        }
       }
 
       const riskUsd = (equityNow * effectiveRiskPct) / 100;

@@ -182,6 +182,20 @@ export function getWfoPresetCatalog(): WfoBacktestPresetCatalog {
   };
 }
 
+/**
+ * Phase 4 离线防御实验可选开关（服务端内部类型，不改动 `@aq/shared` 契约；全部默认关闭 = undefined）。
+ */
+export interface WfoDefenseExperimentOptions {
+  /** BTC 4h `range_chop` 且 `efficiencyRatio < 0.25` 时的单笔风险预算缩放 `(0, 1]`。 */
+  rangeChopRiskScale?: number;
+  /** BTC 4h `range_chop` 且 `efficiencyRatio < 0.25` 时的最大并发持仓数上限（如 1）。 */
+  rangeChopMaxPositions?: number;
+  /** 同方向已有持仓且 48 根 15m 收益 Pearson 相关性 `r >= threshold` 时的候选单笔风险缩放 `(0, 1]`。 */
+  sameSideCorrelationScale?: number;
+  /** 同向相关性降权的 Pearson `r` 阈值（默认 `0.70`）。 */
+  sameSideCorrelationThreshold?: number;
+}
+
 /** 把用户参数映射为与生产纯量化 1:1 同口径的 `ReplayProfileConfig`。 */
 export function buildProductionQuantReplayProfile(input: {
   id: string;
@@ -189,9 +203,10 @@ export function buildProductionQuantReplayProfile(input: {
   baseProfile: ManagedRiskProfileId;
   initialEquity: number;
   params: WfoBacktestParams;
+  defense?: WfoDefenseExperimentOptions;
 }): ReplayProfileConfig {
   const tier = MANAGED_RISK_PROFILES[input.baseProfile];
-  const { params } = input;
+  const { params, defense } = input;
   const maxDirRisk = round2(Math.max(params.riskPerTradePercent * params.maxPositions * 1.3, tier.maxDirectionalRiskPercent));
   const profitLockTriggerR = Math.max(params.breakevenTriggerR + 0.25, WFO_PROFIT_LOCK_TRIGGER_R);
 
@@ -235,6 +250,18 @@ export function buildProductionQuantReplayProfile(input: {
     slippageBps: 3,
     entryMode: 'market',
     warmupBars15m: 64,
+    ...(defense?.rangeChopRiskScale !== undefined
+      ? { rangeChopRiskScale: defense.rangeChopRiskScale }
+      : {}),
+    ...(defense?.rangeChopMaxPositions !== undefined
+      ? { rangeChopMaxPositions: defense.rangeChopMaxPositions }
+      : {}),
+    ...(defense?.sameSideCorrelationScale !== undefined
+      ? { sameSideCorrelationScale: defense.sameSideCorrelationScale }
+      : {}),
+    ...(defense?.sameSideCorrelationThreshold !== undefined
+      ? { sameSideCorrelationThreshold: defense.sameSideCorrelationThreshold }
+      : {}),
   };
 }
 
@@ -558,7 +585,10 @@ export class WfoBacktestService {
     return this.activeJobId !== null;
   }
 
-  startJob(request: WfoBacktestRequest): WfoBacktestJobSnapshot {
+  startJob(
+    request: WfoBacktestRequest,
+    internalOptions?: { variantDefense?: WfoDefenseExperimentOptions },
+  ): WfoBacktestJobSnapshot {
     if (this.activeJobId) {
       const running = this.jobs.get(this.activeJobId);
       const err = new Error(
@@ -589,7 +619,7 @@ export class WfoBacktestService {
     }
 
     this.activeJobId = id;
-    void this.executeJob(id, request);
+    void this.executeJob(id, request, internalOptions?.variantDefense);
     return snapshot;
   }
 
@@ -772,7 +802,11 @@ export class WfoBacktestService {
     };
   }
 
-  private async executeJob(id: string, request: WfoBacktestRequest): Promise<void> {
+  private async executeJob(
+    id: string,
+    request: WfoBacktestRequest,
+    variantDefense?: WfoDefenseExperimentOptions,
+  ): Promise<void> {
     const startedAt = Date.now();
     const job = this.jobs.get(id);
     if (!job) {
@@ -871,6 +905,7 @@ export class WfoBacktestService {
           baseProfile: spec.baseProfile,
           initialEquity: request.initialEquity,
           params: spec.params,
+          ...(!spec.isBaseline && variantDefense ? { defense: variantDefense } : {}),
         });
 
         const profileSlice = 40 / Math.max(1, profilesToRun.length);
