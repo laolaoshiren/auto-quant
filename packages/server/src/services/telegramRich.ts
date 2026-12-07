@@ -14,8 +14,38 @@ import { AI_MANAGED_PRESET_MODEL, isAiNative, type TraderMode } from '@aq/shared
 /** Telegram Bot API 9.4+ `InlineKeyboardButton.style` 语义色枚举（省略为默认中性色）。 */
 export type TelegramButtonStyle = 'primary' | 'success' | 'danger';
 
+/** Telegram Bot API 10.1+ `RichMessageButton.style`（多出无边框 `link` 轻链）。 */
+export type TelegramRichButtonStyle = TelegramButtonStyle | 'link';
+
+/**
+ * Telegram 富卡片配色主题（持久化在 `settings.telegram_rich_theme`）：
+ * - `'pills'`（默认 · 方案 A）：表格单元格内鲜亮红/绿/蓝原生胶囊（零 `<mark>`，对比度最高）；
+ * - `'bar'`（保留 · 方案 D）：标题下方鲜亮 KPI 色条 + 极简干爽表格 + 底部无边框 `link` 轻链。
+ */
+export type TelegramRichCardTheme = 'pills' | 'bar';
+
+export const TELEGRAM_RICH_THEME_KEY = 'telegram_rich_theme';
+export const DEFAULT_TELEGRAM_RICH_THEME: TelegramRichCardTheme = 'pills';
+/** 装饰型鲜亮胶囊的无副作用回调数据（`TelegramBotController` 静默 ack，不闪烁 typing）。 */
+export const TELEGRAM_NOOP_CALLBACK = 'ui:noop';
+
+export function normalizeTelegramRichTheme(raw: unknown): TelegramRichCardTheme {
+  return raw === 'bar' ? 'bar' : 'pills';
+}
+
+export function telegramRichThemeLabel(theme: TelegramRichCardTheme): string {
+  return theme === 'bar' ? '方案 D · 顶部色条' : '方案 A · 鲜亮胶囊';
+}
+
 export type TelegramRichAlign = 'left' | 'center' | 'right';
 export type TelegramRichValign = 'top' | 'middle' | 'bottom';
+
+export interface TelegramRichMessageButton {
+  text: TelegramRichText;
+  style?: TelegramRichButtonStyle;
+  callback_data?: string;
+  disabled?: Record<string, never>;
+}
 
 export type TelegramRichText =
   | string
@@ -23,6 +53,10 @@ export type TelegramRichText =
   | {
       type: 'bold' | 'italic' | 'code' | 'marked' | 'underline' | 'strikethrough';
       text: TelegramRichText;
+    }
+  | {
+      type: 'button';
+      button: TelegramRichMessageButton;
     };
 
 export interface TelegramRichTableCell {
@@ -55,6 +89,11 @@ export type TelegramRichBlock =
       is_compact?: true;
       caption?: TelegramRichText;
     }
+  | {
+      type: 'buttons';
+      buttons: TelegramRichMessageButton[];
+      align?: TelegramRichAlign;
+    }
   | { type: 'list'; items: TelegramRichListItem[] };
 
 export interface TelegramInputRichMessage {
@@ -81,6 +120,65 @@ export function rtCode(text: TelegramRichText): TelegramRichText {
 
 export function rtMarked(text: TelegramRichText): TelegramRichText {
   return { type: 'marked', text };
+}
+
+/** 根据数值正负返回原生语义色（正绿 / 负红 / 近似零返回 `undefined` 保持克制纯文字）。 */
+export function tgPnlButtonStyle(value: number, eps = 0.005): TelegramButtonStyle | undefined {
+  if (!Number.isFinite(value) || Math.abs(value) < eps) return undefined;
+  return value > 0 ? 'success' : 'danger';
+}
+
+/** 方案 A 鲜亮内联彩色胶囊（使用 `callback_data` 避免客户端把 `disabled` 按钮灰化，默认绑定无副作用 `ui:noop`）。 */
+export function rtPill(
+  text: string,
+  style?: TelegramButtonStyle,
+  callbackData: string = TELEGRAM_NOOP_CALLBACK,
+): TelegramRichText {
+  return {
+    type: 'button',
+    button: {
+      text,
+      ...(style ? { style } : {}),
+      callback_data: callbackData,
+    },
+  };
+}
+
+/**
+ * 按当前主题渲染带盈亏极性的单元格文本（零 `<mark>`）：
+ * - `pills`（方案 A）：非零盈亏走鲜亮绿/红胶囊，零值保持干爽纯文本；
+ * - `bar`（方案 D）：干爽粗体 + 极简 `🟢/🔴/⚪` 圆点（表格行高最紧凑）。
+ */
+export function rtThemedPnl(
+  theme: TelegramRichCardTheme,
+  text: string,
+  value: number,
+  options?: { eps?: number; dotOnBar?: boolean; callbackData?: string },
+): TelegramRichText {
+  const eps = options?.eps ?? 0.005;
+  const style = tgPnlButtonStyle(value, eps);
+  if (theme === 'pills') {
+    return style ? rtPill(text, style, options?.callbackData ?? TELEGRAM_NOOP_CALLBACK) : text;
+  }
+  if (options?.dotOnBar === false) {
+    return rtBold(text);
+  }
+  const dot = style === 'success' ? '🟢' : style === 'danger' ? '🔴' : '⚪';
+  return rtBold(`${dot} ${text}`);
+}
+
+/** 方案 D 独立行内按钮色条 / 无边框 `link` 轻链块（1–8 枚）。 */
+export function richButtonRow(
+  buttons: ReadonlyArray<TelegramRichMessageButton | null | undefined | false>,
+  align: TelegramRichAlign = 'left',
+): TelegramRichBlock | null {
+  const clean = buttons.filter((b): b is TelegramRichMessageButton => Boolean(b)).slice(0, 8);
+  if (clean.length === 0) return null;
+  return {
+    type: 'buttons',
+    align,
+    buttons: clean,
+  };
 }
 
 export function richHeading(
@@ -227,6 +325,7 @@ function flattenRichText(rt: TelegramRichText | undefined): string {
   if (rt === undefined) return '';
   if (typeof rt === 'string') return rt;
   if (Array.isArray(rt)) return rt.map(flattenRichText).join('');
+  if (rt.type === 'button') return flattenRichText(rt.button.text);
   return flattenRichText(rt.text);
 }
 
@@ -257,6 +356,9 @@ export function flattenRichMessageText(msg: TelegramInputRichMessage): string {
         for (const row of block.cells) {
           lines.push(row.map((c) => flattenRichText(c.text)).join(' | '));
         }
+        break;
+      case 'buttons':
+        lines.push(block.buttons.map((b) => flattenRichText(b.text)).join(' · '));
         break;
       case 'list':
         for (const item of block.items) {
@@ -311,6 +413,9 @@ export function measureRichMessage(msg: TelegramInputRichMessage): {
           if (cols > maxColumns) maxColumns = cols;
           for (const c of row) countText(c.text);
         }
+        break;
+      case 'buttons':
+        for (const btn of block.buttons) countText(btn.text);
         break;
       case 'list':
         for (const item of block.items) {

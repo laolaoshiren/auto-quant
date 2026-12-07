@@ -9,8 +9,12 @@ import { closeDb, initDb } from '../db/index.js';
 import { aiTrajectories } from '../store/aiNativeStore.js';
 import { aiModels, positions, settings, traders, trades } from '../store/repositories.js';
 import { ACTIVE_TRADER_SETTINGS_KEY, TelegramBotController } from './telegramBot.js';
-import { TelegramNotifier, type TelegramInputRichMessage } from './telegramNotifier.js';
-import { flattenRichMessageText } from './telegramRich.js';
+import {
+  getTelegramRichTheme,
+  TelegramNotifier,
+  type TelegramInputRichMessage,
+} from './telegramNotifier.js';
+import { flattenRichMessageText, TELEGRAM_NOOP_CALLBACK } from './telegramRich.js';
 
 function assertBalancedTelegramHtml(html: string): void {
   const stack: string[] = [];
@@ -813,6 +817,72 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
     );
     const ovMsg = sent.find((s) => s.method === 'sendRichMessage')!;
     assert.ok(ovMsg.markupJson.includes('MiniMax M4') && ovMsg.markupJson.includes('Hy4 Flash'));
+
+    // 5. 主题默认方案 A (pills，零 <mark>)，支持 /theme 切到方案 D (bar) 并即时生效，ui:noop 静默不发 typing
+    assert.equal(getTelegramRichTheme(), 'pills');
+    const rawOvA = JSON.stringify(ovMsg.body.rich_message);
+    assert.ok(!rawOvA.includes('"type":"marked"'), '正式卡片严禁使用低对比度 <mark>');
+
+    // 装饰型胶囊点击 ui:noop / demo:noop → 仅 answerCallbackQuery，零 typing 闪烁
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 305,
+        callback_query: { id: 'cb-noop', data: TELEGRAM_NOOP_CALLBACK, message: { message_id: 304, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.deepEqual(sent.map((s) => s.method), ['answerCallbackQuery']);
+
+    // /theme 打开样式选择器 → 切换为方案 D (bar)
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 306, message: { message_id: 306, date: nowSec, chat: { id: 10001 }, text: '/theme' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.ok(sent[1]!.text.includes('方案 A · 鲜亮胶囊'));
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 307,
+        callback_query: { id: 'cb-bar', data: 'theme:set:bar', message: { message_id: 306, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.equal(getTelegramRichTheme(), 'bar');
+
+    // 切到 D 后 /overview 渲染顶部 buttons 色条与 link 轻链，且零 <mark>
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 308, message: { message_id: 308, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const rawOvD = JSON.stringify(sent[1]!.body.rich_message);
+    assert.ok(rawOvD.includes('"type":"buttons"'), '方案 D 应包含顶部色条 buttons 块');
+    assert.ok(rawOvD.includes('"style":"link"'), '方案 D 应包含无边框 link 轻链');
+    assert.ok(!rawOvD.includes('"type":"marked"'));
+
+    // 控制抽屉内 theme:toggle:manage 一键切回方案 A
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 309,
+        callback_query: { id: 'cb-tog', data: 'theme:toggle:manage', message: { message_id: 308, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.equal(getTelegramRichTheme(), 'pills');
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });

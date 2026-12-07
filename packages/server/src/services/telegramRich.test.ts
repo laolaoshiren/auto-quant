@@ -10,6 +10,8 @@ import {
   isTelegramUneditableError,
   isWithinTelegramRichLimits,
   measureRichMessage,
+  normalizeTelegramRichTheme,
+  richButtonRow,
   richDataTable,
   richDetails,
   richDivider,
@@ -18,10 +20,15 @@ import {
   richKvTable,
   richParagraph,
   rtBold,
+  rtPill,
+  rtThemedPnl,
   stripInlineButtonStyles,
+  TELEGRAM_NOOP_CALLBACK,
+  telegramRichThemeLabel,
   tgCompactCloseLabel,
   tgCompactModelTag,
   tgDisambiguatedBotNames,
+  tgPnlButtonStyle,
 } from './telegramRich.js';
 
 test('tgDisambiguatedBotNames 消除共享前缀碰撞且保留无碰撞机器人原短名', () => {
@@ -145,4 +152,39 @@ test('style 剥离与 Telegram 错误分类器行为准确', () => {
   assert.equal(isTelegramStyleError("HTTP 400 · Bad Request: can't parse inline keyboard button style"), true);
   assert.equal(isTelegramUneditableError('HTTP 400 · Bad Request: there is no text in the message to edit'), true);
   assert.equal(isTelegramUneditableError('HTTP 400 · Bad Request: invalid rich_message block'), false);
+});
+
+test('方案 A (pills) 与方案 D (bar) 主题辅助、按钮块展平与零值克制行为准确', () => {
+  assert.equal(normalizeTelegramRichTheme(undefined), 'pills');
+  assert.equal(normalizeTelegramRichTheme('unknown'), 'pills');
+  assert.equal(normalizeTelegramRichTheme('bar'), 'bar');
+  assert.ok(telegramRichThemeLabel('pills').includes('方案 A'));
+  assert.ok(telegramRichThemeLabel('bar').includes('方案 D'));
+
+  assert.equal(tgPnlButtonStyle(1.2), 'success');
+  assert.equal(tgPnlButtonStyle(-0.8), 'danger');
+  assert.equal(tgPnlButtonStyle(0), undefined);
+
+  const posPill = rtThemedPnl('pills', '+$4.63', 4.63);
+  assert.deepEqual(posPill, {
+    type: 'button',
+    button: { text: '+$4.63', style: 'success', callback_data: TELEGRAM_NOOP_CALLBACK },
+  });
+  // 零值保持干爽纯文本，不滥用彩色胶囊
+  assert.equal(rtThemedPnl('pills', '$0.00', 0), '$0.00');
+  // 方案 D 走干爽粗体 + 极简圆点
+  assert.deepEqual(rtThemedPnl('bar', '-$0.45', -0.45), { type: 'bold', text: '🔴 -$0.45' });
+
+  const msg = buildRichMessage([
+    richHeading('测试'),
+    richButtonRow([
+      { text: '实盘', style: 'primary', callback_data: TELEGRAM_NOOP_CALLBACK },
+      { text: '看持仓 →', style: 'link', callback_data: 'tab:positions' },
+    ]),
+    richKvTable([['盈亏', rtPill('+$4.63', 'success')]]),
+  ]);
+  const flat = flattenRichMessageText(msg);
+  assert.ok(flat.includes('实盘 · 看持仓 →'));
+  assert.ok(flat.includes('+$4.63'));
+  assert.equal(isWithinTelegramRichLimits(msg), true);
 });

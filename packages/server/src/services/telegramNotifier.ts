@@ -46,6 +46,8 @@ import {
   isTelegramStyleError,
   isTelegramUneditableError,
   isWithinTelegramRichLimits,
+  normalizeTelegramRichTheme,
+  richButtonRow,
   richDataTable,
   richDivider,
   richFooter,
@@ -53,13 +55,40 @@ import {
   richKvTable,
   richParagraph,
   rtBold,
+  rtPill,
+  rtThemedPnl,
   stripInlineButtonStyles,
+  TELEGRAM_NOOP_CALLBACK,
+  TELEGRAM_RICH_THEME_KEY,
+  telegramRichThemeLabel,
   tgDisambiguatedBotNames,
+  tgPnlButtonStyle,
   type TelegramButtonStyle,
   type TelegramInputRichMessage,
+  type TelegramRichCardTheme,
 } from './telegramRich.js';
 
-export type { TelegramButtonStyle, TelegramInputRichMessage } from './telegramRich.js';
+export type {
+  TelegramButtonStyle,
+  TelegramInputRichMessage,
+  TelegramRichCardTheme,
+} from './telegramRich.js';
+
+/** 读取当前持久化的 Telegram 富卡片样式（默认 `'pills'` = 方案 A 鲜亮内联胶囊；可随时切 `'bar'` = 方案 D 顶部色条）。 */
+export function getTelegramRichTheme(): TelegramRichCardTheme {
+  try {
+    return normalizeTelegramRichTheme(settings.get(TELEGRAM_RICH_THEME_KEY));
+  } catch {
+    return 'pills';
+  }
+}
+
+/** 持久化切换 Telegram 富卡片样式（交互卡片与主动推送即时生效）。 */
+export function setTelegramRichTheme(theme: TelegramRichCardTheme): TelegramRichCardTheme {
+  const normalized = normalizeTelegramRichTheme(theme);
+  settings.set(TELEGRAM_RICH_THEME_KEY, normalized);
+  return normalized;
+}
 
 const log = createLogger('notify:telegram');
 
@@ -1039,15 +1068,27 @@ export class TelegramNotifier {
       ]),
     ].join('\n');
 
+    const theme = getTelegramRichTheme();
     const richMessage = buildRichMessage([
       richHeading('✈️ AutoQuant 已连接'),
       richParagraph(`实时推送与交互指令已就绪 · ${nowText}`),
+      theme === 'bar'
+        ? richButtonRow([
+            { text: '已连接', style: 'success', callback_data: TELEGRAM_NOOP_CALLBACK },
+            { text: telegramRichThemeLabel(theme), style: 'primary', callback_data: TELEGRAM_NOOP_CALLBACK },
+          ])
+        : null,
       richKvTable([
         ['推送摘要', rtBold('锁屏 / 下拉直显核心数字')],
-        ['卡片交互', '原生紧凑表格 · 默认聚焦单机'],
+        [
+          '当前样式',
+          theme === 'pills'
+            ? rtPill(telegramRichThemeLabel(theme), 'primary')
+            : rtBold(telegramRichThemeLabel(theme)),
+        ],
         ['安全保护', '启停需 60 秒二次确认'],
       ]),
-      richFooter('底部键盘已同步，随时一键查看总览与赛马'),
+      richFooter('底部键盘已同步 · 发 /theme 可随时切换 A/D 样式'),
     ]);
 
     const res = await this.deliverRaw(token, chatId, text, TELEGRAM_MAIN_KEYBOARD, richMessage);
@@ -1208,22 +1249,41 @@ export class TelegramNotifier {
       ]),
     ].join('\n');
 
+    const theme = getTelegramRichTheme();
+    const dirStyle: TelegramButtonStyle = isLong ? 'success' : 'danger';
+    const dirPillText = `${isLong ? '▲ 做多' : '▼ 做空'} ${params.leverage}x`;
     const richMessage = buildRichMessage([
       richHeading(`${sideHead} ${shortSym} ${params.leverage}x · 保证金 ${fmtTgUsd(marginUsed)}`),
       richParagraph(pullSummary),
+      theme === 'bar'
+        ? richButtonRow([
+            { text: dirPillText, style: dirStyle, callback_data: TELEGRAM_NOOP_CALLBACK },
+            { text: `保证金 ${fmtTgUsd(marginUsed)}`, style: 'primary', callback_data: TELEGRAM_NOOP_CALLBACK },
+            {
+              text: tgAccountTag(params.dryRun),
+              ...(params.dryRun === false ? { style: 'danger' as const } : {}),
+              callback_data: TELEGRAM_NOOP_CALLBACK,
+            },
+          ])
+        : null,
       richKvTable([
+        theme === 'pills' ? ['方向 / 保证金', [rtPill(dirPillText, dirStyle), ` · ${fmtTgUsd(marginUsed)}`]] : null,
         ['开仓价', rtBold(entryText)],
         [
           '止损保护',
           hasValidSl
             ? `${slText}${slPct !== null ? ` (-${slPct.toFixed(1)}%)` : ''}`
-            : rtBold('🚨 未设止损'),
+            : theme === 'pills'
+              ? rtPill('🚨 未设止损', 'danger')
+              : rtBold('🚨 未设止损'),
         ],
         [
           '止盈目标',
           hasValidTp
             ? `${tpText}${tpPct !== null ? ` (+${tpPct.toFixed(1)}%${rrTag})` : ''}`
-            : TG_NO_FIXED_TP_LABEL,
+            : theme === 'pills'
+              ? rtPill(TG_NO_FIXED_TP_LABEL, 'primary')
+              : TG_NO_FIXED_TP_LABEL,
         ],
         playbookLabel ? ['策略剧本', playbookLabel] : null,
         ['账户权益', rtBold(fmtTgUsd(params.equity))],
@@ -1377,10 +1437,25 @@ export class TelegramNotifier {
         `余额  <b>${fmtTgUsd(params.equity)}</b>`,
       ]),
     ].join('\n');
+    const theme = getTelegramRichTheme();
+    const xferStyle = tgPnlButtonStyle(params.netTransfer);
     const richMessage = buildRichMessage([
       richHeading(`${icon} ${fmtTgSignedUsd(params.netTransfer)} · ${params.traderName}`),
       richParagraph(summaryLine),
+      theme === 'bar'
+        ? richButtonRow([
+            {
+              text: `${icon} ${fmtTgSignedUsd(params.netTransfer)}`,
+              ...(xferStyle ? { style: xferStyle } : {}),
+              callback_data: TELEGRAM_NOOP_CALLBACK,
+            },
+            { text: `余额 ${fmtTgUsd(params.equity)}`, style: 'primary', callback_data: TELEGRAM_NOOP_CALLBACK },
+          ])
+        : null,
       richKvTable([
+        theme === 'pills'
+          ? ['划转净额', rtThemedPnl(theme, fmtTgSignedUsd(params.netTransfer), params.netTransfer)]
+          : null,
         ['高水位调整', `${fmtTgUsd(params.previousHwm)} → ${fmtTgUsd(params.nextHwm)}`],
         ['当前余额', rtBold(fmtTgUsd(params.equity))],
       ]),
@@ -1546,6 +1621,9 @@ export class TelegramNotifier {
         lines.push(tgCard(peerLines));
       }
 
+      const theme = getTelegramRichTheme();
+      const yStyle = tgPnlButtonStyle(primary.net);
+      const tStyle = tgPnlButtonStyle(primary.totalPnl);
       const peerTable =
         others.length > 0
           ? richDataTable(
@@ -1559,7 +1637,7 @@ export class TelegramNotifier {
                 return [
                   `${oIcon} ${shortNameOf(o.trader.id, o.trader.name)}`,
                   fmtTgUsd(o.eq),
-                  rtBold(fmtTgSignedUsd(o.net)),
+                  rtThemedPnl(theme, fmtTgSignedUsd(o.net), o.net),
                 ];
               }),
             )
@@ -1568,14 +1646,51 @@ export class TelegramNotifier {
       richMessage = buildRichMessage([
         richHeading(`☀️ 每日早报 · ${primary.trader.name} ${fmtTgSignedUsd(primary.net)}`),
         richParagraph(pullLine),
+        theme === 'bar'
+          ? richButtonRow([
+              {
+                text: `${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`,
+                style: 'primary',
+                callback_data: TELEGRAM_NOOP_CALLBACK,
+              },
+              {
+                text: `昨日 ${fmtTgSignedUsd(primary.net)}`,
+                ...(yStyle ? { style: yStyle } : {}),
+                callback_data: TELEGRAM_NOOP_CALLBACK,
+              },
+              {
+                text: `累计 ${fmtTgSignedPct(primary.retPct, 1)}`,
+                ...(tStyle ? { style: tStyle } : {}),
+                callback_data: TELEGRAM_NOOP_CALLBACK,
+              },
+            ])
+          : null,
         richKvTable([
           ['模式', `${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`],
-          ['昨日已实现', [rtBold(fmtTgSignedUsd(primary.net)), ` (${yTradePart})`]],
+          [
+            '昨日已实现',
+            [rtThemedPnl(theme, fmtTgSignedUsd(primary.net), primary.net, { dotOnBar: false }), ` (${yTradePart})`],
+          ],
           ['当前净值', [rtBold(fmtTgUsd(primary.eq)), ` (${fmtTgSignedPct(primary.retPct, 1)})`]],
-          ['累计收益', [rtBold(fmtTgSignedUsd(primary.totalPnl)), ` · ${primary.openPos.length} 仓`]],
+          [
+            '累计收益',
+            [rtThemedPnl(theme, fmtTgSignedUsd(primary.totalPnl), primary.totalPnl, { dotOnBar: false }), ` · ${primary.openPos.length} 仓`],
+          ],
         ]),
         peerTable ? richDivider() : null,
         peerTable,
+        theme === 'bar'
+          ? richButtonRow([
+              {
+                text: '看总览 →',
+                style: 'link',
+                callback_data: primary ? `focus:ov:${primary.trader.id}` : 'nav:overview',
+              },
+              ...(active.length > 1
+                ? [{ text: '看赛马 →', style: 'link' as const, callback_data: 'nav:race' }]
+                : []),
+            ])
+          : null,
         richFooter(`${todayKey} 昨日复盘 · 点下方切换机器人或看赛马`),
       ]);
     }
