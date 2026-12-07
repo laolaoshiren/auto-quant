@@ -39,6 +39,7 @@ import {
   fmtTime,
   fmtUsd,
   fmtUsdSigned,
+  fmtPriceUsd,
   formatCandlePrice,
   isNum,
   marginModeLabel,
@@ -580,15 +581,36 @@ test('★ orderMarginMode：落库值优先于当前持仓，且必须说清值�
   );
 });
 
-test('★★★ formatCandlePrice：极低价币（< 0.001）动态给足小数位，绝不显示 0.000000', () => {
-  assert.equal(formatCandlePrice(95_000.5), '95,000.50');
+test('★★★ fmtPriceUsd：省略小数末尾无意义 0 且保留有效精度', () => {
+  assert.equal(fmtPriceUsd(0.0039), '0.0039', '不输出 0.00390000');
+  assert.equal(fmtPriceUsd(0.00348), '0.00348', '不输出 0.00348000');
+  assert.equal(fmtPriceUsd(0.0035727), '0.0035727', '不输出 0.00357270');
+  assert.equal(fmtPriceUsd(0.00354787), '0.00354787', '非零有效位完整保留');
+  assert.equal(fmtPriceUsd(0.00000042), '0.00000042', '极低价币不截断为 0');
+  assert.equal(fmtPriceUsd(0.025), '0.025');
+  assert.equal(fmtPriceUsd(84.48), '84.48', '不输出 84.4800');
+  assert.equal(fmtPriceUsd(90.4), '90.4', '不输出 90.4000');
+  assert.equal(fmtPriceUsd(85.7081), '85.7081');
+  assert.equal(fmtPriceUsd(463.65), '463.65', '不输出 463.650');
+  assert.equal(fmtPriceUsd(494), '494');
+  assert.equal(fmtPriceUsd(62_400), '62,400');
+  assert.equal(fmtPriceUsd(45_000.2), '45,000.2');
+  assert.equal(fmtPriceUsd(0), '0');
+  assert.equal(fmtPriceUsd(-1e-15), '0', '极小负数四舍五入为零不带负号');
+  assert.equal(fmtPriceUsd(null), '—');
+});
+
+test('★★★ formatCandlePrice：省略小数末尾 0 且极低价币（< 0.001）绝不截断为 0', () => {
+  assert.equal(formatCandlePrice(95_000.5), '95,000.5');
   assert.equal(formatCandlePrice(180.425), '180.425');
-  assert.equal(formatCandlePrice(0.2541), '0.254100');
-  assert.equal(formatCandlePrice(0.000842), '0.0008420');
-  assert.equal(formatCandlePrice(0.00000842), '0.000008420', 'PEPE 量级保留有效数字');
-  assert.equal(formatCandlePrice(0.00000042), '0.0000004200', '★ 绝不截成 0.000000');
-  assert.equal(formatCandlePrice(0), '0.00');
-  assert.equal(formatCandlePrice(-95_000.5), '-95,000.50', '负区按绝对值选档位');
+  assert.equal(formatCandlePrice(84.48), '84.48');
+  assert.equal(formatCandlePrice(0.2541), '0.2541');
+  assert.equal(formatCandlePrice(0.0039), '0.0039');
+  assert.equal(formatCandlePrice(0.000842), '0.000842');
+  assert.equal(formatCandlePrice(0.00000842), '0.00000842', 'PEPE 量级保留有效数字');
+  assert.equal(formatCandlePrice(0.00000042), '0.00000042', '★ 绝不截成 0');
+  assert.equal(formatCandlePrice(0), '0');
+  assert.equal(formatCandlePrice(-95_000.5), '-95,000.5', '负区按绝对值选档位');
   assert.equal(formatCandlePrice(Number.NaN), '—');
 });
 

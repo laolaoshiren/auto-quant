@@ -374,15 +374,19 @@ function trimTrailingDecimals(fixed: string, minDecimals: number): string {
 }
 
 /**
- * 面向手机阅读的价格格式化：
- * 绝不出现 JS 浮点长尾（如 `65.96467644846301`）或科学计数法（如 `1.2e-5`）。
+ * 面向手机阅读的价格格式化（与网页 `fmtPriceUsd` 一致省略小数末尾 `0`）：
+ * 绝不出现 JS 浮点长尾（如 `65.96467644846301`）、多余尾零（如 `0.00390000`）或常见币科学计数法（如 `1.2e-5`）。
  */
 export function fmtTgPrice(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v) || v <= 0) return '—';
-  if (v >= 100) return v.toFixed(2);
-  if (v >= 1) return trimTrailingDecimals(v.toFixed(4), 2);
-  if (v >= 0.01) return trimTrailingDecimals(v.toFixed(5), 4);
-  if (v >= 1e-7) return trimTrailingDecimals(v.toFixed(8), 4);
+  if (v >= 1000) return trimTrailingDecimals(v.toFixed(2), 0);
+  if (v >= 100) return trimTrailingDecimals(v.toFixed(3), 0);
+  if (v >= 1) return trimTrailingDecimals(v.toFixed(4), 0);
+  if (v >= 0.01) return trimTrailingDecimals(v.toFixed(5), 0);
+  if (v >= 1e-7) return trimTrailingDecimals(v.toFixed(8), 0);
+  if (v >= 1e-11) {
+    return trimTrailingDecimals(v.toFixed(Math.min(12, Math.floor(-Math.log10(v)) + 4)), 0);
+  }
   return v.toExponential(2);
 }
 

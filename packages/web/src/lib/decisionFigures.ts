@@ -97,21 +97,23 @@ export function formatPctOffset(target: number, base: number | null | undefined)
   return `${sign}${pct.toFixed(2)}%`;
 }
 
-/** 按参考价位量级格式化带符号价格增减量（如 `+330.00`、`-0.00140`、`+0.0500`）。 */
+/** 按参考价位量级格式化带符号价格增减量并省略末尾 0（如 `+330`、`-0.0014`、`+0.05`）。 */
 export function formatSignedPriceDelta(delta: number, refPrice: number): string {
   const abs = Math.abs(delta);
   const scale = Math.max(Math.abs(refPrice), abs);
   let digits = 2;
-  if (scale < 0.01) digits = 6;
+  if (scale < 0.01) digits = 8;
   else if (scale < 1) digits = 5;
   else if (scale < 10) digits = 4;
   else if (scale < 100) digits = 3;
   else digits = 2;
-  const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
-  return `${sign}${abs.toLocaleString('en-US', {
-    minimumFractionDigits: digits,
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
     maximumFractionDigits: digits,
-  })}`;
+  });
+  if (formatted === '0') return '0';
+  const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
+  return `${sign}${formatted}`;
 }
 
 /** 合并执行日志结构化字段（新记录权威）与 `userPrompt` 持仓摘要（历史记录兜底）。 */

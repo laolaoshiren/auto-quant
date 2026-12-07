@@ -312,7 +312,7 @@ export function fmtDrawdownPercent(value: number | null | undefined, digits = 2)
 }
 
 /**
- * 价格。
+ * 价格（省略无意义的小数末尾 `0`，如 `0.00390000` → `0.0039`、`90.4000` → `90.4`）。
  *
  * 结算币种（USDT）是**协议约定**而不是这个函数能推出来的：合约价格一律以
  * 结算币种报价，所以单位写进名字，避免出现「`fmtPrice` 到底是不是美元」这种疑问。
@@ -320,37 +320,59 @@ export function fmtDrawdownPercent(value: number | null | undefined, digits = 2)
 export function fmtPriceUsd(value: number | null | undefined): string {
   if (!isNum(value)) return '—';
   const abs = Math.abs(value);
-  const digits = abs >= 1000 ? 2 : abs >= 100 ? 3 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 8;
-  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  const digits =
+    abs === 0
+      ? 0
+      : abs >= 1000
+        ? 2
+        : abs >= 100
+          ? 3
+          : abs >= 1
+            ? 4
+            : abs >= 0.01
+              ? 5
+              : abs >= 0.0001
+                ? 8
+                : Math.min(12, Math.max(8, Math.floor(-Math.log10(abs)) + 4));
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  });
+  if (formatted === '0') return '0';
+  return `${value < 0 ? '-' : ''}${formatted}`;
 }
 
 /** 旧的、名字里没有单位的价格格式化器 —— 保留给尚未迁移的调用处。 */
 export const fmtPrice = fmtPriceUsd;
 
 /**
- * K 线纵轴与十字光标的价格格式化器。
+ * K 线纵轴、价格线标签与十字光标的价格格式化器（同样省略小数末尾 `0`）。
  *
- * 与通用 `fmtPriceUsd` 类似，但对极低价币（如 `< 0.001` 的 PEPE / BTTC / SHIB）
+ * 与通用 `fmtPriceUsd` 类似，对极低价币（如 `< 0.001` 的 PEPE / BTTC / SHIB）
  * 动态计算前导零并至少保留 4 位有效数字（最多 12 位小数），避免固定 6 位小数把
- * `0.00000042` 截成 `0.000000`；同时按绝对值选档位，避免十字光标移到负区时精度突变。
+ * `0.00000042` 截成 `0`；同时按绝对值选档位，避免十字光标移到负区时精度突变。
  */
 export function formatCandlePrice(price: number): string {
   if (!Number.isFinite(price)) return '—';
   const abs = Math.abs(price);
   const digits =
     abs === 0
-      ? 2
+      ? 0
       : abs >= 1000
         ? 2
-        : abs >= 1
+        : abs >= 100
           ? 3
-          : abs >= 0.001
-            ? 6
-            : Math.min(12, Math.max(6, Math.floor(-Math.log10(abs)) + 4));
-  return price.toLocaleString('en-US', {
-    minimumFractionDigits: digits,
+          : abs >= 1
+            ? 4
+            : abs >= 0.001
+              ? 6
+              : Math.min(12, Math.max(6, Math.floor(-Math.log10(abs)) + 4));
+  const formatted = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
     maximumFractionDigits: digits,
   });
+  if (formatted === '0') return '0';
+  return `${price < 0 ? '-' : ''}${formatted}`;
 }
 
 /** 仓位数量（币本位），不带单位后缀：单位是具体交易对的基础币。 */

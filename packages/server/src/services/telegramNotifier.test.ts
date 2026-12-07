@@ -78,13 +78,19 @@ test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 动态语义表情�
   assert.equal(maskTelegramToken('short'), '••••••');
   assert.equal(escapeTelegramHtml('<script>&"a"'), '&lt;script&gt;&amp;"a"');
 
-  // 价格格式化：绝不出现 JS 浮点长尾或科学计数法
-  assert.equal(fmtTgPrice(68421.5), '68421.50');
+  // 价格格式化：省略小数末尾无意义 0，绝不出现 JS 浮点长尾或常见币科学计数法
+  assert.equal(fmtTgPrice(68421.5), '68421.5');
+  assert.equal(fmtTgPrice(62000), '62000');
   assert.equal(fmtTgPrice(142.35), '142.35');
+  assert.equal(fmtTgPrice(180.425), '180.425');
+  assert.equal(fmtTgPrice(90.4), '90.4');
   assert.equal(fmtTgPrice(65.96467644846301), '65.9647');
   assert.equal(fmtTgPrice(2.15), '2.15');
   assert.equal(fmtTgPrice(0.1642), '0.1642');
+  assert.equal(fmtTgPrice(0.025), '0.025');
+  assert.equal(fmtTgPrice(0.0039), '0.0039');
   assert.equal(fmtTgPrice(0.00001234), '0.00001234');
+  assert.equal(fmtTgPrice(0.0000000042), '0.0000000042');
   assert.equal(fmtTgPrice(null), '—');
   assert.equal(fmtTgPrice(0), '—');
 
