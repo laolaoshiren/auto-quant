@@ -19,6 +19,7 @@ import {
   pnlColor,
   timeAgo,
 } from '../../lib/format';
+import { formatTakeProfitDisplay } from '../../lib/aiNative';
 import { pickPositions } from '../../lib/pickPositions';
 import { MAX_ROWS, useDelayedSpinner } from './useTablePaging';
 import {
@@ -335,8 +336,12 @@ export function PositionsTable({
               const protection = isForeign ? null : resolveProtectionState(position, rMultiple);
               const protectionPending = !isForeign && position.protectionPending === true;
               const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
-              const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
-              const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
+              const stopDistance = position.stopLoss && position.stopLoss > 0 ? distancePercent(refPrice, position.stopLoss) : null;
+              const tpDisplay = formatTakeProfitDisplay(position.takeProfit, { isForeign, protectionPending });
+              const targetDistance =
+                tpDisplay.kind === 'price' && position.takeProfit
+                  ? distancePercent(refPrice, position.takeProfit)
+                  : null;
               const heldText = isForeign
                 ? '—'
                 : fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
@@ -446,15 +451,29 @@ export function PositionsTable({
                     <td className="td num whitespace-nowrap text-right text-ink-hi">{fmtPrice(position.markPrice)}</td>
 
                     <td className="td num whitespace-nowrap text-right">
-                      <div className={cn('text-base', isForeign && !position.takeProfit ? 'text-ink-faint' : 'text-up')}>
-                        {position.takeProfit
-                          ? fmtPrice(position.takeProfit)
-                          : isForeign
-                            ? '—'
-                            : protectionPending
-                              ? '挂单中'
-                              : '无'}
-                      </div>
+                      {tpDisplay.kind === 'trailing' ? (
+                        <Badge
+                          tone="muted"
+                          className="cursor-help text-[11px]"
+                          title={tpDisplay.title}
+                          data-aq-tip={tpDisplay.title}
+                        >
+                          {tpDisplay.text}
+                        </Badge>
+                      ) : (
+                        <div
+                          className={cn(
+                            'text-base',
+                            tpDisplay.kind === 'foreign'
+                              ? 'text-ink-faint'
+                              : tpDisplay.kind === 'pending'
+                                ? 'text-warn'
+                                : 'text-up',
+                          )}
+                        >
+                          {tpDisplay.text}
+                        </div>
+                      )}
                       {targetDistance && (
                         <div className="text-xs text-ink-lo" title="止盈距当前标记价幅度">
                           {targetDistance}
@@ -658,8 +677,12 @@ export function PositionsTable({
           const protection = isForeign ? null : resolveProtectionState(position, rMultiple);
           const protectionPending = !isForeign && position.protectionPending === true;
           const refPrice = position.markPrice > 0 ? position.markPrice : position.entryPrice;
-          const stopDistance = position.stopLoss ? distancePercent(refPrice, position.stopLoss) : null;
-          const targetDistance = position.takeProfit ? distancePercent(refPrice, position.takeProfit) : null;
+          const stopDistance = position.stopLoss && position.stopLoss > 0 ? distancePercent(refPrice, position.stopLoss) : null;
+          const tpDisplay = formatTakeProfitDisplay(position.takeProfit, { isForeign, protectionPending });
+          const targetDistance =
+            tpDisplay.kind === 'price' && position.takeProfit
+              ? distancePercent(refPrice, position.takeProfit)
+              : null;
           const heldText = isForeign
             ? '—'
             : fmtDuration((Date.now() - new Date(position.openedAt).getTime()) / 60_000);
@@ -801,16 +824,32 @@ export function PositionsTable({
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <span className="text-[11px] text-ink-lo">止盈</span>
-                  <span className={cn('font-medium', isForeign && !position.takeProfit ? 'text-ink-faint' : 'text-up')}>
-                    {position.takeProfit
-                      ? fmtPrice(position.takeProfit)
-                      : isForeign
-                        ? '—'
-                        : protectionPending
-                          ? '挂单中'
-                          : '无'}
-                    {targetDistance ? <span className="ml-1 text-ink-lo">{targetDistance}</span> : null}
-                  </span>
+                  {tpDisplay.kind === 'trailing' ? (
+                    <span className="inline-flex items-center">
+                      <Badge
+                        tone="muted"
+                        className="cursor-help text-[11px]"
+                        title={tpDisplay.title}
+                        data-aq-tip={tpDisplay.title}
+                      >
+                        {tpDisplay.text}
+                      </Badge>
+                    </span>
+                  ) : (
+                    <span
+                      className={cn(
+                        'font-medium',
+                        tpDisplay.kind === 'foreign'
+                          ? 'text-ink-faint'
+                          : tpDisplay.kind === 'pending'
+                            ? 'text-warn'
+                            : 'text-up',
+                      )}
+                    >
+                      {tpDisplay.text}
+                      {targetDistance ? <span className="ml-1 text-ink-lo">{targetDistance}</span> : null}
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <span className="text-[11px] text-ink-lo">止损</span>

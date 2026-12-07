@@ -139,8 +139,14 @@ import {
   Maximize2,
   Minimize2,
 } from 'lucide-react';
-import type { DecisionRecord, ExchangeId } from '@aq/shared';
-import { api } from '../lib/api';
+import {
+  isAiNative,
+  type AiTrajectoryView,
+  type DecisionRecord,
+  type ExchangeId,
+  type TraderMode,
+} from '@aq/shared';
+import { ApiError, api } from '../lib/api';
 import { useLiveCycle, useEvents, type LiveCycle } from '../lib/store';
 import { FeedErrorBoundary } from './FeedErrorBoundary';
 import { usePolled } from '../lib/hooks';
@@ -232,6 +238,7 @@ function mergeFresh(prev: DecisionRecord[], rows: DecisionRecord[]): DecisionRec
 
 export function DecisionFeed({
   traderId,
+  traderMode,
   running,
   actions,
   nextCycleAt = null,
@@ -241,6 +248,8 @@ export function DecisionFeed({
   onSelectSymbol,
 }: {
   traderId: number;
+  /** 机器人运行模式（仅 `ai_native` 并发拉取工具调用轨迹）。 */
+  traderMode?: TraderMode;
   running?: boolean;
   actions?: ReactNode;
   nextCycleAt?: number | null;
@@ -404,6 +413,110 @@ export function DecisionFeed({
    * `error #310`，整个机器人详情页白屏（`typecheck` 完全不查这个）。
    */
   const runs = useMemo(() => groupCycles(records), [records]);
+
+  /* ------------------------------------------------------------------------ */
+  /*  AI 原生（ai_native）工具调用轨迹并发拉取（Promise.allSettled · 零串行）     */
+  /* ------------------------------------------------------------------------ */
+  const isNativeMode = traderMode !== undefined && isAiNative(traderMode);
+  const [trajectoriesByRecord, setTrajectoriesByRecord] = useState<Record<number, AiTrajectoryView>>({});
+  const [trajectoriesByCycle, setTrajectoriesByCycle] = useState<Record<number, AiTrajectoryView>>({});
+  const fetchedTrajectoryIdsRef = useRef<Set<number>>(new Set());
+  const trajectoryBatchKeyRef = useRef<string | null>(null);
+  const trajectoryUnsupportedRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setTrajectoriesByRecord({});
+    setTrajectoriesByCycle({});
+    fetchedTrajectoryIdsRef.current = new Set();
+    trajectoryBatchKeyRef.current = null;
+    trajectoryUnsupportedRef.current = null;
+  }, [traderId, isNativeMode]);
+
+  const visibleRecordIds = useMemo(
+    () => (isNativeMode ? runs.map((run) => run.record.id).filter((id) => id > 0) : []),
+    [isNativeMode, runs],
+  );
+  const visibleRecordKey = visibleRecordIds.join(',');
+
+  useEffect(() => {
+    if (!isNativeMode || !Number.isFinite(traderId) || visibleRecordIds.length === 0) return;
+    if (trajectoryUnsupportedRef.current === traderId) return;
+
+    const ac = new AbortController();
+    const headId = visibleRecordIds[0] ?? 0;
+    const batchKey = `${traderId}:${headId}`;
+    const needHeadBatch = trajectoryBatchKeyRef.current !== batchKey;
+    const extraMissingIds = needHeadBatch
+      ? visibleRecordIds.slice(FEED_PAGE_SIZE).filter((id) => !fetchedTrajectoryIdsRef.current.has(id))
+      : visibleRecordIds.filter((id) => !fetchedTrajectoryIdsRef.current.has(id));
+
+    if (!needHeadBatch && extraMissingIds.length === 0) return;
+
+    if (needHeadBatch) {
+      trajectoryBatchKeyRef.current = batchKey;
+      for (const id of visibleRecordIds.slice(0, FEED_PAGE_SIZE)) {
+        fetchedTrajectoryIdsRef.current.add(id);
+      }
+    }
+    const batchMissing = extraMissingIds.slice(0, FEED_PAGE_SIZE);
+    for (const id of batchMissing) {
+      fetchedTrajectoryIdsRef.current.add(id);
+    }
+
+    const tasks: Array<Promise<{ items: AiTrajectoryView[] }>> = [];
+    if (needHeadBatch) {
+      tasks.push(api.aiNativeTrajectories(traderId, { limit: FEED_PAGE_SIZE, offset: 0, signal: ac.signal }));
+    }
+    for (const recId of batchMissing) {
+      tasks.push(
+        api.aiNativeTrajectories(traderId, {
+          decisionRecordId: recId,
+          limit: 1,
+          signal: ac.signal,
+        }),
+      );
+    }
+
+    void Promise.allSettled(tasks).then((results) => {
+      if (ac.signal.aborted || traderIdRef.current !== traderId) return;
+      const byRecord: Record<number, AiTrajectoryView> = {};
+      const byCycle: Record<number, AiTrajectoryView> = {};
+      let sawItems = false;
+      let all404 = true;
+
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          all404 = false;
+          for (const item of res.value.items ?? []) {
+            sawItems = true;
+            if (typeof item.decisionRecordId === 'number' && item.decisionRecordId > 0) {
+              byRecord[item.decisionRecordId] = item;
+            }
+            if (typeof item.cycleNumber === 'number' && item.cycleNumber > 0) {
+              byCycle[item.cycleNumber] = item;
+            }
+          }
+        } else {
+          const reason = res.reason;
+          if (!(reason instanceof ApiError && reason.status === 404)) {
+            all404 = false;
+          }
+        }
+      }
+
+      if (all404 && results.length > 0) {
+        trajectoryUnsupportedRef.current = traderId;
+        return;
+      }
+
+      if (sawItems) {
+        setTrajectoriesByRecord((prev) => ({ ...prev, ...byRecord }));
+        setTrajectoriesByCycle((prev) => ({ ...prev, ...byCycle }));
+      }
+    });
+
+    return () => ac.abort();
+  }, [isNativeMode, traderId, visibleRecordKey, visibleRecordIds]);
 
   /**
    * 下一页的游标 = **手里最小的 id**，也就是"比我现在有的都更早"。
@@ -769,6 +882,13 @@ export function DecisionFeed({
                     pricing={tokenPricing}
                     isLatest={runIndex === 0}
                     onSelectSymbol={onSelectSymbol}
+                    trajectory={
+                      isNativeMode
+                        ? (trajectoriesByRecord[run.record.id] ??
+                          trajectoriesByCycle[run.record.cycleNumber] ??
+                          null)
+                        : null
+                    }
                   />
                   {run.repeats.length > 0 && <RepeatedCycles repeats={run.repeats} />}
                 </FeedErrorBoundary>

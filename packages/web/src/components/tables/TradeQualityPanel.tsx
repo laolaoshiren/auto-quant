@@ -15,11 +15,13 @@ import {
 } from 'lucide-react';
 import {
   closeReasonLabel,
+  isAiNative,
   type CounterfactualVerdict,
-  type TradeQualityReport,
+  type TraderMode,
 } from '@aq/shared';
-import { api } from '../../lib/api';
+import { api, type TradeQualityReportView } from '../../lib/api';
 import { fmtPercent, fmtProfitFactor, fmtTime, fmtUsd, fmtUsdSigned, pnlColor } from '../../lib/format';
+import { AiNativeSkippedOutcomesSection, PlaybookAttributionTable } from '../AiNativePanels';
 import { Badge, Button, Empty, ErrorNote, Spinner3, cn } from '../ui';
 import { SideBadge } from '../Badges';
 
@@ -50,17 +52,19 @@ function fmtPostExcursions(mfe: number | null | undefined, mae: number | null | 
 
 export function TradeQualityPanel({
   traderId,
+  traderMode,
   refreshToken = 0,
   onSelectSymbol,
   fillHeight = false,
 }: {
   traderId: number;
+  traderMode?: TraderMode;
   refreshToken?: number;
   onSelectSymbol?: (symbol: string) => void;
   fillHeight?: boolean;
 }) {
   const [days, setDays] = useState<number | null>(null);
-  const [report, setReport] = useState<TradeQualityReport | null>(null);
+  const [report, setReport] = useState<TradeQualityReportView | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshingCf, setRefreshingCf] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -141,8 +145,17 @@ export function TradeQualityPanel({
 
   if (!report) return null;
 
-  const { summary, byCloseReason, byEntryType, symbolRanking, counterfactualSummary, counterfactuals, insights } =
-    report;
+  const {
+    summary,
+    byCloseReason,
+    byEntryType,
+    byPlaybook,
+    symbolRanking,
+    counterfactualSummary,
+    counterfactuals,
+    insights,
+  } = report;
+  const showSkippedOutcomes = traderMode !== undefined && isAiNative(traderMode);
 
   return (
     <div
@@ -442,6 +455,9 @@ export function TradeQualityPanel({
             </div>
           </div>
 
+          {/* 按策略剧本归因（存在数据时渲染） */}
+          {byPlaybook && byPlaybook.length > 0 && <PlaybookAttributionTable rows={byPlaybook} />}
+
           {/* 平仓后 +4h / +12h 反事实复盘表 */}
           <div className="overflow-hidden rounded-lg border border-base-750 bg-base-900/60">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-base-800 px-3 py-1.5">
@@ -578,6 +594,15 @@ export function TradeQualityPanel({
             )}
           </div>
         </>
+      )}
+
+      {/* AI 原生专属：放弃机会反事实回验（即使暂无已平仓成交也照常展示） */}
+      {showSkippedOutcomes && (
+        <AiNativeSkippedOutcomesSection
+          traderId={traderId}
+          refreshToken={refreshToken}
+          onSelectSymbol={onSelectSymbol}
+        />
       )}
     </div>
   );

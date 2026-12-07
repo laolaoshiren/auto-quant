@@ -14,6 +14,7 @@ import {
   fmtCompactTokens,
   fmtTokenCostUsd,
   formatCycleCostTooltip,
+  type AiTrajectoryView,
   type Decision,
   type DecisionRecord,
   type ExecutionLogEntry,
@@ -23,6 +24,7 @@ import {
 import type { MarketSymbol } from '../../lib/api';
 import { resolveFigureContext } from '../../lib/decisionFigures';
 import { fmtDateTime, fmtInt, fmtLatency, timeAgo } from '../../lib/format';
+import { AiNativeToolTraceCollapsible } from '../AiNativePanels';
 import { actionLabel, isPendingOrderWaitDecision } from '../DecisionAudit';
 import { isManagedTrajectoryEntry, resolveManagedStageChips } from '../PowerlineTrajectory';
 import { cn } from '../ui';
@@ -240,6 +242,7 @@ export function CycleBlock({
   pricing = null,
   isLatest = false,
   onSelectSymbol,
+  trajectory = null,
 }: {
   record: DecisionRecord;
   symbols: MarketSymbol[];
@@ -247,6 +250,8 @@ export function CycleBlock({
   /** 是否为当前决策流最新一轮（第 1 条）：最新空仓轮展示前 2 条紧凑 wait，skip 永远折叠。 */
   isLatest?: boolean;
   onSelectSymbol?: (symbol: string) => void;
+  /** `ai_native` 模式关联的完整工具调用轨迹（其他模式省略）。 */
+  trajectory?: AiTrajectoryView | null;
 }) {
   const [candidatesOpen, setCandidatesOpen] = useState(false);
   const [fillerOnlyOpen, setFillerOnlyOpen] = useState(false);
@@ -385,6 +390,13 @@ export function CycleBlock({
 
           {primaryItems.length === 0 && watchItems.length === 0 && fillerRows.length > 0 && (
             <span className="num text-[11px] text-ink-faint">观望 {fillerRows.length}</span>
+          )}
+
+          {trajectory && trajectory.toolTrace.length > 0 && (
+            <span className="num inline-flex shrink-0 items-center gap-0.5 rounded border border-base-700 bg-base-900/70 px-1.5 py-0.5 text-[10.5px] text-ink-mid">
+              <span aria-hidden>🛠️</span>
+              {trajectory.toolTrace.length}
+            </span>
           )}
 
           <span className="ml-auto shrink-0 text-[11px] font-medium text-accent">展开</span>
@@ -651,6 +663,13 @@ export function CycleBlock({
             </ul>
           );
         })()}
+        {trajectory && trajectory.toolTrace.length > 0 && (
+          <AiNativeToolTraceCollapsible
+            toolTrace={trajectory.toolTrace}
+            roundsUsed={trajectory.roundsUsed}
+            regime={trajectory.regime}
+          />
+        )}
       </div>
 
       <CycleDetails

@@ -19,7 +19,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { MarginMode, OrderRecord, TradeRecord } from '@aq/shared';
+import type { MarginMode, OrderRecord, TradeRecord, TraderMode } from '@aq/shared';
 import { api, type ManagedThesisView } from '../../lib/api';
 import { isOpenOrder } from '../../lib/orderMerge';
 import { useEvents } from '../../lib/store';
@@ -71,6 +71,7 @@ function persistDockBodyHeight(value: number | null): void {
 
 export function TraderTables({
   traderId,
+  traderMode,
   tab,
   onChange,
   positionCount,
@@ -85,6 +86,7 @@ export function TraderTables({
   theses,
 }: {
   traderId: number;
+  traderMode?: TraderMode;
   tab: TraderTabId;
   onChange: (tab: TraderTabId) => void;
   positionCount: number;
@@ -574,6 +576,7 @@ export function TraderTables({
         {tab === 'diagnostics' && (
           <TradeQualityPanel
             traderId={traderId}
+            traderMode={traderMode}
             refreshToken={token}
             onSelectSymbol={onSelectSymbol}
             fillHeight={hasManualHeight}

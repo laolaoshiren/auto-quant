@@ -4,6 +4,7 @@ import { useEvents } from '../../lib/store';
 import { usePolled } from '../../lib/hooks';
 import { Badge, ErrorNote, Spinner3 } from '../ui';
 import { SideBadge } from '../Badges';
+import { formatPlaybookLabel } from '../../lib/aiNative';
 import { closeReasonLabel } from '../../lib/summaries';
 import {
   NET_PNL_FORMULA,
@@ -206,8 +207,20 @@ export function TradesTable({
                       <div className="text-xs text-ink-mid">持仓 {fmtDuration(trade.holdMinutes)}</div>
                     </td>
                     <td className="td font-semibold text-ink-hi">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
+                        {(() => {
+                          const pb = formatPlaybookLabel(trade.playbook);
+                          if (!pb) return null;
+                          return (
+                            <span
+                              className="rounded border border-violet-400/35 bg-violet-500/12 px-1 py-px text-[10px] font-medium leading-tight text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-800"
+                              title={`策略剧本：${pb}`}
+                            >
+                              {pb}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </td>
                     <td className="td whitespace-nowrap">
@@ -290,6 +303,18 @@ export function TradesTable({
                   <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
                   <SideBadge side={trade.side} />
                   <span className="num text-xs text-ink-faint">{trade.leverage}x</span>
+                  {(() => {
+                    const pb = formatPlaybookLabel(trade.playbook);
+                    if (!pb) return null;
+                    return (
+                      <span
+                        className="rounded border border-violet-400/35 bg-violet-500/12 px-1 py-px text-[10px] font-medium leading-tight text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-800"
+                        title={`策略剧本：${pb}`}
+                      >
+                        {pb}
+                      </span>
+                    );
+                  })()}
                   <div className={`num ml-auto text-right font-semibold ${pnlColor(trade.netPnl)}`} title={feeBreakdownTitle}>
                     <span className="text-sm">{fmtUsdSigned(trade.netPnl, 2)}</span>
                     <span className="ml-1 text-xs font-normal opacity-80">{fmtPercent(trade.pnlPercent)}</span>

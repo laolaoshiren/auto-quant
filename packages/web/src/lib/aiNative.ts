@@ -1,0 +1,262 @@
+/**
+ * 「AI 原生（实验）」模式纯展示与表单校验辅助函数。
+ *
+ * 保持零 React / DOM 强依赖，以便 `node:test` 在无 jsdom 环境下直接覆盖核心边界。
+ */
+import {
+  AI_NATIVE_SAFETY_BOUNDS,
+  AiNativePlaybookLabels,
+  buildAiNativeDefaultConfig,
+  clampAiNativeConfig,
+  isAiNative,
+  normalizeAiNativePlaybook,
+  StrategyConfigSchema,
+  type AiNativePlaybookRuleStatus,
+  type AiNativePlaybookTag,
+  type AiSkippedOutcomeVerdict,
+  type TraderMode,
+} from '@aq/shared';
+import { fmtPriceUsd } from './format';
+
+/** 新建 `ai_native` 纯模拟盘的默认起始本金（USDT，与纯量化基准 1:1 公平赛马）。 */
+export const AI_NATIVE_DEFAULT_PAPER_BALANCE = 100;
+
+/** 绑定真实交易所账户运行 `ai_native` 时必须由操作员手动勾选的确认文案。 */
+export const AI_NATIVE_LIVE_ACK_TEXT =
+  '我已知悉「AI 原生」为实验模式，放开 6 仓/5% 风险/可选无固定止盈，确认以子账号运行实盘';
+
+/** 无固定止盈时的悬停提示文案。 */
+export const TRAILING_TP_TITLE = '无固定止盈 · 依靠硬止损与追踪管理';
+
+/** `ai_native` 配置抽屉里锁定的不可绕过物理安全带徽章清单。 */
+export const AI_NATIVE_LOCKED_SEATBELTS: ReadonlyArray<{ label: string; title: string }> = [
+  { label: '强制硬止损 ON', title: '每笔开仓均在交易所实挂 STOP_MARKET 硬止损，禁止无止损裸奔' },
+  {
+    label: `强平距 >= ${AI_NATIVE_SAFETY_BOUNDS.minLiqToSlMultiple}×SL`,
+    title: '逐仓模式下强平价距入场价至少为止损距离的 2.5 倍，防止插针先爆仓',
+  },
+  { label: '止盈可选', title: '允许 takeProfit 为空，依靠硬止损与 AI 追踪止损捕获趋势' },
+  {
+    label: `总风险 <= ${AI_NATIVE_SAFETY_BOUNDS.maxTotalRiskPct}%`,
+    title: '全部持仓与挂单合计初始止损风险硬顶 20% 权益',
+  },
+];
+
+export interface AiNativeEditableBounds {
+  maxPositions: number;
+  maxLeverage: number;
+  maxSingleTradeRiskPct: number;
+  minQuoteVolume24hUsd: number;
+  maxDailyLossPercent: number;
+  maxTotalDrawdownPercent: number;
+}
+
+/**
+ * 将 `trades.playbook` / `decision.playbook` 安全映射为中文短标；未知或空返回 `null`。
+ */
+export function formatPlaybookLabel(raw: string | null | undefined): string | null {
+  const tag: AiNativePlaybookTag | null = normalizeAiNativePlaybook(raw);
+  return tag ? AiNativePlaybookLabels[tag] : null;
+}
+
+export interface TakeProfitDisplay {
+  kind: 'price' | 'trailing' | 'pending' | 'foreign';
+  text: string;
+  title?: string;
+}
+
+/**
+ * 统一格式化持仓/决策的止盈显示：
+ * - 有效正数 → 省略末尾零的价格文本（`fmtPriceUsd`）；
+ * - 他机/手动持仓缺失 → `—`；
+ * - 保护单挂载中 → `挂单中`；
+ * - `null` / `undefined` / `<= 0` → `追踪`（无固定止盈，依靠硬止损与追踪管理）。
+ */
+export function formatTakeProfitDisplay(
+  takeProfit: number | null | undefined,
+  options?: { isForeign?: boolean; protectionPending?: boolean },
+): TakeProfitDisplay {
+  if (typeof takeProfit === 'number' && Number.isFinite(takeProfit) && takeProfit > 0) {
+    return { kind: 'price', text: fmtPriceUsd(takeProfit) };
+  }
+  if (options?.isForeign) {
+    return { kind: 'foreign', text: '—' };
+  }
+  if (options?.protectionPending) {
+    return { kind: 'pending', text: '挂单中' };
+  }
+  return {
+    kind: 'trailing',
+    text: '追踪',
+    title: TRAILING_TP_TITLE,
+  };
+}
+
+/**
+ * 新建 `ai_native` 机器人时，是否必须要求操作员显式勾选实盘风险确认框。
+ *
+ * - 纯模拟盘（`exchangeAccountId === null`）无需确认；
+ * - 绑定测试网凭证（`accountTestnet === true`）无需确认；
+ * - 绑定真实交易所主网账户（`exchangeAccountId !== null && accountTestnet !== true`）一律要求确认。
+ */
+export function needsExperimentalLiveAck(input: {
+  mode: TraderMode;
+  exchangeAccountId: number | null;
+  accountTestnet?: boolean;
+}): boolean {
+  if (!isAiNative(input.mode)) return false;
+  if (input.exchangeAccountId === null) return false;
+  if (input.accountTestnet === true) return false;
+  return true;
+}
+
+/**
+ * 编辑 `ai_native` 机器人时，是否正在从模拟盘切换为真实资金实盘（需强制 `experimentalLiveAck: true`）。
+ */
+export function needsPatchExperimentalLiveAck(input: {
+  mode: TraderMode;
+  wasLive: boolean;
+  nextDryRun: boolean;
+  nextExchangeAccountId: number | null;
+  accountTestnet?: boolean;
+}): boolean {
+  if (!isAiNative(input.mode)) return false;
+  if (input.wasLive) return false;
+  if (input.nextDryRun) return false;
+  if (input.nextExchangeAccountId === null) return false;
+  if (input.accountTestnet === true) return false;
+  return true;
+}
+
+/**
+ * 根据是否需要确认及勾选状态，决定提交按钮是否应放行以及请求体是否附带 `experimentalLiveAck: true`。
+ */
+export function resolveExperimentalLiveAckGate(
+  required: boolean,
+  checked: boolean,
+): { canSubmit: boolean; payloadField: { experimentalLiveAck: true } | Record<string, never> } {
+  if (!required) {
+    return { canSubmit: true, payloadField: {} };
+  }
+  if (!checked) {
+    return { canSubmit: false, payloadField: {} };
+  }
+  return { canSubmit: true, payloadField: { experimentalLiveAck: true } };
+}
+
+/** 从 `trader.agentConfigJson` 解析 `ai_native` 可调安全带参数，缺省回落并钳制到 `AI_NATIVE_SAFETY_BOUNDS`。 */
+export function parseAiNativeEditableBounds(agentConfigJson: string | null | undefined): AiNativeEditableBounds {
+  let cfg = buildAiNativeDefaultConfig();
+  if (agentConfigJson && agentConfigJson.trim()) {
+    try {
+      const parsed = StrategyConfigSchema.safeParse(JSON.parse(agentConfigJson));
+      if (parsed.success) cfg = clampAiNativeConfig(parsed.data);
+    } catch {
+      /* ignore malformed JSON — fall back to safe defaults */
+    }
+  }
+  return {
+    maxPositions: cfg.riskControl.maxPositions,
+    maxLeverage: Math.min(cfg.riskControl.btcEthMaxLeverage, cfg.riskControl.altcoinMaxLeverage),
+    maxSingleTradeRiskPct: Math.max(0.5, cfg.riskControl.riskPerTradePercent),
+    minQuoteVolume24hUsd: cfg.coinSource.minQuoteVolume24h,
+    maxDailyLossPercent: cfg.circuitBreaker.maxDailyLossPercent,
+    maxTotalDrawdownPercent: cfg.circuitBreaker.maxTotalDrawdownPercent,
+  };
+}
+
+/** 校验 `ai_native` 可调参数；合法返回 `null`，越界返回中文错误提示。 */
+export function validateAiNativeEditableBounds(bounds: AiNativeEditableBounds): string | null {
+  const limit = AI_NATIVE_SAFETY_BOUNDS;
+  if (!Number.isInteger(bounds.maxPositions) || bounds.maxPositions < 1 || bounds.maxPositions > limit.maxPositions) {
+    return `最大持仓数必须为 1 至 ${limit.maxPositions} 的整数。`;
+  }
+  if (!Number.isInteger(bounds.maxLeverage) || bounds.maxLeverage < 1 || bounds.maxLeverage > limit.maxLeverage) {
+    return `最大杠杆倍数必须为 1 至 ${limit.maxLeverage} 的整数。`;
+  }
+  if (
+    !Number.isFinite(bounds.maxSingleTradeRiskPct) ||
+    bounds.maxSingleTradeRiskPct < 0.5 ||
+    bounds.maxSingleTradeRiskPct > limit.maxSingleTradeRiskPct
+  ) {
+    return `单笔最大风险必须在 0.5% 至 ${limit.maxSingleTradeRiskPct}% 之间。`;
+  }
+  if (!Number.isFinite(bounds.minQuoteVolume24hUsd) || bounds.minQuoteVolume24hUsd < limit.minQuoteVolume24hUsd) {
+    return `24h 最低成交额不得低于 ${(limit.minQuoteVolume24hUsd / 1_000_000).toFixed(0)}M USDT（${limit.minQuoteVolume24hUsd.toLocaleString('en-US')}）。`;
+  }
+  if (
+    !Number.isFinite(bounds.maxDailyLossPercent) ||
+    bounds.maxDailyLossPercent <= 0 ||
+    bounds.maxDailyLossPercent > limit.defaultDailyLossPct
+  ) {
+    return `日亏熔断必须开启且在 0% 以上、不超过 ${limit.defaultDailyLossPct}%。`;
+  }
+  if (
+    !Number.isFinite(bounds.maxTotalDrawdownPercent) ||
+    bounds.maxTotalDrawdownPercent <= 0 ||
+    bounds.maxTotalDrawdownPercent > limit.defaultTotalDrawdownPct
+  ) {
+    return `总回撤熔断必须开启且在 0% 以上、不超过 ${limit.defaultTotalDrawdownPct}%。`;
+  }
+  return null;
+}
+
+/** 策略手册规则状态展示元数据。 */
+export const PLAYBOOK_RULE_STATUS_META: Record<
+  AiNativePlaybookRuleStatus,
+  { label: string; tone: 'up' | 'muted' | 'warn' }
+> = {
+  active: { label: '生效中', tone: 'up' },
+  disabled: { label: '已停用', tone: 'muted' },
+  retired: { label: '已退休', tone: 'warn' },
+};
+
+/** 放弃机会反事实裁决展示元数据。 */
+export const SKIPPED_VERDICT_META: Record<
+  AiSkippedOutcomeVerdict | 'pending',
+  { label: string; tone: 'up' | 'down' | 'muted' | 'accent' }
+> = {
+  dodged_loss: { label: '躲坑', tone: 'up' },
+  missed_winner: { label: '踏空', tone: 'down' },
+  neutral: { label: '中性', tone: 'muted' },
+  pending: { label: '待回验', tone: 'accent' },
+};
+
+/**
+ * 兼容 `0..1` 比率与 `0..100` 百分比两种 `winRate` 口径，稳定渲染为 2 位小数百分比。
+ */
+export function formatPlaybookWinRate(winRate: number, wins: number, trades: number): string {
+  if (!Number.isFinite(trades) || trades <= 0) return '0.00%';
+  if (!Number.isFinite(winRate)) return `${((wins / trades) * 100).toFixed(2)}%`;
+  if (winRate > 1) return `${winRate.toFixed(2)}%`;
+  const expectedPct = (wins / trades) * 100;
+  const asRatioPct = winRate * 100;
+  const pct = Math.abs(asRatioPct - expectedPct) <= Math.abs(winRate - expectedPct) ? asRatioPct : winRate;
+  return `${pct.toFixed(2)}%`;
+}
+
+/** 触发浏览器下载受鉴权拉取回来的 Blob，并在释放事件循环后清理 ObjectURL。 */
+export function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** 将多行自定义 RSS 文本规范化为去重后的非空 URL 列表。 */
+export function parseCustomRssLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}

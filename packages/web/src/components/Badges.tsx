@@ -10,6 +10,7 @@ import clsx from 'clsx';
 import { Check, TriangleAlert, X } from 'lucide-react';
 import type { TraderMode, TraderStatus } from '@aq/shared';
 import { traderStatusLabel } from '@aq/shared';
+import { MODE_HINT, MODE_LABEL } from '../lib/glossary';
 import { Badge, Dot, type Tone } from './ui';
 import type { PreflightCheck } from '../lib/api';
 
@@ -79,15 +80,22 @@ export function SideBadge({ side }: { side: string }) {
 }
 
 /** 每种运行模式对应的标签文案与徽章样式（`Record<TraderMode, ...>` 保证编译期穷尽）。 */
-export const MODE_BADGE: Record<TraderMode, { text: string; className: string }> = {
-  ai_managed: { text: '智能托管', className: 'bg-up/15 text-up' },
-  quant: { text: '纯量化', className: 'bg-accent/15 text-accent' },
-  strategy: { text: '固定策略', className: 'bg-base-700/80 text-ink-soft' },
+export const MODE_BADGE: Record<TraderMode, { text: string; className: string; experimental?: boolean }> = {
+  ai_managed: { text: MODE_LABEL.ai_managed, className: 'bg-up/15 text-up' },
+  quant: { text: MODE_LABEL.quant, className: 'bg-accent/15 text-accent' },
+  ai_native: {
+    text: MODE_LABEL.ai_native,
+    className:
+      "border border-violet-400/35 bg-violet-500/14 text-violet-300 [[data-skin='light']_&]:border-violet-700/35 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800",
+    experimental: true,
+  },
+  strategy: { text: MODE_LABEL.strategy, className: 'bg-base-700/80 text-ink-soft' },
 };
 
 const MODE_INLINE_CLASS: Record<TraderMode, string> = {
   ai_managed: 'text-up',
   quant: 'text-accent',
+  ai_native: "text-violet-300 [[data-skin='light']_&]:text-violet-700",
   strategy: 'text-ink-lo',
 };
 
@@ -99,16 +107,33 @@ export function ModeBadge({
   variant?: 'pill' | 'inline';
 }) {
   const badge = MODE_BADGE[mode] ?? MODE_BADGE.strategy;
+  const hint = MODE_HINT[mode] ?? MODE_HINT.strategy;
   if (variant === 'inline') {
     return (
-      <span className={`inline-flex shrink-0 whitespace-nowrap text-xs font-medium ${MODE_INLINE_CLASS[mode] ?? MODE_INLINE_CLASS.strategy}`}>
-        {badge.text}
+      <span
+        className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium ${MODE_INLINE_CLASS[mode] ?? MODE_INLINE_CLASS.strategy}`}
+        title={hint}
+      >
+        <span>{badge.text}</span>
+        {badge.experimental && (
+          <span className="rounded bg-warn/15 px-1 py-px text-[9.5px] font-semibold leading-none text-warn">
+            实验
+          </span>
+        )}
       </span>
     );
   }
   return (
-    <span className={`inline-flex shrink-0 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-medium ${badge.className}`}>
-      {badge.text}
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 text-xs font-medium ${badge.className}`}
+      title={hint}
+    >
+      <span>{badge.text}</span>
+      {badge.experimental && (
+        <span className="rounded bg-warn/20 px-1 py-px text-[9.5px] font-semibold leading-none text-warn">
+          实验
+        </span>
+      )}
     </span>
   );
 }

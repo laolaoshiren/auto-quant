@@ -1,15 +1,27 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AI_MANAGED_PRESET_MODEL,
+  AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
   isAiDriven,
+  isAiNative,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
 } from '@aq/shared';
+import { FlaskConical, Lock, TriangleAlert } from 'lucide-react';
 import { api, type AiModelRow, type ExchangeAccountRow, type TraderRow } from '../lib/api';
+import {
+  AI_NATIVE_LIVE_ACK_TEXT,
+  AI_NATIVE_LOCKED_SEATBELTS,
+  needsPatchExperimentalLiveAck,
+  parseAiNativeEditableBounds,
+  resolveExperimentalLiveAckGate,
+  validateAiNativeEditableBounds,
+  type AiNativeEditableBounds,
+} from '../lib/aiNative';
 import { MODE_LABEL } from '../lib/glossary';
-import { fmtNum } from '../lib/format';
+import { fmtCompact, fmtNum } from '../lib/format';
 import {
   Badge,
   Button,
@@ -47,16 +59,27 @@ export function TraderConfigModal({
   const [busy, setBusy] = useState(false);
 
   const [name, setName] = useState('');
-  const [aiModelId, setAiModelId] = useState(0);
+  const [aiModelId, setAiModelId] = useState<number | ''>('');
   const [strategyId, setStrategyId] = useState<number | null>(null);
   const [managedRiskProfile, setManagedRiskProfile] = useState<ManagedRiskProfileId>(
     DEFAULT_MANAGED_RISK_PROFILE,
   );
+  const [aiNativeBounds, setAiNativeBounds] = useState<AiNativeEditableBounds>(() =>
+    parseAiNativeEditableBounds(null),
+  );
+  const [nextDryRun, setNextDryRun] = useState<boolean>(true);
+  const [nextExchangeAccountId, setNextExchangeAccountId] = useState<number | ''>('');
+  const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(15);
   const [baselineWarning, setBaselineWarning] = useState<string | null>(null);
   const prefilledFor = useRef<string | null>(null);
 
-  const exchangeAccountId = trader?.exchangeAccountId ?? 0;
+  const exchangeAccountId =
+    trader && isAiNative(trader.mode) && !trader.isRunning && trader.dryRun !== false && !nextDryRun
+      ? nextExchangeAccountId === ''
+        ? 0
+        : Number(nextExchangeAccountId)
+      : (trader?.exchangeAccountId ?? 0);
   const paperStartingBalance =
     trader === null
       ? null
@@ -80,9 +103,13 @@ export function TraderConfigModal({
     prefilledFor.current = fillKey;
 
     setName(trader.name);
-    setAiModelId(trader.aiModelId);
+    setAiModelId(trader.aiModelId > 0 ? trader.aiModelId : '');
     setStrategyId(trader.strategyId);
     setManagedRiskProfile(trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE);
+    setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
+    setNextDryRun(trader.dryRun !== false);
+    setNextExchangeAccountId(trader.exchangeAccountId ?? '');
+    setExperimentalLiveAck(false);
     setCycleIntervalMinutes(trader.cycleIntervalMinutes);
     setError(null);
     setBaselineWarning(null);
@@ -108,6 +135,26 @@ export function TraderConfigModal({
   if (!trader) return null;
 
   const usesModelPicker = modeUsesModelPicker(trader.mode);
+  const isNativeMode = isAiNative(trader.mode);
+  const canSwitchPaperToLive = isNativeMode && !trader.isRunning && trader.dryRun !== false;
+  const resolvedNextAccountId = canSwitchPaperToLive
+    ? nextExchangeAccountId === ''
+      ? null
+      : Number(nextExchangeAccountId)
+    : trader.exchangeAccountId;
+  const targetAccount =
+    resolvedNextAccountId === null
+      ? null
+      : (accounts?.find((row) => row.id === resolvedNextAccountId) ?? null);
+  const requiresLiveAck = needsPatchExperimentalLiveAck({
+    mode: trader.mode,
+    wasLive: trader.dryRun === false,
+    nextDryRun: canSwitchPaperToLive ? nextDryRun : trader.dryRun !== false,
+    nextExchangeAccountId: resolvedNextAccountId,
+    accountTestnet: targetAccount?.testnet,
+  });
+  const liveAckGate = resolveExperimentalLiveAckGate(requiresLiveAck, experimentalLiveAck);
+  const switchingToLive = canSwitchPaperToLive && !nextDryRun;
 
   const save = async () => {
     if (busy) return;
@@ -125,6 +172,21 @@ export function TraderConfigModal({
       setError('固定策略模式必须选择一个策略。');
       return;
     }
+    if (isNativeMode) {
+      const boundsErr = validateAiNativeEditableBounds(aiNativeBounds);
+      if (boundsErr) {
+        setError(boundsErr);
+        return;
+      }
+      if (switchingToLive && resolvedNextAccountId === null) {
+        setError('切换为实盘前必须绑定一个交易所账户。');
+        return;
+      }
+      if (!liveAckGate.canSubmit) {
+        setError('请先勾选「AI 原生」实验模式实盘风险确认框后再保存。');
+        return;
+      }
+    }
     setBusy(true);
     try {
       const manualEquity = equityPayload(equity);
@@ -134,11 +196,22 @@ export function TraderConfigModal({
           : !equity.manual && equity.fetched !== null
             ? equity.fetched
             : undefined;
+      const shouldSendModelId =
+        usesModelPicker &&
+        !trader.isRunning &&
+        aiModelId !== '' &&
+        Number(aiModelId) !== trader.aiModelId;
       const updated = await api.updateTrader(trader.id, {
         name: name.trim(),
-        ...(usesModelPicker && !trader.isRunning ? { aiModelId } : {}),
-        strategyId: strategyId ?? undefined,
+        ...(shouldSendModelId ? { aiModelId: Number(aiModelId) } : {}),
+        ...(isAiDriven(trader.mode) ? {} : { strategyId: strategyId ?? undefined }),
         ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile } : {}),
+        ...(isNativeMode ? { aiNativeConfig: aiNativeBounds } : {}),
+        ...(switchingToLive ? { dryRun: false } : {}),
+        ...(switchingToLive && resolvedNextAccountId !== trader.exchangeAccountId
+          ? { exchangeAccountId: resolvedNextAccountId }
+          : {}),
+        ...liveAckGate.payloadField,
         cycleIntervalMinutes,
         ...(nextInitialEquity !== undefined ? { initialEquity: nextInitialEquity } : {}),
       });
@@ -187,7 +260,7 @@ export function TraderConfigModal({
           <Button variant="ghost" onClick={onClose}>
             取消
           </Button>
-          <Button variant="primary" onClick={save} busy={busy} disabled={!ready}>
+          <Button variant="primary" onClick={save} busy={busy} disabled={!ready || !liveAckGate.canSubmit}>
             保存修改
           </Button>
         </>
@@ -291,6 +364,206 @@ export function TraderConfigModal({
                     ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
                     : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}
                 </p>
+              </div>
+            ) : isNativeMode ? (
+              <div className="space-y-3 rounded-lg border border-violet-500/30 bg-base-850/45 p-3 [[data-skin='light']_&]:border-violet-700/25">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-ink-hi">
+                    <FlaskConical aria-hidden className="h-3.5 w-3.5 text-violet-300 [[data-skin='light']_&]:text-violet-700" />
+                    AI 原生安全带与巡航参数（保存后下一轮生效）
+                  </span>
+                  <Badge tone="warn">实验模式</Badge>
+                </div>
+
+                {/* 锁定不可绕过的物理安全带 */}
+                <div className="rounded-md border border-base-750 bg-base-900/60 px-2.5 py-2">
+                  <div className="mb-1.5 flex items-center gap-1 text-[11px] font-medium text-ink-lo">
+                    <Lock aria-hidden className="h-3 w-3 text-ink-faint" />
+                    <span>已锁定物理安全带（代码强校验，模型无权修改）</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {AI_NATIVE_LOCKED_SEATBELTS.map((item) => (
+                      <Badge key={item.label} tone="muted" title={item.title} className="text-[11px]">
+                        {item.label}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 可调安全带上限 */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <Field label="巡航间隔（分钟）" hint="常规 1–1440m（模型可提前预约复查）">
+                    <NumberInput
+                      value={cycleIntervalMinutes}
+                      onValueChange={setCycleIntervalMinutes}
+                      step={1}
+                    />
+                  </Field>
+                  <Field
+                    label={`最大持仓数（1–${AI_NATIVE_SAFETY_BOUNDS.maxPositions}）`}
+                    hint="同时持有的最大独立仓位数"
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.maxPositions}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxPositions: Math.trunc(v) }))}
+                      step={1}
+                    />
+                  </Field>
+                  <Field
+                    label={`最大杠杆（1–${AI_NATIVE_SAFETY_BOUNDS.maxLeverage}x）`}
+                    hint="实际取本上限与交易所上限较小值"
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.maxLeverage}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxLeverage: Math.trunc(v) }))}
+                      step={1}
+                    />
+                  </Field>
+                  <Field
+                    label={`单笔最大风险（0.5–${AI_NATIVE_SAFETY_BOUNDS.maxSingleTradeRiskPct}%）`}
+                    hint="按初始硬止损测算占权益比例"
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.maxSingleTradeRiskPct}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxSingleTradeRiskPct: v }))}
+                      step={0.5}
+                    />
+                  </Field>
+                  <Field
+                    label="24h 最低成交额（USDT）"
+                    hint={`下限 $3M · 当前 $${fmtCompact(aiNativeBounds.minQuoteVolume24hUsd, 2)}`}
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.minQuoteVolume24hUsd}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, minQuoteVolume24hUsd: v }))}
+                      step={500_000}
+                    />
+                  </Field>
+                  <Field
+                    label={`日亏熔断（≤ ${AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct}%）`}
+                    hint="不可设为 0 关闭"
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.maxDailyLossPercent}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxDailyLossPercent: v }))}
+                      step={1}
+                    />
+                  </Field>
+                  <Field
+                    label={`总回撤熔断（≤ ${AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct}%）`}
+                    hint="不可设为 0 关闭"
+                  >
+                    <NumberInput
+                      value={aiNativeBounds.maxTotalDrawdownPercent}
+                      onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxTotalDrawdownPercent: v }))}
+                      step={1}
+                    />
+                  </Field>
+
+                  <Field
+                    label="AI 模型（可选）"
+                    hint={
+                      trader.isRunning
+                        ? '切换 AI 模型需要先停止该机器人；其它参数可直接在线保存。'
+                        : `未指定时回落系统预设 ${AI_MANAGED_PRESET_MODEL}`
+                    }
+                  >
+                    <Select
+                      value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                      disabled={trader.isRunning}
+                      onChange={(e) => setAiModelId(e.target.value === '' ? '' : Number(e.target.value))}
+                    >
+                      <option value="">系统默认预设模型</option>
+                      {models.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.label} · {model.model}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+
+                {/* 若当前已停止且为模拟盘，支持受控切实盘（强制二次风险确认） */}
+                {canSwitchPaperToLive && (
+                  <div className="space-y-2 border-t border-base-750/80 pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-ink-hi">资金模式切换（仅停机态）</span>
+                      <div className="inline-flex items-center gap-1 rounded-md border border-base-700 bg-base-900 p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNextDryRun(true);
+                            setExperimentalLiveAck(false);
+                          }}
+                          className={cn(
+                            'rounded px-2 py-0.5 font-medium transition',
+                            nextDryRun ? 'bg-accent/15 text-accent' : 'text-ink-lo hover:text-ink-hi',
+                          )}
+                        >
+                          保持模拟盘
+                        </button>
+                        <button
+                          type="button"
+                          disabled={accounts.length === 0}
+                          onClick={() => {
+                            setNextDryRun(false);
+                            setExperimentalLiveAck(false);
+                            if (nextExchangeAccountId === '' && accounts[0]) {
+                              setNextExchangeAccountId(accounts[0].id);
+                            }
+                          }}
+                          className={cn(
+                            'rounded px-2 py-0.5 font-medium transition',
+                            !nextDryRun ? 'bg-warn/18 text-warn' : 'text-ink-lo hover:text-ink-hi',
+                            accounts.length === 0 && 'cursor-not-allowed opacity-40',
+                          )}
+                        >
+                          切换为实盘
+                        </button>
+                      </div>
+                    </div>
+
+                    {switchingToLive && trader.exchangeAccountId === null && (
+                      <Field label="目标交易所账户">
+                        <Select
+                          value={nextExchangeAccountId}
+                          onChange={(e) => {
+                            setNextExchangeAccountId(e.target.value === '' ? '' : Number(e.target.value));
+                            setExperimentalLiveAck(false);
+                          }}
+                        >
+                          <option value="">请选择交易所账户</option>
+                          {accounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.label} · {acc.testnet ? '测试网' : '主网'} · {acc.canTrade ? '可交易' : '只读'}
+                            </option>
+                          ))}
+                        </Select>
+                      </Field>
+                    )}
+
+                    {requiresLiveAck && (
+                      <div
+                        role="alert"
+                        className="space-y-2 rounded-md border border-warn/60 bg-warn/12 px-3 py-2.5 text-xs text-warn"
+                      >
+                        <div className="flex items-start gap-2 font-semibold">
+                          <TriangleAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                          <span>即将把实验模式机器人从模拟盘切换为真实资金实盘，请确认使用隔离小资金子账号。</span>
+                        </div>
+                        <label className="flex cursor-pointer items-start gap-2 rounded border border-warn/35 bg-base-950/60 px-2.5 py-2 text-xs leading-relaxed text-ink-hi">
+                          <input
+                            type="checkbox"
+                            checked={experimentalLiveAck}
+                            onChange={(e) => setExperimentalLiveAck(e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-500"
+                          />
+                          <span>{AI_NATIVE_LIVE_ACK_TEXT}</span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-3 rounded-lg border border-base-750 bg-base-850/40 p-3">

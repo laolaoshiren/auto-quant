@@ -28,7 +28,7 @@
 import { STRATEGY_PRESETS, type TraderMode } from '@aq/shared';
 
 /**
- * 三种运行模式的用户可见名称。
+ * 四种运行模式的用户可见名称。
  *
  * `Record<TraderMode, string>` 而不是 `Record<string, string>`：**漏一个取值就编译不过**
  * —— 与 `roster.ts` 的 `ROLE_STATE_BY_STATUS` 同一条纪律（那里写着"把静默降级
@@ -38,6 +38,7 @@ export const MODE_LABEL: Record<TraderMode, string> = {
   strategy: '固定策略',
   ai_managed: '智能托管',
   quant: '纯量化',
+  ai_native: 'AI 原生',
 };
 
 /** 一句话说明每种模式的**代价**（用户靠它决定"这台要不要一直开着"）。 */
@@ -45,6 +46,7 @@ export const MODE_HINT: Record<TraderMode, string> = {
   strategy: '按策略与自定义提示词定时调用所选 AI 模型 —— 需在「AI 模型」页配置密钥，按周期消耗模型额度',
   ai_managed: '智能托管 2.0 零配置开箱即用，统一走系统预设模型网关 —— 内置 AI500 雷达 + 三段式决策 + 持仓论点硬检查',
   quant: '纯代码确定性量化引擎（0 Token、毫秒级执行）—— 复用 AI500 雷达与 4.5R 止盈 / 30s 机械保本追踪，零模型费用',
+  ai_native: '实验模式：15 工具全权自由交易 + 旁路情报中枢 + 自进化策略手册，强制保留硬止损/防爆仓物理安全带，默认模拟盘运行',
 };
 
 /** 页面名登记（导航、标题、返回链接、FAQ 全部取这里）。 */

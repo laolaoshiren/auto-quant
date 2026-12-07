@@ -145,7 +145,7 @@ export function SettingsPage({ defaultTab = 'models' }: { defaultTab?: SettingsT
             )}
           </div>
           <p className="mt-1 text-xs text-ink-lo">
-            统一管理模型网关与密钥、交易所 API 凭据、Telegram 主动通知、操作员账户安全与终端外观偏好。
+            统一管理模型网关与密钥、交易所 API 凭据、Telegram 通知与实时情报中枢、操作员账户安全与终端外观偏好。
           </p>
         </div>
 

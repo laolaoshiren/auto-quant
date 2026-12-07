@@ -29,6 +29,7 @@ import {
   type TokenPricingPerMillion,
 } from '@aq/shared';
 import { api } from '../lib/api';
+import { formatPlaybookLabel, TRAILING_TP_TITLE } from '../lib/aiNative';
 import { fmtInt, fmtLatency, fmtPriceUsd, fmtUsd, isNum } from '../lib/format';
 import { plainText } from '../lib/plainText';
 import { isPendingDecisionRecord } from '../lib/decisionPending';
@@ -546,6 +547,18 @@ export function DecisionArchiveModal({
                                 <span className="num text-[11px] font-medium text-accent">置信度 {pct}%</span>
                               );
                             })()}
+                            {(() => {
+                              const pb = formatPlaybookLabel(d.playbook);
+                              if (!pb) return null;
+                              return (
+                                <span
+                                  className="rounded border border-violet-400/35 bg-violet-500/12 px-1 py-px text-[10px] font-medium leading-tight text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-800"
+                                  title={`策略剧本：${pb}`}
+                                >
+                                  {pb}
+                                </span>
+                              );
+                            })()}
                             {isOpenAction(d.action) && (
                               <span
                                 className="num break-words text-[11px] text-ink-mid"
@@ -558,8 +571,14 @@ export function DecisionArchiveModal({
                                 {isNum(d.positionSizeUsd) && d.positionSizeUsd > 0 && isNum(d.leverage) && d.leverage > 0
                                   ? `保证金 ${fmtUsd(d.positionSizeUsd / d.leverage, 2)}`
                                   : `名义 ${fmtUsd(d.positionSizeUsd, 2)}`}
-                                {isNum(d.stopLoss) ? ` · 止损 ${fmtPriceUsd(d.stopLoss)}` : ''}
-                                {isNum(d.takeProfit) ? ` · 止盈 ${fmtPriceUsd(d.takeProfit)}` : ''}
+                                {isNum(d.stopLoss) && d.stopLoss > 0 ? ` · 止损 ${fmtPriceUsd(d.stopLoss)}` : ''}
+                                {isNum(d.takeProfit) && d.takeProfit > 0 ? (
+                                  ` · 止盈 ${fmtPriceUsd(d.takeProfit)}`
+                                ) : (
+                                  <span className="cursor-help text-ink-lo" title={TRAILING_TP_TITLE}>
+                                    {' · 止盈 追踪'}
+                                  </span>
+                                )}
                                 {d.leverage > 0 ? ` · 杠杆 ${d.leverage}x` : ''}
                               </span>
                             )}

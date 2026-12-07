@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, ChevronDown, ChevronRight, TriangleAlert, X } from 'lucide-react';
-import type { Decision, ExecutionLogEntry } from '@aq/shared';
+import { isOpenAction, type Decision, type ExecutionLogEntry } from '@aq/shared';
+import { formatPlaybookLabel, TRAILING_TP_TITLE } from '../../lib/aiNative';
 import {
   FIGURE_PILL_STYLE,
   FIGURE_TITLE,
@@ -158,6 +159,10 @@ export function DecisionRow({
   onSelectSymbol?: (symbol: string) => void;
 }) {
   const figures = figureParts(decision, price, figureContext);
+  const playbookLabel = formatPlaybookLabel(decision.playbook);
+  const showTrailingTpPill =
+    isOpenAction(decision.action) &&
+    (decision.takeProfit == null || !Number.isFinite(decision.takeProfit) || decision.takeProfit <= 0);
   const canSelect = Boolean(onSelectSymbol && isClickableSymbol(decision.symbol));
   /* 调整保护位成功且无额外风控推翻时，把「✓ 已执行」直接并入参数胶囊同一行，省去重复的整行说明。 */
   const inlineAdjustOk =
@@ -229,6 +234,15 @@ export function DecisionRow({
           </span>
         )}
 
+        {playbookLabel && (
+          <span
+            className="shrink-0 rounded border border-violet-400/35 bg-violet-500/12 px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-800"
+            title={`策略剧本：${playbookLabel}`}
+          >
+            {playbookLabel}
+          </span>
+        )}
+
         <ActionBadge action={decision.action} reasoning={decision.reasoning} className="ml-auto shrink-0" />
       </div>
 
@@ -259,6 +273,16 @@ export function DecisionRow({
               </span>
             );
           })}
+          {showTrailingTpPill && (
+            <span
+              className="inline-flex cursor-help items-baseline gap-1 rounded-md border border-base-700/90 bg-base-900/70 px-1.5 py-0.5"
+              title={TRAILING_TP_TITLE}
+              data-aq-tip={TRAILING_TP_TITLE}
+            >
+              <span className="text-[11px] text-ink-faint">止盈</span>
+              <span className="text-[12px] font-medium text-ink-mid">追踪</span>
+            </span>
+          )}
           {inlineAdjustOk && outcome && (
             <Badge
               tone="up"

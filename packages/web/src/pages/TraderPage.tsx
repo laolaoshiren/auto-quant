@@ -23,13 +23,14 @@ import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   beijingDayStartMs,
+  isAiNative,
   usesManagedRadar,
   usesManagedRiskProfile,
   type EquitySnapshot,
   type ManagedRiskProfileId,
   type OrderRecord,
 } from '@aq/shared';
-import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
+import { ApiError, api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
 import { MAX_CACHED_EQUITY_POINTS, useSummaries } from '../lib/summaries';
 import { useDocumentTitle, usePolled, useTabVisible } from '../lib/hooks';
@@ -47,6 +48,7 @@ import { ModeBadge, TraderStatusBadge } from '../components/Badges';
 import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
 import { DecisionFeed } from '../components/DecisionFeed';
+import { AiNativeExportMenu, AiNativePlaybookPanel } from '../components/AiNativePanels';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
 import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
@@ -98,7 +100,7 @@ import {
   MetricCard,
 } from './trader/TraderPanels';
 
-type RightRailTab = 'feed' | 'radar_notes' | 'theses';
+type RightRailTab = 'feed' | 'radar_notes' | 'theses' | 'playbook';
 
 export function TraderPage() {
   /*
@@ -282,6 +284,24 @@ export function TraderPage() {
     {
       intervalMs: 25_000,
       enabled: Number.isFinite(traderId) && Boolean(trader && usesManagedRadar(trader.mode)),
+      paused: !tabVisible,
+      deps: [traderId, trader?.mode],
+    },
+  );
+  const aiNativePlaybookQuery = usePolled(
+    async (signal) => {
+      try {
+        return await api.aiNativePlaybook(traderId, signal);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) {
+          return { rules: [], maxActiveRules: 12, minSampleCount: 5, maxCounterexamples: 3 };
+        }
+        throw err;
+      }
+    },
+    {
+      intervalMs: 60_000,
+      enabled: Number.isFinite(traderId) && Boolean(trader && isAiNative(trader.mode)),
       paused: !tabVisible,
       deps: [traderId, trader?.mode],
     },
@@ -1731,7 +1751,9 @@ export function TraderPage() {
         title={
           trader.mode === 'ai_managed'
             ? '决策间隔由 AI 自己决定（1–1440 分钟），改完下一轮即生效。'
-            : '该机器人每多久跑一次决策周期。'
+            : isAiNative(trader.mode)
+              ? '常规巡航间隔（1–1440 分钟）；AI 可调用预约复查或突发情报提前唤醒。'
+              : '该机器人每多久跑一次决策周期。'
         }
       >
         <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
@@ -1762,13 +1784,17 @@ export function TraderPage() {
           </span>
           <span className="min-w-0 truncate text-ink-mid">纯量化引擎</span>
         </span>
-      ) : trader.mode === 'ai_managed' ? (
+      ) : trader.mode === 'ai_managed' || (isAiNative(trader.mode) && !model) ? (
         <span
           className="flex min-w-0 items-center gap-1"
-          title={`智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`}
+          title={
+            isAiNative(trader.mode)
+              ? `当前未绑定自定义模型，回落系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（可在配置中任选模型多机赛马）。`
+              : `智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`
+          }
         >
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
-            magpie
+            {isAiNative(trader.mode) ? '预设' : 'magpie'}
           </span>
           <span className="min-w-0 truncate text-accent">{managedPresetShortModel}</span>
         </span>
@@ -1856,13 +1882,23 @@ export function TraderPage() {
           <div className="min-h-0 flex-1">
             <DecisionFeed
               traderId={traderId}
+              traderMode={trader.mode}
               running={running}
               exchange={exchangeAccount?.exchange}
               nextCycleAt={trader?.nextCycleAt ?? null}
               onToggleFocus={() => setFeedFocusOverride(false)}
               onSelectSymbol={selectChartSymbol}
               focusMode
-              actions={runNowAction}
+              actions={
+                isAiNative(trader.mode) ? (
+                  <>
+                    {runNowAction}
+                    <AiNativeExportMenu traderId={traderId} />
+                  </>
+                ) : (
+                  runNowAction
+                )
+              }
             />
           </div>
         </div>
@@ -2188,6 +2224,7 @@ export function TraderPage() {
             <div className="min-h-0 shrink-0">
               <TraderTables
                 traderId={traderId}
+                traderMode={trader.mode}
                 tab={tableTab}
                 onChange={setTableTab}
                 positionCount={openPositionCount}
@@ -2266,6 +2303,42 @@ export function TraderPage() {
               </div>
             )}
 
+            {isAiNative(trader.mode) && (
+              <div className="flex shrink-0 items-center rounded-lg border border-base-700 bg-base-900 p-1 shadow-panel">
+                <SegmentedControl
+                  size="xs"
+                  value={rightTab === 'playbook' ? 'playbook' : 'feed'}
+                  onChange={setRightTab}
+                  className="w-full border-0 bg-transparent p-0 [&>button]:h-8 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5 sm:[&>button]:h-6"
+                  options={[
+                    {
+                      value: 'feed',
+                      label: (
+                        <>
+                          <span className="sm:hidden">决策流</span>
+                          <span className="hidden sm:inline">AI 决策流</span>
+                        </>
+                      ),
+                    },
+                    {
+                      value: 'playbook',
+                      label: '策略手册',
+                      badge: (() => {
+                        const activeCount = (aiNativePlaybookQuery.data?.rules ?? []).filter(
+                          (r) => r.status === 'active',
+                        ).length;
+                        return activeCount > 0 ? (
+                          <span className="rounded-full bg-violet-500/18 px-1.5 py-px text-[10px] font-semibold text-violet-300 [[data-skin='light']_&]:text-violet-800">
+                            {activeCount}
+                          </span>
+                        ) : undefined;
+                      })(),
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
             <div className="flex min-h-0 flex-1 flex-col">
               {usesManagedRadar(trader.mode) && rightTab === 'radar_notes' ? (
                 <ManagedIntelPanel
@@ -2283,15 +2356,32 @@ export function TraderPage() {
                   onSelectSymbol={selectChartSymbol}
                   fillHeight
                 />
+              ) : isAiNative(trader.mode) && rightTab === 'playbook' ? (
+                <AiNativePlaybookPanel
+                  traderId={traderId}
+                  externalData={aiNativePlaybookQuery.data}
+                  onMutated={aiNativePlaybookQuery.reload}
+                  fillHeight
+                />
               ) : (
                 <DecisionFeed
                   traderId={traderId}
+                  traderMode={trader.mode}
                   running={running}
                   exchange={exchangeAccount?.exchange}
                   nextCycleAt={trader?.nextCycleAt ?? null}
                   onToggleFocus={() => setFeedFocusOverride(true)}
                   onSelectSymbol={selectChartSymbol}
-                  actions={runNowAction}
+                  actions={
+                    isAiNative(trader.mode) ? (
+                      <>
+                        {runNowAction}
+                        <AiNativeExportMenu traderId={traderId} compact />
+                      </>
+                    ) : (
+                      runNowAction
+                    )
+                  }
                 />
               )}
             </div>

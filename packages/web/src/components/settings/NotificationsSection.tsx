@@ -31,6 +31,7 @@ import {
   Toggle,
 } from '../ui';
 import { EventRadarCard } from './EventRadarCard';
+import { IntelHubCard } from './IntelHubCard';
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
 
@@ -402,6 +403,9 @@ export function NotificationsSection() {
 
       {/* AI500 旁路事件排雷雷达（严格观察模式） */}
       <EventRadarCard />
+
+      {/* 实时情报中枢（Intel Hub · AI 原生旁路数据源） */}
+      <IntelHubCard />
     </div>
   );
 }

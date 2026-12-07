@@ -2,16 +2,18 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AI_MANAGED_PRESET_MODEL,
+  AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
   isAiDriven,
+  isAiNative,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
   type TraderMode,
 } from '@aq/shared';
-import { Activity, Bot, Check, Flame, Scale, Shield, Cpu } from 'lucide-react';
+import { Activity, Bot, Check, Cpu, Flame, FlaskConical, Lock, Scale, Shield, TriangleAlert } from 'lucide-react';
 import {
   api,
   type AiModelRow,
@@ -20,6 +22,13 @@ import {
   type ExchangeAccountRow,
   type TraderRow,
 } from '../lib/api';
+import {
+  AI_NATIVE_DEFAULT_PAPER_BALANCE,
+  AI_NATIVE_LIVE_ACK_TEXT,
+  AI_NATIVE_LOCKED_SEATBELTS,
+  needsExperimentalLiveAck,
+  resolveExperimentalLiveAckGate,
+} from '../lib/aiNative';
 import { MODE_LABEL } from '../lib/glossary';
 import { exchangeShortLabel } from './ExchangeAccountChip';
 import {
@@ -244,6 +253,7 @@ const MODE_OPTIONS: ReadonlyArray<{
   label: string;
   desc: string;
   badge: string | null;
+  badgeTone?: 'accent' | 'warn';
   icon: typeof Cpu;
 }> = [
   {
@@ -251,6 +261,7 @@ const MODE_OPTIONS: ReadonlyArray<{
     label: MODE_LABEL.ai_managed,
     desc: 'AI 自主选币与调参',
     badge: '推荐',
+    badgeTone: 'accent',
     icon: Cpu,
   },
   {
@@ -258,7 +269,16 @@ const MODE_OPTIONS: ReadonlyArray<{
     label: MODE_LABEL.quant,
     desc: '零 LLM · 毫秒级量化引擎',
     badge: '0 Token',
+    badgeTone: 'accent',
     icon: Activity,
+  },
+  {
+    id: 'ai_native',
+    label: `${MODE_LABEL.ai_native} · 实验`,
+    desc: '15 工具自由决策 · 硬止损安全带',
+    badge: '实验',
+    badgeTone: 'warn',
+    icon: FlaskConical,
   },
   {
     id: 'strategy',
@@ -300,6 +320,7 @@ export function NewTraderModal({
     DEFAULT_MANAGED_RISK_PROFILE,
   );
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(15);
+  const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [baselineWarning, setBaselineWarning] = useState<string | null>(null);
@@ -310,11 +331,49 @@ export function NewTraderModal({
   const selectedAccount = accounts?.find((row) => row.id === selectedAccountId) ?? null;
   const runPolicy = accountDryRunPolicy(selectedAccount);
   const usesModelPicker = modeUsesModelPicker(mode);
+  const isNativeMode = isAiNative(mode);
+  const requiresLiveAck = needsExperimentalLiveAck({
+    mode,
+    exchangeAccountId: exchangeAccountId === '' ? null : Number(exchangeAccountId),
+    accountTestnet: selectedAccount?.testnet,
+  });
+  const liveAckGate = resolveExperimentalLiveAckGate(requiresLiveAck, experimentalLiveAck);
   const equity = useExchangeEquity({
     open,
     exchangeAccountId: selectedAccountId,
     fallbackError: selectedAccount?.balanceError ?? null,
   });
+
+  const handleModeChange = (nextMode: TraderMode) => {
+    setMode(nextMode);
+    setExperimentalLiveAck(false);
+    setError(null);
+    if (isAiNative(nextMode)) {
+      // AI 原生实验模式默认严格落到纯模拟盘 + 100 USDT（与纯量化基准 1:1 公平赛马）
+      setExchangeAccountId('');
+      setDryRun(true);
+      setPaperBalance(String(AI_NATIVE_DEFAULT_PAPER_BALANCE));
+      setCycleIntervalMinutes(AI_NATIVE_SAFETY_BOUNDS.defaultCycleIntervalMinutes);
+      setProviderId('');
+      setModelChoice('');
+      setAiModelId('');
+      setModelQuery('');
+      return;
+    }
+    if (isAiNative(mode) && paperBalance === String(AI_NATIVE_DEFAULT_PAPER_BALANCE)) {
+      setPaperBalance('1000');
+    }
+    if (nextMode === 'strategy' && modelChoice === '' && models && models.length > 0) {
+      const preferred = catalog?.defaultAiModelId;
+      const preselected =
+        (preferred ? models.find((m) => m.id === preferred) : undefined) ?? models[0];
+      if (preselected) {
+        setProviderId(preselected.provider);
+        setModelChoice(String(preselected.id));
+        setAiModelId(preselected.id);
+      }
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -328,6 +387,7 @@ export function NewTraderModal({
     setManagedRiskProfile(DEFAULT_MANAGED_RISK_PROFILE);
     setPaperBalance('1000');
     setCycleIntervalMinutes(15);
+    setExperimentalLiveAck(false);
     createdModelsRef.current = {};
     void Promise.all([api.exchangeAccounts(), api.aiModels(), api.strategies(), api.catalog()])
       .then(([accountRows, modelRows, strategyRows, catalogData]) => {
@@ -418,10 +478,10 @@ export function NewTraderModal({
 
   const missing = useMemo(() => {
     const gaps: string[] = [];
-    if (usesModelPicker && models && models.length === 0) gaps.push('AI 模型');
+    if (mode === 'strategy' && models && models.length === 0) gaps.push('AI 模型');
     if (!isAiDriven(mode) && strategyList && strategyList.length === 0) gaps.push('策略');
     return gaps;
-  }, [models, strategyList, mode, usesModelPicker]);
+  }, [models, strategyList, mode]);
 
   const finishPending = () => {
     if (!createdPending) return;
@@ -438,7 +498,7 @@ export function NewTraderModal({
     setError(null);
     setBaselineWarning(null);
     if (!name.trim()) return setError('请为机器人起个名字。');
-    if (usesModelPicker && modelChoice === '') return setError('请选择 AI 模型。');
+    if (mode === 'strategy' && modelChoice === '') return setError('请选择 AI 模型。');
     if (!isAiDriven(mode) && strategyId === '') return setError('请选择策略。');
     if (!Number.isFinite(cycleIntervalMinutes) || cycleIntervalMinutes < 1 || cycleIntervalMinutes > 1440) {
       return setError('决策周期必须在 1 至 1440 分钟之间。');
@@ -448,6 +508,9 @@ export function NewTraderModal({
     }
     if (runPolicy.isGateMainnet && dryRun) {
       return setError('Gate 正式网无本地模拟盘 —— 请切换为实盘，或绑定 Gate 测试网账户 / 不绑账户（纯模拟盘）。');
+    }
+    if (!liveAckGate.canSubmit) {
+      return setError('请先勾选「AI 原生」实验模式实盘风险确认框后再提交。');
     }
     const paperAmount =
       exchangeAccountId === '' && paperBalance.trim() !== '' ? Number(paperBalance) : 0;
@@ -466,7 +529,7 @@ export function NewTraderModal({
     setBusy(true);
     try {
       let resolvedModelId: number | undefined;
-      if (usesModelPicker) {
+      if (usesModelPicker && modelChoice !== '') {
         resolvedModelId = Number(aiModelId);
         const reused = reusableModelId(createdModelsRef.current, modelChoice);
         if (reused !== undefined) {
@@ -506,6 +569,7 @@ export function NewTraderModal({
         ...(exchangeAccountId === '' && paperAmount > 0
           ? { paperStartingBalance: paperAmount }
           : {}),
+        ...liveAckGate.payloadField,
         dryRun,
       });
 
@@ -524,9 +588,10 @@ export function NewTraderModal({
     }
   };
 
+  const defaultPaperPlaceholder = isNativeMode ? String(AI_NATIVE_DEFAULT_PAPER_BALANCE) : '1000';
   const section3Summary = `每 ${cycleIntervalMinutes}m · ${
     exchangeAccountId === ''
-      ? `模拟本金 ${paperBalance.trim() || '1000'} USDT`
+      ? `模拟本金 ${paperBalance.trim() || defaultPaperPlaceholder} USDT`
       : equity.manual
         ? `手动基准 ${equity.value} USDT`
         : '自动读取钱包'
@@ -549,7 +614,12 @@ export function NewTraderModal({
             <Button variant="ghost" onClick={onClose}>
               取消
             </Button>
-            <Button variant="primary" onClick={submit} busy={busy} disabled={!ready || missing.length > 0}>
+            <Button
+              variant="primary"
+              onClick={submit}
+              busy={busy}
+              disabled={!ready || missing.length > 0 || !liveAckGate.canSubmit}
+            >
               创建机器人
             </Button>
           </>
@@ -576,7 +646,7 @@ export function NewTraderModal({
             </Field>
 
             <Field label="智能体运行模式">
-              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div role="radiogroup" aria-label="运行模式" className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {MODE_OPTIONS.map((option) => {
                   const active = mode === option.id;
                   const Icon = option.icon;
@@ -586,20 +656,32 @@ export function NewTraderModal({
                       type="button"
                       role="radio"
                       aria-checked={active}
-                      onClick={() => setMode(option.id)}
+                      onClick={() => handleModeChange(option.id)}
                       className={cn(
                         'flex flex-col gap-1 rounded-lg border px-3 py-2.5 text-left transition',
                         active
-                          ? 'border-accent bg-accent/10 shadow-sm'
+                          ? option.id === 'ai_native'
+                            ? "border-violet-400 bg-violet-500/12 shadow-sm [[data-skin='light']_&]:border-violet-600 [[data-skin='light']_&]:bg-violet-500/10"
+                            : 'border-accent bg-accent/10 shadow-sm'
                           : 'border-base-700 bg-base-850/60 hover:border-base-600 hover:bg-base-850',
                       )}
                     >
                       <span className="flex w-full items-center justify-between gap-1.5">
                         <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-strong">
-                          <Icon aria-hidden className={cn('h-3.5 w-3.5', active ? 'text-accent' : 'text-ink-lo')} />
+                          <Icon
+                            aria-hidden
+                            className={cn(
+                              'h-3.5 w-3.5',
+                              active
+                                ? option.id === 'ai_native'
+                                  ? "text-violet-300 [[data-skin='light']_&]:text-violet-700"
+                                  : 'text-accent'
+                                : 'text-ink-lo',
+                            )}
+                          />
                           {option.label}
                         </span>
-                        {option.badge && <Badge tone="accent">{option.badge}</Badge>}
+                        {option.badge && <Badge tone={option.badgeTone ?? 'accent'}>{option.badge}</Badge>}
                       </span>
                       <span className="truncate text-xs text-ink-lo">{option.desc}</span>
                     </button>
@@ -694,6 +776,7 @@ export function NewTraderModal({
               <Select
                 value={exchangeAccountId}
                 onChange={(e) => {
+                  setExperimentalLiveAck(false);
                   if (e.target.value === '') {
                     setExchangeAccountId('');
                     setDryRun(true);
@@ -756,6 +839,167 @@ export function NewTraderModal({
                   <p className="text-[11px] leading-relaxed text-ink-lo">
                     复用 AI500 雷达与 WFO 验证的 2.2×ATR 止损 / 4.5R Maker 止盈 / 30s 机械保本追踪，不调用任何大模型，延迟 &lt;10ms、零 Token 成本。
                   </p>
+                )}
+              </div>
+            )}
+
+            {isNativeMode && (
+              <div className="space-y-3 rounded-lg border border-violet-500/30 bg-base-850/45 p-3 [[data-skin='light']_&]:border-violet-700/25">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-ink-hi">
+                    <FlaskConical aria-hidden className="h-3.5 w-3.5 text-violet-300 [[data-skin='light']_&]:text-violet-700" />
+                    AI 原生 · 物理安全带与模型选择
+                  </span>
+                  <Badge tone="warn">默认模拟盘 {AI_NATIVE_DEFAULT_PAPER_BALANCE} USDT</Badge>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-ink-lo">
+                  无需绑定固定策略或三档托管护栏：模型可自由调用 15 个内置确定性工具（筛币、指标、盘口滑点、下单计算、组合压测、实时情报、策略手册），仅受以下不可绕过的防爆仓硬边界约束。
+                </p>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <Badge tone="muted" className="num">
+                    最多 {AI_NATIVE_SAFETY_BOUNDS.maxPositions} 仓
+                  </Badge>
+                  <Badge tone="muted" className="num">
+                    杠杆 ≤ {AI_NATIVE_SAFETY_BOUNDS.maxLeverage}x
+                  </Badge>
+                  <Badge tone="muted" className="num">
+                    单笔风险 ≤ {AI_NATIVE_SAFETY_BOUNDS.maxSingleTradeRiskPct}%
+                  </Badge>
+                  <Badge tone="muted" className="num">
+                    24h ≥ ${(AI_NATIVE_SAFETY_BOUNDS.minQuoteVolume24hUsd / 1_000_000).toFixed(0)}M
+                  </Badge>
+                  <Badge tone="muted" className="num">
+                    日亏 {AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct}% / 回撤 {AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct}%
+                  </Badge>
+                  {AI_NATIVE_LOCKED_SEATBELTS.map((item) => (
+                    <span
+                      key={item.label}
+                      title={item.title}
+                      className="inline-flex items-center gap-1 rounded border border-base-700 bg-base-900/70 px-1.5 py-0.5 text-[10.5px] text-ink-mid"
+                    >
+                      <Lock aria-hidden className="h-2.5 w-2.5 text-ink-faint" />
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+
+                {/* 可选 AI 模型选择器（留空 = 使用系统预设模型，便于多模型赛马） */}
+                <div className="space-y-2 border-t border-base-750/80 pt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                    <span className="font-medium text-ink-hi">AI 模型（可选 · 支持多模型赛马）</span>
+                    {modelChoice === '' && (
+                      <Badge tone="accent" className="num">
+                        默认 {AI_MANAGED_PRESET_MODEL}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
+                    <Field label="模型厂商">
+                      <Select
+                        value={providerId}
+                        onChange={(e) => {
+                          setProviderId(e.target.value);
+                          setModelChoice('');
+                          setModelQuery('');
+                          setAiModelId('');
+                        }}
+                      >
+                        <option value="">使用系统默认预设模型</option>
+                        {providers.map((provider) => (
+                          <option key={provider.id} value={provider.id}>
+                            {provider.label}
+                            {(() => {
+                              const n = (models ?? []).filter((m) => m.provider === provider.id).length;
+                              return n > 0 ? `（已配 ${n} 个）` : '';
+                            })()}
+                          </option>
+                        ))}
+                      </Select>
+                    </Field>
+
+                    <Field label="模型">
+                      <Select
+                        value={modelChoice}
+                        disabled={!providerId}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          setModelChoice(value);
+                          setAiModelId(value === '' || value.startsWith('new:') ? '' : Number(value));
+                        }}
+                      >
+                        <option value="">
+                          {providerId ? '使用系统默认预设模型' : '已选用系统预设模型'}
+                        </option>
+                        {shownConfigured.length > 0 && (
+                          <optgroup label="已配置">
+                            {shownConfigured.map((model) => (
+                              <option key={model.id} value={model.id}>
+                                {model.label} · {model.model}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {shownAvailable.length > 0 && (
+                          <optgroup label={availableModels.live ? '厂商可用模型' : '厂商建议'}>
+                            {shownAvailable.map((id) => (
+                              <option key={id} value={'new:' + id}>
+                                {id}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </Select>
+                    </Field>
+                  </div>
+                  {providerId && (
+                    <div className="flex items-center gap-1.5">
+                      <TextInput
+                        value={modelQuery}
+                        onChange={(event) => setModelQuery(event.target.value)}
+                        placeholder="快速筛选当前厂商模型…"
+                        aria-label="搜索模型"
+                        className="h-8 text-xs"
+                      />
+                      {modelQuery && (
+                        <Button size="sm" onClick={() => setModelQuery('')}>
+                          清空
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  <p className="text-[11px] text-ink-faint">
+                    留空即走系统默认预设模型（{AI_MANAGED_PRESET_MODEL}）；也可任选已配置模型创建多台机器人同起点赛马。
+                    {providers.length === 0 && (
+                      <Link to="/models" onClick={onClose} className="ml-1 font-medium text-accent underline">
+                        前往添加更多模型 →
+                      </Link>
+                    )}
+                  </p>
+                </div>
+
+                {requiresLiveAck && (
+                  <div
+                    role="alert"
+                    className="space-y-2 rounded-md border border-warn/60 bg-warn/12 px-3 py-2.5 text-xs text-warn"
+                  >
+                    <div className="flex items-start gap-2 font-semibold">
+                      <TriangleAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span>
+                        已绑定真实主网交易所账户（{selectedAccount?.label ?? `#${exchangeAccountId}`}）—— 强烈建议先用纯模拟盘 100 USDT 验证至少 2 周或使用小资金隔离子账号。
+                      </span>
+                    </div>
+                    <label className="flex cursor-pointer items-start gap-2 rounded border border-warn/35 bg-base-950/60 px-2.5 py-2 text-xs leading-relaxed text-ink-hi">
+                      <input
+                        type="checkbox"
+                        checked={experimentalLiveAck}
+                        onChange={(e) => setExperimentalLiveAck(e.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-amber-500"
+                      />
+                      <span>{AI_NATIVE_LIVE_ACK_TEXT}</span>
+                    </label>
+                  </div>
                 )}
               </div>
             )}
@@ -916,7 +1160,7 @@ export function NewTraderModal({
                       value={paperBalance}
                       onChange={(e) => setPaperBalance(e.target.value)}
                       inputMode="decimal"
-                      placeholder="1000"
+                      placeholder={defaultPaperPlaceholder}
                     />
                   </Field>
                 ) : (

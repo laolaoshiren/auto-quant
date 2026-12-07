@@ -120,14 +120,15 @@ test('★ 所有模式的用户可见名称必须唯一且齐全', () => {
      * ⚠️ **期望值写死在这里是刻意的**（见文件头第 1 条判据）：
      * 从 `MODE_LABEL` 自身派生会让"改了名字测试跟着改"，等于没测。
      */
-    ['ai_managed', 'quant', 'strategy'],
+    ['ai_managed', 'ai_native', 'quant', 'strategy'],
     '★ `MODE_LABEL` 必须覆盖全部 TraderMode（VALUE 顺序无关，键必须齐全）',
   );
   assert.equal(MODE_LABEL.strategy, '固定策略', 'strategy 的名字由本用例钉住（改名字要改这里）');
   assert.equal(MODE_LABEL.ai_managed, '智能托管');
   assert.equal(MODE_LABEL.quant, '纯量化');
+  assert.equal(MODE_LABEL.ai_native, 'AI 原生');
   /* 每种模式都要有一句"代价"说明 —— 用户靠它决定要不要一直开着。 */
-  for (const mode of ['strategy', 'ai_managed', 'quant'] as const) {
+  for (const mode of ['strategy', 'ai_managed', 'quant', 'ai_native'] as const) {
     assert.ok(MODE_HINT[mode].length > 6, `★ ${mode} 的 hint 不能是空话`);
   }
 });

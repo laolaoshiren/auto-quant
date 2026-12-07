@@ -27,7 +27,27 @@ const TOOL_ZH: Record<string, string> = {
   get_current_params: '读取当前参数',
   set_cycle_interval: '修改周期',
   finish: '结束',
+  /* AI 原生（ai_native）15 工具 */
+  scan_market: '全市场筛币',
+  inspect_symbol: '深挖标的指标',
+  get_orderbook_depth: '盘口深度与滑点',
+  get_derivatives_flow: '衍生品资金流',
+  get_sector_breadth: '板块轮动宽度',
+  calc_trade_plan: '下单计划计算',
+  simulate_portfolio: '组合压测',
+  get_intel_brief: '读取情报简报',
+  query_track_record: '查询历史战绩',
+  update_notes: '更新观察笔记',
+  update_thesis: '更新持仓论点',
+  update_playbook: '修订策略手册',
+  schedule_next_check: '预约下次复查',
+  finalize: '提交最终决策',
 };
+
+/** 单个工具名 → 中文短标签（未知工具原样返回）。 */
+export function toolLabelOf(toolName: string): string {
+  return TOOL_ZH[toolName] ?? toolName;
+}
 
 const TOOL_PATTERN = new RegExp(`\\b(${Object.keys(TOOL_ZH).join('|')})\\b`, 'g');
 

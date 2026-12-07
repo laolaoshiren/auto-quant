@@ -10,6 +10,11 @@
  */
 import type {
   AiModelConfig,
+  AiNativePlaybookRevision,
+  AiNativePlaybookRule,
+  AiNativePlaybookRuleStatus,
+  AiSkippedOutcomeView,
+  AiTrajectoryView,
   Decision,
   DecisionRecord,
   EquitySnapshot,
@@ -19,6 +24,8 @@ import type {
   ExecutionLogEntry,
   ExchangeAccount,
   ExchangeId,
+  IntelHubSettings,
+  IntelHubSnapshot,
   Kline,
   LlmProviderDescriptor,
   OrderRecord,
@@ -352,6 +359,80 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
 
   return payload as T;
+}
+
+function parseDownloadFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const starMatch = header.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (starMatch?.[1]) {
+    try {
+      const decoded = decodeURIComponent(starMatch[1].trim().replace(/^["']|["']$/g, ''));
+      if (decoded) return decoded;
+    } catch {
+      /* ignore malformed encoding */
+    }
+  }
+  const plainMatch = header.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+  const picked = (plainMatch?.[1] ?? plainMatch?.[2] ?? '').trim();
+  return picked || fallback;
+}
+
+async function requestBlob(
+  path: string,
+  options: {
+    query?: Query;
+    accept?: string;
+    fallbackFilename: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
+): Promise<{ blob: Blob; filename: string; contentType: string }> {
+  const { query, accept = 'application/octet-stream', fallbackFilename, signal, timeoutMs = 60_000 } = options;
+  const reqEpoch = sessionEpoch;
+  const headers: Record<string, string> = { Accept: `${accept}, application/json` };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const mergedSignal = signal === undefined ? timeoutSignal : AbortSignal.any([signal, timeoutSignal]);
+
+  let response: Response;
+  try {
+    response = await fetch(withQuery(`/api${path}`, query), {
+      method: 'GET',
+      headers,
+      credentials: 'same-origin',
+      signal: mergedSignal,
+    });
+  } catch (error) {
+    throw classifyFetchError(error, timeoutSignal.aborted && !signal?.aborted);
+  }
+
+  const refreshed = response.headers.get('x-refreshed-token');
+  if (refreshed && reqEpoch === sessionEpoch && getToken() !== null) {
+    writeToken(refreshed);
+  }
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => '');
+    let payload: unknown = null;
+    if (text) {
+      try {
+        payload = JSON.parse(text) as unknown;
+      } catch {
+        payload = text;
+      }
+    }
+    if (reqEpoch === sessionEpoch && shouldSignOut(response.status, payload, false)) {
+      onUnauthorized?.();
+    }
+    throw new ApiError(response.status, errorMessageOf(response.status, payload), payload);
+  }
+
+  const blob = await response.blob();
+  const filename = parseDownloadFilename(response.headers.get('content-disposition'), fallbackFilename);
+  const contentType = response.headers.get('content-type') ?? accept;
+  return { blob, filename, contentType };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -947,9 +1028,93 @@ export interface TraderInput {
    * `'strategy'` 时 `strategyId` 必须是一个真实存在的策略 id。
    */
   mode?: TraderMode;
-  /** 智能托管 2.0 风险护栏档位（仅 `mode === 'ai_managed'` 生效，支持运行中热切换）。 */
+  /** 智能托管 2.0 风险护栏档位（仅 `mode === 'ai_managed'` / `'quant'` 生效，支持运行中热切换）。 */
   managedRiskProfile?: import('@aq/shared').ManagedRiskProfileId;
+  /**
+   * 仅当 `mode === 'ai_native'` 且绑定真实交易所账户（或由模拟盘切实盘）时，
+   * 在操作员显式勾选风险确认框后传 `true`。
+   */
+  experimentalLiveAck?: boolean;
+  /** `ai_native` 可调安全带上限参数（仅在物理安全带硬边界内生效）。 */
+  aiNativeConfig?: AiNativeBoundsInput;
 }
+
+export interface AiNativeBoundsInput {
+  maxPositions?: number;
+  maxLeverage?: number;
+  maxSingleTradeRiskPct?: number;
+  minQuoteVolume24hUsd?: number;
+  maxDailyLossPercent?: number;
+  maxTotalDrawdownPercent?: number;
+}
+
+export type AiNativeExportFormat = 'openai_sft' | 'rl_reward';
+
+export interface AiNativeTrajectoriesResponse {
+  items: AiTrajectoryView[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface AiNativePlaybookResponse {
+  rules: AiNativePlaybookRule[];
+  maxActiveRules: number;
+  minSampleCount: number;
+  maxCounterexamples: number;
+}
+
+export interface AiNativeSkippedOutcomesSummary {
+  total: number;
+  evaluated4h: number;
+  evaluated12h: number;
+  evaluated24h: number;
+  dodgedLoss: number;
+  missedWinner: number;
+  neutral: number;
+  pending: number;
+}
+
+export interface AiNativeSkippedOutcomesResponse {
+  items: AiSkippedOutcomeView[];
+  total: number;
+  summary: AiNativeSkippedOutcomesSummary;
+}
+
+export type IntelHubPaidProviderId = 'cryptopanic' | 'coinglass' | 'webhook';
+
+export interface IntelHubProviderPatch {
+  enabled?: boolean;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  endpoint?: string;
+}
+
+export interface IntelHubSettingsPatch {
+  customRssUrls?: string[];
+  providers?: Partial<Record<IntelHubPaidProviderId, IntelHubProviderPatch>>;
+}
+
+export interface IntelHubResponse {
+  snapshot: IntelHubSnapshot;
+  settings: IntelHubSettings;
+}
+
+export interface TradeQualityPlaybookRow {
+  playbook: string;
+  label: string;
+  trades: number;
+  wins: number;
+  winRate: number;
+  netPnl: number;
+  avgPnl: number;
+  profitFactor: number | null;
+  fees: number;
+}
+
+export type TradeQualityReportView = TradeQualityReport & {
+  byPlaybook?: TradeQualityPlaybookRow[];
+};
 
 /* -------------------------------------------------------------------------- */
 /*  Endpoint surface                                                           */
@@ -1026,6 +1191,18 @@ export const api = {
     request<EventRadarSnapshot>('/radar/events/settings', { method: 'PUT', body }),
   refreshEventRadar: () =>
     request<EventRadarSnapshot>('/radar/events/refresh', { method: 'POST', body: {} }),
+
+  /* --- real-time intel hub (ai_native sidecar) --- */
+  intelHub: (signal?: AbortSignal) =>
+    request<IntelHubResponse>('/intel/hub', { signal }),
+  updateIntelHubSettings: (body: IntelHubSettingsPatch) =>
+    request<{ settings: IntelHubSettings }>('/intel/hub/settings', { method: 'PATCH', body }),
+  refreshIntelHub: () =>
+    request<{ snapshot: IntelHubSnapshot }>('/intel/hub/refresh', {
+      method: 'POST',
+      body: {},
+      timeoutMs: 30_000,
+    }),
 
   /* --- exchange accounts --- */
   exchangeAccounts: (signal?: AbortSignal) =>
@@ -1360,10 +1537,71 @@ export const api = {
     id: number,
     options?: { days?: number | null; refresh?: boolean; signal?: AbortSignal },
   ) =>
-    request<TradeQualityReport>(`/traders/${id}/trade-quality`, {
+    request<TradeQualityReportView>(`/traders/${id}/trade-quality`, {
       query: {
         ...(options?.days ? { days: options.days } : {}),
         ...(options?.refresh ? { refresh: '1' } : {}),
+      },
+      signal: options?.signal,
+    }),
+
+  /* --- ai_native trajectories, playbook & skipped-outcome counterfactuals --- */
+  aiNativeTrajectories: (
+    id: number,
+    options?: { limit?: number; offset?: number; decisionRecordId?: number; signal?: AbortSignal },
+  ) =>
+    request<AiNativeTrajectoriesResponse>(`/traders/${id}/ai-native/trajectories`, {
+      query: {
+        limit: options?.limit ?? 20,
+        offset: options?.offset ?? 0,
+        decisionRecordId: options?.decisionRecordId,
+      },
+      signal: options?.signal,
+    }),
+  exportAiNativeTrajectories: (
+    id: number,
+    options: { format: AiNativeExportFormat; limit?: number; signal?: AbortSignal },
+  ) =>
+    requestBlob(`/traders/${id}/ai-native/trajectories/export`, {
+      query: { format: options.format, limit: options.limit ?? 1000 },
+      accept: 'application/x-ndjson',
+      fallbackFilename: `trader-${id}-trajectories-${options.format}.jsonl`,
+      signal: options.signal,
+      timeoutMs: 60_000,
+    }),
+  aiNativePlaybook: (id: number, signal?: AbortSignal) =>
+    request<AiNativePlaybookResponse>(`/traders/${id}/ai-native/playbook`, { signal }),
+  aiNativePlaybookRevisions: (id: number, ruleKey: string, signal?: AbortSignal) =>
+    request<{ revisions: AiNativePlaybookRevision[] }>(
+      `/traders/${id}/ai-native/playbook/${encodeURIComponent(ruleKey)}/revisions`,
+      { signal },
+    ),
+  updateAiNativePlaybookRule: (
+    id: number,
+    ruleKey: string,
+    body: { status: AiNativePlaybookRuleStatus; reason?: string },
+  ) =>
+    request<{ rule: AiNativePlaybookRule }>(
+      `/traders/${id}/ai-native/playbook/${encodeURIComponent(ruleKey)}`,
+      { method: 'PATCH', body },
+    ),
+  rollbackAiNativePlaybookRule: (
+    id: number,
+    ruleKey: string,
+    body: { version: number; reason?: string },
+  ) =>
+    request<{ rule: AiNativePlaybookRule }>(
+      `/traders/${id}/ai-native/playbook/${encodeURIComponent(ruleKey)}/rollback`,
+      { method: 'POST', body },
+    ),
+  aiNativeSkippedOutcomes: (
+    id: number,
+    options?: { limit?: number; offset?: number; signal?: AbortSignal },
+  ) =>
+    request<AiNativeSkippedOutcomesResponse>(`/traders/${id}/ai-native/skipped-outcomes`, {
+      query: {
+        limit: options?.limit ?? 50,
+        offset: options?.offset ?? 0,
       },
       signal: options?.signal,
     }),

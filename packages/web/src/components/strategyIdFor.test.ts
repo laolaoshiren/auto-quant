@@ -66,6 +66,12 @@ test('★ 所有 AI 驱动模式都必须传 null（加新模式时这条会红�
   }
 });
 
+test('★ AI 原生（ai_native）与纯量化（quant）同样必须传 null', () => {
+  assert.equal(strategyIdFor('ai_native', 9), null, 'ai_native 不绑定策略，必须传 null');
+  assert.equal(strategyIdFor('quant', 9), null, 'quant 不绑定策略，必须传 null');
+  assert.ok(AI_DRIVEN_MODES.includes('ai_native'), 'AI_DRIVEN_MODES 必须登记 ai_native');
+});
+
 test('固定策略模式仍然要传真实 id（别把 AI 的规则套到它头上）', () => {
   assert.equal(strategyIdFor('strategy', 42), 42);
 });
