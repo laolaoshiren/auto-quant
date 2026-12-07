@@ -177,6 +177,16 @@ export const StrategyInputSchema = z.object({
  */
 export const AI_MANAGED_PRESET = 'ai_managed';
 
+/** `ai_native` 可调安全带上限参数（服务端写入前仍经 `clampAiNativeConfig` 硬钳制）。 */
+export const AiNativeBoundsInputSchema = z.object({
+  maxPositions: z.number().int().min(1).max(6).optional(),
+  maxLeverage: z.number().int().min(1).max(20).optional(),
+  maxSingleTradeRiskPct: z.number().min(0.5).max(5).optional(),
+  minQuoteVolume24hUsd: z.number().min(3_000_000).max(1_000_000_000_000).optional(),
+  maxDailyLossPercent: z.number().min(1).max(20).optional(),
+  maxTotalDrawdownPercent: z.number().min(1).max(40).optional(),
+});
+
 export const TraderInputSchema = z.object({
   name: z.string().min(1).max(80),
   /**
@@ -191,9 +201,10 @@ export const TraderInputSchema = z.object({
    */
   exchangeAccountId: z.number().int().positive().nullable().optional(),
   /**
-   * 固定策略模式必填；智能托管 / AI 团队统一走系统 magpie 网关，可省略。
+   * 固定策略模式必填；智能托管 / 纯量化统一走系统网关或零 LLM 可省略；
+   * `ai_native` 可自由挑选已配置模型，省略或传 `null` 回落系统预设模型。
    */
-  aiModelId: z.number().int().positive().optional(),
+  aiModelId: z.number().int().positive().nullable().optional(),
   /**
    * 引用的策略 —— **AI 托管模式不需要它，传 `null`（或省略）**。
    *
@@ -242,16 +253,23 @@ export const TraderInputSchema = z.object({
   /**
    * 运行模式。
    *
-   * `'ai_managed'` 表示由 **AI 智能托管 2.0** 驱动；`'quant'` 表示 **纯量化确定性引擎**（零 LLM）；
-   * 两者均不引用策略表，风险护栏配置存在 `agent_config_json`（按机器人隔离）。
-   * 默认 `'strategy'`（固定策略）。
+   * - `'strategy'`：固定策略（默认）；
+   * - `'ai_managed'`：AI 智能托管 2.0；
+   * - `'quant'`：纯量化确定性引擎（零 LLM）；
+   * - `'ai_native'`：AI 原生（实验，全权工具化 + 物理安全带）。
    */
-  mode: z.enum(['strategy', 'ai_managed', 'quant']).default('strategy'),
+  mode: z.enum(['strategy', 'ai_managed', 'quant', 'ai_native']).default('strategy'),
   /**
    * 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
    * 对 `ai_managed` 与 `quant` 生效，默认 `'balanced'`；支持运行中热切换。
    */
   managedRiskProfile: ManagedRiskProfileSchema.optional(),
+  /**
+   * 仅当 `mode === 'ai_native'` 绑定真实非测试网交易所账户（或由模拟盘切实盘）时必填 `true`。
+   */
+  experimentalLiveAck: z.boolean().optional(),
+  /** `ai_native` 可调安全带上限参数（写入 `agent_config_json` 并经 `clampAiNativeConfig` 钳制）。 */
+  aiNativeConfig: AiNativeBoundsInputSchema.optional(),
 });
 
 /*
@@ -313,5 +331,53 @@ export const EventRadarSettingsInputSchema = z.object({
     binanceAnnouncements: z.boolean(),
     cryptoNewsRss: z.boolean(),
   }),
+});
+
+export const AiNativePlaybookStatusPatchSchema = z.object({
+  status: z.enum(['active', 'disabled', 'retired']),
+  reason: z.string().max(240).optional(),
+});
+
+export const AiNativePlaybookRollbackSchema = z.object({
+  version: z.number().int().min(1),
+  reason: z.string().max(240).optional(),
+});
+
+const IntelHubProviderPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  apiKey: z.string().max(512).optional(),
+  clearApiKey: z.boolean().optional(),
+  endpoint: z.string().max(512).nullable().optional(),
+  endpointUrl: z.string().max(512).nullable().optional(),
+});
+
+export const IntelHubSettingsPatchSchema = z.object({
+  enabled: z.boolean().optional(),
+  sources: z
+    .object({
+      eventRadar: z.boolean().optional(),
+      fearGreed: z.boolean().optional(),
+      extraNewsRss: z.boolean().optional(),
+      extraRss: z.boolean().optional(),
+      defiLlama: z.boolean().optional(),
+    })
+    .optional(),
+  customRssUrls: z.array(z.string().max(512)).max(16).optional(),
+  criticalWakeEnabled: z.boolean().optional(),
+  criticalWakeDebounceMinutes: z.number().min(1).max(60).optional(),
+  providers: z
+    .object({
+      cryptopanic: IntelHubProviderPatchSchema.optional(),
+      coinglass: IntelHubProviderPatchSchema.optional(),
+      webhook: IntelHubProviderPatchSchema.optional(),
+    })
+    .optional(),
+  paidProviders: z
+    .object({
+      cryptopanic: IntelHubProviderPatchSchema.optional(),
+      coinglass: IntelHubProviderPatchSchema.optional(),
+      webhook: IntelHubProviderPatchSchema.optional(),
+    })
+    .optional(),
 });
 

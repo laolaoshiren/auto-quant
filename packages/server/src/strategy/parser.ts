@@ -8,6 +8,7 @@ import {
   isCancelPendingAction,
   isResizeAction,
   isOpenAction,
+  normalizeAiNativePlaybook,
   normalizeSymbol,
   type Decision,
   type DecisionAction,
@@ -814,6 +815,12 @@ function coerceRawDecision(
       : Array.isArray(o.intelKeys)
         ? o.intelKeys
         : undefined,
+    playbook:
+      o.playbook === null
+        ? null
+        : typeof o.playbook === 'string'
+          ? (normalizeAiNativePlaybook(o.playbook) ?? undefined)
+          : undefined,
   };
 
   const parsed = LenientDecisionSchema.safeParse(candidate);
@@ -1146,6 +1153,7 @@ export function parseDecisionResponse(raw: string, ctx: ParseContext): ParsedDec
       ...(Array.isArray(coerced.intel_keys) && coerced.intel_keys.length > 0
         ? { intelKeys: [...new Set(coerced.intel_keys.filter((k) => typeof k === 'string' && k.length > 0))] }
         : {}),
+      ...(coerced.playbook ? { playbook: coerced.playbook } : {}),
       reasoning: coerced.reasoning ?? '',
       /*
        * 评分与它的依据 —— **原样带过去，不做任何加工**。

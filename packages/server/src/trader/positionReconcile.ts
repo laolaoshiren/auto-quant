@@ -858,9 +858,14 @@ export function reasonFromPrice(
   takeProfit: number | null,
 ): CloseReason | null {
   if (!(exitPrice > 0)) return null;
-  const toStop = stopLoss !== null ? Math.abs(exitPrice - stopLoss) : Number.POSITIVE_INFINITY;
+  const toStop =
+    stopLoss !== null && Number.isFinite(stopLoss) && stopLoss > 0
+      ? Math.abs(exitPrice - stopLoss)
+      : Number.POSITIVE_INFINITY;
   const toTarget =
-    takeProfit !== null ? Math.abs(exitPrice - takeProfit) : Number.POSITIVE_INFINITY;
+    takeProfit !== null && Number.isFinite(takeProfit) && takeProfit > 0
+      ? Math.abs(exitPrice - takeProfit)
+      : Number.POSITIVE_INFINITY;
   if (toStop === Number.POSITIVE_INFINITY && toTarget === Number.POSITIVE_INFINITY) return null;
   return toStop <= toTarget ? 'stop_loss' : 'take_profit';
 }

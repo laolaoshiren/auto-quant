@@ -49,6 +49,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
     '`effectiveConfig()` 自身实现：智能托管与纯量化模式均强制钳制在物理安全硬底线内。',
   ],
   [
+    'if (isAiNative(this.deps.trader.mode)) return clampAiNativeConfig(this.activeConfig);',
+    '`effectiveConfig()` 自身实现：AI 原生模式强制钳制在不可绕过物理安全带内。',
+  ],
+  [
     'return this.activeConfig;',
     '`effectiveConfig()` 自身实现：非智能托管模式直接返回原始配置。',
   ],
@@ -61,6 +65,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
   [
     'this.activeConfig = clampAiManagedHardLimits(parsed.data);',
     '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `ai_managed` 数据库配置并钳制硬底线。',
+  ],
+  [
+    'this.activeConfig = clampAiNativeConfig(parsed.data);',
+    '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `ai_native` 数据库配置并钳制物理安全带。',
   ],
 ]);
 

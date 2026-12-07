@@ -1043,10 +1043,13 @@ export function buildPositionsCardSvg(data: PositionsCardData): string {
           }
         }
 
+        const hasValidTp = p.takeProfit !== null && Number.isFinite(p.takeProfit) && p.takeProfit > 0;
         const tpRight =
-          p.takeProfit !== null && p.tpDistPct !== null
+          hasValidTp && p.tpDistPct !== null
             ? `止盈 ${p.takeProfitText}  ·  距 ${p.tpDistPct.toFixed(1)}%`
-            : `止盈 ${p.takeProfitText}`;
+            : hasValidTp
+              ? `止盈 ${p.takeProfitText}`
+              : '止盈 追踪 / 无固定';
         parts.push(
           `<text x="${CARD_WIDTH - PAD - 26}" y="${r3Y + 20}" text-anchor="end" fill="${C.textSec}" font-size="13" font-weight="600">${escXml(tpRight)}</text>`,
         );
@@ -1740,11 +1743,11 @@ export function buildPositionOpenCardSvg(data: PositionOpenCardData): string {
     },
     {
       label: '目标止盈',
-      value: data.takeProfitText,
+      value: data.tpPct !== null ? data.takeProfitText : '追踪 / 无固定',
       sub:
         data.tpPct !== null
           ? `+${data.tpPct.toFixed(1)}%${data.rr !== null ? ` · ${data.rr.toFixed(1)}R` : ''}`
-          : '未设止盈',
+          : '追踪止盈',
       color: data.tpPct !== null ? C.greenBright : C.muted,
     },
     { label: '当前权益', value: fmtUsd(data.equity), sub: '实时账户', color: C.text },

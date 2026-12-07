@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildAiNativeDefaultConfig,
   defaultStrategyConfig,
   unboundedAiManagedConfig,
   type Decision,
@@ -14,6 +15,7 @@ import {
   checkCircuitBreakers,
   isApprovedAdjust,
   shouldCloseForDrawdown,
+  type AiNativeRiskGuardContext,
   type RiskEnvironment,
 } from './engine.js';
 
@@ -4255,6 +4257,429 @@ test('★★★ P1 #7：稳健档 allowMajorAltHalving 对 [ALT, BTC] 与 [BTC, 
   assert.equal(onlySol.approved[0]!.symbol, 'SOLUSDT');
   assert.ok(Math.abs(onlySol.approved[0]!.positionSizeUsd - 1000) < 1, '同批 BTC 被拒时 SOL 不得误减半');
 });
+
+/* -------------------------------------------------------------------------- */
+/*  ai_native 物理安全带（aiNativeGuard）专项测试                                 */
+/* -------------------------------------------------------------------------- */
+
+test('ai_native：跳过 Step 0c 策略手铐（放行逆势多单、被动 LIMIT 挂单与无固定止盈 takeProfit: null）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  const guard: AiNativeRiskGuardContext = {
+    enabled: true,
+    maxSingleTradeRiskPct: 5,
+    maxTotalRiskPct: 20,
+    minQuoteVolume24hUsd: 3_000_000,
+    symbolQuoteVolume24hUsd: 12_000_000,
+    allowOptionalTakeProfit: true,
+  };
+  const snaps = new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]);
+
+  // 远价被动 LIMIT 多单（偏离 5%，若在 ai_managed 会被 0c 全面禁 LIMIT / 远价拦死）且 takeProfit = null
+  const longVerdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 95,
+        leverage: 5,
+        positionSizeUsd: 200,
+        stopLoss: 93.1, // 2% SL relative to 95 → risk $4 (0.4% of $1000)
+        takeProfit: null,
+        confidence: 55,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      aiNativeGuard: guard,
+    }),
+  );
+  assert.equal(longVerdict.approved.length, 1, longVerdict.rejected[0]?.reason ?? '');
+  assert.equal(longVerdict.approved[0]!.takeProfit, null);
+  assert.equal(longVerdict.approved[0]!.entryType, 'limit');
+
+  // open_short 同样支持 takeProfit: null
+  const shortVerdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_short',
+        entryType: 'market',
+        leverage: 5,
+        positionSizeUsd: 200,
+        stopLoss: 102,
+        takeProfit: null,
+        confidence: 60,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      aiNativeGuard: guard,
+    }),
+  );
+  assert.equal(shortVerdict.approved.length, 1, shortVerdict.rejected[0]?.reason ?? '');
+  assert.equal(shortVerdict.approved[0]!.takeProfit, null);
+
+  // add_to_position 保持 takeProfit: null，且省略 stopLoss 时继承已有持仓有效硬止损
+  const existingPos = position({
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 100,
+    markPrice: 102,
+    leverage: 5,
+    marginUsed: 20,
+    notional: 102,
+    stopLoss: 98,
+    takeProfit: null,
+  });
+  const addVerdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'add_to_position',
+        leverage: 5,
+        positionSizeUsd: 100,
+        stopLoss: null,
+        takeProfit: null,
+        confidence: 65,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 980, marginUsed: 20, positionCount: 1 },
+      positions: new Map([['SOLUSDT', existingPos]]),
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 102)]]),
+      aiNativeGuard: guard,
+    }),
+  );
+  assert.equal(addVerdict.approved.length, 1, addVerdict.rejected[0]?.reason ?? '');
+  assert.equal(addVerdict.approved[0]!.stopLoss, 98);
+  assert.equal(addVerdict.approved[0]!.takeProfit, null);
+});
+
+test('ai_native：流动性硬地板（<$3M 拒绝，且自定义低于 $3M 自动抬升至 $3M 地板）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  const lowVol = engine.review(
+    [
+      openDecision({
+        symbol: 'TINYUSDT',
+        action: 'open_long',
+        leverage: 3,
+        positionSizeUsd: 50,
+        stopLoss: 0.98,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      snapshots: new Map([['TINYUSDT', { ...snapshot('TINYUSDT', 1), quoteVolume24h: 2_500_000 }]]),
+      aiNativeGuard: {
+        enabled: true,
+        minQuoteVolume24hUsd: 500_000, // 企图放低地板，必须被钳制回 3_000_000
+        symbolQuoteVolume24hUsd: 2_999_999,
+      },
+    }),
+  );
+  assert.equal(lowVol.approved.length, 0);
+  assert.match(lowVol.rejected[0]!.reason, /流动性硬地板拦截/);
+
+  const okVol = engine.review(
+    [
+      openDecision({
+        symbol: 'TINYUSDT',
+        action: 'open_long',
+        leverage: 3,
+        positionSizeUsd: 50,
+        stopLoss: 0.98,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      snapshots: new Map([['TINYUSDT', { ...snapshot('TINYUSDT', 1), quoteVolume24h: 3_000_000 }]]),
+      aiNativeGuard: {
+        enabled: true,
+        symbolQuoteVolume24hUsd: 3_000_000,
+      },
+    }),
+  );
+  assert.equal(okVol.approved.length, 1, okVol.rejected[0]?.reason ?? '');
+});
+
+test('ai_native：强制硬止损（open_long / open_short 缺 stopLoss 直接拒绝，绝不静默兜底）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  const verdict = engine.review(
+    [
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        stopLoss: null,
+        takeProfit: null,
+      }),
+      openDecision({
+        symbol: 'ETHUSDT',
+        action: 'open_short',
+        stopLoss: 0,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      snapshots: new Map([
+        ['BTCUSDT', snapshot('BTCUSDT', 68_000)],
+        ['ETHUSDT', snapshot('ETHUSDT', 3_000)],
+      ]),
+      aiNativeGuard: { enabled: true },
+    }),
+  );
+  assert.equal(verdict.approved.length, 0);
+  assert.equal(verdict.rejected.length, 2);
+  assert.match(verdict.rejected[0]!.reason, /未提供有效硬止损/);
+  assert.match(verdict.rejected[1]!.reason, /未提供有效硬止损/);
+});
+
+test('ai_native：单笔风险硬封顶 ≤ 5.0%（即使传入 12% 仍钳制在 5% 自动缩仓）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  // equity = 100, SL = 2% (100 -> 98): 请求 $500 名义 = $10 风险 (10%) → 必须裁到 $250 名义 = $5 风险 (5.0%)
+  const verdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 10,
+        positionSizeUsd: 500,
+        stopLoss: 98,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      aiNativeGuard: {
+        enabled: true,
+        maxSingleTradeRiskPct: 12, // 硬封顶 5%
+      },
+    }),
+  );
+  assert.equal(verdict.approved.length, 1, verdict.rejected[0]?.reason ?? '');
+  assert.ok(verdict.approved[0]!.riskUsd <= 5.0001, `riskUsd 应 ≤ $5.00，实得 ${verdict.approved[0]!.riskUsd}`);
+  assert.ok(verdict.approved[0]!.positionSizeUsd <= 250.01);
+});
+
+test('ai_native：组合总止损风险硬封顶 ≤ 20.0%（满额拒绝、余额裁剪、同批滚动扣减）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  const snaps = new Map([
+    ['SOLUSDT', snapshot('SOLUSDT', 100)],
+    ['ETHUSDT', snapshot('ETHUSDT', 3000)],
+  ]);
+
+  // 已占 20% → 直接拒绝（即使 caller 传入 maxTotalRiskPct: 50 仍锁死 20%）
+  const full = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 5,
+        positionSizeUsd: 100,
+        stopLoss: 98,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 900, marginUsed: 100, positionCount: 2 },
+      snapshots: snaps,
+      aiNativeGuard: {
+        enabled: true,
+        maxTotalRiskPct: 50,
+        currentTotalOpenRiskPct: 20,
+      },
+    }),
+  );
+  assert.equal(full.approved.length, 0);
+  assert.match(full.rejected[0]!.reason, /组合总止损风险已满/);
+
+  // 已占 18% → 同批两笔各想冒 4% 风险：第一笔裁至 2% ($20 → $1000 @ 2% SL)，第二笔剩余 0% 被拒
+  const batch = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 10,
+        positionSizeUsd: 2000, // 2% SL = $40 (4%)
+        stopLoss: 98,
+        takeProfit: null,
+      }),
+      openDecision({
+        symbol: 'ETHUSDT',
+        action: 'open_long',
+        leverage: 10,
+        positionSizeUsd: 2000, // 2% SL = $40 (4%)
+        stopLoss: 2940,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 800, marginUsed: 100, positionCount: 2 },
+      snapshots: snaps,
+      aiNativeGuard: {
+        enabled: true,
+        currentTotalOpenRiskPct: 18,
+      },
+    }),
+  );
+  assert.equal(batch.approved.length, 1, JSON.stringify(batch.rejected));
+  assert.ok(batch.approved[0]!.riskUsd <= 20.01);
+  assert.equal(batch.rejected.length, 1);
+  assert.match(batch.rejected[0]!.reason, /组合总止损风险已满/);
+});
+
+test('ai_native：强制逐仓强平距 ≥ 2.5×SL（即使 minLiquidationToStopMultiple=0 亦不可绕过）', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  // SL = 3.5% → 2.5×SL = 8.75% → maxSafeLev = floor(100 / 9.25) = 10x
+  const verdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 18,
+        positionSizeUsd: 100,
+        stopLoss: 96.5,
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      minLiquidationToStopMultiple: 0,
+      aiNativeGuard: { enabled: true },
+    }),
+  );
+  assert.equal(verdict.approved.length, 1, verdict.rejected[0]?.reason ?? '');
+  assert.equal(verdict.approved[0]!.leverage, 10);
+});
+
+test('ai_native：adjust_protection 允许收紧与安全带内小幅放宽，严拒超 5% 风险 / 超 20% 总风险 / 破 2.5×SL 强平距 / 移除止损', () => {
+  const cfg = buildAiNativeDefaultConfig();
+  // 多单 entry=100, mark=101, qty=10 (notional 1010), leverage=5 (liqDist=19.5%), equity=1000
+  // 旧 SL=98 (2% SL, risk $20 = 2.0%)
+  const longPos = position({
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    markPrice: 101,
+    leverage: 5,
+    marginUsed: 200,
+    notional: 1010,
+    stopLoss: 98,
+    takeProfit: null,
+  });
+  const baseEnv = environment({
+    config: cfg,
+    account: { equity: 1000, availableBalance: 800, marginUsed: 200, positionCount: 1 },
+    positions: new Map([['SOLUSDT', longPos]]),
+    snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 101)]]),
+    aiNativeGuard: { enabled: true },
+  });
+
+  // 1) 收紧止损 98 -> 99.5 且保持 takeProfit: null → 放行
+  const tighten = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 99.5, takeProfit: null })],
+    baseEnv,
+  );
+  assert.equal(tighten.approved.length, 1, tighten.rejected[0]?.reason ?? '');
+  assert.equal(tighten.approved[0]!.stopLoss, 99.5);
+  assert.equal(tighten.approved[0]!.takeProfit, null);
+  assert.ok(isApprovedAdjust(tighten.approved[0]!));
+  assert.equal(tighten.approved[0]!.stopChanged, true);
+  assert.equal(tighten.approved[0]!.targetChanged, false);
+
+  // 2) 安全带内小幅放宽 98 -> 96 (4% SL, risk $40 = 4.0% <= 5%, 2.5×4%=10% <= 19.5%) → 放行
+  const minorWiden = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 96, takeProfit: null })],
+    baseEnv,
+  );
+  assert.equal(minorWiden.approved.length, 1, minorWiden.rejected[0]?.reason ?? '');
+  assert.equal(minorWiden.approved[0]!.stopLoss, 96);
+
+  // 3) 放宽超过 5% 单笔风险 98 -> 94 (6% SL, risk $60 = 6.0% > 5%) → 拒绝
+  const overSingle = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 94, takeProfit: null })],
+    baseEnv,
+  );
+  assert.equal(overSingle.approved.length, 0);
+  assert.match(overSingle.rejected[0]!.reason, /单笔风险硬上限/);
+
+  // 4) 放宽超过 20% 组合总风险 (currentTotalOpenRiskPct=19%, 98 -> 96 新增 +2% -> 21%) → 拒绝
+  const overTotal = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 96, takeProfit: null })],
+    {
+      ...baseEnv,
+      aiNativeGuard: { enabled: true, currentTotalOpenRiskPct: 19 },
+    },
+  );
+  assert.equal(overTotal.approved.length, 0);
+  assert.match(overTotal.rejected[0]!.reason, /组合总风险硬上限/);
+
+  // 5) 放宽突破 2.5×SL 强平距 (leverage=15 -> liqDist=6.17%, 98 -> 97 => 3% SL -> 需 7.5%) → 拒绝
+  const hiLevPos = { ...longPos, leverage: 15, quantity: 5, marginUsed: 33.3 };
+  const overLiq = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 97, takeProfit: null })],
+    {
+      ...baseEnv,
+      positions: new Map([['SOLUSDT', hiLevPos]]),
+    },
+  );
+  assert.equal(overLiq.approved.length, 0);
+  assert.match(overLiq.rejected[0]!.reason, /强平距/);
+
+  // 6) 企图用 stopLoss: 0 移除止损 → 拒绝
+  const removeStop = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', stopLoss: 0, takeProfit: 110 })],
+    baseEnv,
+  );
+  assert.equal(removeStop.approved.length, 0);
+  assert.match(removeStop.rejected[0]!.reason, /必须大于 0/);
+});
+
+test('ai_native：当 managedGuard 同时存在时 managedGuard 独占生效（零影响 ai_managed）', () => {
+  const managedCfg = unboundedAiManagedConfig('balanced');
+  const verdict = engine.review(
+    [
+      openDecision({
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 95,
+        leverage: 5,
+        positionSizeUsd: 100,
+        stopLoss: 93,
+        takeProfit: 105,
+      }),
+    ],
+    environment({
+      config: managedCfg,
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      managedGuard: {
+        radarBySymbol: new Map([['SOLUSDT', { score: 85, tier: 'strong', bias: 'long' }]]),
+        strongThreshold: 75,
+      },
+      aiNativeGuard: { enabled: true },
+    }),
+  );
+  assert.equal(verdict.approved.length, 0);
+  assert.match(verdict.rejected[0]!.reason, /禁限价接刀/);
+});
+
 
 
 

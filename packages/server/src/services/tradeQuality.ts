@@ -10,7 +10,12 @@
  */
 
 import {
+  AiNativePlaybookLabels,
   closeReasonLabel,
+  isAiNative,
+  normalizeAiNativePlaybook,
+  type AiSkippedOutcomeVerdict,
+  type AiSkippedOutcomeView,
   type CloseReasonBreakdown,
   type CounterfactualSummary,
   type CounterfactualVerdict,
@@ -25,11 +30,36 @@ import {
 
 import { getDb } from '../db/index.js';
 import { createLogger } from '../logger.js';
+import {
+  runDelayedCounterfactualReview,
+  type DelayedCounterfactualReviewDeps,
+} from '../ainative/reflection.js';
+
+/** 按剧本（`playbook`）拆解的 `ai_native` 成交归因行（与前端 `TradeQualityPlaybookRow` 1:1 对齐）。 */
+export interface TradeQualityPlaybookRow {
+  playbook: string;
+  label: string;
+  trades: number;
+  wins: number;
+  winRate: number;
+  netPnl: number;
+  avgPnl: number;
+  profitFactor: number | null;
+  fees: number;
+}
+
+export type TradeQualityReportWithPlaybook = TradeQualityReport & {
+  byPlaybook?: TradeQualityPlaybookRow[];
+};
+import { agentMemory } from '../store/agentStore.js';
+import { aiSkippedOutcomes, type UpdateAiSkippedOutcomeEvalInput } from '../store/aiNativeStore.js';
+import { traders } from '../store/repositories.js';
 
 const log = createLogger('analytics');
 
 const FOUR_HOURS_MS = 4 * 3_600_000;
 const TWELVE_HOURS_MS = 12 * 3_600_000;
+const TWENTY_FOUR_HOURS_MS = 24 * 3_600_000;
 
 export interface CounterfactualEvaluation {
   price4h: number | null;
@@ -61,6 +91,7 @@ export interface DiagnosticTradeRow {
   openedAt: string;
   closedAt: string;
   entryOrderType?: string | null;
+  playbook?: string | null;
 }
 
 function round2(n: number): number {
@@ -204,9 +235,13 @@ interface PendingTradeDbRow {
   id: number;
   symbol: string;
   side: string;
+  entry_price: number;
   exit_price: number;
+  net_pnl: number;
+  opened_at: string;
   closed_at: string;
   close_reason: string;
+  playbook: string | null;
 }
 
 export const tradeCounterfactualsStore = {
@@ -348,7 +383,8 @@ export const tradeCounterfactualsStore = {
 
     if (sinceIso) {
       return db.all<PendingTradeDbRow>(
-        `SELECT t.id, t.symbol, t.side, t.exit_price, t.closed_at, t.close_reason
+        `SELECT t.id, t.symbol, t.side, t.entry_price, t.exit_price, t.net_pnl,
+                t.opened_at, t.closed_at, t.close_reason, t.playbook
            FROM trades t
            LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
           WHERE t.trader_id = ?
@@ -366,7 +402,8 @@ export const tradeCounterfactualsStore = {
     }
 
     return db.all<PendingTradeDbRow>(
-      `SELECT t.id, t.symbol, t.side, t.exit_price, t.closed_at, t.close_reason
+      `SELECT t.id, t.symbol, t.side, t.entry_price, t.exit_price, t.net_pnl,
+              t.opened_at, t.closed_at, t.close_reason, t.playbook
          FROM trades t
          LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
         WHERE t.trader_id = ?
@@ -441,10 +478,13 @@ export async function backfillTradeCounterfactuals(
     sinceIso?: string;
     delayMs?: number;
     skipTradeIds?: ReadonlySet<number>;
+    reviewModel?: DelayedCounterfactualReviewDeps['model'];
   },
 ): Promise<BackfillCounterfactualsResult> {
   const nowMs = options?.nowMs ?? Date.now();
   const maxTrades = Math.min(Math.max(1, Math.trunc(options?.maxTrades ?? 10)), 100);
+  const traderRow = traders.get(traderId);
+  const isAiNativeTrader = traderRow !== undefined && isAiNative(traderRow.mode);
   const skipSet = options?.skipTradeIds;
   const fetchLimit = skipSet && skipSet.size > 0 ? Math.min(100, maxTrades + skipSet.size) : maxTrades;
   const rawPending = tradeCounterfactualsStore.findPendingTrades(
@@ -502,6 +542,48 @@ export async function backfillTradeCounterfactuals(
           evaluation,
         });
         evaluated += 1;
+
+        if (isAiNativeTrader) {
+          try {
+            const existingMem = agentMemory.getByTradeId(row.id);
+            const shouldReview = !existingMem?.verifiedByCf || evaluation.price12h !== null;
+            if (shouldReview) {
+              const openedMs = Date.parse(row.opened_at);
+              const holdMinutes =
+                Number.isFinite(openedMs) && closedMs > openedMs
+                  ? Math.round((closedMs - openedMs) / 60_000)
+                  : null;
+              await runDelayedCounterfactualReview(
+                { model: options?.reviewModel ?? null },
+                {
+                  traderId,
+                  tradeId: row.id,
+                  symbol: row.symbol,
+                  side: row.side === 'short' ? 'short' : 'long',
+                  entryPrice: Number(row.entry_price ?? 0),
+                  exitPrice: Number(row.exit_price ?? 0),
+                  netPnl: Number(row.net_pnl ?? 0),
+                  closeReason: row.close_reason || 'unknown',
+                  playbook: normalizeAiNativePlaybook(row.playbook),
+                  holdMinutes,
+                  counterfactual: {
+                    price4h: evaluation.price4h,
+                    price12h: evaluation.price12h,
+                    delta4hPct: evaluation.delta4hPct,
+                    delta12hPct: evaluation.delta12hPct,
+                    mfeAfter12hPct: evaluation.mfeAfter12hPct,
+                    maeAfter12hPct: evaluation.maeAfter12hPct,
+                    verdict: evaluation.verdict,
+                  },
+                },
+              );
+            }
+          } catch (reviewErr) {
+            log.debug(
+              `[counterfactual] ai_native 延迟真相复盘跳过 trade=#${row.id}：${(reviewErr as Error).message}`,
+            );
+          }
+        }
       } else {
         skippedEmpty += 1;
         failedTradeIds.push(row.id);
@@ -515,6 +597,186 @@ export async function backfillTradeCounterfactuals(
     }
   }
   return { evaluated, failed, skippedEmpty, failedTradeIds };
+}
+
+/**
+ * 纯函数：基于放弃决策后的 1h K 线计算 `ai_skipped_outcomes` 的 `+4h / +12h / +24h` 方向性走势与裁决。
+ *
+ * - `intendedSide === 'long'`：价格上涨 ≥ +1.5% 判 `missed_winner`，下跌 ≤ -1.5% 判 `dodged_loss`；
+ * - `intendedSide === 'short'`：价格下跌 ≥ 1.5%（方向性 +1.5%）判 `missed_winner`，上涨 ≥ 1.5%（方向性 -1.5%）判 `dodged_loss`；
+ * - 其余判 `neutral`。
+ */
+export function evaluateSkippedOutcomeKlines(
+  item: Pick<
+    AiSkippedOutcomeView,
+    | 'intendedSide'
+    | 'refPrice'
+    | 'createdAt'
+    | 'evaluated4hAt'
+    | 'evaluated12hAt'
+    | 'evaluated24hAt'
+    | 'delta4hPct'
+    | 'delta12hPct'
+    | 'delta24hPct'
+  >,
+  klines1h: readonly Kline[],
+  nowMs: number = Date.now(),
+): UpdateAiSkippedOutcomeEvalInput | null {
+  const createdMs = Date.parse(item.createdAt);
+  if (!Number.isFinite(createdMs) || !(item.refPrice > 0)) return null;
+  if (nowMs - createdMs < FOUR_HOURS_MS) return null;
+
+  const afterBars = klines1h
+    .filter((k) => k.closeTime > createdMs && k.openTime <= createdMs + TWENTY_FOUR_HOURS_MS + 3_600_000)
+    .sort((a, b) => a.openTime - b.openTime);
+  if (afterBars.length === 0) return null;
+
+  const pickBar = (offsetMs: number, fallbackIdx: number): Kline | undefined => {
+    const target = createdMs + offsetMs;
+    return (
+      afterBars.find((k) => k.closeTime >= target) ??
+      (afterBars.length > fallbackIdx ? afterBars[fallbackIdx] : afterBars[afterBars.length - 1])
+    );
+  };
+
+  const nowIso = new Date(nowMs).toISOString();
+  const patch: UpdateAiSkippedOutcomeEvalInput = {};
+  let latestDelta4h = item.delta4hPct;
+  let latestDelta12h = item.delta12hPct;
+  let latestDelta24h = item.delta24hPct;
+
+  if (!item.evaluated4hAt && nowMs - createdMs >= FOUR_HOURS_MS) {
+    const bar4h = pickBar(FOUR_HOURS_MS, 3);
+    if (bar4h && Number.isFinite(bar4h.close) && bar4h.close > 0) {
+      patch.price4h = bar4h.close;
+      latestDelta4h = round2(directionalDeltaPct(item.intendedSide, item.refPrice, bar4h.close));
+      patch.delta4hPct = latestDelta4h;
+      patch.evaluated4hAt = nowIso;
+    }
+  }
+  if (!item.evaluated12hAt && nowMs - createdMs >= TWELVE_HOURS_MS) {
+    const bar12h = pickBar(TWELVE_HOURS_MS, 11);
+    if (bar12h && Number.isFinite(bar12h.close) && bar12h.close > 0) {
+      patch.price12h = bar12h.close;
+      latestDelta12h = round2(directionalDeltaPct(item.intendedSide, item.refPrice, bar12h.close));
+      patch.delta12hPct = latestDelta12h;
+      patch.evaluated12hAt = nowIso;
+    }
+  }
+  if (!item.evaluated24hAt && nowMs - createdMs >= TWENTY_FOUR_HOURS_MS) {
+    const bar24h = pickBar(TWENTY_FOUR_HOURS_MS, 23);
+    if (bar24h && Number.isFinite(bar24h.close) && bar24h.close > 0) {
+      patch.price24h = bar24h.close;
+      latestDelta24h = round2(directionalDeltaPct(item.intendedSide, item.refPrice, bar24h.close));
+      patch.delta24hPct = latestDelta24h;
+      patch.evaluated24hAt = nowIso;
+    }
+  }
+
+  if (
+    patch.evaluated4hAt === undefined &&
+    patch.evaluated12hAt === undefined &&
+    patch.evaluated24hAt === undefined
+  ) {
+    return null;
+  }
+
+  const anchor = latestDelta24h ?? latestDelta12h ?? latestDelta4h ?? 0;
+  let verdict: AiSkippedOutcomeVerdict = 'neutral';
+  if (anchor <= -1.5) verdict = 'dodged_loss';
+  else if (anchor >= 1.5) verdict = 'missed_winner';
+  patch.verdict = verdict;
+  return patch;
+}
+
+export interface BackfillSkippedOutcomesResult {
+  evaluated: number;
+  failed: number;
+  skippedEmpty: number;
+  failedIds: number[];
+}
+
+/**
+ * 批量回填 `ai_skipped_outcomes` 待评估的 `+4h / +12h / +24h` 走势（按记录 ID 去重合并拉取，fail-open）。
+ */
+export async function backfillSkippedOutcomes(
+  fetchKlines1h: FetchKlines1hInRange,
+  options?: {
+    traderId?: number;
+    maxItems?: number;
+    nowMs?: number;
+    delayMs?: number;
+    skipIds?: ReadonlySet<number>;
+  },
+): Promise<BackfillSkippedOutcomesResult> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const maxItems = Math.min(Math.max(1, Math.trunc(options?.maxItems ?? 25)), 100);
+  const skipSet = options?.skipIds;
+  const fetchLimit = skipSet && skipSet.size > 0 ? Math.min(100, maxItems + skipSet.size) : maxItems;
+
+  const byId = new Map<number, AiSkippedOutcomeView>();
+  for (const horizon of ['24h', '12h', '4h'] as const) {
+    const rows = aiSkippedOutcomes.listPending(horizon, {
+      nowIso,
+      ...(options?.traderId !== undefined ? { traderId: options.traderId } : {}),
+      limit: fetchLimit,
+    });
+    for (const row of rows) {
+      if (skipSet?.has(row.id)) continue;
+      if (!byId.has(row.id)) {
+        byId.set(row.id, row);
+        if (byId.size >= maxItems) break;
+      }
+    }
+    if (byId.size >= maxItems) break;
+  }
+
+  const items = [...byId.values()].slice(0, maxItems);
+  const delayMs = Math.max(0, Math.trunc(options?.delayMs ?? 0));
+  let evaluated = 0;
+  let failed = 0;
+  let skippedEmpty = 0;
+  const failedIds: number[] = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const createdMs = Date.parse(item.createdAt);
+    if (!Number.isFinite(createdMs) || !(item.refPrice > 0)) {
+      skippedEmpty += 1;
+      failedIds.push(item.id);
+      continue;
+    }
+    if (i > 0 && delayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+    }
+    try {
+      const need24h = !item.evaluated24hAt && nowMs - createdMs >= TWENTY_FOUR_HOURS_MS;
+      const need12h = !item.evaluated12hAt && nowMs - createdMs >= TWELVE_HOURS_MS;
+      const spanMs = need24h ? TWENTY_FOUR_HOURS_MS : need12h ? TWELVE_HOURS_MS : FOUR_HOURS_MS;
+      const klines = await fetchKlines1h(
+        item.symbol,
+        createdMs - 3_600_000,
+        Math.min(nowMs, createdMs + spanMs + 3_600_000),
+      );
+      const patch = evaluateSkippedOutcomeKlines(item, klines, nowMs);
+      if (patch) {
+        aiSkippedOutcomes.updateEvaluation(item.id, patch);
+        evaluated += 1;
+      } else {
+        skippedEmpty += 1;
+        failedIds.push(item.id);
+      }
+    } catch (error) {
+      failed += 1;
+      failedIds.push(item.id);
+      log.debug(
+        `[counterfactual] 放弃候选回填跳过 id=#${item.id} ${item.symbol}：${(error as Error).message}`,
+      );
+    }
+  }
+
+  return { evaluated, failed, skippedEmpty, failedIds };
 }
 
 export interface TradeCounterfactualScheduler {
@@ -555,25 +817,30 @@ export function createTradeCounterfactualScheduler(
   let catchUpTimer: ReturnType<typeof setTimeout> | null = null;
   let periodicTimer: ReturnType<typeof setInterval> | null = null;
   const failedCooldownUntil = new Map<number, number>();
+  const failedSkippedCooldownUntil = new Map<number, number>();
 
-  const activeSkipSet = (nowMs: number): Set<number> => {
+  const activeSkipSetFrom = (map: Map<number, number>, nowMs: number): Set<number> => {
     const skip = new Set<number>();
-    for (const [tradeId, until] of failedCooldownUntil.entries()) {
-      if (until > nowMs) skip.add(tradeId);
-      else failedCooldownUntil.delete(tradeId);
+    for (const [id, until] of map.entries()) {
+      if (until > nowMs) skip.add(id);
+      else map.delete(id);
     }
     return skip;
   };
 
-  const recordFailures = (ids: readonly number[], nowMs: number): void => {
+  const recordFailuresInto = (map: Map<number, number>, ids: readonly number[], nowMs: number): void => {
     for (const id of ids) {
-      if (failedCooldownUntil.size >= 500 && !failedCooldownUntil.has(id)) {
-        const oldest = failedCooldownUntil.keys().next().value;
-        if (oldest !== undefined) failedCooldownUntil.delete(oldest);
+      if (map.size >= 500 && !map.has(id)) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
       }
-      failedCooldownUntil.set(id, nowMs + failureCooldownMs);
+      map.set(id, nowMs + failureCooldownMs);
     }
   };
+
+  const activeSkipSet = (nowMs: number): Set<number> => activeSkipSetFrom(failedCooldownUntil, nowMs);
+  const recordFailures = (ids: readonly number[], nowMs: number): void =>
+    recordFailuresInto(failedCooldownUntil, ids, nowMs);
 
   const runOnce = async (
     nowMs: number = Date.now(),
@@ -605,6 +872,21 @@ export function createTradeCounterfactualScheduler(
           for (const fid of res.failedTradeIds) skipSet.add(fid);
         }
         remainingBudget -= res.evaluated + res.failed + res.skippedEmpty;
+      }
+
+      if (!stopped && remainingBudget > 0) {
+        const skipSkippedSet = activeSkipSetFrom(failedSkippedCooldownUntil, nowMs);
+        const skippedRes = await backfillSkippedOutcomes(fetchKlines1h, {
+          maxItems: remainingBudget,
+          nowMs,
+          delayMs: requestDelayMs,
+          skipIds: skipSkippedSet,
+        });
+        totalEvaluated += skippedRes.evaluated;
+        totalFailed += skippedRes.failed;
+        if (skippedRes.failedIds.length > 0) {
+          recordFailuresInto(failedSkippedCooldownUntil, skippedRes.failedIds, nowMs);
+        }
       }
 
       if (!stopped) {
@@ -704,7 +986,7 @@ export function computeTradeQualityReport(input: {
   counterfactuals: readonly TradeCounterfactualView[];
   pendingCounterfactualCount: number;
   generatedAt?: string;
-}): TradeQualityReport {
+}): TradeQualityReportWithPlaybook {
   const { trades, counterfactuals, pendingCounterfactualCount } = input;
 
   let wins = 0;
@@ -727,6 +1009,10 @@ export function computeTradeQualityReport(input: {
   const symbolMap = new Map<
     string,
     { count: number; wins: number; totalFee: number; netPnl: number; totalHoldHours: number }
+  >();
+  const playbookMap = new Map<
+    string,
+    { trades: number; wins: number; sumWins: number; sumLossesAbs: number; fees: number; netPnl: number }
   >();
 
   for (const t of trades) {
@@ -780,6 +1066,29 @@ export function computeTradeQualityReport(input: {
     sBucket.netPnl += t.netPnl;
     sBucket.totalHoldHours += holdHours;
     symbolMap.set(t.symbol, sBucket);
+
+    const rawPlaybook = typeof t.playbook === 'string' ? t.playbook.trim() : '';
+    if (rawPlaybook.length > 0) {
+      const pbKey = normalizeAiNativePlaybook(rawPlaybook) ?? rawPlaybook;
+      const pbBucket = playbookMap.get(pbKey) ?? {
+        trades: 0,
+        wins: 0,
+        sumWins: 0,
+        sumLossesAbs: 0,
+        fees: 0,
+        netPnl: 0,
+      };
+      pbBucket.trades += 1;
+      if (isWin) {
+        pbBucket.wins += 1;
+        pbBucket.sumWins += t.netPnl;
+      } else {
+        pbBucket.sumLossesAbs += Math.abs(t.netPnl);
+      }
+      pbBucket.fees += fee;
+      pbBucket.netPnl += t.netPnl;
+      playbookMap.set(pbKey, pbBucket);
+    }
   }
 
   const totalTrades = trades.length;
@@ -1026,6 +1335,32 @@ export function computeTradeQualityReport(input: {
     }
   }
 
+  const byPlaybook: TradeQualityPlaybookRow[] | undefined =
+    playbookMap.size > 0
+      ? [...playbookMap.entries()]
+          .map(([playbook, b]) => {
+            const knownTag = normalizeAiNativePlaybook(playbook);
+            const label = knownTag ? AiNativePlaybookLabels[knownTag] : playbook;
+            return {
+              playbook,
+              label,
+              trades: b.trades,
+              wins: b.wins,
+              winRate: b.trades > 0 ? round2((b.wins / b.trades) * 100) : 0,
+              netPnl: round4(b.netPnl),
+              avgPnl: b.trades > 0 ? round4(b.netPnl / b.trades) : 0,
+              profitFactor:
+                b.sumLossesAbs > 0
+                  ? round2(b.sumWins / b.sumLossesAbs)
+                  : b.wins > 0
+                    ? null
+                    : 0,
+              fees: round4(b.fees),
+            };
+          })
+          .sort((a, b) => b.netPnl - a.netPnl)
+      : undefined;
+
   return {
     traderId: input.traderId,
     windowDays: input.windowDays,
@@ -1047,6 +1382,7 @@ export function computeTradeQualityReport(input: {
     },
     byCloseReason,
     byEntryType,
+    ...(byPlaybook ? { byPlaybook } : {}),
     symbolRanking,
     counterfactualSummary,
     counterfactuals: counterfactuals.slice(0, 60),
@@ -1067,6 +1403,7 @@ interface JoinedTradeRow {
   opened_at: string;
   closed_at: string;
   entry_order_id: string | null;
+  playbook: string | null;
 }
 
 /**
@@ -1075,7 +1412,7 @@ interface JoinedTradeRow {
 export function buildTradeQualityReport(
   traderId: number,
   options?: { days?: number | null; nowMs?: number },
-): TradeQualityReport {
+): TradeQualityReportWithPlaybook {
   const nowMs = options?.nowMs ?? Date.now();
   const windowDays =
     typeof options?.days === 'number' && Number.isFinite(options.days) && options.days > 0
@@ -1088,7 +1425,7 @@ export function buildTradeQualityReport(
   const rawTrades = sinceIso
     ? db.all<JoinedTradeRow>(
         `SELECT id, symbol, side, pnl, fee, entry_fee, funding_fee, net_pnl,
-                close_reason, opened_at, closed_at, entry_order_id
+                close_reason, opened_at, closed_at, entry_order_id, playbook
            FROM trades
           WHERE trader_id = ? AND closed_at >= ?
           ORDER BY closed_at DESC, id DESC
@@ -1098,7 +1435,7 @@ export function buildTradeQualityReport(
       )
     : db.all<JoinedTradeRow>(
         `SELECT id, symbol, side, pnl, fee, entry_fee, funding_fee, net_pnl,
-                close_reason, opened_at, closed_at, entry_order_id
+                close_reason, opened_at, closed_at, entry_order_id, playbook
            FROM trades
           WHERE trader_id = ?
           ORDER BY closed_at DESC, id DESC
@@ -1132,6 +1469,7 @@ export function buildTradeQualityReport(
     openedAt: r.opened_at,
     closedAt: r.closed_at,
     entryOrderType: r.entry_order_id ? (entryTypeMap.get(String(r.entry_order_id)) ?? null) : null,
+    playbook: r.playbook ?? null,
   }));
 
   // 拉取窗口内全部已回验记录参与汇总（上限 2000 与 rawTrades 对齐），避免超过 60 笔时漏统计历史反事实。

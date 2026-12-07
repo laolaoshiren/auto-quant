@@ -1,9 +1,12 @@
 import {
   AI_MANAGED_PRESET_MODEL,
   StrategyConfigSchema,
+  buildAiNativeDefaultConfig,
   clampAiManagedHardLimits,
+  clampAiNativeConfig,
   defaultStrategyConfig,
   isAiDriven,
+  isAiNative,
   resolveFallbackTokenPricing,
   usesManagedRadar,
   type CircuitBreakerReading,
@@ -30,6 +33,7 @@ import { eventBus } from '../events.js';
 import { checkConfigReachability } from '../risk/reachability.js';
 import { createTradeReviewer } from '../managed/tradeReview.js';
 import { AutoTrader, type DecisionModel } from './autoTrader.js';
+import { isAiNativeUsingPresetModel } from './aiNativeCycle.js';
 import { resolveTeamGateway } from './teamGateway.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
@@ -2004,7 +2008,9 @@ export class TraderManager {
           '这个机器人按固定策略运行，但它引用的策略已不存在 —— 请为它重新选择一个策略，或改成 AI 托管模式。',
         );
       }
-      const config: StrategyConfig = this.configOf(strategyRecord);
+      const config: StrategyConfig = isAiNative(trader.mode)
+        ? buildAiNativeDefaultConfig()
+        : this.configOf(strategyRecord);
 
       /* --- Model -------------------------------------------------------- */
       /*
@@ -2052,6 +2058,39 @@ export class TraderManager {
           });
         } else {
           const detail = `智能托管模式未启用：${managedBuild.reason ?? '缺少 magpie 网关配置'} 不会静默回落到其它模型。`;
+          checks.push({
+            name: '语言模型',
+            severity: 'error',
+            ok: false,
+            detail,
+            blocking: false,
+          });
+          runtimeLogs.write(trader.id, 'error', 'manager', detail);
+          log.warn(`机器人 #${trader.id} ${detail}`);
+          const missingError = (): never => {
+            throw new Error(detail);
+          };
+          client = {
+            complete: async () => missingError(),
+            chat: async () => missingError(),
+            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+          } as unknown as LlmClient;
+        }
+      } else if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
+        const presetBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
+        modelMaxTokens = presetBuild.maxTokens;
+        modelInputTokenLimit = presetBuild.inputTokenLimit;
+        if (presetBuild.client) {
+          client = presetBuild.client;
+          checks.push({
+            name: '语言模型',
+            severity: 'ok',
+            ok: true,
+            detail: `AI 原生模式已绑定系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（magpie 网关）。`,
+            blocking: false,
+          });
+        } else {
+          const detail = `AI 原生默认预设模型未就绪：${presetBuild.reason ?? '缺少 magpie 网关配置'}。可在机器人设置中选择已配置的 AI 模型。`;
           checks.push({
             name: '语言模型',
             severity: 'error',
@@ -2179,7 +2218,9 @@ export class TraderManager {
             if (parsedAi.success) {
               return usesManagedRadar(trader.mode)
                 ? clampAiManagedHardLimits(parsedAi.data)
-                : parsedAi.data;
+                : isAiNative(trader.mode)
+                  ? clampAiNativeConfig(parsedAi.data)
+                  : parsedAi.data;
             }
           } catch {
             // 坏 JSON 与 schema 不通过走同一条回落路径。
@@ -3174,14 +3215,18 @@ export class TraderManager {
      */
     const record = trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
     if (!record && !isAiDriven(trader.mode)) return null;
-    let config: StrategyConfig = record?.config ?? StrategyConfigSchema.parse({});
+    let config: StrategyConfig =
+      record?.config ?? (isAiNative(trader.mode) ? buildAiNativeDefaultConfig() : StrategyConfigSchema.parse({}));
     const raw = trader.agentConfigJson;
     if (isAiDriven(trader.mode) && typeof raw === 'string' && raw.length > 0) {
       try {
         const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
         if (parsed.success) {
-          config =
-            usesManagedRadar(trader.mode) ? clampAiManagedHardLimits(parsed.data) : parsed.data;
+          config = usesManagedRadar(trader.mode)
+            ? clampAiManagedHardLimits(parsed.data)
+            : isAiNative(trader.mode)
+              ? clampAiNativeConfig(parsed.data)
+              : parsed.data;
         }
       } catch {
         // 坏 JSON 与 schema 不通过都回落到策略配置 —— 与可达性检查保持一致。
@@ -3469,7 +3514,9 @@ export class TraderManager {
           );
           const strategyRecord =
             trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
-          const config: StrategyConfig = this.configOf(strategyRecord);
+          const config: StrategyConfig = isAiNative(trader.mode)
+            ? buildAiNativeDefaultConfig()
+            : this.configOf(strategyRecord);
           const autoTrader = new AutoTrader({
             trader,
             config,

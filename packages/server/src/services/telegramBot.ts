@@ -52,6 +52,7 @@ import {
   tgCard,
   tgCloseOutcomeMeta,
   tgDirLabel,
+  TG_NO_FIXED_TP_LABEL,
   tgFeeDragMeta,
   tgModeLabel,
   tgPfGradeMeta,
@@ -567,7 +568,7 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
     const tpLine =
       p.take_profit !== null && Number.isFinite(p.take_profit) && p.take_profit > 0
         ? `🎯 止盈  ${fmtTgPrice(p.take_profit)}${s.tpDistPct !== null ? `  (距 ${s.tpDistPct.toFixed(1)}%)` : ''}`
-        : `🎯 止盈  —`;
+        : `🎯 止盈  ${TG_NO_FIXED_TP_LABEL}`;
 
     const posMargin =
       p.margin_used > 0 ? p.margin_used : (p.quantity * p.entry_price) / Math.max(1, p.leverage);

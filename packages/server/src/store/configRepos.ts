@@ -790,6 +790,16 @@ export const traders = {
     );
   },
 
+  /** 仅用于 `ai_native` 停机后由纯模拟盘升级绑定交易所账户（须已通过实盘确认门禁）。 */
+  setExchangeAccount(id: number, exchangeAccountId: number | null): void {
+    getDb().run(
+      'UPDATE traders SET exchange_account_id = ?, updated_at = ? WHERE id = ?',
+      exchangeAccountId,
+      now(),
+      id,
+    );
+  },
+
   recordCycle(id: number, cycleNumber: number, failures: number): void {
     getDb().run(
       'UPDATE traders SET last_cycle_at = ?, last_cycle_number = ?, consecutive_failures = ?, updated_at = ? WHERE id = ?',

@@ -1116,14 +1116,26 @@ interface OpenAiWireMessage {
   reasoning_content?: string;
 }
 
-const OPENAI_WIRE_TOOLS = AI_NATIVE_TOOL_SPECS.map((spec) => ({
-  type: 'function' as const,
-  function: {
-    name: spec.name,
-    description: spec.description,
-    parameters: spec.parameters,
-  },
-}));
+let cachedOpenAiWireTools:
+  | Array<{
+      type: 'function';
+      function: { name: string; description: string; parameters: unknown };
+    }>
+  | null = null;
+
+function getOpenAiWireTools() {
+  if (!cachedOpenAiWireTools) {
+    cachedOpenAiWireTools = AI_NATIVE_TOOL_SPECS.map((spec) => ({
+      type: 'function' as const,
+      function: {
+        name: spec.name,
+        description: spec.description,
+        parameters: spec.parameters,
+      },
+    }));
+  }
+  return cachedOpenAiWireTools;
+}
 
 function toOpenAiWireMessages(snapshot: readonly ChatMessage[]): OpenAiWireMessage[] {
   return snapshot.map((m) => {
@@ -1372,7 +1384,7 @@ export function formatTrajectoryJsonlLine(
       format: 'rl_reward',
       prompt: messages.slice(0, 2),
       messages,
-      tools: OPENAI_WIRE_TOOLS,
+      tools: getOpenAiWireTools(),
       metadata,
       reward: {
         ...baseReward,
@@ -1384,7 +1396,7 @@ export function formatTrajectoryJsonlLine(
 
   return JSON.stringify({
     messages,
-    tools: OPENAI_WIRE_TOOLS,
+    tools: getOpenAiWireTools(),
     metadata,
     reward: baseReward,
   });

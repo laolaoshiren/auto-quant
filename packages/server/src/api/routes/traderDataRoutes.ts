@@ -3,21 +3,49 @@ import {
   beijingDayStartIso,
   calculateTokenCost,
   extractPromptPositionContext,
+  isAiNative,
+  type AiTrajectoryView,
   type ExecutionLogEntry,
+  type IntelHubDefiFlows,
+  type IntelHubFearGreed,
+  type IntelHubItem,
+  type IntelHubSettings,
+  type IntelHubSnapshot,
+  type IntelHubSourceHealth,
   type PositionView,
   type Trader,
   type TraderTokenBillingSummary,
 } from '@aq/shared';
 import type { ExchangeConnection } from '../../binance/bootstrap.js';
 import { paperAccountState, paperPositionTotals } from '../../binance/paperWallet.js';
+import {
+  formatTrajectoriesAsJsonl,
+  type TrajectoryExportFormat,
+  type TrajectoryRewardContext,
+} from '../../ainative/reflection.js';
 import { env } from '../../env.js';
 import type { GateConnection } from '../../gate/connection.js';
+import { checkOutboundUrl } from '../../llm/urlGuard.js';
 import { createLogger } from '../../logger.js';
 import { managedNotesStore } from '../../managed/notes.js';
 import { managedRadarStore } from '../../managed/radarStore.js';
 import { evaluateTraderManagedReadiness } from '../../managed/readiness.js';
 import { managedThesisStore } from '../../managed/thesis.js';
 import { managedAttributionStore } from '../../radar/attribution.js';
+import type {
+  IntelHubSettings as RawIntelHubSettings,
+  IntelHubSettingsInput,
+  IntelHubSnapshot as RawIntelHubSnapshot,
+  PaidProviderSlot,
+} from '../../radar/intelHub.js';
+import {
+  aiPlaybookRules,
+  aiSkippedOutcomes,
+  aiTrajectories,
+  PLAYBOOK_MAX_ACTIVE_RULES,
+  PLAYBOOK_MAX_COUNTEREXAMPLES,
+  PLAYBOOK_MIN_SAMPLE_COUNT,
+} from '../../store/aiNativeStore.js';
 import {
   aiModels,
   computeTraderStats,
@@ -36,13 +64,21 @@ import {
   TRADE_PAGE_DEFAULT,
   trades as tradeStore,
 } from '../../store/repositories.js';
+import { isAiNativeUsingPresetModel } from '../../trader/aiNativeCycle.js';
 import { resolveModelTokenPricing } from '../../trader/manager.js';
 import { runSelfCheck } from '../../trader/selfcheckRunner.js';
 import {
+  backfillSkippedOutcomes,
   backfillTradeCounterfactuals,
   buildTradeQualityReport,
 } from '../../services/tradeQuality.js';
 import {
+  AiNativePlaybookRollbackSchema,
+  AiNativePlaybookStatusPatchSchema,
+  IntelHubSettingsPatchSchema,
+} from '../schemas.js';
+import {
+  AppError,
   idParamOf,
   type ExchangeAccountState,
   type LiveAccountViewResult,
@@ -60,6 +96,9 @@ const log = createLogger('api');
 export function resolveBillingModelName(trader: Trader): string {
   if (trader.mode === 'quant') return '';
   if (trader.mode === 'ai_managed') {
+    return AI_MANAGED_PRESET_MODEL;
+  }
+  if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
     return AI_MANAGED_PRESET_MODEL;
   }
   const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
@@ -1086,13 +1125,630 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       await backfillTradeCounterfactuals(
         traderId,
         (symbol, startTime, endTime) =>
-          deps.publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 24),
+          deps.publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 30),
         { maxTrades: 25, sinceIso, delayMs: 80 },
       ).catch(() => undefined);
+      if (isAiNative(trader.mode)) {
+        await backfillSkippedOutcomes(
+          (symbol, startTime, endTime) =>
+            deps.publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 30),
+          { traderId, maxItems: 25, delayMs: 80 },
+        ).catch(() => undefined);
+      }
     }
     return buildTradeQualityReport(traderId, { days });
   });
 
+  /* --- ai_native trajectories, playbook & skipped-outcome counterfactuals --- */
+
+  app.get('/api/traders/:id/ai-native/trajectories', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const query = request.query as {
+      limit?: string;
+      offset?: string;
+      decisionRecordId?: string;
+      includeBrief?: string;
+    };
+    const rawLimit = Number(query.limit ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 100) : 20;
+    const rawOffset = Number(query.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+    const includeBrief = query.includeBrief === '1' || query.includeBrief === 'true';
+    const project = (row: AiTrajectoryView): AiTrajectoryView =>
+      includeBrief ? row : { ...row, briefJson: null };
+
+    if (query.decisionRecordId !== undefined && query.decisionRecordId !== '') {
+      const drId = Number(query.decisionRecordId);
+      if (!Number.isSafeInteger(drId) || drId <= 0) {
+        return reply.code(400).send({ error: 'decisionRecordId 必须是正整数。' });
+      }
+      const match = aiTrajectories.getByDecisionRecordId(drId);
+      const items = match && match.traderId === traderId ? [project(match)] : [];
+      return { items, total: items.length, limit, offset: 0 };
+    }
+
+    const total = aiTrajectories.count(traderId);
+    const items = aiTrajectories.list(traderId, { limit, offset }).map(project);
+    return { items, total, limit, offset };
+  });
+
+  app.get('/api/traders/:id/ai-native/trajectories/export', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const query = request.query as { format?: string; limit?: string; since?: string };
+    const rawFormat = (query.format ?? 'openai_sft').trim().toLowerCase();
+    let targetFormat: TrajectoryExportFormat;
+    if (rawFormat === 'openai_sft' || rawFormat === 'jsonl') {
+      targetFormat = 'openai_sft';
+    } else if (rawFormat === 'rl_reward') {
+      targetFormat = 'rl_reward';
+    } else {
+      return reply
+        .code(400)
+        .send({ error: '不支持的导出格式，仅支持 openai_sft / rl_reward / jsonl。' });
+    }
+
+    const rawLimit = Number(query.limit ?? 1000);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.trunc(rawLimit), 1), 2000)
+      : 1000;
+
+    let sinceIso: string | undefined;
+    if (typeof query.since === 'string' && query.since.trim().length > 0) {
+      const parsedMs = Date.parse(query.since.trim());
+      if (!Number.isFinite(parsedMs)) {
+        return reply.code(400).send({ error: 'since 必须是合法的 ISO 时间字符串。' });
+      }
+      sinceIso = new Date(parsedMs).toISOString();
+    }
+
+    const rows = aiTrajectories.listForExport(traderId, { limit, sinceIso, order: 'asc' });
+    const rewardInputs = aiTrajectories.loadExportRewardInputs(traderId, sinceIso);
+    const rewardMap = buildExportRewardContextMap(rows, rewardInputs);
+    const ndjson = formatTrajectoriesAsJsonl(rows, rewardMap, targetFormat);
+
+    reply.header('Content-Type', 'application/x-ndjson; charset=utf-8');
+    reply.header(
+      'Content-Disposition',
+      `attachment; filename="trader-${traderId}-ai-native-${rawFormat}.jsonl"`,
+    );
+    return reply.send(ndjson.length > 0 ? `${ndjson}\n` : '');
+  });
+
+  app.get('/api/traders/:id/ai-native/playbook', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    return {
+      rules: aiPlaybookRules.list(traderId),
+      maxActiveRules: PLAYBOOK_MAX_ACTIVE_RULES,
+      minSampleCount: PLAYBOOK_MIN_SAMPLE_COUNT,
+      maxCounterexamples: PLAYBOOK_MAX_COUNTEREXAMPLES,
+    };
+  });
+
+  app.get('/api/traders/:id/ai-native/playbook/:ruleKey/revisions', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const ruleKey = String((request.params as { ruleKey?: string }).ruleKey ?? '').trim();
+    if (!ruleKey) {
+      return reply.code(400).send({ error: '缺少有效的 ruleKey。' });
+    }
+    return { revisions: aiPlaybookRules.listRevisions(traderId, ruleKey) };
+  });
+
+  app.patch('/api/traders/:id/ai-native/playbook/:ruleKey', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const ruleKey = String((request.params as { ruleKey?: string }).ruleKey ?? '').trim();
+    if (!ruleKey) {
+      return reply.code(400).send({ error: '缺少有效的 ruleKey。' });
+    }
+    const parsed = AiNativePlaybookStatusPatchSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '请求参数无效。' });
+    }
+    const res = aiPlaybookRules.setStatus(traderId, ruleKey, parsed.data.status, {
+      changeNote: parsed.data.reason,
+    });
+    if (!res.ok) {
+      return reply
+        .code(res.code === 'not_found' ? 404 : 400)
+        .send({ error: res.reason, code: res.code });
+    }
+    return { rule: res.rule };
+  });
+
+  app.post('/api/traders/:id/ai-native/playbook/:ruleKey/rollback', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const ruleKey = String((request.params as { ruleKey?: string }).ruleKey ?? '').trim();
+    if (!ruleKey) {
+      return reply.code(400).send({ error: '缺少有效的 ruleKey。' });
+    }
+    const parsed = AiNativePlaybookRollbackSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '请求参数无效。' });
+    }
+    const res = aiPlaybookRules.rollbackToVersion(traderId, ruleKey, parsed.data.version, {
+      changeNote: parsed.data.reason,
+    });
+    if (!res.ok) {
+      return reply
+        .code(res.code === 'not_found' ? 404 : 400)
+        .send({ error: res.reason, code: res.code });
+    }
+    return { rule: res.rule, restoredFromVersion: res.restoredFromVersion };
+  });
+
+  app.get('/api/traders/:id/ai-native/skipped-outcomes', authed, async (request, reply) => {
+    const traderId = idOf(request);
+    if (!traders.get(traderId)) {
+      return reply.code(404).send({ error: '找不到该机器人' });
+    }
+    const query = request.query as { limit?: string; offset?: string };
+    const rawLimit = Number(query.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 200) : 50;
+    const rawOffset = Number(query.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+    const items = aiSkippedOutcomes.list(traderId, { limit, offset });
+    const summary = aiSkippedOutcomes.summarize(traderId);
+    return { items, total: summary.total, summary };
+  });
+
+  /* --- External Intel Hub (redacted settings, SSRF-guarded RSS/endpoints) --- */
+
+  app.get('/api/intel/hub', authed, async () => {
+    const rawSnap = ctx.intelHub.getSnapshot();
+    const snapshot = adaptIntelHubSnapshot(rawSnap);
+    return { snapshot, settings: snapshot.settings };
+  });
+
+  app.patch('/api/intel/hub/settings', authed, ctx.guard(async (body: unknown) => {
+      const parsed = IntelHubSettingsPatchSchema.safeParse(body ?? {});
+      if (!parsed.success) {
+        throw new AppError(parsed.error.issues[0]?.message ?? '情报中枢配置参数无效。', 400);
+      }
+      const data = parsed.data;
+      const input: IntelHubSettingsInput = {};
+      if (data.enabled !== undefined) input.enabled = data.enabled;
+      if (data.sources !== undefined) {
+        input.sources = {
+          ...(data.sources.eventRadar !== undefined ? { eventRadar: data.sources.eventRadar } : {}),
+          ...(data.sources.fearGreed !== undefined ? { fearGreed: data.sources.fearGreed } : {}),
+          ...(data.sources.extraNewsRss !== undefined
+            ? { extraRss: data.sources.extraNewsRss }
+            : data.sources.extraRss !== undefined
+              ? { extraRss: data.sources.extraRss }
+              : {}),
+          ...(data.sources.defiLlama !== undefined ? { defiLlama: data.sources.defiLlama } : {}),
+        };
+      }
+      if (data.criticalWakeEnabled !== undefined) {
+        input.criticalWakeupEnabled = data.criticalWakeEnabled;
+      }
+      if (data.criticalWakeDebounceMinutes !== undefined) {
+        input.criticalDebounceMs = Math.round(data.criticalWakeDebounceMinutes * 60_000);
+      }
+      if (data.customRssUrls !== undefined) {
+        const cleaned: string[] = [];
+        const seen = new Set<string>();
+        for (const rawUrl of data.customRssUrls) {
+          const trimmed = rawUrl.trim();
+          if (!trimmed) continue;
+          if (!/^https?:\/\//i.test(trimmed)) {
+            throw new AppError(`自定义 RSS 地址仅支持 http/https 协议：${trimmed}`, 400);
+          }
+          const verdict = checkOutboundUrl(trimmed, []);
+          if (!verdict.allowed) {
+            throw new AppError(
+              `自定义 RSS 地址不被允许（${verdict.reason ?? '禁止的内网或保留地址'}）：${trimmed}`,
+              400,
+            );
+          }
+          if (!seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleaned.push(trimmed);
+          }
+        }
+        if (cleaned.length > 8) {
+          throw new AppError('最多支持配置 8 条自定义 RSS 地址。', 400);
+        }
+        input.customRssUrls = cleaned;
+      }
+
+      const rawProviders = data.providers ?? data.paidProviders;
+      if (rawProviders) {
+        const paidPatch: NonNullable<IntelHubSettingsInput['paidProviders']> = {};
+        for (const slot of ['cryptopanic', 'coinglass', 'webhook'] as const satisfies readonly PaidProviderSlot[]) {
+          const p = rawProviders[slot];
+          if (!p) continue;
+          const endpointRaw = p.endpoint !== undefined ? p.endpoint : p.endpointUrl;
+          let endpointOut: string | null | undefined;
+          if (endpointRaw !== undefined) {
+            const trimmedEp = typeof endpointRaw === 'string' ? endpointRaw.trim() : '';
+            if (!trimmedEp) {
+              endpointOut = null;
+            } else {
+              if (!/^https?:\/\//i.test(trimmedEp)) {
+                throw new AppError(`${slot} 端点地址仅支持 http/https 协议。`, 400);
+              }
+              const verdict = checkOutboundUrl(trimmedEp, []);
+              if (!verdict.allowed) {
+                throw new AppError(
+                  `${slot} 端点地址不被允许（${verdict.reason ?? '禁止的内网或保留地址'}）。`,
+                  400,
+                );
+              }
+              endpointOut = trimmedEp;
+            }
+          }
+          paidPatch[slot] = {
+            ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
+            ...(p.apiKey !== undefined ? { apiKey: p.apiKey } : {}),
+            ...(p.clearApiKey !== undefined ? { clearApiKey: p.clearApiKey } : {}),
+            ...(endpointOut !== undefined ? { endpoint: endpointOut } : {}),
+          };
+        }
+        input.paidProviders = paidPatch;
+      }
+
+      try {
+        const saved = ctx.intelHub.saveSettings(input);
+        return { settings: adaptIntelHubSettings(saved) };
+      } catch (err) {
+        throw new AppError((err as Error).message, 400);
+      }
+    }),
+  );
+
+  app.post('/api/intel/hub/refresh', authed, async () => {
+    const rawSnap = await ctx.intelHub.pollNow({ force: true });
+    return { snapshot: adaptIntelHubSnapshot(rawSnap) };
+  });
+
+}
+
+/* -------------------------------------------------------------------------- */
+/*  ai_native export reward join & Intel Hub shared-type adapters              */
+/* -------------------------------------------------------------------------- */
+
+function buildExportRewardContextMap(
+  rows: readonly AiTrajectoryView[],
+  inputs: ReturnType<typeof aiTrajectories.loadExportRewardInputs>,
+): Map<number, TrajectoryRewardContext> {
+  const out = new Map<number, TrajectoryRewardContext>();
+  const skippedByDecisionId = new Map<number, typeof inputs.skipped>();
+  for (const s of inputs.skipped) {
+    if (s.decisionRecordId !== null) {
+      const list = skippedByDecisionId.get(s.decisionRecordId) ?? [];
+      list.push(s);
+      skippedByDecisionId.set(s.decisionRecordId, list);
+    }
+  }
+
+  for (const row of rows) {
+    const createdMs = Date.parse(row.createdAt);
+    const matchedSkipped =
+      row.decisionRecordId !== null
+        ? (skippedByDecisionId.get(row.decisionRecordId) ?? [])
+        : Number.isFinite(createdMs)
+          ? inputs.skipped.filter((s) => {
+              const sm = Date.parse(s.createdAt);
+              return Number.isFinite(sm) && Math.abs(sm - createdMs) <= 60_000;
+            })
+          : [];
+
+    const matchedTrades: typeof inputs.trades = [];
+    const seenTradeIds = new Set<number>();
+    const openStopBySymbol = new Map<string, number>();
+
+    if (Number.isFinite(createdMs)) {
+      for (const dec of row.decisions) {
+        const sym = typeof dec.symbol === 'string' ? dec.symbol.trim().toUpperCase() : '';
+        if (!sym) continue;
+        const isOpen = dec.action === 'open_long' || dec.action === 'open_short';
+        const isClose =
+          dec.action === 'close_long' ||
+          dec.action === 'close_short' ||
+          dec.action === 'reduce_position';
+        if (isOpen && typeof dec.stopLoss === 'number' && Number.isFinite(dec.stopLoss) && dec.stopLoss > 0) {
+          openStopBySymbol.set(sym, dec.stopLoss);
+        }
+        for (const t of inputs.trades) {
+          if (seenTradeIds.has(t.id) || t.symbol.toUpperCase() !== sym) continue;
+          const openedMs = Date.parse(t.openedAt);
+          const closedMs = Date.parse(t.closedAt);
+          const openMatch =
+            isOpen && Number.isFinite(openedMs) && openedMs >= createdMs - 10_000 && openedMs <= createdMs + 15 * 60_000;
+          const closeMatch =
+            isClose && Number.isFinite(closedMs) && closedMs >= createdMs - 10_000 && closedMs <= createdMs + 5 * 60_000;
+          if (openMatch || closeMatch) {
+            seenTradeIds.add(t.id);
+            matchedTrades.push(t);
+          }
+        }
+      }
+    }
+
+    if (matchedTrades.length === 0 && matchedSkipped.length === 0) continue;
+
+    let netPnl: number | null = null;
+    let realizedR: number | null = null;
+    let cfDelta4hPct: number | null = null;
+    let cfDelta12hPct: number | null = null;
+    let cfVerdict: string | null = null;
+
+    if (matchedTrades.length > 0) {
+      netPnl = Math.round(matchedTrades.reduce((s, t) => s + t.netPnl, 0) * 10_000) / 10_000;
+      let totalRiskUsd = 0;
+      let pnlWithRisk = 0;
+      for (const t of matchedTrades) {
+        const sl = openStopBySymbol.get(t.symbol.toUpperCase());
+        if (sl !== undefined && t.entryPrice > 0 && t.quantity > 0) {
+          const riskUsd = Math.abs(t.entryPrice - sl) * t.quantity;
+          if (riskUsd > 0) {
+            totalRiskUsd += riskUsd;
+            pnlWithRisk += t.netPnl;
+          }
+        }
+      }
+      if (totalRiskUsd > 0) {
+        realizedR = Math.round((pnlWithRisk / totalRiskUsd) * 1000) / 1000;
+      }
+      const d4 = matchedTrades.map((t) => t.cfDelta4hPct).filter((v): v is number => v !== null);
+      const d12 = matchedTrades.map((t) => t.cfDelta12hPct).filter((v): v is number => v !== null);
+      if (d4.length > 0) cfDelta4hPct = Math.round((d4.reduce((a, b) => a + b, 0) / d4.length) * 100) / 100;
+      if (d12.length > 0) cfDelta12hPct = Math.round((d12.reduce((a, b) => a + b, 0) / d12.length) * 100) / 100;
+      cfVerdict = matchedTrades.find((t) => t.cfVerdict !== null)?.cfVerdict ?? null;
+    }
+
+    out.set(row.id, {
+      ...(netPnl !== null ? { netPnl } : {}),
+      ...(realizedR !== null ? { realizedR } : {}),
+      ...(cfDelta4hPct !== null ? { cfDelta4hPct } : {}),
+      ...(cfDelta12hPct !== null ? { cfDelta12hPct } : {}),
+      ...(cfVerdict !== null ? { cfVerdict } : {}),
+      ...(matchedSkipped.length > 0
+        ? {
+            skippedOutcomes: matchedSkipped.map((s) => ({
+              symbol: s.symbol,
+              intendedSide: s.intendedSide,
+              playbook: s.playbook,
+              delta4hPct: s.delta4hPct,
+              delta12hPct: s.delta12hPct,
+              delta24hPct: s.delta24hPct,
+              verdict: s.verdict,
+            })),
+          }
+        : {}),
+    });
+  }
+
+  return out;
+}
+
+const PAID_SLOT_LABELS: Record<PaidProviderSlot, string> = {
+  cryptopanic: 'CryptoPanic',
+  coinglass: 'CoinGlass',
+  webhook: '自定义 Webhook',
+};
+
+function adaptIntelHubSettings(raw: RawIntelHubSettings): IntelHubSettings {
+  return {
+    enabled: raw.enabled,
+    sources: {
+      eventRadar: raw.sources.eventRadar,
+      fearGreed: raw.sources.fearGreed,
+      extraNewsRss: raw.sources.extraRss,
+      defiLlama: raw.sources.defiLlama,
+    },
+    customRssUrls: [...raw.customRssUrls],
+    criticalWakeEnabled: raw.criticalWakeupEnabled,
+    criticalWakeDebounceMinutes: Math.max(1, Math.round(raw.criticalDebounceMs / 60_000)),
+    paidProviders: {
+      cryptopanic: {
+        enabled: raw.paidProviders.cryptopanic.enabled,
+        hasApiKey: raw.paidProviders.cryptopanic.hasApiKey,
+        label: PAID_SLOT_LABELS.cryptopanic,
+        ...(raw.paidProviders.cryptopanic.endpoint
+          ? { endpointUrl: raw.paidProviders.cryptopanic.endpoint }
+          : {}),
+      },
+      coinglass: {
+        enabled: raw.paidProviders.coinglass.enabled,
+        hasApiKey: raw.paidProviders.coinglass.hasApiKey,
+        label: PAID_SLOT_LABELS.coinglass,
+        ...(raw.paidProviders.coinglass.endpoint
+          ? { endpointUrl: raw.paidProviders.coinglass.endpoint }
+          : {}),
+      },
+      webhook: {
+        enabled: raw.paidProviders.webhook.enabled,
+        hasApiKey: raw.paidProviders.webhook.hasApiKey,
+        label: PAID_SLOT_LABELS.webhook,
+        ...(raw.paidProviders.webhook.endpoint
+          ? { endpointUrl: raw.paidProviders.webhook.endpoint }
+          : {}),
+      },
+    },
+  };
+}
+
+function adaptIntelHubSnapshot(raw: RawIntelHubSnapshot): IntelHubSnapshot {
+  const settingsView = adaptIntelHubSettings(raw.settings);
+  const items: IntelHubItem[] = [];
+  const seenIds = new Set<string>();
+
+  if (raw.eventRadar) {
+    for (const ev of raw.eventRadar.activeEvents) {
+      if (seenIds.has(ev.id)) continue;
+      seenIds.add(ev.id);
+      const scope: IntelHubItem['scope'] =
+        ev.category === 'macro_calendar' || ev.scope === 'macro'
+          ? 'macro'
+          : ev.source === 'binance_cms'
+            ? 'announcements'
+            : 'news';
+      items.push({
+        id: ev.id,
+        scope,
+        category: ev.category,
+        severity: ev.severity,
+        source: ev.source,
+        title: ev.title,
+        summary: ev.detail,
+        url: ev.evidenceUrl ?? null,
+        symbols: [...ev.symbols],
+        publishedAt: ev.eventAt,
+        detectedAt: ev.detectedAt,
+      });
+    }
+  }
+
+  for (const n of raw.news) {
+    if (seenIds.has(n.id)) continue;
+    seenIds.add(n.id);
+    items.push({
+      id: n.id,
+      scope: 'news',
+      category: n.source === 'custom_rss' ? 'custom_rss' : 'news',
+      severity: n.severity,
+      source: n.sourceLabel || n.source,
+      title: n.title,
+      summary: n.summary,
+      url: n.url,
+      symbols: [...n.symbols],
+      publishedAt: n.publishedAt,
+      detectedAt: n.publishedAt,
+    });
+  }
+  items.sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+
+  const fearGreed: IntelHubFearGreed | null = raw.fearGreed
+    ? {
+        value: raw.fearGreed.value,
+        classification: raw.fearGreed.classification,
+        delta1d: raw.fearGreed.delta1d,
+        delta7d: raw.fearGreed.delta7d,
+        history7d: raw.fearGreed.history7d.map((pt) => ({
+          date: pt.timestamp.slice(0, 10),
+          value: pt.value,
+          classification: pt.classification,
+        })),
+        updatedAt: raw.fearGreed.updatedAt,
+      }
+    : null;
+
+  const defiFlows: IntelHubDefiFlows | null =
+    raw.defi && (raw.defi.stablecoins || raw.defi.topChains.length > 0)
+      ? {
+          stablecoinTotalUsd: raw.defi.stablecoins?.totalCirculatingUsd ?? 0,
+          stablecoinChange1dUsd: raw.defi.stablecoins?.change1dUsd ?? null,
+          stablecoinChange1dPct: raw.defi.stablecoins?.change1dPct ?? null,
+          stablecoinChange7dUsd: raw.defi.stablecoins?.change7dUsd ?? null,
+          stablecoinChange7dPct: raw.defi.stablecoins?.change7dPct ?? null,
+          topStablecoins: (raw.defi.stablecoins?.topStablecoins ?? []).map((s) => ({
+            symbol: s.symbol,
+            circulatingUsd: s.circulatingUsd,
+            change7dPct: s.change7dPct,
+          })),
+          topChains: raw.defi.topChains.map((c) => ({
+            name: c.name,
+            tvlUsd: c.tvlUsd,
+            change1dPct: c.change1dPct,
+            change7dPct: c.change7dPct,
+          })),
+          updatedAt: raw.defi.updatedAt,
+        }
+      : null;
+
+  const customRssCount = raw.news.filter((n) => n.source === 'custom_rss').length;
+  const extraRssCount = raw.news.length - customRssCount;
+  const sources: IntelHubSourceHealth[] = [
+    {
+      source: 'event_radar',
+      ok: raw.sourcesHealth.eventRadar.ok,
+      lastSuccessAt: raw.sourcesHealth.eventRadar.lastSuccessAt,
+      lastAttemptAt: raw.sourcesHealth.eventRadar.lastAttemptAt,
+      lastError: raw.sourcesHealth.eventRadar.lastError,
+      itemCount: raw.eventRadar?.activeEvents.length ?? 0,
+    },
+    {
+      source: 'fear_greed',
+      ok: raw.sourcesHealth.fearGreed.ok,
+      lastSuccessAt: raw.sourcesHealth.fearGreed.lastSuccessAt,
+      lastAttemptAt: raw.sourcesHealth.fearGreed.lastAttemptAt,
+      lastError: raw.sourcesHealth.fearGreed.lastError,
+      itemCount: raw.fearGreed ? raw.fearGreed.history7d.length : 0,
+    },
+    {
+      source: 'extra_news_rss',
+      ok: raw.sourcesHealth.extraRss.ok,
+      lastSuccessAt: raw.sourcesHealth.extraRss.lastSuccessAt,
+      lastAttemptAt: raw.sourcesHealth.extraRss.lastAttemptAt,
+      lastError: raw.sourcesHealth.extraRss.lastError,
+      itemCount: extraRssCount,
+    },
+    ...(raw.settings.customRssUrls.length > 0
+      ? [
+          {
+            source: 'custom_rss',
+            ok: raw.sourcesHealth.extraRss.ok,
+            lastSuccessAt: raw.sourcesHealth.extraRss.lastSuccessAt,
+            lastAttemptAt: raw.sourcesHealth.extraRss.lastAttemptAt,
+            lastError: raw.sourcesHealth.extraRss.lastError,
+            itemCount: customRssCount,
+          },
+        ]
+      : []),
+    {
+      source: 'defillama_stablecoins',
+      ok: raw.sourcesHealth.defiStablecoins.ok,
+      lastSuccessAt: raw.sourcesHealth.defiStablecoins.lastSuccessAt,
+      lastAttemptAt: raw.sourcesHealth.defiStablecoins.lastAttemptAt,
+      lastError: raw.sourcesHealth.defiStablecoins.lastError,
+      itemCount: raw.defi?.stablecoins?.topStablecoins.length ?? 0,
+    },
+    {
+      source: 'defillama_chains',
+      ok: raw.sourcesHealth.defiChains.ok,
+      lastSuccessAt: raw.sourcesHealth.defiChains.lastSuccessAt,
+      lastAttemptAt: raw.sourcesHealth.defiChains.lastAttemptAt,
+      lastError: raw.sourcesHealth.defiChains.lastError,
+      itemCount: raw.defi?.topChains.length ?? 0,
+    },
+    ...raw.registeredProviders.map((p) => ({
+      source: p.id,
+      ok: p.health.ok,
+      lastSuccessAt: p.health.lastSuccessAt,
+      lastAttemptAt: p.health.lastAttemptAt,
+      lastError: p.health.lastError,
+      itemCount: raw.news.filter((n) => n.source === 'provider' && n.sourceLabel === p.label).length,
+    })),
+  ];
+
+  return {
+    settings: settingsView,
+    items,
+    upcomingMacro: raw.eventRadar?.upcomingMacro ?? [],
+    fearGreed,
+    defiFlows,
+    sources,
+    updatedAt: raw.status.lastPollAt,
+  };
 }
 
 /**

@@ -13,6 +13,7 @@ import { createTradeCounterfactualScheduler } from './services/tradeQuality.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
 import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
+import { initSharedIntelHub, stopSharedIntelHub } from './radar/intelHub.js';
 import { TraderManager } from './trader/manager.js';
 import { runtimeLogs, strategies } from './store/repositories.js';
 import { defaultStrategyConfig } from '@aq/shared';
@@ -133,11 +134,15 @@ async function main(): Promise<void> {
     registry: publicConnection.registry,
     telegramNotifier,
   });
+  const intelHub = initSharedIntelHub({
+    vault,
+    registry: publicConnection.registry,
+  });
   const telegramBot = new TelegramBotController(telegramNotifier, { manager, publicConnection });
   const counterfactualScheduler =
     typeof publicConnection.market?.klinesInRange === 'function'
       ? createTradeCounterfactualScheduler((symbol, startTime, endTime) =>
-          publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 24),
+          publicConnection.market.klinesInRange(symbol, '1h', startTime, endTime, 30),
         )
       : null;
   const app = await buildServer({
@@ -148,9 +153,11 @@ async function main(): Promise<void> {
     balance,
     telegramNotifier,
     eventRadar,
+    intelHub,
   });
   telegramBot.start();
   eventRadar.start();
+  intelHub.start();
   counterfactualScheduler?.start();
 
   /* --- HTTP ------------------------------------------------------------- */
@@ -234,6 +241,7 @@ async function main(): Promise<void> {
        * exchange call delays shutdown rather than hanging it permanently.
        */
       await telegramBot.stop();
+      await stopSharedIntelHub();
       await stopSharedEventRadar();
       await manager.stopAll(signal);
       await stopSharedMarketPulse();

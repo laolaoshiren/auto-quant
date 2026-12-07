@@ -16,6 +16,7 @@
  */
 
 import {
+  isAiNative,
   normalizeSymbol,
   usesManagedRadar,
   type CloseReason,
@@ -468,12 +469,16 @@ export async function replaceProtectionForTrader(
   let placedTargetPrice: number | null = null;
   const failures: string[] = [];
 
-  if (input.stop !== null && input.stop > 0) {
+  const hasValidStop = input.stop !== null && Number.isFinite(input.stop) && input.stop > 0;
+  const hasValidTarget = input.target !== null && Number.isFinite(input.target) && input.target > 0;
+
+  if (hasValidStop) {
+    const stopPrice = input.stop as number;
     const stopRes = await placeProtectionForTrader(ctx, {
       symbol: input.symbol,
       side: exitSide,
       type: 'STOP_MARKET',
-      triggerPrice: input.stop,
+      triggerPrice: stopPrice,
       purpose: 'stop_loss',
       traderId: input.traderId,
       quantity: input.quantity,
@@ -485,12 +490,13 @@ export async function replaceProtectionForTrader(
     stopOrderId = stopRes?.id ?? null;
     placedStopPrice = stopRes?.triggerPrice ?? null;
   }
-  if (input.target !== null && input.target > 0) {
+  if (hasValidTarget) {
+    const targetPrice = input.target as number;
     const tpRes = await placeProtectionForTrader(ctx, {
       symbol: input.symbol,
       side: exitSide,
       type: 'TAKE_PROFIT_MARKET',
-      triggerPrice: input.target,
+      triggerPrice: targetPrice,
       purpose: 'take_profit',
       traderId: input.traderId,
       quantity: input.quantity,
@@ -500,17 +506,16 @@ export async function replaceProtectionForTrader(
       return null;
     });
     if (tpRes?.filledImmediately) {
-      const storedStopForSettle =
-        input.stop !== null && input.stop > 0
-          ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
-          : (input.preserveStop?.stop ?? input.stop);
+      const storedStopForSettle = hasValidStop
+        ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
+        : (input.preserveStop?.stop ?? null);
       const immediate = await trySettleImmediateMakerTpForTrader(ctx, {
         symbol: input.symbol,
         tpRes,
         expectedQty: input.quantity,
         storedStop: storedStopForSettle,
         cancelStopFirst: Boolean(stopOrderId),
-        fallbackPrice: input.target,
+        fallbackPrice: targetPrice,
       });
       if (immediate.settled) {
         return {
@@ -524,18 +529,16 @@ export async function replaceProtectionForTrader(
     tpOrderId = tpRes && !tpRes.filledImmediately ? tpRes.id : null;
     placedTargetPrice =
       tpRes && !tpRes.filledImmediately
-        ? (tpRes.price ?? tpRes.triggerPrice ?? input.target)
+        ? (tpRes.price ?? tpRes.triggerPrice ?? targetPrice)
         : null;
   }
 
-  const storedStop =
-    input.stop !== null && input.stop > 0
-      ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
-      : (input.preserveStop?.stop ?? input.stop);
-  const storedTarget =
-    input.target !== null && input.target > 0
-      ? (tpOrderId ? (placedTargetPrice ?? input.target) : null)
-      : (input.preserveTarget?.target ?? input.target);
+  const storedStop = hasValidStop
+    ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
+    : (input.preserveStop?.stop ?? null);
+  const storedTarget = hasValidTarget
+    ? (tpOrderId ? (placedTargetPrice ?? input.target) : null)
+    : (input.preserveTarget?.target ?? null);
 
   positionStore.setProtection(
     input.traderId,
@@ -660,10 +663,19 @@ export async function executeAdjustForTrader(
     };
   }
 
-  let newStop = decision.stopLoss;
-  const newTarget = decision.takeProfit;
+  let newStop =
+    decision.stopLoss !== null && Number.isFinite(decision.stopLoss) && decision.stopLoss > 0
+      ? decision.stopLoss
+      : null;
+  const newTarget =
+    decision.takeProfit !== null && Number.isFinite(decision.takeProfit) && decision.takeProfit > 0
+      ? decision.takeProfit
+      : null;
   const prevStop = local.stop_loss;
-  const prevTarget = local.take_profit;
+  const prevTarget =
+    local.take_profit !== null && Number.isFinite(local.take_profit) && local.take_profit > 0
+      ? local.take_profit
+      : null;
   const entryPrice = local.entry_price;
 
   if (newStop === null && newTarget === null) {
@@ -675,7 +687,19 @@ export async function executeAdjustForTrader(
     };
   }
 
-  if (newStop !== null && prevStop !== null && Number.isFinite(prevStop) && prevStop > 0) {
+  /*
+   * 常规模式（strategy / ai_managed / quant）执行层强制只紧不松棘轮；
+   * `ai_native` 模式经 `RiskEngine.reviewAdjust` 审核放行（已校验 ≤5% 单笔 / ≤20% 总风险 / ≥2.5×SL 强平距）
+   * 的安全带内小幅放宽允许执行（未经 RiskEngine 标记 `isApprovedAdjust` 的直调仍受棘轮保护）。
+   */
+  const allowApprovedAiNativeWiden = isAiNative(ctx.traderMode) && isApprovedAdjust(decision);
+  if (
+    !allowApprovedAiNativeWiden &&
+    newStop !== null &&
+    prevStop !== null &&
+    Number.isFinite(prevStop) &&
+    prevStop > 0
+  ) {
     const isLongPos = local.side === 'long';
     const loosened = isLongPos ? newStop < prevStop - 1e-12 : newStop > prevStop + 1e-12;
     if (loosened) {
@@ -1050,11 +1074,11 @@ export async function executeAdjustForTrader(
   const storedTarget =
     newTarget !== null
       ? (tpOrderId ? (effectiveTarget ?? newTarget) : null)
-      : local.take_profit;
+      : prevTarget;
   const storedTpOrderId =
     newTarget !== null
       ? tpOrderId
-      : local.tp_order_id;
+      : (prevTarget !== null ? local.tp_order_id : null);
   positionStore.setProtection(
     traderId,
     decision.symbol,

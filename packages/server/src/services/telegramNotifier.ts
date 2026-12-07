@@ -10,10 +10,13 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  AiNativePlaybookLabels,
   BEIJING_OFFSET_MS,
   beijingDayStartIso,
   closeReasonLabel,
   fmtBeijingTime,
+  normalizeAiNativePlaybook,
+  type AiNativePlaybookTag,
   type EventRadarItem,
   type TelegramNotifyEvents,
   type TelegramNotifySettings,
@@ -196,12 +199,24 @@ export const TG_MODE_LABELS: Record<TraderMode, string> = {
   ai_managed: '智能托管',
   quant: '纯量化',
   strategy: '固定策略',
-  ai_native: 'AI 原生',
+  ai_native: '🧪 AI 原生',
 };
 
 export function tgModeLabel(mode: TraderMode): string {
   return TG_MODE_LABELS[mode] ?? mode;
 }
+
+/** 将可选 `ai_native` 剧本标签格式化为紧凑中文标签（无效或为空返回 `null`）。 */
+export function tgPlaybookLabel(raw?: AiNativePlaybookTag | string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const known = normalizeAiNativePlaybook(trimmed);
+  return known ? AiNativePlaybookLabels[known] : null;
+}
+
+/** 无固定止盈时的统一展示文案（供开仓通知与持仓卡片复用）。 */
+export const TG_NO_FIXED_TP_LABEL = '追踪 / 无固定';
 
 /** 盈亏极性圆点：正绿 / 负红 / 零灰。 */
 export function tgPnlDot(v: number, eps = 0.005): string {
@@ -964,6 +979,7 @@ export class TelegramNotifier {
     stopLoss: number | null;
     takeProfit: number | null;
     equity: number;
+    playbook?: AiNativePlaybookTag | string | null;
   }): boolean {
     const stored = this.readStored();
     if (!stored.enabled || !stored.events.fills) return false;
@@ -973,13 +989,19 @@ export class TelegramNotifier {
     const isLong = params.side === 'long';
     const sideHead = isLong ? '📈 开多' : '📉 开空';
     const acctIcon = params.dryRun === false ? '⚡' : '🧪';
+    const hasValidSl =
+      typeof params.stopLoss === 'number' && Number.isFinite(params.stopLoss) && params.stopLoss > 0;
+    const hasValidTp =
+      typeof params.takeProfit === 'number' &&
+      Number.isFinite(params.takeProfit) &&
+      params.takeProfit > 0;
     const slPct =
-      params.stopLoss && params.entryPrice > 0
-        ? (Math.abs(params.entryPrice - params.stopLoss) / params.entryPrice) * 100
+      hasValidSl && params.entryPrice > 0
+        ? (Math.abs(params.entryPrice - params.stopLoss!) / params.entryPrice) * 100
         : null;
     const tpPct =
-      params.takeProfit && params.entryPrice > 0
-        ? (Math.abs(params.takeProfit - params.entryPrice) / params.entryPrice) * 100
+      hasValidTp && params.entryPrice > 0
+        ? (Math.abs(params.takeProfit! - params.entryPrice) / params.entryPrice) * 100
         : null;
     const rr =
       slPct !== null && slPct > 0.001 && tpPct !== null && tpPct > 0
@@ -987,16 +1009,18 @@ export class TelegramNotifier {
         : null;
 
     const entryText = fmtTgPrice(params.entryPrice);
-    const slText = params.stopLoss ? fmtTgPrice(params.stopLoss) : '未设';
-    const tpText = params.takeProfit ? fmtTgPrice(params.takeProfit) : '—';
+    const slText = hasValidSl ? fmtTgPrice(params.stopLoss!) : '未设';
+    const tpText = hasValidTp ? fmtTgPrice(params.takeProfit!) : TG_NO_FIXED_TP_LABEL;
     const rrTag = rr !== null ? ` · ${rr >= 2.5 ? '✨ ' : ''}${rr.toFixed(1)}R` : '';
 
-    const slLine = params.stopLoss
+    const slLine = hasValidSl
       ? `🛡️ 止损  ${slText}${slPct !== null ? `  (-${slPct.toFixed(1)}%)` : ''}`
       : `🚨 止损  <b>未设止损</b>`;
-    const tpLine = params.takeProfit
+    const tpLine = hasValidTp
       ? `🎯 止盈  ${tpText}${tpPct !== null ? `  (+${tpPct.toFixed(1)}%${rrTag})` : ''}`
-      : `🎯 止盈  —`;
+      : `🎯 止盈  ${TG_NO_FIXED_TP_LABEL}`;
+    const playbookLabel = tgPlaybookLabel(params.playbook);
+    const playbookLine = playbookLabel ? `🏷️ 剧本  ${escapeTelegramHtml(playbookLabel)}` : '';
 
     const marginUsed =
       typeof params.marginUsed === 'number' && Number.isFinite(params.marginUsed) && params.marginUsed > 0
@@ -1011,6 +1035,7 @@ export class TelegramNotifier {
         `📍 开仓  <b>${entryText}</b>`,
         slLine,
         tpLine,
+        playbookLine,
         `💰 权益  <b>${fmtTgUsd(params.equity)}</b>`,
       ]),
     ].join('\n');
@@ -1041,6 +1066,7 @@ export class TelegramNotifier {
     closeReason: string;
     holdMinutes: number;
     equity?: number;
+    playbook?: AiNativePlaybookTag | string | null;
   }): boolean {
     const stored = this.readStored();
     if (!stored.enabled || !stored.events.fills) return false;
@@ -1050,9 +1076,12 @@ export class TelegramNotifier {
     const isLong = params.side === 'long';
     const dirTag = tgDirLabel(isLong);
     const outcome = tgCloseOutcomeMeta(params.closeReason, params.netPnl);
-    const reasonLabel = closeReasonLabel(params.closeReason, params.netPnl);
+    const baseReasonLabel = closeReasonLabel(params.closeReason, params.netPnl);
+    const playbookLabel = tgPlaybookLabel(params.playbook);
+    const reasonLabel = playbookLabel ? `${baseReasonLabel} · ${playbookLabel}` : baseReasonLabel;
     const acctIcon = params.dryRun === false ? '⚡' : '🧪';
     const holdText = fmtTgHoldMinutes(params.holdMinutes);
+    const playbookSuffix = playbookLabel ? ` · ${escapeTelegramHtml(playbookLabel)}` : '';
     const eqSummary =
       params.equity !== undefined && Number.isFinite(params.equity)
         ? ` · 权益 ${fmtTgUsd(params.equity)}`
@@ -1074,7 +1103,7 @@ export class TelegramNotifier {
 
     const caption = [
       `${outcome.emoji} <b>${escapeTelegramHtml(outcome.label)} ${fmtTgSignedUsd(params.netPnl)}</b>  ·  ${sym} ${dirTag} ${params.leverage}x`,
-      `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)} · 持 ${holdText}${eqSummary}`,
+      `${acctIcon} ${escapeTelegramHtml(params.traderName)} · ${tgAccountTag(params.dryRun)}${playbookSuffix} · 持 ${holdText}${eqSummary}`,
     ].join('\n');
 
     const eqLine =

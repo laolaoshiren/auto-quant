@@ -4,8 +4,11 @@ import {
   MANAGED_RISK_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  buildAiNativeDefaultConfig,
+  clampAiNativeConfig,
   inferManagedRiskProfile,
   isAiDriven,
+  isAiNative,
   unboundedAiManagedConfig,
   usesManagedRiskProfile,
   usesModelPicker,
@@ -23,9 +26,66 @@ import {
   strategies,
   traders,
 } from '../../store/repositories.js';
+import {
+  isAiNativeUsingPresetModel,
+  setAiNativeUsingPresetModel,
+} from '../../trader/aiNativeCycle.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import { TraderInputSchema, TraderPatchSchema } from '../schemas.js';
 import { AppError, type RouteContext } from './context.js';
+
+const AI_NATIVE_LIVE_ACK_PREFIX = 'ai_native_live_ack:';
+
+function aiNativeLiveAckKey(traderId: number): string {
+  return `${AI_NATIVE_LIVE_ACK_PREFIX}${traderId}`;
+}
+
+function mergeAiNativeBounds(
+  base: StrategyConfig,
+  patch?: {
+    maxPositions?: number;
+    maxLeverage?: number;
+    maxSingleTradeRiskPct?: number;
+    minQuoteVolume24hUsd?: number;
+    maxDailyLossPercent?: number;
+    maxTotalDrawdownPercent?: number;
+  },
+): StrategyConfig {
+  if (!patch) return clampAiNativeConfig(base);
+  const nextLev = patch.maxLeverage;
+  return clampAiNativeConfig({
+    ...base,
+    coinSource: {
+      ...base.coinSource,
+      ...(patch.minQuoteVolume24hUsd !== undefined
+        ? { minQuoteVolume24h: patch.minQuoteVolume24hUsd }
+        : {}),
+    },
+    riskControl: {
+      ...base.riskControl,
+      ...(patch.maxPositions !== undefined ? { maxPositions: patch.maxPositions } : {}),
+      ...(nextLev !== undefined
+        ? {
+            btcEthMaxLeverage: nextLev,
+            altcoinMaxLeverage: nextLev,
+            defaultLeverage: Math.min(base.riskControl.defaultLeverage, nextLev),
+          }
+        : {}),
+      ...(patch.maxSingleTradeRiskPct !== undefined
+        ? { riskPerTradePercent: patch.maxSingleTradeRiskPct }
+        : {}),
+    },
+    circuitBreaker: {
+      ...base.circuitBreaker,
+      ...(patch.maxDailyLossPercent !== undefined
+        ? { maxDailyLossPercent: patch.maxDailyLossPercent }
+        : {}),
+      ...(patch.maxTotalDrawdownPercent !== undefined
+        ? { maxTotalDrawdownPercent: patch.maxTotalDrawdownPercent }
+        : {}),
+    },
+  });
+}
 
 const log = createLogger('api');
 
@@ -159,11 +219,17 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      * 所以：**列保留、写入一个占位值、团队模式不读它**。
      * 这比"为了语义干净去做一次有风险的迁移"更符合本项目"不碰实盘"的纪律。
      */
+    const isNativeMode = isAiNative(parsed.data.mode);
+    const hasExplicitAiModelId =
+      typeof parsed.data.aiModelId === 'number' && Number.isInteger(parsed.data.aiModelId);
     const needsModelPicker = usesModelPicker(parsed.data.mode);
-    if (needsModelPicker) {
-      if (parsed.data.aiModelId === undefined) throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
-      if (!aiModels.get(parsed.data.aiModelId)) throw new AppError('未知的 AI 模型', 400);
+    if (parsed.data.mode === 'strategy') {
+      if (!hasExplicitAiModelId) throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
+      if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
+    } else if (isNativeMode && hasExplicitAiModelId) {
+      if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
     }
+    const aiNativeUsesPreset = isNativeMode && !hasExplicitAiModelId;
 
     /*
      * ── 策略：**两种模式的要求正好相反** ────────────────────────────────
@@ -306,6 +372,12 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         400,
       );
     }
+    if (isNativeMode && account != null && !account.testnet && parsed.data.experimentalLiveAck !== true) {
+      throw new AppError(
+        '「AI 原生（实验）」模式绑定真实非测试网交易所账户时，必须先显式确认实盘风险（experimentalLiveAck: true）。',
+        400,
+      );
+    }
 
     const trader = traders.create({
       name: parsed.data.name,
@@ -337,9 +409,10 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
        *   · `ai_team`    → 角色路由在运行时决定模型名（magpie 网关）
        * 数据库列 `traders.ai_model_id` 仍保留外键，这里写入一个真实存在的占位 id。
        */
-      aiModelId: needsModelPicker
-        ? parsed.data.aiModelId!
-        : requireAnyModelIdForGateway(),
+      aiModelId:
+        needsModelPicker && hasExplicitAiModelId
+          ? parsed.data.aiModelId!
+          : requireAnyModelIdForGateway(),
       strategyId: requestedStrategyId,
       cycleIntervalMinutes: parsed.data.cycleIntervalMinutes,
       initialEquity,
@@ -400,6 +473,16 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (usesManagedRiskProfile(parsed.data.mode)) {
       initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
       traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
+    } else if (isNativeMode) {
+      const initialNativeCfg = mergeAiNativeBounds(
+        buildAiNativeDefaultConfig(),
+        parsed.data.aiNativeConfig,
+      );
+      traders.setAgentConfig(trader.id, JSON.stringify(initialNativeCfg));
+      setAiNativeUsingPresetModel(trader.id, aiNativeUsesPreset);
+      if (parsed.data.experimentalLiveAck === true) {
+        settings.set(aiNativeLiveAckKey(trader.id), '1');
+      }
     }
 
     const fresh = traders.get(trader.id) ?? trader;
@@ -424,7 +507,10 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const current = traders.get(id);
     if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}` });
 
-    if (parsed.data.dryRun !== undefined && parsed.data.dryRun !== (current.dryRun ?? true)) {
+    const isNativeCurrent = isAiNative(current.mode);
+    const currentDryRun = current.dryRun ?? true;
+    const dryRunChanged = parsed.data.dryRun !== undefined && parsed.data.dryRun !== currentDryRun;
+    if (dryRunChanged && !isNativeCurrent) {
       return reply.code(400).send({
         error:
           '运行模式（模拟盘 / 实盘）在创建时就已固定，不能通过编辑修改。' +
@@ -453,8 +539,30 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         error: '只有智能托管（ai_managed）与纯量化（quant）模式支持风险护栏档位。',
       });
     }
+    if (parsed.data.aiNativeConfig !== undefined && !isNativeCurrent) {
+      return reply.code(400).send({
+        error: '只有 AI 原生（ai_native）模式支持 aiNativeConfig 安全带参数。',
+      });
+    }
     /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响。 */
-    const modelChanged = parsed.data.aiModelId !== undefined && parsed.data.aiModelId !== current.aiModelId;
+    const wantsResetNativePreset = isNativeCurrent && parsed.data.aiModelId === null;
+    const nativeWasPreset = isNativeCurrent && isAiNativeUsingPresetModel(id);
+    const modelChanged =
+      wantsResetNativePreset
+        ? !nativeWasPreset
+        : parsed.data.aiModelId !== undefined &&
+          parsed.data.aiModelId !== null &&
+          parsed.data.aiModelId !== current.aiModelId;
+    if (parsed.data.aiModelId === null && !isNativeCurrent) {
+      if (current.mode === 'strategy') {
+        throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
+      }
+      const modeHint =
+        current.mode === 'quant'
+          ? '纯量化模式不依赖 AI 模型，不支持修改 AI 模型。'
+          : `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`;
+      throw new AppError(modeHint, 400);
+    }
     if (modelChanged) {
       if (!usesModelPicker(current.mode)) {
         const modeHint =
@@ -468,7 +576,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           error: '切换 AI 模型需要先停止该机器人；名称、周期、策略与风险档位等配置可直接在线修改。',
         });
       }
-      if (!aiModels.get(parsed.data.aiModelId!)) {
+      if (!wantsResetNativePreset && !aiModels.get(parsed.data.aiModelId!)) {
         throw new AppError('未知的 AI 模型', 400);
       }
     }
@@ -478,9 +586,10 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       if (invalid) throw new AppError(invalid, 400);
     }
 
-    const requestedAccountId = (parsed.data as { exchangeAccountId?: number | null })
-      .exchangeAccountId;
-    if (requestedAccountId !== undefined && requestedAccountId !== current.exchangeAccountId) {
+    const requestedAccountId = parsed.data.exchangeAccountId;
+    const accountChanged =
+      requestedAccountId !== undefined && requestedAccountId !== current.exchangeAccountId;
+    if (accountChanged && !isNativeCurrent) {
       return reply.code(400).send({
         error:
           '暂不支持通过编辑修改交易所账户。要换账户，请新建一个机器人' +
@@ -488,8 +597,77 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       });
     }
 
-    const { managedRiskProfile, ...dbPatch } = parsed.data;
-    traders.update(id, dbPatch);
+    let nextNativeAccountId: number | null | undefined;
+    let nextNativeDryRun: boolean | undefined;
+    if (isNativeCurrent && (dryRunChanged || accountChanged)) {
+      if (isCurrentlyRunning) {
+        return reply.code(409).send({
+          error: '切换「AI 原生」机器人的模拟/实盘模式或交易所账户前，请先停止该机器人。',
+        });
+      }
+      const targetAccountId = accountChanged ? (requestedAccountId ?? null) : current.exchangeAccountId;
+      const targetAccount = targetAccountId === null ? null : exchanges.get(targetAccountId);
+      if (targetAccountId !== null && !targetAccount) {
+        throw new AppError('未知的交易所账户', 400);
+      }
+      const targetDryRun = dryRunChanged ? parsed.data.dryRun! : currentDryRun;
+      if (targetAccountId === null && !targetDryRun) {
+        throw new AppError('切换为实盘前必须绑定一个交易所账户。', 400);
+      }
+      if (targetAccount && targetAccount.exchange === 'gate' && targetDryRun) {
+        throw new AppError(
+          targetAccount.testnet
+            ? 'Gate 测试网本身即假钱真实撮合，不支持本地模拟盘；请选择「测试网」运行模式（dryRun: false）。'
+            : 'Gate 正式网账户不支持本地模拟盘（避免误动真实资金）。',
+          400,
+        );
+      }
+      if (
+        targetAccount != null &&
+        !targetAccount.testnet &&
+        parsed.data.experimentalLiveAck !== true
+      ) {
+        throw new AppError(
+          '「AI 原生（实验）」模式切换实盘或绑定真实非测试网交易所账户时，必须先显式确认实盘风险（experimentalLiveAck: true）。',
+          400,
+        );
+      }
+      if (accountChanged) nextNativeAccountId = targetAccountId;
+      if (dryRunChanged) nextNativeDryRun = targetDryRun;
+    }
+
+    const {
+      managedRiskProfile,
+      aiNativeConfig,
+      experimentalLiveAck,
+      dryRun: _ignoredDryRun,
+      exchangeAccountId: _ignoredAccountId,
+      mode: _ignoredMode,
+      aiModelId: rawAiModelId,
+      ...restDbPatch
+    } = parsed.data;
+    traders.update(id, {
+      ...restDbPatch,
+      ...(typeof rawAiModelId === 'number' ? { aiModelId: rawAiModelId } : {}),
+    });
+    if (isNativeCurrent) {
+      if (wantsResetNativePreset) {
+        setAiNativeUsingPresetModel(id, true);
+      } else if (typeof rawAiModelId === 'number' && rawAiModelId !== current.aiModelId) {
+        setAiNativeUsingPresetModel(id, false);
+      }
+      if (nextNativeAccountId !== undefined) {
+        traders.setExchangeAccount(id, nextNativeAccountId);
+        invalidateLiveView(id);
+      }
+      if (nextNativeDryRun !== undefined) {
+        traders.setDryRun(id, nextNativeDryRun);
+        invalidateLiveView(id);
+      }
+      if (experimentalLiveAck === true) {
+        settings.set(aiNativeLiveAckKey(id), '1');
+      }
+    }
 
     let nextLiveConfig: StrategyConfig | undefined;
     const notes: string[] = [];
@@ -502,6 +680,14 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       const spec = MANAGED_RISK_PROFILES[managedRiskProfile];
       notes.push(
         `风险护栏已切换为「${spec.label}」（BTC/ETH ≤ ${spec.btcEthMaxLeverage}x · 山寨 ≤ ${spec.altcoinMaxLeverage}x · 保证金 ≤ ${spec.maxMarginUsage}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+      );
+    } else if (aiNativeConfig !== undefined && isNativeCurrent) {
+      const baseCfg = parseAgentConfig(current.agentConfigJson) ?? buildAiNativeDefaultConfig();
+      const updatedCfg = mergeAiNativeBounds(baseCfg, aiNativeConfig);
+      traders.setAgentConfig(id, JSON.stringify(updatedCfg));
+      nextLiveConfig = updatedCfg;
+      notes.push(
+        `AI 原生安全带上限已更新（持仓 ≤ ${updatedCfg.riskControl.maxPositions} · 杠杆 ≤ ${updatedCfg.riskControl.btcEthMaxLeverage}x · 单笔风险 ≤ ${updatedCfg.riskControl.riskPerTradePercent}% · 24h量 ≥ $${(updatedCfg.coinSource.minQuoteVolume24h / 1_000_000).toFixed(1)}M · 日亏熔断 ${updatedCfg.circuitBreaker.maxDailyLossPercent}%）`,
       );
     } else if (
       current.mode === 'strategy' &&
@@ -591,7 +777,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      */
     const current = traders.get(id);
     if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}`, preflight: [] });
-    const body = (request.body ?? {}) as { dryRun?: unknown; handoffPositions?: unknown };
+    const body = (request.body ?? {}) as {
+      dryRun?: unknown;
+      handoffPositions?: unknown;
+      experimentalLiveAck?: unknown;
+    };
     let dryRun = current.dryRun;
     if (dryRun === undefined) {
       /* 严格只认布尔值，防止传 0 / "" 等 falsy 非布尔值把老机器人意外固化为实盘。 */
@@ -600,6 +790,22 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       log.info(
         `机器人 #${id} 的运行模式在本次启动时固定为「${dryRun ? '模拟盘' : '实盘'}」（老数据一次性补写；之后不再由启动决定）。`,
       );
+    }
+    if (isAiNative(current.mode) && !dryRun && current.exchangeAccountId !== null) {
+      const boundAccount = exchanges.get(current.exchangeAccountId);
+      if (boundAccount && !boundAccount.testnet) {
+        const persistedAck = settings.get(aiNativeLiveAckKey(id)) === '1';
+        if (body.experimentalLiveAck === true) {
+          settings.set(aiNativeLiveAckKey(id), '1');
+        } else if (!persistedAck) {
+          return reply.code(400).send({
+            ok: false,
+            error:
+              '「AI 原生（实验）」模式尚未完成实盘风险确认，禁止直接启动真实资金交易。请在编辑或启动时显式确认（experimentalLiveAck: true）。',
+            preflight: [],
+          });
+        }
+      }
     }
     const handoffPositions = body.handoffPositions === true;
     /* ⚠️ 同步返回，不等启动跑完 —— 建连接/拉持仓/对账都要等，界面会像"点了没反应"（2026-10-10）。 */

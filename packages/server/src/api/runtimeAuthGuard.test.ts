@@ -364,6 +364,34 @@ function sensitiveEndpoints(): SensitiveEndpoint[] {
       payload: {},
       why: '触发事件排雷雷达外部抓取与可选 LLM 研判（必须鉴权，防未认证滥用出站抓取）',
     },
+    {
+      method: 'PATCH',
+      route: '/api/traders/:id/ai-native/playbook/:ruleKey',
+      url: `/api/traders/${traderId}/ai-native/playbook/sample-rule`,
+      payload: { status: 'disabled', reason: 'unauth-probe' },
+      why: '修改 ai_native 策略手册原则启停/退休状态（影响每轮注入给 AI 的交易原则）',
+    },
+    {
+      method: 'POST',
+      route: '/api/traders/:id/ai-native/playbook/:ruleKey/rollback',
+      url: `/api/traders/${traderId}/ai-native/playbook/sample-rule/rollback`,
+      payload: { version: 1, reason: 'unauth-probe' },
+      why: '回滚 ai_native 策略手册原则历史版本（写库并改变活跃规则）',
+    },
+    {
+      method: 'PATCH',
+      route: '/api/intel/hub/settings',
+      url: '/api/intel/hub/settings',
+      payload: { enabled: true, customRssUrls: [] },
+      why: '修改外部情报中枢配置、自定义 RSS 与加密付费源密钥（必须鉴权）',
+    },
+    {
+      method: 'POST',
+      route: '/api/intel/hub/refresh',
+      url: '/api/intel/hub/refresh',
+      payload: {},
+      why: '触发外部情报中枢强制出站轮询（必须鉴权，防未认证滥用外网抓取）',
+    },
   ];
 }
 

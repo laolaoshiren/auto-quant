@@ -368,10 +368,10 @@ export const aiTrajectories = {
     return row ? toTrajectory(row) : null;
   },
 
-  /** 分页读取某机器人的完整决策轨迹（最新在前）。 */
+  /** 分页读取某机器人的完整决策轨迹（最新在前，支持 `beforeId` 游标或 `offset` 偏移）。 */
   list(
     traderId: number,
-    options: { limit?: number; beforeId?: number | null } = {},
+    options: { limit?: number; beforeId?: number | null; offset?: number } = {},
   ): AiTrajectoryView[] {
     const pageSize = clampPageLimit(
       options.limit ?? TRAJECTORY_PAGE_DEFAULT,
@@ -389,6 +389,23 @@ export const aiTrajectories = {
           traderId,
           cursor,
           pageSize,
+        )
+        .map(toTrajectory);
+    }
+    const offset =
+      typeof options.offset === 'number' && Number.isFinite(options.offset) && options.offset > 0
+        ? Math.trunc(options.offset)
+        : 0;
+    if (offset > 0) {
+      return getDb()
+        .all<RawTrajectoryRow>(
+          `SELECT * FROM ai_trajectories
+            WHERE trader_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ? OFFSET ?`,
+          traderId,
+          pageSize,
+          offset,
         )
         .map(toTrajectory);
     }
@@ -480,6 +497,105 @@ export const aiTrajectories = {
         traderId,
       )?.c ?? 0
     );
+  },
+
+  /**
+   * 轨迹 JSONL 导出专用：一次 SQL 读取关联已平仓成交（含 `trade_counterfactuals`）与放弃候选反事实。
+   * 避免在 API 路由层编写裸 SQL，保持 SQL 集中于 `store/`。
+   */
+  loadExportRewardInputs(
+    traderId: number,
+    sinceIso?: string,
+  ): {
+    trades: Array<{
+      id: number;
+      symbol: string;
+      side: PositionSide;
+      entryPrice: number;
+      exitPrice: number;
+      quantity: number;
+      netPnl: number;
+      openedAt: string;
+      closedAt: string;
+      cfDelta4hPct: number | null;
+      cfDelta12hPct: number | null;
+      cfVerdict: string | null;
+    }>;
+    skipped: AiSkippedOutcomeView[];
+  } {
+    interface RawExportTradeRow {
+      id: number;
+      symbol: string;
+      side: string;
+      entry_price: number;
+      exit_price: number;
+      quantity: number;
+      net_pnl: number;
+      opened_at: string;
+      closed_at: string;
+      delta_4h_pct: number | null;
+      delta_12h_pct: number | null;
+      cf_verdict: string | null;
+    }
+    const db = getDb();
+    const tradeRows = sinceIso
+      ? db.all<RawExportTradeRow>(
+          `SELECT t.id, t.symbol, t.side, t.entry_price, t.exit_price, t.quantity,
+                  t.net_pnl, t.opened_at, t.closed_at,
+                  cf.delta_4h_pct, cf.delta_12h_pct, cf.verdict AS cf_verdict
+             FROM trades t
+             LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+            WHERE t.trader_id = ? AND (t.opened_at >= ? OR t.closed_at >= ?)
+            ORDER BY t.closed_at DESC, t.id DESC
+            LIMIT 4000`,
+          traderId,
+          sinceIso,
+          sinceIso,
+        )
+      : db.all<RawExportTradeRow>(
+          `SELECT t.id, t.symbol, t.side, t.entry_price, t.exit_price, t.quantity,
+                  t.net_pnl, t.opened_at, t.closed_at,
+                  cf.delta_4h_pct, cf.delta_12h_pct, cf.verdict AS cf_verdict
+             FROM trades t
+             LEFT JOIN trade_counterfactuals cf ON cf.trade_id = t.id
+            WHERE t.trader_id = ?
+            ORDER BY t.closed_at DESC, t.id DESC
+            LIMIT 4000`,
+          traderId,
+        );
+    const skippedRows = sinceIso
+      ? db.all<RawSkippedOutcomeRow>(
+          `SELECT * FROM ai_skipped_outcomes
+            WHERE trader_id = ? AND created_at >= ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT 5000`,
+          traderId,
+          sinceIso,
+        )
+      : db.all<RawSkippedOutcomeRow>(
+          `SELECT * FROM ai_skipped_outcomes
+            WHERE trader_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT 5000`,
+          traderId,
+        );
+    return {
+      trades: tradeRows.map((r) => ({
+        id: r.id,
+        symbol: r.symbol,
+        side: r.side === 'short' ? 'short' : 'long',
+        entryPrice: Number(r.entry_price ?? 0),
+        exitPrice: Number(r.exit_price ?? 0),
+        quantity: Number(r.quantity ?? 0),
+        netPnl: Number(r.net_pnl ?? 0),
+        openedAt: r.opened_at,
+        closedAt: r.closed_at,
+        cfDelta4hPct: finiteOrNull(r.delta_4h_pct),
+        cfDelta12hPct: finiteOrNull(r.delta_12h_pct),
+        cfVerdict: r.cf_verdict ?? null,
+      })),
+      skipped: skippedRows.map(toSkippedOutcome),
+    };
   },
 
   /** 仅在超出上限时触发 DELETE，未超限时 O(1) 探测返回 0。 */
@@ -754,12 +870,13 @@ export const aiSkippedOutcomes = {
     return changes > 0;
   },
 
-  /** 按机器人分页查询放弃机会记录（支持按标的、剧本、裁决、时间窗过滤）。 */
+  /** 按机器人分页查询放弃机会记录（支持按标的、剧本、裁决、时间窗过滤，及 `beforeId` / `offset` 分页）。 */
   list(
     traderId: number,
     options: {
       limit?: number;
       beforeId?: number | null;
+      offset?: number;
       symbol?: string;
       playbook?: AiNativePlaybookTag;
       verdict?: AiSkippedOutcomeVerdict;
@@ -797,13 +914,23 @@ export const aiSkippedOutcomes = {
     }
 
     const orderBy = cursor !== null ? 'id DESC' : 'created_at DESC, id DESC';
+    const offset =
+      cursor === null &&
+      typeof options.offset === 'number' &&
+      Number.isFinite(options.offset) &&
+      options.offset > 0
+        ? Math.trunc(options.offset)
+        : 0;
     params.push(pageSize);
+    if (offset > 0) {
+      params.push(offset);
+    }
     return getDb()
       .all<RawSkippedOutcomeRow>(
         `SELECT * FROM ai_skipped_outcomes
           WHERE ${clauses.join(' AND ')}
           ORDER BY ${orderBy}
-          LIMIT ?`,
+          LIMIT ?${offset > 0 ? ' OFFSET ?' : ''}`,
         ...params,
       )
       .map(toSkippedOutcome);

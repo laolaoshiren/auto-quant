@@ -177,7 +177,9 @@ export function shouldRunAnomalyScan(
   input: ManagedAnomalyScanGateInput,
 ): { run: boolean; reason: string } {
   if (!input.running) return { run: false, reason: '机器人未在运行' };
-  if (input.mode !== 'ai_managed') return { run: false, reason: '仅智能托管 2.0 启用异动雷达唤醒' };
+  if (input.mode !== 'ai_managed' && input.mode !== 'ai_native') {
+    return { run: false, reason: '仅智能托管 2.0 与 AI 原生模式启用异动雷达唤醒' };
+  }
   if (input.cycleInFlight) return { run: false, reason: '常规决策轮次正在执行' };
   if (input.scanInFlight) return { run: false, reason: '上一次异动扫描尚未结束' };
 

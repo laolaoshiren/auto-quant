@@ -481,13 +481,20 @@ P95 ≈ 20.9 分钟）**每一轮都判红**，所以阈值跟着真实分布走
 
 > 起始权益是收益率的基准，填错会让之后所有绩效数字都错，所以默认是**读取**而不是手填。
 >
-> `aiModelId` 在 `mode: 'ai_managed'` 下**可省略且会被忽略**（`ai_managed` 统一走系统 magpie 网关路由），
-> 仅 `mode: 'strategy'` 要求传入一个真实存在的 AI 模型 id（`traders.ai_model_id` 列因历史建表为 `NOT NULL`，AI 驱动模式由服务端写入占位值）。
+> `aiModelId` 在 `mode: 'ai_managed'` / `'quant'` 下**可省略且会被忽略**（`ai_managed` 统一走系统 magpie 网关路由，`quant` 为零 LLM 引擎）；
+> 在 `mode: 'ai_native'`（AI 原生 · 实验）下可选传入已配置模型 ID，省略或传 `null` 时自动回落系统默认预设模型；
+> 仅 `mode: 'strategy'` 要求传入一个真实存在的 AI 模型 id（`traders.ai_model_id` 列因历史建表为 `NOT NULL`，AI 驱动模式未显式选模型时由服务端写入占位值）。
+>
+> `mode: 'ai_native'` 创建附加参数与安全门禁：
+> - `strategyId` 必须省略或为 `null`；
+> - `aiNativeConfig`（可选）：`{ maxPositions?, maxLeverage?, maxSingleTradeRiskPct?, minQuoteVolume24hUsd?, maxDailyLossPercent?, maxTotalDrawdownPercent? }`，服务端落库前统一经 `clampAiNativeConfig()` 钳制在物理安全带硬边界内（持仓 `1..6`、杠杆 `1..20x`、单笔止损风险 `0.5..5%`、24h 成交额 `>= $3M`、日亏 `<= 20%`、总回撤 `<= 40%`）；
+> - **`experimentalLiveAck`**（硬门禁）：绑定真实非测试网交易所账户时必须显式传 `true`，否则返回 **400**。
 
 ### `PATCH /api/traders/:id`
 
-部分更新；**运行中的机器人必须先停止**（返回 **409**）。
-`exchangeAccountId` **不能通过编辑修改**：值真的变了会返回 **400**（换账户请新建机器人）。
+部分更新；切换 AI 模型需先停止机器人（返回 **409**），名称、周期、策略、托管风险档位及 `ai_native` 的 `aiNativeConfig` 支持在线热更新。
+对 `strategy` / `ai_managed` / `quant`，`dryRun` 与 `exchangeAccountId` 创建后不可修改（返回 **400**）。
+对 `mode: 'ai_native'`，停机状态下允许传入 `aiModelId: null`（切回系统预设模型）或由模拟盘升级切换为实盘（`dryRun: false` / 绑定 `exchangeAccountId`），但凡涉及真实非测试网账户均必须显式传 `experimentalLiveAck: true`（否则返回 **400**）。
 `paperStartingBalance` 与创建路径受**同一套边界校验**。
 
 ### `DELETE /api/traders/:id`
@@ -753,12 +760,77 @@ P95 ≈ 20.9 分钟）**每一轮都判红**，所以阈值跟着真实分布走
 
 ### `GET /api/traders/:id/trade-quality` — 交易质量与反事实复盘诊断
 
-返回该机器人在指定窗口内的交易质量归因报告（`TradeQualityReport`）：按平仓原因拆解（严格区分真止损与移动保本锁盈，并附带各原因反事实躲坑/早下车统计与漏损高亮）、按入场委托类型（`MARKET` vs `LIMIT`）对比、标的净盈亏排行、手续费吞噬比、自动中文诊断结论，以及平仓后 +4h / +12h 公开 1h K 线反事实回验明细（缓存在 `trade_counterfactuals` 表，后端启动后及每 30 分钟自动追平全部满 4h/12h 成交）。
+返回该机器人在指定窗口内的交易质量归因报告（`TradeQualityReport`）：按平仓原因拆解（严格区分真止损与移动保本锁盈，并附带各原因反事实躲坑/早下车统计与漏损高亮）、按入场委托类型（`MARKET` vs `LIMIT`）对比、按剧本标签归因（`byPlaybook`，仅当窗口内存在带 `playbook` 的已平仓成交时返回）、标的净盈亏排行、手续费吞噬比、自动中文诊断结论，以及平仓后 +4h / +12h 公开 1h K 线反事实回验明细（缓存在 `trade_counterfactuals` 表，后端启动后及每 30 分钟自动追平全部满 4h/12h 成交与 `ai_skipped_outcomes` 放弃机会的 +4h/+12h/+24h 走势）。
 
 | 参数 | 说明 |
 |---|---|
 | `days` | 可选统计窗口天数（1–365）；省略表示统计全部历史成交 |
-| `refresh` | 传 `1` 或 `true` 时，立即对最多 25 笔平仓满 4 小时仍未回验的成交拉取公开 1h K 线并补齐缓存 |
+| `refresh` | 传 `1` 或 `true` 时，立即对最多 25 笔平仓满 4 小时仍未回验的成交拉取公开 1h K 线并补齐缓存（`ai_native` 同时回填最多 25 条放弃机会） |
+
+---
+
+## AI 原生实验模式（`ai_native`）轨迹、手册与放弃机会
+
+全部需要认证。仅读写本地 SQLite（M28 `ai_trajectories` / `ai_playbook_rules` / `ai_playbook_revisions` / `ai_skipped_outcomes`），机器人不存在一律返回 **404**。
+
+### `GET /api/traders/:id/ai-native/trajectories`
+
+分页查询该机器人的完整工具调用决策轨迹，返回 `{ items, total, limit, offset }`。
+
+| 参数 | 说明 |
+|---|---|
+| `limit` | 每页条数，默认 `20`，上限 `100` |
+| `offset` | 偏移量，默认 `0` |
+| `decisionRecordId` | 可选正整数，按关联的 `decision_records.id` 精确查询单条轨迹 |
+| `includeBrief` | 传 `1` 或 `true` 时保留完整 `briefJson`（默认置 `null` 节省带宽） |
+
+### `GET /api/traders/:id/ai-native/trajectories/export`
+
+导出 NDJSON 训练/复盘轨迹（`Content-Type: application/x-ndjson; charset=utf-8`，附 `Content-Disposition: attachment` 下载头），自动关联窗口内已平仓成交（`netPnl` / `realizedR` / `trade_counterfactuals`）与放弃机会反事实结果。
+
+| 参数 | 说明 |
+|---|---|
+| `format` | `openai_sft`（默认）、`rl_reward` 或 `jsonl`（`openai_sft` 别名） |
+| `limit` | 最大导出条数，默认 `1000`，上限 `2000` |
+| `since` | 可选 ISO 时间戳下界 |
+
+### `GET /api/traders/:id/ai-native/playbook`
+
+读取该机器人的统计反思策略手册原则与硬护栏常量，返回 `{ rules, maxActiveRules, minSampleCount, maxCounterexamples }`（默认 `12` / `5` / `3`）。
+
+### `GET /api/traders/:id/ai-native/playbook/:ruleKey/revisions`
+
+读取指定 `ruleKey` 的历史版本审计快照（永不销毁），返回 `{ revisions }`。
+
+### `PATCH /api/traders/:id/ai-native/playbook/:ruleKey`
+
+手动启停或退休策略原则。请求体 `{ status: 'active' | 'disabled' | 'retired', reason?: string }`，返回 `{ rule }`；原则不存在返回 **404**，违反活跃上限或最小样本数约束返回 **400**。
+
+### `POST /api/traders/:id/ai-native/playbook/:ruleKey/rollback`
+
+在 SQLite 事务内将指定原则回滚到历史版本 `version`（单调递增版本号并追加审计快照）。请求体 `{ version: number, reason?: string }`，返回 `{ rule, restoredFromVersion }`；目标不存在返回 **404**，违反活跃上限返回 **400**。
+
+### `GET /api/traders/:id/ai-native/skipped-outcomes`
+
+分页查询 AI 重点考察后主动放弃的候选机会及其 `+4h / +12h / +24h` 反事实走势与汇总，返回 `{ items, total, summary }`。支持 `limit`（默认 `50`，上限 `200`）与 `offset`（默认 `0`）。
+
+---
+
+## 外部实时情报中枢（Intel Hub）
+
+全部需要认证。聚合旁路事件排雷雷达、恐慌贪婪指数、扩展 RSS 快讯（含自定义 RSS）与 DefiLlama 稳定币/公链 TVL 资金流；所有出站请求严格经 `fetchGuarded` 与 `checkOutboundUrl` SSRF 校验，可选付费源 API Key 经 `Vault` 加密存储且永不回显明文。
+
+### `GET /api/intel/hub`
+
+读取当前 0ms 内存快照与脱敏配置，返回 `{ snapshot, settings }`。
+
+### `PATCH /api/intel/hub/settings`
+
+保存情报中枢配置（支持 `enabled`、`sources`、`customRssUrls` [最多 8 条，仅允许公开 `http`/`https`]、`criticalWakeEnabled`、`criticalWakeDebounceMinutes` 与可选 `providers` / `paidProviders` 插槽 `cryptopanic` / `coinglass` / `webhook`）。任何非 `http`/`https` 或内网/保留地址均返回 **400**；成功返回脱敏后的 `{ settings }`。
+
+### `POST /api/intel/hub/refresh`
+
+立即触发一次 Fail-Open 强制轮询（`pollNow({ force: true })`），返回最新 `{ snapshot }`。
 
 ---
 

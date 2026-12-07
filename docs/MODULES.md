@@ -291,7 +291,8 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
 | --- | --- | --- | --- |
-| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与订单执行/主循环入口，将守卫、结清、对账、记账、挂单入场、熔断与保护单流委托至 13 个同级子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（及各子模块全量 barrel 再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js`、`./protectionFlow.js`、`./pendingEntries.js`、`./circuitBreakerState.js`、`./traderHelpers.js` |
+| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与订单执行/主循环入口，将守卫、结清、对账、记账、挂单入场、熔断、保护单流与 `ai_native` 独立分支委托至 14 个同级子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（及各子模块全量 barrel 再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js`、`./protectionFlow.js`、`./pendingEntries.js`、`./circuitBreakerState.js`、`./traderHelpers.js`、`./aiNativeCycle.js` |
+| `aiNativeCycle.ts` | **`ai_native`（AI 原生 · 实验）周期薄委托模块**：组装 15 个只读/暂存工具、发现标的注册、`aiNativeGuard` 风控审查、模拟盘 L2 盘口滑点估算、轨迹/放弃机会落库、`playbook` 持仓记忆、预设模型标记与 10 笔/72h 异步策略手册反思（不直接下单或关仓） | `runAiNativeCycleForTrader()`、`applyAiNativePaperSlippage()`、`maybeTriggerAiNativePlaybookReflection()`、`readAiNativePositionPlaybook()`、`isAiNativeUsingPresetModel()` | `@aq/shared`、`ainative/*`、`radar/intelHub.js`、`radar/derivativesFlow.js`、`store/aiNativeStore.js`、`risk/engine.js` |
 | `protectionFlow.ts` | **交易所侧保护单流与紧急平仓**：止损/止盈挂单、替换、校验恢复、`flattenAndBook`、`hasLiveStop`、`emergencyFlatten`（§2.6/§2.7 核心，由 `autoTrader.ts` 委托） | `ProtectionFlowContext`、保护单挂单/替换/恢复与紧急平仓导出函数 | `@aq/shared`、`binance/broker.js`、`binance/types.js`、`store/repositories.js` |
 | `pendingEntries.ts` | **限价入场挂单生命周期**：未成交入场挂单跟踪、追价/超时撤单、部分与全量成交转持仓衔接（由 `autoTrader.ts` 委托） | `PendingEntriesContext`、挂单巡检/撤单/转仓导出函数 | `@aq/shared`、`binance/broker.js`、`store/repositories.js` |
 | `circuitBreakerState.ts` | **熔断器运行时状态机**：日内回撤/连亏熔断触发、冷却解锁与状态同步（由 `autoTrader.ts` 委托） | `CircuitBreakerContext`、熔断状态计算与落库辅助 | `@aq/shared`、`risk/engine.js`、`store/repositories.js` |
@@ -322,6 +323,22 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 | --- | --- | --- | --- |
 | `repositories.ts` | **领域仓储统一出口（Barrel）**，向下 re-export 6 个无循环依赖的仓储子模块，保持调用方兼容 | `users`、`exchanges`、`aiModels`、`strategies`、`traders`、`positions`、`orders`、`trades`、`decisions`、`equity`、`tradeEvents`、`settings`、`runtimeLogs`、`computeTraderStats()` | `./configRepos.js`、`./positionsRepo.js`、`./ordersRepo.js`、`./tradesRepo.js`、`./decisionsRepo.js`、`./telemetryRepo.js` |
 | `configRepos.ts` / `positionsRepo.ts` / `ordersRepo.ts` / `tradesRepo.ts` / `decisionsRepo.ts` / `telemetryRepo.ts` / `agentStore.ts` | 按表拆分的实体实现：配置与事务、持仓、订单、成交与归因统计、决策记录、净值/日志/节流遥测，以及智能体独立存储（`agent_runs` / `agent_experiments` / `agent_memory`） | 各表仓储对象、`runInTransaction()`、`agentRuns`、`agentExperiments`、`agentMemory` | `@aq/shared`、`../db/index.js` |
+| `aiNativeStore.ts` | **M28 `ai_native` 独立数据访问层**：完整决策轨迹（单机 2000 条有界裁剪 + 32 KB 简报上限 + 导出奖励上下文关联查询）、放弃机会反事实（`+4h/+12h/+24h`）、策略手册原则与不可变版本修订快照（12 活跃上限 / ≥5 样本 / 3 反例自动退休 / 事务回滚） | `aiTrajectories`、`aiSkippedOutcomes`、`aiPlaybookRules`、`MAX_TRAJECTORIES_PER_TRADER`、`PLAYBOOK_MAX_ACTIVE_RULES` | `@aq/shared`、`../db/index.js` |
+
+### `packages/server/src/ainative/` 与 `radar/intelHub.ts`（`ai_native` 实验模式与情报中枢）
+
+当前系统保留 **4 套现役交易模式**：`strategy`、`ai_managed`、`quant`、`ai_native`（`ai_team` / `jev` 已移除）。`ai_native` 引擎完全隔离于 `packages/server/src/ainative/`，不改动 `ai_managed`/`quant` 的 `managedGuard`（Step `0c`）：
+
+| 文件 | 一句话职责 | 关键导出 |
+| --- | --- | --- |
+| `ainative/calculators.ts` | 全市场扫描排序、支撑阻力、仓位风险与确定性指标计算纯函数 | `MarketScanRow`、计算与格式化辅助函数 |
+| `ainative/tools.ts` | 15 个 AI 原生只读调研 / 暂存论点 / 自调度 / 历史战绩 / 剧本查询工具与 Zod 校验 | `AiNativeToolDeps`、`buildAiNativeToolRegistry()`、`defaultQueryTrackRecord()` |
+| `ainative/prompt.ts` | `ai_native` 系统提示词与紧凑市场简报构建器（含 10 大叙事板块与活跃策略手册注入） | `buildAiNativeSystemPrompt()`、`buildAiNativeCycleBrief()` |
+| `ainative/engine.ts` | 多轮原生 function calling 决策主引擎（输出 `decisions`、`toolTrace`、`skippedCandidates`、`pendingThesisUpdates`、`scheduledCheck`、`discoveredSymbols`） | `runAiNativeEngine()`、`AiNativeEngineDeps`、`AiNativeEngineResult` |
+| `ainative/reflection.ts` | 平仓延迟真相复盘（确定性兜底 + 可选 LLM）、10 笔 / 72h 周期统计反思手册演化，以及 `openai_sft` / `rl_reward` NDJSON 轨迹导出格式化器 | `runDelayedCounterfactualReview()`、`shouldRunPlaybookReflection()`、`runPlaybookReflection()`、`formatTrajectoriesAsJsonl()` |
+| `radar/intelHub.ts` | 外部实时情报中枢（0ms 内存只读、Fail-Open、全走 `fetchGuarded` + `checkOutboundUrl`）：聚合 `eventRadar`、恐慌贪婪指数、扩展/自定义 RSS、DefiLlama 稳定币与公链 TVL，支持 Vault 加密付费源插槽与 5m 防抖突发唤醒 | `IntelHubService`、`initSharedIntelHub()`、`getSharedIntelHub()`、`stopSharedIntelHub()` |
+| `radar/sectorMap.ts` | 10 大加密主流叙事板块映射表（`majors` / `l1` / `l2` / `defi` / `ai` / `meme` / `rwa` / `gaming` / `depin` / `infra` / `other`） | `sectorOfSymbol()`、`KNOWN_SECTOR_BASE_ASSETS` |
+| `binance/orderBookDepth.ts` | L2 订单簿深度缓存与名义金额冲击滑点估算器（同时用于 `ai_native` 模拟盘薄盘滑点仿真） | `estimateBookSlippage()`、深度快照缓存 |
 
 ### 几个必须知道的行为
 

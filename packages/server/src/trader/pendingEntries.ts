@@ -242,12 +242,16 @@ export async function promotePendingEntryForTrader(
   if (promoted.mergedIntoExisting) {
     const pendingStop = row.stop_loss;
     const pendingTarget = row.take_profit;
-    if (pendingStop !== null && pendingTarget !== null) {
-      positionStore.setProtection(traderId, symbol, pendingStop, pendingTarget);
+    if (pendingStop !== null && Number.isFinite(pendingStop) && pendingStop > 0) {
+      const normalizedTarget =
+        pendingTarget !== null && Number.isFinite(pendingTarget) && pendingTarget > 0
+          ? pendingTarget
+          : null;
+      positionStore.setProtection(traderId, symbol, pendingStop, normalizedTarget);
       ctx.emit(
         'info',
         `${symbol} 的限价单成交时先被对账收养了 —— 已把限价单预设的保护价位写进账本` +
-          `（止损 ${pendingStop.toFixed(6)}、止盈 ${pendingTarget.toFixed(6)}），` +
+          `（止损 ${pendingStop.toFixed(6)}${normalizedTarget !== null ? `、止盈 ${normalizedTarget.toFixed(6)}` : '、止盈 追踪/无固定'}），` +
           '下一轮对账会据此替换兜底保护单。',
       );
       return;

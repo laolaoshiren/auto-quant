@@ -8,6 +8,7 @@
  */
 import {
   closeReasonLabel,
+  isAiNative,
   usesManagedRadar,
   type CloseReason,
   type StrategyConfig,
@@ -45,6 +46,10 @@ import {
   type ReconstructedTrade,
 } from './roundTrips.js';
 import { parseIntelKeysOf, type AgentHook } from './autoTrader.js';
+import {
+  clearAiNativePositionPlaybook,
+  readAiNativePositionPlaybook,
+} from './aiNativeCycle.js';
 
 const log = createLogger('trader');
 
@@ -61,6 +66,8 @@ export interface CloseBookingContext {
   getMarkPrice: BrokerPort['getMarkPrice'];
   getFundingRate?: (symbol: string) => Promise<number | null>;
   agent?: AgentHook;
+  /** 可选：`ai_native` 新成交平仓落库后触发低频 10 笔 / 72h 统计反思检查（fire-and-forget）。 */
+  onAiNativeTradeClosed?: () => void;
 }
 
 export async function entryFeeForOrder(ctx: CloseBookingContext, symbol: string, orderId: string): Promise<number> {
@@ -521,6 +528,10 @@ export async function bookClosedPositionForTrader(
     };
   }
 
+  const aiNativePlaybook = isAiNative(ctx.trader.mode)
+    ? readAiNativePositionPlaybook(traderId, local.symbol)
+    : null;
+
   const booked = runInTransaction(() => {
     const inserted = tradeStore.insert({
       traderId,
@@ -555,6 +566,7 @@ export async function bookClosedPositionForTrader(
        * 那时为空是**正确的**：那条路径本来就没有决策上下文。
        */
       intelKeys: parseIntelKeysOf(local.intel_keys),
+      ...(aiNativePlaybook !== null ? { playbook: aiNativePlaybook } : {}),
       // 这是一笔真实平仓：先查重，别把同一回合记两次（§2.5 的幂等）。
       idempotent: true,
     });
@@ -563,6 +575,25 @@ export async function bookClosedPositionForTrader(
     return inserted;
   });
   const tradeId = booked.id;
+
+  if (isAiNative(ctx.trader.mode)) {
+    clearAiNativePositionPlaybook(traderId, local.symbol);
+    try {
+      const closedNet = netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee });
+      managedThesisStore.markClosedWithOutcome(traderId, local.symbol, {
+        tradeId,
+        netPnl: closedNet,
+        exitPrice,
+        closeReason: reason,
+        realizedR: null,
+      });
+      if (!managedNotesStore.retireHoldingNoteOnClose(traderId, local.symbol) && closedNet < 0) {
+        managedNotesStore.recordCounterexample(traderId, local.symbol);
+      }
+    } catch {
+      /* ai_native 论点/笔记收尾失败不阻断平仓主流程 */
+    }
+  }
 
   const recentTrades = tradeStore.list(traderId, 200);
   const record = recentTrades.find((t) => t.id === tradeId);
@@ -653,7 +684,15 @@ export async function bookClosedPositionForTrader(
       closeReason: reason,
       holdMinutes,
       ...(latestEq !== undefined ? { equity: latestEq } : {}),
+      ...(aiNativePlaybook !== null ? { playbook: aiNativePlaybook } : {}),
     });
+    if (isAiNative(ctx.trader.mode)) {
+      try {
+        ctx.onAiNativeTradeClosed?.();
+      } catch {
+        /* 反思调度异常绝不阻断平仓主流程 */
+      }
+    }
   }
 
   /*

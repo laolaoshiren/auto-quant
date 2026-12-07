@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
+  AI_NATIVE_SAFETY_BOUNDS,
   clampAiManagedHardLimits,
+  clampAiNativeConfig,
   closeReasonLabel,
   CORE_MAJOR_SYMBOL_SET,
   inferManagedRiskProfile,
+  isAiNative,
   isNonCryptoAsset,
   isStableBaseAsset,
   isCloseAction,
@@ -43,6 +46,14 @@ import { BinanceApiError, type BinanceIncome, type BinanceUserTrade } from '../b
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
+import { getSharedIntelHub } from '../radar/intelHub.js';
+import type { AiNativeScheduledCheck } from '../ainative/tools.js';
+import {
+  applyAiNativePaperSlippage,
+  maybeTriggerAiNativePlaybookReflection,
+  readAiNativePositionPlaybook,
+  runAiNativeCycleForTrader,
+} from './aiNativeCycle.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
 import {
@@ -418,6 +429,16 @@ export class AutoTrader {
   private pendingAnomalyForcedSymbols = new Set<string>();
   /** 观察笔记价位直连触发唤醒缓存的标的（单轮消费，同时并入 forcedSymbols 展开三周期 K 线）。 */
   private pendingNoteTriggeredSymbols = new Set<string>();
+  /** `ai_native` 当前审计周期记录 ID（供 `ai_trajectories` / `ai_skipped_outcomes` 关联）。 */
+  private currentDecisionRecordId: number | null = null;
+  /** `ai_native` 自主预约提前复查单次定时器（`schedule_next_check`，3..60 分钟，下轮开始或 `stop()` 时清理）。 */
+  private aiNativeScheduledTimer: NodeJS.Timeout | null = null;
+  private lastAiNativeScheduleArmedAtMs = 0;
+  /** `ai_native` Tier-1 重大情报唤醒退订回调（`stop()` 时释放防泄漏）。 */
+  private aiNativeIntelUnsub: (() => void) | null = null;
+  private lastAiNativeIntelWakeAtMs = 0;
+  /** `ai_native` 待消费唤醒原因（`ai_scheduled` / `intel_critical` 等）。 */
+  private pendingAiNativeWakeReason: { reason: string; detail?: string } | null = null;
   private running = false;
   /**
    * 模型这一轮要求的"下次什么时候再看盘"（分钟）。
@@ -685,13 +706,18 @@ export class AutoTrader {
    * 不再经由旧 1.0 `AgentRuntime.configOverride()`（避免被旧 1.0 隔离开关误伤或启动竞态回退）。
    */
   private syncManagedConfigFromDb(): void {
-    if (!usesManagedRadar(this.deps.trader.mode)) return;
+    const mode = this.deps.trader.mode;
+    if (!usesManagedRadar(mode) && !isAiNative(mode)) return;
     try {
       const raw = traderStore.get(this.deps.trader.id)?.agentConfigJson;
       if (typeof raw === 'string' && raw.length > 0) {
         const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
         if (parsed.success) {
-          this.activeConfig = clampAiManagedHardLimits(parsed.data);
+          if (isAiNative(mode)) {
+            this.activeConfig = clampAiNativeConfig(parsed.data);
+          } else {
+            this.activeConfig = clampAiManagedHardLimits(parsed.data);
+          }
         }
       }
     } catch {
@@ -700,7 +726,7 @@ export class AutoTrader {
   }
 
   private refreshAgentState(): void {
-    if (usesManagedRadar(this.deps.trader.mode)) {
+    if (usesManagedRadar(this.deps.trader.mode) || isAiNative(this.deps.trader.mode)) {
       this.syncManagedConfigFromDb();
       return;
     }
@@ -810,6 +836,8 @@ export class AutoTrader {
     this.startGuardWatch();
     /* 智能托管 2.0 轻量异动雷达监控（每 3 分钟）—— 重大行情提前唤醒。 */
     this.startAnomalyWatch();
+    /* AI 原生（实验）Tier-1 突发情报事件唤醒订阅（≥ 5 分钟防抖，stop() 自动退订）。 */
+    this.startAiNativeIntelSubscription();
 
     if (elapsedMs >= cycleMs) {
       /* 从没跑过，或者停机超过一个周期 —— 立刻跑（操作员在等 / 行情已变）。 */
@@ -1056,7 +1084,7 @@ export class AutoTrader {
     } catch {
       /* 读失败用启动快照 */
     }
-    if (mode !== 'ai_managed') return;
+    if (mode !== 'ai_managed' && mode !== 'ai_native') return;
 
     const raw = Number(process.env.AQ_ANOMALY_WATCH_SECONDS ?? '');
     const seconds =
@@ -1382,6 +1410,8 @@ export class AutoTrader {
     this.timer = null;
     this.stopGuardWatch();
     this.stopAnomalyWatch();
+    this.clearAiNativeScheduledCheck();
+    this.stopAiNativeIntelSubscription();
     /*
      * ⚠️ **先把在途那一轮掐断，再去等它结束（2026-10-10，用户报的卡顿）。**
      *
@@ -1981,8 +2011,111 @@ export class AutoTrader {
    * ⇒ 现在有唯一入口：`effectiveConfig()`。
    *   `activeConfig` 只在"装配期"用，运行期一律走这里。
    */
+  private startAiNativeIntelSubscription(): void {
+    if (!isAiNative(this.deps.trader.mode) || this.aiNativeIntelUnsub !== null) return;
+    const DEBOUNCE_MS = 5 * 60_000;
+    const WAKE_DELAY_MS = 5_000;
+    this.aiNativeIntelUnsub = getSharedIntelHub().onCriticalEvent((events) => {
+      if (!this.running || events.length === 0) return;
+      const now = Date.now();
+      if (this.lastAiNativeIntelWakeAtMs > 0 && now - this.lastAiNativeIntelWakeAtMs < DEBOUNCE_MS) {
+        return;
+      }
+      const top = events[0]!;
+      const title = (top.title || '突发高危情报').slice(0, 80);
+      this.lastAiNativeIntelWakeAtMs = now;
+      this.pendingAiNativeWakeReason = {
+        reason: `intel_critical: ${title}`,
+        detail: `${top.source} · ${top.eventAtBeijing}${top.symbols.length > 0 ? ` · ${top.symbols.slice(0, 5).join(',')}` : ''}`,
+      };
+      for (const s of top.symbols.slice(0, 6)) {
+        const norm = normalizeSymbol(s);
+        if (norm) this.pendingAnomalyForcedSymbols.add(norm);
+      }
+      if (this.cycleInFlight) return;
+      this.clearAiNativeScheduledCheck();
+      this.emit('info', `[AI原生·情报唤醒] ${title} —— 5 秒后提前触发决策复查。`);
+      this.nextCycleAt = now + WAKE_DELAY_MS;
+      const t = setTimeout(() => {
+        this.aiNativeScheduledTimer = null;
+        if (!this.running || this.cycleInFlight) return;
+        this.nextCycleAt = null;
+        void this.tick();
+      }, WAKE_DELAY_MS);
+      t.unref?.();
+      this.aiNativeScheduledTimer = t;
+    });
+  }
+
+  private stopAiNativeIntelSubscription(): void {
+    if (this.aiNativeIntelUnsub) {
+      try {
+        this.aiNativeIntelUnsub();
+      } catch {
+        /* ignore */
+      }
+      this.aiNativeIntelUnsub = null;
+    }
+    this.pendingAiNativeWakeReason = null;
+  }
+
+  private clearAiNativeScheduledCheck(): void {
+    if (this.aiNativeScheduledTimer !== null) {
+      clearTimeout(this.aiNativeScheduledTimer);
+      this.aiNativeScheduledTimer = null;
+    }
+  }
+
+  private armAiNativeScheduledCheck(check: AiNativeScheduledCheck): void {
+    if (!this.running || !isAiNative(this.deps.trader.mode)) return;
+    const minM = AI_NATIVE_SAFETY_BOUNDS.minScheduleCheckMinutes;
+    const maxM = AI_NATIVE_SAFETY_BOUNDS.maxScheduleCheckMinutes;
+    const delayMin = Math.max(
+      minM,
+      Math.min(maxM, Number.isFinite(check.delayMinutes) ? Math.round(check.delayMinutes) : minM),
+    );
+    const delayMs = delayMin * 60_000;
+    const now = Date.now();
+    const minDebounceMs = minM * 60_000;
+    const effectiveDelayMs =
+      this.lastAiNativeScheduleArmedAtMs > 0 && now - this.lastAiNativeScheduleArmedAtMs < minDebounceMs
+        ? Math.max(delayMs, minDebounceMs)
+        : delayMs;
+    this.clearAiNativeScheduledCheck();
+    this.lastAiNativeScheduleArmedAtMs = now;
+    const targetAt = now + effectiveDelayMs;
+    if (this.nextCycleAt === null || targetAt < this.nextCycleAt) {
+      this.nextCycleAt = targetAt;
+    }
+    const cleanReason = (check.reason || '自主复查').slice(0, 120);
+    for (const s of check.watchSymbols.slice(0, 6)) {
+      const norm = normalizeSymbol(s);
+      if (norm) this.pendingAnomalyForcedSymbols.add(norm);
+    }
+    this.emit(
+      'info',
+      `[AI原生·自主预约] ${Math.round(effectiveDelayMs / 60_000)} 分钟后提前复查：${cleanReason}` +
+        (check.watchSymbols.length > 0 ? `（关注 ${check.watchSymbols.slice(0, 5).join(', ')}）` : ''),
+    );
+    const timer = setTimeout(() => {
+      this.aiNativeScheduledTimer = null;
+      if (!this.running || this.cycleInFlight) return;
+      this.pendingAiNativeWakeReason = {
+        reason: `ai_scheduled: ${cleanReason}`,
+        ...(check.watchSymbols.length > 0
+          ? { detail: `关注标的：${check.watchSymbols.slice(0, 6).join(', ')}` }
+          : {}),
+      };
+      this.nextCycleAt = null;
+      void this.tick();
+    }, effectiveDelayMs);
+    timer.unref?.();
+    this.aiNativeScheduledTimer = timer;
+  }
+
   private effectiveConfig(): StrategyConfig {
     if (usesManagedRadar(this.deps.trader.mode)) return clampAiManagedHardLimits(this.activeConfig);
+    if (isAiNative(this.deps.trader.mode)) return clampAiNativeConfig(this.activeConfig);
     return this.activeConfig;
   }
 
@@ -2007,8 +2140,11 @@ export class AutoTrader {
     if (patch.initialEquity !== undefined) this.deps.trader.initialEquity = patch.initialEquity;
     if (patch.strategyId !== undefined) this.deps.trader.strategyId = patch.strategyId;
     if (patch.config !== undefined) {
-      const next =
-        usesManagedRadar(this.deps.trader.mode) ? clampAiManagedHardLimits(patch.config) : patch.config;
+      const next = usesManagedRadar(this.deps.trader.mode)
+        ? clampAiManagedHardLimits(patch.config)
+        : isAiNative(this.deps.trader.mode)
+          ? clampAiNativeConfig(patch.config)
+          : patch.config;
       this.activeConfig = next;
     }
     if (patch.note) {
@@ -2051,6 +2187,12 @@ export class AutoTrader {
       return {
         accepted: false,
         note: '智能托管 2.0 已由 AI500 雷达、持仓论点、反例衰减笔记与归因校准闭环接管，不再触发旧 1.0 策略师改参。',
+      };
+    }
+    if (this.deps.trader.mode === 'ai_native') {
+      return {
+        accepted: false,
+        note: 'AI 原生模式通过多轮工具调用与每 10 笔 / 72h 延迟反事实统计反思自进化策略手册，无需触发旧 1.0 策略师改参。',
       };
     }
     const agent = this.deps.agent;
@@ -2609,6 +2751,7 @@ export class AutoTrader {
       );
     }
 
+    this.currentDecisionRecordId = audit.id;
     try {
       summary = await this.runCycleBody(cycleNumber, progress, state, signal);
     } catch (error) {
@@ -2628,6 +2771,8 @@ export class AutoTrader {
       progress.error = aborted
         ? '本轮被中断（服务重启或手动停止），没有结论。'
         : describeCycleFailure(error, state.phase);
+    } finally {
+      this.currentDecisionRecordId = null;
     }
 
     /* --- 11. Persist the audit record ------------------------------------ */
@@ -2955,6 +3100,78 @@ export class AutoTrader {
         },
       ];
       return breaker.blocked ? '熔断生效且空仓，本轮跳过模型请求。' : '本小时额度已满且空仓，本轮跳过模型请求。';
+    }
+
+    /* --- 5.5 AI 原生（实验）独立执行分支（零 Switch C 休眠，零改动 ai_managed/quant/strategy） --- */
+    if (this.deps.trader.mode === 'ai_native') {
+      this.clearAiNativeScheduledCheck();
+      const wakeOverride = this.pendingAiNativeWakeReason;
+      this.pendingAiNativeWakeReason = null;
+      const forcedSymbols = new Set<string>([
+        ...this.pendingAnomalyForcedSymbols,
+        ...this.pendingNoteTriggeredSymbols,
+      ]);
+      const hadNoteTrigger = this.pendingNoteTriggeredSymbols.size > 0;
+      const hadAnomalyPulse = this.pendingAnomalyForcedSymbols.size > 0;
+      this.pendingAnomalyForcedSymbols.clear();
+      this.pendingNoteTriggeredSymbols.clear();
+      const triggerReason =
+        wakeOverride?.reason ??
+        (hadNoteTrigger ? 'note_price_trigger' : hadAnomalyPulse ? 'market_pulse' : 'scheduled');
+      const triggerDetail =
+        wakeOverride?.detail ??
+        (forcedSymbols.size > 0 ? `关注标的：${Array.from(forcedSymbols).slice(0, 6).join(', ')}` : null);
+      return runAiNativeCycleForTrader(
+        {
+          trader: this.deps.trader,
+          isDryRun: this.isDryRun,
+          status: this.status,
+          model: this.deps.model,
+          market: this.deps.market,
+          broker: this.deps.broker,
+          registry: this.deps.registry,
+          risk: this.risk,
+          lastAtr15mBySymbol: this.lastAtr15mBySymbol,
+          positionModeBlocked: this.positionModeBlocked,
+          setPositionModeBlocked: (reason) => {
+            this.positionModeBlocked = reason;
+          },
+          decisionRecordId: this.currentDecisionRecordId,
+          triggerReason,
+          triggerDetail,
+          forcedSymbols,
+          emit: (level, message) => this.emit(level, message),
+          withExchangeWriteLock: (work) => this.withExchangeWriteLock(work),
+          effectivePositions: (sym) => this.effectivePositions(sym),
+          toPositionView: (row, snaps) => this.toPositionView(row, snaps),
+          resolveCircuitBreakerHighWater: (cfg, acc) => this.resolveCircuitBreakerHighWater(cfg, acc),
+          isInCooldown: (sym) => this.isInCooldown(sym),
+          exchangeMaxLeverageOf: (sym) => this.leverageCapCache.get(sym) ?? null,
+          settlePendingEntries: () => this.settlePendingEntries(),
+          reconcilePositions: (pos) => this.reconcilePositions(pos),
+          recordEquity: (acc, pos) => this.recordEquity(acc, pos),
+          executeCancelPending: (dec) => this.executeCancelPending(dec),
+          executeClose: (dec, rsn) => this.executeClose(dec, rsn),
+          executeAdjust: (dec) => this.executeAdjust(dec),
+          executeAdd: (dec) => this.executeAdd(dec),
+          executeReduce: (dec) => this.executeReduce(dec),
+          executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+          armScheduledCheck: (check) => this.armAiNativeScheduledCheck(check),
+        },
+        {
+          cycleNumber,
+          config,
+          account,
+          highWater,
+          dailyRealizedPnl,
+          livePositions,
+          localPositions,
+          entriesLastHour,
+          progress,
+          state,
+          signal,
+        },
+      );
     }
 
     /* --- 6. Candidate universe + market snapshots ------------------------ */
@@ -5781,6 +5998,17 @@ export class AutoTrader {
         ? (symbol) => this.deps.marketData.getFundingRate!(symbol)
         : undefined,
       agent: this.deps.agent,
+      ...(isAiNative(this.deps.trader.mode)
+        ? {
+            onAiNativeTradeClosed: () =>
+              maybeTriggerAiNativePlaybookReflection({
+                traderId: this.deps.trader.id,
+                traderName: this.deps.trader.name,
+                model: this.deps.model,
+                emit: (level, message) => this.emit(level, message),
+              }),
+          }
+        : {}),
     };
   }
 
@@ -6076,7 +6304,7 @@ export class AutoTrader {
     stopLoss: number | null;
     reasoning: string;
   }): void {
-    if (!usesManagedRadar(this.deps.trader.mode)) return;
+    if (!usesManagedRadar(this.deps.trader.mode) && !isAiNative(this.deps.trader.mode)) return;
     try {
       const sym = normalizeSymbol(params.symbol);
       const plan = this.pendingThesisPlans.get(sym);
@@ -6113,7 +6341,7 @@ export class AutoTrader {
     stopLoss: number | null;
     reasoning: string;
   }): void {
-    if (!usesManagedRadar(this.deps.trader.mode)) return;
+    if (!usesManagedRadar(this.deps.trader.mode) && !isAiNative(this.deps.trader.mode)) return;
     try {
       const sym = normalizeSymbol(params.symbol);
       const plan = this.pendingThesisPlans.get(sym);
@@ -6320,7 +6548,19 @@ export class AutoTrader {
         };
       }
 
-      const exitPrice = filled.avgPrice || (await this.deps.broker.getMarkPrice(symbol));
+      const rawExitPrice = filled.avgPrice || (await this.deps.broker.getMarkPrice(symbol));
+      const exitPrice =
+        this.isDryRun && isAiNative(this.deps.trader.mode)
+          ? (
+              await applyAiNativePaperSlippage({
+                market: this.deps.market,
+                symbol,
+                side,
+                basePrice: rawExitPrice,
+                notionalUsd: filledQty * rawExitPrice,
+              })
+            ).fillPrice
+          : rawExitPrice;
 
       let fee = 0;
       let paperEntryFee: number | undefined;
@@ -7227,7 +7467,24 @@ export class AutoTrader {
        * 标成失败交给对账；绝不用本地的意图去填补交易所的事实。
        */
       const filledQty = filled.executedQty;
-      const entryPrice = filled.avgPrice || price;
+      const rawEntryPrice = filled.avgPrice || price;
+      const entrySlip =
+        this.isDryRun && isAiNative(this.deps.trader.mode) && filledQty > 0
+          ? await applyAiNativePaperSlippage({
+              market: this.deps.market,
+              symbol,
+              side,
+              basePrice: rawEntryPrice,
+              notionalUsd: filledQty * rawEntryPrice,
+            })
+          : { fillPrice: rawEntryPrice, slippageBps: 0 };
+      const entryPrice = entrySlip.fillPrice;
+      if (entrySlip.slippageBps > 0) {
+        this.emit(
+          'info',
+          `[AI原生·模拟滑点] ${symbol} 市价开仓计入盘口滑点 ${entrySlip.slippageBps.toFixed(1)} bps（${rawEntryPrice} → ${entryPrice}）`,
+        );
+      }
 
       if (!(filledQty > 0)) {
         this.recordOrder({
@@ -7562,6 +7819,7 @@ export class AutoTrader {
         stopLoss: storedStop ?? null,
         takeProfit: tpOrderId ? (storedTarget ?? null) : null,
         equity: equityStore.latest(traderId)?.equity ?? this.deps.trader.initialEquity,
+        ...(decision.playbook ? { playbook: decision.playbook } : {}),
       });
 
       const adjustments =
@@ -7803,8 +8061,20 @@ export class AutoTrader {
       });
       const filled = await this.deps.broker.waitForFill(placed);
       filledId = filled.id;
-      fillPrice = Number(filled.avgPrice) || price;
+      const rawAddFillPrice = Number(filled.avgPrice) || price;
       filledAddQty = filled.executedQty;
+      fillPrice =
+        this.isDryRun && isAiNative(this.deps.trader.mode) && filledAddQty > 0
+          ? (
+              await applyAiNativePaperSlippage({
+                market: this.deps.market,
+                symbol: decision.symbol,
+                side,
+                basePrice: rawAddFillPrice,
+                notionalUsd: filledAddQty * rawAddFillPrice,
+              })
+            ).fillPrice
+          : rawAddFillPrice;
       /*
        * 没确认成交就**不加仓** —— 与开仓路径同一条口径（`filled.executedQty` 为 0
        * 时不建仓）。旧保护单已经撤了，所以要先把它补回来（§2.6：不留裸仓）。
@@ -8122,7 +8392,20 @@ export class AutoTrader {
       });
       const filled = await this.deps.broker.waitForFill(placed);
       filledId = filled.id;
-      exitPrice = Number(filled.avgPrice) || refPrice;
+      const rawReduceExitPrice = Number(filled.avgPrice) || refPrice;
+      const qtyForSlip = Number(filled.executedQty) || reduceQty;
+      exitPrice =
+        this.isDryRun && isAiNative(this.deps.trader.mode) && qtyForSlip > 0
+          ? (
+              await applyAiNativePaperSlippage({
+                market: this.deps.market,
+                symbol: decision.symbol,
+                side,
+                basePrice: rawReduceExitPrice,
+                notionalUsd: qtyForSlip * rawReduceExitPrice,
+              })
+            ).fillPrice
+          : rawReduceExitPrice;
       filledReduceQty = filled.executedQty;
       if (!(filledReduceQty > 0)) {
         await this.restoreProtection(local, traderId, decision.symbol);
@@ -8275,6 +8558,9 @@ export class AutoTrader {
       }
     }
 
+    const partialPlaybook = isAiNative(this.deps.trader.mode)
+      ? (decision.playbook ?? readAiNativePositionPlaybook(traderId, decision.symbol))
+      : null;
     const netPnl = grossPnl - exitFee - allocatedEntryFee;
     runInTransaction(() => {
       tradeStore.insert({
@@ -8295,6 +8581,7 @@ export class AutoTrader {
         source: 'bot',
         entryOrderId: null,
         exitOrderId: filledId,
+        ...(partialPlaybook !== null ? { playbook: partialPlaybook } : {}),
         idempotent: false,
       });
 

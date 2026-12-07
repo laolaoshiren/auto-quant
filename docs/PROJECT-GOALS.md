@@ -30,14 +30,14 @@
 
 ## 3. 当前阶段（2026-12-06 基线）
 
-- 版本 **v0.3.0**，核心链路「双交易所（Binance / Gate）执行 → 统一硬风控 → 对账 → 完整审计」已实盘验证，生产依赖 0 漏洞，SQLite 迁移至 M27（含交易质量反事实复盘表 `trade_counterfactuals` 与热点表复合索引）：
+- 版本 **v0.3.0**，核心链路「双交易所（Binance / Gate）执行 → 统一硬风控 → 对账 → 完整审计」已实盘验证，生产依赖 0 漏洞，SQLite 迁移至 M28（含交易质量反事实复盘表 `trade_counterfactuals`、`ai_native` 决策轨迹/策略手册/放弃机会反事实表与热点表复合索引）：
   - **轻量高性能运行时**：后端经 `npm run build:server` 预编译为单进程 `packages/server/dist/index.mjs`（生产零 `tsx`/`esbuild`，重型渲染库按需惰性加载），前端静态资源经 `.br`/`.gz` 预压缩且消除切页假停更与串行请求瀑布，部署走 `git diff` 自动增量极速上线；
-  - **核心技术债清理**：`autoTrader.ts` 已分阶段拆出 13 个高内聚子模块（由 13,738 行压至 7,694 行），全部静态守卫同步扩展覆盖。
+  - **核心技术债清理**：`autoTrader.ts` 已分阶段拆出 14 个高内聚子模块（含独立隔离的 `aiNativeCycle.ts`），全部静态守卫同步扩展覆盖。
 - **核心主攻方向：智能托管 2.0（`ai_managed`）实盘盈利能力 + 纯量化确定性引擎（`quant`）零 Token 实盘赛马** —— 按 [`AI-MANAGED-2.0-SPEC.md`](AI-MANAGED-2.0-SPEC.md) 与 [`ADR-0005`](decisions/ADR-0005-ai-managed-2-architecture.md) 持续迭代：
-  - 智能托管 2.0：AI500 雷达精准捕捉早期起爆机会并移交 LLM 果断决策（强突破先上底仓 + 4h/磁吸目标位）、动态滚仓与防碎肉持盈、30s 本地机械守卫；
+  - 智能托管 2.0（`ai_managed`）：AI500 雷达精准捕捉早期起爆机会并移交 LLM 果断决策（强突破先上底仓 + 4h/磁吸目标位）、动态滚仓与防碎肉持盈、30s 本地机械守卫；
   - 纯量化模式（`quant`）：复用 AI500 雷达 + WFO 验证规则（2.2×ATR 止损 / 4.5R Maker 止盈 / 30s 机械保本追踪 / 24h 时间止损），<10ms 毫秒级执行、零 LLM Token 费用，作为可严格量化归因与回测的实盘主力/对照组；
-  - 交易质量与反事实复盘诊断（`GET /api/traders/:id/trade-quality`）+ Telegram v3 主动通知与交互中心（Vault 加密存储、文本优先单机聚焦、动态语义色彩排版、按需单机出图与危险操作 4 层防误触）。
-- 其余模式定位：`strategy`（固定策略）保留作为自定义规则对照组；`ai_team`（多智能体）与 `jev` 均已彻底移除（历史数据库行读库自动兼容降级为 `strategy`）。
+  - 交易质量与反事实复盘诊断（`GET /api/traders/:id/trade-quality`，含按剧本 `byPlaybook` 归因）+ Telegram v3 主动通知与交互中心（Vault 加密存储、文本优先单机聚焦、动态语义色彩排版、按需单机出图与危险操作 4 层防误触）。
+- **四套现役模式定位**：除 `ai_managed` 与 `quant` 外，新增 **`ai_native`（AI 原生 · 实验）**（独立物理安全带 `aiNativeGuard`、全市场工具调用循环、外部情报中枢 `intelHub`、可选无固定止盈、完整轨迹 NDJSON 导出与 10 笔/72h 统计反思策略手册；实盘强制 `experimentalLiveAck` 确认，零改动既有 `ai_managed`/`quant`/`strategy` 链路）；`strategy`（固定策略）保留作为自定义规则对照组；`ai_team`（多智能体）与 `jev` 均已彻底移除（历史数据库行读库自动兼容降级为 `strategy`）。
 - **测试环境以服务器为主**（本地仅做单元/类型/构建/模拟校验）；实盘测试只用**子账号**，主账户绝不动。
 
 ## 4. 明确不做 / 暂缓（避免重复讨论）

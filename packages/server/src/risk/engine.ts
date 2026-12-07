@@ -1,4 +1,5 @@
 import {
+  AI_NATIVE_SAFETY_BOUNDS,
   inferManagedRiskProfile,
   isCloseAction,
   isAdjustAction,
@@ -148,6 +149,68 @@ export interface RiskEnvironment {
    *     精准拦截 `watch/skip` 负期望入场，保留 `strong ≥ 75` 的近价 `LIMIT` 与市价入场。
    */
   managedGuard?: ManagedEntryGuardContext;
+  /**
+   * AI 原生（实验）模式（`ai_native`）物理安全带上下文（仅 `managedGuard` 未设置时生效）：
+   *   - 跳过智能托管 Step 0c 策略风格手铐（BTC 4h 逆势拦截 / `<75` 评分 / 3 原型 / 筹码墙硬拦 / 禁被动 LIMIT）；
+   *   - 仅强制不可绕过的物理安全带：24h 成交额 ≥ $3M、强制硬止损 `stopLoss`、可选 `takeProfit: null`、
+   *     单笔止损风险 ≤ 5.0%、组合总止损风险 ≤ 20.0%、逐仓强平距 ≥ 2.5×SL、SL 适度放宽亦不得越界。
+   */
+  aiNativeGuard?: AiNativeRiskGuardContext;
+}
+
+export interface AiNativeRiskGuardContext {
+  enabled: true;
+  /** 单笔最大止损风险（% 权益；默认 `5`，硬封顶 `<= 5`）。 */
+  maxSingleTradeRiskPct?: number;
+  /** 组合总止损风险上限（% 权益；默认 `20`，硬封顶 `<= 20`）。 */
+  maxTotalRiskPct?: number;
+  /** 24h 最低成交额流动性地板（USDT；默认 `3_000_000`，硬地板 `>= 3_000_000`）。 */
+  minQuoteVolume24hUsd?: number;
+  /** 可选：当前标的 24h 成交额（USDT；用于单标的风控校验/测试）。 */
+  symbolQuoteVolume24hUsd?: number;
+  /** 可选：多标的 24h 成交额映射（USDT；优先于 `symbolQuoteVolume24hUsd` 与 `snapshot.quoteVolume24h`）。 */
+  quoteVolume24hBySymbol?: ReadonlyMap<string, number>;
+  /** 可选：当前组合已占用总止损风险（% 权益；与实算 `positions + pendingExposures` 取大）。 */
+  currentTotalOpenRiskPct?: number;
+  /** 可选：当前待成交限价挂单（及同批刚放行新仓）的风险敞口明细。 */
+  pendingExposures?: readonly DirectionalExposureItem[];
+  /** 是否允许无固定止盈（`takeProfit: null`，默认 `true`）。 */
+  allowOptionalTakeProfit?: boolean;
+}
+
+function resolveAiNativeGuardBounds(guard: AiNativeRiskGuardContext): {
+  maxSingleTradeRiskPct: number;
+  maxTotalRiskPct: number;
+  minQuoteVolume24hUsd: number;
+  allowOptionalTakeProfit: boolean;
+} {
+  const b = AI_NATIVE_SAFETY_BOUNDS;
+  const rawSingle = guard.maxSingleTradeRiskPct;
+  const maxSingleTradeRiskPct =
+    typeof rawSingle === 'number' && Number.isFinite(rawSingle) && rawSingle > 0
+      ? Math.min(b.maxSingleTradeRiskPct, Math.max(0.1, rawSingle))
+      : b.maxSingleTradeRiskPct;
+  const rawTotal = guard.maxTotalRiskPct;
+  const maxTotalRiskPct =
+    typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal > 0
+      ? Math.min(b.maxTotalRiskPct, Math.max(0.1, rawTotal))
+      : b.maxTotalRiskPct;
+  const rawVol = guard.minQuoteVolume24hUsd;
+  const minQuoteVolume24hUsd =
+    typeof rawVol === 'number' && Number.isFinite(rawVol) && rawVol > 0
+      ? Math.max(b.minQuoteVolume24hUsd, rawVol)
+      : b.minQuoteVolume24hUsd;
+  return {
+    maxSingleTradeRiskPct,
+    maxTotalRiskPct,
+    minQuoteVolume24hUsd,
+    allowOptionalTakeProfit: guard.allowOptionalTakeProfit !== false,
+  };
+}
+
+function activeAiNativeGuardOf(env: RiskEnvironment): AiNativeRiskGuardContext | undefined {
+  if (env.managedGuard !== undefined) return undefined;
+  return env.aiNativeGuard?.enabled === true ? env.aiNativeGuard : undefined;
 }
 
 export interface DirectionalExposureItem {
@@ -664,12 +727,21 @@ export class RiskEngine {
       }
     }
 
+    const aiNativeAddGuard = activeAiNativeGuardOf(env);
+    const inheritedStopForAdd =
+      aiNativeAddGuard !== undefined &&
+      (decision.stopLoss === null || !(decision.stopLoss > 0)) &&
+      oldStopValidForRisk
+        ? oldStopForRisk
+        : decision.stopLoss;
+
     let verdict = this.reviewOpen(
       {
         ...decision,
         action: wantsLong ? 'open_long' : 'open_short',
         positionSizeUsd: capped,
         leverage: addLeverage,
+        stopLoss: inheritedStopForAdd,
       },
       {
         ...env,
@@ -748,6 +820,7 @@ export class RiskEngine {
             action: wantsLong ? 'open_long' : 'open_short',
             positionSizeUsd: cappedAfterReprice,
             leverage: addLeverage,
+            stopLoss: inheritedStopForAdd,
           },
           {
             ...env,
@@ -1154,7 +1227,107 @@ export class RiskEngine {
      * P1-3：严格按 `tol` 标明 `stopChanged` / `targetChanged`，避免把未改动的 null 侧
      * 伪装成已改动导致无意义撤挂；若两侧均无实质变更则直接拒单。
      */
+    const aiNativeGuard = activeAiNativeGuardOf(env);
+    const aiNativeBounds = aiNativeGuard ? resolveAiNativeGuardBounds(aiNativeGuard) : null;
+    const adjustNotes: string[] = [];
+
+    if (
+      aiNativeGuard !== undefined &&
+      stop === null &&
+      (position.stopLoss === null || !(position.stopLoss > 0))
+    ) {
+      return {
+        ok: false,
+        reason: `${decision.symbol} 当前缺少有效硬止损，AI 原生模式禁止无止损调整保护位（请同时提供有效 stopLoss）。`,
+      };
+    }
+
     const tick = env.tickSizeOf?.(decision.symbol) ?? null;
+
+    const validateAiNativeStopSafety = (
+      candidateStop: number,
+      label: string,
+    ): { ok: true; riskPct: number } | { ok: false; reason: string } => {
+      if (!aiNativeGuard || !aiNativeBounds) return { ok: true, riskPct: 0 };
+      if (!Number.isFinite(env.account.equity) || env.account.equity <= 0) {
+        return { ok: false, reason: '账户权益无效或为 0，拒绝调整止损。' };
+      }
+      if (
+        !Number.isFinite(position.quantity) ||
+        position.quantity <= 0 ||
+        !Number.isFinite(position.entryPrice) ||
+        position.entryPrice <= 0
+      ) {
+        return { ok: false, reason: `${decision.symbol} 持仓规模或入场均价无效，拒绝放宽止损。` };
+      }
+      const risk = env.config.riskControl;
+      const newRiskUsd = computeExposureStopRiskUsd(
+        {
+          side: position.side,
+          entryPrice: position.entryPrice,
+          stopLoss: candidateStop,
+          quantity: position.quantity,
+        },
+        risk.fallbackStopLossPercent,
+      );
+      const newSingleRiskPct = (newRiskUsd / env.account.equity) * 100;
+      if (newSingleRiskPct > aiNativeBounds.maxSingleTradeRiskPct + 1e-9) {
+        return {
+          ok: false,
+          reason:
+            `${label}被拒（AI 原生单笔风险硬上限）：新止损 ${candidateStop} 将使单笔止损风险达 ` +
+            `$${newRiskUsd.toFixed(2)}（占权益 ${newSingleRiskPct.toFixed(2)}% > 上限 ${aiNativeBounds.maxSingleTradeRiskPct.toFixed(1)}%）。`,
+        };
+      }
+      const dirSummary = computeDirectionalRiskSummary(
+        env.positions.values(),
+        aiNativeGuard.pendingExposures ?? [],
+        env.account.equity,
+        risk.fallbackStopLossPercent,
+      );
+      const computedTotalUsd = dirSummary.longRiskUsd + dirSummary.shortRiskUsd;
+      const oldPosRiskUsd = computeExposureStopRiskUsd(position, risk.fallbackStopLossPercent);
+      const deltaRiskUsd = newRiskUsd - oldPosRiskUsd;
+      const providedTotalUsd =
+        typeof aiNativeGuard.currentTotalOpenRiskPct === 'number' &&
+        Number.isFinite(aiNativeGuard.currentTotalOpenRiskPct) &&
+        aiNativeGuard.currentTotalOpenRiskPct >= 0
+          ? (env.account.equity * aiNativeGuard.currentTotalOpenRiskPct) / 100
+          : 0;
+      const nextTotalUsd = Math.max(0, Math.max(computedTotalUsd, providedTotalUsd) + deltaRiskUsd);
+      const nextTotalPct = (nextTotalUsd / env.account.equity) * 100;
+      if (deltaRiskUsd > 1e-9 && nextTotalPct > aiNativeBounds.maxTotalRiskPct + 1e-9) {
+        return {
+          ok: false,
+          reason:
+            `${label}被拒（AI 原生组合总风险硬上限）：新止损 ${candidateStop} 将使组合总止损风险升至 ` +
+            `$${nextTotalUsd.toFixed(2)}（占权益 ${nextTotalPct.toFixed(2)}% > 上限 ${aiNativeBounds.maxTotalRiskPct.toFixed(1)}%）。`,
+        };
+      }
+      if (newRiskUsd > 0) {
+        const slDistFromEntryPct =
+          (Math.abs(position.entryPrice - candidateStop) / position.entryPrice) * 100;
+        const lev = position.leverage > 0 ? position.leverage : 1;
+        const baseLiqMult =
+          env.minLiquidationToStopMultiple !== undefined &&
+          Number.isFinite(env.minLiquidationToStopMultiple)
+            ? env.minLiquidationToStopMultiple
+            : AI_NATIVE_SAFETY_BOUNDS.minLiqToSlMultiple;
+        const minLiqMult = Math.max(AI_NATIVE_SAFETY_BOUNDS.minLiqToSlMultiple, baseLiqMult);
+        const requiredLiqDistPct = slDistFromEntryPct * minLiqMult;
+        const liqDistPct = 100 / lev - 0.5;
+        if (liqDistPct + 1e-9 < requiredLiqDistPct) {
+          return {
+            ok: false,
+            reason:
+              `${label}被拒（强平距 ≥ ${minLiqMult}×SL 硬约束）：新止损 ${candidateStop} 距入场价 ` +
+              `${slDistFromEntryPct.toFixed(2)}% 需保守强平距 ≥ ${requiredLiqDistPct.toFixed(2)}%，` +
+              `但当前 ${lev}x 逐仓保守强平距仅 ${liqDistPct.toFixed(2)}%。`,
+          };
+        }
+      }
+      return { ok: true, riskPct: newSingleRiskPct };
+    };
 
     let effectiveStop = stop;
     let stopChanged = false;
@@ -1164,6 +1337,12 @@ export class RiskEngine {
         if (isLong && effectiveStop < position.stopLoss) {
           if (position.stopLoss - effectiveStop <= tolStop) {
             effectiveStop = position.stopLoss;
+          } else if (aiNativeGuard !== undefined) {
+            const check = validateAiNativeStopSafety(effectiveStop, '放宽多头止损');
+            if (!check.ok) return check;
+            adjustNotes.push(
+              `AI 原生允许在安全带内适度放宽多头止损：${position.stopLoss} → ${effectiveStop}（风险 ${check.riskPct.toFixed(2)}% ≤ ${aiNativeBounds!.maxSingleTradeRiskPct.toFixed(1)}%）。`,
+            );
           } else {
             return {
               ok: false,
@@ -1175,6 +1354,12 @@ export class RiskEngine {
         } else if (!isLong && effectiveStop > position.stopLoss) {
           if (effectiveStop - position.stopLoss <= tolStop) {
             effectiveStop = position.stopLoss;
+          } else if (aiNativeGuard !== undefined) {
+            const check = validateAiNativeStopSafety(effectiveStop, '放宽空头止损');
+            if (!check.ok) return check;
+            adjustNotes.push(
+              `AI 原生允许在安全带内适度放宽空头止损：${position.stopLoss} → ${effectiveStop}（风险 ${check.riskPct.toFixed(2)}% ≤ ${aiNativeBounds!.maxSingleTradeRiskPct.toFixed(1)}%）。`,
+            );
           } else {
             return {
               ok: false,
@@ -1191,6 +1376,10 @@ export class RiskEngine {
           stopChanged = true;
         }
       } else {
+        if (aiNativeGuard !== undefined) {
+          const check = validateAiNativeStopSafety(effectiveStop, '补设止损');
+          if (!check.ok) return check;
+        }
         stopChanged = true;
       }
     }
@@ -1279,6 +1468,7 @@ export class RiskEngine {
         /* 调保护不动数量与杠杆 —— 固定成持仓的真实值，免得下游误读。 */
         positionSizeUsd: position.notional,
         leverage: position.leverage,
+        ...(adjustNotes.length > 0 ? { adjustments: [...decision.adjustments, ...adjustNotes] } : {}),
       },
     };
   }
@@ -1325,10 +1515,34 @@ export class RiskEngine {
      */
     const rollingPending = new Set<string>(env.pendingSymbols ?? []);
     const rollingPendingMargin = new Map<string, number>(env.pendingMarginBySymbol ?? []);
+    const baseAiNativeGuard = activeAiNativeGuardOf(env);
     const rollingPendingExposures = new Map<string, DirectionalExposureItem>(
-      (env.managedGuard?.pendingExposures ?? []).map((item) => [item.symbol, item]),
+      (env.managedGuard?.pendingExposures ?? baseAiNativeGuard?.pendingExposures ?? []).map((item) => [
+        item.symbol,
+        item,
+      ]),
     );
+    let rollingProvidedAiNativeRiskUsd: number | null =
+      baseAiNativeGuard !== undefined &&
+      typeof baseAiNativeGuard.currentTotalOpenRiskPct === 'number' &&
+      Number.isFinite(baseAiNativeGuard.currentTotalOpenRiskPct) &&
+      baseAiNativeGuard.currentTotalOpenRiskPct >= 0 &&
+      Number.isFinite(env.account.equity) &&
+      env.account.equity > 0
+        ? (env.account.equity * baseAiNativeGuard.currentTotalOpenRiskPct) / 100
+        : null;
     const batchOpenedExposures: DirectionalExposureItem[] = [];
+    const fallbackSlPct = env.config.riskControl.fallbackStopLossPercent;
+    const makeRollingAiNativeGuard = (): AiNativeRiskGuardContext | undefined => {
+      if (!baseAiNativeGuard) return undefined;
+      return {
+        ...baseAiNativeGuard,
+        pendingExposures: [...rollingPendingExposures.values(), ...batchOpenedExposures],
+        ...(rollingProvidedAiNativeRiskUsd !== null && env.account.equity > 0
+          ? { currentTotalOpenRiskPct: (rollingProvidedAiNativeRiskUsd / env.account.equity) * 100 }
+          : {}),
+      };
+    };
 
     const styleSpecForOrder = env.managedGuard
       ? resolveManagedStyleGuardSpec(env.config, env.managedGuard)
@@ -1387,7 +1601,14 @@ export class RiskEngine {
        */
       if (isCancelPendingAction(decision.action)) {
         approved.push({ ...decision, adjustments: decision.adjustments });
+        const removedPending = rollingPendingExposures.get(decision.symbol);
         rollingPendingExposures.delete(decision.symbol);
+        if (removedPending && rollingProvidedAiNativeRiskUsd !== null) {
+          rollingProvidedAiNativeRiskUsd = Math.max(
+            0,
+            rollingProvidedAiNativeRiskUsd - computeExposureStopRiskUsd(removedPending, fallbackSlPct),
+          );
+        }
         if (rollingPending.delete(decision.symbol)) {
           positionCount = Math.max(0, positionCount - 1);
           const releasedMargin = rollingPendingMargin.get(decision.symbol) ?? 0;
@@ -1406,6 +1627,12 @@ export class RiskEngine {
         if (verdict.ok) {
           approved.push(verdict.decision);
           rollingPositions.delete(decision.symbol);
+          if (existing && rollingProvidedAiNativeRiskUsd !== null) {
+            rollingProvidedAiNativeRiskUsd = Math.max(
+              0,
+              rollingProvidedAiNativeRiskUsd - computeExposureStopRiskUsd(existing, fallbackSlPct),
+            );
+          }
           positionCount = Math.max(0, positionCount - 1);
           const releasedMargin =
             existing && Number.isFinite(existing.marginUsed) && existing.marginUsed > 0
@@ -1424,16 +1651,29 @@ export class RiskEngine {
       }
 
       if (isAdjustAction(decision.action)) {
-        const verdict = this.reviewAdjust(decision, { ...env, positions: rollingPositions });
+        const verdict = this.reviewAdjust(decision, {
+          ...env,
+          positions: rollingPositions,
+          aiNativeGuard: makeRollingAiNativeGuard(),
+        });
         if (verdict.ok) {
           approved.push(verdict.decision);
           const existing = rollingPositions.get(decision.symbol);
           if (existing) {
-            rollingPositions.set(decision.symbol, {
+            const updatedPos = {
               ...existing,
               stopLoss: verdict.decision.stopLoss,
               takeProfit: verdict.decision.takeProfit,
-            });
+            };
+            if (rollingProvidedAiNativeRiskUsd !== null) {
+              const oldRisk = computeExposureStopRiskUsd(existing, fallbackSlPct);
+              const newRisk = computeExposureStopRiskUsd(updatedPos, fallbackSlPct);
+              rollingProvidedAiNativeRiskUsd = Math.max(
+                0,
+                rollingProvidedAiNativeRiskUsd + (newRisk - oldRisk),
+              );
+            }
+            rollingPositions.set(decision.symbol, updatedPos);
           }
         } else {
           rejected.push({ decision, reason: verdict.reason });
@@ -1461,6 +1701,7 @@ export class RiskEngine {
           positions: rollingPositions,
           pendingSymbols: rollingPending,
           managedGuard: rollingManagedGuard,
+          aiNativeGuard: makeRollingAiNativeGuard(),
           account: { ...env.account, positionCount, marginUsed, availableBalance },
           entriesThisCycle,
           entriesLastHour: env.entriesLastHour + Math.max(0, entriesThisCycle - env.entriesThisCycle),
@@ -1510,7 +1751,7 @@ export class RiskEngine {
               totalQty > 0 && addFillPrice > 0
                 ? (existing.quantity * existing.entryPrice + addedQty * addFillPrice) / totalQty
                 : existing.entryPrice;
-            rollingPositions.set(decision.symbol, {
+            const mergedPos = {
               ...existing,
               leverage: verdict.decision.leverage,
               entryPrice: mergedEntryPrice,
@@ -1522,7 +1763,16 @@ export class RiskEngine {
                   : existing.marginUsed + addedMargin,
               stopLoss: verdict.decision.stopLoss,
               takeProfit: verdict.decision.takeProfit,
-            });
+            };
+            if (rollingProvidedAiNativeRiskUsd !== null) {
+              const oldRisk = computeExposureStopRiskUsd(existing, fallbackSlPct);
+              const newRisk = computeExposureStopRiskUsd(mergedPos, fallbackSlPct);
+              rollingProvidedAiNativeRiskUsd = Math.max(
+                0,
+                rollingProvidedAiNativeRiskUsd + (newRisk - oldRisk),
+              );
+            }
+            rollingPositions.set(decision.symbol, mergedPos);
           }
         } else {
           rejected.push({ decision, reason: verdict.reason });
@@ -1546,14 +1796,23 @@ export class RiskEngine {
           }
           if (existing) {
             const reducedQty = price > 0 ? verdict.decision.positionSizeUsd / price : 0;
-            rollingPositions.set(decision.symbol, {
+            const reducedPos = {
               ...existing,
               quantity: Math.max(0, existing.quantity - reducedQty),
               notional: Math.max(0, existing.notional - verdict.decision.positionSizeUsd),
               marginUsed: Math.max(0, existing.marginUsed - releasedMargin),
               stopLoss: verdict.decision.stopLoss ?? existing.stopLoss,
               takeProfit: verdict.decision.takeProfit ?? existing.takeProfit,
-            });
+            };
+            if (rollingProvidedAiNativeRiskUsd !== null) {
+              const oldRisk = computeExposureStopRiskUsd(existing, fallbackSlPct);
+              const newRisk = computeExposureStopRiskUsd(reducedPos, fallbackSlPct);
+              rollingProvidedAiNativeRiskUsd = Math.max(
+                0,
+                rollingProvidedAiNativeRiskUsd + (newRisk - oldRisk),
+              );
+            }
+            rollingPositions.set(decision.symbol, reducedPos);
           }
         } else {
           rejected.push({ decision, reason: verdict.reason });
@@ -1573,6 +1832,7 @@ export class RiskEngine {
           positions: rollingPositions,
           pendingSymbols: rollingPending,
           managedGuard: rollingManagedGuard,
+          aiNativeGuard: makeRollingAiNativeGuard(),
           account: { ...env.account, positionCount, marginUsed, availableBalance },
           entriesThisCycle,
           entriesLastHour: env.entriesLastHour + Math.max(0, entriesThisCycle - env.entriesThisCycle),
@@ -1599,13 +1859,17 @@ export class RiskEngine {
                 ? verdict.decision.positionSizeUsd / approvedEntryPrice
                 : 0;
           if (approvedEntryPrice > 0 && approvedQty > 0) {
-            batchOpenedExposures.push({
+            const addedExp: DirectionalExposureItem = {
               symbol: verdict.decision.symbol,
               side: verdict.decision.action === 'open_long' ? 'long' : 'short',
               entryPrice: approvedEntryPrice,
               stopLoss: verdict.decision.stopLoss,
               quantity: approvedQty,
-            });
+            };
+            batchOpenedExposures.push(addedExp);
+            if (rollingProvidedAiNativeRiskUsd !== null) {
+              rollingProvidedAiNativeRiskUsd += computeExposureStopRiskUsd(addedExp, fallbackSlPct);
+            }
           }
           if (price > 0) {
             const chargedMargin = verdict.decision.positionSizeUsd / Math.max(verdict.decision.leverage, 1);
@@ -1845,6 +2109,30 @@ export class RiskEngine {
 
     /* --- 0c. 智能托管策略风格层：Switch D 宏观逆势拦截 + Switch B 观察/弱势档(<75)护栏 --- */
     const managedGuard = env.managedGuard;
+    const aiNativeGuard = activeAiNativeGuardOf(env);
+    const aiNativeBounds = aiNativeGuard ? resolveAiNativeGuardBounds(aiNativeGuard) : null;
+
+    /* --- 0d. AI 原生（实验）流动性硬地板（仅 managedGuard 未设置且 aiNativeGuard.enabled 时生效） --- */
+    if (aiNativeGuard !== undefined && aiNativeBounds !== null && !options.isAdd) {
+      const symbolVol =
+        aiNativeGuard.quoteVolume24hBySymbol?.get(symbol) ??
+        aiNativeGuard.symbolQuoteVolume24hUsd ??
+        (Number.isFinite(snapshot.quoteVolume24h) && snapshot.quoteVolume24h > 0
+          ? snapshot.quoteVolume24h
+          : undefined);
+      if (
+        typeof symbolVol === 'number' &&
+        Number.isFinite(symbolVol) &&
+        symbolVol < aiNativeBounds.minQuoteVolume24hUsd
+      ) {
+        return {
+          ok: false,
+          reason:
+            `流动性硬地板拦截（AI 原生安全带）：${symbol} 24h 成交额 $${Math.round(symbolVol).toLocaleString('en-US')} ` +
+            `低于最低要求 $${Math.round(aiNativeBounds.minQuoteVolume24hUsd).toLocaleString('en-US')} USDT，拒绝新开仓。`,
+        };
+      }
+    }
     const managedStyleSpec = managedGuard
       ? resolveManagedStyleGuardSpec(config, managedGuard)
       : null;
@@ -2156,6 +2444,12 @@ export class RiskEngine {
     }
     let stopLoss = decision.stopLoss;
     if (stopLoss === null || !(stopLoss > 0)) {
+      if (aiNativeGuard !== undefined) {
+        return {
+          ok: false,
+          reason: `${symbol} 未提供有效硬止损（stopLoss）：AI 原生模式强制每笔开仓明确设置 stopLoss，禁止无止损裸奔。`,
+        };
+      }
       if (risk.requireStopLoss && risk.fallbackStopLossPercent <= 0) {
         return { ok: false, reason: '未提供止损，且兜底止损已被禁用。' };
       }
@@ -2175,8 +2469,10 @@ export class RiskEngine {
       return { ok: false, reason: `${symbol} 止盈价无效（${String(decision.takeProfit)}），拒绝开仓。` };
     }
     let takeProfit: number | null = decision.takeProfit;
+    const effectiveRequireTakeProfit =
+      aiNativeBounds !== null ? !aiNativeBounds.allowOptionalTakeProfit : risk.requireTakeProfit;
     if (takeProfit === null || !(takeProfit > 0)) {
-      if (risk.requireTakeProfit) {
+      if (effectiveRequireTakeProfit) {
         if (risk.fallbackTakeProfitPercent <= 0) {
           return { ok: false, reason: '未提供止盈，且兜底止盈已被禁用。' };
         }
@@ -2363,11 +2659,15 @@ export class RiskEngine {
     }
 
     /* --- 6c. 逐仓保守强平距硬校验（liqDistPct ≥ 2.5 × SL） --------------- */
-    const minLiqMultiple =
+    const baseMinLiqMultiple =
       env.minLiquidationToStopMultiple !== undefined &&
       Number.isFinite(env.minLiquidationToStopMultiple)
         ? env.minLiquidationToStopMultiple
         : 2.5;
+    const minLiqMultiple =
+      aiNativeGuard !== undefined
+        ? Math.max(AI_NATIVE_SAFETY_BOUNDS.minLiqToSlMultiple, baseMinLiqMultiple)
+        : baseMinLiqMultiple;
     if (minLiqMultiple > 0 && stopDistancePercent > 0 && leverage > 0) {
       const requiredLiqDistPct = stopDistancePercent * minLiqMultiple;
       const liqDistPct = 100 / leverage - 0.5;
@@ -2635,6 +2935,83 @@ export class RiskEngine {
           }
         }
       }
+    } else if (aiNativeGuard && aiNativeBounds && stopDistancePercent > 0 && !options.skipDirectionalRiskGuard) {
+      const singleCapUsd = (account.equity * aiNativeBounds.maxSingleTradeRiskPct) / 100;
+      let effectiveSingleCapUsd = singleCapUsd;
+      if (options.isAdd) {
+        const existingPos = env.positions.get(symbol);
+        if (existingPos) {
+          const oldStop = existingPos.stopLoss;
+          const tighterStop =
+            oldStop !== null && oldStop > 0
+              ? isLong
+                ? Math.max(oldStop, stopLoss)
+                : Math.min(oldStop, stopLoss)
+              : stopLoss;
+          const existingPosRiskUsd = computeExposureStopRiskUsd(
+            {
+              side: existingPos.side,
+              entryPrice: existingPos.entryPrice,
+              stopLoss: tighterStop,
+              quantity: existingPos.quantity,
+            },
+            risk.fallbackStopLossPercent,
+          );
+          effectiveSingleCapUsd = Math.max(0, singleCapUsd - existingPosRiskUsd);
+          if (effectiveSingleCapUsd <= 1e-9) {
+            return {
+              ok: false,
+              reason:
+                `单笔止损风险已满（AI 原生安全带）：${symbol} 现有持仓止损风险 $${existingPosRiskUsd.toFixed(2)}` +
+                `（已达上限 ${aiNativeBounds.maxSingleTradeRiskPct.toFixed(1)}% = $${singleCapUsd.toFixed(2)}），禁止继续加仓。`,
+            };
+          }
+        }
+      }
+      if (effectiveSingleCapUsd > 0) {
+        activeRiskCapUsd =
+          activeRiskCapUsd === null
+            ? effectiveSingleCapUsd
+            : Math.min(activeRiskCapUsd, effectiveSingleCapUsd);
+        riskCapLabels.push(
+          `AI 原生单笔风险硬上限 ${aiNativeBounds.maxSingleTradeRiskPct.toFixed(2)}%`,
+        );
+      }
+
+      const dirSummary = computeDirectionalRiskSummary(
+        env.positions.values(),
+        aiNativeGuard.pendingExposures ?? [],
+        account.equity,
+        risk.fallbackStopLossPercent,
+      );
+      const computedTotalRiskUsd = dirSummary.longRiskUsd + dirSummary.shortRiskUsd;
+      const providedTotalRiskUsd =
+        typeof aiNativeGuard.currentTotalOpenRiskPct === 'number' &&
+        Number.isFinite(aiNativeGuard.currentTotalOpenRiskPct) &&
+        aiNativeGuard.currentTotalOpenRiskPct >= 0
+          ? (account.equity * aiNativeGuard.currentTotalOpenRiskPct) / 100
+          : 0;
+      const existingTotalRiskUsd = Math.max(computedTotalRiskUsd, providedTotalRiskUsd);
+      const existingTotalRiskPct =
+        account.equity > 0 ? (existingTotalRiskUsd / account.equity) * 100 : 0;
+      const maxTotalUsd = (account.equity * aiNativeBounds.maxTotalRiskPct) / 100;
+      const remainingTotalUsd = Math.max(0, maxTotalUsd - existingTotalRiskUsd);
+
+      if (remainingTotalUsd <= 1e-9) {
+        return {
+          ok: false,
+          reason:
+            `组合总止损风险已满（AI 原生安全带）：当前合计敞口止损风险 $${existingTotalRiskUsd.toFixed(2)}` +
+            `（占权益 ${existingTotalRiskPct.toFixed(2)}% ≥ 上限 ${aiNativeBounds.maxTotalRiskPct.toFixed(1)}%），禁止继续开仓。`,
+        };
+      }
+      activeRiskCapUsd =
+        activeRiskCapUsd === null ? remainingTotalUsd : Math.min(activeRiskCapUsd, remainingTotalUsd);
+      riskCapLabels.push(
+        existingTotalRiskUsd > 0
+          ? `组合总风险剩余额度 ${((remainingTotalUsd / account.equity) * 100).toFixed(2)}%（已占 ${existingTotalRiskPct.toFixed(2)}%/${aiNativeBounds.maxTotalRiskPct.toFixed(1)}%）`
+          : `组合总风险硬上限 ${aiNativeBounds.maxTotalRiskPct.toFixed(1)}%`,
+      );
     }
 
     let riskCapNotional: number | null = null;
@@ -2661,6 +3038,7 @@ export class RiskEngine {
     if (
       !options.isAdd &&
       env.managedGuard === undefined &&
+      aiNativeGuard === undefined &&
       process.env.AQ_ENFORCE_RISK_BUDGET === 'true' &&
       stopDistancePercent > 0
     ) {
@@ -2703,7 +3081,8 @@ export class RiskEngine {
      * 固定策略模式（无 `managedGuard` 且 `marginBasedLimit: false` 且非加仓）仍然执行 `max(minPositionSize, exchangeMin)` —— 逐字节不变。
      */
     const exchangeMin = env.minNotionalOf(symbol);
-    const smallManagedAccount = env.managedGuard !== undefined && account.equity < 300;
+    const smallManagedAccount =
+      (env.managedGuard !== undefined || aiNativeGuard !== undefined) && account.equity < 300;
     const bypassArtificialMin = useMarginLimit || options.isAdd === true || smallManagedAccount;
     const effectiveMin = useMarginLimit ? exchangeMin : bypassArtificialMin ? exchangeMin : Math.max(risk.minPositionSize, exchangeMin);
     if (

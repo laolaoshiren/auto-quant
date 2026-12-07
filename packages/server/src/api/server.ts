@@ -34,6 +34,7 @@ import { registerSystemAuthRoutes } from './routes/systemAuthRoutes.js';
 import { registerTraderControlRoutes } from './routes/traderControlRoutes.js';
 import { registerTraderDataRoutes } from './routes/traderDataRoutes.js';
 import { EventRadarService } from '../radar/eventRadar.js';
+import { IntelHubService } from '../radar/intelHub.js';
 import { TelegramNotifier } from '../services/telegramNotifier.js';
 
 // Barrel re-exports — keep all existing imports from `api/server.js` working with zero churn.
@@ -277,6 +278,13 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
       registry: deps.publicConnection?.registry,
       telegramNotifier,
     });
+  const intelHub =
+    deps.intelHub ??
+    new IntelHubService({
+      vault: deps.vault,
+      registry: deps.publicConnection?.registry,
+      eventRadar,
+    });
 
   const routeCtx: RouteContext = {
     app,
@@ -291,6 +299,7 @@ export async function buildServer(deps: ApiDependencies): Promise<FastifyInstanc
     getPublicGateMarket: createPublicGateMarketLoader(),
     telegramNotifier,
     eventRadar,
+    intelHub,
     wfoBacktest,
   };
 
