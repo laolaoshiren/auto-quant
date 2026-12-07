@@ -710,7 +710,7 @@ test('★★★ ai_native 模式谓词隔离正确且不误套托管雷达/三�
 
   assert.equal(usesModelPicker('strategy'), true);
   assert.equal(usesModelPicker('ai_native'), true);
-  assert.equal(usesModelPicker('ai_managed'), false);
+  assert.equal(usesModelPicker('ai_managed'), true);
   assert.equal(usesModelPicker('quant'), false);
 
   assert.equal(usesManagedRadar('ai_managed'), true);

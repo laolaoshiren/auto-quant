@@ -77,7 +77,7 @@ test('★ ai_native 模式谓词、默认本金与 MODE_BADGE 穷尽性', () => 
   assert.equal(isAiNative('ai_managed'), false);
   assert.equal(usesModelPicker('ai_native'), true);
   assert.equal(usesModelPicker('strategy'), true);
-  assert.equal(usesModelPicker('ai_managed'), false);
+  assert.equal(usesModelPicker('ai_managed'), true);
   assert.equal(usesModelPicker('quant'), false);
   assert.equal(usesManagedRiskProfile('ai_native'), false);
   assert.equal(usesManagedRadar('ai_native'), false);

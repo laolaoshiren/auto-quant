@@ -231,15 +231,15 @@ export function usesLlm(mode: TraderMode): boolean {
 export const AI_MANAGED_PRESET_MODEL = 'workbuddy/deepseek-v4.1-flash';
 
 /**
- * 这个模式在创建/编辑机器人时，是否需要从「AI 模型」列表里挑选模型。
+ * 这个模式在创建/编辑机器人时，是否支持从「AI 模型」列表里挑选模型。
  *
- * - `strategy`（固定策略）：需要从「AI 模型」列表挑选；
- * - `ai_native`（AI 原生 · 实验）：支持从「AI 模型」列表自由挑选（未选时回落默认预设模型）；
- * - `ai_managed`（智能托管）：统一走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}；
+ * - `strategy`（固定策略）：必填，必须从「AI 模型」列表挑选；
+ * - `ai_managed`（智能托管）：可选，未选时默认走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}，便于多模型同档位赛马；
+ * - `ai_native`（AI 原生 · 实验）：可选，未选时回落默认预设模型；
  * - `quant`（纯量化）：零 LLM，无需选择模型。
  */
 export function usesModelPicker(mode: TraderMode): boolean {
-  return mode === 'strategy' || mode === 'ai_native';
+  return mode === 'strategy' || mode === 'ai_managed' || mode === 'ai_native';
 }
 
 export type TraderStatus = 'running' | 'stopped' | 'starting' | 'error' | 'safe_mode';

@@ -154,8 +154,12 @@ export function initialAiNativeModelSelection(trader: {
   mode: TraderMode;
   aiModelId: number | null | undefined;
   aiNativeUsePresetModel?: boolean;
+  aiManagedUsePresetModel?: boolean;
 }): number | '' {
   if (isAiNative(trader.mode) && trader.aiNativeUsePresetModel === true) {
+    return '';
+  }
+  if (trader.mode === 'ai_managed' && trader.aiManagedUsePresetModel !== false) {
     return '';
   }
   if (typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId) && trader.aiModelId > 0) {

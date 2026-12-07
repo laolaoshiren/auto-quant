@@ -676,6 +676,8 @@ export interface TraderRow extends Trader {
   startedAt?: string | null;
   /** 仅 `mode === 'ai_native'`：`true` 表示当前走系统默认预设模型（`aiModelId` 仅为外键占位）。 */
   aiNativeUsePresetModel?: boolean;
+  /** 仅 `mode === 'ai_managed'`：未显式绑定模型时为 `true`（默认走系统 magpie 预设模型）；`false` 表示按 `aiModelId` 运行。 */
+  aiManagedUsePresetModel?: boolean;
 }
 
 /**
@@ -1290,12 +1292,20 @@ export const api = {
   traders: (signal?: AbortSignal) => request<TraderRow[]>('/traders', { signal }),
   /** The response carries where the starting equity came from. */
   createTrader: (input: TraderInput) =>
-    request<Trader & { equitySource?: EquitySource; aiNativeUsePresetModel?: boolean }>('/traders', {
+    request<
+      Trader & {
+        equitySource?: EquitySource;
+        aiNativeUsePresetModel?: boolean;
+        aiManagedUsePresetModel?: boolean;
+      }
+    >('/traders', {
       method: 'POST',
       body: input,
     }),
   updateTrader: (id: number, input: Partial<TraderInput>) =>
-    request<Trader & { aiNativeUsePresetModel?: boolean }>(`/traders/${id}`, { method: 'PATCH', body: input }),
+    request<
+      Trader & { aiNativeUsePresetModel?: boolean; aiManagedUsePresetModel?: boolean }
+    >(`/traders/${id}`, { method: 'PATCH', body: input }),
   deleteTrader: (id: number) => request<{ ok: boolean }>(`/traders/${id}`, { method: 'DELETE' }),
   /*
    * **运行模式（模拟/实盘）在创建机器人时就已固定**（2026-11-10 用户要求）——

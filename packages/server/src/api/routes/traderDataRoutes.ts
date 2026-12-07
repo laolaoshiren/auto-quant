@@ -64,7 +64,10 @@ import {
   TRADE_PAGE_DEFAULT,
   trades as tradeStore,
 } from '../../store/repositories.js';
-import { isAiNativeUsingPresetModel } from '../../trader/aiNativeCycle.js';
+import {
+  isAiManagedUsingPresetModel,
+  isAiNativeUsingPresetModel,
+} from '../../trader/aiNativeCycle.js';
 import { resolveModelTokenPricing } from '../../trader/manager.js';
 import { runSelfCheck } from '../../trader/selfcheckRunner.js';
 import {
@@ -95,7 +98,7 @@ const log = createLogger('api');
  */
 export function resolveBillingModelName(trader: Trader): string {
   if (trader.mode === 'quant') return '';
-  if (trader.mode === 'ai_managed') {
+  if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
     return AI_MANAGED_PRESET_MODEL;
   }
   if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {

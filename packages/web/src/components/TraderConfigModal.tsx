@@ -138,6 +138,7 @@ export function TraderConfigModal({
 
   const usesModelPicker = modeUsesModelPicker(trader.mode);
   const isNativeMode = isAiNative(trader.mode);
+  const isManagedMode = trader.mode === 'ai_managed';
   const canSwitchPaperToLive = isNativeMode && !trader.isRunning && trader.dryRun !== false;
   const resolvedNextAccountId = canSwitchPaperToLive
     ? nextExchangeAccountId === ''
@@ -198,14 +199,16 @@ export function TraderConfigModal({
           : !equity.manual && equity.fetched !== null
             ? equity.fetched
             : undefined;
-      const wasNativePreset =
-        isNativeMode &&
-        (trader.aiNativeUsePresetModel === true || trader.aiModelId == null || trader.aiModelId <= 0);
+      const wasOptionalPreset = isNativeMode
+        ? trader.aiNativeUsePresetModel === true || trader.aiModelId == null || trader.aiModelId <= 0
+        : isManagedMode
+          ? trader.aiManagedUsePresetModel !== false || trader.aiModelId == null || trader.aiModelId <= 0
+          : false;
       const modelPatch =
         usesModelPicker && !trader.isRunning
-          ? isNativeMode
+          ? isNativeMode || isManagedMode
             ? resolveAiNativeModelPatch({
-                wasPreset: wasNativePreset,
+                wasPreset: wasOptionalPreset,
                 currentAiModelId: trader.aiModelId,
                 selectedAiModelId: aiModelId,
               })
@@ -361,9 +364,13 @@ export function TraderConfigModal({
                     <Badge tone="up" className="num">
                       零 LLM · 确定性引擎
                     </Badge>
+                  ) : aiModelId === '' ? (
+                    <Badge tone="accent" className="num">
+                      默认 {AI_MANAGED_PRESET_MODEL}
+                    </Badge>
                   ) : (
                     <Badge tone="accent" className="num">
-                      {AI_MANAGED_PRESET_MODEL}
+                      {models.find((m) => m.id === aiModelId)?.label ?? '自定义模型'}
                     </Badge>
                   )}
                 </div>
@@ -371,6 +378,29 @@ export function TraderConfigModal({
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
                 />
+                {isManagedMode && (
+                  <Field
+                    label="AI 模型（可选 · 支持多模型赛马）"
+                    hint={
+                      trader.isRunning
+                        ? '切换 AI 模型需要先停止该机器人；风险档位等其它参数可直接在线保存。'
+                        : `留空即回落系统预设 ${AI_MANAGED_PRESET_MODEL}`
+                    }
+                  >
+                    <Select
+                      value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                      disabled={trader.isRunning}
+                      onChange={(e) => setAiModelId(e.target.value === '' ? '' : Number(e.target.value))}
+                    >
+                      <option value="">系统默认预设模型</option>
+                      {models.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.label} · {model.model}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                )}
                 <p className="text-[11px] text-ink-faint">
                   {trader.mode === 'quant'
                     ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'

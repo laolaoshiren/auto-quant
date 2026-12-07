@@ -255,9 +255,8 @@ test('★★★ 智能托管创建时可不传 aiModelId（即使 ai_models 为�
   assert.ok(created.aiModelId > 0, '外键占位 id 必须有效');
 });
 
-test('★★★ 智能托管 PATCH 尝试切换 aiModelId → 明确 400 拒绝，原样带回或省略照常成功', async () => {
+test('★★★ 智能托管停机 PATCH 支持切换已配置 aiModelId 与 null 重置预设，拒绝未知模型 400', async () => {
   const id = await createTrader('ai_managed');
-  const current = traders.get(id)!;
   const otherModel = aiModels.create({
     provider: 'deepseek',
     label: '其他模型',
@@ -270,14 +269,27 @@ test('★★★ 智能托管 PATCH 尝试切换 aiModelId → 明确 400 拒绝�
     maxRetries: 1,
   });
 
-  const denied = await patch(id, { aiModelId: otherModel.id });
-  assert.equal(denied.status, 400, denied.body);
-  assert.match(denied.body, /workbuddy\/deepseek-v4\.1-flash/);
-  assert.equal(traders.get(id)?.aiModelId, current.aiModelId, '被拒的改模型不得落库');
+  const switched = await patch(id, { aiModelId: otherModel.id, name: '智能托管改模型' });
+  assert.equal(switched.status, 200, switched.body);
+  const switchedJson = JSON.parse(switched.body) as {
+    aiModelId: number;
+    aiManagedUsePresetModel?: boolean;
+    name: string;
+  };
+  assert.equal(switchedJson.aiModelId, otherModel.id);
+  assert.equal(switchedJson.aiManagedUsePresetModel, false);
+  assert.equal(switchedJson.name, '智能托管改模型');
 
-  const sameOk = await patch(id, { aiModelId: current.aiModelId, name: '智能托管改名' });
-  assert.equal(sameOk.status, 200, sameOk.body);
-  assert.equal(traders.get(id)?.name, '智能托管改名');
+  const unknown = await patch(id, { aiModelId: 999_999 });
+  assert.equal(unknown.status, 400, unknown.body);
+  assert.equal(traders.get(id)?.aiModelId, otherModel.id, '未知模型不得落库');
+
+  const reset = await patch(id, { aiModelId: null });
+  assert.equal(reset.status, 200, reset.body);
+  assert.equal(
+    (JSON.parse(reset.body) as { aiManagedUsePresetModel?: boolean }).aiManagedUsePresetModel,
+    true,
+  );
 });
 
 /* ----------- 2026-11-25：智能托管三档风险护栏 + 运行中热更新 ----------- */

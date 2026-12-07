@@ -15,13 +15,16 @@ import { Vault } from '../crypto/vault.js';
 import { aiModels, traders } from '../store/repositories.js';
 import { TraderManager } from './manager.js';
 import { AutoTrader } from './autoTrader.js';
+import { isAiManagedUsingPresetModel, setAiManagedUsingPresetModel } from './aiNativeCycle.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 
-test('★ 共享契约：智能托管预设模型为 workbuddy/deepseek-v4.1-flash，且仅固定策略使用模型选择器', () => {
+test('★ 共享契约：智能托管默认预设模型为 workbuddy/deepseek-v4.1-flash，且与固定策略/AI原生均支持模型选择器', () => {
   assert.equal(AI_MANAGED_PRESET_MODEL, 'workbuddy/deepseek-v4.1-flash');
   assert.equal(usesModelPicker('strategy'), true);
-  assert.equal(usesModelPicker('ai_managed'), false);
+  assert.equal(usesModelPicker('ai_managed'), true);
+  assert.equal(usesModelPicker('ai_native'), true);
+  assert.equal(usesModelPicker('quant'), false);
 });
 
 function fakePaperConnection(): ExchangeConnection {
@@ -237,5 +240,79 @@ test('★★★ 后台自检 AI 层默认关闭（不自动调用旧团队路由
     else process.env.MAGPIE_GATEWAY_KEY = savedKey;
     if (savedFlag === undefined) delete process.env.SELF_CHECK_AI_ENABLED;
     else process.env.SELF_CHECK_AI_ENABLED = savedFlag;
+  }
+});
+
+test('★★★ 智能托管显式绑定自定义模型时调用 buildModel(aiModelId)，缺省仍保持预设', async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), 'aq-ai-managed-custom-'));
+  initDb(path.join(workDir, 'test.sqlite'));
+  const originalStart = AutoTrader.prototype.start;
+  const originalStop = AutoTrader.prototype.stop;
+  const builtIds: number[] = [];
+
+  try {
+    const customModel = aiModels.create({
+      provider: 'custom',
+      label: 'MiniMax M4',
+      model: 'workbuddy/minimax-m4',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const trader = traders.create({
+      name: '智能托管 · MiniMax M4',
+      exchangeAccountId: null,
+      aiModelId: customModel.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 50,
+      paperStartingBalance: 50,
+      mode: 'ai_managed',
+      dryRun: true,
+    });
+    traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig('aggressive')));
+    assert.equal(isAiManagedUsingPresetModel(trader.id), true, '未显式标记前默认走预设');
+    setAiManagedUsingPresetModel(trader.id, false);
+    assert.equal(isAiManagedUsingPresetModel(trader.id), false);
+
+    const manager = new TraderManager(new Vault(Buffer.alloc(32, 7)));
+    const internals = manager as unknown as {
+      connectionFor: () => Promise<ExchangeConnection>;
+      buildModel: (modelId: number) => Promise<{ client: unknown; config: typeof customModel }>;
+      buildAiManagedModel: () => Promise<unknown>;
+      attemptStart: (
+        traderId: number,
+        row: unknown,
+        dryRun: boolean,
+      ) => Promise<{ result: { ok: boolean; error?: string } }>;
+    };
+    internals.connectionFor = async () => fakePaperConnection();
+    internals.buildAiManagedModel = async () => {
+      throw new Error('显式绑定自定义模型时不应走 buildAiManagedModel');
+    };
+    internals.buildModel = async (modelId: number) => {
+      builtIds.push(modelId);
+      return {
+        client: {
+          complete: async () => ({ content: 'ok', usage: { promptTokens: 1, completionTokens: 1 } }),
+          testConnection: async () => ({ ok: true, message: 'ok', latencyMs: 1 }),
+        },
+        config: customModel,
+      };
+    };
+    (AutoTrader.prototype as unknown as { start: () => Promise<void> }).start = async () => undefined;
+    (AutoTrader.prototype as unknown as { stop: () => Promise<void> }).stop = async () => undefined;
+
+    const { result } = await internals.attemptStart(trader.id, traders.get(trader.id), true);
+    assert.equal(result.ok, true, `启动应当成功，实际：${result.error}`);
+    assert.deepEqual(builtIds, [customModel.id]);
+  } finally {
+    AutoTrader.prototype.start = originalStart;
+    AutoTrader.prototype.stop = originalStop;
+    closeDb();
+    rmSync(workDir, { recursive: true, force: true });
   }
 });

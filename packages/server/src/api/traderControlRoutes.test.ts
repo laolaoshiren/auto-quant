@@ -342,6 +342,55 @@ test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按�
     headers: auth(),
   });
   assert.equal((stratRes.json() as { model: string }).model, 'claude-opus-4-5');
+
+  // ai_managed 显式选择自定义模型时：aiManagedUsePresetModel=false 且按所选模型计费，支持停机 PATCH 重置回预设
+  const minimaxId = seedModel('workbuddy/minimax-m4', 'MiniMax M4');
+  const createdCustom = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: auth(),
+    payload: {
+      name: '智能托管 · MiniMax M4',
+      mode: 'ai_managed',
+      managedRiskProfile: 'aggressive',
+      exchangeAccountId: null,
+      paperStartingBalance: 50,
+      cycleIntervalMinutes: 15,
+      aiModelId: minimaxId,
+      dryRun: true,
+    },
+  });
+  assert.equal(createdCustom.statusCode, 200);
+  const customBody = createdCustom.json() as {
+    id: number;
+    aiModelId: number;
+    aiManagedUsePresetModel?: boolean;
+  };
+  assert.equal(customBody.aiModelId, minimaxId);
+  assert.equal(customBody.aiManagedUsePresetModel, false);
+
+  const customBill = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${customBody.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal((customBill.json() as { model: string }).model, 'workbuddy/minimax-m4');
+
+  const resetPatch = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${customBody.id}`,
+    headers: auth(),
+    payload: { aiModelId: null },
+  });
+  assert.equal(resetPatch.statusCode, 200);
+  assert.equal((resetPatch.json() as { aiManagedUsePresetModel?: boolean }).aiManagedUsePresetModel, true);
+
+  const resetBill = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${customBody.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal((resetBill.json() as { model: string }).model, AI_MANAGED_PRESET_MODEL);
 });
 
 test('api/server.ts + traderDataRoutes + marketEventsRoutes 安全回归矩阵', async () => {

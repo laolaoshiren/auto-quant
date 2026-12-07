@@ -18,11 +18,27 @@ describe('resolveTraderModelDisplay', () => {
     assert.equal(out.sub, '纯量化引擎');
   });
 
-  it('returns preset model leaf for ai_managed traders', () => {
+  it('returns preset model leaf for ai_managed traders by default and custom leaf when overridden', () => {
     const out = resolveTraderModelDisplay({ mode: 'ai_managed', aiModelId: 14 }, SAMPLE_MODELS);
     assert.equal(out.kind, 'preset');
     assert.ok(AI_MANAGED_PRESET_MODEL.endsWith(out.name));
     assert.equal(out.sub, 'magpie 预设');
+
+    const custom = resolveTraderModelDisplay(
+      { mode: 'ai_managed', aiModelId: 14, aiManagedUsePresetModel: false },
+      SAMPLE_MODELS,
+    );
+    assert.equal(custom.kind, 'custom');
+    assert.equal(custom.name, 'minimax-m4');
+    assert.equal(custom.sub, 'workbuddy');
+    assert.equal(custom.title, 'MiniMax M4 · workbuddy/minimax-m4');
+
+    const missingFallback = resolveTraderModelDisplay(
+      { mode: 'ai_managed', aiModelId: 999, aiManagedUsePresetModel: false },
+      SAMPLE_MODELS,
+    );
+    assert.equal(missingFallback.kind, 'preset');
+    assert.equal(missingFallback.sub, 'magpie 预设');
   });
 
   it('ignores placeholder aiModelId when ai_native uses preset model', () => {

@@ -411,6 +411,32 @@ export function setAiNativeUsingPresetModel(traderId: number, usePreset: boolean
   }
 }
 
+/**
+ * `settings` 键：标记 `ai_managed` 机器人显式选用了「AI 模型」列表里的自定义模型（默认缺省走系统 `magpie` 预设模型）。
+ *
+ * 采用「缺省 = 预设、显式 `'1'` = 自定义」的反相存储，确保所有既有 `ai_managed` 机器人
+ *（含在跑实盘与历史单测行）零迁移、100% 沿用 `AI_MANAGED_PRESET_MODEL`，绝不被占位 `ai_model_id` 污染。
+ */
+export function aiManagedUseCustomModelKey(traderId: number): string {
+  return `ai_managed_use_custom_model:${traderId}`;
+}
+
+export function isAiManagedUsingPresetModel(traderId: number): boolean {
+  try {
+    return settings.get(aiManagedUseCustomModelKey(traderId)) !== '1';
+  } catch {
+    return true;
+  }
+}
+
+export function setAiManagedUsingPresetModel(traderId: number, usePreset: boolean): void {
+  try {
+    settings.set(aiManagedUseCustomModelKey(traderId), usePreset ? '0' : '1');
+  } catch {
+    /* ignore */
+  }
+}
+
 export function aiNativeLiveAckKey(traderId: number): string {
   return `ai_native_live_ack:${traderId}`;
 }

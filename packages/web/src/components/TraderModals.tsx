@@ -363,7 +363,12 @@ export function NewTraderModal({
     if (isAiNative(mode) && paperBalance === String(AI_NATIVE_DEFAULT_PAPER_BALANCE)) {
       setPaperBalance('1000');
     }
-    if (nextMode === 'strategy' && modelChoice === '' && models && models.length > 0) {
+    if (nextMode === 'ai_managed') {
+      setProviderId('');
+      setModelChoice('');
+      setAiModelId('');
+      setModelQuery('');
+    } else if (nextMode === 'strategy' && modelChoice === '' && models && models.length > 0) {
       const preferred = catalog?.defaultAiModelId;
       const preselected =
         (preferred ? models.find((m) => m.id === preferred) : undefined) ?? models[0];
@@ -399,14 +404,9 @@ export function NewTraderModal({
         setExchangeAccountId('');
         setDryRun(true);
         setModelQuery('');
-        const preferred = catalogData.defaultAiModelId;
-        const preselected =
-          (preferred ? modelRows.find((m) => m.id === preferred) : undefined) ?? modelRows[0];
-        if (preselected) {
-          setProviderId(preselected.provider);
-          setModelChoice(String(preselected.id));
-          setAiModelId(preselected.id);
-        }
+        setProviderId('');
+        setModelChoice('');
+        setAiModelId('');
         if (strategyRows[0]) setStrategyId(strategyRows[0].id);
       })
       .catch((err: Error) => alive && setLoadError(err.message));
@@ -822,19 +822,115 @@ export function NewTraderModal({
                     <Badge tone="up" className="num">
                       零 LLM · 确定性引擎
                     </Badge>
-                  ) : (
+                  ) : modelChoice === '' ? (
                     <span className="inline-flex items-center gap-1.5 text-ink-lo">
-                      预设模型
+                      默认预设
                       <Badge tone="accent" className="num">
                         {AI_MANAGED_PRESET_MODEL}
                       </Badge>
                     </span>
+                  ) : (
+                    <Badge tone="accent">自定义模型赛马</Badge>
                   )}
                 </div>
                 <RiskProfileComparisonCards
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
                 />
+                {mode === 'ai_managed' && (
+                  <div className="space-y-2 border-t border-base-750/80 pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                      <span className="font-medium text-ink-hi">AI 模型（可选 · 支持多模型赛马）</span>
+                      {modelChoice === '' && (
+                        <Badge tone="accent" className="num">
+                          默认 {AI_MANAGED_PRESET_MODEL}
+                        </Badge>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
+                      <Field label="模型厂商">
+                        <Select
+                          value={providerId}
+                          onChange={(e) => {
+                            setProviderId(e.target.value);
+                            setModelChoice('');
+                            setModelQuery('');
+                            setAiModelId('');
+                          }}
+                        >
+                          <option value="">使用系统默认预设模型</option>
+                          {providers.map((provider) => (
+                            <option key={provider.id} value={provider.id}>
+                              {provider.label}
+                              {(() => {
+                                const n = (models ?? []).filter((m) => m.provider === provider.id).length;
+                                return n > 0 ? `（已配 ${n} 个）` : '';
+                              })()}
+                            </option>
+                          ))}
+                        </Select>
+                      </Field>
+
+                      <Field label="模型">
+                        <Select
+                          value={modelChoice}
+                          disabled={!providerId}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setModelChoice(value);
+                            setAiModelId(value === '' || value.startsWith('new:') ? '' : Number(value));
+                          }}
+                        >
+                          <option value="">
+                            {providerId ? '使用系统默认预设模型' : '已选用系统预设模型'}
+                          </option>
+                          {shownConfigured.length > 0 && (
+                            <optgroup label="已配置">
+                              {shownConfigured.map((model) => (
+                                <option key={model.id} value={model.id}>
+                                  {model.label} · {model.model}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {shownAvailable.length > 0 && (
+                            <optgroup label={availableModels.live ? '厂商可用模型' : '厂商建议'}>
+                              {shownAvailable.map((id) => (
+                                <option key={id} value={'new:' + id}>
+                                  {id}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </Select>
+                      </Field>
+                    </div>
+                    {providerId && (
+                      <div className="flex items-center gap-1.5">
+                        <TextInput
+                          value={modelQuery}
+                          onChange={(event) => setModelQuery(event.target.value)}
+                          placeholder="快速筛选当前厂商模型…"
+                          aria-label="搜索模型"
+                          className="h-8 text-xs"
+                        />
+                        {modelQuery && (
+                          <Button size="sm" onClick={() => setModelQuery('')}>
+                            清空
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                    <p className="text-[11px] text-ink-faint">
+                      留空即走系统默认预设模型（{AI_MANAGED_PRESET_MODEL}）；也可任选已配置模型与实盘同档位赛马对照。
+                      {providers.length === 0 && (
+                        <Link to="/models" onClick={onClose} className="ml-1 font-medium text-accent underline">
+                          前往添加更多模型 →
+                        </Link>
+                      )}
+                    </p>
+                  </div>
+                )}
                 {mode === 'quant' && (
                   <p className="text-[11px] leading-relaxed text-ink-lo">
                     复用 AI500 雷达与 WFO 验证的 2.2×ATR 止损 / 4.5R Maker 止盈 / 30s 机械保本追踪，不调用任何大模型，延迟 &lt;10ms、零 Token 成本。

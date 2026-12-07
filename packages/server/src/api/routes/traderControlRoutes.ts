@@ -1,5 +1,4 @@
 import {
-  AI_MANAGED_PRESET_MODEL,
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   StrategyConfigSchema,
@@ -28,7 +27,9 @@ import {
 } from '../../store/repositories.js';
 import {
   checkAiNativeLiveAckError,
+  isAiManagedUsingPresetModel,
   isAiNativeUsingPresetModel,
+  setAiManagedUsingPresetModel,
   setAiNativeLiveAck,
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
@@ -38,10 +39,15 @@ import { AppError, type RouteContext } from './context.js';
 
 function aiNativePresetModelField(trader: Pick<Trader, 'id' | 'mode'>): {
   aiNativeUsePresetModel?: boolean;
+  aiManagedUsePresetModel?: boolean;
 } {
-  return isAiNative(trader.mode)
-    ? { aiNativeUsePresetModel: isAiNativeUsingPresetModel(trader.id) }
-    : {};
+  if (isAiNative(trader.mode)) {
+    return { aiNativeUsePresetModel: isAiNativeUsingPresetModel(trader.id) };
+  }
+  if (trader.mode === 'ai_managed') {
+    return { aiManagedUsePresetModel: isAiManagedUsingPresetModel(trader.id) };
+  }
+  return {};
 }
 
 function mergeAiNativeBounds(
@@ -225,16 +231,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      * 这比"为了语义干净去做一次有风险的迁移"更符合本项目"不碰实盘"的纪律。
      */
     const isNativeMode = isAiNative(parsed.data.mode);
+    const isManagedMode = parsed.data.mode === 'ai_managed';
     const hasExplicitAiModelId =
       typeof parsed.data.aiModelId === 'number' && Number.isInteger(parsed.data.aiModelId);
     const needsModelPicker = usesModelPicker(parsed.data.mode);
     if (parsed.data.mode === 'strategy') {
       if (!hasExplicitAiModelId) throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
-    } else if (isNativeMode && hasExplicitAiModelId) {
+    } else if ((isNativeMode || isManagedMode) && hasExplicitAiModelId) {
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
     }
     const aiNativeUsesPreset = isNativeMode && !hasExplicitAiModelId;
+    const aiManagedUsesPreset = isManagedMode && !hasExplicitAiModelId;
 
     /*
      * ── 策略：**两种模式的要求正好相反** ────────────────────────────────
@@ -478,6 +486,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (usesManagedRiskProfile(parsed.data.mode)) {
       initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
       traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
+      if (isManagedMode) {
+        setAiManagedUsingPresetModel(trader.id, aiManagedUsesPreset);
+      }
     } else if (isNativeMode) {
       const initialNativeCfg = mergeAiNativeBounds(
         buildAiNativeDefaultConfig(),
@@ -554,39 +565,37 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         error: '只有 AI 原生（ai_native）模式支持 aiNativeConfig 安全带参数。',
       });
     }
-    /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响；ai_native 从预设切到显式模型时即使 ID 等于占位值也算变更。 */
-    const wantsResetNativePreset = isNativeCurrent && parsed.data.aiModelId === null;
-    const nativeWasPreset = isNativeCurrent && isAiNativeUsingPresetModel(id);
+    /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响；ai_managed/ai_native 从预设切到显式模型时即使 ID 等于占位值也算变更。 */
+    const isManagedCurrent = current.mode === 'ai_managed';
+    const supportsOptionalPreset = isNativeCurrent || isManagedCurrent;
+    const wantsResetPreset = supportsOptionalPreset && parsed.data.aiModelId === null;
+    const wasPreset = isNativeCurrent
+      ? isAiNativeUsingPresetModel(id)
+      : isManagedCurrent
+        ? isAiManagedUsingPresetModel(id)
+        : false;
     const modelChanged =
-      wantsResetNativePreset
-        ? !nativeWasPreset
+      wantsResetPreset
+        ? !wasPreset
         : parsed.data.aiModelId !== undefined &&
           parsed.data.aiModelId !== null &&
-          (parsed.data.aiModelId !== current.aiModelId || nativeWasPreset);
-    if (parsed.data.aiModelId === null && !isNativeCurrent) {
+          (parsed.data.aiModelId !== current.aiModelId || wasPreset);
+    if (parsed.data.aiModelId === null && !supportsOptionalPreset) {
       if (current.mode === 'strategy') {
         throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
       }
-      const modeHint =
-        current.mode === 'quant'
-          ? '纯量化模式不依赖 AI 模型，不支持修改 AI 模型。'
-          : `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`;
-      throw new AppError(modeHint, 400);
+      throw new AppError('纯量化模式不依赖 AI 模型，不支持修改 AI 模型。', 400);
     }
     if (modelChanged) {
       if (!usesModelPicker(current.mode)) {
-        const modeHint =
-          current.mode === 'quant'
-            ? '纯量化模式不依赖 AI 模型，不支持修改 AI 模型。'
-            : `智能托管模式统一使用预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关），不支持单独修改 AI 模型。`;
-        throw new AppError(modeHint, 400);
+        throw new AppError('纯量化模式不依赖 AI 模型，不支持修改 AI 模型。', 400);
       }
       if (isCurrentlyRunning) {
         return reply.code(409).send({
           error: '切换 AI 模型需要先停止该机器人；名称、周期、策略与风险档位等配置可直接在线修改。',
         });
       }
-      if (!wantsResetNativePreset && !aiModels.get(parsed.data.aiModelId!)) {
+      if (!wantsResetPreset && !aiModels.get(parsed.data.aiModelId!)) {
         throw new AppError('未知的 AI 模型', 400);
       }
     }
@@ -660,8 +669,15 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       ...restDbPatch,
       ...(typeof rawAiModelId === 'number' ? { aiModelId: rawAiModelId } : {}),
     });
+    if (isManagedCurrent) {
+      if (wantsResetPreset) {
+        setAiManagedUsingPresetModel(id, true);
+      } else if (typeof rawAiModelId === 'number') {
+        setAiManagedUsingPresetModel(id, false);
+      }
+    }
     if (isNativeCurrent) {
-      if (wantsResetNativePreset) {
+      if (wantsResetPreset) {
         setAiNativeUsingPresetModel(id, true);
       } else if (typeof rawAiModelId === 'number') {
         setAiNativeUsingPresetModel(id, false);

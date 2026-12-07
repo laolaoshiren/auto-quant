@@ -4,6 +4,7 @@ export interface TraderModelRef {
   mode: TraderMode;
   aiModelId: number | null | undefined;
   aiNativeUsePresetModel?: boolean;
+  aiManagedUsePresetModel?: boolean;
 }
 
 export interface AiModelSummaryRef {
@@ -59,7 +60,7 @@ export function resolveTraderModelDisplay(
   }
 
   const presetParts = splitModelId(AI_MANAGED_PRESET_MODEL);
-  if (trader.mode === 'ai_managed') {
+  if (trader.mode === 'ai_managed' && trader.aiManagedUsePresetModel !== false) {
     return {
       kind: 'preset',
       name: presetParts.leaf,
@@ -111,13 +112,13 @@ export function resolveTraderModelDisplay(
     };
   }
 
-  if (isAiNative(trader.mode)) {
+  if (isAiNative(trader.mode) || trader.mode === 'ai_managed') {
     return {
       kind: 'preset',
       name: presetParts.leaf,
-      sub: '系统预设',
+      sub: trader.mode === 'ai_managed' ? 'magpie 预设' : '系统预设',
       title: `系统默认预设模型：${AI_MANAGED_PRESET_MODEL}（未绑定自定义模型，自动回落系统预设）`,
-      searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 系统预设`.toLowerCase(),
+      searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 系统预设 magpie 预设`.toLowerCase(),
     };
   }
 

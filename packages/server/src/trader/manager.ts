@@ -33,7 +33,11 @@ import { eventBus } from '../events.js';
 import { checkConfigReachability } from '../risk/reachability.js';
 import { createTradeReviewer } from '../managed/tradeReview.js';
 import { AutoTrader, type DecisionModel } from './autoTrader.js';
-import { checkAiNativeLiveAckError, isAiNativeUsingPresetModel } from './aiNativeCycle.js';
+import {
+  checkAiNativeLiveAckError,
+  isAiManagedUsingPresetModel,
+  isAiNativeUsingPresetModel,
+} from './aiNativeCycle.js';
 import { resolveTeamGateway } from './teamGateway.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
@@ -2049,7 +2053,7 @@ export class TraderManager {
           detail: '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
           blocking: false,
         });
-      } else if (trader.mode === 'ai_managed') {
+      } else if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
         const managedBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
         modelMaxTokens = managedBuild.maxTokens;
         modelInputTokenLimit = managedBuild.inputTokenLimit;

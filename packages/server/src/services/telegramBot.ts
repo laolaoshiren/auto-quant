@@ -34,7 +34,10 @@ import {
   traders as traderStore,
   trades as tradeStore,
 } from '../store/repositories.js';
-import { isAiNativeUsingPresetModel } from '../trader/aiNativeCycle.js';
+import {
+  isAiManagedUsingPresetModel,
+  isAiNativeUsingPresetModel,
+} from '../trader/aiNativeCycle.js';
 import type { TraderManager } from '../trader/manager.js';
 import {
   buildDailyReportCardSvg,
@@ -321,6 +324,9 @@ function resolveTraderModelTag(
     mode: trader.mode,
     modelId: matched?.model ?? null,
     aiNativeUsePresetModel: isAiNative(trader.mode) ? isAiNativeUsingPresetModel(trader.id) : false,
+    ...(trader.mode === 'ai_managed'
+      ? { aiManagedUsePresetModel: isAiManagedUsingPresetModel(trader.id) }
+      : {}),
   });
 }
 
