@@ -20,6 +20,7 @@ import {
 import { usesManagedRiskProfile, type EquitySnapshot, type TraderStatus } from '@aq/shared';
 import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
+import { resolveTraderModelDisplay } from '../lib/traderModelDisplay';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries, type TraderSummary } from '../lib/summaries';
 import { attributedEquityOf, fleetTotals, isLedgerSuspect, kpiTradersOf, realizedPnlOf } from '../lib/fleetTotals';
@@ -96,6 +97,7 @@ export function TradersPage() {
   const reloadTraders = tradersQuery.reload;
 
   const exchangeAccountsQuery = usePolled((signal) => api.exchangeAccounts(signal), { intervalMs: 20_000 });
+  const modelsQuery = usePolled((signal) => api.aiModels(signal), { intervalMs: 60_000 });
 
   const statsMap = useSummaries((s) => s.stats);
   const summaryErrors = useSummaries((s) => s.errors);
@@ -484,13 +486,15 @@ export function TradersPage() {
       if (filter === 'paper' && !dryRunById[t.id]) return false;
       if (!term) return true;
       const acc = accountOf(exchangeAccountsQuery.data, t.exchangeAccountId);
+      const modelInfo = resolveTraderModelDisplay(t, modelsQuery.data);
       return (
         t.name.toLowerCase().includes(term) ||
+        modelInfo.searchText.includes(term) ||
         (acc?.label.toLowerCase().includes(term) ?? false) ||
         (acc?.exchange.toLowerCase().includes(term) ?? false)
       );
     });
-  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data]);
+  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data, modelsQuery.data]);
 
   const shown = filteredTraders.slice(0, MAX_ROWS);
 
@@ -659,7 +663,7 @@ export function TradersPage() {
             <TextInput
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索机器人或账户…"
+              placeholder="搜索机器人、模型或账户…"
               aria-label="搜索机器人"
               className="h-9 pl-8 pr-8 text-xs sm:h-8"
             />
@@ -714,11 +718,12 @@ export function TradersPage() {
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
             <div className="scroll-x">
-              <table className="w-full min-w-[820px] border-collapse xl:min-w-[1040px]">
+              <table className="w-full min-w-[920px] border-collapse xl:min-w-[1140px]">
                 <thead className="border-b border-base-750 bg-base-850/70">
                   <tr>
                     <th scope="col" className="th whitespace-nowrap">机器人</th>
                     <th scope="col" className="th whitespace-nowrap">模式 / 档位</th>
+                    <th scope="col" className="th whitespace-nowrap">模型</th>
                     <th scope="col" className="th whitespace-nowrap">交易所 / 账户</th>
                     <th scope="col" className="th whitespace-nowrap">状态</th>
                     <th scope="col" className="th whitespace-nowrap text-right">归属权益</th>
@@ -738,6 +743,7 @@ export function TradersPage() {
                     const rowBusy = busyId === trader.id;
                     const starting = status === 'starting' || optimisticStarting.has(trader.id);
                     const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
+                    const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data);
                     const snapshots = equitySnapshots[trader.id] ?? [];
                     const pnlTip = stats
                       ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
@@ -784,6 +790,23 @@ export function TradersPage() {
                               <span className="num text-[11px] text-ink-faint">
                                 {fmtInt(trader.cycleIntervalMinutes)}m / 轮
                               </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="td">
+                          <div className="flex min-w-0 max-w-[172px] flex-col gap-0.5" title={modelInfo.title}>
+                            <span
+                              className={cn(
+                                'truncate text-xs font-medium',
+                                modelInfo.kind === 'none' || modelInfo.kind === 'loading' || modelInfo.kind === 'missing'
+                                  ? 'text-ink-faint'
+                                  : 'font-mono text-ink-hi',
+                              )}
+                            >
+                              {modelInfo.name}
+                            </span>
+                            {modelInfo.sub && (
+                              <span className="truncate text-[11px] text-ink-faint">{modelInfo.sub}</span>
                             )}
                           </div>
                         </td>
@@ -942,6 +965,7 @@ export function TradersPage() {
               const rowBusy = busyId === trader.id;
               const starting = status === 'starting' || optimisticStarting.has(trader.id);
               const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
+              const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data);
               const snapshots = equitySnapshots[trader.id] ?? [];
               const pnlTip = stats
                 ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
@@ -1011,6 +1035,27 @@ export function TradersPage() {
                         <ExchangeAccountChip account={account} className="max-w-full" />
                       </div>
                     </div>
+                  </div>
+                  <div
+                    className="flex items-center justify-between gap-2 border-b border-base-750 bg-base-850/25 px-3.5 py-1.5 text-xs"
+                    title={modelInfo.title}
+                  >
+                    <span className="shrink-0 text-[10.5px] text-ink-faint">模型</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={cn(
+                          'truncate font-medium',
+                          modelInfo.kind === 'none' || modelInfo.kind === 'loading' || modelInfo.kind === 'missing'
+                            ? 'text-ink-faint'
+                            : 'font-mono text-ink-hi',
+                        )}
+                      >
+                        {modelInfo.name}
+                      </span>
+                      {modelInfo.sub && (
+                        <span className="shrink-0 text-[10.5px] text-ink-faint">· {modelInfo.sub}</span>
+                      )}
+                    </span>
                   </div>
 
                   {(trader.consecutiveFailures > 0 || summaryErrors[trader.id]) && (
