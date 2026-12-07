@@ -19,6 +19,7 @@ import {
   Sun,
   UserCog,
 } from 'lucide-react';
+import { BrandMark } from '../components/BrandLogo';
 import {
   APPEARANCE_EVENT,
   DENSITIES,
@@ -269,7 +270,8 @@ function AppearancePanel() {
                     className="flex items-center justify-between rounded border px-2.5 py-1.5"
                     style={{ backgroundColor: preview.card, borderColor: preview.line }}
                   >
-                    <span className="text-[11px] font-semibold" style={{ color: preview.text }}>
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold" style={{ color: preview.text }}>
+                      <BrandMark size={14} className="rounded-[3px]" />
                       AutoQuant Terminal
                     </span>
                     <span className="h-2 w-8 rounded-full" style={{ backgroundColor: preview.accent }} />

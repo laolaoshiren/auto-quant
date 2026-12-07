@@ -1,5 +1,6 @@
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { lazy, Suspense, useEffect, type ReactNode } from 'react';
+import { BrandMark, BrandWordmark } from './components/BrandLogo';
 import { Layout } from './components/Layout';
 import { FeedErrorBoundary } from './components/FeedErrorBoundary';
 import { GlobalTooltipLayer } from './components/GlobalTooltip';
@@ -40,9 +41,11 @@ export function App() {
   if (status === 'loading') {
     return (
       <div className="flex h-screen items-center justify-center bg-base-950 px-6">
-        <div className="flex max-w-sm flex-col items-center gap-2 text-center">
+        <div className="flex max-w-sm flex-col items-center gap-2.5 text-center">
+          <BrandMark size={44} className="rounded-[11px] shadow-raised" />
+          <BrandWordmark size="md" />
           <Spinner3 label={lastError ? '正在重新连接服务' : '正在恢复会话'} />
-          <p className="text-xs text-ink-faint">AutoQuant · LLM 合约终端</p>
+          <p className="text-xs text-ink-faint">LLM 合约交易终端</p>
           {lastError && (
             <div role="status" className="mt-2 flex flex-col items-center gap-2">
               <p className="text-xs leading-relaxed text-warn">

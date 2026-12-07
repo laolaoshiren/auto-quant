@@ -4,7 +4,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  Activity,
   ArrowRight,
   Check,
   Copy,
@@ -16,6 +15,7 @@ import {
   TriangleAlert,
   Wallet,
 } from 'lucide-react';
+import { BrandMark, BrandWordmark } from '../components/BrandLogo';
 import { Button, ErrorNote, Field, TextInput } from '../components/ui';
 import { useApp } from '../lib/store';
 import { useDocumentTitle } from '../lib/hooks';
@@ -95,18 +95,16 @@ export function LoginPage() {
       {/* 左侧品牌与风控可信说明 */}
       <aside className="flex flex-col justify-between gap-6 border-b border-base-750 bg-base-900/95 px-6 py-7 sm:px-10 lg:w-[45%] lg:max-w-2xl lg:border-b-0 lg:border-r lg:px-12 lg:py-12">
         <div>
-          <div className="flex items-center gap-3">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent/15 text-accent">
-              <Activity aria-hidden className="h-5 w-5" />
-            </span>
+          <div className="flex items-center gap-3.5">
+            <BrandMark size={44} className="rounded-[11px] shadow-raised" />
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-bold tracking-tight text-ink-strong">AutoQuant</h1>
+                <BrandWordmark as="h1" size="lg" />
                 <span className="rounded border border-accent/35 bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-accent">
                   TERMINAL
                 </span>
               </div>
-              <p className="text-xs text-ink-lo">LLM 驱动的加密货币永续合约量化交易终端</p>
+              <p className="mt-1 text-xs text-ink-lo">LLM 驱动的加密货币永续合约量化交易终端</p>
             </div>
           </div>
 

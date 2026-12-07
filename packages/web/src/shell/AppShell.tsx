@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation } from 'react-router-dom';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import {
-  Activity,
   Bell,
   BellOff,
   Bot,
@@ -31,6 +30,7 @@ import {
   type Density,
   type Skin,
 } from '../lib/appearance';
+import { BrandMark, BrandWordmark } from '../components/BrandLogo';
 import { fmtUsd, fmtUsdSigned } from '../lib/format';
 import { PAGE_LABEL } from '../lib/glossary';
 import { useEvents } from '../lib/store';
@@ -156,14 +156,14 @@ export function AppShell() {
         {/* Brand */}
         <Link
           to="/"
-          className="flex shrink-0 items-center gap-2 rounded-md pr-1 transition-opacity hover:opacity-90"
+          aria-label="AutoQuant 首页"
+          className="group flex shrink-0 items-center gap-2 rounded-md pr-1 transition-opacity hover:opacity-95"
         >
-          <span className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/40 bg-accent/15 text-accent">
-            <Activity className="h-4 w-4" />
-          </span>
-          <span className="text-[14px] font-semibold tracking-tight text-ink-strong">
-            AutoQuant
-          </span>
+          <BrandMark
+            size={28}
+            className="rounded-[7px] shadow-sm transition-transform duration-200 group-hover:scale-[1.04]"
+          />
+          <BrandWordmark size="md" />
           {showGlobalDryRun && (
             <span
               title="服务端全局模拟沙盒模式已开启（DRY_RUN=true）"
@@ -524,13 +524,11 @@ export function AppShell() {
             </DialogPrimitive.Description>
 
             <div className="flex items-center justify-between border-b border-base-700 pb-2.5">
-              <div className="flex items-center gap-2">
-                <span className="flex h-7 w-7 items-center justify-center rounded-md border border-accent/40 bg-accent/15 text-accent">
-                  <Activity className="h-4 w-4" />
-                </span>
+              <div className="flex items-center gap-2.5">
+                <BrandMark size={30} className="rounded-[7px] shadow-sm" />
                 <div>
-                  <div className="text-sm font-semibold text-ink-strong">AutoQuant</div>
-                  <div className="text-[11px] text-ink-lo">
+                  <BrandWordmark as="div" size="md" />
+                  <div className="mt-0.5 text-[11px] text-ink-lo">
                     {showGlobalDryRun ? `${username} · 全局模拟` : username}
                   </div>
                 </div>
