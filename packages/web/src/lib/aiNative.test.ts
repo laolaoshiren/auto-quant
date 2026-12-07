@@ -17,17 +17,23 @@ import { MODE_BADGE } from '../components/Badges';
 import { ApiError, api, clearToken, setToken } from './api';
 import {
   AI_NATIVE_DEFAULT_PAPER_BALANCE,
+  AI_NATIVE_HEAD_RETRY_DELAY_MS,
   TRAILING_TP_TITLE,
+  buildVisibleRecordKey,
   formatPlaybookLabel,
   formatPlaybookWinRate,
   formatTakeProfitDisplay,
+  hasTrajectoryMatch,
   initialAiNativeModelSelection,
   needsExperimentalLiveAck,
   needsPatchExperimentalLiveAck,
   parseAiNativeEditableBounds,
   parseCustomRssLines,
+  parseVisibleRecordKey,
+  planAiNativeTrajectoryFetch,
   resolveAiNativeModelPatch,
   resolveExperimentalLiveAckGate,
+  shouldScheduleTrajectoryHeadRetry,
   validateAiNativeEditableBounds,
 } from './aiNative';
 import { toolLabelOf } from './toolLabels';
@@ -400,4 +406,110 @@ test('★★ api.exportAiNativeTrajectories 保留鉴权头、same-origin 凭据
       value: originalStorage,
     });
   }
+});
+
+test('★★★ DecisionFeed 轨迹拉取键稳定、abort/失败不锁死且新周期缺失仅补拉 1 次', () => {
+  // 1) 不同数组引用但相同 (id, cycleNumber) 产出严格相等的 primitive key，过滤 pending id <= 0
+  const k1 = buildVisibleRecordKey([
+    { id: 6668, cycleNumber: 1 },
+    { id: 0, cycleNumber: 2 },
+    { id: -1, cycleNumber: 0 },
+  ]);
+  const k2 = buildVisibleRecordKey([{ id: 6668, cycleNumber: 1 }]);
+  assert.equal(k1, '6668:1');
+  assert.equal(k1, k2);
+  assert.deepEqual(parseVisibleRecordKey(k1), [{ id: 6668, cycleNumber: 1 }]);
+  assert.deepEqual(parseVisibleRecordKey(''), []);
+
+  // 2) 未提交前（例如 StrictMode abort 或 5xx 失败）：重算计划仍会发起 head batch，绝不永久跳过
+  const committedIds = new Set<number>();
+  const firstPlan = planAiNativeTrajectoryFetch({
+    traderId: 23,
+    visible: [{ id: 6668, cycleNumber: 1 }],
+    committedBatchKey: null,
+    committedRecordIds: committedIds,
+    pageSize: 20,
+  });
+  assert.deepEqual(firstPlan, {
+    batchKey: '23:6668',
+    headId: 6668,
+    headCycle: 1,
+    needHeadBatch: true,
+    headIds: [6668],
+    singleIds: [],
+  });
+
+  // 模拟请求被 abort（不写 committedBatchKey / committedIds），再次规划仍命中 head batch
+  const retryAfterAbort = planAiNativeTrajectoryFetch({
+    traderId: 23,
+    visible: parseVisibleRecordKey(k1),
+    committedBatchKey: null,
+    committedRecordIds: committedIds,
+    pageSize: 20,
+  });
+  assert.equal(retryAfterAbort?.needHeadBatch, true);
+
+  // 3) 仅在 fulfilled 后提交：同列表不再重复请求
+  committedIds.add(6668);
+  assert.equal(
+    planAiNativeTrajectoryFetch({
+      traderId: 23,
+      visible: [{ id: 6668, cycleNumber: 1 }],
+      committedBatchKey: '23:6668',
+      committedRecordIds: committedIds,
+      pageSize: 20,
+    }),
+    null,
+  );
+
+  // 4) 翻页追加更早记录：仅拉取未提交 ID（不重拉 head batch）
+  const page2Plan = planAiNativeTrajectoryFetch({
+    traderId: 23,
+    visible: [
+      { id: 6668, cycleNumber: 1 },
+      { id: 6667, cycleNumber: 0 },
+      { id: 6666, cycleNumber: 0 },
+    ],
+    committedBatchKey: '23:6668',
+    committedRecordIds: committedIds,
+    pageSize: 20,
+  });
+  assert.deepEqual(page2Plan, {
+    batchKey: '23:6668',
+    headId: 6668,
+    headCycle: 1,
+    needHeadBatch: false,
+    headIds: [],
+    singleIds: [6667, 6666],
+  });
+
+  // 5) 新周期到达头部：触发新一轮 head batch，超出 pageSize 的未提交项走 singleIds
+  const newHeadPlan = planAiNativeTrajectoryFetch({
+    traderId: 23,
+    visible: [
+      { id: 6669, cycleNumber: 2 },
+      { id: 6668, cycleNumber: 1 },
+      { id: 6660, cycleNumber: 0 },
+    ],
+    committedBatchKey: '23:6668',
+    committedRecordIds: committedIds,
+    pageSize: 2,
+  });
+  assert.deepEqual(newHeadPlan, {
+    batchKey: '23:6669',
+    headId: 6669,
+    headCycle: 2,
+    needHeadBatch: true,
+    headIds: [6669, 6668],
+    singleIds: [6660],
+  });
+
+  // 6) 新周期落库竞态：decisionRecordId 或 cycleNumber 任一命中即不重试；未命中仅重试 1 次
+  assert.equal(hasTrajectoryMatch([{ decisionRecordId: 6668, cycleNumber: 1 }], 6668, 1), true);
+  assert.equal(hasTrajectoryMatch([{ decisionRecordId: null, cycleNumber: 1 }], 6668, 1), true);
+  assert.equal(hasTrajectoryMatch([{ decisionRecordId: 6667, cycleNumber: 0 }], 6668, 1), false);
+  assert.equal(shouldScheduleTrajectoryHeadRetry({ matchedHead: false, alreadyRetried: false }), true);
+  assert.equal(shouldScheduleTrajectoryHeadRetry({ matchedHead: false, alreadyRetried: true }), false);
+  assert.equal(shouldScheduleTrajectoryHeadRetry({ matchedHead: true, alreadyRetried: false }), false);
+  assert.equal(AI_NATIVE_HEAD_RETRY_DELAY_MS, 1_500);
 });

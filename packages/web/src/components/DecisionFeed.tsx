@@ -147,6 +147,14 @@ import {
   type TraderMode,
 } from '@aq/shared';
 import { ApiError, api } from '../lib/api';
+import {
+  AI_NATIVE_HEAD_RETRY_DELAY_MS,
+  buildVisibleRecordKey,
+  hasTrajectoryMatch,
+  parseVisibleRecordKey,
+  planAiNativeTrajectoryFetch,
+  shouldScheduleTrajectoryHeadRetry,
+} from '../lib/aiNative';
 import { useLiveCycle, useEvents, type LiveCycle } from '../lib/store';
 import { FeedErrorBoundary } from './FeedErrorBoundary';
 import { usePolled } from '../lib/hooks';
@@ -420,8 +428,10 @@ export function DecisionFeed({
   const isNativeMode = traderMode !== undefined && isAiNative(traderMode);
   const [trajectoriesByRecord, setTrajectoriesByRecord] = useState<Record<number, AiTrajectoryView>>({});
   const [trajectoriesByCycle, setTrajectoriesByCycle] = useState<Record<number, AiTrajectoryView>>({});
+  /** 仅记录已成功 `fulfilled` 的记录 ID / 头部批键 —— abort 或瞬时错误绝不写入，避免永久锁死。 */
   const fetchedTrajectoryIdsRef = useRef<Set<number>>(new Set());
   const trajectoryBatchKeyRef = useRef<string | null>(null);
+  const headRetriedKeysRef = useRef<Set<string>>(new Set());
   const trajectoryUnsupportedRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -429,45 +439,74 @@ export function DecisionFeed({
     setTrajectoriesByCycle({});
     fetchedTrajectoryIdsRef.current = new Set();
     trajectoryBatchKeyRef.current = null;
+    headRetriedKeysRef.current = new Set();
     trajectoryUnsupportedRef.current = null;
   }, [traderId, isNativeMode]);
 
-  const visibleRecordIds = useMemo(
-    () => (isNativeMode ? runs.map((run) => run.record.id).filter((id) => id > 0) : []),
+  const visibleRecordKey = useMemo(
+    () => (isNativeMode ? buildVisibleRecordKey(runs.map((run) => run.record)) : ''),
     [isNativeMode, runs],
   );
-  const visibleRecordKey = visibleRecordIds.join(',');
 
   useEffect(() => {
-    if (!isNativeMode || !Number.isFinite(traderId) || visibleRecordIds.length === 0) return;
+    if (!isNativeMode || !Number.isFinite(traderId) || !visibleRecordKey) return;
     if (trajectoryUnsupportedRef.current === traderId) return;
 
+    const visible = parseVisibleRecordKey(visibleRecordKey);
+    const plan = planAiNativeTrajectoryFetch({
+      traderId,
+      visible,
+      committedBatchKey: trajectoryBatchKeyRef.current,
+      committedRecordIds: fetchedTrajectoryIdsRef.current,
+      pageSize: FEED_PAGE_SIZE,
+    });
+    if (!plan) return;
+
     const ac = new AbortController();
-    const headId = visibleRecordIds[0] ?? 0;
-    const batchKey = `${traderId}:${headId}`;
-    const needHeadBatch = trajectoryBatchKeyRef.current !== batchKey;
-    const extraMissingIds = needHeadBatch
-      ? visibleRecordIds.slice(FEED_PAGE_SIZE).filter((id) => !fetchedTrajectoryIdsRef.current.has(id))
-      : visibleRecordIds.filter((id) => !fetchedTrajectoryIdsRef.current.has(id));
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-    if (!needHeadBatch && extraMissingIds.length === 0) return;
-
-    if (needHeadBatch) {
-      trajectoryBatchKeyRef.current = batchKey;
-      for (const id of visibleRecordIds.slice(0, FEED_PAGE_SIZE)) {
-        fetchedTrajectoryIdsRef.current.add(id);
+    const mergeTrajectoryItems = (items: ReadonlyArray<AiTrajectoryView>) => {
+      if (items.length === 0) return;
+      const byRecord: Record<number, AiTrajectoryView> = {};
+      const byCycle: Record<number, AiTrajectoryView> = {};
+      for (const item of items) {
+        if (typeof item.decisionRecordId === 'number' && item.decisionRecordId > 0) {
+          byRecord[item.decisionRecordId] = item;
+        }
+        if (typeof item.cycleNumber === 'number' && item.cycleNumber > 0) {
+          byCycle[item.cycleNumber] = item;
+        }
       }
-    }
-    const batchMissing = extraMissingIds.slice(0, FEED_PAGE_SIZE);
-    for (const id of batchMissing) {
-      fetchedTrajectoryIdsRef.current.add(id);
+      setTrajectoriesByRecord((prev) => ({ ...prev, ...byRecord }));
+      setTrajectoriesByCycle((prev) => ({ ...prev, ...byCycle }));
+    };
+
+    type TaskMeta =
+      | { kind: 'head'; batchKey: string; headIds: number[]; headId: number; headCycle: number }
+      | { kind: 'single'; recId: number };
+
+    const metas: TaskMeta[] = [];
+    const tasks: Array<Promise<{ items: AiTrajectoryView[] }>> = [];
+
+    if (plan.needHeadBatch) {
+      metas.push({
+        kind: 'head',
+        batchKey: plan.batchKey,
+        headIds: plan.headIds,
+        headId: plan.headId,
+        headCycle: plan.headCycle,
+      });
+      tasks.push(
+        api.aiNativeTrajectories(traderId, {
+          limit: FEED_PAGE_SIZE,
+          offset: 0,
+          signal: ac.signal,
+        }),
+      );
     }
 
-    const tasks: Array<Promise<{ items: AiTrajectoryView[] }>> = [];
-    if (needHeadBatch) {
-      tasks.push(api.aiNativeTrajectories(traderId, { limit: FEED_PAGE_SIZE, offset: 0, signal: ac.signal }));
-    }
-    for (const recId of batchMissing) {
+    for (const recId of plan.singleIds) {
+      metas.push({ kind: 'single', recId });
       tasks.push(
         api.aiNativeTrajectories(traderId, {
           decisionRecordId: recId,
@@ -479,24 +518,42 @@ export function DecisionFeed({
 
     void Promise.allSettled(tasks).then((results) => {
       if (ac.signal.aborted || traderIdRef.current !== traderId) return;
-      const byRecord: Record<number, AiTrajectoryView> = {};
-      const byCycle: Record<number, AiTrajectoryView> = {};
-      let sawItems = false;
-      let all404 = true;
 
-      for (const res of results) {
+      const collected: AiTrajectoryView[] = [];
+      let all404 = true;
+      let retryHead: Extract<TaskMeta, { kind: 'head' }> | null = null;
+
+      for (let idx = 0; idx < results.length; idx += 1) {
+        const res = results[idx];
+        const meta = metas[idx];
+        if (!res || !meta) continue;
         if (res.status === 'fulfilled') {
           all404 = false;
-          for (const item of res.value.items ?? []) {
-            sawItems = true;
-            if (typeof item.decisionRecordId === 'number' && item.decisionRecordId > 0) {
-              byRecord[item.decisionRecordId] = item;
+          const items = res.value.items ?? [];
+          for (const item of items) collected.push(item);
+
+          if (meta.kind === 'head') {
+            const matchedHead = hasTrajectoryMatch(items, meta.headId, meta.headCycle);
+            const alreadyRetried = headRetriedKeysRef.current.has(meta.batchKey);
+            if (shouldScheduleTrajectoryHeadRetry({ matchedHead, alreadyRetried })) {
+              // WS `decision` 推送可能略早于 `ai_trajectories` 落库：先记已命中 ID，1.5s 后补拉 1 次。
+              for (const item of items) {
+                if (typeof item.decisionRecordId === 'number' && item.decisionRecordId > 0) {
+                  fetchedTrajectoryIdsRef.current.add(item.decisionRecordId);
+                }
+              }
+              retryHead = meta;
+            } else {
+              trajectoryBatchKeyRef.current = meta.batchKey;
+              for (const id of meta.headIds) {
+                fetchedTrajectoryIdsRef.current.add(id);
+              }
             }
-            if (typeof item.cycleNumber === 'number' && item.cycleNumber > 0) {
-              byCycle[item.cycleNumber] = item;
-            }
+          } else {
+            fetchedTrajectoryIdsRef.current.add(meta.recId);
           }
         } else {
+          // abort 或非 404 瞬时错误：不提交 ref，允许后续正常重拉。
           const reason = res.reason;
           if (!(reason instanceof ApiError && reason.status === 404)) {
             all404 = false;
@@ -509,14 +566,43 @@ export function DecisionFeed({
         return;
       }
 
-      if (sawItems) {
-        setTrajectoriesByRecord((prev) => ({ ...prev, ...byRecord }));
-        setTrajectoriesByCycle((prev) => ({ ...prev, ...byCycle }));
+      mergeTrajectoryItems(collected);
+
+      if (retryHead !== null) {
+        const pendingHead: Extract<TaskMeta, { kind: 'head' }> = retryHead;
+        retryTimer = globalThis.setTimeout(() => {
+          retryTimer = null;
+          if (ac.signal.aborted || traderIdRef.current !== traderId) return;
+          void api
+            .aiNativeTrajectories(traderId, {
+              limit: FEED_PAGE_SIZE,
+              offset: 0,
+              signal: ac.signal,
+            })
+            .then((retryRes) => {
+              if (ac.signal.aborted || traderIdRef.current !== traderId) return;
+              headRetriedKeysRef.current.add(pendingHead.batchKey);
+              trajectoryBatchKeyRef.current = pendingHead.batchKey;
+              for (const id of pendingHead.headIds) {
+                fetchedTrajectoryIdsRef.current.add(id);
+              }
+              mergeTrajectoryItems(retryRes.items ?? []);
+            })
+            .catch(() => {
+              // 瞬时失败不标记已提交，等待下次可见列表变化再尝试
+            });
+        }, AI_NATIVE_HEAD_RETRY_DELAY_MS);
       }
     });
 
-    return () => ac.abort();
-  }, [isNativeMode, traderId, visibleRecordKey, visibleRecordIds]);
+    return () => {
+      ac.abort();
+      if (retryTimer !== null) {
+        globalThis.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+  }, [isNativeMode, traderId, visibleRecordKey]);
 
   /**
    * 下一页的游标 = **手里最小的 id**，也就是"比我现在有的都更早"。

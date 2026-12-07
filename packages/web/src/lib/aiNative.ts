@@ -303,3 +303,110 @@ export function parseCustomRssLines(raw: string): string[] {
   }
   return out;
 }
+
+/* -------------------------------------------------------------------------- */
+/*  AI 原生工具调用轨迹拉取计划（稳定 primitive 依赖键 + 仅在成功后提交缓存）     */
+/* -------------------------------------------------------------------------- */
+
+export interface VisibleDecisionRef {
+  id: number;
+  cycleNumber: number;
+}
+
+/** 将可见决策列表编码为稳定的 primitive 字符串键，避免 React effect 因新数组引用误 abort。 */
+export function buildVisibleRecordKey(records: ReadonlyArray<VisibleDecisionRef>): string {
+  const parts: string[] = [];
+  for (const rec of records) {
+    if (rec.id > 0) parts.push(`${rec.id}:${rec.cycleNumber}`);
+  }
+  return parts.join(',');
+}
+
+/** 从 `buildVisibleRecordKey` 产出的字符串还原 `{ id, cycleNumber }[]`。 */
+export function parseVisibleRecordKey(key: string): VisibleDecisionRef[] {
+  if (!key) return [];
+  const out: VisibleDecisionRef[] = [];
+  for (const token of key.split(',')) {
+    const sep = token.indexOf(':');
+    if (sep <= 0) continue;
+    const id = Number(token.slice(0, sep));
+    const cycleNumber = Number(token.slice(sep + 1));
+    if (Number.isInteger(id) && id > 0) {
+      out.push({ id, cycleNumber: Number.isFinite(cycleNumber) ? cycleNumber : 0 });
+    }
+  }
+  return out;
+}
+
+export interface TrajectoryFetchPlan {
+  batchKey: string;
+  headId: number;
+  headCycle: number;
+  needHeadBatch: boolean;
+  headIds: number[];
+  singleIds: number[];
+}
+
+/**
+ * 基于**已成功提交**的 `committedBatchKey` / `committedRecordIds` 计算本轮需要拉取的轨迹任务。
+ *
+ * 调用方必须在请求真正 `fulfilled` 且未被 abort 后才提交 key/id，
+ * 这样 React StrictMode 双挂载、新周期抢占 abort 或瞬时 5xx 错误都不会造成永久跳过。
+ */
+export function planAiNativeTrajectoryFetch(input: {
+  traderId: number;
+  visible: ReadonlyArray<VisibleDecisionRef>;
+  committedBatchKey: string | null;
+  committedRecordIds: ReadonlySet<number>;
+  pageSize: number;
+}): TrajectoryFetchPlan | null {
+  const first = input.visible[0];
+  if (!first || !(first.id > 0)) return null;
+
+  const batchKey = `${input.traderId}:${first.id}`;
+  const needHeadBatch = input.committedBatchKey !== batchKey;
+  const headIds = needHeadBatch ? input.visible.slice(0, input.pageSize).map((item) => item.id) : [];
+  const candidates = needHeadBatch ? input.visible.slice(input.pageSize) : input.visible;
+  const singleIds = candidates
+    .map((item) => item.id)
+    .filter((id) => !input.committedRecordIds.has(id))
+    .slice(0, input.pageSize);
+
+  if (!needHeadBatch && singleIds.length === 0) return null;
+
+  return {
+    batchKey,
+    headId: first.id,
+    headCycle: first.cycleNumber,
+    needHeadBatch,
+    headIds,
+    singleIds,
+  };
+}
+
+/** 判断一批已返回轨迹里是否已包含最新周期（优先 `decisionRecordId`，兜底 `cycleNumber`）。 */
+export function hasTrajectoryMatch(
+  items: ReadonlyArray<{ decisionRecordId?: number | null; cycleNumber?: number | null }>,
+  headId: number,
+  headCycle: number,
+): boolean {
+  for (const item of items) {
+    if (typeof item.decisionRecordId === 'number' && item.decisionRecordId === headId) {
+      return true;
+    }
+    if (headCycle > 0 && typeof item.cycleNumber === 'number' && item.cycleNumber === headCycle) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 新周期 WS 推送略早于 `ai_trajectories` 落库时，对每个 `batchKey` 最多安排 1 次短延迟补拉。 */
+export const AI_NATIVE_HEAD_RETRY_DELAY_MS = 1_500;
+
+export function shouldScheduleTrajectoryHeadRetry(input: {
+  matchedHead: boolean;
+  alreadyRetried: boolean;
+}): boolean {
+  return !input.matchedHead && !input.alreadyRetried;
+}
