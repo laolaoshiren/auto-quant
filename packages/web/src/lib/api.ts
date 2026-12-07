@@ -674,6 +674,8 @@ export interface TraderRow extends Trader {
   nextCycleAt?: number | null;
   /** 本次连续运行的起始时刻（ISO，跨服务重启保留；停机时为 null）。 */
   startedAt?: string | null;
+  /** 仅 `mode === 'ai_native'`：`true` 表示当前走系统默认预设模型（`aiModelId` 仅为外键占位）。 */
+  aiNativeUsePresetModel?: boolean;
 }
 
 /**
@@ -974,8 +976,8 @@ export interface TraderInput {
    * 表达不出"我没有账户"这件事。
    */
   exchangeAccountId: number | null;
-  /** 固定策略模式必填；智能托管 / AI 团队统一走系统 magpie 网关，可省略。 */
-  aiModelId?: number;
+  /** 固定策略模式必填；智能托管 / 纯量化可省略；`ai_native` 传 `null` 表示切回系统默认预设模型。 */
+  aiModelId?: number | null;
   /**
    * **运行模式：模拟盘 / 实盘 —— 创建时固定**（2026-11-10 用户要求）。
    *
@@ -1287,9 +1289,13 @@ export const api = {
   /* --- traders --- */
   traders: (signal?: AbortSignal) => request<TraderRow[]>('/traders', { signal }),
   /** The response carries where the starting equity came from. */
-  createTrader: (input: TraderInput) => request<Trader & { equitySource?: EquitySource }>('/traders', { method: 'POST', body: input }),
+  createTrader: (input: TraderInput) =>
+    request<Trader & { equitySource?: EquitySource; aiNativeUsePresetModel?: boolean }>('/traders', {
+      method: 'POST',
+      body: input,
+    }),
   updateTrader: (id: number, input: Partial<TraderInput>) =>
-    request<Trader>(`/traders/${id}`, { method: 'PATCH', body: input }),
+    request<Trader & { aiNativeUsePresetModel?: boolean }>(`/traders/${id}`, { method: 'PATCH', body: input }),
   deleteTrader: (id: number) => request<{ ok: boolean }>(`/traders/${id}`, { method: 'DELETE' }),
   /*
    * **运行模式（模拟/实盘）在创建机器人时就已固定**（2026-11-10 用户要求）——

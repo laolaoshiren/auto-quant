@@ -21,10 +21,12 @@ import {
   formatPlaybookLabel,
   formatPlaybookWinRate,
   formatTakeProfitDisplay,
+  initialAiNativeModelSelection,
   needsExperimentalLiveAck,
   needsPatchExperimentalLiveAck,
   parseAiNativeEditableBounds,
   parseCustomRssLines,
+  resolveAiNativeModelPatch,
   resolveExperimentalLiveAckGate,
   validateAiNativeEditableBounds,
 } from './aiNative';
@@ -206,8 +208,98 @@ test('★★ parseAiNativeEditableBounds 与 validateAiNativeEditableBounds 严�
   assert.ok(validateAiNativeEditableBounds({ ...defaults, maxSingleTradeRiskPct: 5.1 }));
   assert.ok(validateAiNativeEditableBounds({ ...defaults, minQuoteVolume24hUsd: 2_999_999 }));
   assert.ok(validateAiNativeEditableBounds({ ...defaults, maxDailyLossPercent: 0 }));
+  assert.ok(validateAiNativeEditableBounds({ ...defaults, maxDailyLossPercent: 0.5 }));
+  assert.equal(validateAiNativeEditableBounds({ ...defaults, maxDailyLossPercent: 1 }), null);
   assert.ok(validateAiNativeEditableBounds({ ...defaults, maxDailyLossPercent: 21 }));
+  assert.ok(validateAiNativeEditableBounds({ ...defaults, maxTotalDrawdownPercent: 0 }));
+  assert.ok(validateAiNativeEditableBounds({ ...defaults, maxTotalDrawdownPercent: 0.5 }));
+  assert.equal(validateAiNativeEditableBounds({ ...defaults, maxTotalDrawdownPercent: 1 }), null);
   assert.ok(validateAiNativeEditableBounds({ ...defaults, maxTotalDrawdownPercent: 41 }));
+
+  // 历史库值若为 0.5% 也会被 parse 抬升到 >= 1% 与服务端 schema 对齐
+  const raisedMin = parseAiNativeEditableBounds(
+    JSON.stringify({ circuitBreaker: { maxDailyLossPercent: 0.5, maxTotalDrawdownPercent: 0.5 } }),
+  );
+  assert.equal(raisedMin.maxDailyLossPercent, 1);
+  assert.equal(raisedMin.maxTotalDrawdownPercent, 1);
+});
+
+test('★★★ P1 #4 ai_native 预设模型初始值与全部切换路径（含占位同 ID 与切回 null）', () => {
+  // 初始化下拉框：preset 即使库里有占位 aiModelId 也必须显示空串（系统默认预设模型）
+  assert.equal(
+    initialAiNativeModelSelection({ mode: 'ai_native', aiModelId: 5, aiNativeUsePresetModel: true }),
+    '',
+  );
+  assert.equal(
+    initialAiNativeModelSelection({ mode: 'ai_native', aiModelId: null, aiNativeUsePresetModel: false }),
+    '',
+  );
+  assert.equal(
+    initialAiNativeModelSelection({ mode: 'ai_native', aiModelId: 5, aiNativeUsePresetModel: false }),
+    5,
+  );
+  assert.equal(
+    initialAiNativeModelSelection({ mode: 'strategy', aiModelId: 5, aiNativeUsePresetModel: true }),
+    5,
+  );
+
+  // 1) preset → preset：省略 aiModelId
+  const p2p = resolveAiNativeModelPatch({
+    wasPreset: true,
+    currentAiModelId: 5,
+    selectedAiModelId: '',
+  });
+  assert.deepEqual(p2p, {});
+  assert.equal('aiModelId' in p2p, false);
+
+  // 2) preset → 与占位 FK 同 ID 的显式模型：必须显式下发数字 ID 以解除 preset 标记
+  assert.deepEqual(
+    resolveAiNativeModelPatch({
+      wasPreset: true,
+      currentAiModelId: 5,
+      selectedAiModelId: 5,
+    }),
+    { aiModelId: 5 },
+  );
+
+  // 3) preset → 其它显式模型：下发数字 ID
+  assert.deepEqual(
+    resolveAiNativeModelPatch({
+      wasPreset: true,
+      currentAiModelId: 5,
+      selectedAiModelId: 9,
+    }),
+    { aiModelId: 9 },
+  );
+
+  // 4) explicit → preset：必须显式下发 aiModelId: null
+  const e2p = resolveAiNativeModelPatch({
+    wasPreset: false,
+    currentAiModelId: 5,
+    selectedAiModelId: '',
+  });
+  assert.deepEqual(e2p, { aiModelId: null });
+  assert.equal('aiModelId' in e2p, true);
+
+  // 5) explicit → 同一个显式模型：省略
+  assert.deepEqual(
+    resolveAiNativeModelPatch({
+      wasPreset: false,
+      currentAiModelId: 5,
+      selectedAiModelId: 5,
+    }),
+    {},
+  );
+
+  // 6) explicit → 另一个显式模型：下发新数字 ID
+  assert.deepEqual(
+    resolveAiNativeModelPatch({
+      wasPreset: false,
+      currentAiModelId: 5,
+      selectedAiModelId: 9,
+    }),
+    { aiModelId: 9 },
+  );
 });
 
 test('★ 胜率双口径兼容、RSS 行解析与 15 工具中文名', () => {

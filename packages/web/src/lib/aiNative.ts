@@ -144,6 +144,49 @@ export function resolveExperimentalLiveAckGate(
   return { canSubmit: true, payloadField: { experimentalLiveAck: true } };
 }
 
+/**
+ * 计算配置抽屉打开时 AI 模型下拉框的初始值。
+ *
+ * `ai_native` 使用系统默认预设模型时，数据库 `aiModelId` 仅存放外键占位 ID，
+ * 必须初始化为空串 `''`（`系统默认预设模型`），避免界面误选某个无关模型。
+ */
+export function initialAiNativeModelSelection(trader: {
+  mode: TraderMode;
+  aiModelId: number | null | undefined;
+  aiNativeUsePresetModel?: boolean;
+}): number | '' {
+  if (isAiNative(trader.mode) && trader.aiNativeUsePresetModel === true) {
+    return '';
+  }
+  if (typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId) && trader.aiModelId > 0) {
+    return trader.aiModelId;
+  }
+  return '';
+}
+
+/**
+ * 解析 `ai_native` 机器人保存配置时应发送的 `aiModelId` 补丁字段：
+ * - preset → preset：省略（不发 `aiModelId`）；
+ * - preset → 显式模型（即使 ID 与占位 `currentAiModelId` 相同）：必发 `{ aiModelId: number }`；
+ * - explicit → preset（选空 `''`）：显式发 `{ aiModelId: null }`；
+ * - explicit → 同一个显式模型：省略；
+ * - explicit → 另一个显式模型：发 `{ aiModelId: number }`。
+ */
+export function resolveAiNativeModelPatch(input: {
+  wasPreset: boolean;
+  currentAiModelId: number | null | undefined;
+  selectedAiModelId: number | '';
+}): { aiModelId: number | null } | Record<string, never> {
+  if (input.selectedAiModelId === '') {
+    return input.wasPreset ? {} : { aiModelId: null };
+  }
+  const nextId = Number(input.selectedAiModelId);
+  if (input.wasPreset) {
+    return { aiModelId: nextId };
+  }
+  return nextId !== input.currentAiModelId ? { aiModelId: nextId } : {};
+}
+
 /** 从 `trader.agentConfigJson` 解析 `ai_native` 可调安全带参数，缺省回落并钳制到 `AI_NATIVE_SAFETY_BOUNDS`。 */
 export function parseAiNativeEditableBounds(agentConfigJson: string | null | undefined): AiNativeEditableBounds {
   let cfg = buildAiNativeDefaultConfig();
@@ -160,8 +203,8 @@ export function parseAiNativeEditableBounds(agentConfigJson: string | null | und
     maxLeverage: Math.min(cfg.riskControl.btcEthMaxLeverage, cfg.riskControl.altcoinMaxLeverage),
     maxSingleTradeRiskPct: Math.max(0.5, cfg.riskControl.riskPerTradePercent),
     minQuoteVolume24hUsd: cfg.coinSource.minQuoteVolume24h,
-    maxDailyLossPercent: cfg.circuitBreaker.maxDailyLossPercent,
-    maxTotalDrawdownPercent: cfg.circuitBreaker.maxTotalDrawdownPercent,
+    maxDailyLossPercent: Math.max(1, cfg.circuitBreaker.maxDailyLossPercent),
+    maxTotalDrawdownPercent: Math.max(1, cfg.circuitBreaker.maxTotalDrawdownPercent),
   };
 }
 
@@ -186,17 +229,17 @@ export function validateAiNativeEditableBounds(bounds: AiNativeEditableBounds): 
   }
   if (
     !Number.isFinite(bounds.maxDailyLossPercent) ||
-    bounds.maxDailyLossPercent <= 0 ||
+    bounds.maxDailyLossPercent < 1 ||
     bounds.maxDailyLossPercent > limit.defaultDailyLossPct
   ) {
-    return `日亏熔断必须开启且在 0% 以上、不超过 ${limit.defaultDailyLossPct}%。`;
+    return `日亏熔断必须开启且在 1% 至 ${limit.defaultDailyLossPct}% 之间。`;
   }
   if (
     !Number.isFinite(bounds.maxTotalDrawdownPercent) ||
-    bounds.maxTotalDrawdownPercent <= 0 ||
+    bounds.maxTotalDrawdownPercent < 1 ||
     bounds.maxTotalDrawdownPercent > limit.defaultTotalDrawdownPct
   ) {
-    return `总回撤熔断必须开启且在 0% 以上、不超过 ${limit.defaultTotalDrawdownPct}%。`;
+    return `总回撤熔断必须开启且在 1% 至 ${limit.defaultTotalDrawdownPct}% 之间。`;
   }
   return null;
 }

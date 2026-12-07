@@ -968,7 +968,10 @@ export function TraderPage() {
   const curveCollapsed = chartOverride ?? false;
   const equityChartHeight = useMeasuredHeight(equityHostEl);
 
-  const model = modelsQuery.data?.find((row) => row.id === trader?.aiModelId) ?? null;
+  const model =
+    trader && isAiNative(trader.mode) && trader.aiNativeUsePresetModel === true
+      ? null
+      : (modelsQuery.data?.find((row) => row.id === trader?.aiModelId) ?? null);
   const modelProviderLabel = model
     ? model.provider === 'custom'
       ? '自定义端点'
@@ -1784,17 +1787,18 @@ export function TraderPage() {
           </span>
           <span className="min-w-0 truncate text-ink-mid">纯量化引擎</span>
         </span>
-      ) : trader.mode === 'ai_managed' || (isAiNative(trader.mode) && !model) ? (
+      ) : trader.mode === 'ai_managed' ||
+        (isAiNative(trader.mode) && (trader.aiNativeUsePresetModel === true || !model)) ? (
         <span
           className="flex min-w-0 items-center gap-1"
           title={
             isAiNative(trader.mode)
-              ? `当前未绑定自定义模型，回落系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（可在配置中任选模型多机赛马）。`
+              ? `当前使用系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（可在配置中切换为自定义模型多机赛马）。`
               : `智能托管模式统一走系统 magpie 网关预设模型 ${AI_MANAGED_PRESET_MODEL}，与「AI 模型」列表无关。`
           }
         >
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
-            {isAiNative(trader.mode) ? '预设' : 'magpie'}
+            {isAiNative(trader.mode) ? '系统预设' : 'magpie'}
           </span>
           <span className="min-w-0 truncate text-accent">{managedPresetShortModel}</span>
         </span>

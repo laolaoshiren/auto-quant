@@ -14,8 +14,10 @@ import { api, type AiModelRow, type ExchangeAccountRow, type TraderRow } from '.
 import {
   AI_NATIVE_LIVE_ACK_TEXT,
   AI_NATIVE_LOCKED_SEATBELTS,
+  initialAiNativeModelSelection,
   needsPatchExperimentalLiveAck,
   parseAiNativeEditableBounds,
+  resolveAiNativeModelPatch,
   resolveExperimentalLiveAckGate,
   validateAiNativeEditableBounds,
   type AiNativeEditableBounds,
@@ -103,7 +105,7 @@ export function TraderConfigModal({
     prefilledFor.current = fillKey;
 
     setName(trader.name);
-    setAiModelId(trader.aiModelId > 0 ? trader.aiModelId : '');
+    setAiModelId(initialAiNativeModelSelection(trader));
     setStrategyId(trader.strategyId);
     setManagedRiskProfile(trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE);
     setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
@@ -196,14 +198,24 @@ export function TraderConfigModal({
           : !equity.manual && equity.fetched !== null
             ? equity.fetched
             : undefined;
-      const shouldSendModelId =
-        usesModelPicker &&
-        !trader.isRunning &&
-        aiModelId !== '' &&
-        Number(aiModelId) !== trader.aiModelId;
+      const wasNativePreset =
+        isNativeMode &&
+        (trader.aiNativeUsePresetModel === true || trader.aiModelId == null || trader.aiModelId <= 0);
+      const modelPatch =
+        usesModelPicker && !trader.isRunning
+          ? isNativeMode
+            ? resolveAiNativeModelPatch({
+                wasPreset: wasNativePreset,
+                currentAiModelId: trader.aiModelId,
+                selectedAiModelId: aiModelId,
+              })
+            : aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
+              ? { aiModelId: Number(aiModelId) }
+              : {}
+          : {};
       const updated = await api.updateTrader(trader.id, {
         name: name.trim(),
-        ...(shouldSendModelId ? { aiModelId: Number(aiModelId) } : {}),
+        ...modelPatch,
         ...(isAiDriven(trader.mode) ? {} : { strategyId: strategyId ?? undefined }),
         ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile } : {}),
         ...(isNativeMode ? { aiNativeConfig: aiNativeBounds } : {}),
@@ -396,6 +408,8 @@ export function TraderConfigModal({
                     <NumberInput
                       value={cycleIntervalMinutes}
                       onValueChange={setCycleIntervalMinutes}
+                      min={1}
+                      max={1440}
                       step={1}
                     />
                   </Field>
@@ -406,6 +420,8 @@ export function TraderConfigModal({
                     <NumberInput
                       value={aiNativeBounds.maxPositions}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxPositions: Math.trunc(v) }))}
+                      min={1}
+                      max={AI_NATIVE_SAFETY_BOUNDS.maxPositions}
                       step={1}
                     />
                   </Field>
@@ -416,6 +432,8 @@ export function TraderConfigModal({
                     <NumberInput
                       value={aiNativeBounds.maxLeverage}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxLeverage: Math.trunc(v) }))}
+                      min={1}
+                      max={AI_NATIVE_SAFETY_BOUNDS.maxLeverage}
                       step={1}
                     />
                   </Field>
@@ -426,6 +444,8 @@ export function TraderConfigModal({
                     <NumberInput
                       value={aiNativeBounds.maxSingleTradeRiskPct}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxSingleTradeRiskPct: v }))}
+                      min={0.5}
+                      max={AI_NATIVE_SAFETY_BOUNDS.maxSingleTradeRiskPct}
                       step={0.5}
                     />
                   </Field>
@@ -436,26 +456,31 @@ export function TraderConfigModal({
                     <NumberInput
                       value={aiNativeBounds.minQuoteVolume24hUsd}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, minQuoteVolume24hUsd: v }))}
+                      min={AI_NATIVE_SAFETY_BOUNDS.minQuoteVolume24hUsd}
                       step={500_000}
                     />
                   </Field>
                   <Field
-                    label={`日亏熔断（≤ ${AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct}%）`}
-                    hint="不可设为 0 关闭"
+                    label={`日亏熔断（1–${AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct}%）`}
+                    hint="必须开启，最低 1%"
                   >
                     <NumberInput
                       value={aiNativeBounds.maxDailyLossPercent}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxDailyLossPercent: v }))}
+                      min={1}
+                      max={AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct}
                       step={1}
                     />
                   </Field>
                   <Field
-                    label={`总回撤熔断（≤ ${AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct}%）`}
-                    hint="不可设为 0 关闭"
+                    label={`总回撤熔断（1–${AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct}%）`}
+                    hint="必须开启，最低 1%"
                   >
                     <NumberInput
                       value={aiNativeBounds.maxTotalDrawdownPercent}
                       onValueChange={(v) => setAiNativeBounds((prev) => ({ ...prev, maxTotalDrawdownPercent: v }))}
+                      min={1}
+                      max={AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct}
                       step={1}
                     />
                   </Field>

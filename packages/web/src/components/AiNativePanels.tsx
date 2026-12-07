@@ -442,7 +442,7 @@ export function AiNativePlaybookPanel({
   }, [traderId]);
 
   const data = externalData !== undefined ? externalData : internalQuery.data;
-  const rules = localRules ?? data?.rules ?? [];
+  const rules = useMemo(() => localRules ?? data?.rules ?? [], [localRules, data?.rules]);
 
   useEffect(() => {
     if (data?.rules) setLocalRules(null);
