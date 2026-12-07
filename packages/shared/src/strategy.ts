@@ -1005,6 +1005,219 @@ export function unboundedAiManagedConfig(
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/*  AI 原生（实验）模式（`ai_native`）不可绕过的物理安全带常量与配置工厂             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 「AI 原生（实验）」模式唯一物理安全带常量（防爆仓底线 + 循环硬预算 + 策略手册门槛）。
+ *
+ * 策略风格与选币完全放开给 AI，唯独以下物理红线由确定性代码强制锁死，
+ * `update_playbook` 与模型推理永远无权篡改。
+ */
+export const AI_NATIVE_SAFETY_BOUNDS = {
+  maxPositions: 6,
+  maxLeverage: 20,
+  maxSingleTradeRiskPct: 5,
+  maxTotalRiskPct: 20,
+  minLiqToSlMultiple: 2.5,
+  minQuoteVolume24hUsd: 3_000_000,
+  defaultDailyLossPct: 20,
+  defaultTotalDrawdownPct: 40,
+  defaultCycleIntervalMinutes: 15,
+  maxRounds: 7,
+  maxToolCalls: 12,
+  cycleTimeoutMs: 120_000,
+  minScheduleCheckMinutes: 3,
+  maxScheduleCheckMinutes: 60,
+  playbookMaxActiveRules: 12,
+  playbookMinSampleCount: 5,
+  playbookMaxCounterexamples: 3,
+} as const;
+
+/** 构建 `ai_native` 模式默认 `StrategyConfig`（极致自由策略空间 + 防爆仓物理安全带）。 */
+export function buildAiNativeDefaultConfig(): StrategyConfig {
+  return StrategyConfigSchema.parse({
+    name: 'AI 原生（实验）',
+    description: '全权工具化自由交易模式（仅保留防爆仓物理安全带）',
+    tradingMode: 'aggressive',
+    coinSource: {
+      sourceType: 'coinpool',
+      staticCoins: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+      useCoinPool: true,
+      useOITop: true,
+      coinPoolLimit: 20,
+      coinPoolRank: 'quote_volume',
+      minQuoteVolume24h: AI_NATIVE_SAFETY_BOUNDS.minQuoteVolume24hUsd,
+      excludeStablecoins: true,
+      minOpenInterestUsd: 0,
+      oiTopLimit: 10,
+      oiTopWindowHours: 4,
+      minScore: 0,
+    },
+    riskControl: {
+      maxPositions: AI_NATIVE_SAFETY_BOUNDS.maxPositions,
+      btcEthMaxLeverage: AI_NATIVE_SAFETY_BOUNDS.maxLeverage,
+      altcoinMaxLeverage: AI_NATIVE_SAFETY_BOUNDS.maxLeverage,
+      defaultLeverage: 5,
+      btcEthMaxPositionValueRatio: AI_NATIVE_SAFETY_BOUNDS.maxLeverage,
+      altcoinMaxPositionValueRatio: AI_NATIVE_SAFETY_BOUNDS.maxLeverage,
+      maxMarginUsage: 90,
+      minPositionSize: 5,
+      minRiskRewardRatio: 0,
+      minConfidence: 0,
+      riskPerTradePercent: AI_NATIVE_SAFETY_BOUNDS.maxSingleTradeRiskPct,
+      marginBasedLimit: false,
+      requireStopLoss: true,
+      requireTakeProfit: false,
+      marginMode: 'isolated',
+      priceProtectOnStop: false,
+      fallbackStopLossPercent: 2.5,
+      fallbackTakeProfitPercent: 7.5,
+      minStopLossFeeMultiple: 3,
+      breakevenTriggerPercent: 0,
+      trailingStopPercent: 0,
+      pendingEntryTimeoutMinutes: 60,
+      fallbackRoundTripFeeRate: 0.001,
+    },
+    drawdownGuard: {
+      enabled: false,
+    },
+    throttle: {
+      minHoldMinutes: 0,
+      reentryCooldownMinutes: 5,
+      maxEntriesPerCycle: AI_NATIVE_SAFETY_BOUNDS.maxPositions,
+      maxEntriesPerHour: 12,
+    },
+    circuitBreaker: {
+      maxDailyLossPercent: AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct,
+      maxTotalDrawdownPercent: AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct,
+      safeModeAfterFailures: 3,
+    },
+  });
+}
+
+function clampInt(raw: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(raw)));
+}
+
+function clampPositiveMax(raw: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) return fallback;
+  return Math.max(min, Math.min(max, raw));
+}
+
+/**
+ * 将任意 `StrategyConfig` 钳制到 `ai_native` 物理安全带边界之内（纯函数，不修改原对象）。
+ *
+ * 强制不变量：
+ * - `requireStopLoss: true`（禁止无硬止损裸奔）；
+ * - `requireTakeProfit: false`（止盈可选，允许纯硬止损 + 追踪）；
+ * - `marginMode: 'isolated'`（与逐仓强平距 ≥ 2.5×SL 配合防止连环爆仓）；
+ * - `maxPositions` ∈ `[1, 6]`；`btcEthMaxLeverage` / `altcoinMaxLeverage` ∈ `[1, 20]`；
+ * - `riskPerTradePercent` ∈ `[0.1, 5]` 且关闭 `marginBasedLimit`（禁止绕过单笔 5% 风险上限）；
+ * - `coinSource.minQuoteVolume24h ≥ 3_000_000` 且 `excludeStablecoins: true`；
+ * - 日亏熔断（≤ 20%）与总回撤熔断（≤ 40%）不可设为 0 关闭；
+ * - 清除 `managedRiskProfile`，避免被误套进智能托管三档护栏。
+ */
+export function clampAiNativeConfig(cfg: StrategyConfig): StrategyConfig {
+  const rc = cfg.riskControl;
+  const cb = cfg.circuitBreaker;
+  const cs = cfg.coinSource;
+  const bounds = AI_NATIVE_SAFETY_BOUNDS;
+
+  const maxPositions = clampInt(rc.maxPositions, 1, bounds.maxPositions, bounds.maxPositions);
+  const btcEthMaxLeverage = clampInt(rc.btcEthMaxLeverage, 1, bounds.maxLeverage, bounds.maxLeverage);
+  const altcoinMaxLeverage = clampInt(rc.altcoinMaxLeverage, 1, bounds.maxLeverage, bounds.maxLeverage);
+  const defaultLeverage = clampInt(
+    rc.defaultLeverage,
+    1,
+    Math.min(btcEthMaxLeverage, altcoinMaxLeverage),
+    Math.min(5, btcEthMaxLeverage, altcoinMaxLeverage),
+  );
+  const btcEthMaxPositionValueRatio = clampPositiveMax(
+    rc.btcEthMaxPositionValueRatio,
+    0.01,
+    bounds.maxLeverage,
+    bounds.maxLeverage,
+  );
+  const altcoinMaxPositionValueRatio = clampPositiveMax(
+    rc.altcoinMaxPositionValueRatio,
+    0.01,
+    bounds.maxLeverage,
+    bounds.maxLeverage,
+  );
+  const maxMarginUsage = clampPositiveMax(rc.maxMarginUsage, 1, 90, 90);
+  const riskPerTradePercent = clampPositiveMax(
+    rc.riskPerTradePercent,
+    0.1,
+    bounds.maxSingleTradeRiskPct,
+    bounds.maxSingleTradeRiskPct,
+  );
+  const minStopLossFeeMultiple =
+    !Number.isFinite(rc.minStopLossFeeMultiple) || rc.minStopLossFeeMultiple <= 0
+      ? 3
+      : Math.min(50, rc.minStopLossFeeMultiple);
+  const minConfidence = Number.isFinite(rc.minConfidence)
+    ? Math.max(0, Math.min(100, Math.trunc(rc.minConfidence)))
+    : 0;
+  const minRiskRewardRatio =
+    Number.isFinite(rc.minRiskRewardRatio) && rc.minRiskRewardRatio >= 0
+      ? Math.min(50, rc.minRiskRewardRatio)
+      : 0;
+
+  const minQuoteVolume24h =
+    !Number.isFinite(cs.minQuoteVolume24h) || cs.minQuoteVolume24h < bounds.minQuoteVolume24hUsd
+      ? bounds.minQuoteVolume24hUsd
+      : cs.minQuoteVolume24h;
+
+  const maxDailyLossPercent =
+    !Number.isFinite(cb.maxDailyLossPercent) ||
+    cb.maxDailyLossPercent <= 0 ||
+    cb.maxDailyLossPercent > bounds.defaultDailyLossPct
+      ? bounds.defaultDailyLossPct
+      : cb.maxDailyLossPercent;
+  const maxTotalDrawdownPercent =
+    !Number.isFinite(cb.maxTotalDrawdownPercent) ||
+    cb.maxTotalDrawdownPercent <= 0 ||
+    cb.maxTotalDrawdownPercent > bounds.defaultTotalDrawdownPct
+      ? bounds.defaultTotalDrawdownPct
+      : cb.maxTotalDrawdownPercent;
+
+  return {
+    ...cfg,
+    managedRiskProfile: undefined,
+    coinSource: {
+      ...cs,
+      minQuoteVolume24h,
+      excludeStablecoins: true,
+    },
+    riskControl: {
+      ...rc,
+      maxPositions,
+      btcEthMaxLeverage,
+      altcoinMaxLeverage,
+      defaultLeverage,
+      btcEthMaxPositionValueRatio,
+      altcoinMaxPositionValueRatio,
+      maxMarginUsage,
+      riskPerTradePercent,
+      marginBasedLimit: false,
+      requireStopLoss: true,
+      requireTakeProfit: false,
+      marginMode: 'isolated',
+      minStopLossFeeMultiple,
+      minConfidence,
+      minRiskRewardRatio,
+    },
+    circuitBreaker: {
+      ...cb,
+      maxDailyLossPercent,
+      maxTotalDrawdownPercent,
+    },
+  };
+}
+
 /**
  * Style presets mirroring the three trading modes. These only seed the
  * *prompt* sections and a few numeric knobs — the user is free to edit

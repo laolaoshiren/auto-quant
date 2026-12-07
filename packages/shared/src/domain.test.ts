@@ -22,6 +22,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  AI_DRIVEN_MODES,
+  AI_NATIVE_PLAYBOOK_TAGS,
+  AiNativePlaybookLabels,
   beijingDayStartIso,
   CLOSE_REASON_LABELS,
   CLOSE_REASONS,
@@ -29,19 +32,31 @@ import {
   fmtBeijingTime,
   exchangeErrorCode,
   exchangeErrorLabel,
+  isAiDriven,
+  isAiNative,
   LOG_SCOPE_ICONS,
   LOG_SCOPE_LABELS,
   logScopeKind,
   logScopeLabel,
   marginPercentToPricePercent,
+  normalizeAiNativePlaybook,
   normalizeTraderMode,
+  TRADER_MODES,
+  usesLlm,
+  usesManagedRadar,
+  usesManagedRiskProfile,
+  usesModelPicker,
 } from './domain.js';
+import { RawDecisionSchema } from './decision.js';
 import {
   AI_MANAGED_HARD_LIMITS,
+  AI_NATIVE_SAFETY_BOUNDS,
   MANAGED_RISK_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  buildAiNativeDefaultConfig,
   clampAiManagedHardLimits,
+  clampAiNativeConfig,
   defaultStrategyConfig,
   inferManagedRiskProfile,
   unboundedAiManagedConfig,
@@ -672,14 +687,161 @@ test('出厂默认值本身不变 —— 传统策略模式仍然有它自己的
 });
 
 test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev / ai_team 与未知模式码', () => {
+  assert.deepEqual(TRADER_MODES, ['strategy', 'ai_managed', 'quant', 'ai_native']);
   assert.equal(normalizeTraderMode('strategy'), 'strategy');
   assert.equal(normalizeTraderMode('ai_managed'), 'ai_managed');
+  assert.equal(normalizeTraderMode('quant'), 'quant');
+  assert.equal(normalizeTraderMode('ai_native'), 'ai_native');
   assert.equal(normalizeTraderMode('ai_team'), 'strategy');
   assert.equal(normalizeTraderMode('jev'), 'strategy');
   assert.equal(normalizeTraderMode(''), 'strategy');
   assert.equal(normalizeTraderMode(null), 'strategy');
   assert.equal(normalizeTraderMode(undefined), 'strategy');
   assert.equal(normalizeTraderMode('unknown_future_mode'), 'strategy');
+});
+
+test('★★★ ai_native 模式谓词隔离正确且不误套托管雷达/三档护栏', () => {
+  assert.ok(AI_DRIVEN_MODES.includes('ai_native'));
+  assert.equal(isAiDriven('ai_native'), true);
+  assert.equal(isAiNative('ai_native'), true);
+  assert.equal(isAiNative('ai_managed'), false);
+  assert.equal(isAiNative('quant'), false);
+  assert.equal(isAiNative('strategy'), false);
+
+  assert.equal(usesModelPicker('strategy'), true);
+  assert.equal(usesModelPicker('ai_native'), true);
+  assert.equal(usesModelPicker('ai_managed'), false);
+  assert.equal(usesModelPicker('quant'), false);
+
+  assert.equal(usesManagedRadar('ai_managed'), true);
+  assert.equal(usesManagedRadar('quant'), true);
+  assert.equal(usesManagedRadar('ai_native'), false);
+  assert.equal(usesManagedRadar('strategy'), false);
+
+  assert.equal(usesManagedRiskProfile('ai_managed'), true);
+  assert.equal(usesManagedRiskProfile('quant'), true);
+  assert.equal(usesManagedRiskProfile('ai_native'), false);
+  assert.equal(usesManagedRiskProfile('strategy'), false);
+
+  assert.equal(usesLlm('ai_native'), true);
+  assert.equal(usesLlm('quant'), false);
+});
+
+test('★★★ AI_NATIVE_PLAYBOOK_TAGS 穷尽中文标签、归一化与 RawDecisionSchema 解析', () => {
+  assert.equal(AI_NATIVE_PLAYBOOK_TAGS.length, 8);
+  for (const tag of AI_NATIVE_PLAYBOOK_TAGS) {
+    const label = AiNativePlaybookLabels[tag];
+    assert.ok(typeof label === 'string' && label.length > 0, `缺少 ${tag} 中文标签`);
+    assert.notEqual(label, tag, `${tag} 标签不应等于英文机器码`);
+    assert.equal(normalizeAiNativePlaybook(tag), tag);
+    const parsed = RawDecisionSchema.parse({ symbol: 'BTCUSDT', action: 'open_long', playbook: tag });
+    assert.equal(parsed.playbook, tag);
+  }
+  assert.equal(normalizeAiNativePlaybook(null), null);
+  assert.equal(normalizeAiNativePlaybook(undefined), null);
+  assert.equal(normalizeAiNativePlaybook('unknown_tag'), null);
+  assert.equal(RawDecisionSchema.parse({ symbol: 'BTCUSDT', action: 'hold', playbook: null }).playbook, null);
+  assert.equal(RawDecisionSchema.parse({ symbol: 'BTCUSDT', action: 'hold' }).playbook, undefined);
+});
+
+test('★★★ buildAiNativeDefaultConfig 与 clampAiNativeConfig 锁死防爆仓物理安全带', () => {
+  const def = buildAiNativeDefaultConfig();
+  assert.equal(def.managedRiskProfile, undefined);
+  assert.equal(def.riskControl.maxPositions, AI_NATIVE_SAFETY_BOUNDS.maxPositions);
+  assert.equal(def.riskControl.btcEthMaxLeverage, AI_NATIVE_SAFETY_BOUNDS.maxLeverage);
+  assert.equal(def.riskControl.altcoinMaxLeverage, AI_NATIVE_SAFETY_BOUNDS.maxLeverage);
+  assert.equal(def.riskControl.riskPerTradePercent, AI_NATIVE_SAFETY_BOUNDS.maxSingleTradeRiskPct);
+  assert.equal(def.riskControl.requireStopLoss, true);
+  assert.equal(def.riskControl.requireTakeProfit, false);
+  assert.equal(def.riskControl.marginMode, 'isolated');
+  assert.equal(def.riskControl.marginBasedLimit, false);
+  assert.equal(def.coinSource.minQuoteVolume24h, AI_NATIVE_SAFETY_BOUNDS.minQuoteVolume24hUsd);
+  assert.equal(def.coinSource.excludeStablecoins, true);
+  assert.equal(def.circuitBreaker.maxDailyLossPercent, AI_NATIVE_SAFETY_BOUNDS.defaultDailyLossPct);
+  assert.equal(def.circuitBreaker.maxTotalDrawdownPercent, AI_NATIVE_SAFETY_BOUNDS.defaultTotalDrawdownPct);
+
+  const dirty: ReturnType<typeof buildAiNativeDefaultConfig> = {
+    ...def,
+    managedRiskProfile: 'aggressive',
+    coinSource: { ...def.coinSource, minQuoteVolume24h: 100_000, excludeStablecoins: false },
+    riskControl: {
+      ...def.riskControl,
+      maxPositions: 18,
+      btcEthMaxLeverage: 125,
+      altcoinMaxLeverage: 50,
+      defaultLeverage: 40,
+      btcEthMaxPositionValueRatio: 50,
+      altcoinMaxPositionValueRatio: 30,
+      maxMarginUsage: 100,
+      riskPerTradePercent: 15,
+      marginBasedLimit: true,
+      requireStopLoss: false,
+      requireTakeProfit: true,
+      marginMode: 'crossed',
+      minStopLossFeeMultiple: 0,
+    },
+    circuitBreaker: {
+      ...def.circuitBreaker,
+      maxDailyLossPercent: 0,
+      maxTotalDrawdownPercent: 80,
+    },
+  };
+  const clamped = clampAiNativeConfig(dirty);
+  assert.equal(clamped.managedRiskProfile, undefined);
+  assert.equal(clamped.coinSource.minQuoteVolume24h, 3_000_000);
+  assert.equal(clamped.coinSource.excludeStablecoins, true);
+  assert.equal(clamped.riskControl.maxPositions, 6);
+  assert.equal(clamped.riskControl.btcEthMaxLeverage, 20);
+  assert.equal(clamped.riskControl.altcoinMaxLeverage, 20);
+  assert.equal(clamped.riskControl.defaultLeverage, 20);
+  assert.equal(clamped.riskControl.btcEthMaxPositionValueRatio, 20);
+  assert.equal(clamped.riskControl.altcoinMaxPositionValueRatio, 20);
+  assert.equal(clamped.riskControl.maxMarginUsage, 90);
+  assert.equal(clamped.riskControl.riskPerTradePercent, 5);
+  assert.equal(clamped.riskControl.marginBasedLimit, false);
+  assert.equal(clamped.riskControl.requireStopLoss, true);
+  assert.equal(clamped.riskControl.requireTakeProfit, false);
+  assert.equal(clamped.riskControl.marginMode, 'isolated');
+  assert.equal(clamped.riskControl.minStopLossFeeMultiple, 3);
+  assert.equal(clamped.circuitBreaker.maxDailyLossPercent, 20);
+  assert.equal(clamped.circuitBreaker.maxTotalDrawdownPercent, 40);
+
+  // 合法更保守的自定义值必须保留，不被强行抬高
+  const conservativeCustom = clampAiNativeConfig({
+    ...def,
+    coinSource: { ...def.coinSource, minQuoteVolume24h: 10_000_000 },
+    riskControl: {
+      ...def.riskControl,
+      maxPositions: 3,
+      btcEthMaxLeverage: 10,
+      altcoinMaxLeverage: 8,
+      defaultLeverage: 4,
+      riskPerTradePercent: 2.5,
+      maxMarginUsage: 60,
+    },
+    circuitBreaker: {
+      ...def.circuitBreaker,
+      maxDailyLossPercent: 10,
+      maxTotalDrawdownPercent: 25,
+    },
+  });
+  assert.equal(conservativeCustom.coinSource.minQuoteVolume24h, 10_000_000);
+  assert.equal(conservativeCustom.riskControl.maxPositions, 3);
+  assert.equal(conservativeCustom.riskControl.btcEthMaxLeverage, 10);
+  assert.equal(conservativeCustom.riskControl.altcoinMaxLeverage, 8);
+  assert.equal(conservativeCustom.riskControl.defaultLeverage, 4);
+  assert.equal(conservativeCustom.riskControl.riskPerTradePercent, 2.5);
+  assert.equal(conservativeCustom.riskControl.maxMarginUsage, 60);
+  assert.equal(conservativeCustom.circuitBreaker.maxDailyLossPercent, 10);
+  assert.equal(conservativeCustom.circuitBreaker.maxTotalDrawdownPercent, 25);
+
+  // 非法 <= 0 / NaN 边界兜底
+  const zeroPos = clampAiNativeConfig({
+    ...def,
+    riskControl: { ...def.riskControl, maxPositions: 0, riskPerTradePercent: Number.NaN },
+  });
+  assert.equal(zeroPos.riskControl.maxPositions, 1);
+  assert.equal(zeroPos.riskControl.riskPerTradePercent, 5);
 });
 
 test('★★★ P2 #11：LOG_SCOPE_LABELS / LOG_SCOPE_ICONS / logScopeKind 覆盖全部服务端 createLogger scope', () => {

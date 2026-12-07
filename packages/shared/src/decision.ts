@@ -1,6 +1,47 @@
 import { z } from 'zod';
 
 /* -------------------------------------------------------------------------- */
+/*  AI Native playbook tags — shared across Decision & TradeRecord             */
+/* -------------------------------------------------------------------------- */
+
+/** AI 原生模式（`ai_native`）单笔交易剧本标签（用于按策略风格归因统计）。 */
+export const AI_NATIVE_PLAYBOOK_TAGS = [
+  'trend_breakout',
+  'trend_pullback',
+  'range_reversion',
+  'independent_alpha',
+  'pair_hedge',
+  'event_catalyst',
+  'squeeze_fade',
+  'custom',
+] as const;
+
+export type AiNativePlaybookTag = (typeof AI_NATIVE_PLAYBOOK_TAGS)[number];
+export const AiNativePlaybookTagSchema = z.enum(AI_NATIVE_PLAYBOOK_TAGS);
+
+/** 剧本标签对应的紧凑中文短标（展示层与通知层统一单一真相）。 */
+export const AiNativePlaybookLabels: Record<AiNativePlaybookTag, string> = {
+  trend_breakout: '趋势突破',
+  trend_pullback: '趋势回踩',
+  range_reversion: '震荡回归',
+  independent_alpha: '独立强势',
+  pair_hedge: '多空对冲',
+  event_catalyst: '事件催化',
+  squeeze_fade: '逼空反转',
+  custom: '自定义',
+};
+
+/** 将外部/数据库中的原始剧本标签安全归一为受支持的 {@link AiNativePlaybookTag}（未知或空返回 `null`）。 */
+export function normalizeAiNativePlaybook(
+  raw: string | null | undefined,
+): AiNativePlaybookTag | null {
+  if (!raw) return null;
+  return (AI_NATIVE_PLAYBOOK_TAGS as readonly string[]).includes(raw)
+    ? (raw as AiNativePlaybookTag)
+    : null;
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Decision — the exact contract the language model must speak                 */
 /* -------------------------------------------------------------------------- */
 
@@ -280,6 +321,8 @@ export const RawDecisionSchema = z.object({
   setup_score: z.number().min(0).max(100).optional(),
   /** 上面那个分数是**按什么打出来的**（一句话，便于以后对照）。 */
   setup_score_basis: z.string().optional(),
+  /** AI 原生模式（`ai_native`）可选剧本标签，用于后续按剧本统计归因。 */
+  playbook: AiNativePlaybookTagSchema.nullable().optional(),
   reasoning: z.string().optional(),
 });
 /**
@@ -441,6 +484,8 @@ export interface Decision {
   setupScore: number | null;
   /** 打分依据（一句话）。没给时是空串。 */
   setupScoreBasis: string;
+  /** AI 原生模式（`ai_native`）可选剧本标签（`null`/省略 = 未标注）。 */
+  playbook?: AiNativePlaybookTag | null;
   /** Human-readable notes describing every risk-engine adjustment. */
   adjustments: string[];
 }

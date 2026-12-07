@@ -54,6 +54,10 @@ export interface AgentMemoryRow {
   netPnl: number;
   lesson: string;
   tagsJson: string;
+  /** 是否已经过平仓后反事实行情（+4h/+12h）核验（M28 新增，历史行默认为 `false`）。 */
+  verifiedByCf: boolean;
+  /** 反事实核验裁决码（M28 新增，未核验时为 `null`）。 */
+  cfVerdict: string | null;
 }
 
 export interface AgentRunRow {
@@ -113,6 +117,8 @@ interface RawMemory {
   net_pnl: number;
   lesson: string;
   tags_json: string;
+  verified_by_cf?: number | null;
+  cf_verdict?: string | null;
 }
 
 interface RawRun {
@@ -157,6 +163,8 @@ const toMemory = (r: RawMemory): AgentMemoryRow => ({
   netPnl: r.net_pnl,
   lesson: r.lesson,
   tagsJson: r.tags_json,
+  verifiedByCf: r.verified_by_cf === 1,
+  cfVerdict: r.cf_verdict ?? null,
 });
 
 /**
@@ -388,6 +396,8 @@ export const agentMemory = {
     netPnl: number;
     lesson: string;
     tags: string[];
+    verifiedByCf?: boolean;
+    cfVerdict?: string | null;
   }): boolean {
     const existing = getDb().get<{ id: number }>(
       'SELECT id FROM agent_memory WHERE trade_id = ?',
@@ -396,8 +406,9 @@ export const agentMemory = {
     if (existing) return false;
     getDb().run(
       `INSERT INTO agent_memory (
-         trader_id, trade_id, created_at, symbol, close_reason, net_pnl, lesson, tags_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         trader_id, trade_id, created_at, symbol, close_reason, net_pnl, lesson, tags_json,
+         verified_by_cf, cf_verdict
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.traderId,
       input.tradeId,
       new Date().toISOString(),
@@ -406,9 +417,49 @@ export const agentMemory = {
       input.netPnl,
       input.lesson,
       JSON.stringify(input.tags),
+      input.verifiedByCf ? 1 : 0,
+      input.cfVerdict ?? null,
     );
     noteAgentWrite();
     return true;
+  },
+
+  /** 按 `trade_id` 读取单条复盘记忆（不存在返回 `null`）。 */
+  getByTradeId(tradeId: number): AgentMemoryRow | null {
+    const row = getDb().get<RawMemory>(
+      'SELECT * FROM agent_memory WHERE trade_id = ?',
+      tradeId,
+    );
+    return row ? toMemory(row) : null;
+  },
+
+  /**
+   * 反事实行情（+4h/+12h）就绪后更新已有复盘记忆的延迟真相结论与标记；
+   * 若该 `trade_id` 尚无记录返回 `false`（调用方可改用 `insert({ ..., verifiedByCf: true })`）。
+   */
+  updateCounterfactual(input: {
+    tradeId: number;
+    cfVerdict: string | null;
+    verifiedByCf?: boolean;
+    lesson?: string;
+    tags?: string[];
+  }): boolean {
+    const sets: string[] = ['verified_by_cf = ?', 'cf_verdict = ?'];
+    const params: unknown[] = [input.verifiedByCf === false ? 0 : 1, input.cfVerdict ?? null];
+    if (input.lesson !== undefined) {
+      sets.push('lesson = ?');
+      params.push(input.lesson);
+    }
+    if (input.tags !== undefined) {
+      sets.push('tags_json = ?');
+      params.push(JSON.stringify(input.tags));
+    }
+    params.push(input.tradeId);
+    const { changes } = getDb().run(
+      `UPDATE agent_memory SET ${sets.join(', ')} WHERE trade_id = ?`,
+      ...params,
+    );
+    return changes > 0;
   },
 
   /** 最近若干条（全局），用于让模型看到"最近学到了什么"。 */

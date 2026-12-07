@@ -1,5 +1,5 @@
-import type { CloseReason, TradeRecord } from '@aq/shared';
-import { beijingDayStartIso } from '@aq/shared';
+import type { AiNativePlaybookTag, CloseReason, TradeRecord } from '@aq/shared';
+import { beijingDayStartIso, normalizeAiNativePlaybook } from '@aq/shared';
 /* 净盈亏的唯一算式 —— 见 `netPnlOf` 的注释（资金费的符号）。 */
 import { netPnlOf } from '../binance/income.js';
 import { getDb } from '../db/index.js';
@@ -50,6 +50,8 @@ interface TradeRow {
    * 入场那一单的保证金模式。补录的回合或 v14 之前的订单没有匹配行时是 `null`。
    */
   entry_margin_type?: string | null;
+  /** 开仓策略剧本标签（`trades.playbook`，M28 新增；历史行与非 `ai_native` 为 `null`）。 */
+  playbook?: string | null;
 }
 
 function toTrade(row: TradeRow): TradeRecord {
@@ -87,6 +89,7 @@ function toTrade(row: TradeRow): TradeRecord {
      * `TradeRecord.marginType` 上的说明。
      */
     marginType: normalizeMarginMode(row.entry_margin_type) ?? undefined,
+    playbook: normalizeAiNativePlaybook(row.playbook),
   };
 }
 
@@ -948,6 +951,8 @@ export const trades = {
      * 那时为空是正确的（不是"丢了"，而是**那条路径本来就没有决策上下文**）。
      */
     intelKeys?: readonly string[];
+    /** 可选开仓策略剧本标签（M28 新增；省略或无效值落库为 `NULL`，完全向后兼容）。 */
+    playbook?: AiNativePlaybookTag | null;
   }): { id: number; created: boolean } {
     const closedAt = input.closedAt ?? now();
 
@@ -1011,8 +1016,9 @@ export const trades = {
       `INSERT INTO trades (
          trader_id, symbol, side, quantity, entry_price, exit_price, leverage,
          pnl, pnl_percent, fee, close_reason, opened_at, closed_at, hold_minutes,
-         entry_fee, funding_fee, net_pnl, source, entry_order_id, exit_order_id, intel_keys
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         entry_fee, funding_fee, net_pnl, source, entry_order_id, exit_order_id, intel_keys,
+         playbook
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       input.traderId,
       input.symbol,
       input.side,
@@ -1040,6 +1046,7 @@ export const trades = {
        * 也让 225 笔历史成交的语义保持一致（它们确实没有情报归因）。
        */
       JSON.stringify(input.intelKeys ?? []),
+      normalizeAiNativePlaybook(input.playbook),
     );
     return { id: lastInsertRowid, created: true };
   },

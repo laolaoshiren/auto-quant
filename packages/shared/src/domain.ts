@@ -1,6 +1,13 @@
 import { z } from 'zod';
 import type { CoinSourceType, ManagedRiskProfileId, StrategyConfig, TradingMode } from './strategy.js';
-import type { Decision } from './decision.js';
+import type { AiNativePlaybookTag, Decision } from './decision.js';
+export {
+  AI_NATIVE_PLAYBOOK_TAGS,
+  AiNativePlaybookLabels,
+  AiNativePlaybookTagSchema,
+  normalizeAiNativePlaybook,
+  type AiNativePlaybookTag,
+} from './decision.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Exchanges                                                                  */
@@ -165,10 +172,11 @@ export interface DiscoveredModel {
  * | `strategy` | 固定策略：参数由人对策略配置决定 |
  * | `ai_managed` | **智能托管**：AI500 雷达 + 三段式原生工具循环 + 不可绕过硬风控 |
  * | `quant` | **纯量化**：零 LLM 确定性代码引擎（AI500 v3 雷达 + WFO 4 切分验证护栏 + 30s 机械守卫） |
+ * | `ai_native` | **AI 原生（实验）**：全权工具化自由交易循环 + 旁路情报中枢 + 仅保留防爆仓物理安全带 |
  *
  * ⚠️ **隔离纪律**：每个模式必须走**独立代码路径**。
  */
-export const TRADER_MODES = ['strategy', 'ai_managed', 'quant'] as const;
+export const TRADER_MODES = ['strategy', 'ai_managed', 'quant', 'ai_native'] as const;
 export type TraderMode = (typeof TRADER_MODES)[number];
 
 /**
@@ -178,20 +186,25 @@ export type TraderMode = (typeof TRADER_MODES)[number];
  * 读库反序列化时统一降级为 `'strategy'`，确保服务启动与列表读取绝不抛出异常。
  */
 export function normalizeTraderMode(raw: string | null | undefined): TraderMode {
-  if (raw === 'ai_managed' || raw === 'strategy' || raw === 'quant') {
+  if (raw === 'ai_managed' || raw === 'strategy' || raw === 'quant' || raw === 'ai_native') {
     return raw;
   }
   return 'strategy';
 }
 
 /**
- * 独立于用户自建策略表（`strategyId === null`）的托管/量化模式 —— 加新模式时**必须**在这里登记。
+ * 独立于用户自建策略表（`strategyId === null`）的托管/量化/AI 原生模式 —— 加新模式时**必须**在这里登记。
  */
-export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed', 'quant'];
+export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed', 'quant', 'ai_native'];
 
 /** 这个模式是不是独立运行（不引用用户策略表）。 */
 export function isAiDriven(mode: TraderMode): boolean {
   return AI_DRIVEN_MODES.includes(mode);
+}
+
+/** 是否为「AI 原生（实验）」全权工具化交易模式。 */
+export function isAiNative(mode: TraderMode): boolean {
+  return mode === 'ai_native';
 }
 
 /** 是否复用 AI500 v3 全市场雷达、CPPI 回撤降档、30s 机械保护与论点/归因闭环。 */
@@ -221,10 +234,12 @@ export const AI_MANAGED_PRESET_MODEL = 'workbuddy/deepseek-v4.1-flash';
  * 这个模式在创建/编辑机器人时，是否需要从「AI 模型」列表里挑选模型。
  *
  * - `strategy`（固定策略）：需要从「AI 模型」列表挑选；
- * - `ai_managed`（智能托管）：统一走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}。
+ * - `ai_native`（AI 原生 · 实验）：支持从「AI 模型」列表自由挑选（未选时回落默认预设模型）；
+ * - `ai_managed`（智能托管）：统一走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}；
+ * - `quant`（纯量化）：零 LLM，无需选择模型。
  */
 export function usesModelPicker(mode: TraderMode): boolean {
-  return mode === 'strategy';
+  return mode === 'strategy' || mode === 'ai_native';
 }
 
 export type TraderStatus = 'running' | 'stopped' | 'starting' | 'error' | 'safe_mode';
@@ -739,6 +754,8 @@ export interface TradeRecord {
    *   · **取不到就是取不到，绝不默认成 `'cross'`** —— 那等于编一个事实。
    */
   marginType?: MarginMode;
+  /** 开仓所选策略剧本标签（`trades.playbook`，M28 新增，历史行或非 `ai_native` 为 `null`）。 */
+  playbook?: AiNativePlaybookTag | null;
 }
 
 /**
@@ -2427,4 +2444,285 @@ export interface EventRadarSnapshot {
       telegramNotified: number;
     };
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  AI 原生（实验）轨迹、放弃机会反事实、策略手册与实时情报中枢契约                 */
+/* -------------------------------------------------------------------------- */
+
+/** 单次内置确定性工具调用轨迹（供决策流折叠展示与 JSONL 微调导出）。 */
+export interface AiNativeToolTraceEntry {
+  /** 所在 LLM 推理轮次（从 1 开始）。 */
+  round: number;
+  /** 模型返回的 tool_call ID（可选）。 */
+  callId?: string;
+  /** 工具名称（如 `scan_market`、`calc_trade_plan`）。 */
+  toolName: string;
+  /** 归一化后的工具入参对象。 */
+  args: Record<string, unknown>;
+  /** 精简后的返回值摘要（紧凑 JSON 或文本，≤ 2,500 字符）。 */
+  resultSummary: string;
+  /** 工具是否执行成功。 */
+  ok: boolean;
+  /** 失败时的错误信息（成功时省略或 `null`）。 */
+  error?: string | null;
+  /** 是否命中同轮同参去重缓存。 */
+  cached?: boolean;
+  /** 单次工具耗时（毫秒）。 */
+  durationMs: number;
+}
+
+/** AI 自进化策略手册原则状态。 */
+export type AiNativePlaybookRuleStatus = 'active' | 'disabled' | 'retired';
+
+/** AI 自进化策略手册原则（`ai_playbook_rules` 读出视图）。 */
+export interface AiNativePlaybookRule {
+  id: number;
+  traderId: number;
+  ruleKey: string;
+  title: string;
+  conditionText: string;
+  guidanceText: string;
+  status: AiNativePlaybookRuleStatus;
+  version: number;
+  sampleCount: number;
+  counterexamples: number;
+  /** 反例衰减权重：`1 / (1 + counterexamples)`。 */
+  effectiveWeight: number;
+  evidenceTradeIds: number[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** AI 自进化策略手册版本快照（`ai_playbook_revisions` 读出视图）。 */
+export interface AiNativePlaybookRevision {
+  id: number;
+  traderId: number;
+  ruleKey: string;
+  version: number;
+  title: string;
+  conditionText: string;
+  guidanceText: string;
+  status: AiNativePlaybookRuleStatus;
+  sampleCount: number;
+  counterexamples: number;
+  evidenceTradeIds: number[];
+  changeNote: string;
+  createdAt: string;
+}
+
+/** 放弃机会反事实裁决：躲坑 / 踏空 / 中性。 */
+export type AiSkippedOutcomeVerdict = 'dodged_loss' | 'missed_winner' | 'neutral';
+
+/** 重点考察后放弃标的及其 `+4h / +12h / +24h` 反事实走势回填视图。 */
+export interface AiSkippedOutcomeView {
+  id: number;
+  traderId: number;
+  decisionRecordId: number | null;
+  cycleNumber: number | null;
+  symbol: string;
+  intendedSide: PositionSide;
+  playbook: AiNativePlaybookTag | null;
+  refPrice: number;
+  reason: string;
+  price4h: number | null;
+  price12h: number | null;
+  price24h: number | null;
+  delta4hPct: number | null;
+  delta12hPct: number | null;
+  delta24hPct: number | null;
+  verdict: AiSkippedOutcomeVerdict | null;
+  evaluated4hAt: string | null;
+  evaluated12hAt: string | null;
+  evaluated24hAt: string | null;
+  createdAt: string;
+}
+
+/** 单条决策经物理安全带审核后的裁决摘要。 */
+export interface AiTrajectoryRiskVerdict {
+  symbol: string;
+  action: string;
+  approved: boolean;
+  reason?: string | null;
+  adjustments?: string[];
+}
+
+/** `ai_native` 单周期完整决策轨迹视图（`ai_trajectories`）。 */
+export interface AiTrajectoryView {
+  id: number;
+  traderId: number;
+  decisionRecordId: number | null;
+  cycleNumber: number | null;
+  modelId: string | null;
+  regime: string | null;
+  briefJson: string | null;
+  toolTrace: AiNativeToolTraceEntry[];
+  reasoning: string;
+  decisions: Decision[];
+  riskVerdicts: AiTrajectoryRiskVerdict[];
+  promptTokens: number | null;
+  completionTokens: number | null;
+  reasoningTokens: number | null;
+  cachedTokens: number | null;
+  costUsd: number | null;
+  latencyMs: number | null;
+  toolCallCount: number;
+  roundsUsed: number;
+  createdAt: string;
+}
+
+/** 列表分页用轻量轨迹摘要（不含完整 `briefJson` / `toolTrace` 正文）。 */
+export type AiTrajectorySummary = Omit<
+  AiTrajectoryView,
+  'briefJson' | 'toolTrace' | 'reasoning'
+> & {
+  hasBrief: boolean;
+  reasoningPreview: string;
+};
+
+/** 外部实时情报中枢查询范围。 */
+export type IntelHubScope = 'all' | 'macro' | 'news' | 'announcements' | 'sentiment' | 'defi';
+
+/** 预留付费/外部情报源插槽配置元数据（密钥永不明文出服务端）。 */
+export interface IntelHubPaidProviderSlot {
+  enabled: boolean;
+  hasApiKey: boolean;
+  label?: string;
+  endpointUrl?: string;
+}
+
+/** 外部实时情报中枢配置（`intel_hub_config`）。 */
+export interface IntelHubSettings {
+  enabled: boolean;
+  sources: {
+    eventRadar: boolean;
+    fearGreed: boolean;
+    extraNewsRss: boolean;
+    defiLlama: boolean;
+  };
+  customRssUrls: string[];
+  criticalWakeEnabled: boolean;
+  criticalWakeDebounceMinutes: number;
+  paidProviders?: {
+    cryptopanic?: IntelHubPaidProviderSlot;
+    coinglass?: IntelHubPaidProviderSlot;
+    webhook?: IntelHubPaidProviderSlot;
+  };
+}
+
+/** 外部实时情报中枢单条结构化快讯/事件。 */
+export interface IntelHubItem {
+  id: string;
+  scope: Exclude<IntelHubScope, 'all'>;
+  category: string;
+  severity: EventRadarSeverity;
+  source: string;
+  title: string;
+  summary: string;
+  url: string | null;
+  symbols: string[];
+  publishedAt: string;
+  detectedAt: string;
+}
+
+/** Alternative.me 恐慌贪婪指数快照。 */
+export interface IntelHubFearGreed {
+  value: number;
+  classification: string;
+  delta1d: number | null;
+  delta7d: number | null;
+  history7d: Array<{ date: string; value: number; classification: string }>;
+  updatedAt: string;
+}
+
+/** DefiLlama 稳定币与头部公链 TVL 资金流快照。 */
+export interface IntelHubDefiFlows {
+  stablecoinTotalUsd: number;
+  stablecoinChange1dUsd: number | null;
+  stablecoinChange1dPct: number | null;
+  stablecoinChange7dUsd: number | null;
+  stablecoinChange7dPct: number | null;
+  topStablecoins: Array<{
+    symbol: string;
+    circulatingUsd: number;
+    change7dPct: number | null;
+  }>;
+  topChains: Array<{
+    name: string;
+    tvlUsd: number;
+    change1dPct: number | null;
+    change7dPct: number | null;
+  }>;
+  updatedAt: string;
+}
+
+/** 单个外部情报源健康状态。 */
+export interface IntelHubSourceHealth {
+  source: string;
+  ok: boolean;
+  lastSuccessAt: string | null;
+  lastAttemptAt: string | null;
+  lastError: string | null;
+  itemCount: number;
+}
+
+/** 外部实时情报中枢只读内存快照（0ms 读，Fail-Open）。 */
+export interface IntelHubSnapshot {
+  settings: IntelHubSettings;
+  items: IntelHubItem[];
+  upcomingMacro: UpcomingMacroEvent[];
+  fearGreed: IntelHubFearGreed | null;
+  defiFlows: IntelHubDefiFlows | null;
+  sources: IntelHubSourceHealth[];
+  updatedAt: string | null;
+}
+
+/** 10 大加密主流叙事板块 + 兜底 `other`。 */
+export type CryptoSectorId =
+  | 'majors'
+  | 'l1'
+  | 'l2'
+  | 'defi'
+  | 'ai'
+  | 'meme'
+  | 'rwa'
+  | 'gaming'
+  | 'infra'
+  | 'privacy'
+  | 'other';
+
+/** 板块领涨/领跌龙头摘要。 */
+export interface SectorBreadthTicker {
+  symbol: string;
+  changePct: number;
+  quoteVolumeUsd: number;
+}
+
+/** 单个板块涨跌宽度统计。 */
+export interface SectorBreadthItem {
+  sector: CryptoSectorId;
+  label: string;
+  count: number;
+  upCount: number;
+  downCount: number;
+  avgChangePct: number;
+  medianChangePct: number;
+  totalVolUsd: number;
+  leaders: SectorBreadthTicker[];
+  laggards: SectorBreadthTicker[];
+}
+
+/** 全市场与 10 大板块轮动宽度视图。 */
+export interface SectorBreadthView {
+  timeframe: '1h' | '4h' | '24h';
+  total: number;
+  upCount: number;
+  downCount: number;
+  flatCount: number;
+  advanceRatioPct: number;
+  medianChangePct: number;
+  surgeCount: number;
+  crashCount: number;
+  sectors: SectorBreadthItem[];
+  computedAt?: string;
 }

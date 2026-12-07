@@ -1187,6 +1187,117 @@ CREATE INDEX IF NOT EXISTS idx_trade_cf_trader_closed
   ON trade_counterfactuals(trader_id, closed_at DESC);
 `;
 
+/**
+ * Migration 28: AI 原生（实验）模式自进化与微调数据飞轮表（`ai_native`）。
+ *
+ * 严格增量追加、零破坏既有账本：
+ *   1. `ai_trajectories`       — 单周期完整多轮决策与工具调用轨迹（由 `aiNativeStore` 按单机 2,000 条有界保留）；
+ *   2. `ai_skipped_outcomes`   — 重点考察后放弃标的及其 `+4h / +12h / +24h` 反事实行情回填；
+ *   3. `ai_playbook_rules`     — AI 自进化持久化策略手册（最多 12 条活跃、≥ 5 样本、3 次反例自动退休）；
+ *   4. `ai_playbook_revisions` — 策略手册版本快照（支持事务回滚与审计）；
+ *   5. `trades.playbook`       — 可空开仓剧本标签列；
+ *   6. `agent_memory.verified_by_cf` / `cf_verdict` — 反事实行情确认后的延迟真相复盘标记。
+ *
+ * 所有新表均以 `REFERENCES traders(id) ON DELETE CASCADE` 级联清理，删除机器人不留孤儿行。
+ */
+const M28_AI_NATIVE_EVOLUTION = /* sql */ `
+CREATE TABLE IF NOT EXISTS ai_trajectories (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  trader_id          INTEGER NOT NULL REFERENCES traders(id) ON DELETE CASCADE,
+  decision_record_id INTEGER,
+  cycle_number       INTEGER,
+  model_id           TEXT,
+  regime             TEXT,
+  brief_json         TEXT,
+  tool_trace_json    TEXT    NOT NULL DEFAULT '[]',
+  reasoning          TEXT    NOT NULL DEFAULT '',
+  decisions_json     TEXT    NOT NULL DEFAULT '[]',
+  risk_verdicts_json TEXT    NOT NULL DEFAULT '[]',
+  prompt_tokens      INTEGER,
+  completion_tokens  INTEGER,
+  reasoning_tokens   INTEGER,
+  cached_tokens      INTEGER,
+  cost_usd           REAL,
+  latency_ms         INTEGER,
+  tool_call_count    INTEGER NOT NULL DEFAULT 0,
+  rounds_used        INTEGER NOT NULL DEFAULT 0,
+  created_at         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_trajectories_trader_created
+  ON ai_trajectories(trader_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_trajectories_decision
+  ON ai_trajectories(decision_record_id);
+
+CREATE TABLE IF NOT EXISTS ai_skipped_outcomes (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  trader_id          INTEGER NOT NULL REFERENCES traders(id) ON DELETE CASCADE,
+  decision_record_id INTEGER,
+  cycle_number       INTEGER,
+  symbol             TEXT    NOT NULL,
+  intended_side      TEXT    NOT NULL,
+  playbook           TEXT,
+  ref_price          REAL    NOT NULL,
+  reason             TEXT    NOT NULL,
+  price_4h           REAL,
+  price_12h          REAL,
+  price_24h          REAL,
+  delta_4h_pct       REAL,
+  delta_12h_pct      REAL,
+  delta_24h_pct      REAL,
+  verdict            TEXT,
+  evaluated_4h_at    TEXT,
+  evaluated_12h_at   TEXT,
+  evaluated_24h_at   TEXT,
+  created_at         TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_skipped_trader_created
+  ON ai_skipped_outcomes(trader_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_skipped_eval_12h
+  ON ai_skipped_outcomes(evaluated_12h_at, created_at);
+
+CREATE TABLE IF NOT EXISTS ai_playbook_rules (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  trader_id               INTEGER NOT NULL REFERENCES traders(id) ON DELETE CASCADE,
+  rule_key                TEXT    NOT NULL,
+  title                   TEXT    NOT NULL,
+  condition_text          TEXT    NOT NULL,
+  guidance_text           TEXT    NOT NULL,
+  status                  TEXT    NOT NULL DEFAULT 'active',
+  version                 INTEGER NOT NULL DEFAULT 1,
+  sample_count            INTEGER NOT NULL DEFAULT 0,
+  counterexamples         INTEGER NOT NULL DEFAULT 0,
+  effective_weight        REAL    NOT NULL DEFAULT 1.0,
+  evidence_trade_ids_json TEXT    NOT NULL DEFAULT '[]',
+  created_at              TEXT    NOT NULL,
+  updated_at              TEXT    NOT NULL,
+  UNIQUE(trader_id, rule_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_playbook_rules_trader_status
+  ON ai_playbook_rules(trader_id, status, effective_weight DESC);
+
+CREATE TABLE IF NOT EXISTS ai_playbook_revisions (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  trader_id               INTEGER NOT NULL REFERENCES traders(id) ON DELETE CASCADE,
+  rule_key                TEXT    NOT NULL,
+  version                 INTEGER NOT NULL,
+  title                   TEXT    NOT NULL,
+  condition_text          TEXT    NOT NULL,
+  guidance_text           TEXT    NOT NULL,
+  status                  TEXT    NOT NULL,
+  sample_count            INTEGER NOT NULL,
+  counterexamples         INTEGER NOT NULL,
+  evidence_trade_ids_json TEXT    NOT NULL,
+  change_note             TEXT    NOT NULL DEFAULT '',
+  created_at              TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_playbook_revisions_key_ver
+  ON ai_playbook_revisions(trader_id, rule_key, version DESC);
+
+ALTER TABLE trades ADD COLUMN playbook TEXT;
+ALTER TABLE agent_memory ADD COLUMN verified_by_cf INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE agent_memory ADD COLUMN cf_verdict TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1227,4 +1338,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 25, name: 'position-booked-entry-fee', sql: M25_POSITION_BOOKED_ENTRY_FEE },
   { version: 26, name: 'security-and-hot-indexes', sql: M26_SECURITY_AND_HOT_INDEXES },
   { version: 27, name: 'trade-counterfactuals', sql: M27_TRADE_COUNTERFACTUALS },
+  { version: 28, name: 'ai-native-evolution', sql: M28_AI_NATIVE_EVOLUTION },
 ];

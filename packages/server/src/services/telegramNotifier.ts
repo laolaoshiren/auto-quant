@@ -196,6 +196,7 @@ export const TG_MODE_LABELS: Record<TraderMode, string> = {
   ai_managed: '智能托管',
   quant: '纯量化',
   strategy: '固定策略',
+  ai_native: 'AI 原生',
 };
 
 export function tgModeLabel(mode: TraderMode): string {
