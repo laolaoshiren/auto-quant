@@ -729,12 +729,24 @@ export interface AiSkippedOutcomeSummary {
 }
 
 export const aiSkippedOutcomes = {
-  /** 在单个事务内批量写入本轮重点考察后放弃的候选标的。 */
-  insertBatch(items: readonly InsertAiSkippedOutcomeInput[]): number[] {
+  /** 在单个事务内批量写入本轮重点考察后放弃的候选标的，并按单机上限自动裁剪已完成 `+24h` 回填的历史记录。 */
+  insertBatch(
+    items: readonly InsertAiSkippedOutcomeInput[],
+    options: { maxRetention?: number } = {},
+  ): number[] {
     if (items.length === 0) return [];
+    const retention = Math.max(
+      0,
+      Math.trunc(
+        options.maxRetention !== undefined && Number.isFinite(options.maxRetention)
+          ? options.maxRetention
+          : MAX_SKIPPED_OUTCOMES_PER_TRADER,
+      ),
+    );
     const db = getDb();
     return db.transaction(() => {
       const ids: number[] = [];
+      const touchedTraders = new Set<number>();
       const fallbackNow = nowIso();
       for (const item of items) {
         const symbol = item.symbol.trim().toUpperCase();
@@ -759,6 +771,10 @@ export const aiSkippedOutcomes = {
           item.createdAt ?? fallbackNow,
         );
         ids.push(lastInsertRowid);
+        touchedTraders.add(item.traderId);
+      }
+      for (const traderId of touchedTraders) {
+        this.trim(traderId, retention);
       }
       return ids;
     });
@@ -863,10 +879,20 @@ export const aiSkippedOutcomes = {
 
     if (sets.length === 0) return false;
     params.push(id);
-    const { changes } = getDb().run(
+    const db = getDb();
+    const { changes } = db.run(
       `UPDATE ai_skipped_outcomes SET ${sets.join(', ')} WHERE id = ?`,
       ...params,
     );
+    if (changes > 0 && patch.evaluated24hAt !== undefined && patch.evaluated24hAt !== null) {
+      const owner = db.get<{ trader_id: number }>(
+        'SELECT trader_id FROM ai_skipped_outcomes WHERE id = ?',
+        id,
+      );
+      if (owner) {
+        this.trim(owner.trader_id, MAX_SKIPPED_OUTCOMES_PER_TRADER);
+      }
+    }
     return changes > 0;
   },
 

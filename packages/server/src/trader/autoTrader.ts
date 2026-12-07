@@ -433,6 +433,7 @@ export class AutoTrader {
   private currentDecisionRecordId: number | null = null;
   /** `ai_native` 自主预约提前复查单次定时器（`schedule_next_check`，3..60 分钟，下轮开始或 `stop()` 时清理）。 */
   private aiNativeScheduledTimer: NodeJS.Timeout | null = null;
+  private aiNativeScheduledAtMs: number | null = null;
   private lastAiNativeScheduleArmedAtMs = 0;
   /** `ai_native` Tier-1 重大情报唤醒退订回调（`stop()` 时释放防泄漏）。 */
   private aiNativeIntelUnsub: (() => void) | null = null;
@@ -990,8 +991,15 @@ export class AutoTrader {
         : {}),
       ...(requestedMinutes === undefined ? {} : { requestedMinutes }),
     });
-    /* 记下真实触发时刻供界面倒计时（见 `nextCycleAt` 的说明）。 */
-    this.nextCycleAt = Date.now() + delayMs;
+    /* 记下真实触发时刻供界面倒计时；若本轮已预约更早的 `ai_native` 提前复查定时器，保留较早者。 */
+    const nowMs = Date.now();
+    const normalNext = nowMs + delayMs;
+    this.nextCycleAt =
+      this.aiNativeScheduledTimer !== null &&
+      this.aiNativeScheduledAtMs !== null &&
+      this.aiNativeScheduledAtMs > nowMs
+        ? Math.min(normalNext, this.aiNativeScheduledAtMs)
+        : normalNext;
     this.timer = setTimeout(() => {
       /*
        * ⚠️ **触发时立刻清空** —— 否则一轮正在跑的时候，界面会拿"已经过去的那个时刻"
@@ -2035,9 +2043,11 @@ export class AutoTrader {
       if (this.cycleInFlight) return;
       this.clearAiNativeScheduledCheck();
       this.emit('info', `[AI原生·情报唤醒] ${title} —— 5 秒后提前触发决策复查。`);
-      this.nextCycleAt = now + WAKE_DELAY_MS;
+      this.aiNativeScheduledAtMs = now + WAKE_DELAY_MS;
+      this.nextCycleAt = this.aiNativeScheduledAtMs;
       const t = setTimeout(() => {
         this.aiNativeScheduledTimer = null;
+        this.aiNativeScheduledAtMs = null;
         if (!this.running || this.cycleInFlight) return;
         this.nextCycleAt = null;
         void this.tick();
@@ -2064,6 +2074,7 @@ export class AutoTrader {
       clearTimeout(this.aiNativeScheduledTimer);
       this.aiNativeScheduledTimer = null;
     }
+    this.aiNativeScheduledAtMs = null;
   }
 
   private armAiNativeScheduledCheck(check: AiNativeScheduledCheck): void {
@@ -2084,6 +2095,7 @@ export class AutoTrader {
     this.clearAiNativeScheduledCheck();
     this.lastAiNativeScheduleArmedAtMs = now;
     const targetAt = now + effectiveDelayMs;
+    this.aiNativeScheduledAtMs = targetAt;
     if (this.nextCycleAt === null || targetAt < this.nextCycleAt) {
       this.nextCycleAt = targetAt;
     }
@@ -2099,6 +2111,7 @@ export class AutoTrader {
     );
     const timer = setTimeout(() => {
       this.aiNativeScheduledTimer = null;
+      this.aiNativeScheduledAtMs = null;
       if (!this.running || this.cycleInFlight) return;
       this.pendingAiNativeWakeReason = {
         reason: `ai_scheduled: ${cleanReason}`,

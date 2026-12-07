@@ -210,4 +210,23 @@ test('★★★ 三处调用点都必须用 pickAtrSeries，且传入配置的 a
 
   /* 前置断言：确认两个文件都真的读到了（否则"零个问题"是因为没扫到东西）。 */
   assert.ok(files[0]![1].length > 1000 && files[1]![1].length > 1000, '★ 源码语料没读到');
+
+  /* ④ 同步覆盖拆分出的 `trader/aiNativeCycle.ts`，禁止残留写死的 `atr['14']` / `atr?.['14']`。 */
+  const aiNativeCycleSrc = readFileSync(
+    new URL('../trader/aiNativeCycle.ts', import.meta.url),
+    'utf8',
+  );
+  assert.ok(aiNativeCycleSrc.length > 1000, '★ aiNativeCycle.ts 源码语料没读到');
+  const aiNativeCycleCode = aiNativeCycleSrc
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim();
+      return !t.startsWith('*') && !t.startsWith('//') && !t.startsWith('/*');
+    })
+    .join('\n');
+  assert.doesNotMatch(
+    aiNativeCycleCode,
+    /\.atr(?:\?\.)?\['14'\]/,
+    '★★★ trader/aiNativeCycle.ts 不得残留写死的 `atr[\'14\']` / `atr?.[\'14\']`',
+  );
 });

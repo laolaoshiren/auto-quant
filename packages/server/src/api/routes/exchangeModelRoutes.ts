@@ -7,6 +7,7 @@ import {
   providerDefaults,
   StrategyConfigSchema,
   defaultStrategyConfig,
+  isAiNative,
 } from '@aq/shared';
 import { preflight } from '../../binance/bootstrap.js';
 import { maskSecret } from '../../crypto/vault.js';
@@ -15,6 +16,7 @@ import { checkOutboundUrl, parseHostAllowlist } from '../../llm/urlGuard.js';
 import { createLogger } from '../../logger.js';
 import { aiModels, exchanges, runInTransaction, settings, strategies, traders } from '../../store/repositories.js';
 import { readLlmHealth, recordLlmHealth } from '../../trader/manager.js';
+import { setAiNativeLiveAck } from '../../trader/aiNativeCycle.js';
 import { DEFAULT_MAGPIE_URL } from '../../trader/teamGateway.js';
 import type { AuthedRequest } from '../auth.js';
 import {
@@ -170,6 +172,16 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     if (parsed.data.canTrade !== undefined) patch.canTrade = parsed.data.canTrade;
 
     exchanges.update(id, patch);
+    if (existing.testnet && parsed.data.testnet === false) {
+      for (const trader of traders.list()) {
+        if (isAiNative(trader.mode) && trader.exchangeAccountId === id) {
+          setAiNativeLiveAck(trader.id, false);
+          log.warn(
+            `交易所账户 #${id} 由测试网切换为主网，已清除 AI 原生机器人 #${trader.id} 的实盘风险确认标记（需重新确认后方可实盘启动）。`,
+          );
+        }
+      }
+    }
     // The stored key may have changed, so the cached balance and REST client are
     // no longer trustworthy.
     deps.balance.invalidate(id);

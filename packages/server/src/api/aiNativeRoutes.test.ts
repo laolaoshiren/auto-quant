@@ -45,8 +45,8 @@ import {
   traders,
   users,
 } from '../store/repositories.js';
-import { isAiNativeUsingPresetModel } from '../trader/aiNativeCycle.js';
-import type { TraderManager } from '../trader/manager.js';
+import { hasAiNativeLiveAck, isAiNativeUsingPresetModel } from '../trader/aiNativeCycle.js';
+import { TraderManager } from '../trader/manager.js';
 import { buildServer, type ApiDependencies } from './server.js';
 
 const OWNER = 'admin_ainative_test';
@@ -160,6 +160,7 @@ before(async () => {
     publicConnection: { environment: 'demo' } as unknown as ExchangeConnection,
     balance: {
       walletBalanceOf: async () => 500,
+      invalidate: () => {},
     } as unknown as BalanceService,
   };
 
@@ -857,4 +858,163 @@ test('Telegram 标签：ai_native 模式徽标、无固定止盈文案与剧本�
   assert.equal(captured.length, 2);
   assert.ok((captured[1]!.caption ?? '').includes('·'));
   assert.ok(captured[1]!.text.includes('·'));
+});
+
+test('P1 #2 回归：testnet→mainnet 翻转与解绑清除 stale ack，且 TraderManager 启动入口独立拦截绕过', async () => {
+  // 1. 在测试网创建 ai_native 实盘模式（testnet 不要求 ack）
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: authHeader(),
+    payload: {
+      name: '测试网切主网回归',
+      mode: 'ai_native',
+      exchangeAccountId: testnetAccountId,
+      dryRun: false,
+    },
+  });
+  assert.equal(created.statusCode, 200, created.body);
+  const tid = (created.json() as { id: number }).id;
+  assert.equal(hasAiNativeLiveAck(tid), false);
+
+  // 2. 通过 PATCH /api/exchange-accounts/:id 把测试网凭据翻转为主网（testnet: false）
+  const flip = await app.inject({
+    method: 'PATCH',
+    url: `/api/exchange-accounts/${testnetAccountId}`,
+    headers: authHeader(),
+    payload: { testnet: false },
+  });
+  assert.equal(flip.statusCode, 200, flip.body);
+  assert.equal(hasAiNativeLiveAck(tid), false);
+
+  // 3. 直接调用真实 TraderManager 的三个启动入口（覆盖 Telegram Bot / 自动恢复 / 内部调用）→ 全部被拒
+  const realManager = new TraderManager(vault);
+  const rSync = realManager.startTraderAsync(tid, false);
+  assert.equal(rSync.ok, false);
+  assert.match(rSync.error ?? '', /实盘风险确认/);
+
+  const rPrep = await realManager.prepareAndStartTraderAsync(tid, false);
+  assert.equal(rPrep.ok, false);
+  assert.match(rPrep.error ?? '', /实盘风险确认/);
+
+  const rStart = await realManager.startTrader(tid, false);
+  assert.equal(rStart.ok, false);
+  assert.match(rStart.error ?? '', /实盘风险确认/);
+
+  // 4. 确认后若改绑回纯模拟盘（dryRun: true / exchangeAccountId: null），stale ack 必须被清除
+  const acked = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: authHeader(),
+    payload: {
+      name: '已确认主网机',
+      mode: 'ai_native',
+      exchangeAccountId: liveAccountId,
+      dryRun: false,
+      experimentalLiveAck: true,
+    },
+  });
+  assert.equal(acked.statusCode, 200);
+  const ackedId = (acked.json() as { id: number }).id;
+  assert.equal(hasAiNativeLiveAck(ackedId), true);
+
+  const downgradeToPaper = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${ackedId}`,
+    headers: authHeader(),
+    payload: { dryRun: true, exchangeAccountId: null },
+  });
+  assert.equal(downgradeToPaper.statusCode, 200, downgradeToPaper.body);
+  assert.equal(hasAiNativeLiveAck(ackedId), false, '退回纯模拟盘必须清除历史 live ack');
+
+  // 5. 若有历史 ack 挂在 testnet 账户上，翻转 testnet→mainnet 也必须清除该 ack
+  const testAcc2 = exchanges.create({
+    exchange: 'binance',
+    label: 'Testnet Account 2',
+    apiKey: 'fake-testnet-key-2',
+    apiSecretEnc: vault.encrypt('fake-testnet-secret-2'),
+    testnet: true,
+    canTrade: true,
+  });
+  const t2 = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: authHeader(),
+    payload: { name: '翻转清ack', mode: 'ai_native', exchangeAccountId: testAcc2.id, dryRun: false },
+  });
+  const t2Id = (t2.json() as { id: number }).id;
+  getDb().run(
+    'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
+    `ai_native_live_ack:${t2Id}`,
+    '1',
+  );
+  assert.equal(hasAiNativeLiveAck(t2Id), true);
+  const flip2 = await app.inject({
+    method: 'PATCH',
+    url: `/api/exchange-accounts/${testAcc2.id}`,
+    headers: authHeader(),
+    payload: { testnet: false },
+  });
+  assert.equal(flip2.statusCode, 200);
+  assert.equal(hasAiNativeLiveAck(t2Id), false, 'testnet→mainnet 翻转必须清除关联 ai_native 机的 stale ack');
+});
+
+test('P1 #4 回归：aiNativeUsePresetModel 暴露与切换到与占位 ID 相同的显式模型', async () => {
+  // 1. 省略 aiModelId 创建 ai_native → aiNativeUsePresetModel: true，记录占位 aiModelId
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: authHeader(),
+    payload: { name: '预设切换回归', mode: 'ai_native', paperStartingBalance: 1000 },
+  });
+  assert.equal(created.statusCode, 200, created.body);
+  const body = created.json() as { id: number; aiModelId: number; aiNativeUsePresetModel?: boolean };
+  assert.equal(body.aiNativeUsePresetModel, true);
+  const placeholderId = body.aiModelId;
+
+  // GET /api/traders 暴露 aiNativeUsePresetModel: true
+  const list1 = await app.inject({ method: 'GET', url: '/api/traders', headers: authHeader() });
+  assert.equal(list1.statusCode, 200);
+  const row1 = (list1.json() as Array<{ id: number; aiNativeUsePresetModel?: boolean }>).find(
+    (r) => r.id === body.id,
+  );
+  assert.equal(row1?.aiNativeUsePresetModel, true);
+
+  // 2. PATCH 显式选择「与占位 ID 完全相同」的模型 → 必须切出 preset（aiNativeUsePresetModel: false）
+  const pickSameAsPlaceholder = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${body.id}`,
+    headers: authHeader(),
+    payload: { aiModelId: placeholderId },
+  });
+  assert.equal(pickSameAsPlaceholder.statusCode, 200, pickSameAsPlaceholder.body);
+  assert.equal(
+    (pickSameAsPlaceholder.json() as { aiNativeUsePresetModel?: boolean }).aiNativeUsePresetModel,
+    false,
+  );
+  assert.equal(isAiNativeUsingPresetModel(body.id), false);
+
+  // 3. PATCH 传 aiModelId: null → 切回系统预设（aiNativeUsePresetModel: true）
+  const backToPreset = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${body.id}`,
+    headers: authHeader(),
+    payload: { aiModelId: null },
+  });
+  assert.equal(backToPreset.statusCode, 200, backToPreset.body);
+  assert.equal(
+    (backToPreset.json() as { aiNativeUsePresetModel?: boolean }).aiNativeUsePresetModel,
+    true,
+  );
+  assert.equal(isAiNativeUsingPresetModel(body.id), true);
+
+  // 4. 非 ai_native 模式不暴露 aiNativeUsePresetModel
+  const managed = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: authHeader(),
+    payload: { name: '托管机', mode: 'ai_managed' },
+  });
+  assert.equal(managed.statusCode, 200);
+  assert.equal((managed.json() as { aiNativeUsePresetModel?: boolean }).aiNativeUsePresetModel, undefined);
 });

@@ -27,17 +27,21 @@ import {
   traders,
 } from '../../store/repositories.js';
 import {
+  checkAiNativeLiveAckError,
   isAiNativeUsingPresetModel,
+  setAiNativeLiveAck,
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import { TraderInputSchema, TraderPatchSchema } from '../schemas.js';
 import { AppError, type RouteContext } from './context.js';
 
-const AI_NATIVE_LIVE_ACK_PREFIX = 'ai_native_live_ack:';
-
-function aiNativeLiveAckKey(traderId: number): string {
-  return `${AI_NATIVE_LIVE_ACK_PREFIX}${traderId}`;
+function aiNativePresetModelField(trader: Pick<Trader, 'id' | 'mode'>): {
+  aiNativeUsePresetModel?: boolean;
+} {
+  return isAiNative(trader.mode)
+    ? { aiNativeUsePresetModel: isAiNativeUsingPresetModel(trader.id) }
+    : {};
 }
 
 function mergeAiNativeBounds(
@@ -152,6 +156,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       return {
         ...trader,
         managedRiskProfile: managedRiskProfileOf(trader),
+        ...aiNativePresetModelField(trader),
         // The live loop is the source of truth for status, not the stored value.
         status: isRunning ? deps.manager.statusOf(trader.id) : ('stopped' as const),
         isRunning,
@@ -480,13 +485,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       );
       traders.setAgentConfig(trader.id, JSON.stringify(initialNativeCfg));
       setAiNativeUsingPresetModel(trader.id, aiNativeUsesPreset);
-      if (parsed.data.experimentalLiveAck === true) {
-        settings.set(aiNativeLiveAckKey(trader.id), '1');
+      if (parsed.data.experimentalLiveAck === true && !fixedDryRun && account != null && !account.testnet) {
+        setAiNativeLiveAck(trader.id, true);
       }
     }
 
     const fresh = traders.get(trader.id) ?? trader;
-    return { ...fresh, managedRiskProfile: managedRiskProfileOf(fresh) ?? initialManagedProfile, equitySource };
+    return {
+      ...fresh,
+      managedRiskProfile: managedRiskProfileOf(fresh) ?? initialManagedProfile,
+      ...aiNativePresetModelField(fresh),
+      equitySource,
+    };
   }));
 
   app.patch('/api/traders/:id', authed, guard(async (body: unknown, request, reply) => {
@@ -544,7 +554,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         error: '只有 AI 原生（ai_native）模式支持 aiNativeConfig 安全带参数。',
       });
     }
-    /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响。 */
+    /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响；ai_native 从预设切到显式模型时即使 ID 等于占位值也算变更。 */
     const wantsResetNativePreset = isNativeCurrent && parsed.data.aiModelId === null;
     const nativeWasPreset = isNativeCurrent && isAiNativeUsingPresetModel(id);
     const modelChanged =
@@ -552,7 +562,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         ? !nativeWasPreset
         : parsed.data.aiModelId !== undefined &&
           parsed.data.aiModelId !== null &&
-          parsed.data.aiModelId !== current.aiModelId;
+          (parsed.data.aiModelId !== current.aiModelId || nativeWasPreset);
     if (parsed.data.aiModelId === null && !isNativeCurrent) {
       if (current.mode === 'strategy') {
         throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
@@ -653,7 +663,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (isNativeCurrent) {
       if (wantsResetNativePreset) {
         setAiNativeUsingPresetModel(id, true);
-      } else if (typeof rawAiModelId === 'number' && rawAiModelId !== current.aiModelId) {
+      } else if (typeof rawAiModelId === 'number') {
         setAiNativeUsingPresetModel(id, false);
       }
       if (nextNativeAccountId !== undefined) {
@@ -664,8 +674,19 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         traders.setDryRun(id, nextNativeDryRun);
         invalidateLiveView(id);
       }
-      if (experimentalLiveAck === true) {
-        settings.set(aiNativeLiveAckKey(id), '1');
+      const finalAccountId =
+        nextNativeAccountId !== undefined ? nextNativeAccountId : current.exchangeAccountId;
+      const finalDryRun = nextNativeDryRun !== undefined ? nextNativeDryRun : currentDryRun;
+      const finalAccount = finalAccountId === null ? null : exchanges.get(finalAccountId);
+      const isFinalMainnetLive = !finalDryRun && finalAccount != null && !finalAccount.testnet;
+      if (dryRunChanged || accountChanged) {
+        if (!isFinalMainnetLive && (finalDryRun || finalAccountId === null || finalAccount?.testnet)) {
+          setAiNativeLiveAck(id, false);
+        } else if (experimentalLiveAck === true) {
+          setAiNativeLiveAck(id, true);
+        }
+      } else if (experimentalLiveAck === true && finalAccount != null && !finalAccount.testnet) {
+        setAiNativeLiveAck(id, true);
       }
     }
 
@@ -725,7 +746,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
 
     const updated = traders.get(id);
     if (!updated) return reply.code(404).send({ error: `找不到机器人 ${id}` });
-    return { ...updated, managedRiskProfile: managedRiskProfileOf(updated) };
+    return {
+      ...updated,
+      managedRiskProfile: managedRiskProfileOf(updated),
+      ...aiNativePresetModelField(updated),
+    };
   }));
 
   /** 删除时最多等在途启动收尾多久。见下面路由里的说明。 */
@@ -793,19 +818,17 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     if (isAiNative(current.mode) && !dryRun && current.exchangeAccountId !== null) {
       const boundAccount = exchanges.get(current.exchangeAccountId);
-      if (boundAccount && !boundAccount.testnet) {
-        const persistedAck = settings.get(aiNativeLiveAckKey(id)) === '1';
-        if (body.experimentalLiveAck === true) {
-          settings.set(aiNativeLiveAckKey(id), '1');
-        } else if (!persistedAck) {
-          return reply.code(400).send({
-            ok: false,
-            error:
-              '「AI 原生（实验）」模式尚未完成实盘风险确认，禁止直接启动真实资金交易。请在编辑或启动时显式确认（experimentalLiveAck: true）。',
-            preflight: [],
-          });
-        }
+      if (boundAccount && !boundAccount.testnet && body.experimentalLiveAck === true) {
+        setAiNativeLiveAck(id, true);
       }
+    }
+    const liveAckErr = checkAiNativeLiveAckError(current, dryRun);
+    if (liveAckErr) {
+      return reply.code(400).send({
+        ok: false,
+        error: liveAckErr,
+        preflight: [],
+      });
     }
     const handoffPositions = body.handoffPositions === true;
     /* ⚠️ 同步返回，不等启动跑完 —— 建连接/拉持仓/对账都要等，界面会像"点了没反应"（2026-10-10）。 */

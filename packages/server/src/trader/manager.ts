@@ -33,7 +33,7 @@ import { eventBus } from '../events.js';
 import { checkConfigReachability } from '../risk/reachability.js';
 import { createTradeReviewer } from '../managed/tradeReview.js';
 import { AutoTrader, type DecisionModel } from './autoTrader.js';
-import { isAiNativeUsingPresetModel } from './aiNativeCycle.js';
+import { checkAiNativeLiveAckError, isAiNativeUsingPresetModel } from './aiNativeCycle.js';
 import { resolveTeamGateway } from './teamGateway.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
@@ -1751,6 +1751,12 @@ export class TraderManager {
 
     if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
 
+    const liveAckErr = checkAiNativeLiveAckError(trader, dryRun);
+    if (liveAckErr) {
+      log.warn(`机器人 #${traderId} 实盘启动被安全门禁拦截：未完成 ai_native 实盘风险确认。`);
+      return { ok: false, error: liveAckErr, preflight: [] };
+    }
+
     const liveAccountId = !dryRun && trader.exchangeAccountId !== null ? trader.exchangeAccountId : null;
     if (liveAccountId !== null) {
       const peer = this.activeLivePeerOnAccount(liveAccountId, traderId);
@@ -2722,6 +2728,11 @@ export class TraderManager {
     if (!guard.ok) return { ok: false, error: guard.error, preflight: [] };
     if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
 
+    const liveAckErr = checkAiNativeLiveAckError(trader, dryRun);
+    if (liveAckErr) {
+      return { ok: false, error: liveAckErr, preflight: [] };
+    }
+
     if (!dryRun && trader.exchangeAccountId !== null) {
       const peer = this.activeLivePeerOnAccount(trader.exchangeAccountId, traderId);
       if (peer) {
@@ -2916,6 +2927,11 @@ export class TraderManager {
     });
     if (!guard.ok) return { ok: false, error: guard.error, preflight: [] };
     if (!trader) return { ok: false, error: `找不到机器人 ${traderId}`, preflight: [] };
+
+    const liveAckErr = checkAiNativeLiveAckError(trader, dryRun);
+    if (liveAckErr) {
+      return { ok: false, error: liveAckErr, preflight: [] };
+    }
 
     if (dryRun || trader.exchangeAccountId === null) {
       return this.startTraderAsync(traderId, dryRun);

@@ -16,6 +16,7 @@ import { MIGRATIONS } from '../db/schema.js';
 import { agentMemory } from './agentStore.js';
 import {
   MAX_BRIEF_JSON_BYTES,
+  MAX_SKIPPED_OUTCOMES_PER_TRADER,
   MAX_TRAJECTORIES_PER_TRADER,
   PLAYBOOK_MAX_ACTIVE_RULES,
   PLAYBOOK_MAX_COUNTEREXAMPLES,
@@ -441,6 +442,42 @@ test('aiSkippedOutcomes 批量写入、+4h/+12h/+24h 待回填筛选、更新与
   assert.equal(aiSkippedOutcomes.getById(ids[0]!), null);
   assert.ok(aiSkippedOutcomes.getById(ids[1]!));
   assert.ok(aiSkippedOutcomes.getById(ids[2]!));
+});
+
+test('★★★ aiSkippedOutcomes.insertBatch 自动裁剪超过 5000 条的已回填(+24h)记录并保留待回填行', () => {
+  const db = getDb();
+  const baseMs = Date.parse('2026-11-01T00:00:00.000Z');
+  // 批量灌入 5005 条已完成 +24h 回填的历史记录
+  db.transaction(() => {
+    for (let i = 0; i < 5005; i += 1) {
+      const ts = new Date(baseMs + i * 1000).toISOString();
+      db.run(
+        `INSERT INTO ai_skipped_outcomes (
+           trader_id, symbol, intended_side, ref_price, reason,
+           price_24h, delta_24h_pct, verdict, evaluated_24h_at, created_at
+         ) VALUES (?, 'BTCUSDT', 'long', 90000, 'seed', 88000, -2.22, 'dodged_loss', ?, ?)`,
+        traderId,
+        ts,
+        ts,
+      );
+    }
+  });
+  assert.equal(aiSkippedOutcomes.count(traderId), 5005);
+
+  // 生产路径 insertBatch 写入 2 条新的待回填记录 → 自动将已回填行裁剪至 5000，总计 5002
+  const inserted = aiSkippedOutcomes.insertBatch([
+    { traderId, symbol: 'ETHUSDT', intendedSide: 'long', refPrice: 3000, reason: 'new-1' },
+    { traderId, symbol: 'SOLUSDT', intendedSide: 'short', refPrice: 150, reason: 'new-2' },
+  ]);
+  assert.equal(inserted.length, 2);
+  const evalCount = db.get<{ c: number }>(
+    'SELECT COUNT(*) AS c FROM ai_skipped_outcomes WHERE trader_id = ? AND evaluated_24h_at IS NOT NULL',
+    traderId,
+  )?.c;
+  assert.equal(evalCount, MAX_SKIPPED_OUTCOMES_PER_TRADER);
+  assert.equal(aiSkippedOutcomes.count(traderId), MAX_SKIPPED_OUTCOMES_PER_TRADER + 2);
+  assert.ok(aiSkippedOutcomes.getById(inserted[0]!));
+  assert.ok(aiSkippedOutcomes.getById(inserted[1]!));
 });
 
 /* -------------------------------------------------------------------------- */

@@ -2112,19 +2112,19 @@ export class RiskEngine {
     const aiNativeGuard = activeAiNativeGuardOf(env);
     const aiNativeBounds = aiNativeGuard ? resolveAiNativeGuardBounds(aiNativeGuard) : null;
 
-    /* --- 0d. AI 原生（实验）流动性硬地板（仅 managedGuard 未设置且 aiNativeGuard.enabled 时生效） --- */
+    /* --- 0d. AI 原生（实验）流动性硬地板（Fail-Closed：缺失/0/非有限成交额一律拒绝新开仓） --- */
     if (aiNativeGuard !== undefined && aiNativeBounds !== null && !options.isAdd) {
       const symbolVol =
         aiNativeGuard.quoteVolume24hBySymbol?.get(symbol) ??
         aiNativeGuard.symbolQuoteVolume24hUsd ??
-        (Number.isFinite(snapshot.quoteVolume24h) && snapshot.quoteVolume24h > 0
-          ? snapshot.quoteVolume24h
-          : undefined);
-      if (
-        typeof symbolVol === 'number' &&
-        Number.isFinite(symbolVol) &&
-        symbolVol < aiNativeBounds.minQuoteVolume24hUsd
-      ) {
+        snapshot.quoteVolume24h;
+      if (typeof symbolVol !== 'number' || !Number.isFinite(symbolVol) || symbolVol <= 0) {
+        return {
+          ok: false,
+          reason: `流动性硬地板拦截（AI 原生安全带）：${symbol} 24h 成交额数据缺失，安全带拒绝开仓。`,
+        };
+      }
+      if (symbolVol < aiNativeBounds.minQuoteVolume24hUsd) {
         return {
           ok: false,
           reason:
@@ -2410,6 +2410,9 @@ export class RiskEngine {
       exchangeMax !== null && exchangeMax > 0 ? Math.min(configuredMax, exchangeMax) : configuredMax;
     if (watchLevCap !== null && watchLevCap > 0) {
       maxLeverage = Math.min(maxLeverage, watchLevCap);
+    }
+    if (aiNativeGuard !== undefined) {
+      maxLeverage = Math.min(maxLeverage, AI_NATIVE_SAFETY_BOUNDS.maxLeverage);
     }
     if (
       !Number.isFinite(configuredMax) ||

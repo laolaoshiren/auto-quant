@@ -4680,6 +4680,96 @@ test('ai_native：当 managedGuard 同时存在时 managedGuard 独占生效（�
   assert.match(verdict.rejected[0]!.reason, /禁限价接刀/);
 });
 
+test('ai_native：24h 成交额缺失/0/NaN Fail-Closed 拒绝新开仓（不阻断平仓与调止损）+ 独立杠杆 ≤20x 钳制', () => {
+  const baseCfg = buildAiNativeDefaultConfig();
+  for (const badVol of [0, -100, Number.NaN]) {
+    const v = engine.review(
+      [
+        openDecision({
+          symbol: 'GHOSTUSDT',
+          action: 'open_long',
+          leverage: 5,
+          positionSizeUsd: 100,
+          stopLoss: 98,
+          takeProfit: null,
+        }),
+        openDecision({
+          symbol: 'GHOSTUSDT',
+          action: 'open_short',
+          leverage: 5,
+          positionSizeUsd: 100,
+          stopLoss: 102,
+          takeProfit: null,
+        }),
+      ],
+      environment({
+        config: baseCfg,
+        snapshots: new Map([['GHOSTUSDT', { ...snapshot('GHOSTUSDT', 100), quoteVolume24h: badVol }]]),
+        aiNativeGuard: { enabled: true },
+      }),
+    );
+    assert.equal(v.approved.length, 0, `quoteVolume24h=${String(badVol)} 必须 Fail-Closed 拒绝开仓`);
+    assert.match(v.rejected[0]!.reason, /24h 成交额数据缺失/);
+    assert.match(v.rejected[1]!.reason, /24h 成交额数据缺失/);
+  }
+
+  // 平仓与调整止损绝不受 24h 成交额缺失阻断
+  const existingPos = position({
+    symbol: 'GHOSTUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 100,
+    markPrice: 100,
+    leverage: 5,
+    marginUsed: 20,
+    notional: 100,
+    stopLoss: 97,
+    takeProfit: null,
+  });
+  const zeroVolPosEnv = environment({
+    config: baseCfg,
+    positions: new Map([['GHOSTUSDT', existingPos]]),
+    snapshots: new Map([['GHOSTUSDT', { ...snapshot('GHOSTUSDT', 100), quoteVolume24h: 0 }]]),
+    aiNativeGuard: { enabled: true },
+  });
+  const adjustOnly = engine.review(
+    [openDecision({ symbol: 'GHOSTUSDT', action: 'adjust_protection', stopLoss: 98, takeProfit: null })],
+    zeroVolPosEnv,
+  );
+  assert.equal(adjustOnly.approved.length, 1, JSON.stringify(adjustOnly.rejected));
+  const closeOnly = engine.review(
+    [openDecision({ symbol: 'GHOSTUSDT', action: 'close_long', reasoning: 'exit' })],
+    zeroVolPosEnv,
+  );
+  assert.equal(closeOnly.approved.length, 1, JSON.stringify(closeOnly.rejected));
+
+  // 独立杠杆 ≤20x 纵深防御：即使上游 config 错配 btcEthMaxLeverage=50，仍被压至 ≤20x
+  const unclampedCfg: StrategyConfig = {
+    ...baseCfg,
+    riskControl: { ...baseCfg.riskControl, btcEthMaxLeverage: 50, altcoinMaxLeverage: 50 },
+  };
+  const levVerdict = engine.review(
+    [
+      openDecision({
+        symbol: 'BTCUSDT',
+        action: 'open_long',
+        leverage: 45,
+        positionSizeUsd: 1000,
+        stopLoss: 99_000, // 1% SL -> liqDist @ 20x = 4.5% >= 2.5%
+        takeProfit: null,
+      }),
+    ],
+    environment({
+      config: unclampedCfg,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['BTCUSDT', { ...snapshot('BTCUSDT', 100_000), quoteVolume24h: 500_000_000 }]]),
+      aiNativeGuard: { enabled: true },
+    }),
+  );
+  assert.equal(levVerdict.approved.length, 1, levVerdict.rejected[0]?.reason ?? '');
+  assert.ok(levVerdict.approved[0]!.leverage <= 20, `杠杆必须被独立钳制 ≤20x，实得 ${levVerdict.approved[0]!.leverage}`);
+});
+
 
 
 

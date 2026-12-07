@@ -1077,3 +1077,46 @@ test('安全守卫结构断言：intelHub.ts 所有外网请求统一经由 fetc
   assert.match(codeOnly, /fetchGuarded\(/);
   assert.equal(/(?<![\w.])(?:await\s+)?(?:undici)?[Ff]etch\(/.test(codeOnly), false);
 });
+
+test('IntelHubService：响应体超过 2MB 硬上限时 Fail-Open 截断拒绝（header / stream / text）', async () => {
+  const nowMs = Date.parse('2026-12-07T04:00:00.000Z');
+  const hugeChunk = new Uint8Array(600 * 1024);
+  let mode: 'header' | 'stream' | 'text' = 'header';
+  const hub = new IntelHubService({
+    nowFn: () => nowMs,
+    eventRadar: null,
+    fetchImpl: async (url) => {
+      if (url === FEAR_GREED_URL) {
+        if (mode === 'header') {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (k) => (k.toLowerCase() === 'content-length' ? String(3 * 1024 * 1024) : null) },
+            text: async () => '{}',
+          };
+        }
+        if (mode === 'stream') {
+          let emitted = 0;
+          const body = new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+              emitted += 1;
+              if (emitted <= 5) ctrl.enqueue(hugeChunk);
+              else ctrl.close();
+            },
+          });
+          return { ok: true, status: 200, body, text: async () => '' };
+        }
+        return { ok: true, status: 200, text: async () => 'x'.repeat(2 * 1024 * 1024 + 64) };
+      }
+      return { ok: false, status: 503, text: async () => '' };
+    },
+  });
+
+  for (const m of ['header', 'stream', 'text'] as const) {
+    mode = m;
+    const snap = await hub.pollNow({ force: true });
+    assert.equal(snap.fearGreed, null);
+    assert.equal(snap.sourcesHealth.fearGreed.ok, false);
+    assert.match(snap.sourcesHealth.fearGreed.lastError ?? '', /response too large/, `mode=${m}`);
+  }
+});

@@ -67,6 +67,7 @@ import {
 } from '../store/aiNativeStore.js';
 import {
   aiModels,
+  exchanges,
   positions as positionStore,
   settings,
   tradeEvents,
@@ -408,6 +409,45 @@ export function setAiNativeUsingPresetModel(traderId: number, usePreset: boolean
   } catch {
     /* ignore */
   }
+}
+
+export function aiNativeLiveAckKey(traderId: number): string {
+  return `ai_native_live_ack:${traderId}`;
+}
+
+export function hasAiNativeLiveAck(traderId: number): boolean {
+  try {
+    return settings.get(aiNativeLiveAckKey(traderId)) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setAiNativeLiveAck(traderId: number, acked: boolean): void {
+  try {
+    settings.set(aiNativeLiveAckKey(traderId), acked ? '1' : '0');
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * 统一实盘确认硬门禁校验（供 HTTP 路由、`TraderManager.startTrader`、`startTraderAsync`、
+ * `prepareAndStartTraderAsync`、Telegram 启动与重启自动恢复共用，杜绝任何旁路绕过）。
+ * 返回 `null` 表示放行；返回中文错误文案表示必须阻断。
+ */
+export function checkAiNativeLiveAckError(
+  trader: Pick<Trader, 'id' | 'mode' | 'exchangeAccountId'>,
+  dryRun: boolean,
+): string | null {
+  if (trader.mode !== 'ai_native' || dryRun || trader.exchangeAccountId === null) {
+    return null;
+  }
+  const boundAccount = exchanges.get(trader.exchangeAccountId);
+  if (boundAccount && !boundAccount.testnet && !hasAiNativeLiveAck(trader.id)) {
+    return '「AI 原生（实验）」模式尚未完成实盘风险确认，禁止启动真实资金交易。请在控制台编辑或启动时显式确认（experimentalLiveAck: true）。';
+  }
+  return null;
 }
 
 function resolveAiNativeModelId(trader: Trader): string {

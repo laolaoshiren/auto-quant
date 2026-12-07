@@ -40,9 +40,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const autoTraderSrc = readFileSync(join(here, 'autoTrader.ts'), 'utf8');
 const protectionFlowSrc = readFileSync(join(here, 'protectionFlow.ts'), 'utf8');
 const pendingEntriesSrc = readFileSync(join(here, 'pendingEntries.ts'), 'utf8');
+const aiNativeCycleSrc = readFileSync(join(here, 'aiNativeCycle.ts'), 'utf8');
 const incomeSrc = readFileSync(join(here, '..', 'binance', 'income.ts'), 'utf8');
 const autoTraderCode = codeOnly(autoTraderSrc);
-const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}`;
+const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}\n${codeOnly(aiNativeCycleSrc)}`;
 const incomeCode = codeOnly(incomeSrc);
 
 test('★ autoTrader 里不能再有裸的手续费累加（§2.5 的六份副本）', () => {

@@ -45,6 +45,7 @@ import test from 'node:test';
 const RAW = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const CLOSE_BOOKING_RAW = readFileSync(new URL('./closeBooking.ts', import.meta.url), 'utf8');
 const TRADE_HISTORY_RAW = readFileSync(new URL('./tradeHistoryReconcile.ts', import.meta.url), 'utf8');
+const AI_NATIVE_CYCLE_RAW = readFileSync(new URL('./aiNativeCycle.ts', import.meta.url), 'utf8');
 
 /** 剥注释但**保留行号**（报错里的行号就是文件行号）。 */
 function stripCommentsKeepLines(text: string): string {
@@ -282,6 +283,13 @@ function ledgerProblems(code: string): string[] {
   /* ── ④ 消失路径必须能走到入账口 ─────────────────────────────────── */
   const closeBookingCode = stripCommentsKeepLines(CLOSE_BOOKING_RAW);
   const tradeHistoryCode = stripCommentsKeepLines(TRADE_HISTORY_RAW);
+  const aiNativeCycleCode = stripCommentsKeepLines(AI_NATIVE_CYCLE_RAW);
+  if (/tradeStore\.insert\(/.test(aiNativeCycleCode)) {
+    problems.push('aiNativeCycle.ts 禁止直接调用 tradeStore.insert(，必须经由 AutoTrader 统一入账口');
+  }
+  if (/positionStore\.close\(/.test(aiNativeCycleCode)) {
+    problems.push('aiNativeCycle.ts 禁止直接调用 positionStore.close(，必须经由 AutoTrader 统一关仓口');
+  }
   if (!names.has('bookClosedPosition')) {
     problems.push('找不到 bookClosedPosition() —— 入账口改名/消失，本守卫的判据失效了');
   } else {

@@ -56,6 +56,8 @@ export const DEFAULT_CRITICAL_DEBOUNCE_MS = 5 * 60_000;
 export const MAX_NEWS_ITEMS = 80;
 export const MAX_SEEN_NEWS_IDS = 500;
 export const MAX_CRITICAL_DEDUP_IDS = 300;
+/** 单次外网情报/自定义 RSS 响应体最大字节数（2 MB），防止恶意或异常超大响应撑爆内存。 */
+export const MAX_INTEL_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_CUSTOM_RSS_URLS = 8;
 const MAX_PROVIDER_CRITICAL_EVENTS = 40;
 const MAX_TOP_CHAINS = 8;
@@ -80,11 +82,65 @@ export type PaidProviderSlot = 'cryptopanic' | 'coinglass' | 'webhook';
 
 export type IntelBriefScope = 'all' | 'macro' | 'news' | 'announcements' | 'sentiment' | 'defi';
 
+export interface IntelHubResponseLike {
+  ok: boolean;
+  status: number;
+  headers?: { get(name: string): string | null };
+  body?: ReadableStream<Uint8Array> | null;
+  text(): Promise<string>;
+}
+
 export interface IntelHubFetchLike {
   (
     url: string,
     init?: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
-  ): Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+  ): Promise<IntelHubResponseLike>;
+}
+
+async function readBoundedResponseText(
+  res: IntelHubResponseLike,
+  maxBytes: number = MAX_INTEL_RESPONSE_BYTES,
+): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+  const lenHeader = res.headers?.get('content-length');
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: false, error: `response too large (>${Math.round(maxBytes / 1024)}KB)` };
+    }
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false, error: `response too large (>${Math.round(maxBytes / 1024)}KB)` };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { ok: true, text: new TextDecoder('utf-8').decode(merged) };
+  }
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, error: `response too large (>${Math.round(maxBytes / 1024)}KB)` };
+  }
+  return { ok: true, text };
 }
 
 export interface FearGreedPoint {
@@ -1581,8 +1637,7 @@ export class IntelHubService {
       if (!res.ok) {
         return { ok: false, error: `HTTP ${res.status}` };
       }
-      const text = await res.text();
-      return { ok: true, text };
+      return await readBoundedResponseText(res, MAX_INTEL_RESPONSE_BYTES);
     } catch (err) {
       return { ok: false, error: clampText((err as Error)?.message || 'fetch failed', 80) };
     } finally {
