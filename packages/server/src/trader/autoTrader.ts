@@ -2600,6 +2600,8 @@ export class AutoTrader {
           `safe_mode:${traderId}`,
           `机器人进入安全模式（${this.deps.trader.name}）`,
           `连续失败 ${this.consecutiveFailures} 轮，已暂停开新仓。最近错误：${message.slice(0, 180)}`,
+          undefined,
+          { dryRun: this.isDryRun },
         );
       } else {
         this.setStatus('error', message);
@@ -2969,6 +2971,8 @@ export class AutoTrader {
           `breaker:${traderId}:${breaker.kind ?? 'tripped'}`,
           `触发风控熔断（${this.deps.trader.name}）`,
           `${breaker.reason}\n当前权益：${account.equity.toFixed(2)} U（高水位 ${highWater.toFixed(2)} U）`,
+          undefined,
+          { dryRun: this.isDryRun },
         );
       }
     } else {

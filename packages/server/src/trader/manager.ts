@@ -4170,6 +4170,8 @@ export class TraderManager {
           `stale:${notice.traderId}`,
           `实盘机器人疑似停摆（#${notice.traderId}）`,
           notice.message,
+          undefined,
+          { dryRun: false },
         );
       }
     }

@@ -83,7 +83,7 @@ function loadOrInitHighWaterState(
 }
 
 function emitTransferHighWaterNotice(
-  ctx: Pick<CircuitBreakerStateContext, 'traderName' | 'emit'>,
+  ctx: Pick<CircuitBreakerStateContext, 'traderName' | 'emit' | 'isDryRun'>,
   appliedCount: number,
   deltaUsd: number,
   previousHwm: number,
@@ -104,6 +104,7 @@ function emitTransferHighWaterNotice(
   }
   getTelegramNotifier()?.notifyFundTransfer({
     traderName: ctx.traderName,
+    dryRun: ctx.isDryRun,
     netTransfer: deltaUsd,
     previousHwm,
     nextHwm,

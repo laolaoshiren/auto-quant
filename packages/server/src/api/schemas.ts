@@ -302,6 +302,7 @@ export const TelegramNotifySettingsInputSchema = z.object({
   botToken: z.string().max(256).optional(),
   clearBotToken: z.boolean().optional(),
   chatId: z.string().max(128).default(''),
+  liveOnly: z.boolean().optional(),
   events: z.object({
     fills: z.boolean(),
     alerts: z.boolean(),

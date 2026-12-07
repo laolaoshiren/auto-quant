@@ -883,6 +883,46 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
       nowSec,
     );
     assert.equal(getTelegramRichTheme(), 'pills');
+
+    // /notify 打开推送范围选择器 → 切仅实盘 → 控制抽屉内 notify:toggle:manage 切回全部
+    assert.equal(notifier.isLiveOnly(), false);
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 310, message: { message_id: 310, date: nowSec, chat: { id: 10001 }, text: '/notify' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.ok(sent[1]!.text.includes('主动推送范围'));
+    assert.ok(!JSON.stringify(sent[1]!.body.rich_message).includes('"type":"marked"'));
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 311,
+        callback_query: { id: 'cb-live', data: 'notify:set:live', message: { message_id: 310, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.equal(notifier.isLiveOnly(), true);
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 312,
+        callback_query: {
+          id: 'cb-ntog',
+          data: 'notify:toggle:manage',
+          message: { message_id: 310, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.equal(notifier.isLiveOnly(), false);
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });

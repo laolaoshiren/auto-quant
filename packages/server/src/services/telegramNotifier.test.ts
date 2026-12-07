@@ -551,3 +551,221 @@ test('TelegramNotifier sendRichMessage 返回 400 自动无损降级为经典 HT
   const nm = await notModNotifier.editInteractiveMessage('123:TOKEN', '10001', 77, '<b>同内容</b>', undefined, rich);
   assert.deepEqual(nm, { ok: true, notModified: true });
 });
+
+test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟盘且不污染告警去重与 Token', async () => {
+  const sent: Array<{ method: string; text: string }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (url, init) => {
+      const method = url.split('/').pop() ?? '';
+      if (init?.body instanceof Uint8Array) {
+        const raw = Buffer.from(init.body).toString('utf8');
+        const capMatch = /name="caption"\r\n\r\n([\s\S]*?)\r\n------AQTelegram/.exec(raw);
+        sent.push({ method, text: capMatch?.[1] ?? '' });
+      } else {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          text?: string;
+          rich_message?: TelegramInputRichMessage;
+        };
+        sent.push({
+          method,
+          text: body.rich_message ? flattenRichMessageText(body.rich_message) : String(body.text ?? ''),
+        });
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+
+  const saved = notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:LIVE_ONLY_SECRET_XYZ',
+    chatId: '987654321',
+    liveOnly: true,
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+  assert.equal(saved.liveOnly, true);
+  assert.equal(notifier.isLiveOnly(), true);
+
+  // 省略 liveOnly 重新保存时保留原值，且保留加密 Token
+  const preserved = notifier.saveSettings({
+    enabled: true,
+    chatId: '987654321',
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 9,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+  assert.equal(preserved.liveOnly, true);
+  assert.equal(preserved.hasBotToken, true);
+
+  // 1) 模拟盘开/平仓、告警、划转全部被静默拦截
+  assert.equal(
+    notifier.notifyPositionOpen({
+      traderId: 26,
+      traderName: '模拟一号',
+      dryRun: true,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      leverage: 3,
+      entryPrice: 1500,
+      notionalUsd: 30,
+      stopLoss: 1450,
+      takeProfit: 1600,
+      equity: 50,
+    }),
+    false,
+  );
+  assert.equal(
+    notifier.notifyTradeClosed({
+      traderId: 26,
+      traderName: '模拟一号',
+      dryRun: true,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      leverage: 3,
+      netPnl: -0.5,
+      fee: 0.02,
+      closeReason: 'stop_loss',
+      holdMinutes: 30,
+      equity: 49.5,
+    }),
+    false,
+  );
+  const now = Date.parse('2026-12-07T02:00:00.000Z'); // 北京时间 10:00
+  assert.equal(
+    notifier.notifyCriticalAlert('breaker:shared', '模拟盘熔断', '回撤超限', now, { dryRun: true }),
+    false,
+  );
+  assert.equal(
+    notifier.notifyFundTransfer({
+      traderName: '模拟一号',
+      dryRun: true,
+      netTransfer: 50,
+      previousHwm: 50,
+      nextHwm: 100,
+      equity: 100,
+    }),
+    false,
+  );
+  await notifier.flushForTest();
+  assert.equal(sent.length, 0, '模拟盘主动推送应全部被静默');
+
+  // 2) 同 dedupKey 实盘告警不应被之前被拦截的模拟盘告警污染去重表
+  assert.equal(
+    notifier.notifyCriticalAlert('breaker:shared', '实盘熔断', '回撤超限', now + 10_000, { dryRun: false }),
+    true,
+  );
+  assert.equal(
+    notifier.notifyPositionOpen({
+      traderId: 21,
+      traderName: '印钞机',
+      dryRun: false,
+      symbol: 'BTCUSDT',
+      side: 'long',
+      leverage: 10,
+      entryPrice: 47000,
+      notionalUsd: 100,
+      stopLoss: 46000,
+      takeProfit: 49000,
+      equity: 62,
+    }),
+    true,
+  );
+  // 全局事件排雷雷达不受 liveOnly 屏蔽
+  assert.equal(
+    notifier.notifyMarketEvent(
+      {
+        id: 'ev-delist-1',
+        category: 'exchange_delist',
+        severity: 'critical',
+        scope: 'symbol',
+        symbols: ['XYZUSDT'],
+        tag: '⚠下架风险',
+        title: '某合约下架公告',
+        detail: '官方公告下架提醒',
+        source: 'binance_cms',
+        evidenceTitle: 'Binance Futures Will Delist XYZUSDT',
+        evidenceUrl: null,
+        verifiedBy: 'deterministic',
+        eventAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 3_600_000).toISOString(),
+        detectedAt: new Date(now).toISOString(),
+      },
+      now,
+    ),
+    true,
+  );
+  await notifier.flushForTest();
+  assert.equal(sent.length, 3);
+
+  // 3) 每日早报：仅存在模拟盘时不推送且不占当日已发标记
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+  const paperTrader = traders.create({
+    name: '测试模拟机',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 50,
+    dryRun: true,
+    mode: 'ai_native',
+  });
+  traders.setStatus(paperTrader.id, 'running');
+  settings.set('telegram_active_trader_id', String(paperTrader.id));
+
+  sent.length = 0;
+  assert.equal(await notifier.maybeSendDailyReport(now), false);
+
+  // 新增实盘机器人后，当日早报正常发出且只包含实盘、不含模拟盘
+  const liveTrader = traders.create({
+    name: '印钞机',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 50,
+    dryRun: false,
+    mode: 'ai_managed',
+  });
+  traders.setStatus(liveTrader.id, 'running');
+  assert.equal(await notifier.maybeSendDailyReport(now), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.includes('印钞机'));
+  assert.ok(!sent[0]!.text.includes('测试模拟机'), 'liveOnly 早报不应混入模拟盘机器人');
+
+  // 4) setLiveOnly 原地切回 false 不丢失 Bot Token，模拟盘恢复可推
+  assert.equal(notifier.setLiveOnly(false), false);
+  assert.equal(notifier.getSettings().hasBotToken, true);
+  assert.equal(
+    notifier.notifyPositionOpen({
+      traderId: paperTrader.id,
+      traderName: '测试模拟机',
+      dryRun: true,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      leverage: 3,
+      entryPrice: 1500,
+      notionalUsd: 30,
+      stopLoss: 1450,
+      takeProfit: 1600,
+      equity: 50,
+    }),
+    true,
+  );
+  await notifier.flushForTest();
+});

@@ -55,6 +55,7 @@ export function NotificationsSection() {
   const [botToken, setBotToken] = useState('');
   const [clearBotToken, setClearBotToken] = useState(false);
   const [chatId, setChatId] = useState('');
+  const [liveOnly, setLiveOnly] = useState(false);
   const [fills, setFills] = useState(true);
   const [alerts, setAlerts] = useState(true);
   const [transfers, setTransfers] = useState(true);
@@ -70,6 +71,7 @@ export function NotificationsSection() {
     setBotToken('');
     setClearBotToken(false);
     setChatId(data.chatId);
+    setLiveOnly(Boolean(data.liveOnly));
     setFills(data.events.fills);
     setAlerts(data.events.alerts);
     setTransfers(data.events.transfers);
@@ -110,6 +112,7 @@ export function NotificationsSection() {
         ...(botToken.trim() ? { botToken: botToken.trim() } : {}),
         ...(clearBotToken ? { clearBotToken: true } : {}),
         chatId: chatId.trim(),
+        liveOnly,
         events: { fills, alerts, transfers, dailyReport },
         dailyReportHourBeijing,
         quietHoursEnabled,
@@ -172,6 +175,9 @@ export function NotificationsSection() {
             <Badge tone={serverState?.enabled ? 'up' : 'muted'}>
               {serverState?.enabled ? '已启用' : '未启用'}
             </Badge>
+            {serverState?.enabled && serverState?.liveOnly && (
+              <Badge tone="accent">仅推实盘</Badge>
+            )}
             {serverState?.lastSentAt && (
               <span className="num text-[11px] text-ink-lo">
                 最近送达 {fmtTime(serverState.lastSentAt)}
@@ -248,7 +254,7 @@ export function NotificationsSection() {
               <strong className="font-medium text-ink-hi">30 秒配置指引：</strong>
               1）Telegram 搜索 <code className="text-ink-hi">@BotFather</code> 发 <code className="text-ink-hi">/newbot</code> 拿到 Bot Token；
               2）搜索 <code className="text-ink-hi">@userinfobot</code> 拿到你的 Chat ID；
-              3）点开机器人发一次 <code className="text-ink-hi">/start</code> 并保存启用，即可自动呼出底部 6 枚快捷按钮（随时查总览、持仓、诊断、成交并带二次确认启停机器人）。
+              3）点开机器人发一次 <code className="text-ink-hi">/start</code> 并保存启用，即可自动呼出底部 7 枚快捷按钮（随时查总览、持仓、赛马、诊断、成交并带二次确认启停机器人，发 <code className="text-ink-hi">/notify</code> 可切换仅推实盘）。
             </div>
           </div>
 
@@ -271,6 +277,14 @@ export function NotificationsSection() {
         }
       >
         <div className="space-y-3.5">
+          <div className="border-b border-base-800 pb-3">
+            <Toggle
+              checked={liveOnly}
+              onChange={setLiveOnly}
+              label="仅推送实盘机器人（静默模拟盘）"
+              hint="开启后仅推送实盘账号的开平仓、风控告警、出入金校准与早报，屏蔽测试模拟盘刷屏；在 Telegram 手动点「赛马 / 列表」仍可查看全部机器人，也可发 /notify 随时热切。"
+            />
+          </div>
           <Toggle
             checked={fills}
             onChange={setFills}

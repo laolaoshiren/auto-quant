@@ -2031,6 +2031,8 @@ export interface TelegramNotifySettings {
   hasBotToken: boolean;
   botTokenMasked: string;
   chatId: string;
+  /** 仅推送实盘机器人主动通知（静默模拟盘开平仓/告警/划转与早报；手动查 /race /traders 不受影响）。 */
+  liveOnly: boolean;
   events: TelegramNotifyEvents;
   dailyReportHourBeijing: number;
   quietHoursEnabled: boolean;
@@ -2047,6 +2049,8 @@ export interface TelegramNotifySettingsInput {
   /** 显式清除已保存的 Bot Token。 */
   clearBotToken?: boolean;
   chatId: string;
+  /** 仅推送实盘机器人主动通知；省略时保留库内原值。 */
+  liveOnly?: boolean;
   events: TelegramNotifyEvents;
   dailyReportHourBeijing: number;
   quietHoursEnabled: boolean;
