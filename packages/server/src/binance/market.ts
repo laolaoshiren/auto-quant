@@ -12,8 +12,48 @@ import type {
 
 const log = createLogger('binance:market');
 
+const DEPTH_CACHE_TTL_MS = 15_000;
+const DEPTH_CACHE_MAX_ENTRIES = 200;
+const VALID_BINANCE_DEPTH_LIMITS = [5, 10, 20, 50, 100, 500, 1000] as const;
+
+/** Normalized Binance USDⓈ-M order book depth snapshot (`[price, quantity]`). */
+export interface OrderBookDepthSnapshot {
+  symbol: string;
+  /** Descending by price (best bid first). */
+  bids: [number, number][];
+  /** Ascending by price (best ask first). */
+  asks: [number, number][];
+  bestBid: number;
+  bestAsk: number;
+  midPrice: number;
+  spreadBps: number;
+  bidNotional05Pct: number;
+  askNotional05Pct: number;
+  bidNotional1Pct: number;
+  askNotional1Pct: number;
+  /** `(bid - ask) / (bid + ask)` within ±0.5% of mid price, clamped to `[-1, 1]`. */
+  imbalance05Pct: number;
+  fetchedAtMs: number;
+}
+
+export type ThinBookLevel = 'ok' | 'caution' | 'thin';
+
+export interface BookSlippageEstimate {
+  avgFillPrice: number;
+  refPrice: number;
+  slippageBps: number;
+  estSlippageUsd: number;
+  fullyFilled: boolean;
+  thinBookLevel: ThinBookLevel;
+}
+
 /** Public market-data endpoints. No credentials required. */
 export class BinanceMarketData {
+  private readonly depthCache = new Map<
+    string,
+    { value: OrderBookDepthSnapshot; expiresAtMs: number }
+  >();
+
   constructor(private readonly rest: BinanceRest) {}
 
   /** 按币安服务端时钟偏移校正后的当前毫秒时间戳（供 K 线分桶缓存与纯量化收盘对齐复用）。 */
@@ -263,6 +303,234 @@ export class BinanceMarketData {
       return [];
     }
   }
+
+  /**
+   * Fetch live L2 order book depth (`/fapi/v1/depth`) with a 15s bounded cache
+   * (max 200 entries; expired entries pruned automatically). Fail-open on error.
+   */
+  async orderBookDepth(symbol: string, limit = 20): Promise<OrderBookDepthSnapshot | null> {
+    const normalized = normalizeSymbol(symbol);
+    if (!normalized) return null;
+    const safeLimit = normalizeDepthLimit(limit);
+    const cacheKey = `${normalized}:${safeLimit}`;
+    const now = this.serverNowMs();
+
+    const cached = this.depthCache.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAtMs > now) return cached.value;
+      this.depthCache.delete(cacheKey);
+    }
+
+    try {
+      const response = await this.rest.publicGet<{
+        bids?: unknown;
+        asks?: unknown;
+      }>('/fapi/v1/depth', {
+        symbol: normalized,
+        limit: safeLimit,
+      });
+      if (!response || typeof response !== 'object') return null;
+      const snapshot = buildOrderBookDepthSnapshot(
+        normalized,
+        response.bids,
+        response.asks,
+        this.serverNowMs(),
+      );
+      if (!snapshot) return null;
+      this.putDepthCache(cacheKey, snapshot, snapshot.fetchedAtMs);
+      return snapshot;
+    } catch (error) {
+      log.debug(`orderBookDepth failed for ${normalized}: ${(error as Error).message}`);
+      return null;
+    }
+  }
+
+  private putDepthCache(key: string, value: OrderBookDepthSnapshot, nowMs: number): void {
+    for (const [k, entry] of this.depthCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.depthCache.delete(k);
+      }
+    }
+    this.depthCache.delete(key);
+    while (this.depthCache.size >= DEPTH_CACHE_MAX_ENTRIES) {
+      const oldest = this.depthCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.depthCache.delete(oldest);
+    }
+    this.depthCache.set(key, { value, expiresAtMs: nowMs + DEPTH_CACHE_TTL_MS });
+  }
+}
+
+function normalizeDepthLimit(requested: number): number {
+  if (!Number.isFinite(requested) || requested <= 5) return 5;
+  for (const allowed of VALID_BINANCE_DEPTH_LIMITS) {
+    if (requested <= allowed) return allowed;
+  }
+  return 1000;
+}
+
+function parseDepthLevels(raw: unknown, direction: 'desc' | 'asc'): [number, number][] {
+  if (!Array.isArray(raw)) return [];
+  const levels: [number, number][] = [];
+  for (const row of raw) {
+    if (!Array.isArray(row) || row.length < 2) continue;
+    const price = Number(row[0]);
+    const qty = Number(row[1]);
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0) continue;
+    levels.push([price, qty]);
+  }
+  levels.sort((a, b) => (direction === 'desc' ? b[0] - a[0] : a[0] - b[0]));
+  return levels;
+}
+
+/** Normalized order book depth imbalance `(bid - ask) / (bid + ask)` in `[-1, 1]`. */
+export function computeDepthImbalance(bidNotional: number, askNotional: number): number {
+  if (
+    !Number.isFinite(bidNotional) ||
+    !Number.isFinite(askNotional) ||
+    bidNotional < 0 ||
+    askNotional < 0
+  ) {
+    return 0;
+  }
+  const total = bidNotional + askNotional;
+  if (total <= 0) return 0;
+  return Math.max(-1, Math.min(1, (bidNotional - askNotional) / total));
+}
+
+/** Build a validated `OrderBookDepthSnapshot` from raw `[price, qty]` arrays. */
+export function buildOrderBookDepthSnapshot(
+  symbol: string,
+  rawBids: unknown,
+  rawAsks: unknown,
+  fetchedAtMs: number = Date.now(),
+): OrderBookDepthSnapshot | null {
+  const normalized = normalizeSymbol(symbol);
+  if (!normalized) return null;
+  const bids = parseDepthLevels(rawBids, 'desc');
+  const asks = parseDepthLevels(rawAsks, 'asc');
+  const bestBid = bids[0]?.[0] ?? 0;
+  const bestAsk = asks[0]?.[0] ?? 0;
+  if (bestBid <= 0 || bestAsk <= 0) return null;
+
+  const midPrice = (bestBid + bestAsk) / 2;
+  const spreadBps = midPrice > 0 ? Math.max(0, ((bestAsk - bestBid) / midPrice) * 10_000) : 0;
+
+  const bidFloor05 = midPrice * 0.995;
+  const bidFloor1 = midPrice * 0.99;
+  const askCeil05 = midPrice * 1.005;
+  const askCeil1 = midPrice * 1.01;
+
+  let bidNotional05Pct = 0;
+  let bidNotional1Pct = 0;
+  for (const [price, qty] of bids) {
+    if (price < bidFloor1) break;
+    const notional = price * qty;
+    bidNotional1Pct += notional;
+    if (price >= bidFloor05) bidNotional05Pct += notional;
+  }
+
+  let askNotional05Pct = 0;
+  let askNotional1Pct = 0;
+  for (const [price, qty] of asks) {
+    if (price > askCeil1) break;
+    const notional = price * qty;
+    askNotional1Pct += notional;
+    if (price <= askCeil05) askNotional05Pct += notional;
+  }
+
+  return {
+    symbol: normalized,
+    bids,
+    asks,
+    bestBid,
+    bestAsk,
+    midPrice,
+    spreadBps,
+    bidNotional05Pct,
+    askNotional05Pct,
+    bidNotional1Pct,
+    askNotional1Pct,
+    imbalance05Pct: computeDepthImbalance(bidNotional05Pct, askNotional05Pct),
+    fetchedAtMs: Number.isFinite(fetchedAtMs) ? fetchedAtMs : Date.now(),
+  };
+}
+
+/**
+ * Pure market-order slippage simulator walking ask levels (`long`/buy) or bid
+ * levels (`short`/sell) against mid price (`midPrice`, falling back to top-of-book).
+ *
+ * `thinBookLevel`:
+ * - `'thin'`: partial fill (`!fullyFilled`) or `slippageBps >= 30`
+ * - `'caution'`: `12 <= slippageBps < 30`
+ * - `'ok'`: fully filled and `slippageBps < 12`
+ */
+export function estimateBookSlippage(
+  book: Pick<OrderBookDepthSnapshot, 'bids' | 'asks' | 'bestBid' | 'bestAsk' | 'midPrice'>,
+  side: 'long' | 'short',
+  notionalUsd: number,
+): BookSlippageEstimate {
+  const levels = parseDepthLevels(side === 'long' ? book.asks : book.bids, side === 'long' ? 'asc' : 'desc');
+  const fallbackTop = side === 'long' ? (book.bestAsk > 0 ? book.bestAsk : levels[0]?.[0] ?? 0) : (book.bestBid > 0 ? book.bestBid : levels[0]?.[0] ?? 0);
+  const refPrice = Number.isFinite(book.midPrice) && book.midPrice > 0 ? book.midPrice : fallbackTop;
+
+  if (levels.length === 0 || !Number.isFinite(refPrice) || refPrice <= 0) {
+    return {
+      avgFillPrice: 0,
+      refPrice: 0,
+      slippageBps: 0,
+      estSlippageUsd: 0,
+      fullyFilled: false,
+      thinBookLevel: 'thin',
+    };
+  }
+
+  if (!Number.isFinite(notionalUsd) || notionalUsd <= 0) {
+    return {
+      avgFillPrice: refPrice,
+      refPrice,
+      slippageBps: 0,
+      estSlippageUsd: 0,
+      fullyFilled: true,
+      thinBookLevel: 'ok',
+    };
+  }
+
+  let remainingUsd = notionalUsd;
+  let filledUsd = 0;
+  let filledQty = 0;
+
+  for (const [price, qty] of levels) {
+    const levelUsd = price * qty;
+    const takeUsd = Math.min(remainingUsd, levelUsd);
+    filledUsd += takeUsd;
+    filledQty += takeUsd / price;
+    remainingUsd -= takeUsd;
+    if (remainingUsd <= 1e-9) break;
+  }
+
+  const fullyFilled = remainingUsd <= 1e-6;
+  const avgFillPrice = filledQty > 0 ? filledUsd / filledQty : 0;
+  const rawSlipBps =
+    avgFillPrice > 0
+      ? side === 'long'
+        ? ((avgFillPrice - refPrice) / refPrice) * 10_000
+        : ((refPrice - avgFillPrice) / refPrice) * 10_000
+      : 0;
+  const slippageBps = Math.max(0, rawSlipBps);
+  const estSlippageUsd = (filledUsd * slippageBps) / 10_000;
+
+  const thinBookLevel: ThinBookLevel =
+    !fullyFilled || slippageBps >= 30 ? 'thin' : slippageBps >= 12 ? 'caution' : 'ok';
+
+  return {
+    avgFillPrice,
+    refPrice,
+    slippageBps,
+    estSlippageUsd,
+    fullyFilled,
+    thinBookLevel,
+  };
 }
 
 function parseBinanceKline(row: unknown): Kline | null {
