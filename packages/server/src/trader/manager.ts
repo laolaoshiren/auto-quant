@@ -1,5 +1,4 @@
 import {
-  AI_MANAGED_PRESET_MODEL,
   StrategyConfigSchema,
   buildAiNativeDefaultConfig,
   clampAiManagedHardLimits,
@@ -50,7 +49,6 @@ import {
   isAiManagedUsingPresetModel,
   isAiNativeUsingPresetModel,
 } from './aiNativeCycle.js';
-import { resolveTeamGateway } from './teamGateway.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
 import { runSelfCheck } from './selfcheckRunner.js';
@@ -1457,116 +1455,6 @@ export class TraderManager {
     );
   }
 
-  /**
-   * 装配智能托管模式（`ai_managed`）的统一预设模型客户端（2026-11-24）。
-   *
-   * 固定走系统 magpie 网关（`resolveTeamGateway`）与预设模型 `workbuddy/deepseek-v4.1-flash`，
-   * 完全不读取 `ai_models` 列表里的配置，避免修改列表中任意模型影响智能托管机器人。
-   * 找不到网关配置时返回明确 `reason`（由启动流程报 error 预检，绝不静默回落到其它模型）。
-   */
-  private async buildAiManagedModel(
-    traderId: number,
-    healthModelId: number,
-  ): Promise<{
-    client: LlmClient | null;
-    maxTokens: number;
-    inputTokenLimit: number;
-    reason: string | null;
-  }> {
-    const defaultMaxTokens = clientMaxTokensFor(65_536);
-    const defaultInputLimit = 1_000_000;
-    const gateway = resolveTeamGateway(process.env);
-    if (!gateway) {
-      return {
-        client: null,
-        maxTokens: defaultMaxTokens,
-        inputTokenLimit: defaultInputLimit,
-        reason:
-          '找不到系统 magpie 网关配置（请检查 MAGPIE_GATEWAY_URL / MAGPIE_GATEWAY_KEY_FILE 或本机 magpie 配置），' +
-          `无法调用预设模型 ${AI_MANAGED_PRESET_MODEL}。`,
-      };
-    }
-
-    let inputTokenLimit = defaultInputLimit;
-    try {
-      const result = await discoverModels({
-        provider: 'custom',
-        baseUrl: gateway.baseUrl,
-        apiKey: gateway.apiKey,
-      });
-      if (result.ok) {
-        const match = result.models.find((m) => m.id === AI_MANAGED_PRESET_MODEL);
-        if (match?.contextLength && match.contextLength > 0) {
-          inputTokenLimit = match.contextLength;
-        }
-      }
-    } catch {
-      /* 拉不到目录不阻断启动，回落预设 1M 上下文窗口。 */
-    }
-
-    const client = new LlmClient({
-      provider: 'custom',
-      apiKey: gateway.apiKey,
-      baseUrl: gateway.baseUrl,
-      model: AI_MANAGED_PRESET_MODEL,
-      temperature: 0.2,
-      maxTokens: defaultMaxTokens,
-      timeoutSeconds: 600,
-      maxRetries: 2,
-      reasoningEffort: 'high',
-      traderId,
-    });
-
-    const probe = await client.testConnection();
-    if (!probe.ok) {
-      log.warn(
-        `机器人 #${traderId} 智能托管预设模型「${AI_MANAGED_PRESET_MODEL}」（magpie：${gateway.source}）探测失败，但启动继续：${probe.message}`,
-      );
-      recordLlmHealth(healthModelId, {
-        ok: false,
-        at: new Date().toISOString(),
-        latencyMs: probe.latencyMs,
-        error: probe.message.slice(0, 300),
-      });
-    } else {
-      log.info(
-        `机器人 #${traderId} 智能托管预设模型「${AI_MANAGED_PRESET_MODEL}」（magpie：${gateway.source}）响应正常，耗时 ${probe.latencyMs}ms`,
-      );
-      recordLlmHealth(healthModelId, {
-        ok: true,
-        at: new Date().toISOString(),
-        latencyMs: probe.latencyMs,
-      });
-    }
-
-    const tracked = Object.create(client) as LlmClient;
-    tracked.chat = async (...args: Parameters<LlmClient['chat']>) => {
-      try {
-        const result = await client.chat(...args);
-        recordLlmHealth(healthModelId, {
-          ok: true,
-          at: new Date().toISOString(),
-          latencyMs: result.latencyMs,
-        });
-        return result;
-      } catch (error) {
-        recordLlmHealth(healthModelId, {
-          ok: false,
-          at: new Date().toISOString(),
-          error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-        });
-        throw error;
-      }
-    };
-
-    return {
-      client: tracked,
-      maxTokens: defaultMaxTokens,
-      inputTokenLimit,
-      reason: null,
-    };
-  }
-
   private async buildModel(
     aiModelId: number,
     traderId?: number,
@@ -2055,8 +1943,6 @@ export class TraderManager {
        */
       let client: LlmClient;
       let modelConfig: ReturnType<typeof aiModels.get>;
-      let modelMaxTokens: number | undefined;
-      let modelInputTokenLimit: number | undefined;
 
       if (trader.mode === 'quant') {
         const quantNoopError = (): never => {
@@ -2089,39 +1975,25 @@ export class TraderManager {
             blocking: false,
           });
         } else {
-          // Stage 1 兼容兜底：尚未在「AI 模型」中星标全局默认模型时，回落旧网关解析（待 Stage 2 清理）。
-          const managedBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
-          modelMaxTokens = managedBuild.maxTokens;
-          modelInputTokenLimit = managedBuild.inputTokenLimit;
-          if (managedBuild.client) {
-            client = managedBuild.client;
-            checks.push({
-              name: '语言模型',
-              severity: 'ok',
-              ok: true,
-              detail: `智能托管模式已绑定预设模型 ${AI_MANAGED_PRESET_MODEL}（兜底网关）。`,
-              blocking: false,
-            });
-          } else {
-            const detail = `智能托管模式未启用：尚未配置默认 AI 模型，请前往「设置 → AI 模型」添加厂商并星标默认模型（${managedBuild.reason ?? '无可用默认模型'}）。`;
-            checks.push({
-              name: '语言模型',
-              severity: 'error',
-              ok: false,
-              detail,
-              blocking: false,
-            });
-            runtimeLogs.write(trader.id, 'error', 'manager', detail);
-            log.warn(`机器人 #${trader.id} ${detail}`);
-            const missingError = (): never => {
-              throw new Error(detail);
-            };
-            client = {
-              complete: async () => missingError(),
-              chat: async () => missingError(),
-              testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
-            } as unknown as LlmClient;
-          }
+          const detail =
+            '智能托管模式未启用：尚未配置全局默认 AI 模型，请前往「设置 → AI 模型」添加厂商并星标默认模型，或在机器人配置中指定模型。';
+          checks.push({
+            name: '语言模型',
+            severity: 'error',
+            ok: false,
+            detail,
+            blocking: false,
+          });
+          runtimeLogs.write(trader.id, 'error', 'manager', detail);
+          log.warn(`机器人 #${trader.id} ${detail}`);
+          const missingError = (): never => {
+            throw new Error(detail);
+          };
+          client = {
+            complete: async () => missingError(),
+            chat: async () => missingError(),
+            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+          } as unknown as LlmClient;
         }
       } else if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
         const defaultModel = resolveExplicitDefaultAiModel();
@@ -2138,38 +2010,25 @@ export class TraderManager {
             blocking: false,
           });
         } else {
-          const presetBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
-          modelMaxTokens = presetBuild.maxTokens;
-          modelInputTokenLimit = presetBuild.inputTokenLimit;
-          if (presetBuild.client) {
-            client = presetBuild.client;
-            checks.push({
-              name: '语言模型',
-              severity: 'ok',
-              ok: true,
-              detail: `AI 原生模式已绑定默认预设模型 ${AI_MANAGED_PRESET_MODEL}（兜底网关）。`,
-              blocking: false,
-            });
-          } else {
-            const detail = `AI 原生默认模型未就绪：请先在「设置 → AI 模型」添加厂商并星标默认模型，或在机器人配置中指定模型（${presetBuild.reason ?? '无可用默认模型'}）。`;
-            checks.push({
-              name: '语言模型',
-              severity: 'error',
-              ok: false,
-              detail,
-              blocking: false,
-            });
-            runtimeLogs.write(trader.id, 'error', 'manager', detail);
-            log.warn(`机器人 #${trader.id} ${detail}`);
-            const missingError = (): never => {
-              throw new Error(detail);
-            };
-            client = {
-              complete: async () => missingError(),
-              chat: async () => missingError(),
-              testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
-            } as unknown as LlmClient;
-          }
+          const detail =
+            'AI 原生默认模型未就绪：请先前往「设置 → AI 模型」添加厂商并星标默认模型，或在机器人配置中指定模型。';
+          checks.push({
+            name: '语言模型',
+            severity: 'error',
+            ok: false,
+            detail,
+            blocking: false,
+          });
+          runtimeLogs.write(trader.id, 'error', 'manager', detail);
+          log.warn(`机器人 #${trader.id} ${detail}`);
+          const missingError = (): never => {
+            throw new Error(detail);
+          };
+          client = {
+            complete: async () => missingError(),
+            chat: async () => missingError(),
+            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+          } as unknown as LlmClient;
         }
       } else {
         const built = await this.buildModel(trader.aiModelId, trader.id);
@@ -2464,11 +2323,7 @@ export class TraderManager {
          * 团队模式走路由模型、不用这个 `client`，保持原值以免改变团队行为。
          */
         outputBudgetTokens:
-          modelMaxTokens !== undefined
-            ? modelMaxTokens
-            : modelConfig === undefined
-              ? undefined
-              : clientMaxTokensFor(modelConfig.maxTokens),
+          modelConfig === undefined ? undefined : clientMaxTokensFor(modelConfig.maxTokens),
         complete: async (systemPrompt, userPrompt, options) => {
           const result = await client.complete(systemPrompt, userPrompt, options);
           return {
@@ -2521,7 +2376,10 @@ export class TraderManager {
         marketData,
         broker: connection.broker,
         model,
-        ...(modelInputTokenLimit !== undefined ? { modelInputTokenLimit } : {}),
+        // 显式透传实际生效模型（含全局默认 ⭐ 模型）的上下文窗口，避免跟随默认时误读占位 `trader.aiModelId` 的旧窗口。
+        ...(modelConfig?.inputTokenLimit && modelConfig.inputTokenLimit > 0
+          ? { modelInputTokenLimit: modelConfig.inputTokenLimit }
+          : {}),
         agent: {
           configOverride: () => null,
           triggerReview: () => ({ accepted: false, note: '智能托管 2.0 已停用旧后台改参审视。' }),
@@ -4096,22 +3954,6 @@ export class TraderManager {
       resolved = null;
     }
 
-    if (!resolved) {
-      try {
-        const gateway = resolveTeamGateway(process.env);
-        if (gateway) {
-          resolved = {
-            provider: 'custom',
-            protocol: 'openai',
-            model: AI_MANAGED_PRESET_MODEL,
-            baseUrl: gateway.baseUrl,
-            apiKey: gateway.apiKey,
-          };
-        }
-      } catch {
-        return undefined;
-      }
-    }
     if (resolved === null) return undefined;
 
     const selfCheckClient = new LlmClient({

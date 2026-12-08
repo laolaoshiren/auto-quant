@@ -212,23 +212,10 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       requestedAccountId === null ? null : exchanges.get(requestedAccountId);
     if (requestedAccountId !== null && !account) throw new AppError('未知的交易所账户', 400);
     /*
-     * ⚠️ **团队模式不校验 `ai_model_id`** —— 它**不使用**这个字段（用户 2026-10-12 要求）。
-     *
-     * 用户原话：
-     * > 「团队多智能体模式，在创建/修改的时候就不应该采用 AI 模型列表里面的，
-     * >  而是直接采用系统的 magpie，（系统 AI 列表里面添加的那些不应该给这个模式使用）」
-     *
-     * 团队模式的模型出口来自**独立的 magpie 网关配置**（见 `teamGateway.ts`），
-     * 所以「AI 模型」列表里有什么、那条记录是不是 magpie、有没有被改过，
-     * **都与团队模式无关**。
-     *
-     * ## 为什么数据库那一列仍然保留
-     *
-     * `traders.ai_model_id` 是 `NOT NULL`（建表时就定了），改成可空要一次迁移，
-     * 而迁移的风险（重建表、影响正在跑的实盘机器人）**远大于收益**。
-     *
-     * 所以：**列保留、写入一个占位值、团队模式不读它**。
-     * 这比"为了语义干净去做一次有风险的迁移"更符合本项目"不碰实盘"的纪律。
+     * `traders.ai_model_id` 为 `NOT NULL` 外键（保留列不重建表以零风险保护在跑实盘）：
+     * - `strategy`（固定策略）：必填，必须显式绑定有效模型；
+     * - `ai_managed` / `ai_native`：可选，未传时跟随「AI 模型」中星标的全局默认 ⭐ 模型；
+     * - `quant`（纯量化）：零 LLM，仅写入外键占位值。
      */
     const isNativeMode = isAiNative(parsed.data.mode);
     const isManagedMode = parsed.data.mode === 'ai_managed';
@@ -397,30 +384,8 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       /* `null` = 纯模拟盘机器人（没有真实交易所账户）。 */
       exchangeAccountId: requestedAccountId,
       /*
-       * ⚠️ **团队模式写入一个占位 `aiModelId`** —— 因为 `traders.ai_model_id` 是
-       * `NOT NULL` + 外键（建表时就定了），而团队模式**不使用**这个字段
-       *（它的模型出口来自独立的 magpie 网关配置，见 `teamGateway.ts`）。
-       *
-       * 为什么不做迁移把它改成可空：那要重建表，而这张表上挂着**正在跑的实盘机器人**
-       * —— 迁移风险远大于"语义干净"带来的收益。本项目的纪律是"不碰实盘"。
-       *
-       * ## ⚠️ 占位值**不能硬编码成 `1`**（本地实测踩到）
-       *
-       * 第一版写的是 `? 1 : ...`，理由是"建表时必然有 id=1 的模型"。
-       * **那个假设不成立**：本地实测库里模型 id 是 `4/5/8/9`（没有 1），
-       * 于是建团队机器人直接 `FOREIGN KEY constraint failed` ——
-       * 而错误信息完全指不到"占位值选错了"这个原因。
-       *
-       * 正确做法：**取一个真实存在的模型 id**。团队模式从不读它，
-       * 所以取哪一条都行，只要满足外键。
-       *
-       * 一条模型都没有时（全新库）→ 抛一个说人话的错误，而不是外键报错。
-       */
-      /*
-       * ⚠️ **智能托管 / 团队统一走系统 magpie 网关，不读 `ai_models` 列表**（2026-11-24）。
-       *   · `ai_managed` → 固定预设模型 `workbuddy/deepseek-v4.1-flash`（magpie 网关）
-       *   · `ai_team`    → 角色路由在运行时决定模型名（magpie 网关）
-       * 数据库列 `traders.ai_model_id` 仍保留外键，这里写入一个真实存在的占位 id。
+       * `traders.ai_model_id` 为 `NOT NULL` 外键（避免重建表影响实盘）：
+       * 显式选中模型时写入其 ID；未选（`quant` 或跟随全局默认 ⭐）时由 `requireAnyModelIdForGateway()` 提供真实存在的占位 ID。
        */
       aiModelId:
         needsModelPicker && hasExplicitAiModelId

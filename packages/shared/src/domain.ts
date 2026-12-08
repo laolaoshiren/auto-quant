@@ -263,19 +263,11 @@ export function usesLlm(mode: TraderMode): boolean {
 }
 
 /**
- * 智能托管模式（`ai_managed`）统一走的预设模型（经系统 magpie 网关）。
+ * 这个模式在创建/编辑机器人时，是否支持从「AI 模型」厂商列表中挑选模型。
  *
- * 2026-11-24 用户要求：智能模式下模型统一走预设模型 `workbuddy/deepseek-v4.1-flash`，
- * 不再从「AI 模型」列表里挑选，避免修改或删改列表里的某条记录误伤智能托管机器人。
- */
-export const AI_MANAGED_PRESET_MODEL = 'workbuddy/deepseek-v4.1-flash';
-
-/**
- * 这个模式在创建/编辑机器人时，是否支持从「AI 模型」列表里挑选模型。
- *
- * - `strategy`（固定策略）：必填，必须从「AI 模型」列表挑选；
- * - `ai_managed`（智能托管）：可选，未选时默认走系统 magpie 网关预设模型 {@link AI_MANAGED_PRESET_MODEL}，便于多模型同档位赛马；
- * - `ai_native`（AI 原生 · 实验）：可选，未选时回落默认预设模型；
+ * - `strategy`（固定策略）：必填，必须显式选择一个模型；
+ * - `ai_managed`（智能托管）：可选，未选时默认跟随「AI 模型」中星标的全局默认模型；
+ * - `ai_native`（AI 原生 · 实验）：可选，未选时默认跟随全局默认模型；
  * - `quant`（纯量化）：零 LLM，无需选择模型。
  */
 export function usesModelPicker(mode: TraderMode): boolean {

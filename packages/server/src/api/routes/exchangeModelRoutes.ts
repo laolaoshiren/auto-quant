@@ -1,7 +1,6 @@
 import type { FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
-  AI_MANAGED_PRESET_MODEL,
   ExchangeIdSchema,
   LLM_PROVIDERS,
   normalizeLlmProtocol,
@@ -30,7 +29,6 @@ import {
 } from '../../store/repositories.js';
 import { readLlmHealth, recordLlmHealth } from '../../trader/manager.js';
 import { setAiNativeLiveAck } from '../../trader/aiNativeCycle.js';
-import { DEFAULT_MAGPIE_URL } from '../../trader/teamGateway.js';
 import type { AuthedRequest } from '../auth.js';
 import {
   AI_MANAGED_PRESET,

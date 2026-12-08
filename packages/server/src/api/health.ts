@@ -1,4 +1,4 @@
-import { AI_MANAGED_PRESET_MODEL, type Trader, type TraderStatus } from '@aq/shared';
+import type { Trader, TraderStatus } from '@aq/shared';
 import { recentCycleStats, staleThresholdMs } from './staleThreshold.js';
 import {
   aiModels,
@@ -7,7 +7,6 @@ import {
   resolveExplicitDefaultAiModel,
   traders,
 } from '../store/repositories.js';
-import { DEFAULT_MAGPIE_URL } from '../trader/teamGateway.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Health truth                                                               */
@@ -344,33 +343,10 @@ export function evaluateTraderHealth(
 }
 
 /**
- * 给团队模式取一个**真实存在**的 `aiModelId` 当占位。
+ * 为未显式绑定 `aiModelId` 的机器人（纯量化 `quant`，或跟随全局默认 ⭐ 的 `ai_managed` / `ai_native`）
+ * 解析一个真实存在的 `ai_models.id` 以满足 `traders.ai_model_id NOT NULL` 外键约束（避免重建 `traders` 表）。
  *
- * ## 为什么需要它（本地实测踩到的坑）
- *
- * `traders.ai_model_id` 是 `NOT NULL` + 外键，而团队模式**不使用**这个字段
- *（它的模型出口是独立的 magpie 网关配置，见 `teamGateway.ts`）。
- * 所以需要写一个"满足外键、但没人读"的值。
- *
- * 第一版硬编码成 `1`，假设"建表时必然有 id=1 的模型"。**那个假设不成立**：
- * 本地库里模型 id 是 `4/5/8/9`（没有 1），于是建团队机器人直接
- * `FOREIGN KEY constraint failed` —— 而那个错误完全指不到真正的原因
- *（看起来像"外键配置错了"，实际是"占位值选错了"）。
- *
- * ## 行为
- *
- * · 有模型 → 优先返回**已经存了 API Key 的那一条**；都没有 key 才退回第一条；
- * · 一条都没有 → 抛**说人话**的错误，而不是让外键去报。
- *
- * ## ⚠️ 为什么优先挑"有 key"的那条（2026-11-10 走查发现）
- *
- * 团队模式**不读**这个字段（模型出口是 magpie 网关），但 `startTrader` 的
- * 通用预检会校验它指向的模型**有没有存储 API Key**。取"第一条"时，如果第一条
- * 恰好是示例/占位模型（没有 key），团队机器人就会在启动时被拒：
- *
- *     AI 模型「[示例] Claude Opus」还没有存储 API Key
- *
- * 而这条错误指向的是"模型 key"，与团队模式毫无关系 —— 排查成本极高。
+ * 优先级：全局默认 ⭐ 模型 → 已存有密钥的模型 → 第一条模型 → 全新空库时写入一条中性占位记录。
  */
 export function requireAnyModelIdForGateway(): number {
   const explicitDefault = resolveExplicitDefaultAiModel();
@@ -383,9 +359,9 @@ export function requireAnyModelIdForGateway(): number {
      */
     const seeded = aiModels.create({
       provider: 'custom',
-      label: '默认占位模型',
-      model: AI_MANAGED_PRESET_MODEL,
-      baseUrl: DEFAULT_MAGPIE_URL,
+      label: '未配置占位模型',
+      model: 'unconfigured',
+      baseUrl: '',
       apiKeyEnc: '',
       temperature: 0.2,
       maxTokens: 65536,
@@ -394,8 +370,6 @@ export function requireAnyModelIdForGateway(): number {
     });
     return seeded.id;
   }
-  const presetMatch = all.find((model) => model.model === AI_MANAGED_PRESET_MODEL);
-  if (presetMatch) return presetMatch.id;
   const withKey = all.find((model) => (aiModels.getWithSecret(model.id)?.api_key_enc ?? '').length > 0);
   return (withKey ?? all[0]!).id;
 }

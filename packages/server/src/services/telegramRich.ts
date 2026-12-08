@@ -9,7 +9,7 @@
  *   4. 所有发送路径都必须同时保留经典 HTML `fallbackText`，配合 `isWithinTelegramRichLimits` 与传输层自动降级，确保零消息丢失。
  */
 
-import { AI_MANAGED_PRESET_MODEL, isAiNative, type TraderMode } from '@aq/shared';
+import { isAiNative, type TraderMode } from '@aq/shared';
 
 /** Telegram Bot API 9.4+ `InlineKeyboardButton.style` 语义色枚举（省略为默认中性色）。 */
 export type TelegramButtonStyle = 'primary' | 'success' | 'danger';
@@ -540,18 +540,19 @@ export function tgCompactModelTag(params: {
   const fallbackDefault =
     params.defaultModelId && params.defaultModelId.trim().length > 0
       ? params.defaultModelId.trim()
-      : AI_MANAGED_PRESET_MODEL;
+      : null;
+  const unsetTag = { label: '未设默认', tiny: '未设', isFree: false };
   if (params.mode === 'ai_managed' && params.aiManagedUsePresetModel !== false) {
-    return prettifyModelLeaf(fallbackDefault);
+    return fallbackDefault ? prettifyModelLeaf(fallbackDefault) : unsetTag;
   }
   if (isAiNative(params.mode) && params.aiNativeUsePresetModel === true) {
-    return prettifyModelLeaf(fallbackDefault);
+    return fallbackDefault ? prettifyModelLeaf(fallbackDefault) : unsetTag;
   }
   if (params.modelId && params.modelId.trim().length > 0) {
     return prettifyModelLeaf(params.modelId);
   }
   if (isAiNative(params.mode) || params.mode === 'ai_managed') {
-    return prettifyModelLeaf(fallbackDefault);
+    return fallbackDefault ? prettifyModelLeaf(fallbackDefault) : unsetTag;
   }
   return { label: '默认模型', tiny: '默认', isFree: false };
 }

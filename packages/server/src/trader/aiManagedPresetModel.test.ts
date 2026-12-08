@@ -4,23 +4,20 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {
-  AI_MANAGED_PRESET_MODEL,
-  unboundedAiManagedConfig,
-  usesModelPicker,
-} from '@aq/shared';
+import { unboundedAiManagedConfig, usesModelPicker } from '@aq/shared';
 import { initDb, closeDb } from '../db/index.js';
 import { env } from '../env.js';
 import { Vault } from '../crypto/vault.js';
-import { aiModels, traders } from '../store/repositories.js';
+import { aiModels, settings, traders } from '../store/repositories.js';
 import { TraderManager } from './manager.js';
 import { AutoTrader } from './autoTrader.js';
 import { isAiManagedUsingPresetModel, setAiManagedUsingPresetModel } from './aiNativeCycle.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 
-test('★ 共享契约：智能托管默认预设模型为 workbuddy/deepseek-v4.1-flash，且与固定策略/AI原生均支持模型选择器', () => {
-  assert.equal(AI_MANAGED_PRESET_MODEL, 'workbuddy/deepseek-v4.1-flash');
+const TEST_DEFAULT_MODEL = 'vendor/default-model-1m';
+
+test('★ 共享契约：固定策略 / 智能托管 / AI 原生支持模型选择器，纯量化零 LLM', () => {
   assert.equal(usesModelPicker('strategy'), true);
   assert.equal(usesModelPicker('ai_managed'), true);
   assert.equal(usesModelPicker('ai_native'), true);
@@ -80,7 +77,7 @@ function fakePaperConnection(): ExchangeConnection {
   } as unknown as ExchangeConnection;
 }
 
-async function startMockMagpie(): Promise<{
+async function startMockProvider(modelId: string, contextLength: number): Promise<{
   server: Server;
   baseUrl: string;
   seenModels: string[];
@@ -89,11 +86,7 @@ async function startMockMagpie(): Promise<{
   const server = createServer((req, res) => {
     if (req.url === '/v1/models') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          data: [{ id: AI_MANAGED_PRESET_MODEL, context_length: 1_000_000 }],
-        }),
-      );
+      res.end(JSON.stringify({ data: [{ id: modelId, context_length: contextLength }] }));
       return;
     }
     if (req.url === '/v1/chat/completions' && req.method === 'POST') {
@@ -129,27 +122,24 @@ async function startMockMagpie(): Promise<{
   return { server, baseUrl: `http://127.0.0.1:${addr.port}/v1`, seenModels };
 }
 
-test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-v4.1-flash，彻底忽略 ai_models 占位记录', async () => {
-  const workDir = mkdtempSync(path.join(tmpdir(), 'aq-ai-managed-preset-'));
+test('★★★ 智能托管跟随全局默认 ⭐ 模型启动，忽略占位 ai_model_id 并透传默认模型上下文窗口', async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), 'aq-ai-managed-default-'));
   initDb(path.join(workDir, 'test.sqlite'));
-  const mock = await startMockMagpie();
+  const mock = await startMockProvider(TEST_DEFAULT_MODEL, 1_000_000);
+  const vault = new Vault(Buffer.alloc(32, 9));
 
-  const savedUrl = process.env.MAGPIE_GATEWAY_URL;
-  const savedKey = process.env.MAGPIE_GATEWAY_KEY;
   const mutableEnv = env as { allowPrivateLlmHosts: string };
   const savedAllowPrivate = mutableEnv.allowPrivateLlmHosts;
-  process.env.MAGPIE_GATEWAY_URL = mock.baseUrl;
-  process.env.MAGPIE_GATEWAY_KEY = 'sk-magpie-test-key';
   mutableEnv.allowPrivateLlmHosts = savedAllowPrivate
     ? `${savedAllowPrivate},127.0.0.1`
     : '127.0.0.1';
 
   const originalStart = AutoTrader.prototype.start;
   const originalStop = AutoTrader.prototype.stop;
-  let buildModelCalled = 0;
+  let capturedTraderInputLimit: number | undefined;
 
   try {
-    /* 故意在 ai_models 里挂一条完全无关且无 API key 的 DeepSeek 记录当占位 */
+    /* 故意在 ai_models 里挂一条无密钥且小窗口（32k）的占位记录 */
     const unrelated = aiModels.create({
       provider: 'deepseek',
       label: '无关占位模型',
@@ -160,9 +150,23 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
       maxTokens: 4096,
       timeoutSeconds: 60,
       maxRetries: 0,
+      inputTokenLimit: 32_000,
     });
+    const starredDefault = aiModels.create({
+      provider: 'custom',
+      label: '通用测试厂商',
+      model: TEST_DEFAULT_MODEL,
+      baseUrl: mock.baseUrl,
+      apiKeyEnc: vault.encrypt('sk-generic-test-key'),
+      temperature: 0.2,
+      maxTokens: 65_536,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    settings.set('default_ai_model_id', String(starredDefault.id));
+
     const trader = traders.create({
-      name: '智能托管预设模型测试',
+      name: '智能托管全局默认测试',
       exchangeAccountId: null,
       aiModelId: unrelated.id,
       strategyId: null,
@@ -174,10 +178,9 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
     });
     traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig()));
 
-    const manager = new TraderManager(new Vault(Buffer.alloc(32, 9)));
+    const manager = new TraderManager(vault);
     const internals = manager as unknown as {
       connectionFor: () => Promise<ExchangeConnection>;
-      buildModel: () => Promise<unknown>;
       attemptStart: (
         traderId: number,
         row: unknown,
@@ -191,30 +194,31 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
       }>;
     };
     internals.connectionFor = async () => fakePaperConnection();
-    internals.buildModel = async () => {
-      buildModelCalled += 1;
-      throw new Error('智能托管模式绝不应该调用 buildModel(trader.aiModelId)');
-    };
 
-    (AutoTrader.prototype as unknown as { start: () => Promise<void> }).start = async () => undefined;
+    (AutoTrader.prototype as unknown as { start: () => Promise<void> }).start = async function (
+      this: unknown,
+    ) {
+      const instance = this as { deps?: { modelInputTokenLimit?: number } };
+      capturedTraderInputLimit = instance.deps?.modelInputTokenLimit;
+    };
     (AutoTrader.prototype as unknown as { stop: () => Promise<void> }).stop = async () => undefined;
 
     const { result } = await internals.attemptStart(trader.id, traders.get(trader.id), true);
     assert.equal(result.ok, true, `启动应当成功，实际：${result.error}`);
-    assert.equal(buildModelCalled, 0, '智能托管不得调用 buildModel 读取 ai_models');
     assert.ok(
-      mock.seenModels.includes(AI_MANAGED_PRESET_MODEL),
-      `实际请求模型应包含 ${AI_MANAGED_PRESET_MODEL}，收到：${JSON.stringify(mock.seenModels)}`,
+      mock.seenModels.includes(TEST_DEFAULT_MODEL),
+      `实际请求模型应包含 ${TEST_DEFAULT_MODEL}，收到：${JSON.stringify(mock.seenModels)}`,
     );
     const llmCheck = result.preflight.find((c) => c.name === '语言模型');
-    assert.ok(llmCheck?.ok && llmCheck.detail.includes(AI_MANAGED_PRESET_MODEL));
+    assert.ok(llmCheck?.ok && llmCheck.detail.includes(TEST_DEFAULT_MODEL));
+    assert.equal(
+      capturedTraderInputLimit,
+      1_000_000,
+      '跟随全局默认模型时必须透传默认模型的上下文窗口，不能误读占位行 32k',
+    );
   } finally {
     AutoTrader.prototype.start = originalStart;
     AutoTrader.prototype.stop = originalStop;
-    if (savedUrl === undefined) delete process.env.MAGPIE_GATEWAY_URL;
-    else process.env.MAGPIE_GATEWAY_URL = savedUrl;
-    if (savedKey === undefined) delete process.env.MAGPIE_GATEWAY_KEY;
-    else process.env.MAGPIE_GATEWAY_KEY = savedKey;
     mutableEnv.allowPrivateLlmHosts = savedAllowPrivate;
     mock.server.close();
     closeDb();
@@ -222,28 +226,100 @@ test('★★★ 智能托管启动统一走 magpie 网关的 workbuddy/deepseek-
   }
 });
 
-test('★★★ 后台自检 AI 层默认关闭（不自动调用旧团队路由 workbuddy-ai / opencode-zen-free）', () => {
+test('★★★ 未星标全局默认模型时明确报告预检错误，不再读取旧 MAGPIE_GATEWAY_* 环境变量或本机密钥文件', async () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), 'aq-ai-managed-nodefault-'));
+  initDb(path.join(workDir, 'test.sqlite'));
+  const originalStart = AutoTrader.prototype.start;
+  const originalStop = AutoTrader.prototype.stop;
   const savedUrl = process.env.MAGPIE_GATEWAY_URL;
   const savedKey = process.env.MAGPIE_GATEWAY_KEY;
-  const savedFlag = process.env.SELF_CHECK_AI_ENABLED;
+
   try {
     process.env.MAGPIE_GATEWAY_URL = 'http://127.0.0.1:3425/v1';
-    process.env.MAGPIE_GATEWAY_KEY = 'sk-magpie-test-key';
-    delete process.env.SELF_CHECK_AI_ENABLED;
-    const manager = new TraderManager(new Vault(Buffer.alloc(32, 1)));
-    const ask = (manager as unknown as { buildSelfCheckAsk: () => unknown }).buildSelfCheckAsk();
-    assert.equal(ask, undefined, '默认必须关闭自检 AI 层，避免后台刷旧候选链 429');
+    process.env.MAGPIE_GATEWAY_KEY = 'sk-should-be-ignored';
+
+    const placeholder = aiModels.create({
+      provider: 'custom',
+      label: '未配置占位模型',
+      model: 'unconfigured',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const trader = traders.create({
+      name: '无默认模型智能托管',
+      exchangeAccountId: null,
+      aiModelId: placeholder.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'ai_managed',
+      dryRun: true,
+    });
+    traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig()));
+
+    const manager = new TraderManager(new Vault(Buffer.alloc(32, 3)));
+    const internals = manager as unknown as {
+      connectionFor: () => Promise<ExchangeConnection>;
+      attemptStart: (
+        traderId: number,
+        row: unknown,
+        dryRun: boolean,
+      ) => Promise<{
+        result: {
+          ok: boolean;
+          preflight: Array<{ name: string; ok: boolean; detail: string; severity: string }>;
+        };
+      }>;
+    };
+    internals.connectionFor = async () => fakePaperConnection();
+    (AutoTrader.prototype as unknown as { start: () => Promise<void> }).start = async () => undefined;
+    (AutoTrader.prototype as unknown as { stop: () => Promise<void> }).stop = async () => undefined;
+
+    const { result } = await internals.attemptStart(trader.id, traders.get(trader.id), true);
+    const llmCheck = result.preflight.find((c) => c.name === '语言模型');
+    assert.equal(llmCheck?.ok, false);
+    assert.equal(llmCheck?.severity, 'error');
+    assert.match(llmCheck?.detail ?? '', /全局默认 AI 模型/);
+    assert.ok(!(llmCheck?.detail ?? '').includes('MAGPIE_GATEWAY'));
   } finally {
+    AutoTrader.prototype.start = originalStart;
+    AutoTrader.prototype.stop = originalStop;
     if (savedUrl === undefined) delete process.env.MAGPIE_GATEWAY_URL;
     else process.env.MAGPIE_GATEWAY_URL = savedUrl;
     if (savedKey === undefined) delete process.env.MAGPIE_GATEWAY_KEY;
     else process.env.MAGPIE_GATEWAY_KEY = savedKey;
-    if (savedFlag === undefined) delete process.env.SELF_CHECK_AI_ENABLED;
-    else process.env.SELF_CHECK_AI_ENABLED = savedFlag;
+    closeDb();
+    rmSync(workDir, { recursive: true, force: true });
   }
 });
 
-test('★★★ 智能托管显式绑定自定义模型时调用 buildModel(aiModelId)，缺省仍保持预设', async () => {
+test('★★★ 后台自检 AI 层默认关闭，且未设全局默认模型时即使开启也返回 undefined', () => {
+  const workDir = mkdtempSync(path.join(tmpdir(), 'aq-selfcheck-off-'));
+  initDb(path.join(workDir, 'test.sqlite'));
+  const savedFlag = process.env.SELF_CHECK_AI_ENABLED;
+  try {
+    delete process.env.SELF_CHECK_AI_ENABLED;
+    const manager = new TraderManager(new Vault(Buffer.alloc(32, 1)));
+    const ask = (manager as unknown as { buildSelfCheckAsk: () => unknown }).buildSelfCheckAsk();
+    assert.equal(ask, undefined, '默认必须关闭自检 AI 层');
+
+    process.env.SELF_CHECK_AI_ENABLED = '1';
+    const askNoDefault = (manager as unknown as { buildSelfCheckAsk: () => unknown }).buildSelfCheckAsk();
+    assert.equal(askNoDefault, undefined, '未配置全局默认模型时不得回落外部网关文件');
+  } finally {
+    if (savedFlag === undefined) delete process.env.SELF_CHECK_AI_ENABLED;
+    else process.env.SELF_CHECK_AI_ENABLED = savedFlag;
+    closeDb();
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ 智能托管显式绑定指定模型时调用 buildModel(aiModelId)，缺省仍跟随全局默认', async () => {
   const workDir = mkdtempSync(path.join(tmpdir(), 'aq-ai-managed-custom-'));
   initDb(path.join(workDir, 'test.sqlite'));
   const originalStart = AutoTrader.prototype.start;
@@ -274,7 +350,7 @@ test('★★★ 智能托管显式绑定自定义模型时调用 buildModel(aiMo
       dryRun: true,
     });
     traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig('aggressive')));
-    assert.equal(isAiManagedUsingPresetModel(trader.id), true, '未显式标记前默认走预设');
+    assert.equal(isAiManagedUsingPresetModel(trader.id), true, '未显式标记前默认跟随全局默认');
     setAiManagedUsingPresetModel(trader.id, false);
     assert.equal(isAiManagedUsingPresetModel(trader.id), false);
 
@@ -282,7 +358,6 @@ test('★★★ 智能托管显式绑定自定义模型时调用 buildModel(aiMo
     const internals = manager as unknown as {
       connectionFor: () => Promise<ExchangeConnection>;
       buildModel: (modelId: number) => Promise<{ client: unknown; config: typeof customModel }>;
-      buildAiManagedModel: () => Promise<unknown>;
       attemptStart: (
         traderId: number,
         row: unknown,
@@ -290,9 +365,6 @@ test('★★★ 智能托管显式绑定自定义模型时调用 buildModel(aiMo
       ) => Promise<{ result: { ok: boolean; error?: string } }>;
     };
     internals.connectionFor = async () => fakePaperConnection();
-    internals.buildAiManagedModel = async () => {
-      throw new Error('显式绑定自定义模型时不应走 buildAiManagedModel');
-    };
     internals.buildModel = async (modelId: number) => {
       builtIds.push(modelId);
       return {

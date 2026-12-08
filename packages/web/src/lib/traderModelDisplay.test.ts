@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { AI_MANAGED_PRESET_MODEL } from '@aq/shared';
 import { resolveTraderModelDisplay, type AiModelSummaryRef } from './traderModelDisplay';
 
 const SAMPLE_MODELS: AiModelSummaryRef[] = [
@@ -31,8 +30,8 @@ describe('resolveTraderModelDisplay', () => {
 
     const noDefault = resolveTraderModelDisplay({ mode: 'ai_managed', aiModelId: 14 }, SAMPLE_MODELS);
     assert.equal(noDefault.kind, 'preset');
-    assert.ok(AI_MANAGED_PRESET_MODEL.endsWith(noDefault.name));
-    assert.equal(noDefault.sub, '默认模型');
+    assert.equal(noDefault.name, '未设默认模型');
+    assert.equal(noDefault.sub, '请先星标默认');
 
     const custom = resolveTraderModelDisplay(
       { mode: 'ai_managed', aiModelId: 14, aiManagedUsePresetModel: false },

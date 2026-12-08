@@ -1,5 +1,8 @@
 # magpie 依赖治理 · 现状与"一劳永逸"方案
 
+> [!NOTE]
+> **历史归档提示（2026-12-08 · [ADR-0007](decisions/ADR-0007-generic-ai-providers.md)）**：旧团队模式、部署脚本 `magpie` 同步、`teamGateway.ts`、`useMagpieModel.ts` 与 `AI_MANAGED_PRESET_MODEL` 特权兜底均已全量移除；`magpie` 现仅作为普通 OpenAI 兼容自定义厂商之一接入。本文保留当时错误文案观测等治理背景供参考。
+
 > 用户的要求：
 > > 「既然项目团队模式高度依赖 magpie，那么是否有些功能/设置会因为 magpie 的改动更新
 > >   而需要做相应的调整，如果有你得跟进，还要研究看看有没有一劳永逸的方案

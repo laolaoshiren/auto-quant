@@ -229,29 +229,25 @@ test('★★★ 生产链路上的归属必须真的接上，而**共享实例�
    *    `traderId` ⇒ 把 A 的空内容记到 B 头上 —— **错误归因比 `null` 更糟**。
    *
    * 判据：把 `manager.ts` 里每处 `new LlmClient({…})` 取出来，
-   * 断言前两处（每机器人一个的 `buildAiManagedModel` / `buildModel`）传了 `traderId`、
+   * 断言前面的每机器人实例（`buildModel`，统一服务 `ai_managed` / `ai_native` / `strategy`）传了 `traderId`、
    * 最后一处（`buildSelfCheckAsk`，sweep 跨机器人共享）故意不传。
    */
   const manager = codeOnly(readFileSync(new URL('../trader/manager.ts', import.meta.url), 'utf8'));
   const blocks = manager.split('new LlmClient({').slice(1);
   assert.ok(
-    blocks.length >= 3,
-    `★ 只找到 ${blocks.length} 处 new LlmClient 调用 —— 判据失效了（实测有 3 处）`,
+    blocks.length >= 2,
+    `★ 只找到 ${blocks.length} 处 new LlmClient 调用 —— 判据失效了（预期 ≥ 2 处）`,
   );
-  const managedBlock = blocks[0]!.slice(0, 450);
-  const strategyBlock = blocks[1]!.slice(0, 450);
+  const perTraderBlocks = blocks.slice(0, -1);
   const selfCheckBlock = blocks[blocks.length - 1]!.slice(0, 450);
 
-  assert.match(
-    managedBlock,
-    /\btraderId\b/,
-    '★★★ 智能托管模型的 LlmClient 是**每机器人一个**，必须传 traderId',
-  );
-  assert.match(
-    strategyBlock,
-    /\btraderId\b/,
-    '★★★ 固定策略模型的 LlmClient 是**每机器人一个**，必须传 traderId',
-  );
+  for (const [idx, block] of perTraderBlocks.entries()) {
+    assert.match(
+      block.slice(0, 450),
+      /\btraderId\b/,
+      `★★★ 第 ${idx + 1} 处每机器人 LlmClient（buildModel）必须传 traderId`,
+    );
+  }
   assert.ok(
     !/\btraderId\b/.test(selfCheckBlock),
     '★★★ 自检那个 LlmClient **跨多个机器人共享**，绝不能传构造级 traderId —— ' +
@@ -259,7 +255,7 @@ test('★★★ 生产链路上的归属必须真的接上，而**共享实例�
   );
 
   /* ★ 探针：识别本身要有效。 */
-  assert.ok(/\btraderId\b/.test(managedBlock), '★ 探针：识别本身要有效');
+  assert.ok(/\btraderId\b/.test(perTraderBlocks[0]!.slice(0, 450)), '★ 探针：识别本身要有效');
 });
 
 test('★★★ client.ts 里每一处 log.* 都带归属 —— 漏一处就是一个新的"查不出是谁"', () => {

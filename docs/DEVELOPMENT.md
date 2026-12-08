@@ -257,10 +257,10 @@ secret 是加密后的占位符；示例模型行也只是一个"配置"。**默
 | 约定 | 为什么 |
 | --- | --- |
 | **所有示例机器人绑定 magpie 模型**（`workbuddy/deepseek-v4.1-flash`） | 用户要求项目内 LLM 调用一律走本机 magpie。演示实例里用户会真的点"启动"——绑了没有真实凭据的厂商模型，一启动就报"还没有配置 API Key"（`PERMANENT_START_FAILURES` 里的**永久失败**，不会重试），看起来像系统坏了。**演示数据里只保留 magpie 一条模型**（用户 2026-11-10：遗留的模型提供商都删掉，只留本地 magpie） |
-| **模型 key 写入非空占位**（`vault.encrypt('demo-placeholder-key-not-real')`） | 启动判据是**解密后明文是否为空**（`manager.buildModel()`：`!apiKey && provider !== 'custom'`）。注意 `vault.encrypt('')` 的**密文非空、明文为空**——按密文长度判断会漏掉这种模型（`useMagpieModel.ts` 建的就是它），所以 seed 会解密后再判断并补齐。本地 magpie 网关不校验 key，所以占位 key 能正常调用；其余厂商模型有非空 key 只是"看起来已配置" |
+| **模型 key 写入非空占位**（`vault.encrypt('demo-placeholder-key-not-real')`） | 启动判据是**解密后明文是否为空**（`manager.buildModel()`：`!apiKey && provider !== 'custom'`）。注意 `vault.encrypt('')` 的**密文非空、明文为空**——按密文长度判断会漏掉这种模型（历史脚本建的就是它），所以 seed 会解密后再判断并补齐。本地网关不校验 key，所以占位 key 能正常调用；其余厂商模型有非空 key 只是"看起来已配置" |
 | **机器人默认 `stopped`**（只保留一台 `error` 展示错误态） | `manager.resumePersisted()` 会自动恢复 `running`/`safe_mode` 的机器人。演示数据写 `running` 会让演示实例一重启就真的拉起十几个机器人跑周期、调模型、写库；`safe_mode` 同样在自动恢复列表里。所以两条都不写，`error` 可以写（它不在恢复列表里） |
 
-另外：默认模型 id 由 `useMagpieModel.ts` 决定（`settings.default_ai_model_id`）。
+另外：默认模型 id 由「设置 → AI 模型」中的星标操作写入（`settings.default_ai_model_id`，旧 `useMagpieModel.ts` 已随 ADR-0007 第二阶段移除）。
 两者保持一致——seed 会按 `base_url + model` **复用**那条模型并把它设为默认，
 不会产生第二条一模一样的 magpie 模型。
 

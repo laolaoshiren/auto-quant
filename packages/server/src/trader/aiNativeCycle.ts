@@ -10,7 +10,6 @@
  */
 
 import {
-  AI_MANAGED_PRESET_MODEL,
   AI_NATIVE_SAFETY_BOUNDS,
   isAdjustAction,
   isCancelPendingAction,
@@ -391,7 +390,7 @@ export function maybeTriggerAiNativePlaybookReflection(input: {
 /*  Universe & Synthetic Snapshot Builders                                     */
 /* -------------------------------------------------------------------------- */
 
-/** `settings` 键：标记 `ai_native` 机器人未显式挑选模型、默认走系统 `magpie` 预设模型（`AI_MANAGED_PRESET_MODEL`）。 */
+/** `settings` 键：标记 `ai_native` 机器人未显式挑选模型、默认跟随「AI 模型」中星标的全局默认模型。 */
 export function aiNativeUsePresetModelKey(traderId: number): string {
   return `ai_native_use_preset_model:${traderId}`;
 }
@@ -413,10 +412,10 @@ export function setAiNativeUsingPresetModel(traderId: number, usePreset: boolean
 }
 
 /**
- * `settings` 键：标记 `ai_managed` 机器人显式选用了「AI 模型」列表里的自定义模型（默认缺省走系统 `magpie` 预设模型）。
+ * `settings` 键：标记 `ai_managed` 机器人显式选用了「AI 模型」列表里的指定模型（缺省跟随全局默认 ⭐ 模型）。
  *
- * 采用「缺省 = 预设、显式 `'1'` = 自定义」的反相存储，确保所有既有 `ai_managed` 机器人
- *（含在跑实盘与历史单测行）零迁移、100% 沿用 `AI_MANAGED_PRESET_MODEL`，绝不被占位 `ai_model_id` 污染。
+ * 采用「缺省 = 跟随全局默认、显式 `'1'` = 独立绑定」的反相存储，确保既有 `ai_managed` 机器人
+ * 零迁移、不被历史占位 `ai_model_id` 污染。
  */
 export function aiManagedUseCustomModelKey(traderId: number): string {
   return `ai_managed_use_custom_model:${traderId}`;
@@ -485,7 +484,7 @@ function resolveAiNativeModelId(trader: Trader): string {
     } catch {
       /* ignore */
     }
-    return AI_MANAGED_PRESET_MODEL;
+    return '';
   }
   if (typeof trader.aiModelId === 'number' && trader.aiModelId > 0) {
     try {
@@ -503,7 +502,7 @@ function resolveAiNativeModelId(trader: Trader): string {
   } catch {
     /* ignore */
   }
-  return AI_MANAGED_PRESET_MODEL;
+  return '';
 }
 
 function buildMinimalMarketSnapshot(input: {

@@ -79,14 +79,23 @@ test('tgCompactModelTag 与 tgCompactCloseLabel 准确映射常见模型与平�
     tgCompactModelTag({ mode: 'ai_native', modelId: 'workbuddy-ai/hy4flash-free' }),
     { label: 'Hy4 Free', tiny: 'Hy4免费', isFree: true },
   );
-  // ai_native 使用系统预设时优先返回预设短签而非绑定模型
+  // ai_native 跟随全局默认时优先返回全局默认模型短签，未设默认时诚实展示「未设默认」
   assert.equal(
     tgCompactModelTag({
       mode: 'ai_native',
       modelId: 'workbuddy/minimax-m4',
+      defaultModelId: 'workbuddy/deepseek-v4.1-flash',
       aiNativeUsePresetModel: true,
     }).label,
     'DS4.1 Flash',
+  );
+  assert.deepEqual(
+    tgCompactModelTag({
+      mode: 'ai_native',
+      modelId: 'workbuddy/minimax-m4',
+      aiNativeUsePresetModel: true,
+    }),
+    { label: '未设默认', tiny: '未设', isFree: false },
   );
 
   assert.equal(tgCompactCloseLabel('take_profit', 3.2), '止盈');

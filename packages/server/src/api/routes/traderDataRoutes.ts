@@ -1,5 +1,4 @@
 import {
-  AI_MANAGED_PRESET_MODEL,
   beijingDayStartIso,
   calculateTokenCost,
   extractPromptPositionContext,
@@ -94,16 +93,17 @@ const log = createLogger('api');
 
 /**
  * 解析机器人 Token 计费所使用的实际模型名：
- * - `ai_managed`：始终使用系统预设模型 {@link AI_MANAGED_PRESET_MODEL}，不读取占位 `trader.aiModelId`；
- * - `strategy`：按机器人绑定的 `trader.aiModelId` 解析。
+ * - `quant`：零 LLM，返回空串；
+ * - `ai_managed` / `ai_native` 跟随默认：按「AI 模型」中星标的全局默认 ⭐ 模型解析，不读取占位 `trader.aiModelId`；
+ * - 其余显式绑定模型（含 `strategy`）：按 `trader.aiModelId` 解析。
  */
 export function resolveBillingModelName(trader: Trader): string {
   if (trader.mode === 'quant') return '';
   if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
-    return resolveExplicitDefaultAiModel()?.model ?? AI_MANAGED_PRESET_MODEL;
+    return resolveExplicitDefaultAiModel()?.model ?? '';
   }
   if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
-    return resolveExplicitDefaultAiModel()?.model ?? AI_MANAGED_PRESET_MODEL;
+    return resolveExplicitDefaultAiModel()?.model ?? '';
   }
   const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
   return modelRow?.model ?? '';

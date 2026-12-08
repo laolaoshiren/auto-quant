@@ -15,7 +15,6 @@ import type {
   User,
 } from '@aq/shared';
 import {
-  AI_MANAGED_PRESET_MODEL,
   LLM_PROVIDERS,
   StrategyConfigSchema,
   normalizeLlmProtocol,
@@ -629,14 +628,13 @@ export function backfillAiProviders(
           : undefined;
       if (!validCurrent) {
         const all = getDb().all<AiModelRow>('SELECT * FROM ai_models ORDER BY id');
+        const realModels = all.filter(
+          (m) => !(m.model === 'unconfigured' && !m.base_url && m.api_key_enc.length === 0),
+        );
         const hasDangling = rawDefault.length > 0;
-        const hasAnyKeyed = all.some((m) => m.api_key_enc.length > 0);
-        if (all.length > 0 && (hasDangling || hasAnyKeyed)) {
-          const chosen =
-            all.find((m) => m.model === AI_MANAGED_PRESET_MODEL && m.api_key_enc.length > 0) ??
-            all.find((m) => m.api_key_enc.length > 0) ??
-            all.find((m) => m.model === AI_MANAGED_PRESET_MODEL) ??
-            all[0]!;
+        const hasAnyKeyed = realModels.some((m) => m.api_key_enc.length > 0);
+        if (realModels.length > 0 && (hasDangling || hasAnyKeyed)) {
+          const chosen = realModels.find((m) => m.api_key_enc.length > 0) ?? realModels[0]!;
           writeSettingRaw('default_ai_model_id', String(chosen.id));
           repairedDefaultModelId = chosen.id;
         }

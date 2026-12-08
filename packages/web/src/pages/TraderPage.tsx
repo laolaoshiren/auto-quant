@@ -19,7 +19,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  AI_MANAGED_PRESET_MODEL,
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   beijingDayStartMs,
@@ -1747,10 +1746,14 @@ export function TraderPage() {
    *   · 越界告警（推送断开）—— warn 黄。
    * 区域之间用一条淡竖线分隔，扫一眼就能分清"这一段在说什么"。
    */
-  const defaultFullModel = defaultModel?.model ?? AI_MANAGED_PRESET_MODEL;
-  const defaultShortModel = defaultFullModel.includes('/')
-    ? defaultFullModel.slice(defaultFullModel.lastIndexOf('/') + 1)
-    : defaultFullModel;
+  const defaultFullModel = defaultModel?.model ?? null;
+  const defaultShortModel = defaultFullModel
+    ? defaultFullModel.includes('/')
+      ? defaultFullModel.slice(defaultFullModel.lastIndexOf('/') + 1)
+      : defaultFullModel
+    : modelsQuery.data == null
+      ? '…'
+      : '未设默认模型';
   const defaultViaLabel = defaultModel?.providerName?.trim()
     ? `${defaultModel.providerName.trim()} · 默认`
     : '全局默认';
@@ -1809,7 +1812,11 @@ export function TraderPage() {
         <Link
           to="/models"
           className="flex min-w-0 items-center gap-1"
-          title={`当前跟随全局默认模型 ${defaultFullModel}${defaultModel?.providerName ? `（${defaultModel.providerName}）` : ''}；可在「AI 模型」中更换默认，或停机后在配置中指定其他模型。`}
+          title={
+            defaultFullModel
+              ? `当前跟随全局默认模型 ${defaultFullModel}${defaultModel?.providerName ? `（${defaultModel.providerName}）` : ''}；可在「AI 模型」中更换默认，或停机后在配置中指定其他模型。`
+              : '尚未设置全局默认模型；请点击前往「AI 模型」星标任意模型作为全局默认，或停机后在配置中指定模型。'
+          }
         >
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
             {defaultViaLabel}

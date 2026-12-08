@@ -1,6 +1,6 @@
 # ADR-0007：通用 AI 厂商模型中心（1 ── N）与解除网关预设特权
 
-- **状态**：已采纳（第一阶段上线；第二阶段待实盘连续稳定数轮后清理休眠旧文件）
+- **状态**：已采纳并全量完成（第一阶段与第二阶段清理均已上线）
 - **日期**：2026-12-08
 - **影响面**：`@aq/shared`、`@aq/server`（SQLite `M29`、`configRepos`、`llm/client`、`llm/discovery`、`exchangeModelRoutes`、`manager`、`telegramRich`）、`@aq/web`（`AiModelsSection`、`AiProviderModal`、`ModelCascadePicker`、新建/编辑机器人、策略体检、命令面板）、`scripts/deploy.ps1`
 
@@ -33,7 +33,7 @@
 ### 4. 两阶段平滑去特权
 
 - **第一阶段（本 ADR）**：以 `settings.default_ai_model_id`（全局默认 ⭐ 模型）取代硬编码网关预设作为首要解析源；确认线上 SQLite `ai_models` 已存有可用加密密钥后，彻底移除 `scripts/deploy.ps1` 中的 `magpie` 密钥/版本/档案自动同步逻辑；旧 `teamGateway.ts` / `buildAiManagedModel()` 仅在未设置任何全局默认模型时作为休眠兜底保留。
-- **第二阶段（待实盘观察）**：待线上实盘机器人基于普通厂商记录连续稳定运行多个周期后，再移除休眠的 `teamGateway.ts`、`useMagpieModel.ts` 与 `AI_MANAGED_PRESET_MODEL` 兜底分支。
+- **第二阶段（已完成）**：线上基于普通 `Magpie 网关` 厂商记录连续零故障跑完 `35/35` 轮后，已移除休眠的 `teamGateway.ts`、`teamGateway.test.ts`、`useMagpieModel.ts`、`buildAiManagedModel()` 及 `AI_MANAGED_PRESET_MODEL` 硬编码兜底分支，并补齐跟随全局默认 ⭐ 模型时的 `modelInputTokenLimit` 上下文窗口透传。
 
 ## 取舍与风险
 

@@ -1,4 +1,4 @@
-import { AI_MANAGED_PRESET_MODEL, isAiNative, type TraderMode } from '@aq/shared';
+import { isAiNative, type TraderMode } from '@aq/shared';
 
 export interface TraderModelRef {
   mode: TraderMode;
@@ -61,13 +61,21 @@ function formatDefaultDisplay(
       searchText: `${defModel.model} ${parts.leaf} ${parts.channel} ${via} 全局默认 默认`.toLowerCase(),
     };
   }
-  const presetParts = splitModelId(AI_MANAGED_PRESET_MODEL);
+  if (models == null) {
+    return {
+      kind: 'loading',
+      name: '—',
+      sub: '',
+      title: '正在加载默认模型信息…',
+      searchText: '',
+    };
+  }
   return {
     kind: 'preset',
-    name: presetParts.leaf,
-    sub: '默认模型',
-    title: `默认模型：${AI_MANAGED_PRESET_MODEL}${fallbackReason ?? '（可在「AI 模型」中星标任意模型作为全局默认）'}`,
-    searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 默认模型 系统预设`.toLowerCase(),
+    name: '未设默认模型',
+    sub: '请先星标默认',
+    title: `尚未设置全局默认模型${fallbackReason ?? '（请前往「AI 模型」中星标任意模型作为全局默认）'}`,
+    searchText: '未设默认 未设默认模型 默认模型 全局默认',
   };
 }
 

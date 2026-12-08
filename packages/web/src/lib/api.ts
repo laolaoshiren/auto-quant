@@ -677,9 +677,9 @@ export interface TraderRow extends Trader {
   nextCycleAt?: number | null;
   /** 本次连续运行的起始时刻（ISO，跨服务重启保留；停机时为 null）。 */
   startedAt?: string | null;
-  /** 仅 `mode === 'ai_native'`：`true` 表示当前走系统默认预设模型（`aiModelId` 仅为外键占位）。 */
+  /** 仅 `mode === 'ai_native'`：`true` 表示当前跟随全局默认 ⭐ 模型（`aiModelId` 仅为外键占位）。 */
   aiNativeUsePresetModel?: boolean;
-  /** 仅 `mode === 'ai_managed'`：未显式绑定模型时为 `true`（默认走系统 magpie 预设模型）；`false` 表示按 `aiModelId` 运行。 */
+  /** 仅 `mode === 'ai_managed'`：未显式绑定模型时为 `true`（跟随全局默认 ⭐ 模型）；`false` 表示按 `aiModelId` 运行。 */
   aiManagedUsePresetModel?: boolean;
 }
 

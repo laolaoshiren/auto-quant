@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
-import { AI_MANAGED_PRESET_MODEL, defaultStrategyConfig } from '@aq/shared';
+import { defaultStrategyConfig } from '@aq/shared';
 
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { Vault, hashPassword } from '../crypto/vault.js';
 import { closeDb, getDb, initDb } from '../db/index.js';
 import type { BalanceService } from '../services/balance.js';
-import { aiModels, decisions, exchanges, strategies, traders, users } from '../store/repositories.js';
+import { aiModels, decisions, exchanges, settings, strategies, traders, users } from '../store/repositories.js';
 import type { TraderManager } from '../trader/manager.js';
 import { AppError, buildServer, type ApiDependencies } from './server.js';
 
@@ -278,9 +278,10 @@ test('traderControlRoutes: 创建/列表/启停/平仓/立即执行/对账/审�
   assert.equal(traders.get(botId), undefined);
 });
 
-test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按预设模型计费、strategy 按绑定模型计费', async () => {
+test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按全局默认 ⭐ 模型计费、strategy 按绑定模型计费', async () => {
   // 占位模型是昂贵的 claude-opus（$15/$75），绝不能污染 ai_managed 的计费
   const placeholderOpusId = seedModel('claude-opus-4-5', 'placeholder-opus');
+  const defaultModelName = 'workbuddy/deepseek-v4.1-flash';
 
   const managed = traders.create({
     name: 'managed-bot',
@@ -309,6 +310,21 @@ test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按�
     completionTokens: 1_000_000,
   });
 
+  // 未星标全局默认模型时，绝不按占位 Opus 计费，也不再硬编码回落旧预设名
+  const unsetBillingRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${managed.id}/token-billing`,
+    headers: auth(),
+  });
+  assert.equal(unsetBillingRes.statusCode, 200);
+  const unsetBilling = unsetBillingRes.json() as { model: string; totalCostUsd: number | null };
+  assert.equal(unsetBilling.model, '');
+  assert.equal(unsetBilling.totalCostUsd, null);
+
+  // 星标全局默认模型后，ai_managed 按全局默认模型计费
+  const defaultId = seedModel(defaultModelName, 'default-flash');
+  settings.set('default_ai_model_id', String(defaultId));
+
   const managedBillingRes = await app.inject({
     method: 'GET',
     url: `/api/traders/${managed.id}/token-billing`,
@@ -316,7 +332,7 @@ test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按�
   });
   assert.equal(managedBillingRes.statusCode, 200);
   const managedBilling = managedBillingRes.json() as { model: string; totalCostUsd: number | null };
-  assert.equal(managedBilling.model, AI_MANAGED_PRESET_MODEL);
+  assert.equal(managedBilling.model, defaultModelName);
   assert.ok(managedBilling.totalCostUsd !== null && managedBilling.totalCostUsd < 2, '绝不能按占位 Opus ($90) 计费');
 
   // strategy 模式仍按自身绑定的 aiModelId 计费
@@ -390,7 +406,7 @@ test('★★★ #154 P1 #11: /api/traders/:id/token-billing 对 ai_managed 按�
     url: `/api/traders/${customBody.id}/token-billing`,
     headers: auth(),
   });
-  assert.equal((resetBill.json() as { model: string }).model, AI_MANAGED_PRESET_MODEL);
+  assert.equal((resetBill.json() as { model: string }).model, defaultModelName);
 });
 
 test('api/server.ts + traderDataRoutes + marketEventsRoutes 安全回归矩阵', async () => {
