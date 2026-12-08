@@ -51,6 +51,17 @@ function tradeMarginUsed(trade: TradeRecord): number | null {
   return Math.abs(entryPrice * quantity) / Math.max(leverage, 1);
 }
 
+function tradeMarginTitle(trade: TradeRecord, marginUsed: number | null): string {
+  if (marginUsed === null) return MARGIN_USED_TITLE;
+  const { quantity, entryPrice, leverage } = trade;
+  if (Number.isFinite(entryPrice) && Number.isFinite(quantity) && entryPrice > 0 && quantity > 0) {
+    const notional = Math.abs(entryPrice * quantity);
+    const levText = Number.isFinite(leverage) && leverage > 0 ? `${leverage}x · ` : '';
+    return `占用保证金 ${fmtUsd(marginUsed, 2)}（${levText}名义价值 ${fmtUsd(notional, 2)}）`;
+  }
+  return MARGIN_USED_TITLE;
+}
+
 /** 对账补录来源只在悬停时给出说明，不在表格中渲染告警徽章或底色。 */
 const RECONCILED_TITLE =
   '这笔在机器人未运行期间平仓（例如交易所侧的止盈被触发），成交与盈亏取自交易所的成交历史，是真实记录。';
@@ -175,7 +186,7 @@ export function TradesTable({
                     <th className="th">交易对</th>
                     <th className="th">方向 / 杠杆</th>
                     <th className="th text-right" title={MARGIN_USED_TITLE}>
-                      数量 / 保证金
+                      保证金 / 数量
                     </th>
                     <th className="th" title={TRADE_MARGIN_MODE_TITLE.known}>
                       模式
@@ -195,6 +206,7 @@ export function TradesTable({
                 const costs = tradeCosts(trade);
                 const reconciled = trade.source === 'reconciled' || trade.closeReason === 'reconciled';
                 const marginUsed = tradeMarginUsed(trade);
+                const marginTitle = tradeMarginTitle(trade, marginUsed);
                 const feeBreakdownTitle = `${pnlFormulaText(costs)}（开仓费 ${fmtSigned(-trade.entryFee, 4)} · 平仓费 ${fmtSigned(-trade.exitFee, 4)}${trade.fundingFee !== 0 ? ` · 资金费 ${fmtSigned(trade.fundingFee, 4)}` : ''}）`;
                 return (
                   <tr
@@ -227,9 +239,9 @@ export function TradesTable({
                       <SideBadge side={trade.side} />
                       <span className="num ml-1 text-ink-faint">{trade.leverage}x</span>
                     </td>
-                    <td className="td num text-right whitespace-nowrap" title={MARGIN_USED_TITLE}>
-                      <div>{fmtQty(trade.quantity)}</div>
-                      <div className="text-xs text-ink-mid">{fmtUsd(marginUsed, 2)}</div>
+                    <td className="td num text-right whitespace-nowrap" title={marginTitle}>
+                      <div className="font-medium text-ink-hi">{fmtUsd(marginUsed, 2)}</div>
+                      <div className="text-xs text-ink-lo">{fmtQty(trade.quantity)}</div>
                     </td>
                     <td className="td">
                       <MarginModeCell mode={trade.marginType} symbol={trade.symbol} liveBySymbol={liveMarginModes} />
@@ -344,10 +356,11 @@ export function TradesTable({
                     <span className="text-[11px] text-ink-lo">平仓价</span>
                     <span className="font-medium text-ink-hi">{fmtPrice(trade.exitPrice)}</span>
                   </div>
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-[11px] text-ink-lo">数量 / 保证金</span>
-                    <span className="font-medium text-ink-mid">
-                      {fmtQty(trade.quantity)} · {fmtUsd(marginUsed, 2)}
+                  <div className="flex flex-col gap-0.5" title={tradeMarginTitle(trade, marginUsed)}>
+                    <span className="text-[11px] text-ink-lo">保证金 / 数量</span>
+                    <span className="font-medium text-ink-hi">
+                      {fmtUsd(marginUsed, 2)}{' '}
+                      <span className="font-normal text-ink-lo">· {fmtQty(trade.quantity)}</span>
                     </span>
                   </div>
                   <div className="flex flex-col gap-0.5">

@@ -322,10 +322,10 @@ export function OrdersTable({
                       方向 / 杠杆
                     </th>
                     <th className="th">类型</th>
-                    <th className="th text-right">数量</th>
                     <th className="th text-right" title={ORDER_MARGIN_USED_TITLE}>
                       {BALANCE_LABEL.marginUsed}
                     </th>
+                    <th className="th text-right">数量</th>
                     <th className="th" title={ORDER_MARGIN_MODE_TITLE}>
                       模式
                     </th>
@@ -353,6 +353,19 @@ export function OrdersTable({
 
                     const pendingMins = onlyOpen ? elapsedMinutesSince(order.createdAt, nowMs) : null;
                     const pendingText = onlyOpen ? fmtPendingDuration(order.createdAt, nowMs) : null;
+
+                    const refPrice = order.avgPrice || order.price || order.stopPrice;
+                    const orderMarginTitle =
+                      typeof order.marginUsed === 'number' &&
+                      Number.isFinite(order.marginUsed) &&
+                      order.marginUsed > 0 &&
+                      typeof refPrice === 'number' &&
+                      Number.isFinite(refPrice) &&
+                      refPrice > 0 &&
+                      Number.isFinite(order.quantity) &&
+                      order.quantity > 0
+                        ? `占用保证金 ${fmtUsd(order.marginUsed, 2)}（名义价值 ${fmtUsd(Math.abs(order.quantity * refPrice), 2)}）`
+                        : ORDER_MARGIN_USED_TITLE;
 
                     return (
                       <tr key={order.id} className="row-hover" data-row-id={order.id}>
@@ -389,8 +402,10 @@ export function OrdersTable({
                       )}
                     </td>
                     <td className="td text-ink-lo">{orderTypeLabel(order.type)}</td>
-                    <td className="td num text-right">{fmtQty(order.quantity)}</td>
-                    <td className="td num text-right">{fmtUsd(order.marginUsed, 2)}</td>
+                    <td className="td num text-right font-medium text-ink-hi" title={orderMarginTitle}>
+                      {fmtUsd(order.marginUsed, 2)}
+                    </td>
+                    <td className="td num text-right text-ink-mid">{fmtQty(order.quantity)}</td>
                     <td className="td">
                       <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
                     </td>
@@ -493,10 +508,26 @@ export function OrdersTable({
                       <MarginModeCell order={order} liveBySymbol={liveMarginModes} />
                     </span>
                   </div>
-                  <div className="flex flex-col gap-0.5">
-                    <span className="text-[11px] text-ink-lo">数量 / 保证金</span>
-                    <span className="font-medium text-ink-mid">
-                      {fmtQty(order.quantity)} · {fmtUsd(order.marginUsed, 2)}
+                  <div
+                    className="flex flex-col gap-0.5"
+                    title={(() => {
+                      const refPrice = order.avgPrice || order.price || order.stopPrice;
+                      return typeof order.marginUsed === 'number' &&
+                        Number.isFinite(order.marginUsed) &&
+                        order.marginUsed > 0 &&
+                        typeof refPrice === 'number' &&
+                        Number.isFinite(refPrice) &&
+                        refPrice > 0 &&
+                        Number.isFinite(order.quantity) &&
+                        order.quantity > 0
+                        ? `占用保证金 ${fmtUsd(order.marginUsed, 2)}（名义价值 ${fmtUsd(Math.abs(order.quantity * refPrice), 2)}）`
+                        : ORDER_MARGIN_USED_TITLE;
+                    })()}
+                  >
+                    <span className="text-[11px] text-ink-lo">保证金 / 数量</span>
+                    <span className="font-medium text-ink-hi">
+                      {fmtUsd(order.marginUsed, 2)}{' '}
+                      <span className="font-normal text-ink-lo">· {fmtQty(order.quantity)}</span>
                     </span>
                   </div>
                   <div className="flex flex-col gap-0.5">

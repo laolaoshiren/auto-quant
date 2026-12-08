@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import {
@@ -34,14 +36,16 @@ import { isPaperView } from '../lib/glossary';
 import { resolveTraderModelDisplay } from '../lib/traderModelDisplay';
 import {
   applyTraderOrder,
+  clampDragDeltaY,
+  computeDragDisplacements,
   moveTraderIdByStep,
   normalizeTraderOrder,
   readCachedTraderOrder,
-  reorderTraderIds,
+  reorderTraderIdsByIndex,
+  resolveDragTargetIndex,
   sameIdOrder,
-  wouldReorderVisible,
   writeCachedTraderOrder,
-  type DropPosition,
+  type DragSlotRect,
 } from '../lib/traderOrder';
 import { buildSparklineGeometry, extractSparklineSeries } from '../lib/sparkline';
 import { useApp, useEvents } from '../lib/store';
@@ -91,7 +95,18 @@ const OPTIMISTIC_START_TIMEOUT_MS = 30_000;
 
 type TradersFilter = 'all' | 'running' | 'stopped' | 'live' | 'paper';
 type PendingAction = { kind: 'stop' | 'delete'; trader: TraderRow } | null;
-type DragIndicator = { draggedId: number; targetId: number; position: DropPosition };
+type DragSurface = 'desktop' | 'mobile';
+type ActiveDrag = { draggedId: number; surface: DragSurface; phase: 'dragging' | 'settling' };
+
+const DRAG_SPRING_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const DRAG_SIBLING_MS = 220;
+const DRAG_SETTLE_MS = 190;
+const DRAG_CANCEL_MS = 165;
+const KEY_FLIP_MS = 180;
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
 
 const NON_DRAG_ROW_SELECTOR =
   'a, button, input, select, textarea, [role="button"], [role="menuitem"], [data-aq-tip], [data-no-drag]';
@@ -186,13 +201,15 @@ export function TradersPage() {
       ? normalizeTraderOrder(catalogTraderOrder)
       : readCachedTraderOrder(),
   );
-  const [dragState, setDragState] = useState<DragIndicator | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDrag | null>(null);
   const desktopBodyRef = useRef<HTMLTableSectionElement | null>(null);
   const mobileListRef = useRef<HTMLDivElement | null>(null);
   const localOrderDirtyRef = useRef(false);
   const saveOrderSeqRef = useRef(0);
   const suppressRowClickUntilRef = useRef(0);
-  const cancelDragRef = useRef<(() => void) | null>(null);
+  const cancelDragRef = useRef<((fromUnmount?: boolean) => void) | null>(null);
+  const pendingFlipRef = useRef<{ surface: DragSurface; tops: Map<number, number> } | null>(null);
+  const flipCleanupRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (localOrderDirtyRef.current || !catalogTraderOrder) return;
@@ -204,7 +221,11 @@ export function TradersPage() {
   }, [catalogTraderOrder]);
 
   useEffect(() => () => {
-    cancelDragRef.current?.();
+    cancelDragRef.current?.(true);
+    if (flipCleanupRef.current !== null) {
+      window.clearTimeout(flipCleanupRef.current);
+      flipCleanupRef.current = null;
+    }
   }, []);
 
   const commitOrder = useCallback(
@@ -580,11 +601,53 @@ export function TradersPage() {
   fullOrderedIdsRef.current = orderedTraders.map((t) => t.id);
   visibleIdsRef.current = visibleIds;
 
+  const visibleOrderKey = visibleIds.join(',');
+
+  // 键盘 ↑/↓ 调整顺序后的轻量 FLIP 滑动过渡
+  useLayoutEffect(() => {
+    const pendingFlip = pendingFlipRef.current;
+    if (!pendingFlip) return;
+    pendingFlipRef.current = null;
+    if (prefersReducedMotion()) return;
+    const container = pendingFlip.surface === 'desktop' ? desktopBodyRef.current : mobileListRef.current;
+    if (!container) return;
+
+    const animated: HTMLElement[] = [];
+    for (const node of container.querySelectorAll<HTMLElement>('[data-trader-row-id]')) {
+      const id = Number(node.dataset.traderRowId);
+      const prevTop = pendingFlip.tops.get(id);
+      if (prevTop === undefined) continue;
+      const delta = prevTop - node.getBoundingClientRect().top;
+      if (Math.abs(delta) < 0.5) continue;
+      node.style.transition = 'none';
+      node.style.transform = `translate3d(0, ${delta}px, 0)`;
+      node.style.willChange = 'transform';
+      animated.push(node);
+    }
+    if (animated.length === 0) return;
+
+    // 强制提交首帧倒置偏移，再播放顺滑归位过渡
+    void container.getBoundingClientRect();
+    for (const node of animated) {
+      node.style.transition = `transform ${KEY_FLIP_MS}ms ${DRAG_SPRING_EASE}`;
+      node.style.transform = 'translate3d(0, 0, 0)';
+    }
+    if (flipCleanupRef.current !== null) window.clearTimeout(flipCleanupRef.current);
+    flipCleanupRef.current = window.setTimeout(() => {
+      for (const node of animated) {
+        node.style.transition = '';
+        node.style.transform = '';
+        node.style.willChange = '';
+      }
+      flipCleanupRef.current = null;
+    }, KEY_FLIP_MS + 30);
+  }, [visibleOrderKey]);
+
   const startDrag = useCallback(
     (
       e: ReactPointerEvent<HTMLElement>,
       draggedId: number,
-      surface: 'desktop' | 'mobile',
+      surface: DragSurface,
       fromHandle: boolean,
     ) => {
       if (visibleIdsRef.current.length <= 1) return;
@@ -598,113 +661,239 @@ export function TradersPage() {
         if (e.pointerType === 'mouse') e.preventDefault();
       }
 
+      // 若上一轮松手仍在缓动落位中，先同步落账清理再开启新拖动
       cancelDragRef.current?.();
 
       const pointerId = e.pointerId;
       const startY = e.clientY;
       const threshold = fromHandle ? 3 : 6;
+      const mobileLiftScale = surface === 'mobile' ? ' scale(1.012)' : '';
       let active = false;
-      let currentTargetId = draggedId;
-      let currentPosition: DropPosition = 'before';
+      let settling = false;
+      let slots: DragSlotRect[] = [];
+      const nodesById = new Map<number, HTMLElement>();
+      let fromIndex = -1;
+      let currentTargetIndex = -1;
+      let lastDeltaY = 0;
+      let startScrollTop = 0;
       let savedUserSelect = '';
       let savedCursor = '';
+      let settleTimer: number | null = null;
+      let pendingCommitIds: number[] | null = null;
 
-      const resolveDropTarget = (clientY: number): { targetId: number; position: DropPosition } | null => {
-        const container = surface === 'desktop' ? desktopBodyRef.current : mobileListRef.current;
-        if (!container) return null;
-        const nodes = container.querySelectorAll<HTMLElement>('[data-trader-row-id]');
-        if (nodes.length === 0) return null;
-
-        let firstId: number | null = null;
-        let lastId: number | null = null;
-        for (const node of nodes) {
-          const id = Number(node.dataset.traderRowId);
-          if (!Number.isInteger(id) || id <= 0) continue;
-          if (firstId === null) firstId = id;
-          lastId = id;
-          const rect = node.getBoundingClientRect();
-          if (clientY <= rect.bottom) {
-            return {
-              targetId: id,
-              position: clientY < rect.top + rect.height / 2 ? 'before' : 'after',
-            };
-          }
+      const clearAllInlineStyles = () => {
+        for (const node of nodesById.values()) {
+          node.style.transition = '';
+          node.style.transform = '';
+          node.style.willChange = '';
+          node.style.zIndex = '';
+          node.style.position = '';
         }
-        if (lastId !== null) return { targetId: lastId, position: 'after' };
-        return firstId !== null ? { targetId: firstId, position: 'before' } : null;
+        nodesById.clear();
       };
 
-      const cleanup = () => {
+      const removeListeners = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onCancel);
         window.removeEventListener('keydown', onKeyDown);
-        if (active) {
-          document.body.style.userSelect = savedUserSelect;
-          document.body.style.cursor = savedCursor;
+      };
+
+      const restoreBodyChrome = () => {
+        if (!active) return;
+        document.body.style.userSelect = savedUserSelect;
+        document.body.style.cursor = savedCursor;
+      };
+
+      const finishImmediately = (flushPendingCommit: boolean, sync = true) => {
+        if (settleTimer !== null) {
+          window.clearTimeout(settleTimer);
+          settleTimer = null;
         }
-        setDragState(null);
+        removeListeners();
+        restoreBodyChrome();
+        const idsToCommit = flushPendingCommit ? pendingCommitIds : null;
+        pendingCommitIds = null;
         cancelDragRef.current = null;
+        if (idsToCommit) {
+          if (sync) {
+            // 同步提交重排并同帧清空 transform，彻底消除 1 帧闪烁回跳
+            flushSync(() => {
+              setActiveDrag(null);
+              commitOrder(idsToCommit);
+            });
+            clearAllInlineStyles();
+          } else {
+            clearAllInlineStyles();
+            commitOrder(idsToCommit);
+          }
+        } else {
+          clearAllInlineStyles();
+          if (sync) setActiveDrag(null);
+        }
+      };
+
+      const applySiblingTransforms = (toIndex: number, animate: boolean) => {
+        const { offsets } = computeDragDisplacements(slots, fromIndex, toIndex);
+        const transitionValue = animate ? `transform ${DRAG_SIBLING_MS}ms ${DRAG_SPRING_EASE}` : 'none';
+        for (const slot of slots) {
+          if (slot.id === draggedId) continue;
+          const node = nodesById.get(slot.id);
+          if (!node) continue;
+          const offsetY = offsets.get(slot.id) ?? 0;
+          node.style.transition = transitionValue;
+          node.style.transform = `translate3d(0, ${offsetY}px, 0)`;
+        }
+      };
+
+      const activateDrag = (): boolean => {
+        const container = surface === 'desktop' ? desktopBodyRef.current : mobileListRef.current;
+        if (!container) return false;
+        const measured: DragSlotRect[] = [];
+        nodesById.clear();
+        for (const node of container.querySelectorAll<HTMLElement>('[data-trader-row-id]')) {
+          const id = Number(node.dataset.traderRowId);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          const rect = node.getBoundingClientRect();
+          measured.push({ id, top: rect.top, height: rect.height });
+          nodesById.set(id, node);
+        }
+        const idx = measured.findIndex((s) => s.id === draggedId);
+        if (measured.length <= 1 || idx === -1) {
+          nodesById.clear();
+          return false;
+        }
+
+        slots = measured;
+        fromIndex = idx;
+        currentTargetIndex = idx;
+        active = true;
+        const scrollHost = document.getElementById('main-scroll');
+        startScrollTop = scrollHost?.scrollTop ?? 0;
+        savedUserSelect = document.body.style.userSelect;
+        savedCursor = document.body.style.cursor;
+        document.body.style.userSelect = 'none';
+        document.body.style.cursor = 'grabbing';
+        window.getSelection()?.removeAllRanges();
+
+        const reduce = prefersReducedMotion();
+        for (const slot of slots) {
+          const node = nodesById.get(slot.id);
+          if (!node) continue;
+          node.style.position = 'relative';
+          node.style.willChange = 'transform';
+          if (slot.id === draggedId) {
+            node.style.zIndex = '30';
+            node.style.transition = reduce ? 'none' : 'box-shadow 140ms ease-out';
+          } else {
+            node.style.zIndex = '1';
+            node.style.transition = reduce ? 'none' : `transform ${DRAG_SIBLING_MS}ms ${DRAG_SPRING_EASE}`;
+            node.style.transform = 'translate3d(0, 0, 0)';
+          }
+        }
+        setActiveDrag({ draggedId, surface, phase: 'dragging' });
+        return true;
       };
 
       const onMove = (ev: PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
+        if (ev.pointerId !== pointerId || settling) return;
         if (!active) {
           if (Math.abs(ev.clientY - startY) < threshold) return;
-          active = true;
-          savedUserSelect = document.body.style.userSelect;
-          savedCursor = document.body.style.cursor;
-          document.body.style.userSelect = 'none';
-          document.body.style.cursor = 'grabbing';
-          window.getSelection()?.removeAllRanges();
+          if (!activateDrag()) {
+            finishImmediately(false);
+            return;
+          }
         }
         if (ev.cancelable) ev.preventDefault();
 
         const scrollHost = document.getElementById('main-scroll');
         if (scrollHost) {
           const hostRect = scrollHost.getBoundingClientRect();
-          if (ev.clientY < hostRect.top + 44) scrollHost.scrollTop -= 12;
-          else if (ev.clientY > hostRect.bottom - 44) scrollHost.scrollTop += 12;
+          if (ev.clientY < hostRect.top + 48) scrollHost.scrollTop -= 12;
+          else if (ev.clientY > hostRect.bottom - 48) scrollHost.scrollTop += 12;
+        }
+        const scrollDelta = (scrollHost?.scrollTop ?? startScrollTop) - startScrollTop;
+        const clamped = clampDragDeltaY(slots, fromIndex, ev.clientY - startY + scrollDelta, 6);
+        lastDeltaY = clamped;
+
+        const draggedNode = nodesById.get(draggedId);
+        if (draggedNode) {
+          draggedNode.style.transform = `translate3d(0, ${clamped}px, 0)${mobileLiftScale}`;
         }
 
-        const hit = resolveDropTarget(ev.clientY);
-        if (!hit) return;
-        if (hit.targetId !== currentTargetId || hit.position !== currentPosition) {
-          currentTargetId = hit.targetId;
-          currentPosition = hit.position;
-          setDragState({ draggedId, targetId: currentTargetId, position: currentPosition });
-        } else {
-          setDragState((prev) =>
-            prev ? prev : { draggedId, targetId: currentTargetId, position: currentPosition },
-          );
+        const nextTarget = resolveDragTargetIndex(slots, fromIndex, clamped);
+        if (nextTarget !== currentTargetIndex) {
+          currentTargetIndex = nextTarget;
+          applySiblingTransforms(currentTargetIndex, !prefersReducedMotion());
         }
       };
 
-      const onUp = (ev: PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
-        const wasActive = active;
-        const dropTargetId = currentTargetId;
-        const dropPosition = currentPosition;
-        cleanup();
-        if (!wasActive) return;
-        suppressRowClickUntilRef.current = Date.now() + 300;
-        const fullIds = fullOrderedIdsRef.current;
-        const nextIds = reorderTraderIds(fullIds, draggedId, dropTargetId, dropPosition);
-        if (!sameIdOrder(fullIds, nextIds)) {
-          commitOrder(nextIds);
+      const animateSpringBack = () => {
+        if (!active) {
+          finishImmediately(false);
+          return;
         }
+        if (settling) return;
+        settling = true;
+        removeListeners();
+        restoreBodyChrome();
+        if (prefersReducedMotion()) {
+          finishImmediately(false);
+          return;
+        }
+        setActiveDrag({ draggedId, surface, phase: 'settling' });
+        for (const node of nodesById.values()) {
+          node.style.transition = `transform ${DRAG_CANCEL_MS}ms ${DRAG_SPRING_EASE}, box-shadow ${DRAG_CANCEL_MS}ms ease-out`;
+          node.style.transform = 'translate3d(0, 0, 0)';
+        }
+        settleTimer = window.setTimeout(() => finishImmediately(false), DRAG_CANCEL_MS + 20);
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId || settling) return;
+        if (!active) {
+          finishImmediately(false);
+          return;
+        }
+        settling = true;
+        removeListeners();
+        restoreBodyChrome();
+        suppressRowClickUntilRef.current = Date.now() + 300;
+
+        const fullIds = fullOrderedIdsRef.current;
+        const snapshotVisibleIds = slots.map((s) => s.id);
+        const nextIds = reorderTraderIdsByIndex(fullIds, snapshotVisibleIds, fromIndex, currentTargetIndex);
+        const changed = !sameIdOrder(fullIds, nextIds);
+        pendingCommitIds = changed ? nextIds : null;
+
+        const { landingOffsetY } = computeDragDisplacements(slots, fromIndex, currentTargetIndex);
+        const alreadyAligned = Math.abs(lastDeltaY - landingOffsetY) < 0.75 && surface === 'desktop';
+        if (prefersReducedMotion() || alreadyAligned) {
+          finishImmediately(true);
+          return;
+        }
+
+        setActiveDrag({ draggedId, surface, phase: 'settling' });
+        const draggedNode = nodesById.get(draggedId);
+        if (draggedNode) {
+          draggedNode.style.transition = `transform ${DRAG_SETTLE_MS}ms ${DRAG_SPRING_EASE}, box-shadow ${DRAG_SETTLE_MS}ms ease-out`;
+          draggedNode.style.transform = `translate3d(0, ${landingOffsetY}px, 0)`;
+        }
+        settleTimer = window.setTimeout(() => finishImmediately(true), DRAG_SETTLE_MS + 20);
       };
 
       const onCancel = (ev: PointerEvent) => {
         if (ev.pointerId !== pointerId) return;
-        cleanup();
+        animateSpringBack();
       };
 
       const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape') cleanup();
+        if (ev.key === 'Escape') animateSpringBack();
       };
 
-      cancelDragRef.current = cleanup;
+      // 被下一次拖动或组件卸载打断时：若已松手待落账则立刻落账，否则取消回位
+      cancelDragRef.current = (fromUnmount = false) =>
+        finishImmediately(pendingCommitIds !== null, !fromUnmount);
       window.addEventListener('pointermove', onMove, { passive: false });
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onCancel);
@@ -714,7 +903,7 @@ export function TradersPage() {
   );
 
   const handleHandleKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLButtonElement>, traderId: number) => {
+    (e: ReactKeyboardEvent<HTMLButtonElement>, traderId: number, surface: DragSurface) => {
       if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
       e.preventDefault();
       e.stopPropagation();
@@ -726,6 +915,15 @@ export function TradersPage() {
         e.key === 'ArrowUp' ? -1 : 1,
       );
       if (!sameIdOrder(fullIds, nextIds)) {
+        const container = surface === 'desktop' ? desktopBodyRef.current : mobileListRef.current;
+        if (container && !prefersReducedMotion()) {
+          const tops = new Map<number, number>();
+          for (const node of container.querySelectorAll<HTMLElement>('[data-trader-row-id]')) {
+            const id = Number(node.dataset.traderRowId);
+            if (Number.isInteger(id) && id > 0) tops.set(id, node.getBoundingClientRect().top);
+          }
+          pendingFlipRef.current = { surface, tops };
+        }
         commitOrder(nextIds);
       }
     },
@@ -952,8 +1150,8 @@ export function TradersPage() {
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
             <div className="scroll-x">
-              <table className="w-full min-w-[860px] border-collapse [&_td:first-child]:pl-3 [&_td:last-child]:pr-3 [&_td]:px-2 [&_th:first-child]:pl-3 [&_th:last-child]:pr-3 [&_th]:px-2 xl:min-w-0">
-                <thead className="border-b border-base-750 bg-base-850/70">
+              <table className="w-full min-w-[920px] border-separate border-spacing-0 [&_tbody_tr:last-child>td]:border-b-0 [&_tbody_tr>td]:border-b [&_tbody_tr>td]:border-base-750/80 [&_td:first-child]:pl-2.5 [&_td:last-child]:pr-2.5 [&_td]:px-1.5 [&_th:first-child]:pl-2.5 [&_th:last-child]:pr-2.5 [&_th]:px-1.5 [&_thead_th]:border-b [&_thead_th]:border-base-750 xl:min-w-0 2xl:[&_td:first-child]:pl-3 2xl:[&_td:last-child]:pr-3 2xl:[&_td]:px-2 2xl:[&_th:first-child]:pl-3 2xl:[&_th:last-child]:pr-3 2xl:[&_th]:px-2">
+                <thead className="bg-base-850/70">
                   <tr>
                     <th scope="col" className="th whitespace-nowrap">机器人</th>
                     <th scope="col" className="th whitespace-nowrap">模式 / 档位</th>
@@ -968,7 +1166,13 @@ export function TradersPage() {
                     <th scope="col" className="th col-action-sticky whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
-                <tbody ref={desktopBodyRef}>
+                <tbody
+                  ref={desktopBodyRef}
+                  className={cn(
+                    activeDrag?.surface === 'desktop' &&
+                      "bg-base-950/65 [[data-skin='light']_&]:bg-base-850/80",
+                  )}
+                >
                   {shown.map((trader) => {
                     const stats = statsMap[trader.id];
                     const live = liveByTrader[trader.id];
@@ -986,26 +1190,28 @@ export function TradersPage() {
                         `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
                       : undefined;
                     const target = `/traders/${trader.id}`;
-                    const isDragging = dragState?.draggedId === trader.id;
-                    const showDropLine =
-                      dragState !== null &&
-                      dragState.targetId === trader.id &&
-                      wouldReorderVisible(visibleIds, dragState.draggedId, dragState.targetId, dragState.position);
+                    const isDesktopDrag = activeDrag?.surface === 'desktop';
+                    const isDragged = isDesktopDrag && activeDrag.draggedId === trader.id;
+                    const isLifted = isDragged && activeDrag.phase === 'dragging';
+                    const isSettling = isDragged && activeDrag.phase === 'settling';
 
                     return (
                       <tr
                         key={trader.id}
                         data-trader-row-id={trader.id}
+                        data-dragging={isDragged ? 'true' : undefined}
+                        data-drag-phase={isDragged ? activeDrag.phase : undefined}
                         draggable={false}
                         className={cn(
-                          'row-hover cursor-pointer last:border-b-0',
-                          isDragging && 'bg-base-800/70 opacity-45',
-                          showDropLine &&
-                            dragState.position === 'before' &&
-                            '[&>td]:shadow-[inset_0_2px_0_var(--accent)]',
-                          showDropLine &&
-                            dragState.position === 'after' &&
-                            '[&>td]:shadow-[inset_0_-2px_0_var(--accent)]',
+                          'group cursor-pointer transition-shadow duration-150',
+                          !isDesktopDrag && 'row-hover',
+                          isDesktopDrag && !isDragged && '[&>td]:bg-base-900',
+                          isDragged &&
+                            "[&>td]:!bg-base-850 [[data-skin='light']_&>td]:!bg-white [&>td]:!border-b-transparent [&>td]:shadow-[inset_0_1px_0_rgb(var(--aq-accent-rgb)/0.5),inset_0_-1px_0_rgb(var(--aq-accent-rgb)/0.5)] [&>td:first-child]:shadow-[inset_3px_0_0_var(--aq-accent),inset_0_1px_0_rgb(var(--aq-accent-rgb)/0.5),inset_0_-1px_0_rgb(var(--aq-accent-rgb)/0.5)]",
+                          isLifted &&
+                            "cursor-grabbing shadow-[0_14px_32px_-8px_rgba(0,0,0,0.58),0_4px_12px_-2px_rgba(0,0,0,0.34)] [[data-skin='light']_&]:shadow-[0_14px_30px_-8px_rgba(15,23,42,0.18),0_4px_10px_-2px_rgba(15,23,42,0.08)]",
+                          isSettling &&
+                            "shadow-[0_4px_12px_-4px_rgba(0,0,0,0.28)] [[data-skin='light']_&]:shadow-[0_4px_12px_-4px_rgba(15,23,42,0.09)]",
                         )}
                         onPointerDown={(e) => startDrag(e, trader.id, 'desktop', false)}
                         onClick={() => {
@@ -1014,7 +1220,7 @@ export function TradersPage() {
                         }}
                       >
                         <td className="td">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 whitespace-nowrap">
                             <button
                               type="button"
                               data-drag-handle
@@ -1023,12 +1229,13 @@ export function TradersPage() {
                               title={shown.length > 1 ? '拖动排序（也可用 ↑/↓ 键）' : undefined}
                               onClick={(e) => e.stopPropagation()}
                               onPointerDown={(e) => startDrag(e, trader.id, 'desktop', true)}
-                              onKeyDown={(e) => handleHandleKeyDown(e, trader.id)}
+                              onKeyDown={(e) => handleHandleKeyDown(e, trader.id, 'desktop')}
                               className={cn(
-                                '-ml-1 flex h-7 w-4 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/45 transition',
+                                '-ml-1 flex h-7 w-4 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/40 transition-colors duration-150',
                                 shown.length > 1
-                                  ? 'cursor-grab hover:bg-base-800/70 hover:text-ink-hi active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
+                                  ? 'cursor-grab group-hover:text-ink-lo hover:!bg-accent/12 hover:!text-accent active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
                                   : 'cursor-default opacity-25',
+                                isDragged && 'bg-accent/12 !text-accent',
                               )}
                             >
                               <GripVertical aria-hidden className="h-3.5 w-3.5" />
@@ -1041,12 +1248,12 @@ export function TradersPage() {
                             >
                               <TraderAvatar id={trader.id} size={32} className="rounded-lg" />
                             </Link>
-                            <div className="flex min-w-0 items-center gap-1">
+                            <div className="flex items-center gap-1.5 whitespace-nowrap">
                               <Link
                                 to={target}
                                 draggable={false}
                                 onClick={(e) => e.stopPropagation()}
-                                className="max-w-[126px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
+                                className="max-w-[260px] truncate whitespace-nowrap text-sm font-semibold text-ink-strong transition hover:text-accent"
                                 title={trader.name}
                               >
                                 {trader.name}
@@ -1085,7 +1292,7 @@ export function TradersPage() {
                           </div>
                         </td>
                         <td className="td">
-                          <ExchangeAccountChip account={account} className="max-w-[104px]" />
+                          <ExchangeAccountChip account={account} className="max-w-[96px] 2xl:max-w-[116px]" />
                         </td>
                         <td className="td">
                           <TraderStatusBadge status={status} live={isLiveRunning} />
@@ -1186,9 +1393,9 @@ export function TradersPage() {
                           )}
                         </td>
                         <td className="td num hidden text-right xl:table-cell">
-                          <div className="flex items-center justify-end gap-2">
+                          <div className="flex items-center justify-end gap-1.5">
                             <TraderSparkline snapshots={snapshots} compact />
-                            <div className="w-[74px] shrink-0 text-right tabular-nums">
+                            <div className="w-[68px] shrink-0 text-right tabular-nums">
                               <div className="text-[11.5px] leading-tight text-ink-mid">
                                 #{fmtInt(trader.lastCycleNumber)}/{trader.cycleIntervalMinutes}m
                               </div>
@@ -1251,27 +1458,26 @@ export function TradersPage() {
                     : isLiveRunning
                       ? 'bg-up'
                       : 'bg-base-700';
-              const isDragging = dragState?.draggedId === trader.id;
-              const showDropLine =
-                dragState !== null &&
-                dragState.targetId === trader.id &&
-                wouldReorderVisible(visibleIds, dragState.draggedId, dragState.targetId, dragState.position);
+              const isMobileDrag = activeDrag?.surface === 'mobile';
+              const isDragged = isMobileDrag && activeDrag.draggedId === trader.id;
+              const isLifted = isDragged && activeDrag.phase === 'dragging';
+              const isSettling = isDragged && activeDrag.phase === 'settling';
 
               return (
                 <article
                   key={trader.id}
                   data-trader-row-id={trader.id}
+                  data-dragging={isDragged ? 'true' : undefined}
+                  data-drag-phase={isDragged ? activeDrag.phase : undefined}
                   className={cn(
-                    'relative overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel',
-                    isDragging && 'opacity-45 ring-1 ring-accent/40',
+                    'group relative overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel transition-shadow duration-150',
+                    isDragged && 'border-accent/65 ring-1 ring-accent/40',
+                    isLifted &&
+                      "shadow-[0_18px_38px_-10px_rgba(0,0,0,0.62),0_6px_14px_-4px_rgba(0,0,0,0.35)] [[data-skin='light']_&]:shadow-[0_18px_36px_-10px_rgba(15,23,42,0.22),0_6px_14px_-4px_rgba(15,23,42,0.1)]",
+                    isSettling &&
+                      "shadow-[0_6px_16px_-6px_rgba(0,0,0,0.32)] [[data-skin='light']_&]:shadow-[0_6px_16px_-6px_rgba(15,23,42,0.12)]",
                   )}
                 >
-                  {showDropLine && dragState.position === 'before' && (
-                    <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[2px] bg-accent" />
-                  )}
-                  {showDropLine && dragState.position === 'after' && (
-                    <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-[2px] bg-accent" />
-                  )}
                   <div className={cn('h-[2px] w-full', topStripeTone)} />
 
                   <div className="flex items-center justify-between gap-2.5 border-b border-base-750 px-3.5 py-2.5">
@@ -1283,12 +1489,13 @@ export function TradersPage() {
                         aria-label={`拖动调整 ${trader.name} 的顺序`}
                         title={shown.length > 1 ? '拖动排序（也可用 ↑/↓ 键）' : undefined}
                         onPointerDown={(e) => startDrag(e, trader.id, 'mobile', true)}
-                        onKeyDown={(e) => handleHandleKeyDown(e, trader.id)}
+                        onKeyDown={(e) => handleHandleKeyDown(e, trader.id, 'mobile')}
                         className={cn(
-                          '-ml-1.5 flex h-8 w-5 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/55 transition',
+                          '-ml-1.5 flex h-8 w-5 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/50 transition-colors duration-150',
                           shown.length > 1
-                            ? 'cursor-grab hover:bg-base-800/70 hover:text-ink-hi active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
+                            ? 'cursor-grab group-hover:text-ink-lo hover:!bg-accent/12 hover:!text-accent active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
                             : 'cursor-default opacity-25',
+                          isDragged && 'bg-accent/12 !text-accent',
                         )}
                       >
                         <GripVertical aria-hidden className="h-4 w-4" />
@@ -1299,7 +1506,7 @@ export function TradersPage() {
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <Link
                           to={`/traders/${trader.id}`}
-                          className="truncate text-base font-semibold text-ink-strong hover:text-accent"
+                          className="text-[15px] font-semibold leading-snug text-ink-strong hover:text-accent"
                         >
                           {trader.name}
                         </Link>

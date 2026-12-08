@@ -6,7 +6,7 @@
  */
 import { Badge, Button, ErrorNote, Modal } from './ui';
 import type { StartConflict } from '../lib/api';
-import { fmtNum } from '../lib/format';
+import { fmtPrice, fmtQty, fmtUsd } from '../lib/format';
 
 export function StartConflictModal({
   open,
@@ -115,13 +115,27 @@ export function StartConflictModal({
                       <tr>
                         <th className="px-2.5 py-1.5 font-medium">标的</th>
                         <th className="px-2 py-1.5 font-medium">方向</th>
-                        <th className="px-2 py-1.5 text-right font-medium">数量</th>
+                        <th className="px-2 py-1.5 text-right font-medium" title="占用保证金（名义价值 ÷ 杠杆）与对应数量">
+                          保证金 / 数量
+                        </th>
                         <th className="px-2 py-1.5 text-right font-medium">入场价</th>
                         <th className="px-2.5 py-1.5 text-right font-medium">止损 / 止盈</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-base-800/80">
-                      {positions.map((pos, idx) => (
+                      {positions.map((pos, idx) => {
+                        const notional =
+                          Number.isFinite(pos.quantity) &&
+                          Number.isFinite(pos.entryPrice) &&
+                          pos.quantity > 0 &&
+                          pos.entryPrice > 0
+                            ? Math.abs(pos.quantity * pos.entryPrice)
+                            : null;
+                        const marginUsed =
+                          notional !== null && Number.isFinite(pos.leverage) && pos.leverage > 0
+                            ? notional / pos.leverage
+                            : null;
+                        return (
                         <tr key={`${pos.traderId}-${pos.symbol}-${pos.status}-${idx}`} className="text-ink-hi">
                           <td className="px-2.5 py-1.5 font-medium">
                             <div className="flex items-center gap-1.5">
@@ -136,15 +150,26 @@ export function StartConflictModal({
                               {pos.side === 'long' ? '多' : '空'} {pos.leverage}x
                             </span>
                           </td>
-                          <td className="num px-2 py-1.5 text-right text-ink-mid">{fmtNum(pos.quantity, 4)}</td>
-                          <td className="num px-2 py-1.5 text-right text-ink-mid">{fmtNum(pos.entryPrice, 4)}</td>
+                          <td
+                            className="num whitespace-nowrap px-2 py-1.5 text-right"
+                            title={
+                              marginUsed !== null && notional !== null
+                                ? `占用保证金 ${fmtUsd(marginUsed, 2)}（${pos.leverage}x · 名义价值 ${fmtUsd(notional, 2)}）`
+                                : undefined
+                            }
+                          >
+                            <div className="font-medium text-ink-hi">{fmtUsd(marginUsed, 2)}</div>
+                            <div className="text-[11px] text-ink-lo">{fmtQty(pos.quantity)}</div>
+                          </td>
+                          <td className="num px-2 py-1.5 text-right text-ink-mid">{fmtPrice(pos.entryPrice)}</td>
                           <td className="num px-2.5 py-1.5 text-right text-ink-lo">
-                            {pos.stopLoss !== null ? fmtNum(pos.stopLoss, 4) : '—'}
+                            {pos.stopLoss !== null ? fmtPrice(pos.stopLoss) : '—'}
                             {' / '}
-                            {pos.takeProfit !== null ? fmtNum(pos.takeProfit, 4) : '—'}
+                            {pos.takeProfit !== null ? fmtPrice(pos.takeProfit) : '—'}
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

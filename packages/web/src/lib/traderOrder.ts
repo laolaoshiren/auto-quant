@@ -127,3 +127,124 @@ export function moveTraderIdByStep(
   const neighborId = visibleIds[neighborIdx]!;
   return reorderTraderIds(fullIds, traderId, neighborId, delta < 0 ? 'before' : 'after');
 }
+
+/** 拖动启动瞬间采样的可见槽位几何信息（桌面端表格行 / 移动端卡片通用）。 */
+export interface DragSlotRect {
+  id: number;
+  top: number;
+  height: number;
+}
+
+/** 将被拖行的垂直位移限制在当前列表边界内（允许轻微弹性余量 `overscroll`）。 */
+export function clampDragDeltaY(
+  slots: readonly DragSlotRect[],
+  fromIndex: number,
+  rawDeltaY: number,
+  overscroll = 6,
+): number {
+  if (slots.length === 0 || fromIndex < 0 || fromIndex >= slots.length) return 0;
+  const first = slots[0]!;
+  const last = slots[slots.length - 1]!;
+  const dragged = slots[fromIndex]!;
+  const minDelta = first.top - dragged.top - overscroll;
+  const maxDelta = last.top + last.height - dragged.height - dragged.top + overscroll;
+  if (rawDeltaY < minDelta) return minDelta;
+  if (rawDeltaY > maxDelta) return maxDelta;
+  return rawDeltaY;
+}
+
+/**
+ * 基于拖动起点快照槽位与被拖项实时中心点，解析目标落位下标。
+ * 由于快照固定不受邻行 CSS `transform` 影响，跨中线切换时不会抖动回弹。
+ */
+export function resolveDragTargetIndex(
+  slots: readonly DragSlotRect[],
+  fromIndex: number,
+  deltaY: number,
+): number {
+  const count = slots.length;
+  if (count <= 1 || fromIndex < 0 || fromIndex >= count) return Math.max(0, fromIndex);
+  const dragged = slots[fromIndex]!;
+  const centerY = dragged.top + dragged.height / 2 + deltaY;
+
+  let target = fromIndex;
+  if (deltaY > 0) {
+    while (target + 1 < count) {
+      const next = slots[target + 1]!;
+      if (centerY > next.top + next.height / 2) target += 1;
+      else break;
+    }
+  } else if (deltaY < 0) {
+    while (target - 1 >= 0) {
+      const prev = slots[target - 1]!;
+      if (centerY < prev.top + prev.height / 2) target -= 1;
+      else break;
+    }
+  }
+  return target;
+}
+
+/**
+ * 计算拖动过程中每个邻行的平滑让位偏移（`px`）与被拖行松手后的精确落位偏移（`px`）。
+ * 同时兼容等高表格行（`gap = 0`）与不等高移动端卡片（`gap > 0`）。
+ */
+export function computeDragDisplacements(
+  slots: readonly DragSlotRect[],
+  fromIndex: number,
+  toIndex: number,
+): { landingOffsetY: number; offsets: Map<number, number> } {
+  const offsets = new Map<number, number>();
+  const count = slots.length;
+  if (
+    count <= 1 ||
+    fromIndex < 0 ||
+    fromIndex >= count ||
+    toIndex < 0 ||
+    toIndex >= count ||
+    fromIndex === toIndex
+  ) {
+    return { landingOffsetY: 0, offsets };
+  }
+
+  const dragged = slots[fromIndex]!;
+  if (toIndex > fromIndex) {
+    const pitchUp = slots[fromIndex + 1]!.top - dragged.top;
+    for (let i = fromIndex + 1; i <= toIndex; i += 1) {
+      offsets.set(slots[i]!.id, -pitchUp);
+    }
+    const dest = slots[toIndex]!;
+    const landingOffsetY = dest.top + dest.height - dragged.height - dragged.top;
+    return { landingOffsetY, offsets };
+  }
+
+  const prev = slots[fromIndex - 1]!;
+  const gapBefore = dragged.top - (prev.top + prev.height);
+  const pitchDown = dragged.height + gapBefore;
+  for (let i = toIndex; i < fromIndex; i += 1) {
+    offsets.set(slots[i]!.id, pitchDown);
+  }
+  const landingOffsetY = slots[toIndex]!.top - dragged.top;
+  return { landingOffsetY, offsets };
+}
+
+/** 按可见列表下标移动元素，同时保持被筛选隐藏的机器人相对位置不变。 */
+export function reorderTraderIdsByIndex(
+  fullIds: readonly number[],
+  visibleIds: readonly number[],
+  fromIndex: number,
+  toIndex: number,
+): number[] {
+  const clean = normalizeTraderOrder(fullIds);
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= visibleIds.length ||
+    toIndex >= visibleIds.length
+  ) {
+    return clean;
+  }
+  const draggedId = visibleIds[fromIndex]!;
+  const targetId = visibleIds[toIndex]!;
+  return reorderTraderIds(clean, draggedId, targetId, toIndex > fromIndex ? 'after' : 'before');
+}

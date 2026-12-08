@@ -46,6 +46,12 @@ function formatPartialRealizedPnl(value: number): string {
   return fmtUsdSigned(value, abs > 0 && abs < 0.01 ? 4 : 2);
 }
 
+function estimateMarginUsd(quantity: number, entryPrice: number, leverage: number): number | null {
+  if (!Number.isFinite(quantity) || !Number.isFinite(entryPrice) || !Number.isFinite(leverage)) return null;
+  if (quantity <= 0 || entryPrice <= 0 || leverage <= 0) return null;
+  return Math.abs(quantity * entryPrice) / leverage;
+}
+
 function partialSummaryTip(pos: PositionView): string {
   const list = pos.partialCloses ?? [];
   if (list.length === 0) {
@@ -54,8 +60,14 @@ function partialSummaryTip(pos: PositionView): string {
   const latest = list[0]!;
   const closedQty = pos.partialClosedQty ?? 0;
   const origQty = pos.quantity + closedQty;
+  const closedMargin = estimateMarginUsd(closedQty, pos.entryPrice, pos.leverage);
+  const origMargin = estimateMarginUsd(origQty, pos.entryPrice, pos.leverage);
+  const sizeDesc =
+    closedMargin !== null && origMargin !== null
+      ? `累计已平保证金 ${fmtUsd(closedMargin, 2)} / 原仓 ${fmtUsd(origMargin, 2)}（数量 ${fmtQty(closedQty)} / ${fmtQty(origQty)}）`
+      : `累计已平 ${fmtQty(closedQty)} / 原仓 ${fmtQty(origQty)}`;
   return (
-    `共部分平仓 ${list.length} 笔（累计已平 ${fmtQty(closedQty)} / 原仓 ${fmtQty(origQty)}），` +
+    `共部分平仓 ${list.length} 笔（${sizeDesc}），` +
     `最近 1 笔在 ${timeAgo(latest.closedAt)}（${fmtDateTime(latest.closedAt)}，净 ${formatPartialRealizedPnl(latest.netPnl)}）。点击展开明细。`
   );
 }
@@ -296,10 +308,10 @@ export function PositionsTable({
               <th className="th whitespace-nowrap">杠杆 / 模式</th>
               <th className="th whitespace-nowrap">保护状态</th>
               <th className="th whitespace-nowrap">持仓时长</th>
-              <th className="th whitespace-nowrap text-right">数量</th>
               <th className="th whitespace-nowrap text-right" title="该仓位占用的保证金（本金）= 名义价值 ÷ 杠杆">
                 占用保证金
               </th>
+              <th className="th whitespace-nowrap text-right">数量</th>
               <th className="th whitespace-nowrap text-right">开仓价</th>
               <th className="th whitespace-nowrap text-right">标记价</th>
               <th className="th whitespace-nowrap text-right" title="止盈价及相对当前标记价的幅度">
@@ -427,7 +439,23 @@ export function PositionsTable({
                       {heldText}
                     </td>
 
-                    <td className="td num whitespace-nowrap text-right text-ink-hi">
+                    <td
+                      className="td num whitespace-nowrap text-right"
+                      title={`占用保证金 ${fmtUsd(position.marginUsed, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(position.notional, 2)}）`}
+                    >
+                      <div className="font-medium text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
+                      {partialQty > 0 && (() => {
+                        const origMargin = estimateMarginUsd(origQty, position.entryPrice, position.leverage);
+                        if (origMargin === null) return null;
+                        return (
+                          <div className="text-[11px] text-ink-lo">
+                            原 {fmtUsd(origMargin, 2)}
+                          </div>
+                        );
+                      })()}
+                    </td>
+
+                    <td className="td num whitespace-nowrap text-right text-ink-mid">
                       <div>{fmtQty(position.quantity)}</div>
                       {partialQty > 0 && (
                         <div
@@ -437,13 +465,6 @@ export function PositionsTable({
                           已平 {fmtQty(partialQty)} / 原 {fmtQty(origQty)}
                         </div>
                       )}
-                    </td>
-
-                    <td
-                      className="td num whitespace-nowrap text-right"
-                      title={`占用保证金 ${fmtUsd(position.marginUsed, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(position.notional, 2)}）`}
-                    >
-                      <div className="text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
                     </td>
 
                     <td className="td num whitespace-nowrap text-right text-ink-mid">{fmtPrice(position.entryPrice)}</td>
@@ -577,8 +598,28 @@ export function PositionsTable({
                             <div className="flex flex-wrap items-center gap-2">
                               <Badge tone="warn">部分平仓明细</Badge>
                               <span className="num text-ink-mid">
-                                共 {partialCloses.length} 笔 · 累计已平 {fmtQty(partialQty)} / 原仓{' '}
-                                {fmtQty(origQty)}
+                                {(() => {
+                                  const closedMargin = estimateMarginUsd(partialQty, position.entryPrice, position.leverage);
+                                  const origMargin = estimateMarginUsd(origQty, position.entryPrice, position.leverage);
+                                  if (closedMargin !== null && origMargin !== null) {
+                                    return (
+                                      <>
+                                        共 {partialCloses.length} 笔 · 累计已平保证金{' '}
+                                        <span className="text-ink-hi">{fmtUsd(closedMargin, 2)}</span> / 原仓{' '}
+                                        {fmtUsd(origMargin, 2)}{' '}
+                                        <span className="text-ink-lo">
+                                          ({fmtQty(partialQty)} / {fmtQty(origQty)})
+                                        </span>
+                                      </>
+                                    );
+                                  }
+                                  return (
+                                    <>
+                                      共 {partialCloses.length} 笔 · 累计已平 {fmtQty(partialQty)} / 原仓{' '}
+                                      {fmtQty(origQty)}
+                                    </>
+                                  );
+                                })()}
                               </span>
                               {hasRealizedPnl && (
                                 <span className={cn('num font-semibold', pnlColor(position.realizedPnl!))}>
@@ -602,7 +643,9 @@ export function PositionsTable({
                                 <tr className="border-b border-base-750 text-ink-lo">
                                   <th className="py-1 pr-3 text-left font-medium">平仓时间</th>
                                   <th className="py-1 pr-3 text-left font-medium">当时持仓时长</th>
-                                  <th className="py-1 pr-3 text-right font-medium">平仓数量</th>
+                                  <th className="py-1 pr-3 text-right font-medium" title="按原开仓均价与杠杆折算的释放保证金及对应数量">
+                                    平仓保证金 / 数量
+                                  </th>
                                   <th className="py-1 pr-3 text-right font-medium">成交均价</th>
                                   <th className="py-1 pr-3 text-right font-medium">毛盈亏 / 费用</th>
                                   <th className="py-1 text-right font-medium">净盈亏 / %</th>
@@ -620,8 +663,27 @@ export function PositionsTable({
                                     <td className="num whitespace-nowrap py-1.5 pr-3 text-ink-lo">
                                       {fmtDuration(item.holdMinutes)}
                                     </td>
-                                    <td className="num whitespace-nowrap py-1.5 pr-3 text-right font-medium text-ink-hi">
-                                      {fmtQty(item.quantity)}
+                                    <td
+                                      className="num whitespace-nowrap py-1.5 pr-3 text-right"
+                                      title={(() => {
+                                        const m = estimateMarginUsd(item.quantity, position.entryPrice, position.leverage);
+                                        if (m === null) return undefined;
+                                        return `释放保证金 ${fmtUsd(m, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(Math.abs(item.quantity * position.entryPrice), 2)}）`;
+                                      })()}
+                                    >
+                                      {(() => {
+                                        const m = estimateMarginUsd(item.quantity, position.entryPrice, position.leverage);
+                                        return m !== null ? (
+                                          <>
+                                            <span className="font-medium text-ink-hi">{fmtUsd(m, 2)}</span>
+                                            <span className="ml-1 text-[11px] text-ink-lo">
+                                              · {fmtQty(item.quantity)}
+                                            </span>
+                                          </>
+                                        ) : (
+                                          <span className="font-medium text-ink-hi">{fmtQty(item.quantity)}</span>
+                                        );
+                                      })()}
                                     </td>
                                     <td className="num whitespace-nowrap py-1.5 pr-3 text-right text-ink-mid">
                                       @{fmtPrice(item.exitPrice)}
@@ -920,8 +982,18 @@ export function PositionsTable({
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2 text-ink-lo">
                         <span>
-                          平 {fmtQty(item.quantity)} @{fmtPrice(item.exitPrice)} · 持仓{' '}
-                          {fmtDuration(item.holdMinutes)}
+                          {(() => {
+                            const m = estimateMarginUsd(item.quantity, position.entryPrice, position.leverage);
+                            return m !== null ? (
+                              <>
+                                平 <span className="font-medium text-ink-hi">{fmtUsd(m, 2)}</span> (
+                                {fmtQty(item.quantity)})
+                              </>
+                            ) : (
+                              <>平 {fmtQty(item.quantity)}</>
+                            );
+                          })()}{' '}
+                          @{fmtPrice(item.exitPrice)} · 持仓 {fmtDuration(item.holdMinutes)}
                         </span>
                         <span>
                           毛 {fmtUsdSigned(item.grossPnl, 2)} · 费{' '}
