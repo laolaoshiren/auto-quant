@@ -337,6 +337,35 @@ export const TraderPatchSchema = TraderInputSchema.extend({
   mode: TraderInputSchema.shape.mode.unwrap(),
 }).partial();
 
+export const TRADER_LIST_ORDER_SETTING_KEY = 'trader_list_order';
+
+export const TraderOrderInputSchema = z.object({
+  ids: z.array(z.number().int().positive()).max(500),
+});
+
+export function normalizeTraderOrderIds(raw: readonly unknown[]): number[] {
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const item of raw) {
+    const id = typeof item === 'number' ? item : Number(item);
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+export function parseTraderListOrder(raw: string | null | undefined): number[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? normalizeTraderOrderIds(parsed) : [];
+  } catch {
+    return [];
+  }
+}
+
 export const TelegramNotifySettingsInputSchema = z.object({
   enabled: z.boolean(),
   botToken: z.string().max(256).optional(),

@@ -527,6 +527,8 @@ export interface Catalog {
    * 就会成为默认，每次创建都要手动改回来。取不到时为 null，调用方回落到第一个。
    */
   defaultAiModelId: number | null;
+  /** 操作员自定义的机器人列表显示顺序（按 trader.id 排列；未记录的新机自动追加在末尾）。 */
+  traderOrder?: number[];
 }
 
 /**
@@ -1365,6 +1367,11 @@ export const api = {
 
   /* --- traders --- */
   traders: (signal?: AbortSignal) => request<TraderRow[]>('/traders', { signal }),
+  saveTraderOrder: (ids: number[]) =>
+    request<{ ok: boolean; ids: number[] }>('/traders/order', {
+      method: 'PUT',
+      body: { ids },
+    }),
   /** The response carries where the starting equity came from. */
   createTrader: (input: TraderInput) =>
     request<

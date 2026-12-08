@@ -34,7 +34,13 @@ import {
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
 import { requireAnyModelIdForGateway } from '../health.js';
-import { TraderInputSchema, TraderPatchSchema } from '../schemas.js';
+import {
+  TRADER_LIST_ORDER_SETTING_KEY,
+  TraderInputSchema,
+  TraderOrderInputSchema,
+  TraderPatchSchema,
+  normalizeTraderOrderIds,
+} from '../schemas.js';
 import { AppError, type RouteContext } from './context.js';
 
 function aiNativePresetModelField(trader: Pick<Trader, 'id' | 'mode'>): {
@@ -198,6 +204,16 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       };
     });
   });
+
+  app.put('/api/traders/order', authed, guard(async (body: unknown) => {
+    const parsed = TraderOrderInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new AppError(parsed.error.issues[0]?.message ?? '无效的排序列表', 400);
+    }
+    const ids = normalizeTraderOrderIds(parsed.data.ids);
+    settings.set(TRADER_LIST_ORDER_SETTING_KEY, JSON.stringify(ids));
+    return { ok: true, ids };
+  }));
 
   app.post('/api/traders', authed, guard(async (body: unknown) => {
     const parsed = TraderInputSchema.safeParse(body);

@@ -421,6 +421,7 @@ const INTENTIONALLY_EXCLUDED: ReadonlyMap<string, string> = new Map([
   ['POST /api/exchange-accounts/:id/test', '真实出网探测；同上'],
   ['POST /api/exchange-accounts/test-draft', '真实出网探测；同上'],
   ['POST /api/traders', '新建机器人（不启动）；同上'],
+  ['PUT /api/traders/order', '保存列表显示顺序（写 settings 键，无交易副作用）；同上'],
 ]);
 
 /* -------------------------------------------------------------------------- */

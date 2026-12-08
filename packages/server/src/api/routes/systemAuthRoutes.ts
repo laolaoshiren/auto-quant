@@ -30,9 +30,11 @@ import { FailureThrottle, IP_THROTTLE_OPTIONS, USERNAME_THROTTLE_OPTIONS } from 
 import {
   CredentialsSchema,
   EventRadarSettingsInputSchema,
+  TRADER_LIST_ORDER_SETTING_KEY,
   TelegramNotifySettingsInputSchema,
   TelegramTestInputSchema,
   UpdateAccountSchema,
+  parseTraderListOrder,
 } from '../schemas.js';
 import { getUnhandledRejectionCount, type RouteContext } from './context.js';
 
@@ -445,6 +447,7 @@ export function registerSystemAuthRoutes(ctx: RouteContext): void {
       if (Number.isFinite(saved) && saved > 0 && aiModels.get(saved)) return saved;
       return aiModels.list()[0]?.id ?? null;
     })(),
+    traderOrder: parseTraderListOrder(settings.get(TRADER_LIST_ORDER_SETTING_KEY)),
   }));
 
   /* --- System status ----------------------------------------------------- */

@@ -1,10 +1,21 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import * as PopoverPrimitive from '@radix-ui/react-popover';
 import {
   Activity,
   ArrowUpRight,
   CircleStop,
+  GripVertical,
   Layers,
   Loader2,
   MoreHorizontal,
@@ -21,6 +32,17 @@ import { usesManagedRiskProfile, type EquitySnapshot, type TraderStatus } from '
 import { api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { isPaperView } from '../lib/glossary';
 import { resolveTraderModelDisplay } from '../lib/traderModelDisplay';
+import {
+  applyTraderOrder,
+  moveTraderIdByStep,
+  normalizeTraderOrder,
+  readCachedTraderOrder,
+  reorderTraderIds,
+  sameIdOrder,
+  wouldReorderVisible,
+  writeCachedTraderOrder,
+  type DropPosition,
+} from '../lib/traderOrder';
 import { buildSparklineGeometry, extractSparklineSeries } from '../lib/sparkline';
 import { useApp, useEvents } from '../lib/store';
 import { useSummaries, type TraderSummary } from '../lib/summaries';
@@ -69,6 +91,10 @@ const OPTIMISTIC_START_TIMEOUT_MS = 30_000;
 
 type TradersFilter = 'all' | 'running' | 'stopped' | 'live' | 'paper';
 type PendingAction = { kind: 'stop' | 'delete'; trader: TraderRow } | null;
+type DragIndicator = { draggedId: number; targetId: number; position: DropPosition };
+
+const NON_DRAG_ROW_SELECTOR =
+  'a, button, input, select, textarea, [role="button"], [role="menuitem"], [data-aq-tip], [data-no-drag]';
 
 /**
  * 机器人管理页（实盘与模拟盘统一视图）。
@@ -83,8 +109,10 @@ export function TradersPage() {
   const navigate = useNavigate();
   const system = useApp((s) => s.system);
   const defaultAiModelId = useApp((s) => s.catalog?.defaultAiModelId ?? null);
+  const catalogTraderOrder = useApp((s) => s.catalog?.traderOrder);
   const storeTraders = useApp((s) => s.traders);
   const setTraders = useApp((s) => s.setTraders);
+  const setCatalogTraderOrder = useApp((s) => s.setCatalogTraderOrder);
   const refreshSystem = useApp((s) => s.refreshSystem);
   const socketOpen = useEvents((s) => s.status) === 'open';
   const liveByTrader = useEvents((s) => s.byTrader);
@@ -153,6 +181,48 @@ export function TradersPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [filter, setFilter] = useState<TradersFilter>('all');
   const [search, setSearch] = useState('');
+  const [orderIds, setOrderIds] = useState<number[]>(() =>
+    catalogTraderOrder && catalogTraderOrder.length > 0
+      ? normalizeTraderOrder(catalogTraderOrder)
+      : readCachedTraderOrder(),
+  );
+  const [dragState, setDragState] = useState<DragIndicator | null>(null);
+  const desktopBodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const mobileListRef = useRef<HTMLDivElement | null>(null);
+  const localOrderDirtyRef = useRef(false);
+  const saveOrderSeqRef = useRef(0);
+  const suppressRowClickUntilRef = useRef(0);
+  const cancelDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (localOrderDirtyRef.current || !catalogTraderOrder) return;
+    const normalized = normalizeTraderOrder(catalogTraderOrder);
+    if (normalized.length > 0) {
+      setOrderIds((prev) => (sameIdOrder(prev, normalized) ? prev : normalized));
+      writeCachedTraderOrder(normalized);
+    }
+  }, [catalogTraderOrder]);
+
+  useEffect(() => () => {
+    cancelDragRef.current?.();
+  }, []);
+
+  const commitOrder = useCallback(
+    (nextIds: number[]) => {
+      const normalized = normalizeTraderOrder(nextIds);
+      localOrderDirtyRef.current = true;
+      setOrderIds(normalized);
+      writeCachedTraderOrder(normalized);
+      setCatalogTraderOrder(normalized);
+      const seq = ++saveOrderSeqRef.current;
+      void api.saveTraderOrder(normalized).catch((err) => {
+        if (saveOrderSeqRef.current === seq) {
+          setActionError(`保存列表排序失败：${(err as Error).message}`);
+        }
+      });
+    },
+    [setCatalogTraderOrder],
+  );
 
   useEffect(() => {
     if (tradersQuery.data) setTraders(tradersQuery.data);
@@ -473,6 +543,11 @@ export function TradersPage() {
   const liveCount = traders.filter((t) => !dryRunById[t.id]).length;
   const paperCount = traders.filter((t) => Boolean(dryRunById[t.id])).length;
 
+  const orderedTraders = useMemo(
+    () => applyTraderOrder(traders, orderIds),
+    [traders, orderIds],
+  );
+
   const filteredTraders = useMemo(() => {
     const checkRunning = (trader: TraderRow): boolean => {
       const live = liveByTrader[trader.id];
@@ -481,7 +556,7 @@ export function TradersPage() {
         : trader.isRunning;
     };
     const term = search.trim().toLowerCase();
-    return traders.filter((t) => {
+    return orderedTraders.filter((t) => {
       if (filter === 'running' && !checkRunning(t)) return false;
       if (filter === 'stopped' && checkRunning(t)) return false;
       if (filter === 'live' && dryRunById[t.id]) return false;
@@ -496,9 +571,166 @@ export function TradersPage() {
         (acc?.exchange.toLowerCase().includes(term) ?? false)
       );
     });
-  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data, modelsQuery.data, defaultAiModelId]);
+  }, [orderedTraders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data, modelsQuery.data, defaultAiModelId]);
 
   const shown = filteredTraders.slice(0, MAX_ROWS);
+  const visibleIds = useMemo(() => shown.map((t) => t.id), [shown]);
+  const fullOrderedIdsRef = useRef<number[]>([]);
+  const visibleIdsRef = useRef<number[]>([]);
+  fullOrderedIdsRef.current = orderedTraders.map((t) => t.id);
+  visibleIdsRef.current = visibleIds;
+
+  const startDrag = useCallback(
+    (
+      e: ReactPointerEvent<HTMLElement>,
+      draggedId: number,
+      surface: 'desktop' | 'mobile',
+      fromHandle: boolean,
+    ) => {
+      if (visibleIdsRef.current.length <= 1) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (!fromHandle) {
+        if (e.pointerType !== 'mouse') return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(NON_DRAG_ROW_SELECTOR)) return;
+      } else {
+        e.stopPropagation();
+        if (e.pointerType === 'mouse') e.preventDefault();
+      }
+
+      cancelDragRef.current?.();
+
+      const pointerId = e.pointerId;
+      const startY = e.clientY;
+      const threshold = fromHandle ? 3 : 6;
+      let active = false;
+      let currentTargetId = draggedId;
+      let currentPosition: DropPosition = 'before';
+      let savedUserSelect = '';
+      let savedCursor = '';
+
+      const resolveDropTarget = (clientY: number): { targetId: number; position: DropPosition } | null => {
+        const container = surface === 'desktop' ? desktopBodyRef.current : mobileListRef.current;
+        if (!container) return null;
+        const nodes = container.querySelectorAll<HTMLElement>('[data-trader-row-id]');
+        if (nodes.length === 0) return null;
+
+        let firstId: number | null = null;
+        let lastId: number | null = null;
+        for (const node of nodes) {
+          const id = Number(node.dataset.traderRowId);
+          if (!Number.isInteger(id) || id <= 0) continue;
+          if (firstId === null) firstId = id;
+          lastId = id;
+          const rect = node.getBoundingClientRect();
+          if (clientY <= rect.bottom) {
+            return {
+              targetId: id,
+              position: clientY < rect.top + rect.height / 2 ? 'before' : 'after',
+            };
+          }
+        }
+        if (lastId !== null) return { targetId: lastId, position: 'after' };
+        return firstId !== null ? { targetId: firstId, position: 'before' } : null;
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('keydown', onKeyDown);
+        if (active) {
+          document.body.style.userSelect = savedUserSelect;
+          document.body.style.cursor = savedCursor;
+        }
+        setDragState(null);
+        cancelDragRef.current = null;
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        if (!active) {
+          if (Math.abs(ev.clientY - startY) < threshold) return;
+          active = true;
+          savedUserSelect = document.body.style.userSelect;
+          savedCursor = document.body.style.cursor;
+          document.body.style.userSelect = 'none';
+          document.body.style.cursor = 'grabbing';
+          window.getSelection()?.removeAllRanges();
+        }
+        if (ev.cancelable) ev.preventDefault();
+
+        const scrollHost = document.getElementById('main-scroll');
+        if (scrollHost) {
+          const hostRect = scrollHost.getBoundingClientRect();
+          if (ev.clientY < hostRect.top + 44) scrollHost.scrollTop -= 12;
+          else if (ev.clientY > hostRect.bottom - 44) scrollHost.scrollTop += 12;
+        }
+
+        const hit = resolveDropTarget(ev.clientY);
+        if (!hit) return;
+        if (hit.targetId !== currentTargetId || hit.position !== currentPosition) {
+          currentTargetId = hit.targetId;
+          currentPosition = hit.position;
+          setDragState({ draggedId, targetId: currentTargetId, position: currentPosition });
+        } else {
+          setDragState((prev) =>
+            prev ? prev : { draggedId, targetId: currentTargetId, position: currentPosition },
+          );
+        }
+      };
+
+      const onUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        const wasActive = active;
+        const dropTargetId = currentTargetId;
+        const dropPosition = currentPosition;
+        cleanup();
+        if (!wasActive) return;
+        suppressRowClickUntilRef.current = Date.now() + 300;
+        const fullIds = fullOrderedIdsRef.current;
+        const nextIds = reorderTraderIds(fullIds, draggedId, dropTargetId, dropPosition);
+        if (!sameIdOrder(fullIds, nextIds)) {
+          commitOrder(nextIds);
+        }
+      };
+
+      const onCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        cleanup();
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') cleanup();
+      };
+
+      cancelDragRef.current = cleanup;
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      window.addEventListener('keydown', onKeyDown);
+    },
+    [commitOrder],
+  );
+
+  const handleHandleKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLButtonElement>, traderId: number) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const fullIds = fullOrderedIdsRef.current;
+      const nextIds = moveTraderIdByStep(
+        fullIds,
+        visibleIdsRef.current,
+        traderId,
+        e.key === 'ArrowUp' ? -1 : 1,
+      );
+      if (!sameIdOrder(fullIds, nextIds)) {
+        commitOrder(nextIds);
+      }
+    },
+    [commitOrder],
+  );
 
   const fleetEquityTooltip = paperOnlyFleet
     ? '当前仅有模拟盘机器人：此处为各模拟盘本地模拟权益之和（与真实钱包无关）。'
@@ -736,7 +968,7 @@ export function TradersPage() {
                     <th scope="col" className="th col-action-sticky whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody ref={desktopBodyRef}>
                   {shown.map((trader) => {
                     const stats = statsMap[trader.id];
                     const live = liveByTrader[trader.id];
@@ -754,25 +986,65 @@ export function TradersPage() {
                         `\n· 浮动盈亏（未计入本行）：${fmtUsdSigned(stats.unrealizedPnl, 2)}`
                       : undefined;
                     const target = `/traders/${trader.id}`;
+                    const isDragging = dragState?.draggedId === trader.id;
+                    const showDropLine =
+                      dragState !== null &&
+                      dragState.targetId === trader.id &&
+                      wouldReorderVisible(visibleIds, dragState.draggedId, dragState.targetId, dragState.position);
 
                     return (
                       <tr
                         key={trader.id}
-                        className="row-hover cursor-pointer last:border-b-0"
-                        onClick={() => navigate(target)}
+                        data-trader-row-id={trader.id}
+                        draggable={false}
+                        className={cn(
+                          'row-hover cursor-pointer last:border-b-0',
+                          isDragging && 'bg-base-800/70 opacity-45',
+                          showDropLine &&
+                            dragState.position === 'before' &&
+                            '[&>td]:shadow-[inset_0_2px_0_var(--accent)]',
+                          showDropLine &&
+                            dragState.position === 'after' &&
+                            '[&>td]:shadow-[inset_0_-2px_0_var(--accent)]',
+                        )}
+                        onPointerDown={(e) => startDrag(e, trader.id, 'desktop', false)}
+                        onClick={() => {
+                          if (Date.now() < suppressRowClickUntilRef.current) return;
+                          navigate(target);
+                        }}
                       >
                         <td className="td">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-drag-handle
+                              disabled={shown.length <= 1}
+                              aria-label={`拖动调整 ${trader.name} 的顺序`}
+                              title={shown.length > 1 ? '拖动排序（也可用 ↑/↓ 键）' : undefined}
+                              onClick={(e) => e.stopPropagation()}
+                              onPointerDown={(e) => startDrag(e, trader.id, 'desktop', true)}
+                              onKeyDown={(e) => handleHandleKeyDown(e, trader.id)}
+                              className={cn(
+                                '-ml-1 flex h-7 w-4 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/45 transition',
+                                shown.length > 1
+                                  ? 'cursor-grab hover:bg-base-800/70 hover:text-ink-hi active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
+                                  : 'cursor-default opacity-25',
+                              )}
+                            >
+                              <GripVertical aria-hidden className="h-3.5 w-3.5" />
+                            </button>
                             <Link
                               to={target}
+                              draggable={false}
                               onClick={(e) => e.stopPropagation()}
-                              className="shrink-0"
+                              className="shrink-0 select-none"
                             >
                               <TraderAvatar id={trader.id} size={32} className="rounded-lg" />
                             </Link>
                             <div className="flex min-w-0 items-center gap-1">
                               <Link
                                 to={target}
+                                draggable={false}
                                 onClick={(e) => e.stopPropagation()}
                                 className="max-w-[126px] truncate text-sm font-semibold text-ink-strong transition hover:text-accent"
                                 title={trader.name}
@@ -954,7 +1226,7 @@ export function TradersPage() {
           </div>
 
           {/* 移动端（< md）：高可读卡片列表 */}
-          <div className="grid grid-cols-1 gap-3 md:hidden">
+          <div ref={mobileListRef} className="grid grid-cols-1 gap-3 md:hidden">
             {shown.map((trader) => {
               const stats = statsMap[trader.id];
               const live = liveByTrader[trader.id];
@@ -979,17 +1251,49 @@ export function TradersPage() {
                     : isLiveRunning
                       ? 'bg-up'
                       : 'bg-base-700';
+              const isDragging = dragState?.draggedId === trader.id;
+              const showDropLine =
+                dragState !== null &&
+                dragState.targetId === trader.id &&
+                wouldReorderVisible(visibleIds, dragState.draggedId, dragState.targetId, dragState.position);
 
               return (
                 <article
                   key={trader.id}
-                  className="overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel"
+                  data-trader-row-id={trader.id}
+                  className={cn(
+                    'relative overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel',
+                    isDragging && 'opacity-45 ring-1 ring-accent/40',
+                  )}
                 >
+                  {showDropLine && dragState.position === 'before' && (
+                    <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[2px] bg-accent" />
+                  )}
+                  {showDropLine && dragState.position === 'after' && (
+                    <div aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-[2px] bg-accent" />
+                  )}
                   <div className={cn('h-[2px] w-full', topStripeTone)} />
 
                   <div className="flex items-center justify-between gap-2.5 border-b border-base-750 px-3.5 py-2.5">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <Link to={`/traders/${trader.id}`} className="shrink-0">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        data-drag-handle
+                        disabled={shown.length <= 1}
+                        aria-label={`拖动调整 ${trader.name} 的顺序`}
+                        title={shown.length > 1 ? '拖动排序（也可用 ↑/↓ 键）' : undefined}
+                        onPointerDown={(e) => startDrag(e, trader.id, 'mobile', true)}
+                        onKeyDown={(e) => handleHandleKeyDown(e, trader.id)}
+                        className={cn(
+                          '-ml-1.5 flex h-8 w-5 shrink-0 touch-none select-none items-center justify-center rounded text-ink-faint/55 transition',
+                          shown.length > 1
+                            ? 'cursor-grab hover:bg-base-800/70 hover:text-ink-hi active:cursor-grabbing focus-visible:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent'
+                            : 'cursor-default opacity-25',
+                        )}
+                      >
+                        <GripVertical aria-hidden className="h-4 w-4" />
+                      </button>
+                      <Link to={`/traders/${trader.id}`} draggable={false} className="shrink-0 select-none">
                         <TraderAvatar id={trader.id} size={36} className="rounded-lg" />
                       </Link>
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">

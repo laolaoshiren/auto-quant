@@ -99,6 +99,7 @@ interface SessionState {
   refreshSystem: () => Promise<void>;
   refreshTraders: () => Promise<void>;
   setTraders: (traders: TraderRow[]) => void;
+  setCatalogTraderOrder: (ids: number[]) => void;
 }
 
 export const useApp = create<SessionState>((set, get) => ({
@@ -294,6 +295,8 @@ export const useApp = create<SessionState>((set, get) => ({
   },
 
   setTraders: (traders) => set({ traders }),
+  setCatalogTraderOrder: (ids) =>
+    set((state) => (state.catalog ? { catalog: { ...state.catalog, traderOrder: ids } } : state)),
 }));
 
 /* -------------------------------------------------------------------------- */

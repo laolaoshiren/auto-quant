@@ -486,3 +486,37 @@ test('api/server.ts + traderDataRoutes + marketEventsRoutes 安全回归矩阵',
   const wsSrc = readFileSync(new URL('./routes/marketEventsRoutes.ts', import.meta.url), 'utf8');
   assert.match(wsSrc, /heartbeat\.unref\?\.\(\)/);
 });
+
+test('PUT /api/traders/order 需鉴权、去重落库并经 GET /api/catalog 回读', async () => {
+  const unauthed = await app.inject({
+    method: 'PUT',
+    url: '/api/traders/order',
+    payload: { ids: [29, 21] },
+  });
+  assert.equal(unauthed.statusCode, 401);
+
+  const bad = await app.inject({
+    method: 'PUT',
+    url: '/api/traders/order',
+    headers: auth(),
+    payload: { ids: [0, -1] },
+  });
+  assert.equal(bad.statusCode, 400);
+
+  const saved = await app.inject({
+    method: 'PUT',
+    url: '/api/traders/order',
+    headers: auth(),
+    payload: { ids: [29, 21, 29, 27, 25] },
+  });
+  assert.equal(saved.statusCode, 200);
+  assert.deepEqual(saved.json(), { ok: true, ids: [29, 21, 27, 25] });
+
+  const catalog = await app.inject({
+    method: 'GET',
+    url: '/api/catalog',
+    headers: auth(),
+  });
+  assert.equal(catalog.statusCode, 200);
+  assert.deepEqual((catalog.json() as { traderOrder?: number[] }).traderOrder, [29, 21, 27, 25]);
+});
