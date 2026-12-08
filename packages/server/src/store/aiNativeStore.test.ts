@@ -115,7 +115,7 @@ test('★★★ M28 迁移可从 v27 平滑升级，建齐 4 张表、索引与�
     migrated.migrate();
 
     const version = migrated.get<{ user_version: number }>('PRAGMA user_version')!.user_version;
-    assert.equal(version, 28);
+    assert.equal(version, MIGRATIONS[MIGRATIONS.length - 1]!.version);
 
     const tables = migrated
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")

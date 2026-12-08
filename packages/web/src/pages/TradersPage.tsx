@@ -82,6 +82,7 @@ export function TradersPage() {
   useDocumentTitle('机器人');
   const navigate = useNavigate();
   const system = useApp((s) => s.system);
+  const defaultAiModelId = useApp((s) => s.catalog?.defaultAiModelId ?? null);
   const storeTraders = useApp((s) => s.traders);
   const setTraders = useApp((s) => s.setTraders);
   const refreshSystem = useApp((s) => s.refreshSystem);
@@ -487,7 +488,7 @@ export function TradersPage() {
       if (filter === 'paper' && !dryRunById[t.id]) return false;
       if (!term) return true;
       const acc = accountOf(exchangeAccountsQuery.data, t.exchangeAccountId);
-      const modelInfo = resolveTraderModelDisplay(t, modelsQuery.data);
+      const modelInfo = resolveTraderModelDisplay(t, modelsQuery.data, defaultAiModelId);
       return (
         t.name.toLowerCase().includes(term) ||
         modelInfo.searchText.includes(term) ||
@@ -495,7 +496,7 @@ export function TradersPage() {
         (acc?.exchange.toLowerCase().includes(term) ?? false)
       );
     });
-  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data, modelsQuery.data]);
+  }, [traders, filter, search, liveByTrader, dryRunById, exchangeAccountsQuery.data, modelsQuery.data, defaultAiModelId]);
 
   const shown = filteredTraders.slice(0, MAX_ROWS);
 
@@ -744,7 +745,7 @@ export function TradersPage() {
                     const rowBusy = busyId === trader.id;
                     const starting = status === 'starting' || optimisticStarting.has(trader.id);
                     const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
-                    const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data);
+                    const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data, defaultAiModelId);
                     const snapshots = equitySnapshots[trader.id] ?? [];
                     const pnlTip = stats
                       ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))
@@ -962,7 +963,7 @@ export function TradersPage() {
               const rowBusy = busyId === trader.id;
               const starting = status === 'starting' || optimisticStarting.has(trader.id);
               const account = accountOf(exchangeAccountsQuery.data, trader.exchangeAccountId);
-              const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data);
+              const modelInfo = resolveTraderModelDisplay(trader, modelsQuery.data, defaultAiModelId);
               const snapshots = equitySnapshots[trader.id] ?? [];
               const pnlTip = stats
                 ? (isLedgerSuspect(trader.ledger, dryRunOf(trader.id))

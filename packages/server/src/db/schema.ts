@@ -1298,6 +1298,39 @@ ALTER TABLE agent_memory ADD COLUMN verified_by_cf INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE agent_memory ADD COLUMN cf_verdict TEXT;
 `;
 
+/**
+ * 通用 AI 厂商实例表（`ai_providers` 1 ── N `ai_models`）增量迁移。
+ *
+ * 零重建 `traders` / `ai_models` 表，不触发外键级联删除，保留所有既有
+ * `traders.ai_model_id` 引用与历史账本；既有模型的按明文密钥指纹归并由
+ * `backfillAiProviders(vault)` 在服务启动时幂等完成（支持 AES-GCM 随机 IV）。
+ */
+const M29_AI_PROVIDERS = /* sql */ `
+CREATE TABLE IF NOT EXISTS ai_providers (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT    NOT NULL,
+  preset_id   TEXT    NOT NULL DEFAULT 'custom',
+  protocol    TEXT    NOT NULL DEFAULT 'openai',
+  base_url    TEXT    NOT NULL DEFAULT '',
+  api_key_enc TEXT    NOT NULL DEFAULT '',
+  created_at  TEXT    NOT NULL,
+  updated_at  TEXT    NOT NULL
+);
+
+ALTER TABLE ai_models ADD COLUMN provider_id INTEGER REFERENCES ai_providers(id) ON DELETE SET NULL;
+ALTER TABLE ai_models ADD COLUMN protocol TEXT NOT NULL DEFAULT '';
+
+UPDATE ai_models
+   SET protocol = CASE provider
+     WHEN 'anthropic' THEN 'anthropic'
+     WHEN 'gemini' THEN 'gemini'
+     ELSE 'openai'
+   END
+ WHERE protocol = '';
+
+CREATE INDEX IF NOT EXISTS idx_ai_models_provider_id ON ai_models(provider_id);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1339,4 +1372,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 26, name: 'security-and-hot-indexes', sql: M26_SECURITY_AND_HOT_INDEXES },
   { version: 27, name: 'trade-counterfactuals', sql: M27_TRADE_COUNTERFACTUALS },
   { version: 28, name: 'ai-native-evolution', sql: M28_AI_NATIVE_EVOLUTION },
+  { version: 29, name: 'ai-providers', sql: M29_AI_PROVIDERS },
 ];

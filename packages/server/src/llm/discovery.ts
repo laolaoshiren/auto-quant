@@ -1,4 +1,10 @@
-import { getProvider, type DiscoveredModel, type LlmProviderId } from '@aq/shared';
+import {
+  getProvider,
+  normalizeLlmProtocol,
+  type DiscoveredModel,
+  type LlmProtocol,
+  type LlmProviderId,
+} from '@aq/shared';
 import { createLogger } from '../logger.js';
 import { classifyHttpError, redactApiKey } from './errors.js';
 import { fetchGuarded, safeJsonParse } from './http.js';
@@ -53,10 +59,12 @@ interface GeminiModelsBody {
 
 export async function discoverModels(options: {
   provider: LlmProviderId;
+  protocol?: LlmProtocol;
   apiKey: string;
   baseUrl?: string;
 }): Promise<DiscoverModelsResult> {
   const descriptor = getProvider(options.provider);
+  const protocol = normalizeLlmProtocol(options.protocol, options.provider);
   const baseUrl = (options.baseUrl || descriptor.baseUrl).replace(/\/+$/, '');
 
   const fallback = (message: string): DiscoverModelsResult => ({
@@ -91,8 +99,17 @@ export async function discoverModels(options: {
     'User-Agent': 'auto-quant/0.1',
   };
 
+  const modelsAuth: 'bearer' | 'x-api-key' | 'query-key' =
+    options.protocol === 'anthropic'
+      ? 'x-api-key'
+      : options.protocol === 'gemini'
+        ? 'query-key'
+        : options.protocol === 'openai'
+          ? 'bearer'
+          : descriptor.modelsAuth;
+
   if (options.apiKey) {
-    switch (descriptor.modelsAuth) {
+    switch (modelsAuth) {
       case 'bearer':
         headers.Authorization = `Bearer ${options.apiKey}`;
         break;
@@ -103,6 +120,9 @@ export async function discoverModels(options: {
         url.searchParams.set('key', options.apiKey);
         break;
     }
+  }
+  if (protocol === 'anthropic' && !headers['anthropic-version']) {
+    headers['anthropic-version'] = '2023-06-01';
   }
   for (const [key, value] of Object.entries(descriptor.modelsHeaders ?? {})) {
     headers[key] = value;
@@ -140,7 +160,7 @@ export async function discoverModels(options: {
       return fallback('模型接口返回的不是 JSON，无法解析。');
     }
 
-    const models = extractModels(descriptor.id, parsed);
+    const models = extractModels(protocol, parsed);
     if (models.length === 0) {
       return fallback('模型接口返回了空列表 —— 请确认该 API Key 已开通任何模型。');
     }
@@ -170,8 +190,8 @@ export async function discoverModels(options: {
  * models — offering `text-embedding-004` as a chat model would be a confusing
  * dead end, so the capability filter is not optional.
  */
-function extractModels(provider: LlmProviderId, payload: unknown): DiscoveredModel[] {
-  if (provider === 'gemini') {
+function extractModels(protocol: LlmProtocol, payload: unknown): DiscoveredModel[] {
+  if (protocol === 'gemini') {
     const body = payload as GeminiModelsBody;
     return (body.models ?? [])
       .filter((m) => {
@@ -190,7 +210,7 @@ function extractModels(provider: LlmProviderId, payload: unknown): DiscoveredMod
       .filter((m) => m.id.length > 0);
   }
 
-  if (provider === 'anthropic') {
+  if (protocol === 'anthropic') {
     const body = payload as AnthropicModelsBody;
     return (body.data ?? [])
       .map((m) => ({

@@ -4,9 +4,9 @@ import { AI_MANAGED_PRESET_MODEL } from '@aq/shared';
 import { resolveTraderModelDisplay, type AiModelSummaryRef } from './traderModelDisplay';
 
 const SAMPLE_MODELS: AiModelSummaryRef[] = [
-  { id: 13, label: 'magpie', model: 'workbuddy/deepseek-v4.1-flash', provider: 'custom' },
+  { id: 13, label: 'magpie', model: 'workbuddy/deepseek-v4.1-flash', provider: 'custom', providerName: 'Magpie 网关' },
   { id: 14, label: 'MiniMax M4', model: 'workbuddy/minimax-m4', provider: 'custom' },
-  { id: 15, label: 'GPT-6.2 Sol', model: 'workbuddy-ai/gpt-6.2-sol', provider: 'custom' },
+  { id: 15, label: 'GPT-6.2 Sol', model: 'workbuddy-ai/gpt-6.2-sol', provider: 'custom', providerName: 'OpenAI 主号' },
   { id: 16, label: 'DeepSeek 直连', model: 'deepseek-reasoner', provider: 'deepseek' },
 ];
 
@@ -18,15 +18,26 @@ describe('resolveTraderModelDisplay', () => {
     assert.equal(out.sub, '纯量化引擎');
   });
 
-  it('returns preset model leaf for ai_managed traders by default and custom leaf when overridden', () => {
-    const out = resolveTraderModelDisplay({ mode: 'ai_managed', aiModelId: 14 }, SAMPLE_MODELS);
-    assert.equal(out.kind, 'preset');
-    assert.ok(AI_MANAGED_PRESET_MODEL.endsWith(out.name));
-    assert.equal(out.sub, 'magpie 预设');
+  it('resolves starred global default model + providerName for ai_managed when defaultAiModelId is provided', () => {
+    const withDefault = resolveTraderModelDisplay(
+      { mode: 'ai_managed', aiModelId: 14 },
+      SAMPLE_MODELS,
+      13,
+    );
+    assert.equal(withDefault.kind, 'preset');
+    assert.equal(withDefault.name, 'deepseek-v4.1-flash');
+    assert.equal(withDefault.sub, 'Magpie 网关 · 默认');
+    assert.ok(withDefault.title.includes('Magpie 网关'));
+
+    const noDefault = resolveTraderModelDisplay({ mode: 'ai_managed', aiModelId: 14 }, SAMPLE_MODELS);
+    assert.equal(noDefault.kind, 'preset');
+    assert.ok(AI_MANAGED_PRESET_MODEL.endsWith(noDefault.name));
+    assert.equal(noDefault.sub, '默认模型');
 
     const custom = resolveTraderModelDisplay(
       { mode: 'ai_managed', aiModelId: 14, aiManagedUsePresetModel: false },
       SAMPLE_MODELS,
+      13,
     );
     assert.equal(custom.kind, 'custom');
     assert.equal(custom.name, 'minimax-m4');
@@ -36,39 +47,46 @@ describe('resolveTraderModelDisplay', () => {
     const missingFallback = resolveTraderModelDisplay(
       { mode: 'ai_managed', aiModelId: 999, aiManagedUsePresetModel: false },
       SAMPLE_MODELS,
+      13,
     );
     assert.equal(missingFallback.kind, 'preset');
-    assert.equal(missingFallback.sub, 'magpie 预设');
+    assert.equal(missingFallback.sub, 'Magpie 网关 · 默认');
   });
 
-  it('ignores placeholder aiModelId when ai_native uses preset model', () => {
-    const out = resolveTraderModelDisplay(
-      { mode: 'ai_native', aiModelId: 14, aiNativeUsePresetModel: true },
-      SAMPLE_MODELS,
-    );
-    assert.equal(out.kind, 'preset');
-    assert.equal(out.sub, '系统预设');
-    assert.ok(AI_MANAGED_PRESET_MODEL.endsWith(out.name));
-    assert.ok(out.title.includes(AI_MANAGED_PRESET_MODEL));
-  });
-
-  it('shows short leaf and channel for ai_native custom gateway models', () => {
-    const m4 = resolveTraderModelDisplay(
-      { mode: 'ai_native', aiModelId: 14, aiNativeUsePresetModel: false },
-      SAMPLE_MODELS,
-    );
-    assert.equal(m4.kind, 'custom');
-    assert.equal(m4.name, 'minimax-m4');
-    assert.equal(m4.sub, 'workbuddy');
-    assert.equal(m4.title, 'MiniMax M4 · workbuddy/minimax-m4');
-    assert.ok(m4.searchText.includes('minimax-m4'));
-
+  it('prefers custom providerName over channel prefix when present', () => {
     const gpt = resolveTraderModelDisplay(
       { mode: 'ai_native', aiModelId: 15, aiNativeUsePresetModel: false },
       SAMPLE_MODELS,
     );
+    assert.equal(gpt.kind, 'custom');
     assert.equal(gpt.name, 'gpt-6.2-sol');
-    assert.equal(gpt.sub, 'workbuddy-ai');
+    assert.equal(gpt.sub, 'OpenAI 主号');
+    assert.equal(gpt.title, 'OpenAI 主号 · workbuddy-ai/gpt-6.2-sol');
+    assert.ok(gpt.searchText.includes('openai 主号'));
+  });
+
+  it('ignores placeholder aiModelId when ai_native follows global default model', () => {
+    const out = resolveTraderModelDisplay(
+      { mode: 'ai_native', aiModelId: 14, aiNativeUsePresetModel: true },
+      SAMPLE_MODELS,
+      15,
+    );
+    assert.equal(out.kind, 'preset');
+    assert.equal(out.name, 'gpt-6.2-sol');
+    assert.equal(out.sub, 'OpenAI 主号 · 默认');
+  });
+
+  it('falls back to channel or label when providerName is absent', () => {
+    const m4 = resolveTraderModelDisplay(
+      { mode: 'ai_native', aiModelId: 14, aiNativeUsePresetModel: false },
+      SAMPLE_MODELS,
+    );
+    assert.equal(m4.name, 'minimax-m4');
+    assert.equal(m4.sub, 'workbuddy');
+
+    const ds = resolveTraderModelDisplay({ mode: 'strategy', aiModelId: 16 }, SAMPLE_MODELS);
+    assert.equal(ds.name, 'deepseek-reasoner');
+    assert.equal(ds.sub, 'DeepSeek 直连');
 
     const dupLabel = resolveTraderModelDisplay(
       { mode: 'ai_native', aiModelId: 17, aiNativeUsePresetModel: false },
@@ -77,27 +95,13 @@ describe('resolveTraderModelDisplay', () => {
     assert.equal(dupLabel.title, 'workbuddy/minimax-m4');
   });
 
-  it('shows label as sub when model id has no slash prefix', () => {
-    const out = resolveTraderModelDisplay({ mode: 'strategy', aiModelId: 16 }, SAMPLE_MODELS);
-    assert.equal(out.kind, 'custom');
-    assert.equal(out.name, 'deepseek-reasoner');
-    assert.equal(out.sub, 'DeepSeek 直连');
-  });
-
-  it('handles loading and missing model states gracefully', () => {
+  it('handles loading and missing states gracefully', () => {
     const loading = resolveTraderModelDisplay(
       { mode: 'ai_native', aiModelId: 14, aiNativeUsePresetModel: false },
       undefined,
     );
     assert.equal(loading.kind, 'loading');
     assert.equal(loading.name, '—');
-
-    const fallbackNative = resolveTraderModelDisplay(
-      { mode: 'ai_native', aiModelId: 999, aiNativeUsePresetModel: false },
-      SAMPLE_MODELS,
-    );
-    assert.equal(fallbackNative.kind, 'preset');
-    assert.equal(fallbackNative.sub, '系统预设');
 
     const missingStrategy = resolveTraderModelDisplay({ mode: 'strategy', aiModelId: 999 }, SAMPLE_MODELS);
     assert.equal(missingStrategy.kind, 'missing');

@@ -1,7 +1,11 @@
+import { createHash } from 'node:crypto';
 import type {
   AiModelConfig,
+  AiProviderConfig,
+  AiProviderModelUsage,
   ExchangeAccount,
   ExchangeId,
+  LlmProtocol,
   LlmProviderId,
   StrategyConfig,
   StrategyRecord,
@@ -10,7 +14,14 @@ import type {
   TraderStatus,
   User,
 } from '@aq/shared';
-import { StrategyConfigSchema, normalizeTraderMode } from '@aq/shared';
+import {
+  AI_MANAGED_PRESET_MODEL,
+  LLM_PROVIDERS,
+  StrategyConfigSchema,
+  normalizeLlmProtocol,
+  normalizeTraderMode,
+  providerDefaults,
+} from '@aq/shared';
 import { getDb } from '../db/index.js';
 import { createLogger } from '../logger.js';
 
@@ -286,12 +297,703 @@ export const exchanges = {
 };
 
 /* -------------------------------------------------------------------------- */
+/*  AI providers (1 ── N AI models)                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface AiProviderRow {
+  id: number;
+  name: string;
+  preset_id: string;
+  protocol: string;
+  base_url: string;
+  api_key_enc: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AiProviderModelDraft {
+  id: string;
+  label?: string;
+  inputTokenLimit?: number;
+}
+
+/** Raised when attempting to uncheck or remove an AI model occupied by active/configured traders. */
+export class ModelInUseError extends Error {
+  readonly modelIds: string[];
+  readonly traders: AiProviderModelUsage[];
+
+  constructor(message: string, modelIds: string[], occupyingTraders: AiProviderModelUsage[]) {
+    super(message);
+    this.name = 'ModelInUseError';
+    this.modelIds = modelIds;
+    this.traders = occupyingTraders;
+  }
+}
+
+function normalizeBaseUrlKey(raw: string): string {
+  return raw.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function shortModelLabel(modelId: string): string {
+  const trimmed = modelId.trim();
+  const slash = trimmed.lastIndexOf('/');
+  return slash > 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+function readSettingRaw(key: string): string | undefined {
+  const row = getDb().get<{ value: string }>('SELECT value FROM settings WHERE key = ?', key);
+  return row?.value;
+}
+
+function writeSettingRaw(key: string, value: string): void {
+  getDb().run(
+    `INSERT INTO settings (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    key,
+    value,
+  );
+}
+
+function toAiProvider(row: AiProviderRow): AiProviderConfig {
+  const presetId = (LLM_PROVIDERS.some((p) => p.id === row.preset_id) ? row.preset_id : 'custom') as LlmProviderId;
+  return {
+    id: row.id,
+    name: row.name,
+    presetId,
+    protocol: normalizeLlmProtocol(row.protocol, presetId),
+    baseUrl: row.base_url,
+    apiKeyMasked: '',
+    hasKey: row.api_key_enc.length > 0,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/**
+ * 解析当前显式设置的全局默认 AI 模型（`settings.default_ai_model_id`）。
+ *
+ * 未设置或指向已删除记录时返回 `undefined`（调用方按需回落）。
+ */
+export function resolveExplicitDefaultAiModel(): AiModelConfig | undefined {
+  const raw = readSettingRaw('default_ai_model_id')?.trim() ?? '';
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) return undefined;
+  return aiModels.get(parsed);
+}
+
+function defaultModelSettingId(): number | null {
+  return resolveExplicitDefaultAiModel()?.id ?? null;
+}
+
+function dedupeModelDrafts(items: readonly AiProviderModelDraft[]): AiProviderModelDraft[] {
+  const seen = new Map<string, AiProviderModelDraft>();
+  for (const item of items) {
+    const id = item.id.trim();
+    if (!id) continue;
+    if (!seen.has(id)) {
+      seen.set(id, {
+        id,
+        ...(item.label?.trim() ? { label: item.label.trim() } : {}),
+        ...(typeof item.inputTokenLimit === 'number' && item.inputTokenLimit > 0
+          ? { inputTokenLimit: Math.round(item.inputTokenLimit) }
+          : {}),
+      });
+    }
+  }
+  return [...seen.values()];
+}
+
+function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProviderModelUsage[]> {
+  const map = new Map<number, AiProviderModelUsage[]>();
+  const defaultId = defaultModelSettingId();
+  const rows = getDb().all<{
+    id: number;
+    name: string;
+    mode: string;
+    dry_run: number;
+    status: string;
+    ai_model_id: number;
+  }>('SELECT id, name, mode, dry_run, status, ai_model_id FROM traders ORDER BY id');
+
+  const settingRows = getDb().all<{ key: string; value: string }>(
+    "SELECT key, value FROM settings WHERE key LIKE 'ai_managed_use_custom_model:%' OR key LIKE 'ai_native_use_preset_model:%'",
+  );
+  const settingMap = new Map(settingRows.map((r) => [r.key, r.value]));
+
+  const push = (modelId: number, usage: AiProviderModelUsage): void => {
+    const list = map.get(modelId) ?? [];
+    if (!list.some((u) => u.id === usage.id)) {
+      list.push(usage);
+      map.set(modelId, list);
+    }
+  };
+
+  for (const row of rows) {
+    const mode = normalizeTraderMode(row.mode);
+    // `quant` 纯量化模式零 LLM，数据库列仅为历史 NOT NULL 外键占位，不算真正占用。
+    if (mode === 'quant') continue;
+    const usage: AiProviderModelUsage = {
+      id: row.id,
+      name: row.name,
+      dryRun: row.dry_run === 1,
+      isRunning: runningIds ? runningIds.has(row.id) : row.status === 'running',
+      mode,
+    };
+    push(row.ai_model_id, usage);
+    const followsDefault =
+      (mode === 'ai_managed' && settingMap.get(`ai_managed_use_custom_model:${row.id}`) !== '1') ||
+      (mode === 'ai_native' && settingMap.get(`ai_native_use_preset_model:${row.id}`) === '1');
+    if (followsDefault && defaultId !== null) {
+      push(defaultId, usage);
+    }
+  }
+  return map;
+}
+
+function formatOccupyingNames(list: readonly AiProviderModelUsage[]): string {
+  const names = [...new Set(list.map((t) => `「${t.name}」`))];
+  return names.join('、');
+}
+
+function reassignQuantPlaceholdersFor(removedModelIds: readonly number[], fallbackModelId: number): void {
+  if (removedModelIds.length === 0) return;
+  const ts = now();
+  for (const oldId of removedModelIds) {
+    getDb().run(
+      "UPDATE traders SET ai_model_id = ?, updated_at = ? WHERE ai_model_id = ? AND mode = 'quant'",
+      fallbackModelId,
+      ts,
+      oldId,
+    );
+  }
+}
+
+function syncDefaultAfterModelRemoval(removedIds: ReadonlySet<number>, preferredFallback?: number): void {
+  const raw = readSettingRaw('default_ai_model_id')?.trim() ?? '';
+  if (!raw) return;
+  const current = Number(raw);
+  if (!Number.isInteger(current) || !removedIds.has(current)) return;
+  if (preferredFallback !== undefined && !removedIds.has(preferredFallback)) {
+    writeSettingRaw('default_ai_model_id', String(preferredFallback));
+    return;
+  }
+  const next = getDb().get<{ id: number }>('SELECT id FROM ai_models ORDER BY id LIMIT 1');
+  writeSettingRaw('default_ai_model_id', next ? String(next.id) : '');
+}
+
+function inferProviderDisplayName(
+  rows: readonly AiModelRow[],
+  presetId: LlmProviderId,
+  baseUrl: string,
+  takenNames: Set<string>,
+): string {
+  let base = '';
+  const norm = normalizeBaseUrlKey(baseUrl);
+  if (/^https?:\/\/(127\.0\.0\.1|localhost):3425(\/|$)/i.test(norm)) {
+    base = 'Magpie 网关';
+  } else if (presetId !== 'custom') {
+    const desc = LLM_PROVIDERS.find((p) => p.id === presetId);
+    if (rows.length === 1 && rows[0]!.label.trim() && rows[0]!.label.trim() !== rows[0]!.model.trim()) {
+      base = rows[0]!.label.trim();
+    } else {
+      base = desc?.label ?? presetId;
+    }
+  } else if (rows.length === 1 && rows[0]!.label.trim()) {
+    base = rows[0]!.label.trim();
+  } else {
+    try {
+      const host = new URL(baseUrl).host;
+      base = host || rows[0]?.label.trim() || '自定义厂商';
+    } catch {
+      base = rows[0]?.label.trim() || '自定义厂商';
+    }
+  }
+  let candidate = base;
+  let seq = 2;
+  while (takenNames.has(candidate.toLowerCase())) {
+    candidate = `${base} ${seq}`;
+    seq += 1;
+  }
+  takenNames.add(candidate.toLowerCase());
+  return candidate;
+}
+
+function keyFingerprintFor(
+  apiKeyEnc: string,
+  decryptOptional: (raw: string) => string,
+): string {
+  if (!apiKeyEnc) return 'empty';
+  try {
+    const plain = decryptOptional(apiKeyEnc);
+    if (!plain) return 'empty';
+    return `sha:${createHash('sha256').update(plain).digest('hex').slice(0, 16)}`;
+  } catch {
+    return `raw:${createHash('sha256').update(apiKeyEnc).digest('hex').slice(0, 16)}`;
+  }
+}
+
+/**
+ * 将尚未归属厂商（`provider_id IS NULL`）的历史 `ai_models` 幂等归并到 `ai_providers` 实例。
+ *
+ * 按 `(protocol, normalizedBaseUrl, 明文密钥 SHA-256 指纹)` 分组，因此即使 AES-GCM
+ * 随机 IV 使密文不同，共用同一 API Key 与端点的模型仍自动合并为 1 个厂商卡片；
+ * 不同密钥则自动拆成独立厂商实例，绝不互相覆盖。
+ */
+export function backfillAiProviders(
+  vault: { decryptOptional(raw: string): string },
+  options: { repairDefaultModel?: boolean } = {},
+): { createdProviders: number; attachedModels: number; repairedDefaultModelId: number | null } {
+  return runInTransaction(() => {
+    const ungrouped = getDb().all<AiModelRow>(
+      'SELECT * FROM ai_models WHERE provider_id IS NULL ORDER BY id',
+    );
+    let createdProviders = 0;
+    let attachedModels = 0;
+
+    if (ungrouped.length > 0) {
+      const existingProviders = getDb().all<AiProviderRow>('SELECT * FROM ai_providers ORDER BY id');
+      const takenNames = new Set(existingProviders.map((p) => p.name.trim().toLowerCase()));
+      const existingByKey = new Map<string, AiProviderRow>();
+      for (const p of existingProviders) {
+        const proto = normalizeLlmProtocol(p.protocol, p.preset_id);
+        const fp = keyFingerprintFor(p.api_key_enc, (raw) => vault.decryptOptional(raw));
+        const gk = `${proto}|${normalizeBaseUrlKey(p.base_url)}|${fp}`;
+        if (!existingByKey.has(gk)) existingByKey.set(gk, p);
+      }
+
+      const groups = new Map<
+        string,
+        { protocol: LlmProtocol; baseUrl: string; presetId: LlmProviderId; apiKeyEnc: string; rows: AiModelRow[] }
+      >();
+      for (const row of ungrouped) {
+        const presetId = (
+          LLM_PROVIDERS.some((p) => p.id === row.provider) ? row.provider : 'custom'
+        ) as LlmProviderId;
+        const protocol = normalizeLlmProtocol(row.protocol, presetId);
+        const baseUrl = (row.base_url || LLM_PROVIDERS.find((p) => p.id === presetId)?.baseUrl || '').trim();
+        const fp = keyFingerprintFor(row.api_key_enc, (raw) => vault.decryptOptional(raw));
+        const gk = `${protocol}|${normalizeBaseUrlKey(baseUrl)}|${fp}`;
+        const existingGroup = groups.get(gk);
+        if (existingGroup) {
+          existingGroup.rows.push(row);
+          if (existingGroup.presetId === 'custom' && presetId !== 'custom') {
+            existingGroup.presetId = presetId;
+          }
+          if (!existingGroup.apiKeyEnc && row.api_key_enc) {
+            existingGroup.apiKeyEnc = row.api_key_enc;
+          }
+        } else {
+          groups.set(gk, { protocol, baseUrl, presetId, apiKeyEnc: row.api_key_enc, rows: [row] });
+        }
+      }
+
+      const ts = now();
+      for (const [gk, group] of groups.entries()) {
+        let providerId = existingByKey.get(gk)?.id;
+        if (providerId === undefined) {
+          const name = inferProviderDisplayName(group.rows, group.presetId, group.baseUrl, takenNames);
+          const { lastInsertRowid } = getDb().run(
+            `INSERT INTO ai_providers (name, preset_id, protocol, base_url, api_key_enc, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            name,
+            group.presetId,
+            group.protocol,
+            group.baseUrl,
+            group.apiKeyEnc,
+            group.rows[0]?.created_at || ts,
+            ts,
+          );
+          providerId = lastInsertRowid;
+          createdProviders += 1;
+        }
+        for (const row of group.rows) {
+          getDb().run(
+            'UPDATE ai_models SET provider_id = ?, protocol = ? WHERE id = ?',
+            providerId,
+            group.protocol,
+            row.id,
+          );
+          attachedModels += 1;
+        }
+      }
+    }
+
+    let repairedDefaultModelId: number | null = null;
+    if (options.repairDefaultModel) {
+      const rawDefault = readSettingRaw('default_ai_model_id')?.trim() ?? '';
+      const parsed = rawDefault ? Number(rawDefault) : NaN;
+      const validCurrent =
+        Number.isInteger(parsed) && parsed > 0
+          ? getDb().get<{ id: number }>('SELECT id FROM ai_models WHERE id = ?', parsed)
+          : undefined;
+      if (!validCurrent) {
+        const all = getDb().all<AiModelRow>('SELECT * FROM ai_models ORDER BY id');
+        const hasDangling = rawDefault.length > 0;
+        const hasAnyKeyed = all.some((m) => m.api_key_enc.length > 0);
+        if (all.length > 0 && (hasDangling || hasAnyKeyed)) {
+          const chosen =
+            all.find((m) => m.model === AI_MANAGED_PRESET_MODEL && m.api_key_enc.length > 0) ??
+            all.find((m) => m.api_key_enc.length > 0) ??
+            all.find((m) => m.model === AI_MANAGED_PRESET_MODEL) ??
+            all[0]!;
+          writeSettingRaw('default_ai_model_id', String(chosen.id));
+          repairedDefaultModelId = chosen.id;
+        }
+      }
+    }
+
+    return { createdProviders, attachedModels, repairedDefaultModelId };
+  });
+}
+
+export const aiProviders = {
+  list(): AiProviderConfig[] {
+    return getDb().all<AiProviderRow>('SELECT * FROM ai_providers ORDER BY id').map(toAiProvider);
+  },
+
+  get(id: number): AiProviderConfig | undefined {
+    const row = getDb().get<AiProviderRow>('SELECT * FROM ai_providers WHERE id = ?', id);
+    return row ? toAiProvider(row) : undefined;
+  },
+
+  getWithSecret(id: number): AiProviderRow | undefined {
+    return getDb().get<AiProviderRow>('SELECT * FROM ai_providers WHERE id = ?', id);
+  },
+
+  modelsOf(providerId: number): AiModelConfig[] {
+    return getDb()
+      .all<AiModelRow>(
+        `SELECT m.*, p.name AS provider_name
+           FROM ai_models m
+      LEFT JOIN ai_providers p ON p.id = m.provider_id
+          WHERE m.provider_id = ?
+          ORDER BY m.id`,
+        providerId,
+      )
+      .map(toAiModel);
+  },
+
+  createWithModels(input: {
+    name: string;
+    presetId: LlmProviderId;
+    protocol: LlmProtocol;
+    baseUrl: string;
+    apiKeyEnc: string;
+    models: readonly AiProviderModelDraft[];
+  }): { provider: AiProviderConfig; models: AiModelConfig[]; autoSetDefaultModelId: number | null } {
+    const drafts = dedupeModelDrafts(input.models);
+    if (drafts.length === 0) {
+      throw new Error('请至少勾选或输入 1 个可用模型。');
+    }
+    const defaults = providerDefaults(input.presetId);
+    const ts = now();
+    return runInTransaction(() => {
+      const { lastInsertRowid: providerId } = getDb().run(
+        `INSERT INTO ai_providers (name, preset_id, protocol, base_url, api_key_enc, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        input.name.trim(),
+        input.presetId,
+        input.protocol,
+        input.baseUrl.trim(),
+        input.apiKeyEnc,
+        ts,
+        ts,
+      );
+      const createdIds: number[] = [];
+      for (const item of drafts) {
+        const { lastInsertRowid: modelId } = getDb().run(
+          `INSERT INTO ai_models
+             (provider_id, provider, protocol, label, model, base_url, api_key_enc,
+              temperature, max_tokens, timeout_seconds, max_retries, input_token_limit,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          providerId,
+          input.presetId,
+          input.protocol,
+          item.label || shortModelLabel(item.id),
+          item.id,
+          input.baseUrl.trim(),
+          input.apiKeyEnc,
+          defaults.temperature,
+          defaults.maxTokens,
+          defaults.timeoutSeconds,
+          defaults.maxRetries,
+          item.inputTokenLimit ?? 0,
+          ts,
+          ts,
+        );
+        createdIds.push(modelId);
+      }
+
+      let autoSetDefaultModelId: number | null = null;
+      if (defaultModelSettingId() === null && createdIds[0] !== undefined) {
+        writeSettingRaw('default_ai_model_id', String(createdIds[0]));
+        autoSetDefaultModelId = createdIds[0];
+      }
+
+      return {
+        provider: this.get(providerId)!,
+        models: this.modelsOf(providerId),
+        autoSetDefaultModelId,
+      };
+    });
+  },
+
+  updateWithModels(
+    id: number,
+    input: {
+      name?: string;
+      presetId?: LlmProviderId;
+      protocol?: LlmProtocol;
+      baseUrl?: string;
+      apiKeyEnc?: string;
+      models?: readonly AiProviderModelDraft[];
+    },
+    runningIds?: ReadonlySet<number>,
+  ): {
+    provider: AiProviderConfig;
+    models: AiModelConfig[];
+    runningAffectedTraders: string[];
+  } | undefined {
+    const current = this.getWithSecret(id);
+    if (!current) return undefined;
+
+    const nextName = (input.name ?? current.name).trim();
+    const nextPreset = (input.presetId ?? current.preset_id) as LlmProviderId;
+    const nextProtocol = normalizeLlmProtocol(input.protocol ?? current.protocol, nextPreset);
+    const nextBaseUrl = (input.baseUrl ?? current.base_url).trim();
+    const nextKeyEnc = input.apiKeyEnc !== undefined ? input.apiKeyEnc : current.api_key_enc;
+    const presetChanged = nextPreset !== current.preset_id;
+    const connectionChanged =
+      presetChanged ||
+      nextProtocol !== current.protocol ||
+      nextBaseUrl !== current.base_url ||
+      input.apiKeyEnc !== undefined;
+    const defaults = providerDefaults(nextPreset);
+    const ts = now();
+
+    return runInTransaction(() => {
+      const existingModels = getDb().all<AiModelRow>(
+        'SELECT * FROM ai_models WHERE provider_id = ? ORDER BY id',
+        id,
+      );
+      const usageMap = buildUsageMap(runningIds);
+
+      let toRemove: AiModelRow[] = [];
+      let toAdd: AiProviderModelDraft[] = [];
+      let kept: AiModelRow[] = existingModels;
+
+      if (input.models !== undefined) {
+        const drafts = dedupeModelDrafts(input.models);
+        if (drafts.length === 0) {
+          throw new Error('每个厂商至少需要保留 1 个已启用模型。');
+        }
+        const desiredIds = new Set(drafts.map((d) => d.id));
+        const existingByModelId = new Map(existingModels.map((m) => [m.model, m]));
+        toRemove = existingModels.filter((m) => !desiredIds.has(m.model));
+        kept = existingModels.filter((m) => desiredIds.has(m.model));
+        toAdd = drafts.filter((d) => !existingByModelId.has(d.id));
+
+        const blockedNames: string[] = [];
+        const blockedTraders: AiProviderModelUsage[] = [];
+        for (const row of toRemove) {
+          const usersList = usageMap.get(row.id) ?? [];
+          if (usersList.length > 0) {
+            blockedNames.push(row.model);
+            for (const u of usersList) {
+              if (!blockedTraders.some((x) => x.id === u.id)) blockedTraders.push(u);
+            }
+          }
+        }
+        if (blockedNames.length > 0) {
+          throw new ModelInUseError(
+            `无法取消勾选模型 ${blockedNames.map((m) => `「${shortModelLabel(m)}」`).join('、')}，正被机器人 ${formatOccupyingNames(blockedTraders)} 使用。请先在机器人配置中更换模型后再试。`,
+            blockedNames,
+            blockedTraders,
+          );
+        }
+      }
+
+      getDb().run(
+        `UPDATE ai_providers
+            SET name = ?, preset_id = ?, protocol = ?, base_url = ?, api_key_enc = ?, updated_at = ?
+          WHERE id = ?`,
+        nextName,
+        nextPreset,
+        nextProtocol,
+        nextBaseUrl,
+        nextKeyEnc,
+        ts,
+        id,
+      );
+
+      // Insert newly selected models first so `quant` placeholder FKs always have a surviving target.
+      const insertedIds: number[] = [];
+      for (const item of toAdd) {
+        const { lastInsertRowid: modelId } = getDb().run(
+          `INSERT INTO ai_models
+             (provider_id, provider, protocol, label, model, base_url, api_key_enc,
+              temperature, max_tokens, timeout_seconds, max_retries, input_token_limit,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id,
+          nextPreset,
+          nextProtocol,
+          item.label || shortModelLabel(item.id),
+          item.id,
+          nextBaseUrl,
+          nextKeyEnc,
+          defaults.temperature,
+          defaults.maxTokens,
+          defaults.timeoutSeconds,
+          defaults.maxRetries,
+          item.inputTokenLimit ?? 0,
+          ts,
+          ts,
+        );
+        insertedIds.push(modelId);
+      }
+
+      if (toRemove.length > 0) {
+        const fallbackId = kept[0]?.id ?? insertedIds[0];
+        if (fallbackId !== undefined) {
+          reassignQuantPlaceholdersFor(
+            toRemove.map((m) => m.id),
+            fallbackId,
+          );
+        }
+        const removedSet = new Set<number>();
+        for (const row of toRemove) {
+          getDb().run('DELETE FROM ai_models WHERE id = ?', row.id);
+          removedSet.add(row.id);
+        }
+        syncDefaultAfterModelRemoval(removedSet, fallbackId);
+      }
+
+      // Propagate provider credential/endpoint/protocol updates to all kept child models.
+      if (presetChanged) {
+        getDb().run(
+          `UPDATE ai_models
+              SET provider = ?, protocol = ?, base_url = ?, api_key_enc = ?,
+                  temperature = ?, max_tokens = ?, timeout_seconds = ?, max_retries = ?,
+                  updated_at = ?
+            WHERE provider_id = ?`,
+          nextPreset,
+          nextProtocol,
+          nextBaseUrl,
+          nextKeyEnc,
+          defaults.temperature,
+          defaults.maxTokens,
+          defaults.timeoutSeconds,
+          defaults.maxRetries,
+          ts,
+          id,
+        );
+      } else if (connectionChanged) {
+        getDb().run(
+          `UPDATE ai_models
+              SET provider = ?, protocol = ?, base_url = ?, api_key_enc = ?, updated_at = ?
+            WHERE provider_id = ?`,
+          nextPreset,
+          nextProtocol,
+          nextBaseUrl,
+          nextKeyEnc,
+          ts,
+          id,
+        );
+      }
+
+      const runningAffectedTraders: string[] = [];
+      if (connectionChanged) {
+        const seen = new Set<string>();
+        for (const row of kept) {
+          for (const u of usageMap.get(row.id) ?? []) {
+            if (u.isRunning && !seen.has(u.name)) {
+              seen.add(u.name);
+              runningAffectedTraders.push(u.name);
+            }
+          }
+        }
+      }
+
+      return {
+        provider: this.get(id)!,
+        models: this.modelsOf(id),
+        runningAffectedTraders,
+      };
+    });
+  },
+
+  remove(id: number, runningIds?: ReadonlySet<number>): boolean {
+    const current = this.getWithSecret(id);
+    if (!current) return false;
+    return runInTransaction(() => {
+      const childModels = getDb().all<AiModelRow>(
+        'SELECT * FROM ai_models WHERE provider_id = ? ORDER BY id',
+        id,
+      );
+      const usageMap = buildUsageMap(runningIds);
+      const blockedModels: string[] = [];
+      const blockedTraders: AiProviderModelUsage[] = [];
+      for (const row of childModels) {
+        const usersList = usageMap.get(row.id) ?? [];
+        if (usersList.length > 0) {
+          blockedModels.push(row.model);
+          for (const u of usersList) {
+            if (!blockedTraders.some((x) => x.id === u.id)) blockedTraders.push(u);
+          }
+        }
+      }
+      if (blockedModels.length > 0) {
+        throw new ModelInUseError(
+          `无法删除厂商「${current.name}」，其下模型正被机器人 ${formatOccupyingNames(blockedTraders)} 使用。请先更换这些机器人的模型后再删。`,
+          blockedModels,
+          blockedTraders,
+        );
+      }
+
+      const childIds = childModels.map((m) => m.id);
+      if (childIds.length > 0) {
+        const otherModel = getDb().get<{ id: number }>(
+          'SELECT id FROM ai_models WHERE provider_id IS NULL OR provider_id != ? ORDER BY id LIMIT 1',
+          id,
+        );
+        const quantRefs = getDb().count(
+          `SELECT COUNT(*) AS n FROM traders WHERE mode = 'quant' AND ai_model_id IN (${childIds.map(() => '?').join(',')})`,
+          ...childIds,
+        );
+        if (quantRefs > 0) {
+          if (!otherModel) {
+            throw new ModelInUseError(
+              `无法删除最后一个模型厂商：系统中仍有纯量化机器人依赖外键占位记录，请先添加另一个厂商后再删。`,
+              childModels.map((m) => m.model),
+              [],
+            );
+          }
+          reassignQuantPlaceholdersFor(childIds, otherModel.id);
+        }
+        const removedSet = new Set(childIds);
+        getDb().run('DELETE FROM ai_models WHERE provider_id = ?', id);
+        syncDefaultAfterModelRemoval(removedSet, otherModel?.id);
+      }
+
+      getDb().run('DELETE FROM ai_providers WHERE id = ?', id);
+      return true;
+    });
+  },
+};
+
+/* -------------------------------------------------------------------------- */
 /*  AI models                                                                  */
 /* -------------------------------------------------------------------------- */
 
 interface AiModelRow {
   id: number;
+  provider_id: number | null;
+  provider_name?: string | null;
   provider: string;
+  protocol: string;
   label: string;
   model: string;
   base_url: string;
@@ -309,6 +1011,9 @@ interface AiModelRow {
 function toAiModel(row: AiModelRow): AiModelConfig {
   return {
     id: row.id,
+    providerId: row.provider_id ?? null,
+    ...(row.provider_name ? { providerName: row.provider_name } : {}),
+    protocol: normalizeLlmProtocol(row.protocol, row.provider),
     provider: row.provider as LlmProviderId,
     label: row.label,
     model: row.model,
@@ -326,20 +1031,41 @@ function toAiModel(row: AiModelRow): AiModelConfig {
 
 export const aiModels = {
   list(): AiModelConfig[] {
-    return getDb().all<AiModelRow>('SELECT * FROM ai_models ORDER BY id').map(toAiModel);
+    return getDb()
+      .all<AiModelRow>(
+        `SELECT m.*, p.name AS provider_name
+           FROM ai_models m
+      LEFT JOIN ai_providers p ON p.id = m.provider_id
+          ORDER BY m.id`,
+      )
+      .map(toAiModel);
   },
 
   get(id: number): AiModelConfig | undefined {
-    const row = getDb().get<AiModelRow>('SELECT * FROM ai_models WHERE id = ?', id);
+    const row = getDb().get<AiModelRow>(
+      `SELECT m.*, p.name AS provider_name
+         FROM ai_models m
+    LEFT JOIN ai_providers p ON p.id = m.provider_id
+        WHERE m.id = ?`,
+      id,
+    );
     return row ? toAiModel(row) : undefined;
   },
 
   getWithSecret(id: number): AiModelRow | undefined {
-    return getDb().get<AiModelRow>('SELECT * FROM ai_models WHERE id = ?', id);
+    return getDb().get<AiModelRow>(
+      `SELECT m.*, p.name AS provider_name
+         FROM ai_models m
+    LEFT JOIN ai_providers p ON p.id = m.provider_id
+        WHERE m.id = ?`,
+      id,
+    );
   },
 
   create(input: {
+    providerId?: number | null;
     provider: LlmProviderId;
+    protocol?: LlmProtocol;
     label: string;
     model: string;
     baseUrl: string;
@@ -352,10 +1078,13 @@ export const aiModels = {
     inputTokenLimit?: number;
   }): AiModelConfig {
     const ts = now();
+    const protocol = normalizeLlmProtocol(input.protocol, input.provider);
     const { lastInsertRowid } = getDb().run(
-      `INSERT INTO ai_models (provider, label, model, base_url, api_key_enc, temperature, max_tokens, timeout_seconds, max_retries, input_token_limit, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO ai_models (provider_id, provider, protocol, label, model, base_url, api_key_enc, temperature, max_tokens, timeout_seconds, max_retries, input_token_limit, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.providerId ?? null,
       input.provider,
+      protocol,
       input.label,
       input.model,
       input.baseUrl,
@@ -374,7 +1103,9 @@ export const aiModels = {
   update(
     id: number,
     input: Partial<{
+      providerId: number | null;
       provider: LlmProviderId;
+      protocol: LlmProtocol;
       label: string;
       model: string;
       baseUrl: string;
@@ -388,13 +1119,22 @@ export const aiModels = {
   ): void {
     const current = this.getWithSecret(id);
     if (!current) return;
+    const nextProvider = input.provider ?? current.provider;
+    const nextProtocol =
+      input.protocol !== undefined
+        ? input.protocol
+        : input.provider !== undefined
+          ? normalizeLlmProtocol('', input.provider)
+          : normalizeLlmProtocol(current.protocol, current.provider);
     getDb().run(
       `UPDATE ai_models
-         SET provider = ?, label = ?, model = ?, base_url = ?, api_key_enc = ?,
-             temperature = ?, max_tokens = ?, timeout_seconds = ?, max_retries = ?,
-             input_token_limit = ?, updated_at = ?
-       WHERE id = ?`,
-      input.provider ?? current.provider,
+          SET provider_id = ?, provider = ?, protocol = ?, label = ?, model = ?, base_url = ?, api_key_enc = ?,
+              temperature = ?, max_tokens = ?, timeout_seconds = ?, max_retries = ?,
+              input_token_limit = ?, updated_at = ?
+        WHERE id = ?`,
+      input.providerId !== undefined ? input.providerId : current.provider_id,
+      nextProvider,
+      nextProtocol,
       input.label ?? current.label,
       input.model ?? current.model,
       input.baseUrl ?? current.base_url,
@@ -410,11 +1150,29 @@ export const aiModels = {
   },
 
   remove(id: number): void {
-    getDb().run('DELETE FROM ai_models WHERE id = ?', id);
+    runInTransaction(() => {
+      const other = getDb().get<{ id: number }>(
+        'SELECT id FROM ai_models WHERE id != ? ORDER BY id LIMIT 1',
+        id,
+      );
+      if (other) {
+        reassignQuantPlaceholdersFor([id], other.id);
+      }
+      getDb().run('DELETE FROM ai_models WHERE id = ?', id);
+      syncDefaultAfterModelRemoval(new Set([id]), other?.id);
+    });
   },
 
   usageCount(id: number): number {
     return getDb().count('SELECT COUNT(*) AS n FROM traders WHERE ai_model_id = ?', id);
+  },
+
+  usedBy(id: number, runningIds?: ReadonlySet<number>): AiProviderModelUsage[] {
+    return buildUsageMap(runningIds).get(id) ?? [];
+  },
+
+  usageMap(runningIds?: ReadonlySet<number>): Map<number, AiProviderModelUsage[]> {
+    return buildUsageMap(runningIds);
   },
 };
 

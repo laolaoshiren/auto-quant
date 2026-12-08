@@ -243,16 +243,20 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
     setBusy(true);
     try {
       const models = await api.aiModels();
-      if (models.length === 0) throw new Error('还没有配置 AI 模型 —— 请先到「AI 模型」页添加。');
+      if (models.length === 0) throw new Error('还没有配置 AI 模型 —— 请先到「AI 模型」页添加厂商与模型。');
       const preferredId = traders.find((trader) => trader.strategyId === strategy.id)?.aiModelId;
-      const chosen = models.find((model) => model.id === preferredId) ?? models[0];
+      const defaultModelId = useApp.getState().catalog?.defaultAiModelId ?? null;
+      const chosen =
+        models.find((model) => model.id === preferredId) ??
+        (defaultModelId !== null ? models.find((model) => model.id === defaultModelId) : undefined) ??
+        models[0];
       if (!chosen) throw new Error('没有可用的 AI 模型。');
 
       const result = await api.checkStrategy(strategy.id, { aiModelId: chosen.id });
       notify({
         kind: result.ok ? 'ok' : 'error',
         title: `策略体检 · ${strategy.name}`,
-        body: `${result.verdict}（模型：${chosen.label}）`,
+        body: `${result.verdict}（模型：${chosen.providerName ? `${chosen.providerName} · ` : ''}${chosen.label}）`,
       });
       onOpenChange(false);
     } catch (error) {

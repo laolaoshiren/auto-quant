@@ -1,6 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AI_MANAGED_PRESET_MODEL,
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
   isAiDriven,
@@ -10,7 +9,14 @@ import {
   type ManagedRiskProfileId,
 } from '@aq/shared';
 import { FlaskConical, Lock, TriangleAlert } from 'lucide-react';
-import { api, type AiModelRow, type ExchangeAccountRow, type TraderRow } from '../lib/api';
+import {
+  api,
+  type AiProviderRow,
+  type ExchangeAccountRow,
+  type TraderRow,
+} from '../lib/api';
+import { useApp } from '../lib/store';
+import { splitModelLeaf } from '../lib/modelCascade';
 import {
   AI_NATIVE_LIVE_ACK_TEXT,
   AI_NATIVE_LOCKED_SEATBELTS,
@@ -38,6 +44,7 @@ import {
   cn,
 } from './ui';
 import { EquitySourceField, equityPayload, useExchangeEquity } from './EquitySourceField';
+import { ModelCascadePicker } from './ModelCascadePicker';
 import { DrawerSectionHeader, RiskProfileComparisonCards } from './TraderModals';
 
 /**
@@ -54,9 +61,14 @@ export function TraderConfigModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const catalog = useApp((s) => s.catalog);
   const [accounts, setAccounts] = useState<ExchangeAccountRow[] | null>(null);
-  const [models, setModels] = useState<AiModelRow[] | null>(null);
+  const [providers, setProviders] = useState<AiProviderRow[] | null>(null);
   const [strategies, setStrategies] = useState<Array<{ id: number; name: string }> | null>(null);
+  const models = useMemo(
+    () => (providers === null ? null : providers.flatMap((p) => p.models)),
+    [providers],
+  );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -117,11 +129,11 @@ export function TraderConfigModal({
     setBaselineWarning(null);
 
     let alive = true;
-    void Promise.all([api.exchangeAccounts(), api.aiModels(), api.strategies()])
-      .then(([a, m, s]) => {
+    void Promise.all([api.exchangeAccounts(), api.aiProviders(), api.strategies()])
+      .then(([a, p, s]) => {
         if (!alive) return;
         setAccounts(a);
-        setModels(m);
+        setProviders(p);
         setStrategies(s.map((row) => ({ id: row.id, name: row.name })));
       })
       .catch((err: Error) => alive && setError(err.message));
@@ -366,11 +378,14 @@ export function TraderConfigModal({
                     </Badge>
                   ) : aiModelId === '' ? (
                     <Badge tone="accent" className="num">
-                      默认 {AI_MANAGED_PRESET_MODEL}
+                      跟随全局默认
                     </Badge>
                   ) : (
                     <Badge tone="accent" className="num">
-                      {models.find((m) => m.id === aiModelId)?.label ?? '自定义模型'}
+                      {(() => {
+                        const hit = models.find((m) => m.id === aiModelId);
+                        return hit ? splitModelLeaf(hit.model).leaf : '自定义模型';
+                      })()}
                     </Badge>
                   )}
                 </div>
@@ -379,27 +394,22 @@ export function TraderConfigModal({
                   onChange={setManagedRiskProfile}
                 />
                 {isManagedMode && (
-                  <Field
-                    label="AI 模型（可选 · 支持多模型赛马）"
-                    hint={
-                      trader.isRunning
-                        ? '切换 AI 模型需要先停止该机器人；风险档位等其它参数可直接在线保存。'
-                        : `留空即回落系统预设 ${AI_MANAGED_PRESET_MODEL}`
-                    }
-                  >
-                    <Select
+                  <div className="space-y-1.5 border-t border-base-750/80 pt-2.5">
+                    <div className="text-xs font-medium text-ink-hi">
+                      AI 模型（可选 · 支持多模型赛马）
+                    </div>
+                    <ModelCascadePicker
                       value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                      onChange={setAiModelId}
+                      providers={providers}
+                      defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                      allowDefault
                       disabled={trader.isRunning}
-                      onChange={(e) => setAiModelId(e.target.value === '' ? '' : Number(e.target.value))}
-                    >
-                      <option value="">系统默认预设模型</option>
-                      {models.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.label} · {model.model}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
+                      disabledHint="切换 AI 模型需要先停止该机器人；风险档位等其它参数可直接在线保存。"
+                      onNavigateModels={onClose}
+                      compact
+                    />
+                  </div>
                 )}
                 <p className="text-[11px] text-ink-faint">
                   {trader.mode === 'quant'
@@ -515,27 +525,20 @@ export function TraderConfigModal({
                     />
                   </Field>
 
-                  <Field
-                    label="AI 模型（可选）"
-                    hint={
-                      trader.isRunning
-                        ? '切换 AI 模型需要先停止该机器人；其它参数可直接在线保存。'
-                        : `未指定时回落系统预设 ${AI_MANAGED_PRESET_MODEL}`
-                    }
-                  >
-                    <Select
+                  <div className="sm:col-span-2 space-y-1.5 border-t border-base-750/80 pt-2.5">
+                    <div className="text-xs font-medium text-ink-hi">AI 模型（可选）</div>
+                    <ModelCascadePicker
                       value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                      onChange={setAiModelId}
+                      providers={providers}
+                      defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                      allowDefault
                       disabled={trader.isRunning}
-                      onChange={(e) => setAiModelId(e.target.value === '' ? '' : Number(e.target.value))}
-                    >
-                      <option value="">系统默认预设模型</option>
-                      {models.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.label} · {model.model}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
+                      disabledHint="切换 AI 模型需要先停止该机器人；其它参数可直接在线保存。"
+                      onNavigateModels={onClose}
+                      compact
+                    />
+                  </div>
                 </div>
 
                 {/* 若当前已停止且为模拟盘，支持受控切实盘（强制二次风险确认） */}
@@ -641,22 +644,15 @@ export function TraderConfigModal({
                 </Field>
 
                 {usesModelPicker && (
-                  <Field
-                    label="AI 模型"
-                    hint={trader.isRunning ? '切换 AI 模型需要先停止该机器人；其它配置可直接在线保存。' : undefined}
-                  >
-                    <Select
-                      value={aiModelId}
-                      disabled={trader.isRunning}
-                      onChange={(e) => setAiModelId(Number(e.target.value))}
-                    >
-                      {models.map((model) => (
-                        <option key={model.id} value={model.id}>
-                          {model.label}
-                        </option>
-                      ))}
-                    </Select>
-                  </Field>
+                  <ModelCascadePicker
+                    value={aiModelId}
+                    onChange={setAiModelId}
+                    providers={providers}
+                    defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                    disabled={trader.isRunning}
+                    disabledHint="切换 AI 模型需要先停止该机器人；其它配置可直接在线保存。"
+                    onNavigateModels={onClose}
+                  />
                 )}
               </div>
             )}

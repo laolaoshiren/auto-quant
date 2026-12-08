@@ -50,6 +50,40 @@ export const LlmProviderIdSchema = z.enum([
 ]);
 export type LlmProviderId = z.infer<typeof LlmProviderIdSchema>;
 
+/** Wire protocol spoken by an AI provider instance (chat completions + model discovery). */
+export const LlmProtocolSchema = z.enum(['openai', 'anthropic', 'gemini']);
+export type LlmProtocol = z.infer<typeof LlmProtocolSchema>;
+
+/** Trader currently occupying an enabled AI model (used for delete/uncheck locks). */
+export interface AiProviderModelUsage {
+  id: number;
+  name: string;
+  dryRun: boolean;
+  isRunning: boolean;
+  mode: TraderMode;
+}
+
+/**
+ * Reusable AI provider instance (`ai_providers` 1 ── N `ai_models`).
+ *
+ * Multiple instances of the same preset (e.g. "OpenAI 主号", "OpenAI 备用",
+ * "Magpie 网关", "本地 Ollama") are first-class rows keyed by `id`.
+ */
+export interface AiProviderConfig {
+  id: number;
+  name: string;
+  /** Quick-fill preset template id (e.g. `'openai'`, `'deepseek'`, `'custom'`). */
+  presetId: LlmProviderId;
+  /** Wire protocol used for outbound inference & `/models` discovery. */
+  protocol: LlmProtocol;
+  baseUrl: string;
+  /** Masked on the wire; plaintext API keys never leave the server. */
+  apiKeyMasked: string;
+  hasKey: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface LlmProviderDescriptor {
   id: LlmProviderId;
   label: string;
@@ -112,6 +146,12 @@ export interface ExchangeAccount {
 
 export interface AiModelConfig {
   id: number;
+  /** Parent `ai_providers.id` instance (nullable for legacy ungrouped rows). */
+  providerId?: number | null;
+  /** Display name of the parent provider instance when joined. */
+  providerName?: string;
+  /** Explicit wire protocol (`openai` | `anthropic` | `gemini`). */
+  protocol?: LlmProtocol;
   provider: LlmProviderId;
   label: string;
   model: string;

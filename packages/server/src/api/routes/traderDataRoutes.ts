@@ -59,6 +59,7 @@ import {
   orders as orderStore,
   ownUnrealizedPnlOf,
   positions as positionStore,
+  resolveExplicitDefaultAiModel,
   settings,
   traders,
   TRADE_PAGE_DEFAULT,
@@ -99,10 +100,10 @@ const log = createLogger('api');
 export function resolveBillingModelName(trader: Trader): string {
   if (trader.mode === 'quant') return '';
   if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
-    return AI_MANAGED_PRESET_MODEL;
+    return resolveExplicitDefaultAiModel()?.model ?? AI_MANAGED_PRESET_MODEL;
   }
   if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
-    return AI_MANAGED_PRESET_MODEL;
+    return resolveExplicitDefaultAiModel()?.model ?? AI_MANAGED_PRESET_MODEL;
   }
   const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
   return modelRow?.model ?? '';

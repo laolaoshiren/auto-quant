@@ -1,6 +1,12 @@
 import { AI_MANAGED_PRESET_MODEL, type Trader, type TraderStatus } from '@aq/shared';
 import { recentCycleStats, staleThresholdMs } from './staleThreshold.js';
-import { aiModels, decisions, decisions as decisionStore, traders } from '../store/repositories.js';
+import {
+  aiModels,
+  decisions,
+  decisions as decisionStore,
+  resolveExplicitDefaultAiModel,
+  traders,
+} from '../store/repositories.js';
 import { DEFAULT_MAGPIE_URL } from '../trader/teamGateway.js';
 
 /* -------------------------------------------------------------------------- */
@@ -367,15 +373,17 @@ export function evaluateTraderHealth(
  * 而这条错误指向的是"模型 key"，与团队模式毫无关系 —— 排查成本极高。
  */
 export function requireAnyModelIdForGateway(): number {
+  const explicitDefault = resolveExplicitDefaultAiModel();
+  if (explicitDefault) return explicitDefault.id;
   const all = aiModels.list();
   if (all.length === 0) {
     /*
-     * 全新库还没有任何 AI 模型记录时，为走系统 magpie 网关的模式自动写入一条占位记录，
-     * 满足 traders.ai_model_id 的外键约束，不再阻断直接新建智能托管 / JEV / 团队机器人。
+     * 全新库还没有任何 AI 模型记录时，为满足 `traders.ai_model_id NOT NULL` 外键约束
+     * 写入一条中性占位记录，避免在未添加厂商前阻断纯量化或托管机器人建号。
      */
     const seeded = aiModels.create({
       provider: 'custom',
-      label: 'magpie（系统预设）',
+      label: '默认占位模型',
       model: AI_MANAGED_PRESET_MODEL,
       baseUrl: DEFAULT_MAGPIE_URL,
       apiKeyEnc: '',

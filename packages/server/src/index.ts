@@ -15,7 +15,7 @@ import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/d
 import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
 import { initSharedIntelHub, stopSharedIntelHub } from './radar/intelHub.js';
 import { TraderManager } from './trader/manager.js';
-import { runtimeLogs, strategies } from './store/repositories.js';
+import { backfillAiProviders, runtimeLogs, strategies } from './store/repositories.js';
 import { defaultStrategyConfig } from '@aq/shared';
 
 const log = createLogger('main');
@@ -86,6 +86,15 @@ async function main(): Promise<void> {
   const masterKey = await resolveMasterKey();
   const vault = new Vault(masterKey);
   const jwtSecret = await resolveJwtSecret();
+
+  /* --- Migrate legacy flat ai_models → ai_providers (idempotent) -------- */
+  const migratedProviders = backfillAiProviders(vault, { repairDefaultModel: true });
+  if (migratedProviders.createdProviders > 0 || migratedProviders.repairedDefaultModelId !== null) {
+    log.info(
+      `[ai-providers] 已归并 ${migratedProviders.attachedModels} 条模型至 ${migratedProviders.createdProviders} 个厂商实例` +
+        (migratedProviders.repairedDefaultModelId !== null ? '，并自动修复默认模型指向' : ''),
+    );
+  }
 
   /* --- Owner account ---------------------------------------------------- */
   const owner = bootstrapOwnerAccount();

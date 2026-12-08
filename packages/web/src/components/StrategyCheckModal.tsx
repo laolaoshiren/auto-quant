@@ -13,8 +13,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Ban, Bot, Check, Info, LoaderCircle, Minus, ShieldAlert, ShieldCheck, TriangleAlert, WifiOff, X } from 'lucide-react';
 import type { StrategyConfig } from '@aq/shared';
-import { api, type StrategyCheckResult, type StrategyCheckSample } from '../lib/api';
-import { Badge, Button, Collapsible, Empty, ErrorNote, Field, Modal, Select, Spinner, TextInput, cn } from './ui';
+import { api, type AiProviderRow, type StrategyCheckResult, type StrategyCheckSample } from '../lib/api';
+import { useApp } from '../lib/store';
+import { buildCascadeGroups, resolveRequiredModelId } from '../lib/modelCascade';
+import { Badge, Button, Collapsible, Empty, ErrorNote, Field, Modal, Spinner, TextInput, cn } from './ui';
+import { ModelCascadePicker } from './ModelCascadePicker';
 import { SectionLabel } from './shell';
 import { ExecutionList, PromptBlock, RejectedBanner, actionLabel } from './DecisionAudit';
 import { fmtInt, fmtLatency, fmtUsd } from '../lib/format';
@@ -274,7 +277,8 @@ export function StrategyCheckModal({
   open: boolean;
   onClose: () => void;
 }) {
-  const [models, setModels] = useState<AiModelOption[] | null>(null);
+  const catalog = useApp((s) => s.catalog);
+  const [providers, setProviders] = useState<AiProviderRow[] | null>(null);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelId, setModelId] = useState<number | ''>('');
   const [symbol, setSymbol] = useState('');
@@ -286,13 +290,15 @@ export function StrategyCheckModal({
   const [elapsed, setElapsed] = useState(0);
 
   const loadModels = useCallback(() => {
-    setModels(null);
+    setProviders(null);
     setModelsError(null);
     api
-      .aiModels()
+      .aiProviders()
       .then((rows) => {
-        setModels(rows.map((row) => ({ id: row.id, label: row.label, model: row.model })));
-        setModelId((current) => (current === '' && rows[0] ? rows[0].id : current));
+        setProviders(rows);
+        const groups = buildCascadeGroups({ providers: rows });
+        const fallback = resolveRequiredModelId(groups, useApp.getState().catalog?.defaultAiModelId ?? null);
+        setModelId((current) => (current === '' ? fallback : current));
       })
       .catch((err: Error) => setModelsError(err.message));
   }, []);
@@ -411,7 +417,7 @@ export function StrategyCheckModal({
             variant="primary"
             busy={busy || saving}
             onClick={() => void run()}
-            disabled={models !== null && models.length === 0}
+            disabled={providers !== null && providers.every((p) => p.models.length === 0)}
           >
             {result ? '重新体检' : '开始体检'}
           </Button>
@@ -452,14 +458,14 @@ export function StrategyCheckModal({
                   重试
                 </Button>
               </div>
-            ) : models === null ? (
+            ) : providers === null ? (
               <div className="flex items-center gap-2 rounded-md border border-base-750 bg-base-850 px-3 py-2 text-base text-ink-lo">
                 <Spinner />
-                正在加载模型…
+                正在加载厂商与模型…
               </div>
-            ) : models.length === 0 ? (
+            ) : providers.every((p) => p.models.length === 0) ? (
               <div className="rounded-md border border-warn/50 bg-warn/10 px-3 py-2 text-sm leading-relaxed text-warn">
-                还没有配置任何 AI 模型。请先前往{' '}
+                还没有添加任何 AI 厂商与模型。请先前往{' '}
                 <Link
                   to="/models"
                   onClick={onClose}
@@ -467,16 +473,18 @@ export function StrategyCheckModal({
                 >
                   系统设置 · AI 模型
                 </Link>{' '}
-                添加一个模型后再执行体检。
+                添加厂商并勾选模型后再执行体检。
               </div>
             ) : (
-              <Select value={modelId} onChange={(event) => setModelId(Number(event.target.value))} disabled={busy}>
-                {models.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.label} · {model.model}
-                  </option>
-                ))}
-              </Select>
+              <ModelCascadePicker
+                value={modelId}
+                onChange={setModelId}
+                providers={providers}
+                defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                disabled={busy}
+                onNavigateModels={onClose}
+                compact
+              />
             )}
           </Field>
 

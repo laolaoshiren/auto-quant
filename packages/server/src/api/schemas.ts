@@ -1,5 +1,6 @@
 import {
   ExchangeIdSchema,
+  LlmProtocolSchema,
   ManagedRiskProfileSchema,
   StrategyConfigSchema,
   TimeframeSchema,
@@ -89,7 +90,9 @@ export const ExchangeAccountInputSchema = z.object({
  * manifests as an empty completion rather than a clear error.
  */
 export const AiModelInputSchema = z.object({
+  providerId: z.number().int().positive().nullable().optional(),
   provider: z.string().min(1),
+  protocol: LlmProtocolSchema.optional(),
   label: z.string().min(1).max(80),
   model: z.string().min(1),
   baseUrl: BaseUrlSchema,
@@ -122,11 +125,46 @@ export const AiModelInputSchema = z.object({
  * 可选而不是必填：新建模型时还没有 id；`apiKey` 非空时（用户正在输入替换密钥）
  * 也应当优先用用户刚输入的那把。
  */
+const AiProviderModelItemSchema = z.union([
+  z.string().trim().min(1).max(200),
+  z.object({
+    id: z.string().trim().min(1).max(200),
+    label: z.string().trim().max(120).optional(),
+    inputTokenLimit: z.number().int().min(0).max(10_000_000).optional(),
+  }),
+]);
+
+export const AiProviderInputSchema = z.object({
+  name: z.string().trim().min(1, '请填写厂商名称。').max(80),
+  presetId: z.string().min(1).default('custom'),
+  protocol: LlmProtocolSchema.optional(),
+  baseUrl: BaseUrlSchema,
+  apiKey: z.string().default(''),
+  models: z.array(AiProviderModelItemSchema).min(1, '请至少勾选或输入 1 个可用模型。').max(128),
+});
+
+export const AiProviderPatchSchema = z.object({
+  name: z.string().trim().min(1, '请填写厂商名称。').max(80).optional(),
+  presetId: z.string().min(1).optional(),
+  protocol: LlmProtocolSchema.optional(),
+  baseUrl: BaseUrlValueSchema.optional(),
+  apiKey: z.string().optional(),
+  models: z.array(AiProviderModelItemSchema).min(1, '每个厂商至少需要保留 1 个已启用模型。').max(128).optional(),
+});
+
+export const AiProviderBatchTestSchema = z
+  .object({
+    modelIds: z.array(z.number().int().positive()).max(128).optional(),
+  })
+  .optional();
+
 export const DiscoverModelsInputSchema = z.object({
   provider: z.string().min(1),
+  protocol: LlmProtocolSchema.optional(),
   apiKey: z.string().default(''),
   baseUrl: BaseUrlSchema,
   modelId: z.number().int().positive().optional(),
+  providerId: z.number().int().positive().optional(),
 });
 
 /**
@@ -139,10 +177,12 @@ export const DiscoverModelsInputSchema = z.object({
  */
 export const DraftModelInputSchema = z.object({
   provider: z.string().min(1),
+  protocol: LlmProtocolSchema.optional(),
   model: z.string().min(1),
   baseUrl: BaseUrlSchema,
   apiKey: z.string().default(''),
   modelId: z.number().int().positive().optional(),
+  providerId: z.number().int().positive().optional(),
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().int().min(64).max(2_000_000).optional(),
   timeoutSeconds: z.number().int().min(5).max(3600).optional(),

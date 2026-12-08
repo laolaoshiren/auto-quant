@@ -4,6 +4,7 @@ import {
   AI_MANAGED_PRESET_MODEL,
   ExchangeIdSchema,
   LLM_PROVIDERS,
+  normalizeLlmProtocol,
   providerDefaults,
   StrategyConfigSchema,
   defaultStrategyConfig,
@@ -14,7 +15,19 @@ import { maskSecret } from '../../crypto/vault.js';
 import { env } from '../../env.js';
 import { checkOutboundUrl, parseHostAllowlist } from '../../llm/urlGuard.js';
 import { createLogger } from '../../logger.js';
-import { aiModels, exchanges, runInTransaction, settings, strategies, traders } from '../../store/repositories.js';
+import {
+  aiModels,
+  aiProviders,
+  backfillAiProviders,
+  exchanges,
+  ModelInUseError,
+  resolveExplicitDefaultAiModel,
+  runInTransaction,
+  settings,
+  strategies,
+  traders,
+  type AiProviderModelDraft,
+} from '../../store/repositories.js';
 import { readLlmHealth, recordLlmHealth } from '../../trader/manager.js';
 import { setAiNativeLiveAck } from '../../trader/aiNativeCycle.js';
 import { DEFAULT_MAGPIE_URL } from '../../trader/teamGateway.js';
@@ -23,6 +36,9 @@ import {
   AI_MANAGED_PRESET,
   AiModelInputSchema,
   AiModelPatchSchema,
+  AiProviderBatchTestSchema,
+  AiProviderInputSchema,
+  AiProviderPatchSchema,
   BaseUrlSchema,
   DiscoverModelsInputSchema,
   DraftModelInputSchema,
@@ -281,23 +297,264 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     }
   });
 
-  /* --- AI models --------------------------------------------------------- */
+  /* --- AI providers (1 ── N models) ------------------------------------- */
 
-  app.get('/api/ai-models', authed, async () =>
-    aiModels.list().map((model) => {
+  function maskEncryptedKey(apiKeyEnc: string): string {
+    if (!apiKeyEnc) return '';
+    try {
+      return maskSecret(deps.vault.decrypt(apiKeyEnc));
+    } catch {
+      return 'unreadable';
+    }
+  }
+
+  function normalizeModelDrafts(
+    raw: ReadonlyArray<string | { id: string; label?: string; inputTokenLimit?: number }>,
+  ): AiProviderModelDraft[] {
+    return raw.map((item) =>
+      typeof item === 'string'
+        ? { id: item }
+        : {
+            id: item.id,
+            ...(item.label !== undefined ? { label: item.label } : {}),
+            ...(item.inputTokenLimit !== undefined ? { inputTokenLimit: item.inputTokenLimit } : {}),
+          },
+    );
+  }
+
+  function formatProviderResponse(
+    providerId: number,
+    runningIds: ReadonlySet<number>,
+    usageMap: ReturnType<typeof aiModels.usageMap>,
+    defaultId: number | null,
+  ) {
+    const provider = aiProviders.get(providerId);
+    const providerRow = aiProviders.getWithSecret(providerId);
+    if (!provider || !providerRow) return null;
+    const childModels = aiProviders.modelsOf(providerId).map((model) => {
       const row = aiModels.getWithSecret(model.id);
-      let masked = '';
-      if (row?.api_key_enc) {
-        try {
-          masked = maskSecret(deps.vault.decrypt(row.api_key_enc));
-        } catch {
-          masked = 'unreadable';
-        }
-      }
       return {
         ...model,
-        apiKeyMasked: masked,
+        apiKeyMasked: maskEncryptedKey(row?.api_key_enc ?? ''),
         hasKey: Boolean(row?.api_key_enc),
+        health: readLlmHealth(model.id),
+        isDefault: defaultId !== null && model.id === defaultId,
+        usedByTraders: usageMap.get(model.id) ?? [],
+      };
+    });
+    void runningIds;
+    return {
+      ...provider,
+      apiKeyMasked: maskEncryptedKey(providerRow.api_key_enc),
+      hasKey: Boolean(providerRow.api_key_enc),
+      models: childModels,
+    };
+  }
+
+  const currentRunningIds = (): Set<number> =>
+    new Set(typeof deps.manager.runningIds === 'function' ? deps.manager.runningIds() : []);
+
+  app.get('/api/ai-providers', authed, async () => {
+    // 惰性兜底归并历史未分组或经旧接口写入的模型（不改 default_ai_model_id）。
+    backfillAiProviders(deps.vault, { repairDefaultModel: false });
+    const runningIds = currentRunningIds();
+    const usageMap = aiModels.usageMap(runningIds);
+    const defaultId = resolveExplicitDefaultAiModel()?.id ?? aiModels.list()[0]?.id ?? null;
+    return aiProviders
+      .list()
+      .map((p) => formatProviderResponse(p.id, runningIds, usageMap, defaultId))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  });
+
+  app.post('/api/ai-providers', authed, guard(async (body: unknown) => {
+    const parsed = AiProviderInputSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new AppError(parsed.error.issues[0]?.message ?? '参数无效。', 400);
+    }
+    const presetDesc = LLM_PROVIDERS.find((p) => p.id === parsed.data.presetId);
+    if (!presetDesc) {
+      throw new AppError(`不支持的厂商模板：${parsed.data.presetId}`, 400);
+    }
+    const baseUrl = (parsed.data.baseUrl || presetDesc.baseUrl || '').trim();
+    if (!baseUrl) {
+      throw new AppError('自定义厂商必须填写基础 URL。', 400);
+    }
+    const protocol = normalizeLlmProtocol(parsed.data.protocol, presetDesc.id);
+    const apiKeyEnc = deps.vault.encryptOptional(parsed.data.apiKey);
+
+    try {
+      const created = aiProviders.createWithModels({
+        name: parsed.data.name,
+        presetId: presetDesc.id,
+        protocol,
+        baseUrl,
+        apiKeyEnc,
+        models: normalizeModelDrafts(parsed.data.models),
+      });
+      const runningIds = currentRunningIds();
+      const usageMap = aiModels.usageMap(runningIds);
+      const defaultId = resolveExplicitDefaultAiModel()?.id ?? aiModels.list()[0]?.id ?? null;
+      return {
+        ...formatProviderResponse(created.provider.id, runningIds, usageMap, defaultId),
+        autoSetDefaultModelId: created.autoSetDefaultModelId,
+      };
+    } catch (error) {
+      throw new AppError((error as Error).message, 400);
+    }
+  }));
+
+  app.patch('/api/ai-providers/:id', authed, guard(async (body: unknown, request, reply) => {
+    const id = idOf(request);
+    const parsed = AiProviderPatchSchema.safeParse(body);
+    if (!parsed.success) {
+      throw new AppError(parsed.error.issues[0]?.message ?? '参数无效。', 400);
+    }
+    const existing = aiProviders.get(id);
+    if (!existing) throw new AppError('找不到该 AI 厂商', 404);
+
+    const nextPresetId = parsed.data.presetId ?? existing.presetId;
+    const presetDesc = LLM_PROVIDERS.find((p) => p.id === nextPresetId);
+    if (!presetDesc) {
+      throw new AppError(`不支持的厂商模板：${nextPresetId}`, 400);
+    }
+    const nextBaseUrl =
+      parsed.data.baseUrl !== undefined
+        ? (parsed.data.baseUrl || presetDesc.baseUrl || '').trim()
+        : (existing.baseUrl || presetDesc.baseUrl || '').trim();
+    if (!nextBaseUrl) {
+      throw new AppError('自定义厂商必须填写基础 URL。', 400);
+    }
+
+    const patch: Parameters<typeof aiProviders.updateWithModels>[1] = {};
+    if (parsed.data.name !== undefined) patch.name = parsed.data.name;
+    if (parsed.data.presetId !== undefined) patch.presetId = presetDesc.id;
+    if (parsed.data.protocol !== undefined) patch.protocol = parsed.data.protocol;
+    if (parsed.data.baseUrl !== undefined || parsed.data.presetId !== undefined) {
+      patch.baseUrl = nextBaseUrl;
+    }
+    if (parsed.data.apiKey && parsed.data.apiKey.length > 0) {
+      patch.apiKeyEnc = deps.vault.encrypt(parsed.data.apiKey);
+    }
+    if (parsed.data.models !== undefined) {
+      patch.models = normalizeModelDrafts(parsed.data.models);
+    }
+
+    const runningIds = currentRunningIds();
+    try {
+      const updated = aiProviders.updateWithModels(id, patch, runningIds);
+      if (!updated) throw new AppError('找不到该 AI 厂商', 404);
+      const usageMap = aiModels.usageMap(runningIds);
+      const defaultId = resolveExplicitDefaultAiModel()?.id ?? aiModels.list()[0]?.id ?? null;
+      return {
+        ...formatProviderResponse(id, runningIds, usageMap, defaultId),
+        runningAffectedTraders: updated.runningAffectedTraders,
+      };
+    } catch (error) {
+      if (error instanceof ModelInUseError) {
+        return reply.code(409).send({
+          error: error.message,
+          modelIds: error.modelIds,
+          traders: error.traders,
+        });
+      }
+      throw new AppError((error as Error).message, 400);
+    }
+  }));
+
+  app.delete('/api/ai-providers/:id', authed, guard(async (_body: unknown, request, reply) => {
+    const id = idOf(request);
+    const runningIds = currentRunningIds();
+    try {
+      const removed = aiProviders.remove(id, runningIds);
+      if (!removed) return reply.code(404).send({ error: '找不到该 AI 厂商' });
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof ModelInUseError) {
+        return reply.code(409).send({
+          error: error.message,
+          modelIds: error.modelIds,
+          traders: error.traders,
+        });
+      }
+      throw new AppError((error as Error).message, 400);
+    }
+  }));
+
+  app.post('/api/ai-providers/:id/test', authed, async (request, reply) => {
+    const id = idOf(request);
+    const providerRow = aiProviders.getWithSecret(id);
+    if (!providerRow) return reply.code(404).send({ error: '找不到该 AI 厂商' });
+    const parsed = AiProviderBatchTestSchema.safeParse(request.body);
+    const filterSet = parsed.success && parsed.data?.modelIds?.length
+      ? new Set(parsed.data.modelIds)
+      : null;
+    const targets = aiProviders
+      .modelsOf(id)
+      .filter((m) => (filterSet ? filterSet.has(m.id) : true));
+    if (targets.length === 0) {
+      return reply.code(400).send({ error: '该厂商下没有可测试的模型。' });
+    }
+
+    const { LlmClient } = await import('../../llm/client.js');
+    const results: Array<{
+      id: number;
+      model: string;
+      ok: boolean;
+      message: string;
+      latencyMs: number;
+      modelEcho?: string;
+    }> = [];
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < targets.length) {
+        const current = targets[cursor]!;
+        cursor += 1;
+        const row = aiModels.getWithSecret(current.id);
+        if (!row) continue;
+        const at = new Date().toISOString();
+        try {
+          const client = new LlmClient({
+            provider: row.provider as never,
+            protocol: normalizeLlmProtocol(row.protocol, row.provider),
+            apiKey: deps.vault.decryptOptional(row.api_key_enc),
+            model: row.model,
+            ...(row.base_url ? { baseUrl: row.base_url } : {}),
+            timeoutSeconds: Math.min(row.timeout_seconds, 60),
+            maxRetries: 0,
+          });
+          const probe = await client.testConnection();
+          recordLlmHealth(
+            row.id,
+            probe.ok
+              ? { ok: true, at, latencyMs: probe.latencyMs }
+              : { ok: false, at, latencyMs: probe.latencyMs, error: probe.message.slice(0, 300) },
+          );
+          results.push({ id: row.id, model: row.model, ...probe });
+        } catch (error) {
+          const message = explainProbeError((error as Error).message);
+          recordLlmHealth(row.id, { ok: false, at, error: message.slice(0, 300) });
+          results.push({ id: row.id, model: row.model, ok: false, message, latencyMs: 0 });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => worker()));
+    const passed = results.filter((r) => r.ok).length;
+    const failed = results.length - passed;
+    return { ok: failed === 0, passed, failed, results };
+  });
+
+  /* --- AI models --------------------------------------------------------- */
+
+  app.get('/api/ai-models', authed, async () => {
+    const runningIds = currentRunningIds();
+    const usageMap = aiModels.usageMap(runningIds);
+    return aiModels.list().map((model) => {
+      const row = aiModels.getWithSecret(model.id);
+      return {
+        ...model,
+        apiKeyMasked: maskEncryptedKey(row?.api_key_enc ?? ''),
+        hasKey: Boolean(row?.api_key_enc),
+        usedByTraders: usageMap.get(model.id) ?? [],
         /*
          * ⚠️ **把"这个模型最近一次调用成没成"一起返回。**
          *
@@ -307,8 +564,8 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
          */
         health: readLlmHealth(model.id),
       };
-    }),
-  );
+    });
+  });
 
   /**
    * Ask the provider which models this key can use.
@@ -342,8 +599,24 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       });
     }
 
-    const { provider, modelId } = parsed.data;
+    const { provider, protocol, modelId, providerId } = parsed.data;
     let apiKey = parsed.data.apiKey;
+
+    if (!apiKey && providerId !== undefined) {
+      const provRow = aiProviders.getWithSecret(providerId);
+      if (provRow?.api_key_enc) {
+        try {
+          apiKey = deps.vault.decrypt(provRow.api_key_enc);
+        } catch {
+          return reply.code(400).send({
+            ok: false,
+            models: [],
+            source: 'fallback',
+            message: '已存储的 API Key 无法解密，请在编辑框中重新填写一次。',
+          });
+        }
+      }
+    }
 
     if (!apiKey && modelId !== undefined) {
       const row = aiModels.getWithSecret(modelId);
@@ -378,6 +651,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       const { discoverModels } = await import('../../llm/discovery.js');
       return await discoverModels({
         provider: provider as never,
+        ...(protocol ? { protocol } : {}),
         apiKey,
         ...(parsed.data.baseUrl ? { baseUrl: parsed.data.baseUrl } : {}),
       });
@@ -430,8 +704,23 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
      * 用户看到的仍是 `Missing API key.`。**同一个东西两个名字，就是这种结果。**
      */
     const draftModelId = parsed.data.modelId;
+    const draftProviderId = parsed.data.providerId;
     let effectiveKey = parsed.data.apiKey;
     try {
+      if (!effectiveKey && draftProviderId !== undefined) {
+        const provRow = aiProviders.getWithSecret(draftProviderId);
+        if (provRow?.api_key_enc) {
+          try {
+            effectiveKey = deps.vault.decryptOptional(provRow.api_key_enc);
+          } catch {
+            return reply.code(400).send({
+              ok: false,
+              message: '已存储的 API Key 无法解密，请在编辑框中重新填写一次。',
+              latencyMs: 0,
+            });
+          }
+        }
+      }
       if (!effectiveKey && draftModelId !== undefined) {
         const existing = aiModels.getWithSecret(draftModelId);
         if (existing) {
@@ -450,6 +739,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       const defaults = providerDefaults(parsed.data.provider as never);
       const client = new LlmClient({
         provider: parsed.data.provider as never,
+        ...(parsed.data.protocol ? { protocol: parsed.data.protocol } : {}),
         apiKey: effectiveKey,
         model: parsed.data.model,
         baseUrl,
@@ -541,7 +831,9 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     const defaults = providerDefaults(parsed.data.provider as never);
 
     return aiModels.create({
+      ...(parsed.data.providerId !== undefined ? { providerId: parsed.data.providerId } : {}),
       provider: parsed.data.provider as never,
+      ...(parsed.data.protocol !== undefined ? { protocol: parsed.data.protocol } : {}),
       label: parsed.data.label,
       model: parsed.data.model,
       baseUrl,
@@ -575,7 +867,9 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
     }
 
     const patch: Parameters<typeof aiModels.update>[1] = {};
+    if (parsed.data.providerId !== undefined) patch.providerId = parsed.data.providerId;
     if (parsed.data.provider !== undefined) patch.provider = parsed.data.provider as never;
+    if (parsed.data.protocol !== undefined) patch.protocol = parsed.data.protocol;
     if (parsed.data.label !== undefined) patch.label = parsed.data.label;
     if (parsed.data.model !== undefined) patch.model = parsed.data.model;
     if (parsed.data.baseUrl !== undefined || parsed.data.provider !== undefined) {
@@ -644,6 +938,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
 
       const client = new LlmClient({
         provider: modelRow.provider as never,
+        protocol: normalizeLlmProtocol(modelRow.protocol, modelRow.provider),
         apiKey,
         model: modelRow.model,
         ...(modelRow.base_url ? { baseUrl: modelRow.base_url } : {}),
@@ -683,9 +978,15 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
 
   app.delete('/api/ai-models/:id', authed, guard(async (_body: unknown, request, reply) => {
     const id = idOf(request);
-    const inUse = aiModels.usageCount(id);
-    if (inUse > 0) {
-      return reply.code(409).send({ error: `该模型正被 ${inUse} 个机器人使用。` });
+    const runningIds = currentRunningIds();
+    const usedBy = aiModels.usedBy(id, runningIds);
+    if (usedBy.length > 0) {
+      const names = [...new Set(usedBy.map((t) => `「${t.name}」`))].join('、');
+      return reply.code(409).send({ error: `该模型正被 ${usedBy.length} 个机器人使用：${names}。` });
+    }
+    const rawCount = aiModels.usageCount(id);
+    if (rawCount > 0 && aiModels.list().length <= 1) {
+      return reply.code(409).send({ error: `该模型正被 ${rawCount} 个机器人使用。` });
     }
     aiModels.remove(id);
     return { ok: true };
@@ -707,6 +1008,7 @@ export function registerExchangeModelRoutes(ctx: RouteContext): void {
       const { LlmClient } = await import('../../llm/client.js');
       const client = new LlmClient({
         provider: row.provider as never,
+        protocol: normalizeLlmProtocol(row.protocol, row.provider),
         apiKey: deps.vault.decryptOptional(row.api_key_enc),
         model: row.model,
         ...(row.base_url ? { baseUrl: row.base_url } : {}),

@@ -30,6 +30,7 @@ import {
   computeTraderStats,
   equity as equityStore,
   positions as positionStore,
+  resolveExplicitDefaultAiModel,
   settings,
   traders as traderStore,
   trades as tradeStore,
@@ -320,9 +321,16 @@ function resolveTraderModelTag(
     typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId)
       ? modelMap.get(trader.aiModelId)
       : undefined;
+  let defaultModelId: string | null = null;
+  try {
+    defaultModelId = resolveExplicitDefaultAiModel()?.model ?? null;
+  } catch {
+    defaultModelId = null;
+  }
   return tgCompactModelTag({
     mode: trader.mode,
     modelId: matched?.model ?? null,
+    defaultModelId,
     aiNativeUsePresetModel: isAiNative(trader.mode) ? isAiNativeUsingPresetModel(trader.id) : false,
     ...(trader.mode === 'ai_managed'
       ? { aiManagedUsePresetModel: isAiManagedUsingPresetModel(trader.id) }

@@ -7,6 +7,7 @@ import {
   defaultStrategyConfig,
   isAiDriven,
   isAiNative,
+  normalizeLlmProtocol,
   resolveFallbackTokenPricing,
   usesManagedRadar,
   type CircuitBreakerReading,
@@ -28,7 +29,18 @@ import { paperAccountState, paperPositionTotals } from '../binance/paperWallet.j
 import { LlmClient } from '../llm/client.js';
 import type { ChatResult } from '../llm/types.js';
 import { discoverModels } from '../llm/discovery.js';
-import { aiModels, equity, exchanges, positions, runtimeLogs, settings, strategies, trades as tradeStore, traders } from '../store/repositories.js';
+import {
+  aiModels,
+  equity,
+  exchanges,
+  positions,
+  resolveExplicitDefaultAiModel,
+  runtimeLogs,
+  settings,
+  strategies,
+  trades as tradeStore,
+  traders,
+} from '../store/repositories.js';
 import { eventBus } from '../events.js';
 import { checkConfigReachability } from '../risk/reachability.js';
 import { createTradeReviewer } from '../managed/tradeReview.js';
@@ -1403,13 +1415,21 @@ export class TraderManager {
    */
   private async discoverContextLength(
     aiModelId: number,
-    row: { provider: string; model: string; label: string; base_url: string | null; api_key_enc: string | null },
+    row: {
+      provider: string;
+      protocol?: string | null;
+      model: string;
+      label: string;
+      base_url: string | null;
+      api_key_enc: string | null;
+    },
   ): Promise<void> {
     const apiKey = this.vault.decryptOptional(row.api_key_enc);
-    if (!apiKey) return;
+    if (!apiKey && row.provider !== 'custom') return;
 
     const result = await discoverModels({
       provider: row.provider as never,
+      protocol: normalizeLlmProtocol(row.protocol, row.provider),
       apiKey,
       ...(row.base_url ? { baseUrl: row.base_url } : {}),
     });
@@ -1592,6 +1612,7 @@ export class TraderManager {
 
     const client = new LlmClient({
       provider: row.provider as never,
+      protocol: normalizeLlmProtocol(row.protocol, row.provider),
       apiKey,
       model: row.model,
       ...(row.base_url ? { baseUrl: row.base_url } : {}),
@@ -2054,70 +2075,101 @@ export class TraderManager {
           blocking: false,
         });
       } else if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
-        const managedBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
-        modelMaxTokens = managedBuild.maxTokens;
-        modelInputTokenLimit = managedBuild.inputTokenLimit;
-        if (managedBuild.client) {
-          client = managedBuild.client;
+        const defaultModel = resolveExplicitDefaultAiModel();
+        if (defaultModel) {
+          const built = await this.buildModel(defaultModel.id, trader.id);
+          client = built.client;
+          modelConfig = built.config;
+          const via = defaultModel.providerName || defaultModel.label;
           checks.push({
             name: '语言模型',
             severity: 'ok',
             ok: true,
-            detail: `智能托管模式已绑定预设模型 ${AI_MANAGED_PRESET_MODEL}（系统 magpie 网关）。`,
+            detail: `智能托管模式已绑定全局默认模型 ${defaultModel.model}（${via}）。`,
             blocking: false,
           });
         } else {
-          const detail = `智能托管模式未启用：${managedBuild.reason ?? '缺少 magpie 网关配置'} 不会静默回落到其它模型。`;
-          checks.push({
-            name: '语言模型',
-            severity: 'error',
-            ok: false,
-            detail,
-            blocking: false,
-          });
-          runtimeLogs.write(trader.id, 'error', 'manager', detail);
-          log.warn(`机器人 #${trader.id} ${detail}`);
-          const missingError = (): never => {
-            throw new Error(detail);
-          };
-          client = {
-            complete: async () => missingError(),
-            chat: async () => missingError(),
-            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
-          } as unknown as LlmClient;
+          // Stage 1 兼容兜底：尚未在「AI 模型」中星标全局默认模型时，回落旧网关解析（待 Stage 2 清理）。
+          const managedBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
+          modelMaxTokens = managedBuild.maxTokens;
+          modelInputTokenLimit = managedBuild.inputTokenLimit;
+          if (managedBuild.client) {
+            client = managedBuild.client;
+            checks.push({
+              name: '语言模型',
+              severity: 'ok',
+              ok: true,
+              detail: `智能托管模式已绑定预设模型 ${AI_MANAGED_PRESET_MODEL}（兜底网关）。`,
+              blocking: false,
+            });
+          } else {
+            const detail = `智能托管模式未启用：尚未配置默认 AI 模型，请前往「设置 → AI 模型」添加厂商并星标默认模型（${managedBuild.reason ?? '无可用默认模型'}）。`;
+            checks.push({
+              name: '语言模型',
+              severity: 'error',
+              ok: false,
+              detail,
+              blocking: false,
+            });
+            runtimeLogs.write(trader.id, 'error', 'manager', detail);
+            log.warn(`机器人 #${trader.id} ${detail}`);
+            const missingError = (): never => {
+              throw new Error(detail);
+            };
+            client = {
+              complete: async () => missingError(),
+              chat: async () => missingError(),
+              testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+            } as unknown as LlmClient;
+          }
         }
       } else if (trader.mode === 'ai_native' && isAiNativeUsingPresetModel(trader.id)) {
-        const presetBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
-        modelMaxTokens = presetBuild.maxTokens;
-        modelInputTokenLimit = presetBuild.inputTokenLimit;
-        if (presetBuild.client) {
-          client = presetBuild.client;
+        const defaultModel = resolveExplicitDefaultAiModel();
+        if (defaultModel) {
+          const built = await this.buildModel(defaultModel.id, trader.id);
+          client = built.client;
+          modelConfig = built.config;
+          const via = defaultModel.providerName || defaultModel.label;
           checks.push({
             name: '语言模型',
             severity: 'ok',
             ok: true,
-            detail: `AI 原生模式已绑定系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（magpie 网关）。`,
+            detail: `AI 原生模式已绑定全局默认模型 ${defaultModel.model}（${via}）。`,
             blocking: false,
           });
         } else {
-          const detail = `AI 原生默认预设模型未就绪：${presetBuild.reason ?? '缺少 magpie 网关配置'}。可在机器人设置中选择已配置的 AI 模型。`;
-          checks.push({
-            name: '语言模型',
-            severity: 'error',
-            ok: false,
-            detail,
-            blocking: false,
-          });
-          runtimeLogs.write(trader.id, 'error', 'manager', detail);
-          log.warn(`机器人 #${trader.id} ${detail}`);
-          const missingError = (): never => {
-            throw new Error(detail);
-          };
-          client = {
-            complete: async () => missingError(),
-            chat: async () => missingError(),
-            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
-          } as unknown as LlmClient;
+          const presetBuild = await this.buildAiManagedModel(trader.id, trader.aiModelId);
+          modelMaxTokens = presetBuild.maxTokens;
+          modelInputTokenLimit = presetBuild.inputTokenLimit;
+          if (presetBuild.client) {
+            client = presetBuild.client;
+            checks.push({
+              name: '语言模型',
+              severity: 'ok',
+              ok: true,
+              detail: `AI 原生模式已绑定默认预设模型 ${AI_MANAGED_PRESET_MODEL}（兜底网关）。`,
+              blocking: false,
+            });
+          } else {
+            const detail = `AI 原生默认模型未就绪：请先在「设置 → AI 模型」添加厂商并星标默认模型，或在机器人配置中指定模型（${presetBuild.reason ?? '无可用默认模型'}）。`;
+            checks.push({
+              name: '语言模型',
+              severity: 'error',
+              ok: false,
+              detail,
+              blocking: false,
+            });
+            runtimeLogs.write(trader.id, 'error', 'manager', detail);
+            log.warn(`机器人 #${trader.id} ${detail}`);
+            const missingError = (): never => {
+              throw new Error(detail);
+            };
+            client = {
+              complete: async () => missingError(),
+              chat: async () => missingError(),
+              testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+            } as unknown as LlmClient;
+          }
         }
       } else {
         const built = await this.buildModel(trader.aiModelId, trader.id);
@@ -4015,19 +4067,59 @@ export class TraderManager {
      */
     if (process.env.SELF_CHECK_AI_ENABLED !== 'true') return undefined;
 
-    let gateway;
+    let resolved: {
+      provider: string;
+      protocol: 'openai' | 'anthropic' | 'gemini';
+      model: string;
+      baseUrl: string;
+      apiKey: string;
+    } | null = null;
+
     try {
-      gateway = resolveTeamGateway(process.env);
+      const explicitDefault = resolveExplicitDefaultAiModel();
+      if (explicitDefault) {
+        const row = aiModels.getWithSecret(explicitDefault.id);
+        if (row) {
+          const apiKey = this.vault.decryptOptional(row.api_key_enc);
+          if (apiKey || row.provider === 'custom') {
+            resolved = {
+              provider: row.provider,
+              protocol: normalizeLlmProtocol(row.protocol, row.provider),
+              model: row.model,
+              baseUrl: row.base_url,
+              apiKey,
+            };
+          }
+        }
+      }
     } catch {
-      return undefined;
+      resolved = null;
     }
-    if (gateway === null) return undefined;
+
+    if (!resolved) {
+      try {
+        const gateway = resolveTeamGateway(process.env);
+        if (gateway) {
+          resolved = {
+            provider: 'custom',
+            protocol: 'openai',
+            model: AI_MANAGED_PRESET_MODEL,
+            baseUrl: gateway.baseUrl,
+            apiKey: gateway.apiKey,
+          };
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    if (resolved === null) return undefined;
 
     const selfCheckClient = new LlmClient({
-      provider: 'custom',
-      model: AI_MANAGED_PRESET_MODEL,
-      baseUrl: gateway.baseUrl,
-      apiKey: gateway.apiKey,
+      provider: resolved.provider as never,
+      protocol: resolved.protocol,
+      model: resolved.model,
+      ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+      apiKey: resolved.apiKey,
       temperature: 0.1,
       maxTokens: 2_048,
       timeoutSeconds: SELF_CHECK_TIMEOUT_SECONDS,

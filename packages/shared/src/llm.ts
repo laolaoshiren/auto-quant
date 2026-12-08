@@ -393,6 +393,29 @@ export function getProvider(id: LlmProviderId): LlmProviderDescriptor {
   return found;
 }
 
+/** Default wire protocol for a quick-fill preset template id. */
+export function defaultProtocolForPreset(id: string): 'openai' | 'anthropic' | 'gemini' {
+  if (id === 'anthropic') return 'anthropic';
+  if (id === 'gemini') return 'gemini';
+  return 'openai';
+}
+
+/** Safely normalise a persisted/input protocol string with preset fallback. */
+export function normalizeLlmProtocol(
+  raw: string | null | undefined,
+  presetId: string = 'custom',
+): 'openai' | 'anthropic' | 'gemini' {
+  if (raw === 'openai' || raw === 'anthropic' || raw === 'gemini') return raw;
+  return defaultProtocolForPreset(presetId);
+}
+
+/** Human-readable Chinese label for a wire protocol. */
+export function protocolLabel(protocol: 'openai' | 'anthropic' | 'gemini'): string {
+  if (protocol === 'anthropic') return 'Anthropic 原生';
+  if (protocol === 'gemini') return 'Gemini 原生';
+  return 'OpenAI 兼容';
+}
+
 /** Default inference settings for a provider. */
 export function providerDefaults(id: LlmProviderId): {
   temperature: number;

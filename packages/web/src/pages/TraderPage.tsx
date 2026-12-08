@@ -975,10 +975,20 @@ export function TraderPage() {
     ((isAiNative(trader.mode) && trader.aiNativeUsePresetModel === true) || isManagedPreset)
       ? null
       : (modelsQuery.data?.find((row) => row.id === trader?.aiModelId) ?? null);
+  const defaultModel =
+    catalog?.defaultAiModelId != null
+      ? (modelsQuery.data?.find((row) => row.id === catalog.defaultAiModelId) ?? null)
+      : null;
   const modelProviderLabel = model
-    ? model.provider === 'custom'
-      ? '自定义端点'
-      : (catalog?.providers.find((p) => p.id === model.provider)?.label ?? model.provider)
+    ? model.providerName?.trim() ||
+      (model.provider === 'custom'
+        ? '自定义厂商'
+        : (catalog?.providers.find((p) => p.id === model.provider)?.label ?? model.provider))
+    : null;
+  const modelShortName = model
+    ? model.model.includes('/')
+      ? model.model.slice(model.model.lastIndexOf('/') + 1)
+      : model.model
     : null;
   const strategy = strategiesQuery.data?.find((row) => row.id === trader?.strategyId) ?? null;
 
@@ -1737,9 +1747,13 @@ export function TraderPage() {
    *   · 越界告警（推送断开）—— warn 黄。
    * 区域之间用一条淡竖线分隔，扫一眼就能分清"这一段在说什么"。
    */
-  const managedPresetShortModel = AI_MANAGED_PRESET_MODEL.includes('/')
-    ? AI_MANAGED_PRESET_MODEL.slice(AI_MANAGED_PRESET_MODEL.indexOf('/') + 1)
-    : AI_MANAGED_PRESET_MODEL;
+  const defaultFullModel = defaultModel?.model ?? AI_MANAGED_PRESET_MODEL;
+  const defaultShortModel = defaultFullModel.includes('/')
+    ? defaultFullModel.slice(defaultFullModel.lastIndexOf('/') + 1)
+    : defaultFullModel;
+  const defaultViaLabel = defaultModel?.providerName?.trim()
+    ? `${defaultModel.providerName.trim()} · 默认`
+    : '全局默认';
 
   const secondaryFacts = (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-1 text-xs text-ink-lo sm:gap-x-1.5 sm:gap-y-1 lg:flex-nowrap">
@@ -1792,22 +1806,23 @@ export function TraderPage() {
         </span>
       ) : (trader.mode === 'ai_managed' && (trader.aiManagedUsePresetModel !== false || !model)) ||
         (isAiNative(trader.mode) && (trader.aiNativeUsePresetModel === true || !model)) ? (
-        <span
+        <Link
+          to="/models"
           className="flex min-w-0 items-center gap-1"
-          title={`当前使用系统默认预设模型 ${AI_MANAGED_PRESET_MODEL}（停机后可在配置中切换为自定义模型多机赛马）。`}
+          title={`当前跟随全局默认模型 ${defaultFullModel}${defaultModel?.providerName ? `（${defaultModel.providerName}）` : ''}；可在「AI 模型」中更换默认，或停机后在配置中指定其他模型。`}
         >
           <span className="shrink-0 rounded border border-base-750 bg-base-850/90 px-1.5 py-px text-[11px] leading-tight text-ink-mid">
-            {isAiNative(trader.mode) ? '系统预设' : 'magpie'}
+            {defaultViaLabel}
           </span>
-          <span className="min-w-0 truncate text-accent">{managedPresetShortModel}</span>
-        </span>
+          <span className="min-w-0 truncate text-accent hover:underline">{defaultShortModel}</span>
+        </Link>
       ) : (
         <Link
           to="/models"
           className="flex min-w-0 items-center gap-1"
           title={
             model
-              ? `提供商：${modelProviderLabel} · 模型：${model.model}（决定它看什么、怎么下单的模型）`
+              ? `厂商：${modelProviderLabel} · 模型：${model.model}`
               : '决定它看什么、怎么下单的模型。'
           }
         >
@@ -1818,7 +1833,7 @@ export function TraderPage() {
             </span>
           )}
           <span className="max-w-[16rem] truncate text-accent hover:underline">
-            {model ? model.label : `#${trader.aiModelId}`}
+            {modelShortName || model?.label || '未绑定'}
           </span>
         </Link>
       )}

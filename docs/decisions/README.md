@@ -15,3 +15,4 @@
 | [0004](ADR-0004-ui-template-convergence.md) | UI 模板收敛为 quill，删除 classic/console | 已采纳 | 2026-11-10 |
 | [0005](ADR-0005-ai-managed-2-architecture.md) | 智能托管 2.0 采用「复用底座 + 独立新内核」借壳换脑架构 | 已采纳 | 2026-11-24 |
 | [0006](ADR-0006-managed-v2-wfo-concentration-and-convexity.md) | 智能托管 2.0 精选 2 仓集中风控、右尾 4R–5R 凸性止盈与防过拟合 4 切分 OOS 验证体系 | 已采纳 | 2026-12-02 |
+| [0007](ADR-0007-generic-ai-providers.md) | 通用 AI 厂商模型中心（1 ── N）与解除网关预设特权 | 已采纳 | 2026-12-08 |

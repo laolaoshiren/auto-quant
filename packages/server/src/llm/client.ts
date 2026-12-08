@@ -1,4 +1,9 @@
-import { getProvider, type LlmProviderId, type LlmProviderDescriptor } from '@aq/shared';
+import {
+  getProvider,
+  type LlmProtocol,
+  type LlmProviderDescriptor,
+  type LlmProviderId,
+} from '@aq/shared';
 import { createLogger } from '../logger.js';
 import { maskSecret } from '../crypto/vault.js';
 import {
@@ -140,6 +145,8 @@ const PROBE_MAX_TOKENS = 256;
 
 export interface LlmClientOptions {
   provider: LlmProviderId;
+  /** Explicit wire protocol override (enables Anthropic/Gemini native dialects on custom providers). */
+  protocol?: LlmProtocol;
   apiKey: string;
   baseUrl?: string;
   model: string;
@@ -515,6 +522,7 @@ export function usesAnthropicProtocol(provider: string, model: string): boolean 
 }
 export class LlmClient {
   readonly provider: LlmProviderId;
+  readonly protocol: LlmProtocol | undefined;
   readonly descriptor: LlmProviderDescriptor;
   readonly model: string;
   readonly baseUrl: string;
@@ -581,6 +589,7 @@ export class LlmClient {
   constructor(options: LlmClientOptions) {
     this.descriptor = getProvider(options.provider);
     this.provider = options.provider;
+    this.protocol = options.protocol;
     this.model = options.model;
     this.baseUrl = (options.baseUrl ?? this.descriptor.baseUrl).replace(/\/+$/, '');
     this.apiKey = options.apiKey;
@@ -975,11 +984,15 @@ export class LlmClient {
    * 以后若要接 `/v1/responses`（grok / gpt-6-luna），在这里加第二条分支即可。
    */
   private usesAnthropicProtocol(): boolean {
+    if (this.protocol === 'anthropic') return true;
+    if (this.protocol === 'gemini') return false;
     return usesAnthropicProtocol(this.provider, this.model);
   }
 
   private protocolDialect(): 'anthropic' | 'openai' | 'gemini' {
     if (this.usesAnthropicProtocol()) return 'anthropic';
+    if (this.protocol === 'gemini') return 'gemini';
+    if (this.protocol === 'openai') return 'openai';
     if (this.descriptor.openAiCompatible) return 'openai';
     if (this.provider === 'gemini') return 'gemini';
     throw new LlmError(`No adapter for provider ${this.provider}`, null, this.provider, false);
@@ -1063,7 +1076,8 @@ export class LlmClient {
      * 适配器本身**早就有了**（`llm/anthropic.ts`，`x-api-key` + `anthropic-version`
      * + `/messages`，与实测成功的请求完全一致）—— 缺的只是这一处分发。
      */
-    if (this.usesAnthropicProtocol()) {
+    const dialect = this.protocolDialect();
+    if (dialect === 'anthropic') {
       return anthropic.buildRequest(
         this.apiKey,
         this.baseUrl,
@@ -1074,7 +1088,7 @@ export class LlmClient {
         this.descriptor.modelsHeaders ?? {},
       );
     }
-    if (this.descriptor.openAiCompatible) {
+    if (dialect === 'openai') {
       return openai.buildRequest(
         this.provider,
         this.apiKey,
@@ -1084,19 +1098,7 @@ export class LlmClient {
         bodyOptions,
       );
     }
-    if (this.provider === 'anthropic') {
-      return anthropic.buildRequest(
-        this.apiKey,
-        this.baseUrl,
-        this.model,
-        messages,
-        bodyOptions,
-      );
-    }
-    if (this.provider === 'gemini') {
-      return gemini.buildRequest(this.apiKey, this.baseUrl, this.model, messages, bodyOptions);
-    }
-    throw new LlmError(`No adapter for provider ${this.provider}`, null, this.provider, false);
+    return gemini.buildRequest(this.apiKey, this.baseUrl, this.model, messages, bodyOptions);
   }
 
   private async attempt(
@@ -1238,12 +1240,12 @@ export class LlmClient {
      * 因为响应用 OpenAI 的解析器去读 Anthropic 的
      * `{content:[{type:'text',text:…}]}`，自然一个字都读不出来。
      */
-    if (this.usesAnthropicProtocol()) return anthropic.parseResponse(body, this.model);
-    if (this.descriptor.openAiCompatible) {
+    const dialect = this.protocolDialect();
+    if (dialect === 'anthropic') return anthropic.parseResponse(body, this.model);
+    if (dialect === 'openai') {
       return openai.parseResponse(this.provider, body, this.model);
     }
-    if (this.provider === 'gemini') return gemini.parseResponse(body, this.model);
-    throw new LlmError(`No adapter for provider ${this.provider}`, null, this.provider, false);
+    return gemini.parseResponse(body, this.model);
   }
 }
 

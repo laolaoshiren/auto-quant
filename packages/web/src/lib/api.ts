@@ -13,6 +13,8 @@ import type {
   AiNativePlaybookRevision,
   AiNativePlaybookRule,
   AiNativePlaybookRuleStatus,
+  AiProviderConfig,
+  AiProviderModelUsage,
   AiSkippedOutcomeView,
   AiTrajectoryView,
   Decision,
@@ -27,6 +29,7 @@ import type {
   IntelHubSettings,
   IntelHubSnapshot,
   Kline,
+  LlmProtocol,
   LlmProviderDescriptor,
   OrderRecord,
   PositionView,
@@ -781,6 +784,10 @@ export type ReconcileResult =
 export interface AiModelRow extends AiModelConfig {
   apiKeyMasked: string;
   hasKey: boolean;
+  /** 是否为当前全局默认 ⭐ 模型。 */
+  isDefault?: boolean;
+  /** 当前正在引用该模型的机器人清单（不含纯量化占位引用）。 */
+  usedByTraders?: AiProviderModelUsage[];
   /**
    * 这个模型**最近一次调用**的结果（服务端记在 `settings` 里）。
    *
@@ -788,6 +795,50 @@ export interface AiModelRow extends AiModelConfig {
    * 界面上原本一个字都没有（见服务端 `LlmHealth` 的说明）。
    */
   health?: { ok: boolean; at: string; latencyMs?: number; error?: string } | null;
+}
+
+export interface AiProviderRow extends AiProviderConfig {
+  models: AiModelRow[];
+  /** 刚更新连接参数时，受影响的运行中机器人名称列表（将在下次重启生效）。 */
+  runningAffectedTraders?: string[];
+  /** 首次添加厂商时服务端自动设为全局默认的模型 id。 */
+  autoSetDefaultModelId?: number | null;
+}
+
+export type AiProviderModelDraftInput =
+  | string
+  | { id: string; label?: string; inputTokenLimit?: number };
+
+export interface AiProviderInput {
+  name: string;
+  presetId: string;
+  protocol?: LlmProtocol;
+  baseUrl: string;
+  apiKey?: string;
+  models: AiProviderModelDraftInput[];
+}
+
+export interface AiProviderPatchInput {
+  name?: string;
+  presetId?: string;
+  protocol?: LlmProtocol;
+  baseUrl?: string;
+  apiKey?: string;
+  models?: AiProviderModelDraftInput[];
+}
+
+export interface AiProviderBatchTestResult {
+  ok: boolean;
+  passed: number;
+  failed: number;
+  results: Array<{
+    id: number;
+    model: string;
+    ok: boolean;
+    message: string;
+    latencyMs: number;
+    modelEcho?: string;
+  }>;
 }
 
 export interface PreflightCheck {
@@ -946,7 +997,9 @@ export interface ExchangeAccountInput {
  * "advanced" disclosure in the add-model dialog relies on.
  */
 export interface AiModelInput {
+  providerId?: number | null;
   provider: string;
+  protocol?: LlmProtocol;
   label: string;
   model: string;
   baseUrl: string;
@@ -1235,6 +1288,21 @@ export const api = {
   testExchangeDraft: (input: ExchangeAccountInput) =>
     request<ExchangeTestResult>('/exchange-accounts/test-draft', { method: 'POST', body: input, timeoutMs: 30_000 }),
 
+  /* --- AI providers (1 ── N models) --- */
+  aiProviders: (signal?: AbortSignal) => request<AiProviderRow[]>('/ai-providers', { signal }),
+  createAiProvider: (input: AiProviderInput) =>
+    request<AiProviderRow>('/ai-providers', { method: 'POST', body: input }),
+  updateAiProvider: (id: number, input: AiProviderPatchInput) =>
+    request<AiProviderRow>(`/ai-providers/${id}`, { method: 'PATCH', body: input }),
+  deleteAiProvider: (id: number) =>
+    request<{ ok: boolean }>(`/ai-providers/${id}`, { method: 'DELETE' }),
+  testAiProvider: (id: number, modelIds?: number[]) =>
+    request<AiProviderBatchTestResult>(`/ai-providers/${id}/test`, {
+      method: 'POST',
+      body: modelIds && modelIds.length > 0 ? { modelIds } : {},
+      timeoutMs: 120_000,
+    }),
+
   /* --- AI models --- */
   aiModels: (signal?: AbortSignal) => request<AiModelRow[]>('/ai-models', { signal }),
   createAiModel: (input: AiModelInput) => request<AiModelConfig>('/ai-models', { method: 'POST', body: input }),
@@ -1262,16 +1330,23 @@ export const api = {
    * 明文密钥、输入框留空，只发 `apiKey: ''` 会被服务端当成"没提供密钥"而直接失败。
    * 用户手动输入了密钥时不必传 `modelId`。
    */
-  discoverModels: (input: { provider: string; baseUrl: string; apiKey: string; modelId?: number }) =>
+  discoverModels: (input: {
+    provider: string;
+    protocol?: LlmProtocol;
+    baseUrl: string;
+    apiKey: string;
+    modelId?: number;
+    providerId?: number;
+  }) =>
     request<DiscoverModelsResult>('/ai-models/discover', { method: 'POST', body: input, timeoutMs: 30_000 }),
   /**
    * Probe an unsaved model draft before committing it.
    *
-   * `modelId` 与 `discoverModels` 同一个含义：**编辑已有模型时用那条记录的已存密钥**。
+   * `modelId` / `providerId` 与 `discoverModels` 同一个含义：**编辑时复用服务端已存加密密钥**。
    * 界面刻意不回显明文密钥（输入框留空 = "不改它"），所以只发 `apiKey: ''`
    * 会被服务端当成"没提供密钥"而直接报 `Missing API key.`。
    */
-  testAiModelDraft: (input: AiModelInput & { modelId?: number }) =>
+  testAiModelDraft: (input: AiModelInput & { modelId?: number; providerId?: number }) =>
     request<ModelTestResult>('/ai-models/test-draft', { method: 'POST', body: input, timeoutMs: 75_000 }),
 
   /* --- strategies --- */

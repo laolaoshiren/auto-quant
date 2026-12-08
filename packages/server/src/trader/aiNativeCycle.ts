@@ -69,6 +69,7 @@ import {
   aiModels,
   exchanges,
   positions as positionStore,
+  resolveExplicitDefaultAiModel,
   settings,
   tradeEvents,
   trades as tradeStore,
@@ -478,6 +479,12 @@ export function checkAiNativeLiveAckError(
 
 function resolveAiNativeModelId(trader: Trader): string {
   if (isAiNativeUsingPresetModel(trader.id)) {
+    try {
+      const explicit = resolveExplicitDefaultAiModel();
+      if (explicit?.model?.trim()) return explicit.model.trim();
+    } catch {
+      /* ignore */
+    }
     return AI_MANAGED_PRESET_MODEL;
   }
   if (typeof trader.aiModelId === 'number' && trader.aiModelId > 0) {
@@ -489,6 +496,12 @@ function resolveAiNativeModelId(trader: Trader): string {
     } catch {
       /* ignore */
     }
+  }
+  try {
+    const explicit = resolveExplicitDefaultAiModel();
+    if (explicit?.model?.trim()) return explicit.model.trim();
+  } catch {
+    /* ignore */
   }
   return AI_MANAGED_PRESET_MODEL;
 }

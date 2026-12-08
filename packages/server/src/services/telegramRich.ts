@@ -530,23 +530,28 @@ function prettifyModelLeaf(rawModel: string): { label: string; tiny: string; isF
 export function tgCompactModelTag(params: {
   mode: TraderMode;
   modelId?: string | null;
+  defaultModelId?: string | null;
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
 }): { label: string; tiny: string; isFree: boolean } {
   if (params.mode === 'quant') {
     return { label: '0 Token', tiny: '0 Token', isFree: true };
   }
+  const fallbackDefault =
+    params.defaultModelId && params.defaultModelId.trim().length > 0
+      ? params.defaultModelId.trim()
+      : AI_MANAGED_PRESET_MODEL;
   if (params.mode === 'ai_managed' && params.aiManagedUsePresetModel !== false) {
-    return prettifyModelLeaf(AI_MANAGED_PRESET_MODEL);
+    return prettifyModelLeaf(fallbackDefault);
   }
   if (isAiNative(params.mode) && params.aiNativeUsePresetModel === true) {
-    return prettifyModelLeaf(AI_MANAGED_PRESET_MODEL);
+    return prettifyModelLeaf(fallbackDefault);
   }
   if (params.modelId && params.modelId.trim().length > 0) {
     return prettifyModelLeaf(params.modelId);
   }
   if (isAiNative(params.mode) || params.mode === 'ai_managed') {
-    return prettifyModelLeaf(AI_MANAGED_PRESET_MODEL);
+    return prettifyModelLeaf(fallbackDefault);
   }
   return { label: '默认模型', tiny: '默认', isFree: false };
 }

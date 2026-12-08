@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  AI_MANAGED_PRESET_MODEL,
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
@@ -17,11 +16,12 @@ import { Activity, Bot, Check, Cpu, Flame, FlaskConical, Lock, Scale, Shield, Tr
 import {
   api,
   type AiModelRow,
+  type AiProviderRow,
   type Catalog,
-  type DiscoverModelsResult,
   type ExchangeAccountRow,
   type TraderRow,
 } from '../lib/api';
+import { buildCascadeGroups, findDefaultCascadeModel, resolveRequiredModelId, splitModelLeaf } from '../lib/modelCascade';
 import {
   AI_NATIVE_DEFAULT_PAPER_BALANCE,
   AI_NATIVE_LIVE_ACK_TEXT,
@@ -46,6 +46,7 @@ import {
 } from './ui';
 import { EquitySourceField, equityPayload, useExchangeEquity } from './EquitySourceField';
 import { managedRiskProfileTitle } from './ManagedRiskProfileControl';
+import { ModelCascadePicker } from './ModelCascadePicker';
 
 /* -------------------------------------------------------------------------- */
 /*  Shared helpers & test contracts                                            */
@@ -299,7 +300,7 @@ export function NewTraderModal({
   onCreated: (trader: TraderRow) => void;
 }) {
   const [accounts, setAccounts] = useState<ExchangeAccountRow[] | null>(null);
-  const [models, setModels] = useState<AiModelRow[] | null>(null);
+  const [providerRows, setProviderRows] = useState<AiProviderRow[] | null>(null);
   const [strategyList, setStrategyList] = useState<Array<{ id: number; name: string }> | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
@@ -309,11 +310,6 @@ export function NewTraderModal({
   const [paperBalance, setPaperBalance] = useState<string>('1000');
   const [dryRun, setDryRun] = useState(true);
   const [aiModelId, setAiModelId] = useState<number | ''>('');
-  const [providerId, setProviderId] = useState<string>('');
-  const [modelChoice, setModelChoice] = useState<string>('');
-  const [modelQuery, setModelQuery] = useState<string>('');
-  const [discovered, setDiscovered] = useState<Record<string, DiscoverModelsResult>>({});
-  const [loadingProvider, setLoadingProvider] = useState<string | null>(null);
   const [strategyId, setStrategyId] = useState<number | ''>('');
   const [mode, setMode] = useState<TraderMode>('ai_managed');
   const [managedRiskProfile, setManagedRiskProfile] = useState<ManagedRiskProfileId>(
@@ -325,7 +321,19 @@ export function NewTraderModal({
   const [error, setError] = useState<string | null>(null);
   const [baselineWarning, setBaselineWarning] = useState<string | null>(null);
   const [createdPending, setCreatedPending] = useState<TraderRow | null>(null);
-  const createdModelsRef = useRef<Record<string, number>>({});
+
+  const models = useMemo(
+    () => (providerRows === null ? null : providerRows.flatMap((p) => p.models)),
+    [providerRows],
+  );
+  const cascadeGroups = useMemo(
+    () => buildCascadeGroups({ providers: providerRows }),
+    [providerRows],
+  );
+  const defaultEntry = useMemo(
+    () => findDefaultCascadeModel(cascadeGroups, catalog?.defaultAiModelId ?? null),
+    [cascadeGroups, catalog],
+  );
 
   const selectedAccountId = exchangeAccountId === '' ? 0 : Number(exchangeAccountId);
   const selectedAccount = accounts?.find((row) => row.id === selectedAccountId) ?? null;
@@ -354,29 +362,16 @@ export function NewTraderModal({
       setDryRun(true);
       setPaperBalance(String(AI_NATIVE_DEFAULT_PAPER_BALANCE));
       setCycleIntervalMinutes(AI_NATIVE_SAFETY_BOUNDS.defaultCycleIntervalMinutes);
-      setProviderId('');
-      setModelChoice('');
       setAiModelId('');
-      setModelQuery('');
       return;
     }
     if (isAiNative(mode) && paperBalance === String(AI_NATIVE_DEFAULT_PAPER_BALANCE)) {
       setPaperBalance('1000');
     }
     if (nextMode === 'ai_managed') {
-      setProviderId('');
-      setModelChoice('');
       setAiModelId('');
-      setModelQuery('');
-    } else if (nextMode === 'strategy' && modelChoice === '' && models && models.length > 0) {
-      const preferred = catalog?.defaultAiModelId;
-      const preselected =
-        (preferred ? models.find((m) => m.id === preferred) : undefined) ?? models[0];
-      if (preselected) {
-        setProviderId(preselected.provider);
-        setModelChoice(String(preselected.id));
-        setAiModelId(preselected.id);
-      }
+    } else if (nextMode === 'strategy' && aiModelId === '') {
+      setAiModelId(resolveRequiredModelId(cascadeGroups, catalog?.defaultAiModelId ?? null));
     }
   };
 
@@ -393,19 +388,15 @@ export function NewTraderModal({
     setPaperBalance('1000');
     setCycleIntervalMinutes(15);
     setExperimentalLiveAck(false);
-    createdModelsRef.current = {};
-    void Promise.all([api.exchangeAccounts(), api.aiModels(), api.strategies(), api.catalog()])
-      .then(([accountRows, modelRows, strategyRows, catalogData]) => {
+    void Promise.all([api.exchangeAccounts(), api.aiProviders(), api.strategies(), api.catalog()])
+      .then(([accountRows, providersData, strategyRows, catalogData]) => {
         if (!alive) return;
         setAccounts(accountRows);
-        setModels(modelRows);
+        setProviderRows(providersData);
         setStrategyList(strategyRows.map((s) => ({ id: s.id, name: s.name })));
         setCatalog(catalogData);
         setExchangeAccountId('');
         setDryRun(true);
-        setModelQuery('');
-        setProviderId('');
-        setModelChoice('');
         setAiModelId('');
         if (strategyRows[0]) setStrategyId(strategyRows[0].id);
       })
@@ -415,66 +406,7 @@ export function NewTraderModal({
     };
   }, [open]);
 
-  const ready = accounts !== null && models !== null && strategyList !== null;
-  const allProviders = catalog?.providers ?? [];
-  const configuredProviderIds = new Set((models ?? []).map((m) => m.provider));
-  const providers = allProviders
-    .filter((p) => configuredProviderIds.has(p.id))
-    .concat(
-      [...configuredProviderIds]
-        .filter((id) => !allProviders.some((p) => p.id === id))
-        .map((id) => ({ id, label: id, models: [] as string[] })) as typeof allProviders,
-    );
-  const descriptor = providers.find((p) => p.id === providerId);
-  const configuredModels = (models ?? []).filter((m) => m.provider === providerId);
-  const providerDiscovery = providerId ? discovered[providerId] : undefined;
-  const canDiscover = (models ?? []).some((m) => m.provider === providerId && m.hasKey);
-  const discovering = providerId !== '' && loadingProvider === providerId;
-
-  useEffect(() => {
-    if (!open || !providerId) return;
-    if (discovered[providerId]) return;
-    const rows = (models ?? []).filter((m) => m.provider === providerId);
-    const withKey = rows.find((m) => m.hasKey);
-    if (!withKey) return;
-
-    let alive = true;
-    setLoadingProvider(providerId);
-    api
-      .discoverModels({
-        provider: providerId,
-        baseUrl: withKey.baseUrl,
-        apiKey: '',
-        modelId: withKey.id,
-      })
-      .then((result) => {
-        if (alive) setDiscovered((prev) => ({ ...prev, [providerId]: result }));
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (alive) setLoadingProvider(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [open, providerId, models, discovered]);
-
-  const availableModels = (() => {
-    const configured = new Set(configuredModels.map((m) => m.model));
-    const fromApi = providerDiscovery?.ok ? providerDiscovery.models.map((m) => m.id) : null;
-    const source = fromApi ?? descriptor?.models ?? [];
-    return { ids: source.filter((id) => !configured.has(id)), live: fromApi !== null };
-  })();
-
-  const modelQueryText = modelQuery.trim().toLowerCase();
-  const shownConfigured = modelQueryText
-    ? configuredModels.filter(
-        (m) => m.label.toLowerCase().includes(modelQueryText) || m.model.toLowerCase().includes(modelQueryText),
-      )
-    : configuredModels;
-  const shownAvailable = modelQueryText
-    ? availableModels.ids.filter((id) => id.toLowerCase().includes(modelQueryText))
-    : availableModels.ids;
+  const ready = accounts !== null && providerRows !== null && strategyList !== null;
 
   const missing = useMemo(() => {
     const gaps: string[] = [];
@@ -498,7 +430,7 @@ export function NewTraderModal({
     setError(null);
     setBaselineWarning(null);
     if (!name.trim()) return setError('请为机器人起个名字。');
-    if (mode === 'strategy' && modelChoice === '') return setError('请选择 AI 模型。');
+    if (mode === 'strategy' && aiModelId === '') return setError('请选择 AI 模型。');
     if (!isAiDriven(mode) && strategyId === '') return setError('请选择策略。');
     if (!Number.isFinite(cycleIntervalMinutes) || cycleIntervalMinutes < 1 || cycleIntervalMinutes > 1440) {
       return setError('决策周期必须在 1 至 1440 分钟之间。');
@@ -528,33 +460,8 @@ export function NewTraderModal({
 
     setBusy(true);
     try {
-      let resolvedModelId: number | undefined;
-      if (usesModelPicker && modelChoice !== '') {
-        resolvedModelId = Number(aiModelId);
-        const reused = reusableModelId(createdModelsRef.current, modelChoice);
-        if (reused !== undefined) {
-          resolvedModelId = reused;
-        } else if (modelChoice.startsWith('new:')) {
-          const modelId = modelChoice.slice(4);
-          const existingSame = configuredModels.find((m) => m.model === modelId);
-          if (existingSame) {
-            resolvedModelId = existingSame.id;
-          } else {
-            const resolvedBaseUrl = resolveNewModelBaseUrl(providerId, descriptor?.baseUrl, models ?? []);
-            const inheritFromId = inheritKeyModelIdFor(providerId, models ?? []);
-            const created = await api.createAiModel({
-              provider: providerId,
-              label: `${descriptor?.label ?? providerId} · ${modelId}`,
-              model: modelId,
-              baseUrl: resolvedBaseUrl,
-              apiKey: '',
-              ...(inheritFromId !== undefined ? { inheritKeyFromModelId: inheritFromId } : {}),
-            });
-            resolvedModelId = created.id;
-            createdModelsRef.current = { ...createdModelsRef.current, [modelChoice]: created.id };
-          }
-        }
-      }
+      const resolvedModelId =
+        usesModelPicker && aiModelId !== '' ? Number(aiModelId) : undefined;
 
       const manualEquity = equityPayload(equity);
       const trader = await api.createTrader({
@@ -822,15 +729,15 @@ export function NewTraderModal({
                     <Badge tone="up" className="num">
                       零 LLM · 确定性引擎
                     </Badge>
-                  ) : modelChoice === '' ? (
+                  ) : aiModelId === '' ? (
                     <span className="inline-flex items-center gap-1.5 text-ink-lo">
-                      默认预设
+                      全局默认
                       <Badge tone="accent" className="num">
-                        {AI_MANAGED_PRESET_MODEL}
+                        {defaultEntry ? splitModelLeaf(defaultEntry.model.model).leaf : '未设置'}
                       </Badge>
                     </span>
                   ) : (
-                    <Badge tone="accent">自定义模型赛马</Badge>
+                    <Badge tone="accent">指定模型赛马</Badge>
                   )}
                 </div>
                 <RiskProfileComparisonCards
@@ -841,94 +748,17 @@ export function NewTraderModal({
                   <div className="space-y-2 border-t border-base-750/80 pt-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                       <span className="font-medium text-ink-hi">AI 模型（可选 · 支持多模型赛马）</span>
-                      {modelChoice === '' && (
-                        <Badge tone="accent" className="num">
-                          默认 {AI_MANAGED_PRESET_MODEL}
-                        </Badge>
-                      )}
                     </div>
-                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
-                      <Field label="模型厂商">
-                        <Select
-                          value={providerId}
-                          onChange={(e) => {
-                            setProviderId(e.target.value);
-                            setModelChoice('');
-                            setModelQuery('');
-                            setAiModelId('');
-                          }}
-                        >
-                          <option value="">使用系统默认预设模型</option>
-                          {providers.map((provider) => (
-                            <option key={provider.id} value={provider.id}>
-                              {provider.label}
-                              {(() => {
-                                const n = (models ?? []).filter((m) => m.provider === provider.id).length;
-                                return n > 0 ? `（已配 ${n} 个）` : '';
-                              })()}
-                            </option>
-                          ))}
-                        </Select>
-                      </Field>
-
-                      <Field label="模型">
-                        <Select
-                          value={modelChoice}
-                          disabled={!providerId}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            setModelChoice(value);
-                            setAiModelId(value === '' || value.startsWith('new:') ? '' : Number(value));
-                          }}
-                        >
-                          <option value="">
-                            {providerId ? '使用系统默认预设模型' : '已选用系统预设模型'}
-                          </option>
-                          {shownConfigured.length > 0 && (
-                            <optgroup label="已配置">
-                              {shownConfigured.map((model) => (
-                                <option key={model.id} value={model.id}>
-                                  {model.label} · {model.model}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                          {shownAvailable.length > 0 && (
-                            <optgroup label={availableModels.live ? '厂商可用模型' : '厂商建议'}>
-                              {shownAvailable.map((id) => (
-                                <option key={id} value={'new:' + id}>
-                                  {id}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                        </Select>
-                      </Field>
-                    </div>
-                    {providerId && (
-                      <div className="flex items-center gap-1.5">
-                        <TextInput
-                          value={modelQuery}
-                          onChange={(event) => setModelQuery(event.target.value)}
-                          placeholder="快速筛选当前厂商模型…"
-                          aria-label="搜索模型"
-                          className="h-8 text-xs"
-                        />
-                        {modelQuery && (
-                          <Button size="sm" onClick={() => setModelQuery('')}>
-                            清空
-                          </Button>
-                        )}
-                      </div>
-                    )}
-                    <p className="text-[11px] text-ink-faint">
-                      留空即走系统默认预设模型（{AI_MANAGED_PRESET_MODEL}）；也可任选已配置模型与实盘同档位赛马对照。
-                      {providers.length === 0 && (
-                        <Link to="/models" onClick={onClose} className="ml-1 font-medium text-accent underline">
-                          前往添加更多模型 →
-                        </Link>
-                      )}
-                    </p>
+                    <ModelCascadePicker
+                      value={aiModelId}
+                      onChange={setAiModelId}
+                      providers={providerRows}
+                      defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                      allowDefault
+                      onNavigateModels={onClose}
+                      helperText="留空跟随全局默认模型；也可指定任意已添加厂商的模型同档位赛马。"
+                      compact
+                    />
                   </div>
                 )}
                 {mode === 'quant' && (
@@ -981,98 +811,21 @@ export function NewTraderModal({
                   ))}
                 </div>
 
-                {/* 可选 AI 模型选择器（留空 = 使用系统预设模型，便于多模型赛马） */}
+                {/* 可选 AI 模型选择器（留空 = 跟随全局默认模型，便于多模型赛马） */}
                 <div className="space-y-2 border-t border-base-750/80 pt-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                     <span className="font-medium text-ink-hi">AI 模型（可选 · 支持多模型赛马）</span>
-                    {modelChoice === '' && (
-                      <Badge tone="accent" className="num">
-                        默认 {AI_MANAGED_PRESET_MODEL}
-                      </Badge>
-                    )}
                   </div>
-                  <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
-                    <Field label="模型厂商">
-                      <Select
-                        value={providerId}
-                        onChange={(e) => {
-                          setProviderId(e.target.value);
-                          setModelChoice('');
-                          setModelQuery('');
-                          setAiModelId('');
-                        }}
-                      >
-                        <option value="">使用系统默认预设模型</option>
-                        {providers.map((provider) => (
-                          <option key={provider.id} value={provider.id}>
-                            {provider.label}
-                            {(() => {
-                              const n = (models ?? []).filter((m) => m.provider === provider.id).length;
-                              return n > 0 ? `（已配 ${n} 个）` : '';
-                            })()}
-                          </option>
-                        ))}
-                      </Select>
-                    </Field>
-
-                    <Field label="模型">
-                      <Select
-                        value={modelChoice}
-                        disabled={!providerId}
-                        onChange={(e) => {
-                          const value = e.target.value;
-                          setModelChoice(value);
-                          setAiModelId(value === '' || value.startsWith('new:') ? '' : Number(value));
-                        }}
-                      >
-                        <option value="">
-                          {providerId ? '使用系统默认预设模型' : '已选用系统预设模型'}
-                        </option>
-                        {shownConfigured.length > 0 && (
-                          <optgroup label="已配置">
-                            {shownConfigured.map((model) => (
-                              <option key={model.id} value={model.id}>
-                                {model.label} · {model.model}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                        {shownAvailable.length > 0 && (
-                          <optgroup label={availableModels.live ? '厂商可用模型' : '厂商建议'}>
-                            {shownAvailable.map((id) => (
-                              <option key={id} value={'new:' + id}>
-                                {id}
-                              </option>
-                            ))}
-                          </optgroup>
-                        )}
-                      </Select>
-                    </Field>
-                  </div>
-                  {providerId && (
-                    <div className="flex items-center gap-1.5">
-                      <TextInput
-                        value={modelQuery}
-                        onChange={(event) => setModelQuery(event.target.value)}
-                        placeholder="快速筛选当前厂商模型…"
-                        aria-label="搜索模型"
-                        className="h-8 text-xs"
-                      />
-                      {modelQuery && (
-                        <Button size="sm" onClick={() => setModelQuery('')}>
-                          清空
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                  <p className="text-[11px] text-ink-faint">
-                    留空即走系统默认预设模型（{AI_MANAGED_PRESET_MODEL}）；也可任选已配置模型创建多台机器人同起点赛马。
-                    {providers.length === 0 && (
-                      <Link to="/models" onClick={onClose} className="ml-1 font-medium text-accent underline">
-                        前往添加更多模型 →
-                      </Link>
-                    )}
-                  </p>
+                  <ModelCascadePicker
+                    value={aiModelId}
+                    onChange={setAiModelId}
+                    providers={providerRows}
+                    defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                    allowDefault
+                    onNavigateModels={onClose}
+                    helperText="留空跟随全局默认模型；也可指定不同厂商的模型创建多台机器人同起点赛马。"
+                    compact
+                  />
                 </div>
 
                 {requiresLiveAck && (
@@ -1143,98 +896,13 @@ export function NewTraderModal({
                 </Field>
 
                 {usesModelPicker && (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
-                      <Field label="模型厂商">
-                        <Select
-                          value={providerId}
-                          disabled={providers.length === 0}
-                          onChange={(e) => {
-                            setProviderId(e.target.value);
-                            setModelChoice('');
-                            setModelQuery('');
-                            setAiModelId('');
-                          }}
-                        >
-                          <option value="">{providers.length === 0 ? '暂无已配厂商' : '请选择厂商'}</option>
-                          {providers.map((provider) => (
-                            <option key={provider.id} value={provider.id}>
-                              {provider.label}
-                              {(() => {
-                                const n = (models ?? []).filter((m) => m.provider === provider.id).length;
-                                return n > 0 ? `（已配 ${n} 个）` : '';
-                              })()}
-                            </option>
-                          ))}
-                        </Select>
-                      </Field>
-
-                      <Field label="模型">
-                        <Select
-                          value={modelChoice}
-                          disabled={!providerId}
-                          onChange={(e) => {
-                            const value = e.target.value;
-                            setModelChoice(value);
-                            setAiModelId(value.startsWith('new:') ? '' : Number(value));
-                          }}
-                        >
-                          <option value="">{providerId ? '请选择模型' : '先选模型厂商'}</option>
-                          {shownConfigured.length > 0 && (
-                            <optgroup label="已配置">
-                              {shownConfigured.map((model) => (
-                                <option key={model.id} value={model.id}>
-                                  {model.label} · {model.model}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                          {shownAvailable.length > 0 && (
-                            <optgroup label={availableModels.live ? '厂商可用模型' : '厂商建议'}>
-                              {shownAvailable.map((id) => (
-                                <option key={id} value={'new:' + id}>
-                                  {id}
-                                </option>
-                              ))}
-                            </optgroup>
-                          )}
-                        </Select>
-                      </Field>
-                    </div>
-
-                    {providerId && (
-                      <div className="flex items-center gap-1.5">
-                        <TextInput
-                          value={modelQuery}
-                          onChange={(event) => setModelQuery(event.target.value)}
-                          placeholder="快速筛选当前厂商模型…"
-                          aria-label="搜索模型"
-                          className="h-8 text-xs"
-                        />
-                        {modelQuery && (
-                          <Button size="sm" onClick={() => setModelQuery('')}>
-                            清空
-                          </Button>
-                        )}
-                      </div>
-                    )}
-
-                    {discovering && <p className="text-xs text-ink-faint">正在读取可用模型…</p>}
-                    {!discovering && providerId && availableModels.live && (
-                      <p className="text-xs text-ink-faint">已配置模型在前，厂商可用模型在后（选择后者将自动建记录）。</p>
-                    )}
-                    {modelQuery && shownConfigured.length === 0 && shownAvailable.length === 0 && (
-                      <p className="text-xs text-ink-faint">没有匹配「{modelQuery}」的模型。</p>
-                    )}
-                    {providerId && !discovering && providerDiscovery && !providerDiscovery.ok && (
-                      <p className="text-xs text-warn">{providerDiscovery.message}</p>
-                    )}
-                    {providerId && !discovering && !providerDiscovery && !canDiscover && (
-                      <p className="text-xs text-ink-faint">
-                        该厂商尚未配置密钥，无法拉取实时模型列表。
-                      </p>
-                    )}
-                  </div>
+                  <ModelCascadePicker
+                    value={aiModelId}
+                    onChange={setAiModelId}
+                    providers={providerRows}
+                    defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                    onNavigateModels={onClose}
+                  />
                 )}
               </div>
             )}

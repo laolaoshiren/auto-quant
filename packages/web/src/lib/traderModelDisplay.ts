@@ -12,15 +12,16 @@ export interface AiModelSummaryRef {
   label: string;
   model: string;
   provider: string;
+  providerName?: string;
 }
 
 export interface TraderModelDisplay {
   kind: 'none' | 'preset' | 'custom' | 'loading' | 'missing';
   /** 主展示名（如 `deepseek-v4.1-flash`、`minimax-m4`、`0 Token`）。 */
   name: string;
-  /** 次级来源/提示（如 `系统预设`、`magpie 预设`、`workbuddy`、`纯量化引擎`）。 */
+  /** 次级来源/提示（如 `Magpie 网关`、`OpenAI 主号 · 默认`、`纯量化引擎`）。 */
   sub: string;
-  /** 悬停完整说明（含完整 `provider/model` 标识）。 */
+  /** 悬停完整说明（含完整 `厂商 · model` 标识）。 */
   title: string;
   /** 用于列表搜索框匹配的小写拼接文本。 */
   searchText: string;
@@ -38,16 +39,48 @@ function splitModelId(raw: string): { channel: string; leaf: string } {
   };
 }
 
+function formatDefaultDisplay(
+  models: ReadonlyArray<AiModelSummaryRef> | null | undefined,
+  defaultAiModelId: number | null | undefined,
+  fallbackReason?: string,
+): TraderModelDisplay {
+  const defModel =
+    typeof defaultAiModelId === 'number' && Number.isFinite(defaultAiModelId) && models
+      ? models.find((m) => m.id === defaultAiModelId)
+      : undefined;
+  if (defModel) {
+    const parts = splitModelId(defModel.model);
+    const via = defModel.providerName?.trim() || parts.channel || defModel.label.trim() || defModel.provider;
+    const sub = via ? `${via} · 默认` : '全局默认';
+    const title = `全局默认模型：${via ? `${via} · ` : ''}${defModel.model}${fallbackReason ?? '（可在配置中切换其他厂商模型）'}`;
+    return {
+      kind: 'preset',
+      name: parts.leaf || defModel.label || defModel.provider,
+      sub,
+      title,
+      searchText: `${defModel.model} ${parts.leaf} ${parts.channel} ${via} 全局默认 默认`.toLowerCase(),
+    };
+  }
+  const presetParts = splitModelId(AI_MANAGED_PRESET_MODEL);
+  return {
+    kind: 'preset',
+    name: presetParts.leaf,
+    sub: '默认模型',
+    title: `默认模型：${AI_MANAGED_PRESET_MODEL}${fallbackReason ?? '（可在「AI 模型」中星标任意模型作为全局默认）'}`,
+    searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 默认模型 系统预设`.toLowerCase(),
+  };
+}
+
 /**
- * 解析机器人列表页展示的模型名称与来源提示，与详情页 `TraderPage` 保持同一口径：
+ * 解析机器人列表页展示的模型名称与厂商提示，与详情页 `TraderPage` 保持同一口径：
  * - `quant`：纯量化零 LLM（`0 Token` / `纯量化引擎`）；
- * - `ai_managed`：系统预设模型（`AI_MANAGED_PRESET_MODEL`）；
- * - `ai_native` 且 `aiNativeUsePresetModel === true`（或模型已缺失回落）：系统预设模型；
- * - 其余显式绑定模型：展示短模型名 + 通道前缀（悬停显示完整 `label · model`）。
+ * - `ai_managed` / `ai_native` 跟随默认：优先展示已星标的全局默认 ⭐ 模型及厂商名；
+ * - 其余显式绑定模型：展示短模型名 + 自定义厂商名（悬停显示完整 `厂商 · model`）。
  */
 export function resolveTraderModelDisplay(
   trader: TraderModelRef,
   models: ReadonlyArray<AiModelSummaryRef> | null | undefined,
+  defaultAiModelId?: number | null,
 ): TraderModelDisplay {
   if (trader.mode === 'quant') {
     return {
@@ -59,25 +92,12 @@ export function resolveTraderModelDisplay(
     };
   }
 
-  const presetParts = splitModelId(AI_MANAGED_PRESET_MODEL);
   if (trader.mode === 'ai_managed' && trader.aiManagedUsePresetModel !== false) {
-    return {
-      kind: 'preset',
-      name: presetParts.leaf,
-      sub: 'magpie 预设',
-      title: `智能托管预设模型：${AI_MANAGED_PRESET_MODEL}`,
-      searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} magpie 预设`.toLowerCase(),
-    };
+    return formatDefaultDisplay(models, defaultAiModelId);
   }
 
   if (isAiNative(trader.mode) && trader.aiNativeUsePresetModel === true) {
-    return {
-      kind: 'preset',
-      name: presetParts.leaf,
-      sub: '系统预设',
-      title: `系统默认预设模型：${AI_MANAGED_PRESET_MODEL}（可在配置中切换其他模型赛马）`,
-      searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 系统预设`.toLowerCase(),
-    };
+    return formatDefaultDisplay(models, defaultAiModelId);
   }
 
   if (models == null) {
@@ -98,9 +118,11 @@ export function resolveTraderModelDisplay(
   if (matched) {
     const parts = splitModelId(matched.model);
     const label = matched.label.trim();
-    const sub = parts.channel || (label && label !== parts.leaf ? label : matched.provider);
-    const title =
-      label && !label.includes(matched.model) && label !== matched.model
+    const providerName = matched.providerName?.trim() || '';
+    const sub = providerName || parts.channel || (label && label !== parts.leaf ? label : matched.provider);
+    const title = providerName
+      ? `${providerName} · ${matched.model}`
+      : label && !label.includes(matched.model) && label !== matched.model
         ? `${label} · ${matched.model}`
         : matched.model;
     return {
@@ -108,18 +130,12 @@ export function resolveTraderModelDisplay(
       name: parts.leaf || label || matched.provider,
       sub,
       title,
-      searchText: `${matched.model} ${parts.leaf} ${parts.channel} ${label} ${matched.provider}`.toLowerCase(),
+      searchText: `${matched.model} ${parts.leaf} ${parts.channel} ${providerName} ${label} ${matched.provider}`.toLowerCase(),
     };
   }
 
   if (isAiNative(trader.mode) || trader.mode === 'ai_managed') {
-    return {
-      kind: 'preset',
-      name: presetParts.leaf,
-      sub: trader.mode === 'ai_managed' ? 'magpie 预设' : '系统预设',
-      title: `系统默认预设模型：${AI_MANAGED_PRESET_MODEL}（未绑定自定义模型，自动回落系统预设）`,
-      searchText: `${AI_MANAGED_PRESET_MODEL} ${presetParts.leaf} 系统预设 magpie 预设`.toLowerCase(),
-    };
+    return formatDefaultDisplay(models, defaultAiModelId, '（未绑定指定模型，自动回落全局默认）');
   }
 
   return {
