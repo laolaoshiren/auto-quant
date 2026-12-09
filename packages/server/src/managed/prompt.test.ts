@@ -1250,7 +1250,7 @@ test('★ Stage 2 cycle 空间前置、多原型选票、常规周期笔记直�
     confidence: 75,
     nowMs,
   });
-  const activeNotes = managedNotesStore.listActive(trader.id);
+  const activeNotes = managedNotesStore.listActive(trader.id, nowMs);
 
   const cycleRes = await runManagedRadarCycle({
     config: cfg,

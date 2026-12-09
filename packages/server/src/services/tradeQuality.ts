@@ -52,7 +52,11 @@ export type TradeQualityReportWithPlaybook = TradeQualityReport & {
   byPlaybook?: TradeQualityPlaybookRow[];
 };
 import { agentMemory } from '../store/agentStore.js';
-import { aiSkippedOutcomes, type UpdateAiSkippedOutcomeEvalInput } from '../store/aiNativeStore.js';
+import {
+  aiSkippedOutcomes,
+  aiTrajectories,
+  type UpdateAiSkippedOutcomeEvalInput,
+} from '../store/aiNativeStore.js';
 import { traders } from '../store/repositories.js';
 
 const log = createLogger('analytics');
@@ -565,6 +569,7 @@ export async function backfillTradeCounterfactuals(
                   netPnl: Number(row.net_pnl ?? 0),
                   closeReason: row.close_reason || 'unknown',
                   playbook: normalizeAiNativePlaybook(row.playbook),
+                  regime: aiTrajectories.findRegimeAt(traderId, row.opened_at),
                   holdMinutes,
                   counterfactual: {
                     price4h: evaluation.price4h,

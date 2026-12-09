@@ -24,6 +24,8 @@ import {
   aiPlaybookRules,
   aiSkippedOutcomes,
   aiTrajectories,
+  createTrajectoryRegimeLookup,
+  earliestRegimeSinceIso,
   playbookEffectiveWeight,
   truncateBriefJson,
 } from './aiNativeStore.js';
@@ -312,6 +314,83 @@ test('★★★ aiTrajectories 严格按单机 MAX_TRAJECTORIES_PER_TRADER (2000
   const newest = aiTrajectories.list(traderId, { limit: 1 })[0]!;
   assert.equal(newest.cycleNumber, 2005);
   assert.ok(aiTrajectories.getById(otherId), '不得误删其他机器人的轨迹');
+});
+
+test('★★★ aiTrajectories.listRegimeIndex / findRegimeAt 与 lookup 精确透传行情格局（跳过空值与越窗）', () => {
+  aiTrajectories.insert({
+    traderId,
+    decisionRecordId: 501,
+    cycleNumber: 10,
+    regime: 'range_neutral',
+    createdAt: '2026-12-09T00:00:00.000Z',
+  });
+  aiTrajectories.insert({
+    traderId,
+    decisionRecordId: 502,
+    cycleNumber: 11,
+    regime: '   ',
+    createdAt: '2026-12-09T00:15:00.000Z',
+  });
+  aiTrajectories.insert({
+    traderId,
+    decisionRecordId: 503,
+    cycleNumber: 12,
+    regime: 'bull_momentum',
+    createdAt: '2026-12-09T01:00:30.000Z',
+  });
+  aiTrajectories.insert({
+    traderId: otherTraderId,
+    decisionRecordId: 503,
+    cycleNumber: 12,
+    regime: 'bear_momentum',
+    createdAt: '2026-12-09T01:00:30.000Z',
+  });
+
+  const rows = aiTrajectories.listRegimeIndex(traderId);
+  assert.equal(rows.length, 2, '空白 regime 与他机记录必须被过滤');
+  const lookup = createTrajectoryRegimeLookup([...rows].reverse());
+
+  // 市价开仓：先下单(01:00:00)后写轨迹(01:00:30)，落在 +120s 宽限内命中当轮 bull_momentum
+  assert.equal(lookup.atTimestamp('2026-12-09T01:00:00.000Z'), 'bull_momentum');
+  // 限价成交：开仓于 00:40:00，前向跳过空白 #11 命中 #10 range_neutral（不被 20m 后的 #12 抢占）
+  assert.equal(lookup.atTimestamp('2026-12-09T00:40:00.000Z'), 'range_neutral');
+  // 超过前向 2h 窗口返回 null
+  assert.equal(lookup.atTimestamp('2026-12-09T03:05:00.000Z'), null);
+  // 放弃候选优先按 decisionRecordId / cycleNumber 精确命中，再回退时间戳
+  assert.equal(
+    lookup.forSkipped({
+      decisionRecordId: 501,
+      cycleNumber: 99,
+      createdAt: '2026-12-09T05:00:00.000Z',
+    }),
+    'range_neutral',
+  );
+  assert.equal(
+    lookup.forSkipped({
+      decisionRecordId: null,
+      cycleNumber: 12,
+      createdAt: '2026-12-09T05:00:00.000Z',
+    }),
+    'bull_momentum',
+  );
+  assert.equal(
+    lookup.forSkipped({
+      decisionRecordId: null,
+      cycleNumber: null,
+      createdAt: '2026-12-09T00:20:00.000Z',
+    }),
+    'range_neutral',
+  );
+
+  // 单点 SQL 索引查询与 earliestRegimeSinceIso 前推 2h 一致
+  assert.equal(aiTrajectories.findRegimeAt(traderId, '2026-12-09T01:00:00.000Z'), 'bull_momentum');
+  assert.equal(aiTrajectories.findRegimeAt(traderId, '2026-12-09T00:40:00.000Z'), 'range_neutral');
+  assert.equal(aiTrajectories.findRegimeAt(traderId, '2026-12-09T03:05:00.000Z'), null);
+  assert.equal(
+    earliestRegimeSinceIso(['2026-12-09T04:00:00.000Z', '2026-12-09T02:00:00.000Z', null]),
+    '2026-12-09T00:00:00.000Z',
+  );
+  assert.equal(earliestRegimeSinceIso([null, 'invalid']), undefined);
 });
 
 /* -------------------------------------------------------------------------- */

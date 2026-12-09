@@ -41,6 +41,116 @@ export const MAX_BRIEF_JSON_BYTES = 32 * 1024;
 /** 单台机器人保留的已回填（`+24h` 完成）放弃机会记录上限。 */
 export const MAX_SKIPPED_OUTCOMES_PER_TRADER = 5000;
 
+/** 开仓后允许匹配当轮轨迹的宽限窗（先执行下单再写轨迹，小于最短 3m 复查间隔）。 */
+export const REGIME_POST_OPEN_SLACK_MS = 120_000;
+/** 开仓或限价成交前向回溯最近非空 `regime` 轨迹的最大窗口（覆盖 15m 常规与 60m 预约）。 */
+export const REGIME_PRE_OPEN_WINDOW_MS = 2 * 3_600_000;
+
+export interface AiTrajectoryRegimeRow {
+  decisionRecordId: number | null;
+  cycleNumber: number | null;
+  regime: string;
+  createdAt: string;
+}
+
+export interface TrajectoryRegimeLookup {
+  /** 按开仓/事件 UTC 时间戳解析最近一次非空 `regime`（优先当轮 +120s 宽限，否则前向 ≤2h）。 */
+  atTimestamp(iso: string | null | undefined): string | null;
+  /** 为放弃候选解析 `regime`：优先 `decisionRecordId` / `cycleNumber` 精确命中，回退时间戳。 */
+  forSkipped(item: {
+    decisionRecordId?: number | null;
+    cycleNumber?: number | null;
+    createdAt: string;
+  }): string | null;
+}
+
+/**
+ * 计算批量拉取 `regime` 时间线所需的 `sinceIso`（取最早有效时间再前推 `REGIME_PRE_OPEN_WINDOW_MS`），
+ * 避免仓位开在查询窗口之前、平在窗口之内时漏匹配入场行情格局。
+ */
+export function earliestRegimeSinceIso(
+  timestamps: readonly (string | null | undefined)[],
+): string | undefined {
+  let minMs = Number.POSITIVE_INFINITY;
+  for (const iso of timestamps) {
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms < minMs) minMs = ms;
+  }
+  return Number.isFinite(minMs) ? new Date(minMs - REGIME_PRE_OPEN_WINDOW_MS).toISOString() : undefined;
+}
+
+/** 基于轻量 `ai_trajectories` 格局行构造 O(1)/早停内存索引（纯函数，不依赖 SQL 排序）。 */
+export function createTrajectoryRegimeLookup(
+  rows: readonly AiTrajectoryRegimeRow[],
+): TrajectoryRegimeLookup {
+  const timeline: Array<{
+    tsMs: number;
+    regime: string;
+    decisionRecordId: number | null;
+    cycleNumber: number | null;
+  }> = [];
+  for (const row of rows) {
+    const regime = typeof row.regime === 'string' ? row.regime.trim() : '';
+    if (!regime) continue;
+    const tsMs = Date.parse(row.createdAt);
+    if (!Number.isFinite(tsMs)) continue;
+    timeline.push({
+      tsMs,
+      regime,
+      decisionRecordId: row.decisionRecordId,
+      cycleNumber: row.cycleNumber,
+    });
+  }
+  timeline.sort((a, b) => b.tsMs - a.tsMs);
+
+  const byDecisionId = new Map<number, string>();
+  const byCycleNumber = new Map<number, string>();
+  for (const entry of timeline) {
+    if (
+      entry.decisionRecordId !== null &&
+      Number.isFinite(entry.decisionRecordId) &&
+      !byDecisionId.has(entry.decisionRecordId)
+    ) {
+      byDecisionId.set(entry.decisionRecordId, entry.regime);
+    }
+    if (
+      entry.cycleNumber !== null &&
+      Number.isFinite(entry.cycleNumber) &&
+      !byCycleNumber.has(entry.cycleNumber)
+    ) {
+      byCycleNumber.set(entry.cycleNumber, entry.regime);
+    }
+  }
+
+  const atTimestamp = (iso: string | null | undefined): string | null => {
+    if (!iso) return null;
+    const targetMs = Date.parse(iso);
+    if (!Number.isFinite(targetMs)) return null;
+    for (const entry of timeline) {
+      if (entry.tsMs > targetMs + REGIME_POST_OPEN_SLACK_MS) continue;
+      if (targetMs - entry.tsMs > REGIME_PRE_OPEN_WINDOW_MS) break;
+      return entry.regime;
+    }
+    return null;
+  };
+
+  return {
+    atTimestamp,
+    forSkipped(item) {
+      if (typeof item.decisionRecordId === 'number' && Number.isFinite(item.decisionRecordId)) {
+        const hit = byDecisionId.get(item.decisionRecordId);
+        if (hit) return hit;
+      }
+      if (typeof item.cycleNumber === 'number' && Number.isFinite(item.cycleNumber)) {
+        const hit = byCycleNumber.get(item.cycleNumber);
+        if (hit) return hit;
+      }
+      return atTimestamp(item.createdAt);
+    },
+  };
+}
+
 export const PLAYBOOK_MAX_ACTIVE_RULES = AI_NATIVE_SAFETY_BOUNDS.playbookMaxActiveRules;
 export const PLAYBOOK_MIN_SAMPLE_COUNT = AI_NATIVE_SAFETY_BOUNDS.playbookMinSampleCount;
 export const PLAYBOOK_MAX_COUNTEREXAMPLES = AI_NATIVE_SAFETY_BOUNDS.playbookMaxCounterexamples;
@@ -487,6 +597,74 @@ export const aiTrajectories = {
         );
     const mapped = rows.map(toTrajectory);
     return options.order === 'asc' ? mapped.reverse() : mapped;
+  },
+
+  /** 仅读取非空 `regime` 轻量时间线（跳过 `brief_json` / `tool_trace_json` 反序列化）。 */
+  listRegimeIndex(
+    traderId: number,
+    options: { limit?: number; sinceIso?: string } = {},
+  ): AiTrajectoryRegimeRow[] {
+    interface RawRegimeRow {
+      decision_record_id: number | null;
+      cycle_number: number | null;
+      regime: string;
+      created_at: string;
+    }
+    const limit = clampPageLimit(
+      options.limit ?? MAX_TRAJECTORIES_PER_TRADER,
+      MAX_TRAJECTORIES_PER_TRADER,
+      MAX_TRAJECTORIES_PER_TRADER,
+    );
+    const rows = options.sinceIso
+      ? getDb().all<RawRegimeRow>(
+          `SELECT decision_record_id, cycle_number, regime, created_at
+             FROM ai_trajectories
+            WHERE trader_id = ? AND created_at >= ?
+              AND regime IS NOT NULL AND TRIM(regime) != ''
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?`,
+          traderId,
+          options.sinceIso,
+          limit,
+        )
+      : getDb().all<RawRegimeRow>(
+          `SELECT decision_record_id, cycle_number, regime, created_at
+             FROM ai_trajectories
+            WHERE trader_id = ?
+              AND regime IS NOT NULL AND TRIM(regime) != ''
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?`,
+          traderId,
+          limit,
+        );
+    return rows.map((r) => ({
+      decisionRecordId: r.decision_record_id,
+      cycleNumber: r.cycle_number,
+      regime: r.regime.trim(),
+      createdAt: r.created_at,
+    }));
+  },
+
+  /** 单点索引查询：解析某笔成交 `openedAt` 对应的非空市场格局标签。 */
+  findRegimeAt(traderId: number, iso: string | null | undefined): string | null {
+    if (!iso) return null;
+    const targetMs = Date.parse(iso);
+    if (!Number.isFinite(targetMs)) return null;
+    const minIso = new Date(targetMs - REGIME_PRE_OPEN_WINDOW_MS).toISOString();
+    const maxIso = new Date(targetMs + REGIME_POST_OPEN_SLACK_MS).toISOString();
+    const row = getDb().get<{ regime: string }>(
+      `SELECT regime
+         FROM ai_trajectories
+        WHERE trader_id = ? AND created_at >= ? AND created_at <= ?
+          AND regime IS NOT NULL AND TRIM(regime) != ''
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1`,
+      traderId,
+      minIso,
+      maxIso,
+    );
+    const clean = row?.regime?.trim();
+    return clean ? clean : null;
   },
 
   /** 统计单台机器人已保存的轨迹条数。 */

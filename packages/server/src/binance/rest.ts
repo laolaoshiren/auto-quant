@@ -162,6 +162,52 @@ export function isTradingPriorityRequest(method: HttpMethod, path: string): bool
 /** Binance resets `X-MBX-USED-WEIGHT-1M` on its own one-minute boundary. */
 export const WEIGHT_WINDOW_MS = 60_000;
 
+/** 权重软限速 `WARN` 最短合并间隔（ms）；实际抑制窗取 `max(本值, waitMs)`，防并发扇出刷屏。 */
+export const WEIGHT_PAUSE_WARN_MIN_GAP_MS = 5_000;
+
+export interface WeightPauseWarnState {
+  lastWarnAt: number;
+  suppressedUntil: number;
+  suppressedCount: number;
+}
+
+/**
+ * 判断本次权重软限速暂停是否应输出 `WARN` 日志（纯函数，便于单测）。
+ *
+ * 多个并发请求同时撞上 75% 软限速时仅由首个请求输出告警，同一暂停窗内的重复等待
+ * 折叠计数；若同分钟窗口内再次触发则附带合并条数，跨窗或时钟回拨后自动清零。
+ */
+export function evaluateWeightPauseWarn(
+  state: WeightPauseWarnState,
+  nowMs: number,
+  waitMs: number,
+): { emit: boolean; coalesced: number; next: WeightPauseWarnState } {
+  if (state.lastWarnAt > 0 && nowMs >= state.lastWarnAt && nowMs < state.suppressedUntil) {
+    return {
+      emit: false,
+      coalesced: 0,
+      next: {
+        lastWarnAt: state.lastWarnAt,
+        suppressedUntil: state.suppressedUntil,
+        suppressedCount: state.suppressedCount + 1,
+      },
+    };
+  }
+  const sameWindow =
+    state.lastWarnAt > 0 && nowMs >= state.lastWarnAt && nowMs - state.lastWarnAt <= WEIGHT_WINDOW_MS;
+  const coalesced = sameWindow ? state.suppressedCount : 0;
+  const cooldownMs = Math.max(WEIGHT_PAUSE_WARN_MIN_GAP_MS, Math.max(0, waitMs));
+  return {
+    emit: true,
+    coalesced,
+    next: {
+      lastWarnAt: nowMs,
+      suppressedUntil: nowMs + cooldownMs,
+      suppressedCount: 0,
+    },
+  };
+}
+
 /** 定时自动重校服务器时间周期（30 分钟），防止主机时钟慢漂导致集中 `-1021`。 */
 export const TIME_SYNC_INTERVAL_MS = 30 * 60_000;
 
@@ -294,6 +340,12 @@ export class BinanceRest {
    * bot) or resets too early (a burst straight into a 429).
    */
   private weightWindowStart = 0;
+  /** 权重软限速告警合并状态：避免并发扇出命中 75% 时同毫秒刷屏数十条 WARN。 */
+  private weightPauseWarnState: WeightPauseWarnState = {
+    lastWarnAt: 0,
+    suppressedUntil: 0,
+    suppressedCount: 0,
+  };
   /** Requests currently in flight, used to bound fan-out width. */
   private inFlight = 0;
   private readonly maxInFlight: number;
@@ -722,10 +774,16 @@ export class BinanceRest {
     const waitMs = this.weightPauseMs(now);
     if (waitMs <= 0) return;
 
-    const charged = this.decayedWeight(now);
-    log.warn(
-      `weight budget ~${Math.round(charged)}/${this.weightLimitPerMinute} consumed; pausing ${waitMs}ms`,
-    );
+    const gate = evaluateWeightPauseWarn(this.weightPauseWarnState, now, waitMs);
+    this.weightPauseWarnState = gate.next;
+    if (gate.emit) {
+      const charged = this.decayedWeight(now);
+      const suffix =
+        gate.coalesced > 0 ? ` (coalesced ${gate.coalesced} duplicate warnings)` : '';
+      log.warn(
+        `weight budget ~${Math.round(charged)}/${this.weightLimitPerMinute} consumed; pausing ${waitMs}ms${suffix}`,
+      );
+    }
     await sleep(waitMs);
   }
 

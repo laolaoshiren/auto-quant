@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import {
   BinanceRest,
   decayWeight,
+  evaluateWeightPauseWarn,
   isTradingPriorityRequest,
   MAX_IN_FLIGHT_REQUESTS,
   preserveBigIds,
   reanchorWindow,
   WEIGHT_LIMIT_DEFAULT,
+  WEIGHT_PAUSE_WARN_MIN_GAP_MS,
   WEIGHT_WINDOW_MS,
 } from './rest.js';
+import { setLogSink } from '../logger.js';
 
 /**
  * Request-weight admission control.
@@ -590,4 +593,76 @@ test('★★★ P2-4：syncTime 单飞锁去重并发校时、30 分钟自动重
   assert.ok(urls.some((u) => u.includes('/fapi/v1/balance')));
   pending.shift()?.resolve(jsonResponse([]));
   await resyncReq;
+});
+
+test('★★★ evaluateWeightPauseWarn 合并同暂停窗并发刷屏并在跨窗后清零计数', () => {
+  let state = { lastWarnAt: 0, suppressedUntil: 0, suppressedCount: 0 };
+  const t0 = 1_000_000;
+
+  // 47 个并发请求在 100ms 内撞上 10s 暂停：仅第 1 条输出，其余 46 条折叠
+  const first = evaluateWeightPauseWarn(state, t0, 10_000);
+  assert.equal(first.emit, true);
+  assert.equal(first.coalesced, 0);
+  state = first.next;
+
+  for (let i = 1; i <= 46; i += 1) {
+    const dup = evaluateWeightPauseWarn(state, t0 + i * 2, 10_000 - i * 2);
+    assert.equal(dup.emit, false);
+    state = dup.next;
+  }
+  assert.equal(state.suppressedCount, 46);
+
+  // 同分钟窗口内 10s 暂停结束仍超限：输出第 2 条并携带 coalesced=46
+  const second = evaluateWeightPauseWarn(state, t0 + 10_000, 1_000);
+  assert.equal(second.emit, true);
+  assert.equal(second.coalesced, 46);
+  state = second.next;
+
+  // waitMs 很短（1s）时仍遵守 WEIGHT_PAUSE_WARN_MIN_GAP_MS（5s）最短间隔
+  const tooSoon = evaluateWeightPauseWarn(state, t0 + 10_000 + WEIGHT_PAUSE_WARN_MIN_GAP_MS - 1, 1_000);
+  assert.equal(tooSoon.emit, false);
+  state = tooSoon.next;
+
+  // 跨过 60s 权重窗口后再次触发：不携带陈旧折叠计数
+  const nextWindow = evaluateWeightPauseWarn(state, t0 + 10_000 + WEIGHT_WINDOW_MS + 1, 5_000);
+  assert.equal(nextWindow.emit, true);
+  assert.equal(nextWindow.coalesced, 0);
+
+  // 时钟回拨时不被永久锁死抑制
+  const clockBack = evaluateWeightPauseWarn(nextWindow.next, t0, 5_000);
+  assert.equal(clockBack.emit, true);
+  assert.equal(clockBack.coalesced, 0);
+});
+
+test('★★★ BinanceRest 并发命中 75% 权重软限速时仅输出 1 条 WARN', async () => {
+  const rest = makeRest(6);
+  rest.weightLimitPerMinute = 100;
+  // 设窗口仅剩 ~150ms 且衰减后仍 ≥ 75（40_000 * 150 / 60_000 = 100），快速验证真实 sleep 路径
+  (rest as unknown as { weightWindowStart: number }).weightWindowStart =
+    Date.now() - (WEIGHT_WINDOW_MS - 150);
+  rest.usedWeight1m = 40_000;
+
+  const warnings: string[] = [];
+  setLogSink((level, scope, message) => {
+    if (level === 'warn' && scope === 'binance:rest' && message.startsWith('weight budget ~')) {
+      warnings.push(message);
+    }
+  });
+  try {
+    const calls = Array.from({ length: 8 }, (_, i) => rest.publicGet(`/fapi/v1/burst${i}`));
+    await settle();
+    assert.equal(warnings.length, 1, `8 个并发请求命中软限速应只输出 1 条 WARN，实际 ${warnings.length}`);
+
+    await new Promise((r) => setTimeout(r, 220));
+    while (pending.length > 0) {
+      const batch = pending;
+      pending = [];
+      for (const deferred of batch) deferred.resolve(jsonResponse({ ok: true }));
+      await settle();
+    }
+    await Promise.all(calls);
+    assert.equal(warnings.length, 1);
+  } finally {
+    setLogSink(null);
+  }
 });

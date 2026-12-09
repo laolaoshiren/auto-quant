@@ -60,9 +60,12 @@ import {
 import { tradeCounterfactualsStore } from '../services/tradeQuality.js';
 import { agentMemory } from '../store/agentStore.js';
 import {
+  MAX_TRAJECTORIES_PER_TRADER,
   aiPlaybookRules,
   aiSkippedOutcomes,
   aiTrajectories,
+  createTrajectoryRegimeLookup,
+  earliestRegimeSinceIso,
 } from '../store/aiNativeStore.js';
 import {
   aiModels,
@@ -323,6 +326,16 @@ export function maybeTriggerAiNativePlaybookReflection(input: {
     const sampleTrades = recentClosed.slice(0, 100);
     const cfs = tradeCounterfactualsStore.listByTrader(traderId, undefined, 200);
     const skipped = aiSkippedOutcomes.list(traderId, { limit: 100 });
+    const regimeSinceIso = earliestRegimeSinceIso([
+      ...sampleTrades.map((t) => t.openedAt),
+      ...skipped.map((s) => s.createdAt),
+    ]);
+    const regimeLookup = createTrajectoryRegimeLookup(
+      aiTrajectories.listRegimeIndex(traderId, {
+        limit: MAX_TRAJECTORIES_PER_TRADER,
+        ...(regimeSinceIso ? { sinceIso: regimeSinceIso } : {}),
+      }),
+    );
     const activeRules = aiPlaybookRules.listActive(traderId);
     const verifiedLessons = agentMemory
       .recent(traderId, 20)
@@ -342,6 +355,7 @@ export function maybeTriggerAiNativePlaybookReflection(input: {
           fee: t.fee,
           netPnl: t.netPnl,
           playbook: t.playbook ?? null,
+          regime: regimeLookup.atTimestamp(t.openedAt),
         })),
         counterfactuals: cfs.map((c) => ({
           tradeId: c.tradeId,
@@ -352,6 +366,7 @@ export function maybeTriggerAiNativePlaybookReflection(input: {
         skippedOutcomes: skipped.map((s) => ({
           intendedSide: s.intendedSide,
           playbook: s.playbook,
+          regime: regimeLookup.forSkipped(s),
           verdict: s.verdict,
           delta4hPct: s.delta4hPct,
           delta12hPct: s.delta12hPct,

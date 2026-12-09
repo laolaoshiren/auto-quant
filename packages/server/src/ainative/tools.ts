@@ -72,6 +72,8 @@ import {
   aiPlaybookRules,
   aiSkippedOutcomes,
   aiTrajectories,
+  createTrajectoryRegimeLookup,
+  earliestRegimeSinceIso,
   type AiSkippedOutcomeSummary,
   type PlaybookMutationFailure,
   type UpsertAiPlaybookRuleInput,
@@ -1357,23 +1359,18 @@ export function defaultQueryTrackRecord(
 
   let regimeByTradeId: Map<number, string> | undefined;
   if (filter.regime) {
-    const trajectories = aiTrajectories.listForExport(traderId, {
-      limit: 500,
-      sinceIso,
-      order: 'desc',
-    });
     regimeByTradeId = new Map<number, string>();
-    for (const t of allRecentTrades) {
-      const openedMs = Date.parse(t.openedAt);
-      if (!Number.isFinite(openedMs)) continue;
-      for (const tr of trajectories) {
-        if (!tr.regime) continue;
-        const trMs = Date.parse(tr.createdAt);
-        if (!Number.isFinite(trMs)) continue;
-        if (trMs <= openedMs + 60_000 && openedMs - trMs <= 2 * 3_600_000) {
-          regimeByTradeId.set(t.id, tr.regime);
-          break;
-        }
+    if (allRecentTrades.length > 0) {
+      const regimeSinceIso =
+        earliestRegimeSinceIso(allRecentTrades.map((t) => t.openedAt)) ?? sinceIso;
+      const regimeLookup = createTrajectoryRegimeLookup(
+        aiTrajectories.listRegimeIndex(traderId, {
+          sinceIso: regimeSinceIso,
+        }),
+      );
+      for (const t of allRecentTrades) {
+        const reg = regimeLookup.atTimestamp(t.openedAt);
+        if (reg) regimeByTradeId.set(t.id, reg);
       }
     }
   }
