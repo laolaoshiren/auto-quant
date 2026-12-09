@@ -173,7 +173,7 @@ test('★★★ 模拟盘必须显示模拟权益，不能显示没动过的真�
     '★ 必须有"模拟盘走模拟权益"的开关（stats 是 TraderSummary | null，必须判 !== null）',
   );
   assert.ok(
-    /useSimulatedBalance\s*\?\s*fmtNum\(calibratedEquity, 2\)/.test(page),
+    /useSimulatedBalance\s*\?\s*(?:fmtQuote\(calibratedEquity\)|fmtNum\(calibratedEquity, 2\))/.test(page),
     '★ 模拟盘的账户余额必须是 `calibratedEquity`（与列表页「归属权益」同源）',
   );
   /*
@@ -181,7 +181,7 @@ test('★★★ 模拟盘必须显示模拟权益，不能显示没动过的真�
    * 用户明确要求过"账户余额必须与交易所对得上"）。
    */
   assert.ok(
-    /account\s*\?\s*fmtNum\(account\.equity, 2\)/.test(page),
+    /account\s*\?\s*(?:fmtQuote\(account\.equity\)|fmtNum\(account\.equity, 2\))/.test(page),
     '★ 实盘仍必须显示交易所的真实账户权益',
   );
 });

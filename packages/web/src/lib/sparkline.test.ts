@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { buildSparklineGeometry, extractSparklineSeries } from './sparkline';
+import {
+  buildKpiPnlSeries,
+  buildSmoothSparklinePaths,
+  buildSparklineGeometry,
+  extractSparklineSeries,
+} from './sparkline';
 
 const COMPACT = { width: 62, height: 24, padX: 2, padY: 3 };
 
@@ -56,5 +61,36 @@ describe('buildSparklineGeometry', () => {
     assert.equal(out.length, 72);
     assert.equal(out[0], 50);
     assert.equal(out[out.length - 1], 50 + 119 * 0.1);
+  });
+
+  it('builds monotone smooth bezier paths without overshooting extrema', () => {
+    const geom = buildSparklineGeometry([50, 58, 52, 60, 55], {
+      width: 70,
+      height: 30,
+      padX: 2,
+      padY: 4,
+    });
+    const { linePath, areaPath } = buildSmoothSparklinePaths(geom.coords, 30);
+    assert.ok(linePath.startsWith('M'));
+    assert.ok(linePath.includes('C'));
+    assert.ok(areaPath.endsWith('Z'));
+    // Every cubic control point y stays inside [padY, height - padY]
+    const matches = [...linePath.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)];
+    for (const m of matches) {
+      const y = Number(m[2]);
+      assert.ok(y >= 3.9 && y <= 26.1, `control point y=${y} overshot bounds`);
+    }
+  });
+
+  it('anchors KPI PnL series to initialEquity and live calibratedEquity', () => {
+    const series = buildKpiPnlSeries(
+      [{ equity: 52 }, { equity: 54 }, { equity: 51 }],
+      50,
+      58.03,
+      22,
+    );
+    assert.equal(series[0], 50);
+    assert.equal(series[series.length - 1], 58.03);
+    assert.equal(series.length, 5);
   });
 });

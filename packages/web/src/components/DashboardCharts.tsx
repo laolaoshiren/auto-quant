@@ -567,29 +567,39 @@ export function WinLossBar({ wins, losses }: { wins: number; losses: number }) {
   const ink = useChartInk();
   const total = wins + losses;
   const winPercent = total > 0 ? (wins / total) * 100 : 0;
+  const lossPercent = total > 0 ? 100 - winPercent : 0;
+  const hasBoth = wins > 0 && losses > 0;
 
   return (
     <div
-      className="flex h-full flex-col justify-between gap-1 pt-0.5"
+      className="flex h-full min-h-[38px] flex-col justify-between pt-1"
       title={total > 0 ? `${fmtInt(wins)} 笔盈利 / ${fmtInt(losses)} 笔亏损` : '还没有平仓记录'}
     >
       {/*
-       * The track is a neutral token, not `bg-down/50`.
-       *
-       * With no trades closed the old track still painted half its width in the
-       * loss colour, so a brand-new bot looked like it had a 50% loss rate. With
-       * trades, a grey track reads as "the remainder" instead of implying the
-       * unfilled part is all losses.
+       * Zero closed trades always stay neutral (`ink.track`) so a brand-new bot
+       * never looks like a loss bar; once trades close, emerald and rose segments
+       * reflect exact `wins : losses` ratio with a crisp 2px divider gap.
        */}
       <div
-        className="flex h-1.5 w-full overflow-hidden rounded-full"
-        style={{ backgroundColor: ink.track }}
+        className={`flex h-[6px] w-full overflow-hidden rounded-full${hasBoth ? ' gap-[2px]' : ''}`}
+        style={{ backgroundColor: total > 0 ? 'transparent' : ink.track }}
         role="img"
         aria-label={`${fmtInt(wins)} 笔盈利，${fmtInt(losses)} 笔亏损`}
       >
-        <div className="h-full" style={{ width: `${winPercent}%`, backgroundColor: ink.up }} />
+        {wins > 0 && (
+          <div
+            className={hasBoth ? 'h-full rounded-l-full rounded-r-[2px]' : 'h-full rounded-full'}
+            style={{ width: `${winPercent}%`, backgroundColor: ink.up }}
+          />
+        )}
+        {losses > 0 && (
+          <div
+            className={hasBoth ? 'h-full rounded-r-full rounded-l-[2px] opacity-85' : 'h-full rounded-full opacity-85'}
+            style={{ width: `${lossPercent}%`, backgroundColor: ink.down }}
+          />
+        )}
       </div>
-      <div className="flex items-center justify-between text-[11px] leading-4">
+      <div className="flex items-center justify-between text-[12px] font-medium leading-4">
         <span className="num text-up">{fmtInt(wins)} 盈</span>
         <span className="num text-down">{fmtInt(losses)} 亏</span>
       </div>

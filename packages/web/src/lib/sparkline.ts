@@ -151,3 +151,125 @@ export function buildSparklineGeometry(
     baselineY: firstPt.y,
   };
 }
+
+/**
+ * 基于单调三次插值（Fritsch–Carlson）生成平滑 SVG 曲线与封闭填充路径。
+ * 与普通 Catmull-Rom 不同，斜率在局部极值点归零且受邻段限制，绝不过冲伪造不存在的高低点。
+ */
+export function buildSmoothSparklinePaths(
+  coords: ReadonlyArray<SparklinePoint>,
+  height: number,
+): { linePath: string; areaPath: string } {
+  const n = coords.length;
+  if (n === 0) return { linePath: '', areaPath: '' };
+  const first = coords[0]!;
+  if (n === 1) {
+    const line = `M${first.x.toFixed(1)},${first.y.toFixed(1)}`;
+    return { linePath: line, areaPath: '' };
+  }
+  const last = coords[n - 1]!;
+  if (n === 2) {
+    const linePath = `M${first.x.toFixed(1)},${first.y.toFixed(1)} L${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+    return {
+      linePath,
+      areaPath: `${linePath} L${last.x.toFixed(1)},${height} L${first.x.toFixed(1)},${height} Z`,
+    };
+  }
+
+  const dx: number[] = [];
+  const dy: number[] = [];
+  const slope: number[] = [];
+  for (let i = 0; i < n - 1; i++) {
+    const a = coords[i]!;
+    const b = coords[i + 1]!;
+    const spanX = Math.max(1e-6, b.x - a.x);
+    const spanY = b.y - a.y;
+    dx.push(spanX);
+    dy.push(spanY);
+    slope.push(spanY / spanX);
+  }
+
+  const tangent: number[] = new Array<number>(n).fill(0);
+  tangent[0] = slope[0]!;
+  tangent[n - 1] = slope[n - 2]!;
+  for (let i = 1; i < n - 1; i++) {
+    const prev = slope[i - 1]!;
+    const next = slope[i]!;
+    tangent[i] = prev * next <= 0 ? 0 : (prev + next) / 2;
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const s = slope[i]!;
+    if (Math.abs(s) <= 1e-9) {
+      tangent[i] = 0;
+      tangent[i + 1] = 0;
+      continue;
+    }
+    const alpha = tangent[i]! / s;
+    const beta = tangent[i + 1]! / s;
+    const mag = alpha * alpha + beta * beta;
+    if (mag > 9) {
+      const scale = 3 / Math.sqrt(mag);
+      tangent[i] = scale * alpha * s;
+      tangent[i + 1] = scale * beta * s;
+    }
+  }
+
+  const parts: string[] = [`M${first.x.toFixed(1)},${first.y.toFixed(1)}`];
+  for (let i = 0; i < n - 1; i++) {
+    const a = coords[i]!;
+    const b = coords[i + 1]!;
+    const step = dx[i]! / 3;
+    const c1x = a.x + step;
+    const c1y = a.y + tangent[i]! * step;
+    const c2x = b.x - step;
+    const c2y = b.y - tangent[i + 1]! * step;
+    parts.push(
+      `C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${b.x.toFixed(1)},${b.y.toFixed(1)}`,
+    );
+  }
+  const linePath = parts.join(' ');
+  const areaPath = `${linePath} L${last.x.toFixed(1)},${height} L${first.x.toFixed(1)},${height} Z`;
+  return { linePath, areaPath };
+}
+
+/**
+ * 为「交易盈亏」KPI 卡构建与总盈亏（`calibratedEquity - initialEquity`）同源的缩略序列：
+ * 首点锚定 `initialEquity`、末点对齐实时 `calibratedEquity`，中间使用归属权益快照均匀保端点降采样。
+ */
+export function buildKpiPnlSeries(
+  snapshots: ReadonlyArray<Partial<Pick<EquitySnapshot, 'equity'>>>,
+  initialEquity: number,
+  calibratedEquity: number,
+  maxPoints = 22,
+): number[] {
+  const middle: number[] = [];
+  for (const snap of snapshots) {
+    if (typeof snap.equity === 'number' && Number.isFinite(snap.equity)) {
+      middle.push(snap.equity);
+    }
+  }
+  const hasInit = Number.isFinite(initialEquity) && initialEquity > 0;
+  const hasCalibrated = Number.isFinite(calibratedEquity);
+  if (hasInit && (middle.length === 0 || Math.abs(middle[0]! - initialEquity) > 0.005)) {
+    middle.unshift(initialEquity);
+  }
+  if (hasCalibrated) {
+    if (middle.length === 0) {
+      middle.push(calibratedEquity);
+    } else if (Math.abs(middle[middle.length - 1]! - calibratedEquity) > 0.005) {
+      middle.push(calibratedEquity);
+    } else {
+      middle[middle.length - 1] = calibratedEquity;
+    }
+  }
+  if (middle.length <= maxPoints) return middle;
+  const step = (middle.length - 1) / (maxPoints - 1);
+  const sampled: number[] = [];
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.min(middle.length - 1, Math.round(i * step));
+    const v = middle[idx];
+    if (v !== undefined) sampled.push(v);
+  }
+  return sampled;
+}

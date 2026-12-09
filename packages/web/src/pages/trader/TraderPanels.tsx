@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 import type { EquitySnapshot, ExchangeId } from '@aq/shared';
 import { CandlestickChart } from '../../components/CandlestickChart';
@@ -10,6 +10,11 @@ import {
 } from '../../components/equityCurve';
 import { api } from '../../lib/api';
 import { usePolled } from '../../lib/hooks';
+import {
+  buildSmoothSparklinePaths,
+  buildSparklineGeometry,
+  type SparklineTone,
+} from '../../lib/sparkline';
 import {
   fmtDateTime,
   fmtInt,
@@ -44,24 +49,123 @@ import { Button, cn, Empty, ErrorNote, SegmentedControl, Spinner3 } from '../../
  * 而**错的那条正好在真正的组件旁边** —— 下一个读代码的人会照着它去加 `items-start`，
  * 于是把一组本该成块的 KPI 拆成高低不齐的四块。所以这里改成陈述事实。
  */
+export type MetricCardTone = 'neutral' | 'up' | 'down';
+
 export function MetricCard({
   children,
   title,
+  tone = 'neutral',
   className,
 }: {
   children: ReactNode;
   title?: string;
+  tone?: MetricCardTone;
   className?: string;
 }) {
   return (
     <div
       title={title}
+      data-tone={tone}
       className={cn(
-        'flex h-full min-w-0 flex-col rounded-xl border border-base-700/90 bg-base-900 px-2.5 py-2.5 transition-colors hover:border-base-600',
+        'aq-kpi-card flex h-full min-w-0 flex-col 2xl:px-4 2xl:py-3.5',
         className,
       )}
     >
       {children}
+    </div>
+  );
+}
+
+/**
+ * 「交易盈亏」KPI 卡内联平滑微趋势线：
+ * - 单调三次贝塞尔曲线 + 垂直柔渐变面积 + 终端柔光锚点（零 SVG 模糊滤镜，远程桌面也锐利）；
+ * - 颜色由调用方传入 `tone`，与主盈亏数字严格同源。
+ */
+export function PnlMiniSparkline({
+  series,
+  tone,
+  widePnl = false,
+  className,
+}: {
+  series: ReadonlyArray<number>;
+  tone: SparklineTone;
+  widePnl?: boolean;
+  className?: string;
+}) {
+  const gradId = useId();
+  const width = 72;
+  const height = 30;
+  const geom = useMemo(
+    () => buildSparklineGeometry(series, { width, height, padX: 2.5, padY: 5 }),
+    [series],
+  );
+  const paths = useMemo(
+    () => buildSmoothSparklinePaths(geom.coords, height),
+    [geom.coords],
+  );
+
+  if (geom.status !== 'series' || !paths.linePath) return null;
+  const strokeColor =
+    tone === 'up' ? 'var(--aq-up)' : tone === 'down' ? 'var(--aq-down)' : 'var(--aq-ink-lo)';
+  const endPt = geom.coords[geom.coords.length - 1]!;
+
+  return (
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      data-wide-pnl={widePnl ? 'true' : undefined}
+      className={cn('aq-kpi-spark shrink-0 overflow-visible', className)}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.28" />
+          <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      {paths.areaPath && <path d={paths.areaPath} fill={`url(#${gradId})`} />}
+      <path
+        d={paths.linePath}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth="4.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        opacity="0.2"
+      />
+      <path
+        d={paths.linePath}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth="1.85"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx={endPt.x} cy={endPt.y} r="4.4" fill={strokeColor} opacity="0.26" />
+      <circle cx={endPt.x} cy={endPt.y} r="2.2" fill={strokeColor} />
+    </svg>
+  );
+}
+
+/** 「保证金」KPI 卡占用率进度条（正常冷银灰、≥65% 琥珀警告、≥85% 风险红）。 */
+export function MarginUtilBar({ percent }: { percent: number | null }) {
+  const safe = percent !== null && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
+  const widthPct = safe > 0 && safe < 3 ? 3 : safe;
+  const fillToneClass =
+    safe >= 85 ? 'bg-down' : safe >= 65 ? 'bg-warn' : 'aq-margin-fill';
+
+  return (
+    <div
+      className="h-[6px] w-full overflow-hidden rounded-full bg-ink-strong/[0.09] [[data-skin='light']_&]:bg-base-800"
+      role="progressbar"
+      aria-label="保证金占用率"
+      aria-valuenow={Math.round(safe * 10) / 10}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
+      <div
+        className={cn('h-full rounded-full transition-[width] duration-300 ease-out', fillToneClass)}
+        style={{ width: `${widthPct}%` }}
+      />
     </div>
   );
 }
