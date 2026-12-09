@@ -301,7 +301,7 @@ export function PositionsTable({
 
       {/* 桌面端紧凑数据表 */}
       <div className={cn('hidden md:block scroll-x overflow-y-auto', scrollHeightClass)}>
-        <table className="w-full border-collapse">
+        <table className="aq-pos-table w-full border-collapse">
           <thead className="sticky top-0 z-10 border-b border-base-800 bg-base-850">
             <tr>
               <th className="th whitespace-nowrap">合约</th>
@@ -365,9 +365,11 @@ export function PositionsTable({
                   ? 'font-semibold text-down'
                   : protection!.tone === 'up'
                     ? 'text-up'
-                    : protection!.tone === 'accent'
-                      ? 'text-accent'
-                      : 'text-down';
+                    : protection!.tone === 'warn'
+                      ? 'text-warn'
+                      : protection!.label === '已保本'
+                        ? "text-sky-400 [[data-skin='light']_&]:text-sky-700"
+                        : 'text-down';
 
               return (
                 <Fragment key={rowKey}>

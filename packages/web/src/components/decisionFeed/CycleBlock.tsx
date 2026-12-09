@@ -1001,114 +1001,130 @@ function CycleMeta({
 
   const latencyTone =
     record.aiLatencyMs > 75_000
-      ? 'text-down bg-down/12 font-semibold'
+      ? 'text-down font-semibold'
       : record.aiLatencyMs > 45_000
-        ? "text-warn bg-warn/12 font-semibold [[data-skin='light']_&]:text-amber-800 [[data-skin='light']_&]:bg-amber-500/15"
-        : "text-ink-lo bg-base-850/90 [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid";
+        ? "text-warn font-semibold [[data-skin='light']_&]:text-amber-800"
+        : 'text-ink-lo';
 
   return (
-    <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 px-0.5 text-[11.5px] leading-none text-ink-lo">
+    <div className="mb-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 px-0.5 text-[11px] leading-[1.45] text-ink-lo">
       <span
-        className="num inline-flex items-center rounded-md bg-accent/12 px-1.5 py-0.5 font-semibold text-accent"
+        className="num font-semibold text-ink-hi"
         title={`第 ${record.cycleNumber} 轮决策周期`}
       >
         #{record.cycleNumber}
       </span>
 
-      <span className="font-medium text-ink-mid" title={fmtDateTime(record.timestamp)}>
+      <span className="text-ink-mid" title={fmtDateTime(record.timestamp)}>
         {timeAgo(record.timestamp)}
       </span>
 
-      <span aria-hidden className="text-ink-faint/60">
+      <span aria-hidden className="text-ink-faint/45">
         ·
       </span>
 
       {hasTokens ? (
         <span
-          className="num inline-flex items-center gap-1 rounded-md bg-base-850/90 px-1.5 py-0.5 text-[11px] text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
+          className="num inline-flex items-center gap-0.5 text-ink-lo"
           title={`输入 ${fmtInt(record.promptTokens ?? 0)} tokens · 输出 ${fmtInt(record.completionTokens ?? 0)} tokens`}
         >
-          <span className="opacity-75">in</span>
-          <span className="font-medium text-ink-mid">{fmtInt(record.promptTokens ?? 0)}</span>
-          <span className="opacity-50">/</span>
-          <span className="opacity-75">out</span>
-          <span className="font-medium text-ink-mid">
-            {fmtInt(record.completionTokens ?? 0)}
-          </span>
+          <span className="text-ink-faint">in</span>
+          <span className="text-ink-mid">{fmtInt(record.promptTokens ?? 0)}</span>
+          <span className="px-0.5 text-ink-faint/60">/</span>
+          <span className="text-ink-faint">out</span>
+          <span className="text-ink-mid">{fmtInt(record.completionTokens ?? 0)}</span>
         </span>
       ) : (
-        <span className="text-[11px] text-ink-faint">用量未回传</span>
+        <span className="text-ink-faint">用量未回传</span>
       )}
 
       {cachePct !== null && (
-        <span
-          className={cn(
-            'num inline-flex cursor-help items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-            cachePct >= 50
-              ? "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
-              : "bg-warn/14 font-semibold text-warn [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-800",
-          )}
-          data-aq-tip={
-            `输入里有 ${fmtInt(record.cachedTokens ?? 0)} 个 token 命中了上下文缓存` +
-            `（占 ${cachePct}%）。\n` +
-            '缓存命中的输入价比未命中便宜约 50 倍，所以这个数字直接决定输入成本。'
-          }
-        >
-          缓存 {cachePct}%
-        </span>
+        <>
+          <span aria-hidden className="text-ink-faint/45">
+            ·
+          </span>
+          <span
+            className={cn(
+              'num cursor-help',
+              cachePct >= 50
+                ? 'text-ink-lo'
+                : "font-medium text-warn [[data-skin='light']_&]:text-amber-800",
+            )}
+            data-aq-tip={
+              `输入里有 ${fmtInt(record.cachedTokens ?? 0)} 个 token 命中了上下文缓存` +
+              `（占 ${cachePct}%）。\n` +
+              '缓存命中的输入价比未命中便宜约 50 倍，所以这个数字直接决定输入成本。'
+            }
+          >
+            缓存 {cachePct}%
+          </span>
+        </>
       )}
 
       {thinkPct !== null && (
-        <span
-          className="num inline-flex cursor-help items-center rounded-md bg-base-850/90 px-1.5 py-0.5 text-[11px] font-medium text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
-          data-aq-tip={
-            `输出里有 ${fmtInt(record.reasoningTokens ?? 0)} 个 token 花在思考上` +
-            `（占 ${thinkPct}%）。\n` +
-            '输出价比缓存命中的输入价贵约 200 倍，所以这是本轮成本的主要部分。'
-          }
-        >
-          思考 {thinkPct}%
-        </span>
+        <>
+          <span aria-hidden className="text-ink-faint/45">
+            ·
+          </span>
+          <span
+            className="num cursor-help text-ink-lo"
+            data-aq-tip={
+              `输出里有 ${fmtInt(record.reasoningTokens ?? 0)} 个 token 花在思考上` +
+              `（占 ${thinkPct}%）。\n` +
+              '输出价比缓存命中的输入价贵约 200 倍，所以这是本轮成本的主要部分。'
+            }
+          >
+            思考 {thinkPct}%
+          </span>
+        </>
       )}
 
       {cycleCost && pricing && (
-        <span
-          className={cn(
-            'num inline-flex cursor-help items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-            pricing.free
-              ? "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid"
-              : "border border-amber-400/25 bg-amber-500/10 text-amber-300 [[data-skin='light']_&]:border-amber-700/40 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-900",
-          )}
-          data-aq-tip={formatCycleCostTooltip(cycleCost, pricing)}
-        >
-          {pricing.free ? '免费' : fmtTokenCostUsd(cycleCost.totalCostUsd, { approx: true })}
-        </span>
+        <>
+          <span aria-hidden className="text-ink-faint/45">
+            ·
+          </span>
+          <span
+            className={cn(
+              'num cursor-help',
+              pricing.free ? 'text-ink-lo' : 'text-ink-mid',
+            )}
+            data-aq-tip={formatCycleCostTooltip(cycleCost, pricing)}
+          >
+            {pricing.free ? '免费' : fmtTokenCostUsd(cycleCost.totalCostUsd, { approx: true })}
+          </span>
+        </>
       )}
 
       {record.aiTtftMs != null && record.aiTtftMs > 0 && (
-        <span
-          className={cn(
-            'num inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-            record.aiTtftMs > 15_000
-              ? 'bg-down/12 font-semibold text-down'
-              : "bg-base-850/90 text-ink-lo [[data-skin='light']_&]:bg-base-850 [[data-skin='light']_&]:text-ink-mid",
-          )}
-          title={`LLM 首字延迟（TTFT）：${fmtLatency(record.aiTtftMs)}（若本周期内部有多轮调用，则取各轮首字延迟平均值）`}
-        >
-          首字 {fmtLatency(record.aiTtftMs)}
-        </span>
+        <>
+          <span aria-hidden className="text-ink-faint/45">
+            ·
+          </span>
+          <span
+            className={cn(
+              'num',
+              record.aiTtftMs > 15_000 ? 'font-semibold text-down' : 'text-ink-lo',
+            )}
+            title={`LLM 首字延迟（TTFT）：${fmtLatency(record.aiTtftMs)}（若本周期内部有多轮调用，则取各轮首字延迟平均值）`}
+          >
+            首字 {fmtLatency(record.aiTtftMs)}
+          </span>
+        </>
       )}
 
       {(record.aiLatencyMs > 0 || record.success) && (
-        <span
-          className={cn(
-            'num inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-            latencyTone,
-          )}
-          title={`本周期全部 LLM 调用累计耗时：${fmtLatency(record.aiLatencyMs)}（含多轮工具交互与执行回执追问）`}
-        >
-          {fmtLatency(record.aiLatencyMs)}
-        </span>
+        <>
+          <span aria-hidden className="text-ink-faint/45">
+            ·
+          </span>
+          <span
+            className={cn('num', latencyTone)}
+            title={`本周期全部 LLM 调用累计耗时：${fmtLatency(record.aiLatencyMs)}（含多轮工具交互与执行回执追问）`}
+          >
+            {fmtLatency(record.aiLatencyMs)}
+          </span>
+        </>
       )}
 
       {!record.success && (

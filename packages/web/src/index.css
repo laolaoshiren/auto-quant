@@ -398,6 +398,41 @@
     --aq-donut-end: #046c4e;
   }
 
+  /* 机器人详情页次级面板壳：与顶部 .aq-kpi-card 保持一致的暗曜石/浅瓷白细边与顶沿高光（零 backdrop-filter、零位移） */
+  .aq-detail-panel,
+  .aq-detail-rail-body > .panel {
+    border-radius: 0.75rem;
+    border-color: color-mix(in srgb, var(--aq-ink-strong) 8%, var(--aq-base-800));
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.055),
+      0 1px 2px rgba(0, 0, 0, 0.32);
+  }
+
+  html[data-skin='light'] .aq-detail-panel,
+  html[data-skin='light'] .aq-detail-rail-body > .panel {
+    border-color: var(--aq-base-700);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.92),
+      0 1px 2px rgba(15, 23, 42, 0.045);
+  }
+
+  /* 持仓表桌面端微收水平内边距：严守 14 列单行横向扫读，同屏容纳更多列 */
+  .aq-pos-table .th,
+  .aq-pos-table .td {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  .aq-pos-table .th:first-child,
+  .aq-pos-table .td:first-child {
+    padding-left: 0.75rem;
+  }
+
+  .aq-pos-table .th:last-child,
+  .aq-pos-table .td:last-child {
+    padding-right: 0.625rem;
+  }
+
   .num {
     @apply font-mono tabular-nums;
   }

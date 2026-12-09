@@ -46,17 +46,6 @@ function actionRailClass(action: Decision['action']): string {
   }
 }
 
-/** 置信度微胶囊配色（深浅主题均可读）。 */
-function confidenceChipClass(confidence: number): string {
-  if (confidence >= 70) {
-    return 'bg-up/12 text-up';
-  }
-  if (confidence >= 50) {
-    return "bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:bg-sky-500/10 [[data-skin='light']_&]:text-sky-700";
-  }
-  return 'bg-warn/12 text-warn';
-}
-
 /**
  * 轻量量化文本语义高亮：不改写模型原话，只把涨跌百分比（+X% / -X%）、AI500 评分、
  * ATR / 净RR / 量比等关键量化锚点柔和提亮，消除大段纯灰文字墙的阅读疲劳。
@@ -210,13 +199,13 @@ export function DecisionRow({
                 : Math.round(decision.confidence);
             return (
               <span
-                className={cn(
-                  'num shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none',
-                  confidenceChipClass(pct),
-                )}
+                className="num shrink-0 text-[11px] leading-none text-ink-lo"
                 title={`模型对本条决策的置信度评估：${pct}%`}
               >
-                置信度 {pct}%
+                <span aria-hidden className="mr-1 text-ink-faint/55">
+                  ·
+                </span>
+                置信度 <span className="font-medium text-ink-mid">{pct}%</span>
               </span>
             );
           })()

@@ -428,47 +428,57 @@ export function EquityWindowLine({
       </span>
 
       {(high !== undefined || low !== undefined || maxDrawdownPct !== undefined) && (
-        <span className="ml-auto flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className="ml-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-lo">
           {high !== undefined && (
-            <span
-              className="inline-flex items-baseline gap-1 rounded border border-base-750/80 bg-base-900/55 px-1.5 py-0.5"
-              title="当前所选区间内的最高权益"
-            >
+            <span className="inline-flex items-baseline gap-1" title="当前所选区间内的最高权益">
               <span className="text-ink-faint">峰值</span>
               <strong className="num font-medium text-up/90">{fmtNum(high, 2)}</strong>
             </span>
           )}
           {low !== undefined && (
-            <span
-              className="inline-flex items-baseline gap-1 rounded border border-base-750/80 bg-base-900/55 px-1.5 py-0.5"
-              title="当前所选区间内的最低权益"
-            >
-              <span className="text-ink-faint">最低</span>
-              <strong className="num font-medium text-down/90">{fmtNum(low, 2)}</strong>
-            </span>
+            <>
+              {high !== undefined && (
+                <span aria-hidden className="text-ink-faint/45">
+                  ·
+                </span>
+              )}
+              <span className="inline-flex items-baseline gap-1" title="当前所选区间内的最低权益">
+                <span className="text-ink-faint">最低</span>
+                <strong className="num font-medium text-down/90">{fmtNum(low, 2)}</strong>
+              </span>
+            </>
           )}
           {maxDrawdownPct !== undefined && maxDrawdownPct > 0.005 && (
-            <span
-              className="inline-flex items-baseline gap-1 rounded border border-base-750/80 bg-base-900/55 px-1.5 py-0.5"
-              title="当前区间从阶段高点到后续低点的最大回撤幅度"
-            >
-              <span className="text-ink-faint">回撤</span>
-              <strong className="num font-medium text-ink-mid">
-                -{fmtNum(maxDrawdownPct, 2)}%
-              </strong>
-            </span>
+            <>
+              {(high !== undefined || low !== undefined) && (
+                <span aria-hidden className="text-ink-faint/45">
+                  ·
+                </span>
+              )}
+              <span className="inline-flex items-baseline gap-1" title="当前区间从阶段高点到后续低点的最大回撤幅度">
+                <span className="text-ink-faint">回撤</span>
+                <strong className="num font-medium text-ink-mid">
+                  -{fmtNum(maxDrawdownPct, 2)}%
+                </strong>
+              </span>
+            </>
           )}
           {running && (
-            <span
-              className="inline-flex items-center gap-1 rounded-full border border-base-750/80 bg-base-900/55 px-2 py-0.5 text-[10px] font-medium text-ink-lo"
-              title="机器人运行中，曲线实时同步最新账户权益"
-            >
-              <span className="relative flex h-1.5 w-1.5">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-up/60 opacity-75" />
-                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-up/90" />
+            <>
+              <span aria-hidden className="text-ink-faint/45">
+                ·
               </span>
-              实时
-            </span>
+              <span
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-lo"
+                title="机器人运行中，曲线实时同步最新账户权益"
+              >
+                <span className="relative flex h-1.5 w-1.5">
+                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-up/60 opacity-75" />
+                  <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-up/90" />
+                </span>
+                实时
+              </span>
+            </>
           )}
         </span>
       )}

@@ -2167,8 +2167,8 @@ export function TraderPage() {
               }
               className={
                 curveCollapsed && chartTab === 'equity'
-                  ? 'shrink-0 overflow-hidden'
-                  : 'flex min-h-[260px] flex-1 flex-col overflow-hidden'
+                  ? 'aq-detail-panel shrink-0 overflow-hidden'
+                  : 'aq-detail-panel flex min-h-[260px] flex-1 flex-col overflow-hidden'
               }
               title={
                 <SegmentedControl
@@ -2385,7 +2385,7 @@ export function TraderPage() {
           {/* 右侧终端情报轨：ai_managed 模式聚合决策流 / AI500 雷达 & 笔记 / 持仓论点 */}
           <aside className="flex min-h-0 w-full shrink-0 flex-col gap-2 xl:h-full xl:w-[400px] 2xl:w-[430px]">
             {usesManagedRadar(trader.mode) && (
-              <div className="flex shrink-0 items-center rounded-lg border border-base-700 bg-base-900 p-1 shadow-panel">
+              <div className="aq-detail-panel flex shrink-0 items-center rounded-xl border border-base-700 bg-base-900 p-1">
                 <SegmentedControl
                   size="xs"
                   value={rightTab}
@@ -2434,7 +2434,7 @@ export function TraderPage() {
             )}
 
             {isAiNative(trader.mode) && (
-              <div className="flex shrink-0 items-center rounded-lg border border-base-700 bg-base-900 p-1 shadow-panel">
+              <div className="aq-detail-panel flex shrink-0 items-center rounded-xl border border-base-700 bg-base-900 p-1">
                 <SegmentedControl
                   size="xs"
                   value={rightTab === 'playbook' ? 'playbook' : 'feed'}
@@ -2469,7 +2469,7 @@ export function TraderPage() {
               </div>
             )}
 
-            <div className="flex min-h-0 flex-1 flex-col">
+            <div className="aq-detail-rail-body flex min-h-0 flex-1 flex-col">
               {usesManagedRadar(trader.mode) && rightTab === 'radar_notes' ? (
                 <ManagedIntelPanel
                   traderId={traderId}

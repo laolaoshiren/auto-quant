@@ -359,7 +359,7 @@ export function TraderTables({
   };
 
   return (
-    <Panel padded={false} bodyClassName="p-0" className="overflow-hidden">
+    <Panel padded={false} bodyClassName="p-0" className="aq-detail-panel overflow-hidden">
       {/* 顶部上下拖拽条：手动调整底部数据表高度，上方图表与决策区自动弹性伸缩；双击恢复自动高度 */}
       <div
         ref={resizeHandleRef}
@@ -384,14 +384,14 @@ export function TraderTables({
             resetDockHeight();
           }
         }}
-        className={`group relative z-20 hidden cursor-row-resize touch-none select-none items-center justify-center transition-colors xl:flex xl:h-3.5 ${
+        className={`group relative z-20 hidden cursor-row-resize touch-none select-none items-center justify-center transition-colors xl:flex xl:h-2.5 ${
           resizingDock ? 'bg-accent/15' : 'bg-base-900 hover:bg-base-850'
         }`}
       >
         <span
           aria-hidden
-          className={`h-1 w-12 rounded-full transition-colors ${
-            resizingDock ? 'bg-accent' : 'bg-base-600/80 group-hover:bg-accent/80'
+          className={`h-[3px] w-10 rounded-full transition-colors ${
+            resizingDock ? 'bg-accent' : 'bg-base-600/70 group-hover:bg-accent/80'
           }`}
         />
       </div>
@@ -484,6 +484,7 @@ export function TraderTables({
             <Button
               size="sm"
               variant="danger"
+              className="btn-row-danger"
               title="市价平掉当前所有持仓并撤销关联保护单（需二次确认）"
               onClick={() => setCloseTarget('__all__')}
             >
