@@ -572,7 +572,7 @@ export function WinLossBar({ wins, losses }: { wins: number; losses: number }) {
 
   return (
     <div
-      className="flex h-full min-h-[38px] flex-col justify-between pt-1"
+      className="flex flex-col gap-2"
       title={total > 0 ? `${fmtInt(wins)} 笔盈利 / ${fmtInt(losses)} 笔亏损` : '还没有平仓记录'}
     >
       {/*
@@ -581,7 +581,7 @@ export function WinLossBar({ wins, losses }: { wins: number; losses: number }) {
        * reflect exact `wins : losses` ratio with a crisp 2px divider gap.
        */}
       <div
-        className={`flex h-[6px] w-full overflow-hidden rounded-full${hasBoth ? ' gap-[2px]' : ''}`}
+        className={`flex h-[5px] w-full overflow-hidden rounded-full${hasBoth ? ' gap-[2px]' : ''}`}
         style={{ backgroundColor: total > 0 ? 'transparent' : ink.track }}
         role="img"
         aria-label={`${fmtInt(wins)} 笔盈利，${fmtInt(losses)} 笔亏损`}
@@ -594,14 +594,14 @@ export function WinLossBar({ wins, losses }: { wins: number; losses: number }) {
         )}
         {losses > 0 && (
           <div
-            className={hasBoth ? 'h-full rounded-r-full rounded-l-[2px] opacity-85' : 'h-full rounded-full opacity-85'}
+            className={hasBoth ? 'h-full rounded-r-full rounded-l-[2px] opacity-90' : 'h-full rounded-full opacity-90'}
             style={{ width: `${lossPercent}%`, backgroundColor: ink.down }}
           />
         )}
       </div>
-      <div className="flex items-center justify-between text-[12px] font-medium leading-4">
-        <span className="num text-up">{fmtInt(wins)} 盈</span>
-        <span className="num text-down">{fmtInt(losses)} 亏</span>
+      <div className="aq-kpi-foot flex items-center justify-between font-medium">
+        <span className="num text-up">{fmtInt(wins)} 胜</span>
+        <span className="num text-down">{fmtInt(losses)} 负</span>
       </div>
     </div>
   );

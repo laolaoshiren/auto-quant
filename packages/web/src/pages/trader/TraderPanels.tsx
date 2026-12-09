@@ -49,25 +49,20 @@ import { Button, cn, Empty, ErrorNote, SegmentedControl, Spinner3 } from '../../
  * 而**错的那条正好在真正的组件旁边** —— 下一个读代码的人会照着它去加 `items-start`，
  * 于是把一组本该成块的 KPI 拆成高低不齐的四块。所以这里改成陈述事实。
  */
-export type MetricCardTone = 'neutral' | 'up' | 'down';
-
 export function MetricCard({
   children,
   title,
-  tone = 'neutral',
   className,
 }: {
   children: ReactNode;
   title?: string;
-  tone?: MetricCardTone;
   className?: string;
 }) {
   return (
     <div
       title={title}
-      data-tone={tone}
       className={cn(
-        'aq-kpi-card flex h-full min-w-0 flex-col 2xl:px-4 2xl:py-3.5',
+        'aq-kpi-card flex h-full min-w-0 flex-col xl:px-3.5 xl:py-3 2xl:px-4',
         className,
       )}
     >
@@ -77,26 +72,26 @@ export function MetricCard({
 }
 
 /**
- * 「交易盈亏」KPI 卡内联平滑微趋势线：
- * - 单调三次贝塞尔曲线 + 垂直柔渐变面积 + 终端柔光锚点（零 SVG 模糊滤镜，远程桌面也锐利）；
- * - 颜色由调用方传入 `tone`，与主盈亏数字严格同源。
+ * 顶部 KPI 卡内联平滑微趋势线：
+ * - 单调三次贝塞尔曲线 + 垂直柔渐变面积（零 SVG 模糊滤镜，远程桌面也锐利）；
+ * - 颜色由调用方 `tone` 显式传入，与涨跌正负严格同源。
  */
 export function PnlMiniSparkline({
   series,
   tone,
-  widePnl = false,
+  wide = false,
   className,
 }: {
   series: ReadonlyArray<number>;
   tone: SparklineTone;
-  widePnl?: boolean;
+  wide?: boolean;
   className?: string;
 }) {
   const gradId = useId();
-  const width = 72;
-  const height = 30;
+  const width = 66;
+  const height = 28;
   const geom = useMemo(
-    () => buildSparklineGeometry(series, { width, height, padX: 2.5, padY: 5 }),
+    () => buildSparklineGeometry(series, { width, height, padX: 2, padY: 3.5 }),
     [series],
   );
   const paths = useMemo(
@@ -107,18 +102,17 @@ export function PnlMiniSparkline({
   if (geom.status !== 'series' || !paths.linePath) return null;
   const strokeColor =
     tone === 'up' ? 'var(--aq-up)' : tone === 'down' ? 'var(--aq-down)' : 'var(--aq-ink-lo)';
-  const endPt = geom.coords[geom.coords.length - 1]!;
 
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      data-wide-pnl={widePnl ? 'true' : undefined}
+      data-wide={wide ? 'true' : undefined}
       className={cn('aq-kpi-spark shrink-0 overflow-visible', className)}
       aria-hidden="true"
     >
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.28" />
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.24" />
           <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
         </linearGradient>
       </defs>
@@ -127,45 +121,143 @@ export function PnlMiniSparkline({
         d={paths.linePath}
         fill="none"
         stroke={strokeColor}
-        strokeWidth="4.2"
+        strokeWidth="3.8"
         strokeLinecap="round"
         strokeLinejoin="round"
-        opacity="0.2"
+        opacity="0.18"
       />
       <path
         d={paths.linePath}
         fill="none"
         stroke={strokeColor}
-        strokeWidth="1.85"
+        strokeWidth="1.8"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
-      <circle cx={endPt.x} cy={endPt.y} r="4.4" fill={strokeColor} opacity="0.26" />
-      <circle cx={endPt.x} cy={endPt.y} r="2.2" fill={strokeColor} />
     </svg>
   );
 }
 
-/** 「保证金」KPI 卡占用率进度条（正常冷银灰、≥65% 琥珀警告、≥85% 风险红）。 */
-export function MarginUtilBar({ percent }: { percent: number | null }) {
-  const safe = percent !== null && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
-  const widthPct = safe > 0 && safe < 3 ? 3 : safe;
-  const fillToneClass =
-    safe >= 85 ? 'bg-down' : safe >= 65 ? 'bg-warn' : 'aq-margin-fill';
+/**
+ * 顶部 KPI 卡双段水平微比例条（`5px` 高，供「账户总余额」与「交易总盈亏」共用以对齐基准线）。
+ */
+export function KpiSegmentBar({
+  primaryPct,
+  secondaryPct = 0,
+  primaryColor,
+  secondaryColor,
+  secondaryOpacity = 0.55,
+  label,
+}: {
+  primaryPct: number;
+  secondaryPct?: number;
+  primaryColor: string;
+  secondaryColor?: string;
+  secondaryOpacity?: number;
+  label: string;
+}) {
+  const p = Number.isFinite(primaryPct) ? Math.max(0, Math.min(100, primaryPct)) : 0;
+  const s = Number.isFinite(secondaryPct)
+    ? Math.max(0, Math.min(100 - p, secondaryPct))
+    : 0;
+  const showP = p > 0 ? Math.max(3, p) : 0;
+  const showS = s > 0 ? Math.max(2.5, Math.min(100 - showP, s)) : 0;
+  const hasBoth = showP > 0 && showS > 0;
 
   return (
     <div
-      className="h-[6px] w-full overflow-hidden rounded-full bg-ink-strong/[0.09] [[data-skin='light']_&]:bg-base-800"
+      className={cn('aq-kpi-track flex h-[5px] w-full overflow-hidden rounded-full', hasBoth && 'gap-[2px]')}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {showP > 0 && (
+        <div
+          className={cn(
+            'h-full transition-[width] duration-300 ease-out',
+            hasBoth ? 'rounded-l-full rounded-r-[2px]' : 'rounded-full',
+          )}
+          style={{ width: `${showP}%`, backgroundColor: primaryColor }}
+        />
+      )}
+      {showS > 0 && (
+        <div
+          className={cn(
+            'h-full transition-[width] duration-300 ease-out',
+            hasBoth ? 'rounded-r-full rounded-l-[2px]' : 'rounded-full',
+          )}
+          style={{
+            width: `${showS}%`,
+            backgroundColor: secondaryColor ?? primaryColor,
+            opacity: secondaryOpacity,
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** 「持仓保证金」KPI 卡环形占用率仪表盘（正常青绿渐变、≥65% 琥珀、≥85% 风险红）。 */
+export function MarginDonutGauge({ percent }: { percent: number | null }) {
+  const gradId = useId();
+  const safe = percent !== null && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0;
+  const size = 56;
+  const stroke = 5;
+  const radius = (size - stroke) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const visualPct = safe > 0 && safe < 2 ? 2 : safe;
+  const offset = circumference * (1 - visualPct / 100);
+  const strokePaint =
+    safe >= 85 ? 'var(--aq-down)' : safe >= 65 ? 'var(--aq-warn)' : `url(#${gradId})`;
+
+  return (
+    <div
+      className="aq-kpi-donut relative flex shrink-0 items-center justify-center"
       role="progressbar"
       aria-label="保证金占用率"
-      aria-valuenow={Math.round(safe * 10) / 10}
+      aria-valuenow={percent === null ? undefined : Math.round(safe * 10) / 10}
       aria-valuemin={0}
       aria-valuemax={100}
     >
-      <div
-        className={cn('h-full rounded-full transition-[width] duration-300 ease-out', fillToneClass)}
-        style={{ width: `${widthPct}%` }}
-      />
+      <svg viewBox={`0 0 ${size} ${size}`} className="h-full w-full -rotate-90" aria-hidden="true">
+        <defs>
+          <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stopColor="var(--aq-donut-start)" />
+            <stop offset="100%" stopColor="var(--aq-donut-end)" />
+          </linearGradient>
+        </defs>
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={stroke}
+          className="text-ink-strong/[0.09] [[data-skin='light']_&]:text-base-800"
+        />
+        {visualPct > 0 && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke={strokePaint}
+            strokeWidth={stroke}
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={offset}
+            className="transition-[stroke-dashoffset] duration-300 ease-out"
+          />
+        )}
+      </svg>
+      <span
+        className={cn(
+          'num aq-kpi-donut-text absolute font-semibold leading-none tracking-tight',
+          safe >= 85 ? 'text-down' : safe >= 65 ? 'text-warn' : 'text-ink-strong',
+        )}
+      >
+        {percent === null ? '—' : `${safe.toFixed(1)}%`}
+      </span>
     </div>
   );
 }

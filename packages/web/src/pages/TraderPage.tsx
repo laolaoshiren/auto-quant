@@ -9,8 +9,11 @@ import {
   ChevronLeft,
   CircleStop,
   Clock,
+  Minus,
   Play,
   Settings2,
+  TrendingDown,
+  TrendingUp,
   Zap,
 } from 'lucide-react';
 import {
@@ -91,12 +94,12 @@ import {
   CandlesPanel,
   EquityMiniStrip,
   EquityWindowLine,
-  MarginUtilBar,
+  KpiSegmentBar,
+  MarginDonutGauge,
   MetricCard,
   PnlMiniSparkline,
-  type MetricCardTone,
 } from './trader/TraderPanels';
-import { buildKpiPnlSeries } from '../lib/sparkline';
+import { buildKpiPnlSeries, type SparklineTone } from '../lib/sparkline';
 
 type RightRailTab = 'feed' | 'radar_notes' | 'theses' | 'playbook';
 
@@ -1376,20 +1379,70 @@ export function TraderPage() {
   const isUsdQuote =
     settleAsset === 'USDT' || settleAsset === 'USDC' || settleAsset === 'USD' || settleAsset === 'FDUSD';
   const fmtQuote = (v: number): string => (isUsdQuote ? fmtUsd(v, 2) : fmtNum(v, 2));
-  const fmtMarginUsed = (): string => {
-    const v = displayMarginUsed(displayInput);
-    return v === null ? '—' : fmtQuote(v);
-  };
+  const availableVal = displayAvailable(displayInput);
+  const marginUsedVal = displayMarginUsed(displayInput);
+  const fmtMarginUsed = (): string => (marginUsedVal === null ? '—' : fmtQuote(marginUsedVal));
   /** 可用余额：空仓时等于钱包（占用为 0）。 */
-  const fmtAvailable = (): string => {
-    const v = displayAvailable(displayInput);
-    return v === null ? '—' : fmtQuote(v);
-  };
-  const pnlCardTone: MetricCardTone =
-    !stats || Math.abs(totalPnl) < 0.005 ? 'neutral' : totalPnl > 0 ? 'up' : 'down';
+  const fmtAvailable = (): string => (availableVal === null ? '—' : fmtQuote(availableVal));
+  const pnlSparkTone: SparklineTone =
+    !stats || Math.abs(totalPnl) < 0.005 ? 'flat' : totalPnl > 0 ? 'up' : 'down';
+  const balanceText = useSimulatedBalance
+    ? fmtQuote(calibratedEquity)
+    : account
+      ? fmtQuote(account.equity)
+      : '—';
   const totalPnlText = stats ? fmtUsdSigned(totalPnl, 2) : '—';
-  const showInlineSparkline = pnlSparkSeries.length >= 2 && totalPnlText.length <= 10;
-  const isWidePnlText = totalPnlText.length >= 8;
+  const returnPctText = stats ? fmtPercent(cardReturnPercent) : '';
+  const isWideBalance = balanceText.length >= 8;
+  const isWidePnlRow = totalPnlText.length + returnPctText.length >= 14;
+  const openOrderMarginVal = account?.openOrderMargin ?? 0;
+
+  /* 账户总余额底部比例条：实盘展示 可用占比 / 保证金占用；模拟盘展示当前权益相对起始本金 */
+  const balanceBar = (() => {
+    if (useSimulatedBalance) {
+      const ratio = initialEquity > 0 ? Math.min(100, (calibratedEquity / initialEquity) * 100) : 0;
+      const color = calibratedEquity >= initialEquity ? 'var(--aq-up)' : 'var(--aq-down)';
+      return {
+        primaryPct: ratio,
+        secondaryPct: 0,
+        primaryColor: color,
+        secondaryColor: color,
+        label: initialEquity > 0 ? `模拟权益为起始本金的 ${((calibratedEquity / initialEquity) * 100).toFixed(1)}%` : '模拟权益',
+      };
+    }
+    const denom = Math.max(account?.equity ?? 0, (availableVal ?? 0) + (marginUsedVal ?? 0));
+    if (denom <= 0) {
+      return { primaryPct: 0, secondaryPct: 0, primaryColor: 'var(--aq-up)', secondaryColor: 'var(--aq-up)', label: '余额构成读取中' };
+    }
+    const availPct = ((availableVal ?? 0) / denom) * 100;
+    const usedPct = ((marginUsedVal ?? 0) / denom) * 100;
+    return {
+      primaryPct: availPct,
+      secondaryPct: usedPct,
+      primaryColor: 'var(--aq-up)',
+      secondaryColor: 'var(--aq-donut-start)',
+      label: `可用 ${availPct.toFixed(1)}% · 保证金占用 ${usedPct.toFixed(1)}%`,
+    };
+  })();
+
+  /* 交易总盈亏底部比例条：按 |已实现| 与 |浮盈| 拆分贡献度，空样本保持灰轨 */
+  const pnlBar = (() => {
+    const absR = Math.abs(realized);
+    const absU = Math.abs(unrealized);
+    const sum = absR + absU;
+    if (!stats || sum < 0.005) {
+      return { primaryPct: 0, secondaryPct: 0, primaryColor: 'var(--aq-up)', secondaryColor: 'var(--aq-up)', label: '暂无盈亏波动' };
+    }
+    const rShare = (absR / sum) * 100;
+    const uShare = (absU / sum) * 100;
+    return {
+      primaryPct: rShare,
+      secondaryPct: uShare,
+      primaryColor: realized >= 0 ? 'var(--aq-up)' : 'var(--aq-down)',
+      secondaryColor: unrealized >= 0 ? 'var(--aq-up)' : 'var(--aq-down)',
+      label: `已实现占比 ${rShare.toFixed(0)}% · 未实现占比 ${uShare.toFixed(0)}%`,
+    };
+  })();
   const accountTitle =
     `交易所账户（共享钱包）的数字。同一账户下的所有机器人读数是同一个 —— ` +
     `它不等于本机器人的「归属权益」。` +
@@ -1411,10 +1464,12 @@ export function TraderPage() {
 
   const posMarginTotal = ownPositions.reduce((sum, p) => sum + p.marginUsed, 0);
   const kpiHeroClass = 'num aq-kpi-hero whitespace-nowrap';
+  const TrendGlyph =
+    pnlSparkTone === 'up' ? TrendingUp : pnlSparkTone === 'down' ? TrendingDown : Minus;
 
   const metricCards = (
     <div className="grid grid-cols-2 gap-2.5 md:grid-cols-5 xl:gap-3">
-      {/* 1 — 账户余额 */}
+      {/* 1 — 账户总余额 */}
       <MetricCard
         title={
           useSimulatedBalance
@@ -1424,225 +1479,248 @@ export function TraderPage() {
               : '暂时读不到交易所账户读数。'
         }
       >
-        <div className="flex items-center justify-between gap-1.5 text-[12px] leading-4">
-          <span className="truncate font-medium text-ink-lo">账户余额</span>
-          <span className="num shrink-0 text-[11px] font-medium text-ink-faint">{settleAsset}</span>
+        <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+          <span className="truncate font-medium text-ink-lo">账户总余额</span>
+          <span className="num aq-kpi-unit-top shrink-0 text-[10px] text-ink-faint">{settleAsset}</span>
         </div>
 
-        <div className="mt-2.5 flex min-h-[42px] flex-1 flex-col justify-start 2xl:min-h-[48px]">
-          <div className={cn(kpiHeroClass, 'text-ink-strong')}>
-            {useSimulatedBalance
-              ? fmtQuote(calibratedEquity)
-              : account
-                ? fmtQuote(account.equity)
-                : '—'}
+        <div className="mt-1.5 flex min-h-[28px] items-center justify-between gap-1.5">
+          <div className="flex min-w-0 shrink-0 items-baseline gap-1">
+            <span className={cn(kpiHeroClass, 'text-ink-strong')}>
+              {useSimulatedBalance
+                ? fmtQuote(calibratedEquity)
+                : account
+                  ? fmtQuote(account.equity)
+                  : '—'}
+            </span>
+            <span className="num aq-kpi-unit">{settleAsset}</span>
           </div>
+          {pnlSparkSeries.length >= 2 && (
+            <PnlMiniSparkline series={pnlSparkSeries} tone={pnlSparkTone} wide={isWideBalance} />
+          )}
         </div>
 
-        <div className="num aq-kpi-divider mt-2.5 space-y-1.5 pt-2.5 text-[12px] leading-4 text-ink-faint">
-          {useSimulatedBalance ? (
-            <>
-              <div className="flex items-center justify-between gap-1">
-                <span>起始</span>
-                <span className="font-medium text-ink-hi">{fmtQuote(initialEquity)}</span>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <span>口径</span>
-                <span className="text-ink-lo">模拟权益</span>
-              </div>
-            </>
-          ) : account ? (
-            <>
-              <div className="flex items-center justify-between gap-1">
-                <span>钱包</span>
-                <span className="font-medium text-ink-hi">{fmtQuote(account.walletBalance)}</span>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <span>可用{accountIsStale ? ' · 快照' : ''}</span>
-                <span className="font-medium text-ink-hi">{fmtAvailable()}</span>
-              </div>
-            </>
-          ) : (
-            <div className="min-h-[38px]">读取中…</div>
-          )}
+        <div className="mt-auto flex flex-col gap-2 pt-3">
+          <KpiSegmentBar
+            primaryPct={balanceBar.primaryPct}
+            secondaryPct={balanceBar.secondaryPct}
+            primaryColor={balanceBar.primaryColor}
+            secondaryColor={balanceBar.secondaryColor}
+            secondaryOpacity={0.5}
+            label={balanceBar.label}
+          />
+          <div className="num aq-kpi-foot flex items-center justify-between gap-1 whitespace-nowrap text-ink-faint">
+            {useSimulatedBalance ? (
+              <>
+                <span className="truncate">
+                  起始 <span className="font-medium text-ink-hi">{fmtQuote(initialEquity)}</span>
+                </span>
+                <span aria-hidden className="aq-kpi-vsep" />
+                <span className="shrink-0 text-ink-lo">模拟权益</span>
+              </>
+            ) : account ? (
+              <>
+                <span className="truncate">
+                  钱包 <span className="font-medium text-ink-hi">{fmtQuote(account.walletBalance)}</span>
+                </span>
+                <span aria-hidden className="aq-kpi-vsep" />
+                <span className="shrink-0">
+                  可用{accountIsStale ? '·照' : ''}{' '}
+                  <span className="font-medium text-ink-hi">{fmtAvailable()}</span>
+                </span>
+              </>
+            ) : (
+              <span>读取中…</span>
+            )}
+          </div>
         </div>
       </MetricCard>
 
-      {/* 2 — 交易盈亏 */}
+      {/* 2 — 交易总盈亏 */}
       <MetricCard
-        tone={pnlCardTone}
         title={
           ledgerSuspect
             ? `已实现净盈亏（交易所校准 ${fmtUsdSigned(ledger!.exchangeNet, 2)}）+ 本机器人当前浮盈。`
             : '总盈亏 = 已实现净盈亏 + 当前持仓浮动盈亏。'
         }
       >
-        <div className="flex items-center justify-between gap-1.5 text-[12px] leading-4">
-          <span className="truncate font-medium text-ink-lo">交易盈亏</span>
-          {stats && (
-            <span className={cn('num shrink-0 text-[11px] font-semibold', pnlColor(cardReturnPercent))}>
-              {fmtPercent(cardReturnPercent)}
+        <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+          <span className="truncate font-medium text-ink-lo">交易总盈亏</span>
+        </div>
+
+        <div className="mt-1.5 flex min-h-[28px] items-center justify-between gap-1">
+          <div className="flex shrink-0 items-baseline gap-1.5">
+            <span className={cn(kpiHeroClass, stats ? pnlColor(totalPnl) : 'text-ink-hi')}>
+              {totalPnlText}
             </span>
+            {stats && (
+              <span className={cn('num aq-kpi-pct whitespace-nowrap', pnlColor(cardReturnPercent))}>
+                {returnPctText}
+              </span>
+            )}
+          </div>
+          {stats && (
+            <TrendGlyph
+              aria-hidden
+              data-wide={isWidePnlRow ? 'true' : undefined}
+              className={cn('aq-kpi-trend shrink-0', pnlColor(totalPnl))}
+              strokeWidth={2.2}
+            />
           )}
         </div>
 
-        <div className="mt-2.5 flex min-h-[42px] flex-1 flex-col justify-start 2xl:min-h-[48px]">
-          <div className="flex items-center justify-between gap-1">
-            <div className={cn(kpiHeroClass, 'shrink-0', stats ? pnlColor(totalPnl) : 'text-ink-hi')}>
-              {totalPnlText}
-            </div>
-            {showInlineSparkline && (
-              <PnlMiniSparkline
-                series={pnlSparkSeries}
-                tone={pnlCardTone === 'neutral' ? 'flat' : pnlCardTone}
-                widePnl={isWidePnlText}
-              />
+        <div className="mt-auto flex flex-col gap-2 pt-3">
+          <KpiSegmentBar
+            primaryPct={pnlBar.primaryPct}
+            secondaryPct={pnlBar.secondaryPct}
+            primaryColor={pnlBar.primaryColor}
+            secondaryColor={pnlBar.secondaryColor}
+            secondaryOpacity={0.5}
+            label={pnlBar.label}
+          />
+          <div className="num aq-kpi-foot aq-kpi-foot-tight flex items-center justify-between gap-1 whitespace-nowrap text-ink-faint">
+            {stats ? (
+              <>
+                {(() => {
+                  const realizedTip = ledgerSuspect
+                    ? '按交易所实际成交流水口径计算，暂不展示本地账本毛利与费用拆分。'
+                    : statsCost
+                      ? pnlFormulaText(statsCost)
+                      : undefined;
+                  return (
+                    <span
+                      className={cn('min-w-0 truncate', realizedTip && 'cursor-help')}
+                      data-aq-tip={realizedTip}
+                    >
+                      <span
+                        className={cn(
+                          'font-sans',
+                          realizedTip && 'underline decoration-dotted decoration-ink-faint/55 underline-offset-2',
+                        )}
+                      >
+                        已实现
+                      </span>
+                      <span className={cn('aq-kpi-foot-gap font-medium', pnlColor(realized))}>
+                        {fmtUsdSigned(realized, 2)}
+                      </span>
+                    </span>
+                  );
+                })()}
+                <span className="shrink-0">
+                  <span className="font-sans">今日</span>
+                  <span className={cn('aq-kpi-foot-gap font-medium', pnlColor(todayPnl))}>
+                    {fmtUsdSigned(todayPnl, 2)}
+                  </span>
+                </span>
+              </>
+            ) : (
+              <span>等待统计</span>
             )}
           </div>
         </div>
-
-        <div className="num aq-kpi-divider mt-2.5 space-y-1.5 pt-2.5 text-[12px] leading-4 text-ink-faint">
-          {stats ? (
-            <>
-              {(() => {
-                const realizedTip = ledgerSuspect
-                  ? '按交易所实际成交流水口径计算，暂不展示本地账本毛利与费用拆分。'
-                  : statsCost
-                    ? pnlFormulaText(statsCost)
-                    : undefined;
-                return (
-                  <div
-                    className={cn('flex items-center justify-between gap-1', realizedTip && 'cursor-help')}
-                    data-aq-tip={realizedTip}
-                  >
-                    <span
-                      className={cn(
-                        realizedTip && 'underline decoration-dotted decoration-ink-faint/55 underline-offset-2',
-                      )}
-                    >
-                      已实现
-                    </span>
-                    <span className={cn('font-medium', pnlColor(realized))}>
-                      {fmtUsdSigned(realized, 2)}
-                    </span>
-                  </div>
-                );
-              })()}
-              <div className="flex items-center justify-between gap-1">
-                <span>今日</span>
-                <span className={cn('font-medium', pnlColor(todayPnl))}>
-                  {fmtUsdSigned(todayPnl, 2)}
-                </span>
-              </div>
-            </>
-          ) : (
-            <div className="min-h-[38px]">等待统计</div>
-          )}
-        </div>
       </MetricCard>
 
-      {/* 3 — 保证金占用 */}
+      {/* 3 — 持仓保证金 */}
       <MetricCard
         title={
           account
-            ? `交易所账户里被持仓与挂单占用的保证金（当前名义敞口 ${notional > 0 ? fmtUsd(notional, 2) : '$0.00'}）。${accountTitle}`
+            ? `交易所账户里被持仓与挂单占用的保证金（当前名义敞口 ${notional > 0 ? fmtUsd(notional, 2) : '$0.00'}，挂单占用 ${fmtUsd(openOrderMarginVal, 2)}）。${accountTitle}`
             : '暂时读不到交易所账户读数。'
         }
       >
-        <div className="flex items-center justify-between gap-1.5 text-[12px] leading-4">
-          <span className="truncate font-medium text-ink-lo">保证金</span>
-          {marginUtilPct !== null && (
-            <span
-              className={cn(
-                'num shrink-0 text-[11px] font-semibold',
-                marginUtilPct >= 85
-                  ? 'text-down'
-                  : marginUtilPct >= 65
-                    ? 'text-warn'
-                    : 'text-ink-faint',
-              )}
-            >
-              {marginUtilPct.toFixed(1)}%
+        <div className="flex h-full min-w-0 items-center justify-between gap-1.5">
+          <div className="flex h-full min-w-0 flex-1 flex-col">
+            <span className="truncate text-[11.5px] font-medium leading-4 text-ink-lo">
+              持仓保证金
             </span>
-          )}
-        </div>
-
-        <div className="mt-2.5 flex min-h-[42px] flex-1 flex-col justify-between 2xl:min-h-[48px]">
-          <div className={cn(kpiHeroClass, 'text-ink-strong')}>{fmtMarginUsed()}</div>
-          <MarginUtilBar percent={marginUtilPct} />
-        </div>
-
-        <div className="num aq-kpi-divider mt-2.5 space-y-1.5 pt-2.5 text-[12px] leading-4 text-ink-faint">
-          {account ? (
-            <>
-              <div className="flex items-center justify-between gap-1">
-                <span>持仓</span>
-                <span className="font-medium text-ink-hi">
-                  {posMarginTotal > 0 ? fmtUsd(posMarginTotal, 2) : '$0.00'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <span>挂单</span>
-                <span className="font-medium text-ink-hi">
-                  {(account.openOrderMargin ?? 0) > 0 ? fmtUsd(account.openOrderMargin ?? 0, 2) : '$0.00'}
-                </span>
-              </div>
-            </>
-          ) : (
-            <div className="min-h-[38px]">读取中…</div>
-          )}
+            <div className="mt-1.5 flex min-h-[28px] items-baseline gap-1">
+              <span className={cn(kpiHeroClass, 'text-ink-strong')}>{fmtMarginUsed()}</span>
+              <span className="num aq-kpi-unit">{settleAsset}</span>
+            </div>
+            <div className="num aq-kpi-foot mt-auto space-y-0.5 pt-2 text-ink-faint">
+              {account ? (
+                <>
+                  <div className="truncate">
+                    持仓{' '}
+                    <span className="font-medium text-ink-hi">
+                      {posMarginTotal > 0 ? fmtUsd(posMarginTotal, 2) : '$0.00'}
+                    </span>
+                  </div>
+                  <div className="truncate">
+                    {openOrderMarginVal > 0 ? (
+                      <>
+                        挂单 <span className="font-medium text-ink-hi">{fmtUsd(openOrderMarginVal, 2)}</span>
+                      </>
+                    ) : !liveUnavailable && stats?.maxLeverage ? (
+                      <>
+                        上限 <span className="font-medium text-ink-hi">{stats.maxLeverage}x</span>
+                      </>
+                    ) : (
+                      <>
+                        挂单 <span className="font-medium text-ink-hi">$0.00</span>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <span>读取中…</span>
+              )}
+            </div>
+          </div>
+          <MarginDonutGauge percent={marginUtilPct} />
         </div>
       </MetricCard>
 
-      {/* 4 — 当前持仓 */}
+      {/* 4 — 活跃持仓 */}
       <MetricCard
         title={
           liveUnavailable
             ? liveUnavailableWhy
-            : '当前持仓数量与实时有效杠杆。仓位状态读不到时显示 —。'
+            : `当前持仓数量与实时有效杠杆${stats?.maxLeverage ? `（杠杆上限 ${stats.maxLeverage}x）` : ''}。仓位状态读不到时显示 —。`
         }
       >
-        <div className="flex items-center justify-between gap-1.5 text-[12px] leading-4">
-          <span className="truncate font-medium text-ink-lo">持仓</span>
-          {!liveUnavailable && stats?.maxLeverage ? (
-            <span className="num shrink-0 text-[11px] font-medium text-ink-faint">
-              上限 {stats.maxLeverage}x
-            </span>
-          ) : null}
-        </div>
-
-        <div className="mt-2.5 flex min-h-[42px] flex-1 flex-col justify-between 2xl:min-h-[48px]">
-          <div className="flex items-baseline gap-1">
-            <span className={cn(kpiHeroClass, 'text-ink-strong')}>
-              {liveUnavailable ? '—' : fmtInt(openPositionCount)}
-            </span>
-            {!liveUnavailable && (
-              <span className="text-[11px] font-medium text-ink-faint">笔</span>
-            )}
-          </div>
+        <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+          <span className="truncate font-medium text-ink-lo">活跃持仓</span>
           {!liveUnavailable && openOrderTotal > 0 && (
             <span
-              className="w-fit cursor-help whitespace-nowrap text-[11px] font-medium leading-none text-accent-hi [[data-skin='light']_&]:text-accent"
+              className="aq-kpi-pending-sub shrink-0 cursor-help whitespace-nowrap text-[10px] font-medium text-accent-hi [[data-skin='light']_&]:text-accent"
               data-aq-tip={`交易所当前有 ${openOrderTotal} 笔活跃限价挂单（不含止盈/止损条件单）；下方「当前委托」包含全部限价单与止盈/止损保护单（共 ${openOrders.length} 笔）。`}
             >
-              +{fmtInt(openOrderTotal)} 个限价单
+              +{fmtInt(openOrderTotal)} 限价单
             </span>
           )}
         </div>
 
-        <div className="num aq-kpi-divider mt-2.5 space-y-1.5 pt-2.5 text-[12px] leading-4 text-ink-faint">
+        <div className="mt-1.5 flex min-h-[28px] items-baseline gap-1">
+          <span className={cn(kpiHeroClass, 'text-ink-strong')}>
+            {liveUnavailable ? '—' : fmtInt(openPositionCount)}
+          </span>
+          {!liveUnavailable && (
+            <span className="whitespace-nowrap text-[11px] font-medium text-ink-lo">个持仓</span>
+          )}
+          {!liveUnavailable && openOrderTotal > 0 && (
+            <span
+              className="aq-kpi-pending-inline cursor-help truncate text-[10.5px] font-medium text-ink-faint"
+              data-aq-tip={`交易所当前有 ${openOrderTotal} 笔活跃限价挂单（不含止盈/止损条件单）；下方「当前委托」包含全部限价单与止盈/止损保护单（共 ${openOrders.length} 笔）。`}
+            >
+              · <span className="text-accent-hi [[data-skin='light']_&]:text-accent">+{fmtInt(openOrderTotal)} 限价单</span>
+            </span>
+          )}
+        </div>
+
+        <div className="num aq-kpi-foot mt-auto space-y-0.5 pt-2 text-ink-faint">
           {liveUnavailable ? (
-            <div className="min-h-[38px] truncate">状态暂不可读</div>
+            <div className="truncate">状态暂不可读</div>
           ) : (
             <>
               <div className="flex items-center justify-between gap-1">
-                <span>浮盈</span>
+                <span>浮动盈亏</span>
                 <span className={cn('font-medium', pnlColor(unrealized))}>
                   {fmtUsdSigned(unrealized, 2)}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-1">
-                <span>杠杆</span>
+                <span>当前杠杆</span>
                 <span className="font-medium text-ink-hi">{effectiveLeverage.toFixed(1)}x</span>
               </div>
             </>
@@ -1650,46 +1728,50 @@ export function TraderPage() {
         </div>
       </MetricCard>
 
-      {/* 5 — 胜率 */}
+      {/* 5 — 交易胜率 */}
       <MetricCard
         className="col-span-2 md:col-span-1"
         title={
           stats && stats.totalTrades > 0
-            ? `盈亏比因子（总盈利 ÷ 总亏损）${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 盈 / ${fmtInt(losses)} 亏）`
+            ? `盈亏比因子（总盈利 ÷ 总亏损）${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 胜 / ${fmtInt(losses)} 负）`
             : '完成第一个开仓—平仓回合后这里会显示胜率与盈亏比。'
         }
       >
-        <div className="flex items-center justify-between gap-1.5 text-[12px] leading-4">
-          <span className="truncate font-medium text-ink-lo">胜率</span>
-          {stats && stats.totalTrades > 0 && (
+        <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+          <span className="truncate font-medium text-ink-lo">交易胜率</span>
+          {stats && stats.totalTrades > 0 ? (
             <span
-              className="num shrink-0 cursor-help text-[11px] font-medium text-ink-faint underline decoration-dotted decoration-ink-faint/60 underline-offset-2"
+              className={cn(
+                'num aq-kpi-pill shrink-0 cursor-help rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px]',
+                (stats.profitFactor ?? 0) >= 1 ? 'text-up' : 'text-ink-lo',
+              )}
               title="盈亏比因子（总盈利 ÷ 总亏损）"
               data-aq-tip="盈亏比因子（总盈利 ÷ 总亏损），大于 1 表示总盈利高于总亏损。"
             >
               PF {fmtProfitFactor(stats.profitFactor)}
             </span>
+          ) : (
+            <span className="aq-kpi-pill shrink-0 rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px] text-ink-faint">
+              <span className="text-up">胜</span> / <span className="text-down">负</span>
+            </span>
           )}
         </div>
 
-        <div className="mt-2.5 flex min-h-[42px] flex-1 flex-col justify-start 2xl:min-h-[48px]">
-          <div className={cn(kpiHeroClass, 'text-ink-strong')}>
+        <div className="mt-1.5 flex min-h-[28px] items-center">
+          <span className={cn(kpiHeroClass, 'text-ink-strong')}>
             {stats && stats.totalTrades > 0 ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
-          </div>
+          </span>
         </div>
 
-        <div className="aq-kpi-divider mt-2.5 flex flex-col pt-2.5">
+        <div className="mt-auto pt-3">
           {stats && stats.totalTrades > 0 ? (
             <WinLossBar wins={wins} losses={losses} />
           ) : (
-            <div className="num space-y-1.5 text-[12px] leading-4 text-ink-faint">
-              <div className="flex items-center justify-between gap-1">
-                <span>已平仓</span>
-                <span className="font-medium text-ink-hi">0 笔</span>
-              </div>
-              <div className="flex items-center justify-between gap-1">
-                <span>盈亏比</span>
-                <span>—</span>
+            <div className="flex flex-col gap-2">
+              <div className="aq-kpi-track h-[5px] w-full rounded-full" />
+              <div className="num aq-kpi-foot flex items-center justify-between text-ink-faint">
+                <span>0 胜</span>
+                <span>0 负</span>
               </div>
             </div>
           )}
