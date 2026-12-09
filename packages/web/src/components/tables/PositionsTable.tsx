@@ -445,7 +445,7 @@ export function PositionsTable({
                       className="td num whitespace-nowrap text-right"
                       title={`占用保证金 ${fmtUsd(position.marginUsed, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(position.notional, 2)}）`}
                     >
-                      <div className="font-medium text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
+                      <div className="font-semibold text-ink-hi">{fmtUsd(position.marginUsed, 2)}</div>
                       {partialQty > 0 && (() => {
                         const origMargin = estimateMarginUsd(origQty, position.entryPrice, position.leverage);
                         if (origMargin === null) return null;
@@ -486,7 +486,7 @@ export function PositionsTable({
                       ) : (
                         <div
                           className={cn(
-                            'text-base',
+                            'text-[14px] font-semibold leading-tight',
                             tpDisplay.kind === 'foreign'
                               ? 'text-ink-faint'
                               : tpDisplay.kind === 'pending'
@@ -498,14 +498,14 @@ export function PositionsTable({
                         </div>
                       )}
                       {targetDistance && (
-                        <div className="text-xs text-ink-lo" title="止盈距当前标记价幅度">
+                        <div className="mt-0.5 text-[12px] font-medium leading-tight text-ink-lo" title="止盈距当前标记价幅度">
                           {targetDistance}
                         </div>
                       )}
                     </td>
 
                     <td className="td num whitespace-nowrap text-right">
-                      <div className={cn('text-base', stopTextColor)}>
+                      <div className={cn('text-[14px] font-semibold leading-tight', stopTextColor)}>
                         {position.stopLoss
                           ? fmtPrice(position.stopLoss)
                           : isForeign
@@ -515,7 +515,7 @@ export function PositionsTable({
                               : '无'}
                       </div>
                       {stopDistance && (
-                        <div className="text-xs text-ink-lo" title="止损距当前标记价幅度">
+                        <div className="mt-0.5 text-[12px] font-medium leading-tight text-ink-lo" title="止损距当前标记价幅度">
                           {stopDistance}
                         </div>
                       )}
@@ -526,10 +526,10 @@ export function PositionsTable({
                     </td>
 
                     <td className="td num whitespace-nowrap text-right">
-                      <div className={cn('font-semibold', pnlColor(position.unrealizedPnl))}>
+                      <div className={cn('text-[14px] font-semibold leading-tight', pnlColor(position.unrealizedPnl))}>
                         {fmtUsdSigned(position.unrealizedPnl, 2)}
                       </div>
-                      <div className={cn('text-xs', pnlColor(position.unrealizedPnl))}>
+                      <div className={cn('mt-0.5 text-[12px] font-medium leading-tight', pnlColor(position.unrealizedPnl))}>
                         {fmtPercent(position.unrealizedPnlPercent)}
                       </div>
                     </td>

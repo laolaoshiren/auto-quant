@@ -64,12 +64,16 @@ export default {
 
       fontFamily: {
         sans: [
-          'Inter',
+          '"Plus Jakarta Sans Variable"',
+          '"HarmonyOS Sans SC"',
+          '"MiSans"',
+          '"PingFang SC"',
+          '"Hiragino Sans GB"',
+          '"Microsoft YaHei UI"',
+          '"Microsoft YaHei"',
           'system-ui',
           '-apple-system',
           '"Segoe UI"',
-          '"PingFang SC"',
-          '"Microsoft YaHei"',
           'sans-serif',
         ],
         mono: ['"JetBrains Mono"', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
