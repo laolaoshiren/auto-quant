@@ -714,8 +714,8 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
     `qualified 原型达标应放行：${qualifiedPullback.rejected[0]?.reason ?? ''}`,
   );
 
-  // 3) 笔记触发标的：score >= 65（SSV 66 分观察档）放行；score < 65（ZEC 58 分偏弱/僵尸盘）仍拦截
-  const noteAllowed = engine.review(
+  // 3) 笔记触发标的：仅 score >= strongThreshold(75) 允许直连豁免，低分观察档（SSV 66 分）与僵尸盘（ZEC 58 分）一律拦截
+  const noteWeakBlocked = engine.review(
     [
       makeDecision({
         symbol: 'SSVUSDT',
@@ -735,10 +735,43 @@ test('★ Stage 2 软分层多原型准入 + wallBlocked 空间硬拦截 + noteT
       },
     }),
   );
+  assert.equal(noteWeakBlocked.approved.length, 0, '观察笔记不得再豁免 score=66 (<75) 弱币直通市价');
+
+  const radarStrongNote = new Map<string, NonNullable<Parameters<RiskEngine['review']>[1]['managedGuard']>['radarBySymbol'] extends ReadonlyMap<string, infer V> ? V : never>(radarBySymbol);
+  radarStrongNote.set('SSVUSDT', {
+    score: 76,
+    tier: 'strong',
+    bias: 'long',
+    archetype: 'compression',
+    archetypeScore: 78,
+    headroomToWallAtr: 2.1,
+    wallBlocked: false,
+    qualified: false,
+  });
+  const noteStrongAllowed = engine.review(
+    [
+      makeDecision({
+        symbol: 'SSVUSDT',
+        action: 'open_long',
+        entryType: 'market',
+        leverage: 8,
+        positionSizeUsd: 80,
+        stopLoss: 2.744,
+        takeProfit: 2.95,
+      }),
+    ],
+    makeBaseEnv({
+      managedGuard: {
+        radarBySymbol: radarStrongNote,
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['SSVUSDT']),
+      },
+    }),
+  );
   assert.equal(
-    noteAllowed.approved.length,
+    noteStrongAllowed.approved.length,
     1,
-    `笔记触发且 score>=65 应放行：${noteAllowed.rejected[0]?.reason ?? ''}`,
+    `笔记触发且同向 score>=75 应解锁 compression 放行：${noteStrongAllowed.rejected[0]?.reason ?? ''}`,
   );
 
   const noteZombieBlocked = engine.review(

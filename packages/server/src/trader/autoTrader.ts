@@ -70,6 +70,14 @@ import {
   type ManagedEntryGuardContext,
   type ManagedWideTrailFloor,
 } from '../risk/engine.js';
+import {
+  computeSameDirectionLossCooldown,
+  type DirectionLossCooldownMap,
+} from '../risk/drawdownThrottle.js';
+import {
+  computeTrailingReturnCorrelation,
+  RANGE_CHOP_LOW_ER_THRESHOLD,
+} from '../backtest/managedReplay.js';
 import { selectCandidates } from '../strategy/coins.js';
 import { parseDecisionResponse, hasDecisionBlock, sortDecisions } from '../strategy/parser.js';
 import {
@@ -385,6 +393,7 @@ export class AutoTrader {
       wallBlocked?: boolean;
       qualified?: boolean;
       atr15mPct?: number | null;
+      poc?: number | null;
     }
   >();
   /** 智能托管 2.0：按标的缓存最新 15m ATR%（供 30s 守卫计算 max(2.0×ATR15m, 2.5%) 自适应追踪距）。 */
@@ -2986,6 +2995,7 @@ export class AutoTrader {
     // 机构级动态回撤与连亏自适应降档风控（CPPI，仅 ai_managed 生效）：
     // 禁止满风险一路撞向日亏/总回撤硬熔断墙，按 35%/60% 熔断线或 3/5 连亏平滑缩容至 80%/65%。
     let managedDynamicThrottle: DynamicRiskThrottleResult | null = null;
+    let managedDirectionCooldown: DirectionLossCooldownMap = {};
     if (usesManagedRadar(this.deps.trader.mode)) {
       const dailyLossPercent =
         account.equity > 0 && dailyRealizedPnl < 0
@@ -2994,6 +3004,18 @@ export class AutoTrader {
       const totalDrawdownPercent =
         highWater > 0 ? Math.max(0, ((highWater - account.equity) / highWater) * 100) : 0;
       const recentClosedForThrottle = tradeStore.list(traderId, 60);
+      managedDirectionCooldown = computeSameDirectionLossCooldown(
+        recentClosedForThrottle
+          .filter((t) => t.closeReason !== 'manual_partial')
+          .map((t) => ({
+            side: t.side === 'short' ? ('short' as const) : ('long' as const),
+            netPnl: t.netPnl,
+            closedAtMs: Date.parse(t.closedAt),
+          })),
+        Date.now(),
+        account.equity,
+        config.riskControl.riskPerTradePercent,
+      );
       const streakSamples = buildCppiStreakSamples(traderId, recentClosedForThrottle);
       const streakSummary = summarizeEffectiveTradeStreak(
         streakSamples,
@@ -3434,6 +3456,7 @@ export class AutoTrader {
             wallBlocked?: boolean;
             qualified?: boolean;
             atr15mPct?: number | null;
+            poc?: number | null;
           }
         >();
         const hasAnyKlineData = managedRadar.dossiers.some(
@@ -3454,6 +3477,10 @@ export class AutoTrader {
               wallBlocked: d.radar.wallBlocked ?? false,
               qualified: d.radar.qualified ?? false,
               atr15mPct: Number.isFinite(d.radar.metrics.atr15mPct) ? d.radar.metrics.atr15mPct : null,
+              poc:
+                typeof d.volumeProfile?.poc === 'number' && Number.isFinite(d.volumeProfile.poc)
+                  ? d.volumeProfile.poc
+                  : null,
             });
             if (Number.isFinite(d.radar.metrics.atr15mPct) && d.radar.metrics.atr15mPct > 0) {
               touchAtr15mCache(this.lastAtr15mBySymbol, d.symbol, d.radar.metrics.atr15mPct);
@@ -3473,6 +3500,7 @@ export class AutoTrader {
               wallBlocked: c.wallBlocked ?? false,
               qualified: c.qualified ?? false,
               atr15mPct: Number.isFinite(c.metrics.atr15mPct) ? c.metrics.atr15mPct : null,
+              poc: radarMap.get(c.symbol)?.poc ?? null,
             });
             if (Number.isFinite(c.metrics.atr15mPct) && c.metrics.atr15mPct > 0) {
               touchAtr15mCache(this.lastAtr15mBySymbol, c.symbol, c.metrics.atr15mPct);
@@ -4859,6 +4887,7 @@ export class AutoTrader {
             wallBlocked: hotScored.wallBlocked ?? false,
             qualified: hotScored.qualified ?? false,
             atr15mPct: Number.isFinite(hotScored.metrics.atr15mPct) ? hotScored.metrics.atr15mPct : null,
+            poc: typeof vpHot?.poc === 'number' && Number.isFinite(vpHot.poc) ? vpHot.poc : null,
           });
           if (Number.isFinite(hotScored.metrics.atr15mPct) && hotScored.metrics.atr15mPct > 0) {
             touchAtr15mCache(this.lastAtr15mBySymbol, sym, hotScored.metrics.atr15mPct);
@@ -5080,6 +5109,46 @@ export class AutoTrader {
         snapshotBySymbol,
       );
 
+      const sameSideCorrelationBySymbol = new Map<string, { long?: number; short?: number }>();
+      if (usesManagedRadar(this.deps.trader.mode) && freshLocalPositions.length > 0 && managedRadar?.dossiers) {
+        const klines15mBySym = new Map<string, readonly Kline[]>();
+        for (const d of managedRadar.dossiers) {
+          if (d.klines['15m'].length >= 13) klines15mBySym.set(d.symbol, d.klines['15m']);
+        }
+        for (const d of managedRadar.dossiers) {
+          if (d.isHeld) continue;
+          const candKlines = klines15mBySym.get(d.symbol);
+          if (!candKlines) continue;
+          let maxLong: number | undefined;
+          let maxShort: number | undefined;
+          for (const pos of freshLocalPositions) {
+            if (pos.symbol === d.symbol) continue;
+            const posKlines = klines15mBySym.get(pos.symbol);
+            if (!posKlines) continue;
+            const corr = computeTrailingReturnCorrelation(candKlines, posKlines);
+            if (corr === null) continue;
+            if (pos.side === 'long') {
+              maxLong = maxLong === undefined ? corr : Math.max(maxLong, corr);
+            } else {
+              maxShort = maxShort === undefined ? corr : Math.max(maxShort, corr);
+            }
+          }
+          if (maxLong !== undefined || maxShort !== undefined) {
+            sameSideCorrelationBySymbol.set(d.symbol, {
+              ...(maxLong !== undefined ? { long: maxLong } : {}),
+              ...(maxShort !== undefined ? { short: maxShort } : {}),
+            });
+          }
+        }
+      }
+
+      const btcMacro = managedRadar?.btcMacroRegime ?? null;
+      const isLowEfficiencyChop =
+        btcMacro !== null &&
+        btcMacro.regime === 'range_chop' &&
+        Number.isFinite(btcMacro.efficiencyRatio) &&
+        btcMacro.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
+
       const managedGuard: ManagedEntryGuardContext | undefined =
         usesManagedRadar(this.deps.trader.mode)
           ? {
@@ -5098,12 +5167,22 @@ export class AutoTrader {
                     dynamicRiskLabel: `${managedDynamicThrottle.regime === 'defense' ? '深度防御' : '震荡警戒'} ${Math.round(managedDynamicThrottle.scale * 100)}%`,
                   }
                 : {}),
-              ...(managedRadar?.btcMacroRegime
+              ...(btcMacro
                 ? {
-                    macroTrendDirection: managedRadar.btcMacroRegime.trendDirection,
-                    macroRegimeLabel: managedRadar.btcMacroRegime.summary,
+                    macroTrendDirection: btcMacro.trendDirection,
+                    macroRegimeLabel: btcMacro.summary,
                     blockCounterMacroRegime: true,
+                    ...(isLowEfficiencyChop
+                      ? {
+                          effectiveMaxPositions: 1,
+                          chopRegimeLabel: `BTC 4h 低效震荡 (ER=${btcMacro.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})`,
+                        }
+                      : {}),
                   }
+                : {}),
+              ...(sameSideCorrelationBySymbol.size > 0 ? { sameSideCorrelationBySymbol } : {}),
+              ...(managedDirectionCooldown.long || managedDirectionCooldown.short
+                ? { directionCooldown: managedDirectionCooldown }
                 : {}),
               pendingExposures: freshPendingRows.map((p) => ({
                 symbol: p.symbol,
@@ -7457,14 +7536,48 @@ export class AutoTrader {
       }
     }
 
+    /* 智能托管实盘吃单滑点保护：改发带 0.25%(主流)/0.30%(山寨) 上限的可成交 LIMIT IOC，薄盘砸超直接撤销不接盘。 */
+    const iocSlipCapRate = isMajorSymbol(symbol) ? 0.0025 : 0.003;
+    let entryOrderType: 'MARKET' | 'LIMIT' = 'MARKET';
+    let entryLimitPrice: number | null = null;
+    if (
+      usesManagedRadar(this.deps.trader.mode) &&
+      !this.isDryRun &&
+      markBefore > 0 &&
+      typeof this.deps.registry.roundLimitPrice === 'function' &&
+      this.deps.registry.get(symbol)
+    ) {
+      const rawCap = isLong ? markBefore * (1 + iocSlipCapRate) : markBefore * (1 - iocSlipCapRate);
+      let capped = this.deps.registry.roundLimitPrice(symbol, rawCap, isLong ? 'down' : 'up');
+      if (!(capped > 0) || (isLong ? capped < markBefore : capped > markBefore)) {
+        capped = this.deps.registry.roundLimitPrice(symbol, rawCap, isLong ? 'up' : 'down');
+      }
+      if (capped > 0) {
+        entryOrderType = 'LIMIT';
+        entryLimitPrice = capped;
+      }
+    }
+
     try {
-      const placed = await this.deps.broker.placeOrder({
-        symbol,
-        side,
-        type: 'MARKET',
-        quantity,
-        clientOrderId,
-      });
+      const placed = await this.deps.broker.placeOrder(
+        entryOrderType === 'LIMIT' && entryLimitPrice !== null
+          ? {
+              symbol,
+              side,
+              type: 'LIMIT',
+              quantity,
+              price: entryLimitPrice,
+              timeInForce: 'IOC',
+              clientOrderId,
+            }
+          : {
+              symbol,
+              side,
+              type: 'MARKET',
+              quantity,
+              clientOrderId,
+            },
+      );
 
       const filled = await this.deps.broker.waitForFill(placed);
 
@@ -7504,22 +7617,41 @@ export class AutoTrader {
       }
 
       if (!(filledQty > 0)) {
+        const iocSlipSkipped =
+          entryOrderType === 'LIMIT' &&
+          (filled.status === 'EXPIRED' ||
+            filled.status === 'EXPIRED_IN_MATCH' ||
+            filled.status === 'CANCELED');
         this.recordOrder({
           traderId,
           exchangeOrderId: filled.id,
           clientOrderId,
           symbol,
           side,
-          type: 'MARKET',
+          type: entryOrderType,
           purpose: 'entry',
           quantity,
-          price: null,
+          price: entryLimitPrice,
           triggerPrice: null,
           status: filled.status,
           avgPrice: null,
           filledQty: 0,
           raw: filled.raw,
         });
+        if (iocSlipSkipped) {
+          const capPctText = (iocSlipCapRate * 100).toFixed(2);
+          this.emit(
+            'warn',
+            `[IOC滑点保护] ${symbol} 盘口吃单滑点超过上限 ${capPctText}%（限价 ${entryLimitPrice}，标记价 ${markBefore}），委托已自动撤销，本次未建仓。`,
+          );
+          return {
+            action: decision.action,
+            symbol,
+            status: 'skipped',
+            detail: `IOC 滑点保护撤单（上限 ${capPctText}%，限价 ${entryLimitPrice}，标记价 ${markBefore}），拒绝薄盘追滑。`,
+            orderId: filled.id,
+          };
+        }
         this.emit(
           'warn',
           `${symbol} 的开仓单在 ${filled.status} 状态下没有确认成交，本次不建仓；下一轮对账会以交易所的实际持仓为准。`,
@@ -7555,10 +7687,10 @@ export class AutoTrader {
         clientOrderId,
         symbol,
         side,
-        type: 'MARKET',
+        type: entryOrderType,
         purpose: 'entry',
         quantity,
-        price: null,
+        price: entryLimitPrice,
         triggerPrice: null,
         status: filled.status,
         avgPrice: entryPrice,

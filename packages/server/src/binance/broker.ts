@@ -170,7 +170,7 @@ interface SimulatedRestingOrder {
   limitPrice: number;
   timeInForce: 'GTC' | 'IOC' | 'FOK' | 'GTX';
   reduceOnly: boolean;
-  status: 'NEW' | 'FILLED' | 'CANCELED';
+  status: 'NEW' | 'FILLED' | 'CANCELED' | 'EXPIRED';
   filledQty: number;
   avgPrice: number;
   updatedAt: number;
@@ -1414,6 +1414,12 @@ export class BinanceBroker {
       );
     }
 
+    const isImmediateOnly = tif === 'IOC' || tif === 'FOK';
+    const status: SimulatedRestingOrder['status'] = touched
+      ? 'FILLED'
+      : isImmediateOnly
+        ? 'EXPIRED'
+        : 'NEW';
     const order: SimulatedRestingOrder = {
       /*
        * 单号用 `Date.now() * 100 + 序号`：仍在 Number 安全整数范围内
@@ -1428,17 +1434,19 @@ export class BinanceBroker {
       limitPrice,
       timeInForce: tif,
       reduceOnly: request.reduceOnly ?? false,
-      status: touched ? 'FILLED' : 'NEW',
+      status,
       filledQty: touched ? quantity : 0,
       /* 成交价用**委托价**：不假设限价单会以更优的价格成交（保守口径）。 */
       avgPrice: touched ? limitPrice : 0,
       updatedAt: at,
     };
-    this.simulatedRestingOrders.set(order.orderId, order);
+    if (status !== 'EXPIRED') {
+      this.simulatedRestingOrders.set(order.orderId, order);
+    }
 
     log.info(
       `[dry-run] LIMIT ${request.side} ${request.symbol} qty=${quantity} limit=${limitPrice} tif=${tif} ` +
-        `mark=${markPrice} → ${touched ? `FILLED @ ${limitPrice}` : 'NEW（挂单等待）'}`,
+        `mark=${markPrice} → ${touched ? `FILLED @ ${limitPrice}` : isImmediateOnly ? 'EXPIRED（未立即成交已撤）' : 'NEW（挂单等待）'}`,
     );
     return normalizeStandard(this.simulatedResponse(order));
   }

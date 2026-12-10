@@ -18,6 +18,7 @@ import {
   type AiNativeRiskGuardContext,
   type RiskEnvironment,
 } from './engine.js';
+import { computeSameDirectionLossCooldown } from './drawdownThrottle.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Fixtures                                                                   */
@@ -3614,7 +3615,7 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   assert.equal(wallRes.approved.length, 0);
   assert.match(wallRes.rejected[0]?.reason ?? '', /顺向贴墙无空间/);
 
-  // 2) qualified=true (69 分回踩原型) 与 noteTriggeredSymbols + score>=65 均在默认 block 模式下放行；score<65 偏弱/僵尸盘拦截
+  // 2) qualified=true (69 分回踩原型) 在默认 block 模式下放行；noteTriggeredSymbols 不再豁免 score < strongThreshold(75) 弱币
   const softRes = engine.review(
     [
       openDecision({
@@ -3656,11 +3657,13 @@ test('★★★ Stage 2 AI500 v3 软分层多原型准入 + wallBlocked 空间�
   );
   assert.deepEqual(
     softRes.approved.map((d) => d.symbol),
-    ['PBUSDT', 'NOTEUSDT'],
-    `qualified 与 noteTriggered(>=65) 均应放行，拒绝: ${JSON.stringify(softRes.rejected)}`,
+    ['PBUSDT'],
+    `仅 qualified 达标应放行，低分 noteTriggered(<75) 与僵尸盘须拦截，拒绝: ${JSON.stringify(softRes.rejected)}`,
   );
-  assert.equal(softRes.rejected.length, 1);
-  assert.equal(softRes.rejected[0]!.decision.symbol, 'ZOMBIEUSDT');
+  assert.deepEqual(
+    softRes.rejected.map((r) => r.decision.symbol),
+    ['NOTEUSDT', 'ZOMBIEUSDT'],
+  );
 });
 
 test('★★★ 止血 A 呼吸空间护栏（HYPE #116 / MANTRA #112 实盘回归）：滚仓与保本上移止损必须距现价 ≥ 1.2×ATR15m', () => {
@@ -3932,14 +3935,14 @@ test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 
   assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
 });
 
-test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不误杀低波主流）+ 笔记直连触发门槛升至 watch=65', () => {
+test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误杀低波主流）+ 笔记直连触发门槛对齐 strongThreshold=75', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const snaps = new Map([
     ['HYPEUSDT', snapshot('HYPEUSDT', 67.05)],
     ['BTCUSDT', snapshot('BTCUSDT', 90_000)],
   ]);
 
-  // 1) 山寨 ATR15m=1.0%，模型给 1.12% (<1.2×ATR) 贴脸止损 → 硬拦截防 15m 影线秒扫与手续费磨损
+  // 1) 山寨 ATR15m=1.0%，模型给 1.57% (<2.0×ATR) 窄止损 → 硬拦截（对齐 4 切分 OOS 全正高原 2.0–2.5×ATR）
   const tightAlt = engine.review(
     [
       openDecision({
@@ -3947,8 +3950,8 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
         action: 'open_short',
         leverage: 10,
         positionSizeUsd: 120,
-        stopLoss: 67.8, // 1.12% < 1.2×ATR(1.0%)
-        takeProfit: 64.5,
+        stopLoss: 68.1, // 1.57% < 2.0×ATR(1.0%)
+        takeProfit: 63.0,
       }),
     ],
     environment({
@@ -3964,10 +3967,10 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
       },
     }),
   );
-  assert.equal(tightAlt.approved.length, 0, '初始止损 < 1.2×ATR15m 必须拦截');
-  assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截/);
+  assert.equal(tightAlt.approved.length, 0, '初始止损 < 2.0×ATR15m 必须拦截');
+  assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截（2\.0×ATR/);
 
-  // 2) 低波主流 BTC ATR15m=0.4%，止损 0.55% (=1.38×ATR ≥ 1.2×ATR) → 正常放行，绝不以固定百分比误杀低波币
+  // 2) 低波主流 BTC ATR15m=0.4%，止损 0.85% (=2.13×ATR ≥ 2.0×ATR) → 正常放行，绝不以固定百分比误杀低波币
   const calmBtc = engine.review(
     [
       openDecision({
@@ -3975,8 +3978,8 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
         action: 'open_long',
         leverage: 15,
         positionSizeUsd: 300,
-        stopLoss: 89_505, // 0.55% >= 1.0×0.4%
-        takeProfit: 92_000,
+        stopLoss: 89_235, // 0.85% >= 2.0×0.4%
+        takeProfit: 92_500,
       }),
     ],
     environment({
@@ -3992,46 +3995,18 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
       },
     }),
   );
-  assert.equal(calmBtc.approved.length, 1, `低波主流 ≥ 1.0×ATR 应正常放行：${calmBtc.rejected[0]?.reason ?? ''}`);
+  assert.equal(calmBtc.approved.length, 1, `低波主流 ≥ 2.0×ATR 应正常放行：${calmBtc.rejected[0]?.reason ?? ''}`);
 
-  // 3) 笔记直连触发：56 分偏弱档（< 65）必须拦截，66 分观察档（≥ 65）且止损 ≥ 1.0×ATR 放行
-  const weakNote = engine.review(
+  // 3) 笔记直连触发：66 分观察档 (< 75) 不再豁免直通；76 分强关注同向且止损 ≥ 2.0×ATR 放行（可解锁 compression）
+  const watchNoteBlocked = engine.review(
     [
       openDecision({
         symbol: 'HYPEUSDT',
         action: 'open_short',
-        leverage: 10,
+        leverage: 8,
         positionSizeUsd: 100,
-        stopLoss: 68.1, // 1.57% >= 1.0×ATR
-        takeProfit: 63.0,
-      }),
-    ],
-    environment({
-      config: cfg,
-      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
-      snapshots: snaps,
-      minNotionalOf: () => 5,
-      managedGuard: {
-        radarBySymbol: new Map([
-          ['HYPEUSDT', { score: 56, tier: 'skip' as const, bias: 'short' as const, archetype: 'none' as const, qualified: false, atr15mPct: 1.0 }],
-        ]),
-        strongThreshold: 75,
-        noteTriggeredSymbols: new Set(['HYPEUSDT']),
-        noteTriggeredBiasBySymbol: new Map([['HYPEUSDT', 'short']]),
-      },
-    }),
-  );
-  assert.equal(weakNote.approved.length, 0, '笔记触发但评分 56 (<65 观察档门槛) 必须拦截');
-
-  const watchNote = engine.review(
-    [
-      openDecision({
-        symbol: 'HYPEUSDT',
-        action: 'open_short',
-        leverage: 10,
-        positionSizeUsd: 100,
-        stopLoss: 68.1,
-        takeProfit: 63.0,
+        stopLoss: 68.5, // 2.16% >= 2.0×ATR
+        takeProfit: 62.0,
       }),
     ],
     environment({
@@ -4049,7 +4024,35 @@ test('★★★ 实盘止漏回归：1.2×ATR15m 初始止损噪声底线（不�
       },
     }),
   );
-  assert.equal(watchNote.approved.length, 1, `笔记触发且 66 分达观察档应放行：${watchNote.rejected[0]?.reason ?? ''}`);
+  assert.equal(watchNoteBlocked.approved.length, 0, '笔记触发但评分 66 (<75 强关注门槛) 必须拦截');
+
+  const strongNoteAllowed = engine.review(
+    [
+      openDecision({
+        symbol: 'HYPEUSDT',
+        action: 'open_short',
+        leverage: 8,
+        positionSizeUsd: 100,
+        stopLoss: 68.5, // 2.16% >= 2.0×ATR
+        takeProfit: 62.0,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['HYPEUSDT', { score: 76, tier: 'strong' as const, bias: 'short' as const, archetype: 'compression' as const, qualified: false, atr15mPct: 1.0 }],
+        ]),
+        strongThreshold: 75,
+        noteTriggeredSymbols: new Set(['HYPEUSDT']),
+        noteTriggeredBiasBySymbol: new Map([['HYPEUSDT', 'short']]),
+      },
+    }),
+  );
+  assert.equal(strongNoteAllowed.approved.length, 1, `笔记触发且 76 分同向达标应放行：${strongNoteAllowed.rejected[0]?.reason ?? ''}`);
 });
 
 test('★★★ P0 #6：Number.isFinite 全面拦截账户/保证金/置信度/挂单价/熔断 NaN 与 availableBalance=0 回退', () => {
@@ -4768,6 +4771,218 @@ test('ai_native：24h 成交额缺失/0/NaN Fail-Closed 拒绝新开仓（不阻
   );
   assert.equal(levVerdict.approved.length, 1, levVerdict.rejected[0]?.reason ?? '');
   assert.ok(levVerdict.approved[0]!.leverage <= 20, `杠杆必须被独立钳制 ≤20x，实得 ${levVerdict.approved[0]!.leverage}`);
+});
+
+test('★★★ 智能托管 4 项硬护栏：浮亏禁提前割肉 + POC 墙内侧止损拦截 + 低效震荡限 1 仓 + 同向相关缩半 + 同向连亏 2 笔冷却', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const managedRadar = new Map([
+    ['APEUSDT', { score: 80, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+    ['ALGOUSDT', { score: 82, tier: 'strong' as const, bias: 'short' as const, atr15mPct: 1.0, poc: 0.1125 }],
+    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'short' as const, atr15mPct: 1.0 }],
+  ]);
+
+  const apeLongBase: PositionView = {
+    id: 1,
+    traderId: 21,
+    symbol: 'APEUSDT',
+    side: 'long',
+    quantity: 1000,
+    entryPrice: 0.047,
+    markPrice: 0.0456,
+    leverage: 10,
+    liquidationPrice: 0.042,
+    unrealizedPnl: -1.4,
+    unrealizedPnlPercent: -29.8,
+    peakPnlPercent: 0,
+    marginUsed: 4.7,
+    notional: 45.6,
+    stopLoss: 0.045,
+    takeProfit: 0.055,
+    openedAt: '2026-12-10T00:00:00.000Z',
+    openReasoning: 'test',
+  };
+  const closeApe: Decision = openDecision({
+    symbol: 'APEUSDT',
+    action: 'close_long',
+    leverage: 10,
+    positionSizeUsd: 0,
+    stopLoss: null,
+    takeProfit: null,
+    confidence: 80,
+    reasoning: 'panic cut',
+  });
+
+  // 1a) 浮亏且硬止损有效 → 硬拦截
+  const losingBlocked = engine.review(
+    [closeApe],
+    environment({
+      config: cfg,
+      positions: new Map([['APEUSDT', apeLongBase]]),
+      snapshots: new Map([['APEUSDT', snapshot('APEUSDT', 0.0456)]]),
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(losingBlocked.approved.length, 0);
+  assert.match(losingBlocked.rejected[0]?.reason ?? '', /浮亏禁止提前恐慌割肉/);
+
+  // 1b) 已盈利 → 正常放行
+  const winAllowed = engine.review(
+    [closeApe],
+    environment({
+      config: cfg,
+      positions: new Map([['APEUSDT', apeLongBase]]),
+      snapshots: new Map([['APEUSDT', snapshot('APEUSDT', 0.0485)]]),
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(winAllowed.approved.length, 1);
+
+  // 1c) 现价已击穿硬止损或无止损 → 放行兜底平仓，绝不锁死裸奔仓
+  const breachedAllowed = engine.review(
+    [closeApe],
+    environment({
+      config: cfg,
+      positions: new Map([['APEUSDT', apeLongBase]]),
+      snapshots: new Map([['APEUSDT', snapshot('APEUSDT', 0.0445)]]),
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(breachedAllowed.approved.length, 1);
+
+  const nakedAllowed = engine.review(
+    [closeApe],
+    environment({
+      config: cfg,
+      positions: new Map([['APEUSDT', { ...apeLongBase, stopLoss: null }]]),
+      snapshots: new Map([['APEUSDT', snapshot('APEUSDT', 0.0456)]]),
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(nakedAllowed.approved.length, 1);
+
+  // 2) POC 防守墙内侧止损拦截（ALGO 复现：entry=0.109, poc=0.1125, sl=0.1122 差 0.28% 落墙内 → 拒；sl=0.1135 站墙外 → 放行）
+  const algoInside = engine.review(
+    [openDecision({ symbol: 'ALGOUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 0.1122, takeProfit: 0.098 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['ALGOUSDT', snapshot('ALGOUSDT', 0.109)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(algoInside.approved.length, 0);
+  assert.match(algoInside.rejected[0]?.reason ?? '', /筹码峰防守墙内侧/);
+
+  const algoOutside = engine.review(
+    [openDecision({ symbol: 'ALGOUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 0.1135, takeProfit: 0.095 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['ALGOUSDT', snapshot('ALGOUSDT', 0.109)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(algoOutside.approved.length, 1, algoOutside.rejected[0]?.reason ?? '');
+
+  // 3) BTC 4h 低效震荡态 effectiveMaxPositions=1 拦截第 2 仓
+  const chopBlocked = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 102.5, takeProfit: 92 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75, effectiveMaxPositions: 1, chopRegimeLabel: 'BTC 4h 低效震荡' },
+    }),
+  );
+  assert.equal(chopBlocked.approved.length, 0);
+  assert.match(chopBlocked.rejected[0]?.reason ?? '', /低效震荡/);
+
+  // 4) 同向高相关 r=0.85 (>=0.70) 将单笔名义预算缩半
+  const solBase = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 400, stopLoss: 102.5, takeProfit: 90 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75 },
+    }),
+  );
+  const solCorr = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 400, stopLoss: 102.5, takeProfit: 90 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: managedRadar,
+        strongThreshold: 75,
+        sameSideCorrelationBySymbol: new Map([['SOLUSDT', { short: 0.85 }]]),
+      },
+    }),
+  );
+  assert.equal(solBase.approved.length, 1);
+  assert.equal(solCorr.approved.length, 1);
+  assert.ok(
+    solCorr.approved[0]!.positionSizeUsd <= solBase.approved[0]!.positionSizeUsd * 0.55,
+    `同向高相关应缩半：base=${solBase.approved[0]!.positionSizeUsd}, corr=${solCorr.approved[0]!.positionSizeUsd}`,
+  );
+
+  // 5) 同方向连亏 2 笔冷却 120m（跳过保本刮擦，不拦反向，过窗自动解除）
+  const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
+  const cd = computeSameDirectionLossCooldown(
+    [
+      { side: 'short', netPnl: -0.05, closedAtMs: nowMs - 10 * 60_000 }, // 保本刮擦跳过
+      { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 30 * 60_000 },
+      { side: 'long', netPnl: 3.2, closedAtMs: nowMs - 40 * 60_000 },   // 反向盈利不打断空头连亏
+      { side: 'short', netPnl: -1.8, closedAtMs: nowMs - 60 * 60_000 },
+    ],
+    nowMs,
+    50,
+    3.5,
+  );
+  assert.equal(cd.short?.consecutiveLosses, 2);
+  assert.equal(cd.long, undefined);
+
+  const shortCdBlocked = engine.review(
+    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 102.5, takeProfit: 90 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 100)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75, directionCooldown: cd, nowMs },
+    }),
+  );
+  assert.equal(shortCdBlocked.approved.length, 0);
+  assert.match(shortCdBlocked.rejected[0]?.reason ?? '', /同方向连亏冷却拦截/);
+
+  const longNotBlocked = engine.review(
+    [openDecision({ symbol: 'APEUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 50, stopLoss: 0.0455, takeProfit: 0.055 })],
+    environment({
+      config: cfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['APEUSDT', snapshot('APEUSDT', 0.047)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: managedRadar, strongThreshold: 75, directionCooldown: cd, nowMs },
+    }),
+  );
+  assert.equal(longNotBlocked.approved.length, 1, longNotBlocked.rejected[0]?.reason ?? '');
+
+  const expiredCd = computeSameDirectionLossCooldown(
+    [
+      { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 125 * 60_000 },
+      { side: 'short', netPnl: -1.8, closedAtMs: nowMs - 160 * 60_000 },
+    ],
+    nowMs,
+    50,
+    3.5,
+  );
+  assert.equal(expiredCd.short, undefined);
 });
 
 

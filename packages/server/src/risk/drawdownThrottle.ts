@@ -177,6 +177,88 @@ export function countEffectiveLossStreak(
   ).consecutiveLosses;
 }
 
+export interface DirectionalClosedTradeSample extends ClosedTradeOutcomeSample {
+  side: 'long' | 'short';
+  closedAtMs: number;
+}
+
+export interface DirectionLossCooldownEntry {
+  consecutiveLosses: number;
+  untilMs: number;
+}
+
+export interface DirectionLossCooldownMap {
+  long?: DirectionLossCooldownEntry;
+  short?: DirectionLossCooldownEntry;
+}
+
+export const SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS = {
+  /** 同方向连续实质亏损达到该笔数即触发短冷却。 */
+  streakThreshold: 2,
+  /** 触发后暂停该方向新开仓的冷却时长（分钟）。 */
+  cooldownMinutes: 120,
+} as const;
+
+/**
+ * 统计多/空两个方向各自的连续实质亏损（沿用 `summarizeEffectiveTradeStreak` 的刮擦单过滤口径）。
+ * 任一方向连续实质亏损 ≥ `streakThreshold`（默认 2）笔且距最近一笔实质亏损不足
+ * `cooldownMinutes`（默认 120 分钟）时，仅冷却该方向新开仓，不影响反向与现有持仓管理。
+ */
+export function computeSameDirectionLossCooldown(
+  recentClosedNewestFirst: readonly DirectionalClosedTradeSample[],
+  nowMs: number,
+  equityUsd: number,
+  baseRiskPerTradePercent = 3.5,
+  options: { streakThreshold?: number; cooldownMinutes?: number } = {},
+): DirectionLossCooldownMap {
+  const streakThreshold = Math.max(
+    1,
+    Math.floor(options.streakThreshold ?? SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold),
+  );
+  const cooldownMinutes = Math.max(
+    0,
+    options.cooldownMinutes ?? SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.cooldownMinutes,
+  );
+  if (!(cooldownMinutes > 0) || !Number.isFinite(nowMs)) return {};
+
+  const safeEquity = Number.isFinite(equityUsd) && equityUsd > 0 ? equityUsd : 50;
+  const safeRiskPct =
+    Number.isFinite(baseRiskPerTradePercent) && baseRiskPerTradePercent > 0
+      ? baseRiskPerTradePercent
+      : 3.5;
+  const approxOneRUsd = Math.max(0.25, (safeEquity * safeRiskPct) / 100);
+  const meaningfulWinUsd = Math.max(0.2, approxOneRUsd * 0.35);
+  const meaningfulLossUsd = Math.max(0.1, approxOneRUsd * 0.25);
+
+  const result: DirectionLossCooldownMap = {};
+  for (const side of ['long', 'short'] as const) {
+    let consecutiveLosses = 0;
+    let latestLossAtMs: number | null = null;
+    for (const t of recentClosedNewestFirst) {
+      if (t.side !== side || !Number.isFinite(t.netPnl)) continue;
+      const hasR = typeof t.realizedR === 'number' && Number.isFinite(t.realizedR);
+      const isWin = (hasR && t.realizedR! >= 0.35) || (!hasR && t.netPnl >= meaningfulWinUsd);
+      const isLoss = (hasR && t.realizedR! <= -0.25) || (!hasR && t.netPnl <= -meaningfulLossUsd);
+      if (!isWin && !isLoss) continue;
+      if (isLoss) {
+        consecutiveLosses += 1;
+        if (latestLossAtMs === null && Number.isFinite(t.closedAtMs)) {
+          latestLossAtMs = t.closedAtMs;
+        }
+      } else {
+        break;
+      }
+    }
+    if (consecutiveLosses >= streakThreshold && latestLossAtMs !== null) {
+      const untilMs = latestLossAtMs + cooldownMinutes * 60_000;
+      if (nowMs < untilMs) {
+        result[side] = { consecutiveLosses, untilMs };
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * 计算当前时刻的机构级动态风险缩放系数（CPPI 阶梯降档 + 两速恢复步进）：
  * 同时综合「日亏距熔断距离」「总回撤距熔断距离」「连续有效亏损笔数」取最审慎档位；

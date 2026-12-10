@@ -298,8 +298,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'defense';
     guidance =
       adversePct > 0 && thesis?.maxAdverseExcursionPct
-        ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，核对结构失效位与时间止损，未收破 15m 结构失效位且无放量反向吞没+资金流反转时一律 hold，严禁因 AI500 评分回落、短线横盘或近端筹码墙提前平推/割肉。`
-        : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，守住原定结构止损，未收破 15m 结构失效位且无放量反向吞没+资金流反转时一律 hold，严禁因 AI500 评分回落、短线横盘或近端筹码墙提前平推/割肉。`;
+        ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 交由交易所硬止损与系统 thesis_mae_stop 执行。`
+        : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 守住原定结构硬止损。`;
     if (cannotSplitByStepSize) {
       guidance += `（当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分，禁 reduce_position，如需离场请一次性全平。）`;
     }
@@ -342,7 +342,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   } else {
     stage = 'trial';
     guidance =
-      `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，未收破 15m 结构失效位且无放量反向吞没+资金流反转时一律 hold（严禁因 AI500 评分回落、短线横盘或近端筹码墙提前平推/割肉），待 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。` +
+      `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，浮亏且硬止损有效时风控已硬禁止提前 close 恐慌割肉，一律 hold 待结构展开或 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。` +
       (cannotSplitByStepSize
         ? `（注：当前持仓过小受步长 stepSize=${stepSize} 约束不可拆分，禁 reduce_position。）`
         : '');

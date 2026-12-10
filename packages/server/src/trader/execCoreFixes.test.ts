@@ -356,31 +356,55 @@ class ExecBrokerMock {
 
     if (req.type === 'LIMIT') {
       const roundedPx = registryStub.roundLimitPrice(req.symbol, req.price ?? 0, req.side === 'BUY' ? 'down' : 'up');
+      const qty = req.quantity ?? 0;
+      const isIoc = req.timeInForce === 'IOC';
+      const iocTouched =
+        isIoc &&
+        this.markPrice > 0 &&
+        (req.side === 'BUY' ? roundedPx >= this.markPrice : roundedPx <= this.markPrice);
+      const status = iocTouched ? 'FILLED' : isIoc ? 'EXPIRED' : 'NEW';
+      const fillPx = iocTouched ? this.markPrice : 0;
       const raw: BinanceOrderResponse = {
         orderId: Number(id),
         clientOrderId: req.clientOrderId ?? id,
         symbol: req.symbol,
         side: req.side,
         type: 'LIMIT',
-        status: 'NEW',
+        status,
         price: String(roundedPx),
-        origQty: String(req.quantity ?? 0),
-        executedQty: '0',
-        avgPrice: '0',
+        origQty: String(qty),
+        executedQty: iocTouched ? String(qty) : '0',
+        avgPrice: iocTouched ? String(fillPx) : '0',
         timeInForce: req.timeInForce ?? 'GTC',
         reduceOnly: req.reduceOnly ?? false,
         positionSide: 'BOTH',
         stopPrice: '0',
         closePosition: false,
-        cumQty: '0',
-        cumQuote: '0',
+        cumQty: iocTouched ? String(qty) : '0',
+        cumQuote: iocTouched ? String(qty * fillPx) : '0',
         origType: 'LIMIT',
         workingType: 'CONTRACT_PRICE',
         priceProtect: false,
         updateTime: 0,
       };
-      this.openRegularOrders.set(id, raw);
+      if (status === 'NEW') this.openRegularOrders.set(id, raw);
       this.ordersById.set(id, raw);
+      if (iocTouched && !req.reduceOnly) {
+        this.positions.push({
+          symbol: req.symbol,
+          side: req.side === 'BUY' ? 'long' : 'short',
+          quantity: qty,
+          entryPrice: fillPx,
+          markPrice: fillPx,
+          leverage: 3,
+          liquidationPrice: null,
+          unrealizedPnl: 0,
+          unrealizedPnlPercent: 0,
+          marginUsed: (qty * fillPx) / 3,
+          notional: qty * fillPx,
+          marginType: 'cross',
+        });
+      }
       return {
         kind: 'order',
         id,
@@ -388,11 +412,11 @@ class ExecBrokerMock {
         symbol: req.symbol,
         side: req.side,
         type: 'LIMIT',
-        status: 'NEW',
-        avgPrice: 0,
-        executedQty: 0,
+        status,
+        avgPrice: fillPx,
+        executedQty: iocTouched ? qty : 0,
         price: roundedPx,
-        terminal: false,
+        terminal: status !== 'NEW',
         raw,
       };
     }
@@ -1723,9 +1747,13 @@ test('★★★ 2026-12-03 回归：Switch B 市价入场反向逼近止损门�
     [makeSnapshot('PIEVERSEUSDT', 2.675, false)],
   );
   await okTrader.runOnce();
+  const iocShort = cleanBroker.placed.find(
+    (p) => p.symbol === 'PIEVERSEUSDT' && p.type === 'LIMIT' && p.timeInForce === 'IOC' && p.side === 'SELL',
+  );
+  assert.ok(iocShort, '温和有利回踩（未触发塌缩与漂移上限）在 ai_managed 实盘必须以带滑点上限的 LIMIT IOC 开空');
   assert.ok(
-    cleanBroker.placed.some((p) => p.symbol === 'PIEVERSEUSDT' && p.type === 'MARKET' && p.side === 'SELL'),
-    '温和有利回踩（未触发塌缩与漂移上限）必须正常放行市价开空',
+    (iocShort!.price ?? 0) >= 2.7 * (1 - 0.0031) && (iocShort!.price ?? 0) <= 2.7,
+    `山寨空单 IOC 滑点保护价应落在 [2.6916, 2.70]，实得 ${iocShort!.price}`,
   );
 });
 

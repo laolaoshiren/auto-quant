@@ -241,8 +241,10 @@ export interface ManagedRadarGuardEntry {
   headroomToWallAtr?: number | null;
   wallBlocked?: boolean;
   qualified?: boolean;
-  /** 可选 15m ATR%（如 1.8 = 1.8%），供加仓与调保护的 1.2×ATR 呼吸空间护栏使用。 */
+  /** 可选 15m ATR%（如 1.8 = 1.8%），供初始止损、加仓与调保护的 ATR 护栏使用。 */
   atr15mPct?: number | null;
+  /** 可选近端筹码峰 POC 价格，用于拦截贴在防守墙内侧的无效初始止损。 */
+  poc?: number | null;
 }
 
 export interface ManagedWideTrailFloor {
@@ -319,6 +321,27 @@ export interface ManagedEntryGuardContext {
   blockCounterMacroRegime?: boolean;
   /** 当前待成交限价挂单（及同批次刚放行新仓）的风险敞口明细。 */
   pendingExposures?: readonly DirectionalExposureItem[];
+  /** 是否允许在浮亏且硬止损仍有效时由 AI 主动 `close_long`/`close_short` 提前割肉（默认 `false`，硬拦截）。 */
+  allowLosingManualClose?: boolean;
+  /** 可选初始止损最小 `ATR15m` 倍数（默认 `2.0`，对齐 4 切分 OOS 全正高原与仓位可开性估算）。 */
+  minInitialStopAtr15m?: number;
+  /** 可选震荡态动态最大并发持仓数上限（如 BTC 4h `range_chop` 且 `ER < 0.25` 时收紧至 `1`）。 */
+  effectiveMaxPositions?: number;
+  /** 触发 `effectiveMaxPositions` 时的中文说明标签。 */
+  chopRegimeLabel?: string;
+  /** 候选标的相对当前已持同向仓位的最大 48 根 15m 滚动收益 Pearson 相关系数。 */
+  sameSideCorrelationBySymbol?: ReadonlyMap<string, { long?: number; short?: number }>;
+  /** 同向高相关缩仓阈值（默认 `0.70`）。 */
+  sameSideCorrelationThreshold?: number;
+  /** 同向高相关触发时的单笔风险缩放乘数（默认 `0.50`，WFO 4/4 切分验证有效）。 */
+  sameSideCorrelationScale?: number;
+  /** 同方向连亏冷却截止时间（按方向独立拦截新开仓，不影响反向与持仓管理）。 */
+  directionCooldown?: {
+    long?: { consecutiveLosses: number; untilMs: number };
+    short?: { consecutiveLosses: number; untilMs: number };
+  };
+  /** 可选当前时间戳（毫秒），供同方向冷却校验注入测试时钟。 */
+  nowMs?: number;
 }
 
 export const MANAGED_GUARD_DEFAULTS = {
@@ -328,6 +351,9 @@ export const MANAGED_GUARD_DEFAULTS = {
   watchMaxLeverageMajor: 10,
   watchMaxLeverageAlt: 8,
   maxDirectionalRiskPercent: 3.0,
+  minInitialStopAtr15m: 2.0,
+  sameSideCorrelationThreshold: 0.7,
+  sameSideCorrelationScale: 0.5,
 } as const;
 
 /**
@@ -1926,6 +1952,38 @@ export class RiskEngine {
       }
     }
 
+    /*
+     * 智能托管 2.0 反恐慌割肉硬门禁：
+     * 实盘 144 笔反事实统计显示，AI 在浮亏阶段主动 `model_decision` 提前平仓显著负期望（22 笔净亏 -$14.43），
+     * 而交易所硬止损与系统 `thesis_mae_stop`、盈利态 `manual_partial` 均明显更优。
+     * 仅当硬止损存在且尚未被现价击穿时拦截；若无有效硬止损或现价已越过止损线，放行兜底平仓避免裸奔锁死。
+     */
+    if (env.managedGuard !== undefined && env.managedGuard.allowLosingManualClose !== true) {
+      const currentPrice = env.snapshots.get(decision.symbol)?.price ?? 0;
+      const entryPrice = position.entryPrice;
+      const stopLoss = position.stopLoss;
+      const isLong = position.side === 'long';
+      const hasIntactHardStop =
+        stopLoss !== null &&
+        Number.isFinite(stopLoss) &&
+        stopLoss > 0 &&
+        currentPrice > 0 &&
+        (isLong ? stopLoss < currentPrice : stopLoss > currentPrice);
+      const isUnrealizedLoss =
+        currentPrice > 0 &&
+        entryPrice > 0 &&
+        (isLong ? currentPrice < entryPrice : currentPrice > entryPrice);
+      if (hasIntactHardStop && isUnrealizedLoss) {
+        const lossPct = (Math.abs(currentPrice - entryPrice) / entryPrice) * 100;
+        return {
+          ok: false,
+          reason:
+            `浮亏禁止提前恐慌割肉（智能托管硬护栏）：${decision.symbol} 当前价 ${currentPrice} 较开仓价 ${entryPrice} 浮亏 ${lossPct.toFixed(2)}%，` +
+            `交易所硬止损 ${stopLoss} 尚未触发。请继续 hold 交由硬止损与系统 thesis_mae_stop 管理（盈利态锁利/滚仓/拓宽止盈不受影响）。`,
+        };
+      }
+    }
+
     return { ok: true, decision };
   }
 
@@ -2209,8 +2267,9 @@ export class RiskEngine {
     const isNoteTriggeredQualified =
       radarEntry !== undefined &&
       managedGuard?.noteTriggeredSymbols?.has(symbol) === true &&
-      radarEntry.score >= 65 &&
-      !isOppositeNoteBias;
+      radarEntry.score >= strongThr &&
+      !isOppositeNoteBias &&
+      !isOppositeRadarBias;
     const hasTradableArchetypeQualified =
       radarEntry !== undefined &&
       radarEntry.qualified === true &&
@@ -2260,7 +2319,7 @@ export class RiskEngine {
           ok: false,
           reason:
             `低分观察/弱势档硬拦截（Switch B）：${symbol} 当前 AI500 评分 ${radarEntry.score}${radarEntry.score < strongThr ? ` < ${strongThr}` : `（门槛 ${strongThr}）`}` +
-            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标亦未触发观察笔记价位'}），禁止新开仓；仅放行同向强关注(≥${strongThr} 且非波动压缩)、同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且评分 ≥ 65 的标的。`,
+            `（${tierText}${oppositeBiasNote || '，未命中三类交易原型（起爆/回踩/挤压）达标且未达强关注门槛'}），禁止新开仓；仅放行同向强关注(≥${strongThr} 且非波动压缩)、同向命中 AI500 v3 三类可执行原型（起爆/回踩/挤压）达标(qualified) 或笔记触发且同向评分 ≥ ${strongThr} 的标的（观察笔记仅用于 0 Token 唤醒与解锁达标 compression 突破，不再豁免低分弱币）。`,
         };
       }
       const isLimitOrder = decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0;
@@ -2344,11 +2403,38 @@ export class RiskEngine {
       }
     }
 
+    /* --- 0d. 同方向连亏短冷却（仅 ai_managed 新开仓，独立于反向） ---------- */
+    if (managedGuard !== undefined && !options.isAdd && managedGuard.directionCooldown) {
+      const dirCd = isLong ? managedGuard.directionCooldown.long : managedGuard.directionCooldown.short;
+      const nowMs = managedGuard.nowMs ?? Date.now();
+      if (dirCd && Number.isFinite(dirCd.untilMs) && nowMs < dirCd.untilMs) {
+        const remainMin = Math.max(1, Math.ceil((dirCd.untilMs - nowMs) / 60_000));
+        return {
+          ok: false,
+          reason:
+            `同方向连亏冷却拦截（智能托管硬护栏）：最近连续 ${dirCd.consecutiveLosses} 笔${isLong ? '做多' : '做空'}实质止损，` +
+            `还需等待 ${remainMin} 分钟才允许新开${isLong ? '多' : '空'}单（反向机会与现有持仓管理不受影响）。`,
+        };
+      }
+    }
+
     /* --- 1. Position slots ----------------------------------------------- */
-    if (!Number.isFinite(risk.maxPositions) || account.positionCount >= risk.maxPositions) {
+    const chopMaxPositions =
+      managedGuard?.effectiveMaxPositions !== undefined &&
+      Number.isFinite(managedGuard.effectiveMaxPositions) &&
+      managedGuard.effectiveMaxPositions > 0
+        ? Math.floor(managedGuard.effectiveMaxPositions)
+        : null;
+    const effectiveMaxPositions =
+      chopMaxPositions !== null ? Math.min(risk.maxPositions, chopMaxPositions) : risk.maxPositions;
+    if (!Number.isFinite(effectiveMaxPositions) || account.positionCount >= effectiveMaxPositions) {
+      const chopSuffix =
+        chopMaxPositions !== null && chopMaxPositions < risk.maxPositions
+          ? `（${managedGuard?.chopRegimeLabel ?? 'BTC 4h 低效震荡态'}临时收紧至 ${chopMaxPositions} 仓，单边趋势恢复后自动放回 ${risk.maxPositions} 仓）`
+          : '';
       return {
         ok: false,
-        reason: `已达最大同时持仓数（${account.positionCount}/${risk.maxPositions}）。`,
+        reason: `已达最大同时持仓数（${account.positionCount}/${effectiveMaxPositions}）${chopSuffix}。`,
       };
     }
 
@@ -2645,18 +2731,46 @@ export class RiskEngine {
      * - 硬底线与保本/追踪呼吸空间统一对齐为 1.2×ATR15m（兼顾结构极紧回踩与低波主流），Prompt 锚定 2.0–2.5×ATR15m。
      */
     if (managedGuard !== undefined && !options.isAdd) {
+      const minInitStopAtr =
+        managedGuard.minInitialStopAtr15m !== undefined &&
+        Number.isFinite(managedGuard.minInitialStopAtr15m) &&
+        managedGuard.minInitialStopAtr15m > 0
+          ? managedGuard.minInitialStopAtr15m
+          : MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m;
       const entryAtr15mPct =
         radarEntry?.atr15mPct ?? managedGuard.atr15mBySymbol?.get(symbol) ?? null;
       if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
         const stopDistAtr = stopDistancePercent / entryAtr15mPct;
-        if (stopDistAtr + 1e-9 < 1.2) {
+        if (stopDistAtr + 1e-9 < minInitStopAtr) {
           return {
             ok: false,
             reason:
-              `初始止损过窄拦截（1.2×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
-              `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< 1.2×ATR15m=${entryAtr15mPct.toFixed(2)}%）。` +
-              `窄于 1.2×ATR 的贴脸止损极易在正常 15m 影线波动中被秒扫并放大手续费磨损，请把止损放在真实结构失效位之外（推荐 2.0–2.5×ATR15m）或直接观望。`,
+              `初始止损过窄拦截（${minInitStopAtr.toFixed(1)}×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
+              `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< ${minInitStopAtr.toFixed(1)}×ATR15m=${(entryAtr15mPct * minInitStopAtr).toFixed(2)}%）。` +
+              `窄于 ${minInitStopAtr.toFixed(1)}×ATR 的止损极易在正常 15m 影线波动中被扫损并放大手续费磨损，请把止损放到真实结构失效位之外（推荐 2.0–2.5×ATR15m，系统会按止损宽距自动反算杠杆，不放大单笔亏损额）或直接观望。`,
           };
+        }
+      }
+
+      /* 筹码峰 POC 防守墙内侧止损拦截：防止空单止损藏在上方近端阻力峰下方、多单止损藏在下方近端支撑峰上方被一键扫损。 */
+      const poc = radarEntry?.poc ?? null;
+      if (typeof poc === 'number' && Number.isFinite(poc) && poc > 0 && entryPrice > 0) {
+        const wallProximityPct =
+          typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0
+            ? Math.min(2.5, Math.max(0.8, entryAtr15mPct))
+            : 1.5;
+        const tuckedInsideShortWall = !isLong && poc > entryPrice && stopLoss <= poc;
+        const tuckedInsideLongWall = isLong && poc < entryPrice && stopLoss >= poc;
+        if (tuckedInsideShortWall || tuckedInsideLongWall) {
+          const gapPct = (Math.abs(poc - stopLoss) / entryPrice) * 100;
+          if (gapPct <= wallProximityPct) {
+            return {
+              ok: false,
+              reason:
+                `止损落入筹码峰防守墙内侧（智能托管硬护栏）：${symbol} ${isLong ? '多单' : '空单'}止损 ${stopLoss} 位于近端 POC ${poc} ${isLong ? '上方' : '下方'}内侧（仅差 ${gapPct.toFixed(2)}% ≤ 缓冲窗 ${wallProximityPct.toFixed(2)}%），` +
+                `极易被插针扫损后再按原方向运行。请将止损外移至 POC ${poc} 之外并留出噪声缓冲，或直接观望。`,
+            };
+          }
         }
       }
     }
@@ -2870,6 +2984,34 @@ export class RiskEngine {
           const macroLabel = managedGuard.macroRegimeLabel ?? 'BTC 4h 逆势';
           riskCapLabels.push(
             `宏观Regime(${macroLabel})乘数×${rawMacroMult}（单笔上限 ${macroCapPct.toFixed(2)}%）`,
+          );
+        }
+        // 同向高相关收益缩仓（WFO 4/4 切分验证：滚动 48 根 15m 收益 Pearson r ≥ 0.70 时单笔风险 ×0.50）
+        const corrEntry = managedGuard.sameSideCorrelationBySymbol?.get(symbol);
+        const sameSideCorr = isLong ? corrEntry?.long : corrEntry?.short;
+        const corrThreshold =
+          managedGuard.sameSideCorrelationThreshold !== undefined &&
+          Number.isFinite(managedGuard.sameSideCorrelationThreshold)
+            ? managedGuard.sameSideCorrelationThreshold
+            : MANAGED_GUARD_DEFAULTS.sameSideCorrelationThreshold;
+        const rawCorrScale =
+          managedGuard.sameSideCorrelationScale !== undefined &&
+          Number.isFinite(managedGuard.sameSideCorrelationScale)
+            ? managedGuard.sameSideCorrelationScale
+            : MANAGED_GUARD_DEFAULTS.sameSideCorrelationScale;
+        if (
+          typeof sameSideCorr === 'number' &&
+          Number.isFinite(sameSideCorr) &&
+          sameSideCorr >= corrThreshold &&
+          rawCorrScale > 0 &&
+          rawCorrScale < 1 &&
+          activeRiskCapUsd !== null &&
+          activeRiskCapUsd > 0
+        ) {
+          activeRiskCapUsd = activeRiskCapUsd * rawCorrScale;
+          const corrCapPct = (activeRiskCapUsd / account.equity) * 100;
+          riskCapLabels.push(
+            `同向高相关缩仓(r=${sameSideCorr.toFixed(2)}≥${corrThreshold.toFixed(2)})×${rawCorrScale}（单笔上限 ${corrCapPct.toFixed(2)}%）`,
           );
         }
       }
