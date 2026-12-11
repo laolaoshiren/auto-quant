@@ -119,6 +119,46 @@ export function computeTelegramRetryDelayMs(baseDelayMs: number, retryAfterSec?:
   return safeBase;
 }
 
+/** 展开 `TypeError: fetch failed` 背后的真实底层网络错误（含 `cause` 与 `AggregateError.errors`），避免日志只剩空泛的 `fetch failed`。 */
+export function formatTelegramFetchError(error: unknown): string {
+  const base = error instanceof Error ? error.message : String(error);
+  const cause = error instanceof Error ? (error as Error & { cause?: unknown }).cause : undefined;
+  if (!cause || typeof cause !== 'object') {
+    return base.slice(0, 180);
+  }
+  const c = cause as {
+    code?: unknown;
+    message?: unknown;
+    address?: unknown;
+    port?: unknown;
+    errors?: unknown;
+  };
+  const details: string[] = [];
+  if (Array.isArray(c.errors) && c.errors.length > 0) {
+    for (const inner of c.errors.slice(0, 2)) {
+      if (!inner || typeof inner !== 'object') continue;
+      const item = inner as { code?: unknown; address?: unknown; port?: unknown; message?: unknown };
+      const code = typeof item.code === 'string' && item.code ? item.code : '';
+      const addr =
+        typeof item.address === 'string' && item.address
+          ? `${item.address}${typeof item.port === 'number' ? `:${item.port}` : ''}`
+          : '';
+      const part = [code, addr].filter(Boolean).join(' ') || (typeof item.message === 'string' ? item.message : '');
+      if (part) details.push(part);
+    }
+  } else {
+    const code = typeof c.code === 'string' && c.code ? c.code : '';
+    const addr =
+      typeof c.address === 'string' && c.address
+        ? `${c.address}${typeof c.port === 'number' ? `:${c.port}` : ''}`
+        : '';
+    const part = [code, addr].filter(Boolean).join(' ') || (typeof c.message === 'string' ? c.message : '');
+    if (part && part !== base) details.push(part);
+  }
+  if (details.length === 0) return base.slice(0, 180);
+  return `${base} (${details.join('; ')})`.slice(0, 180);
+}
+
 /** 常驻在 Telegram 输入框下方的 7 枚紧凑快捷操作按钮（4 + 3，每枚 2 字防 360px 窄屏截断）。 */
 export const TELEGRAM_MAIN_KEYBOARD = {
   keyboard: [
@@ -728,8 +768,7 @@ export class TelegramNotifier {
       return { ok: true, status: res.status, result: parsed?.result, latencyMs };
     } catch (error) {
       const latencyMs = Math.max(1, Date.now() - startedAt);
-      const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, status: 0, error: msg.slice(0, 180), latencyMs };
+      return { ok: false, status: 0, error: formatTelegramFetchError(error), latencyMs };
     } finally {
       clearTimeout(timer);
       options?.signal?.removeEventListener('abort', onExternalAbort);
@@ -796,8 +835,7 @@ export class TelegramNotifier {
       return { ok: true, status: res.status, result: parsed?.result, latencyMs };
     } catch (error) {
       const latencyMs = Math.max(1, Date.now() - startedAt);
-      const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, status: 0, error: msg.slice(0, 180), latencyMs };
+      return { ok: false, status: 0, error: formatTelegramFetchError(error), latencyMs };
     } finally {
       clearTimeout(timer);
       options?.signal?.removeEventListener('abort', onExternalAbort);

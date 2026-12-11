@@ -1,3 +1,4 @@
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { connectExchange } from './binance/bootstrap.js';
 import type { BinanceEnvironment } from './binance/endpoints.js';
 import { Vault } from './crypto/vault.js';
@@ -5,6 +6,7 @@ import { closeDb, initDb } from './db/index.js';
 import { dbPath, ensureDataDir, env, resolveJwtSecret, resolveMasterKey } from './env.js';
 import { createLogger } from './logger.js';
 import { setUnrecognizedErrorSink } from './llm/errors.js';
+import { GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS } from './llm/http.js';
 import { buildServer, bootstrapOwnerAccount, recordUnhandledRejection } from './api/server.js';
 import { BalanceService } from './services/balance.js';
 import { TelegramBotController } from './services/telegramBot.js';
@@ -48,6 +50,8 @@ function seedDefaults(): void {
 /* -------------------------------------------------------------------------- */
 
 async function main(): Promise<void> {
+  // 提高 Node 22 Happy Eyeballs 单地址建连阈值（默认仅 250ms，跨洲 RTT > 250ms 会误杀双栈出站请求）
+  setDefaultAutoSelectFamilyAttemptTimeout(GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS);
   await ensureDataDir();
 
   /* --- Storage ---------------------------------------------------------- */

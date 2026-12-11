@@ -73,6 +73,18 @@ const MAX_REDIRECTS = 5;
 export const GUARDED_RESPONSE_TIMEOUT_MS = 3_600_000;
 
 /**
+ * Node.js 22 Happy Eyeballs (`autoSelectFamily`) 单地址建连切换超时（毫秒）—— 实盘修复，2026-12-12。
+ *
+ * Node 22 默认 `autoSelectFamilyAttemptTimeout = 250ms`：当海外双栈域名（如 `api.telegram.org`，
+ * 同时解析出公网 IPv4 与不可达 IPv6）的 TCP SYN-ACK 耗时略超 250ms（线上实测 ~258ms）时，
+ * Node 会在 250ms 强杀 IPv4 建连并切去 IPv6 立即撞 `ENETUNREACH`，最终在 254ms 抛出
+ * `TypeError: fetch failed`（`AggregateError [ETIMEDOUT]`），把应用层 8s/10s 超时彻底架空。
+ *
+ * 抬高至 3,000ms（仍远小于 undici 10s `connectTimeout`）即可彻底消除跨洲正常 RTT 误杀。
+ */
+export const GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS = 3_000;
+
+/**
  * Compute the undici response header/body timeout from a caller's configured timeout:
  * always stay strictly above the application timeout (at least `GUARDED_RESPONSE_TIMEOUT_MS`)
  * so the caller's signal / stall detector always wins instead of undici dropping first.
@@ -155,6 +167,8 @@ export function guardedDispatcher(
     headersTimeout: responseTimeoutMs,
     bodyTimeout: responseTimeoutMs,
     connect: {
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS,
       lookup: (hostname, options, callback) => {
         /*
          * 先把"字面主机"这一层再过一遍 —— 主机名后缀（`.internal` 等）

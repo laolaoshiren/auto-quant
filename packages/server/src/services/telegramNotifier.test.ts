@@ -18,6 +18,7 @@ import {
   fmtTgPrice,
   fmtTgSignedPct,
   fmtTgSignedUsd,
+  formatTelegramFetchError,
   isTransientTelegramDeliveryError,
   isWithinBeijingQuietHours,
   maskTelegramToken,
@@ -787,6 +788,15 @@ test('TelegramNotifier 瞬态网络闪断与 429 自动退避重试补发，4xx 
   assert.equal(computeTelegramRetryDelayMs(1500), 1500);
   assert.equal(computeTelegramRetryDelayMs(1500, 3), 3000);
   assert.equal(computeTelegramRetryDelayMs(1500, 120), 30000);
+
+  // 1b) 展开 fetch failed 背后的 AggregateError 真实根因
+  const v4Err = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT', address: '149.154.166.110', port: 443 });
+  const v6Err = Object.assign(new Error('connect ENETUNREACH'), { code: 'ENETUNREACH', address: '2001:67c:4e8:f004::9', port: 443 });
+  const aggCause = new AggregateError([v4Err, v6Err], '');
+  const fetchErr = new TypeError('fetch failed', { cause: aggCause });
+  const formatted = formatTelegramFetchError(fetchErr);
+  assert.ok(formatted.includes('ETIMEDOUT 149.154.166.110:443') && formatted.includes('ENETUNREACH'));
+  assert.equal(formatTelegramFetchError(new Error('plain timeout')), 'plain timeout');
 
   // 2) 复现平仓通知先 sendPhoto fetch failed、首次文字回退也 fetch failed，经退避重试后最终送达
   const attempts: string[] = [];

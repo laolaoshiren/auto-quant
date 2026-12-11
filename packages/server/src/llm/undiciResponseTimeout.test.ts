@@ -40,11 +40,17 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { after, before, describe, it } from 'node:test';
 import { fetch as undiciFetch } from 'undici';
 
-import { guardedDispatcher, GUARDED_RESPONSE_TIMEOUT_MS, responseTimeoutFor } from './http.js';
+import {
+  guardedDispatcher,
+  GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS,
+  GUARDED_RESPONSE_TIMEOUT_MS,
+  responseTimeoutFor,
+} from './http.js';
 
 /** 线上实测的模型超时（`ai_models.timeout_seconds`，`#10` = 600 秒）。 */
 const LIVE_MODEL_TIMEOUT_MS = 600_000;
@@ -66,6 +72,23 @@ describe('undici 响应超时：必须晚于应用层', () => {
     assert.ok(
       responseTimeoutFor(4_000_000) > 4_000_000,
       '★ 即使配置超过 3600s，undici responseTimeoutFor 仍必须严格大于应用超时',
+    );
+  });
+
+  it('★★★ Node 22 Happy Eyeballs 单地址建连阈值必须远大于默认 250ms 并接通 http.ts 与 index.ts', () => {
+    assert.ok(
+      GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS >= 1_500 && GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS <= 10_000,
+      `★ GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS=${GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS} 必须位于 1.5s–10s 区间，避免跨洲 >250ms RTT 被误杀`,
+    );
+    const httpSource = readFileSync(new URL('./http.ts', import.meta.url), 'utf8');
+    assert.ok(
+      httpSource.includes('autoSelectFamilyAttemptTimeout: GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS'),
+      '★ guardedDispatcher 必须显式透传 autoSelectFamilyAttemptTimeout，不能回退到 Node 默认 250ms',
+    );
+    const indexSource = readFileSync(new URL('../index.ts', import.meta.url), 'utf8');
+    assert.ok(
+      indexSource.includes('setDefaultAutoSelectFamilyAttemptTimeout(GUARDED_CONNECT_ATTEMPT_TIMEOUT_MS)'),
+      '★ 服务端入口必须同步提高全局 autoSelectFamilyAttemptTimeout，保护全部出站请求',
     );
   });
 });
