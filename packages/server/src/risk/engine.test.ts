@@ -4985,6 +4985,76 @@ test('★★★ 智能托管 4 项硬护栏：浮亏禁提前割肉 + POC 墙内
   assert.equal(expiredCd.short, undefined);
 });
 
+test('★★★ 2026-12-11 BTW 实盘回归：盈利金字塔加仓按合并均价校验强平距，不再虚算高位现价距止损误降杠杆', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const btwPos = position({
+    symbol: 'BTWUSDT',
+    side: 'long',
+    quantity: 11,
+    entryPrice: 2.4838,
+    markPrice: 2.83,
+    leverage: 7,
+    notional: 31.13,
+    marginUsed: 3.9,
+    stopLoss: 2.487,
+    takeProfit: 3.55,
+  });
+  // 旧逻辑拿高位现价 2.83 到 2.487 算 12.1% 止损距 → 2.5×SL=30.3% 强行降杠杆到 3x，撞上持仓改杠杆死锁；
+  // 真实合并均价仅 (11*2.4838 + 3.53*2.83)/14.53 = 2.5678，距止损 2.487 仅 3.15% → 2.5×SL=7.87% << 7x 强平距 13.79%，必须维持 7x 放行！
+  const pyramid = engine.review(
+    [
+      addDecision({
+        symbol: 'BTWUSDT',
+        positionSizeUsd: 10,
+        stopLoss: 2.487,
+        takeProfit: 3.55,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 55, availableBalance: 45, marginUsed: 3.9, positionCount: 1 },
+      positions: new Map([['BTWUSDT', btwPos]]),
+      snapshots: new Map([['BTWUSDT', snapshot('BTWUSDT', 2.83)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['BTWUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 2.0 }],
+        ]),
+        strongThreshold: 75,
+      },
+    }),
+  );
+  assert.equal(pyramid.approved.length, 1, pyramid.rejected[0]?.reason ?? '');
+  assert.equal(pyramid.approved[0]!.leverage, 7, '盈利滚仓合并强平距充足时必须保持原仓 7x 杠杆，不得误降杠杆');
+
+  // 合并止损已经抬到合并均价之上（真零风险滚仓）：合并下行风险 = 0%，同样保持 7x 放行
+  const zeroRiskPyramid = engine.review(
+    [
+      addDecision({
+        symbol: 'BTWUSDT',
+        positionSizeUsd: 10,
+        stopLoss: 2.6,
+        takeProfit: 3.55,
+      }),
+    ],
+    environment({
+      config: cfg,
+      account: { equity: 55, availableBalance: 45, marginUsed: 3.9, positionCount: 1 },
+      positions: new Map([['BTWUSDT', btwPos]]),
+      snapshots: new Map([['BTWUSDT', snapshot('BTWUSDT', 2.83)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['BTWUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 2.0 }],
+        ]),
+        strongThreshold: 75,
+      },
+    }),
+  );
+  assert.equal(zeroRiskPyramid.approved.length, 1, zeroRiskPyramid.rejected[0]?.reason ?? '');
+  assert.equal(zeroRiskPyramid.approved[0]!.leverage, 7);
+});
+
 
 
 

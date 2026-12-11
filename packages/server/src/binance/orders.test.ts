@@ -1036,6 +1036,61 @@ test('★★★ #154 P1 #18/#19 & 高危方法：getOrder 区分 -2013 与 500�
   await assert.rejects(() => b.cancelAllOrders('BTCUSDT'), /挂单失败/);
 });
 
+test('★★★ 2026-12-11 回归：setLeverage 在持仓状态下同杠杆幂等成功、降杠杆直连交易所落地、禁静默提杠杆', async () => {
+  const leveragePosts: number[] = [];
+  const rest = {
+    async signedRequest(method: string, path: string, params: Record<string, unknown> = {}) {
+      if (method === 'GET' && path === '/fapi/v2/positionRisk') {
+        return [
+          {
+            symbol: 'BTWUSDT',
+            positionAmt: '11',
+            entryPrice: '2.4838',
+            markPrice: '2.83',
+            unRealizedProfit: '3.8',
+            liquidationPrice: '2.15',
+            leverage: '7',
+            marginType: 'isolated',
+            isolatedMargin: '3.9',
+            positionInitialMargin: '3.9',
+            notional: '31.13',
+          },
+        ];
+      }
+      if (method === 'POST' && path === '/fapi/v1/leverage') {
+        const lev = Number(params.leverage);
+        leveragePosts.push(lev);
+        return { symbol: 'BTWUSDT', leverage: lev };
+      }
+      return {};
+    },
+  } as unknown as BinanceRest;
+  const fakeMarket = {
+    async getMarkPrice() { return 2.83; },
+    async getTicker() { return { lastPrice: 2.83, bidPrice: 2.829, askPrice: 2.831 }; },
+  } as unknown as ConstructorParameters<typeof BinanceBroker>[1];
+  const b = new BinanceBroker(rest, fakeMarket, SymbolRegistry.fromExchangeInfo(exchangeInfo()));
+
+  // 1) 同杠杆 7x：幂等 ok:true，不发多余 POST
+  const same = await b.setLeverage('BTWUSDT', 7);
+  assert.equal(same.ok, true);
+  assert.equal(same.leverage, 7);
+  assert.equal(leveragePosts.length, 0);
+
+  // 2) 降杠杆 7x → 5x：允许真正调 Binance 降杠杆
+  const down = await b.setLeverage('BTWUSDT', 5);
+  assert.equal(down.ok, true);
+  assert.equal(down.leverage, 5);
+  assert.deepEqual(leveragePosts, [5]);
+
+  // 3) 提杠杆 7x → 10x：持仓期间硬拦截，绝不静默拉近强平价
+  const up = await b.setLeverage('BTWUSDT', 10);
+  assert.equal(up.ok, false);
+  assert.equal(up.leverage, 7);
+  assert.match(up.note ?? '', /禁止提高杠杆/);
+  assert.deepEqual(leveragePosts, [5]);
+});
+
 /*
  * 上面的用例钉住的是一个**真实缺陷**：`isValidTrigger()` 的第一行是
  * `!(marketPrice > 0) → false`，而 `getMarkPrice()` 失败时返回 0，于是

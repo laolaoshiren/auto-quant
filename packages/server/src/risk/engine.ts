@@ -785,7 +785,13 @@ export class RiskEngine {
        * 同时 `isAdd: true` 豁免整仓单笔风险预算下限与人为 `minPositionSize`（仅守 `exchangeMin`）；
        * 当 `isZeroRiskAdd === true` 时进一步豁免同向相关性风险额度占用。
        */
-      { allowExistingPosition: true, isAdd: true, skipDirectionalRiskGuard: isZeroRiskAdd },
+      {
+        allowExistingPosition: true,
+        isAdd: true,
+        skipDirectionalRiskGuard: isZeroRiskAdd,
+        mergedEntryPriceForLiq: prospectiveMergedEntry,
+        effectiveStopForLiq: effectiveAddStopForRisk,
+      },
     );
 
     if (!verdict.ok) return verdict;
@@ -840,6 +846,13 @@ export class RiskEngine {
           }
           cappedAfterReprice = Math.min(capped, roomAfter);
         }
+        const prospectiveAddedQtyAfter = addEntryPrice > 0 ? cappedAfterReprice / addEntryPrice : 0;
+        const prospectiveTotalQtyAfter = position.quantity + prospectiveAddedQtyAfter;
+        const prospectiveMergedEntryAfter =
+          prospectiveTotalQtyAfter > 0
+            ? (position.quantity * position.entryPrice + prospectiveAddedQtyAfter * addEntryPrice) /
+              prospectiveTotalQtyAfter
+            : position.entryPrice;
         verdict = this.reviewOpen(
           {
             ...decision,
@@ -857,7 +870,13 @@ export class RiskEngine {
               availableBalance: adjustedAvail,
             },
           },
-          { allowExistingPosition: true, isAdd: true, skipDirectionalRiskGuard: isZeroRiskAdd },
+          {
+            allowExistingPosition: true,
+            isAdd: true,
+            skipDirectionalRiskGuard: isZeroRiskAdd,
+            mergedEntryPriceForLiq: prospectiveMergedEntryAfter,
+            effectiveStopForLiq: effectiveAddStopForRisk,
+          },
         );
         if (!verdict.ok) return verdict;
       }
@@ -2020,6 +2039,13 @@ export class RiskEngine {
        * 然后撞唯一索引。这个集合补上"本批已经开出去的那一笔"。
        */
       reservedSymbols?: ReadonlySet<string>;
+      /**
+       * 加仓合并后的预期均价，用于 Step 6c 强平距（`liqDistPct ≥ 2.5×SL`）按真实合并持仓口径计算，
+       * 避免顺势盈利滚仓时按高位现价虚算止损距导致误降杠杆并触发持仓改杠杆冲突。
+       */
+      mergedEntryPriceForLiq?: number;
+      /** 加仓后按棘轮收紧后的有效止损价，配合 `mergedEntryPriceForLiq` 核验真实强平距。 */
+      effectiveStopForLiq?: number | null;
     } = {},
   ): { ok: true; decision: Decision } | { ok: false; reason: string } {
     const { config, account } = env;
@@ -2785,8 +2811,33 @@ export class RiskEngine {
       aiNativeGuard !== undefined
         ? Math.max(AI_NATIVE_SAFETY_BOUNDS.minLiqToSlMultiple, baseMinLiqMultiple)
         : baseMinLiqMultiple;
-    if (minLiqMultiple > 0 && stopDistancePercent > 0 && leverage > 0) {
-      const requiredLiqDistPct = stopDistancePercent * minLiqMultiple;
+    const mergedLiqRef =
+      options.isAdd &&
+      typeof options.mergedEntryPriceForLiq === 'number' &&
+      Number.isFinite(options.mergedEntryPriceForLiq) &&
+      options.mergedEntryPriceForLiq > 0
+        ? options.mergedEntryPriceForLiq
+        : null;
+    const liqCheckStopLoss =
+      mergedLiqRef !== null &&
+      typeof options.effectiveStopForLiq === 'number' &&
+      Number.isFinite(options.effectiveStopForLiq) &&
+      options.effectiveStopForLiq > 0
+        ? isLong
+          ? Math.max(stopLoss, options.effectiveStopForLiq)
+          : Math.min(stopLoss, options.effectiveStopForLiq)
+        : stopLoss;
+    const liqStopDistancePercent =
+      mergedLiqRef !== null
+        ? Math.max(
+            0,
+            ((isLong ? mergedLiqRef - liqCheckStopLoss : liqCheckStopLoss - mergedLiqRef) /
+              mergedLiqRef) *
+              100,
+          )
+        : stopDistancePercent;
+    if (minLiqMultiple > 0 && liqStopDistancePercent > 0 && leverage > 0) {
+      const requiredLiqDistPct = liqStopDistancePercent * minLiqMultiple;
       const liqDistPct = 100 / leverage - 0.5;
       if (liqDistPct + 1e-9 < requiredLiqDistPct) {
         const maxSafeLev = Math.floor(100 / (requiredLiqDistPct + 0.5));
@@ -2794,7 +2845,7 @@ export class RiskEngine {
           return {
             ok: false,
             reason:
-              `止损距离 ${stopDistancePercent.toFixed(2)}% 过宽，即使 1x 杠杆逐仓保守强平距（99.50%）` +
+              `止损距离 ${liqStopDistancePercent.toFixed(2)}% 过宽，即使 1x 杠杆逐仓保守强平距（99.50%）` +
               `也无法满足 ≥ ${minLiqMultiple}×SL（需 ≥ ${requiredLiqDistPct.toFixed(2)}%）硬约束，拒绝开仓。`,
           };
         }

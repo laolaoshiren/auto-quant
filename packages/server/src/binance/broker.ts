@@ -480,11 +480,21 @@ export class BinanceBroker {
 
     const current = await this.getPositions(normalized);
     if (current.length > 0) {
-      return {
-        ok: false,
-        leverage: current[0]?.leverage ?? leverage,
-        note: `${normalized} 已有持仓，杠杆保持不变`,
-      };
+      const currentLev = current[0]?.leverage ?? 0;
+      if (currentLev > 0 && currentLev === leverage) {
+        return { ok: true, leverage: currentLev };
+      }
+      /*
+       * 已有持仓时：禁止静默提高杠杆（防拉近强平价）；允许向更低杠杆安全降档
+       * （Binance USDⓈ-M 支持持仓降杠杆，若余额不足或挂单阻挡由交易所拒回）。
+       */
+      if (currentLev > 0 && leverage > currentLev) {
+        return {
+          ok: false,
+          leverage: currentLev,
+          note: `${normalized} 已有持仓（${currentLev}x），持仓期间禁止提高杠杆至 ${leverage}x`,
+        };
+      }
     }
 
     try {
