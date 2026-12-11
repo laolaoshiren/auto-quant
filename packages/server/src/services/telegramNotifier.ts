@@ -100,6 +100,24 @@ const REQUEST_TIMEOUT_MS = 8_000;
 const ALERT_DEDUP_MS = 5 * 60_000;
 const MARKET_EVENT_DEDUP_MS = 6 * 3_600_000;
 const RICH_FALLBACK_WARN_COOLDOWN_MS = 5 * 60_000;
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1_500, 4_000, 10_000];
+const MAX_RETRY_AFTER_MS = 30_000;
+
+/** 判断 Telegram 推送失败是否属于可重试的瞬态网络/限流/服务端异常（400/401/403/404 确定性错误不重试）。 */
+export function isTransientTelegramDeliveryError(status?: number): boolean {
+  if (status === undefined || status === 0) return true;
+  if (status === 408 || status === 429) return true;
+  return status >= 500 && status <= 599;
+}
+
+/** 计算瞬态重试等待毫秒数（遇到 Telegram 429 `retry_after` 时按服务端要求退避，并设 30s 上限）。 */
+export function computeTelegramRetryDelayMs(baseDelayMs: number, retryAfterSec?: number): number {
+  const safeBase = Number.isFinite(baseDelayMs) && baseDelayMs > 0 ? Math.trunc(baseDelayMs) : 0;
+  if (typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(safeBase, Math.ceil(retryAfterSec * 1_000)));
+  }
+  return safeBase;
+}
 
 /** 常驻在 Telegram 输入框下方的 7 枚紧凑快捷操作按钮（4 + 3，每枚 2 字防 360px 窄屏截断）。 */
 export const TELEGRAM_MAIN_KEYBOARD = {
@@ -505,11 +523,17 @@ export class TelegramNotifier {
   private readonly recentAlerts = new Map<string, number>();
   private lastRichFallbackWarnAt = 0;
   private readonly fetchImpl: TelegramFetchLike;
+  private readonly retryDelaysMs: readonly number[];
+  private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly configListeners = new Set<() => void>();
 
   constructor(
     private readonly vault: Vault,
-    options?: { fetchImpl?: TelegramFetchLike },
+    options?: {
+      fetchImpl?: TelegramFetchLike;
+      retryDelaysMs?: readonly number[];
+      sleepImpl?: (ms: number) => Promise<void>;
+    },
   ) {
     this.fetchImpl =
       options?.fetchImpl ??
@@ -520,6 +544,8 @@ export class TelegramNotifier {
           body: init?.body as RequestInit['body'],
           signal: init?.signal,
         }));
+    this.retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+    this.sleepImpl = options?.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
   private readStored(): StoredTelegramConfig {
@@ -650,7 +676,7 @@ export class TelegramNotifier {
     method: string,
     payload: Record<string, unknown>,
     options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<{ ok: boolean; status: number; result?: T; error?: string; latencyMs: number }> {
+  ): Promise<{ ok: boolean; status: number; result?: T; error?: string; retryAfterSec?: number; latencyMs: number }> {
     const startedAt = Date.now();
     const timeoutMs = options?.timeoutMs ?? REQUEST_TIMEOUT_MS;
     const controller = new AbortController();
@@ -670,9 +696,17 @@ export class TelegramNotifier {
       });
       const latencyMs = Math.max(1, Date.now() - startedAt);
       const body = await res.text().catch(() => '');
-      let parsed: { ok?: boolean; result?: T; description?: string } | null = null;
+      let parsed: { ok?: boolean; result?: T; description?: string; parameters?: { retry_after?: number } } | null =
+        null;
       try {
-        parsed = body ? (JSON.parse(body) as { ok?: boolean; result?: T; description?: string }) : null;
+        parsed = body
+          ? (JSON.parse(body) as {
+              ok?: boolean;
+              result?: T;
+              description?: string;
+              parameters?: { retry_after?: number };
+            })
+          : null;
       } catch {
         parsed = null;
       }
@@ -682,7 +716,14 @@ export class TelegramNotifier {
           : body.trim()
             ? `HTTP ${res.status} · ${body.trim().slice(0, 140)}`
             : `HTTP ${res.status}`;
-        return { ok: false, status: res.status, error: detail, latencyMs };
+        const retryAfterSec = parsed?.parameters?.retry_after;
+        return {
+          ok: false,
+          status: res.status,
+          error: detail,
+          ...(typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) ? { retryAfterSec } : {}),
+          latencyMs,
+        };
       }
       return { ok: true, status: res.status, result: parsed?.result, latencyMs };
     } catch (error) {
@@ -702,7 +743,7 @@ export class TelegramNotifier {
     fields: Record<string, string>,
     file: { fieldName: string; filename: string; contentType: string; data: Buffer },
     options?: { timeoutMs?: number; signal?: AbortSignal },
-  ): Promise<{ ok: boolean; status: number; result?: T; error?: string; latencyMs: number }> {
+  ): Promise<{ ok: boolean; status: number; result?: T; error?: string; retryAfterSec?: number; latencyMs: number }> {
     const startedAt = Date.now();
     const timeoutMs = options?.timeoutMs ?? Math.max(REQUEST_TIMEOUT_MS, 15_000);
     const controller = new AbortController();
@@ -723,9 +764,17 @@ export class TelegramNotifier {
       });
       const latencyMs = Math.max(1, Date.now() - startedAt);
       const body = await res.text().catch(() => '');
-      let parsed: { ok?: boolean; result?: T; description?: string } | null = null;
+      let parsed: { ok?: boolean; result?: T; description?: string; parameters?: { retry_after?: number } } | null =
+        null;
       try {
-        parsed = body ? (JSON.parse(body) as { ok?: boolean; result?: T; description?: string }) : null;
+        parsed = body
+          ? (JSON.parse(body) as {
+              ok?: boolean;
+              result?: T;
+              description?: string;
+              parameters?: { retry_after?: number };
+            })
+          : null;
       } catch {
         parsed = null;
       }
@@ -735,7 +784,14 @@ export class TelegramNotifier {
           : body.trim()
             ? `HTTP ${res.status} · ${body.trim().slice(0, 140)}`
             : `HTTP ${res.status}`;
-        return { ok: false, status: res.status, error: detail, latencyMs };
+        const retryAfterSec = parsed?.parameters?.retry_after;
+        return {
+          ok: false,
+          status: res.status,
+          error: detail,
+          ...(typeof retryAfterSec === 'number' && Number.isFinite(retryAfterSec) ? { retryAfterSec } : {}),
+          latencyMs,
+        };
       }
       return { ok: true, status: res.status, result: parsed?.result, latencyMs };
     } catch (error) {
@@ -787,7 +843,7 @@ export class TelegramNotifier {
     htmlText: string,
     replyMarkup?: TelegramReplyMarkup,
     richMessage?: TelegramInputRichMessage,
-  ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+  ): Promise<{ ok: boolean; status: number; error?: string; retryAfterSec?: number; latencyMs: number }> {
     let activeMarkup = replyMarkup;
 
     if (richMessage && isWithinTelegramRichLimits(richMessage)) {
@@ -797,7 +853,7 @@ export class TelegramNotifier {
         ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
       });
       if (richRes.ok) {
-        return { ok: true, latencyMs: richRes.latencyMs };
+        return { ok: true, status: richRes.status, latencyMs: richRes.latencyMs };
       }
       if (richRes.status === 400 && isTelegramStyleError(richRes.error) && hasStyledInlineButtons(activeMarkup)) {
         activeMarkup = stripInlineButtonStyles(activeMarkup);
@@ -807,16 +863,28 @@ export class TelegramNotifier {
           ...(activeMarkup ? { reply_markup: activeMarkup } : {}),
         });
         if (retryRich.ok) {
-          return { ok: true, latencyMs: retryRich.latencyMs };
+          return { ok: true, status: retryRich.status, latencyMs: retryRich.latencyMs };
         }
         if (retryRich.status !== 400 && retryRich.status !== 404) {
-          return { ok: false, ...(retryRich.error ? { error: retryRich.error } : {}), latencyMs: retryRich.latencyMs };
+          return {
+            ok: false,
+            status: retryRich.status,
+            ...(retryRich.error ? { error: retryRich.error } : {}),
+            ...(retryRich.retryAfterSec !== undefined ? { retryAfterSec: retryRich.retryAfterSec } : {}),
+            latencyMs: retryRich.latencyMs,
+          };
         }
         this.warnRichFallback('sendRichMessage', retryRich.error);
       } else if (richRes.status === 400 || richRes.status === 404) {
         this.warnRichFallback('sendRichMessage', richRes.error);
       } else {
-        return { ok: false, ...(richRes.error ? { error: richRes.error } : {}), latencyMs: richRes.latencyMs };
+        return {
+          ok: false,
+          status: richRes.status,
+          ...(richRes.error ? { error: richRes.error } : {}),
+          ...(richRes.retryAfterSec !== undefined ? { retryAfterSec: richRes.retryAfterSec } : {}),
+          latencyMs: richRes.latencyMs,
+        };
       }
     }
 
@@ -837,9 +905,21 @@ export class TelegramNotifier {
         disable_web_page_preview: true,
         ...(stripped ? { reply_markup: stripped } : {}),
       });
-      return { ok: retry.ok, ...(retry.error ? { error: retry.error } : {}), latencyMs: retry.latencyMs };
+      return {
+        ok: retry.ok,
+        status: retry.status,
+        ...(retry.error ? { error: retry.error } : {}),
+        ...(retry.retryAfterSec !== undefined ? { retryAfterSec: retry.retryAfterSec } : {}),
+        latencyMs: retry.latencyMs,
+      };
     }
-    return { ok: res.ok, ...(res.error ? { error: res.error } : {}), latencyMs: res.latencyMs };
+    return {
+      ok: res.ok,
+      status: res.status,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.retryAfterSec !== undefined ? { retryAfterSec: res.retryAfterSec } : {}),
+      latencyMs: res.latencyMs,
+    };
   }
 
   private async deliverPhotoRaw(
@@ -848,7 +928,7 @@ export class TelegramNotifier {
     photo: Buffer,
     captionHtml: string,
     replyMarkup?: TelegramReplyMarkup,
-  ): Promise<{ ok: boolean; error?: string; latencyMs: number }> {
+  ): Promise<{ ok: boolean; status: number; error?: string; retryAfterSec?: number; latencyMs: number }> {
     const cap = this.normalizePayloadForTelegram(captionHtml, 1024);
     const sendOnce = (markup?: TelegramReplyMarkup) => {
       const fields: Record<string, string> = {
@@ -867,9 +947,21 @@ export class TelegramNotifier {
     const res = await sendOnce(replyMarkup);
     if (!res.ok && res.status === 400 && isTelegramStyleError(res.error) && hasStyledInlineButtons(replyMarkup)) {
       const retry = await sendOnce(stripInlineButtonStyles(replyMarkup));
-      return { ok: retry.ok, ...(retry.error ? { error: retry.error } : {}), latencyMs: retry.latencyMs };
+      return {
+        ok: retry.ok,
+        status: retry.status,
+        ...(retry.error ? { error: retry.error } : {}),
+        ...(retry.retryAfterSec !== undefined ? { retryAfterSec: retry.retryAfterSec } : {}),
+        latencyMs: retry.latencyMs,
+      };
     }
-    return { ok: res.ok, ...(res.error ? { error: res.error } : {}), latencyMs: res.latencyMs };
+    return {
+      ok: res.ok,
+      status: res.status,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.retryAfterSec !== undefined ? { retryAfterSec: res.retryAfterSec } : {}),
+      latencyMs: res.latencyMs,
+    };
   }
 
   /** 向 Telegram 聊天顶栏发送实时状态反馈（`typing` 显示「正在输入…」，`upload_photo` 显示「正在发送图片…」）。 */
@@ -1169,7 +1261,7 @@ export class TelegramNotifier {
         if (!stored.enabled || !stored.chatId || !stored.botTokenEnc) continue;
         const token = this.vault.decryptOptional(stored.botTokenEnc);
         if (!token) continue;
-        let res: { ok: boolean; error?: string; latencyMs: number };
+        let res: { ok: boolean; status: number; error?: string; retryAfterSec?: number; latencyMs: number };
         const photo = item.svg ? await renderSvgToPngAsync(item.svg) : null;
         if (photo && photo.length > 0) {
           res = await this.deliverPhotoRaw(token, stored.chatId, photo, item.caption ?? item.text, item.replyMarkup);
@@ -1180,10 +1272,41 @@ export class TelegramNotifier {
         } else {
           res = await this.deliverRaw(token, stored.chatId, item.text, item.replyMarkup, item.richMessage);
         }
+        let retriesDone = 0;
+        while (
+          !res.ok &&
+          retriesDone < this.retryDelaysMs.length &&
+          isTransientTelegramDeliveryError(res.status)
+        ) {
+          const waitMs = computeTelegramRetryDelayMs(this.retryDelaysMs[retriesDone]!, res.retryAfterSec);
+          if (waitMs > 0) {
+            await this.sleepImpl(waitMs);
+          }
+          const freshStored = this.readStored();
+          if (!freshStored.enabled || !freshStored.chatId || !freshStored.botTokenEnc) {
+            break;
+          }
+          const freshToken = this.vault.decryptOptional(freshStored.botTokenEnc);
+          if (!freshToken) {
+            break;
+          }
+          retriesDone += 1;
+          res = await this.deliverRaw(
+            freshToken,
+            freshStored.chatId,
+            item.text,
+            item.replyMarkup,
+            item.richMessage,
+          );
+          if (res.ok) {
+            log.info(`Telegram 推送瞬态故障重试成功（第 ${retriesDone} 次重试，耗时 ${res.latencyMs}ms）`);
+          }
+        }
         if (res.ok) {
           this.patchStoredMeta({ lastSentAt: new Date().toISOString(), lastError: null });
         } else {
-          log.warn(`Telegram 推送失败：${res.error}`);
+          const retryNote = retriesDone > 0 ? `（已重试 ${retriesDone} 次）` : '';
+          log.warn(`Telegram 推送失败${retryNote}：${res.error}`);
           this.patchStoredMeta({ lastError: res.error ?? '发送失败' });
         }
         if (this.queue.length > 0) {

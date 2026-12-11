@@ -12,11 +12,13 @@ import {
   TelegramNotifier,
   beijingDateKeyOf,
   beijingHourOf,
+  computeTelegramRetryDelayMs,
   escapeTelegramHtml,
   fmtTgHoldMinutes,
   fmtTgPrice,
   fmtTgSignedPct,
   fmtTgSignedUsd,
+  isTransientTelegramDeliveryError,
   isWithinBeijingQuietHours,
   maskTelegramToken,
   tgAccountTag,
@@ -768,4 +770,126 @@ test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟�
     true,
   );
   await notifier.flushForTest();
+});
+
+test('TelegramNotifier 瞬态网络闪断与 429 自动退避重试补发，4xx 确定性错误不盲目重试', async () => {
+  // 1) 瞬态判定与退避纯函数边界
+  assert.equal(isTransientTelegramDeliveryError(0), true);
+  assert.equal(isTransientTelegramDeliveryError(undefined), true);
+  assert.equal(isTransientTelegramDeliveryError(408), true);
+  assert.equal(isTransientTelegramDeliveryError(429), true);
+  assert.equal(isTransientTelegramDeliveryError(502), true);
+  assert.equal(isTransientTelegramDeliveryError(503), true);
+  assert.equal(isTransientTelegramDeliveryError(400), false);
+  assert.equal(isTransientTelegramDeliveryError(401), false);
+  assert.equal(isTransientTelegramDeliveryError(403), false);
+  assert.equal(isTransientTelegramDeliveryError(404), false);
+  assert.equal(computeTelegramRetryDelayMs(1500), 1500);
+  assert.equal(computeTelegramRetryDelayMs(1500, 3), 3000);
+  assert.equal(computeTelegramRetryDelayMs(1500, 120), 30000);
+
+  // 2) 复现平仓通知先 sendPhoto fetch failed、首次文字回退也 fetch failed，经退避重试后最终送达
+  const attempts: string[] = [];
+  const sleeps: number[] = [];
+  let callIndex = 0;
+  const notifier = new TelegramNotifier(vault, {
+    retryDelaysMs: [1500, 4000, 10000],
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+    },
+    fetchImpl: async (url) => {
+      const method = url.split('/').pop() ?? '';
+      attempts.push(method);
+      callIndex += 1;
+      // 前 3 次均抛网络闪断（1: sendPhoto, 2: 首次 sendMessage 回退, 3: 第 1 次重试）
+      if (callIndex <= 3) {
+        throw new Error('fetch failed');
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:RETRY_TEST_SECRET',
+    chatId: '987654321',
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+
+  assert.equal(
+    notifier.notifyTradeClosed({
+      traderId: 21,
+      traderName: '印钞机',
+      dryRun: false,
+      symbol: 'WLFIUSDT',
+      side: 'short',
+      leverage: 10,
+      netPnl: -2.05,
+      fee: 0.08,
+      closeReason: 'stop_loss',
+      holdMinutes: 117,
+      equity: 60.22,
+    }),
+    true,
+  );
+  await notifier.flushForTest();
+  assert.deepEqual(attempts, ['sendPhoto', 'sendMessage', 'sendMessage', 'sendMessage']);
+  assert.deepEqual(sleeps, [1500, 4000]);
+  assert.equal(notifier.getSettings().lastError, null);
+  assert.ok(notifier.getSettings().lastSentAt !== null);
+
+  // 3) 429 Too Many Requests 尊重 parameters.retry_after 后重试成功
+  attempts.length = 0;
+  sleeps.length = 0;
+  let rateCalls = 0;
+  const rateNotifier = new TelegramNotifier(vault, {
+    retryDelaysMs: [1500, 4000],
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+    },
+    fetchImpl: async (url) => {
+      const method = url.split('/').pop() ?? '';
+      attempts.push(method);
+      rateCalls += 1;
+      if (rateCalls === 1) {
+        return {
+          ok: false,
+          status: 429,
+          text: async () => '{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}',
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  assert.equal(rateNotifier.notifyCriticalAlert('retry-429', '限流恢复测试', '测试 429 退避'), true);
+  await rateNotifier.flushForTest();
+  assert.deepEqual(attempts, ['sendMessage', 'sendMessage']);
+  assert.deepEqual(sleeps, [3000]);
+  assert.equal(rateNotifier.getSettings().lastError, null);
+
+  // 4) 403 Forbidden 等确定性错误立即结束，不浪费退避重试
+  attempts.length = 0;
+  sleeps.length = 0;
+  const authFailNotifier = new TelegramNotifier(vault, {
+    retryDelaysMs: [1500, 4000, 10000],
+    sleepImpl: async (ms) => {
+      sleeps.push(ms);
+    },
+    fetchImpl: async (url) => {
+      attempts.push(url.split('/').pop() ?? '');
+      return {
+        ok: false,
+        status: 403,
+        text: async () => '{"ok":false,"description":"Forbidden: bot was blocked by the user"}',
+      };
+    },
+  });
+  assert.equal(authFailNotifier.notifyCriticalAlert('fail-403', '权限拒绝测试', '403 不重试'), true);
+  await authFailNotifier.flushForTest();
+  assert.deepEqual(attempts, ['sendMessage']);
+  assert.deepEqual(sleeps, []);
+  assert.ok((authFailNotifier.getSettings().lastError ?? '').includes('403'));
 });
