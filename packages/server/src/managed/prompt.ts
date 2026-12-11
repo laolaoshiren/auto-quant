@@ -512,9 +512,16 @@ function renderDossierBlock(
     if (r.wallBlocked === true) {
       notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
     }
-    if (r.archetype === 'compression' && !isNoteTriggered) {
-      notes.push('[波动压缩蓄势预警: 仅蓄势预警，风控硬拦截直接开仓，请记观察笔记等放量破位再入]');
-    } else if (r.qualified !== true && r.score < strongThr && !isNoteTriggered) {
+    // 与 RiskEngine Switch B（f1eebe5f）1:1 对齐：观察笔记仅在 score >= strongThr 时解锁 compression 突破，
+    // 绝不豁免低分未达标弱币；不得因 isNoteTriggered 隐藏本应展示的「风控硬拦截」红牌。
+    const isNoteQualified = isNoteTriggered && r.score >= strongThr;
+    if (r.archetype === 'compression' && !isNoteQualified) {
+      notes.push(
+        isNoteTriggered
+          ? `[波动压缩蓄势预警: 仅蓄势预警且评分 ${r.score}<${strongThr}，笔记触发不豁免低分，风控硬拦截新开仓]`
+          : '[波动压缩蓄势预警: 仅蓄势预警，风控硬拦截直接开仓，请记观察笔记等放量破位再入]',
+      );
+    } else if (r.qualified !== true && r.score < strongThr) {
       notes.push(
         `[未达强关注(${r.score}<${strongThr})且原型未达标: 风控硬拦截新开仓，请 wait 或记观察笔记勿试探提交]`,
       );
@@ -547,7 +554,13 @@ function renderDossierBlock(
       typeof r.archetypeScore === 'number' && Number.isFinite(r.archetypeScore) && r.archetypeScore > 0
         ? `(${Math.round(r.archetypeScore)})`
         : '';
-    headerMeta.push(`原型:${archLabel}${archScorePart}`);
+    const archQualPart =
+      !d.isHeld && r.archetype !== 'compression'
+        ? r.qualified === true
+          ? '✓达标'
+          : '·未达标'
+        : '';
+    headerMeta.push(`原型:${archLabel}${archScorePart}${archQualPart}`);
   }
   if (typeof r.crossSectionPercentile === 'number' && Number.isFinite(r.crossSectionPercentile)) {
     headerMeta.push(`P${Math.round(r.crossSectionPercentile)}`);
@@ -573,7 +586,11 @@ function renderDossierBlock(
   ) {
     headerMeta.push(`空间 ${r.headroomToWallAtr.toFixed(1)}×ATR`);
   }
-  const noteBadge = isNoteTriggered ? ' · ★笔记触发已到位' : '';
+  const noteBadge = isNoteTriggered
+    ? r.qualified === true || r.score >= strongThr
+      ? ' · ★笔记触发已到位'
+      : ` · 笔记价位触达(评分${r.score}<${strongThr}未达标·禁开仓)`
+    : '';
   const eventBadge = externalEventTag ? ` · [${externalEventTag}]` : '';
 
   const header = [

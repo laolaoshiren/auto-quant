@@ -38,6 +38,7 @@ import {
   toAi500DerivativesFlow,
 } from './cycle.js';
 import { managedNotesStore } from './notes.js';
+import { isNoteTriggerCandidateEligible } from './noteTrigger.js';
 import {
   buildManagedPrompts,
   MANAGED_PROMPT_CHAR_LIMIT,
@@ -1695,4 +1696,119 @@ test('★★★ P0/P1：临近下架标的仅排除非持仓候选、冷却映�
   assert.ok(bundle.volatilePrompt.includes('LIVENOTE2USDT'), '可交易笔记触发 LIVENOTE2USDT 必须进入保护桶');
   assert.ok(!bundle.volatilePrompt.includes('COOLNOTE1USDT'), '冷却期笔记标的不得占用 passiveNoteTriggered 保护位');
   assert.ok(!bundle.volatilePrompt.includes('COOLLEAD1USDT'), '冷却期高分标的不得占用 topQualifiedLeaders 保护位');
+});
+
+test('★★★ 线上回归（HYPEUSDT 65分+回踩77未达标+笔记触发）：面板绝不隐藏硬拦截红牌，原型标题显式区分达标/未达标', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dHype = makeDossier('HYPEUSDT', 58.24, false);
+  const hypeUnqualified: ManagedSymbolDossier = {
+    ...dHype,
+    isNoteTriggered: true,
+    radar: {
+      ...dHype.radar,
+      score: 65,
+      tier: 'skip',
+      bias: 'short',
+      archetype: 'pullback',
+      archetypeScore: 77,
+      qualified: false,
+      wallBlocked: false,
+    },
+  };
+  const dEth = makeDossier('ETHUSDT', 1436, false);
+  const ethQualified: ManagedSymbolDossier = {
+    ...dEth,
+    isNoteTriggered: false,
+    radar: {
+      ...dEth.radar,
+      score: 65,
+      tier: 'skip',
+      bias: 'short',
+      archetype: 'squeeze',
+      archetypeScore: 79,
+      qualified: true,
+      wallBlocked: false,
+    },
+  };
+  const dComp = makeDossier('COMPUSDT', 50, false);
+  const compLowNote: ManagedSymbolDossier = {
+    ...dComp,
+    isNoteTriggered: true,
+    radar: {
+      ...dComp.radar,
+      score: 70,
+      tier: 'watch',
+      bias: 'short',
+      archetype: 'compression',
+      archetypeScore: 80,
+      qualified: false,
+      wallBlocked: false,
+    },
+  };
+
+  const bundle = buildManagedPrompts({
+    traderName: 'hype-guard-sync',
+    cycleNumber: 1952,
+    now: new Date('2026-12-11T16:47:13Z'),
+    config: cfg,
+    account: { equity: 60, availableBalance: 60, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [hypeUnqualified, ethQualified, compLowNote],
+    radarLeaderboard: [hypeUnqualified.radar, ethQualified.radar, compLowNote.radar],
+    btcBenchmarkLine: 'BTCUSDT 46600',
+    cycleIntervalMinutes: 15,
+    calibration: { strongThreshold: 76, watchThreshold: 68 },
+    noteTriggeredSymbols: ['HYPEUSDT', 'COMPUSDT'],
+  });
+
+  // 1) HYPEUSDT: 即使 isNoteTriggered=true，因 score 65<76 且 qualified=false，标题必须标未达标、不得标 ★笔记触发已到位、且必须显示硬拦截红牌
+  const sectionOf = (sym: string): string => {
+    const start = bundle.volatilePrompt.indexOf(`## ${sym}`);
+    assert.ok(start >= 0, `缺少 ${sym} 段落`);
+    const next = bundle.volatilePrompt.indexOf('\n## ', start + 4);
+    return next >= 0 ? bundle.volatilePrompt.slice(start, next) : bundle.volatilePrompt.slice(start);
+  };
+  const hypeSection = sectionOf('HYPEUSDT');
+  assert.match(hypeSection, /## HYPEUSDT — AI500 \*\*65\/100\*\*.*原型:趋势回踩\(77\)·未达标/);
+  assert.match(hypeSection, /## HYPEUSDT[^\n]*笔记价位触达\(评分65<76未达标·禁开仓\)/);
+  assert.doesNotMatch(hypeSection, /## HYPEUSDT[^\n]*★笔记触发已到位/);
+  assert.match(
+    hypeSection,
+    /\[未达强关注\(65<76\)且原型未达标: 风控硬拦截新开仓，请 wait 或记观察笔记勿试探提交\]/,
+  );
+
+  // 2) ETHUSDT: 真正 qualified=true 的挤压原型必须标 ✓达标 且不挂低分硬拦截红牌
+  const ethSection = sectionOf('ETHUSDT');
+  assert.match(ethSection, /## ETHUSDT — AI500 \*\*65\/100\*\*.*原型:挤压回收\(79\)✓达标/);
+  assert.ok(!ethSection.includes('风控硬拦截新开仓'), 'qualified=true 的 ETHUSDT 不得误挂硬拦截红牌');
+
+  // 3) COMPUSDT: 波动压缩且 score 70<76 即使笔记触发也不得放行
+  assert.match(bundle.volatilePrompt, /波动压缩蓄势预警: 仅蓄势预警且评分 70<76，笔记触发不豁免低分，风控硬拦截新开仓/);
+
+  // 4) isNoteTriggerCandidateEligible 在 requireTradable=true 下与 Switch B 1:1 对齐
+  assert.equal(
+    isNoteTriggerCandidateEligible(
+      { score: 65, bias: 'short', qualified: false, wallBlocked: false, counterMacro: false },
+      'short',
+      { strongThreshold: 76, requireTradable: true },
+    ),
+    false,
+  );
+  assert.equal(
+    isNoteTriggerCandidateEligible(
+      { score: 65, bias: 'short', qualified: true, wallBlocked: false, counterMacro: false },
+      'short',
+      { strongThreshold: 76, requireTradable: true },
+    ),
+    true,
+  );
+  assert.equal(
+    isNoteTriggerCandidateEligible(
+      { score: 76, bias: 'short', qualified: false, wallBlocked: false, counterMacro: false },
+      'short',
+      { strongThreshold: 76, requireTradable: true },
+    ),
+    true,
+  );
 });

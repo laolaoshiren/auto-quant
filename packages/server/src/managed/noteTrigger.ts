@@ -42,7 +42,9 @@ export const NOTE_TRIGGER_MIN_AI500_SCORE = 65;
 
 /**
  * 统一校验触达观察笔记价位的候选标的是否满足与 `RiskEngine` 同口径的实时准入条件：
- *   - AI500 总分 ≥ 65（达到观察档门槛，拒绝 <65 偏弱/僵尸盘）
+ *   - 轻量预筛（默认 `requireTradable=false`，供 0-OI 异动扫描）：AI500 ≥ 65
+ *   - 完整雷达终筛（`requireTradable=true`，供 `cycle.ts`）：与 `RiskEngine` Switch B 1:1 对齐，
+ *     必须 `qualified === true` 或 `score >= strongThreshold`（防 65 分未达标标的贴 `★笔记触发已到位` 误导模型开单被拒）
  *   - 非顺向贴墙（`wallBlocked !== true`）
  *   - 非逆 BTC 4h 宏观格局（`counterMacro !== true`）
  *   - 若笔记带明确方向（long/short），须与标的实时趋势方向不相反
@@ -53,8 +55,13 @@ export function isNoteTriggerCandidateEligible(
     bias?: 'long' | 'short' | 'neutral';
     wallBlocked?: boolean;
     counterMacro?: boolean;
+    qualified?: boolean;
   },
   noteBias?: 'long' | 'short' | 'neutral',
+  options?: {
+    strongThreshold?: number;
+    requireTradable?: boolean;
+  },
 ): boolean {
   if (cand.score < NOTE_TRIGGER_MIN_AI500_SCORE) return false;
   if (cand.wallBlocked === true) return false;
@@ -67,6 +74,12 @@ export function isNoteTriggerCandidateEligible(
     cand.bias !== noteBias
   ) {
     return false;
+  }
+  if (options?.requireTradable === true) {
+    const strongThr = options.strongThreshold ?? 75;
+    if (cand.qualified !== true && cand.score < strongThr) {
+      return false;
+    }
   }
   return true;
 }

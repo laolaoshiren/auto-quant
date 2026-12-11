@@ -744,12 +744,19 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   const scoreBySym = new Map(rankResult.ranked.map((c) => [c.symbol, c]));
   const qualifiedCount = rankResult.ranked.filter((c) => c.qualified === true).length;
 
-  // 仅保留通过与 RiskEngine 1:1 同口径准入过滤（AI500 ≥ 65 / 非贴墙 / 非逆宏观 / 方向一致）的笔记触发标的，
-  // 杜绝 27–52 分僵尸盘在常规周期持续贴 ★笔记触发 标签、抢占展开名额并触发无效事件门禁
+  // 仅保留通过与 RiskEngine Switch B 1:1 同口径准入过滤（qualified=true 或 score >= strongThr，且非贴墙/非逆宏观/方向一致）
+  // 的笔记触发标的，杜绝低分未达标标的（如 65<76 且 qualified=false）仍贴 ★笔记触发已到位、唤醒 LLM 空转并误导开仓被风控拒单
+  const strongThrForNotes = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const noteTriggeredSet = new Set<string>();
   for (const sym of rawNoteTriggeredSet) {
     const cand = scoreBySym.get(sym);
-    if (cand && isNoteTriggerCandidateEligible(cand, matchedNoteBiasBySym.get(sym))) {
+    if (
+      cand &&
+      isNoteTriggerCandidateEligible(cand, matchedNoteBiasBySym.get(sym), {
+        strongThreshold: strongThrForNotes,
+        requireTradable: true,
+      })
+    ) {
       noteTriggeredSet.add(sym);
     }
   }
