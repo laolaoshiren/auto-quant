@@ -35,6 +35,10 @@ function actionRailClass(action: Decision['action']): string {
     case 'close_long':
     case 'close_short':
       return 'border-l-warn/85';
+    case 'add_to_position':
+      return "rounded-r-md border-l-emerald-400/90 bg-emerald-500/[0.05] py-1 pr-1.5 [[data-skin='light']_&]:border-l-emerald-600/85 [[data-skin='light']_&]:bg-emerald-500/[0.06]";
+    case 'reduce_position':
+      return "rounded-r-md border-l-amber-400/90 bg-amber-500/[0.05] py-1 pr-1.5 [[data-skin='light']_&]:border-l-amber-600/85 [[data-skin='light']_&]:bg-amber-500/[0.06]";
     case 'hold':
       return "border-l-sky-400/75 [[data-skin='light']_&]:border-l-sky-600/80";
     case 'wait':

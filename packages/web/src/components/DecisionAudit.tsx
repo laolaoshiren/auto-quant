@@ -79,8 +79,9 @@ export const ACTION_TONES: Record<DecisionAction, Tone> = {
   adjust_protection: 'neutral',
   /* 撤单是**降低风险**，同样中性：它不表达方向，只表达"这笔不再等了"。 */
   cancel_pending: 'neutral',
-  add_to_position: 'neutral',
-  reduce_position: 'neutral',
+  /* 加仓/减仓与订单表、历史成交配色 1:1 统一：加仓醒目绿、减仓醒目琥珀，决策流扫一眼即见。 */
+  add_to_position: 'up',
+  reduce_position: 'warn',
   /* `hold` 表示有在途仓位或挂单正在守护，视觉权重高于纯观望的 `wait` 与 `skip`。 */
   hold: 'accent',
   wait: 'muted',
@@ -91,10 +92,14 @@ export const ACTION_TONES: Record<DecisionAction, Tone> = {
 /**
  * 动作徽章的精细差异化配色（深浅主题均达 WCAG AA 对比度）。
  *
- * 将「持有（青蓝：有仓/挂单守护中）」「等待（淡紫：观察待机）」「跳过（低调灰）」
- * 明确拉开层次，避免全员灰牌导致决策流里看不出哪些标的真正持仓。
+ * 将「加仓（醒目翠绿）」「减仓（醒目琥珀）」「持有（青蓝：有仓/挂单守护中）」
+ * 「等待（淡紫：观察待机）」「跳过（低调灰）」明确拉开层次，避免关键仓位管理动作淹没在灰牌里。
  */
 const ACTION_BADGE_CLASS: Partial<Record<DecisionAction, string>> = {
+  add_to_position:
+    "border-emerald-400/55 bg-emerald-500/18 font-semibold text-emerald-300 [[data-skin='light']_&]:border-emerald-700/45 [[data-skin='light']_&]:bg-emerald-500/15 [[data-skin='light']_&]:text-emerald-800",
+  reduce_position:
+    "border-amber-400/55 bg-amber-500/18 font-semibold text-amber-300 [[data-skin='light']_&]:border-amber-700/45 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-800",
   hold: "border-sky-500/40 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
   wait: "border-violet-400/35 bg-violet-500/10 text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/10 [[data-skin='light']_&]:text-violet-800",
 };
