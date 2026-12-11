@@ -3,6 +3,7 @@ import {
   calculateTokenCost,
   extractPromptPositionContext,
   isAiNative,
+  isOrderActionFilter,
   type AiTrajectoryView,
   type ExecutionLogEntry,
   type IntelHubDefiFlows,
@@ -277,19 +278,29 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
   const resolveOpenRealized = (
     traderId: number,
     row: ReturnType<typeof positionStore.open>[number] | undefined,
-  ): Pick<PositionView, 'realizedPnl' | 'partialClosedQty' | 'partialCloses'> => {
+  ): Pick<PositionView, 'realizedPnl' | 'partialClosedQty' | 'partialCloses' | 'scaleIns'> => {
     if (!row) return {};
+    const extra: Pick<PositionView, 'realizedPnl' | 'partialClosedQty' | 'partialCloses' | 'scaleIns'> = {};
     try {
       const summary = positionStore.partialCloseSummary(traderId, row);
-      if (!summary) return {};
-      return {
-        realizedPnl: summary.realizedPnl,
-        partialClosedQty: summary.partialClosedQty,
-        partialCloses: summary.partialCloses,
-      };
+      if (summary) {
+        extra.realizedPnl = summary.realizedPnl;
+        extra.partialClosedQty = summary.partialClosedQty;
+        extra.partialCloses = summary.partialCloses;
+      }
     } catch {
-      return {};
+      /* ignore partial close read errors */
     }
+    try {
+      const scaleIns = orderStore
+        .listScaleIns(traderId, row.opened_at)
+        .filter((o) => o.symbol === row.symbol)
+        .map(({ symbol: _sym, ...rest }) => rest);
+      if (scaleIns.length > 0) extra.scaleIns = scaleIns;
+    } catch {
+      /* ignore scale-in read errors */
+    }
+    return extra;
   };
 
   const localPositionsFor = (
@@ -968,12 +979,13 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
    * 拼成响应 —— 这张表随机器人运行无限增长，正是操作者说的"一次加载上万条卡死"。
    */
   app.get('/api/traders/:id/orders', authed, async (request) => {
-    const query = request.query as { limit?: string; before?: string };
+    const query = request.query as { limit?: string; before?: string; action?: string };
     const limit = Number(query.limit ?? ORDER_PAGE_DEFAULT);
     // `before` 是非数字/缺失时按"第一页"处理：发不出正确游标的调用方应该拿到
     // 最新的一页，而不是一个 400（与 `limit` 的钳制同一个取舍）。
     const before = Number(query.before);
-    return orderStore.list(idOf(request), limit, Number.isFinite(before) ? before : null);
+    const action = isOrderActionFilter(query.action) ? query.action : 'all';
+    return orderStore.list(idOf(request), limit, Number.isFinite(before) ? before : null, action);
   });
 
   /**
@@ -1002,14 +1014,36 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const query = request.query as { limit?: string; before?: string; beforeClosedAt?: string };
     const limit = Number(query.limit ?? TRADE_PAGE_DEFAULT);
     const before = Number(query.before);
-    return tradeStore.list(
-      idOf(request),
+    const traderId = idOf(request);
+    const list = tradeStore.list(
+      traderId,
       limit,
       Number.isFinite(before) ? before : null,
       typeof query.beforeClosedAt === 'string' && query.beforeClosedAt.length > 0
         ? query.beforeClosedAt
         : null,
     );
+    const fullCloses = list.filter((t) => t.closeReason !== 'manual_partial');
+    if (fullCloses.length === 0) return list;
+    let minOpen = fullCloses[0]!.openedAt;
+    let maxClose = fullCloses[0]!.closedAt;
+    for (const t of fullCloses) {
+      if (t.openedAt < minOpen) minOpen = t.openedAt;
+      if (t.closedAt > maxClose) maxClose = t.closedAt;
+    }
+    try {
+      const adds = orderStore.listScaleIns(traderId, minOpen, maxClose);
+      if (adds.length === 0) return list;
+      return list.map((t) => {
+        if (t.closeReason === 'manual_partial') return t;
+        const matched = adds
+          .filter((a) => a.symbol === t.symbol && a.createdAt >= t.openedAt && a.createdAt <= t.closedAt)
+          .map(({ symbol: _sym, ...rest }) => rest);
+        return matched.length > 0 ? { ...t, scaleIns: matched } : t;
+      });
+    } catch {
+      return list;
+    }
   });
 
   /**

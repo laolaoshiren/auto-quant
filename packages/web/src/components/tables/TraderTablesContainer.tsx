@@ -19,7 +19,14 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { MarginMode, OrderRecord, TradeRecord, TraderMode } from '@aq/shared';
+import {
+  orderActionKind,
+  type MarginMode,
+  type OrderActionFilter,
+  type OrderRecord,
+  type TradeRecord,
+  type TraderMode,
+} from '@aq/shared';
 import { api, type ManagedThesisView } from '../../lib/api';
 import { isOpenOrder } from '../../lib/orderMerge';
 import { useEvents } from '../../lib/store';
@@ -69,6 +76,24 @@ function persistDockBodyHeight(value: number | null): void {
   }
 }
 
+const ORDER_ACTION_FILTER_OPTIONS: ReadonlyArray<{ id: OrderActionFilter; label: string }> = [
+  { id: 'all', label: '全部' },
+  { id: 'filled', label: '仅成交' },
+  { id: 'entry', label: '开仓' },
+  { id: 'add', label: '加仓' },
+  { id: 'reduce', label: '减仓' },
+  { id: 'exit', label: '平仓' },
+  { id: 'protection', label: '止损/止盈' },
+];
+
+function matchesOrderActionFilter(order: OrderRecord, filter: OrderActionFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'filled') return order.status === 'FILLED';
+  const kind = orderActionKind(order);
+  if (filter === 'protection') return kind === 'stop_loss' || kind === 'take_profit';
+  return kind === filter;
+}
+
 export function TraderTables({
   traderId,
   traderMode,
@@ -112,8 +137,10 @@ export function TraderTables({
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const [ordersRefreshToken, setOrdersRefreshToken] = useState(0);
   const [symbolFilter, setSymbolFilter] = useState('');
+  const [orderActionFilter, setOrderActionFilter] = useState<OrderActionFilter>('all');
   useEffect(() => {
     setSymbolFilter('');
+    setOrderActionFilter('all');
     setCloseTarget(null);
   }, [traderId]);
 
@@ -191,14 +218,46 @@ export function TraderTables({
   }, [positionsQuery.data, traderId, setLivePositions]);
   const closableCount = ownPositionsOf(pickPositions(positionsQuery.data, livePositions)).length;
 
+  const useActionOrderQuery = tab === 'history' && orderActionFilter !== 'all';
+  const fetchActionOrders = useCallback(
+    (id: number, opts?: { limit?: number; before?: number | null; signal?: AbortSignal }) =>
+      api.traderOrders(id, { ...opts, action: orderActionFilter }),
+    [orderActionFilter],
+  );
+  const actionOrdersQuery = usePolled(
+    (signal) => api.traderOrders(traderId, { limit: PAGE_LIMIT, action: orderActionFilter, signal }),
+    {
+      intervalMs: 15_000,
+      enabled: Number.isFinite(traderId) && useActionOrderQuery,
+      paused: !tabVisible,
+      deps: [traderId, token, orderActionFilter, useActionOrderQuery],
+    },
+  );
+  const filteredLiveOrders = useMemo(
+    () => (liveOrders ? liveOrders.filter((o) => matchesOrderActionFilter(o, orderActionFilter)) : undefined),
+    [liveOrders, orderActionFilter],
+  );
+  const actionOrdersPaging = useTablePaging<OrderRecord>(
+    traderId,
+    fetchActionOrders,
+    actionOrdersQuery,
+    filteredLiveOrders,
+    undefined,
+    `${tab}:${orderActionFilter}`,
+    ORDER_MERGE_OPTIONS,
+    `${token}:${orderActionFilter}`,
+  );
+
+  const activeHistoryOrdersPaging = useActionOrderQuery ? actionOrdersPaging : ordersPaging;
   const filteredOrdersPaging = useMemo(() => {
+    const base = tab === 'history' ? activeHistoryOrdersPaging : ordersPaging;
     const q = symbolFilter.trim().toUpperCase();
-    if (!q || tab !== 'history') return ordersPaging;
+    if (!q || tab !== 'history') return base;
     return {
-      ...ordersPaging,
-      rows: ordersPaging.rows.filter((r) => r.symbol.toUpperCase().includes(q)),
+      ...base,
+      rows: base.rows.filter((r) => r.symbol.toUpperCase().includes(q)),
     };
-  }, [ordersPaging, symbolFilter, tab]);
+  }, [activeHistoryOrdersPaging, ordersPaging, symbolFilter, tab]);
 
   const filteredTradesPaging = useMemo(() => {
     const q = symbolFilter.trim().toUpperCase();
@@ -453,29 +512,57 @@ export function TraderTables({
         </div>
 
         {isHeavyTab && !dockCollapsed && (
-          <div className="relative w-full sm:w-44">
-            <Search
-              aria-hidden
-              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
-            />
-            <input
-              type="text"
-              value={symbolFilter}
-              onChange={(e) => setSymbolFilter(e.target.value)}
-              placeholder="筛选币种…"
-              aria-label="按交易对筛选"
-              className="input num !h-7 w-full !pl-8 !pr-7 text-xs"
-            />
-            {symbolFilter && (
-              <button
-                type="button"
-                onClick={() => setSymbolFilter('')}
-                aria-label="清空币种筛选"
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+          <div className="flex flex-wrap items-center gap-1.5">
+            {tab === 'history' && (
+              <div
+                role="group"
+                aria-label="按订单动作筛选"
+                className="flex flex-wrap items-center gap-0.5 rounded-lg border border-base-750 bg-base-900/75 p-0.5"
               >
-                <X aria-hidden className="h-3 w-3" />
-              </button>
+                {ORDER_ACTION_FILTER_OPTIONS.map((opt) => {
+                  const active = orderActionFilter === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setOrderActionFilter(opt.id)}
+                      className={
+                        active
+                          ? 'rounded-md bg-base-800 px-2 py-0.5 text-xs font-semibold text-ink-strong shadow-sm transition'
+                          : 'rounded-md px-2 py-0.5 text-xs font-medium text-ink-lo transition hover:bg-base-850/70 hover:text-ink-hi'
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             )}
+            <div className="relative w-full sm:w-44">
+              <Search
+                aria-hidden
+                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-faint"
+              />
+              <input
+                type="text"
+                value={symbolFilter}
+                onChange={(e) => setSymbolFilter(e.target.value)}
+                placeholder="筛选币种…"
+                aria-label="按交易对筛选"
+                className="input num !h-7 w-full !pl-8 !pr-7 text-xs"
+              />
+              {symbolFilter && (
+                <button
+                  type="button"
+                  onClick={() => setSymbolFilter('')}
+                  aria-label="清空币种筛选"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint hover:text-ink-hi"
+                >
+                  <X aria-hidden className="h-3 w-3" />
+                </button>
+              )}
+            </div>
           </div>
         )}
 

@@ -1,4 +1,10 @@
-import type { MarginMode, OrderCancelSource, OrderRecord } from '@aq/shared';
+import type {
+  MarginMode,
+  OrderActionFilter,
+  OrderCancelSource,
+  OrderRecord,
+  PositionScaleIn,
+} from '@aq/shared';
 import { getDb } from '../db/index.js';
 
 const now = (): string => new Date().toISOString();
@@ -514,21 +520,39 @@ export const orders = {
    *
    * 页大小由 `clampOrderLimit` 钳制：`?limit=999999` 最多只会拿到 `ORDER_PAGE_MAX` 条。
    */
-  list(traderId: number, limit = ORDER_PAGE_DEFAULT, before?: number | null): OrderRecord[] {
+  list(
+    traderId: number,
+    limit = ORDER_PAGE_DEFAULT,
+    before?: number | null,
+    action: OrderActionFilter = 'all',
+  ): OrderRecord[] {
     const pageSize = clampOrderLimit(limit);
     const cursor = cursorOf(before);
 
-    // 第一页与后续页只有 WHERE 一段不同：分成两条 SQL 是为了两条都能吃到索引，
-    // 也不用把 `(? IS NULL OR id < ?)` 这种对优化器不友好的写法塞进热路径。
+    const actionClause =
+      action === 'filled'
+        ? ` AND status = 'FILLED'`
+        : action === 'entry'
+          ? ` AND purpose = 'entry' AND client_order_id NOT LIKE 'add-%'`
+          : action === 'add'
+            ? ` AND purpose = 'entry' AND client_order_id LIKE 'add-%'`
+            : action === 'reduce'
+              ? ` AND purpose = 'exit' AND client_order_id LIKE 'reduce-%'`
+              : action === 'exit'
+                ? ` AND purpose = 'exit' AND client_order_id NOT LIKE 'reduce-%'`
+                : action === 'protection'
+                  ? ` AND purpose IN ('stop_loss', 'take_profit')`
+                  : '';
+
     const rows =
       cursor === null
         ? getDb().all<OrderRow>(
-            'SELECT * FROM orders WHERE trader_id = ? ORDER BY id DESC LIMIT ?',
+            `SELECT * FROM orders WHERE trader_id = ?${actionClause} ORDER BY id DESC LIMIT ?`,
             traderId,
             pageSize,
           )
         : getDb().all<OrderRow>(
-            'SELECT * FROM orders WHERE trader_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
+            `SELECT * FROM orders WHERE trader_id = ? AND id < ?${actionClause} ORDER BY id DESC LIMIT ?`,
             traderId,
             cursor,
             pageSize,
@@ -550,6 +574,75 @@ export const orders = {
     }
 
     return rows.map((row) => toOrder(row, leverages));
+  },
+
+  /**
+   * 批量查询指定时间窗内该机器人全部已成交加仓单（`purpose='entry'` 且 `client_order_id LIKE 'add-%'`），
+   * 供 `/positions` 与 `/trades` 列表单次查询回填 `scaleIns` 明细，避免 N+1 查询。
+   */
+  listScaleIns(
+    traderId: number,
+    sinceIso: string,
+    untilIso?: string | null,
+  ): Array<PositionScaleIn & { symbol: string }> {
+    const sql =
+      untilIso && untilIso.length > 0
+        ? `SELECT id, symbol, quantity, filled_qty, avg_price, price, fee, margin_used, created_at
+             FROM orders
+            WHERE trader_id = ?
+              AND purpose = 'entry'
+              AND client_order_id LIKE 'add-%'
+              AND status = 'FILLED'
+              AND created_at >= ?
+              AND created_at <= ?
+            ORDER BY created_at DESC, id DESC`
+        : `SELECT id, symbol, quantity, filled_qty, avg_price, price, fee, margin_used, created_at
+             FROM orders
+            WHERE trader_id = ?
+              AND purpose = 'entry'
+              AND client_order_id LIKE 'add-%'
+              AND status = 'FILLED'
+              AND created_at >= ?
+            ORDER BY created_at DESC, id DESC`;
+    const rows =
+      untilIso && untilIso.length > 0
+        ? getDb().all<{
+            id: number;
+            symbol: string;
+            quantity: number;
+            filled_qty: number;
+            avg_price: number | null;
+            price: number | null;
+            fee: number;
+            margin_used: number | null;
+            created_at: string;
+          }>(sql, traderId, sinceIso, untilIso)
+        : getDb().all<{
+            id: number;
+            symbol: string;
+            quantity: number;
+            filled_qty: number;
+            avg_price: number | null;
+            price: number | null;
+            fee: number;
+            margin_used: number | null;
+            created_at: string;
+          }>(sql, traderId, sinceIso);
+    return rows.map((r) => {
+      const qty = r.filled_qty > 0 ? r.filled_qty : r.quantity;
+      const px = r.avg_price && r.avg_price > 0 ? r.avg_price : (r.price ?? 0);
+      return {
+        id: r.id,
+        symbol: r.symbol,
+        quantity: qty,
+        price: px,
+        ...(typeof r.margin_used === 'number' && Number.isFinite(r.margin_used) && r.margin_used > 0
+          ? { marginUsed: r.margin_used }
+          : {}),
+        fee: Number.isFinite(r.fee) ? r.fee : 0,
+        createdAt: r.created_at,
+      };
+    });
   },
 
   /**

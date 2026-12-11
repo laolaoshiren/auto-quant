@@ -1,7 +1,7 @@
 /**
  * 实时悬浮通知（`Toaster`）的纯展示与归属解析辅助函数（零 React / DOM 依赖，便于 Node 单测）。
  */
-import { orderPurposeLabel, orderStatusLabel, type OrderRecord } from '@aq/shared';
+import { orderDisplayPurposeLabel, orderStatusLabel, type OrderRecord } from '@aq/shared';
 import { fmtPriceUsd, fmtUsd, sideLabel } from './format';
 
 export interface ToastTraderSummary {
@@ -74,9 +74,9 @@ export function formatOrderToast(
   order: Pick<
     OrderRecord,
     'purpose' | 'side' | 'symbol' | 'status' | 'quantity' | 'price' | 'stopPrice' | 'avgPrice' | 'error' | 'marginUsed'
-  >,
+  > & { clientOrderId?: string | null },
 ): { title: string; body: string } {
-  const purpose = orderPurposeLabel(order.purpose);
+  const purpose = orderDisplayPurposeLabel(order);
   const isProtection = order.purpose === 'stop_loss' || order.purpose === 'take_profit';
   const title = isProtection
     ? `${purpose} ${order.symbol}`

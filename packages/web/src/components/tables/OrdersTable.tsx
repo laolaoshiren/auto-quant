@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Clock } from 'lucide-react';
 import {
   exchangeErrorLabel,
+  orderActionKind,
   orderCancelSourceMeta,
   orderPurposeLabel,
   orderStatusLabel,
@@ -120,24 +121,24 @@ function purposeTone(purpose: string): 'accent' | 'neutral' | 'down' | 'up' | 'w
 }
 
 function isPartialExitOrder(order: OrderRecord): boolean {
-  return order.purpose === 'exit' && order.clientOrderId.startsWith('reduce-');
+  return orderActionKind(order) === 'reduce';
 }
 
 function isAddOrder(order: OrderRecord): boolean {
-  return order.purpose === 'entry' && order.clientOrderId.startsWith('add-');
+  return orderActionKind(order) === 'add';
 }
 
 function OrderPurposeBadge({ order }: { order: OrderRecord }) {
   if (isPartialExitOrder(order)) {
     return (
-      <Badge tone="warn" title="部分平仓（减仓）订单 —— 仅平掉部分持仓，余仓仍保留保护">
-        部分平仓
+      <Badge tone="warn" title="减仓（部分平仓）订单 —— 仅平掉部分持仓，余仓仍保留保护">
+        减仓
       </Badge>
     );
   }
   if (isAddOrder(order)) {
     return (
-      <Badge tone="accent" title="加仓订单 —— 同方向追加当前持仓">
+      <Badge tone="up" title="加仓订单 —— 同方向顺势追加当前持仓">
         加仓
       </Badge>
     );

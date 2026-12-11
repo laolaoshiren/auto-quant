@@ -1,4 +1,6 @@
-import type { MarginMode, TradeRecord } from '@aq/shared';
+import { Fragment, useState } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import type { MarginMode, PositionScaleIn, TradeRecord } from '@aq/shared';
 import { api } from '../../lib/api';
 import { useEvents } from '../../lib/store';
 import { usePolled } from '../../lib/hooks';
@@ -62,6 +64,16 @@ function tradeMarginTitle(trade: TradeRecord, marginUsed: number | null): string
   return MARGIN_USED_TITLE;
 }
 
+function scaleInMargin(item: PositionScaleIn, leverage: number): number | null {
+  if (typeof item.marginUsed === 'number' && Number.isFinite(item.marginUsed) && item.marginUsed > 0) {
+    return item.marginUsed;
+  }
+  if (Number.isFinite(leverage) && leverage > 0 && item.price > 0 && item.quantity > 0) {
+    return Math.abs(item.price * item.quantity) / leverage;
+  }
+  return null;
+}
+
 /** 对账补录来源只在悬停时给出说明，不在表格中渲染告警徽章或底色。 */
 const RECONCILED_TITLE =
   '这笔在机器人未运行期间平仓（例如交易所侧的止盈被触发），成交与盈亏取自交易所的成交历史，是真实记录。';
@@ -109,6 +121,15 @@ export function TradesTable({
   const paging = providedPaging ?? internalPaging;
   const trades: TradeRecord[] = paging.rows;
   const symbolTones = useSymbolTones(trades.map((t) => t.symbol));
+  const [expandedScaleInIds, setExpandedScaleInIds] = useState<Set<number>>(() => new Set());
+  const toggleScaleIns = (tradeId: number) => {
+    setExpandedScaleInIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(tradeId)) next.delete(tradeId);
+      else next.add(tradeId);
+      return next;
+    });
+  };
   const showSpinner = useDelayedSpinner(paging.loading && !paging.hasLoadedOnce && trades.length === 0);
 
   if (paging.error !== null && trades.length === 0) {
@@ -207,10 +228,12 @@ export function TradesTable({
                 const reconciled = trade.source === 'reconciled' || trade.closeReason === 'reconciled';
                 const marginUsed = tradeMarginUsed(trade);
                 const marginTitle = tradeMarginTitle(trade, marginUsed);
+                const scaleIns = trade.scaleIns ?? [];
+                const isScaleInOpen = scaleIns.length > 0 && expandedScaleInIds.has(trade.id);
                 const feeBreakdownTitle = `${pnlFormulaText(costs)}（开仓费 ${fmtSigned(-trade.entryFee, 4)} · 平仓费 ${fmtSigned(-trade.exitFee, 4)}${trade.fundingFee !== 0 ? ` · 资金费 ${fmtSigned(trade.fundingFee, 4)}` : ''}）`;
                 return (
+                  <Fragment key={trade.id}>
                   <tr
-                    key={trade.id}
                     className="row-hover"
                     data-row-id={trade.id}
                   >
@@ -221,6 +244,22 @@ export function TradesTable({
                     <td className="td font-semibold text-ink-hi">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
+                        {scaleIns.length > 0 && (
+                          <button
+                            type="button"
+                            aria-expanded={isScaleInOpen}
+                            onClick={() => toggleScaleIns(trade.id)}
+                            title={`本笔持仓期间共顺势加仓 ${scaleIns.length} 次，点击展开查看每笔加仓保证金与均价`}
+                            className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-up/40 bg-up/12 px-1.5 py-px text-[11px] font-semibold leading-tight text-up transition hover:bg-up/20"
+                          >
+                            加仓×{scaleIns.length}
+                            {isScaleInOpen ? (
+                              <ChevronDown aria-hidden className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight aria-hidden className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
                         {(() => {
                           const pb = formatPlaybookLabel(trade.playbook);
                           if (!pb) return null;
@@ -285,7 +324,7 @@ export function TradesTable({
                       }
                     >
                       {trade.closeReason === 'manual_partial' ? (
-                        <Badge tone="warn">部分平仓</Badge>
+                        <Badge tone="warn">减仓</Badge>
                       ) : (
                         <span className="text-ink-lo">
                           {closeReasonLabel(trade.closeReason, trade.netPnl)}
@@ -293,6 +332,66 @@ export function TradesTable({
                       )}
                     </td>
                   </tr>
+                  {isScaleInOpen && (
+                    <tr className="bg-base-900/65">
+                      <td colSpan={9} className="border-b border-base-800 px-3 py-2">
+                        <div className="max-w-2xl rounded-lg border border-base-750 bg-base-850/85 p-2.5">
+                          <div className="mb-1.5 flex items-center gap-2 text-xs">
+                            <Badge tone="up">加仓明细</Badge>
+                            <span className="num text-ink-mid">
+                              持仓期间共顺势加仓 {scaleIns.length} 次（均价已加权合并计入本笔结算）
+                            </span>
+                          </div>
+                          <table className="w-full border-collapse text-xs">
+                            <thead>
+                              <tr className="border-b border-base-750 text-ink-lo">
+                                <th className="py-1 pr-3 text-left font-medium">加仓时间</th>
+                                <th className="py-1 pr-3 text-right font-medium">加仓保证金 / 数量</th>
+                                <th className="py-1 pr-3 text-right font-medium">加仓均价</th>
+                                <th className="py-1 text-right font-medium">手续费</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-base-800/70">
+                              {scaleIns.map((item) => {
+                                const m = scaleInMargin(item, trade.leverage);
+                                return (
+                                  <tr key={item.id}>
+                                    <td className="num whitespace-nowrap py-1 pr-3 text-ink-mid">
+                                      {fmtDateTime(item.createdAt)}
+                                    </td>
+                                    <td
+                                      className="num whitespace-nowrap py-1 pr-3 text-right"
+                                      title={
+                                        m !== null
+                                          ? `加仓保证金 ${fmtUsd(m, 2)}（${trade.leverage}x · 名义价值 ${fmtUsd(Math.abs(item.price * item.quantity), 2)}）`
+                                          : undefined
+                                      }
+                                    >
+                                      {m !== null ? (
+                                        <>
+                                          <span className="font-medium text-ink-hi">{fmtUsd(m, 2)}</span>
+                                          <span className="ml-1 text-[11px] text-ink-lo">· {fmtQty(item.quantity)}</span>
+                                        </>
+                                      ) : (
+                                        <span className="font-medium text-ink-hi">{fmtQty(item.quantity)}</span>
+                                      )}
+                                    </td>
+                                    <td className="num whitespace-nowrap py-1 pr-3 text-right text-ink-mid">
+                                      @{fmtPrice(item.price)}
+                                    </td>
+                                    <td className="num whitespace-nowrap py-1 text-right text-warn">
+                                      {fmtSigned(-item.fee, 4)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 );
               })}
             </tbody>
@@ -315,6 +414,11 @@ export function TradesTable({
                   <SymbolCell symbol={trade.symbol} onSelect={onSelectSymbol} tone={symbolTones.get(trade.symbol)} />
                   <SideBadge side={trade.side} />
                   <span className="num text-xs text-ink-faint">{trade.leverage}x</span>
+                  {(trade.scaleIns?.length ?? 0) > 0 && (
+                    <Badge tone="up" title={`持仓期间共顺势加仓 ${trade.scaleIns!.length} 次`}>
+                      加仓×{trade.scaleIns!.length}
+                    </Badge>
+                  )}
                   {(() => {
                     const pb = formatPlaybookLabel(trade.playbook);
                     if (!pb) return null;
@@ -339,7 +443,7 @@ export function TradesTable({
                     {fmtDuration(trade.holdMinutes)}
                   </span>
                   {trade.closeReason === 'manual_partial' ? (
-                    <Badge tone="warn">部分平仓</Badge>
+                    <Badge tone="warn" title="减仓（部分平仓）">减仓</Badge>
                   ) : (
                     <span className="text-ink-mid" title={reconciled ? RECONCILED_TITLE : undefined}>
                       {closeReasonLabel(trade.closeReason, trade.netPnl)}

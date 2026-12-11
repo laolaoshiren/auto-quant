@@ -451,6 +451,16 @@ export interface PositionPartialClose {
   holdMinutes: number;
 }
 
+/** 持仓/成交期间发生的单笔顺势加仓明细（源自已成交 `add-*` 订单，零额外落库迁移）。 */
+export interface PositionScaleIn {
+  id: number;
+  quantity: number;
+  price: number;
+  marginUsed?: number;
+  fee: number;
+  createdAt: string;
+}
+
 export interface PositionView {
   id: number;
   traderId: number;
@@ -539,6 +549,8 @@ export interface PositionView {
   partialClosedQty?: number;
   /** 本持仓关联的全部部分平仓（`manual_partial`）明细记录，按平仓时间倒序。 */
   partialCloses?: PositionPartialClose[];
+  /** 本持仓期间发生的顺势加仓明细记录（按时间倒序；未加仓时省略）。 */
+  scaleIns?: PositionScaleIn[];
 }
 
 /**
@@ -788,6 +800,8 @@ export interface TradeRecord {
   marginType?: MarginMode;
   /** 开仓所选策略剧本标签（`trades.playbook`，M28 新增，历史行或非 `ai_native` 为 `null`）。 */
   playbook?: AiNativePlaybookTag | null;
+  /** 该笔完整成交在持仓期间发生过的顺势加仓明细（`manual_partial` 减仓行不重复挂接；未加仓时省略）。 */
+  scaleIns?: PositionScaleIn[];
 }
 
 /**
@@ -994,6 +1008,34 @@ export const ORDER_PURPOSE_LABELS: Record<string, string> = {
 
 export function orderPurposeLabel(purpose: string): string {
   return ORDER_PURPOSE_LABELS[purpose] ?? purpose;
+}
+
+/** 订单动作细分类：在不改 `orders.purpose` 存储码的前提下，结合 `clientOrderId` 前缀精确区分加仓与减仓。 */
+export type OrderActionKind = 'entry' | 'add' | 'reduce' | 'exit' | 'stop_loss' | 'take_profit' | 'adjustment';
+
+export const ORDER_ACTION_FILTERS = ['all', 'filled', 'entry', 'add', 'reduce', 'exit', 'protection'] as const;
+export type OrderActionFilter = (typeof ORDER_ACTION_FILTERS)[number];
+
+export function isOrderActionFilter(value: unknown): value is OrderActionFilter {
+  return typeof value === 'string' && (ORDER_ACTION_FILTERS as readonly string[]).includes(value);
+}
+
+export function orderActionKind(
+  order: Pick<OrderRecord, 'purpose'> & { clientOrderId?: string | null },
+): OrderActionKind {
+  const cid = order.clientOrderId ?? '';
+  if (order.purpose === 'entry' && cid.startsWith('add-')) return 'add';
+  if (order.purpose === 'exit' && cid.startsWith('reduce-')) return 'reduce';
+  return order.purpose;
+}
+
+export function orderDisplayPurposeLabel(
+  order: Pick<OrderRecord, 'purpose'> & { clientOrderId?: string | null },
+): string {
+  const kind = orderActionKind(order);
+  if (kind === 'add') return '加仓';
+  if (kind === 'reduce') return '减仓';
+  return orderPurposeLabel(order.purpose);
 }
 
 /**

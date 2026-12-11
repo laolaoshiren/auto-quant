@@ -66,6 +66,37 @@ describe('toastMeta helpers', () => {
     });
     assert.equal(entry.title, '开仓 · 多 ETHUSDT');
     assert.equal(entry.body, '已挂单 · 限价 1,458 · 数量 0.026');
+
+    const add = formatOrderToast({
+      purpose: 'entry',
+      clientOrderId: 'add-mxfk46-ALGOUSDT',
+      side: 'SELL',
+      symbol: 'ALGOUSDT',
+      status: 'FILLED',
+      quantity: 513.3,
+      price: null,
+      stopPrice: null,
+      avgPrice: 0.09288,
+      error: null,
+      marginUsed: 4.77,
+    });
+    assert.equal(add.title, '加仓 · 空 ALGOUSDT');
+    assert.equal(add.body, '已成交 · 均价 0.09288 · 保证金 $4.77');
+
+    const reduce = formatOrderToast({
+      purpose: 'exit',
+      clientOrderId: 'reduce-mxamuz-NEARUSDT',
+      side: 'SELL',
+      symbol: 'NEARUSDT',
+      status: 'FILLED',
+      quantity: 3,
+      price: null,
+      stopPrice: null,
+      avgPrice: 2.559,
+      error: null,
+      marginUsed: 1.54,
+    });
+    assert.equal(reduce.title, '减仓 · 空 NEARUSDT');
   });
 
   it('gives errors and trade closes longer auto-dismiss budgets', () => {

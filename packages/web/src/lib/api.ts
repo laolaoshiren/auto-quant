@@ -31,6 +31,7 @@ import type {
   Kline,
   LlmProtocol,
   LlmProviderDescriptor,
+  OrderActionFilter,
   OrderRecord,
   PositionView,
   CircuitBreakerReading,
@@ -1567,10 +1568,14 @@ export const api = {
    */
   traderOrders: (
     id: number,
-    options: { limit?: number; before?: number | null; signal?: AbortSignal } = {},
+    options: { limit?: number; before?: number | null; action?: OrderActionFilter; signal?: AbortSignal } = {},
   ) =>
     request<OrderRecord[]>(`/traders/${id}/orders`, {
-      query: { limit: options.limit ?? 100, before: options.before ?? undefined },
+      query: {
+        limit: options.limit ?? 100,
+        before: options.before ?? undefined,
+        action: options.action && options.action !== 'all' ? options.action : undefined,
+      },
       signal: options.signal,
     }),
   /**

@@ -337,6 +337,7 @@ export function PositionsTable({
               const thesis = isForeign ? undefined : thesisMap.get(`${position.symbol}:${position.side}`);
               const rMultiple = isForeign ? null : computeRMultiple(position, thesis);
               const partialCloses = position.partialCloses ?? [];
+              const scaleIns = position.scaleIns ?? [];
               const partialQty = position.partialClosedQty ?? 0;
               const origQty = position.quantity + partialQty;
               const hasRealizedPnl =
@@ -382,6 +383,22 @@ export function PositionsTable({
                           tone={symbolTones.get(position.symbol)}
                         />
                         <SideBadge side={position.side} />
+                        {scaleIns.length > 0 && (
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleExpanded(rowKey)}
+                            title={`本持仓已顺势加仓 ${scaleIns.length} 次，点击展开查看明细`}
+                            className="inline-flex cursor-pointer items-center gap-0.5 rounded border border-up/40 bg-up/12 px-1.5 py-px text-[11px] font-semibold leading-tight text-up transition hover:bg-up/20"
+                          >
+                            加仓×{scaleIns.length}
+                            {isExpanded ? (
+                              <ChevronDown aria-hidden className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight aria-hidden className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
                         {isForeign && (
                           <Badge tone="muted" title={FOREIGN_BADGE_TIP}>
                             他机/手动
@@ -592,13 +609,80 @@ export function PositionsTable({
                     </td>
                   </tr>
 
-                  {isExpanded && partialCloses.length > 0 && (
+                  {isExpanded && (scaleIns.length > 0 || partialCloses.length > 0) && (
                     <tr className="bg-base-900/65">
                       <td colSpan={14} className="border-b border-base-800 px-3 py-2.5">
-                        <div className="sticky left-3 max-w-3xl rounded-lg border border-base-750 bg-base-850/85 p-2.5">
+                        <div className="sticky left-3 max-w-3xl space-y-2.5">
+                        {scaleIns.length > 0 && (
+                          <div className="rounded-lg border border-base-750 bg-base-850/85 p-2.5">
+                            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+                              <Badge tone="up">加仓明细</Badge>
+                              <span className="num text-ink-mid">
+                                共顺势加仓 {scaleIns.length} 次（均价已加权合并）
+                              </span>
+                            </div>
+                            <div className="overflow-x-auto">
+                              <table className="w-full border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b border-base-750 text-ink-lo">
+                                    <th className="py-1 pr-3 text-left font-medium">加仓时间</th>
+                                    <th className="py-1 pr-3 text-right font-medium">加仓保证金 / 数量</th>
+                                    <th className="py-1 pr-3 text-right font-medium">加仓均价</th>
+                                    <th className="py-1 text-right font-medium">手续费</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-base-800/70">
+                                  {scaleIns.map((item) => {
+                                    const m =
+                                      typeof item.marginUsed === 'number' && item.marginUsed > 0
+                                        ? item.marginUsed
+                                        : estimateMarginUsd(item.quantity, item.price, position.leverage);
+                                    return (
+                                      <tr key={item.id}>
+                                        <td className="num whitespace-nowrap py-1.5 pr-3 text-ink-mid">
+                                          <span>{fmtDateTime(item.createdAt)}</span>
+                                          <span className="ml-1.5 text-[11px] text-ink-faint">
+                                            ({timeAgo(item.createdAt)})
+                                          </span>
+                                        </td>
+                                        <td
+                                          className="num whitespace-nowrap py-1.5 pr-3 text-right"
+                                          title={
+                                            m !== null
+                                              ? `加仓保证金 ${fmtUsd(m, 2)}（${position.leverage}x · 名义价值 ${fmtUsd(Math.abs(item.quantity * item.price), 2)}）`
+                                              : undefined
+                                          }
+                                        >
+                                          {m !== null ? (
+                                            <>
+                                              <span className="font-medium text-ink-hi">{fmtUsd(m, 2)}</span>
+                                              <span className="ml-1 text-[11px] text-ink-lo">
+                                                · {fmtQty(item.quantity)}
+                                              </span>
+                                            </>
+                                          ) : (
+                                            <span className="font-medium text-ink-hi">{fmtQty(item.quantity)}</span>
+                                          )}
+                                        </td>
+                                        <td className="num whitespace-nowrap py-1.5 pr-3 text-right text-ink-mid">
+                                          @{fmtPrice(item.price)}
+                                        </td>
+                                        <td className="num whitespace-nowrap py-1.5 text-right text-warn">
+                                          {fmtSigned(-item.fee, 4)}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
+                        {partialCloses.length > 0 && (
+                        <div className="rounded-lg border border-base-750 bg-base-850/85 p-2.5">
                           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div className="flex flex-wrap items-center gap-2">
-                              <Badge tone="warn">部分平仓明细</Badge>
+                              <Badge tone="warn">减仓（部分平仓）明细</Badge>
                               <span className="num text-ink-mid">
                                 {(() => {
                                   const closedMargin = estimateMarginUsd(partialQty, position.entryPrice, position.leverage);
@@ -712,6 +796,8 @@ export function PositionsTable({
                               </tbody>
                             </table>
                           </div>
+                        </div>
+                        )}
                         </div>
                       </td>
                     </tr>
