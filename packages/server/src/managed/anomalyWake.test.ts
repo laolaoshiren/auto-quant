@@ -1391,3 +1391,106 @@ test('★★★ 线上回归（POWER 68 / STRK 71 / SKYAI 69）：观察笔记�
   });
   assert.equal(btcShockIgnoresDirCooldown?.kind, 'btc_shock', '方向冷却绝不得屏蔽大盘 BTC 急变保护');
 });
+
+test('★★★ 线上回归（22:09 ETH持仓 + range_chop ER<0.25）：低效震荡限 1 仓且已占 1 槽时屏蔽新开仓唤醒，绝不拦截持仓急变保护', async () => {
+  const now = Date.UTC(2026, 11, 12, 14, 10, 0);
+  const cfg = defaultStrategyConfig();
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.riskControl.maxPositions = 2;
+
+  // 构造 60 根低效拉锯震荡 BTC 4h K 线（range_chop 且 ER < 0.25）
+  const btcChop4h: Kline[] = [];
+  for (let i = 0; i < 60; i += 1) {
+    const t = now - (60 - i) * 4 * 3600_000;
+    const base = 47_600 + (i % 2 === 0 ? 180 : -180);
+    const close = 47_600 + (i % 2 === 0 ? -150 : 150);
+    btcChop4h.push({
+      openTime: t,
+      closeTime: t + 4 * 3600_000 - 1,
+      open: base,
+      high: Math.max(base, close) + 90,
+      low: Math.min(base, close) - 90,
+      close,
+      volume: 1000,
+      quoteVolume: 47_600_000,
+      trades: 100,
+      takerBuyBase: 500,
+      takerBuyQuote: 23_800_000,
+    });
+  }
+  const btcCalm15 = makeFlatBars(80, 47_900, 0.002);
+  const ethCalm15 = makeFlatBars(80, 1470, 0.002);
+  const btcNote = {
+    id: 401,
+    traderId: 21,
+    symbol: 'BTCUSDT',
+    note: '突破 47600 看多',
+    triggerCondition: '向上突破 47600',
+    bias: 'long' as const,
+    confidence: 80,
+    counterexamples: 0,
+    effectiveWeight: 1,
+    lastSeenInPoolAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 86_400_000).toISOString(),
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+
+  let oiCalls = 0;
+  // 1) 已持有 1 仓 ETHUSDT + BTC 4h 低效震荡 → 即使 BTC 笔记触发也不得唤醒 LLM
+  const blockedInChop = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 47_904, quoteVolume24h: 8_000_000_000, changePercent24h: 2.5, high24h: 48_000, low24h: 46_800, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        { symbol: 'ETHUSDT', price: 1472, quoteVolume24h: 4_000_000_000, changePercent24h: 2.0, high24h: 1480, low24h: 1430, fundingRate: 0.0001, openInterestUsd: 2_000_000_000 },
+      ],
+      getKlines: async (sym: string, tf: string) => {
+        if (sym === 'BTCUSDT') return tf === '4h' ? btcChop4h : btcCalm15;
+        return ethCalm15;
+      },
+    } as unknown as MarketDataService,
+    market: {
+      openInterestHist: async () => {
+        oiCalls += 1;
+        return [];
+      },
+    } as unknown as MarketPort,
+    heldSymbols: ['ETHUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [btcNote],
+    nowMs: now,
+  });
+  assert.equal(blockedInChop, null, 'BTC 4h 低效震荡临时限 1 仓且已持 1 仓时，必须静默跳过新开仓类唤醒');
+  assert.equal(oiCalls, 0, '低效震荡 1/1 满槽短路时不得浪费山寨 OI 查询');
+
+  // 2) 同样处于 range_chop + 已持 1 仓 ETHUSDT，但持仓 ETH 突发急砸 → 紧急保护仍必须立即唤醒
+  const ethShock15 = makeFlatBars(80, 1470, 0.003);
+  const lastEth = ethShock15[ethShock15.length - 1]!;
+  ethShock15[ethShock15.length - 1] = {
+    ...lastEth,
+    close: lastEth.open * 0.975,
+    low: lastEth.open * 0.972,
+  };
+  const posShockStillWakes = await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 47_904, quoteVolume24h: 8_000_000_000, changePercent24h: 2.5, high24h: 48_000, low24h: 46_800, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        { symbol: 'ETHUSDT', price: lastEth.open * 0.975, quoteVolume24h: 4_000_000_000, changePercent24h: -2.0, high24h: 1480, low24h: 1420, fundingRate: 0.0001, openInterestUsd: 2_000_000_000 },
+      ],
+      getKlines: async (sym: string, tf: string) => {
+        if (sym === 'BTCUSDT') return tf === '4h' ? btcChop4h : btcCalm15;
+        return ethShock15;
+      },
+    } as unknown as MarketDataService,
+    heldSymbols: ['ETHUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    activeNotes: [btcNote],
+    nowMs: now,
+  });
+  assert.equal(posShockStillWakes?.kind, 'position_shock', '低效震荡限 1 仓绝不得屏蔽持仓急变保护唤醒');
+  assert.equal(posShockStillWakes?.symbol, 'ETHUSDT');
+});

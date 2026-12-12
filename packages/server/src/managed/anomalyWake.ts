@@ -19,6 +19,7 @@ import {
   type StrategyConfig,
 } from '@aq/shared';
 
+import { RANGE_CHOP_LOW_ER_THRESHOLD } from '../backtest/managedReplay.js';
 import { createLogger } from '../logger.js';
 import { atr, last } from '../market/indicators.js';
 import type { MarketPort } from '../market/port.js';
@@ -698,6 +699,21 @@ export async function scanManagedAnomaly(
     btcEntry && btcEntry.klines4h.length > 0
       ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
       : null;
+
+  // 低效震荡刹车（与 RiskEngine / autoTrader 1:1 对齐）：BTC 4h 处于 range_chop 且 ER < 0.25 时
+  // 最大并发持仓临时收紧至 1 仓；若已持仓/挂单 ≥ 1 则跳过新开仓类唤醒（持仓/BTC 急变保护已在上方优先放行）。
+  if (
+    occupiedSlots >= 1 &&
+    btcMacroRegime !== null &&
+    btcMacroRegime.regime === 'range_chop' &&
+    Number.isFinite(btcMacroRegime.efficiencyRatio) &&
+    btcMacroRegime.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD
+  ) {
+    log.debug(
+      `BTC 4h 低效震荡(range_chop · ER=${btcMacroRegime.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})已临时限 1 仓且已占 ${occupiedSlots} 槽，跳过新开仓类异动唤醒`,
+    );
+    return null;
+  }
 
   const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const scoreOpts = {
