@@ -1812,3 +1812,62 @@ test('★★★ 线上回归（HYPEUSDT 65分+回踩77未达标+笔记触发）�
     true,
   );
 });
+
+test('★★★ 线上回归（同向连亏冷却实时同步）：冷却中直显精确剩余分钟并拦截同向标的，解禁后显式宣告解禁防误读历史拒单自封', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dShort = makeDossier('BLESSUSDT', 0.0137, false);
+  const blessShort: ManagedSymbolDossier = {
+    ...dShort,
+    radar: { ...dShort.radar, score: 79, tier: 'strong', bias: 'short', qualified: true, wallBlocked: false },
+  };
+  const dLong = makeDossier('PONSUSDT', 0.12, false);
+  const ponsLong: ManagedSymbolDossier = {
+    ...dLong,
+    radar: { ...dLong.radar, score: 78, tier: 'strong', bias: 'long', qualified: true, wallBlocked: false },
+  };
+
+  // 1) 做空方向冷却中（08:28，距 10:05 解禁还剩 97 分钟）：总览行 + BLESS 空单标签提示冷却，反向 PONS 多单不受影响
+  const nowCooling = new Date('2026-12-12T00:28:00.000Z'); // 08:28 UTC+8
+  const coolingBundle = buildManagedPrompts({
+    traderName: 'dir-cd-check',
+    cycleNumber: 1988,
+    now: nowCooling,
+    config: cfg,
+    account: { equity: 58, availableBalance: 58, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [blessShort, ponsLong],
+    radarLeaderboard: [blessShort.radar, ponsLong.radar],
+    btcBenchmarkLine: 'BTCUSDT 47300',
+    cycleIntervalMinutes: 15,
+    directionCooldown: {
+      short: { consecutiveLosses: 5, untilMs: nowCooling.getTime() + 97 * 60_000 },
+    },
+  });
+  assert.match(
+    coolingBundle.volatilePrompt,
+    /同向连亏冷却状态.*做空方向冷却中（连亏 5 笔，剩余 97 分钟，预计 10:05 UTC\+8 解禁/,
+  );
+  const blessCooling = coolingBundle.volatilePrompt.split('## BLESSUSDT')[1]!.split('\n## ')[0]!;
+  assert.match(blessCooling, /\[做空同向连亏冷却中: 剩余 97m（约 10:05 UTC\+8 解禁），风控硬拦截新开做空/);
+  const ponsCooling = coolingBundle.volatilePrompt.split('## PONSUSDT')[1]!.split('\n## ')[0]!;
+  assert.ok(!ponsCooling.includes('同向连亏冷却中'), '做空冷却不得误伤反向做多标的');
+
+  // 2) 冷却已到期（10:06，directionCooldown 为空对象 {}）：必须显式宣告“已解禁”，消除模型误读历史拒单残余 97m 的幻觉
+  const unlockedBundle = buildManagedPrompts({
+    traderName: 'dir-cd-check',
+    cycleNumber: 1997,
+    now: new Date('2026-12-12T02:06:00.000Z'), // 10:06 UTC+8
+    config: cfg,
+    account: { equity: 58, availableBalance: 58, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [blessShort, ponsLong],
+    radarLeaderboard: [blessShort.radar, ponsLong.radar],
+    btcBenchmarkLine: 'BTCUSDT 47300',
+    cycleIntervalMinutes: 15,
+    directionCooldown: {},
+  });
+  assert.match(unlockedBundle.volatilePrompt, /同向连亏冷却状态：多空均未冷却（已解禁，可正常评估新开仓/);
+  assert.ok(!unlockedBundle.volatilePrompt.includes('同向连亏冷却中'), '解禁后标的卡片不得残留冷却拦截');
+});

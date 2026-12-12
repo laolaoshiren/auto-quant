@@ -4196,6 +4196,7 @@ export class AutoTrader {
         calibration: managedCalibration,
         derivativesFlowBySymbol: managedRadar.derivativesFlowBySymbol,
         dynamicRiskThrottle: managedDynamicThrottle,
+        directionCooldown: managedDirectionCooldown,
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
         externalEventSummary: externalEventCtx?.summaryLine ?? null,
         externalEventTagsBySymbol: externalEventCtx?.perSymbolTag,

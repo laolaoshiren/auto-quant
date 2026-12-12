@@ -47,6 +47,7 @@ import {
 import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
 import {
   formatDynamicRiskThrottleNote,
+  type DirectionLossCooldownMap,
   type DynamicRiskThrottleResult,
 } from '../risk/drawdownThrottle.js';
 import {
@@ -153,6 +154,8 @@ export interface ManagedPromptContext {
   derivativesFlowBySymbol?: ReadonlyMap<string, SymbolDerivativesFlow>;
   /** 机构级动态回撤与连亏自适应风险降档状态（满档时 scale=1.0 不渲染额外文本）。 */
   dynamicRiskThrottle?: DynamicRiskThrottleResult | null;
+  /** 同方向连亏实时冷却状态（显式透传给变动段：冷却中提示精确剩余分钟与解禁时间，已解禁则显式声明以防模型误读历史拒单自封）。 */
+  directionCooldown?: DirectionLossCooldownMap | null;
 }
 
 export interface ManagedPromptBundle {
@@ -460,6 +463,7 @@ function renderDossierBlock(
   isNoteTriggered = false,
   cooldownMinutes = 0,
   externalEventTag?: string | null,
+  activeDirectionCooldown?: { side: 'long' | 'short'; remainMin: number; unlockTime: string } | null,
 ): string {
   const r = d.radar;
   const m = r.metrics;
@@ -508,6 +512,12 @@ function renderDossierBlock(
     const notes: string[] = [];
     if (cooldownMinutes > 0) {
       notes.push(`[再入冷却中: 平仓后 ${cooldownMinutes}m 内禁止再入场，请 wait 勿提交开仓]`);
+    }
+    if (activeDirectionCooldown && r.bias === activeDirectionCooldown.side) {
+      const dirCn = activeDirectionCooldown.side === 'long' ? '做多' : '做空';
+      notes.push(
+        `[${dirCn}同向连亏冷却中: 剩余 ${activeDirectionCooldown.remainMin}m（约 ${activeDirectionCooldown.unlockTime} UTC+8 解禁），风控硬拦截新开${dirCn}，请 wait 勿试探提交]`,
+      );
     }
     if (r.wallBlocked === true) {
       notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
@@ -692,12 +702,38 @@ function renderVolatileSection(
       ? formatManagedNotesSection(activeValidNotes)
       : '';
 
+  const nowMs = ctx.now.getTime();
+  const resolveActiveDirCd = (side: 'long' | 'short') => {
+    const entry = ctx.directionCooldown?.[side];
+    if (!entry || !Number.isFinite(entry.untilMs) || entry.untilMs <= nowMs) return null;
+    const remainMin = Math.max(1, Math.ceil((entry.untilMs - nowMs) / 60_000));
+    const unlockTime = fmtBeijingTime(entry.untilMs, 'hm');
+    return { side, consecutiveLosses: entry.consecutiveLosses, remainMin, unlockTime };
+  };
+  const activeLongCd = resolveActiveDirCd('long');
+  const activeShortCd = resolveActiveDirCd('short');
+  let directionCooldownLine: string | null = null;
+  if (activeLongCd || activeShortCd) {
+    const activeParts = [activeLongCd, activeShortCd]
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .map((x) => {
+        const dirCn = x.side === 'long' ? '做多' : '做空';
+        const oppCn = x.side === 'long' ? '做空' : '做多';
+        return `${dirCn}方向冷却中（连亏 ${x.consecutiveLosses} 笔，剩余 ${x.remainMin} 分钟，预计 ${x.unlockTime} UTC+8 解禁；禁新开${dirCn}，反向${oppCn}与持仓管理不受影响）`;
+      });
+    directionCooldownLine = `- 同向连亏冷却状态（实时硬护栏口径，以本行实时状态为准、忽略历史拒单残余分钟数）：${activeParts.join('；')}`;
+  } else if (ctx.directionCooldown !== undefined && ctx.directionCooldown !== null) {
+    directionCooldownLine =
+      '- 同向连亏冷却状态：多空均未冷却（已解禁，可正常评估新开仓；若历史拒单曾提示冷却剩余分钟数，以本行实时状态为准）';
+  }
+
   const parts: string[] = [
     ...(notesBlock ? [notesBlock, ''] : []),
     `# 轮次与账户快照（第 #${ctx.cycleNumber} 轮 · ${fmtBeijingTime(ctx.now, 'minute')} UTC+8 · 周期 ${ctx.cycleIntervalMinutes}m）`,
     `- 权益 ${fmtUsd(acc.equity)} · 可用 ${fmtUsd(acc.availableBalance)} · 已用保证金 ${fmtUsd(acc.marginUsed)} (${marginPct.toFixed(1)}%) · 浮盈 ${acc.unrealizedPnl >= 0 ? '+' : ''}${acc.unrealizedPnl.toFixed(2)}U · 持仓/挂单 ${acc.positionCount}/${ctx.config.riskControl.maxPositions}${costText}${idleText}`,
     `- 同向相关性风险占用：多头 ${dirRisk.longRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasLongMajor ? majorSuffix : ''} · 空头 ${dirRisk.shortRiskPercent.toFixed(2)}%/${maxDirPct.toFixed(1)}%${dirRisk.hasShortMajor ? majorSuffix : ''}`,
     ...(throttleNote ? [`- ${throttleNote}`] : []),
+    ...(directionCooldownLine ? [directionCooldownLine] : []),
   ];
 
   if (ctx.btcBenchmarkLine) {
@@ -752,8 +788,14 @@ function renderVolatileSection(
     parts.push(
       '',
       `# 深度展开标的（共 ${dossiers.length} 个：持仓 + AI500 Top 精选）`,
-      ...dossiers.map((d) =>
-        renderDossierBlock(
+      ...dossiers.map((d) => {
+        const dirCd =
+          d.radar.bias === 'long'
+            ? activeLongCd
+            : d.radar.bias === 'short'
+              ? activeShortCd
+              : null;
+        return renderDossierBlock(
           d,
           bars,
           sizingCtx,
@@ -762,8 +804,9 @@ function renderVolatileSection(
           d.isNoteTriggered === true || noteTriggeredSet.has(normalizeSymbol(d.symbol)),
           cooldownSet.has(normalizeSymbol(d.symbol)) ? cooldownMin : 0,
           ctx.externalEventTagsBySymbol?.get(normalizeSymbol(d.symbol)) ?? null,
-        ),
-      ),
+          dirCd,
+        );
+      }),
     );
   } else {
     parts.push('', '# 深度展开标的', '本轮无达标候选标的，请保持观望。');
