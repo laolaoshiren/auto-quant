@@ -159,6 +159,8 @@ export interface ManagedAnomalyScanInput {
     strongThreshold?: number;
     watchThreshold?: number;
   };
+  /** 可选：同方向连续止损 2h 冷却中的方向集合（仅屏蔽该方向的新开仓类唤醒 note_price_trigger / breakout_ignition，不影响反向与持仓/BTC 急变保护）。 */
+  cooledDirections?: ReadonlySet<'long' | 'short'>;
   /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）上次触发时间戳（ms），用于 10 分钟节流防空转。 */
   lastEntryWakeAtMs?: number;
   /** 可选：下次常规 15m 决策周期时间戳（ms），距今 ≤ 4 分钟时抑制非紧急开仓类唤醒。 */
@@ -343,6 +345,12 @@ export function evaluateAnomalyCandidates(input: {
   entryWakeSuppressed?: boolean;
   /** 可选：严格要求 note_price_trigger 必须命中有效实时 candidate，缺行情时绝不旁路 AI500/贴墙/逆宏观门禁。 */
   requireCandidateForNoteMatch?: boolean;
+  /** 可选：强关注准入红线（默认 `AI500_DEFAULTS.strongThreshold` = 75），配合 `requireTradableNote` 与 RiskEngine Switch B 1:1 对齐。 */
+  strongThreshold?: number;
+  /** 可选：严格要求 note_price_trigger 与 RiskEngine Switch B 1:1 对齐（`qualified` 或 `score >= strongThreshold`），杜绝 `<strongThreshold` 未达标笔记误唤醒 LLM 空转。 */
+  requireTradableNote?: boolean;
+  /** 可选：同方向连亏 2h 冷却中的方向集合（仅拦截同向新开仓唤醒，绝不拦截持仓/BTC 急变保护或反向机会）。 */
+  cooledDirections?: ReadonlySet<'long' | 'short'>;
   nowMs: number;
 }): ManagedAnomalyTrigger | null {
   const isCooling = (symbol: string): boolean => {
@@ -402,8 +410,9 @@ export function evaluateAnomalyCandidates(input: {
   }
 
   // 3) 第三优先级：LLM 观察笔记结构价位直连触达（零 Token 守株待兔，高于常规全市场新起爆）
-  //    与 RiskEngine 准入硬门禁 1:1 对齐：若已给出实时 AI500 评分，则拦截 <65 弱/僵尸盘、贴墙 wallBlocked、
-  //    逆宏观 counterMacro 与方向已反转的过时笔记，避免空耗 LLM 唤醒并防死笔记抢占全局冷却。
+  //    与 RiskEngine Switch B 准入硬门禁 1:1 对齐：拦截未达标低分盘、贴墙 wallBlocked、
+  //    逆宏观 counterMacro、方向冷却与方向已反转的过时笔记，避免空耗 LLM 唤醒并防不可交易笔记抢占全局冷却。
+  const strongThr = input.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const candidateBySymbol = new Map<string, Ai500Candidate>();
   for (const c of input.candidates) {
     candidateBySymbol.set(normalizeSymbol(c.symbol), c);
@@ -415,9 +424,22 @@ export function evaluateAnomalyCandidates(input: {
     if (isNonCryptoAsset(sym) || isStableBaseAsset(sym)) continue;
     if (isEntryCooling(sym)) continue;
     const cand = candidateBySymbol.get(sym);
+    const effectiveDir =
+      cand?.bias && cand.bias !== 'neutral' ? cand.bias : match.note.bias;
+    if (
+      (effectiveDir === 'long' || effectiveDir === 'short') &&
+      input.cooledDirections?.has(effectiveDir) === true
+    ) {
+      continue;
+    }
     if (!cand) {
       if (input.requireCandidateForNoteMatch === true) continue;
-    } else if (!isNoteTriggerCandidateEligible(cand, match.note.bias)) {
+    } else if (
+      !isNoteTriggerCandidateEligible(cand, match.note.bias, {
+        strongThreshold: strongThr,
+        requireTradable: input.requireTradableNote === true,
+      })
+    ) {
       continue;
     }
     return {
@@ -429,13 +451,14 @@ export function evaluateAnomalyCandidates(input: {
     };
   }
 
-  // 4) 全市场新突发起爆机会（剔除持仓/挂单/冷却/非加密/贴墙 wallBlocked/逆宏观 counterMacro/高危透支警示标的）
+  // 4) 全市场新突发起爆机会（剔除持仓/挂单/冷却/方向冷却/非加密/贴墙 wallBlocked/逆宏观 counterMacro/高危透支警示标的）
   let best: Ai500Candidate | null = null;
   for (const c of input.candidates) {
     if (input.heldSymbols.has(c.symbol) || input.pendingSymbols.has(c.symbol)) continue;
     if (isNonCryptoAsset(c.symbol) || isStableBaseAsset(c.symbol)) continue;
     if (isEntryCooling(c.symbol)) continue;
     if (c.bias === 'neutral') continue;
+    if (input.cooledDirections?.has(c.bias) === true) continue;
     if (c.wallBlocked === true) continue;
     if (c.counterMacro === true) continue;
     // 上游同步：纯蓄势预警(compression)已被风控硬拦截，禁止白白唤醒 LLM 空转；强关注 ≥80/84 主趋势(含 none)允许唤醒
@@ -676,6 +699,7 @@ export async function scanManagedAnomaly(
       ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
       : null;
 
+  const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
   const scoreOpts = {
     strongThreshold: input.calibration?.strongThreshold,
     watchThreshold: input.calibration?.watchThreshold,
@@ -828,14 +852,19 @@ export async function scanManagedAnomaly(
           },
           scoreOpts,
         );
-        // 仅在临界分区间（49–63）补拉 1 次真实 OI 历史，防止空心减仓盘凭中性 OI 虚高踩线误唤醒，
-        // 同时保持明显达标(≥64)与明显僵尸(<49)零额外 OI 请求极速短路。
+        // 仅在尚未凭原型达标、未方向冷却且初筛分处于 strongThr 临界带（[strongThr - 8, strongThr + 6]）时补拉 1 次真实 OI 历史，
+        // 既防空心减仓盘凭中性 OI 虚高踩线误唤醒，也防真增仓临界标的因中性 OI 7.5/15 漏唤醒；
+        // 已凭原型达标（qualified）、明显高分（> strongThr + 6）与明显低分（< strongThr - 8 且未达标）均零 OI 请求极速短路。
+        const noteDirCooled =
+          cand.bias !== 'neutral' && input.cooledDirections?.has(cand.bias) === true;
         if (
           typeof input.market?.openInterestHist === 'function' &&
+          !noteDirCooled &&
           cand.wallBlocked !== true &&
           cand.counterMacro !== true &&
-          cand.score >= ANOMALY_NOTE_TRIGGER_MIN_SCORE - 6 &&
-          cand.score <= ANOMALY_NOTE_TRIGGER_MIN_SCORE + 8
+          !(cand.qualified === true && cand.archetype !== 'compression') &&
+          cand.score >= strongThr - 8 &&
+          cand.score <= strongThr + 6
         ) {
           try {
             const hist = await input.market.openInterestHist(sym, '1h', 6).catch(() => []);
@@ -888,13 +917,16 @@ export async function scanManagedAnomaly(
         cooldownUntilBySymbol: input.cooldownUntilBySymbol,
         reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
         requireCandidateForNoteMatch: true,
+        strongThreshold: strongThr,
+        requireTradableNote: true,
+        cooledDirections: input.cooledDirections,
         nowMs,
       });
       if (noteTrigger) {
         return noteTrigger;
       }
       log.debug(
-        `观察笔记触价标的均未通过准入门禁（≥${ANOMALY_NOTE_TRIGGER_MIN_SCORE}分/非贴墙/同向），跳过无效唤醒：${noteCandidates.map((c) => `${c.symbol}=${c.score}分(${c.bias}${c.wallBlocked ? ',贴墙' : ''})`).join(', ')}`,
+        `观察笔记触价标的均未通过 Switch B 准入门禁（≥${strongThr}分或可执行原型达标/非贴墙/同向/未方向冷却），跳过无效唤醒：${noteCandidates.map((c) => `${c.symbol}=${c.score}分(${c.bias}${c.qualified ? ',达标' : ''}${c.wallBlocked ? ',贴墙' : ''})`).join(', ')}`,
       );
     }
   }
@@ -952,7 +984,6 @@ export async function scanManagedAnomaly(
    * 仅保留实际有资格在 Step 4 触发新开仓唤醒的候补，避免持仓/挂单/冷却/逆宏观/compression/高危警示占用 6 个 OI 配额。
    */
   if (typeof input.market?.openInterestHist === 'function') {
-    const strongThr = input.calibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
     const provisionalFloor = Math.max(66, strongThr - 10);
     const topNeedsOi = [...candidates]
       .filter(
@@ -964,6 +995,7 @@ export async function scanManagedAnomaly(
           !isStableBaseAsset(c.symbol) &&
           !isEntryCooling(c.symbol) &&
           c.bias !== 'neutral' &&
+          input.cooledDirections?.has(c.bias) !== true &&
           c.wallBlocked !== true &&
           c.counterMacro !== true &&
           c.archetype !== 'compression' &&
@@ -1035,6 +1067,9 @@ export async function scanManagedAnomaly(
     cooldownUntilBySymbol: input.cooldownUntilBySymbol,
     handledShockBySymbol: input.handledShockBySymbol,
     reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
+    strongThreshold: strongThr,
+    requireTradableNote: true,
+    cooledDirections: input.cooledDirections,
     nowMs,
   });
 }

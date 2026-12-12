@@ -1287,6 +1287,30 @@ export class AutoTrader {
         }
       }
 
+      const cooledDirections = new Set<'long' | 'short'>();
+      if (usesManagedRadar(this.deps.trader.mode)) {
+        try {
+          const latestEq = equityStore.latest(traderId)?.equity ?? this.deps.trader.initialEquity;
+          const recentClosedForCooldown = tradeStore.list(traderId, 60);
+          const dirCd = computeSameDirectionLossCooldown(
+            recentClosedForCooldown
+              .filter((t) => t.closeReason !== 'manual_partial')
+              .map((t) => ({
+                side: t.side === 'short' ? ('short' as const) : ('long' as const),
+                netPnl: t.netPnl,
+                closedAtMs: Date.parse(t.closedAt),
+              })),
+            scanNowMs,
+            latestEq,
+            effectiveCfg.riskControl.riskPerTradePercent,
+          );
+          if (dirCd.long && dirCd.long.untilMs > scanNowMs) cooledDirections.add('long');
+          if (dirCd.short && dirCd.short.untilMs > scanNowMs) cooledDirections.add('short');
+        } catch {
+          /* 同向连亏冷却读取异常不阻断异动扫描 */
+        }
+      }
+
       const trigger = await scanManagedAnomaly({
         config: effectiveCfg,
         marketData: this.deps.marketData,
@@ -1298,6 +1322,7 @@ export class AutoTrader {
         reentryCooldownUntilBySymbol,
         activeNotes,
         calibration,
+        ...(cooledDirections.size > 0 ? { cooledDirections } : {}),
         lastEntryWakeAtMs: this.lastEntryAnomalyWakeAtMs,
         nextCycleAtMs: this.nextCycleAt,
         nowMs: scanNowMs,
@@ -3383,11 +3408,20 @@ export class AutoTrader {
         const norm = normalizeSymbol(n.symbol);
         if (norm && !noteBiasBySym.has(norm)) noteBiasBySym.set(norm, n.bias);
       }
+      const strongThrForNoteSync =
+        managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
       managedNoteTriggeredSymbols = new Set<string>(managedRadar.noteTriggeredSymbols);
       for (const sym of wakeNoteSymbols) {
         const norm = normalizeSymbol(sym);
         const cand = norm ? radarCandBySym.get(norm) : undefined;
-        if (norm && cand && isNoteTriggerCandidateEligible(cand, noteBiasBySym.get(norm))) {
+        if (
+          norm &&
+          cand &&
+          isNoteTriggerCandidateEligible(cand, noteBiasBySym.get(norm), {
+            strongThreshold: strongThrForNoteSync,
+            requireTradable: true,
+          })
+        ) {
           managedNoteTriggeredSymbols.add(norm);
         }
       }
@@ -3431,7 +3465,14 @@ export class AutoTrader {
         for (const m of liveMatches) {
           const norm = normalizeSymbol(m.note.symbol);
           const cand = norm ? radarCandBySym.get(norm) : undefined;
-          if (norm && cand && isNoteTriggerCandidateEligible(cand, m.note.bias)) {
+          if (
+            norm &&
+            cand &&
+            isNoteTriggerCandidateEligible(cand, m.note.bias, {
+              strongThreshold: strongThrForNoteSync,
+              requireTradable: true,
+            })
+          ) {
             managedNoteTriggeredSymbols.add(norm);
             noteBiasBySym.set(norm, m.note.bias);
           }

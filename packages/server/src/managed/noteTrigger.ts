@@ -42,9 +42,10 @@ export const NOTE_TRIGGER_MIN_AI500_SCORE = 65;
 
 /**
  * 统一校验触达观察笔记价位的候选标的是否满足与 `RiskEngine` 同口径的实时准入条件：
- *   - 轻量预筛（默认 `requireTradable=false`，供 0-OI 异动扫描）：AI500 ≥ 65
- *   - 完整雷达终筛（`requireTradable=true`，供 `cycle.ts`）：与 `RiskEngine` Switch B 1:1 对齐，
- *     必须 `qualified === true` 或 `score >= strongThreshold`（防 65 分未达标标的贴 `★笔记触发已到位` 误导模型开单被拒）
+ *   - 轻量预筛（默认 `requireTradable=false`）：AI500 ≥ 65
+ *   - 完整准入终筛（`requireTradable=true`，供 `cycle.ts` / `anomalyWake.ts` / `autoTrader.ts`）：
+ *     与 `RiskEngine` Switch B 1:1 对齐，必须同向命中三类可执行原型达标（`qualified === true && archetype !== 'compression'`）
+ *     或 `score >= strongThreshold`（防 `<strongThreshold` 未达标标的误唤醒 LLM 空转或贴 `★笔记触发已到位` 误导开单被拒）
  *   - 非顺向贴墙（`wallBlocked !== true`）
  *   - 非逆 BTC 4h 宏观格局（`counterMacro !== true`）
  *   - 若笔记带明确方向（long/short），须与标的实时趋势方向不相反
@@ -56,6 +57,7 @@ export function isNoteTriggerCandidateEligible(
     wallBlocked?: boolean;
     counterMacro?: boolean;
     qualified?: boolean;
+    archetype?: string;
   },
   noteBias?: 'long' | 'short' | 'neutral',
   options?: {
@@ -63,7 +65,6 @@ export function isNoteTriggerCandidateEligible(
     requireTradable?: boolean;
   },
 ): boolean {
-  if (cand.score < NOTE_TRIGGER_MIN_AI500_SCORE) return false;
   if (cand.wallBlocked === true) return false;
   if (cand.counterMacro === true) return false;
   if (
@@ -77,11 +78,12 @@ export function isNoteTriggerCandidateEligible(
   }
   if (options?.requireTradable === true) {
     const strongThr = options.strongThreshold ?? 75;
-    if (cand.qualified !== true && cand.score < strongThr) {
-      return false;
+    if (cand.qualified === true && cand.archetype !== 'compression') {
+      return true;
     }
+    return cand.score >= strongThr;
   }
-  return true;
+  return cand.score >= NOTE_TRIGGER_MIN_AI500_SCORE;
 }
 
 export type NoteTriggerKind = 'zone' | 'break_above' | 'break_below';

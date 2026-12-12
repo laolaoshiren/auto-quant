@@ -1256,3 +1256,138 @@ test('★★★ 实盘巡检防刷屏守卫：同一根 15m 急变 K 线仅唤�
   assert.equal(nextBar?.kind, 'position_shock', '全新 15m K 线的急变必须正常唤醒');
   assert.equal(nextBar?.shockBarOpenTime, barT1);
 });
+
+test('★★★ 线上回归（POWER 68 / STRK 71 / SKYAI 69）：观察笔记唤醒与 Switch B 及同向连亏冷却 1:1 对齐，杜绝无效空转', () => {
+  const now = Date.UTC(2026, 11, 12, 8, 12, 0);
+  const makeShortNoteMatch = (symbol: string) => ({
+    note: {
+      id: 301,
+      traderId: 21,
+      symbol,
+      note: '破位看空',
+      triggerCondition: '跌破关键位',
+      bias: 'short' as const,
+      confidence: 70,
+      counterexamples: 0,
+      effectiveWeight: 1,
+      lastSeenInPoolAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + 86_400_000).toISOString(),
+      createdAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+    },
+    trigger: { kind: 'break_below' as const, low: 0.0477, high: 0.0477, label: '跌破 0.0477' },
+    currentPrice: 0.0475,
+    barLow: 0.0474,
+    barHigh: 0.048,
+    reason: `观察笔记触发：${symbol} 向下跌破 0.0477（现价 0.0475）`,
+  });
+
+  // 1) 未达 strongThreshold(76) 且非可执行原型达标（POWER 68 / STRK 71 / SKYAI 69）必须静默拦截，绝不唤醒 LLM
+  const subStrongBlocked = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: 'POWERUSDT', score: 68, bias: 'short', archetype: 'pullback', qualified: false }),
+      makeCandidate({ symbol: 'STRKUSDT', score: 71, bias: 'short', archetype: 'none', qualified: false }),
+      makeCandidate({ symbol: 'SKYAIUSDT', score: 69, bias: 'short', archetype: 'none', qualified: false }),
+      makeCandidate({ symbol: 'COMPUSDT', score: 72, bias: 'short', archetype: 'compression', qualified: true }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [
+      makeShortNoteMatch('POWERUSDT'),
+      makeShortNoteMatch('STRKUSDT'),
+      makeShortNoteMatch('SKYAIUSDT'),
+      makeShortNoteMatch('COMPUSDT'),
+    ],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    strongThreshold: 76,
+    requireTradableNote: true,
+    nowMs: now,
+  });
+  assert.equal(
+    subStrongBlocked,
+    null,
+    'POWER 68 / STRK 71 / SKYAI 69 (<76 且未达标) 与低分 compression 绝不得触发 note_price_trigger 唤醒',
+  );
+
+  // 2) 可执行原型真正达标（如 FIGHTUSDT 64分 squeeze qualified=true）或总分 ≥ strongThreshold(76) 时必须正常放行
+  const qualifiedSqueezeWake = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: 'FIGHTUSDT', score: 64, bias: 'short', archetype: 'squeeze', qualified: true }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [makeShortNoteMatch('FIGHTUSDT')],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    strongThreshold: 76,
+    requireTradableNote: true,
+    nowMs: now,
+  });
+  assert.equal(qualifiedSqueezeWake?.kind, 'note_price_trigger');
+  assert.equal(qualifiedSqueezeWake?.symbol, 'FIGHTUSDT');
+
+  const strongNoteWake = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: 'POWERUSDT', score: 76, bias: 'short', archetype: 'none', qualified: false }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [makeShortNoteMatch('POWERUSDT')],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    strongThreshold: 76,
+    requireTradableNote: true,
+    nowMs: now,
+  });
+  assert.equal(strongNoteWake?.kind, 'note_price_trigger');
+  assert.equal(strongNoteWake?.symbol, 'POWERUSDT');
+
+  // 3) 空头处于 2h 同向连亏冷却时：屏蔽空头笔记与空头新起爆，但绝不屏蔽多头机会与 BTC/持仓急变保护
+  const shortCooledBlocked = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: 'POWERUSDT', score: 86, bias: 'short', archetype: 'ignition', qualified: true }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [makeShortNoteMatch('POWERUSDT')],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    strongThreshold: 76,
+    requireTradableNote: true,
+    cooledDirections: new Set(['short']),
+    nowMs: now,
+  });
+  assert.equal(shortCooledBlocked, null, '空头处于同向连亏冷却期时不得唤醒空头笔记或空头起爆');
+
+  const oppositeLongStillWakes = evaluateAnomalyCandidates({
+    candidates: [
+      makeCandidate({ symbol: 'POWERUSDT', score: 86, bias: 'short', archetype: 'ignition', qualified: true }),
+      makeCandidate({ symbol: 'SOLUSDT', score: 84, bias: 'long', archetype: 'ignition', qualified: true }),
+    ],
+    shockBySymbol: new Map(),
+    noteMatches: [makeShortNoteMatch('POWERUSDT')],
+    heldSymbols: new Set(),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    strongThreshold: 76,
+    requireTradableNote: true,
+    cooledDirections: new Set(['short']),
+    nowMs: now,
+  });
+  assert.equal(oppositeLongStillWakes?.kind, 'breakout_ignition');
+  assert.equal(oppositeLongStillWakes?.symbol, 'SOLUSDT');
+
+  const btcShockIgnoresDirCooldown = evaluateAnomalyCandidates({
+    candidates: [],
+    shockBySymbol: new Map([
+      ['BTCUSDT', { shocked: true, multiple: 2.9, movePct: -2.1, rangePct: 2.6, direction: 'down' as const }],
+    ]),
+    heldSymbols: new Set(['POWERUSDT']),
+    pendingSymbols: new Set(),
+    cooldownUntilBySymbol: new Map(),
+    cooledDirections: new Set(['long', 'short']),
+    nowMs: now,
+  });
+  assert.equal(btcShockIgnoresDirCooldown?.kind, 'btc_shock', '方向冷却绝不得屏蔽大盘 BTC 急变保护');
+});
