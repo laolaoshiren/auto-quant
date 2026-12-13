@@ -44,6 +44,20 @@ const log = createLogger('trader');
 
 export const RECONCILE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 export const FULL_RECONCILE_EVERY_PASSES = 24;
+/** 币安 `/fapi/v1/income` 在刚平仓后存在 1–5s 异步落盘延迟；平仓 15s 内暂缓一次总账差额 ERROR，防假告警（真实差额会在下一轮复核立刻报警）。 */
+export const RECENT_CLOSE_INCOME_LAG_MS = 15_000;
+
+export function shouldDeferRecentCloseLedgerAlert(
+  latestClosedAtMs: number,
+  nowMs = Date.now(),
+): boolean {
+  return (
+    Number.isFinite(latestClosedAtMs) &&
+    latestClosedAtMs > 0 &&
+    nowMs >= latestClosedAtMs &&
+    nowMs - latestClosedAtMs < RECENT_CLOSE_INCOME_LAG_MS
+  );
+}
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
 
@@ -1520,57 +1534,36 @@ export async function reconcileTradeHistoryForTrader(
    * 拿 0 去比只会得到一个假差额，而这条告警的价值恰恰在于它稀有一响。
    */
   if (!incomeReadFailed && Math.abs(ledgerGap) > LEDGER_GAP_TOLERANCE) {
-    /*
-     * ⚠️ **这条告警比外部活动那条更严重。**
-     *
-     * 外部活动只是"账户上有别人的交易"，而账本本身是对的。
-     * 这里是**账本本身与交易所对不上** —— 意味着平台记录的盈亏不可信，
-     * 而 AI 正是照着它做决策的。
-     *
-     * ## 为什么第四个参数是固定的 `'ledger-gap'`
-     *
-     * 句子里带着四个会变的数字，而 `emitOnChange` 的"状态没变就不再记"是拿
-     * **整条文本**比的 —— 于是差额每变一次就重记一条。实测：从 17:17 到 18:32
-     * **上百条一模一样的 error**，而它们说的都是同一件事。
-     *
-     * 传一个稳定键之后：**状态真的解除时由 `clearStateNotice()` 清掉**，
-     * 下次再出现才重新记。这既保住了"稀有一响"的分量，也不丢信息 ——
-     * 差额的精确数值在 `ledger_check:` 里一直存着。
-     */
-    ctx.emitOnChange(
-      "ledger-gap",
-      "error",
-      `账目与交易所对不上：平台记录 ${platformNet.toFixed(4)} USDT、` +
-        `交易所流水 ${exchangeNet.toFixed(4)} USDT，差 ${ledgerGap.toFixed(4)}。` +
-        `（平台侧已含未平仓的持有成本 ${openCosts.toFixed(4)}。）` +
-        /*
-         * ⚠️ **把两项写进告警本身，而不是只留在 `ledger_check` 里。**
-         *
-         * 那段注释记着一次真实的返工：「我按'外部活动漏算资金费'改了一版，部署、
-         * 对账、`checkedAt` 是新的、`gap` 一模一样 —— **因为没有任何一项能告诉我
-         * 改动到底作用在哪一侧**，只能再从头推一遍。」
-         *
-         * 那句话说的正是这条告警：它只报一个汇总差额，于是读它的人（人也好、AI 也好）
-         * **无从判断该查哪一侧** —— 而两侧的修法完全不同：
-         *
-         *   · **本机器人那一项**偏高/偏低 → 账本真的漏记或重复记账（严重）；
-         *   · **外部活动那一项**对不上 → 那是由交易所成交历史**重建**出来的估算，
-         *     口径与运行期记账天然不同（多数情况出在这里）。
-         *
-         * 实测那台机器人：本机器人侧 `1.30048` 与 `trades` 净额合计**一字不差**，
-         * 而外部活动估出 `-0.2134`、实际约 `-0.0298` —— 差额全在估算那一侧。
-         * 把这两项打在告警里，"哪一侧"这个问题当场就答完了。
-         */
-        `【本机器人成交 ${platformSelf.toFixed(4)}` +
-        (Math.abs(foreignNet) > 1e-9
-          ? ` · 账户上不属于本机器人的成交（重建估算）${foreignNet.toFixed(4)}`
-          : '') +
-        `】` +
-        `先看括号里后一项 —— 它由交易所成交历史重建，口径与运行期记账不同，` +
-        `偏差通常出在那里；如果**本机器人那一项**与交易所的差也在容差之外，` +
-        `才是账本本身漏记或重复。`,
-      'ledger-gap',
-    );
+    const latestClosedMs = ((): number => {
+      try {
+        const [latest] = tradeStore.list(traderId, 1);
+        return latest ? Date.parse(latest.closedAt) : 0;
+      } catch {
+        return 0;
+      }
+    })();
+    if (shouldDeferRecentCloseLedgerAlert(latestClosedMs, Date.now())) {
+      log.debug(
+        `[${ctx.trader.name}] 刚平仓不足 ${Math.round(RECENT_CLOSE_INCOME_LAG_MS / 1000)}s（gap=${ledgerGap.toFixed(4)}），暂缓本次总账差额 ERROR 待交易所 /fapi/v1/income 异步落盘后复核`,
+      );
+    } else {
+      ctx.emitOnChange(
+        "ledger-gap",
+        "error",
+        `账目与交易所对不上：平台记录 ${platformNet.toFixed(4)} USDT、` +
+          `交易所流水 ${exchangeNet.toFixed(4)} USDT，差 ${ledgerGap.toFixed(4)}。` +
+          `（平台侧已含未平仓的持有成本 ${openCosts.toFixed(4)}。）` +
+          `【本机器人成交 ${platformSelf.toFixed(4)}` +
+          (Math.abs(foreignNet) > 1e-9
+            ? ` · 账户上不属于本机器人的成交（重建估算）${foreignNet.toFixed(4)}`
+            : '') +
+          `】` +
+          `先看括号里后一项 —— 它由交易所成交历史重建，口径与运行期记账不同，` +
+          `偏差通常出在那里；如果**本机器人那一项**与交易所的差也在容差之外，` +
+          `才是账本本身漏记或重复。`,
+        'ledger-gap',
+      );
+    }
   } else {
     ctx.clearStateNotice("ledger-gap");
   }

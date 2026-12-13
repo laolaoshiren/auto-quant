@@ -41,6 +41,7 @@ import { managedNotesStore } from './notes.js';
 import { isNoteTriggerCandidateEligible } from './noteTrigger.js';
 import {
   buildManagedPrompts,
+  formatPocStopGuardHint,
   MANAGED_PROMPT_CHAR_LIMIT,
   type ManagedSymbolDossier,
 } from './prompt.js';
@@ -1870,4 +1871,25 @@ test('★★★ 线上回归（同向连亏冷却实时同步）：冷却中直�
   });
   assert.match(unlockedBundle.volatilePrompt, /同向连亏冷却状态：多空均未冷却（已解禁，可正常评估新开仓/);
   assert.ok(!unlockedBundle.volatilePrompt.includes('同向连亏冷却中'), '解禁后标的卡片不得残留冷却拦截');
+});
+
+test('★★★ 线上回归（BTC 13:23 / INIT 02:36）：候选卡片明示 POC 禁设止损带，与 RiskEngine 筹码峰防守墙 1:1 对齐', () => {
+  // 1) BTC 做多（48412, POC 47675.9, ATR15m 0.35% → 缓冲窗下限 0.80%）→ 明确标注 [47675.9..48063.2] 禁设
+  const btcLongHint = formatPocStopGuardHint(48412, 47675.9, 'long', 0.35);
+  assert.match(btcLongHint, /禁设多单止损带 \[47675\.9\.\.48063\.\d+\]/);
+  assert.match(btcLongHint, /须 < 47675\.9 筹码峰外侧或留 >0\.80% 距/);
+
+  // 2) INIT 做多（0.158, POC 0.1504, ATR15m 1.94%）→ 明确标注 1.94% 缓冲窗
+  const initLongHint = formatPocStopGuardHint(0.158, 0.1504, 'long', 1.94);
+  assert.match(initLongHint, /禁设多单止损带 \[0\.1504\.\.0\.153\d+\]/);
+  assert.match(initLongHint, />1\.94% 距/);
+
+  // 3) 空单上方 POC（57.46, POC 57.98, ATR15m 1.2%）→ 明确标注 [57.29..57.98] 禁设，须 > 57.98 外侧
+  const solShortHint = formatPocStopGuardHint(57.46, 57.98, 'short', 1.2);
+  assert.match(solShortHint, /禁设空单止损带 \[57\.29\d*\.\.57\.98\]/);
+  assert.match(solShortHint, /须 > 57\.98 筹码峰外侧或留 >1\.20% 距/);
+
+  // 4) POC 在盈利侧（做多时 POC 高于现价）或中性方向 → 不输出误导提示
+  assert.equal(formatPocStopGuardHint(48412, 49000, 'long', 0.8), '');
+  assert.equal(formatPocStopGuardHint(48412, 47675.9, 'neutral', 0.8), '');
 });

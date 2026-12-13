@@ -48,7 +48,12 @@ import {
 } from './positionReconcile.js';
 import type { ModelsDevLookup } from '../llm/modelsDev.js';
 import { resolveModelTokenPricing } from './manager.js';
-import { reconcileTradeHistoryForTrader, RECONCILE_WINDOW_MS } from './tradeHistoryReconcile.js';
+import {
+  reconcileTradeHistoryForTrader,
+  RECENT_CLOSE_INCOME_LAG_MS,
+  RECONCILE_WINDOW_MS,
+  shouldDeferRecentCloseLedgerAlert,
+} from './tradeHistoryReconcile.js';
 
 let workDir: string;
 let traderId = 0;
@@ -2671,4 +2676,21 @@ test('★★★ 2026-12-05 回归：ATR15m 缓存采用真实 LRU 并置顶持�
   const lruOnly = selectPersistedAtr15m(cache, [], 10);
   assert.equal(lruOnly.RIVERUSDT, 4.85, 'touchAtr15mCache 必须把刷新过的旧键移到 Map 尾部（真 LRU）');
   assert.equal(lruOnly.ETHUSDT, undefined, '未刷新且未置顶的旧键才按 LRU 淘汰');
+});
+
+test('★★★ 线上回归（02:17 ETH / 13:01 NEAR）：刚平仓 15s 内暂缓总账差额 ERROR，消除币安 /fapi/v1/income 异步落盘假告警', () => {
+  const closedAt = Date.UTC(2026, 11, 13, 5, 1, 25, 94);
+  // 0.49s 与 1.7s 后（复现 13:01 NEAR 与 02:17 ETH 现场）：暂缓假告警
+  assert.equal(shouldDeferRecentCloseLedgerAlert(closedAt, closedAt + 492), true);
+  assert.equal(shouldDeferRecentCloseLedgerAlert(closedAt, closedAt + 1_743), true);
+  assert.equal(
+    shouldDeferRecentCloseLedgerAlert(closedAt, closedAt + RECENT_CLOSE_INCOME_LAG_MS - 1),
+    true,
+  );
+  // 超过 15s 窗口后若差额仍存在，必须立刻放行真实 ERROR 告警
+  assert.equal(
+    shouldDeferRecentCloseLedgerAlert(closedAt, closedAt + RECENT_CLOSE_INCOME_LAG_MS),
+    false,
+  );
+  assert.equal(shouldDeferRecentCloseLedgerAlert(0, closedAt + 500), false);
 });

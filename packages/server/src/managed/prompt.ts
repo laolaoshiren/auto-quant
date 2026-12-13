@@ -280,7 +280,7 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
     `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
     `   - 最大同时持仓 ${rc.maxPositions} 笔 · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
     `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
-    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费、**风控硬底线 ≥ 2.0×ATR15m** 且避开近端筹码峰 POC 内侧，推荐 2.0–2.5×ATR15m）与远端 Maker \`take_profit\`（${rc.minRiskRewardRatio >= 1.8 ? `风控底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1` : `风控硬底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1，建议 ≥ 1.8:1`}，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
+    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费、**风控硬底线 ≥ 2.0×ATR15m** 且避开近端筹码峰 POC 内侧——做多止损须在下方近端 POC 之外[< POC]或留足缓冲距、做空须在上方近端 POC 之外[> POC]或留足缓冲距，推荐 2.0–2.5×ATR15m）与远端 Maker \`take_profit\`（${rc.minRiskRewardRatio >= 1.8 ? `风控底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1` : `风控硬底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1，建议 ≥ 1.8:1`}，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
     `   - **实盘震荡刹车、高相关缩仓、同向连亏冷却与吃单滑点上限**：BTC 4h 处于低效震荡（\`range_chop\` 且效率比 \`ER < 0.25\`）时最大并发持仓临时收紧至 1 仓；候选与现有同向持仓 48 根 15m 收益相关性 \`r ≥ 0.70\` 时第二笔单笔风险自动 \`×0.50\`；同一方向连续 2 笔实质止损后该方向新开仓冷却 2 小时（不影响反向）；实盘 \`market\` 入场附带交易所侧 \`IOC\` 滑点上限（主流 \`0.25%\` / 山寨 \`0.30%\`），薄盘砸超自动撤单不接盘；`,
     breakevenEnabled
       ? `   - **30 秒三段式保本/锁利/追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${fmtR(beParams.breakevenTriggerR)}R 且价格走幅 ≥ ${beParams.minBreakevenPriceMovePct}%** 自动移至含 +${beParams.breakevenFeeBufferPct}% 费率缓冲的保本位；浮盈达 **+${fmtR(beParams.profitLockTriggerR)}R** 自动阶梯锁利将止损抬升至 **+${fmtR(beParams.profitLockFloorR)}R** 实质利润位（防 V 反归零）；浮盈达 **+${fmtR(beParams.trailTriggerR)}R** 自动启动 **max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)** 宽幅追踪——进入该宽幅追踪区后由机械守卫接管止损，严禁再用 \`adjust_protection\` 将止损手动收紧至回撤地板以内（仅允许拓展 \`take_profit\`）。`
@@ -448,6 +448,41 @@ const LEADERBOARD_ARCHETYPE_SHORT: Readonly<Record<Ai500Archetype, string>> = {
   none: '',
 };
 
+/**
+ * 与 `RiskEngine` 筹码峰防守墙护栏（`engine.ts:2781-2800`）1:1 同口径计算非持仓候选的禁设止损区间，
+ * 杜绝模型误将多单止损放在下方近端 POC 上方缓冲窗内（或空单止损放在上方近端 POC 下方缓冲窗内）而遭拒单。
+ */
+export function formatPocStopGuardHint(
+  price: number,
+  poc: number | null | undefined,
+  bias: 'long' | 'short' | 'neutral',
+  atr15mPct: number | null | undefined,
+): string {
+  if (
+    bias === 'neutral' ||
+    !Number.isFinite(price) ||
+    price <= 0 ||
+    typeof poc !== 'number' ||
+    !Number.isFinite(poc) ||
+    poc <= 0
+  ) {
+    return '';
+  }
+  const wallProximityPct =
+    typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0
+      ? Math.min(2.5, Math.max(0.8, atr15mPct))
+      : 1.5;
+  if (bias === 'long' && poc < price) {
+    const upper = poc + price * (wallProximityPct / 100);
+    return ` · 禁设多单止损带 [${formatCompactPrice(poc)}..${formatCompactPrice(upper)}]（须 < ${formatCompactPrice(poc)} 筹码峰外侧或留 >${wallProximityPct.toFixed(2)}% 距）`;
+  }
+  if (bias === 'short' && poc > price) {
+    const lower = poc - price * (wallProximityPct / 100);
+    return ` · 禁设空单止损带 [${formatCompactPrice(lower)}..${formatCompactPrice(poc)}]（须 > ${formatCompactPrice(poc)} 筹码峰外侧或留 >${wallProximityPct.toFixed(2)}% 距）`;
+  }
+  return '';
+}
+
 function renderDossierBlock(
   d: ManagedSymbolDossier,
   bars: { '4h': number; '15m': number; '1m': number },
@@ -603,13 +638,17 @@ function renderDossierBlock(
     : '';
   const eventBadge = externalEventTag ? ` · [${externalEventTag}]` : '';
 
+  const pocStopHint = !d.isHeld
+    ? formatPocStopGuardHint(m.price, d.volumeProfile?.poc, r.bias, m.atr15mPct)
+    : '';
+
   const header = [
     `## ${d.symbol}${heldTag} — AI500 **${r.score}/100** (${headerMeta.join(' · ')})${noteBadge}${eventBadge}`,
     `- 维度拆解：趋势 ${dim.trend}/${rawMax.trend} · 突破量能 ${dim.breakout}/${rawMax.breakout} · OI流 ${dim.oiFlow}/${rawMax.oiFlow} · Taker ${dim.takerFlow}/${rawMax.takerFlow} · 费率 ${dim.funding}/${rawMax.funding} · Alpha/位置 ${dim.alphaPosition}/${rawMax.alphaPosition}`,
     `- 预计算指标：现价 ${formatCompactPrice(m.price)} · 1h ${fmtSignedPct(m.change1hPct, 1)} / 4h ${fmtSignedPct(m.change4hPct, 1)} / 24h ${fmtSignedPct(m.change24hPct, 1)} · ${rsLabel} · 24h额 ${fmtUsd(m.quoteVolume24h)} · 15m量比 ${m.volRatio15m}x · 实体比 ${Math.round(m.bodyRatio15m * 100)}% · ATR15m ${m.atr15mPct}% · 距EMA20 ${m.distEma20Atr}×ATR`,
     `- 资金流与费率：Taker买比 1h=${Math.round(m.takerBuyRatio1h * 100)}% / 4h=${Math.round(m.takerBuyRatio4h * 100)}% (CVD:${m.cvdTrend}) · OI ${m.openInterestUsd ? fmtUsd(m.openInterestUsd) : 'N/A'} (1h ${fmtSignedPct(m.oiChange1hPct, 1)} / 4h ${fmtSignedPct(m.oiChange4hPct, 1)}) · 资金费 ${m.fundingRatePct !== null ? `${m.fundingRatePct >= 0 ? '+' : ''}${m.fundingRatePct.toFixed(4)}%` : 'N/A'}`,
     ...(derivLine ? [`- 衍生品强平与大户：${derivLine}`] : []),
-    `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}`,
+    `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}${pocStopHint}`,
     `- 动能变化：${formatRadarDeltaLine(d.delta)}`,
     `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage || sizingCtx ? ` · 合约约束(最小额 ${fmtUsd(effectiveMinNotional)}, 最大杠杆 ${effectiveMaxLev}x)` : ''}${tradabilityNote}${entryGuardNote}`,
   ];
