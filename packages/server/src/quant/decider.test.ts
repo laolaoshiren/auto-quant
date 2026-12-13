@@ -77,7 +77,7 @@ function makeDossier(candidate: Ai500Candidate, extra: Partial<ManagedSymbolDoss
   };
 }
 
-test('deriveQuantStructuralLevels 严格保证止损 ≥ 1.25×ATR15m 与 4.5R Maker 止盈，并支持筹码墙与清算磁吸对齐', () => {
+test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)、避开近端 POC 内侧与 4.5R Maker 止盈，并支持筹码墙与清算磁吸对齐', () => {
   const longLevels = deriveQuantStructuralLevels({
     side: 'long',
     entryPrice: 100,
@@ -115,6 +115,46 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ 1.25×ATR15m 与 4.5R M
   assert.equal(shortLevels.extendedToLiqMagnet, true);
   assert.ok(shortLevels.stopLoss > 100);
   assert.ok(shortLevels.takeProfit <= 87.51);
+
+  // 线上回归（SKYAI #588–#590）：高波山寨 ATR15m=3.42% 时，止损不得被旧 6.0% 上限压到 < 2.0×ATR15m 而连环自撞风控
+  const wildAlt = deriveQuantStructuralLevels({
+    side: 'short',
+    entryPrice: 0.05,
+    atr15m: 0.05 * 0.0342, // 3.42% ATR
+    volumeProfile: null,
+    roundTripFeeRate: 0.001,
+  });
+  assert.ok(
+    wildAlt.stopDistancePct >= 3.42 * 2.05 - 0.02,
+    `高波山寨止损须 ≥ 2.05×ATR15m（7.01%），实得 ${wildAlt.stopDistancePct}%`,
+  );
+
+  // 近端 POC 防守墙回归：空单初始 2.2% 止损若落在上方近端 POC 102.6 内侧（差 0.4% ≤ 1.0% 缓冲窗），须自动外推至 POC 外侧
+  const pocPushedShort = deriveQuantStructuralLevels({
+    side: 'short',
+    entryPrice: 100,
+    atr15m: 1.0,
+    volumeProfile: {
+      price: 100,
+      poc: 102.6,
+      pocOffsetPct: 2.6,
+      vah: 103.5,
+      val: 98,
+      vahOffsetPct: 3.5,
+      valOffsetPct: -2,
+      pricePosition: 'inside_va',
+      upperWall: null,
+      lowerWall: null,
+      nearestShortLiq: null,
+      nearestLongLiq: null,
+      liquidationZones: [],
+    },
+    roundTripFeeRate: 0.001,
+  });
+  assert.ok(
+    pocPushedShort.stopLoss > 102.6,
+    `空单止损须自动外推至近端 POC 102.6 之外，实得 ${pocPushedShort.stopLoss}`,
+  );
 });
 
 test('computeQuantSafeLeverage 叠加档位上限、交易所授信与 Switch A 强平距安全帽', () => {

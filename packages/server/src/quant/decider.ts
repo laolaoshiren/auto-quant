@@ -5,7 +5,7 @@
  *   1. **零 LLM、零 Token、零 I/O**：纯确定性规则函数，单轮耗时 < 10ms，彻底消除上游网关延迟与主观早割；
  *   2. **与离线回测 `managedReplay.ts` 1:1 同口径**：
  *      - 选币：复用 `ai500.ts` 6 维评分 + 四原型（起爆/回踩/挤压）+ 筹码墙空间过滤 + 60m 再入冷却；
- *      - 止损：波动率自适应 `2.2×ATR15m`（落在 4 切分验证 `2.0–2.5×ATR` 全正高原，严格 ≥ `1.25×ATR15m` 防微结构秒扫）并温和锚定筹码墙外侧；
+ *      - 止损：波动率自适应 `2.2×ATR15m`（落在 4 切分验证 `2.0–2.5×ATR` 全正高原，严格 ≥ `max(0.9%, 2.05×ATR15m)` 对齐风控 `2.0×ATR` 底线）并避开近端筹码峰 POC 内侧；
  *      - 止盈：远端 `4.5R` Maker 限价止盈（吃满右尾肥尾 + 低 Maker 费率，遇 `2.2R–5.5R` 区间清算磁吸顺延对齐）；
  *      - 仓位与杠杆：档位单笔风险 × BTC 4h 逆势半仓系数 × CPPI 回撤降档 × Switch A 强平距 ≥ 2.5×SL 安全杠杆帽；
  *      - 持仓管理：绝不中途主观割肉，全部交由 30s 本地机械守卫（`1.5R` 保本 → `1.8R` 锁利 `+0.6R` → `2.5R+` 宽追踪）+ `24h` 时间止损；
@@ -126,8 +126,8 @@ export function deriveQuantStructuralLevels(input: {
   const tpRMult = Math.max(2.0, input.takeProfitRMultiple ?? QUANT_TAKE_PROFIT_R_MULTIPLE);
 
   const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
-  // 严格保证高于 0.9%、4×双边手续费，且 ≥ 1.25×ATR15m（给 1.2×ATR 风控地板留足取整余量）
-  const minSlPct = Math.max(0.9, roundTripFeeRate * 100 * 4, atr15mPct * 1.25);
+  // 严格保证高于 0.9%、4×双边手续费，且 ≥ 2.05×ATR15m（与 RiskEngine 2.0×ATR15m 硬底线对齐并留足取整余量，防高波币自撞风控死循环）
+  const minSlPct = Math.max(0.9, roundTripFeeRate * 100 * 4, atr15mPct * 2.05);
   const maxSlPct = Math.max(minSlPct, 6.0);
 
   let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
@@ -140,6 +140,22 @@ export function deriveQuantStructuralLevels(input: {
       if (wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
         slPct = clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
         anchoredToWall = true;
+      }
+    }
+    // 对齐 RiskEngine 筹码峰 POC 防守墙护栏：若初始止损恰好落入近端 POC 内侧禁设带，自动外推至 POC 外侧 +0.15% 缓冲
+    const poc = volumeProfile.poc;
+    if (typeof poc === 'number' && Number.isFinite(poc) && poc > 0 && entryPrice > 0) {
+      const wallProximityPct = Math.min(2.5, Math.max(0.8, atr15mPct));
+      const candidateStop = isLong ? entryPrice * (1 - slPct / 100) : entryPrice * (1 + slPct / 100);
+      const tuckedInsideLong = isLong && poc < entryPrice && candidateStop >= poc;
+      const tuckedInsideShort = !isLong && poc > entryPrice && candidateStop <= poc;
+      if (tuckedInsideLong || tuckedInsideShort) {
+        const gapPct = (Math.abs(poc - candidateStop) / entryPrice) * 100;
+        if (gapPct <= wallProximityPct) {
+          const pocDistPct = (Math.abs(entryPrice - poc) / entryPrice) * 100;
+          slPct = Math.max(slPct, pocDistPct + 0.15);
+          anchoredToWall = true;
+        }
       }
     }
   }
