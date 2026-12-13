@@ -1452,6 +1452,8 @@ export function scoreAi500Symbol(
   if (abs24h > 60) {
     lateBlowoffPenalty += 8;
     tags.push(`日内透支警示(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
+  } else if (dir !== 0 && movedAlongDir && input.changePercent24h * dir >= 18) {
+    tags.push(`24h大幅加速(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
   }
   lateBlowoffPenalty = Math.min(20, lateBlowoffPenalty);
 

@@ -1490,8 +1490,8 @@ test('★★★ #153 P1 #9/#10 & P2 #13：auto 限价 <75 不被 0c 误杀、默
   assert.equal(v2Bal.enableAi500V3, true);
   assert.equal(v2Bal.btcMacroRegimeMode, 'block_counter');
   assert.equal(v2Bal.entryMode, 'market');
-  assert.equal(v2Agg.riskPerTradePercent, 3.5);
-  assert.equal(v2Agg.maxDirectionalRiskPercent, 9.0);
+  assert.equal(v2Agg.riskPerTradePercent, 2.5);
+  assert.equal(v2Agg.maxDirectionalRiskPercent, 6.5);
   assert.equal(v2Agg.enableAi500V3, true);
 
   // 2) entryMode:'auto' + allowWatchTier:true 下，<75 回踩限价单不再被 RiskEngine 0c 静默全拒

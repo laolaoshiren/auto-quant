@@ -245,6 +245,10 @@ export interface ManagedRadarGuardEntry {
   atr15mPct?: number | null;
   /** 可选近端筹码峰 POC 价格，用于拦截贴在防守墙内侧的无效初始止损。 */
   poc?: number | null;
+  /** 可选 4h / 24h 涨跌幅 %（带符号，用于 24h 极端加速段防穿仓缩仓护栏）。 */
+  change4hPct?: number | null;
+  change24hPct?: number | null;
+  distEma20Atr?: number | null;
 }
 
 export interface ManagedWideTrailFloor {
@@ -325,6 +329,27 @@ export interface ManagedEntryGuardContext {
   allowLosingManualClose?: boolean;
   /** 可选初始止损最小 `ATR15m` 倍数（默认 `2.0`，对齐 4 切分 OOS 全正高原与仓位可开性估算）。 */
   minInitialStopAtr15m?: number;
+  /**
+   * 可选初始止损最小百分比地板（默认 `0.9` = 0.9%，与 `quant/decider.ts` 和 `managedReplay.ts` 1:1 对齐；
+   * 显式传 `0` 关闭）。防止低波主流币 `0.6%–0.75%` 极窄止损把名义价值放大至数倍权益并被手续费/正常影线扫出。
+   */
+  minInitialStopPct?: number;
+  /**
+   * 可选单仓最大名义价值占账户权益倍数（默认 `1.8`，90d 4 宇宙 WFO 验证 1.5×–2.0× 宽高原全胜；
+   * 显式传 `0` 关闭）。开仓与加仓合并总额同口径封顶，彻底消除低波窄损/连加叠仓造成的过山车波动与手续费黑洞。
+   */
+  maxSingleNotionalEquityRatio?: number;
+  /**
+   * 可选单笔持仓最多允许的金字塔加仓次数（默认 `1`；`Infinity` 表示不限）。
+   * 防止反复连加 2–3 次抬高合并均价，把大波段赢家磨成微利或亏损。
+   */
+  maxAddsPerPosition?: number;
+  /** 当前持仓各标的已成交金字塔加仓次数（symbol → count，供 `maxAddsPerPosition` 校验）。 */
+  addCountBySymbol?: ReadonlyMap<string, number>;
+  /** 24h 顺向极端加速防穿仓缩仓门槛（默认 `18` = 18%，配合 `extreme24hMinAtr15mPct = 1.8` 触发单笔风险 `×0.50`）。 */
+  extreme24hScaleThresholdPct?: number;
+  extreme24hMinAtr15mPct?: number;
+  extreme24hRiskScale?: number;
   /** 可选震荡态动态最大并发持仓数上限（如 BTC 4h `range_chop` 且 `ER < 0.25` 时收紧至 `1`）。 */
   effectiveMaxPositions?: number;
   /** 触发 `effectiveMaxPositions` 时的中文说明标签。 */
@@ -352,6 +377,12 @@ export const MANAGED_GUARD_DEFAULTS = {
   watchMaxLeverageAlt: 8,
   maxDirectionalRiskPercent: 3.0,
   minInitialStopAtr15m: 2.0,
+  minInitialStopPct: 0.9,
+  maxSingleNotionalEquityRatio: 1.8,
+  maxAddsPerPosition: 1,
+  extreme24hScaleThresholdPct: 18,
+  extreme24hMinAtr15mPct: 1.8,
+  extreme24hRiskScale: 0.5,
   sameSideCorrelationThreshold: 0.7,
   sameSideCorrelationScale: 0.5,
 } as const;
@@ -619,7 +650,27 @@ export class RiskEngine {
         ? Math.min(Math.round(addLeverage), maxLeverage)
         : Math.min(risk.defaultLeverage, maxLeverage);
 
-    /* 单仓名义上限减去已有敞口，剩下的才是这次能加的。适配 marginBasedLimit 口径。 */
+    /* 同一持仓金字塔加仓次数硬上限（默认 1 次，防止 2–3 次高位连加抬高均价把大肉磨碎）。 */
+    if (env.managedGuard !== undefined) {
+      const maxAdds =
+        env.managedGuard.maxAddsPerPosition !== undefined &&
+        Number.isFinite(env.managedGuard.maxAddsPerPosition)
+          ? Math.max(0, Math.floor(env.managedGuard.maxAddsPerPosition))
+          : env.managedGuard.maxAddsPerPosition === Number.POSITIVE_INFINITY
+            ? Number.POSITIVE_INFINITY
+            : MANAGED_GUARD_DEFAULTS.maxAddsPerPosition;
+      const existingAdds = env.managedGuard.addCountBySymbol?.get(decision.symbol) ?? 0;
+      if (Number.isFinite(maxAdds) && existingAdds >= maxAdds) {
+        return {
+          ok: false,
+          reason:
+            `金字塔加仓次数已达上限（智能托管硬护栏）：${decision.symbol} 本笔持仓已加仓 ${existingAdds}/${maxAdds} 次，` +
+            `禁止高位继续叠仓抬高均价与放大手续费，请继续 hold 交由宽追踪与远端止盈管理。`,
+        };
+      }
+    }
+
+    /* 单仓名义上限减去已有敞口，剩下的才是这次能加的。适配 marginBasedLimit 口径，同时严守智能托管单仓名义硬上限。 */
     const useMarginLimit = risk.marginBasedLimit === true;
     const maxRatio = isMajorSymbol(decision.symbol)
       ? risk.btcEthMaxPositionValueRatio
@@ -637,20 +688,45 @@ export class RiskEngine {
       room = cap - position.notional;
     }
 
+    let cappedByManagedNotionalRatio = false;
+    let managedSingleRatio = 0;
+    if (env.managedGuard !== undefined) {
+      managedSingleRatio =
+        env.managedGuard.maxSingleNotionalEquityRatio !== undefined &&
+        Number.isFinite(env.managedGuard.maxSingleNotionalEquityRatio) &&
+        env.managedGuard.maxSingleNotionalEquityRatio >= 0
+          ? env.managedGuard.maxSingleNotionalEquityRatio
+          : MANAGED_GUARD_DEFAULTS.maxSingleNotionalEquityRatio;
+      if (managedSingleRatio > 0 && env.account.equity > 0) {
+        const managedCap = env.account.equity * managedSingleRatio;
+        const managedRoom = managedCap - position.notional;
+        if (managedRoom < room) {
+          room = managedRoom;
+          cap = managedCap;
+          cappedByManagedNotionalRatio = true;
+        }
+      }
+    }
+
+    const exchangeMinForRoom = Math.max(0, env.minNotionalOf(decision.symbol));
     if (
       !Number.isFinite(risk.maxMarginUsage) ||
       risk.maxMarginUsage < 0 ||
       !Number.isFinite(maxRatio) ||
       maxRatio < 0 ||
       !Number.isFinite(room) ||
-      !(room > 0)
+      !(room > 0) ||
+      (cappedByManagedNotionalRatio && exchangeMinForRoom > 0 && room < exchangeMinForRoom)
     ) {
       return {
         ok: false,
-        reason: useMarginLimit
-          ? `${decision.symbol} 可用保证金或保证金占用已达上限（当前敞口 $${position.notional.toFixed(2)}），没有加仓空间。`
-          : `${decision.symbol} 的敞口 $${position.notional.toFixed(2)} 已达单仓上限 ` +
-            `$${cap.toFixed(2)}（权益的 ${maxRatio} 倍），没有加仓空间。`,
+        reason: cappedByManagedNotionalRatio
+          ? `${decision.symbol} 当前敞口 $${position.notional.toFixed(2)} 已逼近/达到单仓名义硬上限 ` +
+            `$${cap.toFixed(2)}（权益 ${managedSingleRatio.toFixed(1)}×，剩余空间 $${Math.max(0, room).toFixed(2)}），禁止继续加仓放大波动与手续费。`
+          : useMarginLimit
+            ? `${decision.symbol} 可用保证金或保证金占用已达上限（当前敞口 $${position.notional.toFixed(2)}），没有加仓空间。`
+            : `${decision.symbol} 的敞口 $${position.notional.toFixed(2)} 已达单仓上限 ` +
+              `$${cap.toFixed(2)}（权益的 ${maxRatio} 倍），没有加仓空间。`,
       };
     }
 
@@ -1560,6 +1636,7 @@ export class RiskEngine {
      */
     const rollingPending = new Set<string>(env.pendingSymbols ?? []);
     const rollingPendingMargin = new Map<string, number>(env.pendingMarginBySymbol ?? []);
+    const rollingAddCounts = new Map<string, number>(env.managedGuard?.addCountBySymbol ?? []);
     const baseAiNativeGuard = activeAiNativeGuardOf(env);
     const rollingPendingExposures = new Map<string, DirectionalExposureItem>(
       (env.managedGuard?.pendingExposures ?? baseAiNativeGuard?.pendingExposures ?? []).map((item) => [
@@ -1738,6 +1815,7 @@ export class RiskEngine {
         const rollingManagedGuard: ManagedEntryGuardContext | undefined = env.managedGuard
           ? {
               ...env.managedGuard,
+              addCountBySymbol: rollingAddCounts,
               pendingExposures: [...rollingPendingExposures.values(), ...batchOpenedExposures],
             }
           : undefined;
@@ -1754,6 +1832,7 @@ export class RiskEngine {
         if (verdict.ok) {
           approved.push(verdict.decision);
           entriesThisCycle += 1;
+          rollingAddCounts.set(decision.symbol, (rollingAddCounts.get(decision.symbol) ?? 0) + 1);
           const existing = rollingPositions.get(decision.symbol);
           const snapshot = env.snapshots.get(decision.symbol);
           const price = snapshot?.price ?? existing?.markPrice ?? 0;
@@ -2763,6 +2842,21 @@ export class RiskEngine {
         managedGuard.minInitialStopAtr15m > 0
           ? managedGuard.minInitialStopAtr15m
           : MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m;
+      const minInitStopPct =
+        managedGuard.minInitialStopPct !== undefined &&
+        Number.isFinite(managedGuard.minInitialStopPct) &&
+        managedGuard.minInitialStopPct >= 0
+          ? managedGuard.minInitialStopPct
+          : MANAGED_GUARD_DEFAULTS.minInitialStopPct;
+      if (minInitStopPct > 0 && stopDistancePercent + 1e-9 < minInitStopPct) {
+        return {
+          ok: false,
+          reason:
+            `初始止损过窄拦截（${minInitStopPct.toFixed(1)}% 最小波动底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
+            `< ${minInitStopPct.toFixed(2)}%。过窄止损会把名义价值放大至数倍权益并让手续费/滑点吞噬大比例风险预算，` +
+            `请将止损放到真实结构失效位之外（≥ max(${minInitStopPct.toFixed(1)}%, ${minInitStopAtr.toFixed(1)}×ATR15m)）或直接观望。`,
+        };
+      }
       const entryAtr15mPct =
         radarEntry?.atr15mPct ?? managedGuard.atr15mBySymbol?.get(symbol) ?? null;
       if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
@@ -3065,6 +3159,46 @@ export class RiskEngine {
             `同向高相关缩仓(r=${sameSideCorr.toFixed(2)}≥${corrThreshold.toFixed(2)})×${rawCorrScale}（单笔上限 ${corrCapPct.toFixed(2)}%）`,
           );
         }
+
+        // 24h 极端加速段防穿仓缩仓：顺向 24h 已暴走 ≥ 18% 且高波动 ATR15m ≥ 1.8% 时自动半仓（不封杀真主浪，仅防山寨 STOP_MARKET 穿仓滑点暴亏）
+        if (!options.isAdd && radarEntry && activeRiskCapUsd !== null && activeRiskCapUsd > 0) {
+          const raw24h = radarEntry.change24hPct;
+          const rawAtr = radarEntry.atr15mPct ?? managedGuard.atr15mBySymbol?.get(symbol) ?? null;
+          const ext24hThr =
+            managedGuard.extreme24hScaleThresholdPct !== undefined &&
+            Number.isFinite(managedGuard.extreme24hScaleThresholdPct)
+              ? managedGuard.extreme24hScaleThresholdPct
+              : MANAGED_GUARD_DEFAULTS.extreme24hScaleThresholdPct;
+          const extAtrThr =
+            managedGuard.extreme24hMinAtr15mPct !== undefined &&
+            Number.isFinite(managedGuard.extreme24hMinAtr15mPct)
+              ? managedGuard.extreme24hMinAtr15mPct
+              : MANAGED_GUARD_DEFAULTS.extreme24hMinAtr15mPct;
+          const extScale =
+            managedGuard.extreme24hRiskScale !== undefined &&
+            Number.isFinite(managedGuard.extreme24hRiskScale)
+              ? managedGuard.extreme24hRiskScale
+              : MANAGED_GUARD_DEFAULTS.extreme24hRiskScale;
+          if (
+            typeof raw24h === 'number' &&
+            Number.isFinite(raw24h) &&
+            typeof rawAtr === 'number' &&
+            Number.isFinite(rawAtr) &&
+            ext24hThr > 0 &&
+            extAtrThr > 0 &&
+            extScale > 0 &&
+            extScale < 1
+          ) {
+            const signed24h = isLong ? raw24h : -raw24h;
+            if (signed24h >= ext24hThr && rawAtr >= extAtrThr) {
+              activeRiskCapUsd = activeRiskCapUsd * extScale;
+              const extCapPct = (activeRiskCapUsd / account.equity) * 100;
+              riskCapLabels.push(
+                `24h极端加速防滑点缩仓(顺向${signed24h.toFixed(1)}%≥${ext24hThr}%·ATR${rawAtr.toFixed(2)}%)×${extScale}（单笔上限 ${extCapPct.toFixed(2)}%）`,
+              );
+            }
+          }
+        }
       }
 
       // 观察档半仓风险限制（仅 watchTierMode === 'half_risk' 时会走到此处）
@@ -3214,13 +3348,29 @@ export class RiskEngine {
     let riskGuardClamped = false;
     if (activeRiskCapUsd !== null && stopDistancePercent > 0) {
       riskCapNotional = (activeRiskCapUsd / stopDistancePercent) * 100;
-      if (notional > riskCapNotional) {
-        adjustments.push(
-          `名义价值已从 $${notional.toFixed(2)} 降至 $${riskCapNotional.toFixed(2)}（硬护栏：${riskCapLabels.join('；')}）。`,
-        );
-        notional = riskCapNotional;
-        riskGuardClamped = true;
+    }
+    // 智能托管单仓名义硬封顶（90d 4 宇宙 WFO 4/4 胜：单仓名义 ≤ 权益 1.8×，防低波窄止损放大名义与手续费）
+    if (managedGuard !== undefined && !options.isAdd && account.equity > 0) {
+      const maxSingleRatio =
+        managedGuard.maxSingleNotionalEquityRatio !== undefined &&
+        Number.isFinite(managedGuard.maxSingleNotionalEquityRatio) &&
+        managedGuard.maxSingleNotionalEquityRatio >= 0
+          ? managedGuard.maxSingleNotionalEquityRatio
+          : MANAGED_GUARD_DEFAULTS.maxSingleNotionalEquityRatio;
+      if (maxSingleRatio > 0) {
+        const singleNotionalCap = account.equity * maxSingleRatio;
+        if (riskCapNotional === null || singleNotionalCap < riskCapNotional) {
+          riskCapNotional = singleNotionalCap;
+          riskCapLabels.push(`单仓名义上限 ${maxSingleRatio.toFixed(1)}×权益($${singleNotionalCap.toFixed(2)})`);
+        }
       }
+    }
+    if (riskCapNotional !== null && notional > riskCapNotional) {
+      adjustments.push(
+        `名义价值已从 $${notional.toFixed(2)} 降至 $${riskCapNotional.toFixed(2)}（硬护栏：${riskCapLabels.join('；')}）。`,
+      );
+      notional = riskCapNotional;
+      riskGuardClamped = true;
     }
 
     /* --- 9b. 单笔风险预算下限（固定策略模式专用；智能托管模式由 managedGuard 跳过防误杀窄止损主流单） --- */

@@ -511,7 +511,7 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   const agg = MANAGED_RISK_PROFILES.aggressive;
   assert.equal(clampedAgg.riskControl.requireStopLoss, true);
   assert.equal(clampedAgg.riskControl.marginBasedLimit, true, '旧生产进取档 marginBasedLimit=false 重启后必须自动升级为 true');
-  assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 3.5%');
+  assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 2.5%');
   assert.equal(clampedAgg.riskControl.trailingStopPercent, agg.trailingFloorPct, '旧存量进取档 2.5% 追踪必须升级对齐 3.5%');
   assert.equal(clampedAgg.riskControl.maxPositions, agg.maxPositions, '进取档持仓数上限须收拢至 4 切分 OOS 验证的精选 2 仓');
   assert.equal(agg.maxPositions, 2);
@@ -537,7 +537,7 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
     AI_MANAGED_HARD_LIMITS.maxTotalDrawdownPercent,
   );
 
-  // Switch A 回归：线上存量落库 5.5% 的进取档重启加载时必须自动收拢到 3.5%，用户显式调低至 2.5% 则保持不变
+  // Switch A + WFO 帕累托回归：线上存量落库 5.5%/3.5% 的进取档重启加载时必须自动收拢到 2.5%，用户显式调低至 1.8% 则保持不变
   const legacyHighRiskAgg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     managedRiskProfile: 'aggressive',
@@ -548,21 +548,34 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   });
   assert.equal(
     clampAiManagedHardLimits(legacyHighRiskAgg).riskControl.riskPerTradePercent,
-    3.5,
-    '旧存量进取档 5.5% 重启加载必须强制钳制收拢至 3.5%',
+    2.5,
+    '旧存量进取档 5.5% 重启加载必须强制钳制收拢至 2.5%',
+  );
+  const legacy35Agg = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('aggressive'),
+    managedRiskProfile: 'aggressive',
+    riskControl: {
+      ...unboundedAiManagedConfig('aggressive').riskControl,
+      riskPerTradePercent: 3.5,
+    },
+  });
+  assert.equal(
+    clampAiManagedHardLimits(legacy35Agg).riskControl.riskPerTradePercent,
+    2.5,
+    '旧存量进取档 3.5% 重启加载必须强制钳制收拢至 2.5%',
   );
   const customLowerAgg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     managedRiskProfile: 'aggressive',
     riskControl: {
       ...unboundedAiManagedConfig('aggressive').riskControl,
-      riskPerTradePercent: 2.5,
+      riskPerTradePercent: 1.8,
     },
   });
   assert.equal(
     clampAiManagedHardLimits(customLowerAgg).riskControl.riskPerTradePercent,
-    2.5,
-    '低于档位上限的自定义单笔风险预算（2.5%）必须保留不被抬高',
+    1.8,
+    '低于档位上限的自定义单笔风险预算（1.8%）必须保留不被抬高',
   );
   const overLimitCons = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('conservative'),
@@ -646,7 +659,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       floor: MANAGED_RISK_PROFILES.aggressive.trailingFloorPct,
       halve: MANAGED_RISK_PROFILES.aggressive.allowMajorAltHalving,
     },
-    { risk: 3.5, dir: 9, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: false },
+    { risk: 2.5, dir: 6.5, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: false },
   );
 
   for (const id of ['conservative', 'balanced', 'aggressive'] as const) {

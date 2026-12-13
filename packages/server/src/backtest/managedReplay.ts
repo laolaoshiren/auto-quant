@@ -231,6 +231,8 @@ export interface ReplayProfileConfig {
   sameSideCorrelationScale?: number;
   /** 可选（Phase 4 离线实验，默认 `0.70`）：触发 `sameSideCorrelationScale` 的同向 48 根 15m 收益 Pearson 相关系数阈值。 */
   sameSideCorrelationThreshold?: number;
+  /** 可选：单仓最大名义价值占权益倍数（如 `1.8`，90d 4 宇宙 WFO 4/4 胜；省略时不改变旧合成单测）。 */
+  maxSingleNotionalRatio?: number;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -596,11 +598,12 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
     },
     {
       id: 'v2_aggressive',
-      name: '进取档 (3.5%风险/1.5R保本/2.5R宽追踪/CPPI/AI500v3)',
+      name: '进取档 (2.5%风险/1.5R保本/2.5R宽追踪/单仓≤1.8×/CPPI/AI500v3)',
       baseProfile: 'aggressive',
       maxPositions: 2,
-      riskPerTradePercent: 3.5,
-      maxDirectionalRiskPercent: 9.0,
+      riskPerTradePercent: 2.5,
+      maxDirectionalRiskPercent: 6.5,
+      maxSingleNotionalRatio: 1.8,
       minScoreThreshold: 75,
       allowWatchTier: false,
       breakevenTriggerR: 1.5,
@@ -2367,7 +2370,15 @@ export function runManagedReplay(
 
       const riskUsd = (equityNow * effectiveRiskPct) / 100;
       const slDist = Math.abs(plannedEntry - stopLoss);
-      const targetNotional = slDist > 0 ? (riskUsd / slDist) * plannedEntry : equityNow * 0.5;
+      let targetNotional = slDist > 0 ? (riskUsd / slDist) * plannedEntry : equityNow * 0.5;
+      if (
+        profile.maxSingleNotionalRatio !== undefined &&
+        Number.isFinite(profile.maxSingleNotionalRatio) &&
+        profile.maxSingleNotionalRatio > 0 &&
+        equityNow > 0
+      ) {
+        targetNotional = Math.min(targetNotional, equityNow * profile.maxSingleNotionalRatio);
+      }
 
       // 可选 Switch A 强平距 ≥ N×SL 硬约束自动降杠杆
       let plannedLeverage = strategyConfig.riskControl.altcoinMaxLeverage;
@@ -2450,6 +2461,12 @@ export function runManagedReplay(
           watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
           watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
           maxDirectionalRiskPercent: effectiveMaxDirPct,
+          maxSingleNotionalEquityRatio:
+            profile.maxSingleNotionalRatio !== undefined &&
+            Number.isFinite(profile.maxSingleNotionalRatio) &&
+            profile.maxSingleNotionalRatio >= 0
+              ? profile.maxSingleNotionalRatio
+              : 0,
           pendingExposures,
         },
       };

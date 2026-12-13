@@ -92,7 +92,9 @@ export interface TacticsInput {
   minQty?: number | null;
   /** 本笔持仓已发生过的部分减仓次数（默认 0）。 */
   partialCloseCount?: number;
-  /** 智能托管风险档位（进取档放宽无风险金字塔加仓起点至 R ≥ 0.85）。 */
+  /** 本笔持仓已成交的金字塔加仓次数（默认 0；≥ 1 时关闭继续滚仓提示，与 RiskEngine 1 次硬上限对齐）。 */
+  addCount?: number;
+  /** 智能托管风险档位。 */
   riskProfile?: ManagedRiskProfileId;
   nowMs?: number;
 }
@@ -226,6 +228,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     (oiChangePct !== null && oiChangePct <= -5);
 
   const partialCloseCount = Math.max(0, Math.floor(input.partialCloseCount ?? 0));
+  const addCount = Math.max(0, Math.floor(input.addCount ?? 0));
   const remainingNotional = pos.notional > 0 ? pos.notional : pos.quantity * mark;
   const effectiveMinNotional = Math.max(input.minNotionalUsd ?? 12, 5);
   const stepSize =
@@ -281,6 +284,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const minBufferPct = 0.012;
 
   const canZeroRiskPyramid =
+    addCount < 1 &&
     currentR >= pyramidMinR &&
     breakevenGap > 0 &&
     (breakevenBufferAtr === null

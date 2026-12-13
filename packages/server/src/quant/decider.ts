@@ -380,7 +380,10 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
     const effectiveRiskPct = config.riskControl.riskPerTradePercent * macroScale * cppiScale;
     const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
     const slDist = Math.abs(entryPrice - levels.stopLoss);
-    const rawNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
+    const uncappedNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
+    // 与 RiskEngine 1:1 对齐：单仓名义硬封顶 ≤ 1.8× 权益（90d 4 宇宙 WFO 4/4 全胜，防窄止损放大手续费与波动）
+    const rawNotional =
+      accountEquity > 0 ? Math.min(uncappedNotional, accountEquity * 1.8) : uncappedNotional;
     const rawExchangeMin = dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5;
     const exchangeMin = Number.isFinite(rawExchangeMin) && rawExchangeMin >= 0 ? rawExchangeMin : 5;
     const bypassArtificialMin =

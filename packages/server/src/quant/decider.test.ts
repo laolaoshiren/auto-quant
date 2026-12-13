@@ -189,7 +189,40 @@ test('runQuantDecisionCycle 遵守 2 仓上限、过滤压缩/贴墙/冷却与�
   assert.equal(result.decisions.find((d) => d.symbol === 'SOLUSDT')?.action, 'skip');
   const xrp = opens.find((d) => d.symbol === 'XRPUSDT')!;
   assert.equal(xrp.entryType, 'market');
-  assert.equal(xrp.riskUsd, 35);
+  assert.equal(xrp.riskUsd, 25);
+
+  // 低波动低 ATR 主流币（ATR=0.3%，0.9% 止损地板）：未封顶名义 $25/0.009=$2,777.8，必须受单仓名义 ≤ 1.8× 权益（$1,800）硬帽约束
+  const lowAtrRes = runQuantDecisionCycle({
+    cycleNumber: 43,
+    now: new Date('2026-12-04T04:15:00.000Z'),
+    config: cfg,
+    accountEquity: 1000,
+    availableBalance: 900,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'BTCUSDT',
+          score: 88,
+          bias: 'short',
+          metrics: { ...makeCandidate().metrics, price: 60000, atr15mPct: 0.3 },
+        }),
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: bearMacro,
+    btcBenchmarkLine: 'BTCUSDT 60000 · 4h -2.1%',
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  const btcOpen = lowAtrRes.decisions.find((d) => d.symbol === 'BTCUSDT' && d.action === 'open_short')!;
+  assert.ok(btcOpen, '低波 BTC 空单应正常产出开仓决策');
+  assert.ok(
+    (btcOpen.positionSizeUsd ?? 0) <= 1800.01,
+    `低波主流单仓名义须受 ≤ 1.8× 权益（$1800）封顶，实得 $${btcOpen.positionSizeUsd}`,
+  );
 
   // 附带 24h 时间止损论点
   assert.equal(result.pendingThesisPlans.get('XRPUSDT')?.timeStopHours, 24);

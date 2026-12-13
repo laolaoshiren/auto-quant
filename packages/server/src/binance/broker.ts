@@ -1,6 +1,7 @@
 import type { PositionSide } from '@aq/shared';
 import { createLogger } from '../logger.js';
 import { fetchAccountState, type AccountState } from './account.js';
+import { isMajorSymbol } from '@aq/shared';
 import type { BinanceMarketData } from './market.js';
 import type { BinanceRest } from './rest.js';
 import { fetchIncome } from './income.js';
@@ -214,6 +215,34 @@ export function paperSlippageRate(env: NodeJS.ProcessEnv = process.env): number 
   const parsed = Number(raw);
   if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_PAPER_SLIPPAGE_RATE;
   return Math.min(0.02, parsed);
+}
+
+/**
+ * 模拟盘市价止损（`STOP_MARKET`）默认保守滑点费率：
+ * - 主流币（BTC/ETH）5 bps（0.05%）；
+ * - 山寨币 12 bps（0.12%），更贴近急拉急砸时实盘市价止损的盘口滑点。
+ * 显式设置 `AQ_PAPER_STOP_SLIPPAGE_RATE` 时按其生效；显式设 `AQ_PAPER_SLIPPAGE_RATE=0` 时同步归零便于确定性回放。
+ */
+export const DEFAULT_PAPER_STOP_SLIPPAGE_RATE_MAJOR = 0.0005;
+export const DEFAULT_PAPER_STOP_SLIPPAGE_RATE_ALT = 0.0012;
+
+export function paperStopSlippageRate(
+  symbol: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const rawStop = env.AQ_PAPER_STOP_SLIPPAGE_RATE;
+  if (rawStop !== undefined && rawStop.trim() !== '') {
+    const parsed = Number(rawStop);
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.min(0.05, parsed);
+  }
+  const rawBase = env.AQ_PAPER_SLIPPAGE_RATE;
+  if (rawBase !== undefined && rawBase.trim() !== '') {
+    const parsedBase = Number(rawBase);
+    if (Number.isFinite(parsedBase) && parsedBase === 0) return 0;
+  }
+  return isMajorSymbol(symbol)
+    ? DEFAULT_PAPER_STOP_SLIPPAGE_RATE_MAJOR
+    : DEFAULT_PAPER_STOP_SLIPPAGE_RATE_ALT;
 }
 
 /** 模拟盘市价单按不利方向施加滑点：买单略贵、卖单略便宜。 */

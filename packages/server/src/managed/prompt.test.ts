@@ -42,6 +42,7 @@ import { isNoteTriggerCandidateEligible } from './noteTrigger.js';
 import {
   buildManagedPrompts,
   formatPocStopGuardHint,
+  formatTailChaseHints,
   MANAGED_PROMPT_CHAR_LIMIT,
   type ManagedSymbolDossier,
 } from './prompt.js';
@@ -339,8 +340,8 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
 
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
   assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
-  assert.match(bundle.systemPrompt, /3\.5%/);
-  assert.match(bundle.systemPrompt, /9\.0%/);
+  assert.match(bundle.systemPrompt, /2\.5%/);
+  assert.match(bundle.systemPrompt, /6\.5%/);
   assert.match(bundle.systemPrompt, /≥ 1\.5R/);
   assert.match(bundle.systemPrompt, /model_decision/);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
@@ -813,10 +814,10 @@ test('★ Prompt 同步渲染三段式阶梯锁利规则 + 深度防御 CPPI 动
   assert.match(bundle.systemPrompt, /\+2\.5R/);
   assert.match(bundle.systemPrompt, /动态 CPPI 降档/);
 
-  // Volatile User Prompt 同步展示深度防御降档横幅，并把同向总上限从 9.0% 同步缩容显示为 4.0%
+  // Volatile User Prompt 同步展示深度防御降档横幅，并把单笔预算从 2.5% 缩至 1.13%、同向总上限从 6.5% 缩容显示为 2.9%
   assert.match(bundle.userPrompt, /动态回撤降档\[深度防御 · 45%\]/);
-  assert.match(bundle.userPrompt, /有效预算 1\.57%/);
-  assert.match(bundle.userPrompt, /多头 0\.00%\/4\.0%/);
+  assert.match(bundle.userPrompt, /有效预算 1\.13%/);
+  assert.match(bundle.userPrompt, /多头 0\.00%\/2\.9%/);
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
 });
 
@@ -1348,8 +1349,8 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
   assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
   assert.match(
     bundle.systemPrompt,
-    /风控硬底线 ≥ 2\.0×ATR15m.*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
-    'systemPrompt 规则 7 须明示 2.0×ATR15m 初始止损硬底线与 take_profit 为 100% 全仓止盈',
+    /风控硬底线 ≥ max\(0\.9%, 2\.0×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
+    'systemPrompt 规则 7 须明示 max(0.9%, 2.0×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
   );
 });
 
@@ -1892,4 +1893,105 @@ test('★★★ 线上回归（BTC 13:23 / INIT 02:36）：候选卡片明示 PO
   // 4) POC 在盈利侧（做多时 POC 高于现价）或中性方向 → 不输出误导提示
   assert.equal(formatPocStopGuardHint(48412, 49000, 'long', 0.8), '');
   assert.equal(formatPocStopGuardHint(48412, 47675.9, 'neutral', 0.8), '');
+});
+
+test('★★★ 实盘追尾/加仓上限/1.8×名义帽回归：formatTailChaseHints 精准标记尖顶地板追尾与24h极端加速，addCount≥1 抑制二次加仓指引', () => {
+  // 1) 15m/1m 均在尖顶极值（≥92%）+ 24h极端加速（+22.4% & ATR 2.3%）→ 输出两条精准警示
+  const k15Pump = makeSeries(16, 10, 0.008, 15 * 60_000);
+  const k1mPump = makeSeries(20, k15Pump[k15Pump.length - 1]!.close * 0.99, 0.001, 60_000);
+  const pumpPeak = k1mPump[k1mPump.length - 1]!.high;
+  const pumpHints = formatTailChaseHints({
+    bias: 'long',
+    price: pumpPeak,
+    klines15m: k15Pump,
+    klines1m: k1mPump,
+    atr15mPct: 2.3,
+    change24hPct: 22.4,
+  });
+  assert.equal(pumpHints.length, 2);
+  assert.match(pumpHints[0]!, /⚠24h极端加速.*自动半仓×0\.5/);
+  assert.match(pumpHints[1]!, /⚠贴边极值.*尖顶端/);
+
+  // 2) 回踩中段（LIT 风格健康回踩，处区间 55%，24h +8%）→ 零噪音静默
+  const midPrice = (k15Pump[k15Pump.length - 12]!.low + pumpPeak) / 2;
+  const calmHints = formatTailChaseHints({
+    bias: 'long',
+    price: midPrice,
+    klines15m: k15Pump,
+    klines1m: k1mPump,
+    atr15mPct: 1.5,
+    change24hPct: 8.0,
+  });
+  assert.equal(calmHints.length, 0);
+
+  // 3) 候选卡片 tradabilityNote 体现 1.8× 单仓名义硬帽与 ≥0.9% 止损地板；且已加仓 1 次（addCount=1）时不再提示 ★可无风险加仓
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const held = makeDossier('SOLUSDT', 106, true);
+  const lowAtrBtc = makeDossier('BTCUSDT', 90_000, false);
+  lowAtrBtc.radar.metrics.atr15mPct = 0.35; // 2.0×ATR=0.70% < 0.9% 地板
+  const heldPos = {
+    id: 1,
+    traderId: 21,
+    symbol: 'SOLUSDT',
+    side: 'long' as const,
+    quantity: 2,
+    entryPrice: 100,
+    markPrice: 106,
+    leverage: 10,
+    liquidationPrice: 91,
+    unrealizedPnl: 12,
+    unrealizedPnlPercent: 60,
+    peakPnlPercent: 60,
+    marginUsed: 20,
+    notional: 212,
+    stopLoss: 96,
+    takeProfit: 120,
+    openedAt: '2026-12-13T00:00:00.000Z',
+    openReasoning: 'breakout',
+  };
+  const snap = {
+    symbol: 'SOLUSDT',
+    price: 106,
+    changePercent24h: 6,
+    volume24h: 100_000_000,
+    fundingRate: 0.0001,
+    timeframes: [],
+    derivatives: null,
+    quant: null,
+  } as unknown as MarketSnapshot;
+
+  const withoutAdd = buildManagedPrompts({
+    traderName: 'add-cap-check',
+    cycleNumber: 500,
+    now: new Date('2026-12-13T08:00:00.000Z'),
+    config: cfg,
+    account: { equity: 50, availableBalance: 30, unrealizedPnl: 12, marginUsed: 20, positionCount: 1 },
+    positions: [{ position: heldPos, snapshot: snap, holdingMinutes: 60 }],
+    pendingEntries: [],
+    dossiers: [held, lowAtrBtc],
+    radarLeaderboard: [held.radar, lowAtrBtc.radar],
+    btcBenchmarkLine: 'BTCUSDT 90000',
+    cycleIntervalMinutes: 15,
+    addCountBySymbol: new Map([['SOLUSDT', 0]]),
+  });
+  assert.match(withoutAdd.volatilePrompt, /★可无风险加仓/);
+  // 验证系统提示词明示单仓名义上限 ≤ 权益 1.8× 与单笔持仓最多加仓 1 次
+  assert.match(withoutAdd.systemPrompt, /权益 1\.8×/);
+  assert.match(withoutAdd.systemPrompt, /最多加仓 1 次/);
+
+  const withOneAdd = buildManagedPrompts({
+    traderName: 'add-cap-check',
+    cycleNumber: 501,
+    now: new Date('2026-12-13T08:15:00.000Z'),
+    config: cfg,
+    account: { equity: 50, availableBalance: 30, unrealizedPnl: 12, marginUsed: 20, positionCount: 1 },
+    positions: [{ position: heldPos, snapshot: snap, holdingMinutes: 75 }],
+    pendingEntries: [],
+    dossiers: [held, lowAtrBtc],
+    radarLeaderboard: [held.radar, lowAtrBtc.radar],
+    btcBenchmarkLine: 'BTCUSDT 90000',
+    cycleIntervalMinutes: 15,
+    addCountBySymbol: new Map([['SOLUSDT', 1]]),
+  });
+  assert.doesNotMatch(withOneAdd.volatilePrompt, /★可无风险加仓/, '已加仓 1 次的持仓不得再诱导二次金字塔滚仓');
 });

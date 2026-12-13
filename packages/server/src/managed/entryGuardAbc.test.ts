@@ -141,8 +141,8 @@ test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 180,
-        stopLoss: 59355,
-        takeProfit: 58150,
+        stopLoss: 59590, // 1.0% SL（≥ 0.9% 硬底线，纯测观察档护栏）
+        takeProfit: 57800,
       }),
     ],
     defaultEnv,
@@ -162,8 +162,8 @@ test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 180,
-        stopLoss: 59355,
-        takeProfit: 58150,
+        stopLoss: 59590, // 1.0% SL
+        takeProfit: 57800,
       }),
     ],
     offEnv,
@@ -185,8 +185,8 @@ test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 180,
-        stopLoss: 59355,
-        takeProfit: 58150,
+        stopLoss: 59590,
+        takeProfit: 57800,
       }),
     ],
     strictEnv,
@@ -270,7 +270,7 @@ test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker
     assert.ok((approved.riskUsd ?? 0) <= 1.001, `观察档风险应 ≤ $1.00，实际 ${approved.riskUsd}`);
     assert.ok(approved.adjustments.some((a) => a.includes('观察档')));
 
-    // 2. 小资金（$47）对观察档 BTC（最小名义 $100、0.6% SL → 最小风险 $0.60 > 1%=$0.47）在开启开关时明确拒绝
+    // 2. 小资金（$47）对观察档 BTC（最小名义 $100、1.0% SL → 最小风险 $1.00 > 1%=$0.47）在开启开关时明确拒绝
     const smallAcctBtc = engine.review(
       [
         makeDecision({
@@ -280,8 +280,8 @@ test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker
           limitPrice: 59100,
           leverage: 20,
           positionSizeUsd: 120,
-          stopLoss: 59454.6, // 0.6% stop distance
-          takeProfit: 58000,
+          stopLoss: 59691, // 1.0% stop distance（≥ 0.9% 硬底线，纯测观察档半风险拒单）
+          takeProfit: 57500,
         }),
       ],
       makeBaseEnv({
@@ -343,7 +343,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   const zecConsRisk = conservativeBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
   assert.ok(zecConsRisk <= 1.01, `稳健档已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecConsRisk.toFixed(2)}U`);
 
-  // 2) 进取档（aggressive）：Switch A 下修单笔硬封顶 3.5%、同向 9% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓，精确封顶至 3.5% ($3.50)
+  // 2) 进取档（aggressive）：4 宇宙 WFO 下修单笔硬封顶 2.5%、同向 6.5% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓，精确封顶至 2.5% ($2.50)
   const aggressiveBatch = engine.review(
     [
       makeDecision({
@@ -352,7 +352,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 354,
-        stopLoss: 59590, // 1.0% SL → clamped to 3.5% ($3.50)
+        stopLoss: 59590, // 1.0% SL → clamped to 1.8× equity ($180) / 2.5% ($2.50)
         takeProfit: 57500,
       }),
       makeDecision({
@@ -361,7 +361,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 10,
         positionSizeUsd: 200,
-        stopLoss: 729.3, // 2.0% SL → requested $4.00, clamped by 3.5% normal single-trade hard cap to ~$3.50 (NOT halved to $1!)
+        stopLoss: 729.3, // 2.0% SL → requested $4.00, clamped by 2.5% normal single-trade hard cap to ~$2.50 (NOT halved to $1!)
         takeProfit: 680,
       }),
     ],
@@ -373,8 +373,8 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   assert.equal(aggressiveBatch.approved.length, 2);
   const zecAggRisk = aggressiveBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
   assert.ok(
-    zecAggRisk >= 3.3 && zecAggRisk <= 3.55,
-    `进取档同向山寨不受半风险削减，但须严格受正常态 3.5% 单笔硬上限封顶（预期 ~$3.50，实际 ${zecAggRisk.toFixed(2)}U）`,
+    zecAggRisk >= 2.3 && zecAggRisk <= 2.55,
+    `进取档同向山寨不受半风险削减，但须严格受正常态 2.5% 单笔硬上限封顶（预期 ~$2.50，实际 ${zecAggRisk.toFixed(2)}U）`,
   );
 
   // 3) 同向总风险满额（显式 3.0% 或档位上限）：BTC + ZEC 吃满额度，第 3 笔同向 NEAR 被拒，反向 SOL 正常放行
@@ -385,9 +385,9 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         action: 'open_short',
         entryType: 'market',
         leverage: 15,
-        positionSizeUsd: 236,
-        stopLoss: 59590, // 1.0% SL → 0.004 * 590 = $2.36 (2.36%)
-        takeProfit: 57500,
+        positionSizeUsd: 177,
+        stopLoss: 59785, // 1.33% SL，名义 $177 (≤ 1.8×权益) → 0.003 * 785 = $2.355 (2.36%)
+        takeProfit: 56500,
       }),
       makeDecision({
         symbol: 'ZECUSDT',
@@ -630,8 +630,8 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /偏离 15m EMA20 ≥ 2\.2×ATR 急拉过伸/);
   assert.match(bundle.systemPrompt, /model_decision/);
 
-  // Volatile prompt 进取档使用 9.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
-  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/9\.0% · 空头 1\.07%\/9\.0%\(含主流\)/);
+  // Volatile prompt 进取档使用 6.5% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
+  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/6\.5% · 空头 1\.07%\/6\.5%\(含主流\)/);
 
   // 标的档案移除旧观察档干扰标签，保留急拉过伸警示；小资金 (<$300) 与 RiskEngine 同口径展示真实 exchangeMin ($5) 与档位杠杆上限 (15x)
   assert.doesNotMatch(bundle.volatilePrompt, /\[观察档<75:/);

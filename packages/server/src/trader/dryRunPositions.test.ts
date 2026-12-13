@@ -134,8 +134,9 @@ test('★★★ 模拟盘的保护单必须真的会触发（不能永远停在 
     '★ 止盈判据同理',
   );
   assert.ok(
-    /const exitPrice = hitStop \? \(stop as number\) : \(target as number\)/.test(body),
-    '★ 成交价必须是【触发价】而不是标记价 —— 否则"止损距离"的归因会被污染',
+    /applyPaperSlippage\(stop as number, isLong \? 'SELL' : 'BUY', stopSlipRate\)/.test(body) &&
+      /: \(target as number\)/.test(body),
+    '★ 模拟盘止损必须以触发价为锚施加保守穿仓滑点，止盈按 Maker 目标价精确结算',
   );
   assert.ok(
     /await input\.bookClosedPosition\(\s*local,\s*reason,\s*exitPrice,\s*exitFee,\s*entryFee(?:,\s*triggeredOrderId)?,?\s*\)/.test(

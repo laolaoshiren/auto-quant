@@ -3,7 +3,11 @@
  */
 import { normalizeSymbol, type CloseReason, type PositionSide } from '@aq/shared';
 
-import type { ExchangePosition } from '../binance/broker.js';
+import {
+  applyPaperSlippage,
+  paperStopSlippageRate,
+  type ExchangePosition,
+} from '../binance/broker.js';
 import {
   normalizeMarginMode,
   orders as orderStore,
@@ -129,12 +133,18 @@ export async function settleDryRunPositionsForTrader(input: {
     }
 
     const reason: CloseReason = hitStop ? 'stop_loss' : 'take_profit';
-    const exitPrice = hitStop ? (stop as number) : (target as number);
+    const stopSlipRate = hitStop ? paperStopSlippageRate(local.symbol) : 0;
+    const exitPrice = hitStop
+      ? applyPaperSlippage(stop as number, isLong ? 'SELL' : 'BUY', stopSlipRate)
+      : (target as number);
     const triggeredOrderId = hitStop ? local.stop_order_id : local.tp_order_id;
 
     input.onInfo(
       `[模拟盘] ${local.symbol} ${isLong ? '多头' : '空头'} 的` +
-        `${hitStop ? '止损' : '止盈'} ${exitPrice} 已被标记价 ${mark} 触发，按触发价结算。`,
+        `${hitStop ? '止损' : '止盈'} ${hitStop ? stop : target} 已被标记价 ${mark} 触发，` +
+        (hitStop && stopSlipRate > 0
+          ? `按含 ${(stopSlipRate * 100).toFixed(2)}% 模拟止损滑点成交价 ${exitPrice} 结算。`
+          : `按触发价 ${exitPrice} 结算。`),
     );
 
     const { entryFee, exitFee } = input.dryRunRoundTripFee(exitPrice, local.quantity);

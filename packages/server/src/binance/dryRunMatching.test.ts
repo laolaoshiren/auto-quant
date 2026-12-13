@@ -38,7 +38,10 @@ import {
   applyPaperSlippage,
   BinanceBroker,
   DEFAULT_PAPER_SLIPPAGE_RATE,
+  DEFAULT_PAPER_STOP_SLIPPAGE_RATE_ALT,
+  DEFAULT_PAPER_STOP_SLIPPAGE_RATE_MAJOR,
   paperSlippageRate,
+  paperStopSlippageRate,
 } from './broker.js';
 import type { BinanceRest } from './rest.js';
 import type { BinanceMarketData } from './market.js';
@@ -407,4 +410,17 @@ test('★★★ Switch B & P1-1：模拟盘支持 GTX Post-Only 拒绝（-5022�
     closePosition: true,
   });
   assert.equal(algo.triggerPrice, 98_000.1);
+});
+
+test('★★★ 模拟盘 STOP_MARKET 真实滑点率：主流 5bps / 山寨 12bps，AQ_PAPER_SLIPPAGE_RATE=0 时归零，支持自定义环境变量', () => {
+  assert.equal(DEFAULT_PAPER_STOP_SLIPPAGE_RATE_MAJOR, 0.0005);
+  assert.equal(DEFAULT_PAPER_STOP_SLIPPAGE_RATE_ALT, 0.0012);
+  assert.equal(paperStopSlippageRate('BTCUSDT', {}), 0.0005);
+  assert.equal(paperStopSlippageRate('ETHUSDT', {}), 0.0005);
+  assert.equal(paperStopSlippageRate('SOLUSDT', {}), 0.0012);
+  assert.equal(paperStopSlippageRate('POWERUSDT', {}), 0.0012);
+  // 全局关闭模拟滑点时，止损滑点同步归零（确定性测试不受影响）
+  assert.equal(paperStopSlippageRate('SOLUSDT', { AQ_PAPER_SLIPPAGE_RATE: '0' }), 0);
+  // 显式指定 AQ_PAPER_STOP_SLIPPAGE_RATE 优先生效
+  assert.equal(paperStopSlippageRate('BTCUSDT', { AQ_PAPER_STOP_SLIPPAGE_RATE: '0.0025' }), 0.0025);
 });

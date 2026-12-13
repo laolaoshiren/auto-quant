@@ -612,7 +612,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     id: 'aggressive',
     label: '进取',
     shortLabel: '进取',
-    tagline: '最多 2 仓 · 主流 30x / 山寨 15x · 单笔 3.5% · 同向 9%，小资金精选波段复利',
+    tagline: '最多 2 仓 · 主流 30x / 山寨 15x · 单笔 2.5% · 同向 6.5% · 单仓 ≤ 1.8× 权益，小资金稳健波段复利',
     maxPositions: 2,
     btcEthMaxLeverage: 30,
     altcoinMaxLeverage: 15,
@@ -621,8 +621,8 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 85,
     maxDailyLossPercent: 20,
     maxTotalDrawdownPercent: 40,
-    riskPerTradePercent: 3.5,
-    maxDirectionalRiskPercent: 9,
+    riskPerTradePercent: 2.5,
+    maxDirectionalRiskPercent: 6.5,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
     trailingAtrMultiple: 2.5,
@@ -877,7 +877,7 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       : cb.maxTotalDrawdownPercent;
 
   // 旧存量进取/平衡档配置若仍落库在历史默认值 2%（或非法非正数），自动升级对齐档位真实风险预算；
-  // 同时强制钳制 riskPerTradePercent <= limits.riskPerTradePercent，使线上存量落库 5.5% 的进取档重启即自动收拢至 3.5%（Half-Kelly）。
+  // 同时强制钳制 riskPerTradePercent <= limits.riskPerTradePercent，使线上存量落库 5.5%/3.5% 的进取档重启即自动收拢至 2.5%（4 宇宙 WFO 帕累托最优）。
   const alignedRiskPerTrade =
     !Number.isFinite(rc.riskPerTradePercent) ||
     rc.riskPerTradePercent <= 0 ||

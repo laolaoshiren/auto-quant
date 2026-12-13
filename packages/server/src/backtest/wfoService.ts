@@ -217,6 +217,7 @@ export function buildProductionQuantReplayProfile(input: {
     maxPositions: params.maxPositions,
     riskPerTradePercent: params.riskPerTradePercent,
     maxDirectionalRiskPercent: maxDirRisk,
+    maxSingleNotionalRatio: 1.8,
     minScoreThreshold: params.minScoreThreshold,
     allowWatchTier: false,
     breakevenTriggerR: params.breakevenTriggerR,

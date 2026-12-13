@@ -156,16 +156,20 @@ test('★★★ 模拟盘空头止损触发：止损单立刻标 FILLED 并回�
   assert.equal(remainingMarks.length, 0);
   assert.equal(bookedCalls.length, 1);
   assert.equal(bookedCalls[0]!.reason, 'stop_loss');
-  assert.equal(bookedCalls[0]!.exitPrice, 0.00528);
+  const expectedSlFill = 0.00528 * (1 + 0.0012); // 山寨空头市价止损按默认 12bps 保守滑点上浮
+  assert.ok(
+    Math.abs(bookedCalls[0]!.exitPrice - expectedSlFill) < 1e-12,
+    `空头止损应施加山寨保守滑点：预期 ${expectedSlFill}，实得 ${bookedCalls[0]!.exitPrice}`,
+  );
   assert.equal(bookedCalls[0]!.exitOrderId, '179637959828804');
 
   const slOrder = orderStore.findByExchangeOrderId(traderId, '179637959828804');
   const tpOrder = orderStore.findByExchangeOrderId(traderId, '179636275039403');
   assert.ok(slOrder && tpOrder);
   assert.equal(slOrder.status, 'FILLED');
-  assert.equal(slOrder.avgPrice, 0.00528);
+  assert.ok(Math.abs((slOrder.avgPrice ?? 0) - expectedSlFill) < 1e-12);
   assert.equal(slOrder.filledQty, 15070);
-  assert.ok(Math.abs(slOrder.fee - 0.00528 * 15070 * 0.0005) < 1e-9);
+  assert.ok(Math.abs(slOrder.fee - expectedSlFill * 15070 * 0.0005) < 1e-9);
   assert.equal(tpOrder.status, 'CANCELED');
   assert.equal(tpOrder.cancelSource, 'system_reconcile');
 
@@ -245,4 +249,44 @@ test('★★★ 模拟盘同时穿过止损与止盈：保守止损优先（止�
   assert.equal(bookedCalls[0]!.exitOrderId, 'paper-sl-both');
   assert.equal(orderStore.findByExchangeOrderId(traderId, 'paper-sl-both')?.status, 'FILLED');
   assert.equal(orderStore.findByExchangeOrderId(traderId, 'paper-tp-both')?.status, 'CANCELED');
+});
+
+test('★★★ 模拟盘多头止损触发真实滑点：主流 BTC 按 -5bps 劣价成交，止盈 Maker 仍按挂单原价无滑点', async () => {
+  seedPaperPositionWithProtections({
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.01,
+    entryPrice: 90_000,
+    stopLoss: 89_000,
+    takeProfit: 95_000,
+    stopOrderId: 'paper-btc-sl-long',
+    tpOrderId: 'paper-btc-tp-long',
+  });
+
+  const bookedCalls: Array<{ reason: string; exitPrice: number }> = [];
+  await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ BTCUSDT: 88_950 }),
+    dryRunRoundTripFee: (exitPrice, qty) => {
+      const total = exitPrice * qty * 0.001;
+      return { entryFee: total / 2, exitFee: total / 2 };
+    },
+    bookClosedPosition: async (local, reason, exitPrice) => {
+      bookedCalls.push({ reason, exitPrice });
+      positionStore.close(local.id);
+    },
+    onInfo: () => undefined,
+    onWarn: () => undefined,
+  });
+
+  assert.equal(bookedCalls.length, 1);
+  assert.equal(bookedCalls[0]!.reason, 'stop_loss');
+  const expectedBtcLongSl = 89_000 * (1 - 0.0005); // 88955.5
+  assert.ok(
+    Math.abs(bookedCalls[0]!.exitPrice - expectedBtcLongSl) < 1e-9,
+    `主流多头市价止损应施加 -5bps 滑点：预期 ${expectedBtcLongSl}，实得 ${bookedCalls[0]!.exitPrice}`,
+  );
+  assert.ok(
+    Math.abs((orderStore.findByExchangeOrderId(traderId, 'paper-btc-sl-long')?.avgPrice ?? 0) - expectedBtcLongSl) < 1e-9,
+  );
 });
