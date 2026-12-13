@@ -416,3 +416,104 @@ test('★★★ P0：runQuantDecisionCycle 与 RiskEngine 对齐 effectiveMin（
   });
   assert.equal(strictRes.decisions[0]!.action, 'skip', '非小账户且未开 marginBasedLimit 时必须遵守 minPositionSize');
 });
+
+test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却方向且不耗槽位（放行反向做空），低效震荡 effectiveMaxPositions=1 同步收紧', () => {
+  const cfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'aggressive');
+  const now = new Date('2026-12-13T11:45:00.000Z');
+  const res = runQuantDecisionCycle({
+    cycleNumber: 601,
+    now,
+    config: cfg,
+    accountEquity: 54.4,
+    availableBalance: 49.0,
+    openPositions: [
+      {
+        id: 1,
+        traderId: 25,
+        symbol: 'BTCUSDT',
+        side: 'long',
+        quantity: 0.002,
+        entryPrice: 48000,
+        markPrice: 47650,
+        notional: 95.3,
+        leverage: 18,
+        marginType: 'isolated',
+        marginUsed: 5.33,
+        unrealizedPnl: -0.7,
+        unrealizedPnlPercent: -13,
+        peakPnlPercent: 8,
+        realizedPnl: 0,
+        stopLoss: 47048,
+        takeProfit: 52208,
+        liquidationPrice: 45500,
+        openedAt: '2026-12-12T14:15:00.000Z',
+        openReasoning: 'quant',
+      },
+    ],
+    pendingSymbols: [],
+    dossiers: [
+      // 高分做多标的处于做多连亏冷却期，必须跳过且不耗掉仅剩的 1 个槽位
+      makeDossier(makeCandidate({ symbol: 'INITUSDT', score: 88, bias: 'long' })),
+      // 排在后面的反向做空标的必须顺利接管该槽位开空
+      makeDossier(makeCandidate({ symbol: 'EVAAUSDT', score: 81, bias: 'short' })),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    directionCooldown: {
+      long: { consecutiveLosses: 2, untilMs: now.getTime() + 98 * 60_000 },
+    },
+    roundTripFeeRate: 0.001,
+  });
+
+  const initDec = res.decisions.find((d) => d.symbol === 'INITUSDT')!;
+  const evaaDec = res.decisions.find((d) => d.symbol === 'EVAAUSDT')!;
+  assert.equal(initDec.action, 'skip', '处于做多连亏冷却期时 INITUSDT 多单必须直接 skip 不撞风控');
+  assert.match(initDec.reasoning, /同方向连亏冷却中/);
+  assert.equal(evaaDec.action, 'open_short', '跳过冷却多单不得消耗剩余槽位，反向 EVAAUSDT 空单应顺利开仓');
+
+  // 低效震荡 effectiveMaxPositions=1：已持 1 仓时不再提第 2 仓
+  const chopRes = runQuantDecisionCycle({
+    cycleNumber: 602,
+    now,
+    config: cfg,
+    accountEquity: 54.4,
+    availableBalance: 49.0,
+    openPositions: [
+      {
+        id: 1,
+        traderId: 25,
+        symbol: 'BTCUSDT',
+        side: 'long',
+        quantity: 0.002,
+        entryPrice: 48000,
+        markPrice: 47650,
+        notional: 95.3,
+        leverage: 18,
+        marginType: 'isolated',
+        marginUsed: 5.33,
+        unrealizedPnl: -0.7,
+        unrealizedPnlPercent: -13,
+        peakPnlPercent: 8,
+        realizedPnl: 0,
+        stopLoss: 47048,
+        takeProfit: 52208,
+        liquidationPrice: 45500,
+        openedAt: '2026-12-12T14:15:00.000Z',
+        openReasoning: 'quant',
+      },
+    ],
+    pendingSymbols: [],
+    dossiers: [makeDossier(makeCandidate({ symbol: 'EVAAUSDT', score: 85, bias: 'short' }))],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    effectiveMaxPositions: 1,
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(chopRes.decisions.find((d) => d.symbol === 'EVAAUSDT')?.action, 'wait');
+});

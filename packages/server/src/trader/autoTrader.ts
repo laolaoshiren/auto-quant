@@ -4167,6 +4167,11 @@ export class AutoTrader {
           cooldownSymbols.add(d.symbol);
         }
       }
+      const quantBtcMacro = managedRadar.btcMacroRegime ?? null;
+      const quantLowErChop =
+        quantBtcMacro !== null &&
+        quantBtcMacro.regime === 'range_chop' &&
+        quantBtcMacro.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
       quantCycleResult = runQuantDecisionCycle({
         cycleNumber,
         now: promptContext.now,
@@ -4177,10 +4182,12 @@ export class AutoTrader {
         pendingSymbols: promptContext.pendingEntries.map((p) => p.symbol),
         dossiers: managedRadar.dossiers,
         radarLeaderboard: managedRadar.radarLeaderboard,
-        btcMacroRegime: managedRadar.btcMacroRegime ?? null,
+        btcMacroRegime: quantBtcMacro,
         btcBenchmarkLine: managedRadar.btcBenchmarkLine,
         dynamicRiskThrottle: managedDynamicThrottle,
         cooldownSymbols,
+        directionCooldown: managedDirectionCooldown,
+        ...(quantLowErChop ? { effectiveMaxPositions: 1 } : {}),
         roundTripFeeRate:
           memory.performance.roundTripFeeRate ?? config.riskControl.fallbackRoundTripFeeRate,
         strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,

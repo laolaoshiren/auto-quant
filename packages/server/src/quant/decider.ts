@@ -27,7 +27,10 @@ import {
   type Ai500Candidate,
 } from '../radar/ai500.js';
 import { formatCompactPrice, type VolumeProfileResult } from '../radar/volumeProfile.js';
-import type { DynamicRiskThrottleResult } from '../risk/drawdownThrottle.js';
+import type {
+  DirectionLossCooldownMap,
+  DynamicRiskThrottleResult,
+} from '../risk/drawdownThrottle.js';
 import type { BtcMacroRegimeResult } from '../managed/eventGate.js';
 import type { PendingThesisPlan } from '../managed/engine.js';
 import type { ManagedSymbolDossier } from '../managed/prompt.js';
@@ -78,6 +81,10 @@ export interface QuantCycleInput {
   btcBenchmarkLine: string | null;
   dynamicRiskThrottle: DynamicRiskThrottleResult | null;
   cooldownSymbols: ReadonlySet<string>;
+  /** 同方向连亏冷却状态（与 RiskEngine 1:1 对齐：处于冷却的方向直接跳过，不占槽位，放行反向机会）。 */
+  directionCooldown?: DirectionLossCooldownMap | null;
+  /** 可选动态最大并发持仓上限（如 BTC 4h 低效震荡 ER < 0.25 时收紧至 1 仓，与 RiskEngine 1:1 对齐）。 */
+  effectiveMaxPositions?: number | null;
   roundTripFeeRate: number;
   strongThreshold?: number;
   /** 是否与生产 RiskEngine 一致硬拦截逆 BTC 4h 趋势方向（默认 true；false 时走半风险缩放）。 */
@@ -243,7 +250,15 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
   } = input;
 
   const strongThreshold = input.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
-  const maxPositions = Math.max(1, config.riskControl.maxPositions);
+  const baseMaxPositions = Math.max(1, config.riskControl.maxPositions);
+  const maxPositions =
+    typeof input.effectiveMaxPositions === 'number' &&
+    Number.isFinite(input.effectiveMaxPositions) &&
+    input.effectiveMaxPositions >= 1
+      ? Math.min(baseMaxPositions, Math.floor(input.effectiveMaxPositions))
+      : baseMaxPositions;
+  const nowMs = input.now.getTime();
+  const dirCooldown = input.directionCooldown ?? null;
   const heldSet = new Set(openPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
   const pendingSet = new Set(pendingSymbols.map((s) => normalizeSymbol(s) ?? s));
 
@@ -344,6 +359,16 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
 
     if (r.bias === 'neutral') {
       pushSkip('skip', '方向中性（无明确多空共振），跳过。');
+      continue;
+    }
+
+    const activeDirCooldown = r.bias === 'long' ? dirCooldown?.long : dirCooldown?.short;
+    if (activeDirCooldown && activeDirCooldown.untilMs > nowMs) {
+      const remMin = Math.max(1, Math.ceil((activeDirCooldown.untilMs - nowMs) / 60_000));
+      pushSkip(
+        'skip',
+        `同方向连亏冷却中（${r.bias === 'long' ? '做多' : '做空'}连亏 ${activeDirCooldown.consecutiveLosses} 笔，剩余 ${remMin} 分钟），跳过以保留槽位给反向机会。`,
+      );
       continue;
     }
 
