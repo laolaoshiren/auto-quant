@@ -33,7 +33,10 @@ import type {
 } from '../risk/drawdownThrottle.js';
 import type { BtcMacroRegimeResult } from '../managed/eventGate.js';
 import type { PendingThesisPlan } from '../managed/engine.js';
-import type { ManagedSymbolDossier } from '../managed/prompt.js';
+import {
+  computeMinLegalOrderNotional,
+  type ManagedSymbolDossier,
+} from '../managed/prompt.js';
 
 /* -------------------------------------------------------------------------- */
 /*  Constants (ADR-0006 4-Split WFO Verified Plateau)                          */
@@ -427,13 +430,21 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       accountEquity > 0 ? Math.min(uncappedNotional, accountEquity * 1.8) : uncappedNotional;
     const rawExchangeMin = dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5;
     const exchangeMin = Number.isFinite(rawExchangeMin) && rawExchangeMin >= 0 ? rawExchangeMin : 5;
+    const stepAdjustedExchangeMin = computeMinLegalOrderNotional({
+      price: entryPrice,
+      minNotionalUsd: exchangeMin,
+      stepSize: dossier.stepSize,
+      minQty: dossier.minQty,
+    });
     const bypassArtificialMin =
       config.riskControl.marginBasedLimit === true || accountEquity < 300;
     const configuredMin =
       Number.isFinite(config.riskControl.minPositionSize) && config.riskControl.minPositionSize > 0
         ? config.riskControl.minPositionSize
         : 0;
-    const effectiveMin = bypassArtificialMin ? exchangeMin : Math.max(configuredMin, exchangeMin);
+    const effectiveMin = bypassArtificialMin
+      ? stepAdjustedExchangeMin
+      : Math.max(configuredMin, stepAdjustedExchangeMin);
 
     if (!Number.isFinite(rawNotional) || rawNotional < effectiveMin) {
       pushSkip(

@@ -516,4 +516,44 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
     roundTripFeeRate: 0.001,
   });
   assert.equal(chopRes.decisions.find((d) => d.symbol === 'EVAAUSDT')?.action, 'wait');
+
+  // 步长最小合法额回归（#2319 BTC @ 45,510，stepSize=0.001，minNotional=$50 → 真实最小额 $91.02 > 1.8×$48.5=$87.30）
+  // 纯量化必须直接 skip BTC 而不消耗槽位，让排在后面的 TRUMPUSDT 顺延开空！
+  const stepMinRes = runQuantDecisionCycle({
+    cycleNumber: 766,
+    now,
+    config: cfg,
+    accountEquity: 48.5,
+    availableBalance: 48.5,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'BTCUSDT',
+          score: 88,
+          bias: 'short',
+          metrics: { ...makeCandidate().metrics, price: 45_510, atr15mPct: 0.65 },
+        }),
+        { minNotionalUsd: 50, stepSize: 0.001, minQty: 0.001 },
+      ),
+      makeDossier(
+        makeCandidate({
+          symbol: 'TRUMPUSDT',
+          score: 82,
+          bias: 'short',
+          metrics: { ...makeCandidate().metrics, price: 0.72, atr15mPct: 1.1 },
+        }),
+        { minNotionalUsd: 5, stepSize: 0.01, minQty: 0.01 },
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'BTCUSDT')?.action, 'skip', 'BTC 步长实需 $91.02 > $87.30 须直接 skip');
+  assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'TRUMPUSDT')?.action, 'open_short', '跳过不可开 BTC 后 TRUMP 空单须顺延开出');
 });

@@ -41,6 +41,7 @@ import { managedNotesStore } from './notes.js';
 import { isNoteTriggerCandidateEligible } from './noteTrigger.js';
 import {
   buildManagedPrompts,
+  computeMinLegalOrderNotional,
   formatPocStopGuardHint,
   formatTailChaseHints,
   MANAGED_PROMPT_CHAR_LIMIT,
@@ -1994,4 +1995,56 @@ test('★★★ 实盘追尾/加仓上限/1.8×名义帽回归：formatTailChase
     addCountBySymbol: new Map([['SOLUSDT', 1]]),
   });
   assert.doesNotMatch(withOneAdd.volatilePrompt, /★可无风险加仓/, '已加仓 1 次的持仓不得再诱导二次金字塔滚仓');
+});
+
+test('★★★ 线上回归（#2319 BTC $45,510）：步长取整最小合法额（0.002 BTC=$91.02）穿透至 Prompt 物理不可开标记，杜绝空耗开仓窗口', () => {
+  // 1) 纯函数验证：BTC @ 45,510，minNotional=$50，stepSize=0.001 → 0.001=$45.51 不合法，最小合法额必须是 0.002=$91.02
+  const btcMin45k = computeMinLegalOrderNotional({
+    price: 45_510,
+    minNotionalUsd: 50,
+    stepSize: 0.001,
+    minQty: 0.001,
+  });
+  assert.ok(Math.abs(btcMin45k - 91.02) < 1e-6, `BTC @ 45510 最小合法额应为 $91.02，实得 ${btcMin45k}`);
+  // BTC @ 55,000 → 0.001=$55 >= $50，单步即可合法
+  const btcMin55k = computeMinLegalOrderNotional({
+    price: 55_000,
+    minNotionalUsd: 50,
+    stepSize: 0.001,
+    minQty: 0.001,
+  });
+  assert.ok(Math.abs(btcMin55k - 55) < 1e-6);
+
+  // 2) Prompt 端到端验证：权益 $48.5（1.8×=$87.30）+ 深度防御 65%（单笔 1.63%），BTC @ 45,510 必须标红 [当前资金物理不可开]
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const btcDossier = makeDossier('BTCUSDT', 45_510, false);
+  btcDossier.minNotionalUsd = 50;
+  btcDossier.stepSize = 0.001;
+  btcDossier.minQty = 0.001;
+  btcDossier.radar.metrics.price = 45_510;
+  btcDossier.radar.metrics.atr15mPct = 0.65;
+
+  const bundle = buildManagedPrompts({
+    traderName: 'step-min-check',
+    cycleNumber: 2319,
+    now: new Date('2026-12-15T02:23:00.000Z'),
+    config: cfg,
+    account: { equity: 48.5, availableBalance: 48.5, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [btcDossier],
+    radarLeaderboard: [btcDossier.radar],
+    btcBenchmarkLine: 'BTCUSDT 45510',
+    cycleIntervalMinutes: 15,
+    dynamicRiskThrottle: {
+      scale: 0.65,
+      regime: 'defense',
+      reasons: ['总回撤 33%'],
+      dailyBreakerUsage: 0.1,
+      totalBreakerUsage: 0.82,
+      consecutiveLosses: 5,
+    },
+  });
+  assert.match(bundle.volatilePrompt, /步长实需 \$91\.02/);
+  assert.match(bundle.volatilePrompt, /当前资金物理不可开.*步长最小合法额 \$91\.02/);
 });

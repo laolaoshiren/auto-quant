@@ -534,6 +534,28 @@ export function formatTailChaseHints(input: {
   return hints;
 }
 
+export function computeMinLegalOrderNotional(input: {
+  price: number;
+  minNotionalUsd: number;
+  stepSize?: number;
+  minQty?: number;
+}): number {
+  const { price, minNotionalUsd, stepSize, minQty } = input;
+  const baseMin = Number.isFinite(minNotionalUsd) && minNotionalUsd > 0 ? minNotionalUsd : 0;
+  if (!(price > 0) || !Number.isFinite(price)) return baseMin;
+  const rawMinQty = Math.max(
+    minQty !== undefined && Number.isFinite(minQty) && minQty > 0 ? minQty : 0,
+    baseMin > 0 ? baseMin / price : 0,
+  );
+  if (stepSize !== undefined && Number.isFinite(stepSize) && stepSize > 0) {
+    // 与 RiskEngine `quantityUpFor` / `roundQuantityUp` 1:1 对齐：按合约步长向上取整至最小合法下单额
+    // 例如 BTC @ $45,510（stepSize=0.001、minNotional=$50）：0.001 仅 $45.51 不合法，真实最小合法额为 0.002 = $91.02
+    const steps = Math.max(1, Math.ceil(rawMinQty / stepSize - 1e-12));
+    return Math.max(baseMin, steps * stepSize * price);
+  }
+  return Math.max(baseMin, rawMinQty * price);
+}
+
 function renderDossierBlock(
   d: ManagedSymbolDossier,
   bars: { '4h': number; '15m': number; '1m': number },
@@ -570,6 +592,12 @@ function renderDossierBlock(
     sizingCtx && sizingCtx.equity > 0 && sizingCtx.equity < 300
       ? exchangeMin
       : Math.max(exchangeMin, sizingCtx?.minPositionSize ?? 0);
+  const minLegalNotional = computeMinLegalOrderNotional({
+    price: m.price,
+    minNotionalUsd: effectiveMinNotional,
+    stepSize: d.stepSize,
+    minQty: d.minQty,
+  });
   const configMaxLev = sizingCtx
     ? isMajorSymbol(d.symbol)
       ? sizingCtx.btcEthMaxLeverage
@@ -579,7 +607,7 @@ function renderDossierBlock(
 
   let tradabilityNote = '';
   if (!d.isHeld && sizingCtx && sizingCtx.equity > 0 && m.atr15mPct > 0) {
-    const minNotional = effectiveMinNotional;
+    const minNotional = minLegalNotional;
     const minLegalStopPct = Math.max(2.0 * m.atr15mPct, 0.9);
     // sizingCtx.riskPerTradePercent 已乘入当前 CPPI 动态缩放系数，严格与 RiskEngine 预算上限 1:1 对齐
     const riskTolerancePct = sizingCtx.riskPerTradePercent;
@@ -587,12 +615,14 @@ function renderDossierBlock(
     const maxSingleNotional = sizingCtx.equity * 1.8;
     const maxNotionalAtBudget = Math.min(riskBudgetUsd / (minLegalStopPct / 100), maxSingleNotional);
     if (maxNotionalAtBudget < minNotional) {
+      const stepSuffix =
+        minLegalNotional > effectiveMinNotional + 0.05 ? `步长最小合法额 ${fmtUsd(minLegalNotional)}` : `交易所最小额 ${fmtUsd(minNotional)}`;
       if (maxSingleNotional < minNotional) {
-        tradabilityNote = ` · [当前资金物理不可开: 单仓名义上限 ${fmtUsd(maxSingleNotional)}(1.8×权益) < 交易所最小额 ${fmtUsd(minNotional)}，建议直接 skip]`;
+        tradabilityNote = ` · [当前资金物理不可开: 单仓名义上限 ${fmtUsd(maxSingleNotional)}(1.8×权益) < ${stepSuffix}，建议直接 skip]`;
       } else {
         const minRiskPct = ((minNotional * (minLegalStopPct / 100)) / sizingCtx.equity) * 100;
         if (minRiskPct > riskTolerancePct) {
-          tradabilityNote = ` · [当前资金物理不可开: ≥max(0.9%,2.0×ATR)止损最小风险 ${minRiskPct.toFixed(1)}% > 有效单笔预算 ${riskTolerancePct.toFixed(2)}%，建议直接 skip]`;
+          tradabilityNote = ` · [当前资金物理不可开: ${stepSuffix} 在 ≥max(0.9%,2.0×ATR) 止损下最小风险 ${minRiskPct.toFixed(1)}% > 有效单笔预算 ${riskTolerancePct.toFixed(2)}%，建议直接 skip]`;
         }
       }
     }
@@ -717,7 +747,7 @@ function renderDossierBlock(
     ...(derivLine ? [`- 衍生品强平与大户：${derivLine}`] : []),
     `- 筹码与清算：${d.volumeProfile ? formatVolumeProfileLine(d.volumeProfile) : '样本不足'}${pocStopHint}`,
     `- 动能变化：${formatRadarDeltaLine(d.delta)}`,
-    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage || sizingCtx ? ` · 合约约束(最小额 ${fmtUsd(effectiveMinNotional)}, 最大杠杆 ${effectiveMaxLev}x)` : ''}${tradabilityNote}${entryGuardNote}`,
+    `- 信号标签：${tagText}${d.minNotionalUsd || d.maxLeverage || sizingCtx ? ` · 合约约束(最小额 ${fmtUsd(effectiveMinNotional)}${minLegalNotional > effectiveMinNotional + 0.05 ? `/步长实需 ${fmtUsd(minLegalNotional)}` : ''}, 最大杠杆 ${effectiveMaxLev}x)` : ''}${tradabilityNote}${entryGuardNote}`,
   ];
 
   const klineBlocks: string[] = [];
