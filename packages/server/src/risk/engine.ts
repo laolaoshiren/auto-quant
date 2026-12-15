@@ -327,11 +327,11 @@ export interface ManagedEntryGuardContext {
   pendingExposures?: readonly DirectionalExposureItem[];
   /** 是否允许在浮亏且硬止损仍有效时由 AI 主动 `close_long`/`close_short` 提前割肉（默认 `false`，硬拦截）。 */
   allowLosingManualClose?: boolean;
-  /** 可选初始止损最小 `ATR15m` 倍数（默认 `2.0`，对齐 4 切分 OOS 全正高原与仓位可开性估算）。 */
+  /** 可选初始止损最小 `ATR15m` 倍数（默认 `2.4`，对齐 90d 4 宇宙 WFO 复验 `2.6–3.0×ATR` 宽高原与纯量化 `2.8×ATR` 基线）。 */
   minInitialStopAtr15m?: number;
   /**
-   * 可选初始止损最小百分比地板（默认 `0.9` = 0.9%，与 `quant/decider.ts` 和 `managedReplay.ts` 1:1 对齐；
-   * 显式传 `0` 关闭）。防止低波主流币 `0.6%–0.75%` 极窄止损把名义价值放大至数倍权益并被手续费/正常影线扫出。
+   * 可选初始止损最小百分比地板（默认 `1.5` = 1.5%，与 `quant/decider.ts` 和 `managedReplay.ts` 1:1 对齐；
+   * 显式传 `0` 关闭）。消除低波主流币 `<1.5%` 极窄止损把名义价值放大至数倍权益并被手续费/正常影线频繁扫出。
    */
   minInitialStopPct?: number;
   /**
@@ -376,8 +376,8 @@ export const MANAGED_GUARD_DEFAULTS = {
   watchMaxLeverageMajor: 10,
   watchMaxLeverageAlt: 8,
   maxDirectionalRiskPercent: 3.0,
-  minInitialStopAtr15m: 2.0,
-  minInitialStopPct: 0.9,
+  minInitialStopAtr15m: 2.4,
+  minInitialStopPct: 1.5,
   maxSingleNotionalEquityRatio: 1.8,
   maxAddsPerPosition: 1,
   extreme24hScaleThresholdPct: 18,
@@ -2867,7 +2867,7 @@ export class RiskEngine {
             reason:
               `初始止损过窄拦截（${minInitStopAtr.toFixed(1)}×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
               `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< ${minInitStopAtr.toFixed(1)}×ATR15m=${(entryAtr15mPct * minInitStopAtr).toFixed(2)}%）。` +
-              `窄于 ${minInitStopAtr.toFixed(1)}×ATR 的止损极易在正常 15m 影线波动中被扫损并放大手续费磨损，请把止损放到真实结构失效位之外（推荐 2.0–2.5×ATR15m，系统会按止损宽距自动反算杠杆，不放大单笔亏损额）或直接观望。`,
+              `窄于 ${minInitStopAtr.toFixed(1)}×ATR 的止损极易在正常 15m 影线波动中被扫损并放大手续费磨损，请把止损放到真实结构失效位之外（推荐 2.6–3.0×ATR15m，系统会按止损宽距自动反算杠杆，不放大单笔亏损额）或直接观望。`,
           };
         }
       }

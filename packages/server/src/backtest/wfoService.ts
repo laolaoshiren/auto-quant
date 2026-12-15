@@ -38,6 +38,8 @@ import {
   QUANT_TIME_STOP_MIN_PROGRESS_R,
 } from '../quant/decider.js';
 import { AI500_DEFAULTS } from '../radar/ai500.js';
+import { SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS } from '../risk/drawdownThrottle.js';
+import { MANAGED_GUARD_DEFAULTS } from '../risk/engine.js';
 import {
   runWalkForwardReplayAsync,
   type ReplayDataset,
@@ -121,8 +123,8 @@ export const WFO_FALSIFIED_HINTS: readonly WfoFalsifiedGuardHint[] = [
   },
   {
     field: 'stopLossAtrMultiple',
-    rule: '< 2.0',
-    reason: 'ADR-0006 四切分证实 < 2.0×ATR15m 窄止损会被正常波动秒扫且放大手续费损耗（1.5×/1.75× 均亏损）。',
+    rule: '< 2.4',
+    reason: '90d 4 宇宙 WFO 复验证实 < 2.4×ATR15m 窄止损极易被正常波动秒扫并放大手续费磨损（2.6–3.0×ATR15m 为全正宽高原）。',
   },
   {
     field: 'takeProfitRMultiple',
@@ -233,8 +235,12 @@ export function buildProductionQuantReplayProfile(input: {
     timeStopMinProgressR: QUANT_TIME_STOP_MIN_PROGRESS_R,
     minBreakevenBreathingAtr: 1.2,
     stopLossAtrMultiple: params.stopLossAtrMultiple,
+    minStopLossPct: MANAGED_GUARD_DEFAULTS.minInitialStopPct,
     takeProfitRMultiple: params.takeProfitRMultiple,
-    reentryCooldownBars: 4,
+    reentryCooldownBars: 8,
+    enablePocStopGuard: true,
+    sameDirectionLossCooldownStreak: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold,
+    sameDirectionLossCooldownMinutes: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.cooldownMinutes,
     enableAi500V3: true,
     requireMinScoreEvenIfQualified: false,
     btcMacroRegimeMode: params.btcMacroRegimeMode,
@@ -272,8 +278,8 @@ export function collectFalsifiedWarnings(params: WfoBacktestParams): string[] {
   if (params.maxPositions > 2) {
     warnings.push(`当前并发上限 ${params.maxPositions} 仓处于 ADR-0006 证伪区（>2 仓易连扫），须跨宇宙复验`);
   }
-  if (params.stopLossAtrMultiple < 2.0) {
-    warnings.push(`当前止损 ${params.stopLossAtrMultiple}×ATR 低于 ADR-0006 全正高原下界（2.0×ATR），警惕噪音秒扫`);
+  if (params.stopLossAtrMultiple < 2.4) {
+    warnings.push(`当前止损 ${params.stopLossAtrMultiple}×ATR 低于 90d 4 宇宙 WFO 宽高原下界（2.4×ATR），警惕噪音秒扫`);
   }
   if (params.takeProfitRMultiple < 3.5) {
     warnings.push(`当前止盈 ${params.takeProfitRMultiple}R 偏窄，可能提前截断趋势右尾利润`);

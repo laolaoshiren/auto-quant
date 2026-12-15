@@ -77,7 +77,7 @@ function makeDossier(candidate: Ai500Candidate, extra: Partial<ManagedSymbolDoss
   };
 }
 
-test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)、避开近端 POC 内侧与 4.5R Maker 止盈，并支持筹码墙与清算磁吸对齐', () => {
+test('deriveQuantStructuralLevels 严格保证止损 ≥ max(1.5%, 2.45×ATR15m)、避开近端 POC 内侧与 4.5R Maker 止盈，并支持筹码墙与清算磁吸对齐', () => {
   const longLevels = deriveQuantStructuralLevels({
     side: 'long',
     entryPrice: 100,
@@ -85,10 +85,20 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)
     volumeProfile: null,
     roundTripFeeRate: 0.001,
   });
-  assert.equal(longLevels.stopDistancePct, 2.2);
-  assert.ok(Math.abs(longLevels.stopLoss - 97.8) < 1e-6);
-  assert.ok(Math.abs(longLevels.takeProfit - 109.9) < 1e-6);
+  assert.equal(longLevels.stopDistancePct, 2.8);
+  assert.ok(Math.abs(longLevels.stopLoss - 97.2) < 1e-6);
+  assert.ok(Math.abs(longLevels.takeProfit - 112.6) < 1e-6);
   assert.equal(longLevels.rrRatio, 4.5);
+
+  // 低波主流币（ATR15m=0.4%，2.8×ATR=1.12% < 1.5% 地板）：必须抬高至 1.5% 硬地板防手续费/影线磨损
+  const calmMajor = deriveQuantStructuralLevels({
+    side: 'long',
+    entryPrice: 100,
+    atr15m: 0.4,
+    volumeProfile: null,
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(calmMajor.stopDistancePct, 1.5);
 
   const shortLevels = deriveQuantStructuralLevels({
     side: 'short',
@@ -106,7 +116,7 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)
       upperWall: { price: 102.5, volumeShare: 0.12, offsetPct: 2.5 },
       lowerWall: null,
       nearestShortLiq: null,
-      nearestLongLiq: { price: 87.5, kind: 'long_liq', leverageLabel: '10x多@POC', offsetPct: -12.5 },
+      nearestLongLiq: { price: 86.0, kind: 'long_liq', leverageLabel: '10x多@POC', offsetPct: -14.0 },
       liquidationZones: [],
     },
     roundTripFeeRate: 0.001,
@@ -114,9 +124,9 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)
   assert.equal(shortLevels.anchoredToWall, true);
   assert.equal(shortLevels.extendedToLiqMagnet, true);
   assert.ok(shortLevels.stopLoss > 100);
-  assert.ok(shortLevels.takeProfit <= 87.51);
+  assert.ok(shortLevels.takeProfit <= 86.01);
 
-  // 线上回归（SKYAI #588–#590）：高波山寨 ATR15m=3.42% 时，止损不得被旧 6.0% 上限压到 < 2.0×ATR15m 而连环自撞风控
+  // 线上回归（SKYAI #588–#590）：高波山寨 ATR15m=3.42% 时，止损不得被旧 6.0% 上限压到 < 2.4×ATR15m 而连环自撞风控
   const wildAlt = deriveQuantStructuralLevels({
     side: 'short',
     entryPrice: 0.05,
@@ -125,22 +135,22 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)
     roundTripFeeRate: 0.001,
   });
   assert.ok(
-    wildAlt.stopDistancePct >= 3.42 * 2.05 - 0.02,
-    `高波山寨止损须 ≥ 2.05×ATR15m（7.01%），实得 ${wildAlt.stopDistancePct}%`,
+    wildAlt.stopDistancePct >= 3.42 * 2.45 - 0.02,
+    `高波山寨止损须 ≥ 2.45×ATR15m（8.38%），实得 ${wildAlt.stopDistancePct}%`,
   );
 
-  // 近端 POC 防守墙回归：空单初始 2.2% 止损若落在上方近端 POC 102.6 内侧（差 0.4% ≤ 1.0% 缓冲窗），须自动外推至 POC 外侧
+  // 近端 POC 防守墙回归：空单初始 2.8% 止损若落在上方近端 POC 103.2 内侧（差 0.4% ≤ 1.0% 缓冲窗），须自动外推至 POC 外侧
   const pocPushedShort = deriveQuantStructuralLevels({
     side: 'short',
     entryPrice: 100,
     atr15m: 1.0,
     volumeProfile: {
       price: 100,
-      poc: 102.6,
-      pocOffsetPct: 2.6,
-      vah: 103.5,
+      poc: 103.2,
+      pocOffsetPct: 3.2,
+      vah: 104.0,
       val: 98,
-      vahOffsetPct: 3.5,
+      vahOffsetPct: 4.0,
       valOffsetPct: -2,
       pricePosition: 'inside_va',
       upperWall: null,
@@ -152,8 +162,8 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(0.9%, 2.05×ATR15m)
     roundTripFeeRate: 0.001,
   });
   assert.ok(
-    pocPushedShort.stopLoss > 102.6,
-    `空单止损须自动外推至近端 POC 102.6 之外，实得 ${pocPushedShort.stopLoss}`,
+    pocPushedShort.stopLoss > 103.2,
+    `空单止损须自动外推至近端 POC 103.2 之外，实得 ${pocPushedShort.stopLoss}`,
   );
 });
 

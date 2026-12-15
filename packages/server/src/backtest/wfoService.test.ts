@@ -80,7 +80,7 @@ test('★★★ buildBaselineWfoParams 与 ADR-0006 生产纯量化基线 1:1 �
   const catalog = getWfoPresetCatalog();
   assert.equal(catalog.universes.length, 3);
   assert.equal(catalog.baselines.aggressive.maxPositions, 2);
-  assert.equal(catalog.baselines.aggressive.stopLossAtrMultiple, 2.2);
+  assert.equal(catalog.baselines.aggressive.stopLossAtrMultiple, 2.8);
   assert.equal(catalog.baselines.aggressive.takeProfitRMultiple, 4.5);
   assert.equal(catalog.baselines.aggressive.timeStopHours, 24);
   assert.equal(catalog.baselines.aggressive.enableDynamicDrawdownThrottle, true);
@@ -92,6 +92,11 @@ test('★★★ buildBaselineWfoParams 与 ADR-0006 生产纯量化基线 1:1 �
     initialEquity: 100,
     params: catalog.baselines.aggressive,
   });
+  assert.equal(replayCfg.minStopLossPct, 1.5);
+  assert.equal(replayCfg.reentryCooldownBars, 8);
+  assert.equal(replayCfg.enablePocStopGuard, true);
+  assert.equal(replayCfg.sameDirectionLossCooldownStreak, 5);
+  assert.equal(replayCfg.sameDirectionLossCooldownMinutes, 120);
   assert.equal(replayCfg.requireMinScoreEvenIfQualified, false);
   assert.equal(replayCfg.makerTakeProfit, true);
   assert.equal(replayCfg.simulateLiquidation, true);

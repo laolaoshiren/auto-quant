@@ -763,7 +763,7 @@ export function NewTraderModal({
                 )}
                 {mode === 'quant' && (
                   <p className="text-[11px] leading-relaxed text-ink-lo">
-                    复用 AI500 雷达与 WFO 验证的 2.2×ATR 止损 / 4.5R Maker 止盈 / 30s 机械保本追踪，不调用任何大模型，延迟 &lt;10ms、零 Token 成本。
+                    复用 AI500 雷达与 WFO 验证的 2.8×ATR 止损（底线 ≥1.5%） / 4.5R Maker 止盈 / 30s 机械保本追踪，不调用任何大模型，延迟 &lt;10ms、零 Token 成本。
                   </p>
                 )}
               </div>

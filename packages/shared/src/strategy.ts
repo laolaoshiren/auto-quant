@@ -897,10 +897,12 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
   // 稳健/平衡档与 `patch.ts` 保持同一契约：禁止开启 `marginBasedLimit` 绕过单币名义倍数硬上限（固定策略不走本函数）。
   const alignedMarginBasedLimit = resolvedProfile === 'aggressive';
 
-  // 智能托管 2.0 常规周期为 15 分钟，历史 schema 默认 10 分钟再入场冷却形同虚设；
-  // 存量停留在 10 分钟时自动对齐 4 切分 OOS 验证的 60 分钟基线（显式设 0 关闭者保持不变）。
+  // 智能托管 2.0 常规周期为 15 分钟，历史 schema 默认 10m 及旧 60m 再入冷却在震荡周易同币反复挨打；
+  // 存量停留在 10m / 60m 时自动对齐 90d 4 宇宙 WFO 验证的 120m（2h）基线（显式设 0 关闭或自定义值保持不变）。
   const alignedReentryCooldownMinutes =
-    config.throttle.reentryCooldownMinutes === 10 ? 60 : config.throttle.reentryCooldownMinutes;
+    config.throttle.reentryCooldownMinutes === 10 || config.throttle.reentryCooldownMinutes === 60
+      ? 120
+      : config.throttle.reentryCooldownMinutes;
 
   return {
     ...config,
@@ -971,7 +973,7 @@ export function unboundedAiManagedConfig(
       enabled: false,
     },
     throttle: {
-      reentryCooldownMinutes: 60,
+      reentryCooldownMinutes: 120,
     },
     circuitBreaker: {
       maxDailyLossPercent: spec.maxDailyLossPercent,

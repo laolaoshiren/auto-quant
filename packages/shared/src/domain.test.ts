@@ -517,12 +517,22 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   assert.equal(agg.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.balanced.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.conservative.maxPositions, 2);
-  assert.equal(unboundedAiManagedConfig('aggressive').throttle.reentryCooldownMinutes, 60);
-  const legacyCooldown = StrategyConfigSchema.parse({
+  assert.equal(unboundedAiManagedConfig('aggressive').throttle.reentryCooldownMinutes, 120);
+  const legacyCooldown10 = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 10 },
   });
-  assert.equal(clampAiManagedHardLimits(legacyCooldown).throttle.reentryCooldownMinutes, 60, '旧存量默认 10m 冷却须自动升级至 60m');
+  assert.equal(clampAiManagedHardLimits(legacyCooldown10).throttle.reentryCooldownMinutes, 120, '旧存量默认 10m 冷却须自动升级至 120m');
+  const legacyCooldown60 = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('aggressive'),
+    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 60 },
+  });
+  assert.equal(clampAiManagedHardLimits(legacyCooldown60).throttle.reentryCooldownMinutes, 120, '旧存量默认 60m 冷却须自动升级至 120m');
+  const customCooldown = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('aggressive'),
+    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 90 },
+  });
+  assert.equal(clampAiManagedHardLimits(customCooldown).throttle.reentryCooldownMinutes, 90, '用户自定义冷却时长应保持不动');
   const explicitZeroCooldown = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 0 },

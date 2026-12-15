@@ -141,8 +141,8 @@ test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 180,
-        stopLoss: 59590, // 1.0% SL（≥ 0.9% 硬底线，纯测观察档护栏）
-        takeProfit: 57800,
+        stopLoss: 59950, // 1.61% SL（≥ 1.5% 硬底线，纯测观察档护栏）
+        takeProfit: 56000,
       }),
     ],
     defaultEnv,
@@ -162,8 +162,8 @@ test('★ 方案 A1：Switch B 观察档(<75)护栏默认 block 硬拦截；显�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 180,
-        stopLoss: 59590, // 1.0% SL
-        takeProfit: 57800,
+        stopLoss: 59950, // 1.61% SL
+        takeProfit: 56000,
       }),
     ],
     offEnv,
@@ -280,8 +280,8 @@ test('★ 方案 A2：显式开启 enforceWatchTierGuard=true 时观察档 Maker
           limitPrice: 59100,
           leverage: 20,
           positionSizeUsd: 120,
-          stopLoss: 59691, // 1.0% stop distance（≥ 0.9% 硬底线，纯测观察档半风险拒单）
-          takeProfit: 57500,
+          stopLoss: 60050, // 1.61% stop distance（≥ 1.5% 硬底线，纯测观察档半风险拒单）
+          takeProfit: 56000,
         }),
       ],
       makeBaseEnv({
@@ -319,9 +319,9 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         action: 'open_short',
         entryType: 'market',
         leverage: 10,
-        positionSizeUsd: 177,
-        stopLoss: 59590, // 1.0% SL → 0.003 * 590 = $1.77
-        takeProfit: 57500,
+        positionSizeUsd: 118,
+        stopLoss: 59950, // 1.61% SL → 0.002 * 950 = $1.90
+        takeProfit: 56000,
       }),
       makeDecision({
         symbol: 'ZECUSDT',
@@ -351,9 +351,9 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         action: 'open_short',
         entryType: 'market',
         leverage: 20,
-        positionSizeUsd: 354,
-        stopLoss: 59590, // 1.0% SL → clamped to 1.8× equity ($180) / 2.5% ($2.50)
-        takeProfit: 57500,
+        positionSizeUsd: 236,
+        stopLoss: 59950, // 1.61% SL → clamped to 1.8× equity ($180) / 2.5% ($2.50)
+        takeProfit: 56000,
       }),
       makeDecision({
         symbol: 'ZECUSDT',
@@ -385,9 +385,9 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         action: 'open_short',
         entryType: 'market',
         leverage: 15,
-        positionSizeUsd: 177,
-        stopLoss: 59785, // 1.33% SL，名义 $177 (≤ 1.8×权益) → 0.003 * 785 = $2.355 (2.36%)
-        takeProfit: 56500,
+        positionSizeUsd: 118,
+        stopLoss: 60180, // 2.00% SL，名义 $118 (≤ 1.8×权益) → 0.002 * 1180 = $2.36 (2.36%)
+        takeProfit: 55000,
       }),
       makeDecision({
         symbol: 'ZECUSDT',

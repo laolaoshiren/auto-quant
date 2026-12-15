@@ -2731,8 +2731,8 @@ test('★ 远价限价硬拦截：ai_managed 拦截主流 >1.2% / 山寨 >1.8% �
         limitPrice: 59_520,
         leverage: 15,
         positionSizeUsd: 120,
-        stopLoss: 58_700,
-        takeProfit: 62_000,
+        stopLoss: 58_550, // 1.63% SL (≥ 1.50% 硬底线，纯测近价限价放行)
+        takeProfit: 62_500,
       }),
     ],
     environment({
@@ -3935,23 +3935,23 @@ test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 
   assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
 });
 
-test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误杀低波主流）+ 笔记直连触发门槛对齐 strongThreshold=75', () => {
+test('★★★ 实盘止漏回归：max(1.5%, 2.4×ATR15m) 初始止损硬底线 + 笔记直连触发门槛对齐 strongThreshold=75', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const snaps = new Map([
     ['HYPEUSDT', snapshot('HYPEUSDT', 67.05)],
     ['BTCUSDT', snapshot('BTCUSDT', 90_000)],
   ]);
 
-  // 1) 山寨 ATR15m=1.0%，模型给 1.57% (<2.0×ATR) 窄止损 → 硬拦截（对齐 4 切分 OOS 全正高原 2.0–2.5×ATR）
+  // 1) 山寨 ATR15m=1.0%，模型给 2.16% (<2.4×ATR) 窄止损 → 硬拦截（对齐 90d 4 宇宙 WFO 复验高原）
   const tightAlt = engine.review(
     [
       openDecision({
         symbol: 'HYPEUSDT',
         action: 'open_short',
         leverage: 10,
-        positionSizeUsd: 120,
-        stopLoss: 68.1, // 1.57% < 2.0×ATR(1.0%)
-        takeProfit: 63.0,
+        positionSizeUsd: 100,
+        stopLoss: 68.5, // 2.16% < 2.4×ATR(1.0%)
+        takeProfit: 61.0,
       }),
     ],
     environment({
@@ -3967,10 +3967,10 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
       },
     }),
   );
-  assert.equal(tightAlt.approved.length, 0, '初始止损 < 2.0×ATR15m 必须拦截');
-  assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截（2\.0×ATR/);
+  assert.equal(tightAlt.approved.length, 0, '初始止损 < 2.4×ATR15m 必须拦截');
+  assert.match(tightAlt.rejected[0]?.reason ?? '', /初始止损过窄拦截（2\.4×ATR/);
 
-  // 2) 低波主流 BTC ATR15m=0.4%：0.85% 止损虽 ≥ 2.0×0.4% 但低于 0.90% 绝对硬地板（与纯量化对齐防噪声洗损）须拦截；0.95% 正常放行
+  // 2) 低波主流 BTC ATR15m=0.4%：1.20% 止损虽 ≥ 2.4×0.4% 但低于 1.50% 绝对硬地板（与纯量化对齐防噪声洗损）须拦截；1.60% 正常放行
   const tooTightBtc = engine.review(
     [
       openDecision({
@@ -3978,8 +3978,8 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
         action: 'open_long',
         leverage: 15,
         positionSizeUsd: 150,
-        stopLoss: 89_235, // 0.85% < 0.90% floor
-        takeProfit: 92_500,
+        stopLoss: 88_920, // 1.20% < 1.50% floor
+        takeProfit: 93_500,
       }),
     ],
     environment({
@@ -3995,8 +3995,8 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
       },
     }),
   );
-  assert.equal(tooTightBtc.approved.length, 0, '低波主流 0.85% < 0.90% 初始止损硬地板必须拦截');
-  assert.match(tooTightBtc.rejected[0]?.reason ?? '', /初始止损过窄拦截.*0\.90%/);
+  assert.equal(tooTightBtc.approved.length, 0, '低波主流 1.20% < 1.50% 初始止损硬地板必须拦截');
+  assert.match(tooTightBtc.rejected[0]?.reason ?? '', /初始止损过窄拦截.*1\.50%/);
 
   const calmBtc = engine.review(
     [
@@ -4004,9 +4004,9 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
         symbol: 'BTCUSDT',
         action: 'open_long',
         leverage: 15,
-        positionSizeUsd: 180,
-        stopLoss: 89_145, // 0.95% >= max(0.90%, 2.0×0.4%)
-        takeProfit: 92_500,
+        positionSizeUsd: 150,
+        stopLoss: 88_560, // 1.60% >= max(1.50%, 2.4×0.4%)
+        takeProfit: 95_000,
       }),
     ],
     environment({
@@ -4022,18 +4022,18 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
       },
     }),
   );
-  assert.equal(calmBtc.approved.length, 1, `低波主流 ≥ max(0.9%, 2.0×ATR) 应正常放行：${calmBtc.rejected[0]?.reason ?? ''}`);
+  assert.equal(calmBtc.approved.length, 1, `低波主流 ≥ max(1.5%, 2.4×ATR) 应正常放行：${calmBtc.rejected[0]?.reason ?? ''}`);
 
-  // 3) 笔记直连触发：66 分观察档 (< 75) 不再豁免直通；76 分强关注同向且止损 ≥ 2.0×ATR 放行（可解锁 compression）
+  // 3) 笔记直连触发：66 分观察档 (< 75) 不再豁免直通；76 分强关注同向且止损 ≥ 2.4×ATR 放行（可解锁 compression）
   const watchNoteBlocked = engine.review(
     [
       openDecision({
         symbol: 'HYPEUSDT',
         action: 'open_short',
         leverage: 8,
-        positionSizeUsd: 100,
-        stopLoss: 68.5, // 2.16% >= 2.0×ATR
-        takeProfit: 62.0,
+        positionSizeUsd: 90,
+        stopLoss: 68.8, // 2.61% >= 2.4×ATR
+        takeProfit: 60.0,
       }),
     ],
     environment({
@@ -4059,9 +4059,9 @@ test('★★★ 实盘止漏回归：2.0×ATR15m 初始止损硬底线（不误�
         symbol: 'HYPEUSDT',
         action: 'open_short',
         leverage: 8,
-        positionSizeUsd: 100,
-        stopLoss: 68.5, // 2.16% >= 2.0×ATR
-        takeProfit: 62.0,
+        positionSizeUsd: 90,
+        stopLoss: 68.8, // 2.61% >= 2.4×ATR
+        takeProfit: 60.0,
       }),
     ],
     environment({
@@ -4227,8 +4227,8 @@ test('★★★ P1 #7：稳健档 allowMajorAltHalving 对 [ALT, BTC] 与 [BTC, 
     ['SOLUSDT', snapshot('SOLUSDT', 100)],
   ]);
   const radar = new Map([
-    ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
-    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+    ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 0.8 }],
+    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 0.8 }],
   ]);
 
   const btcOpen = openDecision({
@@ -4276,8 +4276,8 @@ test('★★★ P1 #7：稳健档 allowMajorAltHalving 对 [ALT, BTC] 与 [BTC, 
     minNotionalOf: () => 5,
     managedGuard: {
       radarBySymbol: new Map([
-        ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0, wallBlocked: true }],
-        ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.0 }],
+        ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 0.8, wallBlocked: true }],
+        ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 0.8 }],
       ]),
       strongThreshold: 75,
     },
@@ -4959,7 +4959,7 @@ test('★★★ 智能托管 4 项硬护栏：浮亏禁提前割肉 + POC 墙内
     `同向高相关应缩半：base=${solBase.approved[0]!.positionSizeUsd}, corr=${solCorr.approved[0]!.positionSizeUsd}`,
   );
 
-  // 5) 同方向连亏 2 笔冷却 120m（跳过保本刮擦，不拦反向，过窗自动解除）
+  // 5) 同方向连亏 5 笔冷却 120m（跳过保本刮擦，不拦反向，过窗自动解除；2–4 连亏常态噪声不误锁主趋势）
   const nowMs = Date.UTC(2026, 11, 10, 12, 0, 0);
   const cd = computeSameDirectionLossCooldown(
     [
@@ -4967,16 +4967,19 @@ test('★★★ 智能托管 4 项硬护栏：浮亏禁提前割肉 + POC 墙内
       { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 30 * 60_000 },
       { side: 'long', netPnl: 3.2, closedAtMs: nowMs - 40 * 60_000 },   // 反向盈利不打断空头连亏
       { side: 'short', netPnl: -1.8, closedAtMs: nowMs - 60 * 60_000 },
+      { side: 'short', netPnl: -1.6, closedAtMs: nowMs - 75 * 60_000 },
+      { side: 'short', netPnl: -1.4, closedAtMs: nowMs - 90 * 60_000 },
+      { side: 'short', netPnl: -1.3, closedAtMs: nowMs - 105 * 60_000 },
     ],
     nowMs,
     50,
     3.5,
   );
-  assert.equal(cd.short?.consecutiveLosses, 2);
+  assert.equal(cd.short?.consecutiveLosses, 5);
   assert.equal(cd.long, undefined);
 
   const shortCdBlocked = engine.review(
-    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 102.5, takeProfit: 90 })],
+    [openDecision({ symbol: 'SOLUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 50, stopLoss: 102.8, takeProfit: 90 })],
     environment({
       config: cfg,
       account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
@@ -5004,6 +5007,9 @@ test('★★★ 智能托管 4 项硬护栏：浮亏禁提前割肉 + POC 墙内
     [
       { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 125 * 60_000 },
       { side: 'short', netPnl: -1.8, closedAtMs: nowMs - 160 * 60_000 },
+      { side: 'short', netPnl: -1.4, closedAtMs: nowMs - 170 * 60_000 },
+      { side: 'short', netPnl: -1.3, closedAtMs: nowMs - 180 * 60_000 },
+      { side: 'short', netPnl: -1.2, closedAtMs: nowMs - 190 * 60_000 },
     ],
     nowMs,
     50,
@@ -5082,10 +5088,10 @@ test('★★★ 2026-12-11 BTW 实盘回归：盈利金字塔加仓按合并均�
   assert.equal(zeroRiskPyramid.approved[0]!.leverage, 7);
 });
 
-test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单仓名义硬帽（含开仓/取整/加仓）+ 单仓最多1次加仓 + 24h极端加速半仓', () => {
+test('★★★ 实盘 90d WFO 组合止漏回归：1.5%止损地板 + 1.8×单仓名义硬帽（含开仓/取整/加仓）+ 单仓最多1次加仓 + 24h极端加速半仓', () => {
   const cfg = unboundedAiManagedConfig('aggressive'); // 2.5% / 6.5%
 
-  // 1) 0.9% 初始止损硬地板（复现 15:34 BTC 0.64% SL / $145.6 名义漏洞）
+  // 1) 1.5% 初始止损硬地板（复现低波主流窄止损放大名义与手续费磨损漏洞）
   const btcTight = engine.review(
     [
       openDecision({
@@ -5093,8 +5099,8 @@ test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单�
         action: 'open_long',
         leverage: 20,
         positionSizeUsd: 145,
-        stopLoss: 69_550, // 0.64% < 0.90%
-        takeProfit: 72_500,
+        stopLoss: 69_200, // 1.14% < 1.50%
+        takeProfit: 73_500,
       }),
     ],
     environment({
@@ -5109,9 +5115,9 @@ test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单�
     }),
   );
   assert.equal(btcTight.approved.length, 0);
-  assert.match(btcTight.rejected[0]?.reason ?? '', /0\.90%/);
+  assert.match(btcTight.rejected[0]?.reason ?? '', /1\.50%/);
 
-  // 2) 1.8× 单仓名义硬帽：权益 $51.6 → 单仓上限 $92.88；低波 ETH 1.0% SL 时按风险预算 $1.29/0.01=$129，必须被 1.8× 硬帽压至 ≤ $92.88（且步长取整不得顶破 1.8×）
+  // 2) 1.8× 单仓名义硬帽：权益 $51.6 → 单仓上限 $92.88；低波 ETH 1.55% SL 且请求 $160 名义，必须受风险预算与 1.8× 硬帽约束 ≤ $92.88
   const ethCapped = engine.review(
     [
       openDecision({
@@ -5119,8 +5125,8 @@ test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单�
         action: 'open_long',
         leverage: 20,
         positionSizeUsd: 160,
-        stopLoss: 2970, // 1.0% SL
-        takeProfit: 3120,
+        stopLoss: 2953.5, // 1.55% SL >= 1.50% floor
+        takeProfit: 3200,
       }),
     ],
     environment({
@@ -5221,8 +5227,8 @@ test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单�
         action: 'open_short',
         leverage: 6,
         positionSizeUsd: 80,
-        stopLoss: 0.105, // 5.0% SL (≥ 2.0×2.2%)
-        takeProfit: 0.08,
+        stopLoss: 0.1055, // 5.5% SL (≥ 2.4×2.2%)
+        takeProfit: 0.075,
       }),
     ],
     environment({
@@ -5253,8 +5259,8 @@ test('★★★ 实盘 90d WFO 组合止漏回归：0.9%止损地板 + 1.8×单�
         action: 'open_short',
         leverage: 6,
         positionSizeUsd: 80,
-        stopLoss: 0.105, // 5.0% SL
-        takeProfit: 0.08,
+        stopLoss: 0.1055, // 5.5% SL (≥ 2.4×2.2%)
+        takeProfit: 0.075,
       }),
     ],
     environment({

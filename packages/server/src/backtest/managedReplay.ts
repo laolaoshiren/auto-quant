@@ -46,11 +46,14 @@ import {
 import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
 import { shouldMoveStopToBreakeven } from '../risk/breakeven.js';
 import {
+  SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS,
   computeDynamicRiskThrottle,
+  computeSameDirectionLossCooldown,
   summarizeEffectiveTradeStreak,
   type DynamicRiskThrottleTiers,
 } from '../risk/drawdownThrottle.js';
 import {
+  MANAGED_GUARD_DEFAULTS,
   RiskEngine,
   type DirectionalExposureItem,
   type ManagedRadarGuardEntry,
@@ -233,6 +236,13 @@ export interface ReplayProfileConfig {
   sameSideCorrelationThreshold?: number;
   /** 可选：单仓最大名义价值占权益倍数（如 `1.8`，90d 4 宇宙 WFO 4/4 胜；省略时不改变旧合成单测）。 */
   maxSingleNotionalRatio?: number;
+  /** 可选：初始止损最小百分比地板（默认 `0.9`；生产 WFO 对齐 `1.5`，消除低波主流窄损噪声扫损与费损）。 */
+  minStopLossPct?: number;
+  /** 可选：同方向连续实质止损冷却笔数与时长（分钟），与生产 `computeSameDirectionLossCooldown` 1:1 对齐；默认关闭保持旧测试兼容。 */
+  sameDirectionLossCooldownStreak?: number;
+  sameDirectionLossCooldownMinutes?: number;
+  /** 可选：对齐 `decider.ts` 近端筹码峰 POC 禁设带外推 +0.15% 缓冲（默认 false 保持旧测试兼容）。 */
+  enablePocStopGuard?: boolean;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -972,9 +982,13 @@ function deriveStructuralLevels(input: {
   const slAtrMult = profile.stopLossAtrMultiple ?? 2.0;
   const tpRMult = Math.max(1.6, profile.takeProfitRMultiple ?? 3.5);
 
-  // 下限 ≥ max(0.9%, 4×双边手续费) 以确保覆盖成本并通过风控 §6b
-  const minSlPct = Math.max(0.9, profile.roundTripFeeRate * 100 * 4);
-  const maxSlPct = 6.0;
+  // 下限 ≥ max(minStopLossPct, 4×双边手续费) 以确保覆盖成本并通过风控 §6b
+  const configuredMinSl =
+    profile.minStopLossPct !== undefined && Number.isFinite(profile.minStopLossPct) && profile.minStopLossPct > 0
+      ? profile.minStopLossPct
+      : 0.9;
+  const minSlPct = Math.max(configuredMinSl, profile.roundTripFeeRate * 100 * 4);
+  const maxSlPct = Math.max(minSlPct, 6.0);
 
   const atrSlPct = entryPrice > 0 ? ((atr15m * slAtrMult) / entryPrice) * 100 : 2.0;
   let slPct = clamp(atrSlPct, minSlPct, maxSlPct);
@@ -986,6 +1000,23 @@ function deriveStructuralLevels(input: {
       const wallDistPct = Math.abs(wall.offsetPct) + 0.25;
       if (wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
         slPct = clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
+      }
+    }
+    if (profile.enablePocStopGuard) {
+      const poc = volumeProfile.poc;
+      const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
+      if (typeof poc === 'number' && Number.isFinite(poc) && poc > 0 && entryPrice > 0) {
+        const wallProximityPct = Math.min(2.5, Math.max(0.8, atr15mPct));
+        const candidateStop = isLong ? entryPrice * (1 - slPct / 100) : entryPrice * (1 + slPct / 100);
+        const tuckedInsideLong = isLong && poc < entryPrice && candidateStop >= poc;
+        const tuckedInsideShort = !isLong && poc > entryPrice && candidateStop <= poc;
+        if (tuckedInsideLong || tuckedInsideShort) {
+          const gapPct = (Math.abs(poc - candidateStop) / entryPrice) * 100;
+          if (gapPct <= wallProximityPct) {
+            const pocDistPct = (Math.abs(entryPrice - poc) / entryPrice) * 100;
+            slPct = Math.max(slPct, pocDistPct + 0.15);
+          }
+        }
       }
     }
   }
@@ -2217,6 +2248,33 @@ export function runManagedReplay(
       const side: PositionSide = candidate.bias;
       const isLong = side === 'long';
 
+      // 可选：同方向连亏冷却（与生产 computeSameDirectionLossCooldown 1:1 对齐）
+      if (
+        profile.sameDirectionLossCooldownMinutes !== undefined &&
+        profile.sameDirectionLossCooldownMinutes > 0 &&
+        trades.length > 0
+      ) {
+        const dirCd = computeSameDirectionLossCooldown(
+          trades
+            .slice(-16)
+            .reverse()
+            .map((t) => ({ side: t.side, netPnl: t.netPnl, realizedR: t.rMultiple, closedAtMs: t.exitTime })),
+          T,
+          equityNow,
+          profile.riskPerTradePercent,
+          {
+            streakThreshold:
+              profile.sameDirectionLossCooldownStreak ?? SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold,
+            cooldownMinutes: profile.sameDirectionLossCooldownMinutes,
+          },
+        );
+        const activeCd = isLong ? dirCd.long : dirCd.short;
+        if (activeCd && activeCd.untilMs > T) {
+          pushTrace('skipped', 'same_direction_loss_cooldown');
+          continue;
+        }
+      }
+
       if (profile.maxSameSidePositions !== undefined && profile.maxSameSidePositions > 0) {
         let sameSideCount = 0;
         for (const p of openPositions.values()) {
@@ -2461,6 +2519,19 @@ export function runManagedReplay(
           watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
           watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
           maxDirectionalRiskPercent: effectiveMaxDirPct,
+          minInitialStopAtr15m: Math.max(
+            0.5,
+            Math.min(
+              MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m,
+              (profile.stopLossAtrMultiple ?? 2.0) * 0.85,
+            ),
+          ),
+          minInitialStopPct:
+            profile.minStopLossPct !== undefined &&
+            Number.isFinite(profile.minStopLossPct) &&
+            profile.minStopLossPct >= 0
+              ? profile.minStopLossPct
+              : 0.9,
           maxSingleNotionalEquityRatio:
             profile.maxSingleNotionalRatio !== undefined &&
             Number.isFinite(profile.maxSingleNotionalRatio) &&

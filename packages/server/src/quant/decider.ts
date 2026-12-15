@@ -4,8 +4,8 @@
  * 设计原则（对齐 `ADR-0006` 4 切分 90d 跨宇宙 WFO 验证体系）：
  *   1. **零 LLM、零 Token、零 I/O**：纯确定性规则函数，单轮耗时 < 10ms，彻底消除上游网关延迟与主观早割；
  *   2. **与离线回测 `managedReplay.ts` 1:1 同口径**：
- *      - 选币：复用 `ai500.ts` 6 维评分 + 四原型（起爆/回踩/挤压）+ 筹码墙空间过滤 + 60m 再入冷却；
- *      - 止损：波动率自适应 `2.2×ATR15m`（落在 4 切分验证 `2.0–2.5×ATR` 全正高原，严格 ≥ `max(0.9%, 2.05×ATR15m)` 对齐风控 `2.0×ATR` 底线）并避开近端筹码峰 POC 内侧；
+ *      - 选币：复用 `ai500.ts` 6 维评分 + 四原型（起爆/回踩/挤压）+ 筹码墙空间过滤 + 120m 再入冷却；
+ *      - 止损：波动率自适应 `2.8×ATR15m`（落在 90d 4 宇宙 WFO 验证 `2.6–3.0×ATR` 宽高原中心，严格 ≥ `max(1.5%, 2.45×ATR15m)` 对齐风控 `max(1.5%, 2.4×ATR15m)` 底线）并避开近端筹码峰 POC 内侧；
  *      - 止盈：远端 `4.5R` Maker 限价止盈（吃满右尾肥尾 + 低 Maker 费率，遇 `2.2R–5.5R` 区间清算磁吸顺延对齐）；
  *      - 仓位与杠杆：档位单笔风险 × BTC 4h 逆势半仓系数 × CPPI 回撤降档 × Switch A 强平距 ≥ 2.5×SL 安全杠杆帽；
  *      - 持仓管理：绝不中途主观割肉，全部交由 30s 本地机械守卫（`1.5R` 保本 → `1.8R` 锁利 `+0.6R` → `2.5R+` 宽追踪）+ `24h` 时间止损；
@@ -42,8 +42,8 @@ import {
 /*  Constants (ADR-0006 4-Split WFO Verified Plateau)                          */
 /* -------------------------------------------------------------------------- */
 
-/** 初始止损 ATR15m 倍数（ADR-0006 4 切分全正高原 2.0–2.5×ATR 中位值）。 */
-export const QUANT_STOP_LOSS_ATR_MULTIPLE = 2.2;
+/** 初始止损 ATR15m 倍数（90d 4 宇宙 WFO 复验 `2.6–3.0×ATR` 宽高原中心，消除 2.2×ATR 过早扫损）。 */
+export const QUANT_STOP_LOSS_ATR_MULTIPLE = 2.8;
 
 /** 初始止盈 R 倍数（ADR-0006 右尾凸性高原 4.0R–5.0R，配合 Maker reduceOnly TP）。 */
 export const QUANT_TAKE_PROFIT_R_MULTIPLE = 4.5;
@@ -136,8 +136,8 @@ export function deriveQuantStructuralLevels(input: {
   const tpRMult = Math.max(2.0, input.takeProfitRMultiple ?? QUANT_TAKE_PROFIT_R_MULTIPLE);
 
   const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
-  // 严格保证高于 0.9%、4×双边手续费，且 ≥ 2.05×ATR15m（与 RiskEngine 2.0×ATR15m 硬底线对齐并留足取整余量，防高波币自撞风控死循环）
-  const minSlPct = Math.max(0.9, roundTripFeeRate * 100 * 4, atr15mPct * 2.05);
+  // 严格保证高于 1.5% 最小波动地板、4×双边手续费，且 ≥ 2.45×ATR15m（与 RiskEngine max(1.5%, 2.4×ATR15m) 硬底线对齐并留足取整余量，防低波币手续费磨损与高波币自撞风控死循环）
+  const minSlPct = Math.max(1.5, roundTripFeeRate * 100 * 4, atr15mPct * 2.45);
   const maxSlPct = Math.max(minSlPct, 6.0);
 
   let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);

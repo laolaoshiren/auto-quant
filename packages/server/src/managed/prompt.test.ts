@@ -1347,11 +1347,11 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
     cycleIntervalMinutes: 15,
     enableAgenticProtocol: true,
   });
-  assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
+  assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 120m 内禁止再入场/);
   assert.match(
     bundle.systemPrompt,
-    /风控硬底线 ≥ max\(0\.9%, 2\.0×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
-    'systemPrompt 规则 7 须明示 max(0.9%, 2.0×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
+    /风控硬底线 ≥ max\(1\.5%, 2\.4×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
+    'systemPrompt 规则 7 须明示 max(1.5%, 2.4×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
   );
 });
 

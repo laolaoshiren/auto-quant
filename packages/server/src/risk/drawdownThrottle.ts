@@ -193,15 +193,19 @@ export interface DirectionLossCooldownMap {
 }
 
 export const SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS = {
-  /** 同方向连续实质亏损达到该笔数即触发短冷却。 */
-  streakThreshold: 2,
+  /**
+   * 同方向连续实质亏损达到该笔数即触发短冷却（90d 4 宇宙 WFO 消融证实：
+   * 2 连亏属于常规 40% 胜率常态噪声，误封主趋势导致 OOS 暴跌 -42.5pp；
+   * 上调至 5 连亏仅在极端单边逆风尾段触发刹车，4/4 宇宙全正且三档 PF/Sharpe/回撤全面领先）。
+   */
+  streakThreshold: 5,
   /** 触发后暂停该方向新开仓的冷却时长（分钟）。 */
   cooldownMinutes: 120,
 } as const;
 
 /**
  * 统计多/空两个方向各自的连续实质亏损（沿用 `summarizeEffectiveTradeStreak` 的刮擦单过滤口径）。
- * 任一方向连续实质亏损 ≥ `streakThreshold`（默认 2）笔且距最近一笔实质亏损不足
+ * 任一方向连续实质亏损 ≥ `streakThreshold`（默认 5）笔且距最近一笔实质亏损不足
  * `cooldownMinutes`（默认 120 分钟）时，仅冷却该方向新开仓，不影响反向与现有持仓管理。
  */
 export function computeSameDirectionLossCooldown(

@@ -77,7 +77,7 @@ const FALLBACK_BASELINES: Record<ManagedRiskProfileId, WfoBacktestParams> = {
     riskPerTradePercent: 2.0,
     maxPositions: 2,
     minScoreThreshold: 75,
-    stopLossAtrMultiple: 2.2,
+    stopLossAtrMultiple: 2.8,
     takeProfitRMultiple: 4.5,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
@@ -89,7 +89,7 @@ const FALLBACK_BASELINES: Record<ManagedRiskProfileId, WfoBacktestParams> = {
     riskPerTradePercent: 2.0,
     maxPositions: 2,
     minScoreThreshold: 75,
-    stopLossAtrMultiple: 2.2,
+    stopLossAtrMultiple: 2.8,
     takeProfitRMultiple: 4.5,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
@@ -98,10 +98,10 @@ const FALLBACK_BASELINES: Record<ManagedRiskProfileId, WfoBacktestParams> = {
     btcMacroRegimeMode: 'block_counter',
   },
   aggressive: {
-    riskPerTradePercent: 3.5,
+    riskPerTradePercent: 2.5,
     maxPositions: 2,
     minScoreThreshold: 75,
-    stopLossAtrMultiple: 2.2,
+    stopLossAtrMultiple: 2.8,
     takeProfitRMultiple: 4.5,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
@@ -126,7 +126,7 @@ function fmtDateTimeShort(ms: number): string {
 function getClientWarnings(params: WfoBacktestParams): string[] {
   const list: string[] = [];
   if (params.maxPositions > 2) list.push('并发 > 2 仓处于 ADR-0006 证伪区（高相关山寨易连扫）');
-  if (params.stopLossAtrMultiple < 2.0) list.push('止损 < 2.0×ATR15m 易被正常噪音秒扫并放大费损');
+  if (params.stopLossAtrMultiple < 2.4) list.push('止损 < 2.4×ATR15m 易被正常噪音秒扫并放大费损');
   if (params.takeProfitRMultiple < 3.5) list.push('止盈 < 3.5R 会提前截断趋势右尾利润');
   if (!params.enableDynamicDrawdownThrottle) list.push('关闭 CPPI 回撤降档会在震荡折显著放大回撤');
   if (params.timeStopHours === 0 || params.timeStopHours < 16) list.push('时间止损偏离 24h 倒 U 稳定区');

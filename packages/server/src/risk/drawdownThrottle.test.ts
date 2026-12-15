@@ -2,9 +2,11 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeDynamicRiskThrottle,
+  computeSameDirectionLossCooldown,
   countEffectiveLossStreak,
   DEFAULT_DYNAMIC_RISK_TIERS,
   formatDynamicRiskThrottleNote,
+  SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS,
   summarizeEffectiveTradeStreak,
 } from './drawdownThrottle.js';
 
@@ -170,5 +172,45 @@ describe('drawdownThrottle — 机构级动态回撤与两速恢复 CPPI 风控'
     });
     assert.equal(steppedUpToNormal.regime, 'normal');
     assert.equal(steppedUpToNormal.scale, 1.0);
+  });
+
+  test('★ 同方向连亏冷却（90d 4 宇宙 WFO 复验）：默认阈值 5 笔，2–4 连亏常态噪声不锁主趋势，5 连亏触发 120m 冷却', () => {
+    assert.equal(SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold, 5);
+    assert.equal(SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.cooldownMinutes, 120);
+    const nowMs = Date.UTC(2026, 11, 16, 10, 0, 0);
+
+    // 2~4 笔常态连亏不触发冷却
+    const fourLosses = computeSameDirectionLossCooldown(
+      [
+        { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 15 * 60_000 },
+        { side: 'short', netPnl: -1.4, closedAtMs: nowMs - 30 * 60_000 },
+        { side: 'short', netPnl: -1.6, closedAtMs: nowMs - 45 * 60_000 },
+        { side: 'short', netPnl: -1.3, closedAtMs: nowMs - 60 * 60_000 },
+      ],
+      nowMs,
+      50,
+      2.5,
+    );
+    assert.equal(fourLosses.short, undefined, '4 笔常态同向亏损不应过早锁死主趋势');
+    assert.equal(fourLosses.long, undefined);
+
+    // 5 笔实质连亏（中间夹保本刮擦单与反向盈利单）触发 120m 同向冷却，反向不受影响
+    const fiveLosses = computeSameDirectionLossCooldown(
+      [
+        { side: 'short', netPnl: -0.05, closedAtMs: nowMs - 5 * 60_000 }, // 刮擦跳过
+        { side: 'short', netPnl: -1.5, closedAtMs: nowMs - 15 * 60_000 },
+        { side: 'long', netPnl: 3.0, closedAtMs: nowMs - 20 * 60_000 },   // 反向盈利不打断空头连亏
+        { side: 'short', netPnl: -1.4, closedAtMs: nowMs - 30 * 60_000 },
+        { side: 'short', netPnl: -1.6, closedAtMs: nowMs - 45 * 60_000 },
+        { side: 'short', netPnl: -1.3, closedAtMs: nowMs - 60 * 60_000 },
+        { side: 'short', netPnl: -1.2, closedAtMs: nowMs - 75 * 60_000 },
+      ],
+      nowMs,
+      50,
+      2.5,
+    );
+    assert.equal(fiveLosses.short?.consecutiveLosses, 5);
+    assert.equal(fiveLosses.short?.untilMs, nowMs - 15 * 60_000 + 120 * 60_000);
+    assert.equal(fiveLosses.long, undefined);
   });
 });
