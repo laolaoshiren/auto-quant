@@ -1840,7 +1840,25 @@ export const trades = {
    * 实测：共用账户的三个机器人里，两个只报 195 笔外部活动、另一个报 223 笔，
    * 差额 −0.20 与 −0.006 的区别就出在这里。
    */
-  allTradedSymbols(sinceIso?: string): string[] {
+  allTradedSymbols(
+    sinceIso?: string,
+    exchangeAccountId?: number,
+    includeTraderId?: number,
+  ): string[] {
+    if (typeof exchangeAccountId === 'number' && Number.isFinite(exchangeAccountId)) {
+      const hasInclude = typeof includeTraderId === 'number' && Number.isFinite(includeTraderId);
+      const sql =
+        'SELECT DISTINCT tr.symbol FROM trades tr JOIN traders t ON t.id = tr.trader_id' +
+        ' WHERE t.exchange_account_id = ?' +
+        (hasInclude ? ' AND (COALESCE(t.dry_run, 0) = 0 OR t.id = ?)' : ' AND COALESCE(t.dry_run, 0) = 0') +
+        (sinceIso ? ' AND tr.closed_at >= ?' : '');
+      const params: Array<number | string> = [exchangeAccountId];
+      if (hasInclude) params.push(includeTraderId);
+      if (sinceIso) params.push(sinceIso);
+      return getDb()
+        .all<{ symbol: string }>(sql, ...params)
+        .map((r) => r.symbol);
+    }
     const sql = 'SELECT DISTINCT symbol FROM trades' + (sinceIso ? ' WHERE closed_at >= ?' : '');
     return getDb()
       .all<{ symbol: string }>(sql, ...(sinceIso ? [sinceIso] : []))

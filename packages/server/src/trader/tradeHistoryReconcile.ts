@@ -71,12 +71,29 @@ export interface TradeHistoryReconcileResult {
   foreignNet: number;
 }
 
+export interface ReconcileSymbolFillCacheEntry {
+  /** 本缓存所覆盖的最早窗口起点（ms）。 */
+  sinceMs: number;
+  /** 最近一次成功向交易所拉取成交的时间戳（ms）。 */
+  fetchedAtMs: number;
+  /** 合并去重且按时间升序排列的成交列表（最多 500 条）。 */
+  fills: BinanceUserTrade[];
+}
+
 export interface TradeHistoryReconcileContext {
   trader: Trader;
   isDryRun: boolean;
   registry: SymbolRegistry;
   reversedTripNotices: Set<string>;
   boundaryKeptNotices?: Set<string>;
+  /**
+   * 进程内按标的增量成交缓存（由 `AutoTrader` 持有并在多轮对账间复用）。
+   * 配合已拉取的 `incomeEvents`：
+   * - 无持仓且自上次拉取以来无任何新 `income` 事件的历史冷币直接零请求复用缓存；
+   * - 有持仓或有新成交的活跃币仅按 `fetchedAtMs - 5m` 拉单个增量短窗（1 次权重 5 而非 4 段 7 天窗口权重 20）；
+   * - 显式 `full = true`（启动/手动 `/reconcile`）强制刷新全窗；总账/外部活动口径 100% 不变。
+   */
+  reconcileFillCache?: Map<string, ReconcileSymbolFillCacheEntry>;
   isRunning: () => boolean;
   isCycleInFlight: () => boolean;
   getReconcilePasses: () => number;
@@ -230,9 +247,12 @@ export async function reconcileTradeHistoryForTrader(
    *
    * 窗口仍然保留：例行对账只看窗口内交易过的符号，只有深扫才不限。
    */
+  const liveAccountId =
+    ctx.trader.exchangeAccountId !== null ? ctx.trader.exchangeAccountId : undefined;
+  const openSymbols = new Set<string>(positionStore.allOpenSymbols(liveAccountId, traderId));
   const symbols = new Set<string>([
-    ...tradeStore.allTradedSymbols(deep ? undefined : sinceIso),
-    ...positionStore.allOpenSymbols(),
+    ...tradeStore.allTradedSymbols(deep ? undefined : sinceIso, liveAccountId, traderId),
+    ...openSymbols,
     ...incomeEvents.map((e) => e.symbol).filter((s): s is string => Boolean(s)),
   ]);
 
@@ -384,11 +404,105 @@ export async function reconcileTradeHistoryForTrader(
     (e) => e.incomeType === 'COMMISSION' && String(e.tradeId ?? '').length > 0,
   );
 
+  const earliestIncomeMsBySymbol = new Map<string, number>();
+  const latestIncomeMsBySymbol = new Map<string, number>();
+  if (!incomeReadFailed) {
+    for (const e of incomeEvents) {
+      if (!e.symbol) continue;
+      if (
+        e.incomeType !== 'REALIZED_PNL' &&
+        e.incomeType !== 'COMMISSION' &&
+        e.incomeType !== 'FUNDING_FEE'
+      ) {
+        continue;
+      }
+      const t = Number(e.time);
+      if (!Number.isFinite(t) || t <= 0) continue;
+      const prevMin = earliestIncomeMsBySymbol.get(e.symbol);
+      if (prevMin === undefined || t < prevMin) earliestIncomeMsBySymbol.set(e.symbol, t);
+      const prevMax = latestIncomeMsBySymbol.get(e.symbol);
+      if (prevMax === undefined || t > prevMax) latestIncomeMsBySymbol.set(e.symbol, t);
+    }
+  }
+
+  const fillCache = ctx.reconcileFillCache;
+  const passNowMs = Date.now();
+  const CACHE_OVERLAP_MS = 2 * 60_000;
+  const DELTA_OVERLAP_MS = 5 * 60_000;
+  const MAX_DELTA_SPAN_MS = 6 * 24 * 60 * 60 * 1000;
+  const COLD_INCOME_LEAD_MS = 24 * 60 * 60 * 1000;
+  const FILL_CACHE_MAX_SYMBOLS = 300;
+
   for (const symbol of symbols) {
     if (!ctx.registry.get(symbol)) continue;
-    let fills;
+    let fills: BinanceUserTrade[];
     try {
-      fills = await ctx.getUserTrades(symbol, 500, since);
+      if (fillCache && !incomeReadFailed) {
+        const cached = fillCache.get(symbol);
+        const isOpenNow = openSymbols.has(symbol);
+        const earliestInc = earliestIncomeMsBySymbol.get(symbol);
+        const latestInc = latestIncomeMsBySymbol.get(symbol) ?? 0;
+        const coversWindow = cached !== undefined && cached.sinceMs <= since + CACHE_OVERLAP_MS;
+
+        if (
+          !full &&
+          coversWindow &&
+          !isOpenNow &&
+          latestInc <= cached.fetchedAtMs - CACHE_OVERLAP_MS &&
+          cached.fills.length < 500
+        ) {
+          // 历史冷币自上次对账以来无任何新 income 事件且当前无持仓：零 API 请求复用完整成交缓存
+          fills = cached.fills;
+        } else if (
+          !full &&
+          coversWindow &&
+          cached.fills.length < 500 &&
+          passNowMs - cached.fetchedAtMs < MAX_DELTA_SPAN_MS
+        ) {
+          // 活跃/有新成交标的：仅拉取增量短窗（<7 天 → 单次权重 5）并与历史缓存去重合并
+          const deltaSince = Math.max(since, cached.fetchedAtMs - DELTA_OVERLAP_MS);
+          const deltaFills = await ctx.getUserTrades(symbol, 500, deltaSince);
+          const merged = new Map<string, BinanceUserTrade>();
+          for (const f of cached.fills) {
+            if (f.time >= since) merged.set(`${String(f.id)}:${String(f.orderId)}:${f.time}`, f);
+          }
+          for (const f of deltaFills) {
+            merged.set(`${String(f.id)}:${String(f.orderId)}:${f.time}`, f);
+          }
+          fills = [...merged.values()].sort((a, b) => a.time - b.time).slice(-500);
+          fillCache.set(symbol, {
+            sinceMs: Math.min(cached.sinceMs, since),
+            fetchedAtMs: passNowMs,
+            fills,
+          });
+        } else if (!full && !isOpenNow && earliestInc === undefined) {
+          // 权威 income 流水在 [since, now] 内对该币零事件且当前无持仓：无需发 4 段空窗请求
+          fills = [];
+          fillCache.set(symbol, { sinceMs: since, fetchedAtMs: passNowMs, fills });
+        } else {
+          // 首次冷启或显式 full=true：非显式 full 且非持仓币可按首个 income 事件前移 24h 收窄空窗
+          const querySince =
+            !full && !isOpenNow && earliestInc !== undefined
+              ? Math.max(since, earliestInc - COLD_INCOME_LEAD_MS)
+              : since;
+          fills = await ctx.getUserTrades(symbol, 500, querySince);
+          fillCache.set(symbol, { sinceMs: since, fetchedAtMs: passNowMs, fills });
+        }
+
+        if (fillCache.size > FILL_CACHE_MAX_SYMBOLS) {
+          let oldestKey: string | null = null;
+          let oldestAt = Infinity;
+          for (const [k, v] of fillCache) {
+            if (v.fetchedAtMs < oldestAt) {
+              oldestAt = v.fetchedAtMs;
+              oldestKey = k;
+            }
+          }
+          if (oldestKey !== null) fillCache.delete(oldestKey);
+        }
+      } else {
+        fills = await ctx.getUserTrades(symbol, 500, since);
+      }
     } catch {
       continue; // a symbol we cannot read must not abort the whole pass
     }

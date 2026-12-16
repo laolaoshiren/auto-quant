@@ -183,7 +183,21 @@ export const positions = {
    * 别的机器人正持有的符号也必须扫到 —— 那些仓位平掉时产生的外部成交同样在
    * 交易所流水里，漏掉就又是一笔假差额。
    */
-  allOpenSymbols(): string[] {
+  allOpenSymbols(exchangeAccountId?: number, includeTraderId?: number): string[] {
+    if (typeof exchangeAccountId === 'number' && Number.isFinite(exchangeAccountId)) {
+      const hasInclude = typeof includeTraderId === 'number' && Number.isFinite(includeTraderId);
+      const sql =
+        `SELECT DISTINCT p.symbol
+           FROM positions p
+           JOIN traders t ON t.id = p.trader_id
+          WHERE p.status = 'open'
+            AND t.exchange_account_id = ?` +
+        (hasInclude ? ' AND (COALESCE(t.dry_run, 0) = 0 OR t.id = ?)' : ' AND COALESCE(t.dry_run, 0) = 0');
+      const params: number[] = hasInclude ? [exchangeAccountId, includeTraderId] : [exchangeAccountId];
+      return getDb()
+        .all<{ symbol: string }>(sql, ...params)
+        .map((r) => r.symbol);
+    }
     return getDb()
       .all<{ symbol: string }>(
         "SELECT DISTINCT symbol FROM positions WHERE status = 'open'",

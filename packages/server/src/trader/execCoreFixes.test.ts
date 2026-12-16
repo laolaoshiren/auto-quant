@@ -53,6 +53,7 @@ import {
   RECENT_CLOSE_INCOME_LAG_MS,
   RECONCILE_WINDOW_MS,
   shouldDeferRecentCloseLedgerAlert,
+  type ReconcileSymbolFillCacheEntry,
 } from './tradeHistoryReconcile.js';
 
 let workDir: string;
@@ -2693,4 +2694,149 @@ test('★★★ 线上回归（02:17 ETH / 13:01 NEAR）：刚平仓 15s 内暂�
     false,
   );
   assert.equal(shouldDeferRecentCloseLedgerAlert(0, closedAt + 500), false);
+});
+
+test('★★★ 线上回归（19:38 币安 -1003 限流根治）：reconcileFillCache 冷币零请求复用、活跃币增量短窗拉取、且隔离模拟盘标的', async () => {
+  const createdMs = Date.now() - 25 * 24 * 60 * 60 * 1000;
+  getDb().run(
+    'UPDATE traders SET created_at = ?, dry_run = 0 WHERE id = ?',
+    new Date(createdMs).toISOString(),
+    traderId,
+  );
+  // 创建一台纯模拟机器人并写入只属于模拟盘的币种 SOLUSDT，实盘对账不得为模拟盘币发 /fapi/v1/userTrades
+  const paperTrader = traders.create({
+    name: 'paper-isolated-reconcile',
+    mode: 'quant',
+    aiModelId: traders.get(traderId)!.aiModelId,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    dryRun: true,
+    initialEquity: 50,
+    exchangeAccountId: null,
+  });
+  tradeStore.insert({
+    traderId: paperTrader.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 100,
+    exitPrice: 105,
+    leverage: 5,
+    grossPnl: 5,
+    entryFee: 0.05,
+    exitFee: 0.05,
+    fundingFee: 0,
+    closeReason: 'take_profit',
+    openedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+    closedAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+  });
+
+  const liveRow = traders.get(traderId)!;
+  const oldTradeAt = Date.now() - 12 * 24 * 60 * 60 * 1000;
+  tradeStore.insert({
+    traderId,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.01,
+    entryPrice: 60_000,
+    exitPrice: 61_000,
+    leverage: 10,
+    grossPnl: 10,
+    entryFee: 0.3,
+    exitFee: 0.3,
+    fundingFee: 0,
+    closeReason: 'take_profit',
+    openedAt: new Date(oldTradeAt - 3_600_000).toISOString(),
+    closedAt: new Date(oldTradeAt).toISOString(),
+  });
+
+  const fillCache = new Map<string, ReconcileSymbolFillCacheEntry>();
+  const calls: Array<{ sym: string; startTime?: number }> = [];
+  let incomeList: BinanceIncome[] = [
+    {
+      symbol: 'BTCUSDT',
+      incomeType: 'REALIZED_PNL',
+      income: '10',
+      asset: 'USDT',
+      info: '',
+      time: oldTradeAt,
+      tranId: '1',
+      tradeId: '101',
+    },
+  ];
+
+  const broker = new ExecBrokerMock();
+  const makeCtx = () => ({
+    trader: liveRow,
+    isDryRun: false,
+    registry: {
+      get: (s: string) =>
+        s === 'BTCUSDT' || s === 'SOLUSDT'
+          ? { symbol: s, minNotional: 5, stepSize: 0.001, tickSize: 0.1 }
+          : undefined,
+    } as never,
+    reversedTripNotices: new Set<string>(),
+    reconcileFillCache: fillCache,
+    isRunning: () => true,
+    isCycleInFlight: () => false,
+    getReconcilePasses: () => 1,
+    incrementReconcilePasses: () => undefined,
+    emit: () => undefined,
+    emitOnChange: () => undefined,
+    clearStateNotice: () => undefined,
+    reportForeignFees: () => undefined,
+    leverageFor: () => 10,
+    getAccountState: () => broker.getAccountState(),
+    getPositions: () => Promise.resolve([]),
+    getUserTrades: async (sym: string, _limit?: number, startTime?: number) => {
+      calls.push({ sym, startTime });
+      return [];
+    },
+    getIncome: async () => incomeList,
+    settleStaleOrders: async () => 0,
+    bookVanishedPosition: async () => undefined,
+    recordEquity: () => undefined,
+  });
+
+  // 1) 首轮冷启（routine）：仅扫实盘 BTCUSDT（绝不扫模拟盘 SOLUSDT），且 startTime 按最早 income 前移 24h 收窄（不再跨 25 天 4 段）
+  await reconcileTradeHistoryForTrader(makeCtx(), false);
+  assert.equal(calls.filter((c) => c.sym === 'SOLUSDT').length, 0, '模拟盘专属标的不得触发实盘 userTrades 请求');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.sym, 'BTCUSDT');
+  assert.ok(
+    Math.abs(calls[0]!.startTime! - (oldTradeAt - 24 * 3_600_000)) < 5_000,
+    '冷启单币窗口须按首个 income 事件前移 24h 收窄，跳过前期空窗',
+  );
+
+  // 2) 第二轮常规对账（冷币无持仓、无新 income 事件）：必须 0 次 API 请求直接命中缓存
+  calls.length = 0;
+  await reconcileTradeHistoryForTrader(makeCtx(), false);
+  assert.equal(calls.length, 0, '无新成交且无持仓的历史冷币必须零请求复用缓存');
+
+  // 3) 出现一笔最新 income 事件：必须仅发 1 次增量短窗拉取（距上次拉取前移 5 分钟，而非回溯 25 天）
+  incomeList = [
+    ...incomeList,
+    {
+      symbol: 'BTCUSDT',
+      incomeType: 'COMMISSION',
+      income: '-0.05',
+      asset: 'USDT',
+      info: '',
+      time: Date.now() + 1_000,
+      tranId: '2',
+      tradeId: '102',
+    },
+  ];
+  await reconcileTradeHistoryForTrader(makeCtx(), false);
+  assert.equal(calls.length, 1);
+  assert.ok(
+    Date.now() - calls[0]!.startTime! < 10 * 60_000,
+    '活跃币有新事件时应走 <10 分钟增量短窗而非多段历史重扫',
+  );
+
+  // 4) 显式 full=true（手动 /reconcile）：必须强制全窗刷新
+  calls.length = 0;
+  await reconcileTradeHistoryForTrader(makeCtx(), true);
+  assert.equal(calls.length, 1);
+  assert.ok(Math.abs(calls[0]!.startTime! - (createdMs - 60_000)) < 5_000);
 });

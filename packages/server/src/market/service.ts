@@ -250,10 +250,16 @@ export class MarketDataService {
     const now = this.nowMs();
     const tfMs = KLINE_TIMEFRAME_MS[timeframe] ?? 60_000;
     const currentBucket = Math.floor(now / tfMs);
-    const isSameCandleFresh = (entry: { at: number }): boolean =>
-      now >= entry.at &&
-      now - entry.at < 15_000 &&
-      Math.floor(entry.at / tfMs) === currentBucket;
+    const isSameCandleFresh = (entry: { at: number }): boolean => {
+      if (now < entry.at || Math.floor(entry.at / tfMs) !== currentBucket) return false;
+      // 15m/1h/4h/1d 的已收盘 K 线在跨过整点 5 秒落盘缓冲后、同一根 K 线桶内严格不变，
+      // 放宽同桶复用到 3 分钟，避免双机+3m 异动雷达在同一根 15m 桶内 6 次重复拉取完全相同的已收盘历史 K 线。
+      const maxAgeMs =
+        tfMs >= 15 * 60_000 && entry.at % tfMs >= 5_000
+          ? Math.min(tfMs - 10_000, 3 * 60_000)
+          : 15_000;
+      return now - entry.at < maxAgeMs;
+    };
 
     const cached = this.klineCache.get(key);
     // A candle closes once per timeframe bucket; 15s TTL is only valid within the SAME candle bucket.

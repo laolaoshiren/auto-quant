@@ -216,6 +216,7 @@ import {
 } from './closeBooking.js';
 import {
   reconcileTradeHistoryForTrader,
+  type ReconcileSymbolFillCacheEntry,
   type TradeHistoryReconcileResult,
 } from './tradeHistoryReconcile.js';
 import {
@@ -561,6 +562,8 @@ export class AutoTrader {
   private reversedTripNotices = new Set<string>();
   /** 已经告警过的"重建腿边界存疑"（键 = `trade#<id>:<entry>→<exit>`），同一历史单后续对账降为 debug。 */
   private boundaryKeptNotices = new Set<string>();
+  /** 进程内按标的增量成交缓存，避免每 15m 对账对历史冷币重复发多段 `/fapi/v1/userTrades` 触发 -1003 限流。 */
+  private reconcileFillCache = new Map<string, ReconcileSymbolFillCacheEntry>();
 
   /**
    * 交易所允许的最大杠杆（symbol → 值）。**本进程缓存**，由周期开头预取。
@@ -6311,6 +6314,7 @@ export class AutoTrader {
         registry: this.deps.registry,
         reversedTripNotices: this.reversedTripNotices,
         boundaryKeptNotices: this.boundaryKeptNotices,
+        reconcileFillCache: this.reconcileFillCache,
         isRunning: () => this.running,
         isCycleInFlight: () => this.cycleInFlight,
         getReconcilePasses: () => this.reconcilePasses,

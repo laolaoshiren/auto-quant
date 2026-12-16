@@ -377,4 +377,19 @@ test('★★★ P0：klineCache 跨 K 线周期桶边界立即失效（12:14:52 
   const reusedSlice80 = await service.getKlines('BTCUSDT', '15m', 80);
   assert.equal(fetchCalls, 3, '新桶内 15s 请求 80 根应切片复用 96 根新缓存');
   assert.equal(reusedSlice80[reusedSlice80.length - 1]!.close, 103);
+
+  // 5) 12:15:10 超过整点 5s 后拉取的 15m 闭合 K 线在同桶 2 分钟内（12:16:30）跨机器人/异动雷达仍直接复用，零重复请求
+  fakeNowMs = Date.parse('2026-12-04T12:15:10.000Z');
+  await service.getKlines('BTCUSDT', '15m', 96);
+  // 12:15:03 落在整点 5s 内，TTL 保持 15s；过了 12:15:20 重新拉取进入稳态缓存
+  fakeNowMs = Date.parse('2026-12-04T12:15:20.000Z');
+  await service.getKlines('BTCUSDT', '15m', 96);
+  const afterSteady = fetchCalls;
+  fakeNowMs = Date.parse('2026-12-04T12:17:00.000Z');
+  await service.getKlines('BTCUSDT', '15m', 96);
+  assert.equal(fetchCalls, afterSteady, '同 15m 桶内稳态闭合 K 线在 3 分钟内必须跨机器复用');
+  // 跨过 12:30:00 新桶边界仍必须立刻失效重拉
+  fakeNowMs = Date.parse('2026-12-04T12:30:02.000Z');
+  await service.getKlines('BTCUSDT', '15m', 96);
+  assert.equal(fetchCalls, afterSteady + 1, '跨新 15m 桶边界必须立刻失效重拉');
 });
