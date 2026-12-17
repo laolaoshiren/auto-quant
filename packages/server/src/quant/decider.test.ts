@@ -566,4 +566,70 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
   });
   assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'BTCUSDT')?.action, 'skip', 'BTC 步长实需 $91.02 > $87.30 须直接 skip');
   assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'TRUMPUSDT')?.action, 'open_short', '跳过不可开 BTC 后 TRUMP 空单须顺延开出');
+
+  // 线上回归（2026-12-17 15:30/15:45）：CPPI 65% + 24h 极端加速(+28.5%·ATR 3.95%)半仓后最大名义 $3.76 < $5
+  // decider 必须与 RiskEngine 1:1 计入极端加速 ×0.5 缩仓并提前 skip 释放唯一槽位，放行排第 2 位的 FARTCOINUSDT！
+  const extreme24hRes = runQuantDecisionCycle({
+    cycleNumber: 960,
+    now,
+    config: cfg,
+    accountEquity: 44.81,
+    availableBalance: 44.81,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'INITUSDT',
+          score: 84,
+          bias: 'long',
+          metrics: {
+            ...makeCandidate().metrics,
+            price: 0.21,
+            atr15mPct: 3.95,
+            change24hPct: 28.5,
+          },
+        }),
+        { minNotionalUsd: 5, stepSize: 0.1, minQty: 0.1 },
+      ),
+      makeDossier(
+        makeCandidate({
+          symbol: 'FARTCOINUSDT',
+          score: 77,
+          bias: 'long',
+          metrics: {
+            ...makeCandidate().metrics,
+            price: 0.068,
+            atr15mPct: 1.4,
+            change24hPct: 13.7,
+          },
+        }),
+        { minNotionalUsd: 5, stepSize: 0.1, minQty: 0.1 },
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: {
+      scale: 0.65,
+      regime: 'defense',
+      reasons: ['深度防御 65%'],
+      dailyBreakerUsage: 0.1,
+      totalBreakerUsage: 0.6,
+      consecutiveLosses: 2,
+    },
+    cooldownSymbols: new Set(),
+    effectiveMaxPositions: 1,
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(
+    extreme24hRes.decisions.find((d) => d.symbol === 'INITUSDT')?.action,
+    'skip',
+    '24h 极端加速半仓后名义低于 $5 必须前置 skip 不得空占槽位',
+  );
+  assert.equal(
+    extreme24hRes.decisions.find((d) => d.symbol === 'FARTCOINUSDT')?.action,
+    'open_long',
+    '释放唯一槽位后排第 2 位的 FARTCOINUSDT 多单应顺延开出',
+  );
 });

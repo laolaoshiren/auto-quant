@@ -31,6 +31,7 @@ import type {
   DirectionLossCooldownMap,
   DynamicRiskThrottleResult,
 } from '../risk/drawdownThrottle.js';
+import { MANAGED_GUARD_DEFAULTS } from '../risk/engine.js';
 import type { BtcMacroRegimeResult } from '../managed/eventGate.js';
 import type { PendingThesisPlan } from '../managed/engine.js';
 import {
@@ -421,7 +422,16 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
     });
 
     const macroScale = btcMacroRegime ? btcMacroRegime.riskMultiplierFor(side) : 1.0;
-    const effectiveRiskPct = config.riskControl.riskPerTradePercent * macroScale * cppiScale;
+    // 与 RiskEngine 1:1 对齐：24h 顺向极端加速且高波动时自动半仓，避免高分暴走币先占满槽位再被风控以 <$5 拒单
+    const signed24h = side === 'long' ? r.metrics.change24hPct : -r.metrics.change24hPct;
+    const isExtreme24h =
+      Number.isFinite(signed24h) &&
+      signed24h >= MANAGED_GUARD_DEFAULTS.extreme24hScaleThresholdPct &&
+      Number.isFinite(r.metrics.atr15mPct) &&
+      r.metrics.atr15mPct >= MANAGED_GUARD_DEFAULTS.extreme24hMinAtr15mPct;
+    const extreme24hScale = isExtreme24h ? MANAGED_GUARD_DEFAULTS.extreme24hRiskScale : 1.0;
+    const effectiveRiskPct =
+      config.riskControl.riskPerTradePercent * macroScale * cppiScale * extreme24hScale;
     const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
     const slDist = Math.abs(entryPrice - levels.stopLoss);
     const uncappedNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
@@ -469,11 +479,12 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
     const tpAnchorNote = levels.extendedToLiqMagnet ? '（顺延清算磁吸）' : '';
     const macroNote = macroScale < 1 ? ` · 逆BTC4h×${macroScale}` : '';
     const cppiNote = cppiScale < 1 ? ` · CPPI×${cppiScale.toFixed(2)}` : '';
+    const extremeNote = extreme24hScale < 1 ? ` · 24h极端加速×${extreme24hScale}` : '';
     const reasoning =
       `纯量化信号命中：AI500=${r.score.toFixed(0)}（${archText}），` +
       `SL=${formatCompactPrice(levels.stopLoss)}（${levels.stopDistancePct.toFixed(2)}%${slAnchorNote}），` +
       `TP=${formatCompactPrice(levels.takeProfit)}（${levels.rrRatio.toFixed(1)}R Maker${tpAnchorNote}），` +
-      `风险预算 ${effectiveRiskPct.toFixed(2)}%（${leverage}x${macroNote}${cppiNote}）。`;
+      `风险预算 ${effectiveRiskPct.toFixed(2)}%（${leverage}x${macroNote}${cppiNote}${extremeNote}）。`;
 
     decisions.push({
       symbol: sym,
