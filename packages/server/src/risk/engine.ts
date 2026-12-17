@@ -400,6 +400,12 @@ export function resolveManagedStyleGuardSpec(
   allowMajorAltHalving: boolean;
   enforceWatchTierGuard: boolean;
   watchTierMode: 'block' | 'half_risk';
+  maxSingleNotionalEquityRatio: number;
+  minInitialStopAtr15m: number;
+  minInitialStopPct: number;
+  maxAddsPerPosition: number;
+  extreme24hRiskScale: number;
+  sameSideCorrelationThreshold: number;
 } {
   const profileId = inferManagedRiskProfile(config);
   const spec = MANAGED_RISK_PROFILES[profileId];
@@ -424,6 +430,12 @@ export function resolveManagedStyleGuardSpec(
     allowMajorAltHalving: spec.allowMajorAltHalving,
     enforceWatchTierGuard,
     watchTierMode,
+    maxSingleNotionalEquityRatio: spec.maxSingleNotionalEquityRatio,
+    minInitialStopAtr15m: spec.minInitialStopAtr15m,
+    minInitialStopPct: spec.minInitialStopPct,
+    maxAddsPerPosition: spec.maxAddsPerPosition,
+    extreme24hRiskScale: spec.extreme24hRiskScale,
+    sameSideCorrelationThreshold: spec.sameSideCorrelationThreshold,
   };
 }
 
@@ -650,7 +662,8 @@ export class RiskEngine {
         ? Math.min(Math.round(addLeverage), maxLeverage)
         : Math.min(risk.defaultLeverage, maxLeverage);
 
-    /* 同一持仓金字塔加仓次数硬上限（默认 1 次，防止 2–3 次高位连加抬高均价把大肉磨碎）。 */
+    /* 同一持仓金字塔加仓次数硬上限（稳健/平衡 1 次，进取 2 次）。 */
+    const addProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(env.config)];
     if (env.managedGuard !== undefined) {
       const maxAdds =
         env.managedGuard.maxAddsPerPosition !== undefined &&
@@ -658,7 +671,7 @@ export class RiskEngine {
           ? Math.max(0, Math.floor(env.managedGuard.maxAddsPerPosition))
           : env.managedGuard.maxAddsPerPosition === Number.POSITIVE_INFINITY
             ? Number.POSITIVE_INFINITY
-            : MANAGED_GUARD_DEFAULTS.maxAddsPerPosition;
+            : addProfileSpec.maxAddsPerPosition;
       const existingAdds = env.managedGuard.addCountBySymbol?.get(decision.symbol) ?? 0;
       if (Number.isFinite(maxAdds) && existingAdds >= maxAdds) {
         return {
@@ -696,7 +709,7 @@ export class RiskEngine {
         Number.isFinite(env.managedGuard.maxSingleNotionalEquityRatio) &&
         env.managedGuard.maxSingleNotionalEquityRatio >= 0
           ? env.managedGuard.maxSingleNotionalEquityRatio
-          : MANAGED_GUARD_DEFAULTS.maxSingleNotionalEquityRatio;
+          : addProfileSpec.maxSingleNotionalEquityRatio;
       if (managedSingleRatio > 0 && env.account.equity > 0) {
         const managedCap = env.account.equity * managedSingleRatio;
         const managedRoom = managedCap - position.notional;
@@ -2841,13 +2854,13 @@ export class RiskEngine {
         Number.isFinite(managedGuard.minInitialStopAtr15m) &&
         managedGuard.minInitialStopAtr15m > 0
           ? managedGuard.minInitialStopAtr15m
-          : MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m;
+          : (managedStyleSpec?.minInitialStopAtr15m ?? MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m);
       const minInitStopPct =
         managedGuard.minInitialStopPct !== undefined &&
         Number.isFinite(managedGuard.minInitialStopPct) &&
         managedGuard.minInitialStopPct >= 0
           ? managedGuard.minInitialStopPct
-          : MANAGED_GUARD_DEFAULTS.minInitialStopPct;
+          : (managedStyleSpec?.minInitialStopPct ?? MANAGED_GUARD_DEFAULTS.minInitialStopPct);
       if (minInitStopPct > 0 && stopDistancePercent + 1e-9 < minInitStopPct) {
         return {
           ok: false,
@@ -3138,7 +3151,7 @@ export class RiskEngine {
           managedGuard.sameSideCorrelationThreshold !== undefined &&
           Number.isFinite(managedGuard.sameSideCorrelationThreshold)
             ? managedGuard.sameSideCorrelationThreshold
-            : MANAGED_GUARD_DEFAULTS.sameSideCorrelationThreshold;
+            : managedStyleSpec.sameSideCorrelationThreshold;
         const rawCorrScale =
           managedGuard.sameSideCorrelationScale !== undefined &&
           Number.isFinite(managedGuard.sameSideCorrelationScale)
@@ -3178,7 +3191,7 @@ export class RiskEngine {
             managedGuard.extreme24hRiskScale !== undefined &&
             Number.isFinite(managedGuard.extreme24hRiskScale)
               ? managedGuard.extreme24hRiskScale
-              : MANAGED_GUARD_DEFAULTS.extreme24hRiskScale;
+              : managedStyleSpec.extreme24hRiskScale;
           if (
             typeof raw24h === 'number' &&
             Number.isFinite(raw24h) &&
@@ -3356,7 +3369,8 @@ export class RiskEngine {
         Number.isFinite(managedGuard.maxSingleNotionalEquityRatio) &&
         managedGuard.maxSingleNotionalEquityRatio >= 0
           ? managedGuard.maxSingleNotionalEquityRatio
-          : MANAGED_GUARD_DEFAULTS.maxSingleNotionalEquityRatio;
+          : (managedStyleSpec?.maxSingleNotionalEquityRatio ??
+            MANAGED_GUARD_DEFAULTS.maxSingleNotionalEquityRatio);
       if (maxSingleRatio > 0) {
         const singleNotionalCap = account.equity * maxSingleRatio;
         if (riskCapNotional === null || singleNotionalCap < riskCapNotional) {

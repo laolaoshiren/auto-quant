@@ -239,9 +239,9 @@ test('runQuantDecisionCycle 遵守 2 仓上限、过滤压缩/贴墙/冷却与�
   assert.equal(result.decisions.find((d) => d.symbol === 'SOLUSDT')?.action, 'skip');
   const xrp = opens.find((d) => d.symbol === 'XRPUSDT')!;
   assert.equal(xrp.entryType, 'market');
-  assert.equal(xrp.riskUsd, 25);
+  assert.equal(xrp.riskUsd, 35);
 
-  // 低波动低 ATR 主流币（ATR=0.3%，0.9% 止损地板）：未封顶名义 $25/0.009=$2,777.8，必须受单仓名义 ≤ 1.8× 权益（$1,800）硬帽约束
+  // 低波动低 ATR 主流币（ATR=0.3%）：进取档 1.0% 止损地板、名义受 3.0× 权益（$3,000）封顶；平衡档受 1.8× 权益（$1,800）封顶
   const lowAtrRes = runQuantDecisionCycle({
     cycleNumber: 43,
     now: new Date('2026-12-04T04:15:00.000Z'),
@@ -268,10 +268,40 @@ test('runQuantDecisionCycle 遵守 2 仓上限、过滤压缩/贴墙/冷却与�
     roundTripFeeRate: 0.001,
   });
   const btcOpen = lowAtrRes.decisions.find((d) => d.symbol === 'BTCUSDT' && d.action === 'open_short')!;
-  assert.ok(btcOpen, '低波 BTC 空单应正常产出开仓决策');
+  assert.ok(btcOpen, '进取档低波 BTC 空单应正常产出开仓决策');
   assert.ok(
-    (btcOpen.positionSizeUsd ?? 0) <= 1800.01,
-    `低波主流单仓名义须受 ≤ 1.8× 权益（$1800）封顶，实得 $${btcOpen.positionSizeUsd}`,
+    (btcOpen.positionSizeUsd ?? 0) <= 3000.01 && (btcOpen.positionSizeUsd ?? 0) > 1800,
+    `进取档低波主流单仓名义须受 ≤ 3.0× 权益（$3000）封顶且高于平衡档 1.8×，实得 $${btcOpen.positionSizeUsd}`,
+  );
+  const balLowAtrRes = runQuantDecisionCycle({
+    cycleNumber: 44,
+    now: new Date('2026-12-04T04:15:00.000Z'),
+    config: applyManagedRiskProfile(unboundedAiManagedConfig(), 'balanced'),
+    accountEquity: 1000,
+    availableBalance: 900,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'BTCUSDT',
+          score: 88,
+          bias: 'short',
+          metrics: { ...makeCandidate().metrics, price: 60000, atr15mPct: 0.3 },
+        }),
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: bearMacro,
+    btcBenchmarkLine: 'BTCUSDT 60000 · 4h -2.1%',
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  const balBtcOpen = balLowAtrRes.decisions.find((d) => d.symbol === 'BTCUSDT' && d.action === 'open_short')!;
+  assert.ok(
+    (balBtcOpen?.positionSizeUsd ?? 0) <= 1800.01,
+    `平衡档低波主流单仓名义须受 ≤ 1.8× 权益（$1800）封顶，实得 $${balBtcOpen?.positionSizeUsd}`,
   );
 
   // 附带 24h 时间止损论点
@@ -527,12 +557,13 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
   });
   assert.equal(chopRes.decisions.find((d) => d.symbol === 'EVAAUSDT')?.action, 'wait');
 
-  // 步长最小合法额回归（#2319 BTC @ 45,510，stepSize=0.001，minNotional=$50 → 真实最小额 $91.02 > 1.8×$48.5=$87.30）
+  // 步长最小合法额回归（平衡档 1.8×$48.5=$87.30 < BTC 步长最小合法额 $91.02）
   // 纯量化必须直接 skip BTC 而不消耗槽位，让排在后面的 TRUMPUSDT 顺延开空！
+  const balCfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'balanced');
   const stepMinRes = runQuantDecisionCycle({
     cycleNumber: 766,
     now,
-    config: cfg,
+    config: balCfg,
     accountEquity: 48.5,
     availableBalance: 48.5,
     openPositions: [],
@@ -564,15 +595,15 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
     cooldownSymbols: new Set(),
     roundTripFeeRate: 0.001,
   });
-  assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'BTCUSDT')?.action, 'skip', 'BTC 步长实需 $91.02 > $87.30 须直接 skip');
+  assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'BTCUSDT')?.action, 'skip', '平衡档 BTC 步长实需 $91.02 > $87.30 须直接 skip');
   assert.equal(stepMinRes.decisions.find((d) => d.symbol === 'TRUMPUSDT')?.action, 'open_short', '跳过不可开 BTC 后 TRUMP 空单须顺延开出');
 
-  // 线上回归（2026-12-17 15:30/15:45）：CPPI 65% + 24h 极端加速(+28.5%·ATR 3.95%)半仓后最大名义 $3.76 < $5
+  // 线上回归（2026-12-17 15:30/15:45）：平衡档 CPPI 65% + 24h 极端加速(+28.5%·ATR 3.95%)半仓后最大名义 < $5
   // decider 必须与 RiskEngine 1:1 计入极端加速 ×0.5 缩仓并提前 skip 释放唯一槽位，放行排第 2 位的 FARTCOINUSDT！
   const extreme24hRes = runQuantDecisionCycle({
     cycleNumber: 960,
     now,
-    config: cfg,
+    config: balCfg,
     accountEquity: 44.81,
     availableBalance: 44.81,
     openPositions: [],
@@ -625,11 +656,56 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
   assert.equal(
     extreme24hRes.decisions.find((d) => d.symbol === 'INITUSDT')?.action,
     'skip',
-    '24h 极端加速半仓后名义低于 $5 必须前置 skip 不得空占槽位',
+    '平衡档 24h 极端加速半仓后名义低于 $5 必须前置 skip 不得空占槽位',
   );
   assert.equal(
     extreme24hRes.decisions.find((d) => d.symbol === 'FARTCOINUSDT')?.action,
     'open_long',
     '释放唯一槽位后排第 2 位的 FARTCOINUSDT 多单应顺延开出',
+  );
+
+  // 进取档验证：不对 24h≥18% 强势主浪砍半仓（extreme24hRiskScale=1.0），在 CPPI 65% 下仍可满额上车 INITUSDT 主浪！
+  const aggExtreme24hRes = runQuantDecisionCycle({
+    cycleNumber: 961,
+    now,
+    config: cfg,
+    accountEquity: 44.81,
+    availableBalance: 44.81,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'INITUSDT',
+          score: 84,
+          bias: 'long',
+          metrics: {
+            ...makeCandidate().metrics,
+            price: 0.21,
+            atr15mPct: 3.95,
+            change24hPct: 28.5,
+          },
+        }),
+        { minNotionalUsd: 5, stepSize: 0.1, minQty: 0.1 },
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: {
+      scale: 0.65,
+      regime: 'defense',
+      reasons: ['深度防御 65%'],
+      dailyBreakerUsage: 0.1,
+      totalBreakerUsage: 0.6,
+      consecutiveLosses: 2,
+    },
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(
+    aggExtreme24hRes.decisions.find((d) => d.symbol === 'INITUSDT')?.action,
+    'open_long',
+    '进取档不砍 24h 强动量半仓，INITUSDT 主浪应正常开仓',
   );
 });

@@ -343,7 +343,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   const zecConsRisk = conservativeBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
   assert.ok(zecConsRisk <= 1.01, `稳健档已有同向主流空单时，ZEC 空单风险应被压至 ≤ 1.0U，实际 ${zecConsRisk.toFixed(2)}U`);
 
-  // 2) 进取档（aggressive）：4 宇宙 WFO 下修单笔硬封顶 2.5%、同向 6.5% 且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓，精确封顶至 2.5% ($2.50)
+  // 2) 进取档（aggressive）：恢复 3.5% 单笔 / 9.0% 同向 / 3.0× 名义帽且 allowMajorAltHalving=false → 同向 ZEC 不被半风险压成老鼠仓，精确封顶至 3.5% ($3.50)
   const aggressiveBatch = engine.review(
     [
       makeDecision({
@@ -352,7 +352,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 20,
         positionSizeUsd: 236,
-        stopLoss: 59950, // 1.61% SL → clamped to 1.8× equity ($180) / 2.5% ($2.50)
+        stopLoss: 59950, // 1.61% SL → 3.5% ($3.50) cap
         takeProfit: 56000,
       }),
       makeDecision({
@@ -361,7 +361,7 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
         entryType: 'market',
         leverage: 10,
         positionSizeUsd: 200,
-        stopLoss: 729.3, // 2.0% SL → requested $4.00, clamped by 2.5% normal single-trade hard cap to ~$2.50 (NOT halved to $1!)
+        stopLoss: 729.3, // 2.0% SL → requested $4.00, clamped by 3.5% aggressive single-trade hard cap to ~$3.50 (NOT halved to $1!)
         takeProfit: 680,
       }),
     ],
@@ -373,8 +373,8 @@ test('★ 方案 B：同向相关性风险上限按档位驱动（稳健 5% 含�
   assert.equal(aggressiveBatch.approved.length, 2);
   const zecAggRisk = aggressiveBatch.approved.find((d) => d.symbol === 'ZECUSDT')!.riskUsd ?? 0;
   assert.ok(
-    zecAggRisk >= 2.3 && zecAggRisk <= 2.55,
-    `进取档同向山寨不受半风险削减，但须严格受正常态 2.5% 单笔硬上限封顶（预期 ~$2.50，实际 ${zecAggRisk.toFixed(2)}U）`,
+    zecAggRisk >= 3.3 && zecAggRisk <= 3.55,
+    `进取档同向山寨不受半风险削减，但须严格受正常态 3.5% 单笔硬上限封顶（预期 ~$3.50，实际 ${zecAggRisk.toFixed(2)}U）`,
   );
 
   // 3) 同向总风险满额（显式 3.0% 或档位上限）：BTC + ZEC 吃满额度，第 3 笔同向 NEAR 被拒，反向 SOL 正常放行
@@ -620,7 +620,7 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /观察笔记价位直连触发/);
   assert.match(bundle.systemPrompt, /精选准入硬护栏/);
   assert.match(bundle.systemPrompt, /最多 2 仓/);
-  assert.match(bundle.systemPrompt, /4\.0R–5\.0R/);
+  assert.match(bundle.systemPrompt, /3\.5R–5\.0R/);
   assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
   assert.match(bundle.systemPrompt, /按 100% 单笔风险预算一次打齐/);
   assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);
@@ -630,8 +630,8 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /偏离 15m EMA20 ≥ 2\.2×ATR 急拉过伸/);
   assert.match(bundle.systemPrompt, /model_decision/);
 
-  // Volatile prompt 进取档使用 6.5% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
-  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/6\.5% · 空头 1\.07%\/6\.5%\(含主流\)/);
+  // Volatile prompt 进取档使用 9.0% 同向相关性上限且不再附加稳健档的关联半风险标签（ETH 空单风险 = 7 * 0.072 = 0.504U → 1.07%）
+  assert.match(bundle.volatilePrompt, /同向相关性风险占用：多头 0\.00%\/9\.0% · 空头 1\.07%\/9\.0%\(含主流\)/);
 
   // 标的档案移除旧观察档干扰标签，保留急拉过伸警示；小资金 (<$300) 与 RiskEngine 同口径展示真实 exchangeMin ($5) 与档位杠杆上限 (15x)
   assert.doesNotMatch(bundle.volatilePrompt, /\[观察档<75:/);

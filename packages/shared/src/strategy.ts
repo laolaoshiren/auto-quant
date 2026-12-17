@@ -561,6 +561,22 @@ export interface ManagedRiskProfileSpec {
   trailingFloorPct: number;
   /** 已有同向主流（BTC/ETH）敞口时，是否对新开同向山寨风险自动减半（仅稳健档启用）。 */
   allowMajorAltHalving: boolean;
+  /** 单仓名义价值硬封顶（权益倍数）：稳健/平衡 1.8× 防震荡过山车，进取 3.0× 恢复主流大波段与滚仓火力。 */
+  maxSingleNotionalEquityRatio: number;
+  /** 初始止损最小 ATR15m 倍数底线：稳健/平衡 2.4×，进取 1.6×（推荐 2.0–2.4×）。 */
+  minInitialStopAtr15m: number;
+  /** 初始止损最小价格百分比底线（%）：稳健/平衡 1.5%，进取 1.0%。 */
+  minInitialStopPct: number;
+  /** 单笔持仓最多允许的金字塔加仓次数：稳健/平衡 1 次，进取 2 次。 */
+  maxAddsPerPosition: number;
+  /** 24h 顺向极端加速段（≥18%·ATR≥1.8%）单笔风险缩放：稳健/平衡 0.5，进取 1.0（不对高动量领涨/领跌主浪砍半）。 */
+  extreme24hRiskScale: number;
+  /** 同向高相关缩仓触发阈值：稳健/平衡 0.70，进取 0.85（仅拦近 1:1 镜像重叠）。 */
+  sameSideCorrelationThreshold: number;
+  /** BTC 4h 低效震荡（ER<0.25）时的并发持仓上限：稳健/平衡收紧至 1 仓，进取保持 2 仓避免单笔慢仓锁死大行情。 */
+  chopLowErMaxPositions: number;
+  /** 同币平仓后再入场默认冷却（分钟）：稳健/平衡 120m，进取 60m。 */
+  reentryCooldownMinutes: number;
 }
 
 export const DEFAULT_MANAGED_RISK_PROFILE: ManagedRiskProfileId = 'balanced';
@@ -586,6 +602,14 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     trailingAtrMultiple: 2.5,
     trailingFloorPct: 3.5,
     allowMajorAltHalving: true,
+    maxSingleNotionalEquityRatio: 1.8,
+    minInitialStopAtr15m: 2.4,
+    minInitialStopPct: 1.5,
+    maxAddsPerPosition: 1,
+    extreme24hRiskScale: 0.5,
+    sameSideCorrelationThreshold: 0.7,
+    chopLowErMaxPositions: 1,
+    reentryCooldownMinutes: 120,
   },
   balanced: {
     id: 'balanced',
@@ -607,12 +631,20 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     trailingAtrMultiple: 2.5,
     trailingFloorPct: 3.5,
     allowMajorAltHalving: false,
+    maxSingleNotionalEquityRatio: 1.8,
+    minInitialStopAtr15m: 2.4,
+    minInitialStopPct: 1.5,
+    maxAddsPerPosition: 1,
+    extreme24hRiskScale: 0.5,
+    sameSideCorrelationThreshold: 0.7,
+    chopLowErMaxPositions: 1,
+    reentryCooldownMinutes: 120,
   },
   aggressive: {
     id: 'aggressive',
     label: '进取',
     shortLabel: '进取',
-    tagline: '最多 2 仓 · 主流 30x / 山寨 15x · 单笔 2.5% · 同向 6.5% · 单仓 ≤ 1.8× 权益，小资金稳健波段复利',
+    tagline: '最多 2 仓 · 主流 30x / 山寨 15x · 单笔 3.5% · 同向 9% · 单仓 ≤ 3× 权益，小资金进攻主浪复利',
     maxPositions: 2,
     btcEthMaxLeverage: 30,
     altcoinMaxLeverage: 15,
@@ -621,13 +653,21 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxMarginUsage: 85,
     maxDailyLossPercent: 20,
     maxTotalDrawdownPercent: 40,
-    riskPerTradePercent: 2.5,
-    maxDirectionalRiskPercent: 6.5,
+    riskPerTradePercent: 3.5,
+    maxDirectionalRiskPercent: 9,
     breakevenTriggerR: 1.5,
     trailingStartR: 2.5,
     trailingAtrMultiple: 2.5,
     trailingFloorPct: 3.5,
     allowMajorAltHalving: false,
+    maxSingleNotionalEquityRatio: 3.0,
+    minInitialStopAtr15m: 1.6,
+    minInitialStopPct: 1.0,
+    maxAddsPerPosition: 2,
+    extreme24hRiskScale: 1.0,
+    sameSideCorrelationThreshold: 0.85,
+    chopLowErMaxPositions: 2,
+    reentryCooldownMinutes: 60,
   },
 };
 
@@ -876,12 +916,12 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
       ? limits.maxTotalDrawdownPercent
       : cb.maxTotalDrawdownPercent;
 
-  // 旧存量进取/平衡档配置若仍落库在历史默认值 2%（或非法非正数），自动升级对齐档位真实风险预算；
-  // 同时强制钳制 riskPerTradePercent <= limits.riskPerTradePercent，使线上存量落库 5.5%/3.5% 的进取档重启即自动收拢至 2.5%（4 宇宙 WFO 帕累托最优）。
+  // 旧存量进取/平衡档配置若仍落库在历史默认值 2% / 2.5%（或非法非正数），自动升级对齐档位真实风险预算；
+  // 同时强制钳制 riskPerTradePercent <= limits.riskPerTradePercent，保留用户其它自定义值。
   const alignedRiskPerTrade =
     !Number.isFinite(rc.riskPerTradePercent) ||
     rc.riskPerTradePercent <= 0 ||
-    (limits.riskPerTradePercent > 2 && rc.riskPerTradePercent === 2)
+    (limits.riskPerTradePercent > 2 && (rc.riskPerTradePercent === 2 || rc.riskPerTradePercent === 2.5))
       ? limits.riskPerTradePercent
       : Math.min(rc.riskPerTradePercent, limits.riskPerTradePercent);
 
@@ -897,11 +937,12 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
   // 稳健/平衡档与 `patch.ts` 保持同一契约：禁止开启 `marginBasedLimit` 绕过单币名义倍数硬上限（固定策略不走本函数）。
   const alignedMarginBasedLimit = resolvedProfile === 'aggressive';
 
-  // 智能托管 2.0 常规周期为 15 分钟，历史 schema 默认 10m 及旧 60m 再入冷却在震荡周易同币反复挨打；
-  // 存量停留在 10m / 60m 时自动对齐 90d 4 宇宙 WFO 验证的 120m（2h）基线（显式设 0 关闭或自定义值保持不变）。
+  // 智能托管 2.0 常规周期为 15 分钟：历史默认 10m / 60m / 120m 自动对齐所属档位基线（进取 60m / 稳健平衡 120m；显式 0 关闭或自定义保持不动）。
   const alignedReentryCooldownMinutes =
-    config.throttle.reentryCooldownMinutes === 10 || config.throttle.reentryCooldownMinutes === 60
-      ? 120
+    config.throttle.reentryCooldownMinutes === 10 ||
+    config.throttle.reentryCooldownMinutes === 60 ||
+    config.throttle.reentryCooldownMinutes === 120
+      ? limits.reentryCooldownMinutes
       : config.throttle.reentryCooldownMinutes;
 
   return {
@@ -973,7 +1014,7 @@ export function unboundedAiManagedConfig(
       enabled: false,
     },
     throttle: {
-      reentryCooldownMinutes: 120,
+      reentryCooldownMinutes: spec.reentryCooldownMinutes,
     },
     circuitBreaker: {
       maxDailyLossPercent: spec.maxDailyLossPercent,

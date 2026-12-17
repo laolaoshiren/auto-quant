@@ -13,7 +13,9 @@
  */
 
 import {
+  inferManagedRiskProfile,
   isMajorSymbol,
+  MANAGED_RISK_PROFILES,
   normalizeSymbol,
   type Decision,
   type PositionSide,
@@ -130,15 +132,19 @@ export function deriveQuantStructuralLevels(input: {
   roundTripFeeRate: number;
   stopLossAtrMultiple?: number;
   takeProfitRMultiple?: number;
+  minStopPctFloor?: number;
+  minStopAtrMultiple?: number;
 }): QuantStructuralLevels {
   const { side, entryPrice, atr15m, volumeProfile, roundTripFeeRate } = input;
   const isLong = side === 'long';
   const slAtrMult = input.stopLossAtrMultiple ?? QUANT_STOP_LOSS_ATR_MULTIPLE;
   const tpRMult = Math.max(2.0, input.takeProfitRMultiple ?? QUANT_TAKE_PROFIT_R_MULTIPLE);
+  const minStopPctFloor = input.minStopPctFloor ?? 1.5;
+  const minStopAtrMultiple = input.minStopAtrMultiple ?? 2.45;
 
   const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
-  // 严格保证高于 1.5% 最小波动地板、4×双边手续费，且 ≥ 2.45×ATR15m（与 RiskEngine max(1.5%, 2.4×ATR15m) 硬底线对齐并留足取整余量，防低波币手续费磨损与高波币自撞风控死循环）
-  const minSlPct = Math.max(1.5, roundTripFeeRate * 100 * 4, atr15mPct * 2.45);
+  // 严格保证高于所属档位最小波动地板、4×双边手续费，且 ≥ 档位最小 ATR15m 底线（与 RiskEngine 硬底线对齐并留足取整余量）
+  const minSlPct = Math.max(minStopPctFloor, roundTripFeeRate * 100 * 4, atr15mPct * minStopAtrMultiple);
   const maxSlPct = Math.max(minSlPct, 6.0);
 
   let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
@@ -411,6 +417,8 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       continue;
     }
 
+    const profileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)];
+    const isAggressive = profileSpec.id === 'aggressive';
     const atr15m =
       r.metrics.atr15mPct > 0 ? (entryPrice * r.metrics.atr15mPct) / 100 : entryPrice * 0.012;
     const levels = deriveQuantStructuralLevels({
@@ -419,25 +427,32 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       atr15m,
       volumeProfile: dossier.volumeProfile,
       roundTripFeeRate,
+      stopLossAtrMultiple: isAggressive ? 2.2 : QUANT_STOP_LOSS_ATR_MULTIPLE,
+      takeProfitRMultiple: isAggressive ? 3.5 : QUANT_TAKE_PROFIT_R_MULTIPLE,
+      minStopPctFloor: profileSpec.minInitialStopPct,
+      minStopAtrMultiple: profileSpec.minInitialStopAtr15m + 0.05,
     });
 
     const macroScale = btcMacroRegime ? btcMacroRegime.riskMultiplierFor(side) : 1.0;
-    // 与 RiskEngine 1:1 对齐：24h 顺向极端加速且高波动时自动半仓，避免高分暴走币先占满槽位再被风控以 <$5 拒单
+    // 与 RiskEngine 1:1 对齐：仅当所属档位启用 24h 极端加速半仓（<1）时计入缩仓系数
     const signed24h = side === 'long' ? r.metrics.change24hPct : -r.metrics.change24hPct;
     const isExtreme24h =
+      profileSpec.extreme24hRiskScale < 1 &&
       Number.isFinite(signed24h) &&
       signed24h >= MANAGED_GUARD_DEFAULTS.extreme24hScaleThresholdPct &&
       Number.isFinite(r.metrics.atr15mPct) &&
       r.metrics.atr15mPct >= MANAGED_GUARD_DEFAULTS.extreme24hMinAtr15mPct;
-    const extreme24hScale = isExtreme24h ? MANAGED_GUARD_DEFAULTS.extreme24hRiskScale : 1.0;
+    const extreme24hScale = isExtreme24h ? profileSpec.extreme24hRiskScale : 1.0;
     const effectiveRiskPct =
       config.riskControl.riskPerTradePercent * macroScale * cppiScale * extreme24hScale;
     const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
     const slDist = Math.abs(entryPrice - levels.stopLoss);
     const uncappedNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
-    // 与 RiskEngine 1:1 对齐：单仓名义硬封顶 ≤ 1.8× 权益（90d 4 宇宙 WFO 4/4 全胜，防窄止损放大手续费与波动）
+    // 与 RiskEngine 1:1 对齐：按档位单仓名义硬封顶（稳健/平衡 1.8×，进取 3.0×）
     const rawNotional =
-      accountEquity > 0 ? Math.min(uncappedNotional, accountEquity * 1.8) : uncappedNotional;
+      accountEquity > 0
+        ? Math.min(uncappedNotional, accountEquity * profileSpec.maxSingleNotionalEquityRatio)
+        : uncappedNotional;
     const rawExchangeMin = dossier.minNotionalUsd ?? input.minNotionalOf?.(sym) ?? 5;
     const exchangeMin = Number.isFinite(rawExchangeMin) && rawExchangeMin >= 0 ? rawExchangeMin : 5;
     const stepAdjustedExchangeMin = computeMinLegalOrderNotional({

@@ -274,17 +274,21 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const isTailRunner = !canPartialReduce;
 
   /*
-   * 止血 A（防高位追买贴脸扫损）：
-   * 统一将顺势金字塔加仓门槛抬升至 ≥ +1.5R，并要求合并保本止损距现价 ≥ 1.2×ATR15m（无 ATR 时 ≥ 1.2%），
-   * 杜绝此前进取档 +0.85R / 0.5×ATR 在 1m 冲高尖顶追买并把止损塞进噪音区被 30m 正常回踩扫成 +$0.03（HYPE #116）。
+   * 进取档恢复 12-03~12-07 高进攻效率（+1.2R 放量突破即可无风险加仓、最多 2 次滚仓，且至少 +1.8R 以上才提示分批减仓，
+   * 彻底消除过去在 +1.0R 过早把赢家切碎成 $0.35 零头导致「赢 4 毛、输 1 块 3」的盈亏比倒挂）；
+   * 稳健/平衡档维持保守 +1.5R / 最多 1 次加仓 / +1.0R 衰减提示。
    */
   const isAggressiveProfile = input.riskProfile === 'aggressive';
-  const pyramidMinR = 1.5;
+  const maxAdds = isAggressiveProfile ? 2 : 1;
+  const pyramidMinR = isAggressiveProfile ? 1.2 : 1.5;
+  // 与 RiskEngine.reviewAdd 呼吸空间硬护栏 100% 对齐（1.2×ATR15m），杜绝战术板亮绿灯却被风控拦单
   const minBufferAtr = 1.2;
   const minBufferPct = 0.012;
+  const scaleOutFadeMinR = isAggressiveProfile ? 1.8 : 1.0;
+  const scaleOutMainMinR = isAggressiveProfile ? 2.2 : 2.0;
 
   const canZeroRiskPyramid =
-    addCount < 1 &&
+    addCount < maxAdds &&
     currentR >= pyramidMinR &&
     breakevenGap > 0 &&
     (breakevenBufferAtr === null
@@ -325,7 +329,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     guidance =
       `${tailReason}：严禁继续碎片化 reduce_position！` +
       '仅在出现「15m 放量反向吞没 + Taker 反转/结构失效」时一次性全平（close），否则交由结构移动止损与 TP 完整博弈大波段。';
-  } else if (currentR >= 2.0 || (currentR >= 1.0 && isFading)) {
+  } else if (currentR >= scaleOutMainMinR || (currentR >= scaleOutFadeMinR && isFading)) {
     stage = 'scale_out_lock';
     if (partialCloseCount === 0) {
       guidance = isFading

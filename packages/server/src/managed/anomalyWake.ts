@@ -12,8 +12,10 @@
 
 import {
   CORE_MAJOR_SYMBOL_SET,
+  inferManagedRiskProfile,
   isNonCryptoAsset,
   isStableBaseAsset,
+  MANAGED_RISK_PROFILES,
   normalizeSymbol,
   type Kline,
   type StrategyConfig,
@@ -700,17 +702,19 @@ export async function scanManagedAnomaly(
       ? classifyBtcMacroRegime(btcEntry.klines4h, { nowMs })
       : null;
 
-  // 低效震荡刹车（与 RiskEngine / autoTrader 1:1 对齐）：BTC 4h 处于 range_chop 且 ER < 0.25 时
-  // 最大并发持仓临时收紧至 1 仓；若已持仓/挂单 ≥ 1 则跳过新开仓类唤醒（持仓/BTC 急变保护已在上方优先放行）。
+  // 低效震荡刹车（与 RiskEngine / autoTrader 1:1 对齐）：仅当所属档位 chopLowErMaxPositions < maxPositions 时收紧并发
+  // （稳健/平衡限 1 仓防震荡；进取档保留 2 仓并发以免单笔慢仓锁死爆发主浪）。
+  const wakeProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(input.config)];
   if (
-    occupiedSlots >= 1 &&
+    occupiedSlots >= wakeProfileSpec.chopLowErMaxPositions &&
+    wakeProfileSpec.chopLowErMaxPositions < input.config.riskControl.maxPositions &&
     btcMacroRegime !== null &&
     btcMacroRegime.regime === 'range_chop' &&
     Number.isFinite(btcMacroRegime.efficiencyRatio) &&
     btcMacroRegime.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD
   ) {
     log.debug(
-      `BTC 4h 低效震荡(range_chop · ER=${btcMacroRegime.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})已临时限 1 仓且已占 ${occupiedSlots} 槽，跳过新开仓类异动唤醒`,
+      `BTC 4h 低效震荡(range_chop · ER=${btcMacroRegime.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})已临时限 ${wakeProfileSpec.chopLowErMaxPositions} 仓且已占 ${occupiedSlots} 槽，跳过新开仓类异动唤醒`,
     );
     return null;
   }

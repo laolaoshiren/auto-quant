@@ -341,9 +341,9 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
 
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
   assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
-  assert.match(bundle.systemPrompt, /2\.5%/);
-  assert.match(bundle.systemPrompt, /6\.5%/);
-  assert.match(bundle.systemPrompt, /≥ 1\.5R/);
+  assert.match(bundle.systemPrompt, /3\.5%/);
+  assert.match(bundle.systemPrompt, /9\.0%/);
+  assert.match(bundle.systemPrompt, /≥ 1\.2R/);
   assert.match(bundle.systemPrompt, /model_decision/);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
   assert.match(bundle.stablePrompt, /胜率 40%（4胜6负） · 盈亏比 3\.00 \/ PF 2\.00/);
@@ -815,10 +815,10 @@ test('★ Prompt 同步渲染三段式阶梯锁利规则 + 深度防御 CPPI 动
   assert.match(bundle.systemPrompt, /\+2\.5R/);
   assert.match(bundle.systemPrompt, /动态 CPPI 降档/);
 
-  // Volatile User Prompt 同步展示深度防御降档横幅，并把单笔预算从 2.5% 缩至 1.13%、同向总上限从 6.5% 缩容显示为 2.9%
+  // Volatile User Prompt 同步展示深度防御降档横幅，并把进取档单笔预算从 3.5% 缩至 1.57%、同向总上限从 9.0% 缩容显示为 4.0%
   assert.match(bundle.userPrompt, /动态回撤降档\[深度防御 · 45%\]/);
-  assert.match(bundle.userPrompt, /有效预算 1\.13%/);
-  assert.match(bundle.userPrompt, /多头 0\.00%\/2\.9%/);
+  assert.match(bundle.userPrompt, /有效预算 1\.57%/);
+  assert.match(bundle.userPrompt, /多头 0\.00%\/4\.0%/);
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
 });
 
@@ -1347,12 +1347,30 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
     cycleIntervalMinutes: 15,
     enableAgenticProtocol: true,
   });
-  assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 120m 内禁止再入场/);
+  assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
   assert.match(
     bundle.systemPrompt,
-    /风控硬底线 ≥ max\(1\.5%, 2\.4×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
-    'systemPrompt 规则 7 须明示 max(1.5%, 2.4×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
+    /风控硬底线 ≥ max\(1\.0%, 1\.6×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
+    '进取档 systemPrompt 规则 7 须明示 max(1.0%, 1.6×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
   );
+  // 同步验证平衡档保持 120m 冷却与 max(1.5%, 2.4×ATR15m) 防守止损硬底线
+  const balBundle = buildManagedPrompts({
+    traderName: 'cooldown-check-bal',
+    cycleNumber: 302,
+    now: new Date('2026-12-02T05:00:00Z'),
+    config: unboundedAiManagedConfig('balanced'),
+    account: { equity: 50, availableBalance: 50, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [d1],
+    radarLeaderboard: [d1.radar],
+    btcBenchmarkLine: 'BTCUSDT 60000',
+    cooldownSymbols: new Set(['WLFIUSDT']),
+    cycleIntervalMinutes: 15,
+    enableAgenticProtocol: true,
+  });
+  assert.match(balBundle.volatilePrompt, /\[再入冷却中: 平仓后 120m 内禁止再入场/);
+  assert.match(balBundle.systemPrompt, /风控硬底线 ≥ max\(1\.5%, 2\.4×ATR15m\)/);
 });
 
 test('★ 持仓标的档案屏蔽 ⚠贴墙 与 偏弱 标签并明示 AI500 评分回落禁据此平仓；非持仓仍保留 ⚠贴墙 且协议含单轮并行指引', () => {
@@ -1925,8 +1943,8 @@ test('★★★ 实盘追尾/加仓上限/1.8×名义帽回归：formatTailChase
   });
   assert.equal(calmHints.length, 0);
 
-  // 3) 候选卡片 tradabilityNote 体现 1.8× 单仓名义硬帽与 ≥0.9% 止损地板；且已加仓 1 次（addCount=1）时不再提示 ★可无风险加仓
-  const cfg = unboundedAiManagedConfig('aggressive');
+  // 3) 平衡档保留 1.8× 单仓名义硬帽与最多加仓 1 次；进取档放宽至 3.0× 单仓名义硬帽与最多加仓 2 次
+  const cfg = unboundedAiManagedConfig('balanced');
   const held = makeDossier('SOLUSDT', 106, true);
   const lowAtrBtc = makeDossier('BTCUSDT', 90_000, false);
   lowAtrBtc.radar.metrics.atr15mPct = 0.35; // 2.0×ATR=0.70% < 0.9% 地板
@@ -1976,7 +1994,7 @@ test('★★★ 实盘追尾/加仓上限/1.8×名义帽回归：formatTailChase
     addCountBySymbol: new Map([['SOLUSDT', 0]]),
   });
   assert.match(withoutAdd.volatilePrompt, /★可无风险加仓/);
-  // 验证系统提示词明示单仓名义上限 ≤ 权益 1.8× 与单笔持仓最多加仓 1 次
+  // 验证平衡档系统提示词明示单仓名义上限 ≤ 权益 1.8× 与单笔持仓最多加仓 1 次
   assert.match(withoutAdd.systemPrompt, /权益 1\.8×/);
   assert.match(withoutAdd.systemPrompt, /最多加仓 1 次/);
 
@@ -1994,7 +2012,42 @@ test('★★★ 实盘追尾/加仓上限/1.8×名义帽回归：formatTailChase
     cycleIntervalMinutes: 15,
     addCountBySymbol: new Map([['SOLUSDT', 1]]),
   });
-  assert.doesNotMatch(withOneAdd.volatilePrompt, /★可无风险加仓/, '已加仓 1 次的持仓不得再诱导二次金字塔滚仓');
+  assert.doesNotMatch(withOneAdd.volatilePrompt, /★可无风险加仓/, '平衡档已加仓 1 次的持仓不得再诱导二次金字塔滚仓');
+
+  // 进取档验证：3.0× 单仓名义硬帽 + 最多加仓 2 次（addCount=1 仍允许第 2 次顺势滚仓，addCount=2 才停止提示）
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  const aggWithOneAdd = buildManagedPrompts({
+    traderName: 'add-cap-check-agg',
+    cycleNumber: 502,
+    now: new Date('2026-12-13T08:15:00.000Z'),
+    config: aggCfg,
+    account: { equity: 50, availableBalance: 30, unrealizedPnl: 12, marginUsed: 20, positionCount: 1 },
+    positions: [{ position: heldPos, snapshot: snap, holdingMinutes: 75 }],
+    pendingEntries: [],
+    dossiers: [held, lowAtrBtc],
+    radarLeaderboard: [held.radar, lowAtrBtc.radar],
+    btcBenchmarkLine: 'BTCUSDT 90000',
+    cycleIntervalMinutes: 15,
+    addCountBySymbol: new Map([['SOLUSDT', 1]]),
+  });
+  assert.match(aggWithOneAdd.systemPrompt, /权益 3\.0×/);
+  assert.match(aggWithOneAdd.systemPrompt, /最多加仓 2 次/);
+  assert.match(aggWithOneAdd.volatilePrompt, /★可无风险加仓/, '进取档 addCount=1 仍允许第 2 次顺势滚仓');
+  const aggWithTwoAdds = buildManagedPrompts({
+    traderName: 'add-cap-check-agg',
+    cycleNumber: 503,
+    now: new Date('2026-12-13T08:30:00.000Z'),
+    config: aggCfg,
+    account: { equity: 50, availableBalance: 30, unrealizedPnl: 12, marginUsed: 20, positionCount: 1 },
+    positions: [{ position: heldPos, snapshot: snap, holdingMinutes: 90 }],
+    pendingEntries: [],
+    dossiers: [held, lowAtrBtc],
+    radarLeaderboard: [held.radar, lowAtrBtc.radar],
+    btcBenchmarkLine: 'BTCUSDT 90000',
+    cycleIntervalMinutes: 15,
+    addCountBySymbol: new Map([['SOLUSDT', 2]]),
+  });
+  assert.doesNotMatch(aggWithTwoAdds.volatilePrompt, /★可无风险加仓/, '进取档已加仓 2 次须停止诱导加仓');
 });
 
 test('★★★ 线上回归（#2319 BTC $45,510）：步长取整最小合法额（0.002 BTC=$91.02）穿透至 Prompt 物理不可开标记，杜绝空耗开仓窗口', () => {
@@ -2015,8 +2068,8 @@ test('★★★ 线上回归（#2319 BTC $45,510）：步长取整最小合法�
   });
   assert.ok(Math.abs(btcMin55k - 55) < 1e-6);
 
-  // 2) Prompt 端到端验证：权益 $48.5（1.8×=$87.30）+ 深度防御 65%（单笔 1.63%），BTC @ 45,510 必须标红 [当前资金物理不可开]
-  const cfg = unboundedAiManagedConfig('aggressive');
+  // 2) Prompt 端到端验证：平衡档权益 $48.5（1.8×=$87.30）+ 深度防御 65%，BTC @ 45,510 必须标红 [当前资金物理不可开]
+  const cfg = unboundedAiManagedConfig('balanced');
   const btcDossier = makeDossier('BTCUSDT', 45_510, false);
   btcDossier.minNotionalUsd = 50;
   btcDossier.stepSize = 0.001;

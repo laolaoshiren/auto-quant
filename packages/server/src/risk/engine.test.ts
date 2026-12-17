@@ -2920,13 +2920,13 @@ test('★ reviewAdjust 实盘回归（#636/#637 PUMPUSDT）：容忍 ≤0.005% �
 /* -------------------------------------------------------------------------- */
 
 test('★★★ Switch A1：正常态（dynamicRiskScale=1）单笔风险硬封顶，消灭模型超额冒 6% 权益风险漏洞（ZEC #990 回归）', () => {
-  const aggCfg = unboundedAiManagedConfig('aggressive'); // 4 宇宙 WFO 帕累托最优: 2.5% 单笔 / 6.5% 同向
-  assert.equal(aggCfg.riskControl.riskPerTradePercent, 2.5);
+  const aggCfg = unboundedAiManagedConfig('aggressive'); // 进取档: 3.5% 单笔 / 9.0% 同向
+  assert.equal(aggCfg.riskControl.riskPerTradePercent, 3.5);
   const snaps = new Map([['ZECUSDT', snapshot('ZECUSDT', 50)]]);
   const radar = new Map([['ZECUSDT', { score: 82, tier: 'strong' as const }]]);
 
   // 权益 $45，SL 距 2.5%：模型报 $108 名义 → 原始单笔风险 $2.70 = 6.0% 权益！
-  // 正常态（不传 dynamicRiskScale 或 dynamicRiskScale=1）也必须硬封顶至 2.5% = $1.125 → 名义 ≤ $45.00
+  // 正常态（不传 dynamicRiskScale 或 dynamicRiskScale=1）也必须硬封顶至 3.5% = $1.575 → 名义 ≤ $63.00
   const verdict = engine.review(
     [
       openDecision({
@@ -2951,12 +2951,12 @@ test('★★★ Switch A1：正常态（dynamicRiskScale=1）单笔风险硬封�
   assert.equal(verdict.approved.length, 1, `应裁剪放行而非误拒：${verdict.rejected[0]?.reason ?? ''}`);
   const d = verdict.approved[0]!;
   assert.ok(
-    (d.riskUsd ?? 0) <= 45 * 0.025 + 1e-4,
-    `正常态单笔风险必须硬封顶 ≤ $1.125（2.5%），实得 $${d.riskUsd.toFixed(4)}`,
+    (d.riskUsd ?? 0) <= 45 * 0.035 + 1e-4,
+    `正常态单笔风险必须硬封顶 ≤ $1.575（3.5%），实得 $${d.riskUsd.toFixed(4)}`,
   );
-  assert.ok(d.positionSizeUsd <= 45.01, `裁剪后名义应 ≤ $45.00，实得 $${d.positionSizeUsd.toFixed(2)}`);
+  assert.ok(d.positionSizeUsd <= 63.01, `裁剪后名义应 ≤ $63.00，实得 $${d.positionSizeUsd.toFixed(2)}`);
   assert.ok(
-    d.adjustments.some((a) => a.includes('单笔风险硬上限 2.50%')),
+    d.adjustments.some((a) => a.includes('单笔风险硬上限 3.50%')),
     `调整日志应写明单笔风险硬上限：${JSON.stringify(d.adjustments)}`,
   );
 });
@@ -3935,8 +3935,8 @@ test('★★★ 全链路审计回归（P0-1 / P1-5 / P1-8）：未评分标的 
   assert.match(addFallbackTight.rejected[0]?.reason ?? '', /滚仓防贴脸扫损拦截/);
 });
 
-test('★★★ 实盘止漏回归：max(1.5%, 2.4×ATR15m) 初始止损硬底线 + 笔记直连触发门槛对齐 strongThreshold=75', () => {
-  const cfg = unboundedAiManagedConfig('aggressive');
+test('★★★ 实盘止漏回归：平衡档 max(1.5%, 2.4×ATR15m) 与进取档 max(1.0%, 1.6×ATR15m) 初始止损硬底线 + 笔记直连触发门槛对齐 strongThreshold=75', () => {
+  const cfg = unboundedAiManagedConfig('balanced');
   const snaps = new Map([
     ['HYPEUSDT', snapshot('HYPEUSDT', 67.05)],
     ['BTCUSDT', snapshot('BTCUSDT', 90_000)],
@@ -5088,8 +5088,8 @@ test('★★★ 2026-12-11 BTW 实盘回归：盈利金字塔加仓按合并均�
   assert.equal(zeroRiskPyramid.approved[0]!.leverage, 7);
 });
 
-test('★★★ 实盘 90d WFO 组合止漏回归：1.5%止损地板 + 1.8×单仓名义硬帽（含开仓/取整/加仓）+ 单仓最多1次加仓 + 24h极端加速半仓', () => {
-  const cfg = unboundedAiManagedConfig('aggressive'); // 2.5% / 6.5%
+test('★★★ 实盘 90d WFO 组合止漏回归：平衡档防守护栏（1.5%/1.8×/1次加仓/24h半仓）与进取档高进攻解耦（1.0%/3.0×/2次加仓/24h满仓）', () => {
+  const cfg = unboundedAiManagedConfig('balanced'); // 2.0% / 5.5% 防守护栏全保留
 
   // 1) 1.5% 初始止损硬地板（复现低波主流窄止损放大名义与手续费磨损漏洞）
   const btcTight = engine.review(
@@ -5219,7 +5219,7 @@ test('★★★ 实盘 90d WFO 组合止漏回归：1.5%止损地板 + 1.8×单�
   assert.equal(sameBatchDoubleAdd.rejected.length, 1);
   assert.match(sameBatchDoubleAdd.rejected[0]?.reason ?? '', /金字塔加仓次数已达上限.*已加仓 1\/1 次/);
 
-  // 4) 24h 极端加速半仓保护（复现 POWER -20.8% 暴跌追尾穿仓）：顺向 24h ≥ 18% 且 ATR15m ≥ 1.8% → 单笔风险自动 ×0.50（2.5% → 1.25%）；普通币种不受影响
+  // 4) 24h 极端加速半仓保护（平衡档）：顺向 24h ≥ 18% 且 ATR15m ≥ 1.8% → 单笔风险自动 ×0.50（2.0% → 1.0%）；普通币种维持 2.0%
   const powerShort = engine.review(
     [
       openDecision({
@@ -5246,12 +5246,12 @@ test('★★★ 实盘 90d WFO 组合止漏回归：1.5%止损地板 + 1.8×单�
   );
   assert.equal(powerShort.approved.length, 1, powerShort.rejected[0]?.reason ?? '');
   assert.ok(
-    (powerShort.approved[0]!.riskUsd ?? 0) <= 1.26,
-    `24h极端加速(-20.8% & ATR 2.2%)顺向空单须自动半风险 ≤ $1.25，实得 $${powerShort.approved[0]!.riskUsd.toFixed(2)}`,
+    (powerShort.approved[0]!.riskUsd ?? 0) <= 1.01,
+    `平衡档 24h极端加速(-20.8% & ATR 2.2%)顺向空单须自动半风险 ≤ $1.00，实得 $${powerShort.approved[0]!.riskUsd.toFixed(2)}`,
   );
   assert.ok(powerShort.approved[0]!.adjustments.some((a) => a.includes('24h极端加速防滑点缩仓')));
 
-  // 对照：24h +10% 普通波动币种不触发半仓，维持完整 2.5% ($2.50)
+  // 对照：24h -10% 普通波动币种不触发半仓，平衡档维持完整 2.0% ($2.00)
   const normalShort = engine.review(
     [
       openDecision({
@@ -5278,9 +5278,74 @@ test('★★★ 实盘 90d WFO 组合止漏回归：1.5%止损地板 + 1.8×单�
   );
   assert.equal(normalShort.approved.length, 1);
   assert.ok(
-    (normalShort.approved[0]!.riskUsd ?? 0) >= 2.3 && (normalShort.approved[0]!.riskUsd ?? 0) <= 2.55,
-    `普通波动标的应维持完整 2.5% 风险（~$2.50），实得 $${normalShort.approved[0]!.riskUsd.toFixed(2)}`,
+    (normalShort.approved[0]!.riskUsd ?? 0) >= 1.85 && (normalShort.approved[0]!.riskUsd ?? 0) <= 2.05,
+    `平衡档普通波动标的应维持完整 2.0% 风险（~$2.00），实得 $${normalShort.approved[0]!.riskUsd.toFixed(2)}`,
   );
+
+  // 5) 进取档解耦验证：3.0× 单仓名义硬帽 + 最多 2 次加仓 + 24h≥18% 强动量主浪不砍半仓（完整 3.5%）
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  const aggPowerShort = engine.review(
+    [
+      openDecision({
+        symbol: 'POWERUSDT',
+        action: 'open_short',
+        leverage: 6,
+        positionSizeUsd: 80,
+        stopLoss: 0.1055,
+        takeProfit: 0.075,
+      }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['POWERUSDT', snapshot('POWERUSDT', 0.1)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([
+          ['POWERUSDT', { score: 83, tier: 'strong' as const, bias: 'short' as const, atr15mPct: 2.2, change24hPct: -20.8 }],
+        ]),
+        strongThreshold: 75,
+      },
+    }),
+  );
+  assert.equal(aggPowerShort.approved.length, 1, aggPowerShort.rejected[0]?.reason ?? '');
+  assert.ok(
+    (aggPowerShort.approved[0]!.riskUsd ?? 0) >= 3.3 && (aggPowerShort.approved[0]!.riskUsd ?? 0) <= 3.55,
+    `进取档不对 24h≥18% 强势主浪砍半仓，应维持完整 3.5% (~$3.50)，实得 $${aggPowerShort.approved[0]!.riskUsd.toFixed(2)}`,
+  );
+  const aggSecondAdd = engine.review(
+    [addDecision({ symbol: 'SOLUSDT', positionSizeUsd: 20, stopLoss: 103, takeProfit: 125 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 92, marginUsed: 8, positionCount: 1 },
+      positions: new Map([['SOLUSDT', existingSol]]),
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 108)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['SOLUSDT', 1]]),
+      },
+    }),
+  );
+  assert.equal(aggSecondAdd.approved.length, 1, `进取档允许第 2 次加仓：${aggSecondAdd.rejected[0]?.reason ?? ''}`);
+  const aggThirdAdd = engine.review(
+    [addDecision({ symbol: 'SOLUSDT', positionSizeUsd: 20, stopLoss: 103, takeProfit: 125 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 92, marginUsed: 8, positionCount: 1 },
+      positions: new Map([['SOLUSDT', existingSol]]),
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 108)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['SOLUSDT', 2]]),
+      },
+    }),
+  );
+  assert.equal(aggThirdAdd.approved.length, 0);
+  assert.match(aggThirdAdd.rejected[0]?.reason ?? '', /金字塔加仓次数已达上限.*已加仓 2\/2 次/);
 });
 
 

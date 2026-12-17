@@ -511,23 +511,29 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   const agg = MANAGED_RISK_PROFILES.aggressive;
   assert.equal(clampedAgg.riskControl.requireStopLoss, true);
   assert.equal(clampedAgg.riskControl.marginBasedLimit, true, '旧生产进取档 marginBasedLimit=false 重启后必须自动升级为 true');
-  assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 2.5%');
+  assert.equal(clampedAgg.riskControl.riskPerTradePercent, agg.riskPerTradePercent, '旧存量进取档 2% 必须自动升级对齐 3.5%');
   assert.equal(clampedAgg.riskControl.trailingStopPercent, agg.trailingFloorPct, '旧存量进取档 2.5% 追踪必须升级对齐 3.5%');
-  assert.equal(clampedAgg.riskControl.maxPositions, agg.maxPositions, '进取档持仓数上限须收拢至 4 切分 OOS 验证的精选 2 仓');
+  assert.equal(clampedAgg.riskControl.maxPositions, agg.maxPositions, '进取档持仓数上限须保持精选 2 仓');
   assert.equal(agg.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.balanced.maxPositions, 2);
   assert.equal(MANAGED_RISK_PROFILES.conservative.maxPositions, 2);
-  assert.equal(unboundedAiManagedConfig('aggressive').throttle.reentryCooldownMinutes, 120);
+  assert.equal(unboundedAiManagedConfig('aggressive').throttle.reentryCooldownMinutes, 60);
+  assert.equal(unboundedAiManagedConfig('balanced').throttle.reentryCooldownMinutes, 120);
   const legacyCooldown10 = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 10 },
   });
-  assert.equal(clampAiManagedHardLimits(legacyCooldown10).throttle.reentryCooldownMinutes, 120, '旧存量默认 10m 冷却须自动升级至 120m');
-  const legacyCooldown60 = StrategyConfigSchema.parse({
+  assert.equal(clampAiManagedHardLimits(legacyCooldown10).throttle.reentryCooldownMinutes, 60, '旧存量进取档默认 10m 冷却须自动升级至 60m');
+  const legacyCooldown120Agg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
-    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 60 },
+    throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 120 },
   });
-  assert.equal(clampAiManagedHardLimits(legacyCooldown60).throttle.reentryCooldownMinutes, 120, '旧存量默认 60m 冷却须自动升级至 120m');
+  assert.equal(clampAiManagedHardLimits(legacyCooldown120Agg).throttle.reentryCooldownMinutes, 60, '进取档历史 120m 冷却须自动对齐回 60m 高进攻节拍');
+  const legacyCooldown60Bal = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('balanced'),
+    throttle: { ...unboundedAiManagedConfig('balanced').throttle, reentryCooldownMinutes: 60 },
+  });
+  assert.equal(clampAiManagedHardLimits(legacyCooldown60Bal).throttle.reentryCooldownMinutes, 120, '稳健/平衡档旧存量 60m 冷却仍须自动升级至 120m');
   const customCooldown = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     throttle: { ...unboundedAiManagedConfig('aggressive').throttle, reentryCooldownMinutes: 90 },
@@ -547,7 +553,7 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
     AI_MANAGED_HARD_LIMITS.maxTotalDrawdownPercent,
   );
 
-  // Switch A + WFO 帕累托回归：线上存量落库 5.5%/3.5% 的进取档重启加载时必须自动收拢到 2.5%，用户显式调低至 1.8% 则保持不变
+  // 进取档恢复 3.5% 进攻火力：线上存量落库 5.5% 必须钳制回 3.5%，旧 2.5% 必须自动抬升至 3.5%，用户显式调低至 1.8% 则保持不变
   const legacyHighRiskAgg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     managedRiskProfile: 'aggressive',
@@ -558,21 +564,21 @@ test('★ 智能托管的起始配置不设边界 —— 上限顶格、门槛�
   });
   assert.equal(
     clampAiManagedHardLimits(legacyHighRiskAgg).riskControl.riskPerTradePercent,
-    2.5,
-    '旧存量进取档 5.5% 重启加载必须强制钳制收拢至 2.5%',
+    3.5,
+    '旧存量进取档 5.5% 重启加载必须强制钳制收拢至 3.5%',
   );
-  const legacy35Agg = StrategyConfigSchema.parse({
+  const legacy25Agg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
     managedRiskProfile: 'aggressive',
     riskControl: {
       ...unboundedAiManagedConfig('aggressive').riskControl,
-      riskPerTradePercent: 3.5,
+      riskPerTradePercent: 2.5,
     },
   });
   assert.equal(
-    clampAiManagedHardLimits(legacy35Agg).riskControl.riskPerTradePercent,
-    2.5,
-    '旧存量进取档 3.5% 重启加载必须强制钳制收拢至 2.5%',
+    clampAiManagedHardLimits(legacy25Agg).riskControl.riskPerTradePercent,
+    3.5,
+    '旧存量进取档 2.5% 重启加载必须自动恢复对齐 3.5%',
   );
   const customLowerAgg = StrategyConfigSchema.parse({
     ...unboundedAiManagedConfig('aggressive'),
@@ -668,9 +674,34 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       atrM: MANAGED_RISK_PROFILES.aggressive.trailingAtrMultiple,
       floor: MANAGED_RISK_PROFILES.aggressive.trailingFloorPct,
       halve: MANAGED_RISK_PROFILES.aggressive.allowMajorAltHalving,
+      notionalRatio: MANAGED_RISK_PROFILES.aggressive.maxSingleNotionalEquityRatio,
+      minStopAtr: MANAGED_RISK_PROFILES.aggressive.minInitialStopAtr15m,
+      minStopPct: MANAGED_RISK_PROFILES.aggressive.minInitialStopPct,
+      maxAdds: MANAGED_RISK_PROFILES.aggressive.maxAddsPerPosition,
+      extremeScale: MANAGED_RISK_PROFILES.aggressive.extreme24hRiskScale,
+      chopSlots: MANAGED_RISK_PROFILES.aggressive.chopLowErMaxPositions,
+      cooldownMin: MANAGED_RISK_PROFILES.aggressive.reentryCooldownMinutes,
     },
-    { risk: 2.5, dir: 6.5, beR: 1.5, trR: 2.5, atrM: 2.5, floor: 3.5, halve: false },
+    {
+      risk: 3.5,
+      dir: 9,
+      beR: 1.5,
+      trR: 2.5,
+      atrM: 2.5,
+      floor: 3.5,
+      halve: false,
+      notionalRatio: 3.0,
+      minStopAtr: 1.6,
+      minStopPct: 1.0,
+      maxAdds: 2,
+      extremeScale: 1.0,
+      chopSlots: 2,
+      cooldownMin: 60,
+    },
   );
+  assert.equal(MANAGED_RISK_PROFILES.balanced.maxSingleNotionalEquityRatio, 1.8);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.extreme24hRiskScale, 0.5);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.chopLowErMaxPositions, 1);
 
   for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
     const spec = MANAGED_RISK_PROFILES[id];

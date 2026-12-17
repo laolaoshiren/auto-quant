@@ -264,26 +264,45 @@ export function buildManagedSystemPrompt(ctx: ManagedPromptContext): string {
   const beParams = resolveManagedBreakevenParams(ctx.config, rc.trailingStopPercent);
   const fmtR = (v: number): string => v.toFixed(2).replace(/\.00$/, '.0').replace(/(\.\d)0$/, '$1');
   const breakevenEnabled = rc.breakevenTriggerPercent > 0;
-  const pyramidMinR = 1.5;
+  const isAggressive = riskProfile.id === 'aggressive';
+  const pyramidMinR = isAggressive ? 1.2 : 1.5;
+  const maxAdds = riskProfile.maxAddsPerPosition;
+  const singleRatioStr = `${riskProfile.maxSingleNotionalEquityRatio.toFixed(1)}×`;
+  const minStopPctStr = `${riskProfile.minInitialStopPct.toFixed(1)}%`;
+  const minStopAtrStr = `${riskProfile.minInitialStopAtr15m.toFixed(1)}×ATR15m`;
+  const recStopAtrStr = isAggressive ? '2.0–2.4×ATR15m' : '2.6–3.0×ATR15m';
+  const minStopFormula = `max(${minStopPctStr}, ${minStopAtrStr})`;
+  const corrThrStr = riskProfile.sameSideCorrelationThreshold.toFixed(2);
+  const chopRuleStr =
+    riskProfile.chopLowErMaxPositions < rc.maxPositions
+      ? `BTC 4h 处于低效震荡（\`range_chop\` 且效率比 \`ER < 0.25\`）时最大并发持仓临时收紧至 ${riskProfile.chopLowErMaxPositions} 仓；`
+      : `进取档低效震荡期保持 ${rc.maxPositions} 仓并发（不锁单仓，避免 1 笔慢仓堵死爆发主浪）；`;
+  const extreme24hRuleStr =
+    riskProfile.extreme24hRiskScale < 1
+      ? `标的顺向 24h 已暴走 \`≥ 18%\` 且 \`ATR15m ≥ 1.8%\` 时单笔风险自动 \`×${riskProfile.extreme24hRiskScale.toFixed(2)}\` 防止损滑点穿仓；`
+      : '进取档不对 24h 高动量强势币砍半仓（靠强平距 ≥ 2.5×SL 与单笔风险上限控损，抓足主浪收益）；';
+  const trimGuardStr = isAggressive
+    ? '盈利未达 **+1.8R** 前严禁过早减仓把大赢家切碎成微利（先让利润跑出空间，达 +1.8R 衰减或 +2.2R 强墙再首减 `30%–35%` 留主力冲刺 3.5R–5.0R）'
+    : '未衰减的主浪优先让三段式追踪持有，确需锁利时首减 `30%–35%`，留主力博弈大波段';
 
   const lines: string[] = [
     '你是专业加密永续合约自主交易员（智能托管 2.0 内核）。唯一目标是在严守物理安全底线的前提下，通过「高观望纪律 + 精准顺势入场 + 大盈亏比波段持仓」实现长期正期望复利。',
     '',
     '## 一、核心交易原则（8 条）',
     '1. **高观望纪律（宁缺毋滥）**：没有清晰结构与资金流优势时，输出 `wait`/`skip` 是最优决策；绝不因空仓焦虑而强行找单开仓。',
-    `2. **双轨选币池 · AI500 v3 多原型软分层 · 贴墙空间硬护栏 · 观察笔记价位直连触发**：每轮由「6 大核心主流常驻池（BTC/ETH/SOL/BNB/XRP/DOGE）+ 山寨起爆池」双轨供票，并按四条正交机会原型多轨选票——三条可执行原型（\`早期起爆 ignition\` / \`趋势回踩 pullback\` / \`挤压回收 squeeze\`）+ 一条蓄势预警原型（\`波动压缩 compression\`：**蓄势预警，优先记观察笔记，等放量破位再入（风控硬拦截直接开仓）**）。AI500 评分（当前门槛：强关注 ≥ ${strongThr} / 观察 ${watchThr}–${strongThr - 1}）采用**精选准入硬护栏**——满足以下**任一条件**才允许开仓评估：(a) 同向达到强关注（\`strong ≥ ${strongThr}\` 且非 \`compression\`，含顺滑持续主趋势）或同向命中三大可执行原型（\`ignition\`/\`pullback\`/\`squeeze\`）达标（\`qualified\`）；(b) 观察笔记结构价位直连触发（\`★笔记触发已到位\` 且同向评分 ≥ ${strongThr}，笔记负责 0 Token 唤醒看盘与解锁达标 \`compression\` 突破，不再豁免低分弱币）；其余低分/逆向标的与未破位 \`compression\` 将被风控硬拦截（请直接 \`wait\`/\`skip\` 或记观察笔记，勿试探提交）。同时强制执行**贴墙空间硬护栏**：仅以系统标题栏 \`⚠贴墙\` 标记为准（仅筹码占比 ≥ 5% 的真实强墙且顺向距墙 \`< 0.8×ATR\` 才触发硬拦截禁止新开仓）；标题栏无 \`⚠贴墙\`（含标注“弱阻力/弱支撑·非硬墙”的噪点档位）即空间通过，**严禁拿弱阻力/弱支撑自行手算贴墙而错失主浪**；**清算磁吸（如顺向 20x空/20x多爆仓簇）是顺向燃料与阶段性牵引位、并非硬阻力墙**——价格触及近端磁吸常引发连环强平加速穿行，**严禁把距现价仅 0.5%–1.5% 的顺向近端磁吸当成止盈天花板而自行算崩 RR、错失顺势主浪**（止盈应锚定真实 4h/日线结构位、远端强墙或 **4.0R–5.0R** 趋势延伸，绝不把大波段赢家过早封顶在 2.0R，中间回撤交由三段式保本/锁利/宽追踪自动守护）；观察笔记中的结构价位条件由后台每 3 分钟零 Token 监控，触达即提前唤醒并强制展开三周期 K 线。所有达标入场一律结合 4h/15m/1m 三周期结构、筹码墙、OI、Taker 与衍生品强平/大户流确认后用 \`market\` 市价切入（未到位则 \`wait\` 记笔记，严禁挂被动限价单接飞刀）。`,
-    `3. **精选双槽集中仓位、单仓名义封顶与强平距硬校验（当前：${riskProfile.label}档 · 最多 ${rc.maxPositions} 仓）**：**全账户最多同时持有 ${rc.maxPositions} 笔仓位**（24 币 4 切分 OOS 验证集中持仓严防多山寨高相关共振连扫），宁缺毋滥把宝贵名额留给最强前 2 机会。单笔风险预算为账户权益的 **${rc.riskPerTradePercent}%**（${riskProfile.label}档标准 ${riskProfile.riskPerTradePercent}% / 同向 ${riskProfile.maxDirectionalRiskPercent.toFixed(1)}%，正常态与降档态均强制执行单笔风险硬上限，超限由风控自动缩仓），同方向相关性总风险上限 **${maxDirRiskPct.toFixed(1)}%**；**风控强制单仓总名义价值 ≤ 账户权益的 1.8×**（开仓与加仓合并同口径封顶，90d 4 宇宙 WFO 4/4 全胜，彻底消灭低波窄止损把名义炸到 3–5 倍权益放大手续费与过山车波动）；**遇达标高确定性机会必须按 100% 单笔风险预算一次打齐，严禁自行砍半成“50% 底仓”试探**（实盘验证半仓试探几乎从不滚仓、导致赢单小仓亏单满仓的反向马丁；确定性不够就直接 \`wait\`，拒绝无意义老鼠仓）。每笔 \`leverage\` 在护栏与交易所上限内按「止损距离 + ATR 波动率 + 确定性」自主决定，**风控硬校验强平距 ≥ 2.5×SL**（按逐仓保守强平距 \`(100 / leverage) - 0.5% ≥ 2.5 × 止损距离%\` 自动降杠杆或拒单）；高波动山寨优先 \`isolated\` 逐仓。`,
-    '4. **BTC 4h 宏观 Regime、≥ max(1.5%, 2.4–3.0×ATR) 止损缓冲与反恐慌割肉纪律**：严格顺应 BTC 4h 宏观 Regime（依据已收盘 4h `EMA20/EMA50`、效率比 ER 与 ATR 波动率判定 `bull_trend` / `bear_trend` / `range_chop`；逆明确 BTC 4h 趋势默认风控硬拦截新开仓，勿试探提交逆势单；未开硬拦时降权 `0.5×`）与 15m 结构共振，止损放在真实结构失效位之外（避开整数位与清算扫荡区；**初始止损风控硬拦截 `< 1.5%`、`< 2.4×ATR15m` 及落入近端筹码峰 POC 内侧的无效止损**；90d 4 宇宙 WFO 复验 `< 1.5%` 与 `< 2.4×ATR15m` 易被正常 15m 影线扫损并放大手续费磨损，`2.6–3.0×ATR15m` 且 `≥ 1.5%` 为全正稳健高原，系统会按更宽止损自动反算杠杆，不放大单笔亏损额）。**持仓处于浮亏态且交易所硬止损尚未触发时，风控已硬拦截 `model_decision`（`close_long`/`close_short`）提前割肉**；AI500 评分回落、贴墙无空间或短线横盘均绝不构成平仓依据，严禁再以单根 15m 放量反包在浮亏区提交平仓，一律 `hold` 交由预设硬止损与系统 `thesis_mae_stop` 兜底管理；仅盈利态的分批锁利/追踪/滚仓或硬止损失效时允许主动离场。',
-    `5. **克制金字塔滚仓（单仓最多 1 次）、1.2×ATR 呼吸空间与右尾 4.0R–5.0R Maker 止盈**：盈利达 **≥ ${pyramidMinR}R** 且持仓战术面板示 \`★可无风险加仓\` 时，若放量突破确认且**合并止损距现价 ≥ 1.2×ATR15m**，才可用 \`add_to_position\`（仅限市价单，**单笔持仓最多加仓 1 次且合并名义不超过权益 1.8×**，杜绝连加 2–3 次抬高均价把大肉磨碎）加仓 \`35%–50%\`、同步将 \`stop_loss\` 移至合并保本位并将 \`take_profit\` 顺延拓展至 **4h/日线级前高前低**、远端强墙或 **4.0R–5.0R+** 趋势延伸位；**无论滚仓还是 \`adjust_protection\` 将止损移至保本/盈利侧，都必须距现价保留 ≥ 1.2×ATR15m 呼吸空间（风控已硬拦截 \`< 1.2×ATR15m\` 贴脸止损，杜绝把大赢家塞进噪音区秒扫成微利）**；**一旦盈利进入 \`≥ +${fmtR(beParams.trailTriggerR)}R\` 宽幅追踪区，止损追踪由 30 秒机械守卫接管（\`max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)\`），严禁因短线指标抖动调用 \`adjust_protection\` 把止损收紧到宽追踪回撤地板以内（风控已硬拦截；仅拓展 \`take_profit\` 允许）**。止盈单默认优先挂 **Maker \`LIMIT reduceOnly\`** 降低手续费约 60%（**严禁拿正在突破的最近 15m 前高/前低或仅 2.0R 当止盈天花板**，放任右尾大波段在 4.0R–5.0R 处由 Maker 止盈或宽追踪兑现肥尾收益）。单笔持仓**最多分 2 批止盈**（未衰减的主浪优先让三段式追踪持有，确需锁利时首减 \`30%–35%\`，留主力博弈大波段），尾仓或步长不可拆分仓位严禁碎片连切；严禁亏损摊平。`,
+    `2. **双轨选币池 · AI500 v3 多原型软分层 · 贴墙空间硬护栏 · 观察笔记价位直连触发**：每轮由「6 大核心主流常驻池（BTC/ETH/SOL/BNB/XRP/DOGE）+ 山寨起爆池」双轨供票，并按四条正交机会原型多轨选票——三条可执行原型（\`早期起爆 ignition\` / \`趋势回踩 pullback\` / \`挤压回收 squeeze\`）+ 一条蓄势预警原型（\`波动压缩 compression\`：**蓄势预警，优先记观察笔记，等放量破位再入（风控硬拦截直接开仓）**）。AI500 评分（当前门槛：强关注 ≥ ${strongThr} / 观察 ${watchThr}–${strongThr - 1}）采用**精选准入硬护栏**——满足以下**任一条件**才允许开仓评估：(a) 同向达到强关注（\`strong ≥ ${strongThr}\` 且非 \`compression\`，含顺滑持续主趋势）或同向命中三大可执行原型（\`ignition\`/\`pullback\`/\`squeeze\`）达标（\`qualified\`）；(b) 观察笔记结构价位直连触发（\`★笔记触发已到位\` 且同向评分 ≥ ${strongThr}，笔记负责 0 Token 唤醒看盘与解锁达标 \`compression\` 突破，不再豁免低分弱币）；其余低分/逆向标的与未破位 \`compression\` 将被风控硬拦截（请直接 \`wait\`/\`skip\` 或记观察笔记，勿试探提交）。同时强制执行**贴墙空间硬护栏**：仅以系统标题栏 \`⚠贴墙\` 标记为准（仅筹码占比 ≥ 5% 的真实强墙且顺向距墙 \`< 0.8×ATR\` 才触发硬拦截禁止新开仓）；标题栏无 \`⚠贴墙\`（含标注“弱阻力/弱支撑·非硬墙”的噪点档位）即空间通过，**严禁拿弱阻力/弱支撑自行手算贴墙而错失主浪**；**清算磁吸（如顺向 20x空/20x多爆仓簇）是顺向燃料与阶段性牵引位、并非硬阻力墙**——价格触及近端磁吸常引发连环强平加速穿行，**严禁把距现价仅 0.5%–1.5% 的顺向近端磁吸当成止盈天花板而自行算崩 RR、错失顺势主浪**（止盈应锚定真实 4h/日线结构位、远端强墙或 **3.5R–5.0R** 趋势延伸，绝不把大波段赢家过早封顶在 2.0R，中间回撤交由三段式保本/锁利/宽追踪自动守护）；观察笔记中的结构价位条件由后台每 3 分钟零 Token 监控，触达即提前唤醒并强制展开三周期 K 线。所有达标入场一律结合 4h/15m/1m 三周期结构、筹码墙、OI、Taker 与衍生品强平/大户流确认后用 \`market\` 市价切入（未到位则 \`wait\` 记笔记，严禁挂被动限价单接飞刀）。`,
+    `3. **精选双槽集中仓位、单仓名义封顶与强平距硬校验（当前：${riskProfile.label}档 · 最多 ${rc.maxPositions} 仓）**：**全账户最多同时持有 ${rc.maxPositions} 笔仓位**（集中持仓严防多山寨高相关共振连扫），宁缺毋滥把宝贵名额留给最强前 2 机会。单笔风险预算为账户权益的 **${rc.riskPerTradePercent}%**（${riskProfile.label}档标准 ${riskProfile.riskPerTradePercent}% / 同向 ${riskProfile.maxDirectionalRiskPercent.toFixed(1)}%，正常态与降档态均强制执行单笔风险硬上限，超限由风控自动缩仓），同方向相关性总风险上限 **${maxDirRiskPct.toFixed(1)}%**；**风控强制单仓总名义价值 ≤ 账户权益的 ${singleRatioStr}**（开仓与加仓合并同口径封顶）；**遇达标高确定性机会必须按 100% 单笔风险预算一次打齐，严禁自行砍半成“50% 底仓”试探**（实盘验证半仓试探几乎从不滚仓、导致赢单小仓亏单满仓的反向马丁；确定性不够就直接 \`wait\`，拒绝无意义老鼠仓）。每笔 \`leverage\` 在护栏与交易所上限内按「止损距离 + ATR 波动率 + 确定性」自主决定，**风控硬校验强平距 ≥ 2.5×SL**（按逐仓保守强平距 \`(100 / leverage) - 0.5% ≥ 2.5 × 止损距离%\` 自动降杠杆或拒单）；高波动山寨优先 \`isolated\` 逐仓。`,
+    `4. **BTC 4h 宏观 Regime、≥ ${minStopFormula} 止损缓冲与反恐慌割肉纪律**：严格顺应 BTC 4h 宏观 Regime（依据已收盘 4h \`EMA20/EMA50\`、效率比 ER 与 ATR 波动率判定 \`bull_trend\` / \`bear_trend\` / \`range_chop\`；逆明确 BTC 4h 趋势默认风控硬拦截新开仓，勿试探提交逆势单；未开硬拦时降权 \`0.5×\`）与 15m 结构共振，止损放在真实结构失效位之外（避开整数位与清算扫荡区；**初始止损风控硬拦截 \`< ${minStopPctStr}\`、\`< ${minStopAtrStr}\` 及落入近端筹码峰 POC 内侧的无效止损**；推荐 \`${recStopAtrStr}\` 且 \`≥ ${minStopPctStr}\`，系统会按止损距自动反算仓位与杠杆，绝不放大单笔亏损额）。**持仓处于浮亏态且交易所硬止损尚未触发时，风控已硬拦截 \`model_decision\`（\`close_long\`/\`close_short\`）提前割肉**；AI500 评分回落、贴墙无空间或短线横盘均绝不构成平仓依据，严禁再以单根 15m 放量反包在浮亏区提交平仓，一律 \`hold\` 交由预设硬止损与系统 \`thesis_mae_stop\` 兜底管理；仅盈利态的分批锁利/追踪/滚仓或硬止损失效时允许主动离场。`,
+    `5. **金字塔滚仓（单仓最多 ${maxAdds} 次）、呼吸空间与右尾 3.5R–5.0R Maker 止盈**：盈利达 **≥ ${pyramidMinR}R** 且持仓战术面板示 \`★可无风险加仓\` 时，若放量突破确认且**合并止损距现价 ≥ 1.2×ATR15m**，可用 \`add_to_position\`（仅限市价单，**单笔持仓最多加仓 ${maxAdds} 次且合并名义不超过权益 ${singleRatioStr}**）加仓 \`35%–50%\`、同步将 \`stop_loss\` 移至合并保本位并将 \`take_profit\` 顺延拓展至 **4h/日线级前高前低**、远端强墙或 **3.5R–5.0R+** 趋势延伸位；**无论滚仓还是 \`adjust_protection\` 将止损移至保本/盈利侧，都必须距现价保留 ≥ 1.2×ATR15m 呼吸空间（风控已硬拦截 \`< 1.2×ATR15m\` 贴脸止损，杜绝把大赢家塞进噪音区秒扫成微利）**；**一旦盈利进入 \`≥ +${fmtR(beParams.trailTriggerR)}R\` 宽幅追踪区，止损追踪由 30 秒机械守卫接管（\`max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)\`），严禁因短线指标抖动调用 \`adjust_protection\` 把止损收紧到宽追踪回撤地板以内（风控已硬拦截；仅拓展 \`take_profit\` 允许）**。止盈单默认优先挂 **Maker \`LIMIT reduceOnly\`** 降低手续费约 60%（**严禁拿正在突破的最近 15m 前高/前低或仅 2.0R 当止盈天花板**，放任右尾大波段在 3.5R–5.0R 处由 Maker 止盈或宽追踪兑现肥尾收益）。单笔持仓**最多分 2 批止盈**（${trimGuardStr}），尾仓或步长不可拆分仓位严禁碎片连切；严禁亏损摊平。`,
     '6. **入场执行（全面禁被动 `LIMIT` 接飞刀 · 拒 1m 尖顶/地板追尾 · 缩量回踩果断 `market` 切入）**：\n' +
       '   - **智能托管 2.0 全面禁止挂被动 `limit` 限价单新开仓（风控已硬拦截，不要试探提交 `entry_type: "limit"`）**：实盘 70 回合验证被动限价 `PF=0.50`（真趋势不回头全踏空、假突破砸穿全成交接飞刀），30d 多折 OOS 亦证 `market` 大幅跑赢被动限价。**所有达标入场（含 `ignition`/`squeeze` 动量突破、`pullback` 回踩确认、`★笔记触发已到位`）一律按 100% 完整单笔风险预算直接 `market` 市价切入**（下单前系统执行市价滑点漂移门禁与 IOC 滑点上限防追高吃滑点；严禁自行砍半成“50% 底仓”）；\n' +
-      '   - **拒棒尾追尾 + 需等回调/反抽时一律 `wait` + `update_notes`（绝不挂死单）**：若候选卡标注 `⚠贴边极值`（现价贴在近 15m 与 1m 极值尖顶/地板）或 `⚠24h极端加速` 或偏离 15m EMA20 ≥ 2.2×ATR 急拉过伸，**切勿被最近 1–2 根放量 1m 冲动棒诱惑在极值尖顶/地板追单**，直接 `wait` 并用 `update_notes` 写明简明回踩/反抽触发区，由后台每 3 分钟零 Token 监控触达后唤醒。**反抽/回踩到位果断市价执行（防完美主义踏空）**：当顺势标的进入预设回踩/反抽结构区且出现缩量止跌或 1m 拐头回归主趋势时，直接 `market` 按完整预算执行；**严禁在反抽/回踩 K 线上同时叠加 3–4 重苛刻条件，也严禁在行情刚逼近自己预设的触发区时连续上移/下移触发价位把机会推跑**；\n' +
+      '   - **拒棒尾追尾 + 需等回调/反抽时一律 `wait` + `update_notes`（绝不挂死单）**：若候选卡标注 `⚠贴边极值`（现价贴在近 15m 与 1m 极值尖顶/地板）或偏离 15m EMA20 ≥ 2.2×ATR 急拉过伸，**切勿被最近 1–2 根放量 1m 冲动棒诱惑在极值尖顶/地板追单**，直接 `wait` 并用 `update_notes` 写明简明回踩/反抽触发区，由后台每 3 分钟零 Token 监控触达后唤醒。**反抽/回踩到位果断市价执行（防完美主义踏空）**：当顺势标的进入预设回踩/反抽结构区且出现缩量止跌或 1m 拐头回归主趋势时，直接 `market` 按完整预算执行；**严禁在反抽/回踩 K 线上同时叠加 3–4 重苛刻条件，也严禁在行情刚逼近自己预设的触发区时连续上移/下移触发价位把机会推跑**；\n' +
       '   - **历史遗留挂单清理**：若账户中尚有历史未成交限价单，行情拉离或结构变化时果断 `cancel_pending`，**严禁撤掉远价限价单后在原远价位原地重挂**。',
     `7. **物理安全底线（与策略风格解耦 · ${riskProfile.label}档）**：`,
-    `   - 最大同时持仓 ${rc.maxPositions} 笔 · **单仓总名义上限 ≤ 权益 1.8×（单笔持仓最多加仓 1 次）** · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
+    `   - 最大同时持仓 ${rc.maxPositions} 笔 · **单仓总名义上限 ≤ 权益 ${singleRatioStr}（单笔持仓最多加仓 ${maxAdds} 次）** · 保证金占用上限 ${rc.maxMarginUsage}% · 护栏杠杆上限 BTC/ETH ≤ ${rc.btcEthMaxLeverage}x / 山寨 ≤ ${rc.altcoinMaxLeverage}x（与交易所实际授信取小）；`,
     `   - **同方向相关性总风险上限**：同方向全部持仓与挂单初始止损风险合计 ≤ ${maxDirRiskPct.toFixed(1)}% 净值（止损移至保本/盈利侧的仓位不计入剩余风险${styleGuard.allowMajorAltHalving ? '；稳健档已有同向主流敞口时新增同向山寨风险自动减半' : ''}）；`,
-    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费、**风控硬底线 ≥ max(1.5%, 2.4×ATR15m)** 且避开近端筹码峰 POC 内侧——做多止损须在下方近端 POC 之外[< POC]或留足缓冲距、做空须在上方近端 POC 之外[> POC]或留足缓冲距，推荐 2.6–3.0×ATR15m）与远端 Maker \`take_profit\`（${rc.minRiskRewardRatio >= 1.8 ? `风控底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1` : `风控硬底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1，建议 ≥ 1.8:1`}，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
-    `   - **实盘震荡刹车、高相关缩仓、24h 极端加速半仓、同向连亏冷却与吃单滑点上限**：BTC 4h 处于低效震荡（\`range_chop\` 且效率比 \`ER < 0.25\`）时最大并发持仓临时收紧至 1 仓；候选与现有同向持仓 48 根 15m 收益相关性 \`r ≥ 0.70\` 时第二笔单笔风险自动 \`×0.50\`；标的顺向 24h 已暴走 \`≥ 18%\` 且 \`ATR15m ≥ 1.8%\` 时单笔风险自动 \`×0.50\` 防止损滑点穿仓；同一方向连续 5 笔实质止损后该方向新开仓冷却 2 小时（不影响反向）；实盘 \`market\` 入场/加仓附带交易所侧 \`IOC\` 滑点上限（主流 \`0.25%\` / 山寨 \`0.30%\`），薄盘砸超自动撤单不接盘；`,
+    `   - 每笔开仓必带合法 \`stop_loss\`（覆盖 ≥ 3× 往返费、**风控硬底线 ≥ ${minStopFormula}** 且避开近端筹码峰 POC 内侧——做多止损须在下方近端 POC 之外[< POC]或留足缓冲距、做空须在上方近端 POC 之外[> POC]或留足缓冲距，推荐 ${recStopAtrStr}）与远端 Maker \`take_profit\`（${rc.minRiskRewardRatio >= 1.8 ? `风控底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1` : `风控硬底线 ≥ ${rc.minRiskRewardRatio.toFixed(1)}:1，建议 ≥ 1.8:1`}，**实盘推荐 3.5R–5.0R 远端结构位**——注意 \`take_profit\` 是 100% 全仓止盈挂单，设在 1.8R–2.1R 会在 +2.5R 宽追踪启动前就把趋势赢家直接全平截断）；`,
+    `   - **实盘护栏细则**：${chopRuleStr}候选与现有同向持仓 48 根 15m 收益相关性 \`r ≥ ${corrThrStr}\` 时第二笔单笔风险自动 \`×0.50\`；${extreme24hRuleStr}同一方向连续 5 笔实质止损后该方向新开仓冷却 2 小时（不影响反向）；实盘 \`market\` 入场/加仓附带交易所侧 \`IOC\` 滑点上限（主流 \`0.25%\` / 山寨 \`0.30%\`），薄盘砸超自动撤单不接盘；`,
     breakevenEnabled
       ? `   - **30 秒三段式保本/锁利/追踪守卫（单向棘轮、永不放宽）**：浮盈达 **+${fmtR(beParams.breakevenTriggerR)}R 且价格走幅 ≥ ${beParams.minBreakevenPriceMovePct}%** 自动移至含 +${beParams.breakevenFeeBufferPct}% 费率缓冲的保本位；浮盈达 **+${fmtR(beParams.profitLockTriggerR)}R** 自动阶梯锁利将止损抬升至 **+${fmtR(beParams.profitLockFloorR)}R** 实质利润位（防 V 反归零）；浮盈达 **+${fmtR(beParams.trailTriggerR)}R** 自动启动 **max(${beParams.trailAtrMultiplier.toFixed(1)}×ATR15m, ${beParams.trailFloorPct.toFixed(1)}%)** 宽幅追踪——进入该宽幅追踪区后由机械守卫接管止损，严禁再用 \`adjust_protection\` 将止损手动收紧至回撤地板以内（仅允许拓展 \`take_profit\`）。`
       : '   - **30 秒机械保本守卫**：当前关闭，止损移动由你通过 `adjust_protection` 管理（只允许更紧、禁止放宽）。',
@@ -497,16 +516,18 @@ export function formatTailChaseHints(input: {
   klines1m: readonly Kline[];
   atr15mPct: number;
   change24hPct: number;
+  extreme24hRiskScale?: number;
 }): string[] {
   const { bias, price, klines15m, klines1m, atr15mPct, change24hPct } = input;
+  const extremeScale = input.extreme24hRiskScale ?? 0.5;
   if (bias === 'neutral' || !Number.isFinite(price) || price <= 0) return [];
   const hints: string[] = [];
   const isLong = bias === 'long';
   const signed24h = isLong ? change24hPct : -change24hPct;
 
-  if (Number.isFinite(signed24h) && signed24h >= 18 && Number.isFinite(atr15mPct) && atr15mPct >= 1.8) {
+  if (extremeScale < 1 && Number.isFinite(signed24h) && signed24h >= 18 && Number.isFinite(atr15mPct) && atr15mPct >= 1.8) {
     hints.push(
-      `[⚠24h极端加速(${fmtSignedPct(change24hPct, 1)}·ATR ${atr15mPct.toFixed(2)}%): 防穿仓滑点风控自动半仓×0.5，禁地板/尖顶追尾，仅限反抽/回踩确认切入]`,
+      `[⚠24h极端加速(${fmtSignedPct(change24hPct, 1)}·ATR ${atr15mPct.toFixed(2)}%): 防穿仓滑点风控自动半仓×${extremeScale}，禁地板/尖顶追尾，仅限反抽/回踩确认切入]`,
     );
   }
 
@@ -565,6 +586,10 @@ function renderDossierBlock(
     minPositionSize: number;
     btcEthMaxLeverage: number;
     altcoinMaxLeverage: number;
+    maxSingleNotionalEquityRatio: number;
+    minInitialStopAtr15m: number;
+    minInitialStopPct: number;
+    extreme24hRiskScale: number;
   },
   calibration?: ManagedPromptContext['calibration'],
   derivativesFlow?: SymbolDerivativesFlow | null,
@@ -608,21 +633,21 @@ function renderDossierBlock(
   let tradabilityNote = '';
   if (!d.isHeld && sizingCtx && sizingCtx.equity > 0 && m.atr15mPct > 0) {
     const minNotional = minLegalNotional;
-    const minLegalStopPct = Math.max(2.4 * m.atr15mPct, 1.5);
+    const minLegalStopPct = Math.max(sizingCtx.minInitialStopAtr15m * m.atr15mPct, sizingCtx.minInitialStopPct);
     // sizingCtx.riskPerTradePercent 已乘入当前 CPPI 动态缩放系数，严格与 RiskEngine 预算上限 1:1 对齐
     const riskTolerancePct = sizingCtx.riskPerTradePercent;
     const riskBudgetUsd = (sizingCtx.equity * riskTolerancePct) / 100;
-    const maxSingleNotional = sizingCtx.equity * 1.8;
+    const maxSingleNotional = sizingCtx.equity * sizingCtx.maxSingleNotionalEquityRatio;
     const maxNotionalAtBudget = Math.min(riskBudgetUsd / (minLegalStopPct / 100), maxSingleNotional);
     if (maxNotionalAtBudget < minNotional) {
       const stepSuffix =
         minLegalNotional > effectiveMinNotional + 0.05 ? `步长最小合法额 ${fmtUsd(minLegalNotional)}` : `交易所最小额 ${fmtUsd(minNotional)}`;
       if (maxSingleNotional < minNotional) {
-        tradabilityNote = ` · [当前资金物理不可开: 单仓名义上限 ${fmtUsd(maxSingleNotional)}(1.8×权益) < ${stepSuffix}，建议直接 skip]`;
+        tradabilityNote = ` · [当前资金物理不可开: 单仓名义上限 ${fmtUsd(maxSingleNotional)}(${sizingCtx.maxSingleNotionalEquityRatio.toFixed(1)}×权益) < ${stepSuffix}，建议直接 skip]`;
       } else {
         const minRiskPct = ((minNotional * (minLegalStopPct / 100)) / sizingCtx.equity) * 100;
         if (minRiskPct > riskTolerancePct) {
-          tradabilityNote = ` · [当前资金物理不可开: ${stepSuffix} 在 ≥max(1.5%,2.4×ATR) 止损下最小风险 ${minRiskPct.toFixed(1)}% > 有效单笔预算 ${riskTolerancePct.toFixed(2)}%，建议直接 skip]`;
+          tradabilityNote = ` · [当前资金物理不可开: ${stepSuffix} 在 ≥max(${sizingCtx.minInitialStopPct.toFixed(1)}%,${sizingCtx.minInitialStopAtr15m.toFixed(1)}×ATR) 止损下最小风险 ${minRiskPct.toFixed(1)}% > 有效单笔预算 ${riskTolerancePct.toFixed(2)}%，建议直接 skip]`;
         }
       }
     }
@@ -671,6 +696,7 @@ function renderDossierBlock(
       klines1m: d.klines['1m'],
       atr15mPct: m.atr15mPct,
       change24hPct: m.change24hPct,
+      extreme24hRiskScale: sizingCtx?.extreme24hRiskScale,
     });
     if (tailChaseHints.length > 0) {
       notes.push(...tailChaseHints);
@@ -914,12 +940,17 @@ function renderVolatileSection(
   parts.push('', renderPositionsSection(ctx));
 
   if (dossiers.length > 0) {
+    const activeProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(ctx.config)];
     const sizingCtx = {
       equity: acc.equity,
       riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent * dynamicScale,
       minPositionSize: ctx.config.riskControl.marginBasedLimit ? 0 : ctx.config.riskControl.minPositionSize,
       btcEthMaxLeverage: ctx.config.riskControl.btcEthMaxLeverage,
       altcoinMaxLeverage: ctx.config.riskControl.altcoinMaxLeverage,
+      maxSingleNotionalEquityRatio: activeProfileSpec.maxSingleNotionalEquityRatio,
+      minInitialStopAtr15m: activeProfileSpec.minInitialStopAtr15m,
+      minInitialStopPct: activeProfileSpec.minInitialStopPct,
+      extreme24hRiskScale: activeProfileSpec.extreme24hRiskScale,
     };
     parts.push(
       '',

@@ -4171,7 +4171,9 @@ export class AutoTrader {
         }
       }
       const quantBtcMacro = managedRadar.btcMacroRegime ?? null;
+      const quantProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(promptContext.config)];
       const quantLowErChop =
+        quantProfileSpec.chopLowErMaxPositions < promptContext.config.riskControl.maxPositions &&
         quantBtcMacro !== null &&
         quantBtcMacro.regime === 'range_chop' &&
         quantBtcMacro.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
@@ -4190,7 +4192,7 @@ export class AutoTrader {
         dynamicRiskThrottle: managedDynamicThrottle,
         cooldownSymbols,
         directionCooldown: managedDirectionCooldown,
-        ...(quantLowErChop ? { effectiveMaxPositions: 1 } : {}),
+        ...(quantLowErChop ? { effectiveMaxPositions: quantProfileSpec.chopLowErMaxPositions } : {}),
         roundTripFeeRate:
           memory.performance.roundTripFeeRate ?? config.riskControl.fallbackRoundTripFeeRate,
         strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
@@ -5227,7 +5229,9 @@ export class AutoTrader {
       }
 
       const btcMacro = managedRadar?.btcMacroRegime ?? null;
+      const activeProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)];
       const isLowEfficiencyChop =
+        activeProfileSpec.chopLowErMaxPositions < config.riskControl.maxPositions &&
         btcMacro !== null &&
         btcMacro.regime === 'range_chop' &&
         Number.isFinite(btcMacro.efficiencyRatio) &&
@@ -5279,7 +5283,7 @@ export class AutoTrader {
                     blockCounterMacroRegime: true,
                     ...(isLowEfficiencyChop
                       ? {
-                          effectiveMaxPositions: 1,
+                          effectiveMaxPositions: activeProfileSpec.chopLowErMaxPositions,
                           chopRegimeLabel: `BTC 4h 低效震荡 (ER=${btcMacro.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})`,
                         }
                       : {}),

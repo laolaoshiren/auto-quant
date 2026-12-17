@@ -45,7 +45,7 @@ export const MODE_LABEL: Record<TraderMode, string> = {
 export const MODE_HINT: Record<TraderMode, string> = {
   strategy: '按策略与自定义提示词定时调用所选 AI 模型 —— 需在「AI 模型」页配置密钥，按周期消耗模型额度',
   ai_managed: '智能托管 2.0 零配置开箱即用，统一走系统预设模型网关 —— 内置 AI500 雷达 + 三段式决策 + 持仓论点硬检查',
-  quant: '纯代码确定性量化引擎（0 Token、毫秒级执行）—— 复用 AI500 雷达与 4.5R 止盈 / 30s 机械保本追踪，零模型费用',
+  quant: '纯代码确定性量化引擎（0 Token、毫秒级执行）—— 复用 AI500 雷达与自适应 ATR 止损 / Maker 止盈 / 30s 机械保本追踪，零模型费用',
   ai_native: '实验模式：15 工具全权自由交易 + 旁路情报中枢 + 自进化策略手册，强制保留硬止损/防爆仓物理安全带，默认模拟盘运行',
 };
 

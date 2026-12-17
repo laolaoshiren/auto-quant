@@ -282,8 +282,8 @@ test('★ BUG-8B/8C：Prompt 动态展示校准阈值 + 归因小样本补余不
   });
   assert.match(sysPrompt, /强关注 ≥ 78 \/ 观察 67–77/);
   assert.match(sysPrompt, /\+1\.50?R 且价格走幅 ≥ 1\.5%/, '进取档 Prompt 必须如实披露 +1.5R 保本守卫');
-  assert.match(sysPrompt, /2\.5%/, '进取档 Prompt 必须披露 2.5% 单笔风险预算');
-  assert.match(sysPrompt, /6\.5%/, '进取档 Prompt 必须披露 6.5% 同向相关性上限');
+  assert.match(sysPrompt, /3\.5%/, '进取档 Prompt 必须披露 3.5% 单笔风险预算');
+  assert.match(sysPrompt, /9\.0%/, '进取档 Prompt 必须披露 9.0% 同向相关性上限');
   assert.match(sysPrompt, /仅存在普通未成交限价挂单时请保持默认 15 分钟节拍/);
 
   // 构造 breakout 明显负相关的达标样本（52 笔 ≥ 50），验证 breakout 权重确实下调而不是被补余抵消成 0
@@ -581,7 +581,7 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
   assert.equal(earlyTactics.decay.isFading, false, 'radarScoreDelta <= -15 不得再触发 isFading');
   assert.equal(earlyTactics.canPartialReduce, false, '小仓 < 2.2*minNotional 仍限制碎片减仓');
   assert.equal(earlyTactics.isTailRunner, true);
-  assert.equal(earlyTactics.pyramid50.canZeroRiskPyramid, false, '未达 +1.5R 前不得亮出可无风险加仓');
+  assert.equal(earlyTactics.pyramid50.canZeroRiskPyramid, false, '未达进取档 +1.2R 前不得亮出可无风险加仓');
 
   // 达到 +1.6R 且合并止损缓冲 ≥ 1.2×ATR15m 时，isTailRunner 仍不封杀顺势加仓
   const strongPos = { ...smallPos, markPrice: 106.4 }; // +1.6R → mergedEntry≈102.13, buffer≈4.14 (3.45×ATR >= 1.2)
