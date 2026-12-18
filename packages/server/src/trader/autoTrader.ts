@@ -4215,6 +4215,7 @@ export class AutoTrader {
       const recentTradesForCount = tradeStore.list(traderId, 40);
       const partialCloseCountBySymbol = new Map<string, number>();
       const addCountBySymbol = new Map<string, number>();
+      const lastAddBySymbol = new Map<string, { price: number; atMs: number }>();
       let earliestOpenIso: string | null = null;
       for (const item of promptContext.positions) {
         const sym = item.position.symbol;
@@ -4238,6 +4239,12 @@ export class AutoTrader {
           const posOpenedAt = openedAtBySym.get(s.symbol);
           if (posOpenedAt && s.createdAt >= posOpenedAt) {
             addCountBySymbol.set(s.symbol, (addCountBySymbol.get(s.symbol) ?? 0) + 1);
+            if (!lastAddBySymbol.has(s.symbol)) {
+              const atMs = Date.parse(s.createdAt);
+              if (Number.isFinite(atMs) && atMs > 0 && s.price > 0) {
+                lastAddBySymbol.set(s.symbol, { price: s.price, atMs });
+              }
+            }
           }
         }
       }
@@ -4273,6 +4280,7 @@ export class AutoTrader {
         thesesBySymbol,
         partialCloseCountBySymbol,
         addCountBySymbol,
+        lastAddBySymbol,
         managedNotes,
         enableAgenticProtocol: typeof this.deps.model.chat === 'function',
         calibration: managedCalibration,
@@ -5238,6 +5246,7 @@ export class AutoTrader {
         btcMacro.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
 
       const freshAddCountBySymbol = new Map<string, number>();
+      const freshLastAddBySymbol = new Map<string, { price: number; atMs: number }>();
       if (usesManagedRadar(this.deps.trader.mode) && freshLocalPositions.length > 0) {
         let earliestFreshOpen: string | null = null;
         const freshOpenedBySym = new Map<string, string>();
@@ -5252,6 +5261,12 @@ export class AutoTrader {
             const posOpened = freshOpenedBySym.get(s.symbol);
             if (posOpened && s.createdAt >= posOpened) {
               freshAddCountBySymbol.set(s.symbol, (freshAddCountBySymbol.get(s.symbol) ?? 0) + 1);
+              if (!freshLastAddBySymbol.has(s.symbol)) {
+                const atMs = Date.parse(s.createdAt);
+                if (Number.isFinite(atMs) && atMs > 0 && s.price > 0) {
+                  freshLastAddBySymbol.set(s.symbol, { price: s.price, atMs });
+                }
+              }
             }
           }
         }
@@ -5264,6 +5279,7 @@ export class AutoTrader {
               atr15mBySymbol: this.lastAtr15mBySymbol,
               ...(wideTrailFloorBySymbol.size > 0 ? { wideTrailFloorBySymbol } : {}),
               ...(freshAddCountBySymbol.size > 0 ? { addCountBySymbol: freshAddCountBySymbol } : {}),
+              ...(freshLastAddBySymbol.size > 0 ? { lastAddBySymbol: freshLastAddBySymbol } : {}),
               strongThreshold: managedCalibration?.strongThreshold ?? AI500_DEFAULTS.strongThreshold,
               noteTriggeredSymbols: managedNoteTriggeredSymbols,
               noteTriggeredBiasBySymbol: managedNoteBiasBySymbol,
@@ -7644,6 +7660,34 @@ export class AutoTrader {
             `${stopDist > 0 ? `，已压缩止损缓冲 ${((towardSlDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 入场论点已失真，拒绝发单。`,
         );
       }
+
+      /*
+       * 不利漂移等比例缩量（VVV #1245 回归）：
+       * 快照到真实下单之间价格若向不利方向漂移，实际止损距会被拉宽；若继续沿用旧数量会把单笔风险
+       * 顶穿 3.5% 硬上限（实盘 VVV +0.34% 漂移使风险由 $3.57 放大至 -$4.39 / -4.3%）。
+       * 在保持原止损不变的前提下按 oldStopDist / liveStopDist 等比例收紧 quantity，严守单笔风险预算。
+       */
+      if (decision.stopLoss && decision.stopLoss > 0) {
+        const oldStopDist = Math.abs(refPrice - decision.stopLoss);
+        const liveStopDist = Math.abs(markBefore - decision.stopLoss);
+        if (adverseDrift > 0 && oldStopDist > 0 && liveStopDist > oldStopDist * 1.01) {
+          const scaledNotional = quantity * (oldStopDist / liveStopDist) * markBefore;
+          const shrunkQty = this.deps.registry.notionalToQuantity(symbol, scaledNotional, markBefore);
+          if (shrunkQty <= 0 || (minNotional > 0 && shrunkQty * markBefore < minNotional)) {
+            return rejectBeforeMarketPlace(
+              `市价入场不利漂移缩量后低于最小下单额：参考价 ${refPrice} → 标记价 ${markBefore}，` +
+                `按风险上限等比收紧数量 ${quantity} → ${shrunkQty} 后名义低于 $${minNotional}，拒绝超风险开仓。`,
+            );
+          }
+          if (shrunkQty < quantity) {
+            this.emit(
+              'info',
+              `${symbol} 市价不利漂移（${refPrice} → ${markBefore}），自动收紧下单数量 ${quantity} → ${shrunkQty} 以严守单笔风险上限。`,
+            );
+            quantity = shrunkQty;
+          }
+        }
+      }
     }
 
     /* 智能托管实盘吃单滑点保护：改发带 0.25%(主流)/0.30%(山寨) 上限的可成交 LIMIT IOC，薄盘砸超直接撤销不接盘。 */
@@ -8429,10 +8473,10 @@ export class AutoTrader {
       clientOrderId,
       symbol: decision.symbol,
       side,
-      type: 'MARKET',
+      type: addOrderType,
       purpose: 'entry',
       quantity: filledAddQty,
-      price: null,
+      price: addLimitPrice,
       triggerPrice: null,
       status: 'FILLED',
       avgPrice: fillPrice,

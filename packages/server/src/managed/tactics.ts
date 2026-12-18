@@ -16,6 +16,17 @@ import { formatCompactPrice } from '../radar/volumeProfile.js';
 import type { PositionThesis } from './thesis.js';
 
 /* -------------------------------------------------------------------------- */
+/*  Pyramid Spacing Guards (Shared with RiskEngine)                            */
+/* -------------------------------------------------------------------------- */
+
+/** 连续两次金字塔加仓的最小时间间隔（45 分钟），杜绝 11 分钟内连环叠仓锁死呼吸空间。 */
+export const MIN_PYRAMID_ADD_INTERVAL_MS = 45 * 60_000;
+/** 第二次及以上金字塔加仓相对上次加仓成交价的最小顺向推进幅度（%）。 */
+export const MIN_PYRAMID_STEP_PCT = 2.0;
+/** 第二次及以上金字塔加仓相对上次加仓成交价的最小顺向推进幅度（ATR15m 倍数）。 */
+export const MIN_PYRAMID_STEP_ATR15M = 1.5;
+
+/* -------------------------------------------------------------------------- */
 /*  Public Types                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -92,8 +103,12 @@ export interface TacticsInput {
   minQty?: number | null;
   /** 本笔持仓已发生过的部分减仓次数（默认 0）。 */
   partialCloseCount?: number;
-  /** 本笔持仓已成交的金字塔加仓次数（默认 0；≥ 1 时关闭继续滚仓提示，与 RiskEngine 1 次硬上限对齐）。 */
+  /** 本笔持仓已成交的金字塔加仓次数（默认 0；达档位上限时关闭继续滚仓提示）。 */
   addCount?: number;
+  /** 本笔持仓最近一次加仓成交价（用于二次及以上加仓校验顺向推进幅度）。 */
+  lastAddPrice?: number | null;
+  /** 本笔持仓最近一次加仓成交时间戳（毫秒，用于二次及以上加仓校验最小冷却间隔）。 */
+  lastAddAtMs?: number | null;
   /** 智能托管风险档位。 */
   riskProfile?: ManagedRiskProfileId;
   nowMs?: number;
@@ -287,6 +302,29 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const scaleOutFadeMinR = isAggressiveProfile ? 1.8 : 1.0;
   const scaleOutMainMinR = isAggressiveProfile ? 2.2 : 2.0;
 
+  let pyramidCooldownOk = true;
+  let pyramidStepOk = true;
+  if (addCount >= 1) {
+    if (
+      typeof input.lastAddAtMs === 'number' &&
+      Number.isFinite(input.lastAddAtMs) &&
+      input.lastAddAtMs > 0
+    ) {
+      pyramidCooldownOk = nowMs - input.lastAddAtMs >= MIN_PYRAMID_ADD_INTERVAL_MS;
+    }
+    if (
+      typeof input.lastAddPrice === 'number' &&
+      Number.isFinite(input.lastAddPrice) &&
+      input.lastAddPrice > 0 &&
+      mark > 0
+    ) {
+      const favorableStepPct = (((mark - input.lastAddPrice) * dir) / input.lastAddPrice) * 100;
+      const atrPct = atrVal && atrVal > 0 ? (atrVal / mark) * 100 : 0;
+      const minStepPct = Math.max(MIN_PYRAMID_STEP_PCT, atrPct * MIN_PYRAMID_STEP_ATR15M);
+      pyramidStepOk = favorableStepPct + 1e-9 >= minStepPct;
+    }
+  }
+
   const canZeroRiskPyramid =
     addCount < maxAdds &&
     currentR >= pyramidMinR &&
@@ -296,6 +334,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       : breakevenBufferAtr >= minBufferAtr) &&
     !isFading &&
     partialCloseCount < 2 &&
+    pyramidCooldownOk &&
+    pyramidStepOk &&
     (radar === null || radar.score >= (isAggressiveProfile ? 55 : 65));
 
   // 战术阶段判定与明确引导（防碎片连切 + 放行小资金顺势金字塔滚仓 + 保护大赢家波段）

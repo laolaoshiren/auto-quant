@@ -1012,3 +1012,84 @@ test('★★★ P1：tactics.ts 暴露 effectiveAddStop 并在面板行统一渲
   const rendered = formatPositionTacticsLines(tactics, thesis).join('\n');
   assert.match(rendered, /保本SL 106\b/, '战术面板必须渲染 effectiveAddStop (106) 而非已被棘轮超越的 zeroRiskBreakevenStop');
 });
+
+test('★★★ MMT #1244 回归：二次加仓距上次未满 45m 或未顺向推进 ≥max(2.0%, 1.5×ATR15m) 时关闭 ★可无风险加仓', () => {
+  const nowMs = Date.UTC(2026, 11, 18, 16, 34, 0);
+  const pos = {
+    id: 1,
+    traderId: 21,
+    symbol: 'MMTUSDT',
+    side: 'long' as const,
+    quantity: 364,
+    entryPrice: 0.14382,
+    markPrice: 0.1508,
+    leverage: 8,
+    liquidationPrice: 0.13,
+    unrealizedPnl: 2.54,
+    unrealizedPnlPercent: 37,
+    peakPnlPercent: 40,
+    marginUsed: 6.86,
+    notional: 54.89,
+    stopLoss: 0.1439,
+    takeProfit: 0.1676,
+    openedAt: new Date(nowMs - 6 * 3600_000).toISOString(),
+    openReasoning: 'test',
+  };
+  const thesis = {
+    entryPrice: 0.1404,
+    initialStopLoss: 0.1335,
+    peakR: 1.5,
+    entryRadarScore: 80,
+    entryOiUsd: 100_000_000,
+    entryTakerBuyRatio: 0.56,
+    timeStopAt: null,
+    minProgressR: 0.3,
+    maxAdverseExcursionPct: 5,
+    entryBasis: '突破',
+    addTrigger: null,
+    reduceTarget: null,
+    invalidation: null,
+  } as unknown as Parameters<typeof computePositionTactics>[0]['thesis'];
+
+  // 1) 未满 45m（仅 11m）→ 不可再提示无风险加仓
+  const tooSoon = computePositionTactics({
+    position: pos,
+    thesis,
+    radar: null,
+    atr15m: 0.0027, // ~1.8%
+    addCount: 1,
+    lastAddPrice: 0.1507,
+    lastAddAtMs: nowMs - 11 * 60_000,
+    riskProfile: 'aggressive',
+    nowMs,
+  });
+  assert.equal(tooSoon.pyramid50.canZeroRiskPyramid, false, '距上次加仓未满 45m 必须关闭 ★可无风险加仓');
+
+  // 2) 满 60m 但原地踏步（0.1515 vs 0.1507 = +0.53% < 2.7%）→ 仍不可提示无风险加仓
+  const flatPrice = computePositionTactics({
+    position: { ...pos, markPrice: 0.1515 },
+    thesis,
+    radar: null,
+    atr15m: 0.0027,
+    addCount: 1,
+    lastAddPrice: 0.1507,
+    lastAddAtMs: nowMs - 60 * 60_000,
+    riskProfile: 'aggressive',
+    nowMs,
+  });
+  assert.equal(flatPrice.pyramid50.canZeroRiskPyramid, false, '价格未顺向推进 ≥max(2.0%, 1.5×ATR15m) 必须关闭 ★可无风险加仓');
+
+  // 3) 满 60m 且已顺向推进至 0.1575（+4.51% ≥ 2.7%）→ 正常亮灯允许第 2 次滚仓
+  const advanced = computePositionTactics({
+    position: { ...pos, markPrice: 0.1575 },
+    thesis,
+    radar: null,
+    atr15m: 0.0027,
+    addCount: 1,
+    lastAddPrice: 0.1507,
+    lastAddAtMs: nowMs - 60 * 60_000,
+    riskProfile: 'aggressive',
+    nowMs,
+  });
+  assert.equal(advanced.pyramid50.canZeroRiskPyramid, true, '隔开 ≥45m 且顺向推进充足时应允许第 2 次滚仓');
+});

@@ -8633,3 +8633,112 @@ test('★ selectPromptLessons 过滤历史早保本/短打毒教训并保留合�
     '注入提示词前必须滤掉所有旧毒教训并完整保留合法教训',
   );
 });
+
+test('★★★ VVV #1245 回归：市价开仓遇不利漂移拉宽止损距时按 oldStopDist/liveStopDist 等比例收紧下单量', async () => {
+  const brokerBase = new FakeBroker();
+  brokerBase.markPrice = MARK_PRICE; // 68_000 → oldStopDist = 2_000
+  await buildTrader(brokerBase, OPEN_LONG_RESPONSE).runOnce();
+  const baseEntry = brokerBase.placed.find((o) => o.side === 'BUY' && !('reduceOnly' in o && o.reduceOnly));
+  assert.ok(baseEntry, '基线开仓应成功下单');
+
+  // 复位后模拟不利向上漂移至 68_400（+0.59% < 0.8% 门禁，止损距 2_000 → 2_400 拉宽 20%）
+  positionStore.open(traderId).forEach((p) => positionStore.close(p.id));
+  const brokerDrift = new FakeBroker();
+  brokerDrift.markPrice = 68_400;
+  await buildTrader(brokerDrift, OPEN_LONG_RESPONSE).runOnce();
+  const driftEntry = brokerDrift.placed.find((o) => o.side === 'BUY' && !('reduceOnly' in o && o.reduceOnly));
+  assert.ok(driftEntry, '未超漂移门禁时应缩量放行开仓');
+
+  const baseQty = baseEntry.quantity ?? 0;
+  const driftQty = driftEntry.quantity ?? 0;
+  assert.ok(baseQty > 0 && driftQty > 0, '基线与漂移后下单数量均应大于 0');
+  const ratio = driftQty / baseQty;
+  const expectedRatio = (MARK_PRICE - 66_000) / (68_400 - 66_000); // 2000/2400 = 0.8333
+  assert.ok(
+    Math.abs(ratio - expectedRatio) < 0.02,
+    `不利漂移后数量应按 ${expectedRatio.toFixed(4)} 等比例收紧（实际 ${driftQty} / ${baseQty} = ${ratio.toFixed(4)}）`,
+  );
+});
+
+test('★★★ executeAdd 订单审计口径：实盘智能托管发 LIMIT IOC 加仓单时 orders 表如实记录 type=LIMIT 与限价', async () => {
+  const broker = new FakeBroker();
+  (broker as unknown as { isDryRun: boolean }).isDryRun = false;
+  broker.markPrice = MARK_PRICE;
+  const origWaitForFill = broker.waitForFill.bind(broker);
+  broker.waitForFill = async (placed) => {
+    if (placed.type === 'LIMIT') {
+      const raw = placed.raw as { origQty?: string } | undefined;
+      const qty = Number(raw?.origQty ?? 0) || 0.005;
+      return {
+        ...placed,
+        status: 'FILLED' as const,
+        executedQty: qty,
+        avgPrice: MARK_PRICE,
+        terminal: true,
+      };
+    }
+    return origWaitForFill(placed);
+  };
+  const trader = traders.get(traderId)!;
+  const strategy = strategyStore.get(trader.strategyId!)!;
+  const registryWithRound = {
+    ...fakeRegistry,
+    roundLimitPrice: (_sym: string, px: number) => Math.round(px * 10) / 10,
+  } as unknown as SymbolRegistry;
+
+  const autoTrader = new AutoTrader({
+    trader: { ...trader, mode: 'ai_managed' },
+    config: strategy.config,
+    registry: registryWithRound,
+    market: {} as never,
+    marketData: fakeMarketData,
+    broker: broker as unknown as BinanceBroker,
+    model: modelReturning(''),
+  });
+
+  // 预先写入一笔多头持仓
+  positionStore.insert({
+    traderId,
+    symbol: SYMBOL,
+    side: 'long',
+    quantity: 0.01,
+    entryPrice: MARK_PRICE - 1_000,
+    leverage: 3,
+    liquidationPrice: null,
+    marginUsed: 223,
+    stopLoss: MARK_PRICE - 2_000,
+    takeProfit: MARK_PRICE + 6_000,
+    stopOrderId: 'sl-1',
+    tpOrderId: 'tp-1',
+    openReasoning: 'seed',
+  });
+
+  const execAdd = (autoTrader as unknown as {
+    executeAdd(d: unknown): Promise<{ status: string; detail: string }>;
+  }).executeAdd.bind(autoTrader);
+  const res = await execAdd({
+    symbol: SYMBOL,
+    action: 'add_to_position',
+    leverage: 3,
+    positionSizeUsd: 340,
+    stopLoss: MARK_PRICE - 1_500,
+    takeProfit: MARK_PRICE + 6_000,
+    confidence: 80,
+    riskUsd: 0,
+    reducePercent: null,
+    reduceQuantity: null,
+    entryType: 'market',
+    marginMode: 'isolated',
+    limitPrice: null,
+    waitMinutes: null,
+    reasoning: 'pyramid test',
+  });
+  assert.equal(res.status, 'ok', res.detail);
+
+  const addOrder = orderStore
+    .list(traderId, 20)
+    .find((o) => o.purpose === 'entry' && o.clientOrderId?.startsWith('add-'));
+  assert.ok(addOrder, '必须写入加仓订单行');
+  assert.equal(addOrder.type, 'LIMIT', '实盘智能托管走 LIMIT IOC 加仓时订单表 type 必须为 LIMIT');
+  assert.ok((addOrder.price ?? 0) > MARK_PRICE, `加仓 LIMIT IOC 订单应记录真实限价，实得 ${addOrder.price}`);
+});

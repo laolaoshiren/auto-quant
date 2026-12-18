@@ -5348,6 +5348,109 @@ test('★★★ 实盘 90d WFO 组合止漏回归：平衡档防守护栏（1.5%
   assert.match(aggThirdAdd.rejected[0]?.reason ?? '', /金字塔加仓次数已达上限.*已加仓 2\/2 次/);
 });
 
+test('★★★ MMT #1244 回归：进取档二次加仓必须隔开 ≥45m 且相对上次加仓价顺向推进 ≥max(2.0%, 1.5×ATR15m)，同时拦截同批连加', () => {
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  const nowMs = Date.parse('2026-12-18T16:34:00.000Z');
+  const mmtPos = position({
+    symbol: 'MMTUSDT',
+    side: 'long',
+    quantity: 364,
+    entryPrice: 0.14382,
+    markPrice: 0.1508,
+    leverage: 8,
+    notional: 54.89,
+    marginUsed: 6.86,
+    stopLoss: 0.1439,
+    takeProfit: 0.1676,
+  });
+
+  // 1) 距上次加仓仅 11 分钟（< 45m）→ 硬拦截
+  const tooSoon = engine.review(
+    [addDecision({ symbol: 'MMTUSDT', leverage: 8, positionSizeUsd: 27.4, stopLoss: 0.1472, takeProfit: 0.1706 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 102, availableBalance: 90, marginUsed: 12, positionCount: 1 },
+      positions: new Map([['MMTUSDT', mmtPos]]),
+      snapshots: new Map([['MMTUSDT', snapshot('MMTUSDT', 0.1508)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['MMTUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.8 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['MMTUSDT', 1]]),
+        lastAddBySymbol: new Map([['MMTUSDT', { price: 0.1507, atMs: nowMs - 11 * 60_000 }]]),
+        nowMs,
+      },
+    }),
+  );
+  assert.equal(tooSoon.approved.length, 0);
+  assert.match(tooSoon.rejected[0]?.reason ?? '', /连环加仓冷却拦截/);
+
+  // 2) 已满 60 分钟，但价格原地踏步（0.1515 vs 上次 0.1507 = +0.53% < max(2.0%, 1.5×1.8%=2.7%)）→ 硬拦截
+  const samePrice = engine.review(
+    [addDecision({ symbol: 'MMTUSDT', leverage: 8, positionSizeUsd: 27.4, stopLoss: 0.1472, takeProfit: 0.1706 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 102, availableBalance: 90, marginUsed: 12, positionCount: 1 },
+      positions: new Map([['MMTUSDT', { ...mmtPos, markPrice: 0.1515 }]]),
+      snapshots: new Map([['MMTUSDT', snapshot('MMTUSDT', 0.1515)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['MMTUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.8 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['MMTUSDT', 1]]),
+        lastAddBySymbol: new Map([['MMTUSDT', { price: 0.1507, atMs: nowMs - 60 * 60_000 }]]),
+        nowMs,
+      },
+    }),
+  );
+  assert.equal(samePrice.approved.length, 0);
+  assert.match(samePrice.rejected[0]?.reason ?? '', /同价位叠仓拦截/);
+
+  // 3) 已满 60 分钟且顺向突破至 0.1575（+4.51% ≥ 2.7%）且 SL 0.1485 留足 ≥ 1.2×ATR 呼吸空间 → 正常放行
+  const validSecondAdd = engine.review(
+    [addDecision({ symbol: 'MMTUSDT', leverage: 8, positionSizeUsd: 27.4, stopLoss: 0.1485, takeProfit: 0.178 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 102, availableBalance: 90, marginUsed: 12, positionCount: 1 },
+      positions: new Map([['MMTUSDT', { ...mmtPos, markPrice: 0.1575 }]]),
+      snapshots: new Map([['MMTUSDT', snapshot('MMTUSDT', 0.1575)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['MMTUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.8 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['MMTUSDT', 1]]),
+        lastAddBySymbol: new Map([['MMTUSDT', { price: 0.1507, atMs: nowMs - 60 * 60_000 }]]),
+        nowMs,
+      },
+    }),
+  );
+  assert.equal(validSecondAdd.approved.length, 1, validSecondAdd.rejected[0]?.reason ?? '');
+
+  // 4) 进取档同批连交 2 笔 add_to_position → 第 1 笔放行，第 2 笔被 rollingLastAdds 冷却拦下
+  const sameBatch = engine.review(
+    [
+      addDecision({ symbol: 'MMTUSDT', leverage: 8, positionSizeUsd: 18.0, stopLoss: 0.146, takeProfit: 0.175 }),
+      addDecision({ symbol: 'MMTUSDT', leverage: 8, positionSizeUsd: 18.0, stopLoss: 0.147, takeProfit: 0.178 }),
+    ],
+    environment({
+      config: aggCfg,
+      account: { equity: 102, availableBalance: 90, marginUsed: 12, positionCount: 1 },
+      positions: new Map([['MMTUSDT', { ...mmtPos, markPrice: 0.1575 }]]),
+      snapshots: new Map([['MMTUSDT', snapshot('MMTUSDT', 0.1575)]]),
+      minNotionalOf: () => 5,
+      managedGuard: {
+        radarBySymbol: new Map([['MMTUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.8 }]]),
+        strongThreshold: 75,
+        addCountBySymbol: new Map([['MMTUSDT', 0]]),
+        nowMs,
+      },
+    }),
+  );
+  assert.equal(sameBatch.approved.length, 1, sameBatch.rejected[0]?.reason ?? '');
+  assert.equal(sameBatch.rejected.length, 1);
+  assert.match(sameBatch.rejected[0]?.reason ?? '', /连环加仓冷却拦截/);
+});
+
 
 
 

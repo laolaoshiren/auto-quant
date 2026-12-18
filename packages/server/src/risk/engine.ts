@@ -15,6 +15,12 @@ import {
   type StrategyConfig,
 } from '@aq/shared';
 
+import {
+  MIN_PYRAMID_ADD_INTERVAL_MS,
+  MIN_PYRAMID_STEP_ATR15M,
+  MIN_PYRAMID_STEP_PCT,
+} from '../managed/tactics.js';
+
 /* -------------------------------------------------------------------------- */
 /*  Environment the engine reasons about                                       */
 /* -------------------------------------------------------------------------- */
@@ -346,6 +352,8 @@ export interface ManagedEntryGuardContext {
   maxAddsPerPosition?: number;
   /** 当前持仓各标的已成交金字塔加仓次数（symbol → count，供 `maxAddsPerPosition` 校验）。 */
   addCountBySymbol?: ReadonlyMap<string, number>;
+  /** 当前持仓各标的最近一次加仓成交价与时间戳（symbol → { price, atMs }，防连环同价位叠仓）。 */
+  lastAddBySymbol?: ReadonlyMap<string, { price: number; atMs: number }>;
   /** 24h 顺向极端加速防穿仓缩仓门槛（默认 `18` = 18%，配合 `extreme24hMinAtr15mPct = 1.8` 触发单笔风险 `×0.50`）。 */
   extreme24hScaleThresholdPct?: number;
   extreme24hMinAtr15mPct?: number;
@@ -680,6 +688,51 @@ export class RiskEngine {
             `金字塔加仓次数已达上限（智能托管硬护栏）：${decision.symbol} 本笔持仓已加仓 ${existingAdds}/${maxAdds} 次，` +
             `禁止高位继续叠仓抬高均价与放大手续费，请继续 hold 交由宽追踪与远端止盈管理。`,
         };
+      }
+      if (existingAdds >= 1) {
+        const lastAdd = env.managedGuard.lastAddBySymbol?.get(decision.symbol);
+        const nowMs = env.managedGuard.nowMs ?? Date.now();
+        if (
+          lastAdd &&
+          Number.isFinite(lastAdd.atMs) &&
+          lastAdd.atMs > 0 &&
+          nowMs - lastAdd.atMs < MIN_PYRAMID_ADD_INTERVAL_MS
+        ) {
+          const remainMin = Math.max(
+            1,
+            Math.ceil((MIN_PYRAMID_ADD_INTERVAL_MS - (nowMs - lastAdd.atMs)) / 60_000),
+          );
+          const minIntervalMin = Math.round(MIN_PYRAMID_ADD_INTERVAL_MS / 60_000);
+          return {
+            ok: false,
+            reason:
+              `连环加仓冷却拦截（智能托管硬护栏）：${decision.symbol} 距上次加仓未满 ${minIntervalMin} 分钟` +
+              `（还需等待 ${remainMin} 分钟），禁止短时连续叠仓抬高均价并压缩止损呼吸空间。`,
+          };
+        }
+        if (lastAdd && Number.isFinite(lastAdd.price) && lastAdd.price > 0 && price > 0) {
+          const atr15mPct =
+            env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
+            env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
+            null;
+          const favorableStepPct =
+            (((wantsLong ? price - lastAdd.price : lastAdd.price - price) / lastAdd.price) * 100);
+          const minStepPct = Math.max(
+            MIN_PYRAMID_STEP_PCT,
+            typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0
+              ? atr15mPct * MIN_PYRAMID_STEP_ATR15M
+              : 0,
+          );
+          if (favorableStepPct + 1e-9 < minStepPct) {
+            return {
+              ok: false,
+              reason:
+                `同价位叠仓拦截（智能托管硬护栏）：${decision.symbol} 现价 ${price} 相对上次加仓价 ${lastAdd.price} ` +
+                `仅顺向推进 ${favorableStepPct.toFixed(2)}%（要求 ≥ ${minStepPct.toFixed(2)}%，即 max(${MIN_PYRAMID_STEP_PCT.toFixed(1)}%, ${MIN_PYRAMID_STEP_ATR15M.toFixed(1)}×ATR15m)），` +
+                `禁止在原地重复叠仓锁死呼吸空间。`,
+            };
+          }
+        }
       }
     }
 
@@ -1650,6 +1703,9 @@ export class RiskEngine {
     const rollingPending = new Set<string>(env.pendingSymbols ?? []);
     const rollingPendingMargin = new Map<string, number>(env.pendingMarginBySymbol ?? []);
     const rollingAddCounts = new Map<string, number>(env.managedGuard?.addCountBySymbol ?? []);
+    const rollingLastAdds = new Map<string, { price: number; atMs: number }>(
+      env.managedGuard?.lastAddBySymbol ?? [],
+    );
     const baseAiNativeGuard = activeAiNativeGuardOf(env);
     const rollingPendingExposures = new Map<string, DirectionalExposureItem>(
       (env.managedGuard?.pendingExposures ?? baseAiNativeGuard?.pendingExposures ?? []).map((item) => [
@@ -1829,6 +1885,7 @@ export class RiskEngine {
           ? {
               ...env.managedGuard,
               addCountBySymbol: rollingAddCounts,
+              lastAddBySymbol: rollingLastAdds,
               pendingExposures: [...rollingPendingExposures.values(), ...batchOpenedExposures],
             }
           : undefined;
@@ -1853,6 +1910,10 @@ export class RiskEngine {
             verdict.decision.entryType === 'limit' && (verdict.decision.limitPrice ?? 0) > 0
               ? (verdict.decision.limitPrice as number)
               : price;
+          rollingLastAdds.set(decision.symbol, {
+            price: addFillPrice,
+            atMs: env.managedGuard?.nowMs ?? Date.now(),
+          });
           const effectiveLev = Math.max(verdict.decision.leverage, 1);
           const addedMargin =
             addFillPrice > 0

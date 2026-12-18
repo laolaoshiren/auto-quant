@@ -140,8 +140,10 @@ export interface ManagedPromptContext {
   thesesBySymbol?: ReadonlyMap<string, PositionThesis>;
   /** 本笔持仓已发生过的部分减仓次数映射（symbol → count，用于防碎片连切）。 */
   partialCloseCountBySymbol?: ReadonlyMap<string, number>;
-  /** 本笔持仓已成交的金字塔加仓次数映射（symbol → count，达 1 次上限后不再诱导加仓）。 */
+  /** 本笔持仓已成交的金字塔加仓次数映射（symbol → count，达档位上限后不再诱导加仓）。 */
   addCountBySymbol?: ReadonlyMap<string, number>;
+  /** 本笔持仓最近一次加仓的成交价与时间戳（symbol → { price, atMs }，防连环同价叠仓）。 */
+  lastAddBySymbol?: ReadonlyMap<string, { price: number; atMs: number }>;
   /** M3.3：活跃反例衰减观察笔记列表。 */
   managedNotes?: readonly ManagedNote[];
   /** M3.4：是否开启原生 function-calling 三段式决策协议提示。 */
@@ -429,6 +431,7 @@ function renderPositionsSection(ctx: ManagedPromptContext): string {
         ctx.account.equity > 0 && ctx.account.equity < 300
           ? (dossier?.minNotionalUsd ?? 5)
           : dossier?.minNotionalUsd;
+      const lastAdd = ctx.lastAddBySymbol?.get(p.symbol);
       const tactics = computePositionTactics({
         position: p,
         thesis,
@@ -439,6 +442,7 @@ function renderPositionsSection(ctx: ManagedPromptContext): string {
         minQty: dossier?.minQty ?? null,
         partialCloseCount: ctx.partialCloseCountBySymbol?.get(p.symbol) ?? 0,
         addCount: ctx.addCountBySymbol?.get(p.symbol) ?? 0,
+        ...(lastAdd ? { lastAddPrice: lastAdd.price, lastAddAtMs: lastAdd.atMs } : {}),
         riskProfile: riskProfileId,
         nowMs: ctx.now.getTime(),
       });
