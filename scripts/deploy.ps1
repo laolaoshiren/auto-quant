@@ -391,8 +391,8 @@ try {
     $packList = New-Object System.Collections.Generic.List[string]
     $packList.Add('build-info.json')
     foreach ($f in $incrementalFiles) { $packList.Add($f) }
-    if ($replaceServerDist -and (Test-Path (Join-Path $repoRoot 'packages/server/dist'))) {
-      $packList.Add('packages/server/dist')
+    if ($replaceServerDist -and (Test-Path (Join-Path $repoRoot 'packages/server/dist/index.mjs'))) {
+      $packList.Add('packages/server/dist/index.mjs')
     }
     if ($replaceWebDist -and (Test-Path (Join-Path $repoRoot 'packages/web/dist'))) {
       $packList.Add('packages/web/dist')
@@ -413,7 +413,7 @@ try {
   Write-Host "    $sizeKb KB"
 
   Write-Host "==> 传输到 ${Server}:/tmp/aq.tar.gz" -ForegroundColor Cyan
-  $scpOut = & scp -o BatchMode=yes $archive "${Server}:/tmp/aq.tar.gz" 2>&1
+  $scpOut = & scp -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o TCPKeepAlive=yes $archive "${Server}:/tmp/aq.tar.gz" 2>&1
   if ($LASTEXITCODE -ne 0) {
     $scpOut | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
     throw "scp 失败（退出码 $LASTEXITCODE）—— 上面的输出是 scp 自己说的原因"
