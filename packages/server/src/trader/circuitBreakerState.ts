@@ -12,7 +12,11 @@ import {
   type TransferIncomeEvent,
 } from '../risk/highWaterMark.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
-import { equity as equityStore, trades as tradeStore } from '../store/repositories.js';
+import {
+  equity as equityStore,
+  traders as traderStore,
+  trades as tradeStore,
+} from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
 import { describeBreaker } from './cycleFailures.js';
 
@@ -80,6 +84,23 @@ function loadOrInitHighWaterState(
     nowMs,
   });
   return { state, initialized: true, baselinePeak: peak };
+}
+
+/**
+ * 实盘出入金流水命中后幂等同步 `traders.initial_equity`（与高水位同源、每笔 `tranId` 仅计一次）：
+ * 保证机器人列表与详情页的「归属权益 = 初始本金 + 已实现净盈亏 + 持仓浮盈」与真实账户权益一致，
+ * 且绝不把入金误算为交易利润。
+ */
+function syncInitialEquityOnTransfer(
+  traderId: number,
+  appliedCount: number,
+  deltaUsd: number,
+): void {
+  if (appliedCount <= 0 || !Number.isFinite(deltaUsd) || Math.abs(deltaUsd) < 1e-6) return;
+  const current = traderStore.get(traderId);
+  if (!current || !Number.isFinite(current.initialEquity)) return;
+  const nextInitial = Math.max(0, Math.round((current.initialEquity + deltaUsd) * 1e6) / 1e6);
+  traderStore.update(traderId, { initialEquity: nextInitial });
 }
 
 function emitTransferHighWaterNotice(
@@ -183,6 +204,7 @@ export async function resolveCircuitBreakerHighWaterForTrader(
   if (initialized || res.changed) {
     equityStore.writeHighWaterState(traderId, res.nextState);
   }
+  syncInitialEquityOnTransfer(traderId, res.appliedCount, res.deltaUsd);
   emitTransferHighWaterNotice(
     ctx,
     res.appliedCount,
@@ -231,6 +253,7 @@ export function applyReconciledTransfersForTrader(
   if (initialized || res.changed) {
     equityStore.writeHighWaterState(traderId, res.nextState);
   }
+  syncInitialEquityOnTransfer(traderId, res.appliedCount, res.deltaUsd);
   emitTransferHighWaterNotice(
     ctx,
     res.appliedCount,
