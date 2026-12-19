@@ -2235,6 +2235,42 @@ export interface TradeQualityInsight {
   detail: string;
 }
 
+export type TradeQualityEntryTier = 'strong' | 'watch' | 'skip' | 'unknown';
+
+export interface TradeQualitySideTierRow {
+  side: PositionSide;
+  entryTier: TradeQualityEntryTier;
+  trades: number;
+  wins: number;
+  winRate: number;
+  netPnl: number;
+  fees: number;
+  cutWinnerCount: number;
+  savedLossCount: number;
+  neutralCount: number;
+  /** 全样本口径 +12h（未满 12h 时取 +4h）方向性涨跌幅均值（%，严禁仅取 cut_winner 幸存者）。 */
+  avgDelta12hPct: number | null;
+  /** 全样本口径 +12h（未满 12h 时取 +4h）方向性涨跌幅中位数（%）。 */
+  medianDelta12hPct: number | null;
+}
+
+export interface TradeQualityPlaybookCounterfactualRow {
+  playbook: string;
+  label: string;
+  trades: number;
+  wins: number;
+  winRate: number;
+  netPnl: number;
+  fees: number;
+  cutWinnerCount: number;
+  savedLossCount: number;
+  neutralCount: number;
+  /** 全样本口径 +12h（未满 12h 时取 +4h）方向性涨跌幅均值（%）。 */
+  avgDelta12hPct: number | null;
+  /** 全样本口径 +12h（未满 12h 时取 +4h）方向性涨跌幅中位数（%）。 */
+  medianDelta12hPct: number | null;
+}
+
 export interface TradeQualityReport {
   traderId: number;
   windowDays: number | null;
@@ -2257,6 +2293,10 @@ export interface TradeQualityReport {
   };
   byCloseReason: CloseReasonBreakdown[];
   byEntryType: EntryTypeBreakdown[];
+  /** 可选：按多空方向 × `managed_theses.entry_tier` 分组的全样本反事实诊断。 */
+  bySideAndTier?: TradeQualitySideTierRow[];
+  /** 可选：按 `playbook` 分组的全样本反事实诊断（无 playbook 归入 `'default'`）。 */
+  byPlaybookCounterfactual?: TradeQualityPlaybookCounterfactualRow[];
   symbolRanking: SymbolLeakRow[];
   counterfactualSummary: CounterfactualSummary;
   counterfactuals: TradeCounterfactualView[];

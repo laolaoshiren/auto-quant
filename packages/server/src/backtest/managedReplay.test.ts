@@ -14,10 +14,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import type { Kline } from '@aq/shared';
+import { MANAGED_RISK_PROFILES, type Kline } from '@aq/shared';
 
 import {
   FIFTEEN_MIN_MS,
+  REALISTIC_STOP_SLIPPAGE_BPS,
   aggregate15mTo4hClosed,
   buildDefaultReplayProfiles,
   classifyBtc4hMacroRegime,
@@ -1478,20 +1479,39 @@ test('AI500 v3 兼容回放模式：零前视偏差、贴墙硬拦截、四原�
 });
 
 test('★★★ #153 P1 #9/#10 & P2 #13：auto 限价 <75 不被 0c 误杀、默认 profile 对齐实盘且跨折同 UTC 日收益复利合并', () => {
-  // 1) buildDefaultReplayProfiles 与 MANAGED_RISK_PROFILES / v3 实盘参数对齐
+  // 1) buildDefaultReplayProfiles 与 MANAGED_RISK_PROFILES / ADR-0006 L60 / v3 实盘参数 1:1 对齐
   const defaults = buildDefaultReplayProfiles(100);
   const v2Bal = defaults.find((p) => p.id === 'v2_balanced')!;
   const v2Agg = defaults.find((p) => p.id === 'v2_aggressive')!;
-  assert.equal(v2Bal.riskPerTradePercent, 2.0);
-  assert.equal(v2Bal.maxDirectionalRiskPercent, 5.5);
-  assert.equal(v2Bal.breakevenTriggerR, 1.5);
-  assert.equal(v2Bal.trailingStartR, 2.5);
-  assert.equal(v2Bal.trailingFloorPct, 3.5);
+  const balSpec = MANAGED_RISK_PROFILES.balanced;
+  const aggSpec = MANAGED_RISK_PROFILES.aggressive;
+  assert.equal(v2Bal.riskPerTradePercent, balSpec.riskPerTradePercent);
+  assert.equal(v2Bal.maxDirectionalRiskPercent, balSpec.maxDirectionalRiskPercent);
+  assert.equal(v2Bal.maxSingleNotionalRatio, balSpec.maxSingleNotionalEquityRatio);
+  assert.equal(v2Bal.minStopLossPct, balSpec.minInitialStopPct);
+  assert.equal(v2Bal.maxInitialStopPct, balSpec.maxInitialStopPct);
+  assert.equal(v2Bal.maxBreakevenPriceMovePct, balSpec.maxBreakevenPriceMovePct);
+  assert.equal(v2Bal.freeRollBonusSlots, balSpec.freeRollBonusSlots);
+  assert.equal(v2Bal.reentryCooldownBars, Math.round(balSpec.reentryCooldownMinutes / 15));
+  assert.equal(v2Bal.minBreakevenBreathingAtr, 1.2);
+  assert.equal(v2Bal.requireMinScoreEvenIfQualified, false);
+  assert.equal(v2Bal.breakevenTriggerR, balSpec.breakevenTriggerR);
+  assert.equal(v2Bal.trailingStartR, balSpec.trailingStartR);
+  assert.equal(v2Bal.trailingFloorPct, balSpec.trailingFloorPct);
   assert.equal(v2Bal.enableAi500V3, true);
   assert.equal(v2Bal.btcMacroRegimeMode, 'block_counter');
   assert.equal(v2Bal.entryMode, 'market');
-  assert.equal(v2Agg.riskPerTradePercent, 2.5);
-  assert.equal(v2Agg.maxDirectionalRiskPercent, 6.5);
+
+  assert.equal(v2Agg.riskPerTradePercent, aggSpec.riskPerTradePercent);
+  assert.equal(v2Agg.maxDirectionalRiskPercent, aggSpec.maxDirectionalRiskPercent);
+  assert.equal(v2Agg.maxSingleNotionalRatio, aggSpec.maxSingleNotionalEquityRatio);
+  assert.equal(v2Agg.minStopLossPct, aggSpec.minInitialStopPct);
+  assert.equal(v2Agg.maxInitialStopPct, aggSpec.maxInitialStopPct);
+  assert.equal(v2Agg.maxBreakevenPriceMovePct, aggSpec.maxBreakevenPriceMovePct);
+  assert.equal(v2Agg.freeRollBonusSlots, aggSpec.freeRollBonusSlots);
+  assert.equal(v2Agg.reentryCooldownBars, Math.round(aggSpec.reentryCooldownMinutes / 15));
+  assert.equal(v2Agg.minBreakevenBreathingAtr, 1.0);
+  assert.equal(v2Agg.requireMinScoreEvenIfQualified, false);
   assert.equal(v2Agg.enableAi500V3, true);
 
   // 2) entryMode:'auto' + allowWatchTier:true 下，<75 回踩限价单不再被 RiskEngine 0c 静默全拒
@@ -1901,4 +1921,349 @@ test('★★★ 日亏熔断按北京时间日界（16:00 UTC = 00:00 UTC+8）�
     traceAfterUtcMidnight.every((t) => t.reason === 'daily_circuit_breaker'),
     '跨过 00:00 UTC（北京时间 08:00）仍属同一北京自然日，不得提前解除日亏熔断',
   );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  Test 14: maxInitialStopPct, Tiered Cooldown, stopSlippageBps, Bonus Slot   */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ maxInitialStopPct 硬上限：超限宽止损真实透传 RiskEngine 跳过入场', () => {
+  const bars = 200;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const sol = buildBullTrendSeries(bars, 100);
+  const dataset: ReplayDataset = {
+    label: 'max-initial-stop-cap',
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btc },
+      { symbol: 'SOLUSDT', klines15m: sol },
+    ],
+  };
+
+  // 使用极大 ATR 倍数使结构止损超过 3.5%，验证 tight cap 拦截而 wide cap 放行
+  const wideCap = runManagedReplay(
+    dataset,
+    makeTestProfile({
+      stopLossAtrMultiple: 5.0,
+      maxInitialStopPct: 12.0,
+      recordTrace: true,
+    }),
+  );
+  assert.ok(wideCap.totalTrades >= 1, '宽松止损上限下应正常开仓');
+  const firstStopPct =
+    ((wideCap.trades[0]!.entryPrice - wideCap.trades[0]!.initialStopLoss) /
+      wideCap.trades[0]!.entryPrice) *
+    100;
+  assert.ok(firstStopPct > 2.5, `合成宽止损应显著 > 2.5%，实际=${firstStopPct.toFixed(2)}%`);
+
+  const tightCapVal = Math.max(1.0, Number((firstStopPct - 0.5).toFixed(2)));
+  const tightCap = runManagedReplay(
+    dataset,
+    makeTestProfile({
+      stopLossAtrMultiple: 5.0,
+      maxInitialStopPct: tightCapVal,
+      recordTrace: true,
+    }),
+  );
+  assert.ok(
+    (tightCap.trace ?? []).some(
+      (e) => e.action === 'rejected' && (e.reason ?? '').includes('初始止损过宽拦截'),
+    ),
+    `超过 ${tightCapVal}% 的结构止损必须触发 RiskEngine 初始止损过宽拦截`,
+  );
+  assert.ok(
+    tightCap.trades.every(
+      (t) =>
+        (Math.abs(t.entryPrice - t.initialStopLoss) / t.entryPrice) * 100 <= tightCapVal + 0.15,
+    ),
+    '成交单初始止损均应满足硬上限约束（考虑入场滑点微差）',
+  );
+});
+
+test('★★★ stopSlippageBps 单独模拟真实 STOP_MARKET 不利滑点（20 bps），不影响入场与限价 TP', () => {
+  assert.equal(REALISTIC_STOP_SLIPPAGE_BPS, 20);
+  const bars = 200;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const solBase = buildBullTrendSeries(bars, 100);
+
+  const probe = runManagedReplay(
+    { symbols: [{ symbol: 'BTCUSDT', klines15m: btc }, { symbol: 'SOLUSDT', klines15m: solBase }] },
+    makeTestProfile({ slippageBps: 0, breakevenTriggerR: 0, timeStopHours: 0, maeMultipleOfSl: 0 }),
+  );
+  const first = probe.trades[0];
+  assert.ok(first, '应产出首笔交易');
+
+  const crashSol = solBase.map((k, idx) =>
+    idx === first.entryBarIndex + 1
+      ? {
+          ...k,
+          open: first.entryPrice,
+          high: first.entryPrice * 1.001,
+          low: first.initialStopLoss * 0.99,
+          close: first.initialStopLoss * 0.995,
+        }
+      : { ...k },
+  );
+  const dataset: ReplayDataset = {
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btc },
+      { symbol: 'SOLUSDT', klines15m: crashSol },
+    ],
+  };
+
+  const zeroStopSlip = runManagedReplay(
+    dataset,
+    makeTestProfile({
+      slippageBps: 0,
+      stopSlippageBps: 0,
+      breakevenTriggerR: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+    }),
+  );
+  const realStopSlip = runManagedReplay(
+    dataset,
+    makeTestProfile({
+      slippageBps: 0,
+      stopSlippageBps: REALISTIC_STOP_SLIPPAGE_BPS,
+      breakevenTriggerR: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+    }),
+  );
+
+  const t0 = zeroStopSlip.trades[0]!;
+  const t20 = realStopSlip.trades[0]!;
+  assert.equal(t0.closeReason, 'stop_loss');
+  assert.equal(t20.closeReason, 'stop_loss');
+  assert.equal(t20.entryPrice, t0.entryPrice, 'stopSlippageBps 不得改变入场成交价');
+  const expectedExit = t0.initialStopLoss * (1 - REALISTIC_STOP_SLIPPAGE_BPS / 10_000);
+  assert.ok(
+    Math.abs(t20.exitPrice - expectedExit) < 1e-9,
+    `20 bps 止损不利滑点出场价应为 ${expectedExit}，实得 ${t20.exitPrice}`,
+  );
+  assert.ok(t20.netPnl < t0.netPnl, '真实止损不利滑点必须拉低净盈亏');
+
+  // 限价 TP 对照：不受 stopSlippageBps 影响
+  const tpSol = solBase.map((k, idx) =>
+    idx === first.entryBarIndex + 1 && first.takeProfit !== null
+      ? {
+          ...k,
+          open: first.entryPrice,
+          low: first.entryPrice * 0.999,
+          high: first.takeProfit * 1.02,
+          close: first.takeProfit * 1.01,
+        }
+      : { ...k },
+  );
+  const tpDs: ReplayDataset = {
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btc },
+      { symbol: 'SOLUSDT', klines15m: tpSol },
+    ],
+  };
+  const tp0 = runManagedReplay(
+    tpDs,
+    makeTestProfile({ slippageBps: 0, stopSlippageBps: 0, breakevenTriggerR: 0, timeStopHours: 0, maeMultipleOfSl: 0 }),
+  ).trades[0]!;
+  const tp20 = runManagedReplay(
+    tpDs,
+    makeTestProfile({ slippageBps: 0, stopSlippageBps: 20, breakevenTriggerR: 0, timeStopHours: 0, maeMultipleOfSl: 0 }),
+  ).trades[0]!;
+  assert.equal(tp0.closeReason, 'take_profit');
+  assert.equal(tp20.closeReason, 'take_profit');
+  assert.equal(tp20.exitPrice, tp0.exitPrice, '限价止盈出场价不得受 stopSlippageBps 影响');
+});
+
+test('★★★ profitReentryCooldownBars 分层冷却：盈利平仓与亏损平仓各自使用独立冷却 K 线数', () => {
+  const bars = 220;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const solBase = buildBullTrendSeries(bars, 100);
+
+  const probe = runManagedReplay(
+    { symbols: [{ symbol: 'BTCUSDT', klines15m: btc }, { symbol: 'SOLUSDT', klines15m: solBase }] },
+    makeTestProfile({ slippageBps: 0, reentryCooldownBars: 0, breakevenTriggerR: 0, timeStopHours: 0, maeMultipleOfSl: 0 }),
+  );
+  const first = probe.trades[0];
+  assert.ok(first && first.takeProfit !== null);
+
+  // 第 1 笔立刻止盈平仓；其后 10 根保持可开仓牛市
+  const winSol = solBase.map((k, idx) =>
+    idx === first.entryBarIndex + 1
+      ? {
+          ...k,
+          open: first.entryPrice,
+          low: first.entryPrice * 0.999,
+          high: first.takeProfit! * 1.02,
+          close: k.close,
+        }
+      : { ...k },
+  );
+  const winDs: ReplayDataset = {
+    symbols: [{ symbol: 'BTCUSDT', klines15m: btc }, { symbol: 'SOLUSDT', klines15m: winSol }],
+  };
+
+  // 盈利冷却设为 12 根，亏损冷却 1 根 → 盈利平仓后 12 根内必须处于 cooldown
+  const winRep = runManagedReplay(
+    winDs,
+    makeTestProfile({
+      slippageBps: 0,
+      reentryCooldownBars: 1,
+      profitReentryCooldownBars: 12,
+      breakevenTriggerR: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+      recordTrace: true,
+    }),
+  );
+  const winT1 = winRep.trades[0]!;
+  assert.ok(winT1.netPnl > 0, '首笔应盈利平仓');
+  const winCdTrace = (winRep.trace ?? []).filter(
+    (e) =>
+      e.symbol === 'SOLUSDT' &&
+      e.barIndex > winT1.exitBarIndex &&
+      e.barIndex < winT1.exitBarIndex + 12 &&
+      e.reason === 'cooldown',
+  );
+  assert.ok(winCdTrace.length >= 1, '盈利平仓后必须按 profitReentryCooldownBars=12 进入冷却');
+  const winT2 = winRep.trades.find((t) => t.entryBarIndex > winT1.exitBarIndex);
+  if (winT2) {
+    assert.ok(
+      winT2.entryBarIndex >= winT1.exitBarIndex + 12,
+      `盈利平仓后再入场间距应 >= 12 根，实得 ${winT2.entryBarIndex - winT1.exitBarIndex}`,
+    );
+  }
+
+  // 对照：第 1 笔立刻止损亏损，则按 reentryCooldownBars=1（仅冷却 1 根，不得按盈利 12 根冷却）
+  const lossSol = solBase.map((k, idx) =>
+    idx === first.entryBarIndex + 1
+      ? {
+          ...k,
+          open: first.entryPrice,
+          high: first.entryPrice * 1.001,
+          low: first.initialStopLoss * 0.99,
+          close: k.close,
+        }
+      : { ...k },
+  );
+  const lossRep = runManagedReplay(
+    { symbols: [{ symbol: 'BTCUSDT', klines15m: btc }, { symbol: 'SOLUSDT', klines15m: lossSol }] },
+    makeTestProfile({
+      slippageBps: 0,
+      reentryCooldownBars: 1,
+      profitReentryCooldownBars: 12,
+      breakevenTriggerR: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+      recordTrace: true,
+    }),
+  );
+  const lossT1 = lossRep.trades[0]!;
+  assert.ok(lossT1.netPnl < 0, '首笔应亏损止损');
+  const lossCdBeyondOne = (lossRep.trace ?? []).filter(
+    (e) =>
+      e.symbol === 'SOLUSDT' &&
+      e.barIndex >= lossT1.exitBarIndex + 2 &&
+      e.barIndex < lossT1.exitBarIndex + 12 &&
+      e.reason === 'cooldown',
+  );
+  assert.equal(lossCdBeyondOne.length, 0, '亏损平仓不得套用 profitReentryCooldownBars=12');
+});
+
+test('★★★ maxBreakevenPriceMovePct 绝对涨幅保本兜底 & freeRollBonusSlots 保本解锁奖励槽', () => {
+  const bars = 220;
+  const btc = buildFlatBenchmarkSeries(bars);
+  const solBase = buildBullTrendSeries(bars, 100);
+  const ethBase = buildBullTrendSeries(bars, 200);
+
+  // 先探测 SOL 首笔入场点
+  const probe = runManagedReplay(
+    { symbols: [{ symbol: 'BTCUSDT', klines15m: btc }, { symbol: 'SOLUSDT', klines15m: solBase }] },
+    makeTestProfile({
+      maxPositions: 1,
+      stopLossAtrMultiple: 4.5,
+      maxInitialStopPct: 12,
+      breakevenTriggerR: 3.0,
+      minBreakevenBreathingAtr: 0,
+      slippageBps: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+    }),
+  );
+  const firstSol = probe.trades[0];
+  assert.ok(firstSol, '应产生首笔 SOL 入场');
+
+  // 制造 SOL 在 entry+1 根上涨 +4.6%（< 3.0R），但 >= maxBreakevenPriceMovePct=4.5% → 解锁保本并释放奖励槽
+  const rallyPrice = firstSol.entryPrice * 1.046;
+  const solRally = solBase.map((k, idx) => {
+    if (idx === firstSol.entryBarIndex + 1) {
+      return { ...k, open: firstSol.entryPrice, low: firstSol.entryPrice * 0.998, high: rallyPrice * 1.005, close: rallyPrice };
+    }
+    if (idx > firstSol.entryBarIndex + 1) {
+      return { ...k, open: rallyPrice, high: rallyPrice * 1.003, low: rallyPrice * 0.997, close: rallyPrice };
+    }
+    return { ...k };
+  });
+  const ds: ReplayDataset = {
+    symbols: [
+      { symbol: 'BTCUSDT', klines15m: btc },
+      { symbol: 'SOLUSDT', klines15m: solRally },
+      { symbol: 'ETHUSDT', klines15m: ethBase },
+    ],
+  };
+
+  // 关闭奖励槽（0）且不启用 abs-move 兜底时，最大同时持仓仅 1 仓
+  const noBonus = runManagedReplay(
+    ds,
+    makeTestProfile({
+      maxPositions: 1,
+      freeRollBonusSlots: 0,
+      stopLossAtrMultiple: 4.5,
+      maxInitialStopPct: 12,
+      breakevenTriggerR: 3.0,
+      maxBreakevenPriceMovePct: 4.5,
+      minBreakevenBreathingAtr: 0,
+      takeProfitRMultiple: 8.0,
+      slippageBps: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+    }),
+  );
+  const noBonusSol = noBonus.trades.find((t) => t.symbol === 'SOLUSDT')!;
+  assert.ok(
+    noBonusSol.finalStopLoss >= noBonusSol.entryPrice,
+    `maxBreakevenPriceMovePct=4.5% 应在 <3.0R 时解锁保本（entry=${noBonusSol.entryPrice}, finalSL=${noBonusSol.finalStopLoss}）`,
+  );
+  const noBonusConcurrent = noBonus.trades.filter(
+    (t) =>
+      t.symbol !== noBonusSol.symbol &&
+      t.entryBarIndex > noBonusSol.entryBarIndex &&
+      t.entryBarIndex < noBonusSol.exitBarIndex,
+  );
+  assert.equal(noBonusConcurrent.length, 0, 'freeRollBonusSlots=0 时保本仓不得解锁第 2 仓');
+
+  // 开启奖励槽（1）时，SOL 移至保本后必须在 SOL 持仓期间解锁并发第 2 仓（ETH）
+  const withBonus = runManagedReplay(
+    ds,
+    makeTestProfile({
+      maxPositions: 1,
+      freeRollBonusSlots: 1,
+      stopLossAtrMultiple: 4.5,
+      maxInitialStopPct: 12,
+      breakevenTriggerR: 3.0,
+      maxBreakevenPriceMovePct: 4.5,
+      minBreakevenBreathingAtr: 0,
+      takeProfitRMultiple: 8.0,
+      slippageBps: 0,
+      timeStopHours: 0,
+      maeMultipleOfSl: 0,
+    }),
+  );
+  const bonusSol = withBonus.trades.find((t) => t.symbol === 'SOLUSDT')!;
+  const bonusConcurrent = withBonus.trades.filter(
+    (t) =>
+      t.symbol !== bonusSol.symbol &&
+      t.entryBarIndex > bonusSol.entryBarIndex &&
+      t.entryBarIndex < bonusSol.exitBarIndex,
+  );
+  assert.ok(bonusConcurrent.length >= 1, 'freeRollBonusSlots=1 时保本仓必须解锁第 2 个并发奖励槽');
 });

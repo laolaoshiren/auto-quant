@@ -395,3 +395,240 @@ test('createTradeCounterfactualScheduler 自动追平待回验成交并冷却坏
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('★★★ 全样本反事实诊断：bySideAndTier 与 byPlaybookCounterfactual 在 saved_loss > cut_winner 时中位数必须为负', () => {
+  const mkTrade = (over: Partial<DiagnosticTradeRow>): DiagnosticTradeRow => ({
+    id: 1,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    pnl: -1,
+    fee: 0.2,
+    entryFee: 0.1,
+    fundingFee: 0,
+    netPnl: -1.2,
+    closeReason: 'stop_loss',
+    openedAt: '2026-12-01T00:00:00.000Z',
+    closedAt: '2026-12-01T02:00:00.000Z',
+    entryOrderType: 'MARKET',
+    ...over,
+  });
+  const mkCf = (
+    tradeId: number,
+    side: 'long' | 'short',
+    verdict: 'cut_winner' | 'saved_loss' | 'neutral',
+    delta12hPct: number | null,
+    delta4hPct: number | null = delta12hPct,
+  ) => ({
+    tradeId,
+    symbol: 'SOLUSDT',
+    side,
+    closeReason: 'stop_loss',
+    netPnl: -1.2,
+    exitPrice: 100,
+    closedAt: '2026-12-01T02:00:00.000Z',
+    price4h: 100,
+    price12h: delta12hPct !== null ? 100 : null,
+    delta4hPct,
+    delta12hPct,
+    mfeAfter12hPct: verdict === 'cut_winner' ? 12.0 : 0.5,
+    maeAfter12hPct: verdict === 'saved_loss' ? 6.0 : 0.5,
+    verdict,
+    detail: 'test',
+    evaluatedAt: '2026-12-02T00:00:00.000Z',
+  });
+
+  // long + strong: 5 笔（1 cut_winner=+8.0%, 1 neutral=0.0%, 3 saved_loss=-2.0/-4.0/-5.0%）
+  // 全样本排序：[-5.0, -4.0, -2.0, 0.0, +8.0] → 均值 = -0.6%，中位数 = -2.0%（绝不可只取 cut_winner=+8%！）
+  const sampleTrades: DiagnosticTradeRow[] = [
+    mkTrade({ id: 1, side: 'long', entryTier: 'strong', netPnl: 2.0, fee: 0.2, playbook: 'trend_breakout' }),
+    mkTrade({ id: 2, side: 'long', entryTier: 'strong', netPnl: -1.0, fee: 0.2, playbook: 'trend_breakout' }),
+    mkTrade({ id: 3, side: 'long', entryTier: 'strong', netPnl: -1.5, fee: 0.2, playbook: 'trend_breakout' }),
+    mkTrade({ id: 4, side: 'long', entryTier: 'strong', netPnl: -1.2, fee: 0.2, playbook: 'trend_breakout' }),
+    mkTrade({ id: 5, side: 'long', entryTier: 'strong', netPnl: -0.8, fee: 0.2, playbook: 'trend_breakout' }),
+    // short + watch: 2 笔偶数样本（-3.0% 和 +1.0% → 中位数 = -1.0%，均值 = -1.0%）且无 playbook → 归入 'default'
+    mkTrade({ id: 6, side: 'short', entryTier: 'watch', netPnl: 1.5, fee: 0.3, playbook: null }),
+    mkTrade({ id: 7, side: 'short', entryTier: 'watch', netPnl: -0.5, fee: 0.3, playbook: '' }),
+    // short + unknown: 1 笔无反事实样本 → avg/median 必须为 null
+    mkTrade({ id: 8, side: 'short', entryTier: undefined, netPnl: -0.4, fee: 0.1, playbook: undefined }),
+  ];
+
+  const sampleCfs = [
+    mkCf(1, 'long', 'cut_winner', 8.0),
+    mkCf(2, 'long', 'neutral', 0.0),
+    mkCf(3, 'long', 'saved_loss', -2.0),
+    mkCf(4, 'long', 'saved_loss', -4.0),
+    // 第 5 笔模拟未满 12h 仅有 delta4hPct = -5.0%
+    mkCf(5, 'long', 'saved_loss', null, -5.0),
+    mkCf(6, 'short', 'saved_loss', -3.0),
+    mkCf(7, 'short', 'neutral', 1.0),
+  ];
+
+  const report = computeTradeQualityReport({
+    traderId: 7,
+    windowDays: 30,
+    trades: sampleTrades,
+    counterfactuals: sampleCfs,
+    pendingCounterfactualCount: 1,
+  });
+
+  assert.ok(report.bySideAndTier);
+  assert.equal(report.bySideAndTier.length, 3);
+
+  const longStrong = report.bySideAndTier.find((r) => r.side === 'long' && r.entryTier === 'strong')!;
+  assert.deepEqual(longStrong, {
+    side: 'long',
+    entryTier: 'strong',
+    trades: 5,
+    wins: 1,
+    winRate: 20,
+    netPnl: -2.5,
+    fees: 1,
+    cutWinnerCount: 1,
+    savedLossCount: 3,
+    neutralCount: 1,
+    avgDelta12hPct: -0.6,
+    medianDelta12hPct: -2,
+  });
+  assert.ok((longStrong.medianDelta12hPct ?? 0) < 0, 'saved_loss > cut_winner 时全样本中位数必须为负');
+
+  const shortWatch = report.bySideAndTier.find((r) => r.side === 'short' && r.entryTier === 'watch')!;
+  assert.equal(shortWatch.trades, 2);
+  assert.equal(shortWatch.wins, 1);
+  assert.equal(shortWatch.winRate, 50);
+  assert.equal(shortWatch.netPnl, 1);
+  assert.equal(shortWatch.fees, 0.6);
+  assert.equal(shortWatch.cutWinnerCount, 0);
+  assert.equal(shortWatch.savedLossCount, 1);
+  assert.equal(shortWatch.neutralCount, 1);
+  assert.equal(shortWatch.avgDelta12hPct, -1);
+  assert.equal(shortWatch.medianDelta12hPct, -1);
+
+  const shortUnknown = report.bySideAndTier.find((r) => r.side === 'short' && r.entryTier === 'unknown')!;
+  assert.equal(shortUnknown.trades, 1);
+  assert.equal(shortUnknown.avgDelta12hPct, null);
+  assert.equal(shortUnknown.medianDelta12hPct, null);
+
+  assert.ok(report.byPlaybookCounterfactual);
+  const pbDefault = report.byPlaybookCounterfactual.find((r) => r.playbook === 'default')!;
+  assert.equal(pbDefault.trades, 3);
+  assert.equal(pbDefault.wins, 1);
+  assert.equal(pbDefault.savedLossCount, 1);
+  assert.equal(pbDefault.neutralCount, 1);
+  assert.equal(pbDefault.cutWinnerCount, 0);
+  assert.equal(pbDefault.avgDelta12hPct, -1);
+  assert.equal(pbDefault.medianDelta12hPct, -1);
+
+  const pbTrend = report.byPlaybookCounterfactual.find((r) => r.playbook === 'trend_breakout')!;
+  assert.equal(pbTrend.trades, 5);
+  assert.equal(pbTrend.savedLossCount, 3);
+  assert.equal(pbTrend.cutWinnerCount, 1);
+  assert.equal(pbTrend.neutralCount, 1);
+  assert.equal(pbTrend.avgDelta12hPct, -0.6);
+  assert.equal(pbTrend.medianDelta12hPct, -2);
+});
+
+test('buildTradeQualityReport 关联 SQLite managed_theses.entry_tier（含评分回退与未关联 unknown）', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tq-tier-'));
+  try {
+    const db = initDb(join(dir, 'test.sqlite'));
+    const model = aiModels.create({
+      provider: 'openai',
+      label: 'm',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+    const trader = traders.create({
+      name: '分层反事实测试',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 15,
+      initialEquity: 100,
+      dryRun: true,
+      mode: 'ai_managed',
+    });
+
+    const closedMs = Date.now() - 16 * 3_600_000;
+    const insertTrade = (symbol: string, side: 'long' | 'short', grossPnl: number) =>
+      trades.insert({
+        traderId: trader.id,
+        symbol,
+        side,
+        quantity: 1,
+        entryPrice: 100,
+        exitPrice: side === 'long' ? 100 + grossPnl : 100 - grossPnl,
+        leverage: 3,
+        grossPnl,
+        entryFee: 0.1,
+        exitFee: 0.1,
+        fundingFee: 0,
+        closeReason: 'stop_loss',
+        openedAt: new Date(closedMs - 3_600_000).toISOString(),
+        closedAt: new Date(closedMs).toISOString(),
+        source: 'bot',
+        entryOrderId: null,
+        exitOrderId: null,
+      });
+
+    const t1 = insertTrade('BTCUSDT', 'long', -2);
+    const t2 = insertTrade('ETHUSDT', 'short', -3);
+    const t3 = insertTrade('SOLUSDT', 'long', 4);
+    const nowIso = new Date().toISOString();
+
+    db.run(
+      `INSERT INTO managed_theses
+         (trader_id, symbol, side, entry_price, initial_stop_loss, entry_tier, entry_radar_score, status, closed_trade_id, created_at, updated_at)
+       VALUES (?, 'BTCUSDT', 'long', 100, 98, 'skip', 58, 'closed', ?, ?, ?)`,
+      trader.id,
+      t1.id,
+      nowIso,
+      nowIso,
+    );
+    // entry_tier 为 NULL 时按 entry_radar_score=78 回退到 strong
+    db.run(
+      `INSERT INTO managed_theses
+         (trader_id, symbol, side, entry_price, initial_stop_loss, entry_tier, entry_radar_score, status, closed_trade_id, created_at, updated_at)
+       VALUES (?, 'ETHUSDT', 'short', 100, 103, NULL, 78, 'closed', ?, ?, ?)`,
+      trader.id,
+      t2.id,
+      nowIso,
+      nowIso,
+    );
+    // t3 不写 managed_theses → unknown
+
+    const bf = await backfillTradeCounterfactuals(trader.id, async (symbol, startTime) => {
+      if (symbol === 'BTCUSDT') {
+        return makeBars(startTime + 3_600_000, [97, 96, 95, 94, 93, 92, 92, 92, 92, 92, 92, 92]);
+      }
+      if (symbol === 'ETHUSDT') {
+        return makeBars(startTime + 3_600_000, [104, 105, 106, 107, 108, 108, 108, 108, 108, 108, 108, 108]);
+      }
+      return makeBars(startTime + 3_600_000, [105, 106, 107, 108, 109, 110, 110, 110, 110, 110, 110, 110]);
+    });
+    assert.equal(bf.evaluated, 3);
+
+    const report = buildTradeQualityReport(trader.id);
+    assert.ok(report.bySideAndTier);
+    const longSkip = report.bySideAndTier.find((r) => r.side === 'long' && r.entryTier === 'skip')!;
+    const shortStrong = report.bySideAndTier.find((r) => r.side === 'short' && r.entryTier === 'strong')!;
+    const longUnknown = report.bySideAndTier.find((r) => r.side === 'long' && r.entryTier === 'unknown')!;
+    assert.equal(longSkip.trades, 1);
+    assert.equal(longSkip.savedLossCount, 1);
+    assert.ok((longSkip.medianDelta12hPct ?? 0) < 0);
+    assert.equal(shortStrong.trades, 1);
+    assert.equal(shortStrong.savedLossCount, 1);
+    assert.ok((shortStrong.medianDelta12hPct ?? 0) < 0);
+    assert.equal(longUnknown.trades, 1);
+    assert.equal(longUnknown.cutWinnerCount, 1);
+    assert.ok((longUnknown.medianDelta12hPct ?? 0) > 0);
+    assert.ok(t3.id > 0);
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
