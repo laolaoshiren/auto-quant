@@ -249,11 +249,13 @@ test('★ ai_managed 2.0 屏蔽旧 1.0 遗留 entryStandards 注入，并内置�
   assert.match(bundle.systemPrompt, /盈利达 \*\*≥ 1\.5R\*\*/);
   assert.match(bundle.systemPrompt, /保留 ≥ 1\.2×ATR15m 呼吸空间/);
   assert.match(bundle.systemPrompt, /进入该宽幅追踪区后由机械守卫接管止损，严禁再用 `adjust_protection` 将止损手动收紧至回撤地板以内/);
-  assert.match(bundle.systemPrompt, /严禁撤掉远价限价单后在原远价位原地重挂/);
+  assert.match(bundle.systemPrompt, /撤旧远价挂单严禁原地重挂/);
   assert.match(bundle.systemPrompt, /4h\/日线级前高前低/);
   assert.match(bundle.systemPrompt, /平衡档标准 2% \/ 同向 5\.5%/);
   assert.match(bundle.systemPrompt, /自动平滑缩容单笔与同向预算至 80%\/65%/);
-  assert.match(bundle.systemPrompt, /严禁在反抽\/回踩 K 线上同时叠加 3–4 重苛刻条件/);
+  assert.match(bundle.systemPrompt, /顺势赢单交由 30s 机械保本\/锁利\/宽追踪奔跑吃满 3R–5R/);
+  assert.doesNotMatch(bundle.systemPrompt, /高观望纪律.*最优决策/);
+  assert.ok(bundle.systemPrompt.length <= 2_800, `系统提示词应 ≤ 2,800 字，实际 ${bundle.systemPrompt.length}`);
 });
 
 test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省单行渲染且严守 ≤ 30,000 字符', () => {
@@ -340,18 +342,20 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
   });
 
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT);
-  assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
+  assert.match(bundle.systemPrompt, /猎手准则与准入/);
+  assert.match(bundle.systemPrompt, /物理安全硬底线/);
   assert.match(bundle.systemPrompt, /3\.5%/);
   assert.match(bundle.systemPrompt, /9\.0%/);
   assert.match(bundle.systemPrompt, /≥ 1R/);
   assert.match(bundle.systemPrompt, /model_decision/);
+  assert.ok(bundle.systemPrompt.length <= 2_800, `进取档系统提示词应 ≤ 2,800 字，实际 ${bundle.systemPrompt.length}`);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
   assert.match(bundle.stablePrompt, /胜率 40%（4胜6负） · 盈亏比 3\.00 \/ PF 2\.00/);
   assert.match(bundle.stablePrompt, /占总毛利 20%/);
   assert.match(bundle.volatilePrompt, /- 衍生品强平与大户：强平1h 多\$320K\/空\$1\.9M\(轧空\) · 大户多空比 1\.62\(\+0\.08\) · 主动买卖比 1\.18\(\+0\.06\)/);
 });
 
-test('★ 回归：1持仓+6双轨候选优先压K线根数保留全部7个dossier，且总毛利为负时手续费文案不重复', () => {
+test('★ 回归：1持仓+6候选默认聚焦展开持仓+Top3（neededMajors=0，K线默认 16/24/20），且总毛利为负时手续费文案不重复', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const dossiers = [
     makeDossier('XMRUSDT', 418.6, true),
@@ -362,6 +366,14 @@ test('★ 回归：1持仓+6双轨候选优先压K线根数保留全部7个dossi
     makeDossier('TAGUSDT', 0.00041, false),
     makeDossier('SKYUSDT', 0.072, false),
   ];
+
+  // 给山寨赋更高分数，验证 neededMajors=0 不强塞慢主流 BTCUSDT/XRPUSDT
+  dossiers[1]!.radar = { ...dossiers[1]!.radar, score: 88, tier: 'strong', qualified: true };
+  dossiers[2]!.radar = { ...dossiers[2]!.radar, score: 85, tier: 'strong', qualified: true };
+  dossiers[3]!.radar = { ...dossiers[3]!.radar, score: 74, tier: 'watch', qualified: false };
+  dossiers[4]!.radar = { ...dossiers[4]!.radar, score: 76, tier: 'strong', qualified: true };
+  dossiers[5]!.radar = { ...dossiers[5]!.radar, score: 82, tier: 'strong', qualified: true };
+  dossiers[6]!.radar = { ...dossiers[6]!.radar, score: 79, tier: 'strong', qualified: true };
 
   const bundle = buildManagedPrompts({
     traderName: 'dual-track-compaction-check',
@@ -400,12 +412,14 @@ test('★ 回归：1持仓+6双轨候选优先压K线根数保留全部7个dossi
     },
   });
 
-  assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT, `Prompt 超限: ${bundle.userPrompt.length}`);
-  assert.equal(bundle.stats.expandedSymbols, 7, '1 持仓 + 6 双轨非持仓必须全部保留，不得静默截断主流币');
-  assert.match(bundle.volatilePrompt, /## XRPUSDT —/);
-  assert.match(bundle.volatilePrompt, /## BTCUSDT —/);
+  assert.ok(bundle.userPrompt.length <= 16_000, `常规 1持仓+Top3 Prompt 应尽量 ≤ 16,000，实际 ${bundle.userPrompt.length}`);
+  assert.deepEqual(bundle.stats.barsPerTf, { '4h': 16, '15m': 24, '1m': 20 });
+  assert.equal(bundle.stats.expandedSymbols, 4, '默认展开应收敛到 1 持仓 + 最多 3 个高分候选');
+  assert.match(bundle.volatilePrompt, /## XMRUSDT \[持仓中\]/);
+  assert.match(bundle.volatilePrompt, /## AKEUSDT —/);
+  assert.match(bundle.volatilePrompt, /## TRUMPUSDT —/);
   assert.match(bundle.volatilePrompt, /## TAGUSDT —/);
-  assert.match(bundle.volatilePrompt, /## SKYUSDT —/);
+  assert.doesNotMatch(bundle.volatilePrompt, /## BTCUSDT —/, '有更高分山寨时慢主流 BTC 不得强塞占坑');
   assert.match(bundle.stablePrompt, /手续费 \$0\.46（占盈利额 25%（总毛利为负））/);
   assert.doesNotMatch(bundle.stablePrompt, /占总毛利 占盈利额/);
 });
@@ -923,21 +937,31 @@ test('★ 跨轮前缀缓存提速：managed_notes 迁至 volatilePrompt 顶部�
   assert.match(b1.volatilePrompt, /- BTC 4h 宏观 Regime：多头趋势\(bull_trend/);
 });
 
-test('★ P2-2 压缩保护：高压触发 Lv4/Lv5 压缩时仍必须完整保留 held / pending / forcedSymbols 与至少 2 个核心主流币', () => {
+test('★ 压缩保护：高压压缩保留 held / pending / forcedSymbols，neededMajors=0 不强塞主流（仅无达标山寨时兜底）', () => {
   const cfg = unboundedAiManagedConfig('aggressive');
   const heldAlts = Array.from({ length: 8 }, (_, i) => makeDossier(`HELD${i}USDT`, 10 + i, true));
   const pendingAlt: ManagedSymbolDossier = { ...makeDossier('PENDUSDT', 5.2, false), isPending: true };
   const forcedAlt: ManagedSymbolDossier = { ...makeDossier('WAKEUSDT', 1.8, false), isForced: true };
-  const coreBtc: ManagedSymbolDossier = { ...makeDossier('BTCUSDT', 95000, false), isCoreMajor: true };
-  const coreEth: ManagedSymbolDossier = { ...makeDossier('ETHUSDT', 3400, false), isCoreMajor: true };
+  const coreBtc: ManagedSymbolDossier = {
+    ...makeDossier('BTCUSDT', 95000, false),
+    isCoreMajor: true,
+  };
+  coreBtc.radar = { ...coreBtc.radar, score: 74, tier: 'watch', qualified: false };
+  const coreEth: ManagedSymbolDossier = {
+    ...makeDossier('ETHUSDT', 3400, false),
+    isCoreMajor: true,
+  };
+  coreEth.radar = { ...coreEth.radar, score: 73, tier: 'watch', qualified: false };
   const extraAlts = [
     makeDossier('ALT1USDT', 2.1, false),
     makeDossier('ALT2USDT', 3.2, false),
     makeDossier('ALT3USDT', 4.3, false),
     makeDossier('ALT4USDT', 5.4, false),
   ];
+  for (let i = 0; i < extraAlts.length; i += 1) {
+    extraAlts[i]!.radar = { ...extraAlts[i]!.radar, score: 85 - i, tier: 'strong', qualified: true };
+  }
 
-  // 把 extraAlts 刻意放在前面，验证即使触发 Lv4/Lv5 (maxNonHeld <= 4/2)，受保护标的也绝不会被 slice 裁掉
   const dossiers = [...heldAlts, ...extraAlts, pendingAlt, forcedAlt, coreBtc, coreEth];
 
   const bundle = buildManagedPrompts({
@@ -968,14 +992,35 @@ test('★ P2-2 压缩保护：高压触发 Lv4/Lv5 压缩时仍必须完整保�
   });
 
   assert.ok(bundle.userPrompt.length <= MANAGED_PROMPT_CHAR_LIMIT, `压缩后必须 ≤ 30,000，实际 ${bundle.userPrompt.length}`);
-  assert.ok(bundle.stats.compactionLevel >= 4, `16 标的应触发高压压缩 Lv4+，实际 Lv${bundle.stats.compactionLevel}`);
+  assert.ok(bundle.stats.compactionLevel >= 1, `16 标的应触发压缩，实际 Lv${bundle.stats.compactionLevel}`);
   for (let i = 0; i < 8; i += 1) {
     assert.match(bundle.volatilePrompt, new RegExp(`## HELD${i}USDT`), `持仓 HELD${i}USDT 不得被裁掉`);
   }
   assert.match(bundle.volatilePrompt, /## PENDUSDT —/, '待成交挂单 PENDUSDT 不得被裁掉');
   assert.match(bundle.volatilePrompt, /## WAKEUSDT —/, '异动唤醒 WAKEUSDT 不得被裁掉');
-  assert.match(bundle.volatilePrompt, /## BTCUSDT —/, '核心主流保底 BTCUSDT 不得被裁掉');
-  assert.match(bundle.volatilePrompt, /## ETHUSDT —/, '核心主流保底 ETHUSDT 不得被裁掉');
+  assert.doesNotMatch(bundle.volatilePrompt, /## BTCUSDT —/, '有达标山寨时 neededMajors=0 不得强塞 BTC');
+  assert.doesNotMatch(bundle.volatilePrompt, /## ETHUSDT —/, '有达标山寨时 neededMajors=0 不得强塞 ETH');
+
+  // 兜底验证：全池无达标山寨时，主流币应兜底保护
+  const weakAlt = makeDossier('WEAKALTUSDT', 2.0, false);
+  weakAlt.radar = { ...weakAlt.radar, score: 50, tier: 'skip', qualified: false };
+  const fallbackBundle = buildManagedPrompts({
+    traderName: 'major-fallback',
+    cycleNumber: 611,
+    now: new Date('2026-12-01T10:15:00Z'),
+    config: cfg,
+    account: { equity: 1000, availableBalance: 1000, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [weakAlt, makeDossier('WEAK2USDT', 3.0, false), makeDossier('WEAK3USDT', 4.0, false), coreBtc, coreEth].map((d, idx) =>
+      idx < 3 ? { ...d, radar: { ...d.radar, score: 55 - idx, tier: 'skip' as const, qualified: false } } : d,
+    ),
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+  });
+  assert.match(fallbackBundle.volatilePrompt, /## BTCUSDT —/, '全池无达标山寨时 BTC 应兜底展开');
+  assert.match(fallbackBundle.volatilePrompt, /## ETHUSDT —/, '全池无达标山寨时 ETH 应兜底展开');
 });
 
 test('★ Stage 2 Prompt 渲染：展示四原型标签、截面百分位、顺向距墙/贴墙标记与 ★笔记触发已到位，且不破坏跨轮前缀缓存', () => {
@@ -1348,11 +1393,9 @@ test('★ 标的处于平仓后再入冷却期时，Prompt 档案显式标注 [�
     enableAgenticProtocol: true,
   });
   assert.match(bundle.volatilePrompt, /\[再入冷却中: 平仓后 60m 内禁止再入场/);
-  assert.match(
-    bundle.systemPrompt,
-    /风控硬底线 ≥ max\(1\.0%, 1\.6×ATR15m\).*3\.5R–5\.0R 远端结构位.*100% 全仓止盈挂单/,
-    '进取档 systemPrompt 规则 7 须明示 max(1.0%, 1.6×ATR15m) 初始止损硬底线与 take_profit 为 100% 全仓止盈',
-  );
+  assert.match(bundle.systemPrompt, /风控硬底线 ≥ max\(1\.0%, 1\.6×ATR15m\)/);
+  assert.match(bundle.systemPrompt, /3\.5R–5\.0R 远端结构位/);
+  assert.match(bundle.systemPrompt, /100% 全仓止盈挂单/);
   // 同步验证平衡档保持 120m 冷却与 max(1.5%, 2.4×ATR15m) 防守止损硬底线
   const balBundle = buildManagedPrompts({
     traderName: 'cooldown-check-bal',
@@ -1418,7 +1461,7 @@ test('★ 持仓标的档案屏蔽 ⚠贴墙 与 偏弱 标签并明示 AI500 �
   });
 
   assert.match(bundle.systemPrompt, /绝不构成恐慌割肉依据/);
-  assert.match(bundle.systemPrompt, /强烈建议在同一轮回复中并行一并调用/);
+  assert.match(bundle.systemPrompt, /单轮直接调用 `finalize`/);
 
   const vvvHeader =
     bundle.volatilePrompt
@@ -2100,4 +2143,216 @@ test('★★★ 线上回归（#2319 BTC $45,510）：步长取整最小合法�
   });
   assert.match(bundle.volatilePrompt, /步长实需 \$91\.02/);
   assert.match(bundle.volatilePrompt, /当前资金物理不可开.*步长最小合法额 \$91\.02/);
+});
+
+test('★★★ V3 Prompt 瘦身回归：systemPrompt 全档位 ≤ 2,800 字、ignition 豁免贴边与过伸、distEma20Atr≥3.5、POC/高波止损夹缝提示、intel/regimeV2 宏观栏', () => {
+  // 1) 三档 × 双协议下 systemPrompt 全部严格 ≤ 2,800 字（守住 ≤ 3,000 红线），且不含消极观望诱导
+  for (const profile of ['conservative', 'balanced', 'aggressive'] as const) {
+    for (const enableAgenticProtocol of [true, false]) {
+      const b = buildManagedPrompts({
+        traderName: 'len-check',
+        cycleNumber: 1,
+        now: new Date('2026-12-19T08:00:00Z'),
+        config: unboundedAiManagedConfig(profile),
+        account: { equity: 100, availableBalance: 100, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+        positions: [],
+        pendingEntries: [],
+        dossiers: [],
+        radarLeaderboard: [],
+        btcBenchmarkLine: null,
+        cycleIntervalMinutes: 15,
+        enableAgenticProtocol,
+      });
+      assert.ok(
+        b.systemPrompt.length <= 2_800,
+        `${profile}(agentic=${enableAgenticProtocol}) systemPrompt 超限: ${b.systemPrompt.length}`,
+      );
+      assert.ok(b.systemPrompt.length <= 3_000);
+      assert.doesNotMatch(b.systemPrompt, /输出 `wait`\/`skip` 是最优决策/);
+      assert.match(b.systemPrompt, /严禁因微幅波动把顺势赢单切成 `\+0\.3U` 碎肉减仓/);
+    }
+  }
+
+  // 2) formatTailChaseHints：健康早期真突破（ignition/早期放量起爆/蓄势放量突破）豁免 [⚠贴边极值]
+  const k15Pump = makeSeries(16, 10, 0.008, 15 * 60_000);
+  const k1mPump = makeSeries(20, k15Pump[k15Pump.length - 1]!.close * 0.99, 0.001, 60_000);
+  const pumpPeak = k1mPump[k1mPump.length - 1]!.high;
+  const exemptHints = formatTailChaseHints({
+    bias: 'long',
+    price: pumpPeak,
+    klines15m: k15Pump,
+    klines1m: k1mPump,
+    atr15mPct: 1.8,
+    change24hPct: 12.0,
+    archetype: 'ignition',
+    tags: ['早期放量起爆'],
+    bodyRatio15m: 0.65,
+  });
+  assert.equal(
+    exemptHints.some((h) => h.includes('⚠贴边极值')),
+    false,
+    '健康早期放量起爆(bodyRatio>=0.50, 无插针警示, |24h|<25%)必须豁免贴边极值警示',
+  );
+
+  // 带长上影插针警惕或实体比 <0.50 或 |24h|>=25% 则不予豁免
+  for (const caseInput of [
+    { archetype: 'ignition' as const, tags: ['长上影插针警惕'], bodyRatio15m: 0.65, change24hPct: 12.0 },
+    { archetype: 'ignition' as const, tags: ['早期放量起爆'], bodyRatio15m: 0.42, change24hPct: 12.0 },
+    { archetype: 'none' as const, tags: ['蓄势放量突破'], bodyRatio15m: 0.7, change24hPct: 26.0 },
+  ]) {
+    const blocked = formatTailChaseHints({
+      bias: 'long',
+      price: pumpPeak,
+      klines15m: k15Pump,
+      klines1m: k1mPump,
+      atr15mPct: 1.8,
+      ...caseInput,
+    });
+    assert.ok(
+      blocked.some((h) => h.includes('⚠贴边极值')),
+      `不满足豁免条件时应保留贴边极值警示: ${JSON.stringify(caseInput)}`,
+    );
+  }
+
+  // 3) renderDossierBlock：distEma20Atr 门槛上调至 >= 3.5，且健康 ignition 全面豁免 [急拉过伸]
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const dBelow = makeDossier('BELOWUSDT', 10, false);
+  dBelow.radar = {
+    ...dBelow.radar,
+    score: 80,
+    tier: 'strong',
+    archetype: 'pullback',
+    qualified: true,
+    tags: [],
+    metrics: { ...dBelow.radar.metrics, distEma20Atr: 3.4, atr15mPct: 1.5, change24hPct: 10 },
+  };
+  const dOver = makeDossier('OVERUSDT', 10, false);
+  dOver.radar = {
+    ...dOver.radar,
+    score: 80,
+    tier: 'strong',
+    archetype: 'pullback',
+    qualified: true,
+    tags: [],
+    metrics: { ...dOver.radar.metrics, distEma20Atr: 3.5, atr15mPct: 1.5, change24hPct: 10 },
+  };
+  const dIgn = makeDossier('IGNUSDT', 10, false);
+  dIgn.radar = {
+    ...dIgn.radar,
+    score: 82,
+    tier: 'strong',
+    archetype: 'ignition',
+    qualified: true,
+    tags: ['早期放量起爆'],
+    metrics: { ...dIgn.radar.metrics, distEma20Atr: 3.8, bodyRatio15m: 0.68, atr15mPct: 1.5, change24hPct: 12 },
+  };
+  // 避免 volumeProfile 在构造夹具中意外触发 POC 夹缝提示
+  dBelow.volumeProfile = null;
+  dOver.volumeProfile = null;
+  dIgn.volumeProfile = null;
+
+  const overBundle = buildManagedPrompts({
+    traderName: 'overext-check',
+    cycleNumber: 2,
+    now: new Date('2026-12-19T08:05:00Z'),
+    config: cfg,
+    account: { equity: 100, availableBalance: 100, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [dBelow, dOver, dIgn],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+  });
+  const secOf = (sym: string): string => overBundle.volatilePrompt.split(`## ${sym}`)[1]!.split('\n## ')[0]!;
+  assert.doesNotMatch(secOf('BELOWUSDT'), /\[急拉过伸/, 'distEma20Atr=3.4 不得误报急拉过伸');
+  assert.match(secOf('OVERUSDT'), /\[急拉过伸 3\.5×ATR/, 'distEma20Atr=3.5 应提示急拉过伸');
+  assert.doesNotMatch(secOf('IGNUSDT'), /\[急拉过伸/, '健康早期起爆 ignition 即使 3.8×ATR 也应豁免急拉过伸');
+
+  // 4) tradabilityNote：高波币 minLegalStopPct > maxInitialStopPct 与 POC 夹缝 (< 0.25%) 前置 skip 提示
+  const highAtrDossier = makeDossier('ZILUSDT', 0.02, false);
+  highAtrDossier.radar = {
+    ...highAtrDossier.radar,
+    score: 80,
+    tier: 'strong',
+    qualified: true,
+    metrics: { ...highAtrDossier.radar.metrics, atr15mPct: 3.0 }, // 1.6 * 3.0 = 4.8% > 4.5%
+  };
+  const pocPinchDossier = makeDossier('PINCHUSDT', 100, false);
+  pocPinchDossier.radar = {
+    ...pocPinchDossier.radar,
+    score: 79,
+    tier: 'strong',
+    bias: 'long',
+    qualified: true,
+    metrics: { ...pocPinchDossier.radar.metrics, price: 100, atr15mPct: 2.5 }, // min=4.0%, max=4.5%, wallProx=2.5%
+  };
+  pocPinchDossier.volumeProfile = {
+    price: 100,
+    poc: 95.65, // 距现价 4.35%，禁设带 [1.85%, 4.35%]，仅剩 (4.35, 4.50] = 0.15% < 0.25%
+    pocOffsetPct: -4.35,
+    val: 94,
+    vah: 98,
+    valOffsetPct: -6,
+    vahOffsetPct: -2,
+    pricePosition: 'above_va',
+    upperWall: null,
+    lowerWall: null,
+    nearestShortLiq: null,
+    nearestLongLiq: null,
+    liquidationZones: [],
+  };
+  const pinchBundle = buildManagedPrompts({
+    traderName: 'pinch-check',
+    cycleNumber: 3,
+    now: new Date('2026-12-19T08:10:00Z'),
+    config: cfg,
+    account: { equity: 500, availableBalance: 500, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [highAtrDossier, pocPinchDossier],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+  });
+  const zilSec = pinchBundle.volatilePrompt.split('## ZILUSDT')[1]!.split('\n## ')[0]!;
+  const pinchSec = pinchBundle.volatilePrompt.split('## PINCHUSDT')[1]!.split('\n## ')[0]!;
+  assert.match(zilSec, /\[止损底线超硬上限\/POC夹缝·建议 skip: min 4\.80% > 上限 4\.5%\]/);
+  assert.match(pinchSec, /\[止损底线超硬上限\/POC夹缝·建议 skip: POC缓冲后合法止损窗仅 0\.15% < 0\.25%\]/);
+
+  // 5) intelSummary & marketRegimeV2Summary：有值渲染在 volatilePrompt 顶部宏观栏，无值 0 字符噪音，且不影响 stablePrompt
+  const withIntel = buildManagedPrompts({
+    traderName: 'intel-check',
+    cycleNumber: 4,
+    now: new Date('2026-12-19T08:15:00Z'),
+    config: cfg,
+    account: { equity: 500, availableBalance: 500, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    marketRegimeV2Summary: '活跃震荡(range_active · 趋势0.5/扫损1.0)',
+    intelSummary: '恐慌贪婪 68 · 今晚无重磅宏观决议',
+    cycleIntervalMinutes: 15,
+  });
+  const withoutIntel = buildManagedPrompts({
+    traderName: 'intel-check',
+    cycleNumber: 4,
+    now: new Date('2026-12-19T08:15:00Z'),
+    config: cfg,
+    account: { equity: 500, availableBalance: 500, unrealizedPnl: 0, marginUsed: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    intelSummary: null,
+    marketRegimeV2Summary: '   ',
+    cycleIntervalMinutes: 15,
+  });
+  assert.match(withIntel.volatilePrompt, /- 全市场格局 V2：活跃震荡\(range_active · 趋势0\.5\/扫损1\.0\)/);
+  assert.match(withIntel.volatilePrompt, /- 宏观情绪与事件排雷：恐慌贪婪 68 · 今晚无重磅宏观决议/);
+  assert.doesNotMatch(withoutIntel.volatilePrompt, /全市场格局 V2|宏观情绪与事件排雷/);
+  assert.equal(withIntel.stablePrompt, withoutIntel.stablePrompt);
 });

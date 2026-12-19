@@ -162,7 +162,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'plan',
     description:
-      '【第 1 步】声明本轮交易计划：大盘状态、当前持仓的逐一检查结论，以及本轮重点评估的 AI500 高分候选。常规轮次需调用 plan；当无需查 `get_klines` 时可与 update_notes / update_thesis / finalize 在同一轮并行调用单轮拍板。',
+      '【可选】声明大盘格局与持仓/候选简要计划。常规轮次（无需 `get_klines`）不强制单独先调 plan，直接单轮调用 finalize（按需并行 update_notes / update_thesis）即可提速。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -259,7 +259,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'get_klines',
     description:
-      '【可选·限流】仅在确需查验“上方档案未展开”的雷达外标的时拉取 K 线（每轮最多 4 次）。上方已展开标的自带最新 30 根 4h/15m/1m K 线，严禁重复拉取以免拖慢周期错过行情。',
+      '【可选·限流】仅在确需查验未展开的池外标的时拉取 K 线（每轮最多 4 次）。上方已展开标的自带 4h/15m/1m K 线，严禁重复拉取。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -274,14 +274,14 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
   {
     name: 'finalize',
     description:
-      '【第 3 步·必选终结】提交本轮最终交易决策。当无需额外调用 get_klines 时，强烈建议在同一轮回复中与 plan / update_notes / update_thesis 一并并行调用本工具单轮拍板（系统会自动确保在 plan 与笔记落库后再执行 finalize）。严禁空决策：必须对每个已成交的真实持仓给出 hold 或战术动作（close/reduce/add/adjust_protection）；对未成交的待成交限价挂单，继续保留等待成交必须用 wait（切勿用 hold），需撤单时用 cancel_pending；对每个重点候选给出 wait/skip 或开仓动作（open_long/open_short）。执行 add_to_position 顺势滚仓时，请同步传入 position_size_usd、合并保本 stop_loss 以及顺延拓展后的新 take_profit。调用此工具后本轮决策立即结束。',
+      '【必选终结】提交本轮最终交易决策。常规轮次（无需 `get_klines`）单轮直接调用 finalize（按需并行 update_notes / update_thesis），不强制先调 plan。严禁空决策：持仓必给 hold 或战术动作，待成交限价单必给 wait/cancel_pending，重点候选必给 wait/skip 或开仓动作。add_to_position 同步传 position_size_usd、合并保本 stop_loss 及顺延 take_profit。wait/skip 的 reasoning 严控一句话（≤40字），summary 简洁（≤120字）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         summary: {
           type: 'string',
-          description: '本轮简明中文推理总结（大盘判断 + 持仓处置 + 候选结论）。',
+          description: '本轮简洁中文结论（≤120字：大盘判断 + 持仓处置 + 候选结论）。',
         },
         next_check_in_minutes: {
           type: 'number',
@@ -316,7 +316,7 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
                 type: 'string',
                 enum: ['market', 'limit'],
                 description:
-                  '入场类型：智能托管 2.0 全面禁止挂被动 limit 单接飞刀（风控已硬拦截），所有新开仓一律用 market 按 100% 单笔风险预算直接切入（严禁自行砍半成 50% 底仓）；若需等回调/反抽请直接 wait 并用 update_notes 记触发价位，待后台触达确认后再用 market 切入。',
+                  '入场类型：全面禁用被动 limit 接飞刀（风控硬拦），一律用 market 按 100% 单笔风险预算切入（禁砍半）；需等回调请 wait+update_notes。',
               },
               limit_price: {
                 type: 'number',
@@ -342,7 +342,10 @@ export const MANAGED_AGENT_TOOLS: readonly ToolSpec[] = [
                 type: 'number',
                 description: '0-100 对本条判断的信心度（每条决策必填，含 wait/skip/hold）。',
               },
-              reasoning: { type: 'string' },
+              reasoning: {
+                type: 'string',
+                description: '简明依据（wait/skip 严控一句话 ≤40字；开仓/调仓含关键结构与风控数字）。',
+              },
               // 开仓时可内联初始论点字段（成交即刻落库绑定）
               add_trigger: { type: 'string' },
               reduce_target: { type: 'string' },
