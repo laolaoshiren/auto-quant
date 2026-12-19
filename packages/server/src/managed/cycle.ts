@@ -44,6 +44,7 @@ import type { RadarDeltaTracker } from '../radar/deltaTracker.js';
 import { getSharedDerivativesFlow, type DerivativesFlowProvider, type SymbolDerivativesFlow } from '../radar/derivativesFlow.js';
 import { getSharedEventRadar } from '../radar/eventRadar.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
+import { getSharedOiSurge } from '../radar/oiSurge.js';
 import {
   computeVolumeProfile,
   formatCompactPrice,
@@ -64,6 +65,7 @@ import { MANAGED_KLINE_BARS, type ManagedSymbolDossier } from './prompt.js';
 
 export {
   classifyBtcMacroRegime,
+  classifyMarketRegimeV2,
   DEFAULT_LLM_HEARTBEAT_INTERVAL_MS,
   DEFAULT_MIN_RADAR_SCORE_TO_WAKE,
   evaluateManagedLlmGate,
@@ -74,20 +76,23 @@ export {
   type ManagedLlmGateInput,
   type ManagedLlmGateReason,
   type ManagedLlmGateResult,
+  type MarketRegimeV2,
+  type MarketRegimeV2Input,
+  type MarketRegimeV2Result,
 } from './eventGate.js';
 
 const log = createLogger('managed:cycle');
 
 const CONCURRENCY = 6;
-/** 展开候选上限：2 核心主流保底 + 4 山寨/综合龙头（仍受 prompt.ts 3 万字逐级压缩保护）。 */
-export const TOP_RADAR_PICKS = 6;
-/** 轨 1 核心主流常驻池每轮强制展开得分最高的前 2 个主流币。 */
-export const GUARANTEED_CORE_MAJOR_PICKS = 2;
+/** 展开候选上限：聚焦 Top 4 真龙候选（仍受 prompt.ts 3 万字逐级压缩保护）。 */
+export const TOP_RADAR_PICKS = 4;
+/** 取消无条件强塞慢主流：主流币凭真实分数竞争，仅当全池无达标山寨候选时才由主流兜底补位。 */
+export const GUARANTEED_CORE_MAJOR_PICKS = 0;
 /** 轨 2 山寨起爆池独立门槛（彻底脱离旧 config.coinSource.minQuoteVolume24h 100M 继承）。 */
 export const ALT_SCAN_MIN_QUOTE_VOLUME_24H = AI500_DEFAULTS.minQuoteVolume24h; // $20M
 export const ALT_SCAN_MIN_OI_USD = AI500_DEFAULTS.minOpenInterestUsd; // $8M
-export const PULSE_MIN_QUOTE_VOLUME_24H = 15_000_000; // $15M
-export const PULSE_MIN_OI_USD = 5_000_000; // $5M
+export const PULSE_MIN_QUOTE_VOLUME_24H = 10_000_000; // $10M
+export const PULSE_MIN_OI_USD = 3_000_000; // $3M
 
 /** AI500 v3 原型紧凑中文简标，供雷达摘要行与排行榜展示。 */
 export const AI500_ARCHETYPE_SHORT_LABELS: Readonly<Record<Ai500Archetype, string>> = {
@@ -464,35 +469,55 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     // 排除非持仓/非挂单的临近下架永续，防止 7×24 雷达被下架前异动吸引误开新仓
     const tradableUniverseRows = universeRows.filter((r) => !isDelistingCandidate(normalizeSymbol(r.symbol)));
     // 双轨独立门槛：彻底脱离旧 config.coinSource.minQuoteVolume24h（100M）的继承！
-    //   · 轨 1（核心主流常驻池）：CORE_MAJOR_SYMBOLS 6 币永远无条件进初筛并打分；
+    //   · 轨 1（核心主流常驻池）：CORE_MAJOR_SYMBOLS 6 币进初筛打分并凭真实分数竞争（不强塞保底名额）；
     //   · 轨 2（山寨起爆池）：常规扫描 Vol24h ≥ $20M 且 OI ≥ $8M（剔除稳定币与非加密资产），
-    //     WS 脉冲通道 Vol24h ≥ $15M 且 OI ≥ $5M。
+    //     WS 脉冲 / OI 飙升 / 1h 强平暗马通道放宽至 Vol24h ≥ $10M 且 OI ≥ $3M。
     const excludeStables = input.config.coinSource.excludeStablecoins ?? true;
     const rawRowBySym = new Map(tradableUniverseRows.map((r) => [r.symbol, r]));
-    const rawPulseSymbols = getSharedMarketPulse().getHotSymbols({
-      limit: 8,
-      minQuoteVolume24h: PULSE_MIN_QUOTE_VOLUME_24H,
-      nowMs,
-    });
-    const pulseSymbols: string[] = [];
-    for (const sym of rawPulseSymbols) {
-      if (isDelistingCandidate(sym)) continue;
-      const row = rawRowBySym.get(sym);
-      if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
-      if (excludeStables && isStableBaseAsset(sym)) continue;
-      if (isNonCryptoAsset(sym)) continue;
-      if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < PULSE_MIN_QUOTE_VOLUME_24H) continue;
-      if (
-        row.openInterestUsd !== undefined &&
-        row.openInterestUsd !== null &&
-        Number.isFinite(row.openInterestUsd) &&
-        row.openInterestUsd < PULSE_MIN_OI_USD
-      ) {
-        continue;
+    const filterDarkHorseSymbols = (rawList: readonly string[]): string[] => {
+      const out: string[] = [];
+      for (const rawSym of rawList) {
+        const sym = normalizeSymbol(rawSym);
+        if (!sym || isDelistingCandidate(sym)) continue;
+        const row = rawRowBySym.get(sym);
+        if (!row || !Number.isFinite(row.price) || row.price <= 0) continue;
+        if (excludeStables && isStableBaseAsset(sym)) continue;
+        if (isNonCryptoAsset(sym)) continue;
+        if (!Number.isFinite(row.quoteVolume24h) || row.quoteVolume24h < PULSE_MIN_QUOTE_VOLUME_24H) continue;
+        if (
+          row.openInterestUsd !== undefined &&
+          row.openInterestUsd !== null &&
+          Number.isFinite(row.openInterestUsd) &&
+          row.openInterestUsd < PULSE_MIN_OI_USD
+        ) {
+          continue;
+        }
+        pulseEligibleSet.add(sym);
+        out.push(sym);
       }
-      pulseEligibleSet.add(sym);
-      pulseSymbols.push(sym);
-    }
+      return out;
+    };
+
+    const sharedOiSurge = getSharedOiSurge();
+    const pulseSymbols = filterDarkHorseSymbols(
+      getSharedMarketPulse().getHotSymbols({
+        limit: 8,
+        minQuoteVolume24h: PULSE_MIN_QUOTE_VOLUME_24H,
+        nowMs,
+      }),
+    );
+    const oiSurgeSymbols = filterDarkHorseSymbols(
+      sharedOiSurge.getTopSurgeSymbols({
+        limit: 8,
+        nowMs,
+      }),
+    );
+    const liqSurgeSymbols = filterDarkHorseSymbols(
+      getSharedDerivativesFlow().getTopLiquidationSymbols({
+        limit: 8,
+        nowMs,
+      }),
+    );
 
     // 仅将满足流动性硬底线的活跃笔记标的并入 alwaysSet（防止陈旧薄盘小币如 $7.5M 绕过 $20M/$8M 门槛）
     for (const sym of new Set([...noteWatchedSet, ...preNoteTriggeredList])) {
@@ -526,14 +551,23 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
       excludeNonCrypto: true,
       alwaysInclude: new Set([...alwaysSet, ...pulseEligibleSet]),
     });
+    sharedOiSurge.updateUniverse(liquid);
     const prescreenLimit = Math.min(40, Math.max(AI500_DEFAULTS.prescreenLimit, alwaysSet.size + 12));
     const prescreened = selectPrescreenSymbols(liquid, {
       limit: prescreenLimit,
       alwaysInclude: alwaysSet,
       pulseSymbols,
+      oiSurgeSymbols,
+      liqSurgeSymbols,
     });
     if (pulseSymbols.length > 0) {
       log.debug(`AI500 WS 脉冲提名 ${pulseSymbols.length} 标的：${pulseSymbols.join(', ')}`);
+    }
+    if (oiSurgeSymbols.length > 0) {
+      log.debug(`AI500 OI 飙升提名 ${oiSurgeSymbols.length} 标的：${oiSurgeSymbols.join(', ')}`);
+    }
+    if (liqSurgeSymbols.length > 0) {
+      log.debug(`AI500 强平异动提名 ${liqSurgeSymbols.length} 标的：${liqSurgeSymbols.join(', ')}`);
     }
     const rowBySym = new Map(liquid.map((r) => [r.symbol, r]));
 
@@ -654,7 +688,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
   };
 
   for (const [sym, item] of rawInputs) {
-    // 双轨 OI 门槛校验：持仓 / 挂单 / 强制展开 / 笔记触发 / 6 核心主流豁免；WS 脉冲池要求 OI ≥ $5M；常规山寨池要求 OI ≥ $8M
+    // 双轨 OI 门槛校验：持仓 / 挂单 / 强制展开 / 笔记触发 / 6 核心主流豁免；WS脉冲/OI飙升/强平暗马池要求 OI ≥ $3M；常规山寨池要求 OI ≥ $8M
     if (!exemptOiSet.has(sym) && universeRows.length > 0) {
       if (isNonCryptoAsset(sym)) continue;
       const requiredOi = pulseEligibleSet.has(sym) ? PULSE_MIN_OI_USD : ALT_SCAN_MIN_OI_USD;
@@ -769,7 +803,7 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     }
   }
 
-  // AI500 v3 多原型选票：保留 2 保底主流 + 三条可交易原型多样化 + 强关注/达标优先 + 过滤贴墙废票
+  // AI500 v3 多原型选票：聚焦 Top 4 真龙，主流币凭真实分数竞争（无达标山寨时才由主流自然补位）
   const selectedRadarPicks = selectMultiArchetypeCandidates(rankResult.ranked, {
     topN: TOP_RADAR_PICKS,
     coreMajorSet: CORE_MAJOR_SYMBOL_SET,

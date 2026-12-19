@@ -259,10 +259,10 @@ export class MarketPulseTracker {
       if (nowMs - st.lastEventAtMs > FRESH_SIGNAL_MAX_AGE_MS) continue;
       if (st.buckets.length < MIN_WARMUP_BUCKETS) continue;
 
-      // 过滤已极端透支的末期妖币（与 AI500 2.0 保持同一道防火墙）
+      // 过滤已极端透支的末期妖币（放宽至 95%/120%，避免误杀 55%-95% 健康主浪真龙）
       const chg24hPct = st.open24h > 0 ? ((st.lastPrice - st.open24h) / st.open24h) * 100 : 0;
       const amp24hPct = st.low24h > 0 ? ((st.high24h - st.low24h) / st.low24h) * 100 : 0;
-      if (Math.abs(chg24hPct) > 55 || amp24hPct > 65) continue;
+      if (Math.abs(chg24hPct) > 95 || amp24hPct > 120) continue;
 
       const win5 = st.buckets.filter((b) => b.minute >= nowMinute - 4);
       const win15 = st.buckets.filter((b) => b.minute >= nowMinute - 14);

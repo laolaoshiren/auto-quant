@@ -2130,3 +2130,177 @@ test('★★★ P0/P1：停盘/零振幅冻结盘直接归零拦截、selectMult
   assert.ok(Number.isFinite(nanRes.dimensions.breakout));
   assert.ok(Number.isFinite(nanRes.dimensions.trend));
 });
+
+test('★ V3 解锁健康高弹性真龙（55%–95%）+ OI/强平队列前置提名，同时维持插针派发重罚', () => {
+  // 1) selectPrescreenSymbols：oiSurgeSymbols 与 liqSurgeSymbols 与 pulseSymbols 并列排在队列最前，55%-95% 放行、>95% 拦截
+  const rows: RadarUniverseRow[] = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      symbol: `MAJ${i}USDT`,
+      price: 100,
+      quoteVolume24h: (30 - i) * 100_000_000,
+      changePercent24h: 1.0 + i * 0.3,
+      high24h: 104,
+      low24h: 96,
+      fundingRate: 0.0001,
+    })),
+    {
+      symbol: 'OISURGEUSDT',
+      price: 12,
+      quoteVolume24h: 35_000_000,
+      changePercent24h: 2.0,
+      high24h: 12.5,
+      low24h: 11.6,
+      fundingRate: 0.0001,
+    },
+    {
+      symbol: 'LIQSURGEUSDT',
+      price: 8,
+      quoteVolume24h: 32_000_000,
+      changePercent24h: 68.0,
+      high24h: 8.2,
+      low24h: 4.8,
+      fundingRate: -0.0004,
+    },
+    {
+      symbol: 'EXTREME99USDT',
+      price: 2.0,
+      quoteVolume24h: 80_000_000,
+      changePercent24h: 99.0,
+      high24h: 2.4,
+      low24h: 1.0,
+      fundingRate: -0.002,
+    },
+  ];
+  const picked = selectPrescreenSymbols(rows, {
+    limit: 6,
+    alwaysInclude: new Set(['MAJ0USDT']),
+    pulseSymbols: [],
+    oiSurgeSymbols: ['OISURGEUSDT', 'EXTREME99USDT'],
+    liqSurgeSymbols: ['LIQSURGEUSDT'],
+  });
+  assert.ok(picked.includes('OISURGEUSDT'), `oiSurgeSymbols 必须排入前 6，实际 ${picked.join(',')}`);
+  assert.ok(picked.includes('LIQSURGEUSDT'), `68% 健康真龙经 liqSurgeSymbols 必须排入前 6，实际 ${picked.join(',')}`);
+  assert.ok(!picked.includes('EXTREME99USDT'), `>95% 极端妖币仍须被拦截`);
+
+  // 2) byGainers / byLosers 同步放宽至 ±95%
+  const gainersRows: RadarUniverseRow[] = [
+    ...Array.from({ length: 12 }, (_, i) => ({
+      symbol: `FLAT${i}USDT`,
+      price: 10,
+      quoteVolume24h: (20 - i) * 50_000_000,
+      changePercent24h: 0.5,
+      high24h: 10.2,
+      low24h: 9.8,
+      fundingRate: 0,
+    })),
+    { symbol: 'LEADER72USDT', price: 1.72, quoteVolume24h: 60_000_000, changePercent24h: 72, high24h: 1.75, low24h: 1.0, fundingRate: 0.0001 },
+    { symbol: 'CRASH72USDT', price: 0.28, quoteVolume24h: 60_000_000, changePercent24h: -72, high24h: 1.0, low24h: 0.28, fundingRate: -0.0001 },
+  ];
+  // 0.28 -> high 1.0 / low 0.28 amp = 257% > 120% so pick a realistic short crash with amp <= 120%
+  gainersRows[gainersRows.length - 1] = {
+    symbol: 'CRASH60USDT',
+    price: 0.4,
+    quoteVolume24h: 60_000_000,
+    changePercent24h: -58,
+    high24h: 0.85,
+    low24h: 0.4,
+    fundingRate: -0.0001,
+  };
+  const glPicked = selectPrescreenSymbols(gainersRows, { limit: 10 });
+  assert.ok(glPicked.includes('LEADER72USDT'), `72% 龙头应进入涨幅队列，实际 ${glPicked.join(',')}`);
+  assert.ok(glPicked.includes('CRASH60USDT'), `-58% 龙头应进入跌幅队列，实际 ${glPicked.join(',')}`);
+
+  // 3) 健康放量实体主浪（24h +68%、ATR ≈ 4.8%、bodyRatio >= 0.50、taker >= 0.52）惩罚封顶 -4，保留 strong ≥ 75；
+  //    对照同参数但长影线插针/弱实体/主动流背离妖币维持重罚并打出警示标签
+  const k4h = makeTrendKlines({
+    count: 45,
+    startPrice: 1.0,
+    stepPct: 0.011,
+    intervalMs: 4 * 3600_000,
+    baseQuoteVol: 25_000_000,
+    takerBuyRatio: 0.59,
+  });
+  const healthy15 = makeTrendKlines({
+    count: 80,
+    startPrice: 1.0,
+    stepPct: 0.007,
+    intervalMs: 15 * 60_000,
+    baseQuoteVol: 3_000_000,
+    takerBuyRatio: 0.59,
+    lastVolMultiplier: 2.3,
+    lastBodyRatio: 0.78,
+    lastJumpPct: 0.024,
+  });
+  // 温和放大近期波幅使 ATR15m > 4.5%（同时保留实体饱满无插针）
+  for (let i = 55; i < 79; i += 1) {
+    const k = healthy15[i]!;
+    k.open = k.close * 0.962;
+    k.low = k.open * 0.996;
+    k.high = k.close * 1.004;
+  }
+  const hLast = healthy15[79]!;
+  hLast.open = healthy15[78]!.close;
+  hLast.close = hLast.open * 1.032;
+  hLast.high = hLast.close * 1.004;
+  hLast.low = hLast.open * 0.996;
+  hLast.quoteVolume = 7_500_000;
+  hLast.takerBuyQuote = hLast.quoteVolume * 0.62;
+
+  const healthyRes = scoreAi500Symbol({
+    symbol: 'SUPERDRAGONUSDT',
+    price: hLast.close,
+    quoteVolume24h: 350_000_000,
+    changePercent24h: 68,
+    fundingRate: -0.00015,
+    klines15m: healthy15,
+    klines4h: k4h,
+    openInterestUsd: 120_000_000,
+    oiChange1hPct: 4.2,
+    oiChange4hPct: 9.0,
+    btcReturn1hPct: 0.2,
+    btcReturn4hPct: 0.5,
+  });
+
+  const wicky15 = healthy15.map((k) => ({ ...k }));
+  const wLast = wicky15[79]!;
+  wLast.open = wicky15[78]!.close;
+  wLast.close = wLast.open * 1.006;
+  wLast.high = wLast.open * 1.065; // 超长上影插针
+  wLast.low = wLast.open * 0.995;
+  wLast.quoteVolume = 2_000_000; // 缩量
+  wLast.takerBuyQuote = wLast.quoteVolume * 0.43; // 主动流背离
+
+  const wickyRes = scoreAi500Symbol({
+    symbol: 'WICKTRAPUSDT',
+    price: wLast.close,
+    quoteVolume24h: 350_000_000,
+    changePercent24h: 68,
+    fundingRate: -0.00015,
+    klines15m: wicky15,
+    klines4h: k4h,
+    openInterestUsd: 120_000_000,
+    oiChange1hPct: 4.2,
+    oiChange4hPct: 9.0,
+    btcReturn1hPct: 0.2,
+    btcReturn4hPct: 0.5,
+  });
+
+  assert.ok(healthyRes.metrics.atr15mPct > 3.5, `ATR15m 应处于高弹性区间，实际 ${healthyRes.metrics.atr15mPct}%`);
+  assert.ok(
+    healthyRes.score >= 75 && healthyRes.tier === 'strong',
+    `健康放量实体主浪真龙(+68%)必须保留 strong ≥ 75 资格，实际 score=${healthyRes.score}, tags=${healthyRes.tags.join(',')}`,
+  );
+  assert.ok(
+    !healthyRes.tags.some((t) => t.startsWith('高波动警示') || t.startsWith('日内透支警示')),
+    `健康实体主浪不应贴致命警示标签，实际 ${healthyRes.tags.join(',')}`,
+  );
+  assert.ok(
+    wickyRes.tags.some((t) => t.startsWith('日内透支警示')) &&
+      wickyRes.tags.some((t) => t.includes('长上影插针')),
+    `长影插针/主动流背离妖币必须打重罚警示，实际 ${wickyRes.tags.join(',')}`,
+  );
+  assert.ok(
+    healthyRes.score - wickyRes.score >= 20,
+    `健康真龙(${healthyRes.score})与插针妖币(${wickyRes.score})应拉开显著分差`,
+  );
+});

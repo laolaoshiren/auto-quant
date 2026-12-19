@@ -13,6 +13,7 @@ import type { MarketDataService } from '../market/service.js';
 import { runManagedRadarCycle } from '../managed/cycle.js';
 import { RadarDeltaTracker } from './deltaTracker.js';
 import {
+  classifySmartMoneyDivergence,
   DerivativesFlowRestClient,
   DerivativesFlowService,
   ForceOrderLiquidationTracker,
@@ -117,7 +118,7 @@ test('★ P2.2 ForceOrderLiquidationTracker：准确区分 1h/4h 滑动窗口、
   assert.equal(tracker.getStats().trackedSymbols, 0);
 });
 
-test('★ P2.2 DerivativesFlowRestClient：5m TTL 缓存生效 + 超时/错误静默降级 null', async () => {
+test('★ P2.2 DerivativesFlowRestClient：14m TTL / 自定义 TTL 缓存生效 + globalLongShortAccountRatio 解析 + 超时/错误静默降级 null', async () => {
   let calls = 0;
   let fakeNow = BASE_MS;
 
@@ -131,6 +132,18 @@ test('★ P2.2 DerivativesFlowRestClient：5m TTL 缓存生效 + 超时/错误�
           return [
             { symbol: 'SOLUSDT', longShortRatio: '1.5400', longAccount: '0.6063', shortAccount: '0.3937', timestamp: BASE_MS - 45 * 60_000 },
             { symbol: 'SOLUSDT', longShortRatio: '1.6200', longAccount: '0.6183', shortAccount: '0.3817', timestamp: BASE_MS },
+          ];
+        },
+      };
+    }
+    if (url.includes('globalLongShortAccountRatio')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return [
+            { symbol: 'SOLUSDT', longShortRatio: '0.9600', longAccount: '0.4898', shortAccount: '0.5102', timestamp: BASE_MS - 45 * 60_000 },
+            { symbol: 'SOLUSDT', longShortRatio: '0.8400', longAccount: '0.4565', shortAccount: '0.5435', timestamp: BASE_MS },
           ];
         },
       };
@@ -155,22 +168,25 @@ test('★ P2.2 DerivativesFlowRestClient：5m TTL 缓存生效 + 超时/错误�
   });
 
   const r1 = await client.getRestMetrics('SOLUSDT', fakeNow);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(r1.topTraderPositionRatio?.ratio, 1.62);
   assert.equal(r1.topTraderPositionRatio?.delta, 0.08);
+  assert.equal(r1.globalLongShortRatio?.ratio, 0.84);
+  assert.equal(r1.globalLongShortRatio?.delta, -0.12);
   assert.equal(r1.takerLongShortRatio?.buySellRatio, 1.18);
   assert.equal(r1.takerLongShortRatio?.delta, 0.06);
 
   // 2 分钟后仍在 5m TTL 内 → 命中缓存，零网络请求
   fakeNow += 2 * 60_000;
   const r2 = await client.getRestMetrics('SOLUSDT', fakeNow);
-  assert.equal(calls, 2, '5m TTL 缓存期内不得重复请求');
+  assert.equal(calls, 3, 'TTL 缓存期内不得重复请求');
   assert.equal(r2.topTraderPositionRatio?.ratio, 1.62);
+  assert.equal(r2.globalLongShortRatio?.ratio, 0.84);
 
   // 超过 5 分钟后过期重拉
   fakeNow += 4 * 60_000;
   await client.getRestMetrics('SOLUSDT', fakeNow);
-  assert.equal(calls, 4);
+  assert.equal(calls, 6);
 
   // 超时或网络异常 → 静默降级返回 null，绝不抛错
   const slowFailClient = new DerivativesFlowRestClient({
@@ -183,6 +199,7 @@ test('★ P2.2 DerivativesFlowRestClient：5m TTL 缓存生效 + 超时/错误�
   });
   const degraded = await slowFailClient.getRestMetrics('BTCUSDT', fakeNow);
   assert.equal(degraded.topTraderPositionRatio, null);
+  assert.equal(degraded.globalLongShortRatio, null);
   assert.equal(degraded.takerLongShortRatio, null);
 });
 
@@ -232,6 +249,68 @@ test('★ P2.2 formatDerivativesFlowLine：紧凑单行格式化输出与缺省�
     }),
     null,
   );
+
+  // 含散户多空比 → 合成「聪明钱 vs 散户背离」紧凑结构行
+  const bullDivLine = formatDerivativesFlowLine({
+    ...flow,
+    globalLongShortRatio: {
+      ratio: 0.84,
+      delta: -0.12,
+      longAccountPct: 45.65,
+      shortAccountPct: 54.35,
+      timestampMs: BASE_MS,
+    },
+  });
+  assert.equal(
+    bullDivLine,
+    '强平1h 多$1.2M/空$3.8M(轧空) · 大户多空比 1.62(+0.08) · 散户多空比 0.84(-0.12) · 聪明钱多/散户空(看多背离) · 主动买卖比 1.18(+0.06)',
+  );
+
+  assert.equal(
+    classifySmartMoneyDivergence(
+      { ratio: 0.82, delta: -0.11, longAccountPct: 45, shortAccountPct: 55, timestampMs: BASE_MS },
+      { ratio: 1.45, delta: 0.14, longAccountPct: 59, shortAccountPct: 41, timestampMs: BASE_MS },
+    ),
+    'bearish_divergence',
+  );
+  const bearDivLine = formatDerivativesFlowLine({
+    symbol: 'DOGEUSDT',
+    liquidations: null,
+    topTraderPositionRatio: { ratio: 0.82, delta: -0.11, longAccountPct: 45, shortAccountPct: 55, timestampMs: BASE_MS },
+    globalLongShortRatio: { ratio: 1.45, delta: 0.14, longAccountPct: 59, shortAccountPct: 41, timestampMs: BASE_MS },
+    takerLongShortRatio: null,
+    fetchedAtMs: BASE_MS,
+  });
+  assert.equal(
+    bearDivLine,
+    '大户多空比 0.82(-0.11) · 散户多空比 1.45(+0.14) · 聪明钱空/散户多(看空背离)',
+  );
+});
+
+test('★ V3 getTopLiquidationSymbols：零网络请求复用强平滑动窗，按近 1h 总额降序并过滤稳定币/非加密/过期标的', () => {
+  const tracker = new ForceOrderLiquidationTracker();
+  const now = BASE_MS;
+  tracker.ingest(
+    [
+      { o: { s: 'SOLUSDT', S: 'BUY', ap: '200', z: '10000', q: '10000', p: '200', T: now - 10 * 60_000 } }, // $2.0M
+      { o: { s: 'PEPEUSDT', S: 'SELL', ap: '1', z: '5000000', q: '5000000', p: '1', T: now - 5 * 60_000 } }, // $5.0M
+      { o: { s: 'TINYUSDT', S: 'BUY', ap: '10', z: '2000', q: '2000', p: '10', T: now - 5 * 60_000 } }, // $20K (<50K)
+      { o: { s: 'OLDUSDT', S: 'BUY', ap: '100', z: '50000', q: '50000', p: '100', T: now - 2 * 3600_000 } }, // 仅 4h 内，不在 1h 内
+      { o: { s: 'USDCUSDT', S: 'BUY', ap: '1', z: '9999999', q: '9999999', p: '1', T: now - 2 * 60_000 } },
+      { o: { s: 'NVDAUSDT', S: 'BUY', ap: '140', z: '99999', q: '99999', p: '140', T: now - 2 * 60_000 } },
+    ],
+    now,
+  );
+  assert.deepEqual(tracker.getTopLiquidationSymbols({ limit: 5, minTotalUsd1h: 50_000, nowMs: now }), [
+    'PEPEUSDT',
+    'SOLUSDT',
+  ]);
+  assert.deepEqual(tracker.getTopLiquidationSymbols({ limit: 1, minTotalUsd1h: 50_000, nowMs: now }), [
+    'PEPEUSDT',
+  ]);
+  assert.deepEqual(tracker.getTopLiquidationSymbols({ limit: 5, minTotalUsd1h: 3_000_000, nowMs: now }), [
+    'PEPEUSDT',
+  ]);
 });
 
 test('★ Track 2 双轨 cycle 编排：脱离旧 100M 门槛、6 主流常驻且前 2 必展开、剔除美股、forcedSymbols 必展开、挂出 derivativesFlowBySymbol', async () => {
@@ -370,18 +449,16 @@ test('★ Track 2 双轨 cycle 编排：脱离旧 100M 门槛、6 主流常驻�
   });
 
   const dossierSyms = result.dossiers.map((d) => d.symbol);
-  const coreInDossiers = dossierSyms.filter((s) => (CORE_MAJOR_SYMBOLS as readonly string[]).includes(s));
 
   assert.ok(dossierSyms.includes('WAKEUSDT'), `forcedSymbols 必须无条件展开进 dossiers，实际 ${dossierSyms.join(',')}`);
-  assert.ok(coreInDossiers.length >= 2, `每轮至少强制展开前 2 个核心主流币，实际 ${coreInDossiers.join(',')}`);
   assert.ok(
     dossierSyms.some((s) => s.startsWith('ALT')),
     `脱离 100M 旧门槛后，25M-40M 优质山寨必须入选 dossiers，实际 ${dossierSyms.join(',')}`,
   );
   assert.ok(!dossierSyms.includes('NVDAUSDT') && !dossierSyms.includes('XAUUSDT'), '美股与黄金永续绝不得混入 dossiers');
   assert.ok(!dossierSyms.includes('LOWOIUSDT'), '低于 $8M OI 的山寨必须被拦截');
-  // 1 个 forced + 6 个双轨雷达高分 = 7 个展开标的
-  assert.equal(dossierSyms.length, 7, `预期 1 个 forced + 6 个双轨雷达候选共 7 个，实际 ${dossierSyms.length}: ${dossierSyms.join(',')}`);
+  // 1 个 forced + Top 4 真龙雷达高分（取消无条件强塞慢主流）= 5 个展开标的
+  assert.equal(dossierSyms.length, 5, `预期 1 个 forced + 4 个 Top 雷达候选共 5 个，实际 ${dossierSyms.length}: ${dossierSyms.join(',')}`);
   assert.equal(result.derivativesFlowBySymbol.size, dossierSyms.length, '每个展开标的都应挂出衍生品流数据');
   assert.equal(result.derivativesFlowBySymbol.get('WAKEUSDT')?.topTraderPositionRatio?.ratio, 1.45);
 });
@@ -401,6 +478,15 @@ test('★ P1-6 skipRest=true 命中 5m 内存 REST 缓存且零网络请求，�
           },
         };
       }
+      if (url.includes('globalLongShortAccountRatio')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ symbol: 'ETHUSDT', longShortRatio: '0.92', longAccount: '0.48', shortAccount: '0.52', timestamp: fakeNow }];
+          },
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -415,21 +501,24 @@ test('★ P1-6 skipRest=true 命中 5m 内存 REST 缓存且零网络请求，�
 
   // 首次全量拉取预热缓存
   const warm = await svc.getSymbolFlow('ETHUSDT', fakeNow);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(warm?.topTraderPositionRatio?.ratio, 1.35);
+  assert.equal(warm?.globalLongShortRatio?.ratio, 0.92);
 
   // 2m 后 skipRest=true 应零 I/O 直接读出缓存
   fakeNow += 2 * 60_000;
   const cached = await svc.getSymbolFlow('ETHUSDT', fakeNow, { skipRest: true });
-  assert.equal(calls, 2, 'skipRest=true 绝不可触发网络请求');
+  assert.equal(calls, 3, 'skipRest=true 绝不可触发网络请求');
   assert.equal(cached?.topTraderPositionRatio?.ratio, 1.35);
+  assert.equal(cached?.globalLongShortRatio?.ratio, 0.92);
   assert.equal(cached?.takerLongShortRatio?.buySellRatio, 1.22);
 
   // 6m 后缓存过期，skipRest=true 仍不发网络请求，安全返回 null
   fakeNow += 4 * 60_000;
   const expired = await svc.getSymbolFlow('ETHUSDT', fakeNow, { skipRest: true });
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(expired?.topTraderPositionRatio ?? null, null);
+  assert.equal(expired?.globalLongShortRatio ?? null, null);
   assert.equal(expired?.takerLongShortRatio ?? null, null);
 });
 
@@ -459,13 +548,22 @@ test('★★★ #153 P2 #7：乱序强平事件按时间有序落队可完整 pr
   const svc = new DerivativesFlowService({
     fetchImpl: async (url) => {
       reqs += 1;
-      const isSecondWave = reqs > 2;
+      const isSecondWave = reqs > 3;
       if (url.includes('topLongShortPositionRatio')) {
         return {
           ok: true,
           status: 200,
           async json() {
             return [{ symbol: 'SOLUSDT', longShortRatio: isSecondWave ? '1.75' : '1.40', timestamp: clock }];
+          },
+        };
+      }
+      if (url.includes('globalLongShortAccountRatio')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ symbol: 'SOLUSDT', longShortRatio: isSecondWave ? '0.88' : '1.05', timestamp: clock }];
           },
         };
       }
@@ -481,14 +579,16 @@ test('★★★ #153 P2 #7：乱序强平事件按时间有序落队可完整 pr
   });
 
   await svc.getSymbolFlow('SOLUSDT', clock);
-  assert.equal(reqs, 2);
+  assert.equal(reqs, 3);
 
   clock += 16 * 60_000;
   const step3Warm = await svc.getSymbolFlow('SOLUSDT', clock, { skipRest: true });
-  assert.equal(reqs, 2, '16m 时 skipRest=true 仍在 20m 暖缓存窗内，不发网络请求');
+  assert.equal(reqs, 3, '16m 时 skipRest=true 仍在 20m 暖缓存窗内，不发网络请求');
   assert.equal(step3Warm?.topTraderPositionRatio?.ratio, 1.4);
+  assert.equal(step3Warm?.globalLongShortRatio?.ratio, 1.05);
 
   const step4Refreshed = await svc.getSymbolFlow('SOLUSDT', clock);
-  assert.equal(reqs, 4, '超过 14m 主 TTL 后，Step 4 全量调用必须正常刷新');
+  assert.equal(reqs, 6, '超过 14m 主 TTL 后，Step 4 全量调用必须正常刷新');
   assert.equal(step4Refreshed?.topTraderPositionRatio?.ratio, 1.75);
+  assert.equal(step4Refreshed?.globalLongShortRatio?.ratio, 0.88);
 });

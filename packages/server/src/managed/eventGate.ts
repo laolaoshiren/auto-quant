@@ -294,3 +294,166 @@ export function classifyBtcMacroRegime(
     riskMultiplierFor,
   };
 }
+
+/* -------------------------------------------------------------------------- */
+/*  Market Regime V2: BTC 4h Macro + Universe Breadth + Median ATR15m          */
+/* -------------------------------------------------------------------------- */
+
+export type MarketRegimeV2 = 'trend_bull' | 'trend_bear' | 'range_active' | 'dead_chop';
+
+export interface MarketRegimeV2Input {
+  btcKlines4h: readonly Kline[];
+  /** 全市场已收盘 4h 上涨标的占比 ∈ [0, 1]（可选）。 */
+  universeBreadth4hUpRatio?: number | null;
+  /** 全市场 15m Wilder ATR% 中位数（%，可选）。 */
+  universeMedianAtr15mPct?: number | null;
+  /** 可选当前时间戳（ms），严格零前视过滤未收盘 K 线。 */
+  nowMs?: number;
+  /** 透传给 `classifyBtcMacroRegime` 的逆势风险乘数（默认 0.5）。 */
+  counterTrendRiskMultiplier?: number;
+  erLookback?: number;
+  atrPeriod?: number;
+}
+
+export interface MarketRegimeV2Result {
+  regime: MarketRegimeV2;
+  trendWeight: number;
+  sweepWeight: number;
+  riskScale: number;
+  summary: string;
+  btcMacro: BtcMacroRegimeResult;
+}
+
+/**
+ * 全市场格局识别器 V2（零 I/O、严格零前视，保留 `classifyBtcMacroRegime` 100% 向后兼容）。
+ * 综合 BTC 4h 宏观格局、全市场 4h 上涨广度与 15m ATR% 中位数，区分：
+ *   - `trend_bull`: 趋势多头主浪（偏重趋势剧本，禁用逆势扫损反转）
+ *   - `trend_bear`: 趋势空头主浪（偏重趋势空头，禁用逆势扫损反转）
+ *   - `range_active`: 高活性震荡轮动（启用震荡扫损回收剧本 B，降低趋势追击权重）
+ *   - `dead_chop`: 缩量死水横盘（显著降风险，关闭趋势与扫损剧本防磨损）
+ */
+export function classifyMarketRegimeV2(input: MarketRegimeV2Input): MarketRegimeV2Result {
+  const btcMacro = classifyBtcMacroRegime(input.btcKlines4h, {
+    nowMs: input.nowMs,
+    counterTrendRiskMultiplier: input.counterTrendRiskMultiplier,
+    erLookback: input.erLookback,
+    atrPeriod: input.atrPeriod,
+  });
+
+  const rawBreadth = input.universeBreadth4hUpRatio;
+  const breadthUp =
+    rawBreadth !== undefined && rawBreadth !== null && Number.isFinite(rawBreadth)
+      ? Math.max(0, Math.min(1, rawBreadth))
+      : null;
+
+  const rawMedianAtr = input.universeMedianAtr15mPct;
+  const medianAtr =
+    rawMedianAtr !== undefined && rawMedianAtr !== null && Number.isFinite(rawMedianAtr) && rawMedianAtr >= 0
+      ? rawMedianAtr
+      : null;
+
+  let closedCount = 0;
+  for (const k of input.btcKlines4h) {
+    if (!Number.isFinite(k.close) || k.close <= 0) continue;
+    if (input.nowMs !== undefined && Number.isFinite(input.nowMs) && k.closeTime > input.nowMs) continue;
+    closedCount += 1;
+  }
+
+  let regime: MarketRegimeV2 = 'range_active';
+  let trendWeight = 0.35;
+  let sweepWeight = 1.0;
+  let riskScale = 0.75;
+
+  const isLowVolDead =
+    (medianAtr !== null && medianAtr < 0.45 && btcMacro.regime === 'range_chop' && btcMacro.efficiencyRatio < 0.25) ||
+    (medianAtr === null &&
+      closedCount >= 50 &&
+      btcMacro.regime === 'range_chop' &&
+      btcMacro.atr4hPct < 0.45 &&
+      Math.abs(btcMacro.emaSpreadPct) < 0.5 &&
+      btcMacro.efficiencyRatio < 0.2);
+
+  const breadthBullOverride =
+    btcMacro.regime === 'range_chop' &&
+    breadthUp !== null &&
+    breadthUp >= 0.72 &&
+    btcMacro.ema20 >= btcMacro.ema50 &&
+    (medianAtr === null || medianAtr >= 0.6);
+
+  const breadthBearOverride =
+    btcMacro.regime === 'range_chop' &&
+    breadthUp !== null &&
+    breadthUp <= 0.28 &&
+    btcMacro.ema20 <= btcMacro.ema50 &&
+    (medianAtr === null || medianAtr >= 0.6);
+
+  if (isLowVolDead) {
+    regime = 'dead_chop';
+    trendWeight = 0;
+    sweepWeight = 0;
+    riskScale = 0.3;
+  } else if (closedCount < 50) {
+    regime = 'range_active';
+    trendWeight = 0.5;
+    sweepWeight = 0.5;
+    riskScale = 0.7;
+  } else if (btcMacro.regime === 'bull_trend') {
+    if (breadthUp !== null && breadthUp < 0.42) {
+      // BTC 独拉但全市场广度背离走弱 → 降级为高活性震荡/分化
+      regime = 'range_active';
+      trendWeight = 0.4;
+      sweepWeight = 0.8;
+      riskScale = 0.75;
+    } else {
+      regime = 'trend_bull';
+      trendWeight = 1.0;
+      sweepWeight = 0;
+      riskScale = breadthUp === null || breadthUp >= 0.55 ? 1.0 : 0.85;
+    }
+  } else if (btcMacro.regime === 'bear_trend') {
+    if (breadthUp !== null && breadthUp > 0.58) {
+      regime = 'range_active';
+      trendWeight = 0.4;
+      sweepWeight = 0.8;
+      riskScale = 0.75;
+    } else {
+      regime = 'trend_bear';
+      trendWeight = 1.0;
+      sweepWeight = 0;
+      riskScale = breadthUp === null || breadthUp <= 0.45 ? 1.0 : 0.85;
+    }
+  } else if (breadthBullOverride) {
+    regime = 'trend_bull';
+    trendWeight = 0.85;
+    sweepWeight = 0;
+    riskScale = 0.9;
+  } else if (breadthBearOverride) {
+    regime = 'trend_bear';
+    trendWeight = 0.85;
+    sweepWeight = 0;
+    riskScale = 0.9;
+  }
+
+  const labelMap: Readonly<Record<MarketRegimeV2, string>> = {
+    trend_bull: '趋势多头',
+    trend_bear: '趋势空头',
+    range_active: '活跃震荡',
+    dead_chop: '死水横盘',
+  };
+  const extras: string[] = [];
+  if (breadthUp !== null) extras.push(`广度涨比 ${(breadthUp * 100).toFixed(0)}%`);
+  if (medianAtr !== null) extras.push(`中位ATR15m ${medianAtr.toFixed(2)}%`);
+  const extraText = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+  const summary =
+    `${labelMap[regime]}(${regime}${extraText}) · ` +
+    `趋势权重 ${trendWeight.toFixed(2)} / 扫损权重 ${sweepWeight.toFixed(2)} / 风险系数 ${riskScale.toFixed(2)}×`;
+
+  return {
+    regime,
+    trendWeight,
+    sweepWeight,
+    riskScale,
+    summary,
+    btcMacro,
+  };
+}
