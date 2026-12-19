@@ -17,13 +17,13 @@
 | 1 | 本文件 | 规则与边界 | 3 分钟 |
 | 2 | [`docs/PROJECT-GOALS.md`](PROJECT-GOALS.md) | **北极星**：项目目标、优先级、明确不做的事、当前阶段 | 3 分钟 |
 | 3 | [`README.md`](../README.md) | 这个产品是什么、控制台怎么用、有哪些已实现/暂缓的功能 | 8 分钟 |
-| 4 | [`docs/WORKFLOW-DSH.md`](WORKFLOW-DSH.md) | **怎么干活**：多 Agent / DSH 环境下的任务拆分、验证矩阵、证据落盘。只看规则不落地的人会反复犯同一类错 | 10 分钟 |
+| 4 | [`docs/WORKFLOW.md`](WORKFLOW.md) | **怎么干活**：Antigravity / 多代理环境下的任务拆分、验证矩阵、证据落盘。只看规则不落地的人会反复犯同一类错 | 10 分钟 |
 | 5 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | **为什么**这样设计。关键工程决策表（条件单端点、WS 路由、权重预算…）在这里 | 10 分钟 |
 | 6 | [`docs/MODULES.md`](MODULES.md) | **改哪个文件**。含八条扩展配方与类型级约束清单 | 10 分钟，之后按需回查 |
 | 7 | 下面这五个文件 | 任何改动都会碰到的东西 | 30 分钟 |
 | 8 | [`docs/DEVELOPMENT.md`](DEVELOPMENT.md) | 怎么跑、怎么测、常见陷阱 | 按需 |
 
-> **本地记忆入口**（不入库）：新会话还应读 `.dsh/START-HERE.md`（当前状态 + 未闭环任务 + 协议）。
+> **本地记忆入口**（不入库）：根目录 `AGENTS.md`（每轮自动加载）直接索引 `.agents/local/state.md`、`.agents/local/tasks.md`、`.agents/local/lessons.md` 与 `.agents/local/references/`。
 
 ### 第 7 项：必须读的五个文件
 
@@ -270,7 +270,7 @@ npm test            # 必须全绿（用例数看它自己打印的 `# tests`，
 > *"主密钥和数据库放在一起就等于明文凭据：拿到这两样就能解密出交易所 API Secret。"*
 
 不要用 `git add -f` 绕过。同理不要提交 `.env.*`、`*.pem`、`deploy.local.ps1`，
-以及 AI 代理的会话目录（`.dsh/`、`.claude/`、`.cursor/` 等——那里有完整对话历史，
+以及 AI 代理的本地会话/私有记忆目录（`.agents/local/`、`.local/`、`.dsh/`、`.claude/`、`.cursor/` 等——那里有完整对话历史、本地参考资料与备份，
 经常包含粘贴过的密钥和服务器地址）。
 
 ### 4.2 不要为了让测试通过而削弱风控
@@ -550,7 +550,7 @@ Jev 日志的时间跨度只有 40 分钟
 **背景**：一次迭代里，**同一类误判被独立报了三次**（三次都由 AI 代理作出）——都是把**项目自己的标准安装路径**当成了站点专属信息。这类误判会造成实质损害：把 `/opt/<应用目录>` 改成占位符，会让**部署文档与脚本失去可执行性**（照抄即失败）。
 
 ### 7.1 **不算**站点专属信息（不要为它们做"清理"）
-- **本项目的标准安装路径**：`/opt/<应用目录>`、`<部署根>/data/`、`<部署根>/.dsh/backups/` 等"跟着部署文档走"的路径 —— `deploy/README.md`、`docs/DEPLOYMENT.md`、`deploy/install.sh` 的 `INSTALL_DIR` 都公开写着它。
+- **本项目的标准安装路径**：`/opt/<应用目录>`、`<部署根>/data/`、`<部署根>/.local/backups/` 等"跟着部署文档走"的路径 —— `deploy/README.md`、`docs/DEPLOYMENT.md`、`deploy/install.sh` 的 `INSTALL_DIR` 都公开写着它。
 - **容器 / 网络通用地址**：Docker 默认网关与通配地址、云厂商元数据端点 —— 技术文档里的常规写法。
 - **第三方产品的固定路径**（例如某网关容器内的卷路径）。
 
@@ -565,4 +565,4 @@ Jev 日志的时间跨度只有 40 分钟
 
 ### 7.4 两条操作纪律
 1. **不要做全局替换** —— 把标准安装路径改成占位符属于**过度清理**，会破坏文档与脚本的可执行性。
-2. **新增"含本地环境信息"的目录时，必须在同一次改动里加进 `scripts/deploy.ps1` 的排除列表** —— 该脚本打包**整个工作树**、**不读 `.gitignore`**。`.dsh/` 与 `.agent-teams/` 都属此类（后者曾会随部署上传，已修 `bff75b4`）。部署前用 `git check-ignore` 与排除列表**逐目录对照**，别只看 `.gitignore`。
+2. **新增"含本地环境信息"的目录时，必须在同一次改动里加进 `scripts/deploy.ps1` 的排除列表** —— 该脚本打包**整个工作树**、**不读 `.gitignore`**。`.agents/`、`.local/`、`.dsh/` 与 `.agent-teams/` 都属此类（后者曾会随部署上传，已修 `bff75b4`）。部署前用 `git check-ignore` 与排除列表**逐目录对照**，别只看 `.gitignore`。

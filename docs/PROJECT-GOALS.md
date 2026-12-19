@@ -1,7 +1,7 @@
 # auto-quant 项目目标（长期文件，很少变）
 
 > **这是项目的"北极星"。** 任何迭代开始前先读它；改它需要用户拍板。
-> 状态与进度不写在这里（在本地 `.dsh/state.md`），任务清单不写在这里（在本地 `.dsh/ledger/`）。
+> 状态与进度不写在这里（在本地 `.agents/local/state.md`），任务清单不写在这里（在本地 `.agents/local/tasks.md`）。
 > 详细规则见 [`AGENTS.md`](AGENTS.md)（工程不变量）与根目录 `AGENTS.md`（协作偏好，不入库）。
 
 ---
@@ -49,7 +49,7 @@
 | 替 magpie 网关做上游选择/路由/分组/熔断 | 网关的事实由网关掌握（见 `docs/AGENTS.md` magpie 边界节） |
 | 为"跑通"放宽风控参数 | 绝对禁止；需要放宽 → 产品决策，先说明 |
 | 引入需要编译的原生依赖 | `node:sqlite` 等刻意的无构建选择（`docs/DEVELOPMENT.md`） |
-| 站点信息入仓库 | 只写本地不入库文件（根 `AGENTS.md`、`deploy.local.ps1`、`.dsh/`） |
+| 站点信息入仓库 | 只写本地不入库文件（根 `AGENTS.md`、`deploy.local.ps1`、`.agents/local/`、`.local/`） |
 
 ## 4.1 长期开发方针（2026-11-26 更新）
 
@@ -91,13 +91,14 @@ node scripts/generate-notices.mjs --check   # 改依赖时
 
 | 要什么 | 去哪 |
 |---|---|
-| 现在做到哪、下一步 | `.dsh/state.md`（本地） |
-| 未闭环任务 | `.dsh/ledger/OPEN.md`（本地） |
-| 怎么干活（Antigravity / `/swarm` / 验证 / 部署） | [`WORKFLOW-DSH.md`](WORKFLOW-DSH.md) |
+| 现在做到哪、下一步 | `.agents/local/state.md`（本地） |
+| 未闭环任务 | `.agents/local/tasks.md`（本地） |
+| 怎么干活（Antigravity / `/swarm` / 验证 / 部署） | [`WORKFLOW.md`](WORKFLOW.md) |
 | 工程不变量与禁止项 | [`AGENTS.md`](AGENTS.md) |
 | 为什么这样设计 | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
 | 改哪个文件 | [`MODULES.md`](MODULES.md) |
 | 智能托管 2.0 架构与里程碑总表 | [`AI-MANAGED-2.0-SPEC.md`](AI-MANAGED-2.0-SPEC.md) |
-| 历史教训（按主题） | `.dsh/ENGINEERING-LESSONS.md`（本地） |
+| 历史教训（按主题） | `.agents/local/lessons.md`（本地） |
+| 真实参考基准（调研必读） | `.agents/local/references/`（本地） |
 | 交易循环拆分计划 | [`REFACTOR-autoTrader.md`](REFACTOR-autoTrader.md) |
 | 路线图 | [`../ROADMAP.md`](../ROADMAP.md) |

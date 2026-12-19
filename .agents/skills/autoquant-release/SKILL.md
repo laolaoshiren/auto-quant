@@ -56,7 +56,7 @@ description: >-
    - 核对线上 `build-info.json`：`commitShort` 等于本地 `git rev-parse --short HEAD` 且 `dirty` 为 `false`；
    - 核对 `/api/health`：`ok: true`、`staleTraders: []`、`unhandledRejections: 0`；
    - 确认主进程为单一 `node .../packages/server/dist/index.mjs`（零 `tsx`/`esbuild` 进程）；
-   - 跑一次 `pwsh -File .dsh/live-check.ps1 -Hours 1` 确认在跑机器人无启动报错、保护单完整。
+   - 跑一次 `pwsh -File .agents/local/live-check.ps1 -Hours 1` 确认在跑机器人无启动报错、保护单完整。
 
 ---
 
@@ -81,6 +81,7 @@ description: >-
    - 完整的功能改动 / Bug 修复 → 执行**单次** `git push origin main`（确认距上次 push ≥ 5 分钟；禁 `gh` 轮询、禁批量 API、禁 `git ls-remote` 探测）；
    - 预期还要多次协商微调的短期小改 → 暂留本地 commit，定稿后再合推一次。
 2. **记忆骨架收尾**：
-   - 更新 `.dsh/state.md`（保持 ≤ 100 行，记录最新 `HEAD`、本轮改动、线上状态与下一步）；
-   - 推进 `.dsh/ledger/OPEN.md` 中已闭环条目；
-   - 若有架构/策略级决策，补一条 `docs/decisions/ADR-*.md`；若有可复用踩坑，追加 `.dsh/ENGINEERING-LESSONS.md`。
+   - 更新 `.agents/local/state.md`（保持 ≤ 100 行，记录最新 `HEAD`、本轮改动、线上状态与下一步）；
+   - 推进 `.agents/local/tasks.md` 中已闭环条目；
+   - 部署自动在 `.local/backups/` 生成本地 `git bundle` 备份（保留最近 5 份）；
+   - 若有架构/策略级决策，补一条 `docs/decisions/ADR-*.md`；若有可复用踩坑，追加 `.agents/local/lessons.md`。

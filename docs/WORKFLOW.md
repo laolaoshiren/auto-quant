@@ -1,7 +1,7 @@
 # AI 协作工作流手册：在 auto-quant 上做可持续、可审查、可回滚的迭代
 
-> **本文是"怎么干活"的操作手册**（2026-12-06 升级适配 **Antigravity + `/swarm` + 按需 Skills + 单进程预编译部署 + 内置浏览器闭环**）。
-> 规则来源：`AGENTS.md`（本地协作、防回退红线与 GitHub 纪律，**不入库**）、`docs/AGENTS.md`（工程不变量与验证阶梯）、`docs/DEVELOPMENT-WORKFLOW.md`（闭环流程与台账）、`.agents/skills/`（按需执行手册：`autoquant-release` / `autoquant-live-patrol`）。
+> **本文是"怎么干活"的操作手册**（2026-12-19 升级为 **Antigravity 原生双层工作区：`.agents/` + `.local/`**，彻底移除旧 `.dsh/` 遗留）。
+> 规则来源：`AGENTS.md`（本地协作、防回退红线与 GitHub 纪律，**不入库**）、`docs/AGENTS.md`（工程不变量与验证阶梯）、`docs/DEVELOPMENT-WORKFLOW.md`（闭环流程与台账）、`.agents/skills/`（按需执行手册：`autoquant-release` / `autoquant-live-patrol` / `autoquant-strategy-research`）。
 >
 > 适用对象：接手本仓库的 AI 代理（单代理或 `/swarm` 多代理团队）与人类开发者。
 
@@ -9,7 +9,7 @@
 
 ## 0. 一句话版本
 
-**每个迭代 = 「发现/定标 → 并行实现或单点直修 → 全量门禁验收 → 独立审查（复杂改动） → 更新精简 `state.md` → 提交 → 增量部署并回读线上 → 自动单次推送备份」，站点信息永不入库。**
+**每个迭代 = 「发现/定标 → 并行实现或单点直修 → 全量门禁验收 → 独立审查（复杂改动） → 更新精简 `.agents/local/state.md` → 提交 → 增量部署并回读线上 → 自动单次推送备份」，站点信息永不入库。**
 
 ---
 
@@ -32,7 +32,7 @@
 |---|---|---|
 | 单点 Bug 修复、单模块小改动（1–3 文件） | 单代理直接完成 | 改完跑对应门禁，不额外开子代理空耗 |
 | UI 改动与线上页面巡检 | 内置 `browser` 子代理 | 直连目标页交互与深/浅主题核验（已废止旧 `playwright-core` 脚本）；**验收完必须先关自己打开的调试标签页再终止子代理** |
-| 发布验收 / 线上巡检 | 按需 Workspace Skills | 分别遵循 `.agents/skills/autoquant-release/SKILL.md` 与 `.agents/skills/autoquant-live-patrol/SKILL.md` |
+| 发布验收 / 线上巡检 / 策略调研 | 按需 Workspace Skills | 分别遵循 `.agents/skills/autoquant-release/SKILL.md`、`.agents/skills/autoquant-live-patrol/SKILL.md` 与 `.agents/skills/autoquant-strategy-research/SKILL.md` |
 | 跨多模块大清理 / 大重构（用户触发 `/swarm`） | **`/swarm` 隔离工作树并行** | 每位作者用 `workspace:"share"`、写作用域零重叠 + 配 1 名只读 `verifier` 审查 + 1 名 `integrator` 主线合入回归 |
 | 跨多目录只读深度排查 | `research` 只读子代理 | 不改文件，只回传带行号证据的报告 |
 
@@ -94,7 +94,7 @@
 ### 6.1 提交
 
 - **一行清晰标题**，Conventional Commits 前缀（`fix(trader): ...`、`feat(managed): ...`、`refactor(cleanup): ...`）。
-- 不写站点信息、不写冗余过程日志（那些进 `.dsh/`）。
+- 不写站点信息、不写冗余过程日志（那些进 `.agents/local/` 或 `.local/`）。
 
 ### 6.2 推送（2026-11-26 更新）
 
@@ -132,25 +132,27 @@
 | --- | --- | --- | --- |
 | 长期·目标 | `docs/PROJECT-GOALS.md` | ✅ | 很少（用户拍板） |
 | 长期·决策 | `docs/decisions/ADR-*.md` | ✅ | 每次重大决策 |
-| 中期·状态 | `.dsh/state.md`（严控 ≤ 100 行，超长先归档） | ❌ | **每轮收尾** |
-| 中期·任务 | `.dsh/ledger/OPEN.md`（完整历史见 `.dsh/archive/legacy-2026-11/缺陷台账.md`） | ❌ | 每次任务变化 |
-| 中期·教训 | `.dsh/ENGINEERING-LESSONS.md` | ❌ | 遇到新教训 |
+| 中期·状态 | `.agents/local/state.md`（严控 ≤ 100 行，超长先归档） | ❌ | **每轮收尾** |
+| 中期·任务 | `.agents/local/tasks.md`（历史归档见 `.local/archive/dsh-legacy/`） | ❌ | 每次任务变化 |
+| 中期·教训 | `.agents/local/lessons.md` | ❌ | 遇到新教训 |
+| 本地真实参考 | `.agents/local/references/`（策略/对标调研必先核读） | ❌ | 沉淀新基准时 |
+| 本机运行产物 | `.local/`（`backups/`、`cache/`、`demo-data/`、`archive/`） | ❌ | 自动管理 |
 
-**入口**：`.dsh/START-HERE.md`（新会话先读它：60 秒协议 + 指针表）。
+**入口**：根目录 `AGENTS.md`（Antigravity 每轮自动加载，直接内嵌索引表，无需二次跳转）。
 
-**开场（每次会话，约 60 秒）**：
+**开场（每次会话，约 30 秒）**：
 
 1. 读 `docs/PROJECT-GOALS.md` —— 目标、优先级、明确不做的事；
-2. 读 `.dsh/state.md` —— 做到哪、下一步、卡点；
-3. 读 `.dsh/ledger/OPEN.md` —— 未闭环任务；
-4. `git status` / `git log --oneline -10` —— 磁盘事实；
-5. 不一致 → 先写进 state，再动手；**不要用"应该是这样"补齐**。
+2. 读 `.agents/local/state.md` —— 做到哪、下一步、卡点；
+3. 读 `.agents/local/tasks.md` —— 未闭环任务；
+4. 涉及策略/雷达/Prompt 对标调研时，必读 `.agents/local/references/` 与 `.agents/local/lessons.md`；
+5. `git status` / `git log --oneline -8` —— 磁盘事实；
+6. 不一致 → 先写进 `.agents/local/state.md`，再动手；**不要用"应该是这样"补齐**。
 
-**收尾（每轮）**：更新 `state.md` → 推进台账 → 重要决定写 ADR → `commit`。
-**没更新 state 的迭代 = 没做完。**
+**收尾（每轮）**：更新 `.agents/local/state.md` → 推进 `.agents/local/tasks.md` → 重要决定写 ADR → `commit`。
+**没更新 `.agents/local/state.md` 的迭代 = 没做完。**
 
-**每周对账**：读 GOALS + state + 最近 7 天 `git log --stat`，输出「目标偏差报告」（不自动改代码）。
-提示词模板见 `.dsh/START-HERE.md` §3。
+**每周对账**：读 GOALS + `.agents/local/state.md` + 最近 7 天 `git log --stat`，输出「目标偏差报告」（不自动改代码）。
 
 ---
 
@@ -167,7 +169,7 @@
 | 7 | 写了但没接线（`validateStartingBalance`、`assessSignal`） | 新功能必须"生产方式被调用"才算完成 |
 | 8 | 金额/手续费只在 `trades.insert()` 一层算 | 不要在调用点各算一遍 |
 | 9 | 风控参数绝不为了"跑通"放宽 | 需要放宽 → 产品决策，先说明 |
-| 10 | 提交信息写成一页纸会被公开 | 一行标题；过程进 `.dsh/` |
+| 10 | 提交信息写成一页纸会被公开 | 一行标题；过程进 `.agents/local/` |
 | 11 | 环形缓冲日志会丢观测数据 | 需要跨时间的观测主动落盘 `.jsonl` |
 | 12 | CI 的 notices 校验原先不存在 | 已加；改依赖后必须 `--check` |
 | 13 | 生产跑 `tsx` 会拖入 `esbuild` 与多进程常驻开销 | 生产统一走 `build:server` 单进程 `dist/index.mjs`，重库惰性加载 |
@@ -180,14 +182,15 @@
 
 ```text
 □ 读 docs/PROJECT-GOALS.md（目标/优先级有没有变？）
-□ 读 .dsh/state.md（上次做到哪、下一步、卡点）
+□ 读 .agents/local/state.md（上次做到哪、下一步、卡点）
 □ git status 干净？HEAD 是什么？
-□ .dsh/ledger/OPEN.md 里有没有未闭环条目？
+□ .agents/local/tasks.md 里有没有未闭环条目？
+□ 若涉及策略/对标/Prompt，是否先核读了 .agents/local/references/ 与 lessons.md？
 □ 本次属于正常完整改动（验证后自动单次 push）还是短期微调暂存？
 □ 并行改动是否切分到写作用域不重叠？
 □ 交易链路是否被碰到？碰到就必须 sim（18/18）+ 独立验证。
 □ 有站点信息要写吗？→ 只写本地不入库文件。
-□ 收尾时更新 .dsh/state.md（保持 ≤ 100 行）了吗？（没更新 = 没做完）
+□ 收尾时更新 .agents/local/state.md（保持 ≤ 100 行）了吗？（没更新 = 没做完）
 ```
 
 ---

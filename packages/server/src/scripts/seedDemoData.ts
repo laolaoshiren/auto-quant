@@ -21,10 +21,10 @@
  * ## 用法
  *
  * ```bash
- * npm run seed:demo                 # 默认写 .dsh/demo-data（与真实 data/ 隔离）
+ * npm run seed:demo                 # 默认写 .local/demo-data（与真实 data/ 隔离）
  * npm run seed:demo:clean           # 只清理演示库
  * npm run seed:demo -- --scale 3    # 三倍规模（压力测试）
- * npm run seed:demo -- --data-dir .dsh/demo-data-b
+ * npm run seed:demo -- --data-dir .local/demo-data-b
  * ```
  *
  * 指向哪个库由这四者决定（优先级从高到低）：
@@ -32,7 +32,7 @@
  * 1. `--data-dir <path>` 命令行参数；
  * 2. 环境变量 `DATA_DIR`（`DATA_DIR=... npm run seed:demo`）—— 显式指定，永远优先；
  * 3. `.env` 里的 `DATA_DIR` —— **但仅当它不指向真实 `data/` 时**；
- * 4. 以上都没有（或 `.env` 指的正是真实库）→ `.dsh/demo-data`。
+ * 4. 以上都没有（或 `.env` 指的正是真实库）→ `.local/demo-data`。
  *
  * ## 为什么 `.env` 指向 `data/` 时要**忽略**它
  *
@@ -40,7 +40,7 @@
  * 原样照抄，一台全新机器上"一条命令"就会直接撞上拒绝 —— 那不是安全，是
  * **没人能跑通**。而安全承诺仍然完整：
  *
- *   · 想灌演示库 → `npm run seed:demo`（默认 `.dsh/demo-data`）；
+ *   · 想灌演示库 → `npm run seed:demo`（默认 `.local/demo-data`）；
  *   · 显式 `--data-dir ./data` 或 `DATA_DIR=./data` → **拒绝**（要加
  *     `--allow-real-dir` 二次确认）。
  *
@@ -55,7 +55,7 @@
  * | --- | --- | --- |
  * | `demoCycle.ts` | 真实库（`[DEMO]` 前缀） | **一条**决策周期，跑完整流水线（要联网、要模型） |
  * | `simulate.ts` | 临时库 | 全生命周期回放，控制台看不到 |
- * | `seedDemoData.ts`（本入口） | **演示库**（默认 `.dsh/demo-data`） | **规模化、多形态**的确定性数据，控制台直接看 |
+ * | `seedDemoData.ts`（本入口） | **演示库**（默认 `.local/demo-data`） | **规模化、多形态**的确定性数据，控制台直接看 |
  */
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -66,8 +66,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..', '..', '..');
 /** 真实数据库目录 —— 演示数据**永远不写这里**。 */
 const REAL_DATA_DIR = path.join(REPO_ROOT, 'data');
-/** 默认演示库目录。`.dsh/` 是本地目录（不入库，部署脚本也排除它）。 */
-const DEFAULT_DEMO_DIR = path.join(REPO_ROOT, '.dsh', 'demo-data');
+/** 默认演示库目录。`.local/` 是本地目录（不入库，部署脚本也排除它）。 */
+const DEFAULT_DEMO_DIR = path.join(REPO_ROOT, '.local', 'demo-data');
 
 const argv = process.argv.slice(2);
 const hasFlag = (name: string): boolean => argv.includes(`--${name}`);
@@ -158,7 +158,7 @@ if (isRealDataDir && !hasFlag('allow-real-dir')) {
       '',
       '  请改用独立目录（默认即可）：',
       '    npm run seed:demo',
-      '    npm run seed:demo -- --data-dir .dsh/demo-data',
+      '    npm run seed:demo -- --data-dir .local/demo-data',
       '',
       '  如果你**明确知道**这台机器没有真实数据、就是要灌自己的开发库，',
       '  再加 --allow-real-dir 显式确认。',

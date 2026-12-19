@@ -21,7 +21,7 @@
 想理解**为什么这样设计** → [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 想知道**某个功能该改哪个文件** → [`docs/MODULES.md`](docs/MODULES.md)
 如果你是**没有上下文的新 AI 会话** → [`docs/AGENTS.md`](docs/AGENTS.md)
-多 Agent / DSH 环境下怎么落地这套流程（任务拆分、验证矩阵、证据落盘）→ [`docs/WORKFLOW-DSH.md`](docs/WORKFLOW-DSH.md)
+Antigravity / 多代理环境下怎么落地这套流程（任务拆分、验证矩阵、证据落盘）→ [`docs/WORKFLOW.md`](docs/WORKFLOW.md)
 
 最短路径：
 

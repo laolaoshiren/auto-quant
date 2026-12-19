@@ -18,7 +18,7 @@
  * | --- | --- | --- |
  * | `demoCycle.ts` | 真实库 | **一条**决策周期，跑完整流水线（要联网、要模型） |
  * | `simulate.ts` | **临时库** | 全生命周期回放，控制台看不到 |
- * | `seedDemoData.impl.ts`（本文件） | **演示库**（默认 `.dsh/demo-data`） | **规模化**的确定性数据，控制台能直接看 |
+ * | `seedDemoData.impl.ts`（本文件） | **演示库**（默认 `.local/demo-data`） | **规模化**的确定性数据，控制台能直接看 |
  *
  * 三者互补：`demoCycle` 证明"流水线是通的"，`simulate` 验证"交易逻辑是对的"，
  * 而本文件负责**版面与性能**这一层 —— 它是唯一能回答"列表长到 40 行时
@@ -42,11 +42,11 @@
  * ## 用法（入口在 `seedDemoData.ts`，它负责选演示库）
  *
  * ```bash
- * npm run seed:demo                 # 默认写 .dsh/demo-data
+ * npm run seed:demo                 # 默认写 .local/demo-data
  * npm run seed:demo:clean           # 只清理
  * npm run seed:demo -- --scale 3    # 三倍（压力）
  * npm run seed:demo -- --keep       # 保留现有数据，什么都不做
- * npm run seed:demo -- --data-dir .dsh/demo-data-b
+ * npm run seed:demo -- --data-dir .local/demo-data-b
  * ```
  *
  * ## 三条设计约束

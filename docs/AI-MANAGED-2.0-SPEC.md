@@ -1,7 +1,7 @@
 # 智能托管 2.0（`ai_managed` 2.0）架构规范与里程碑总表
 
 > **单一真相源（防上下文压缩 / 跨会话走偏）**  
-> 本文件是 `ai_managed` 2.0 工程的永久架构蓝图与进度总表。任何新会话或 `/goal` 推进某个里程碑之前，必须先读本文件与本地 `.dsh/state.md`。  
+> 本文件是 `ai_managed` 2.0 工程的永久架构蓝图与进度总表。任何新会话或 `/goal` 推进某个里程碑之前，必须先读本文件与本地 `.agents/local/state.md`。  
 > 配套架构决策：[`decisions/ADR-0005-ai-managed-2-architecture.md`](decisions/ADR-0005-ai-managed-2-architecture.md)。
 
 ---
@@ -32,7 +32,7 @@
 | **K 线三周期契约** | `ai_managed` 2.0 固定使用 **`4h`（大趋势）+ `15m`（结构与突破）+ `1m`（精准入场与止损位置）** 各 30 根干净 OHLCV。 |
 | **高观望纪律** | 宁可连续多轮 `WATCH`，绝不强行开仓；入场必须同时满足「雷达评分达标 + 结构位置合理 + 量能/资金流确认 + 可验证失效位」。 |
 | **大盈亏比保护** | `ai_managed` 默认关闭会提前砍死波段赢家的早期 `drawdown_guard`；依靠「交易所侧止损/结构上移止损 + 持仓论点 `thesis`（时间止损 & MAE 硬检查）+ 分批减仓留底仓」放大盈亏比。 |
-| **每步可验证** | 每个子任务完成后必须过 `npm run typecheck` + `npm test`（碰交易链路加 `npm run sim` 18/18）+ 独立 commit + 更新本文件勾选框与 `.dsh/state.md`。 |
+| **每步可验证** | 每个子任务完成后必须过 `npm run typecheck` + `npm test`（碰交易链路加 `npm run sim` 18/18）+ 独立 commit + 更新本文件勾选框与 `.agents/local/state.md`。 |
 
 ---
 

@@ -65,11 +65,11 @@ if (-not $Server) {
 # --- 全量备份（AGENTS.md 要求："定期 git bundle 做全量备份，保证本地完整"）------
 #
 # 为什么放在这里：部署是这个项目里最频繁的"有意义的时刻"，而"记得手动备份"恰恰最
-# 容易忘 —— 实测这一次：仓库已经跑了 450 个提交，`.dsh/backups` 里**一个备份都没有**。
+# 容易忘 —— 实测这一次：仓库已经跑了 450 个提交，本地备份目录里**一个备份都没有**。
 #
 # 保留最近 5 个：bundle 只有 2–3 MB（本仓库实测），留几个不占地方；全留则无限增长。
 # 失败**不阻断部署** —— 备份是保险，不是部署的前置条件。
-$backupDir = Join-Path $repoRoot '.dsh\backups'
+$backupDir = Join-Path $repoRoot '.local\backups'
 New-Item -ItemType Directory -Force $backupDir | Out-Null
 $bundlePath = Join-Path $backupDir ('aq-' + (Get-Date -Format 'yyyyMMdd-HHmm') + '.bundle')
 git -C $repoRoot bundle create $bundlePath --all *> $null
@@ -126,8 +126,9 @@ $excludes = @(
     # 那里累积到 **87 个 · 247 MB**，而磁盘只剩 11 GB。
     #
     # 服务器需要的是**运行代码**，备份留在本地就够（它本来就是"本地完整"的保险）。
+    '--exclude=.local',                 # 本地备份、缓存、演示库与历史归档（不上传生产运行目录）
     '--exclude=.dsh',
-    '--exclude=.agents',                # Antigravity 工作流 Skill（仅开发环境使用，不上传生产运行目录）
+    '--exclude=.agents',                # Antigravity 工作流 Skill 与本地私有记忆（仅开发环境使用，不上传生产运行目录）
     '--exclude=.agent-teams',           # 团队协作状态：含凭 brief 生成的 team.json 与 inbox，其中有部署者环境信息
     '--exclude=.claude',
     '--exclude=.cursor',
@@ -236,7 +237,7 @@ function Test-DeployExcludedPath([string]$relPath) {
     if ($leaf -eq 'sensitive-patterns.txt' -or $norm -eq 'AGENTS.md') { return $true }
     if ($norm -like 'node_modules/*' -or $norm -like 'packages/*/node_modules/*') { return $true }
     if ($norm -like 'data/*' -or $norm -like '*/data/*' -or $norm -like 'logs/*' -or $norm -like '*/logs/*' -or $norm -like 'docs/research/vendor/*') { return $true }
-    if ($norm -like '.git/*' -or $norm -like '.dsh/*' -or $norm -like '*/.dsh/*' -or $norm -like '.agents/*' -or $norm -like '*/.agents/*' -or $norm -like '.agent-teams/*' -or $norm -like '*/.agent-teams/*') { return $true }
+    if ($norm -like '.git/*' -or $norm -like '.local/*' -or $norm -like '*/.local/*' -or $norm -like '.dsh/*' -or $norm -like '*/.dsh/*' -or $norm -like '.agents/*' -or $norm -like '*/.agents/*' -or $norm -like '.agent-teams/*' -or $norm -like '*/.agent-teams/*') { return $true }
     if ($norm -like '.claude/*' -or $norm -like '*/.claude/*' -or $norm -like '.cursor/*' -or $norm -like '*/.cursor/*' -or $norm -like '.continue/*' -or $norm -like '*/.continue/*' -or $norm -like '.aider*' -or $norm -like '*/.aider*' -or $norm -like '.codeium/*' -or $norm -like '*/.codeium/*' -or $norm -like '.windsurf/*' -or $norm -like '*/.windsurf/*' -or $norm -like 'copilot/*' -or $norm -like '*/copilot/*') { return $true }
     if ($norm -like '.aws/*' -or $norm -like '*/.aws/*' -or $norm -like '.ssh/*' -or $norm -like '*/.ssh/*' -or $norm -like '.gnupg/*' -or $norm -like '*/.gnupg/*' -or $norm -like '.vscode/*' -or $norm -like '*/.vscode/*' -or $norm -like '.idea/*' -or $norm -like '*/.idea/*') { return $true }
     if ($norm -like '.ui-lab/*' -or $norm -like '.aqtest/*' -or $norm -like 'packages/server/src/tmpprobe/*' -or $norm -like 'packages/web/ui-audit/*' -or $norm -like 'packages/web/ui-smoke/*' -or $norm -eq '_ui-directions.html' -or $norm -like '.dsh_tmp_*') { return $true }

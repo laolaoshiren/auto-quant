@@ -3,7 +3,7 @@
  *
  * 功能：
  *   1. 自动分页拉取 Binance Futures 公开 `/fapi/v1/klines`（无需 API Key）；
- *   2. 将历史 K 线缓存至 `.dsh/cache/klines/`（已 gitignored），二次运行秒级完成；
+ *   2. 将历史 K 线缓存至 `.local/cache/klines/`（已 gitignored），二次运行秒级完成；
  *   3. 调用零前视偏差回放引擎 `compareReplayProfiles`，并排对比旧保守 vs 新平衡 vs 新进取
  *      vs AI500 全档位单调性审计，并打印清晰中文对比报表。
  *
@@ -59,7 +59,7 @@ function printUsage(): void {
   --days <7..90>       回测天数（默认 30，范围 7–90）
   --symbols <CSV>      逗号分隔合约列表（默认 BTCUSDT,ETHUSDT,SOLUSDT,XMRUSDT,ZECUSDT）
   --equity <USDT>      起始账户净值（默认 50）
-  --no-cache           跳过 .dsh/cache/klines/ 本地缓存并重新从 Binance 拉取
+  --no-cache           跳过 .local/cache/klines/ 本地缓存并重新从 Binance 拉取
   -h, --help           显示帮助信息
 `.trim());
 }
@@ -436,7 +436,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const cacheDir = join(repoRoot(), '.dsh', 'cache', 'klines');
+  const cacheDir = join(repoRoot(), '.local', 'cache', 'klines');
   // 对齐到最近一根已收盘的 15m 边界，保证同日缓存一致且不含未收盘 K 线
   const nowAligned = Math.floor(Date.now() / FIFTEEN_MIN_MS) * FIFTEEN_MIN_MS - 1;
   const endTimeMs = nowAligned;

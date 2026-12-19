@@ -35,7 +35,7 @@
 3. **站点专属信息绝不进入被跟踪的文件。** 域名 / IP / 主机名 / 服务器路径 / 凭据 ——
    在代码、注释、日志、测试夹具、文档示例、提交信息里一律用占位符：
    `my-server`、`/srv/<应用目录>`、`https://quant.example.com`。
-   一次性报告与台账放在**不入库**的 `.dsh/`（`.gitignore` 已忽略）。
+   一次性报告与台账放在**不入库**的 `.agents/local/`（`.gitignore` 已忽略）。
 
 ### 0.3 术语
 
@@ -65,7 +65,7 @@
 | 8 | 顺序是**先 commit 再 deploy** | 见 [`RELEASING.md`](RELEASING.md) 的「实盘部署闸门」 |
 
 > 「为什么这么改」**不写进提交信息**：写在代码注释里（`AGENTS.md` §5.1），
-> 或写进 `docs/` 的正式文档。过程性记录写进 PR 描述或 `.dsh/` 的报告。
+> 或写进 `docs/` 的正式文档。过程性记录写进 PR 描述或 `.agents/local/`。
 
 ### 1.2 type 取值清单
 
@@ -326,13 +326,15 @@ if ($LASTEXITCODE -ne 0) { Get-Content $env:TEMP\tc.log | Select-String "error T
 
 ### 3.4 缺陷台账（唯一的进度载体）
 
-**位置**：`.dsh/`（`gitignore` 已忽略，绝不入库）。
+**位置**：`.agents/local/`（`gitignore` 已忽略，绝不入库）。
 建议结构：
 
 ```
-.dsh/ledger/
-  items.md            ← 台账主表（唯一事实来源）
-  evidence/<ID>/      ← 每条的验证与审查证据（命令输出、回读值、审查 findings）
+.agents/local/
+  tasks.md            ← 未闭环任务索引（唯一事实来源）
+  state.md            ← 活快照（严控 ≤ 100 行）
+  lessons.md          ← 可复用工程教训库
+  references/         ← 本地真实参考资料与抓包基准
 ```
 
 **条目字段**（缺字段即视为未登记完成）：
@@ -375,8 +377,8 @@ NEW → DEFINED → READY → IN_PROGRESS → IMPLEMENTED → VERIFIED → REVIE
 
 恢复顺序（新会话第一件事，逐条做完再动手）：
 
-1. 读 `.dsh/ledger/items.md` —— 哪些条目没关闭、卡在哪一环、谁的活；
-2. 读 `.dsh/` 下最近一次侦察/验证报告 —— 上一轮发现了什么、证据在哪；
+1. 读 `.agents/local/tasks.md` —— 哪些条目没关闭、卡在哪一环、谁的活；
+2. 读 `.agents/local/state.md` 与相关 `.agents/local/references/` —— 上一轮状态与真实参考基准；
 3. `git log --oneline -20` —— 最近提交了什么，条目里记的提交哈希是否真的存在；
 4. 线上回读（由有 SSH 授权的成员执行）：`build-info.json` 的 `commitShort` 与
    `/api/health` —— 线上到底在跑哪一版、是否健康（见 [`RELEASING.md`](RELEASING.md)）；
@@ -389,11 +391,11 @@ NEW → DEFINED → READY → IN_PROGRESS → IMPLEMENTED → VERIFIED → REVIE
 
 - 台账与一次性报告里会出现**站点专属信息、线上回读值、未公开的缺陷细节**；
 - 仓库是公开的，提交历史永久可搜（这正是"提交信息只有一行"的原因）；
-- 所以：**长期有效的规则进 `docs/`，一次性的过程与证据进 `.dsh/`**。
-  一份 `.dsh/` 报告里有价值的部分，沉淀成 `docs/` 文档或代码注释之后，
+- 所以：**长期有效的规则进 `docs/`，一次性的过程与本地记忆进 `.agents/local/`**。
+  一份本地笔记里有价值的部分，沉淀成 `docs/` 文档或代码注释之后，
   才算是被"学到"。
 
-**归档/搬运前必须脱敏（硬规则）**：任何内容**从 `.dsh/`（不入库）搬进 `docs/`（入库）**，
+**归档/搬运前必须脱敏（硬规则）**：任何内容**从 `.agents/local/` 或 `.local/`（不入库）搬进 `docs/`（入库）**，
 或把一次性报告**归档进 `docs/archive/`** 之前，必须把操作者环境信息替换成占位符 ——
 `ssh <SSH 别名>`、`/srv/<应用目录>`、`my-server`、`https://quant.example.com`。
 

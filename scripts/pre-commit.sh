@@ -47,7 +47,7 @@ echo "提交前检查…"
             echo "x" >> "$FLAG"
             continue
             ;;
-        .dsh/*|*/.dsh/*|.agent-teams/*|*/.agent-teams/*|.claude/*|*/.claude/*|.cursor/*|*/.cursor/*|.continue/*|*/.continue/*|.codeium/*|*/.codeium/*|.windsurf/*|*/.windsurf/*|copilot/*|*/copilot/*|.ui-lab/*|*/.ui-lab/*|.aqtest/*|*/.aqtest/*|packages/server/src/tmpprobe/*)
+        .local/*|*/.local/*|.agents/local/*|*/.agents/local/*|.dsh/*|*/.dsh/*|.agent-teams/*|*/.agent-teams/*|.claude/*|*/.claude/*|.cursor/*|*/.cursor/*|.continue/*|*/.continue/*|.codeium/*|*/.codeium/*|.windsurf/*|*/.windsurf/*|copilot/*|*/copilot/*|.ui-lab/*|*/.ui-lab/*|.aqtest/*|*/.aqtest/*|packages/server/src/tmpprobe/*)
             echo "  ✗ 禁止提交的本地会话/协作/临时目录文件: $f"
             echo "x" >> "$FLAG"
             continue

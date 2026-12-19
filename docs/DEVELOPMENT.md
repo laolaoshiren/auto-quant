@@ -134,14 +134,14 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 | `data/autoquant.sqlite` | 主数据库（含**加密后的**交易所凭据） | ❌ 已在 `.gitignore` |
 | `data/.master.key` | 32 字节 AES-256-GCM 主密钥（0600） | ❌ |
 | `data/.jwt.secret` | JWT 签名密钥 | ❌ |
-| `.dsh/demo-data/` | **演示库**（`npm run seed:demo` 默认写这里；`.dsh/` 整体不入库，部署脚本也排除它） | ❌ |
+| `.local/demo-data/` | **演示库**（`npm run seed:demo` 默认写这里；`.local/` 整体不入库，部署脚本也排除它） | ❌ |
 | `packages/web/dist/` | 控制台构建产物 | ❌ |
 
 > `.gitignore` 里有句注释值得记住：**主密钥和数据库放在一起就等于明文凭据**——
 > 拿到这两样就能解密出交易所 API Secret。所以 `data/` 是整体排除的，不要用 `git add -f`。
 
 想彻底重来：停掉服务，删掉整个 `data/`，再 `npm run dev`。
-想清掉演示数据：`npm run seed:demo:clean`（只动演示库 `.dsh/demo-data`，真实 `data/` 不碰；
+想清掉演示数据：`npm run seed:demo:clean`（只动演示库 `.local/demo-data`，真实 `data/` 不碰；
 它会把示例机器人/成交/决策/日志一起清掉，见 [§3.1 演示数据模式](#31-演示数据模式seeddemo)）。
 `demoCycle.ts --clean` 清的是它自己写进**真实库**的 `[DEMO]` 前缀数据，两者不要混。
 
@@ -173,7 +173,7 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 | `npm run demo` | `tsx packages/server/src/scripts/demoCycle.ts` | 往**真实数据库**写入一轮带 `[DEMO]` 前缀的完整决策审计数据，让控制台的审计界面立刻有东西可看。加 `--clean` 清除 |
 | `npm run sim` | `tsx packages/server/src/scripts/simulate.ts` | **完整交易生命周期模拟**：确定性 K 线夹具 + 会真正触发止损止盈的模拟交易所 + 脚本化模型，80 轮，逐项校验（**当前全部通过**；`--real-market` 可换回真实行情）。写临时数据库 |
 | `npm run sim:live` | `tsx packages/server/src/scripts/simulate.ts --live --loose --cycles 12` | 同上，但模型换成**真实 LLM**（需要 `SIM_LLM_KEY`），策略放宽（`--loose`）以便真的有可能下单 |
-| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.dsh/demo-data`）灌一批**多形态**的确定性数据：3 种运行模式（`strategy` / `ai_managed` / `ai_team`）、模拟/实盘、持仓/条件单/被拒单、决策审计、团队角色输出、intel 归因、告警读数、UI 边界样例。默认模型固定为本机 magpie 网关 |
+| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.local/demo-data`）灌一批**多形态**的确定性数据：3 种运行模式（`strategy` / `ai_managed` / `ai_team`）、模拟/实盘、持仓/条件单/被拒单、决策审计、团队角色输出、intel 归因、告警读数、UI 边界样例。默认模型固定为本机 magpie 网关 |
 | `npm run seed:demo:clean` | 同上加 `--clean` | 清掉 `seed:demo` 灌入的演示库数据（真实 `data/` 不受影响） |
 | `npm run notices` | `node scripts/generate-notices.mjs` | 重新生成 `THIRD-PARTY-NOTICES.md`。**改过任何依赖之后必须跑**；`node scripts/generate-notices.mjs --check` 可校验产物是否过期；**CI 每次都会跑这一步**（依赖变了却没重新生成会红） |
 | `npm run check:links` | `node scripts/check-links.mjs` | 检查文档里的**站内链接**是否都解析得到（外链不查，别人家站点挂了不该让本项目变红）。**CI 每次都会跑**；本地改过文档路径/标题时先跑一次，省得推上去才发现 |
@@ -206,7 +206,7 @@ npx tsx packages/server/src/scripts/liveSmokeTest.ts --confirm --symbol DOGEUSDT
 | 实例 | `DATA_DIR` | 用途 |
 | --- | --- | --- |
 | **正常版本**（默认给用户看的） | `data/`（真实库，或空库） | 日常查看/使用；**没有示例数据** |
-| **演示数据**（开发验收用） | `.dsh/demo-data` | 需要覆盖各种数据形态时，由开发者显式启动 |
+| **演示数据**（开发验收用） | `.local/demo-data` | 需要覆盖各种数据形态时，由开发者显式启动 |
 
 ```bash
 # 正常版本（默认）：真实库 + 后端 :27137 + 前端 :5173
@@ -215,27 +215,27 @@ npm run dev:web
 
 # 演示数据（开发/验收时）：先灌数据，再指向演示库启动
 npm run seed:demo
-$env:DATA_DIR=".dsh/demo-data"; npm run dev
+$env:DATA_DIR=".local/demo-data"; npm run dev
 ```
 
 #### 一条命令灌入（默认只写演示库）
 
 ```bash
-# ① 灌数据（默认写 .dsh/demo-data，不会碰真实 data/）
+# ① 灌数据（默认写 .local/demo-data，不会碰真实 data/）
 npm run seed:demo
 
 # ② 起服务，指向同一个演示库
 #    PowerShell：
-$env:DATA_DIR=".dsh/demo-data"; npm run dev       # 后端 http://127.0.0.1:27137（端口由 PORT 决定）
+$env:DATA_DIR=".local/demo-data"; npm run dev       # 后端 http://127.0.0.1:27137（端口由 PORT 决定）
 #    bash / macOS / Linux：
-DATA_DIR=.dsh/demo-data npm run dev
+DATA_DIR=.local/demo-data npm run dev
 
 # ③ 前端（另开一个终端，Vite 已把 /api 代理到 27137）
 npm run dev:web                                  # http://127.0.0.1:5173
 ```
 
 演示库是**独立目录**：`DATA_DIR` 决定写哪个库，而入口脚本已经把
-`npm run seed:demo` 的默认值锁在 `.dsh/demo-data`。**它不会、也不允许写真实 `data/`**——
+`npm run seed:demo` 的默认值锁在 `.local/demo-data`。**它不会、也不允许写真实 `data/`**——
 指向 `data/` 时会直接拒绝退出（除非显式加 `--allow-real-dir`，那是给"我确定这台机器没有真实凭据"
 的人留的，不建议用）。
 
@@ -245,7 +245,7 @@ npm run dev:web                                  # http://127.0.0.1:5173
 | `npm run seed:demo:clean` | 只清理示例数据（按 `[示例]` 前缀识别） |
 | `npm run seed:demo -- --scale 3` | 三倍规模（42 个机器人），压列表/滚动/搜索 |
 | `npm run seed:demo -- --keep` | 保留现有数据、什么都不做（"我只想清理"的反面） |
-| `npm run seed:demo -- --data-dir .dsh/demo-data-b` | 换一个演示库目录 |
+| `npm run seed:demo -- --data-dir .local/demo-data-b` | 换一个演示库目录 |
 
 安全性：**全程不联网、不调用模型、不写任何真实密钥**。账户里的 API Key 是假串、
 secret 是加密后的占位符；示例模型行也只是一个"配置"。**默认模型固定为**
@@ -323,7 +323,7 @@ secret 是加密后的占位符；示例模型行也只是一个"配置"。**默
 
 ```text
 1) 先确认没有人在那个实例上做自动化验证（无头浏览器巡检等）
-2) npm run seed:demo                      # 约 1–2 秒：清理 + 重新灌入 .dsh/demo-data
+2) npm run seed:demo                      # 约 1–2 秒：清理 + 重新灌入 .local/demo-data
 3) 重启演示服务（谁起的那台就由谁重启）：
      · 若由 `tsx watch` 起，保存任意服务端文件或 Ctrl+C 后重跑即可；
      · 外部演示实例（例如 27137）由负责人重启——**不要自己再起一个抢端口**

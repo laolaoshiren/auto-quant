@@ -11,17 +11,17 @@ description: >-
 
 本 Skill 贯彻第一原则：**赚钱与交易质量是唯一核心**。拒绝只报「0 ERROR」的表面健康快报，每次巡检同时守住**资金安全底线**、**轻量单进程运行态**与**交易质量反事实复盘**。
 
-> **隐私与安全红线**：服务器别名、站点 URL 与实盘机器人编号见本地 `AGENTS.md` 与 `.dsh/state.md`；**绝不**将站点信息写入入库文件；**绝不**操作主账户或自行执行动真钱的冒烟下单。
+> **隐私与安全红线**：服务器别名、站点 URL 与实盘机器人编号见本地 `AGENTS.md` 与 `.agents/local/state.md`；**绝不**将站点信息写入入库文件；**绝不**操作主账户或自行执行动真钱的冒烟下单。
 
 ---
 
 ## 1. 单 SSH 顺序健康体检（禁止并发 SSH）
 
-同一时间对生产服务器最多保持 **1 条 SSH 连接**，按顺序执行只读巡检脚本（不要手写临时一次性探针脚本丢进 `.dsh/`）：
+同一时间对生产服务器最多保持 **1 条 SSH 连接**，按顺序执行只读巡检脚本（不要手写临时一次性探针脚本丢进 `.agents/local/` 或 `.local/`）：
 
 ```powershell
-pwsh -File .dsh/live-check.ps1 -Hours 1 -TraderId <live_trader_id>
-pwsh -File .dsh/live-check.ps1 -Hours 1 -TraderId <control_trader_id>
+pwsh -File .agents/local/live-check.ps1 -Hours 1 -TraderId <live_trader_id>
+pwsh -File .agents/local/live-check.ps1 -Hours 1 -TraderId <control_trader_id>
 ```
 
 重点核读：
@@ -67,4 +67,4 @@ pwsh -File .dsh/live-check.ps1 -Hours 1 -TraderId <control_trader_id>
 避免高频巡检制造噪音：
 
 - **平静时段（0 异常、无新平仓、保护单齐全）**：输出 **3–5 行极简快照**（时间 + 双机净值/浮盈 + 持仓与保护单数 + 进程/健康态）。
-- **整点 / 有新平仓 / 权益显著波动 / 高危事件 / 完成 BUG 修复**：输出**完整精简巡检卡**（双机对比表 + 新平仓反事实复盘 + 交易质量观察 + 下一步建议），并同步更新 `.dsh/state.md`（严控 ≤ 100 行）。
+- **整点 / 有新平仓 / 权益显著波动 / 高危事件 / 完成 BUG 修复**：输出**完整精简巡检卡**（双机对比表 + 新平仓反事实复盘 + 交易质量观察 + 下一步建议），并同步更新 `.agents/local/state.md`（严控 ≤ 100 行）。
