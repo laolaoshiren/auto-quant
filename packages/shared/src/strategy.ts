@@ -583,6 +583,8 @@ export interface ManagedRiskProfileSpec {
   chopLowErMaxPositions: number;
   /** 同币平仓后再入场默认冷却（分钟）：稳健/平衡 120m，进取 60m。 */
   reentryCooldownMinutes: number;
+  /** 同币盈利出场后再入场冷却（分钟）：稳健/平衡 120m，进取 20m（与止损冷却解耦）。 */
+  profitReentryCooldownMinutes: number;
 }
 
 export const DEFAULT_MANAGED_RISK_PROFILE: ManagedRiskProfileId = 'balanced';
@@ -619,6 +621,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     sameSideCorrelationThreshold: 0.7,
     chopLowErMaxPositions: 1,
     reentryCooldownMinutes: 120,
+    profitReentryCooldownMinutes: 120,
   },
   balanced: {
     id: 'balanced',
@@ -651,6 +654,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     sameSideCorrelationThreshold: 0.7,
     chopLowErMaxPositions: 1,
     reentryCooldownMinutes: 120,
+    profitReentryCooldownMinutes: 120,
   },
   aggressive: {
     id: 'aggressive',
@@ -683,6 +687,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     sameSideCorrelationThreshold: 0.85,
     chopLowErMaxPositions: 2,
     reentryCooldownMinutes: 60,
+    profitReentryCooldownMinutes: 20,
   },
 };
 

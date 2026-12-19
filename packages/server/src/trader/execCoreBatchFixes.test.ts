@@ -2119,3 +2119,84 @@ test('★★★ #153 P1 #4 & #154 P2 #2/#4：get_klines 热加传 btcReturn/flow
   );
   assert.equal(positionStore.open(traderId).length, 0);
 });
+
+test('★★★ 分层再入冷却（进取档 profitReentryCooldownMinutes=20 / 止损冷却 60）：盈利出场与亏损出场解耦且旧成交 fail-closed', async () => {
+  getDb().run('DELETE FROM trade_events; DELETE FROM trades; DELETE FROM orders; DELETE FROM positions;');
+  const strat = strategyStore.get(strategyId)!;
+  strategyStore.update(strategyId, {
+    config: {
+      ...strat.config,
+      managedRiskProfile: 'aggressive',
+      riskControl: {
+        ...strat.config.riskControl,
+        maxPositions: 6,
+        btcEthMaxLeverage: 30,
+        altcoinMaxLeverage: 15,
+      },
+      throttle: {
+        ...strat.config.throttle,
+        reentryCooldownMinutes: 60,
+      },
+    },
+  });
+
+  const nowMs = Date.now();
+  const min25Ago = new Date(nowMs - 25 * 60_000).toISOString();
+  const min10Ago = new Date(nowMs - 10 * 60_000).toISOString();
+  const hr3Ago = new Date(nowMs - 180 * 60_000).toISOString();
+  const openedAgo = new Date(nowMs - 200 * 60_000).toISOString();
+
+  const seedExit = (sym: string, closedAt: string, closeReason: string, netPnl: number, eventAt = closedAt) => {
+    getDb().run(
+      `INSERT INTO trades (trader_id, symbol, side, quantity, entry_price, exit_price, leverage, pnl, pnl_percent, fee, close_reason, opened_at, closed_at, hold_minutes, entry_fee, funding_fee, net_pnl, source)
+       VALUES (?, ?, 'long', 1, 100, ?, 5, ?, 1, 0, ?, ?, ?, 10, 0, 0, ?, 'bot')`,
+      traderId,
+      sym,
+      netPnl >= 0 ? 105 : 95,
+      netPnl,
+      closeReason,
+      openedAgo,
+      closedAt,
+      netPnl,
+    );
+    getDb().run(
+      "INSERT INTO trade_events (trader_id, symbol, kind, created_at) VALUES (?, ?, 'exit', ?)",
+      traderId,
+      sym,
+      eventAt,
+    );
+  };
+
+  // 1) take_profit 盈利出场 25m 前 → 进取档 20m 冷却已过期，应放行
+  seedExit('TPWINUSDT', min25Ago, 'take_profit', 12);
+  // 2) stop_loss 锁盈出场 10m 前 → 仍在 20m 盈利冷却期内，应拦截并提示 20 分钟
+  seedExit('SLWINUSDT', min10Ago, 'stop_loss', 4);
+  // 3) manual_partial 盈利出场 25m 前 → 20m 已过期，应放行
+  seedExit('MPWINUSDT', min25Ago, 'manual_partial', 6);
+  // 4) stop_loss 亏损出场 25m 前 → 仍在 60m 止损冷却期内，应拦截并提示 60 分钟
+  seedExit('SLLOSEUSDT', min25Ago, 'stop_loss', -8);
+  // 5) model_decision 盈利出场 25m 前 → 非白名单盈利出场原因，严守 60m
+  seedExit('MDWINUSDT', min25Ago, 'model_decision', 5);
+  // 6) 陈旧盈利成交（3h 前）但存在 25m 前新 exit 事件 → fail-closed 严守 60m
+  seedExit('STALEUSDT', hr3Ago, 'take_profit', 15, min25Ago);
+
+  const trader = buildTrader(new BatchBrokerMock(), {
+    async complete() {
+      return { text: '<decision>[]</decision>', latencyMs: 5, usage: { promptTokens: 1, completionTokens: 1 } };
+    },
+  });
+  const activeCooldownMinutes = (trader as unknown as {
+    activeCooldownMinutes: (symbol: string) => number | null;
+  }).activeCooldownMinutes.bind(trader);
+
+  assert.equal(activeCooldownMinutes('TPWINUSDT'), null, 'take_profit 盈利出场 25m 后应解除 20m 冷却');
+  assert.equal(activeCooldownMinutes('SLWINUSDT'), 20, '锁盈 stop_loss 10m 前应走 20m 盈利冷却');
+  assert.equal(activeCooldownMinutes('MPWINUSDT'), null, 'manual_partial 盈利出场 25m 后应解除 20m 冷却');
+  assert.equal(activeCooldownMinutes('SLLOSEUSDT'), 60, '亏损 stop_loss 25m 前仍须严守 60m 冷却');
+  assert.equal(activeCooldownMinutes('MDWINUSDT'), 60, 'model_decision 盈利出场仍须严守 60m 冷却');
+  assert.equal(activeCooldownMinutes('STALEUSDT'), 60, '旧盈利成交配新 exit 事件须 fail-closed 回退 60m');
+
+  // 清理恢复
+  getDb().run('DELETE FROM trade_events; DELETE FROM trades;');
+  strategyStore.update(strategyId, { config: strat.config });
+});

@@ -72,6 +72,8 @@ export interface QuantStructuralLevels {
   rrRatio: number;
   anchoredToWall: boolean;
   extendedToLiqMagnet: boolean;
+  /** 所需最小止损或 POC 外推止损超过 maxStopPctCap 时置 true，由上层前置 skip 释放槽位。 */
+  stopCapExceeded?: boolean;
 }
 
 export interface QuantCycleInput {
@@ -147,16 +149,19 @@ export function deriveQuantStructuralLevels(input: {
   const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
   // 严格保证高于所属档位最小波动地板、4×双边手续费，且 ≥ 档位最小 ATR15m 底线（与 RiskEngine 硬底线对齐并留足取整余量）
   const minSlPct = Math.max(minStopPctFloor, roundTripFeeRate * 100 * 4, atr15mPct * minStopAtrMultiple);
-  const maxSlPct = Math.max(minSlPct, input.maxStopPctCap ?? 6.0);
+  const rawMaxStopCap = input.maxStopPctCap ?? 6.0;
+  const hasStopCap = Number.isFinite(rawMaxStopCap) && rawMaxStopCap > 0;
+  const maxSlPct = hasStopCap ? rawMaxStopCap : Number.POSITIVE_INFINITY;
+  let stopCapExceeded = hasStopCap && minSlPct > rawMaxStopCap + 1e-9;
 
-  let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
+  let slPct = stopCapExceeded ? minSlPct : clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
   let anchoredToWall = false;
 
   if (volumeProfile) {
     const wall = isLong ? volumeProfile.lowerWall : volumeProfile.upperWall;
     if (wall && Number.isFinite(wall.offsetPct)) {
       const wallDistPct = Math.abs(wall.offsetPct) + 0.25;
-      if (wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
+      if (!stopCapExceeded && wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
         slPct = clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
         anchoredToWall = true;
       }
@@ -174,6 +179,9 @@ export function deriveQuantStructuralLevels(input: {
           const pocDistPct = (Math.abs(entryPrice - poc) / entryPrice) * 100;
           slPct = Math.max(slPct, pocDistPct + 0.15);
           anchoredToWall = true;
+          if (hasStopCap && slPct > rawMaxStopCap + 1e-9) {
+            stopCapExceeded = true;
+          }
         }
       }
     }
@@ -208,6 +216,7 @@ export function deriveQuantStructuralLevels(input: {
     rrRatio,
     anchoredToWall,
     extendedToLiqMagnet,
+    stopCapExceeded,
   };
 }
 
@@ -443,6 +452,13 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       minStopAtrMultiple: profileSpec.minInitialStopAtr15m + 0.05,
       maxStopPctCap: profileSpec.maxInitialStopPct,
     });
+    if (levels.stopCapExceeded === true) {
+      pushSkip(
+        'skip',
+        `所需结构止损距离 ${levels.stopDistancePct.toFixed(2)}% 超过所属档位上限 ${profileSpec.maxInitialStopPct.toFixed(1)}%（高波动或近端 POC 外推越界），跳过以释放槽位给次优候选。`,
+      );
+      continue;
+    }
 
     const macroScale = btcMacroRegime ? btcMacroRegime.riskMultiplierFor(side) : 1.0;
     // 与 RiskEngine 1:1 对齐：仅当所属档位启用 24h 极端加速半仓（<1）时计入缩仓系数

@@ -385,6 +385,13 @@ export interface ManagedEntryGuardContext {
   };
   /** 可选当前时间戳（毫秒），供同方向冷却校验注入测试时钟。 */
   nowMs?: number;
+  /**
+   * 可选交易剧本（缺省等同 `'trend'`）：
+   * - `'sweep_reversion'`（震荡扫流动性回收）：新开仓（`!options.isAdd`）时初始止损下限按震荡几何放宽至
+   *   `max(0.8%, 1.0×ATR15m)`、上限 `4.5%`、最小盈亏比 `1.6`（仍严守手续费倍数与强平距 ≥ 2.5×SL 等硬底线）；
+   * - `'trend'` 或缺省：原有全部护栏 100% 保持不变。
+   */
+  playbook?: 'trend' | 'sweep_reversion';
 }
 
 export const MANAGED_GUARD_DEFAULTS = {
@@ -1075,7 +1082,7 @@ export class RiskEngine {
     }
     /*
      * 止血 A 兜底闭环：若模型未给 stopLoss 而由 reviewOpen 兜底生成了更紧的 fallback 止损，
-     * 或棘轮取整后与前检值不同，在最终 addStop 上再核验一次 ≥ 1.2×ATR15m 呼吸空间，杜绝绕过。
+     * 或棘轮取整后与前检值不同，在最终 addStop 上再核验一次 ≥ minBreathAtr×ATR15m（进取 1.0 / 稳健·平衡 1.2）呼吸空间，杜绝绕过。
      */
     if (
       env.managedGuard !== undefined &&
@@ -1084,6 +1091,8 @@ export class RiskEngine {
       addStop !== effectiveAddStopForRisk &&
       addEntryPrice > 0
     ) {
+      const addFallbackStyleSpec = resolveManagedStyleGuardSpec(env.config, env.managedGuard);
+      const minBreathAtr = addFallbackStyleSpec.profileId === 'aggressive' ? 1.0 : 1.2;
       const atr15mPct =
         env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
         env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
@@ -1091,12 +1100,12 @@ export class RiskEngine {
       if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
         const finalDistPct = (Math.abs(addEntryPrice - addStop) / addEntryPrice) * 100;
         const finalDistAtr = finalDistPct / atr15mPct;
-        if (finalDistAtr + 1e-9 < 1.2) {
+        if (finalDistAtr + 1e-9 < minBreathAtr) {
           return {
             ok: false,
             reason:
               `滚仓防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 最终生效止损 ${addStop} ` +
-              `距现价 ${addEntryPrice} 仅 ${finalDistAtr.toFixed(2)}×ATR15m（${finalDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
+              `距现价 ${addEntryPrice} 仅 ${finalDistAtr.toFixed(2)}×ATR15m（${finalDistPct.toFixed(2)}% < ${minBreathAtr.toFixed(1)}×ATR15m=${(atr15mPct * minBreathAtr).toFixed(2)}%），` +
               `禁止贴脸滚仓。`,
           };
         }
@@ -2414,6 +2423,7 @@ export class RiskEngine {
     const managedStyleSpec = managedGuard
       ? resolveManagedStyleGuardSpec(config, managedGuard)
       : null;
+    const isSweepReversion = managedGuard?.playbook === 'sweep_reversion' && !options.isAdd;
 
     const isCounterMacroRegime =
       managedGuard?.macroTrendDirection === undefined
@@ -2967,13 +2977,17 @@ export class RiskEngine {
         Number.isFinite(managedGuard.minInitialStopAtr15m) &&
         managedGuard.minInitialStopAtr15m > 0
           ? managedGuard.minInitialStopAtr15m
-          : (managedStyleSpec?.minInitialStopAtr15m ?? MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m);
+          : isSweepReversion
+            ? 1.0
+            : (managedStyleSpec?.minInitialStopAtr15m ?? MANAGED_GUARD_DEFAULTS.minInitialStopAtr15m);
       const minInitStopPct =
         managedGuard.minInitialStopPct !== undefined &&
         Number.isFinite(managedGuard.minInitialStopPct) &&
         managedGuard.minInitialStopPct >= 0
           ? managedGuard.minInitialStopPct
-          : (managedStyleSpec?.minInitialStopPct ?? MANAGED_GUARD_DEFAULTS.minInitialStopPct);
+          : isSweepReversion
+            ? 0.8
+            : (managedStyleSpec?.minInitialStopPct ?? MANAGED_GUARD_DEFAULTS.minInitialStopPct);
       if (minInitStopPct > 0 && stopDistancePercent + 1e-9 < minInitStopPct) {
         return {
           ok: false,
@@ -2988,8 +3002,9 @@ export class RiskEngine {
       if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
         const stopDistAtr = stopDistancePercent / entryAtr15mPct;
         if (stopDistAtr + 1e-9 < minInitStopAtr) {
-          const recAtrHint =
-            managedStyleSpec?.profileId === 'aggressive'
+          const recAtrHint = isSweepReversion
+            ? '≥ 1.0×ATR15m（且 ≤ 4.5%）'
+            : managedStyleSpec?.profileId === 'aggressive'
               ? '1.8–2.5×ATR15m（且 ≤ 4.5%）'
               : '2.6–3.0×ATR15m';
           return {
@@ -3007,10 +3022,13 @@ export class RiskEngine {
         Number.isFinite(managedGuard.maxInitialStopPct) &&
         managedGuard.maxInitialStopPct >= 0
           ? managedGuard.maxInitialStopPct
-          : (managedStyleSpec?.maxInitialStopPct ?? MANAGED_GUARD_DEFAULTS.maxInitialStopPct);
+          : isSweepReversion
+            ? 4.5
+            : (managedStyleSpec?.maxInitialStopPct ?? MANAGED_GUARD_DEFAULTS.maxInitialStopPct);
       if (maxInitStopPct > 0 && stopDistancePercent > maxInitStopPct + 1e-9) {
-        const recHint =
-          managedStyleSpec?.profileId === 'aggressive'
+        const recHint = isSweepReversion
+          ? '≥ max(0.8%, 1.0×ATR15m) 且 ≤ 4.5%'
+          : managedStyleSpec?.profileId === 'aggressive'
             ? '1.8–2.5×ATR15m 且 ≤ 4.5%'
             : '2.0–3.0×ATR15m 且 ≤ 6.0%';
         return {
@@ -3112,14 +3130,15 @@ export class RiskEngine {
     if (takeProfit !== null) {
       const rewardDistance = Math.abs(takeProfit - entryPrice);
       const rewardRisk = riskDistance > 0 ? rewardDistance / riskDistance : 0;
+      const effectiveMinRr = isSweepReversion ? 1.6 : risk.minRiskRewardRatio;
       if (
-        !Number.isFinite(risk.minRiskRewardRatio) ||
+        !Number.isFinite(effectiveMinRr) ||
         !Number.isFinite(rewardRisk) ||
-        rewardRisk + 1e-9 < risk.minRiskRewardRatio
+        rewardRisk + 1e-9 < effectiveMinRr
       ) {
         return {
           ok: false,
-          reason: `盈亏比 1:${rewardRisk.toFixed(2)} 低于要求的 1:${risk.minRiskRewardRatio}。`,
+          reason: `盈亏比 1:${rewardRisk.toFixed(2)} 低于要求的 1:${effectiveMinRr}。`,
         };
       }
     }

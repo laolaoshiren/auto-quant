@@ -67,8 +67,8 @@ export const ANOMALY_MIN_SINCE_CYCLE_MS = 3 * 60_000;
 export const ANOMALY_GLOBAL_COOLDOWN_MS = 5 * 60_000;
 export const ANOMALY_SYMBOL_COOLDOWN_MS = 35 * 60_000;
 export const ANOMALY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 90_000;
-export const ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS = 10 * 60_000;
-export const ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 4 * 60_000;
+export const ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS = 5 * 60_000;
+export const ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS = 90_000;
 export const ANOMALY_WAKE_DELAY_MS = 5_000;
 
 export const ANOMALY_BREAKOUT_MIN_SCORE = 80;
@@ -164,9 +164,9 @@ export interface ManagedAnomalyScanInput {
   };
   /** 可选：同方向连续止损 2h 冷却中的方向集合（仅屏蔽该方向的新开仓类唤醒 note_price_trigger / breakout_ignition，不影响反向与持仓/BTC 急变保护）。 */
   cooledDirections?: ReadonlySet<'long' | 'short'>;
-  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）上次触发时间戳（ms），用于 10 分钟节流防空转。 */
+  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）上次触发时间戳（ms），用于 5 分钟节流防空转。 */
   lastEntryWakeAtMs?: number;
-  /** 可选：下次常规 15m 决策周期时间戳（ms），距今 ≤ 4 分钟时抑制非紧急开仓类唤醒。 */
+  /** 可选：下次常规 15m 决策周期时间戳（ms），距今 ≤ 90 秒时抑制非紧急开仓类唤醒。 */
   nextCycleAtMs?: number | null;
   /** 可选：当前止损已移至保本/盈利侧的持仓数（供进取档保本解锁第 3 奖励槽判定）。 */
   freeRolledCount?: number;
@@ -346,7 +346,7 @@ export function evaluateAnomalyCandidates(input: {
   reentryCooldownUntilBySymbol?: ReadonlyMap<string, number>;
   /** 可选：仓位槽已满（持仓 + 挂单 >= maxPositions），此时仅保留持仓/BTC 急变保护，跳过新开仓类唤醒。 */
   slotsFull?: boolean;
-  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）受 10m 冷却或临近常规周期抑制。 */
+  /** 可选：非紧急开仓类唤醒（note_price_trigger / breakout_ignition）受 5m 冷却或临近常规周期抑制。 */
   entryWakeSuppressed?: boolean;
   /** 可选：严格要求 note_price_trigger 必须命中有效实时 candidate，缺行情时绝不旁路 AI500/贴墙/逆宏观门禁。 */
   requireCandidateForNoteMatch?: boolean;
@@ -569,7 +569,7 @@ export async function scanManagedAnomaly(
     }
   };
 
-  // 满仓/节流短路优化：持仓+挂单已满、开仓类唤醒 10m 节流中、或距下次常规周期 ≤ 4m 时，
+  // 满仓/节流短路优化：持仓+挂单已满、开仓类唤醒 5m 节流中、或距下次常规周期 ≤ 90s 时，
   // 只查持仓与 BTC 的 15m 急变保护（含实时未收盘脉冲），跳过全市场快照、山寨初筛、观察笔记补拉与 OI 查询。
   if (suppressEntryWakes) {
     const shockBySymbol = new Map<string, BarShockResult>();
@@ -935,11 +935,12 @@ export async function scanManagedAnomaly(
       );
       const noteTrigger = evaluateAnomalyCandidates({
         candidates: noteCandidates,
-        shockBySymbol,
+        shockBySymbol: new Map(),
         noteMatches: scoredNoteMatches,
         heldSymbols: heldSet,
         pendingSymbols: pendingSet,
         cooldownUntilBySymbol: input.cooldownUntilBySymbol,
+        handledShockBySymbol: input.handledShockBySymbol,
         reentryCooldownUntilBySymbol: input.reentryCooldownUntilBySymbol,
         requireCandidateForNoteMatch: true,
         strongThreshold: strongThr,

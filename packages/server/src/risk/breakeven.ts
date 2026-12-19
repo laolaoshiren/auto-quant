@@ -38,7 +38,7 @@ export interface ManagedBreakevenParams {
   minBreakevenPriceMovePct: number;
   maxBreakevenPriceMovePct: number;
   breakevenFeeBufferPct: number;
-  /** 移至保本/锁利位后距现价至少保留的 15m ATR 呼吸空间倍数（与风控 adjust_protection 1.2×ATR 对齐）。 */
+  /** 移至保本/锁利位后距现价至少保留的 15m ATR 呼吸空间倍数（与风控 adjust_protection 分层对齐：进取 1.0×ATR，稳健/平衡 1.2×ATR）。 */
   minBreakevenBreathingAtr: number;
   profitLockTriggerR: number;
   profitLockFloorR: number;
@@ -70,7 +70,7 @@ export function resolveManagedBreakevenParams(
     minBreakevenPriceMovePct: 1.5,
     maxBreakevenPriceMovePct: spec.maxBreakevenPriceMovePct,
     breakevenFeeBufferPct: 0.12,
-    minBreakevenBreathingAtr: 1.2,
+    minBreakevenBreathingAtr: profileId === 'aggressive' ? 1.0 : 1.2,
     profitLockTriggerR: 1.8,
     profitLockFloorR: 0.6,
     trailTriggerR: spec.trailingStartR,
