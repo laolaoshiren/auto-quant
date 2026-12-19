@@ -200,11 +200,11 @@ export interface WfoDefenseExperimentOptions {
   sameSideCorrelationThreshold?: number;
   /** 可选：真实 `STOP_MARKET` 止损不利滑点（bps；对比实盘可使用 `REALISTIC_STOP_SLIPPAGE_BPS = 20`）。 */
   stopSlippageBps?: number;
-  /** 可选：盈利平仓分层再入冷却 15m K 线数（缺省等于 `reentryCooldownBars`）。 */
+  /** 可选：盈利平仓分层再入冷却 15m K 线数（缺省对齐 `MANAGED_RISK_PROFILES[tier].profitReentryCooldownMinutes`）。 */
   profitReentryCooldownBars?: number;
-  /** 预留开关（默认 false）：Sweep 反转剧本（待 Wave 2 接线）。 */
+  /** 可选开关（默认 false）：箱体扫损回收反转剧本（ADR-0009 实测负期望，默认关闭）。 */
   enableSweepReversion?: boolean;
-  /** 预留开关（默认 false）：Regime V2 分类器（待 Wave 2 接线）。 */
+  /** 可选开关（默认 false）：全市场格局识别器 V2 门控（ADR-0009 3/4 宇宙胜出但震荡周与 Full_23 略退化，默认关闭）。 */
   useRegimeV2?: boolean;
 }
 
@@ -251,6 +251,8 @@ export function buildProductionQuantReplayProfile(input: {
     maxInitialStopPct: tier.maxInitialStopPct,
     takeProfitRMultiple: params.takeProfitRMultiple,
     reentryCooldownBars: Math.round(tier.reentryCooldownMinutes / 15),
+    profitReentryCooldownBars:
+      defense?.profitReentryCooldownBars ?? Math.round(tier.profitReentryCooldownMinutes / 15),
     enablePocStopGuard: true,
     sameDirectionLossCooldownStreak: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold,
     sameDirectionLossCooldownMinutes: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.cooldownMinutes,
@@ -284,9 +286,6 @@ export function buildProductionQuantReplayProfile(input: {
       : {}),
     ...(defense?.stopSlippageBps !== undefined
       ? { stopSlippageBps: defense.stopSlippageBps }
-      : {}),
-    ...(defense?.profitReentryCooldownBars !== undefined
-      ? { profitReentryCooldownBars: defense.profitReentryCooldownBars }
       : {}),
     ...(defense?.enableSweepReversion !== undefined
       ? { enableSweepReversion: defense.enableSweepReversion }

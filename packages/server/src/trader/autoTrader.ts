@@ -47,7 +47,7 @@ import { BinanceApiError, type BinanceIncome, type BinanceUserTrade } from '../b
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
-import { getSharedIntelHub } from '../radar/intelHub.js';
+import { getSharedIntelHub, type IntelBriefResult } from '../radar/intelHub.js';
 import type { AiNativeScheduledCheck } from '../ainative/tools.js';
 import {
   applyAiNativePaperSlippage,
@@ -374,6 +374,41 @@ import { getSharedEventRadar } from '../radar/eventRadar.js';
 import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 
 const log = createLogger('trader');
+
+/**
+ * 将 `intelHub.queryBrief()` 的 0ms 内存快照压成 1 行极简宏观摘要（无有效情报返回 `null`）。
+ */
+function formatManagedIntelSummary(brief: IntelBriefResult | null | undefined): string | null {
+  if (!brief || !brief.enabled) return null;
+  const parts: string[] = [];
+  if (brief.sentiment && Number.isFinite(brief.sentiment.value)) {
+    const delta =
+      brief.sentiment.delta1d !== null && Number.isFinite(brief.sentiment.delta1d)
+        ? `(${brief.sentiment.delta1d >= 0 ? '+' : ''}${Math.round(brief.sentiment.delta1d)})`
+        : '';
+    parts.push(`恐慌贪婪 ${Math.round(brief.sentiment.value)}${delta}`);
+  }
+  const topMacro =
+    brief.macro.find((m) => m.severity === 'critical' || m.severity === 'warn') ?? brief.macro[0];
+  if (topMacro) {
+    const label = topMacro.kind === 'active' ? '进行中宏观' : '即将宏观';
+    const title = topMacro.title.trim().slice(0, 28);
+    parts.push(`${label}: ${title}`);
+  }
+  const critAnnouncements = brief.announcements.filter(
+    (a) => a.severity === 'critical' || a.severity === 'warn',
+  );
+  if (critAnnouncements.length > 0) {
+    parts.push(`高危公告 ${critAnnouncements.length}条`);
+  }
+  const critNews = brief.news.filter((n) => n.severity === 'critical' || n.severity === 'warn');
+  if (critNews.length > 0) {
+    parts.push(`重要快讯 ${critNews.length}条`);
+  }
+  if (parts.length === 0) return null;
+  const line = parts.join(' · ');
+  return line.length > 180 ? `${line.slice(0, 177)}...` : line;
+}
 
 export class AutoTrader {
   private timer: NodeJS.Timeout | null = null;
@@ -4274,6 +4309,8 @@ export class AutoTrader {
         ]),
       );
       const externalEventCtx = getSharedEventRadar()?.buildPromptEventContext(relevantEventSymbols) ?? null;
+      const intelBrief = getSharedIntelHub().queryBrief({ scope: 'all', limit: 6 });
+      const intelSummary = formatManagedIntelSummary(intelBrief);
 
       const managedBundle = buildManagedPrompts({
         traderName: promptContext.traderName,
@@ -4301,6 +4338,8 @@ export class AutoTrader {
         dynamicRiskThrottle: managedDynamicThrottle,
         directionCooldown: managedDirectionCooldown,
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
+        marketRegimeV2Summary: managedRadar.marketRegimeV2Summary ?? null,
+        intelSummary,
         externalEventSummary: externalEventCtx?.summaryLine ?? null,
         externalEventTagsBySymbol: externalEventCtx?.perSymbolTag,
         forcedSymbols: managedForcedSymbols,

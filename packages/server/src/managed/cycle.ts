@@ -52,7 +52,9 @@ import {
 } from '../radar/volumeProfile.js';
 import {
   classifyBtcMacroRegime,
+  classifyMarketRegimeV2,
   type BtcMacroRegimeResult,
+  type MarketRegimeV2Result,
 } from './eventGate.js';
 import type { ManagedNote } from './notes.js';
 import {
@@ -288,6 +290,10 @@ export interface ManagedCycleResult {
   btcMacroRegime?: BtcMacroRegimeResult | null;
   /** 开关 D：可直接传入 Prompt 的 BTC 4h 宏观 Regime 单行摘要。 */
   macroRegimeSummary?: string | null;
+  /** V3：全市场格局识别器 V2 结果（综合 BTC 4h + 广度 + 中位 ATR%）。 */
+  marketRegimeV2?: MarketRegimeV2Result | null;
+  /** V3：可直接传入 Prompt 的全市场格局 V2 单行摘要。 */
+  marketRegimeV2Summary?: string | null;
   /** AI500 v3 全扫描池达标候选总数（`qualified === true`，含三类交易原型起爆/回踩/挤压达标与强关注且非贴墙、非逆宏观）。 */
   qualifiedCount: number;
   /** 本轮已触达观察笔记结构价位的标的列表（融合异动唤醒与常规周期实时评估）。 */
@@ -760,6 +766,43 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     watchThreshold: input.calibration?.watchThreshold,
   });
 
+  // V3 全市场格局识别器 V2（零 I/O、严格零前视：仅使用 closeTime <= nowMs 已收盘 4h 广度与 15m ATR% 中位数）
+  let breadth4hUp = 0;
+  let breadth4hTotal = 0;
+  for (const item of rawInputs.values()) {
+    let lastClosed4h: Kline | undefined;
+    for (let i = item.klines4h.length - 1; i >= 0; i -= 1) {
+      const k = item.klines4h[i];
+      if (k && k.closeTime <= nowMs && Number.isFinite(k.open) && Number.isFinite(k.close) && k.open > 0) {
+        lastClosed4h = k;
+        break;
+      }
+    }
+    if (!lastClosed4h) continue;
+    breadth4hTotal += 1;
+    if (lastClosed4h.close > lastClosed4h.open) breadth4hUp += 1;
+  }
+  const atrSamples = scored
+    .map((c) => c.metrics.atr15mPct)
+    .filter((v): v is number => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+  const universeMedianAtr15mPct =
+    atrSamples.length === 0
+      ? null
+      : atrSamples.length % 2 === 1
+        ? atrSamples[Math.floor(atrSamples.length / 2)]!
+        : (atrSamples[atrSamples.length / 2 - 1]! + atrSamples[atrSamples.length / 2]!) / 2;
+  const marketRegimeV2 =
+    btcEntry && btcEntry.klines4h.length > 0
+      ? classifyMarketRegimeV2({
+          btcKlines4h: btcEntry.klines4h,
+          universeBreadth4hUpRatio: breadth4hTotal >= 4 ? breadth4hUp / breadth4hTotal : null,
+          universeMedianAtr15mPct,
+          nowMs,
+        })
+      : null;
+  const marketRegimeV2Summary = marketRegimeV2?.summary ?? null;
+
   // 旁路事件排雷标签（观察模式 · 0ms 读内存缓存，绝不修改 score / tier / qualified / wallBlocked）
   const eventRadar = getSharedEventRadar();
   if (eventRadar) {
@@ -993,6 +1036,8 @@ export async function runManagedRadarCycle(input: ManagedCycleInput): Promise<Ma
     btcBenchmarkLine,
     btcMacroRegime,
     macroRegimeSummary,
+    marketRegimeV2,
+    marketRegimeV2Summary,
     qualifiedCount,
     noteTriggeredSymbols: Array.from(noteTriggeredSet),
     radarSummaryLine,

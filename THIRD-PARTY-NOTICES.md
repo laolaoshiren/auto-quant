@@ -2,7 +2,7 @@
 
 本项目的 Docker 镜像包含以下第三方软件包。它们的许可证要求**在再分发时保留版权声明与许可证文本**，本文件即为该义务的履行方式。
 
-运行时依赖共 **185** 个，全部为宽松许可证（无 copyleft）。开发依赖不会被打进镜像，因此不在此列。
+运行时依赖共 **184** 个，全部为宽松许可证（无 copyleft）。开发依赖不会被打进镜像，因此不在此列。
 
 > 本文件由 `node scripts/generate-notices.mjs` 自动生成，请勿手工编辑。
 > 改过依赖后必须重新生成并提交；`node scripts/generate-notices.mjs --check` 可校验它是否已过期。
@@ -11,11 +11,12 @@
 
 | 许可证 | 包数量 |
 | --- | --- |
-| MIT | 150 |
+| MIT | 148 |
 | ISC | 19 |
 | BlueOak-1.0.0 | 6 |
 | BSD-3-Clause | 6 |
 | Apache-2.0 | 2 |
+| MPL-2.0 | 1 |
 | 0BSD | 1 |
 | MIT AND ISC | 1 |
 
@@ -76,6 +77,7 @@
 | @radix-ui/react-use-size | 1.1.4 | MIT | — |
 | @radix-ui/react-visually-hidden | 1.2.11 | MIT | — |
 | @radix-ui/rect | 1.1.3 | MIT | — |
+| @resvg/resvg-js | 2.6.2 | MPL-2.0 | — |
 | @types/d3-array | 3.2.2 | MIT | — |
 | @types/d3-color | 3.1.3 | MIT | — |
 | @types/d3-ease | 3.0.2 | MIT | — |
@@ -117,7 +119,6 @@
 | dom-helpers | 5.2.1 | MIT | Jason Quense |
 | duplexify | 4.1.3 | MIT | Mathias Buus |
 | end-of-stream | 1.4.5 | MIT | Mathias Buus <mathiasbuus@gmail.com> |
-| esbuild | 0.28.2 | MIT | — |
 | escape-html | 1.0.3 | MIT | — |
 | eventemitter3 | 4.0.7 | MIT | Arnout Kazemier |
 | fancy-canvas | 2.1.0 | MIT | smakarov@tradingview.com |
@@ -200,7 +201,6 @@
 | toad-cache | 3.7.4 | MIT | Igor Savin <kibertoad@gmail.com> |
 | toidentifier | 1.0.1 | MIT | Douglas Christopher Wilson <doug@somethingdoug.com> |
 | tslib | 2.8.1 | 0BSD | Microsoft Corp. |
-| tsx | 4.23.15 | MIT | Hiroki Osame |
 | undici | 6.29.1 | MIT | — |
 | use-callback-ref | 1.3.3 | MIT | theKashey <thekashey@gmail.com> |
 | use-sidecar | 1.1.3 | MIT | theKashey <thekashey@gmail.com> |

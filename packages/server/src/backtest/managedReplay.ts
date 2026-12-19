@@ -43,6 +43,12 @@ import {
   type Ai500Weights,
   type RadarTier,
 } from '../radar/ai500.js';
+import {
+  classifyMarketRegimeV2,
+  type MarketRegimeV2,
+  type MarketRegimeV2Result,
+} from '../managed/eventGate.js';
+import { detectSweepReversion, type SweepReversionSignal } from '../radar/sweepReversion.js';
 import { computeVolumeProfile, type VolumeProfileResult } from '../radar/volumeProfile.js';
 import { shouldMoveStopToBreakeven } from '../risk/breakeven.js';
 import {
@@ -253,9 +259,9 @@ export interface ReplayProfileConfig {
   sameDirectionLossCooldownMinutes?: number;
   /** 可选：对齐 `decider.ts` 近端筹码峰 POC 禁设带外推 +0.15% 缓冲（默认 false 保持旧测试兼容）。 */
   enablePocStopGuard?: boolean;
-  /** 预留开关（默认 false）：Sweep 反转剧本（待 Wave 2 合入 radar-intel 后接线）。 */
+  /** 可选：启用 Sweep 反转剧本（严格零前视，默认 false）。 */
   enableSweepReversion?: boolean;
-  /** 预留开关（默认 false）：Regime V2 分类器（待 Wave 2 合入 radar-intel 后接线）。 */
+  /** 可选：启用全市场格局识别器 V2（严格零前视，默认 false）。 */
   useRegimeV2?: boolean;
 }
 
@@ -306,6 +312,8 @@ export interface ReplayTrade {
   entryArchetype?: Ai500Archetype;
   /** 可选：启用 AI500 v3 时记录入场原型契合分。 */
   entryArchetypeScore?: number;
+  /** 可选：区分趋势主剧本与震荡扫损回收剧本（缺省为 `'trend'`）。 */
+  playbook?: 'trend' | 'sweep_reversion';
   closeReason: ReplayCloseReason;
 }
 
@@ -517,6 +525,8 @@ interface OpenSimPosition {
   entryTier: RadarTier;
   entryArchetype?: Ai500Archetype;
   entryArchetypeScore?: number;
+  playbook?: 'trend' | 'sweep_reversion';
+  timeStopHoursOverride?: number;
   peakPnlPercent: number;
 }
 
@@ -1350,10 +1360,11 @@ function checkBarExitForPosition(
     }
   }
 
-  // 3) 时间止损（收盘评估：仅未达到最低 R 进展时触发）
-  if (profile.timeStopHours > 0) {
+  // 3) 时间止损（收盘评估：仅未达到最低 R 进展时触发；支持单笔剧本覆盖如 sweep_reversion 8h）
+  const effectiveTimeStopHours = pos.timeStopHoursOverride ?? profile.timeStopHours;
+  if (effectiveTimeStopHours > 0) {
     const heldMs = bar.closeTime - pos.entryTime;
-    if (heldMs >= profile.timeStopHours * 3_600_000) {
+    if (heldMs >= effectiveTimeStopHours * 3_600_000) {
       const initialRisk = Math.abs(pos.entryPrice - pos.initialStopLoss);
       const favMove = isLong ? bar.close - pos.entryPrice : pos.entryPrice - bar.close;
       const currentR = initialRisk > 0 ? favMove / initialRisk : 0;
@@ -1666,6 +1677,7 @@ export function runManagedReplay(
       ...(pos.entryArchetypeScore !== undefined
         ? { entryArchetypeScore: pos.entryArchetypeScore }
         : {}),
+      ...(pos.playbook !== undefined ? { playbook: pos.playbook } : {}),
       closeReason: reason,
     });
   };
@@ -1820,6 +1832,8 @@ export function runManagedReplay(
       (btcMacroMode !== 'off' ||
         profile.regimeAdaptiveProfitLock ||
         profile.enableAi500V3 ||
+        profile.useRegimeV2 ||
+        profile.enableSweepReversion ||
         profile.recordTrace ||
         hasLowErRangeChopSwitch)
     ) {
@@ -2036,6 +2050,7 @@ export function runManagedReplay(
       cursor: SymbolCursor;
       bar: Kline;
       visible15m: readonly Kline[];
+      visible4h: readonly Kline[];
       candidate: Ai500ScoredCandidate;
       volumeProfile: VolumeProfileResult | null;
       oiChange1hPct: number | null;
@@ -2140,6 +2155,7 @@ export function runManagedReplay(
         cursor,
         bar,
         visible15m,
+        visible4h,
         candidate,
         volumeProfile: precomputedVp,
         oiChange1hPct: oiSnap.oiChange1hPct,
@@ -2178,6 +2194,38 @@ export function runManagedReplay(
       opportunities.push(...orderedOpps);
     } else {
       opportunities.sort((a, b) => b.candidate.score - a.candidate.score);
+    }
+
+    // V3 严格零前视全市场格局识别器 V2（仅当 profile.useRegimeV2 === true 时启用）
+    let btcRegimeV2: MarketRegimeV2Result | null = null;
+    if (profile.useRegimeV2 && btcCursor) {
+      let bUp = 0;
+      let bTotal = 0;
+      for (const opp of opportunities) {
+        const last4h = opp.visible4h[opp.visible4h.length - 1];
+        if (!last4h || last4h.closeTime > T || !(last4h.open > 0) || !Number.isFinite(last4h.close)) continue;
+        bTotal += 1;
+        if (last4h.close > last4h.open) bUp += 1;
+      }
+      const atrVals = [...atr15mBySymbol.values()].filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+      const medianAtr =
+        atrVals.length === 0
+          ? null
+          : atrVals.length % 2 === 1
+            ? atrVals[Math.floor(atrVals.length / 2)]!
+            : (atrVals[atrVals.length / 2 - 1]! + atrVals[atrVals.length / 2]!) / 2;
+      const btc4hVisible = btcCursor.klines4h
+        ? btcCursor.klines4h.slice(
+            Math.max(0, btcCursor.lastSeen4hIdx + 1 - LOOKBACK_4H_MACRO),
+            btcCursor.lastSeen4hIdx + 1,
+          )
+        : btcCursor.derived4h.slice(-LOOKBACK_4H_MACRO);
+      btcRegimeV2 = classifyMarketRegimeV2({
+        btcKlines4h: btc4hVisible,
+        universeBreadth4hUpRatio: bTotal >= 4 ? bUp / bTotal : null,
+        universeMedianAtr15mPct: medianAtr,
+        nowMs: T,
+      });
     }
 
     const breakerActive =
@@ -2224,6 +2272,11 @@ export function runManagedReplay(
           'skipped',
           totalDrawdownHalted ? 'total_dd_circuit_breaker' : 'daily_circuit_breaker',
         );
+        continue;
+      }
+
+      if (profile.useRegimeV2 && btcRegimeV2?.regime === 'dead_chop') {
+        pushTrace('skipped', 'regime_v2_dead_chop');
         continue;
       }
 
@@ -2453,10 +2506,14 @@ export function runManagedReplay(
         effectiveMaxDirPct *= throttle.scale;
       }
 
-      // 叠加 BTC 4h 宏观 Regime 逆势半风险缩放
+      // 叠加 BTC 4h 宏观 Regime 逆势半风险缩放（若启用 Regime V2 则同步叠加全市场风险系数）
       if (macroRiskScale < 1) {
         effectiveRiskPct *= macroRiskScale;
         effectiveMaxDirPct *= macroRiskScale;
+      }
+      if (profile.useRegimeV2 && btcRegimeV2 !== null && btcRegimeV2.riskScale < 1) {
+        effectiveRiskPct *= btcRegimeV2.riskScale;
+        effectiveMaxDirPct *= btcRegimeV2.riskScale;
       }
 
       // 可选 Phase 4 防御 1：BTC 4h 低效率震荡态（range_chop 且 ER < 0.25）单笔风险预算缩放
@@ -2690,6 +2747,288 @@ export function runManagedReplay(
         }
         openPositions.set(symbol, openedPos);
         pushTrace('entered_market');
+      }
+    }
+
+    // 3.5) 可选 P2 正交震荡剧本 B：箱体扫损回收反转（严格零前视，默认关闭）
+    if (profile.enableSweepReversion && !breakerActive) {
+      const regimeForSweep: MarketRegimeV2 = btcRegimeV2
+        ? btcRegimeV2.regime
+        : btcRegime?.regime === 'bull_trend'
+          ? 'trend_bull'
+          : btcRegime?.regime === 'bear_trend'
+            ? 'trend_bear'
+            : 'range_active';
+      const allowSweep = btcRegimeV2 ? btcRegimeV2.sweepWeight > 0 : regimeForSweep !== 'dead_chop';
+      if (allowSweep) {
+        const sweepHits: Array<{ opp: ScoredOpportunity; sig: SweepReversionSignal }> = [];
+        for (const opp of opportunities) {
+          if (openPositions.has(opp.symbol) || pendingLimits.has(opp.symbol)) continue;
+          const coolUntil = cooldownUntilBar.get(opp.symbol) ?? -1;
+          if (barStep < coolUntil) continue;
+          const sig = detectSweepReversion({
+            symbol: opp.symbol,
+            klines15m: opp.visible15m,
+            klines4h: opp.visible4h,
+            marketRegime: regimeForSweep,
+            nowMs: T,
+          });
+          if (sig) sweepHits.push({ opp, sig });
+        }
+        sweepHits.sort((a, b) => b.sig.score - a.sig.score);
+
+        for (const { opp, sig } of sweepHits) {
+          const { symbol, cursor, bar, visible15m } = opp;
+          if (openPositions.has(symbol) || pendingLimits.has(symbol)) continue;
+          if (
+            profile.chopMaxPositions !== undefined &&
+            profile.chopMaxPositions > 0 &&
+            btcRegime?.regime === 'range_chop' &&
+            openPositions.size + pendingLimits.size >= profile.chopMaxPositions
+          ) {
+            break;
+          }
+          const isLowErRangeChop =
+            hasLowErRangeChopSwitch &&
+            btcRegime !== null &&
+            btcRegime.regime === 'range_chop' &&
+            btcRegime.efficiencyRatio < RANGE_CHOP_LOW_ER_THRESHOLD;
+          if (
+            rangeChopMaxPositions !== null &&
+            isLowErRangeChop &&
+            openPositions.size + pendingLimits.size >= rangeChopMaxPositions
+          ) {
+            break;
+          }
+          const equityNow = computeMarkToMarketEquity(latestPrices);
+          if (!(equityNow > 0)) break;
+          const side: PositionSide = sig.side;
+          const isLong = side === 'long';
+          if (
+            profile.sameDirectionLossCooldownMinutes !== undefined &&
+            profile.sameDirectionLossCooldownMinutes > 0 &&
+            trades.length > 0
+          ) {
+            const dirCd = computeSameDirectionLossCooldown(
+              trades
+                .slice(-16)
+                .reverse()
+                .map((t) => ({ side: t.side, netPnl: t.netPnl, realizedR: t.rMultiple, closedAtMs: t.exitTime })),
+              T,
+              equityNow,
+              profile.riskPerTradePercent,
+              {
+                streakThreshold:
+                  profile.sameDirectionLossCooldownStreak ?? SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold,
+                cooldownMinutes: profile.sameDirectionLossCooldownMinutes,
+              },
+            );
+            const activeCd = isLong ? dirCd.long : dirCd.short;
+            if (activeCd && activeCd.untilMs > T) continue;
+          }
+          if (profile.maxSameSidePositions !== undefined && profile.maxSameSidePositions > 0) {
+            let sameSideCount = 0;
+            for (const p of openPositions.values()) if (p.side === side) sameSideCount += 1;
+            for (const l of pendingLimits.values()) if (l.side === side) sameSideCount += 1;
+            if (sameSideCount >= profile.maxSameSidePositions) continue;
+          }
+
+          let effectiveRiskPct = profile.riskPerTradePercent * (btcRegimeV2 ? btcRegimeV2.riskScale : 1);
+          let effectiveMaxDirPct = profile.maxDirectionalRiskPercent * (btcRegimeV2 ? btcRegimeV2.riskScale : 1);
+          if (profile.enableDynamicDrawdownThrottle) {
+            const dailyLossPct =
+              dayStartEquity > 0 ? Math.max(0, ((dayStartEquity - equityNow) / dayStartEquity) * 100) : 0;
+            const totalDdPct =
+              realizedHighWaterEquity > 0
+                ? Math.max(0, ((realizedHighWaterEquity - equityNow) / realizedHighWaterEquity) * 100)
+                : 0;
+            const recentClosedDesc = trades
+              .slice(-12)
+              .reverse()
+              .map((t) => ({ netPnl: t.netPnl, realizedR: t.rMultiple }));
+            const streakSummary = summarizeEffectiveTradeStreak(
+              recentClosedDesc,
+              equityNow,
+              profile.riskPerTradePercent,
+            );
+            const throttle = computeDynamicRiskThrottle({
+              dailyLossPercent: dailyLossPct,
+              totalDrawdownPercent: totalDdPct,
+              consecutiveLosses: streakSummary.consecutiveLosses,
+              trendRecoveryConfirmed: streakSummary.trendRecoveryConfirmed,
+              maxDailyLossPercent: cbMaxDailyLossPct,
+              maxTotalDrawdownPercent: cbMaxTotalDdPct,
+              tiers: profile.dynamicRiskTiers,
+            });
+            effectiveRiskPct *= throttle.scale;
+            effectiveMaxDirPct *= throttle.scale;
+          }
+          if (rangeChopRiskScale !== null && isLowErRangeChop) {
+            effectiveRiskPct *= rangeChopRiskScale;
+          }
+          if (sameSideCorrelationScale !== null && openPositions.size > 0) {
+            let maxSameSideCorr: number | null = null;
+            for (const openPos of openPositions.values()) {
+              if (openPos.side !== side) continue;
+              const peerCursor = cursorBySymbol.get(openPos.symbol.toUpperCase());
+              if (!peerCursor) continue;
+              const r = computeCursorCorrelationAt(cursor, peerCursor, T);
+              if (r !== null && (maxSameSideCorr === null || r > maxSameSideCorr)) {
+                maxSameSideCorr = r;
+              }
+            }
+            if (maxSameSideCorr !== null && maxSameSideCorr >= sameSideCorrelationThreshold) {
+              effectiveRiskPct *= sameSideCorrelationScale;
+            }
+          }
+
+          const plannedEntry = bar.close;
+          const slDist = Math.abs(plannedEntry - sig.stopLoss);
+          if (!(slDist > 0)) continue;
+          const riskUsd = (equityNow * effectiveRiskPct) / 100;
+          let targetNotional = (riskUsd / slDist) * plannedEntry;
+          if (
+            profile.maxSingleNotionalRatio !== undefined &&
+            Number.isFinite(profile.maxSingleNotionalRatio) &&
+            profile.maxSingleNotionalRatio > 0 &&
+            equityNow > 0
+          ) {
+            targetNotional = Math.min(targetNotional, equityNow * profile.maxSingleNotionalRatio);
+          }
+          let plannedLeverage = strategyConfig.riskControl.altcoinMaxLeverage;
+          if (profile.minLiqToSlMultiple && profile.minLiqToSlMultiple > 0 && plannedEntry > 0) {
+            const stopDistPct = (slDist / plannedEntry) * 100;
+            const maxSafeLev = Math.floor(100 / (stopDistPct * profile.minLiqToSlMultiple + 0.5));
+            if (maxSafeLev < 1) continue;
+            plannedLeverage = Math.min(plannedLeverage, maxSafeLev);
+          }
+          const decision: Decision = {
+            symbol,
+            action: isLong ? 'open_long' : 'open_short',
+            leverage: plannedLeverage,
+            positionSizeUsd: targetNotional,
+            entryType: 'market',
+            limitPrice: null,
+            stopLoss: sig.stopLoss,
+            takeProfit: sig.takeProfit,
+            confidence: sig.score,
+            riskUsd,
+            reducePercent: null,
+            reduceQuantity: null,
+            reasoning: sig.reason,
+            setupScore: sig.score,
+            setupScoreBasis: 'sweep_reversion_replay',
+            adjustments: [],
+          };
+          const usedMargin = totalUsedMargin();
+          const positionsMap = new Map<string, PositionView>();
+          for (const [sym, p] of openPositions.entries()) {
+            positionsMap.set(sym, toPositionView(p, latestPrices.get(sym) ?? p.entryPrice));
+          }
+          const pendingExposures: DirectionalExposureItem[] = [...pendingLimits.values()].map((pe) => ({
+            symbol: pe.symbol,
+            side: pe.side,
+            entryPrice: pe.limitPrice,
+            stopLoss: pe.stopLoss,
+            quantity: pe.quantity,
+          }));
+          const snapshots = new Map<string, MarketSnapshot>([
+            [symbol, buildMinimalSnapshot(symbol, visible15m, bar.close, strategyConfig)],
+          ]);
+          const stepSize = cursor.series.stepSize ?? defaultStepSizeFor(bar.close);
+          const minNotional =
+            profile.minNotionalOverride ?? cursor.series.minNotional ?? defaultMinNotionalOf(symbol);
+          const verdict = riskEngine.review([decision], {
+            config: strategyConfig,
+            account: {
+              equity: equityNow,
+              availableBalance: Math.max(0, equityNow - usedMargin),
+              marginUsed: usedMargin,
+              positionCount: openPositions.size + pendingLimits.size,
+            },
+            positions: positionsMap,
+            pendingSymbols: new Set(pendingLimits.keys()),
+            snapshots,
+            minNotionalOf: () => minNotional,
+            quantityFor: (_sym, notionalUsd, px) => (px > 0 ? floorToStep(notionalUsd / px, stepSize) : 0),
+            quantityUpFor: (_sym, qty) => bumpOneStep(qty, stepSize),
+            entriesThisCycle: 0,
+            entriesLastHour: 0,
+            roundTripFeeRate: profile.roundTripFeeRate,
+            minLiquidationToStopMultiple: profile.minLiqToSlMultiple ?? 0,
+            managedGuard: {
+              playbook: 'sweep_reversion',
+              radarBySymbol,
+              atr15mBySymbol,
+              strongThreshold: 62,
+              enforceWatchTierGuard: false,
+              watchTierMode: 'half_risk',
+              allowPassiveLimitEntry: false,
+              watchMaxRiskPercent: Math.max(0.5, profile.riskPerTradePercent * 0.5),
+              watchMaxLeverageMajor: Math.min(10, profile.maxLeverage),
+              watchMaxLeverageAlt: Math.min(8, profile.maxLeverage),
+              maxDirectionalRiskPercent: effectiveMaxDirPct,
+              minInitialStopAtr15m: 1.0,
+              minInitialStopPct: 0.8,
+              maxInitialStopPct: Math.min(4.5, profile.maxInitialStopPct ?? 6.0),
+              ...(profile.freeRollBonusSlots !== undefined && Number.isFinite(profile.freeRollBonusSlots)
+                ? { freeRollBonusSlots: Math.max(0, Math.floor(profile.freeRollBonusSlots)) }
+                : {}),
+              maxSingleNotionalEquityRatio:
+                profile.maxSingleNotionalRatio !== undefined &&
+                Number.isFinite(profile.maxSingleNotionalRatio) &&
+                profile.maxSingleNotionalRatio >= 0
+                  ? profile.maxSingleNotionalRatio
+                  : 0,
+              pendingExposures,
+            },
+          });
+          const approved = verdict.approved[0];
+          if (!approved || !approved.quantity || approved.quantity <= 0 || approved.stopLoss === null) continue;
+          const fillPrice = isLong ? bar.close * (1 + slip) : bar.close * (1 - slip);
+          const fillNotional = approved.quantity * fillPrice;
+          const entryFee = fillNotional * oneWayFeeRate;
+          const safeSl = isLong
+            ? Math.min(approved.stopLoss, fillPrice * 0.999)
+            : Math.max(approved.stopLoss, fillPrice * 1.001);
+          const safeTp =
+            approved.takeProfit !== null
+              ? isLong
+                ? Math.max(approved.takeProfit, fillPrice * 1.001)
+                : Math.min(approved.takeProfit, fillPrice * 0.999)
+              : null;
+          const openedPos: OpenSimPosition = {
+            id: nextPositionId++,
+            symbol,
+            side,
+            entryType: 'market',
+            entryBarIndex: barStep,
+            entryTime: T,
+            entryPrice: fillPrice,
+            initialStopLoss: safeSl,
+            stopLoss: safeSl,
+            takeProfit: safeTp,
+            stopStage: 'initial',
+            maePrice: computeMaePrice(side, fillPrice, safeSl, profile.maeMultipleOfSl),
+            liquidationPrice: null,
+            quantity: approved.quantity,
+            leverage: approved.leverage,
+            notionalUsd: fillNotional,
+            marginUsed: fillNotional / Math.max(1, approved.leverage),
+            entryFee,
+            accumulatedFundingFee: 0,
+            nextFundingIdx: cursor.lastSeenFundingIdx + 1,
+            entryScore: sig.score,
+            entryTier: sig.score >= 75 ? 'strong' : 'watch',
+            playbook: 'sweep_reversion',
+            timeStopHoursOverride: sig.timeStopHours,
+            peakPnlPercent: 0,
+          };
+          if (profile.simulateLiquidation) {
+            openedPos.liquidationPrice = computeIsolatedLiquidationPrice(openedPos);
+          }
+          openPositions.set(symbol, openedPos);
+        }
       }
     }
 

@@ -17,3 +17,4 @@
 | [0006](ADR-0006-managed-v2-wfo-concentration-and-convexity.md) | 智能托管 2.0 精选 2 仓集中风控、右尾 4R–5R 凸性止盈与防过拟合 4 切分 OOS 验证体系 | 已采纳 | 2026-12-02 |
 | [0007](ADR-0007-generic-ai-providers.md) | 通用 AI 厂商模型中心（1 ── N）与解除网关预设特权 | 已采纳 | 2026-12-08 |
 | [0008](ADR-0008-antigravity-workspace-layout.md) | 迁移至 Antigravity 原生双层工作区（`.agents/` + `.local/`） | 已采纳 | 2026-12-19 |
+| [0009](ADR-0009-autoquant-v3-all-weather-upgrade.md) | AutoQuant V3 全天候升级：猎手精简、雷达扩容与 20bps 滑点 90d 四宇宙 WFO 裁决 | 已采纳 | 2026-12-19 |

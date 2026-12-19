@@ -14,6 +14,7 @@ import { initTelegramNotifier } from './services/telegramNotifier.js';
 import { createTradeCounterfactualScheduler } from './services/tradeQuality.js';
 import { startSharedMarketPulse, stopSharedMarketPulse } from './radar/marketPulse.js';
 import { startSharedDerivativesFlow, stopSharedDerivativesFlow } from './radar/derivativesFlow.js';
+import { startSharedOiSurge, stopSharedOiSurge } from './radar/oiSurge.js';
 import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
 import { initSharedIntelHub, stopSharedIntelHub } from './radar/intelHub.js';
 import { TraderManager } from './trader/manager.js';
@@ -137,6 +138,12 @@ async function main(): Promise<void> {
   void startSharedDerivativesFlow(publicConnection.endpoints).catch((error) => {
     log.warn(`全市场公开强平流 WS 启动跳过（自动静默降级）：${(error as Error).message}`);
   });
+  // V3 限流安全 OI 飙升榜轮询器（仅 /fapi/v1/openInterest，≤25 weight/min，非阻塞 Fail-Open）
+  try {
+    startSharedOiSurge(publicConnection.endpoints);
+  } catch (error) {
+    log.warn(`OI 飙升榜轮询器启动跳过（自动静默降级）：${(error as Error).message}`);
+  }
 
   /* --- Services --------------------------------------------------------- */
   const manager = new TraderManager(vault);
@@ -259,6 +266,7 @@ async function main(): Promise<void> {
       await manager.stopAll(signal);
       await stopSharedMarketPulse();
       await stopSharedDerivativesFlow();
+      stopSharedOiSurge();
       await app.close();
     } finally {
       closeDb();
