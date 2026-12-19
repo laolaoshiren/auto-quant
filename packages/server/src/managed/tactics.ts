@@ -48,7 +48,7 @@ export interface PyramidSimulation {
   breakevenBufferAtr: number | null;
   /** 若执行顺势金字塔加仓，建议顺延拓展的新止盈目标价（打破旧静态 TP 对剩余 RR 的束缚）。 */
   suggestedExtendedTp: number;
-  /** 是否满足「盈利 ≥ 1R + 新保本止损留足 ≥ 0.7×ATR 呼吸空间 + 动能未退潮 + 非尾仓」的无风险金字塔加仓条件。 */
+  /** 是否满足「盈利 ≥ 1.0R(进取)/1.5R(稳健·平衡) + 新保本止损留足 ≥ 1.0×/1.2×ATR 呼吸空间 + 动能未退潮 + 非尾仓」的无风险金字塔加仓条件。 */
   canZeroRiskPyramid: boolean;
 }
 
@@ -295,14 +295,14 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const isTailRunner = !canPartialReduce;
 
   /*
-   * 进取档松绑自主止盈与滚仓效率（+1.0R 放量突破即可无风险加仓、最多 2 次滚仓，呼吸地板 1.0×ATR15m，
-   * 盈利达 +0.9R 衰减 / ROE≥+25% 自峰值回落 ≥0.35R 允许主动落袋 35%–50% 并推保本，拒绝大浮盈坐过山车）；
+   * 进取档滚仓与呼吸空间分层（+1.0R 放量突破即可无风险加仓、最多 2 次滚仓，呼吸地板 1.0×ATR15m；
+   * 仅真实资金流衰减或显著回吐 >= 0.60R 时才提示锁利减仓，杜绝在微幅震荡中把顺势赢单切成 +0.3U 碎肉）；
    * 稳健/平衡档维持保守 +1.5R / 最多 1 次加仓 / 1.2×ATR 呼吸地板 / +1.0R 衰减提示。
    */
   const isAggressiveProfile = input.riskProfile === 'aggressive';
   const maxAdds = isAggressiveProfile ? 2 : 1;
   const pyramidMinR = isAggressiveProfile ? 1.0 : 1.5;
-  // 与 RiskEngine.reviewAdd / reviewAdjustProtection 呼吸空间硬护栏 100% 对齐
+  // 与 RiskEngine.reviewAdd / reviewAdjustProtection 呼吸空间硬护栏 100% 对齐（进取 1.0 / 稳健·平衡 1.2）
   const minBufferAtr = isAggressiveProfile ? 1.0 : 1.2;
   const minBufferPct = isAggressiveProfile ? 0.01 : 0.012;
   const scaleOutFadeMinR = isAggressiveProfile ? 0.9 : 1.0;
@@ -318,7 +318,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     isAggressiveProfile &&
     canPartialReduce &&
     currentR >= 0.9 &&
-    (isFading || (pos.unrealizedPnlPercent >= 25 && peakR - currentR >= 0.35));
+    (isFading || (pos.unrealizedPnlPercent >= 25 && peakR - currentR >= 0.6));
 
   let pyramidCooldownOk = true;
   let pyramidStepOk = true;
@@ -401,11 +401,11 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'scale_out_lock';
     if (partialCloseCount === 0) {
       guidance = isFading || isAggressiveGivebackLock
-        ? `已达 ${currentR.toFixed(2)}R（ROE ${pos.unrealizedPnlPercent >= 0 ? '+' : ''}${pos.unrealizedPnlPercent.toFixed(1)}%，峰值 ${peakR.toFixed(2)}R）且出现动能衰减或高位回吐：建议主动执行第 1 批（35%-50%）reduce_position 落袋真实利润，并同步调用 adjust_protection 将余仓止损移至保本/锁利侧（距现价留足 ≥${minBufferAtr.toFixed(1)}×ATR15m 呼吸空间），绝不坐过山车吐回 0。`
-        : `已达 ${currentR.toFixed(2)}R 波段盈利区且动能未衰减：优先让三段式锁利/宽追踪保护利润并保留主力仓位直指 ${isAggressiveProfile ? '3.0R–4.5R' : '4.0R–5.0R'} 远端 Maker TP；若正碰 4h 强墙也可执行第 1 批（30%-35%）reduce_position 锁底仓，切勿过早全平截断大主浪。`;
+        ? `已达 ${currentR.toFixed(2)}R（ROE ${pos.unrealizedPnlPercent >= 0 ? '+' : ''}${pos.unrealizedPnlPercent.toFixed(1)}%，峰值 ${peakR.toFixed(2)}R）且出现明确动能衰减/放量反包或显著回吐：可执行第 1 批（35%-50%）reduce_position 落袋，并同步 adjust_protection 移损保本/锁利（留足 ≥${minBufferAtr.toFixed(1)}×ATR15m 呼吸空间）。`
+        : `已达 ${currentR.toFixed(2)}R 波段盈利区且动能健康：优先交由 30s 机械保本/锁利/宽追踪奔跑吃满 ${isAggressiveProfile ? '3.0R–4.5R' : '3.5R–5.0R'} 远端 Maker TP；严禁因微幅波动微利减仓切成碎肉，仅逼近 4h 强墙或放量反包再考虑锁 30%-35% 底仓。`;
     } else {
       guidance =
-        `已达 ${currentR.toFixed(2)}R（已锁利 1 批）：仅在确有「15m 放量反向吞没/结构破位」时执行最后 1 批减仓或全平，切忌频繁对半切碎大赢家；否则沿结构移损持有看 TP。`;
+        `已达 ${currentR.toFixed(2)}R（已锁利 1 批）：动能未失效前禁止再切碎，交由宽追踪看远端 TP；仅 15m 放量反向吞没/结构破位才全平。`;
     }
   } else if (canZeroRiskPyramid) {
     stage = 'pyramid_ready';
