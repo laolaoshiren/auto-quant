@@ -42,9 +42,14 @@ test('★ MarketPulseTracker：秒抓「24h 横盘但最近 5m 突发点火」�
     const whipPrice1 = m === 4 ? 20.02 : 20.01;
     const whipVol = 70_000_000 + m * 300_000;
 
-    // 5) BLOWOFFUSDT：24h 已经暴涨 +72% 的末期妖币（必须拦截）
-    const blowPrice = m < 2 ? 1.7 : 1.7 + (m - 1) * 0.01;
+    // 5) BLOWOFFUSDT：24h 已暴涨 +105% / 振幅 130% 的极端末期妖币（必须拦截）
+    const blowPrice = m < 2 ? 2.02 : 2.02 + (m - 1) * 0.01;
     const blowVol = 150_000_000 + m * 500_000;
+
+    // 5b) LEADER72USDT：24h 涨幅 +72% / 振幅 80% 的健康高弹性真龙（V3 放宽至 95%/120%，必须放行！）
+    const leaderPrice0 = m < 2 ? 1.72 : 1.72 + (m - 1) * 0.01;
+    const leaderPrice1 = m < 2 ? 1.72 : 1.72 + (m - 1) * 0.012;
+    const leaderVol = 120_000_000 + (m >= 2 ? (m - 1) * 450_000 : m * 40_000);
 
     // 6) USDCUSDT：稳定币（必须忽略）
     tracker.ingestBatch(
@@ -53,7 +58,8 @@ test('★ MarketPulseTracker：秒抓「24h 横盘但最近 5m 突发点火」�
         { s: 'FLUSHUSDT', E: t0, c: flPrice0, o: 5.0, h: 5.1, l: 4.85, q: flVolBase },
         { s: 'TINYLIQUSDT', E: t0, c: tinyPrice, o: 1.0, h: 1.06, l: 0.98, q: tinyVol },
         { s: 'WHIPSAWUSDT', E: t0, c: whipPrice0, o: 20.0, h: 20.8, l: 19.9, q: whipVol },
-        { s: 'BLOWOFFUSDT', E: t0, c: blowPrice, o: 1.0, h: 1.8, l: 1.0, q: blowVol },
+        { s: 'BLOWOFFUSDT', E: t0, c: blowPrice, o: 1.0, h: 2.3, l: 1.0, q: blowVol },
+        { s: 'LEADER72USDT', E: t0, c: leaderPrice0, o: 1.0, h: 1.8, l: 1.0, q: leaderVol },
         { s: 'USDCUSDT', E: t0, c: 1.0, o: 1.0, h: 1.01, l: 0.99, q: 500_000_000 },
       ],
       t0,
@@ -64,7 +70,8 @@ test('★ MarketPulseTracker：秒抓「24h 横盘但最近 5m 突发点火」�
         { s: 'FLUSHUSDT', E: t1, c: flPrice1, o: 5.0, h: 5.1, l: 4.85, q: flVolBase + (m >= 2 ? 140_000 : 10_000) },
         { s: 'TINYLIQUSDT', E: t1, c: tinyPrice * 1.003, o: 1.0, h: 1.06, l: 0.98, q: tinyVol + 80_000 },
         { s: 'WHIPSAWUSDT', E: t1, c: whipPrice1, o: 20.0, h: 20.8, l: 19.9, q: whipVol + 120_000 },
-        { s: 'BLOWOFFUSDT', E: t1, c: blowPrice * 1.002, o: 1.0, h: 1.8, l: 1.0, q: blowVol + 200_000 },
+        { s: 'BLOWOFFUSDT', E: t1, c: blowPrice * 1.002, o: 1.0, h: 2.3, l: 1.0, q: blowVol + 200_000 },
+        { s: 'LEADER72USDT', E: t1, c: leaderPrice1, o: 1.0, h: 1.8, l: 1.0, q: leaderVol + (m >= 2 ? 220_000 : 20_000) },
       ],
       t1,
     );
@@ -76,9 +83,10 @@ test('★ MarketPulseTracker：秒抓「24h 横盘但最近 5m 突发点火」�
 
   assert.ok(syms.includes('DARKHORSEUSDT'), `应捕获多头暗马，实际 ${syms.join(',')}`);
   assert.ok(syms.includes('FLUSHUSDT'), `应捕获空头急砸暗马，实际 ${syms.join(',')}`);
+  assert.ok(syms.includes('LEADER72USDT'), `72%/80% 振幅的健康高弹性真龙应被放行，实际 ${syms.join(',')}`);
   assert.ok(!syms.includes('TINYLIQUSDT'), `低于 30M 成交额的小币绝不可被提名`);
   assert.ok(!syms.includes('WHIPSAWUSDT'), `来回插针画门币不可被提名`);
-  assert.ok(!syms.includes('BLOWOFFUSDT'), `24h 已暴涨 72% 的末期透支币不可被提名`);
+  assert.ok(!syms.includes('BLOWOFFUSDT'), `24h 已暴涨 >95% / 振幅 >120% 的极端透支妖币不可被提名`);
   assert.ok(!syms.includes('USDCUSDT'), `稳定币不可被提名`);
 
   const dh = hot.find((h) => h.symbol === 'DARKHORSEUSDT')!;
@@ -117,15 +125,25 @@ test('★ MarketPulse × AI500 初筛联动：24h 平淡的暗马靠 WS 脉冲�
       low24h: 9.8,
       fundingRate: 0.00005,
     },
-    // 末期 +85% 妖币就算混进 pulseSymbols 也会被 selectPrescreenSymbols 拦截
+    // 极端末期 +105% / 130% 振幅妖币就算混进 pulseSymbols 也会被 selectPrescreenSymbols 拦截
     {
       symbol: 'MANTRAUSDT',
-      price: 1.85,
+      price: 2.05,
       quoteVolume24h: 80_000_000,
-      changePercent24h: 85,
-      high24h: 2.0,
+      changePercent24h: 105,
+      high24h: 2.3,
       low24h: 1.0,
       fundingRate: -0.002,
+    },
+    // 健康高弹性真龙（+75% / 振幅 80%）应允许通过脉冲通道抢进前 6
+    {
+      symbol: 'DRAGON75USDT',
+      price: 1.75,
+      quoteVolume24h: 70_000_000,
+      changePercent24h: 75,
+      high24h: 1.8,
+      low24h: 1.0,
+      fundingRate: -0.0005,
     },
   ];
 
@@ -133,14 +151,15 @@ test('★ MarketPulse × AI500 初筛联动：24h 平淡的暗马靠 WS 脉冲�
   const withoutPulse = selectPrescreenSymbols(rows, { limit: 6, alwaysInclude: new Set(['MAJOR0USDT']) });
   assert.ok(!withoutPulse.includes('DARKHORSEUSDT'));
 
-  // 有 WS 脉冲提名时 DARKHORSEUSDT 直接抢进前 6，同时 MANTRAUSDT 与未过流动性过滤的 TINYLIQUSDT 被挡在门外
+  // 有 WS 脉冲提名时 DARKHORSEUSDT 与 DRAGON75USDT 抢进前 6，同时 MANTRAUSDT(+105%) 与未过流动性过滤的 TINYLIQUSDT 被挡在门外
   const withPulse = selectPrescreenSymbols(rows, {
     limit: 6,
     alwaysInclude: new Set(['MAJOR0USDT']),
-    pulseSymbols: ['TINYLIQUSDT', 'MANTRAUSDT', 'DARKHORSEUSDT'],
+    pulseSymbols: ['TINYLIQUSDT', 'MANTRAUSDT', 'DARKHORSEUSDT', 'DRAGON75USDT'],
   });
   assert.ok(withPulse.includes('DARKHORSEUSDT'), `WS 脉冲暗马应进入前 6，实际 ${withPulse.join(',')}`);
-  assert.ok(!withPulse.includes('MANTRAUSDT'), `末期透支币即使提名也要被拦截`);
+  assert.ok(withPulse.includes('DRAGON75USDT'), `75% 健康高弹性真龙应通过脉冲通道进前 6，实际 ${withPulse.join(',')}`);
+  assert.ok(!withPulse.includes('MANTRAUSDT'), `末期 >95% 极端透支币即使提名也要被拦截`);
   assert.ok(!withPulse.includes('TINYLIQUSDT'), `未过流动性过滤的币绝不可混入初筛`);
 });
 

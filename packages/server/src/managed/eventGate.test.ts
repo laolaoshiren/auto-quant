@@ -5,6 +5,7 @@ import type { Kline } from '@aq/shared';
 
 import {
   classifyBtcMacroRegime,
+  classifyMarketRegimeV2,
   evaluateManagedLlmGate,
 } from './cycle.js';
 
@@ -183,4 +184,96 @@ test('★ 开关 D：classifyBtcMacroRegime 精准识别多头趋势 / 空头趋
   assert.equal(shortRes.regime, 'range_chop');
   assert.equal(shortRes.riskMultiplierFor('long'), 1.0);
   assert.equal(shortRes.riskMultiplierFor('short'), 1.0);
+});
+
+test('★ V3 classifyMarketRegimeV2：精准区分 trend_bull / trend_bear / range_active / dead_chop，广度背离降级与零前视', () => {
+  const bullCloses = Array.from({ length: 60 }, (_, i) => 60_000 * Math.pow(1.003, i));
+  const bullBars = make4hSeries(bullCloses);
+  const bearCloses = Array.from({ length: 60 }, (_, i) => 75_000 * Math.pow(0.997, i));
+  const bearBars = make4hSeries(bearCloses);
+  const chopCloses = Array.from({ length: 60 }, (_, i) => 68_000 * (1 + (i % 2 === 0 ? 0.012 : -0.012)));
+  const chopBars = make4hSeries(chopCloses);
+  const flatCloses = Array.from({ length: 60 }, (_, i) => 68_000 * (1 + (i % 2 === 0 ? 0.001 : -0.001)));
+  const flatBars = make4hSeries(flatCloses, 0.002);
+
+  // 1) 顺畅趋势多头（含广度确认）
+  const tb = classifyMarketRegimeV2({
+    btcKlines4h: bullBars,
+    universeBreadth4hUpRatio: 0.68,
+    universeMedianAtr15mPct: 1.2,
+  });
+  assert.equal(tb.regime, 'trend_bull');
+  assert.equal(tb.trendWeight, 1.0);
+  assert.equal(tb.sweepWeight, 0);
+  assert.equal(tb.riskScale, 1.0);
+  assert.equal(tb.btcMacro.regime, 'bull_trend');
+  assert.match(tb.summary, /trend_bull/);
+
+  // 2) BTC 独涨但全市场广度严重背离走弱 → 降级为 range_active
+  const tbDiv = classifyMarketRegimeV2({
+    btcKlines4h: bullBars,
+    universeBreadth4hUpRatio: 0.3,
+    universeMedianAtr15mPct: 1.1,
+  });
+  assert.equal(tbDiv.regime, 'range_active');
+  assert.ok(tbDiv.sweepWeight > 0);
+  assert.equal(tbDiv.riskScale, 0.75);
+
+  // 3) 趋势空头
+  const tbear = classifyMarketRegimeV2({
+    btcKlines4h: bearBars,
+    universeBreadth4hUpRatio: 0.25,
+    universeMedianAtr15mPct: 1.4,
+  });
+  assert.equal(tbear.regime, 'trend_bear');
+  assert.equal(tbear.trendWeight, 1.0);
+  assert.equal(tbear.sweepWeight, 0);
+  assert.equal(tbear.riskScale, 1.0);
+
+  // 4) 活跃震荡
+  const rangeActive = classifyMarketRegimeV2({
+    btcKlines4h: chopBars,
+    universeBreadth4hUpRatio: 0.5,
+    universeMedianAtr15mPct: 1.1,
+  });
+  assert.equal(rangeActive.regime, 'range_active');
+  assert.equal(rangeActive.sweepWeight, 1.0);
+  assert.ok(rangeActive.trendWeight > 0 && rangeActive.trendWeight < 1);
+
+  // 5) 死水横盘（低 ATR 中位数 + 低 ER）
+  const deadChop = classifyMarketRegimeV2({
+    btcKlines4h: chopBars,
+    universeBreadth4hUpRatio: 0.5,
+    universeMedianAtr15mPct: 0.32,
+  });
+  assert.equal(deadChop.regime, 'dead_chop');
+  assert.equal(deadChop.trendWeight, 0);
+  assert.equal(deadChop.sweepWeight, 0);
+  assert.equal(deadChop.riskScale, 0.3);
+
+  // 无可选广度/ATR 时靠自身低波 BTC K 线也可识别死水横盘
+  const deadChopNoExtras = classifyMarketRegimeV2({ btcKlines4h: flatBars });
+  assert.equal(deadChopNoExtras.regime, 'dead_chop');
+
+  // 6) 零前视：过滤未收盘暴跌 K 线
+  const lastClosed = bullBars[bullBars.length - 1]!;
+  const withLiveDump = [
+    ...bullBars,
+    {
+      ...lastClosed,
+      openTime: lastClosed.closeTime + 1,
+      closeTime: lastClosed.closeTime + 4 * 3600_000,
+      open: lastClosed.close,
+      high: lastClosed.close,
+      low: lastClosed.close * 0.8,
+      close: lastClosed.close * 0.82,
+    },
+  ];
+  const strict = classifyMarketRegimeV2({
+    btcKlines4h: withLiveDump,
+    universeBreadth4hUpRatio: 0.65,
+    nowMs: lastClosed.closeTime,
+  });
+  assert.equal(strict.regime, 'trend_bull');
+  assert.equal(strict.btcMacro.close, tb.btcMacro.close);
 });

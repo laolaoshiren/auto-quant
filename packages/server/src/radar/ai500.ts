@@ -448,8 +448,8 @@ export function filterRadarUniverse(
  *   - 永远优先保留 `alwaysInclude`（当前持仓 + BTCUSDT）
  *   - 早期突破前沿队列（`byEarlyBreakout`）：24h 温和涨跌 2.5%–28%、价格贴近 24h 极值边缘（≥80% / ≤20%）、尚未拉爆
  *   - 成交额头部（流动性核心）
- *   - 24h 温和-强势涨跌榜（排除 >45% 极端末期暴涨/暴跌币）
- *   - 非透支波动率 / 资金费率异动标的（排除 |24h|>55% 或振幅 >65% 的末期妖币霸榜）
+ *   - 24h 涨跌榜（排除 >95% 极端末期暴涨/暴跌币，放行 55%–95% 主浪真龙）
+ *   - 非透支波动率 / 资金费率异动标的（排除 |24h|>95% 或振幅 >120% 的末期妖币霸榜）
  */
 export function selectPrescreenSymbols(
   rows: readonly RadarUniverseRow[],
@@ -458,6 +458,10 @@ export function selectPrescreenSymbols(
     alwaysInclude?: ReadonlySet<string>;
     /** 来自全市场零 REST WS 脉冲雷达的突发点火提名（按脉冲强度降序，仅接受已过流动性过滤且非透支的标的）。 */
     pulseSymbols?: readonly string[];
+    /** 来自限流安全 OI 飙升榜的异动提名（与 pulseSymbols 并列排在队列最前）。 */
+    oiSurgeSymbols?: readonly string[];
+    /** 来自 `!forceOrder@arr` 1h 强平榜的活跃提名（与 pulseSymbols 并列排在队列最前）。 */
+    liqSurgeSymbols?: readonly string[];
   } = {},
 ): string[] {
   const limit = Math.max(1, options.limit ?? AI500_DEFAULTS.prescreenLimit);
@@ -477,7 +481,7 @@ export function selectPrescreenSymbols(
     r.low24h > 0 ? ((r.high24h - r.low24h) / r.low24h) * 100 : 0;
 
   const isBlowoffRow = (r: RadarUniverseRow): boolean =>
-    Math.abs(r.changePercent24h) > 55 || ampPctOf(r) > 65;
+    Math.abs(r.changePercent24h) > 95 || ampPctOf(r) > 120;
 
   const rangePos24h = (r: RadarUniverseRow): number => {
     const span = r.high24h - r.low24h;
@@ -485,17 +489,22 @@ export function selectPrescreenSymbols(
     return clamp((r.price - r.low24h) / span, 0, 1);
   };
 
-  // 2) 多维轮询取头：WS 突发脉冲提名（若在线）+ 早期突破前沿排在最前，确保刚点火的暗马第一时间进深扫
+  // 2) 多维轮询取头：WS 脉冲 / OI 飙升 / 1h 强平提名 + 早期突破前沿排在最前，确保刚点火的暗马第一时间进深扫
   const rowBySymbol = new Map(rows.map((r) => [r.symbol, r]));
-  const byPulse: RadarUniverseRow[] = [];
-  if (options.pulseSymbols && options.pulseSymbols.length > 0) {
-    for (const sym of options.pulseSymbols) {
+  const mapActiveQueue = (symbols?: readonly string[]): RadarUniverseRow[] => {
+    const out: RadarUniverseRow[] = [];
+    if (!symbols || symbols.length === 0) return out;
+    for (const sym of symbols) {
       const row = rowBySymbol.get(sym);
       if (row && !isBlowoffRow(row)) {
-        byPulse.push(row);
+        out.push(row);
       }
     }
-  }
+    return out;
+  };
+  const byPulse = mapActiveQueue(options.pulseSymbols);
+  const byOiSurge = mapActiveQueue(options.oiSurgeSymbols);
+  const byLiqSurge = mapActiveQueue(options.liqSurgeSymbols);
 
   const byEarlyBreakout = [...rows]
     .filter((r) => {
@@ -519,10 +528,10 @@ export function selectPrescreenSymbols(
 
   const byVolume = [...rows].sort((a, b) => b.quoteVolume24h - a.quoteVolume24h);
   const byGainers = [...rows]
-    .filter((r) => r.changePercent24h > 0 && r.changePercent24h <= 45)
+    .filter((r) => r.changePercent24h > 0 && r.changePercent24h <= 95)
     .sort((a, b) => b.changePercent24h - a.changePercent24h);
   const byLosers = [...rows]
-    .filter((r) => r.changePercent24h < 0 && r.changePercent24h >= -45)
+    .filter((r) => r.changePercent24h < 0 && r.changePercent24h >= -95)
     .sort((a, b) => a.changePercent24h - b.changePercent24h);
   const byAmplitude = [...rows]
     .filter((r) => !isBlowoffRow(r))
@@ -531,7 +540,17 @@ export function selectPrescreenSymbols(
     .filter((r) => !isBlowoffRow(r) && r.fundingRate !== null && Number.isFinite(r.fundingRate))
     .sort((a, b) => Math.abs(b.fundingRate ?? 0) - Math.abs(a.fundingRate ?? 0));
 
-  const queues = [byPulse, byEarlyBreakout, byVolume, byGainers, byLosers, byAmplitude, byFunding];
+  const queues = [
+    byPulse,
+    byOiSurge,
+    byLiqSurge,
+    byEarlyBreakout,
+    byVolume,
+    byGainers,
+    byLosers,
+    byAmplitude,
+    byFunding,
+  ];
   let cursor = 0;
   while (picked.size < limit) {
     let addedInPass = false;
@@ -1063,7 +1082,7 @@ export function scoreAi500Symbol(
       volRatio15m >= 1.6 &&
       rawBody >= 0.55 &&
       atr15mPct >= 0.2 &&
-      atr15mPct <= 3.0 &&
+      atr15mPct <= 4.5 &&
       priorAvgRange > 0 &&
       range >= priorAvgRange * 1.45 &&
       priorBoxPct <= Math.max(atr15mPct * 5.0, 4.5);
@@ -1350,8 +1369,8 @@ export function scoreAi500Symbol(
     (goldenRetest || (candleDir === dir && bodyRatio15m >= 0.48)) &&
     volRatio15m >= 1.5 &&
     prev2DistAtr <= 2.0 &&
-    Math.abs(change4hPct) <= 12 &&
-    abs24h <= 35;
+    Math.abs(change4hPct) <= 22 &&
+    abs24h <= 75;
 
   // 识别「缩量弱实体单根暴力插针」：单根巨幅影线会临时撑大 atrNow，需按前一根常规 ATR 识破追单陷阱（不影响放量实体真突破）
   const wickSpikeChase =
@@ -1408,19 +1427,27 @@ export function scoreAi500Symbol(
     // 普通回调靠近均线下方但未破大结构，中等位置分
     posPts = distEma20Atr <= 1.5 ? 5.5 : 2;
   }
+  const isHealthyMomentumWave =
+    dir !== 0 &&
+    movedAlongDir &&
+    candleDir === dir &&
+    bodyRatio15m >= 0.5 &&
+    !badRejection &&
+    !distributionDump &&
+    weightedFavorableTaker >= 0.52 &&
+    abs24h <= 95;
   if (abs24h > 60) {
-    posPts = Math.min(posPts, 3);
+    posPts = Math.min(posPts, isHealthyMomentumWave ? 5 : 3);
   }
 
   let alphaPositionScore = rsPts + posPts + wallHeadroomBonus;
   /*
-   * 实盘校准（抓早不抓晚）：
+   * 实盘校准（抓早不抓晚 + 解锁健康高弹性真龙）：
    *   1) 早期放量起爆加权（+2.5）：低波蓄势首根突破允许 distEma20Atr ≤ 3.0，常规允许 ≤ 1.8，
-   *      避免刚起爆的放量真突破被 distEma20Atr 自己绞杀；
-   *   2) 末期高波动 / 日内透支阶梯降权（最高 -20）：
-   *      · ATR15m > 4.5% 且 |24h| > 35% → -12 分
-   *      · 否则 ATR15m > 5.0% → -6 分
-   *      · |24h| > 60% 额外 -8 分（日内透支警示），让末期巨震妖币让位给早期真突破龙头。
+   *      温和放宽至 abs24h ≤ 75 / ATR15m ≤ 4.5%，保留严格反插针与反砸派发防线；
+   *   2) 末期高波动 / 日内透支阶梯降权：
+   *      · 健康放量实体主浪（bodyRatio15m ≥ 0.50、无插针/反砸、顺向 Taker ≥ 0.52、|24h| ≤ 95%）总惩罚封顶 -4；
+   *      · 长影插针/缩量背离派发妖币维持 -12 ~ -20 重罚。
    */
   const earlyMaxDistAtr = isFreshBreakout ? 3.0 : 1.8;
   const earlyIgnition =
@@ -1428,13 +1455,13 @@ export function scoreAi500Symbol(
     movedAlongDir &&
     !badRejection &&
     !distributionDump &&
-    abs24h <= 45 &&
+    abs24h <= 75 &&
     volRatio15m >= 1.8 &&
     bodyRatio15m >= 0.5 &&
     distEma20Atr >= 0.25 &&
     distEma20Atr <= earlyMaxDistAtr &&
     atr15mPct >= 0.3 &&
-    atr15mPct <= 3.2;
+    atr15mPct <= 4.5;
   if (earlyIgnition) {
     breakoutScore = clamp(round1(breakoutScore + 2.5), 0, DEFAULT_AI500_WEIGHTS.breakout);
     // 置顶于正向标签前列，避免被截断
@@ -1442,20 +1469,32 @@ export function scoreAi500Symbol(
   }
 
   let lateBlowoffPenalty = 0;
-  if (atr15mPct > 4.5 && abs24h > 35) {
-    lateBlowoffPenalty += 12;
-    tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
-  } else if (atr15mPct > 5.0) {
-    lateBlowoffPenalty += 6;
-    tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
+  if (isHealthyMomentumWave) {
+    if (atr15mPct > 4.5 && abs24h > 35) {
+      lateBlowoffPenalty = 4;
+      tags.push(`主浪高弹性延续(ATR ${atr15mPct.toFixed(1)}%)`);
+    } else if (atr15mPct > 5.0 || abs24h > 60) {
+      lateBlowoffPenalty = 3;
+      tags.push(`主浪放量延续(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
+    } else if (input.changePercent24h * dir >= 18) {
+      tags.push(`24h大幅加速(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
+    }
+  } else {
+    if (atr15mPct > 4.5 && abs24h > 35) {
+      lateBlowoffPenalty += 12;
+      tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
+    } else if (atr15mPct > 5.0) {
+      lateBlowoffPenalty += 6;
+      tags.push(`高波动警示(ATR ${atr15mPct.toFixed(1)}%)`);
+    }
+    if (abs24h > 60) {
+      lateBlowoffPenalty += 8;
+      tags.push(`日内透支警示(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
+    } else if (dir !== 0 && movedAlongDir && input.changePercent24h * dir >= 18) {
+      tags.push(`24h大幅加速(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
+    }
+    lateBlowoffPenalty = Math.min(20, lateBlowoffPenalty);
   }
-  if (abs24h > 60) {
-    lateBlowoffPenalty += 8;
-    tags.push(`日内透支警示(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
-  } else if (dir !== 0 && movedAlongDir && input.changePercent24h * dir >= 18) {
-    tags.push(`24h大幅加速(${input.changePercent24h >= 0 ? '+' : ''}${round1(input.changePercent24h)}%)`);
-  }
-  lateBlowoffPenalty = Math.min(20, lateBlowoffPenalty);
 
   // 独立保留的温和防追高扣分：仅在非首根真突破且已明显高位透支（或长影线插针过伸）时触发，避免扭曲持仓监控
   let overextendedPenalty = 0;
@@ -1514,7 +1553,7 @@ export function scoreAi500Symbol(
 
   if (dir !== 0 && !wallBlocked && !badRejection && !distributionDump) {
     // 1) ignition（早期放量起爆；放开下限钳制，保留真起爆高召回，接入逆宏观折减）
-    if ((earlyIgnition || squeezeExpansion) && distEma20Atr <= 2.8 && abs24h <= 45) {
+    if ((earlyIgnition || squeezeExpansion) && distEma20Atr <= 2.8 && abs24h <= 75) {
       let s = 58;
       if (squeezeExpansion) s += 7;
       if (earlyIgnition) s += 6;

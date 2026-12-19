@@ -5,10 +5,11 @@
  *   1. Binance 永续公开强平流 WS（`wss://fstream.binance.com/ws/!forceOrder@arr`）：
  *      滑动统计各标的近 1h / 4h 多头强平额 `longLiqUsd` 与空头强平额 `shortLiqUsd`、总强平笔数，
  *      内置 `ResilientStream` 自动重连与有界内存清理；
- *   2. Binance 公开 REST 大户多空持仓比（`/futures/data/topLongShortPositionRatio?symbol=...&period=15m&limit=4`）
+ *   2. Binance 公开 REST 大户多空持仓比（`/futures/data/topLongShortPositionRatio?symbol=...&period=15m&limit=4`）、
+ *      全市场散户账户多空比（`/futures/data/globalLongShortAccountRatio?symbol=...&period=15m&limit=4`）
  *      与主动买卖量比（`/futures/data/takerlongshortRatio?symbol=...&period=15m&limit=4`）：
- *      5 分钟 TTL 缓存 + 3 秒超时静默降级 `null` + 支持单元测试 mock 注入；
- *   3. `formatDerivativesFlowLine(flow)` 单行紧凑格式化，直接供给 Prompt 与看板展示。
+ *      14 分钟 TTL 缓存 + 3 秒超时静默降级 `null` + 支持单元测试 mock 注入；
+ *   3. `formatDerivativesFlowLine(flow)` 单行紧凑格式化，合成「聪明钱 vs 散户背离」结论供 Prompt 与看板展示。
  */
 
 import { isNonCryptoAsset, isStableBaseAsset, normalizeSymbol } from '@aq/shared';
@@ -95,10 +96,36 @@ export interface TakerLongShortRatio {
   timestampMs: number;
 }
 
+export interface GlobalLongShortAccountRatio {
+  ratio: number;
+  /** 最新 15m 样本相对窗口首根（约 1h 前）的变化量。 */
+  delta: number | null;
+  longAccountPct: number | null;
+  shortAccountPct: number | null;
+  timestampMs: number;
+}
+
+export type SmartMoneyRetailDivergence =
+  | 'bullish_divergence'
+  | 'bearish_divergence'
+  | 'aligned'
+  | 'neutral';
+
+export interface TopLiquidationSymbolsOptions {
+  /** 返回最多多少个强平活跃标的（默认 10）。 */
+  limit?: number;
+  /** 近 1h 总强平额下限（USDT，默认 50,000）。 */
+  minTotalUsd1h?: number;
+  /** 当前时间戳（ms，缺省用 `Date.now()`）。 */
+  nowMs?: number;
+}
+
 export interface SymbolDerivativesFlow {
   symbol: string;
   liquidations: LiquidationWindowSnapshot | null;
   topTraderPositionRatio: TopTraderPositionRatio | null;
+  /** 全市场散户账户多空比（可选，保持对旧夹具向后兼容）。 */
+  globalLongShortRatio?: GlobalLongShortAccountRatio | null;
   takerLongShortRatio: TakerLongShortRatio | null;
   fetchedAtMs: number;
 }
@@ -364,6 +391,33 @@ export class ForceOrderLiquidationTracker {
     };
   }
 
+  /**
+   * 零额外网络请求：直接复用 `!forceOrder@arr` 滑动窗，按近 1h 总强平额降序返回活跃加密标的列表。
+   */
+  getTopLiquidationSymbols(options: TopLiquidationSymbolsOptions = {}): string[] {
+    const limit = Math.max(1, Math.floor(options.limit ?? 10));
+    const minTotalUsd1h = Math.max(0, options.minTotalUsd1h ?? 50_000);
+    const nowMs = options.nowMs ?? Date.now();
+    const ranked: Array<{ symbol: string; totalLiqUsd: number }> = [];
+
+    for (const sym of [...this.eventsBySymbol.keys()]) {
+      if (!sym.endsWith('USDT')) continue;
+      if (isStableBaseAsset(sym) || isNonCryptoAsset(sym)) continue;
+      const snap = this.getSnapshot(sym, nowMs);
+      if (!snap) continue;
+      const total = snap.window1h.totalLiqUsd;
+      if (Number.isFinite(total) && total > 0 && total >= minTotalUsd1h) {
+        ranked.push({ symbol: sym, totalLiqUsd: total });
+      }
+    }
+
+    ranked.sort((a, b) => {
+      if (b.totalLiqUsd !== a.totalLiqUsd) return b.totalLiqUsd - a.totalLiqUsd;
+      return a.symbol.localeCompare(b.symbol);
+    });
+    return ranked.slice(0, limit).map((item) => item.symbol);
+  }
+
   getStats(): {
     trackedSymbols: number;
     totalEventsBuffered: number;
@@ -452,6 +506,10 @@ export class BinanceForceOrderStream {
     return this.tracker.getSnapshot(symbol, nowMs);
   }
 
+  getTopLiquidationSymbols(options: TopLiquidationSymbolsOptions = {}): string[] {
+    return this.tracker.getTopLiquidationSymbols(options);
+  }
+
   getStatus(): ForceOrderStreamStatus {
     const stats = this.tracker.getStats();
     return {
@@ -483,6 +541,7 @@ interface RawTakerRatioRow {
 
 interface CachedRestFlow {
   topTraderPositionRatio: TopTraderPositionRatio | null;
+  globalLongShortRatio: GlobalLongShortAccountRatio | null;
   takerLongShortRatio: TakerLongShortRatio | null;
   fetchedAtMs: number;
   expiresAtMs: number;
@@ -590,6 +649,7 @@ export class DerivativesFlowRestClient {
     nowMs = this.nowFn(),
   ): Promise<{
     topTraderPositionRatio: TopTraderPositionRatio | null;
+    globalLongShortRatio: GlobalLongShortAccountRatio | null;
     takerLongShortRatio: TakerLongShortRatio | null;
     fetchedAtMs: number;
   }> {
@@ -598,6 +658,7 @@ export class DerivativesFlowRestClient {
     if (cached && cached.expiresAtMs > nowMs) {
       return {
         topTraderPositionRatio: cached.topTraderPositionRatio,
+        globalLongShortRatio: cached.globalLongShortRatio,
         takerLongShortRatio: cached.takerLongShortRatio,
         fetchedAtMs: cached.fetchedAtMs,
       };
@@ -608,6 +669,7 @@ export class DerivativesFlowRestClient {
       const entry = await existingPromise;
       return {
         topTraderPositionRatio: entry.topTraderPositionRatio,
+        globalLongShortRatio: entry.globalLongShortRatio,
         takerLongShortRatio: entry.takerLongShortRatio,
         fetchedAtMs: entry.fetchedAtMs,
       };
@@ -615,17 +677,23 @@ export class DerivativesFlowRestClient {
 
     const work = (async (): Promise<CachedRestFlow> => {
       const qs = `symbol=${encodeURIComponent(norm)}&period=15m&limit=4`;
-      const [topRaw, takerRaw] = await Promise.all([
+      const [topRaw, globalRaw, takerRaw] = await Promise.all([
         this.fetchJsonWithTimeout(`${this.restBase}/futures/data/topLongShortPositionRatio?${qs}`),
+        this.fetchJsonWithTimeout(`${this.restBase}/futures/data/globalLongShortAccountRatio?${qs}`),
         this.fetchJsonWithTimeout(`${this.restBase}/futures/data/takerlongshortRatio?${qs}`),
       ]);
 
       const topTraderPositionRatio = this.parseTopPositionRatio(topRaw);
+      const globalLongShortRatio = this.parseTopPositionRatio(globalRaw);
       const takerLongShortRatio = this.parseTakerLongShortRatio(takerRaw);
-      const hasData = topTraderPositionRatio !== null || takerLongShortRatio !== null;
+      const hasData =
+        topTraderPositionRatio !== null ||
+        globalLongShortRatio !== null ||
+        takerLongShortRatio !== null;
       const doneMs = this.nowFn();
       const entry: CachedRestFlow = {
         topTraderPositionRatio,
+        globalLongShortRatio,
         takerLongShortRatio,
         fetchedAtMs: doneMs,
         expiresAtMs: doneMs + (hasData ? this.ttlMs : this.errorTtlMs),
@@ -645,6 +713,7 @@ export class DerivativesFlowRestClient {
       const entry = await work;
       return {
         topTraderPositionRatio: entry.topTraderPositionRatio,
+        globalLongShortRatio: entry.globalLongShortRatio,
         takerLongShortRatio: entry.takerLongShortRatio,
         fetchedAtMs: entry.fetchedAtMs,
       };
@@ -658,6 +727,7 @@ export class DerivativesFlowRestClient {
     nowMs = this.nowFn(),
   ): {
     topTraderPositionRatio: TopTraderPositionRatio | null;
+    globalLongShortRatio: GlobalLongShortAccountRatio | null;
     takerLongShortRatio: TakerLongShortRatio | null;
     fetchedAtMs: number;
   } | null {
@@ -666,6 +736,7 @@ export class DerivativesFlowRestClient {
     if (!cached || cached.warmUntilMs <= nowMs) return null;
     return {
       topTraderPositionRatio: cached.topTraderPositionRatio,
+      globalLongShortRatio: cached.globalLongShortRatio,
       takerLongShortRatio: cached.takerLongShortRatio,
       fetchedAtMs: cached.fetchedAtMs,
     };
@@ -697,6 +768,10 @@ export class DerivativesFlowService implements DerivativesFlowProvider {
     await this.forceOrderStream.stop();
   }
 
+  getTopLiquidationSymbols(options: TopLiquidationSymbolsOptions = {}): string[] {
+    return this.forceOrderStream.getTopLiquidationSymbols(options);
+  }
+
   async getSymbolFlow(
     symbol: string,
     nowMs = Date.now(),
@@ -705,15 +780,17 @@ export class DerivativesFlowService implements DerivativesFlowProvider {
     const norm = normalizeSymbol(symbol);
     const liquidations = this.forceOrderStream.getSnapshot(norm, nowMs);
     if (options.skipRest) {
-      // 只读未过期的 5 分钟内存缓存、绝不发 REST 请求，避免初筛阶段浪费权重同时让已缓存的大户比/主动买卖比进入 AI500 评分
+      // 只读未过期的暖内存缓存、绝不发 REST 请求，避免初筛阶段浪费权重同时让已缓存的大户/散户/买卖比进入 AI500 评分
       const cachedRest = this.restClient.peekCachedRestMetrics(norm, nowMs);
       const topRatio = cachedRest?.topTraderPositionRatio ?? null;
+      const globalRatio = cachedRest?.globalLongShortRatio ?? null;
       const takerRatio = cachedRest?.takerLongShortRatio ?? null;
-      if (!liquidations && !topRatio && !takerRatio) return null;
+      if (!liquidations && !topRatio && !globalRatio && !takerRatio) return null;
       return {
         symbol: norm,
         liquidations,
         topTraderPositionRatio: topRatio,
+        ...(globalRatio !== null ? { globalLongShortRatio: globalRatio } : {}),
         takerLongShortRatio: takerRatio,
         fetchedAtMs: cachedRest?.fetchedAtMs ?? nowMs,
       };
@@ -721,11 +798,17 @@ export class DerivativesFlowService implements DerivativesFlowProvider {
 
     const rest = await this.restClient.getRestMetrics(norm, nowMs).catch(() => ({
       topTraderPositionRatio: null,
+      globalLongShortRatio: null,
       takerLongShortRatio: null,
       fetchedAtMs: nowMs,
     }));
 
-    if (!liquidations && !rest.topTraderPositionRatio && !rest.takerLongShortRatio) {
+    if (
+      !liquidations &&
+      !rest.topTraderPositionRatio &&
+      !rest.globalLongShortRatio &&
+      !rest.takerLongShortRatio
+    ) {
       return null;
     }
 
@@ -733,10 +816,45 @@ export class DerivativesFlowService implements DerivativesFlowProvider {
       symbol: norm,
       liquidations,
       topTraderPositionRatio: rest.topTraderPositionRatio,
+      ...(rest.globalLongShortRatio !== null
+        ? { globalLongShortRatio: rest.globalLongShortRatio }
+        : {}),
       takerLongShortRatio: rest.takerLongShortRatio,
       fetchedAtMs: rest.fetchedAtMs,
     };
   }
+}
+
+/**
+ * 合成「大户（聪明钱）持仓比 vs 全市场散户账户比」背离信号（纯函数零 I/O）。
+ */
+export function classifySmartMoneyDivergence(
+  topTrader: TopTraderPositionRatio | null | undefined,
+  globalRetail: GlobalLongShortAccountRatio | null | undefined,
+): SmartMoneyRetailDivergence {
+  if (!topTrader || !globalRetail) return 'neutral';
+  const t = topTrader.ratio;
+  const g = globalRetail.ratio;
+  if (!Number.isFinite(t) || !Number.isFinite(g) || t <= 0 || g <= 0) return 'neutral';
+
+  const td = topTrader.delta !== null && Number.isFinite(topTrader.delta) ? topTrader.delta : null;
+  const gd =
+    globalRetail.delta !== null && Number.isFinite(globalRetail.delta) ? globalRetail.delta : null;
+
+  const bullOpposing =
+    (t >= 1.15 && g <= 0.95) ||
+    (t >= 1.2 && g <= 1.0 && t - g >= 0.35) ||
+    (td !== null && gd !== null && td >= 0.1 && gd <= -0.1 && t > g);
+  if (bullOpposing) return 'bullish_divergence';
+
+  const bearOpposing =
+    (t <= 0.95 && g >= 1.15) ||
+    (t <= 1.0 && g >= 1.2 && g - t >= 0.35) ||
+    (td !== null && gd !== null && td <= -0.1 && gd >= 0.1 && g > t);
+  if (bearOpposing) return 'bearish_divergence';
+
+  if ((t >= 1.1 && g >= 1.1) || (t <= 0.9 && g <= 0.9)) return 'aligned';
+  return 'neutral';
 }
 
 /**
@@ -772,6 +890,25 @@ export function formatDerivativesFlowLine(flow: SymbolDerivativesFlow | null | u
         ? `(${delta >= 0 ? '+' : ''}${delta.toFixed(2)})`
         : '';
     parts.push(`大户多空比 ${ratio.toFixed(2)}${deltaText}`);
+  }
+
+  if (flow.globalLongShortRatio) {
+    const { ratio, delta } = flow.globalLongShortRatio;
+    const deltaText =
+      delta !== null && Number.isFinite(delta)
+        ? `(${delta >= 0 ? '+' : ''}${delta.toFixed(2)})`
+        : '';
+    parts.push(`散户多空比 ${ratio.toFixed(2)}${deltaText}`);
+  }
+
+  const divergence = classifySmartMoneyDivergence(
+    flow.topTraderPositionRatio,
+    flow.globalLongShortRatio,
+  );
+  if (divergence === 'bullish_divergence') {
+    parts.push('聪明钱多/散户空(看多背离)');
+  } else if (divergence === 'bearish_divergence') {
+    parts.push('聪明钱空/散户多(看空背离)');
   }
 
   if (flow.takerLongShortRatio) {
