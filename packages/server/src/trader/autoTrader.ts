@@ -15,6 +15,7 @@ import {
   isSkipAction,
   isResizeAction,
   isOpenAction,
+  isPositionStopAtBreakeven,
   MANAGED_RISK_PROFILES,
   normalizeSymbol,
   exchangeErrorCode,
@@ -1317,12 +1318,21 @@ export class AutoTrader {
         }
       }
 
+      const freeRolledCount = openPos.filter((p) =>
+        isPositionStopAtBreakeven({
+          side: p.side === 'short' ? 'short' : 'long',
+          entryPrice: p.entry_price,
+          stopLoss: p.stop_loss,
+        }),
+      ).length;
+
       const trigger = await scanManagedAnomaly({
         config: effectiveCfg,
         marketData: this.deps.marketData,
         market: this.deps.market,
         heldSymbols,
         pendingSymbols,
+        freeRolledCount,
         cooldownUntilBySymbol: this.anomalyCooldownBySymbol,
         handledShockBySymbol: this.anomalyShockHandledBySymbol,
         reentryCooldownUntilBySymbol,

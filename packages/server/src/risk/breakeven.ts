@@ -36,6 +36,7 @@ export interface ManagedBreakevenParams {
   profileId: ManagedRiskProfileId;
   breakevenTriggerR: number;
   minBreakevenPriceMovePct: number;
+  maxBreakevenPriceMovePct: number;
   breakevenFeeBufferPct: number;
   /** 移至保本/锁利位后距现价至少保留的 15m ATR 呼吸空间倍数（与风控 adjust_protection 1.2×ATR 对齐）。 */
   minBreakevenBreathingAtr: number;
@@ -67,6 +68,7 @@ export function resolveManagedBreakevenParams(
     profileId,
     breakevenTriggerR: spec.breakevenTriggerR,
     minBreakevenPriceMovePct: 1.5,
+    maxBreakevenPriceMovePct: spec.maxBreakevenPriceMovePct,
     breakevenFeeBufferPct: 0.12,
     minBreakevenBreathingAtr: 1.2,
     profitLockTriggerR: 1.8,
@@ -136,6 +138,8 @@ export interface BreakevenInput {
    */
   breakevenTriggerR?: number;
   minBreakevenPriceMovePct?: number;
+  /** 可选 Stage 1 保本移损绝对价格涨幅兜底（%）：即使初始止损较宽未满 `breakevenTriggerR`，走出此幅度也解锁保本（仍受 `minBreakevenBreathingAtr` 呼吸护栏保护）。 */
+  maxBreakevenPriceMovePct?: number;
   breakevenFeeBufferPct?: number;
   /** 可选 Stage 1/1.5 保本或锁利后的最小 15m ATR 呼吸距离（例如 `1.2` = 距现价 ≥ 1.2×ATR15m，防窄止损单在正常噪音里被秒扫）。 */
   minBreakevenBreathingAtr?: number;
@@ -285,13 +289,21 @@ export function shouldMoveStopToBreakeven(input: BreakevenInput): BreakevenVerdi
         : 1.5;
     const hitR = currentR !== null ? currentR + R_EPS >= reqR : true;
     const hitMove = priceMovePct + R_EPS >= reqMovePct;
-    const stage1Unlocked = hitR && hitMove;
+    const absMoveUnlockPct =
+      input.maxBreakevenPriceMovePct !== undefined &&
+      Number.isFinite(input.maxBreakevenPriceMovePct) &&
+      input.maxBreakevenPriceMovePct > 0
+        ? input.maxBreakevenPriceMovePct
+        : 0;
+    const hitAbsMove = absMoveUnlockPct > 0 && priceMovePct + R_EPS >= absMoveUnlockPct;
+    const stage1Unlocked = (hitR && hitMove) || hitAbsMove;
     if (!stage1Unlocked && !stage15Unlocked && !stage2Unlocked) {
       const rTxt = currentR !== null ? `${currentR.toFixed(2)}R / 需 ≥${reqR}R` : '无初始R基准';
+      const absTxt = absMoveUnlockPct > 0 ? `（或绝对涨幅 ≥${absMoveUnlockPct}%）` : '';
       return {
         move: false,
         newStop: null,
-        reason: `当前进展 ${rTxt}、价格走幅 ${priceMovePct.toFixed(2)}%（需 ≥${reqMovePct}%），未达保本条件。`,
+        reason: `当前进展 ${rTxt}、价格走幅 ${priceMovePct.toFixed(2)}%（需 ≥${reqMovePct}%）${absTxt}，未达保本条件。`,
       };
     }
   } else if (!(input.unrealizedPnlPercent >= input.triggerPercent)) {

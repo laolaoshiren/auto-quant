@@ -2532,6 +2532,7 @@ export function runManagedReplay(
             profile.minStopLossPct >= 0
               ? profile.minStopLossPct
               : 0.9,
+          maxInitialStopPct: 6.0,
           maxSingleNotionalEquityRatio:
             profile.maxSingleNotionalRatio !== undefined &&
             Number.isFinite(profile.maxSingleNotionalRatio) &&

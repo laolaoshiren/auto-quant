@@ -619,8 +619,9 @@ test('★ 方案 A + B + C Prompt 渲染：包含硬护栏条款、同向相关�
   assert.match(bundle.systemPrompt, /贴墙空间硬护栏/);
   assert.match(bundle.systemPrompt, /观察笔记价位直连触发/);
   assert.match(bundle.systemPrompt, /精选准入硬护栏/);
-  assert.match(bundle.systemPrompt, /最多 2 仓/);
-  assert.match(bundle.systemPrompt, /3\.5R–5\.0R/);
+  assert.match(bundle.systemPrompt, /常规 2 仓/);
+  assert.match(bundle.systemPrompt, /3\.0R–4\.5R/);
+  assert.match(bundle.systemPrompt, /硬上限 ≤ 4\.5%/);
   assert.match(bundle.systemPrompt, /全面禁止挂被动 `limit` 限价单新开仓/);
   assert.match(bundle.systemPrompt, /按 100% 单笔风险预算一次打齐/);
   assert.match(bundle.systemPrompt, /强平距 ≥ 2\.5×SL/);

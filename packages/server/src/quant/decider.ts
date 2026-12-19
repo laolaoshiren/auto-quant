@@ -13,6 +13,7 @@
  */
 
 import {
+  computeEffectiveSlotCapacity,
   inferManagedRiskProfile,
   isMajorSymbol,
   MANAGED_RISK_PROFILES,
@@ -134,6 +135,7 @@ export function deriveQuantStructuralLevels(input: {
   takeProfitRMultiple?: number;
   minStopPctFloor?: number;
   minStopAtrMultiple?: number;
+  maxStopPctCap?: number;
 }): QuantStructuralLevels {
   const { side, entryPrice, atr15m, volumeProfile, roundTripFeeRate } = input;
   const isLong = side === 'long';
@@ -145,7 +147,7 @@ export function deriveQuantStructuralLevels(input: {
   const atr15mPct = entryPrice > 0 && atr15m > 0 ? (atr15m / entryPrice) * 100 : 1.0;
   // 严格保证高于所属档位最小波动地板、4×双边手续费，且 ≥ 档位最小 ATR15m 底线（与 RiskEngine 硬底线对齐并留足取整余量）
   const minSlPct = Math.max(minStopPctFloor, roundTripFeeRate * 100 * 4, atr15mPct * minStopAtrMultiple);
-  const maxSlPct = Math.max(minSlPct, 6.0);
+  const maxSlPct = Math.max(minSlPct, input.maxStopPctCap ?? 6.0);
 
   let slPct = clamp(atr15mPct * slAtrMult, minSlPct, maxSlPct);
   let anchoredToWall = false;
@@ -260,13 +262,21 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
   } = input;
 
   const strongThreshold = input.strongThreshold ?? AI500_DEFAULTS.strongThreshold;
+  const profileSpecForSlots = MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)];
   const baseMaxPositions = Math.max(1, config.riskControl.maxPositions);
-  const maxPositions =
+  const isChopTightened =
     typeof input.effectiveMaxPositions === 'number' &&
     Number.isFinite(input.effectiveMaxPositions) &&
-    input.effectiveMaxPositions >= 1
-      ? Math.min(baseMaxPositions, Math.floor(input.effectiveMaxPositions))
-      : baseMaxPositions;
+    input.effectiveMaxPositions >= 1 &&
+    Math.floor(input.effectiveMaxPositions) < baseMaxPositions;
+  const baseEffectiveMax = isChopTightened
+    ? Math.floor(input.effectiveMaxPositions!)
+    : baseMaxPositions;
+  const slotInfo = isChopTightened
+    ? { effectiveMaxPositions: baseEffectiveMax, freeRolledCount: 0, bonusSlots: 0 }
+    : computeEffectiveSlotCapacity(baseEffectiveMax, profileSpecForSlots.freeRollBonusSlots, openPositions);
+  const maxPositions = slotInfo.effectiveMaxPositions;
+  const bonusSlotSuffix = slotInfo.bonusSlots > 0 ? `（含 ${slotInfo.bonusSlots} 个保本奖励槽）` : '';
   const nowMs = input.now.getTime();
   const dirCooldown = input.directionCooldown ?? null;
   const heldSet = new Set(openPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
@@ -282,7 +292,7 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
   if (btcBenchmarkLine) auditLines.push(`- 大盘基准：${btcBenchmarkLine}`);
   auditLines.push(`- 宏观格局：${macroSummary}`);
   auditLines.push(
-    `- 仓位与风控：已占 ${openPositions.length + pendingSymbols.length}/${maxPositions} 槽 · 单笔基准风险 ${config.riskControl.riskPerTradePercent}% · CPPI 系数 ×${cppiScale.toFixed(2)}`,
+    `- 仓位与风控：已占 ${openPositions.length + pendingSymbols.length}/${maxPositions} 槽${bonusSlotSuffix} · 单笔基准风险 ${config.riskControl.riskPerTradePercent}% · CPPI 系数 ×${cppiScale.toFixed(2)}`,
   );
 
   // 1. 已有持仓一律由 30s 机械三段式保本/锁利/宽追踪 + 24h 时间止损守护，绝不主观提前割肉
@@ -431,6 +441,7 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       takeProfitRMultiple: isAggressive ? 3.5 : QUANT_TAKE_PROFIT_R_MULTIPLE,
       minStopPctFloor: profileSpec.minInitialStopPct,
       minStopAtrMultiple: profileSpec.minInitialStopAtr15m + 0.05,
+      maxStopPctCap: profileSpec.maxInitialStopPct,
     });
 
     const macroScale = btcMacroRegime ? btcMacroRegime.riskMultiplierFor(side) : 1.0;

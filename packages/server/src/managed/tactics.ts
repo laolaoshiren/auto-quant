@@ -74,6 +74,10 @@ export interface PositionTactics {
   remainingRr: number | null;
   /** 距论点时间止损的剩余分钟数（负数表示已过期；null 表示未设）。 */
   timeStopRemainingMinutes: number | null;
+  /** 已持仓分钟数（无法解析 `openedAt` 时为 `null`）。 */
+  heldMinutes: number | null;
+  /** 进取档死鱼可换仓标记：持仓 ≥ 8h 且仍在 `-0.25R～+0.35R` 原地横盘。 */
+  isDeadFish: boolean;
   pyramid50: PyramidSimulation;
   decay: EntryFlowDecay;
   /** 本笔持仓已执行过的分批减仓次数（用于防碎片化连续对半切）。 */
@@ -167,7 +171,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const remainingRr =
     distToStop !== null && distToStop > 0 && distToTp !== null ? round2(distToTp / distToStop) : null;
 
-  // 时间止损倒计时
+  // 时间止损倒计时与已持仓时长
   let timeStopRemainingMinutes: number | null = null;
   if (thesis?.timeStopAt) {
     const dl = Date.parse(thesis.timeStopAt);
@@ -175,6 +179,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
       timeStopRemainingMinutes = Math.round((dl - nowMs) / 60_000);
     }
   }
+  const openedAtMs = pos.openedAt ? Date.parse(pos.openedAt) : NaN;
+  const heldMinutes = Number.isFinite(openedAtMs) ? Math.max(0, (nowMs - openedAtMs) / 60_000) : null;
 
   // 金字塔加仓 +50% 模拟：合并均价 = (1 * entry + 0.5 * mark) / 1.5
   const mergedEntryPrice = (entry + 0.5 * mark) / 1.5;
@@ -289,18 +295,30 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   const isTailRunner = !canPartialReduce;
 
   /*
-   * 进取档恢复 12-03~12-07 高进攻效率（+1.2R 放量突破即可无风险加仓、最多 2 次滚仓，且至少 +1.8R 以上才提示分批减仓，
-   * 彻底消除过去在 +1.0R 过早把赢家切碎成 $0.35 零头导致「赢 4 毛、输 1 块 3」的盈亏比倒挂）；
-   * 稳健/平衡档维持保守 +1.5R / 最多 1 次加仓 / +1.0R 衰减提示。
+   * 进取档松绑自主止盈与滚仓效率（+1.0R 放量突破即可无风险加仓、最多 2 次滚仓，呼吸地板 1.0×ATR15m，
+   * 盈利达 +0.9R 衰减 / ROE≥+25% 自峰值回落 ≥0.35R 允许主动落袋 35%–50% 并推保本，拒绝大浮盈坐过山车）；
+   * 稳健/平衡档维持保守 +1.5R / 最多 1 次加仓 / 1.2×ATR 呼吸地板 / +1.0R 衰减提示。
    */
   const isAggressiveProfile = input.riskProfile === 'aggressive';
   const maxAdds = isAggressiveProfile ? 2 : 1;
-  const pyramidMinR = isAggressiveProfile ? 1.2 : 1.5;
-  // 与 RiskEngine.reviewAdd 呼吸空间硬护栏 100% 对齐（1.2×ATR15m），杜绝战术板亮绿灯却被风控拦单
-  const minBufferAtr = 1.2;
-  const minBufferPct = 0.012;
-  const scaleOutFadeMinR = isAggressiveProfile ? 1.8 : 1.0;
-  const scaleOutMainMinR = isAggressiveProfile ? 2.2 : 2.0;
+  const pyramidMinR = isAggressiveProfile ? 1.0 : 1.5;
+  // 与 RiskEngine.reviewAdd / reviewAdjustProtection 呼吸空间硬护栏 100% 对齐
+  const minBufferAtr = isAggressiveProfile ? 1.0 : 1.2;
+  const minBufferPct = isAggressiveProfile ? 0.01 : 0.012;
+  const scaleOutFadeMinR = isAggressiveProfile ? 0.9 : 1.0;
+  const scaleOutMainMinR = isAggressiveProfile ? 1.6 : 2.0;
+  const isDeadFish =
+    isAggressiveProfile &&
+    heldMinutes !== null &&
+    Number.isFinite(heldMinutes) &&
+    heldMinutes >= 480 &&
+    currentR >= -0.25 &&
+    currentR <= 0.35;
+  const isAggressiveGivebackLock =
+    isAggressiveProfile &&
+    canPartialReduce &&
+    currentR >= 0.9 &&
+    (isFading || (pos.unrealizedPnlPercent >= 25 && peakR - currentR >= 0.35));
 
   let pyramidCooldownOk = true;
   let pyramidStepOk = true;
@@ -342,16 +360,22 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
   let stage: PositionTacticStage = 'trial';
   let guidance: string;
 
+  const deadFishNote =
+    isDeadFish && heldMinutes !== null
+      ? ` ⚠️【死鱼可换仓】本仓已横盘 ${(heldMinutes / 60).toFixed(1)}h 仍在原点附近（${currentR >= 0 ? '+' : ''}${currentR.toFixed(2)}R）；若池中已有 AI500 ≥ 80 的高确定性新起爆机会且槽位紧张，可直接主动 close 腾出槽位换入龙头，不要死扛占坑！`
+      : '';
+
   if (currentR < 0) {
     stage = 'defense';
     guidance =
-      adversePct > 0 && thesis?.maxAdverseExcursionPct
-        ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 交由交易所硬止损与系统 thesis_mae_stop 执行。`
-        : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 守住原定结构硬止损。`;
+      (adversePct > 0 && thesis?.maxAdverseExcursionPct
+        ? `当前浮亏 ${currentR.toFixed(2)}R（MAE ${adversePct.toFixed(2)}%/${thesis.maxAdverseExcursionPct.toFixed(2)}%）：严禁逆势摊平加仓，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；${isDeadFish ? '当前已满足 8h 死鱼换仓豁免条件（微亏 ≤ -0.25R 且 ≤ 1.0%），若出现强龙头可主动 close 换仓，否则 hold。' : '浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 交由交易所硬止损与系统 thesis_mae_stop 执行。'}`
+        : `当前浮亏 ${currentR.toFixed(2)}R：严禁亏损加仓摊平，严禁因 AI500 评分回落、短线横盘或单根 15m 反包平推/割肉；${isDeadFish ? '当前已满足 8h 死鱼换仓豁免条件（微亏 ≤ -0.25R 且 ≤ 1.0%），若出现强龙头可主动 close 换仓，否则 hold。' : '浮亏且硬止损有效时风控已硬禁止提前 close，一律 hold 守住原定结构硬止损。'}`) +
+      deadFishNote;
     if (cannotSplitByStepSize) {
       guidance += `（当前持仓量 ${pos.quantity} 受步长 stepSize=${stepSize} 约束过小不可拆分，禁 reduce_position，如需离场请一次性全平。）`;
     }
-  } else if (canZeroRiskPyramid && currentR < 2.2 && partialCloseCount === 0) {
+  } else if (canZeroRiskPyramid && currentR < 2.2 && partialCloseCount === 0 && !isAggressiveGivebackLock) {
     stage = 'pyramid_ready';
     guidance =
       `盈利 ${currentR.toFixed(2)}R 且趋势强劲：若放量突破确认，优先用 add_to_position 加仓 35%-50%（合并均价 ${formatCompactPrice(mergedEntryPrice)}），` +
@@ -369,12 +393,16 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     guidance =
       `${tailReason}：严禁继续碎片化 reduce_position！` +
       '仅在出现「15m 放量反向吞没 + Taker 反转/结构失效」时一次性全平（close），否则交由结构移动止损与 TP 完整博弈大波段。';
-  } else if (currentR >= scaleOutMainMinR || (currentR >= scaleOutFadeMinR && isFading)) {
+  } else if (
+    currentR >= scaleOutMainMinR ||
+    (currentR >= scaleOutFadeMinR && isFading) ||
+    isAggressiveGivebackLock
+  ) {
     stage = 'scale_out_lock';
     if (partialCloseCount === 0) {
-      guidance = isFading
-        ? `已达 ${currentR.toFixed(2)}R 且出现动能衰减，建议执行第 1 批（30%-35%）reduce_position 锁利，保留 65%-70% 主力仓位并将止损沿 15m 结构位移至锁盈侧。`
-        : `已达 ${currentR.toFixed(2)}R 波段盈利区且动能未衰减：优先让三段式锁利/宽追踪保护利润并保留主力仓位直指 4.0R–5.0R 远端 Maker TP；若正碰 4h 强墙也可执行第 1 批（30%-35%）reduce_position 锁底仓，切勿过早全平截断大主浪。`;
+      guidance = isFading || isAggressiveGivebackLock
+        ? `已达 ${currentR.toFixed(2)}R（ROE ${pos.unrealizedPnlPercent >= 0 ? '+' : ''}${pos.unrealizedPnlPercent.toFixed(1)}%，峰值 ${peakR.toFixed(2)}R）且出现动能衰减或高位回吐：建议主动执行第 1 批（35%-50%）reduce_position 落袋真实利润，并同步调用 adjust_protection 将余仓止损移至保本/锁利侧（距现价留足 ≥${minBufferAtr.toFixed(1)}×ATR15m 呼吸空间），绝不坐过山车吐回 0。`
+        : `已达 ${currentR.toFixed(2)}R 波段盈利区且动能未衰减：优先让三段式锁利/宽追踪保护利润并保留主力仓位直指 ${isAggressiveProfile ? '3.0R–4.5R' : '4.0R–5.0R'} 远端 Maker TP；若正碰 4h 强墙也可执行第 1 批（30%-35%）reduce_position 锁底仓，切勿过早全平截断大主浪。`;
     } else {
       guidance =
         `已达 ${currentR.toFixed(2)}R（已锁利 1 批）：仅在确有「15m 放量反向吞没/结构破位」时执行最后 1 批减仓或全平，切忌频繁对半切碎大赢家；否则沿结构移损持有看 TP。`;
@@ -391,6 +419,7 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     stage = 'trial';
     guidance =
       `试仓推进中（${currentR.toFixed(2)}R）：耐心让结构展开，浮亏且硬止损有效时风控已硬禁止提前 close 恐慌割肉，一律 hold 待结构展开或 ≥${pyramidMinR}R 突破确认再评估无风险加仓或移损保本。` +
+      deadFishNote +
       (cannotSplitByStepSize
         ? `（注：当前持仓过小受步长 stepSize=${stepSize} 约束不可拆分，禁 reduce_position。）`
         : '');
@@ -406,6 +435,8 @@ export function computePositionTactics(input: TacticsInput): PositionTactics {
     distToTpAtr,
     remainingRr,
     timeStopRemainingMinutes,
+    heldMinutes,
+    isDeadFish,
     pyramid50: {
       mergedEntryPrice,
       zeroRiskBreakevenStop,
@@ -462,7 +493,7 @@ export function formatPositionTacticsLines(
   }
 
   const lines: string[] = [
-    `  · 战术面板[${stageCn[tactics.stage]}]：R=${tactics.currentR >= 0 ? '+' : ''}${tactics.currentR.toFixed(2)}R (峰值 ${tactics.peakR.toFixed(2)}R${tactics.partialCloseCount > 0 ? `, 已减仓${tactics.partialCloseCount}次` : ''})${atrParts.length > 0 ? ` · ${atrParts.join(' / ')}` : ''} · +50%加仓模拟(均价 ${formatCompactPrice(tactics.pyramid50.mergedEntryPrice)} → 保本SL ${formatCompactPrice(tactics.pyramid50.effectiveAddStop)}${tactics.pyramid50.breakevenBufferAtr !== null ? `, 缓冲 ${tactics.pyramid50.breakevenBufferAtr}×ATR` : ''}${tactics.pyramid50.canZeroRiskPyramid ? `, 可顺延TP→${formatCompactPrice(tactics.pyramid50.suggestedExtendedTp)}` : ''})${decayParts.length > 0 ? ` · 入场至今变化(${decayParts.join(', ')}${tactics.decay.isFading ? ' ⚠️衰减' : ''})` : ''}`,
+    `  · 战术面板[${stageCn[tactics.stage]}${tactics.isDeadFish ? '·死鱼可换仓' : ''}]：R=${tactics.currentR >= 0 ? '+' : ''}${tactics.currentR.toFixed(2)}R (峰值 ${tactics.peakR.toFixed(2)}R${tactics.partialCloseCount > 0 ? `, 已减仓${tactics.partialCloseCount}次` : ''})${atrParts.length > 0 ? ` · ${atrParts.join(' / ')}` : ''} · +50%加仓模拟(均价 ${formatCompactPrice(tactics.pyramid50.mergedEntryPrice)} → 保本SL ${formatCompactPrice(tactics.pyramid50.effectiveAddStop)}${tactics.pyramid50.breakevenBufferAtr !== null ? `, 缓冲 ${tactics.pyramid50.breakevenBufferAtr}×ATR` : ''}${tactics.pyramid50.canZeroRiskPyramid ? `, 可顺延TP→${formatCompactPrice(tactics.pyramid50.suggestedExtendedTp)}` : ''})${decayParts.length > 0 ? ` · 入场至今变化(${decayParts.join(', ')}${tactics.decay.isFading ? ' ⚠️衰减' : ''})` : ''}`,
   ];
 
   if (thesis) {

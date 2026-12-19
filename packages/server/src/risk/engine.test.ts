@@ -3010,7 +3010,7 @@ test('★★★ Switch A2：逐仓保守强平距 ≥ 2.5×SL 硬校验（自动
       account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
       snapshots: snaps,
       minNotionalOf: () => 5,
-      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, maxInitialStopPct: 0 },
     }),
   );
   assert.equal(tooWide.approved.length, 0);
@@ -5290,8 +5290,8 @@ test('★★★ 实盘 90d WFO 组合止漏回归：平衡档防守护栏（1.5%
         symbol: 'POWERUSDT',
         action: 'open_short',
         leverage: 6,
-        positionSizeUsd: 80,
-        stopLoss: 0.1055,
+        positionSizeUsd: 90,
+        stopLoss: 0.104,
         takeProfit: 0.075,
       }),
     ],
@@ -5449,6 +5449,182 @@ test('★★★ MMT #1244 回归：进取档二次加仓必须隔开 ≥45m 且�
   assert.equal(sameBatch.approved.length, 1, sameBatch.rejected[0]?.reason ?? '');
   assert.equal(sameBatch.rejected.length, 1);
   assert.match(sameBatch.rejected[0]?.reason ?? '', /连环加仓冷却拦截/);
+});
+
+test('★★★ 进取档松绑四大护栏：止损硬上限(4.5%/6.0%)、保本解锁第 3 奖励槽、8h 死鱼微亏换仓豁免、1.0×ATR 呼吸地板', () => {
+  const engine = new RiskEngine();
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  const balCfg = unboundedAiManagedConfig('balanced');
+  const radar = new Map([
+    ['ICNTUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }],
+    ['SOLUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }],
+    ['ETHUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.5 }],
+    ['BTCUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, atr15mPct: 1.2 }],
+  ]);
+
+  // 1) maxInitialStopPct：进取档拦 7.1%，放行 3.5%；平衡档拦 6.5%
+  const aggTooWide = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 50, stopLoss: 0.929, takeProfit: 1.25 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 1.0)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(aggTooWide.approved.length, 0);
+  assert.match(aggTooWide.rejected[0]?.reason ?? '', /初始止损过宽拦截（4\.5% 硬上限）/);
+
+  const balTooWide = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 50, stopLoss: 0.935, takeProfit: 1.25 })],
+    environment({
+      config: balCfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 1.0)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(balTooWide.approved.length, 0);
+  assert.match(balTooWide.rejected[0]?.reason ?? '', /初始止损过宽拦截（6\.0% 硬上限）/);
+
+  const aggNormalSl = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 90, stopLoss: 0.965, takeProfit: 1.15 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 100, marginUsed: 0, positionCount: 0 },
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 1.0)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(aggNormalSl.approved.length, 1, aggNormalSl.rejected[0]?.reason ?? '');
+
+  // 2) 保本解锁第 3 无风险奖励槽：2 个风险仓挡第 3 仓；1 仓已推保本后放行第 3 仓并挡第 4 仓
+  const riskPos1 = position({ symbol: 'SOLUSDT', side: 'long', entryPrice: 100, markPrice: 101, stopLoss: 97, quantity: 0.5, leverage: 10 });
+  const riskPos2 = position({ symbol: 'ETHUSDT', side: 'long', entryPrice: 100, markPrice: 101, stopLoss: 97, quantity: 0.5, leverage: 10 });
+  const blocked3rd = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 80, stopLoss: 0.965, takeProfit: 1.15 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 85, marginUsed: 15, positionCount: 2 },
+      positions: new Map([['SOLUSDT', riskPos1], ['ETHUSDT', riskPos2]]),
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 1.0)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(blocked3rd.approved.length, 0);
+  assert.match(blocked3rd.rejected[0]?.reason ?? '', /2\/2/);
+
+  const bePos1 = position({ symbol: 'SOLUSDT', side: 'long', entryPrice: 100, markPrice: 106, stopLoss: 100.2, quantity: 0.5, leverage: 10 });
+  const allowed3rd = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 80, stopLoss: 0.965, takeProfit: 1.15 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 85, marginUsed: 15, positionCount: 2 },
+      positions: new Map([['SOLUSDT', bePos1], ['ETHUSDT', riskPos2]]),
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 1.0)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(allowed3rd.approved.length, 1, allowed3rd.rejected[0]?.reason ?? '');
+
+  const bePos2 = position({ symbol: 'ETHUSDT', side: 'long', entryPrice: 100, markPrice: 106, stopLoss: 100.2, quantity: 0.5, leverage: 10 });
+  const icntPos3 = position({ symbol: 'ICNTUSDT', side: 'long', entryPrice: 1.0, markPrice: 1.01, stopLoss: 0.965, quantity: 50, leverage: 10 });
+  const blocked4th = engine.review(
+    [openDecision({ symbol: 'BTCUSDT', action: 'open_long', leverage: 10, positionSizeUsd: 80, stopLoss: 96.5, takeProfit: 115 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 75, marginUsed: 25, positionCount: 3 },
+      positions: new Map([['SOLUSDT', bePos1], ['ETHUSDT', bePos2], ['ICNTUSDT', icntPos3]]),
+      snapshots: new Map([['BTCUSDT', snapshot('BTCUSDT', 100)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(blocked4th.approved.length, 0);
+  assert.match(blocked4th.rejected[0]?.reason ?? '', /3\/3/);
+
+  // 3) 8h 死鱼换仓豁免：9h/-0.15R(-0.4%) 放行；2h/-0.15R 拦截；10h/-0.60R 拦截
+  const nowMs = Date.now();
+  const staleFlat = position({
+    symbol: 'ICNTUSDT', side: 'long', entryPrice: 1.0, markPrice: 0.996, stopLoss: 0.97,
+    quantity: 50, leverage: 10, openedAt: new Date(nowMs - 9 * 3600_000).toISOString(),
+  });
+  const closeFlatOk = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'close_long', leverage: 10, positionSizeUsd: 0, stopLoss: null, takeProfit: null })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ICNTUSDT', staleFlat]]),
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 0.996)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, nowMs },
+    }),
+  );
+  assert.equal(closeFlatOk.approved.length, 1, closeFlatOk.rejected[0]?.reason ?? '');
+
+  const youngFlat = { ...staleFlat, openedAt: new Date(nowMs - 2 * 3600_000).toISOString() };
+  const closeYoungBlocked = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'close_long', leverage: 10, positionSizeUsd: 0, stopLoss: null, takeProfit: null })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ICNTUSDT', youngFlat]]),
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 0.996)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, nowMs },
+    }),
+  );
+  assert.equal(closeYoungBlocked.approved.length, 0);
+  assert.match(closeYoungBlocked.rejected[0]?.reason ?? '', /浮亏禁止提前恐慌割肉/);
+
+  const deepLoss = { ...staleFlat, markPrice: 0.982, openedAt: new Date(nowMs - 10 * 3600_000).toISOString() };
+  const closeDeepBlocked = engine.review(
+    [openDecision({ symbol: 'ICNTUSDT', action: 'close_long', leverage: 10, positionSizeUsd: 0, stopLoss: null, takeProfit: null })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ICNTUSDT', deepLoss]]),
+      snapshots: new Map([['ICNTUSDT', snapshot('ICNTUSDT', 0.982)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, nowMs },
+    }),
+  );
+  assert.equal(closeDeepBlocked.approved.length, 0);
+  assert.match(closeDeepBlocked.rejected[0]?.reason ?? '', /浮亏禁止提前恐慌割肉/);
+
+  // 4) 进取档 adjust_protection 呼吸地板 1.0×ATR15m：1.05×ATR 放行、0.8×ATR 拦截
+  const winPos = position({ symbol: 'SOLUSDT', side: 'long', entryPrice: 100, markPrice: 104, stopLoss: 97, quantity: 0.5, leverage: 10 });
+  const okAdj = engine.review(
+    [adjustDecision({ symbol: 'SOLUSDT', stopLoss: 102.36 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['SOLUSDT', winPos]]),
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 104)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(okAdj.approved.length, 1, okAdj.rejected[0]?.reason ?? '');
+
+  const tightAdj = engine.review(
+    [adjustDecision({ symbol: 'SOLUSDT', stopLoss: 102.75 })],
+    environment({
+      config: aggCfg,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['SOLUSDT', winPos]]),
+      snapshots: new Map([['SOLUSDT', snapshot('SOLUSDT', 104)]]),
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75 },
+    }),
+  );
+  assert.equal(tightAdj.approved.length, 0);
+  assert.match(tightAdj.rejected[0]?.reason ?? '', /1\.0×ATR15m/);
 });
 
 

@@ -778,3 +778,60 @@ test('★★★ P0-4 回归：无 initialStopLoss 且 currentStop 已在盈利�
   assert.equal(badShort.move, false);
   assert.match(badShort.reason, /有效止损/);
 });
+
+test('★★★ maxBreakevenPriceMovePct 绝对涨幅保本兜底：宽止损未满 1.5R 但已顺向涨 ≥4.5% 时仍解锁 Stage 1 保本并严守 1.2×ATR 呼吸地板', () => {
+  const agg = resolveManagedBreakevenParams(unboundedAiManagedConfig('aggressive'));
+  assert.equal(agg.maxBreakevenPriceMovePct, 4.5);
+
+  // 开仓 100，初始止损 93（7% 宽止损），现价 105（+5% 涨幅，仅 0.71R < 1.5R），ATR15m=1.5%
+  // 候选保本位 100.12，距现价 4.65% = 3.10×ATR >= 1.2×ATR → 应成功触发保本移损！
+  const unlocked = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 93,
+      currentStop: 93,
+      markPrice: 105,
+      unrealizedPnlPercent: 25,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      maxBreakevenPriceMovePct: agg.maxBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      minBreakevenBreathingAtr: agg.minBreakevenBreathingAtr,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 1.5,
+    }),
+  );
+  assert.equal(unlocked.move, true, '顺向走出 ≥4.5% 时即便未满 1.5R 也应兜底解锁 Stage 1 保本');
+  assert.ok(unlocked.newStop !== null && unlocked.newStop >= 100.119);
+
+  // 若 ATR15m 极大（如 5.0%），候选保本位距现价仅 4.65% / 5.0% = 0.93×ATR < 1.2×ATR → 仍必须被呼吸护栏拦截！
+  const blockedByAtr = shouldMoveStopToBreakeven(
+    base({
+      side: 'long',
+      entryPrice: 100,
+      initialStopLoss: 93,
+      currentStop: 93,
+      markPrice: 105,
+      unrealizedPnlPercent: 25,
+      triggerPercent: 5,
+      trailPercent: agg.trailFloorPct,
+      breakevenTriggerR: agg.breakevenTriggerR,
+      minBreakevenPriceMovePct: agg.minBreakevenPriceMovePct,
+      maxBreakevenPriceMovePct: agg.maxBreakevenPriceMovePct,
+      breakevenFeeBufferPct: agg.breakevenFeeBufferPct,
+      minBreakevenBreathingAtr: agg.minBreakevenBreathingAtr,
+      profitLockTriggerR: agg.profitLockTriggerR,
+      profitLockFloorR: agg.profitLockFloorR,
+      trailTriggerR: agg.trailTriggerR,
+      trailAtrMultiplier: agg.trailAtrMultiplier,
+      atr15mPct: 5.0,
+    }),
+  );
+  assert.equal(blockedByAtr.move, false, '绝对涨幅兜底仍须服从 1.2×ATR 呼吸空间保护');
+});

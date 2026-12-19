@@ -57,8 +57,10 @@ import {
   buildAiNativeDefaultConfig,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  computeEffectiveSlotCapacity,
   defaultStrategyConfig,
   inferManagedRiskProfile,
+  isPositionStopAtBreakeven,
   unboundedAiManagedConfig,
 } from './strategy.js';
 
@@ -677,6 +679,9 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       notionalRatio: MANAGED_RISK_PROFILES.aggressive.maxSingleNotionalEquityRatio,
       minStopAtr: MANAGED_RISK_PROFILES.aggressive.minInitialStopAtr15m,
       minStopPct: MANAGED_RISK_PROFILES.aggressive.minInitialStopPct,
+      maxStopPct: MANAGED_RISK_PROFILES.aggressive.maxInitialStopPct,
+      maxBeMovePct: MANAGED_RISK_PROFILES.aggressive.maxBreakevenPriceMovePct,
+      bonusSlots: MANAGED_RISK_PROFILES.aggressive.freeRollBonusSlots,
       maxAdds: MANAGED_RISK_PROFILES.aggressive.maxAddsPerPosition,
       extremeScale: MANAGED_RISK_PROFILES.aggressive.extreme24hRiskScale,
       chopSlots: MANAGED_RISK_PROFILES.aggressive.chopLowErMaxPositions,
@@ -693,6 +698,9 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       notionalRatio: 3.0,
       minStopAtr: 1.6,
       minStopPct: 1.0,
+      maxStopPct: 4.5,
+      maxBeMovePct: 4.5,
+      bonusSlots: 1,
       maxAdds: 2,
       extremeScale: 1.0,
       chopSlots: 2,
@@ -700,8 +708,33 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
     },
   );
   assert.equal(MANAGED_RISK_PROFILES.balanced.maxSingleNotionalEquityRatio, 1.8);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.maxInitialStopPct, 6.0);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.maxBreakevenPriceMovePct, 6.0);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.freeRollBonusSlots, 0);
+  assert.equal(MANAGED_RISK_PROFILES.conservative.maxInitialStopPct, 6.0);
+  assert.equal(MANAGED_RISK_PROFILES.conservative.maxBreakevenPriceMovePct, 6.0);
+  assert.equal(MANAGED_RISK_PROFILES.conservative.freeRollBonusSlots, 0);
   assert.equal(MANAGED_RISK_PROFILES.balanced.extreme24hRiskScale, 0.5);
   assert.equal(MANAGED_RISK_PROFILES.balanced.chopLowErMaxPositions, 1);
+
+  assert.equal(isPositionStopAtBreakeven({ side: 'long', entryPrice: 100, stopLoss: 99.5 }), false);
+  assert.equal(isPositionStopAtBreakeven({ side: 'long', entryPrice: 100, stopLoss: 100.12 }), true);
+  assert.equal(isPositionStopAtBreakeven({ side: 'short', entryPrice: 100, stopLoss: 100.5 }), false);
+  assert.equal(isPositionStopAtBreakeven({ side: 'short', entryPrice: 100, stopLoss: 99.8 }), true);
+  assert.deepEqual(
+    computeEffectiveSlotCapacity(2, 1, [
+      { side: 'long', entryPrice: 100, stopLoss: 97 },
+      { side: 'short', entryPrice: 10, stopLoss: 10.4 },
+    ]),
+    { effectiveMaxPositions: 2, freeRolledCount: 0, bonusSlots: 0 },
+  );
+  assert.deepEqual(
+    computeEffectiveSlotCapacity(2, 1, [
+      { side: 'long', entryPrice: 100, stopLoss: 100.2 },
+      { side: 'short', entryPrice: 10, stopLoss: 9.8 },
+    ]),
+    { effectiveMaxPositions: 3, freeRolledCount: 2, bonusSlots: 1 },
+  );
 
   for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
     const spec = MANAGED_RISK_PROFILES[id];

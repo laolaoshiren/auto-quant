@@ -1494,3 +1494,39 @@ test('★★★ 线上回归（22:09 ETH持仓 + range_chop ER<0.25）：低效�
   assert.equal(posShockStillWakes?.kind, 'position_shock', '低效震荡限 1 仓绝不得屏蔽持仓急变保护唤醒');
   assert.equal(posShockStillWakes?.symbol, 'ETHUSDT');
 });
+
+test('★★★ 进取档异动雷达保本奖励槽：2/2 持仓但 freeRolledCount=1 时不提前满槽短路（允许扫第 3 槽新机会）', async () => {
+  const now = Date.UTC(2026, 11, 19, 5, 0, 0);
+  const cfg = defaultStrategyConfig();
+  cfg.managedRiskProfile = 'aggressive';
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.riskControl.maxPositions = 2;
+  cfg.riskControl.btcEthMaxLeverage = 30;
+  cfg.riskControl.altcoinMaxLeverage = 15;
+  let altCalls = 0;
+  const btcCalm15 = makeFlatBars(80, 95_000, 0.002);
+  const altCalm15 = makeFlatBars(80, 10, 0.002);
+
+  await scanManagedAnomaly({
+    config: cfg,
+    marketData: {
+      getUniverseOverview: async () => [
+        { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 1.0, high24h: 96_000, low24h: 94_000, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+        { symbol: 'SOLUSDT', price: 150, quoteVolume24h: 2_000_000_000, changePercent24h: 3.0, high24h: 155, low24h: 145, fundingRate: 0.0001, openInterestUsd: 1_000_000_000 },
+        { symbol: 'STRKUSDT', price: 0.5, quoteVolume24h: 100_000_000, changePercent24h: 4.0, high24h: 0.52, low24h: 0.48, fundingRate: 0.0001, openInterestUsd: 50_000_000 },
+        { symbol: 'MMTUSDT', price: 10, quoteVolume24h: 100_000_000, changePercent24h: 6.0, high24h: 10.5, low24h: 9.5, fundingRate: 0.0001, openInterestUsd: 50_000_000 },
+      ],
+      getKlines: async (sym: string, tf: string) => {
+        if (sym === 'MMTUSDT') altCalls += 1;
+        if (sym === 'BTCUSDT') return tf === '4h' ? btcCalm15 : btcCalm15;
+        return altCalm15;
+      },
+    } as unknown as MarketDataService,
+    heldSymbols: ['SOLUSDT', 'STRKUSDT'],
+    pendingSymbols: [],
+    freeRolledCount: 1,
+    cooldownUntilBySymbol: new Map(),
+    nowMs: now,
+  });
+  assert.ok(altCalls > 0, '进取档有 1 仓已保本时，应解锁第 3 奖励槽并继续扫描新机会');
+});

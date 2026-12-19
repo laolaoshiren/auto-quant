@@ -563,10 +563,16 @@ export interface ManagedRiskProfileSpec {
   allowMajorAltHalving: boolean;
   /** 单仓名义价值硬封顶（权益倍数）：稳健/平衡 1.8× 防震荡过山车，进取 3.0× 恢复主流大波段与滚仓火力。 */
   maxSingleNotionalEquityRatio: number;
-  /** 初始止损最小 ATR15m 倍数底线：稳健/平衡 2.4×，进取 1.6×（推荐 2.0–2.4×）。 */
+  /** 初始止损最小 ATR15m 倍数底线：稳健/平衡 2.4×，进取 1.6×（推荐 1.8–2.5×）。 */
   minInitialStopAtr15m: number;
   /** 初始止损最小价格百分比底线（%）：稳健/平衡 1.5%，进取 1.0%。 */
   minInitialStopPct: number;
+  /** 初始止损最大价格百分比硬上限（%）：稳健/平衡 6.0%，进取 4.5%（防过宽止损压低杠杆与仓位）。 */
+  maxInitialStopPct: number;
+  /** Stage 1 保本移损的绝对顺向价格涨幅兜底（%）：无论初始止损多宽，走出此幅度即解锁保本。 */
+  maxBreakevenPriceMovePct: number;
+  /** 保本无风险奖励槽数量：当任一持仓止损已移至保本/盈利侧时释放的额外槽位（进取 1 槽，硬上限 3 仓）。 */
+  freeRollBonusSlots: number;
   /** 单笔持仓最多允许的金字塔加仓次数：稳健/平衡 1 次，进取 2 次。 */
   maxAddsPerPosition: number;
   /** 24h 顺向极端加速段（≥18%·ATR≥1.8%）单笔风险缩放：稳健/平衡 0.5，进取 1.0（不对高动量领涨/领跌主浪砍半）。 */
@@ -605,6 +611,9 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxSingleNotionalEquityRatio: 1.8,
     minInitialStopAtr15m: 2.4,
     minInitialStopPct: 1.5,
+    maxInitialStopPct: 6.0,
+    maxBreakevenPriceMovePct: 6.0,
+    freeRollBonusSlots: 0,
     maxAddsPerPosition: 1,
     extreme24hRiskScale: 0.5,
     sameSideCorrelationThreshold: 0.7,
@@ -634,6 +643,9 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxSingleNotionalEquityRatio: 1.8,
     minInitialStopAtr15m: 2.4,
     minInitialStopPct: 1.5,
+    maxInitialStopPct: 6.0,
+    maxBreakevenPriceMovePct: 6.0,
+    freeRollBonusSlots: 0,
     maxAddsPerPosition: 1,
     extreme24hRiskScale: 0.5,
     sameSideCorrelationThreshold: 0.7,
@@ -644,7 +656,7 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     id: 'aggressive',
     label: '进取',
     shortLabel: '进取',
-    tagline: '最多 2 仓 · 主流 30x / 山寨 15x · 单笔 3.5% · 同向 9% · 单仓 ≤ 3× 权益，小资金进攻主浪复利',
+    tagline: '常规 2 仓（保本解锁第 3 槽）· 止损 ≤ 4.5% · 主流 30x / 山寨 15x · 单笔 3.5% · 单仓 ≤ 3× 权益',
     maxPositions: 2,
     btcEthMaxLeverage: 30,
     altcoinMaxLeverage: 15,
@@ -663,6 +675,9 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     maxSingleNotionalEquityRatio: 3.0,
     minInitialStopAtr15m: 1.6,
     minInitialStopPct: 1.0,
+    maxInitialStopPct: 4.5,
+    maxBreakevenPriceMovePct: 4.5,
+    freeRollBonusSlots: 1,
     maxAddsPerPosition: 2,
     extreme24hRiskScale: 1.0,
     sameSideCorrelationThreshold: 0.85,
@@ -670,6 +685,33 @@ export const MANAGED_RISK_PROFILES: Record<ManagedRiskProfileId, ManagedRiskProf
     reentryCooldownMinutes: 60,
   },
 };
+
+export function isPositionStopAtBreakeven(pos: {
+  side: 'long' | 'short';
+  entryPrice: number;
+  stopLoss: number | null | undefined;
+}): boolean {
+  const sl = pos.stopLoss;
+  if (sl === null || sl === undefined || !Number.isFinite(sl) || !(sl > 0)) return false;
+  if (!Number.isFinite(pos.entryPrice) || !(pos.entryPrice > 0)) return false;
+  return pos.side === 'long' ? sl >= pos.entryPrice - 1e-9 : sl <= pos.entryPrice + 1e-9;
+}
+
+export function computeEffectiveSlotCapacity(
+  baseMaxPositions: number,
+  freeRollBonusSlots: number,
+  openPositions: readonly { side: 'long' | 'short'; entryPrice: number; stopLoss: number | null | undefined }[],
+): { effectiveMaxPositions: number; freeRolledCount: number; bonusSlots: number } {
+  const safeBase = Math.max(1, Math.floor(baseMaxPositions));
+  const safeBonusCap = Math.max(0, Math.floor(freeRollBonusSlots));
+  const freeRolledCount = openPositions.filter(isPositionStopAtBreakeven).length;
+  const bonusSlots = Math.min(safeBonusCap, freeRolledCount);
+  return {
+    effectiveMaxPositions: safeBase + bonusSlots,
+    freeRolledCount,
+    bonusSlots,
+  };
+}
 
 export const PromptSectionsSchema = z.object({
   roleDefinition: z.string().default(''),

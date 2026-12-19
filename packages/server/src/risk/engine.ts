@@ -1,5 +1,6 @@
 import {
   AI_NATIVE_SAFETY_BOUNDS,
+  computeEffectiveSlotCapacity,
   inferManagedRiskProfile,
   isCloseAction,
   isAdjustAction,
@@ -341,6 +342,15 @@ export interface ManagedEntryGuardContext {
    */
   minInitialStopPct?: number;
   /**
+   * 可选初始止损最大百分比硬上限（稳健/平衡 6.0%，进取 4.5%；显式传 `0` 关闭）。
+   * 防止过宽止损强行把杠杆压低至 5x、仓位缩水并把止盈拉到难以触达的位置。
+   */
+  maxInitialStopPct?: number;
+  /**
+   * 可选保本无风险奖励槽数量（进取档为 1）：任一持仓止损已移至保本/盈利侧时自动解锁额外槽位。
+   */
+  freeRollBonusSlots?: number;
+  /**
    * 可选单仓最大名义价值占账户权益倍数（默认 `1.8`，90d 4 宇宙 WFO 验证 1.5×–2.0× 宽高原全胜；
    * 显式传 `0` 关闭）。开仓与加仓合并总额同口径封顶，彻底消除低波窄损/连加叠仓造成的过山车波动与手续费黑洞。
    */
@@ -386,6 +396,8 @@ export const MANAGED_GUARD_DEFAULTS = {
   maxDirectionalRiskPercent: 3.0,
   minInitialStopAtr15m: 2.4,
   minInitialStopPct: 1.5,
+  maxInitialStopPct: 6.0,
+  freeRollBonusSlots: 0,
   maxSingleNotionalEquityRatio: 1.8,
   maxAddsPerPosition: 1,
   extreme24hScaleThresholdPct: 18,
@@ -411,6 +423,8 @@ export function resolveManagedStyleGuardSpec(
   maxSingleNotionalEquityRatio: number;
   minInitialStopAtr15m: number;
   minInitialStopPct: number;
+  maxInitialStopPct: number;
+  freeRollBonusSlots: number;
   maxAddsPerPosition: number;
   extreme24hRiskScale: number;
   sameSideCorrelationThreshold: number;
@@ -441,6 +455,8 @@ export function resolveManagedStyleGuardSpec(
     maxSingleNotionalEquityRatio: spec.maxSingleNotionalEquityRatio,
     minInitialStopAtr15m: spec.minInitialStopAtr15m,
     minInitialStopPct: spec.minInitialStopPct,
+    maxInitialStopPct: spec.maxInitialStopPct,
+    freeRollBonusSlots: spec.freeRollBonusSlots,
     maxAddsPerPosition: spec.maxAddsPerPosition,
     extreme24hRiskScale: spec.extreme24hRiskScale,
     sameSideCorrelationThreshold: spec.sameSideCorrelationThreshold,
@@ -876,6 +892,9 @@ export class RiskEngine {
      * 智能托管模式下强制校验加仓后合并止损距现价 ≥ 1.2×ATR15m，从物理层杜绝高位追买锁死在噪音区。
      */
     if (env.managedGuard !== undefined && effectiveAddStopForRisk !== null && addEntryPrice > 0) {
+      const addStyleSpec = resolveManagedStyleGuardSpec(env.config, env.managedGuard);
+      const minBreathAtr = addStyleSpec.profileId === 'aggressive' ? 1.0 : 1.2;
+      const pyramidMinR = addStyleSpec.profileId === 'aggressive' ? 1.0 : 1.5;
       const atr15mPct =
         env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
         env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
@@ -883,13 +902,13 @@ export class RiskEngine {
       if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
         const addStopDistPct = (Math.abs(addEntryPrice - effectiveAddStopForRisk) / addEntryPrice) * 100;
         const addStopDistAtr = addStopDistPct / atr15mPct;
-        if (addStopDistAtr + 1e-9 < 1.2) {
+        if (addStopDistAtr + 1e-9 < minBreathAtr) {
           return {
             ok: false,
             reason:
               `滚仓防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 加仓后合并止损 ${effectiveAddStopForRisk} ` +
-              `距现价 ${addEntryPrice} 仅 ${addStopDistAtr.toFixed(2)}×ATR15m（${addStopDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
-              `高位追买加仓会把整单锁进正常波动扫损区。请待浮盈 ≥ +1.5R 且合并止损留足 ≥ 1.2×ATR15m 空间后再滚仓。`,
+              `距现价 ${addEntryPrice} 仅 ${addStopDistAtr.toFixed(2)}×ATR15m（${addStopDistPct.toFixed(2)}% < ${minBreathAtr.toFixed(1)}×ATR15m=${(atr15mPct * minBreathAtr).toFixed(2)}%），` +
+              `高位追买加仓会把整单锁进正常波动扫损区。请待浮盈 ≥ +${pyramidMinR.toFixed(1)}R 且合并止损留足 ≥ ${minBreathAtr.toFixed(1)}×ATR15m 空间后再滚仓。`,
           };
         }
       }
@@ -1624,19 +1643,21 @@ export class RiskEngine {
           };
         }
 
+        const adjStyleSpec = resolveManagedStyleGuardSpec(env.config, env.managedGuard);
+        const minBreathAtr = adjStyleSpec.profileId === 'aggressive' ? 1.0 : 1.2;
         const atr15mPct =
           env.managedGuard.radarBySymbol.get(decision.symbol)?.atr15mPct ??
           env.managedGuard.atr15mBySymbol?.get(decision.symbol) ??
           null;
         if (typeof atr15mPct === 'number' && Number.isFinite(atr15mPct) && atr15mPct > 0) {
           const stopDistAtr = stopDistPct / atr15mPct;
-          if (stopDistAtr + 1e-9 < 1.2) {
+          if (stopDistAtr + 1e-9 < minBreathAtr) {
             return {
               ok: false,
               reason:
                 `防贴脸扫损拦截（呼吸空间护栏）：${decision.symbol} 拟移止损 ${effectiveStop} ` +
-                `距现价 ${price} 仅 ${stopDistAtr.toFixed(2)}×ATR15m（${stopDistPct.toFixed(2)}% < 1.2×ATR15m=${(atr15mPct * 1.2).toFixed(2)}%），` +
-                `极易被 15m 正常噪音秒扫成微利保本。请留足 ≥ 1.2×ATR15m 呼吸空间后再上移止损。`,
+                `距现价 ${price} 仅 ${stopDistAtr.toFixed(2)}×ATR15m（${stopDistPct.toFixed(2)}% < ${minBreathAtr.toFixed(1)}×ATR15m=${(atr15mPct * minBreathAtr).toFixed(2)}%），` +
+                `极易被 15m 正常噪音秒扫成微利保本。请留足 ≥ ${minBreathAtr.toFixed(1)}×ATR15m 呼吸空间后再上移止损。`,
             };
           }
         }
@@ -2147,12 +2168,32 @@ export class RiskEngine {
         (isLong ? currentPrice < entryPrice : currentPrice > entryPrice);
       if (hasIntactHardStop && isUnrealizedLoss) {
         const lossPct = (Math.abs(currentPrice - entryPrice) / entryPrice) * 100;
-        return {
-          ok: false,
-          reason:
-            `浮亏禁止提前恐慌割肉（智能托管硬护栏）：${decision.symbol} 当前价 ${currentPrice} 较开仓价 ${entryPrice} 浮亏 ${lossPct.toFixed(2)}%，` +
-            `交易所硬止损 ${stopLoss} 尚未触发。请继续 hold 交由硬止损与系统 thesis_mae_stop 管理（盈利态锁利/滚仓/拓宽止盈不受影响）。`,
-        };
+        const closeStyleSpec = resolveManagedStyleGuardSpec(env.config, env.managedGuard);
+        const nowMs = env.managedGuard.nowMs ?? Date.now();
+        const heldMinutes = (nowMs - new Date(position.openedAt).getTime()) / 60_000;
+        const initialRiskDist =
+          stopLoss !== null &&
+          Number.isFinite(stopLoss) &&
+          stopLoss > 0 &&
+          (isLong ? stopLoss < entryPrice : stopLoss > entryPrice)
+            ? Math.abs(entryPrice - stopLoss)
+            : 0;
+        const lossWithinQuarterR =
+          initialRiskDist > 0 ? Math.abs(currentPrice - entryPrice) / initialRiskDist <= 0.25 + 1e-9 : true;
+        const isDeadFishRotation =
+          closeStyleSpec.profileId === 'aggressive' &&
+          Number.isFinite(heldMinutes) &&
+          heldMinutes >= 480 &&
+          lossPct <= 1.0 + 1e-9 &&
+          lossWithinQuarterR;
+        if (!isDeadFishRotation) {
+          return {
+            ok: false,
+            reason:
+              `浮亏禁止提前恐慌割肉（智能托管硬护栏）：${decision.symbol} 当前价 ${currentPrice} 较开仓价 ${entryPrice} 浮亏 ${lossPct.toFixed(2)}%，` +
+              `交易所硬止损 ${stopLoss} 尚未触发。请继续 hold 交由硬止损与系统 thesis_mae_stop 管理（盈利态锁利/滚仓/拓宽止盈不受影响）。`,
+          };
+        }
       }
     }
 
@@ -2604,12 +2645,23 @@ export class RiskEngine {
       managedGuard.effectiveMaxPositions > 0
         ? Math.floor(managedGuard.effectiveMaxPositions)
         : null;
-    const effectiveMaxPositions =
+    const isChopTightened = chopMaxPositions !== null && chopMaxPositions < risk.maxPositions;
+    const baseEffectiveMax =
       chopMaxPositions !== null ? Math.min(risk.maxPositions, chopMaxPositions) : risk.maxPositions;
+    const slotInfo =
+      managedGuard !== undefined && !isChopTightened
+        ? computeEffectiveSlotCapacity(
+            baseEffectiveMax,
+            managedGuard.freeRollBonusSlots ?? managedStyleSpec?.freeRollBonusSlots ?? 0,
+            [...env.positions.values()],
+          )
+        : { effectiveMaxPositions: baseEffectiveMax, freeRolledCount: 0, bonusSlots: 0 };
+    const effectiveMaxPositions = slotInfo.effectiveMaxPositions;
     if (!Number.isFinite(effectiveMaxPositions) || account.positionCount >= effectiveMaxPositions) {
-      const chopSuffix =
-        chopMaxPositions !== null && chopMaxPositions < risk.maxPositions
-          ? `（${managedGuard?.chopRegimeLabel ?? 'BTC 4h 低效震荡态'}临时收紧至 ${chopMaxPositions} 仓，单边趋势恢复后自动放回 ${risk.maxPositions} 仓）`
+      const chopSuffix = isChopTightened
+        ? `（${managedGuard?.chopRegimeLabel ?? 'BTC 4h 低效震荡态'}临时收紧至 ${chopMaxPositions} 仓，单边趋势恢复后自动放回 ${risk.maxPositions} 仓）`
+        : slotInfo.bonusSlots > 0
+          ? `（含 ${slotInfo.bonusSlots} 个保本无风险奖励槽）`
           : '';
       return {
         ok: false,
@@ -2936,14 +2988,37 @@ export class RiskEngine {
       if (typeof entryAtr15mPct === 'number' && Number.isFinite(entryAtr15mPct) && entryAtr15mPct > 0) {
         const stopDistAtr = stopDistancePercent / entryAtr15mPct;
         if (stopDistAtr + 1e-9 < minInitStopAtr) {
+          const recAtrHint =
+            managedStyleSpec?.profileId === 'aggressive'
+              ? '1.8–2.5×ATR15m（且 ≤ 4.5%）'
+              : '2.6–3.0×ATR15m';
           return {
             ok: false,
             reason:
               `初始止损过窄拦截（${minInitStopAtr.toFixed(1)}×ATR 噪声底线）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% ` +
               `仅 ${stopDistAtr.toFixed(2)}×ATR15m（< ${minInitStopAtr.toFixed(1)}×ATR15m=${(entryAtr15mPct * minInitStopAtr).toFixed(2)}%）。` +
-              `窄于 ${minInitStopAtr.toFixed(1)}×ATR 的止损极易在正常 15m 影线波动中被扫损并放大手续费磨损，请把止损放到真实结构失效位之外（推荐 2.6–3.0×ATR15m，系统会按止损宽距自动反算杠杆，不放大单笔亏损额）或直接观望。`,
+              `窄于 ${minInitStopAtr.toFixed(1)}×ATR 的止损极易在正常 15m 影线波动中被扫损并放大手续费磨损，请把止损放到真实结构失效位之外（推荐 ${recAtrHint}，系统会按止损宽距自动反算杠杆，不放大单笔亏损额）或直接观望。`,
           };
         }
+      }
+
+      const maxInitStopPct =
+        managedGuard.maxInitialStopPct !== undefined &&
+        Number.isFinite(managedGuard.maxInitialStopPct) &&
+        managedGuard.maxInitialStopPct >= 0
+          ? managedGuard.maxInitialStopPct
+          : (managedStyleSpec?.maxInitialStopPct ?? MANAGED_GUARD_DEFAULTS.maxInitialStopPct);
+      if (maxInitStopPct > 0 && stopDistancePercent > maxInitStopPct + 1e-9) {
+        const recHint =
+          managedStyleSpec?.profileId === 'aggressive'
+            ? '1.8–2.5×ATR15m 且 ≤ 4.5%'
+            : '2.0–3.0×ATR15m 且 ≤ 6.0%';
+        return {
+          ok: false,
+          reason:
+            `初始止损过宽拦截（${maxInitStopPct.toFixed(1)}% 硬上限）：${symbol} 初始止损距离 ${stopDistancePercent.toFixed(2)}% > ${maxInitStopPct.toFixed(1)}%。` +
+            `过宽止损会强行把杠杆压低、仓位缩水并把止盈拉至难以触达的位置；请将止损收窄至真实近端结构位内（推荐 ${recHint}），若该币波动过大无合理止损位请直接 wait。`,
+        };
       }
 
       /* 筹码峰 POC 防守墙内侧止损拦截：防止空单止损藏在上方近端阻力峰下方、多单止损藏在下方近端支撑峰上方被一键扫损。 */

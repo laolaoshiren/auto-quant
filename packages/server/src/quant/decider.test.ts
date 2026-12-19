@@ -709,3 +709,77 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
     '进取档不砍 24h 强动量半仓，INITUSDT 主浪应正常开仓',
   );
 });
+
+test('★★★ 进取档纯量化保本解锁第 3 奖励槽：2 风险仓拦第 3 仓，任 1 仓止损已到保本侧时放行第 3 仓', () => {
+  const now = new Date('2026-12-19T05:00:00Z');
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const pos1 = {
+    id: 1,
+    traderId: 25,
+    symbol: 'SOLUSDT',
+    side: 'long' as const,
+    quantity: 1,
+    entryPrice: 100,
+    markPrice: 105,
+    notional: 105,
+    leverage: 10,
+    marginType: 'isolated' as const,
+    marginUsed: 10,
+    unrealizedPnl: 5,
+    unrealizedPnlPercent: 50,
+    peakPnlPercent: 50,
+    realizedPnl: 0,
+    stopLoss: 100.2,
+    takeProfit: 112,
+    liquidationPrice: 90,
+    openedAt: '2026-12-19T01:00:00.000Z',
+    openReasoning: 'quant',
+  };
+  const pos2 = {
+    ...pos1,
+    id: 2,
+    symbol: 'STRKUSDT',
+    markPrice: 101,
+    stopLoss: 97,
+    unrealizedPnl: 1,
+    unrealizedPnlPercent: 10,
+  };
+  const res = runQuantDecisionCycle({
+    cycleNumber: 700,
+    now,
+    config: cfg,
+    accountEquity: 110,
+    availableBalance: 90,
+    openPositions: [pos1, pos2],
+    pendingSymbols: [],
+    dossiers: [makeDossier(makeCandidate({ symbol: 'MMTUSDT', score: 85, bias: 'long' }))],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(res.decisions.find((d) => d.symbol === 'MMTUSDT')?.action, 'open_long');
+  assert.match(res.rawResponse, /2\/3 槽（含 1 个保本奖励槽）/);
+
+  // 若两仓都仍在亏损侧（未保本），第 3 仓仍必须被拦截
+  const blocked = runQuantDecisionCycle({
+    cycleNumber: 701,
+    now,
+    config: cfg,
+    accountEquity: 110,
+    availableBalance: 90,
+    openPositions: [{ ...pos1, stopLoss: 97 }, pos2],
+    pendingSymbols: [],
+    dossiers: [makeDossier(makeCandidate({ symbol: 'MMTUSDT', score: 85, bias: 'long' }))],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(blocked.decisions.find((d) => d.symbol === 'MMTUSDT')?.action, 'wait');
+  assert.match(blocked.decisions.find((d) => d.symbol === 'MMTUSDT')?.reasoning ?? '', /2 仓/);
+});

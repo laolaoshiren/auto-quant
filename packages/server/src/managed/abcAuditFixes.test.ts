@@ -581,7 +581,7 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
   assert.equal(earlyTactics.decay.isFading, false, 'radarScoreDelta <= -15 不得再触发 isFading');
   assert.equal(earlyTactics.canPartialReduce, false, '小仓 < 2.2*minNotional 仍限制碎片减仓');
   assert.equal(earlyTactics.isTailRunner, true);
-  assert.equal(earlyTactics.pyramid50.canZeroRiskPyramid, false, '未达进取档 +1.2R 前不得亮出可无风险加仓');
+  assert.equal(earlyTactics.pyramid50.canZeroRiskPyramid, false, '未达进取档 +1.0R 前不得亮出可无风险加仓');
 
   // 达到 +1.6R 且合并止损缓冲 ≥ 1.2×ATR15m 时，isTailRunner 仍不封杀顺势加仓
   const strongPos = { ...smallPos, markPrice: 106.4 }; // +1.6R → mergedEntry≈102.13, buffer≈4.14 (3.45×ATR >= 1.2)
@@ -598,17 +598,56 @@ test('★ 持仓生命周期四大硬伤拆除：tactics(移除 radarScoreDelta 
   assert.equal(aggTactics.stage, 'pyramid_ready');
   assert.match(formatPositionTacticsLines(aggTactics, thesisSnap).join('\n'), /★可无风险加仓/);
 
-  // 即使 +1.6R，若 ATR 过大导致合并止损缓冲 < 1.2×ATR15m，也必须拦截加仓
+  // 即使 +1.6R，若 ATR 过大导致合并止损缓冲 < 1.0×ATR15m（进取档地板），也必须拦截加仓
   const tightAtrTactics = computePositionTactics({
     position: strongPos,
     thesis: thesisSnap,
     radar: healthyRadar,
-    atr15m: 4.0, // buffer ≈ 4.14 / 4.0 = 1.03×ATR < 1.2
+    atr15m: 4.5, // buffer ≈ 4.14 / 4.5 = 0.92×ATR < 1.0
     minNotionalUsd: 12,
     partialCloseCount: 0,
     riskProfile: 'aggressive',
   });
-  assert.equal(tightAtrTactics.pyramid50.canZeroRiskPyramid, false, '合并保本止损缓冲 < 1.2×ATR15m 时必须禁止无风险加仓');
+  assert.equal(tightAtrTactics.pyramid50.canZeroRiskPyramid, false, '合并保本止损缓冲 < 1.0×ATR15m 时必须禁止无风险加仓');
+
+  // 进取档 8h 死鱼可换仓标记 + +0.9R 动能衰减提前落袋引导
+  const deadFishPos = {
+    ...smallPos,
+    markPrice: 100.4, // +0.1R
+    openedAt: new Date(Date.now() - 9 * 3600_000).toISOString(),
+  };
+  const deadFishTactics = computePositionTactics({
+    position: deadFishPos,
+    thesis: thesisSnap,
+    radar: healthyRadar,
+    atr15m: 1.2,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(deadFishTactics.isDeadFish, true, '进取档持仓 ≥ 8h 且停留在 -0.25R~+0.35R 应标记死鱼可换仓');
+  assert.match(formatPositionTacticsLines(deadFishTactics, thesisSnap).join('\n'), /死鱼可换仓/);
+
+  const fadeLockPos = {
+    ...smallPos,
+    notional: 60,
+    markPrice: 104.0, // +1.0R
+    unrealizedPnlPercent: 28,
+    openedAt: new Date(Date.now() - 2 * 3600_000).toISOString(),
+  };
+  const fadeRadar = {
+    ...healthyRadar,
+    metrics: { ...healthyRadar.metrics, openInterestUsd: 90_000_000 },
+  } as unknown as Ai500Candidate;
+  const fadeLockTactics = computePositionTactics({
+    position: fadeLockPos,
+    thesis: thesisSnap,
+    radar: fadeRadar,
+    atr15m: 1.2,
+    minNotionalUsd: 12,
+    partialCloseCount: 0,
+    riskProfile: 'aggressive',
+  });
+  assert.equal(fadeLockTactics.stage, 'scale_out_lock', '进取档 +1.0R 出现真实衰减时应开放锁利减仓');
+  assert.equal(fadeLockTactics.isDeadFish, false);
 
   // 4) 真实资金流反转（OI 流出 -6% 或顺向 Taker 骤降 -16pp）必须触发 isFading
   const oiOutflowRadar = {

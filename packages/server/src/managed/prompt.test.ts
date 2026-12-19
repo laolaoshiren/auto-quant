@@ -343,7 +343,7 @@ test('★ P1.2 Prompt 瘦身 + 衍生品强平与大户流 + 近期绩效自省�
   assert.match(bundle.systemPrompt, /核心交易原则（8 条）/);
   assert.match(bundle.systemPrompt, /3\.5%/);
   assert.match(bundle.systemPrompt, /9\.0%/);
-  assert.match(bundle.systemPrompt, /≥ 1\.2R/);
+  assert.match(bundle.systemPrompt, /≥ 1R/);
   assert.match(bundle.systemPrompt, /model_decision/);
   assert.match(bundle.stablePrompt, /近期绩效自省（168h · 10 笔）/);
   assert.match(bundle.stablePrompt, /胜率 40%（4胜6负） · 盈亏比 3\.00 \/ PF 2\.00/);
@@ -1417,7 +1417,7 @@ test('★ 持仓标的档案屏蔽 ⚠贴墙 与 偏弱 标签并明示 AI500 �
     enableAgenticProtocol: true,
   });
 
-  assert.match(bundle.systemPrompt, /绝不构成平仓依据/);
+  assert.match(bundle.systemPrompt, /绝不构成恐慌割肉依据/);
   assert.match(bundle.systemPrompt, /强烈建议在同一轮回复中并行一并调用/);
 
   const vvvHeader =

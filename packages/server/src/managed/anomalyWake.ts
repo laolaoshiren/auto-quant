@@ -168,6 +168,8 @@ export interface ManagedAnomalyScanInput {
   lastEntryWakeAtMs?: number;
   /** 可选：下次常规 15m 决策周期时间戳（ms），距今 ≤ 4 分钟时抑制非紧急开仓类唤醒。 */
   nextCycleAtMs?: number | null;
+  /** 可选：当前止损已移至保本/盈利侧的持仓数（供进取档保本解锁第 3 奖励槽判定）。 */
+  freeRolledCount?: number;
   nowMs?: number;
 }
 
@@ -535,8 +537,11 @@ export async function scanManagedAnomaly(
   const alwaysSet = new Set<string>(['BTCUSDT', ...input.heldSymbols]);
   const occupiedSlots = new Set([...heldSet, ...pendingSet]).size;
   const maxPositions = input.config.riskControl.maxPositions;
+  const bonusCap = MANAGED_RISK_PROFILES[inferManagedRiskProfile(input.config)].freeRollBonusSlots;
+  const effectiveMax =
+    maxPositions + Math.min(bonusCap, Math.max(0, Math.floor(input.freeRolledCount ?? 0)));
   const slotsFull =
-    Number.isFinite(maxPositions) && maxPositions > 0 && occupiedSlots >= maxPositions;
+    Number.isFinite(effectiveMax) && effectiveMax > 0 && occupiedSlots >= effectiveMax;
   const entryWakeCooling =
     input.lastEntryWakeAtMs !== undefined &&
     input.lastEntryWakeAtMs > 0 &&
