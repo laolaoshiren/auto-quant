@@ -1283,10 +1283,11 @@ export class AutoTrader {
           const windowMs = reentryMinutes * 60_000;
           const sinceIso = new Date(scanNowMs - windowMs).toISOString();
           for (const row of tradeEvents.recentExitsSince(traderId, sinceIso)) {
-            const exitMs = new Date(row.created_at).getTime();
-            const untilMs = exitMs + windowMs;
-            if (Number.isFinite(untilMs) && untilMs > scanNowMs) {
-              reentryCooldownUntilBySymbol.set(normalizeSymbol(row.symbol), untilMs);
+            const sym = normalizeSymbol(row.symbol);
+            const cdMinutes = this.reentryCooldownMinutesForSymbol(sym, effectiveCfg, row.created_at);
+            const untilMs = new Date(row.created_at).getTime() + cdMinutes * 60_000;
+            if (cdMinutes > 0 && Number.isFinite(untilMs) && untilMs > scanNowMs) {
+              reentryCooldownUntilBySymbol.set(sym, untilMs);
             }
           }
         } catch {
@@ -3374,7 +3375,9 @@ export class AutoTrader {
           const sym = normalizeSymbol(n.symbol);
           const lastExit = tradeEvents.lastFor(traderId, sym, 'exit');
           if (!lastExit) continue;
-          const untilMs = new Date(lastExit).getTime() + cycleReentryMinutes * 60_000;
+          const cdMinutes = this.reentryCooldownMinutesForSymbol(sym, config, lastExit);
+          if (cdMinutes <= 0) continue;
+          const untilMs = new Date(lastExit).getTime() + cdMinutes * 60_000;
           if (Number.isFinite(untilMs) && untilMs > nowTs) {
             cycleReentryCooldownUntil.set(sym, untilMs);
           }
@@ -5192,13 +5195,16 @@ export class AutoTrader {
             });
             continue;
           }
-          if (this.isInCooldown(decision.symbol)) {
+          const cdMinutes = this.activeCooldownMinutes(decision.symbol, config);
+          if (cdMinutes !== null) {
             cooldownBlocked += 1;
+            const cdLabel =
+              cdMinutes < config.throttle.reentryCooldownMinutes ? '盈利出场再入冷却' : '再入冷却';
             executionLog.push({
               action: decision.action,
               symbol: decision.symbol,
               status: 'skipped',
-              detail: `该标的处于再入冷却期（平仓后 ${config.throttle.reentryCooldownMinutes} 分钟内不可再入场）。`,
+              detail: `该标的处于${cdLabel}期（平仓后 ${cdMinutes} 分钟内不可再入场）。`,
             });
             continue;
           }
@@ -5472,15 +5478,20 @@ export class AutoTrader {
           }
         }
 
-        if (isOpenAction(decision.action) && this.isInCooldown(decision.symbol)) {
-          cooldownBlocked += 1;
-          executionLog.push({
-            action: decision.action,
-            symbol: decision.symbol,
-            status: 'skipped',
-            detail: `该标的处于再入冷却期（平仓后 ${config.throttle.reentryCooldownMinutes} 分钟内不可再入场）。`,
-          });
-          continue;
+        if (isOpenAction(decision.action)) {
+          const cdMinutes = this.activeCooldownMinutes(decision.symbol, config);
+          if (cdMinutes !== null) {
+            cooldownBlocked += 1;
+            const cdLabel =
+              cdMinutes < config.throttle.reentryCooldownMinutes ? '盈利出场再入冷却' : '再入冷却';
+            executionLog.push({
+              action: decision.action,
+              symbol: decision.symbol,
+              status: 'skipped',
+              detail: `该标的处于${cdLabel}期（平仓后 ${cdMinutes} 分钟内不可再入场）。`,
+            });
+            continue;
+          }
         }
 
         try {
@@ -9301,13 +9312,66 @@ export class AutoTrader {
     );
   }
 
+  private latestClosedTradeForCooldown(
+    traderId: number,
+    symbol: string,
+  ): { net_pnl: number; close_reason: string; closed_at: string } | undefined {
+    try {
+      const norm = normalizeSymbol(symbol);
+      return getDb().get<{ net_pnl: number; close_reason: string; closed_at: string }>(
+        'SELECT net_pnl, close_reason, closed_at FROM trades WHERE trader_id = ? AND symbol = ? ORDER BY closed_at DESC, id DESC LIMIT 1',
+        traderId,
+        norm,
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  private reentryCooldownMinutesForSymbol(
+    symbol: string,
+    config = this.effectiveConfig(),
+    exitCreatedAt?: string,
+  ): number {
+    const lossMinutes = config.throttle.reentryCooldownMinutes;
+    if (!(lossMinutes > 0)) return 0;
+    const profileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(config)];
+    const profitMinutes = Math.min(lossMinutes, profileSpec.profitReentryCooldownMinutes);
+    if (profitMinutes >= lossMinutes) return lossMinutes;
+    const latest = this.latestClosedTradeForCooldown(this.deps.trader.id, symbol);
+    if (
+      latest &&
+      Number.isFinite(latest.net_pnl) &&
+      latest.net_pnl > 0 &&
+      (latest.close_reason === 'take_profit' ||
+        latest.close_reason === 'manual_partial' ||
+        latest.close_reason === 'stop_loss')
+    ) {
+      if (exitCreatedAt) {
+        const exitMs = Date.parse(exitCreatedAt);
+        const tradeMs = Date.parse(latest.closed_at);
+        if (!Number.isFinite(exitMs) || !Number.isFinite(tradeMs) || tradeMs < exitMs - 5 * 60_000) {
+          return lossMinutes;
+        }
+      }
+      return profitMinutes;
+    }
+    return lossMinutes;
+  }
+
+  private activeCooldownMinutes(symbol: string, config = this.effectiveConfig()): number | null {
+    const lossMinutes = config.throttle.reentryCooldownMinutes;
+    if (!(lossMinutes > 0)) return null;
+    const lastExit = tradeEvents.lastFor(this.deps.trader.id, symbol, 'exit');
+    if (!lastExit) return null;
+    const minutes = this.reentryCooldownMinutesForSymbol(symbol, config, lastExit);
+    if (!(minutes > 0)) return null;
+    return Date.now() - new Date(lastExit).getTime() < minutes * 60_000 ? minutes : null;
+  }
+
   private isInCooldown(symbol: string): boolean {
     /* ⚠️ 同上 —— 节流参数在 JEV 模式下也可能被覆盖。 */
-    const minutes = this.effectiveConfig().throttle.reentryCooldownMinutes;
-    if (minutes <= 0) return false;
-    const lastExit = tradeEvents.lastFor(this.deps.trader.id, symbol, 'exit');
-    if (!lastExit) return false;
-    return Date.now() - new Date(lastExit).getTime() < minutes * 60_000;
+    return this.activeCooldownMinutes(symbol) !== null;
   }
 
   /**

@@ -686,6 +686,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       extremeScale: MANAGED_RISK_PROFILES.aggressive.extreme24hRiskScale,
       chopSlots: MANAGED_RISK_PROFILES.aggressive.chopLowErMaxPositions,
       cooldownMin: MANAGED_RISK_PROFILES.aggressive.reentryCooldownMinutes,
+      profitCooldownMin: MANAGED_RISK_PROFILES.aggressive.profitReentryCooldownMinutes,
     },
     {
       risk: 3.5,
@@ -705,6 +706,7 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
       extremeScale: 1.0,
       chopSlots: 2,
       cooldownMin: 60,
+      profitCooldownMin: 20,
     },
   );
   assert.equal(MANAGED_RISK_PROFILES.balanced.maxSingleNotionalEquityRatio, 1.8);
@@ -716,6 +718,8 @@ test('智能托管三档风险护栏（稳健 / 平衡 / 进取）真实策略�
   assert.equal(MANAGED_RISK_PROFILES.conservative.freeRollBonusSlots, 0);
   assert.equal(MANAGED_RISK_PROFILES.balanced.extreme24hRiskScale, 0.5);
   assert.equal(MANAGED_RISK_PROFILES.balanced.chopLowErMaxPositions, 1);
+  assert.equal(MANAGED_RISK_PROFILES.conservative.profitReentryCooldownMinutes, 120);
+  assert.equal(MANAGED_RISK_PROFILES.balanced.profitReentryCooldownMinutes, 120);
 
   assert.equal(isPositionStopAtBreakeven({ side: 'long', entryPrice: 100, stopLoss: 99.5 }), false);
   assert.equal(isPositionStopAtBreakeven({ side: 'long', entryPrice: 100, stopLoss: 100.12 }), true);

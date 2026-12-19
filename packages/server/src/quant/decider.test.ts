@@ -138,6 +138,7 @@ test('deriveQuantStructuralLevels 严格保证止损 ≥ max(1.5%, 2.45×ATR15m)
     wildAlt.stopDistancePct >= 3.42 * 2.45 - 0.02,
     `高波山寨止损须 ≥ 2.45×ATR15m（8.38%），实得 ${wildAlt.stopDistancePct}%`,
   );
+  assert.equal(wildAlt.stopCapExceeded, true, 'minSlPct > 6.0% 时必须显式标记 stopCapExceeded=true，不得掩盖越界');
 
   // 近端 POC 防守墙回归：空单初始 2.8% 止损若落在上方近端 POC 103.2 内侧（差 0.4% ≤ 1.0% 缓冲窗），须自动外推至 POC 外侧
   const pocPushedShort = deriveQuantStructuralLevels({
@@ -604,8 +605,8 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
     cycleNumber: 960,
     now,
     config: balCfg,
-    accountEquity: 44.81,
-    availableBalance: 44.81,
+    accountEquity: 40,
+    availableBalance: 40,
     openPositions: [],
     pendingSymbols: [],
     dossiers: [
@@ -617,7 +618,7 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
           metrics: {
             ...makeCandidate().metrics,
             price: 0.21,
-            atr15mPct: 3.95,
+            atr15mPct: 2.0,
             change24hPct: 28.5,
           },
         }),
@@ -664,7 +665,7 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
     '释放唯一槽位后排第 2 位的 FARTCOINUSDT 多单应顺延开出',
   );
 
-  // 进取档验证：不对 24h≥18% 强势主浪砍半仓（extreme24hRiskScale=1.0），在 CPPI 65% 下仍可满额上车 INITUSDT 主浪！
+  // 进取档验证：不对 24h≥18% 强势主浪砍半仓（extreme24hRiskScale=1.0），在 CPPI 65% 且 ATR 2.0%（≤4.5% 止损帽）下仍可满额上车 INITUSDT 主浪！
   const aggExtreme24hRes = runQuantDecisionCycle({
     cycleNumber: 961,
     now,
@@ -682,7 +683,7 @@ test('★★★ 线上回归（#599/#600）：同向连亏冷却中跳过冷却�
           metrics: {
             ...makeCandidate().metrics,
             price: 0.21,
-            atr15mPct: 3.95,
+            atr15mPct: 2.0,
             change24hPct: 28.5,
           },
         }),
@@ -782,4 +783,105 @@ test('★★★ 进取档纯量化保本解锁第 3 奖励槽：2 风险仓拦�
   });
   assert.equal(blocked.decisions.find((d) => d.symbol === 'MMTUSDT')?.action, 'wait');
   assert.match(blocked.decisions.find((d) => d.symbol === 'MMTUSDT')?.reasoning ?? '', /2 仓/);
+});
+
+test('★★★ Bug #3 回归：高 ATR 或近端 POC 外推突破 4.5% 上限时标记 stopCapExceeded 并前置 skip 释放槽位给次优候选', () => {
+  const cfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'aggressive');
+  const now = new Date('2026-12-19T08:00:00.000Z');
+
+  // 1) 高波动越界：ATR15m=3.0% -> minSlPct = 3.0% * 1.65 = 4.95% > 4.5%
+  const highAtrLevels = deriveQuantStructuralLevels({
+    side: 'long',
+    entryPrice: 100,
+    atr15m: 3.0,
+    volumeProfile: null,
+    roundTripFeeRate: 0.001,
+    stopLossAtrMultiple: 2.2,
+    takeProfitRMultiple: 3.5,
+    minStopPctFloor: 1.0,
+    minStopAtrMultiple: 1.65,
+    maxStopPctCap: 4.5,
+  });
+  assert.equal(highAtrLevels.stopCapExceeded, true);
+  assert.ok(highAtrLevels.stopDistancePct > 4.5);
+
+  // 2) POC 外推越界（如 EDENUSDT 场景）：ATR15m=1.8% -> 初始 3.96% <= 4.5%，近端 POC=104.5 推出 4.65% > 4.5%
+  const pocLevels = deriveQuantStructuralLevels({
+    side: 'short',
+    entryPrice: 100,
+    atr15m: 1.8,
+    volumeProfile: {
+      price: 100,
+      poc: 104.5,
+      pocOffsetPct: 4.5,
+      vah: 105.0,
+      val: 97.0,
+      vahOffsetPct: 5.0,
+      valOffsetPct: -3.0,
+      pricePosition: 'inside_va',
+      upperWall: null,
+      lowerWall: null,
+      nearestShortLiq: null,
+      nearestLongLiq: null,
+      liquidationZones: [],
+    },
+    roundTripFeeRate: 0.001,
+    stopLossAtrMultiple: 2.2,
+    takeProfitRMultiple: 3.5,
+    minStopPctFloor: 1.0,
+    minStopAtrMultiple: 1.65,
+    maxStopPctCap: 4.5,
+  });
+  assert.equal(pocLevels.stopCapExceeded, true);
+  assert.ok(Math.abs(pocLevels.stopDistancePct - 4.65) < 0.01);
+
+  // 3) runQuantDecisionCycle：两个越界高分候选均须前置 skip 并释放槽位给排在后面的稳健候选 SOLUSDT
+  const res = runQuantDecisionCycle({
+    cycleNumber: 702,
+    now,
+    config: { ...cfg, riskControl: { ...cfg.riskControl, maxPositions: 1 } },
+    accountEquity: 1000,
+    availableBalance: 900,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(makeCandidate({ symbol: 'WILDUSDT', score: 95, bias: 'long', metrics: { ...makeCandidate().metrics, price: 100, atr15mPct: 3.0 } })),
+      makeDossier(
+        makeCandidate({ symbol: 'EDENUSDT', score: 90, bias: 'short', metrics: { ...makeCandidate().metrics, price: 100, atr15mPct: 1.8 } }),
+        {
+          volumeProfile: {
+            price: 100,
+            poc: 104.5,
+            pocOffsetPct: 4.5,
+            vah: 105.0,
+            val: 97.0,
+            vahOffsetPct: 5.0,
+            valOffsetPct: -3.0,
+            pricePosition: 'inside_va',
+            upperWall: null,
+            lowerWall: null,
+            nearestShortLiq: null,
+            nearestLongLiq: null,
+            liquidationZones: [],
+          },
+        },
+      ),
+      makeDossier(makeCandidate({ symbol: 'SOLUSDT', score: 82, bias: 'long', metrics: { ...makeCandidate().metrics, price: 100, atr15mPct: 1.0 } })),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+
+  const wildDec = res.decisions.find((d) => d.symbol === 'WILDUSDT');
+  const edenDec = res.decisions.find((d) => d.symbol === 'EDENUSDT');
+  const solDec = res.decisions.find((d) => d.symbol === 'SOLUSDT');
+  assert.equal(wildDec?.action, 'skip');
+  assert.match(wildDec?.reasoning ?? '', /4\.5%/);
+  assert.equal(edenDec?.action, 'skip');
+  assert.match(edenDec?.reasoning ?? '', /4\.5%/);
+  assert.equal(solDec?.action, 'open_long', '两个越界候选必须释放槽位给次优候选 SOLUSDT');
 });

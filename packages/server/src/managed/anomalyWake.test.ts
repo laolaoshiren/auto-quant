@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { defaultStrategyConfig, type Kline } from '@aq/shared';
+import { defaultStrategyConfig, unboundedAiManagedConfig, type Kline } from '@aq/shared';
 
 import type { MarketPort } from '../market/port.js';
 import type { MarketDataService } from '../market/service.js';
 import type { Ai500Candidate, RadarUniverseRow } from '../radar/ai500.js';
+import type { ManagedNote } from './notes.js';
 import {
   ANOMALY_BREAKOUT_MIN_SCORE,
   ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS,
@@ -824,7 +825,9 @@ test('★ 满仓短路 & 再入场冷却对齐：满仓仅保持仓/BTC急变，
   );
 });
 
-test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 ≤4m 短路抑制，且绝不延误持仓/BTC 急变保护', async () => {
+test('★ 非紧急开仓类异动唤醒受 5m 全局节流与距常规周期 ≤90s 短路抑制，且绝不延误持仓/BTC 急变保护', async () => {
+  assert.equal(ANOMALY_ENTRY_GLOBAL_COOLDOWN_MS, 5 * 60_000);
+  assert.equal(ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS, 90_000);
   const now = Date.UTC(2026, 11, 3, 11, 20, 0);
   const cfg = defaultStrategyConfig();
   cfg.coinSource.sourceType = 'coinpool';
@@ -857,7 +860,7 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
     },
   } as unknown as MarketDataService;
 
-  // 1) 10 分钟开仓类节流内（例如 6 分钟前刚唤醒过 note/breakout）→ 跳过 getUniverseOverview，仅查持仓与 BTC
+  // 1) 5 分钟开仓类节流内（例如 1 分钟前刚唤醒过 note/breakout）→ 跳过 getUniverseOverview，仅查持仓与 BTC
   const throttled = await scanManagedAnomaly({
     config: cfg,
     marketData: marketDataStub,
@@ -869,9 +872,9 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
     nowMs: now,
   });
   assert.equal(throttled, null);
-  assert.equal(universeCalls, 0, '10m 开仓唤醒节流内必须短路跳过全市场快照');
+  assert.equal(universeCalls, 0, '5m 开仓唤醒节流内必须短路跳过全市场快照');
 
-  // 2) 距常规周期 ≤4m 时同样短路跳过非紧急开仓类扫描
+  // 2) 距常规周期 ≤90s 时同样短路跳过非紧急开仓类扫描
   const nearCycle = await scanManagedAnomaly({
     config: cfg,
     marketData: marketDataStub,
@@ -883,9 +886,9 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
     nowMs: now,
   });
   assert.equal(nearCycle, null);
-  assert.equal(universeCalls, 0, '距下次常规周期 ≤4m 时必须短路跳过全市场快照');
+  assert.equal(universeCalls, 0, '距下次常规周期 ≤90s 时必须短路跳过全市场快照');
 
-  // 3) 即使处于开仓类 10m 节流或临近常规周期，BTC 剧烈异动仍必须毫秒级放行唤醒
+  // 3) 即使处于开仓类 5m 节流或临近常规周期，BTC 剧烈异动仍必须毫秒级放行唤醒
   shockedBtc = true;
   const btcWake = await scanManagedAnomaly({
     config: cfg,
@@ -893,8 +896,8 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
     heldSymbols: ['XRPUSDT'],
     pendingSymbols: [],
     cooldownUntilBySymbol: new Map(),
-    lastEntryWakeAtMs: now - 6 * 60_000,
-    nextCycleAtMs: now + 2 * 60_000,
+    lastEntryWakeAtMs: now - 2 * 60_000,
+    nextCycleAtMs: now + 60_000,
     nowMs: now,
   });
   assert.equal(btcWake?.kind, 'btc_shock', '节流不得影响大盘 BTC 急变保护唤醒');
@@ -912,7 +915,7 @@ test('★ 非紧急开仓类异动唤醒受 10m 全局节流与距常规周期 �
     nextCycleAtMs: now + ANOMALY_ENTRY_SKIP_IF_NEXT_CYCLE_WITHIN_MS + 120_000,
     nowMs: now,
   });
-  assert.equal(universeCalls, 1, '超出 10m 与 4m 节流窗口后必须正常恢复全市场扫描');
+  assert.equal(universeCalls, 1, '超出 5m 与 90s 节流窗口后必须正常恢复全市场扫描');
 });
 
 test('★★★ #153 P0 #1：position_shock 与 btc_shock 解耦 35m 入场冷却，新开仓冷却永不误杀紧急急变保护', () => {
@@ -1255,6 +1258,113 @@ test('★★★ 实盘巡检防刷屏守卫：同一根 15m 急变 K 线仅唤�
   });
   assert.equal(nextBar?.kind, 'position_shock', '全新 15m K 线的急变必须正常唤醒');
   assert.equal(nextBar?.shockBarOpenTime, barT1);
+});
+
+test('★★★ 线上回归（ICNTUSDT 同 K 线重复轰炸）：已处理的 position_shock 绝不在笔记分支重复唤醒且正常放行 note_price_trigger', async () => {
+  const now = Date.UTC(2026, 11, 19, 8, 12, 0);
+  const cfg = unboundedAiManagedConfig('aggressive');
+  cfg.coinSource.sourceType = 'coinpool';
+  cfg.riskControl.maxPositions = 2;
+
+  const btcFlat = makeFlatBars(80, 95_000, 0.003);
+  const icntBars15 = makeFlatBars(80, 1.0, 0.004);
+  const lastIcnt = icntBars15[icntBars15.length - 1]!;
+  // 构造明确急拉的 15m K 线（≥ 2.0×ATR 且 ≥ 2.0%）
+  icntBars15[icntBars15.length - 1] = {
+    ...lastIcnt,
+    close: lastIcnt.open * 1.032,
+    high: lastIcnt.open * 1.035,
+    low: lastIcnt.open * 0.998,
+  };
+  const shockedBarOpenTime = lastIcnt.openTime;
+
+  const makeBullishTrendBars = (count: number, endPrice: number, stepMs: number): Kline[] => {
+    const out: Kline[] = [];
+    const startPrice = endPrice * 0.88;
+    for (let i = 0; i < count; i += 1) {
+      const frac = i / Math.max(1, count - 1);
+      const isLast = i === count - 1;
+      const open = isLast ? endPrice * 0.992 : startPrice + (endPrice * 0.995 - startPrice) * frac;
+      const close = isLast ? endPrice : open * 1.0025;
+      const high = Math.max(open, close) * 1.003;
+      const low = Math.min(open, close) * 0.997;
+      const volume = isLast ? 2400 : 1000;
+      const t = now - (count - i) * stepMs;
+      out.push({
+        openTime: t,
+        closeTime: t + stepMs - 1,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        quoteVolume: volume * close,
+        trades: 60,
+        takerBuyBase: volume * 0.64,
+        takerBuyQuote: volume * close * 0.64,
+      });
+    }
+    return out;
+  };
+  const suiBars15 = makeBullishTrendBars(80, 3.16, 15 * 60_000);
+  const suiBars4h = makeBullishTrendBars(40, 3.16, 4 * 3600_000);
+
+  const noteObj: ManagedNote = {
+    id: 901,
+    traderId: 1,
+    symbol: 'SUIUSDT',
+    note: '回踩价值区突破 3.15 关注做多',
+    triggerCondition: '突破 3.15 确认做多',
+    bias: 'long',
+    confidence: 84,
+    counterexamples: 0,
+    effectiveWeight: 1,
+    lastSeenInPoolAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 3600_000).toISOString(),
+    createdAt: new Date(now - 600_000).toISOString(),
+    updatedAt: new Date(now - 600_000).toISOString(),
+  };
+
+  const marketDataStub = {
+    getUniverseOverview: async () => [
+      { symbol: 'BTCUSDT', price: 95_000, quoteVolume24h: 8_000_000_000, changePercent24h: 0.2, high24h: 95_400, low24h: 94_600, fundingRate: 0.0001, openInterestUsd: 5_000_000_000 },
+      { symbol: 'ICNTUSDT', price: lastIcnt.open * 1.032, quoteVolume24h: 60_000_000, changePercent24h: 3.2, high24h: lastIcnt.open * 1.035, low24h: lastIcnt.open * 0.998, fundingRate: 0.0001, openInterestUsd: 20_000_000 },
+      { symbol: 'SUIUSDT', price: 3.16, quoteVolume24h: 120_000_000, changePercent24h: 8.5, high24h: 3.2, low24h: 2.85, fundingRate: -0.0001, openInterestUsd: 40_000_000 },
+    ],
+    getKlines: async (sym: string, tf: string) => {
+      if (sym === 'BTCUSDT') return btcFlat;
+      if (sym === 'ICNTUSDT') return icntBars15;
+      if (sym === 'SUIUSDT') return tf === '4h' ? suiBars4h : suiBars15;
+      return makeFlatBars(80, 10, 0.003);
+    },
+  } as unknown as MarketDataService;
+
+  const firstShockWake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['ICNTUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: new Map(),
+    activeNotes: [noteObj],
+    nowMs: now,
+  });
+  assert.equal(firstShockWake?.kind, 'position_shock', '前提：未处理时 ICNTUSDT 急拉必须首先触发 position_shock');
+  assert.equal(firstShockWake?.symbol, 'ICNTUSDT');
+
+  const wake = await scanManagedAnomaly({
+    config: cfg,
+    marketData: marketDataStub,
+    heldSymbols: ['ICNTUSDT'],
+    pendingSymbols: [],
+    cooldownUntilBySymbol: new Map(),
+    handledShockBySymbol: new Map([['ICNTUSDT', { barOpenTime: shockedBarOpenTime, multiple: firstShockWake?.shockMultiple ?? 7.5 }]]),
+    activeNotes: [noteObj],
+    nowMs: now,
+  });
+
+  assert.equal(wake?.kind, 'note_price_trigger', '已处理的 position_shock 绝不可在笔记分支绕过去重重复唤醒并饿死 note_price_trigger');
+  assert.equal(wake?.symbol, 'SUIUSDT');
 });
 
 test('★★★ 线上回归（POWER 68 / STRK 71 / SKYAI 69）：观察笔记唤醒与 Switch B 及同向连亏冷却 1:1 对齐，杜绝无效空转', () => {

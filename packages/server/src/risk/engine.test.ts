@@ -5627,6 +5627,193 @@ test('★★★ 进取档松绑四大护栏：止损硬上限(4.5%/6.0%)、保�
   assert.match(tightAdj.rejected[0]?.reason ?? '', /1\.0×ATR15m/);
 });
 
+test('★★★ Bug #2 滚仓兜底呼吸校验分层：进取档 1.0×ATR、稳健/平衡档 1.2×ATR（不再硬编码 1.2）', () => {
+  const engine = new RiskEngine();
+  const aggCfg = unboundedAiManagedConfig('aggressive');
+  const balCfg = unboundedAiManagedConfig('balanced');
+  const radar = new Map([
+    ['ADDUSDT', { score: 85, tier: 'strong' as const, bias: 'long' as const, archetype: 'ignition' as const, qualified: true, atr15mPct: 2.0 }],
+  ]);
+  const snaps = new Map([['ADDUSDT', snapshot('ADDUSDT', 100)]]);
+
+  // 触发 reviewAdd L1080 兜底路径：传 stopLoss: null，使 effectiveAddStopForRisk = oldStop(97.8, 距现价 2.2% = 1.1×ATR)
+  // 若要让 addStop !== effectiveAddStopForRisk：
+  // 设 oldStop = 97.9 (2.1% = 1.05×ATR)，而 fallbackStopLossPercent = 1.5 -> reviewOpen 生成 98.5，棘轮保留 oldStop=97.9；
+  // 反向让 model 传 stopLoss: null、oldStop: 98.0 (在现价下方，但 fallbackStopLossPercent 更大使 addStop=97.9? 不，需让 model 传 null 而 oldStop 为 null 或更松！)
+  // 最精准：oldStop = null（使 effectiveAddStopForRisk = null），由 reviewOpen 按 fallbackStopLossPercent 兜底生成 addStop！
+  const posNoStop = position({
+    symbol: 'ADDUSDT',
+    side: 'long',
+    quantity: 0.5,
+    entryPrice: 95,
+    markPrice: 100,
+    leverage: 5,
+    notional: 50,
+    marginUsed: 10,
+    stopLoss: null,
+    takeProfit: 112,
+  });
+
+  // 1) fallbackStopLossPercent = 2.1 -> addStop = 97.9（距 100 = 2.1% = 1.05×ATR15m）：进取放行、平衡拦截
+  const aggCfg21 = { ...aggCfg, riskControl: { ...aggCfg.riskControl, fallbackStopLossPercent: 2.1 } };
+  const balCfg21 = { ...balCfg, riskControl: { ...balCfg.riskControl, fallbackStopLossPercent: 2.1 } };
+
+  const aggAllow = engine.review(
+    [addDecision({ symbol: 'ADDUSDT', positionSizeUsd: 20, stopLoss: null, takeProfit: 112 })],
+    environment({
+      config: aggCfg21,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ADDUSDT', posNoStop]]),
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, atr15mBySymbol: new Map([['ADDUSDT', 2.0]]) },
+    }),
+  );
+  assert.equal(aggAllow.approved.length, 1, `进取档兜底止损 1.05×ATR 应放行：${aggAllow.rejected[0]?.reason ?? ''}`);
+
+  const balBlock = engine.review(
+    [addDecision({ symbol: 'ADDUSDT', positionSizeUsd: 20, stopLoss: null, takeProfit: 112 })],
+    environment({
+      config: balCfg21,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ADDUSDT', posNoStop]]),
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, atr15mBySymbol: new Map([['ADDUSDT', 2.0]]) },
+    }),
+  );
+  assert.equal(balBlock.approved.length, 0, '平衡档兜底止损 1.05×ATR (< 1.2×ATR) 必须拦截');
+  assert.match(balBlock.rejected[0]?.reason ?? '', /1\.2×ATR15m/);
+
+  // 2) fallbackStopLossPercent = 1.7 -> 0.85×ATR15m：进取档亦必须按 1.0×ATR15m 拦截
+  const aggCfg17 = { ...aggCfg, riskControl: { ...aggCfg.riskControl, fallbackStopLossPercent: 1.7 } };
+  const aggBlock = engine.review(
+    [addDecision({ symbol: 'ADDUSDT', positionSizeUsd: 20, stopLoss: null, takeProfit: 112 })],
+    environment({
+      config: aggCfg17,
+      account: { equity: 100, availableBalance: 90, marginUsed: 10, positionCount: 1 },
+      positions: new Map([['ADDUSDT', posNoStop]]),
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, atr15mBySymbol: new Map([['ADDUSDT', 2.0]]) },
+    }),
+  );
+  assert.equal(aggBlock.approved.length, 0, '进取档兜底止损 0.85×ATR (< 1.0×ATR) 必须拦截');
+  assert.match(aggBlock.rejected[0]?.reason ?? '', /1\.0×ATR15m/);
+});
+
+test('★★★ playbook sweep_reversion 护栏支持：放宽止损至 max(0.8%,1.0×ATR)/≤4.5%、RR≥1.6，且 trend/缺省保持原行为不变', () => {
+  const engine = new RiskEngine();
+  const baseBal = unboundedAiManagedConfig('balanced');
+  const cfgRr3 = {
+    ...baseBal,
+    riskControl: { ...baseBal.riskControl, minRiskRewardRatio: 3 },
+  };
+  const radar = new Map([
+    ['SWEEPUSDT', { score: 82, tier: 'strong' as const, bias: 'long' as const, archetype: 'pullback' as const, qualified: true, atr15mPct: 0.8 }],
+  ]);
+  const snaps = new Map([['SWEEPUSDT', snapshot('SWEEPUSDT', 100)]]);
+
+  // 1) sweep_reversion 放行 0.85% SL (1.06×ATR) + RR=1.65 (即使配置 minRiskRewardRatio=3)
+  const sweepOk = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 10, stopLoss: 99.15, takeProfit: 101.4025 })],
+    environment({
+      config: cfgRr3,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepOk.approved.length, 1, `sweep_reversion 应放行 0.85% SL + 1.65R：${sweepOk.rejected[0]?.reason ?? ''}`);
+
+  // 2) sweep_reversion 拦截 RR=1.5（即使策略配置 minRiskRewardRatio=0）
+  const sweepLowRr = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 10, stopLoss: 99.0, takeProfit: 101.5 })],
+    environment({
+      config: baseBal,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepLowRr.approved.length, 0);
+  assert.match(sweepLowRr.rejected[0]?.reason ?? '', /1:1\.6/);
+
+  // 3) sweep_reversion 拦截过窄 0.7% (< 0.8%) 与过宽 4.6% (> 4.5%)
+  const sweepTooTight = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 5, stopLoss: 99.3, takeProfit: 101.4 })],
+    environment({
+      config: baseBal,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepTooTight.approved.length, 0);
+  assert.match(sweepTooTight.rejected[0]?.reason ?? '', /0\.8%/);
+
+  const sweepTooWide = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 5, stopLoss: 95.4, takeProfit: 109.0 })],
+    environment({
+      config: baseBal,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepTooWide.approved.length, 0);
+  assert.match(sweepTooWide.rejected[0]?.reason ?? '', /4\.5%/);
+
+  // 4) sweep_reversion 仍严守硬底线：强平距 ≥ 2.5×SL（4.0% SL + 20x 必须降杠杆至 ≤ 9x）
+  const sweepLevClamp = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 20, stopLoss: 96.0, takeProfit: 108.0 })],
+    environment({
+      config: baseBal,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepLevClamp.approved.length, 1, sweepLevClamp.rejected[0]?.reason ?? '');
+  assert.ok(sweepLevClamp.approved[0]!.leverage <= 9, `应强平距硬降杠杆 ≤ 9x，实得 ${sweepLevClamp.approved[0]!.leverage}x`);
+
+  // 5) sweep_reversion 仍严守手续费倍数硬底线（往返 0.5% × 3 = 1.5% > 1.0%）
+  const sweepFeeFail = engine.review(
+    [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 5, stopLoss: 99.0, takeProfit: 103.0 })],
+    environment({
+      config: cfgRr3,
+      account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+      snapshots: snaps,
+      minNotionalOf: () => 5,
+      roundTripFeeRate: 0.005,
+      managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook: 'sweep_reversion' },
+    }),
+  );
+  assert.equal(sweepFeeFail.approved.length, 0);
+  assert.match(sweepFeeFail.rejected[0]?.reason ?? '', /往返手续费/);
+
+  // 6) playbook: 'trend' 或缺省时 100% 保持原平衡档护栏（拦截 0.85% SL）
+  for (const playbook of ['trend', undefined] as const) {
+    const res = engine.review(
+      [openDecision({ symbol: 'SWEEPUSDT', positionSizeUsd: 100, leverage: 10, stopLoss: 99.15, takeProfit: 103.0 })],
+      environment({
+        config: cfgRr3,
+        account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+        snapshots: snaps,
+        minNotionalOf: () => 5,
+        managedGuard: { radarBySymbol: radar, strongThreshold: 75, playbook },
+      }),
+    );
+    assert.equal(res.approved.length, 0, `playbook=${String(playbook)} 须保持原 1.5% 止损地板拦截`);
+    assert.match(res.rejected[0]?.reason ?? '', /1\.5%/);
+  }
+});
+
 
 
 
