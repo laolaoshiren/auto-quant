@@ -24,12 +24,16 @@ import {
   type PositionSide,
   type SymbolLeakRow,
   type TradeCounterfactualView,
+  type TradeQualityEntryTier,
   type TradeQualityInsight,
+  type TradeQualityPlaybookCounterfactualRow,
   type TradeQualityReport,
+  type TradeQualitySideTierRow,
 } from '@aq/shared';
 
 import { getDb } from '../db/index.js';
 import { createLogger } from '../logger.js';
+import { AI500_DEFAULTS } from '../radar/ai500.js';
 import {
   runDelayedCounterfactualReview,
   type DelayedCounterfactualReviewDeps,
@@ -96,6 +100,32 @@ export interface DiagnosticTradeRow {
   closedAt: string;
   entryOrderType?: string | null;
   playbook?: string | null;
+  /** 可选：来自 `managed_theses.entry_tier`（缺省按 `'unknown'` 归组）。 */
+  entryTier?: string | null;
+}
+
+function normalizeQualityEntryTier(raw: string | null | undefined, score?: number | null): TradeQualityEntryTier {
+  if (raw === 'strong' || raw === 'watch' || raw === 'skip') return raw;
+  if (typeof score === 'number' && Number.isFinite(score)) {
+    if (score >= AI500_DEFAULTS.strongThreshold) return 'strong';
+    if (score >= AI500_DEFAULTS.watchThreshold) return 'watch';
+    return 'skip';
+  }
+  return 'unknown';
+}
+
+function computeMedian(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const med = sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+  return round2(med);
+}
+
+function computeMean(values: readonly number[]): number | null {
+  if (values.length === 0) return null;
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  return round2(sum / values.length);
 }
 
 function round2(n: number): number {
@@ -1019,6 +1049,31 @@ export function computeTradeQualityReport(input: {
     string,
     { trades: number; wins: number; sumWins: number; sumLossesAbs: number; fees: number; netPnl: number }
   >();
+  interface CounterfactualGroupAcc {
+    trades: number;
+    wins: number;
+    netPnl: number;
+    fees: number;
+    cutWinnerCount: number;
+    savedLossCount: number;
+    neutralCount: number;
+    deltas: number[];
+  }
+  const makeCfAcc = (): CounterfactualGroupAcc => ({
+    trades: 0,
+    wins: 0,
+    netPnl: 0,
+    fees: 0,
+    cutWinnerCount: 0,
+    savedLossCount: 0,
+    neutralCount: 0,
+    deltas: [],
+  });
+  const cfByTradeId = new Map<number, TradeCounterfactualView>();
+  for (const c of counterfactuals) cfByTradeId.set(c.tradeId, c);
+
+  const sideTierMap = new Map<string, { side: PositionSide; entryTier: TradeQualityEntryTier; acc: CounterfactualGroupAcc }>();
+  const playbookCfMap = new Map<string, CounterfactualGroupAcc>();
 
   for (const t of trades) {
     // trades.fee 已按全往返（entryFee + exitFee）落库，绝不可再叠加 t.entryFee（否则手续费吞噬比虚高 ~50%）
@@ -1093,6 +1148,37 @@ export function computeTradeQualityReport(input: {
       pbBucket.fees += fee;
       pbBucket.netPnl += t.netPnl;
       playbookMap.set(pbKey, pbBucket);
+    }
+
+    const cf = cfByTradeId.get(t.id);
+    const tier = normalizeQualityEntryTier(t.entryTier);
+    const stKey = `${t.side}:${tier}`;
+    let stEntry = sideTierMap.get(stKey);
+    if (!stEntry) {
+      stEntry = { side: t.side, entryTier: tier, acc: makeCfAcc() };
+      sideTierMap.set(stKey, stEntry);
+    }
+    const pbCfKey = rawPlaybook.length > 0 ? (normalizeAiNativePlaybook(rawPlaybook) ?? rawPlaybook) : 'default';
+    let pbCfEntry = playbookCfMap.get(pbCfKey);
+    if (!pbCfEntry) {
+      pbCfEntry = makeCfAcc();
+      playbookCfMap.set(pbCfKey, pbCfEntry);
+    }
+
+    for (const acc of [stEntry.acc, pbCfEntry]) {
+      acc.trades += 1;
+      if (isWin) acc.wins += 1;
+      acc.netPnl += t.netPnl;
+      acc.fees += fee;
+      if (cf) {
+        if (cf.verdict === 'cut_winner') acc.cutWinnerCount += 1;
+        else if (cf.verdict === 'saved_loss') acc.savedLossCount += 1;
+        else acc.neutralCount += 1;
+        const anchor = cf.delta12hPct ?? cf.delta4hPct;
+        if (typeof anchor === 'number' && Number.isFinite(anchor)) {
+          acc.deltas.push(anchor);
+        }
+      }
     }
   }
 
@@ -1366,6 +1452,53 @@ export function computeTradeQualityReport(input: {
           .sort((a, b) => b.netPnl - a.netPnl)
       : undefined;
 
+  const TIER_ORDER: Record<TradeQualityEntryTier, number> = {
+    strong: 0,
+    watch: 1,
+    skip: 2,
+    unknown: 3,
+  };
+  const bySideAndTier: TradeQualitySideTierRow[] = [...sideTierMap.values()]
+    .map(({ side, entryTier, acc }) => ({
+      side,
+      entryTier,
+      trades: acc.trades,
+      wins: acc.wins,
+      winRate: acc.trades > 0 ? round2((acc.wins / acc.trades) * 100) : 0,
+      netPnl: round4(acc.netPnl),
+      fees: round4(acc.fees),
+      cutWinnerCount: acc.cutWinnerCount,
+      savedLossCount: acc.savedLossCount,
+      neutralCount: acc.neutralCount,
+      avgDelta12hPct: computeMean(acc.deltas),
+      medianDelta12hPct: computeMedian(acc.deltas),
+    }))
+    .sort((a, b) => {
+      if (a.side !== b.side) return a.side === 'long' ? -1 : 1;
+      return TIER_ORDER[a.entryTier] - TIER_ORDER[b.entryTier];
+    });
+
+  const byPlaybookCounterfactual: TradeQualityPlaybookCounterfactualRow[] = [...playbookCfMap.entries()]
+    .map(([playbook, acc]) => {
+      const knownTag = playbook === 'default' ? null : normalizeAiNativePlaybook(playbook);
+      const label = playbook === 'default' ? '默认/未标注' : knownTag ? AiNativePlaybookLabels[knownTag] : playbook;
+      return {
+        playbook,
+        label,
+        trades: acc.trades,
+        wins: acc.wins,
+        winRate: acc.trades > 0 ? round2((acc.wins / acc.trades) * 100) : 0,
+        netPnl: round4(acc.netPnl),
+        fees: round4(acc.fees),
+        cutWinnerCount: acc.cutWinnerCount,
+        savedLossCount: acc.savedLossCount,
+        neutralCount: acc.neutralCount,
+        avgDelta12hPct: computeMean(acc.deltas),
+        medianDelta12hPct: computeMedian(acc.deltas),
+      };
+    })
+    .sort((a, b) => b.netPnl - a.netPnl || a.playbook.localeCompare(b.playbook));
+
   return {
     traderId: input.traderId,
     windowDays: input.windowDays,
@@ -1387,6 +1520,8 @@ export function computeTradeQualityReport(input: {
     },
     byCloseReason,
     byEntryType,
+    bySideAndTier,
+    byPlaybookCounterfactual,
     ...(byPlaybook ? { byPlaybook } : {}),
     symbolRanking,
     counterfactualSummary,
@@ -1461,6 +1596,25 @@ export function buildTradeQualityReport(
     }
   }
 
+  const thesisRows = db.all<{
+    closed_trade_id: number;
+    entry_tier: string | null;
+    entry_radar_score: number | null;
+  }>(
+    `SELECT closed_trade_id, entry_tier, entry_radar_score
+       FROM managed_theses
+      WHERE trader_id = ? AND closed_trade_id IS NOT NULL
+      ORDER BY id ASC`,
+    traderId,
+  );
+  const entryTierByTradeId = new Map<number, TradeQualityEntryTier>();
+  for (const row of thesisRows) {
+    entryTierByTradeId.set(
+      row.closed_trade_id,
+      normalizeQualityEntryTier(row.entry_tier, row.entry_radar_score),
+    );
+  }
+
   const diagnosticTrades: DiagnosticTradeRow[] = rawTrades.map((r) => ({
     id: r.id,
     symbol: r.symbol,
@@ -1475,6 +1629,7 @@ export function buildTradeQualityReport(
     closedAt: r.closed_at,
     entryOrderType: r.entry_order_id ? (entryTypeMap.get(String(r.entry_order_id)) ?? null) : null,
     playbook: r.playbook ?? null,
+    entryTier: entryTierByTradeId.get(r.id) ?? 'unknown',
   }));
 
   // 拉取窗口内全部已回验记录参与汇总（上限 2000 与 rawTrades 对齐），避免超过 60 笔时漏统计历史反事实。

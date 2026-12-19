@@ -162,6 +162,8 @@ export interface ReplayProfileConfig {
   maxLeverage: number;
   /** 单边模拟滑点（bps，默认 3 = 0.03%）。 */
   slippageBps?: number;
+  /** 可选：真实 `STOP_MARKET` 止损不利滑点（bps；实盘实测均值 21.6 bps，缺省沿用 `slippageBps` 兼容既有单测）。 */
+  stopSlippageBps?: number;
   /** 最大同时持仓数（缺省取 `MANAGED_RISK_PROFILES[baseProfile].maxPositions`）。 */
   maxPositions?: number;
   /** 初始结构止损 ATR15m 倍数（默认 2.0）。 */
@@ -170,6 +172,8 @@ export interface ReplayProfileConfig {
   takeProfitRMultiple?: number;
   /** 同一标的平仓后的冷却 15m K 线数（默认 4 根 = 1h）。 */
   reentryCooldownBars?: number;
+  /** 可选：盈利平仓后的分层再入冷却 15m K 线数（缺省等于 `reentryCooldownBars`）。 */
+  profitReentryCooldownBars?: number;
   /** 入场撮合模式：`'auto'`（强关注市价 / 观察档 Maker 回踩限价）或 `'market'`（全达标市价，便于分档审计）。 */
   entryMode?: 'auto' | 'market';
   /** 指标预热所需的最小 15m K 线根数（默认 64）。 */
@@ -236,13 +240,23 @@ export interface ReplayProfileConfig {
   sameSideCorrelationThreshold?: number;
   /** 可选：单仓最大名义价值占权益倍数（如 `1.8`，90d 4 宇宙 WFO 4/4 胜；省略时不改变旧合成单测）。 */
   maxSingleNotionalRatio?: number;
-  /** 可选：初始止损最小百分比地板（默认 `0.9`；生产 WFO 对齐 `1.5`，消除低波主流窄损噪声扫损与费损）。 */
+  /** 可选：初始止损最小百分比地板（默认 `0.9`；生产 WFO 对齐 `MANAGED_RISK_PROFILES[tier].minInitialStopPct`）。 */
   minStopLossPct?: number;
+  /** 可选：初始止损硬上限（%）；超过上限跳过入场，复现真实 `RiskEngine` 硬拦截（0 表示关闭；缺省 6.0%）。 */
+  maxInitialStopPct?: number;
+  /** 可选：保本移损绝对价格涨幅兜底（%），透传 `shouldMoveStopToBreakeven`。 */
+  maxBreakevenPriceMovePct?: number;
+  /** 可选：保本仓解锁的无风险奖励槽上限，透传 `RiskEngine.managedGuard.freeRollBonusSlots`。 */
+  freeRollBonusSlots?: number;
   /** 可选：同方向连续实质止损冷却笔数与时长（分钟），与生产 `computeSameDirectionLossCooldown` 1:1 对齐；默认关闭保持旧测试兼容。 */
   sameDirectionLossCooldownStreak?: number;
   sameDirectionLossCooldownMinutes?: number;
   /** 可选：对齐 `decider.ts` 近端筹码峰 POC 禁设带外推 +0.15% 缓冲（默认 false 保持旧测试兼容）。 */
   enablePocStopGuard?: boolean;
+  /** 预留开关（默认 false）：Sweep 反转剧本（待 Wave 2 合入 radar-intel 后接线）。 */
+  enableSweepReversion?: boolean;
+  /** 预留开关（默认 false）：Regime V2 分类器（待 Wave 2 合入 radar-intel 后接线）。 */
+  useRegimeV2?: boolean;
 }
 
 /** @public 平仓原因枚举（对外报告与测试断言复用）。 */
@@ -540,14 +554,18 @@ const EULER_GAMMA = 0.5772156649015329;
 export const RANGE_CHOP_LOW_ER_THRESHOLD = 0.25;
 export const DEFAULT_SAME_SIDE_CORR_THRESHOLD = 0.7;
 export const SAME_SIDE_CORR_WINDOW_BARS = 48;
+/** 真实 `STOP_MARKET` 止损不利滑点参考档（bps；实盘实测均值 21.6 bps，WFO 对比取 20 bps）。 */
+export const REALISTIC_STOP_SLIPPAGE_BPS = 20;
 const SAME_SIDE_CORR_MIN_SAMPLES = 12;
 
 /**
  * 构建默认对比参数组：覆盖「旧保守 2% / 紧保本 / 0.95×SL MAE」vs
- * 「新平衡」vs「新进取 5.5% / +1.5R 保本 / +2.5R 追踪 / 灾难 MAE」vs
- * 「AI500 全档位单调性审计」。
+ * 「新平衡」vs「新进取」vs「AI500 全档位单调性审计」。
+ * 其中 `v2_balanced` / `v2_aggressive` 直接从 `MANAGED_RISK_PROFILES` 读取现行生产参数并遵守 `ADR-0006` L60。
  */
 export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileConfig[] {
+  const bal = MANAGED_RISK_PROFILES.balanced;
+  const agg = MANAGED_RISK_PROFILES.aggressive;
   return [
     {
       id: 'legacy_conservative',
@@ -574,70 +592,85 @@ export function buildDefaultReplayProfiles(initialEquity = 50): ReplayProfileCon
     },
     {
       id: 'v2_balanced',
-      name: '平衡档 (2.0%风险/1.5R保本/2.5R宽追踪/CPPI/AI500v3)',
+      name: `平衡档 (${bal.riskPerTradePercent}%风险/单仓≤${bal.maxSingleNotionalEquityRatio}×/止损${bal.minInitialStopPct}-${bal.maxInitialStopPct}%/1.2×ATR呼吸/CPPI/AI500v3)`,
       baseProfile: 'balanced',
-      maxPositions: 2,
-      riskPerTradePercent: 2.0,
-      maxDirectionalRiskPercent: 5.5,
-      minScoreThreshold: 75,
+      maxPositions: bal.maxPositions,
+      riskPerTradePercent: bal.riskPerTradePercent,
+      maxDirectionalRiskPercent: bal.maxDirectionalRiskPercent,
+      maxSingleNotionalRatio: bal.maxSingleNotionalEquityRatio,
+      minStopLossPct: bal.minInitialStopPct,
+      maxInitialStopPct: bal.maxInitialStopPct,
+      minScoreThreshold: AI500_DEFAULTS.strongThreshold,
       allowWatchTier: false,
-      breakevenTriggerR: 1.5,
+      breakevenTriggerR: bal.breakevenTriggerR,
       minBreakevenPriceMovePct: 1.5,
+      maxBreakevenPriceMovePct: bal.maxBreakevenPriceMovePct,
       breakevenFeeBufferPct: 0.12,
       profitLockTriggerR: 1.8,
       profitLockFloorR: 0.6,
-      trailingStartR: 2.5,
-      trailingAtrMultiple: 2.5,
-      trailingFloorPct: 3.5,
+      trailingStartR: bal.trailingStartR,
+      trailingAtrMultiple: bal.trailingAtrMultiple,
+      trailingFloorPct: bal.trailingFloorPct,
       maeMultipleOfSl: 2.0,
       timeStopHours: 16,
       timeStopMinProgressR: 0.3,
       minBreakevenBreathingAtr: 1.2,
+      freeRollBonusSlots: bal.freeRollBonusSlots,
+      reentryCooldownBars: Math.round(bal.reentryCooldownMinutes / 15),
       enableAi500V3: true,
-      requireMinScoreEvenIfQualified: true,
+      requireMinScoreEvenIfQualified: false,
       btcMacroRegimeMode: 'block_counter',
       makerTakeProfit: true,
       simulateLiquidation: true,
       enableCircuitBreaker: true,
+      maxDailyLossPercent: bal.maxDailyLossPercent,
+      maxTotalDrawdownPercent: bal.maxTotalDrawdownPercent,
       enableDynamicDrawdownThrottle: true,
       roundTripFeeRate: 0.001,
       initialEquity,
-      maxLeverage: 10,
+      maxLeverage: bal.altcoinMaxLeverage,
       slippageBps: 3,
       entryMode: 'market',
     },
     {
       id: 'v2_aggressive',
-      name: '进取档 (2.5%风险/1.5R保本/2.5R宽追踪/单仓≤1.8×/CPPI/AI500v3)',
+      name: `进取档 (${agg.riskPerTradePercent}%风险/单仓≤${agg.maxSingleNotionalEquityRatio}×/止损${agg.minInitialStopPct}-${agg.maxInitialStopPct}%/保本+${agg.freeRollBonusSlots}槽/1.0×ATR呼吸/CPPI/AI500v3)`,
       baseProfile: 'aggressive',
-      maxPositions: 2,
-      riskPerTradePercent: 2.5,
-      maxDirectionalRiskPercent: 6.5,
-      maxSingleNotionalRatio: 1.8,
-      minScoreThreshold: 75,
+      maxPositions: agg.maxPositions,
+      riskPerTradePercent: agg.riskPerTradePercent,
+      maxDirectionalRiskPercent: agg.maxDirectionalRiskPercent,
+      maxSingleNotionalRatio: agg.maxSingleNotionalEquityRatio,
+      minStopLossPct: agg.minInitialStopPct,
+      maxInitialStopPct: agg.maxInitialStopPct,
+      minScoreThreshold: AI500_DEFAULTS.strongThreshold,
       allowWatchTier: false,
-      breakevenTriggerR: 1.5,
+      breakevenTriggerR: agg.breakevenTriggerR,
       minBreakevenPriceMovePct: 1.5,
+      maxBreakevenPriceMovePct: agg.maxBreakevenPriceMovePct,
       breakevenFeeBufferPct: 0.12,
       profitLockTriggerR: 1.8,
       profitLockFloorR: 0.6,
-      trailingStartR: 2.5,
-      trailingAtrMultiple: 2.5,
-      trailingFloorPct: 3.5,
+      trailingStartR: agg.trailingStartR,
+      trailingAtrMultiple: agg.trailingAtrMultiple,
+      trailingFloorPct: agg.trailingFloorPct,
       maeMultipleOfSl: 2.0,
       timeStopHours: 24,
       timeStopMinProgressR: 0.25,
-      minBreakevenBreathingAtr: 1.2,
+      minBreakevenBreathingAtr: 1.0,
+      freeRollBonusSlots: agg.freeRollBonusSlots,
+      reentryCooldownBars: Math.round(agg.reentryCooldownMinutes / 15),
       enableAi500V3: true,
-      requireMinScoreEvenIfQualified: true,
+      requireMinScoreEvenIfQualified: false,
       btcMacroRegimeMode: 'block_counter',
       makerTakeProfit: true,
       simulateLiquidation: true,
       enableCircuitBreaker: true,
+      maxDailyLossPercent: agg.maxDailyLossPercent,
+      maxTotalDrawdownPercent: agg.maxTotalDrawdownPercent,
       enableDynamicDrawdownThrottle: true,
       roundTripFeeRate: 0.001,
       initialEquity,
-      maxLeverage: 15,
+      maxLeverage: agg.altcoinMaxLeverage,
       slippageBps: 3,
       entryMode: 'market',
     },
@@ -989,9 +1022,16 @@ function deriveStructuralLevels(input: {
       : 0.9;
   const minSlPct = Math.max(configuredMinSl, profile.roundTripFeeRate * 100 * 4);
   const maxSlPct = Math.max(minSlPct, 6.0);
+  const hasExplicitMaxSlCap =
+    profile.maxInitialStopPct !== undefined &&
+    Number.isFinite(profile.maxInitialStopPct) &&
+    profile.maxInitialStopPct > 0;
 
   const atrSlPct = entryPrice > 0 ? ((atr15m * slAtrMult) / entryPrice) * 100 : 2.0;
-  let slPct = clamp(atrSlPct, minSlPct, maxSlPct);
+  // 显式指定 maxInitialStopPct 时不提前钳制到 6.0%，让超限宽止损真实透传 RiskEngine 硬拦截
+  let slPct = hasExplicitMaxSlCap
+    ? Math.max(minSlPct, atrSlPct)
+    : clamp(atrSlPct, minSlPct, maxSlPct);
 
   // 若筹码分布给出了合理距离内的支撑/阻力墙，把止损锚在墙外侧 0.25% 防扫损
   if (volumeProfile) {
@@ -999,7 +1039,9 @@ function deriveStructuralLevels(input: {
     if (wall) {
       const wallDistPct = Math.abs(wall.offsetPct) + 0.25;
       if (wallDistPct >= minSlPct && wallDistPct <= maxSlPct) {
-        slPct = clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
+        slPct = hasExplicitMaxSlCap
+          ? Math.max(minSlPct, (slPct + wallDistPct) / 2)
+          : clamp((slPct + wallDistPct) / 2, minSlPct, maxSlPct);
       }
     }
     if (profile.enablePocStopGuard) {
@@ -1224,6 +1266,10 @@ function checkBarExitForPosition(
 ): { reason: ReplayCloseReason; exitPrice: number } | null {
   const isLong = pos.side === 'long';
   const slip = Math.max(0, profile.slippageBps ?? 3) / 10_000;
+  const stopSlip =
+    profile.stopSlippageBps !== undefined && Number.isFinite(profile.stopSlippageBps)
+      ? Math.max(0, profile.stopSlippageBps) / 10_000
+      : slip;
 
   const slReason: ReplayCloseReason =
     pos.stopStage === 'trailing'
@@ -1248,20 +1294,20 @@ function checkBarExitForPosition(
       }
     }
 
-    // 1) 逆向保护：比较 stopLoss 与 maePrice 谁离入场更近（更高价先被跌穿）
+    // 1) 逆向保护：比较 stopLoss 与 maePrice 谁离入场更近（更高价先被跌穿）；STOP_MARKET 出场使用 stopSlip
     const maeTriggersBeforeSl =
       pos.maePrice !== null && pos.stopStage === 'initial' && pos.maePrice > pos.stopLoss;
     if (maeTriggersBeforeSl && bar.low <= pos.maePrice!) {
       const rawFill = Math.min(bar.open, pos.maePrice!);
-      return { reason: 'mae_stop', exitPrice: Math.max(1e-12, rawFill * (1 - slip)) };
+      return { reason: 'mae_stop', exitPrice: Math.max(1e-12, rawFill * (1 - stopSlip)) };
     }
     // 灾难跳空直接穿破 MAE（仅当开盘已越过 MAE 线时）
     if (pos.maePrice !== null && bar.open <= pos.maePrice) {
-      return { reason: 'mae_stop', exitPrice: Math.max(1e-12, bar.open * (1 - slip)) };
+      return { reason: 'mae_stop', exitPrice: Math.max(1e-12, bar.open * (1 - stopSlip)) };
     }
     if (bar.low <= pos.stopLoss) {
       const rawFill = Math.min(bar.open, pos.stopLoss);
-      return { reason: slReason, exitPrice: Math.max(1e-12, rawFill * (1 - slip)) };
+      return { reason: slReason, exitPrice: Math.max(1e-12, rawFill * (1 - stopSlip)) };
     }
     // 2) 止盈 TP（限价止盈，保守按挂单价成交）
     if (pos.takeProfit !== null && bar.high >= pos.takeProfit) {
@@ -1284,19 +1330,19 @@ function checkBarExitForPosition(
       }
     }
 
-    // Short: 逆向上涨，更低价的逆向线先被涨穿
+    // Short: 逆向上涨，更低价的逆向线先被涨穿；STOP_MARKET 出场使用 stopSlip
     const maeTriggersBeforeSl =
       pos.maePrice !== null && pos.stopStage === 'initial' && pos.maePrice < pos.stopLoss;
     if (maeTriggersBeforeSl && bar.high >= pos.maePrice!) {
       const rawFill = Math.max(bar.open, pos.maePrice!);
-      return { reason: 'mae_stop', exitPrice: rawFill * (1 + slip) };
+      return { reason: 'mae_stop', exitPrice: rawFill * (1 + stopSlip) };
     }
     if (pos.maePrice !== null && bar.open >= pos.maePrice) {
-      return { reason: 'mae_stop', exitPrice: bar.open * (1 + slip) };
+      return { reason: 'mae_stop', exitPrice: bar.open * (1 + stopSlip) };
     }
     if (bar.high >= pos.stopLoss) {
       const rawFill = Math.max(bar.open, pos.stopLoss);
-      return { reason: slReason, exitPrice: rawFill * (1 + slip) };
+      return { reason: slReason, exitPrice: rawFill * (1 + stopSlip) };
     }
     if (pos.takeProfit !== null && bar.low <= pos.takeProfit) {
       const rawFill = Math.min(bar.open, pos.takeProfit);
@@ -1583,7 +1629,13 @@ export function runManagedReplay(
     walletBalance += netPnl;
     openPositions.delete(pos.symbol);
     syncRealizedHighWater();
-    cooldownUntilBar.set(pos.symbol, exitBarIndex + cooldownBars);
+    const effectiveCooldownBars =
+      netPnl > 0 &&
+      profile.profitReentryCooldownBars !== undefined &&
+      Number.isFinite(profile.profitReentryCooldownBars)
+        ? Math.max(0, profile.profitReentryCooldownBars)
+        : cooldownBars;
+    cooldownUntilBar.set(pos.symbol, exitBarIndex + effectiveCooldownBars);
 
     trades.push({
       id: nextTradeId++,
@@ -1913,6 +1965,9 @@ export function runManagedReplay(
           minStepPercent: 0.15,
           breakevenTriggerR: profile.breakevenTriggerR,
           minBreakevenPriceMovePct: profile.minBreakevenPriceMovePct ?? 1.5,
+          ...(profile.maxBreakevenPriceMovePct !== undefined
+            ? { maxBreakevenPriceMovePct: profile.maxBreakevenPriceMovePct }
+            : {}),
           breakevenFeeBufferPct: profile.breakevenFeeBufferPct ?? 0.12,
           profitLockTriggerR: effProfitLockTriggerR,
           profitLockFloorR: effProfitLockFloorR,
@@ -2532,7 +2587,15 @@ export function runManagedReplay(
             profile.minStopLossPct >= 0
               ? profile.minStopLossPct
               : 0.9,
-          maxInitialStopPct: 6.0,
+          maxInitialStopPct:
+            profile.maxInitialStopPct !== undefined &&
+            Number.isFinite(profile.maxInitialStopPct) &&
+            profile.maxInitialStopPct >= 0
+              ? profile.maxInitialStopPct
+              : 6.0,
+          ...(profile.freeRollBonusSlots !== undefined && Number.isFinite(profile.freeRollBonusSlots)
+            ? { freeRollBonusSlots: Math.max(0, Math.floor(profile.freeRollBonusSlots)) }
+            : {}),
           maxSingleNotionalEquityRatio:
             profile.maxSingleNotionalRatio !== undefined &&
             Number.isFinite(profile.maxSingleNotionalRatio) &&

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { Kline, WfoProfileResultView } from '@aq/shared';
+import { MANAGED_RISK_PROFILES, type Kline, type WfoProfileResultView } from '@aq/shared';
 
 import {
+  REALISTIC_STOP_SLIPPAGE_BPS,
   buildBaselineWfoParams,
   buildProductionQuantReplayProfile,
   collectFalsifiedWarnings,
@@ -85,23 +86,54 @@ test('★★★ buildBaselineWfoParams 与 ADR-0006 生产纯量化基线 1:1 �
   assert.equal(catalog.baselines.aggressive.timeStopHours, 24);
   assert.equal(catalog.baselines.aggressive.enableDynamicDrawdownThrottle, true);
 
-  const replayCfg = buildProductionQuantReplayProfile({
-    id: 'base',
-    name: '基线',
+  for (const tierId of ['conservative', 'balanced', 'aggressive'] as const) {
+    const tier = MANAGED_RISK_PROFILES[tierId];
+    const replayCfg = buildProductionQuantReplayProfile({
+      id: `base_${tierId}`,
+      name: `基线_${tierId}`,
+      baseProfile: tierId,
+      initialEquity: 100,
+      params: catalog.baselines[tierId],
+    });
+    assert.equal(replayCfg.maxSingleNotionalRatio, tier.maxSingleNotionalEquityRatio);
+    assert.equal(replayCfg.minStopLossPct, tier.minInitialStopPct);
+    assert.equal(replayCfg.maxInitialStopPct, tier.maxInitialStopPct);
+    assert.equal(replayCfg.maxBreakevenPriceMovePct, tier.maxBreakevenPriceMovePct);
+    assert.equal(replayCfg.freeRollBonusSlots, tier.freeRollBonusSlots);
+    assert.equal(replayCfg.reentryCooldownBars, Math.round(tier.reentryCooldownMinutes / 15));
+    assert.equal(replayCfg.minBreakevenBreathingAtr, tierId === 'aggressive' ? 1.0 : 1.2);
+    assert.equal(replayCfg.enablePocStopGuard, true);
+    assert.equal(replayCfg.sameDirectionLossCooldownStreak, 5);
+    assert.equal(replayCfg.sameDirectionLossCooldownMinutes, 120);
+    assert.equal(replayCfg.requireMinScoreEvenIfQualified, false);
+    assert.equal(replayCfg.makerTakeProfit, true);
+    assert.equal(replayCfg.simulateLiquidation, true);
+    assert.equal(replayCfg.minLiqToSlMultiple, 2.5);
+    assert.equal(replayCfg.entryMode, 'market');
+    assert.equal('stopSlippageBps' in replayCfg, false);
+    assert.equal('enableSweepReversion' in replayCfg, false);
+    assert.equal('useRegimeV2' in replayCfg, false);
+  }
+
+  // 可选真实止损滑点档（20 bps）、分层冷却与 Wave 2 预留开关按需透传
+  assert.equal(REALISTIC_STOP_SLIPPAGE_BPS, 20);
+  const realSlipCfg = buildProductionQuantReplayProfile({
+    id: 'agg_real_slip',
+    name: '进取档_真实止损滑点20bps',
     baseProfile: 'aggressive',
     initialEquity: 100,
     params: catalog.baselines.aggressive,
+    defense: {
+      stopSlippageBps: REALISTIC_STOP_SLIPPAGE_BPS,
+      profitReentryCooldownBars: 2,
+      enableSweepReversion: false,
+      useRegimeV2: false,
+    },
   });
-  assert.equal(replayCfg.minStopLossPct, 1.5);
-  assert.equal(replayCfg.reentryCooldownBars, 8);
-  assert.equal(replayCfg.enablePocStopGuard, true);
-  assert.equal(replayCfg.sameDirectionLossCooldownStreak, 5);
-  assert.equal(replayCfg.sameDirectionLossCooldownMinutes, 120);
-  assert.equal(replayCfg.requireMinScoreEvenIfQualified, false);
-  assert.equal(replayCfg.makerTakeProfit, true);
-  assert.equal(replayCfg.simulateLiquidation, true);
-  assert.equal(replayCfg.minLiqToSlMultiple, 2.5);
-  assert.equal(replayCfg.entryMode, 'market');
+  assert.equal(realSlipCfg.stopSlippageBps, 20);
+  assert.equal(realSlipCfg.profitReentryCooldownBars, 2);
+  assert.equal(realSlipCfg.enableSweepReversion, false);
+  assert.equal(realSlipCfg.useRegimeV2, false);
 
   // 基线本身不应触发任何证伪警示
   assert.deepEqual(collectFalsifiedWarnings(catalog.baselines.aggressive), []);

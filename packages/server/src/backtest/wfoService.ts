@@ -39,8 +39,8 @@ import {
 } from '../quant/decider.js';
 import { AI500_DEFAULTS } from '../radar/ai500.js';
 import { SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS } from '../risk/drawdownThrottle.js';
-import { MANAGED_GUARD_DEFAULTS } from '../risk/engine.js';
 import {
+  REALISTIC_STOP_SLIPPAGE_BPS,
   runWalkForwardReplayAsync,
   type ReplayDataset,
   type ReplayFundingPoint,
@@ -48,6 +48,8 @@ import {
   type ReplaySymbolSeries,
   type WalkForwardReplayResult,
 } from './managedReplay.js';
+
+export { REALISTIC_STOP_SLIPPAGE_BPS };
 
 const log = createLogger('backtest:wfo');
 
@@ -196,6 +198,14 @@ export interface WfoDefenseExperimentOptions {
   sameSideCorrelationScale?: number;
   /** 同向相关性降权的 Pearson `r` 阈值（默认 `0.70`）。 */
   sameSideCorrelationThreshold?: number;
+  /** 可选：真实 `STOP_MARKET` 止损不利滑点（bps；对比实盘可使用 `REALISTIC_STOP_SLIPPAGE_BPS = 20`）。 */
+  stopSlippageBps?: number;
+  /** 可选：盈利平仓分层再入冷却 15m K 线数（缺省等于 `reentryCooldownBars`）。 */
+  profitReentryCooldownBars?: number;
+  /** 预留开关（默认 false）：Sweep 反转剧本（待 Wave 2 接线）。 */
+  enableSweepReversion?: boolean;
+  /** 预留开关（默认 false）：Regime V2 分类器（待 Wave 2 接线）。 */
+  useRegimeV2?: boolean;
 }
 
 /** 把用户参数映射为与生产纯量化 1:1 同口径的 `ReplayProfileConfig`。 */
@@ -219,11 +229,12 @@ export function buildProductionQuantReplayProfile(input: {
     maxPositions: params.maxPositions,
     riskPerTradePercent: params.riskPerTradePercent,
     maxDirectionalRiskPercent: maxDirRisk,
-    maxSingleNotionalRatio: 1.8,
+    maxSingleNotionalRatio: tier.maxSingleNotionalEquityRatio,
     minScoreThreshold: params.minScoreThreshold,
     allowWatchTier: false,
     breakevenTriggerR: params.breakevenTriggerR,
     minBreakevenPriceMovePct: 1.5,
+    maxBreakevenPriceMovePct: tier.maxBreakevenPriceMovePct,
     breakevenFeeBufferPct: 0.12,
     profitLockTriggerR,
     profitLockFloorR: WFO_PROFIT_LOCK_FLOOR_R,
@@ -233,11 +244,13 @@ export function buildProductionQuantReplayProfile(input: {
     maeMultipleOfSl: 2.0,
     timeStopHours: params.timeStopHours,
     timeStopMinProgressR: QUANT_TIME_STOP_MIN_PROGRESS_R,
-    minBreakevenBreathingAtr: 1.2,
+    minBreakevenBreathingAtr: input.baseProfile === 'aggressive' ? 1.0 : 1.2,
+    freeRollBonusSlots: tier.freeRollBonusSlots,
     stopLossAtrMultiple: params.stopLossAtrMultiple,
-    minStopLossPct: MANAGED_GUARD_DEFAULTS.minInitialStopPct,
+    minStopLossPct: tier.minInitialStopPct,
+    maxInitialStopPct: tier.maxInitialStopPct,
     takeProfitRMultiple: params.takeProfitRMultiple,
-    reentryCooldownBars: 8,
+    reentryCooldownBars: Math.round(tier.reentryCooldownMinutes / 15),
     enablePocStopGuard: true,
     sameDirectionLossCooldownStreak: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.streakThreshold,
     sameDirectionLossCooldownMinutes: SAME_DIRECTION_LOSS_COOLDOWN_DEFAULTS.cooldownMinutes,
@@ -268,6 +281,18 @@ export function buildProductionQuantReplayProfile(input: {
       : {}),
     ...(defense?.sameSideCorrelationThreshold !== undefined
       ? { sameSideCorrelationThreshold: defense.sameSideCorrelationThreshold }
+      : {}),
+    ...(defense?.stopSlippageBps !== undefined
+      ? { stopSlippageBps: defense.stopSlippageBps }
+      : {}),
+    ...(defense?.profitReentryCooldownBars !== undefined
+      ? { profitReentryCooldownBars: defense.profitReentryCooldownBars }
+      : {}),
+    ...(defense?.enableSweepReversion !== undefined
+      ? { enableSweepReversion: defense.enableSweepReversion }
+      : {}),
+    ...(defense?.useRegimeV2 !== undefined
+      ? { useRegimeV2: defense.useRegimeV2 }
       : {}),
   };
 }
