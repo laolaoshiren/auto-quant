@@ -256,6 +256,8 @@ export interface ManagedRadarGuardEntry {
   change4hPct?: number | null;
   change24hPct?: number | null;
   distEma20Atr?: number | null;
+  /** 可选当前资金费率（小数，如 -0.0035 = -0.35%，用于极端逆向资金费硬护栏）。 */
+  fundingRate?: number | null;
 }
 
 export interface ManagedWideTrailFloor {
@@ -385,6 +387,10 @@ export interface ManagedEntryGuardContext {
   };
   /** 可选当前时间戳（毫秒），供同方向冷却校验注入测试时钟。 */
   nowMs?: number;
+  /** 极端负资金费禁开空阈值（%；0 表示关闭，默认 0.20）。 */
+  maxAdverseShortFundingRatePct?: number;
+  /** 极端正资金费禁开多阈值（%；0 表示关闭，默认 0.25）。 */
+  maxAdverseLongFundingRatePct?: number;
   /**
    * 可选交易剧本（缺省等同 `'trend'`）：
    * - `'sweep_reversion'`（震荡扫流动性回收）：新开仓（`!options.isAdd`）时初始止损下限按震荡几何放宽至
@@ -412,6 +418,8 @@ export const MANAGED_GUARD_DEFAULTS = {
   extreme24hRiskScale: 0.5,
   sameSideCorrelationThreshold: 0.7,
   sameSideCorrelationScale: 0.5,
+  maxAdverseShortFundingRatePct: 0.20,
+  maxAdverseLongFundingRatePct: 0.25,
 } as const;
 
 /**
@@ -2445,6 +2453,38 @@ export class RiskEngine {
     }
 
     const radarEntry = !options.isAdd ? managedGuard?.radarBySymbol.get(symbol) : undefined;
+    if (managedGuard !== undefined && !options.isAdd) {
+      const rawFunding = radarEntry?.fundingRate ?? snapshot.derivatives.fundingRate;
+      if (typeof rawFunding === 'number' && Number.isFinite(rawFunding)) {
+        const fundingPct = rawFunding * 100;
+        const maxShortPct =
+          managedGuard.maxAdverseShortFundingRatePct !== undefined &&
+          Number.isFinite(managedGuard.maxAdverseShortFundingRatePct)
+            ? Math.max(0, managedGuard.maxAdverseShortFundingRatePct)
+            : MANAGED_GUARD_DEFAULTS.maxAdverseShortFundingRatePct;
+        const maxLongPct =
+          managedGuard.maxAdverseLongFundingRatePct !== undefined &&
+          Number.isFinite(managedGuard.maxAdverseLongFundingRatePct)
+            ? Math.max(0, managedGuard.maxAdverseLongFundingRatePct)
+            : MANAGED_GUARD_DEFAULTS.maxAdverseLongFundingRatePct;
+        if (!isLong && maxShortPct > 0 && fundingPct <= -maxShortPct - 1e-9) {
+          return {
+            ok: false,
+            reason:
+              `极端负资金费硬拦截（防资金费抽血护栏）：${symbol} 当前资金费率 ${fundingPct.toFixed(4)}% ≤ -${maxShortPct.toFixed(2)}%` +
+              `（极易触发 1h/4h 高频结算，单日空头持仓成本可达 1.2%–8%+），禁止新开空单；请观望或等待费率回落至 > -${maxShortPct.toFixed(2)}% 后再评估。`,
+          };
+        }
+        if (isLong && maxLongPct > 0 && fundingPct >= maxLongPct + 1e-9) {
+          return {
+            ok: false,
+            reason:
+              `极端正资金费硬拦截（防资金费抽血护栏）：${symbol} 当前资金费率 +${fundingPct.toFixed(4)}% ≥ +${maxLongPct.toFixed(2)}%` +
+              `（多头过度拥挤且高频结算成本极高），禁止新开多单；请观望或等待费率回落至 < +${maxLongPct.toFixed(2)}% 后再评估。`,
+          };
+        }
+      }
+    }
     const enforceWatchGuard =
       !options.isAdd && managedStyleSpec !== null && managedStyleSpec.enforceWatchTierGuard;
     const watchTierMode = managedStyleSpec?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;

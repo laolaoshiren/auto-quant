@@ -53,6 +53,7 @@ import {
 } from '../risk/drawdownThrottle.js';
 import {
   computeDirectionalRiskSummary,
+  MANAGED_GUARD_DEFAULTS,
   resolveManagedStyleGuardSpec,
 } from '../risk/engine.js';
 import type {
@@ -745,6 +746,13 @@ function renderDossierBlock(
     }
     if (r.wallBlocked === true) {
       notes.push('[顺向贴墙无空间: 距墙 < 0.8×ATR，风控硬拦截新开仓，请待突破或回踩拉开空间]');
+    }
+    if (m.fundingRatePct !== null && Number.isFinite(m.fundingRatePct)) {
+      if (m.fundingRatePct <= -MANAGED_GUARD_DEFAULTS.maxAdverseShortFundingRatePct - 1e-9) {
+        notes.push(`[⛔极端负费率(${m.fundingRatePct.toFixed(3)}%)·风控硬禁开空]`);
+      } else if (m.fundingRatePct >= MANAGED_GUARD_DEFAULTS.maxAdverseLongFundingRatePct + 1e-9) {
+        notes.push(`[⛔极端正费率(+${m.fundingRatePct.toFixed(3)}%)·风控硬禁开多]`);
+      }
     }
     // 与 RiskEngine Switch B（f1eebe5f）1:1 对齐：观察笔记仅在 score >= strongThr 时解锁 compression 突破，
     // 绝不豁免低分未达标弱币；不得因 isNoteTriggered 隐藏本应展示的「风控硬拦截」红牌。

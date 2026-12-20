@@ -434,6 +434,7 @@ export class AutoTrader {
       change4hPct?: number | null;
       change24hPct?: number | null;
       distEma20Atr?: number | null;
+      fundingRate?: number | null;
     }
   >();
   /** 智能托管 2.0：按标的缓存最新 15m ATR%（供 30s 守卫计算 max(2.0×ATR15m, 2.5%) 自适应追踪距）。 */
@@ -3555,6 +3556,7 @@ export class AutoTrader {
             change4hPct?: number | null;
             change24hPct?: number | null;
             distEma20Atr?: number | null;
+            fundingRate?: number | null;
           }
         >();
         const hasAnyKlineData = managedRadar.dossiers.some(
@@ -3582,6 +3584,10 @@ export class AutoTrader {
               change4hPct: Number.isFinite(d.radar.metrics.change4hPct) ? d.radar.metrics.change4hPct : null,
               change24hPct: Number.isFinite(d.radar.metrics.change24hPct) ? d.radar.metrics.change24hPct : null,
               distEma20Atr: Number.isFinite(d.radar.metrics.distEma20Atr) ? d.radar.metrics.distEma20Atr : null,
+              fundingRate:
+                d.radar.metrics.fundingRatePct !== null && Number.isFinite(d.radar.metrics.fundingRatePct)
+                  ? d.radar.metrics.fundingRatePct / 100
+                  : null,
             });
             if (Number.isFinite(d.radar.metrics.atr15mPct) && d.radar.metrics.atr15mPct > 0) {
               touchAtr15mCache(this.lastAtr15mBySymbol, d.symbol, d.radar.metrics.atr15mPct);
@@ -3605,6 +3611,10 @@ export class AutoTrader {
               change4hPct: Number.isFinite(c.metrics.change4hPct) ? c.metrics.change4hPct : null,
               change24hPct: Number.isFinite(c.metrics.change24hPct) ? c.metrics.change24hPct : null,
               distEma20Atr: Number.isFinite(c.metrics.distEma20Atr) ? c.metrics.distEma20Atr : null,
+              fundingRate:
+                c.metrics.fundingRatePct !== null && Number.isFinite(c.metrics.fundingRatePct)
+                  ? c.metrics.fundingRatePct / 100
+                  : null,
             });
             if (Number.isFinite(c.metrics.atr15mPct) && c.metrics.atr15mPct > 0) {
               touchAtr15mCache(this.lastAtr15mBySymbol, c.symbol, c.metrics.atr15mPct);
@@ -5034,6 +5044,10 @@ export class AutoTrader {
             change4hPct: Number.isFinite(hotScored.metrics.change4hPct) ? hotScored.metrics.change4hPct : null,
             change24hPct: Number.isFinite(hotScored.metrics.change24hPct) ? hotScored.metrics.change24hPct : null,
             distEma20Atr: Number.isFinite(hotScored.metrics.distEma20Atr) ? hotScored.metrics.distEma20Atr : null,
+            fundingRate:
+              snap.derivatives.fundingRate !== null && Number.isFinite(snap.derivatives.fundingRate)
+                ? snap.derivatives.fundingRate
+                : null,
           });
           if (Number.isFinite(hotScored.metrics.atr15mPct) && hotScored.metrics.atr15mPct > 0) {
             touchAtr15mCache(this.lastAtr15mBySymbol, sym, hotScored.metrics.atr15mPct);

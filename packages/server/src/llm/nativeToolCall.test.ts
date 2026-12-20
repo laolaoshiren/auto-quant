@@ -505,3 +505,34 @@ test('★★★ Gemini：无参工具与自由对象参数转换后不含非法�
   };
   for (const d of decls) assertNoEmptyObject(d['parameters'], String(d['name']));
 });
+
+test('OpenAI：重放非法 toolCalls.arguments 自动兜底为 "{}" 并补全缺失 id', () => {
+  const dirtyConversation: ChatMessage[] = [
+    { role: 'user', content: 'hi' },
+    {
+      role: 'assistant',
+      content: '',
+      toolCalls: [
+        { id: '', name: 'update_notes', arguments: '' },
+        { id: 'call_bad', name: 'update_notes', arguments: '{bad json' },
+        { id: 'call_arr', name: 'update_notes', arguments: '[1,2]' },
+        { id: 'call_ok', name: 'update_notes', arguments: '{"symbol":"SOLUSDT"}' },
+      ],
+    },
+  ];
+  const body = openai.buildBody('custom', 'workbuddy/deepseek-v4.1-flash', dirtyConversation, { tools: TOOLS });
+  const messages = body['messages'] as Array<{
+    role: string;
+    tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
+  }>;
+  const tc = messages.find((m) => m.role === 'assistant')?.tool_calls;
+  assert.ok(tc && tc.length === 4);
+  assert.equal(tc[0]!.id, 'call_0');
+  assert.equal(tc[0]!.function.arguments, '{}');
+  assert.equal(tc[1]!.id, 'call_bad');
+  assert.equal(tc[1]!.function.arguments, '{}');
+  assert.equal(tc[2]!.id, 'call_arr');
+  assert.equal(tc[2]!.function.arguments, '{}');
+  assert.equal(tc[3]!.id, 'call_ok');
+  assert.equal(tc[3]!.function.arguments, '{"symbol":"SOLUSDT"}');
+});

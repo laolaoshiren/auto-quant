@@ -885,3 +885,47 @@ test('★★★ Bug #3 回归：高 ATR 或近端 POC 外推突破 4.5% 上限�
   assert.match(edenDec?.reasoning ?? '', /4\.5%/);
   assert.equal(solDec?.action, 'open_long', '两个越界候选必须释放槽位给次优候选 SOLUSDT');
 });
+
+test('极端逆向资金费前置 skip：高分负费率空单释放槽位给下一合法候选', () => {
+  const cfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'aggressive');
+  const now = new Date('2026-12-20T08:00:00.000Z');
+  const res = runQuantDecisionCycle({
+    cycleNumber: 703,
+    now,
+    config: { ...cfg, riskControl: { ...cfg.riskControl, maxPositions: 1 } },
+    accountEquity: 1000,
+    availableBalance: 900,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [
+      makeDossier(
+        makeCandidate({
+          symbol: 'OUSDT',
+          score: 92,
+          bias: 'short',
+          metrics: { ...makeCandidate().metrics, price: 0.56, atr15mPct: 1.5, fundingRatePct: -0.35 },
+        }),
+      ),
+      makeDossier(
+        makeCandidate({
+          symbol: 'SOLUSDT',
+          score: 80,
+          bias: 'long',
+          metrics: { ...makeCandidate().metrics, price: 100, atr15mPct: 1.2, fundingRatePct: 0.01 },
+        }),
+      ),
+    ],
+    radarLeaderboard: [],
+    btcMacroRegime: null,
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+
+  const oDec = res.decisions.find((d) => d.symbol === 'OUSDT');
+  const solDec = res.decisions.find((d) => d.symbol === 'SOLUSDT');
+  assert.equal(oDec?.action, 'skip');
+  assert.match(oDec?.reasoning ?? '', /极端负资金费硬拦截/);
+  assert.equal(solDec?.action, 'open_long', '极端负费率空单必须前置 skip 并释放槽位');
+});

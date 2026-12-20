@@ -1315,3 +1315,73 @@ test('★★★ 2026-12-03 回归：进入 >=2.5R 机械宽追踪区后，禁止
     `满足 >= minTrailDistPct 宽追踪地板时应允许收紧：${wideEnoughAllowed.rejected[0]?.reason ?? ''}`,
   );
 });
+
+test('极端逆向资金费硬护栏：拦截 -0.35%/-0.21% 开空与 +0.30% 开多，放行温和费率/顺费率方向与 strategy 模式', () => {
+  const engine = new RiskEngine();
+  const makeEnvWithFunding = (sym: string, price: number, fundingRate: number, managed: boolean): RiskEnvironment => {
+    const snap = makeSnapshot(sym, price);
+    snap.derivatives.fundingRate = fundingRate;
+    const snapshots = new Map<string, MarketSnapshot>([[sym, snap]]);
+    return makeBaseEnv({
+      snapshots,
+      managedGuard: managed
+        ? {
+            radarBySymbol: new Map([
+              [sym, { score: 85, tier: 'strong', bias: 'neutral', qualified: true, atr15mPct: 1.0, fundingRate }],
+            ]),
+            strongThreshold: 75,
+          }
+        : undefined,
+    });
+  };
+
+  // OUSDT -0.35% 极端负费率：禁开空
+  const shortBlockedO = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 40, stopLoss: 0.58, takeProfit: 0.5 })],
+    makeEnvWithFunding('OUSDT', 0.563, -0.0035, true),
+  );
+  assert.equal(shortBlockedO.approved.length, 0);
+  assert.match(shortBlockedO.rejected[0]?.reason ?? '', /极端负资金费硬拦截/);
+
+  // -0.21% 越过 -0.20% 门槛：禁开空
+  const shortBlockedEdge = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 40, stopLoss: 0.58, takeProfit: 0.5 })],
+    makeEnvWithFunding('OUSDT', 0.563, -0.0021, true),
+  );
+  assert.equal(shortBlockedEdge.approved.length, 0);
+
+  // -0.15% 温和负费率：允许开空
+  const shortAllowed = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 40, stopLoss: 0.58, takeProfit: 0.5 })],
+    makeEnvWithFunding('OUSDT', 0.563, -0.0015, true),
+  );
+  assert.equal(shortAllowed.approved.length, 1, shortAllowed.rejected[0]?.reason ?? '');
+
+  // -0.35% 极端负费率：允许开多（收资金费）
+  const longAllowedNeg = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 40, stopLoss: 0.545, takeProfit: 0.62 })],
+    makeEnvWithFunding('OUSDT', 0.563, -0.0035, true),
+  );
+  assert.equal(longAllowedNeg.approved.length, 1, longAllowedNeg.rejected[0]?.reason ?? '');
+
+  // +0.30% 极端正费率：禁开多、允许开空
+  const longBlockedPos = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 40, stopLoss: 0.545, takeProfit: 0.62 })],
+    makeEnvWithFunding('OUSDT', 0.563, 0.003, true),
+  );
+  assert.equal(longBlockedPos.approved.length, 0);
+  assert.match(longBlockedPos.rejected[0]?.reason ?? '', /极端正资金费硬拦截/);
+
+  const shortAllowedPos = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 40, stopLoss: 0.58, takeProfit: 0.5 })],
+    makeEnvWithFunding('OUSDT', 0.563, 0.003, true),
+  );
+  assert.equal(shortAllowedPos.approved.length, 1, shortAllowedPos.rejected[0]?.reason ?? '');
+
+  // strategy 模式（managedGuard === undefined）：不受该护栏影响
+  const strategyUnblocked = engine.review(
+    [makeDecision({ symbol: 'OUSDT', action: 'open_short', leverage: 5, positionSizeUsd: 40, stopLoss: 0.58, takeProfit: 0.5 })],
+    makeEnvWithFunding('OUSDT', 0.563, -0.0035, false),
+  );
+  assert.equal(strategyUnblocked.approved.length, 1, strategyUnblocked.rejected[0]?.reason ?? '');
+});

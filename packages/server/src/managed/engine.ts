@@ -24,6 +24,7 @@ import {
   type Timeframe,
 } from '@aq/shared';
 
+import { LlmError } from '../llm/errors.js';
 import type { ChatMessage, ToolCall, ToolChoice, ToolSpec } from '../llm/types.js';
 import type { RadarBias } from '../radar/ai500.js';
 import { extractDecisions, safeParseJson } from '../strategy/parser.js';
@@ -795,6 +796,35 @@ export function normalizeFinalizePayload(
  * 执行智能托管 2.0 三段式 function-calling 决策循环：
  * `plan` → `update_notes` / `update_thesis` / `get_klines` → `finalize`。
  */
+function isReplayBadRequestError(err: unknown): boolean {
+  if (err instanceof LlmError && (err.status === 400 || err.kind === 'bad_request')) return true;
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { status?: unknown }).status === 400
+  );
+}
+
+function normalizeTurnToolCalls(
+  calls: readonly ToolCall[],
+  round: number,
+): Array<{ original: ToolCall; callId: string; name: string; rawArguments: string; wireArguments: string }> {
+  const seenIds = new Set<string>();
+  return calls.map((call, idx) => {
+    const baseId = call.id && call.id.trim().length > 0 ? call.id.trim() : `managed_call_${round}_${idx}`;
+    const callId = seenIds.has(baseId) ? `${baseId}_${idx}` : baseId;
+    seenIds.add(callId);
+    const wireArguments = safeParseArgs(call.arguments).ok ? call.arguments : '{}';
+    return {
+      original: call,
+      callId,
+      name: call.name,
+      rawArguments: call.arguments,
+      wireArguments,
+    };
+  });
+}
+
 export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<ManagedEngineResult> {
   /*
    * 默认 5 轮（原 4 轮实盘 Cycle #51 撞坑：模型连查 3 轮 get_klines 后在第 4 轮调了 plan+update_notes，
@@ -873,6 +903,7 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     bias === 'long' ? '偏多' : bias === 'short' ? '偏空' : '中性';
   let planSummary = '';
   let lastText = '';
+  let recoveredFromReplayBadRequest = false;
 
   for (let round = 1; round <= maxRounds; round += 1) {
     const isFinalTurn = round === maxRounds;
@@ -883,11 +914,37 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
           '已进入本轮最终拍板回合，请立即调用 `finalize` 工具提交本轮全部持仓与候选的最终决策，不要再调用其它工具。',
       });
     }
-    const res = await input.model.chat(messages, {
-      signal: input.signal,
-      tools: MANAGED_AGENT_TOOLS,
-      toolChoice: isFinalTurn ? { type: 'function', name: 'finalize' } : 'auto',
-    });
+    let res: Awaited<ReturnType<ManagedChatModel['chat']>>;
+    try {
+      res = await input.model.chat(messages, {
+        signal: input.signal,
+        tools: MANAGED_AGENT_TOOLS,
+        toolChoice: isFinalTurn ? { type: 'function', name: 'finalize' } : 'auto',
+      });
+    } catch (err) {
+      if (round > 1 && !recoveredFromReplayBadRequest && isReplayBadRequestError(err)) {
+        recoveredFromReplayBadRequest = true;
+        const doneSummary = stageTrace.filter((s) => s !== 'replay_400_reset').join(' → ') || '笔记/计划';
+        stageTrace.push('replay_400_reset');
+        input.onStageEvent?.('recovery', '多轮工具回放触发上游 400，已自动重置为单轮上下文直达 finalize');
+        messages.splice(
+          0,
+          messages.length,
+          ...input.baseMessages,
+          {
+            role: 'user',
+            content: `上一回合已完成辅助工具调用（${doneSummary}），无需重复调用工具；请直接一次性调用 finalize 提交本轮全部持仓与候选的最终决策。`,
+          },
+        );
+        res = await input.model.chat(messages, {
+          signal: input.signal,
+          tools: MANAGED_AGENT_TOOLS,
+          toolChoice: 'auto',
+        });
+      } else {
+        throw err;
+      }
+    }
 
     totalLatencyMs += res.latencyMs;
     if (typeof res.ttftMs === 'number' && Number.isFinite(res.ttftMs) && res.ttftMs > 0) {
@@ -939,13 +996,19 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
       continue;
     }
 
-    // 记录 assistant 工具调用消息（原样保留 DeepSeek reasoningContent / Anthropic thinkingBlocks / Gemini thoughtSignature）
+    // 记录 assistant 工具调用消息（规范化唯一 id 与合法 JSON arguments，原样保留 DeepSeek reasoningContent / Anthropic thinkingBlocks / Gemini thoughtSignature）
+    const normalizedCalls = normalizeTurnToolCalls(calls, round);
     messages.push({
       role: 'assistant',
       content: res.text,
       ...(res.reasoningContent !== undefined ? { reasoningContent: res.reasoningContent } : {}),
       ...(res.thinkingBlocks !== undefined ? { thinkingBlocks: res.thinkingBlocks } : {}),
-      toolCalls: calls,
+      toolCalls: normalizedCalls.map((item) => ({
+        ...item.original,
+        id: item.callId,
+        name: item.name,
+        arguments: item.wireArguments,
+      })),
     });
 
     let finalized: {
@@ -957,9 +1020,15 @@ export async function runManagedAgenticLoop(input: ManagedEngineInput): Promise<
     let fetchedKlinesThisRound = false;
 
     // 单轮并行提速保障：同轮同时返回 plan/update_notes/update_thesis 与 finalize 时，强制把 finalize 排到最后执行
-    const orderedCalls = [...calls].sort(
-      (a, b) => (a.name === 'finalize' ? 1 : 0) - (b.name === 'finalize' ? 1 : 0),
-    );
+    const orderedCalls = [...normalizedCalls]
+      .map((item) => ({
+        id: item.callId,
+        name: item.name,
+        arguments: item.rawArguments,
+      }))
+      .sort(
+        (a, b) => (a.name === 'finalize' ? 1 : 0) - (b.name === 'finalize' ? 1 : 0),
+      );
 
     for (const call of orderedCalls) {
       const parsedArgs = safeParseArgs(call.arguments);

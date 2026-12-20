@@ -135,6 +135,17 @@ export function maxTokensField(provider: LlmProviderId): 'max_completion_tokens'
 /*  Request building                                                           */
 /* -------------------------------------------------------------------------- */
 
+function sanitizeToolArgumentsForWire(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === '') return '{}';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? raw : '{}';
+  } catch {
+    return '{}';
+  }
+}
+
 export function buildBody(
   provider: LlmProviderId,
   model: string,
@@ -171,10 +182,10 @@ export function buildBody(
       base['reasoning_content'] = m.reasoningContent;
     }
     if (m.role === 'assistant' && m.toolCalls !== undefined && m.toolCalls.length > 0) {
-      base['tool_calls'] = m.toolCalls.map((c) => ({
-        id: c.id,
+      base['tool_calls'] = m.toolCalls.map((c, idx) => ({
+        id: c.id && c.id.trim().length > 0 ? c.id : `call_${idx}`,
         type: 'function',
-        function: { name: c.name, arguments: c.arguments },
+        function: { name: c.name, arguments: sanitizeToolArgumentsForWire(c.arguments) },
       }));
       /*
        * OpenAI 要求带工具调用的 assistant 消息 `content` 为 null 或省略；

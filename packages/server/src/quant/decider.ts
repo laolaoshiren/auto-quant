@@ -430,6 +430,24 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       continue;
     }
 
+    const fundingPct = r.metrics.fundingRatePct;
+    if (typeof fundingPct === 'number' && Number.isFinite(fundingPct)) {
+      if (side === 'short' && fundingPct <= -MANAGED_GUARD_DEFAULTS.maxAdverseShortFundingRatePct - 1e-9) {
+        pushSkip(
+          'skip',
+          `极端负资金费硬拦截（${fundingPct.toFixed(4)}% ≤ -${MANAGED_GUARD_DEFAULTS.maxAdverseShortFundingRatePct.toFixed(2)}%），放弃开空并释放槽位防资金费抽血。`,
+        );
+        continue;
+      }
+      if (side === 'long' && fundingPct >= MANAGED_GUARD_DEFAULTS.maxAdverseLongFundingRatePct + 1e-9) {
+        pushSkip(
+          'skip',
+          `极端正资金费硬拦截（+${fundingPct.toFixed(4)}% ≥ +${MANAGED_GUARD_DEFAULTS.maxAdverseLongFundingRatePct.toFixed(2)}%），放弃开多并释放槽位防资金费抽血。`,
+        );
+        continue;
+      }
+    }
+
     const entryPrice = r.metrics.price;
     if (!(entryPrice > 0)) {
       pushSkip('skip', '最新标的价格无效，跳过。');

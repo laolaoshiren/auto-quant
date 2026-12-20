@@ -2356,3 +2356,42 @@ test('★★★ V3 Prompt 瘦身回归：systemPrompt 全档位 ≤ 2,800 字、
   assert.doesNotMatch(withoutIntel.volatilePrompt, /全市场格局 V2|宏观情绪与事件排雷/);
   assert.equal(withIntel.stablePrompt, withoutIntel.stablePrompt);
 });
+
+test('极端逆向资金费警示：候选卡片显式标出禁开空/禁开多红牌', () => {
+  const cfg = unboundedAiManagedConfig('aggressive');
+  const negFunding = makeDossier('OUSDT', 0.56, false);
+  negFunding.radar = {
+    ...negFunding.radar,
+    bias: 'short',
+    score: 85,
+    tier: 'strong',
+    qualified: true,
+    metrics: { ...negFunding.radar.metrics, fundingRatePct: -0.35 },
+  };
+  const posFunding = makeDossier('HOTUSDT', 1.2, false);
+  posFunding.radar = {
+    ...posFunding.radar,
+    bias: 'long',
+    score: 84,
+    tier: 'strong',
+    qualified: true,
+    metrics: { ...posFunding.radar.metrics, fundingRatePct: 0.3 },
+  };
+  const bundle = buildManagedPrompts({
+    traderName: 'funding-guard-prompt',
+    cycleNumber: 1,
+    now: new Date('2026-12-20T08:00:00Z'),
+    config: cfg,
+    account: { equity: 500, availableBalance: 500, marginUsed: 0, unrealizedPnl: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [negFunding, posFunding],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+  });
+  const oSec = bundle.volatilePrompt.split('## OUSDT')[1]!.split('\n## ')[0]!;
+  const hotSec = bundle.volatilePrompt.split('## HOTUSDT')[1]!.split('\n## ')[0]!;
+  assert.match(oSec, /\[⛔极端负费率\(-0\.350%\)·风控硬禁开空\]/);
+  assert.match(hotSec, /\[⛔极端正费率\(\+0\.300%\)·风控硬禁开多\]/);
+});

@@ -2146,6 +2146,7 @@ export function runManagedReplay(
         wallBlocked: candidate.wallBlocked === true,
         qualified: candidate.qualified === true,
         atr15mPct: candidate.metrics.atr15mPct,
+        fundingRate: latestFunding,
       });
       if (Number.isFinite(candidate.metrics.atr15mPct) && candidate.metrics.atr15mPct > 0) {
         atr15mBySymbol.set(symbol, candidate.metrics.atr15mPct);
