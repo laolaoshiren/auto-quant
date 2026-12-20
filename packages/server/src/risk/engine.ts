@@ -391,6 +391,12 @@ export interface ManagedEntryGuardContext {
   maxAdverseShortFundingRatePct?: number;
   /** 极端正资金费禁开多阈值（%；0 表示关闭，默认 0.25）。 */
   maxAdverseLongFundingRatePct?: number;
+  /** 全市场格局 V2 状态（`dead_chop` 硬拦截新开仓，不影响已有持仓管理、平仓或减仓）。 */
+  marketRegimeV2?: 'trend_bull' | 'trend_bear' | 'range_active' | 'dead_chop';
+  /** 全市场格局 V2 风险缩放乘数（`0 < x < 1` 时与 `managedReplay.ts` 1:1 缩放单笔与同向风险上限）。 */
+  marketRegimeV2RiskScale?: number;
+  /** 触发全市场格局 V2 拦截或缩仓时的中文说明标签。 */
+  marketRegimeV2Label?: string;
   /**
    * 可选交易剧本（缺省等同 `'trend'`）：
    * - `'sweep_reversion'`（震荡扫流动性回收）：新开仓（`!options.isAdd`）时初始止损下限按震荡几何放宽至
@@ -432,6 +438,7 @@ export function resolveManagedStyleGuardSpec(
   profileId: ReturnType<typeof inferManagedRiskProfile>;
   maxDirectionalRiskPercent: number;
   dynamicRiskScale: number;
+  regimeV2RiskScale: number;
   allowMajorAltHalving: boolean;
   enforceWatchTierGuard: boolean;
   watchTierMode: 'block' | 'half_risk';
@@ -456,14 +463,23 @@ export function resolveManagedStyleGuardSpec(
     rawScale !== undefined && Number.isFinite(rawScale) && rawScale > 0 && rawScale < 1
       ? rawScale
       : 1;
+  const rawRegimeV2Scale = managedGuard?.marketRegimeV2RiskScale;
+  const regimeV2RiskScale =
+    rawRegimeV2Scale !== undefined &&
+    Number.isFinite(rawRegimeV2Scale) &&
+    rawRegimeV2Scale > 0 &&
+    rawRegimeV2Scale < 1
+      ? rawRegimeV2Scale
+      : 1;
   const enforceWatchTierGuard =
     managedGuard?.enforceWatchTierGuard ?? MANAGED_GUARD_DEFAULTS.enforceWatchTierGuard;
   const watchTierMode: 'block' | 'half_risk' =
     managedGuard?.watchTierMode ?? MANAGED_GUARD_DEFAULTS.watchTierMode;
   return {
     profileId,
-    maxDirectionalRiskPercent: baseMaxDirectionalRiskPercent * dynamicRiskScale,
+    maxDirectionalRiskPercent: baseMaxDirectionalRiskPercent * dynamicRiskScale * regimeV2RiskScale,
     dynamicRiskScale,
+    regimeV2RiskScale,
     allowMajorAltHalving: spec.allowMajorAltHalving,
     enforceWatchTierGuard,
     watchTierMode,
@@ -2452,6 +2468,16 @@ export class RiskEngine {
       };
     }
 
+    if (managedGuard?.marketRegimeV2 === 'dead_chop' && !options.isAdd) {
+      const regimeLabel = managedGuard.marketRegimeV2Label ?? '死水横盘(dead_chop)';
+      return {
+        ok: false,
+        reason:
+          `全市场格局 V2 死水横盘拦截（硬护栏）：当前市场处于 ${regimeLabel}，` +
+          `暂停新开${isLong ? '多' : '空'}单（${symbol}）以避免磨损；已有持仓管理、平仓与减仓不受影响。`,
+      };
+    }
+
     const radarEntry = !options.isAdd ? managedGuard?.radarBySymbol.get(symbol) : undefined;
     if (managedGuard !== undefined && !options.isAdd) {
       const rawFunding = radarEntry?.fundingRate ?? snapshot.derivatives.fundingRate;
@@ -3337,6 +3363,16 @@ export class RiskEngine {
           const macroLabel = managedGuard.macroRegimeLabel ?? 'BTC 4h 逆势';
           riskCapLabels.push(
             `宏观Regime(${macroLabel})乘数×${rawMacroMult}（单笔上限 ${macroCapPct.toFixed(2)}%）`,
+          );
+        }
+        // 全市场格局 V2 风险缩放乘数（与 managedReplay.ts 1:1 对齐）
+        const regimeV2Scale = managedStyleSpec.regimeV2RiskScale;
+        if (regimeV2Scale < 1 && activeRiskCapUsd !== null && activeRiskCapUsd > 0) {
+          activeRiskCapUsd = activeRiskCapUsd * regimeV2Scale;
+          const regimeCapPct = (activeRiskCapUsd / account.equity) * 100;
+          const regimeLabel = managedGuard.marketRegimeV2Label ?? '全市场格局 V2';
+          riskCapLabels.push(
+            `全市场格局V2(${regimeLabel})乘数×${regimeV2Scale}（单笔上限 ${regimeCapPct.toFixed(2)}%）`,
           );
         }
         // 同向高相关收益缩仓（WFO 4/4 切分验证：滚动 48 根 15m 收益 Pearson r ≥ 0.70 时单笔风险 ×0.50）

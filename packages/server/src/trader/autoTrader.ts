@@ -4246,6 +4246,7 @@ export class AutoTrader {
         dossiers: managedRadar.dossiers,
         radarLeaderboard: managedRadar.radarLeaderboard,
         btcMacroRegime: quantBtcMacro,
+        marketRegimeV2: managedRadar.marketRegimeV2 ?? null,
         btcBenchmarkLine: managedRadar.btcBenchmarkLine,
         dynamicRiskThrottle: managedDynamicThrottle,
         cooldownSymbols,
@@ -4349,6 +4350,7 @@ export class AutoTrader {
         directionCooldown: managedDirectionCooldown,
         macroRegimeSummary: managedRadar.macroRegimeSummary ?? null,
         marketRegimeV2Summary: managedRadar.marketRegimeV2Summary ?? null,
+        marketRegimeV2: managedRadar.marketRegimeV2 ?? null,
         intelSummary,
         externalEventSummary: externalEventCtx?.summaryLine ?? null,
         externalEventTagsBySymbol: externalEventCtx?.perSymbolTag,
@@ -5372,6 +5374,13 @@ export class AutoTrader {
                           chopRegimeLabel: `BTC 4h 低效震荡 (ER=${btcMacro.efficiencyRatio.toFixed(2)}<${RANGE_CHOP_LOW_ER_THRESHOLD})`,
                         }
                       : {}),
+                  }
+                : {}),
+              ...(managedRadar?.marketRegimeV2
+                ? {
+                    marketRegimeV2: managedRadar.marketRegimeV2.regime,
+                    marketRegimeV2RiskScale: managedRadar.marketRegimeV2.riskScale,
+                    marketRegimeV2Label: managedRadar.marketRegimeV2.summary,
                   }
                 : {}),
               ...(sameSideCorrelationBySymbol.size > 0 ? { sameSideCorrelationBySymbol } : {}),

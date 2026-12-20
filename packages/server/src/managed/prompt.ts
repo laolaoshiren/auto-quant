@@ -62,6 +62,7 @@ import type {
   PromptPendingEntry,
   PromptPosition,
 } from '../strategy/prompt.js';
+import type { MarketRegimeV2Result } from './eventGate.js';
 import { formatManagedNotesSection, type ManagedNote } from './notes.js';
 import { isNoteInvalidatedByPrice } from './noteTrigger.js';
 import { computePositionTactics, formatPositionTacticsLines } from './tactics.js';
@@ -166,6 +167,8 @@ export interface ManagedPromptContext {
   intelSummary?: string | null;
   /** 全市场 4 态格局单行摘要（可选；有值时渲染在 volatilePrompt 顶部宏观栏，无值时 0 字符噪音）。 */
   marketRegimeV2Summary?: string | null;
+  /** 全市场 4 态格局 V2 结构化结果（可选；`dead_chop` 显示硬暂停提示，`< 1` 系数同步缩放单笔与同向风险上限）。 */
+  marketRegimeV2?: MarketRegimeV2Result | null;
 }
 
 export interface ManagedPromptBundle {
@@ -925,7 +928,15 @@ function renderVolatileSection(
     ctx.dynamicRiskThrottle.scale < 1
       ? ctx.dynamicRiskThrottle.scale
       : 1;
-  const maxDirPct = styleGuard.maxDirectionalRiskPercent * dynamicScale;
+  const regimeV2Scale =
+    ctx.marketRegimeV2 &&
+    Number.isFinite(ctx.marketRegimeV2.riskScale) &&
+    ctx.marketRegimeV2.riskScale > 0 &&
+    ctx.marketRegimeV2.riskScale < 1
+      ? ctx.marketRegimeV2.riskScale
+      : 1;
+  const effectiveScale = dynamicScale * regimeV2Scale;
+  const maxDirPct = styleGuard.maxDirectionalRiskPercent * effectiveScale;
   const majorSuffix = styleGuard.allowMajorAltHalving ? '(含主流·新同向山寨半风险)' : '(含主流)';
   const throttleNote = ctx.dynamicRiskThrottle
     ? formatDynamicRiskThrottleNote(
@@ -1010,8 +1021,18 @@ function renderVolatileSection(
     parts.push(`- BTC 4h 宏观 Regime：${ctx.macroRegimeSummary.trim()}`);
   }
 
-  if (ctx.marketRegimeV2Summary && ctx.marketRegimeV2Summary.trim().length > 0) {
-    parts.push(`- 全市场格局 V2：${ctx.marketRegimeV2Summary.trim()}`);
+  const regimeV2LineText =
+    ctx.marketRegimeV2Summary && ctx.marketRegimeV2Summary.trim().length > 0
+      ? ctx.marketRegimeV2Summary.trim()
+      : (ctx.marketRegimeV2?.summary?.trim() ?? '');
+  if (regimeV2LineText.length > 0) {
+    const regimeV2ActionNote =
+      ctx.marketRegimeV2?.regime === 'dead_chop'
+        ? ' [⛔硬门控已激活：风控硬暂停新开仓，仅维护已有持仓]'
+        : regimeV2Scale < 1
+          ? ` [风险系数×${regimeV2Scale}：风控已同步下调单笔与同向风险上限]`
+          : '';
+    parts.push(`- 全市场格局 V2：${regimeV2LineText}${regimeV2ActionNote}`);
   }
 
   if (ctx.intelSummary && ctx.intelSummary.trim().length > 0) {
@@ -1055,7 +1076,7 @@ function renderVolatileSection(
     const activeProfileSpec = MANAGED_RISK_PROFILES[inferManagedRiskProfile(ctx.config)];
     const sizingCtx = {
       equity: acc.equity,
-      riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent * dynamicScale,
+      riskPerTradePercent: ctx.config.riskControl.riskPerTradePercent * effectiveScale,
       minPositionSize: ctx.config.riskControl.marginBasedLimit ? 0 : ctx.config.riskControl.minPositionSize,
       btcEthMaxLeverage: ctx.config.riskControl.btcEthMaxLeverage,
       altcoinMaxLeverage: ctx.config.riskControl.altcoinMaxLeverage,

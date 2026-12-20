@@ -35,7 +35,7 @@ import type {
   DynamicRiskThrottleResult,
 } from '../risk/drawdownThrottle.js';
 import { MANAGED_GUARD_DEFAULTS } from '../risk/engine.js';
-import type { BtcMacroRegimeResult } from '../managed/eventGate.js';
+import type { BtcMacroRegimeResult, MarketRegimeV2Result } from '../managed/eventGate.js';
 import type { PendingThesisPlan } from '../managed/engine.js';
 import {
   computeMinLegalOrderNotional,
@@ -87,6 +87,8 @@ export interface QuantCycleInput {
   dossiers: readonly ManagedSymbolDossier[];
   radarLeaderboard: readonly Ai500Candidate[];
   btcMacroRegime: BtcMacroRegimeResult | null;
+  /** 全市场格局 V2 状态（可选；`dead_chop` 暂停新开仓，`< 1` 系数缩放单笔风险预算）。 */
+  marketRegimeV2?: MarketRegimeV2Result | null;
   btcBenchmarkLine: string | null;
   dynamicRiskThrottle: DynamicRiskThrottleResult | null;
   cooldownSymbols: ReadonlySet<string>;
@@ -296,12 +298,24 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
   const auditLines: string[] = [];
 
   const cppiScale = dynamicRiskThrottle?.scale ?? 1.0;
+  const marketRegimeV2 = input.marketRegimeV2 ?? null;
+  const regimeV2Scale =
+    marketRegimeV2 !== null &&
+    Number.isFinite(marketRegimeV2.riskScale) &&
+    marketRegimeV2.riskScale > 0 &&
+    marketRegimeV2.riskScale < 1
+      ? marketRegimeV2.riskScale
+      : 1.0;
   const macroSummary = btcMacroRegime?.summary ?? 'BTC 4h 宏观格局：中性（无逆势降权）';
   auditLines.push(`【纯量化引擎 · 周期 #${cycleNumber}】零 LLM 确定性执行（ADR-0006 4 切分 WFO 基线）`);
   if (btcBenchmarkLine) auditLines.push(`- 大盘基准：${btcBenchmarkLine}`);
   auditLines.push(`- 宏观格局：${macroSummary}`);
+  if (marketRegimeV2) {
+    auditLines.push(`- 全市场格局 V2：${marketRegimeV2.summary}`);
+  }
+  const regimeV2AuditSuffix = regimeV2Scale < 1 ? ` · 格局V2系数 ×${regimeV2Scale.toFixed(2)}` : '';
   auditLines.push(
-    `- 仓位与风控：已占 ${openPositions.length + pendingSymbols.length}/${maxPositions} 槽${bonusSlotSuffix} · 单笔基准风险 ${config.riskControl.riskPerTradePercent}% · CPPI 系数 ×${cppiScale.toFixed(2)}`,
+    `- 仓位与风控：已占 ${openPositions.length + pendingSymbols.length}/${maxPositions} 槽${bonusSlotSuffix} · 单笔基准风险 ${config.riskControl.riskPerTradePercent}% · CPPI 系数 ×${cppiScale.toFixed(2)}${regimeV2AuditSuffix}`,
   );
 
   // 1. 已有持仓一律由 30s 机械三段式保本/锁利/宽追踪 + 24h 时间止损守护，绝不主观提前割肉
@@ -378,6 +392,11 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
 
     if (!(accountEquity > 0)) {
       pushSkip('skip', '账户可用权益不足，跳过开仓。');
+      continue;
+    }
+
+    if (marketRegimeV2?.regime === 'dead_chop') {
+      pushSkip('wait', '全市场格局 V2 判定为死水横盘（dead_chop），暂停新开仓防磨损（已有持仓继续由机械守卫守护）。');
       continue;
     }
 
@@ -489,7 +508,11 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
       r.metrics.atr15mPct >= MANAGED_GUARD_DEFAULTS.extreme24hMinAtr15mPct;
     const extreme24hScale = isExtreme24h ? profileSpec.extreme24hRiskScale : 1.0;
     const effectiveRiskPct =
-      config.riskControl.riskPerTradePercent * macroScale * cppiScale * extreme24hScale;
+      config.riskControl.riskPerTradePercent *
+      macroScale *
+      cppiScale *
+      extreme24hScale *
+      regimeV2Scale;
     const riskUsd = Math.max(0.01, (accountEquity * effectiveRiskPct) / 100);
     const slDist = Math.abs(entryPrice - levels.stopLoss);
     const uncappedNotional = slDist > 0 ? (riskUsd / slDist) * entryPrice : accountEquity * 0.5;
@@ -540,11 +563,12 @@ export function runQuantDecisionCycle(input: QuantCycleInput): QuantCycleResult 
     const macroNote = macroScale < 1 ? ` · 逆BTC4h×${macroScale}` : '';
     const cppiNote = cppiScale < 1 ? ` · CPPI×${cppiScale.toFixed(2)}` : '';
     const extremeNote = extreme24hScale < 1 ? ` · 24h极端加速×${extreme24hScale}` : '';
+    const regimeV2Note = regimeV2Scale < 1 ? ` · 格局V2×${regimeV2Scale}` : '';
     const reasoning =
       `纯量化信号命中：AI500=${r.score.toFixed(0)}（${archText}），` +
       `SL=${formatCompactPrice(levels.stopLoss)}（${levels.stopDistancePct.toFixed(2)}%${slAnchorNote}），` +
       `TP=${formatCompactPrice(levels.takeProfit)}（${levels.rrRatio.toFixed(1)}R Maker${tpAnchorNote}），` +
-      `风险预算 ${effectiveRiskPct.toFixed(2)}%（${leverage}x${macroNote}${cppiNote}${extremeNote}）。`;
+      `风险预算 ${effectiveRiskPct.toFixed(2)}%（${leverage}x${macroNote}${cppiNote}${extremeNote}${regimeV2Note}）。`;
 
     decisions.push({
       symbol: sym,

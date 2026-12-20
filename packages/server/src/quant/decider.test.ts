@@ -929,3 +929,137 @@ test('极端逆向资金费前置 skip：高分负费率空单释放槽位给下
   assert.match(oDec?.reasoning ?? '', /极端负资金费硬拦截/);
   assert.equal(solDec?.action, 'open_long', '极端负费率空单必须前置 skip 并释放槽位');
 });
+
+test('全市场格局 V2 活跃门控：dead_chop 暂停新开仓但保持已有持仓 hold，0.75 系数等比缩放风险预算', () => {
+  const cfg = applyManagedRiskProfile(unboundedAiManagedConfig(), 'balanced');
+  const now = new Date('2026-12-20T08:00:00.000Z');
+  const fakeMacro = {
+    regime: 'range_chop' as const,
+    trendDirection: 'flat' as const,
+    ema20: 95000,
+    ema50: 95000,
+    close: 95000,
+    emaSpreadPct: 0,
+    efficiencyRatio: 0.15,
+    atr4hPct: 0.5,
+    summary: '震荡中性',
+    riskMultiplierFor: () => 1.0,
+  };
+  const openPos = {
+    id: 1,
+    traderId: 1,
+    symbol: 'ETHUSDT',
+    side: 'long' as const,
+    quantity: 0.1,
+    entryPrice: 3000,
+    markPrice: 3030,
+    leverage: 10,
+    liquidationPrice: null,
+    unrealizedPnl: 3,
+    unrealizedPnlPercent: 10,
+    peakPnlPercent: 10,
+    marginUsed: 30,
+    notional: 300,
+    stopLoss: 2900,
+    takeProfit: 3400,
+    openedAt: '2026-12-20T00:00:00.000Z',
+    openReasoning: 'held',
+  };
+  const cand = makeDossier(
+    makeCandidate({
+      symbol: 'SOLUSDT',
+      score: 88,
+      bias: 'long',
+      metrics: { ...makeCandidate().metrics, price: 100, atr15mPct: 1.0, fundingRatePct: 0.01 },
+    }),
+  );
+
+  // 1) dead_chop：已有持仓保持 hold，新候选一律 wait 暂停
+  const deadRes = runQuantDecisionCycle({
+    cycleNumber: 704,
+    now,
+    config: cfg,
+    accountEquity: 1000,
+    availableBalance: 970,
+    openPositions: [openPos],
+    pendingSymbols: [],
+    dossiers: [cand],
+    radarLeaderboard: [],
+    btcMacroRegime: fakeMacro,
+    marketRegimeV2: {
+      regime: 'dead_chop',
+      trendWeight: 0,
+      sweepWeight: 0,
+      riskScale: 0.5,
+      summary: '死水横盘(dead_chop)',
+      btcMacro: fakeMacro,
+    },
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  assert.equal(deadRes.decisions.find((d) => d.symbol === 'ETHUSDT')?.action, 'hold');
+  const solDead = deadRes.decisions.find((d) => d.symbol === 'SOLUSDT');
+  assert.equal(solDead?.action, 'wait');
+  assert.match(solDead?.reasoning ?? '', /dead_chop/);
+
+  // 2) riskScale = 0.75 vs 1.0：单笔风险预算与名义等比缩放 0.75×
+  const baseRes = runQuantDecisionCycle({
+    cycleNumber: 705,
+    now,
+    config: cfg,
+    accountEquity: 1000,
+    availableBalance: 1000,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [cand],
+    radarLeaderboard: [],
+    btcMacroRegime: fakeMacro,
+    marketRegimeV2: {
+      regime: 'trend_bull',
+      trendWeight: 1,
+      sweepWeight: 0,
+      riskScale: 1.0,
+      summary: '多头趋势',
+      btcMacro: fakeMacro,
+    },
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  const scaledRes = runQuantDecisionCycle({
+    cycleNumber: 706,
+    now,
+    config: cfg,
+    accountEquity: 1000,
+    availableBalance: 1000,
+    openPositions: [],
+    pendingSymbols: [],
+    dossiers: [cand],
+    radarLeaderboard: [],
+    btcMacroRegime: fakeMacro,
+    marketRegimeV2: {
+      regime: 'range_active',
+      trendWeight: 0.5,
+      sweepWeight: 0.5,
+      riskScale: 0.75,
+      summary: '高活性震荡',
+      btcMacro: fakeMacro,
+    },
+    btcBenchmarkLine: null,
+    dynamicRiskThrottle: null,
+    cooldownSymbols: new Set(),
+    roundTripFeeRate: 0.001,
+  });
+  const baseSol = baseRes.decisions.find((d) => d.symbol === 'SOLUSDT')!;
+  const scaledSol = scaledRes.decisions.find((d) => d.symbol === 'SOLUSDT')!;
+  assert.equal(baseSol.action, 'open_long');
+  assert.equal(scaledSol.action, 'open_long');
+  assert.ok(
+    Math.abs(scaledSol.positionSizeUsd / baseSol.positionSizeUsd - 0.75) < 0.02,
+    `0.75 缩放比例异常：base=${baseSol.positionSizeUsd}, scaled=${scaledSol.positionSizeUsd}`,
+  );
+  assert.match(scaledSol.reasoning, /格局V2×0\.75/);
+});

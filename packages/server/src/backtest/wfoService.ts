@@ -290,9 +290,7 @@ export function buildProductionQuantReplayProfile(input: {
     ...(defense?.enableSweepReversion !== undefined
       ? { enableSweepReversion: defense.enableSweepReversion }
       : {}),
-    ...(defense?.useRegimeV2 !== undefined
-      ? { useRegimeV2: defense.useRegimeV2 }
-      : {}),
+    useRegimeV2: defense?.useRegimeV2 ?? true,
   };
 }
 

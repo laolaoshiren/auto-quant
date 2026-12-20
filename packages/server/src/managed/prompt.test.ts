@@ -2395,3 +2395,69 @@ test('极端逆向资金费警示：候选卡片显式标出禁开空/禁开多�
   assert.match(oSec, /\[⛔极端负费率\(-0\.350%\)·风控硬禁开空\]/);
   assert.match(hotSec, /\[⛔极端正费率\(\+0\.300%\)·风控硬禁开多\]/);
 });
+
+test('全市场格局 V2 活跃门控渲染：dead_chop 显示硬暂停提示，0.75 同步下调同向风险上限与单笔参考预算', () => {
+  const cfg = unboundedAiManagedConfig('balanced');
+  const fakeMacro = {
+    regime: 'range_chop' as const,
+    trendDirection: 'flat' as const,
+    ema20: 95000,
+    ema50: 95000,
+    close: 95000,
+    emaSpreadPct: 0,
+    efficiencyRatio: 0.15,
+    atr4hPct: 0.5,
+    summary: '震荡中性',
+    riskMultiplierFor: () => 1.0,
+  };
+  const d = makeDossier('SOLUSDT', 150, false);
+  d.radar = { ...d.radar, bias: 'long', score: 86, tier: 'strong', qualified: true };
+
+  const deadBundle = buildManagedPrompts({
+    traderName: 'regime-v2-dead-chop',
+    cycleNumber: 2,
+    now: new Date('2026-12-20T08:00:00Z'),
+    config: cfg,
+    account: { equity: 1000, availableBalance: 1000, marginUsed: 0, unrealizedPnl: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [d],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    marketRegimeV2: {
+      regime: 'dead_chop',
+      trendWeight: 0,
+      sweepWeight: 0,
+      riskScale: 0.5,
+      summary: '死水横盘(ATR中位=0.30%)',
+      btcMacro: fakeMacro,
+    },
+  });
+  assert.match(deadBundle.volatilePrompt, /全市场格局 V2：死水横盘\(ATR中位=0\.30%\) \[⛔硬门控已激活：风控硬暂停新开仓，仅维护已有持仓\]/);
+
+  const scaledBundle = buildManagedPrompts({
+    traderName: 'regime-v2-scaled',
+    cycleNumber: 3,
+    now: new Date('2026-12-20T08:00:00Z'),
+    config: cfg,
+    account: { equity: 1000, availableBalance: 1000, marginUsed: 0, unrealizedPnl: 0, positionCount: 0 },
+    positions: [],
+    pendingEntries: [],
+    dossiers: [d],
+    radarLeaderboard: [],
+    btcBenchmarkLine: 'BTCUSDT 95000',
+    cycleIntervalMinutes: 15,
+    marketRegimeV2: {
+      regime: 'range_active',
+      trendWeight: 0.5,
+      sweepWeight: 0.5,
+      riskScale: 0.75,
+      summary: '高活性震荡',
+      btcMacro: fakeMacro,
+    },
+  });
+  // balanced 同向风险上限 5.5% × 0.75 = 4.125% → 显示 4.1%
+  assert.match(scaledBundle.volatilePrompt, /多头 0\.00%\/4\.1%/);
+  assert.match(scaledBundle.volatilePrompt, /\[风险系数×0\.75：风控已同步下调单笔与同向风险上限\]/);
+});

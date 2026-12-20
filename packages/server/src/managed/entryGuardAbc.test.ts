@@ -21,6 +21,7 @@ import { computeRadarDelta } from '../radar/deltaTracker.js';
 import { computeVolumeProfile } from '../radar/volumeProfile.js';
 import {
   computeDirectionalRiskSummary,
+  resolveManagedStyleGuardSpec,
   RiskEngine,
   type RiskEnvironment,
 } from '../risk/engine.js';
@@ -1384,4 +1385,99 @@ test('极端逆向资金费硬护栏：拦截 -0.35%/-0.21% 开空与 +0.30% 开
     makeEnvWithFunding('OUSDT', 0.563, -0.0035, false),
   );
   assert.equal(strategyUnblocked.approved.length, 1, strategyUnblocked.rejected[0]?.reason ?? '');
+});
+
+test('全市场格局 V2 活跃门控：dead_chop 硬拦新开仓不拦平仓/调保护，0.75 缩放单笔与同向风险上限', () => {
+  const engine = new RiskEngine();
+  const balCfg = unboundedAiManagedConfig('balanced');
+  const heldPos: PositionView = {
+    id: 9,
+    traderId: 1,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 148,
+    markPrice: 150,
+    leverage: 5,
+    liquidationPrice: null,
+    unrealizedPnl: 2,
+    unrealizedPnlPercent: 6.76,
+    peakPnlPercent: 6.76,
+    marginUsed: 30,
+    notional: 150,
+    stopLoss: 142,
+    takeProfit: 165,
+    openedAt: '2026-12-20T00:00:00.000Z',
+    openReasoning: 'existing long',
+  };
+  const deadChopEnv = makeBaseEnv({
+    config: balCfg,
+    account: { equity: 1000, availableBalance: 970, marginUsed: 30, positionCount: 1 },
+    positions: new Map([['SOLUSDT', heldPos]]),
+    managedGuard: {
+      radarBySymbol: new Map([
+        ['NEARUSDT', { score: 88, tier: 'strong', bias: 'long', qualified: true, atr15mPct: 1.0 }],
+      ]),
+      strongThreshold: 75,
+      marketRegimeV2: 'dead_chop',
+      marketRegimeV2RiskScale: 0.5,
+      marketRegimeV2Label: '死水横盘(ATR中位=0.32%)',
+    },
+  });
+
+  // 1) dead_chop 硬拦截新开多/空
+  const blockedOpen = engine.review(
+    [makeDecision({ symbol: 'NEARUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 100, stopLoss: 2.82, takeProfit: 3.3 })],
+    deadChopEnv,
+  );
+  assert.equal(blockedOpen.approved.length, 0);
+  assert.match(blockedOpen.rejected[0]?.reason ?? '', /死水横盘拦截/);
+
+  // 2) dead_chop 绝不拦截已有持仓的平仓与调整保护单
+  const closeAllowed = engine.review(
+    [makeDecision({ symbol: 'SOLUSDT', action: 'close_long', positionSizeUsd: 0, stopLoss: null, takeProfit: null, reasoning: 'take profit close' })],
+    deadChopEnv,
+  );
+  assert.equal(closeAllowed.approved.length, 1, closeAllowed.rejected[0]?.reason ?? '');
+  const adjustAllowed = engine.review(
+    [makeDecision({ symbol: 'SOLUSDT', action: 'adjust_protection', positionSizeUsd: 0, stopLoss: 143, takeProfit: 168, reasoning: 'widen TP' })],
+    deadChopEnv,
+  );
+  assert.equal(adjustAllowed.approved.length, 1, adjustAllowed.rejected[0]?.reason ?? '');
+
+  // 3) range_active (riskScale = 0.75) 同步缩放同向风险上限与单笔风险预算
+  const spec = resolveManagedStyleGuardSpec(balCfg, {
+    radarBySymbol: new Map(),
+    strongThreshold: 75,
+    marketRegimeV2: 'range_active',
+    marketRegimeV2RiskScale: 0.75,
+  });
+  assert.equal(spec.regimeV2RiskScale, 0.75);
+  assert.ok(Math.abs(spec.maxDirectionalRiskPercent - 4.125) < 1e-9, `balanced 5.5% × 0.75 应为 4.125%，实际=${spec.maxDirectionalRiskPercent}`);
+
+  const scaledEnv = makeBaseEnv({
+    config: balCfg,
+    account: { equity: 1000, availableBalance: 1000, marginUsed: 0, positionCount: 0 },
+    managedGuard: {
+      radarBySymbol: new Map([
+        ['SOLUSDT', { score: 88, tier: 'strong', bias: 'long', qualified: true, atr15mPct: 1.0 }],
+      ]),
+      strongThreshold: 75,
+      marketRegimeV2: 'range_active',
+      marketRegimeV2RiskScale: 0.75,
+      marketRegimeV2Label: '高活性震荡(range_active)',
+    },
+  });
+  // SL 145 / 现价 150 → 止损距 3.333%；拟开 $600（风险 $20 = 2.0%）应被 ×0.75 压缩至 ≤ $15（1.50%，名义 ≤ ~$450）
+  const scaledRes = engine.review(
+    [makeDecision({ symbol: 'SOLUSDT', action: 'open_long', leverage: 5, positionSizeUsd: 600, stopLoss: 145, takeProfit: 175 })],
+    scaledEnv,
+  );
+  assert.equal(scaledRes.approved.length, 1, scaledRes.rejected[0]?.reason ?? '');
+  const approvedUsd = scaledRes.approved[0]!.positionSizeUsd;
+  assert.ok(approvedUsd <= 451, `×0.75 缩仓后名义应 ≤ 450U，实际=${approvedUsd}`);
+  assert.ok(
+    scaledRes.approved[0]!.adjustments.some((a) => /全市场格局V2.*×0\.75.*1\.50%/.test(a)),
+    `应记录格局V2缩放说明，实际=${scaledRes.approved[0]!.adjustments.join(' | ')}`,
+  );
 });

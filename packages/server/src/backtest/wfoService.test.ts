@@ -112,7 +112,7 @@ test('★★★ buildBaselineWfoParams 与 ADR-0006 生产纯量化基线 1:1 �
     assert.equal(replayCfg.entryMode, 'market');
     assert.equal('stopSlippageBps' in replayCfg, false);
     assert.equal('enableSweepReversion' in replayCfg, false);
-    assert.equal('useRegimeV2' in replayCfg, false);
+    assert.equal(replayCfg.useRegimeV2, true);
   }
 
   // 可选真实止损滑点档（20 bps）、分层冷却与 Wave 2 预留开关按需透传
