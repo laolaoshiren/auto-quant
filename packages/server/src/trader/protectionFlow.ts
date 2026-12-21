@@ -106,7 +106,10 @@ export async function cancelSymbolOrdersRespectingPeersForTrader(
 ): Promise<boolean> {
   if (!ctx.isDryRun && ctx.otherTraderOpenSymbolsOnAccount().has(symbol)) {
     try {
-      await cancelAllProtectionForTrader(ctx, symbol, { stop: true, target: true }, false, cancelSource);
+      // 共享账户只撤本机保护单，但逐张撤销失败必须向上传播。
+      // 吞掉这里的失败会让手工/模型平仓误以为旧条件单已经消失，
+      // 旧的 closePosition 单随后仍可能在空仓后反向开仓。
+      await cancelAllProtectionForTrader(ctx, symbol, { stop: true, target: true }, true, cancelSource);
       return true;
     } catch (error) {
       onWarn(true, (error as Error).message);

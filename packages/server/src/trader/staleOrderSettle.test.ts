@@ -36,6 +36,7 @@ import test from 'node:test';
 
 const AUTO = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const MANAGER = readFileSync(new URL('./manager.ts', import.meta.url), 'utf8');
+const PROTECTION = readFileSync(new URL('./protectionFlow.ts', import.meta.url), 'utf8');
 
 test('★★★ AutoTrader 必须暴露一个公开的结清入口（供外部节奏调用）', () => {
   assert.ok(
@@ -174,6 +175,19 @@ test('★★★ 手工平仓必须结清本地挂单记录（否则界面留幽�
   assert.ok(
     /if \(!cancelFailed\) \{[\s\S]*?cancelOpenBySymbol/.test(closeManually![0]),
     '★ 清账必须被 `if (!cancelFailed)` 守住（撤单失败时不能清）',
+  );
+});
+
+test('★★★ 共享账户撤本机保护单必须传播逐张撤销失败', () => {
+  /*
+   * 共享账户只撤本机保护单。若这里继续使用 throwOnError=false，
+   * 单张保护单撤销失败会被吞掉，外层仍会继续平仓，旧 closePosition 单可能在空仓后再次触发。
+   */
+  assert.ok(
+    /await cancelAllProtectionForTrader\(ctx, symbol, \{ stop: true, target: true \}, true, cancelSource\);/.test(
+      PROTECTION,
+    ),
+    '★ 共享账户保护单撤销失败必须传播给调用方，不能静默当成成功',
   );
 });
 
