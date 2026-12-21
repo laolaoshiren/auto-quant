@@ -156,15 +156,14 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 
 ## 3. 命令表
 
-根 `package.json` 的脚本就是下面这 17 条，没有更多。它们全是对各 workspace 脚本或 `scripts/` 下
-单文件脚本的转发：
+根 `package.json` 的脚本如下（全是对各 workspace 脚本或 `scripts/` 下单文件脚本的转发）：
 
 | 命令 | 实际执行 | 什么时候用 |
 | --- | --- | --- |
 | `npm run dev` | `npm run dev --workspace @aq/server` → `tsx watch src/index.ts` | 日常开发后端。改文件自动重启 |
 | `npm run dev:web` | `npm run dev --workspace @aq/web` → `vite` | 日常开发前端（`http://127.0.0.1:5173`，热更新 + `/api` 代理） |
-| `npm start` | `npm run start --workspace @aq/server` → `tsx src/index.ts` | 生产启动（无 watch）。需先 `npm run build`，否则它只提供 API，没有控制台静态文件 |
-| `npm run build` | `npm run build --workspace @aq/web` → `vite build` → `packages/web/dist` | 出控制台产物。**它不编译服务端**（服务端由 `tsx` 直接跑 TS） |
+| `npm start` | `npm run start --workspace @aq/server` → `node ../../scripts/build-server.mjs && node dist/index.mjs` | 生产构建并单进程启动服务端（零 `tsx`）。需先跑 `npm run build:web` 才同时托管控制台静态文件；`@aq/server` 另有 `start:prod` 直接跑已构建产物 |
+| `npm run build` | `npm run build:server && npm run build:web` | 全量生产构建：产出服务端单文件 `packages/server/dist/index.mjs` 与预压缩前端产物 `packages/web/dist`（`.br`/`.gz`） |
 | `npm run typecheck` | `npm run typecheck --workspaces --if-present` → shared + server + web 各自 `tsc --noEmit` | 提交前必跑。三个 workspace 都有自己的 `typecheck` 脚本 |
 | `npm run lint` | `eslint packages/web/src` | 提交前必跑。**只 lint 前端源码**；服务端目前没有 lint 配置 |
 | `npm test` | `npm run test --workspace @aq/shared` → `@aq/server` → `@aq/web` → `npm run test:feed` | 提交前必跑。分别跑 shared / server / web 的 `tsx --test "src/**/*.test.ts"`，最后跑一次决策流 SSR 检查 |
@@ -173,7 +172,7 @@ npm run dev:web      # 前端：vite dev server，带 /api 与 WebSocket 代理
 | `npm run demo` | `tsx packages/server/src/scripts/demoCycle.ts` | 往**真实数据库**写入一轮带 `[DEMO]` 前缀的完整决策审计数据，让控制台的审计界面立刻有东西可看。加 `--clean` 清除 |
 | `npm run sim` | `tsx packages/server/src/scripts/simulate.ts` | **完整交易生命周期模拟**：确定性 K 线夹具 + 会真正触发止损止盈的模拟交易所 + 脚本化模型，80 轮，逐项校验（**当前全部通过**；`--real-market` 可换回真实行情）。写临时数据库 |
 | `npm run sim:live` | `tsx packages/server/src/scripts/simulate.ts --live --loose --cycles 12` | 同上，但模型换成**真实 LLM**（需要 `SIM_LLM_KEY`），策略放宽（`--loose`）以便真的有可能下单 |
-| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.local/demo-data`）灌一批**多形态**的确定性数据：3 种运行模式（`strategy` / `ai_managed` / `ai_team`）、模拟/实盘、持仓/条件单/被拒单、决策审计、团队角色输出、intel 归因、告警读数、UI 边界样例。默认模型固定为本机 magpie 网关 |
+| `npm run seed:demo` | `tsx packages/server/src/scripts/seedDemoData.ts` | 往**演示库**（默认 `.local/demo-data`）灌一批**多形态**的确定性数据：覆盖现役运行模式（`strategy` / `ai_managed` / `quant` / `ai_native`）、模拟/实盘、持仓/条件单/被拒单、决策审计、intel 归因、告警读数与 UI 边界样例（`ai_team` 与 `jev` 已移除） |
 | `npm run seed:demo:clean` | 同上加 `--clean` | 清掉 `seed:demo` 灌入的演示库数据（真实 `data/` 不受影响） |
 | `npm run notices` | `node scripts/generate-notices.mjs` | 重新生成 `THIRD-PARTY-NOTICES.md`。**改过任何依赖之后必须跑**；`node scripts/generate-notices.mjs --check` 可校验产物是否过期；**CI 每次都会跑这一步**（依赖变了却没重新生成会红） |
 | `npm run check:links` | `node scripts/check-links.mjs` | 检查文档里的**站内链接**是否都解析得到（外链不查，别人家站点挂了不该让本项目变红）。**CI 每次都会跑**；本地改过文档路径/标题时先跑一次，省得推上去才发现 |
@@ -268,7 +267,7 @@ secret 是加密后的占位符；示例模型行也只是一个"配置"。**默
 
 | 形态 | 页面/接口 | 你能在这一档看到什么 |
 | --- | --- | --- |
-| 3 种运行模式 | `/traders`、`/traders/:id` | `strategy` / `ai_managed` / `ai_team` 的徽章、面板与专属配置区（`jev` 模式已于 2026-11-26 移除） |
+| 4 种现役运行模式 | `/traders`、`/traders/:id` | `strategy` / `ai_managed` / `quant` / `ai_native` 的徽章、面板与专属配置区（`jev` 与 `ai_team` 模式已移除） |
 | 模拟盘 / 实盘 / 未指定 | 列表与详情页顶部 | `dryRun` 三态文案与颜色（示例默认全部 `stopped`，实盘形态用已停止的机器人演示） |
 | 持仓 / 挂单 / 条件单 | 机器人详情「当前持仓」「当前委托」 | `STOP_MARKET` / `TAKE_PROFIT_MARKET` 保护单、限价待成交 |
 | 订单边界 | 「订单记录」 | `REJECTED`（带 `-2019` 原因与 `raw_response`）/ `CANCELED` / `EXPIRED` / `PARTIALLY_FILLED` |
@@ -719,7 +718,7 @@ and is on the path of every order."*
 ```bash
 npm run typecheck   # 必须 0 退出
 npm test            # 必须全绿（用例数看它自己打印的 `# tests`）
-npm run build       # 改了前端就必须跑；它会编译 packages/web 到 dist
+npm run build       # 全量生产构建（build:server 产出 dist/index.mjs + build:web 产出预压缩 dist）
 ```
 
 三项都过，才算"改完了"。补充约定：

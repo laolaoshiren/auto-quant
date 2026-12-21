@@ -187,7 +187,7 @@
 | safe-stable-stringify | 2.5.0 | MIT | Ruben Bridgewater |
 | scheduler | 0.23.2 | MIT | — |
 | secure-json-parse | 4.1.0 | BSD-3-Clause | Eran Hammer <eran@sideway.com> |
-| semver | 7.8.5 | ISC | GitHub Inc. |
+| semver | 7.8.6 | ISC | GitHub Inc. |
 | set-cookie-parser | 2.7.2 | MIT | Nathan Friedly |
 | setprototypeof | 1.2.0 | ISC | Wes Todd |
 | sonic-boom | 4.2.1 | MIT | Matteo Collina <hello@matteocollina.com> |

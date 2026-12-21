@@ -58,7 +58,7 @@ To update to the latest version later, **still the same one command**.
 | | |
 | --- | --- |
 | 🧠 **Natural-language strategy** | Describe trading logic in prose — no code. Coin selection, indicators, risk limits and prompts are all configurable from the console |
-| ⚡ **Pure Quant mode (`quant`)** | Zero-LLM, 0-token, <10ms deterministic engine reusing the AI500 radar, WFO-verified 2.2×ATR stops, 4.5R Maker take-profits, and 30s mechanical breakeven/trail guards |
+| ⚡ **Pure Quant mode (`quant`)** | Zero-LLM, 0-token, <10ms deterministic engine reusing the AI500 radar, WFO-verified 2.8×ATR stops, 4.5R Maker take-profits, and 30s mechanical breakeven/trail guards |
 | ✈️ **Telegram notification center** | Vault-encrypted Bot Token with non-blocking delivery for fills, critical risk alerts (bypassing quiet hours), transfer HWM calibrations, and daily morning reports |
 | 🩺 **Trade quality & counterfactual diagnostics** | Breaks down PnL leaks by close reason, MARKET vs LIMIT fill quality, symbol bleeder/winner ranking, fee drag, and post-exit +4h/+12h K-line counterfactual verdicts |
 | 🛡️ **Hard risk engine** | Leverage, position caps, mandatory stop/target, risk-reward floor, drawdown protection, circuit breakers and throttling are adjudicated by a separate layer. **The model cannot bypass it** |
@@ -71,15 +71,16 @@ To update to the latest version later, **still the same one command**.
 
 ---
 
-## 🎛️ Three active operating modes
+## 🎛️ Four active operating modes
 
-One engine, three clear answers to "who decides":
+One engine, four clear answers to "who decides":
 
 | Mode | Who decides | Highlights | Best for |
 | --- | --- | --- | --- |
-| **AI Managed 2.0 (`ai_managed`)** | Zero-config AI500 radar + 3-stage reasoning + hard thesis checks + 30s local mechanical guard | Uses the system preset model gateway with hot-switchable risk profiles (conservative / balanced / aggressive) | Hands-free autonomous symbol selection, trend riding, and AI semantic judgment |
+| **AI Managed 2.0 (`ai_managed`)** | Zero-config AI500 radar + 3-stage reasoning + hard thesis checks + 30s local mechanical guard | Configurable across any registered AI provider with hot-switchable risk profiles (conservative / balanced / aggressive) | Hands-free autonomous symbol selection, trend riding, and AI semantic judgment |
 | **Pure Quant (`quant`)** | Deterministic code-only engine (AI500 radar + WFO-verified structural rules + 30s mechanical protection) | Zero LLM calls, 0 tokens, <10ms latency, hot-switchable risk profiles, fully reproducible | Zero inference cost, no emotional mid-trade cuts, or head-to-head benchmarking against AI |
 | **Fixed Strategy (`strategy`)** | Calls your chosen AI model on a fixed interval with your explicit strategy parameters and custom prompts | Explicit rule control across any configured model provider | Well-defined rules or custom prompt experimentation |
+| **AI Native · Experimental (`ai_native`)** | Full 15-tool autonomous agent bounded by a physical safety harness | Paper-trading by default; live trading requires explicit acknowledgment (`experimentalLiveAck`) | Exploring autonomous tool use and trajectory replay |
 
 > Legacy experimental modes (`jev` and `ai_team`) have been retired and removed; historical database rows degrade cleanly to `strategy` on read.
 
@@ -209,7 +210,7 @@ packages/
 | Strategy engine | Coin selection, indicator assembly, prompt construction, model output parsing |
 | **Risk engine** | The only path to an order. All limits and clamping live here |
 | Trading runtime | Cycle scheduling, position reconciliation, protection-order management, fill reconstruction |
-| **JEV decision layer** | Renders market state into a form a classifier can read; lets it **choose only**, with every number computed by code |
+| **AI Managed & Quant engine** | Runs the AI500 radar, Market Regime V2 classification, 3-stage reasoning loop, and deterministic pure-quant execution |
 | Storage | SQLite (built-in `node:sqlite`, zero native dependencies) |
 
 Further reading: [Architecture and trade-offs](docs/ARCHITECTURE.md) · [Module map and extension recipes](docs/MODULES.md)
@@ -229,7 +230,6 @@ Further reading: [Architecture and trade-offs](docs/ARCHITECTURE.md) · [Module 
 | [Template guide](packages/web/TEMPLATES.md) | Swapping the shell/palette: interfaces, auto-discovery, contract tests, pitfalls |
 | [Deployment guide](docs/DEPLOYMENT.md) | Release process, reverse proxy, security checklist |
 | [Release manual](docs/RELEASING.md) | The maintainer's release process |
-| [JEV mode design](docs/JEV-MODE-DESIGN.md) | Division of labour, cost model and live-tuning notes for the classifier mode |
 | [AI agent guide](docs/AGENTS.md) | Working constraints for automated coding agents |
 | [Legal checklist](docs/LEGAL.md) | Licence, exchange terms and regulatory risk, item by item |
 | [Research notes](docs/research/README.md) | First-hand measurements of exchange and model interfaces |

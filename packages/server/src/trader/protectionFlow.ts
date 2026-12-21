@@ -157,6 +157,9 @@ export async function cancelAllProtectionForTrader(
   let cancelled = 0;
   let cancelledStop = 0;
   let cancelledTarget = 0;
+  let failedStop = 0;
+  let failedTarget = 0;
+  const failures: string[] = [];
   try {
     const [regular, algo] = await Promise.all([
       ctx.broker.getOpenOrders(symbol),
@@ -169,16 +172,19 @@ export async function cancelAllProtectionForTrader(
       const id = String((order as { algoId?: string | number }).algoId ?? '');
       if (id === '') continue;
       if (otherTraderOwns && !ownIds.has(id)) continue;
+      let errMsg: string | null = null;
       const ok = await ctx.broker.cancelOrder(symbol, id, 'algo').catch((err) => {
-        if (throwOnError) throw err;
+        errMsg = (err as Error)?.message ?? String(err);
         return false;
       });
       if (ok) {
         cancelled += 1;
         if (isStopKind(kind)) cancelledStop += 1;
         if (isTargetKind(kind)) cancelledTarget += 1;
-      } else if (throwOnError) {
-        throw new Error(`撤销旧保护单 #${id} 失败`);
+      } else {
+        if (isStopKind(kind)) failedStop += 1;
+        if (isTargetKind(kind)) failedTarget += 1;
+        failures.push(errMsg ? `撤销旧保护单 #${id} 失败（${errMsg}）` : `撤销旧保护单 #${id} 失败`);
       }
     }
 
@@ -189,23 +195,30 @@ export async function cancelAllProtectionForTrader(
       const id = String((order as { orderId?: string | number }).orderId ?? '');
       if (id === '') continue;
       if (otherTraderOwns && !ownIds.has(id)) continue;
+      let errMsg: string | null = null;
       const ok = await ctx.broker.cancelOrder(symbol, id, 'order').catch((err) => {
-        if (throwOnError) throw err;
+        errMsg = (err as Error)?.message ?? String(err);
         return false;
       });
       if (ok) {
         cancelled += 1;
         if (isStopKind(kind)) cancelledStop += 1;
         if (isTargetKind(kind, reduceOnly)) cancelledTarget += 1;
-      } else if (throwOnError) {
-        throw new Error(`撤销旧保护单 #${id} 失败`);
+      } else {
+        if (isStopKind(kind)) failedStop += 1;
+        if (isTargetKind(kind, reduceOnly)) failedTarget += 1;
+        failures.push(errMsg ? `撤销旧保护单 #${id} 失败（${errMsg}）` : `撤销旧保护单 #${id} 失败`);
       }
     }
   } catch (error) {
     if (throwOnError) throw error;
   }
-  if (cancelled > 0) {
-    orderStore.cancelOpenProtectionBySymbol(ctx.traderId, symbol, kinds, cancelSource);
+  const localKinds = {
+    stop: cancelledStop > 0 && failedStop === 0,
+    target: cancelledTarget > 0 && failedTarget === 0,
+  };
+  if (localKinds.stop || localKinds.target) {
+    orderStore.cancelOpenProtectionBySymbol(ctx.traderId, symbol, localKinds, cancelSource);
   }
   const dupeParts: string[] = [];
   if (cancelledStop > 1) dupeParts.push(`${cancelledStop} 张止损单`);
@@ -217,6 +230,9 @@ export async function cancelAllProtectionForTrader(
       `${symbol} 上原本有 ${dupeParts.join('、')}同时存活，已一并撤掉后重挂 —— ` +
         '重复会让"止损上移"实际不生效（更差的那张可能先被触发）。',
     );
+  }
+  if (failures.length > 0 && throwOnError) {
+    throw new Error(failures.join('；'));
   }
   return cancelled;
 }

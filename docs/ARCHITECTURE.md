@@ -49,7 +49,7 @@
   `better-sqlite3` 之类的原生模块编译失败而卡住。
 - 前后端共用 `@aq/shared` 里的 **zod schema**，`StrategyConfig` 只定义一次，
   控制台校验与后端解析用的是同一份代码，不会漂移。
-- 服务端用 `tsx` 直接运行 TypeScript，省掉一整套构建顺序/产物路径问题。
+- 开发时用 `tsx watch` 热重载 TypeScript；生产部署通过 `esbuild` 将 `@aq/server` 与 `@aq/shared` 预编译打包为单文件 `packages/server/dist/index.mjs`，直接以单进程 `node packages/server/dist/index.mjs` 启动（零 `tsx` / 零 `esbuild` 运行时开销）。
 
 ---
 
