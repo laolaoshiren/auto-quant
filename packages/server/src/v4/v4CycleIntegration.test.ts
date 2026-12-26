@@ -94,40 +94,47 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
       ]);
     });
 
+    let tickerCalls = 0;
+    let premiumCalls = 0;
     const market = {
-      ticker24h: async () => [
-        // 混入币安 24h 行情里真实存在的非永续/未登记标的（如股票代币、交割合约），不得抛错
-        {
-          symbol: 'LGELECTRONICSUSDT',
-          lastPrice: '50',
-          quoteVolume: '999999999',
-          priceChangePercent: '2.0',
-          highPrice: '51',
-          lowPrice: '49',
-        },
-        {
-          symbol: 'AMZNUSDT',
-          lastPrice: '210',
-          quoteVolume: '999999999',
-          priceChangePercent: '1.5',
-          highPrice: '212',
-          lowPrice: '208',
-        },
-        ...syms.map((sym, i) => ({
-          symbol: sym,
-          lastPrice: String(prices[sym]!),
-          quoteVolume: String(500_000_000 - i * 20_000_000),
-          priceChangePercent: '1.0',
-          highPrice: String(prices[sym]! * 1.02),
-          lowPrice: String(prices[sym]! * 0.98),
-        })),
-      ],
-      premiumIndex: async () =>
-        syms.map((sym, i) => ({
+      ticker24h: async () => {
+        tickerCalls += 1;
+        return [
+          // 混入币安 24h 行情里真实存在的非永续/未登记标的（如股票代币、交割合约），不得抛错
+          {
+            symbol: 'LGELECTRONICSUSDT',
+            lastPrice: '50',
+            quoteVolume: '999999999',
+            priceChangePercent: '2.0',
+            highPrice: '51',
+            lowPrice: '49',
+          },
+          {
+            symbol: 'AMZNUSDT',
+            lastPrice: '210',
+            quoteVolume: '999999999',
+            priceChangePercent: '1.5',
+            highPrice: '212',
+            lowPrice: '208',
+          },
+          ...syms.map((sym, i) => ({
+            symbol: sym,
+            lastPrice: String(prices[sym]!),
+            quoteVolume: String(500_000_000 - i * 20_000_000),
+            priceChangePercent: '1.0',
+            highPrice: String(prices[sym]! * 1.02),
+            lowPrice: String(prices[sym]! * 0.98),
+          })),
+        ];
+      },
+      premiumIndex: async () => {
+        premiumCalls += 1;
+        return syms.map((sym, i) => ({
           symbol: sym,
           markPrice: String(prices[sym]!),
           lastFundingRate: String((i - 5.5) * 0.0004),
-        })),
+        }));
+      },
       fetchClosedKlines: async (sym: string) => klineMap.get(sym) ?? [],
       fundingRateHistory: async (sym: string) => fundingMap.get(sym) ?? [],
     } as unknown as MarketPort;
@@ -266,6 +273,8 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
       aiLatencyMs: 0,
       error: null as string | null,
     };
+    const tickerBeforePatrol = tickerCalls;
+    const premiumBeforePatrol = premiumCalls;
     const patrolMsg = await runPortfolioQuantCycleForTrader(
       {
         trader: {
@@ -330,6 +339,8 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
     assert.ok(patrolMsg.includes('静默巡检'), `中间周期应进入静默巡检，实际：${patrolMsg}`);
     assert.equal(openedInPatrol.length, 0, '中间 4h 周期不得在未换仓时盲目重新开仓');
     assert.equal(patrolProgress.executionLog.length, 0);
+    assert.equal(tickerCalls, tickerBeforePatrol, '静默巡检周期不得发 ticker24h 请求（0 权重）');
+    assert.equal(premiumCalls, premiumBeforePatrol, '静默巡检周期不得发 premiumIndex 请求（0 权重）');
 
     // 若操作员热切风险档位（balanced -> conservative），应立即生效调仓
     const switchedCfg = buildPortfolioQuantDefaultConfig('conservative');

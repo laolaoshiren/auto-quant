@@ -362,6 +362,15 @@ export class MarketPulseTracker {
     return this.getHotSignals(options).map((s) => s.symbol);
   }
 
+  /** 读取内存 WS 实时价（仅当最近 `maxAgeMs` 内收到过帧时返回，0 REST 权重）。 */
+  getFreshPrice(symbol: string, maxAgeMs = 15_000, nowMs = Date.now()): number | null {
+    const key = symbol.trim().toUpperCase();
+    const st = this.states.get(key);
+    if (!st || !(st.lastPrice > 0)) return null;
+    if (nowMs - st.lastEventAtMs > maxAgeMs) return null;
+    return st.lastPrice;
+  }
+
   getStats(): {
     trackedSymbols: number;
     warmedSymbols: number;
@@ -442,6 +451,15 @@ export class BinanceMarketPulseStream {
 
   getHotSymbols(options: MarketPulseQueryOptions = {}): string[] {
     return this.tracker.getHotSymbols(options);
+  }
+
+  /**
+   * 从全市场免费 WS 脉冲流读取最新实时价（仅在连接 `live` 且帧龄 ≤ `maxAgeMs` 时命中）。
+   * 供多台模拟盘 30 秒回撤/止损巡检零 REST 权重取价，未就绪或单测环境返回 `null` 无感回退。
+   */
+  getFreshPrice(symbol: string, maxAgeMs = 15_000, nowMs = Date.now()): number | null {
+    if (!this.running || this.stream?.currentState !== 'live') return null;
+    return this.tracker.getFreshPrice(symbol, maxAgeMs, nowMs);
   }
 
   getStatus(): MarketPulseStatus {

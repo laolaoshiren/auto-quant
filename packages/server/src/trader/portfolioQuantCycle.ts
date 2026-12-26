@@ -94,10 +94,18 @@ export interface PortfolioQuantCycleContext {
   ): Promise<ExecutionLogEntry>;
 }
 
-/** 跨多台 V4 机器人共享的 4h K 线与 7d 资金费历史短期缓存（20 分钟 TTL，防重复打 REST 权重）。 */
+/** 跨多台 V4 机器人共享的 4h K 线与 7d 资金费历史短期缓存（20 分钟 TTL + 并发单飞去重，多机整点醒来只发 1 份请求）。 */
 const V4_DATA_CACHE_TTL_MS = 20 * 60_000;
+const V4_SNAPSHOT_CACHE_TTL_MS = 30_000;
 const v4Klines4hCache = new Map<string, { value: Kline[]; expiresAtMs: number }>();
 const v4Funding7dCache = new Map<string, { value: FundingPoint[]; expiresAtMs: number }>();
+const v4Klines4hInFlight = new Map<string, Promise<Kline[]>>();
+const v4Funding7dInFlight = new Map<string, Promise<FundingPoint[]>>();
+
+let v4Ticker24hCache: { value: Awaited<ReturnType<MarketPort['ticker24h']>>; expiresAtMs: number } | null = null;
+let v4Ticker24hInFlight: Promise<Awaited<ReturnType<MarketPort['ticker24h']>>> | null = null;
+let v4PremiumIndexCache: { value: BinancePremiumIndex[]; expiresAtMs: number } | null = null;
+let v4PremiumIndexInFlight: Promise<BinancePremiumIndex[]> | null = null;
 
 type FundingHistoryCapableMarket = MarketPort & {
   fundingRateHistory?: (
@@ -108,16 +116,70 @@ type FundingHistoryCapableMarket = MarketPort & {
   ) => Promise<Array<{ fundingTime: number; fundingRate: number }>>;
 };
 
+async function fetchTicker24hShared(market: MarketPort, nowMs: number) {
+  if (process.env.NODE_TEST_CONTEXT) return market.ticker24h().catch(() => []);
+  if (v4Ticker24hCache && v4Ticker24hCache.expiresAtMs > nowMs && v4Ticker24hCache.value.length > 0) {
+    return v4Ticker24hCache.value;
+  }
+  if (v4Ticker24hInFlight) return v4Ticker24hInFlight;
+  const req = market
+    .ticker24h()
+    .then((rows) => {
+      if (rows.length > 0) {
+        v4Ticker24hCache = { value: rows, expiresAtMs: Date.now() + V4_SNAPSHOT_CACHE_TTL_MS };
+      }
+      return rows;
+    })
+    .catch(() => [])
+    .finally(() => {
+      v4Ticker24hInFlight = null;
+    });
+  v4Ticker24hInFlight = req;
+  return req;
+}
+
+async function fetchPremiumIndexShared(market: MarketPort, nowMs: number): Promise<BinancePremiumIndex[]> {
+  if (process.env.NODE_TEST_CONTEXT) return market.premiumIndex().catch(() => []);
+  if (v4PremiumIndexCache && v4PremiumIndexCache.expiresAtMs > nowMs && v4PremiumIndexCache.value.length > 0) {
+    return v4PremiumIndexCache.value;
+  }
+  if (v4PremiumIndexInFlight) return v4PremiumIndexInFlight;
+  const req = market
+    .premiumIndex()
+    .then((rows) => {
+      if (rows.length > 0) {
+        v4PremiumIndexCache = { value: rows, expiresAtMs: Date.now() + V4_SNAPSHOT_CACHE_TTL_MS };
+      }
+      return rows;
+    })
+    .catch(() => [])
+    .finally(() => {
+      v4PremiumIndexInFlight = null;
+    });
+  v4PremiumIndexInFlight = req;
+  return req;
+}
+
 async function fetch4hKlinesCached(market: MarketPort, symbol: string, nowMs: number): Promise<Kline[]> {
   const hit = v4Klines4hCache.get(symbol);
   if (hit && hit.expiresAtMs > nowMs && hit.value.length >= 120) {
     return hit.value;
   }
-  const bars = await market.fetchClosedKlines(symbol, '4h', 390);
-  if (bars.length > 0) {
-    v4Klines4hCache.set(symbol, { value: bars, expiresAtMs: nowMs + V4_DATA_CACHE_TTL_MS });
-  }
-  return bars;
+  const inflight = v4Klines4hInFlight.get(symbol);
+  if (inflight) return inflight;
+  const req = market
+    .fetchClosedKlines(symbol, '4h', 390)
+    .then((bars) => {
+      if (bars.length > 0) {
+        v4Klines4hCache.set(symbol, { value: bars, expiresAtMs: Date.now() + V4_DATA_CACHE_TTL_MS });
+      }
+      return bars;
+    })
+    .finally(() => {
+      v4Klines4hInFlight.delete(symbol);
+    });
+  v4Klines4hInFlight.set(symbol, req);
+  return req;
 }
 
 async function fetch7dFundingCached(
@@ -129,12 +191,22 @@ async function fetch7dFundingCached(
   if (hit && hit.expiresAtMs > nowMs) {
     return hit.value;
   }
+  const inflight = v4Funding7dInFlight.get(symbol);
+  if (inflight) return inflight;
   const capable = market as FundingHistoryCapableMarket;
   if (typeof capable.fundingRateHistory !== 'function') return [];
   const startTime = nowMs - V4_CARRY_FUNDING_WINDOW_MS - 12 * 3_600_000;
-  const rows = await capable.fundingRateHistory(symbol, startTime, nowMs, 200);
-  v4Funding7dCache.set(symbol, { value: rows, expiresAtMs: nowMs + V4_DATA_CACHE_TTL_MS });
-  return rows;
+  const req = capable
+    .fundingRateHistory(symbol, startTime, nowMs, 200)
+    .then((rows) => {
+      v4Funding7dCache.set(symbol, { value: rows, expiresAtMs: Date.now() + V4_DATA_CACHE_TTL_MS });
+      return rows;
+    })
+    .finally(() => {
+      v4Funding7dInFlight.delete(symbol);
+    });
+  v4Funding7dInFlight.set(symbol, req);
+  return req;
 }
 
 async function mapWithConcurrency<T, R>(
@@ -238,11 +310,85 @@ export async function runPortfolioQuantCycleForTrader(
     config.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE,
   );
 
-  /* --- 1. 读取全市场 24h 行情与当前资金费，构建统一流动性宇宙 --- */
+  /* --- 0. 先判是否处于非换仓 4h 中间周期（零 REST 权重静默巡检） --- */
+  const persisted = readV4PortfolioState(traderId);
+  const trendIntervalMs = profileSpec.trendRebalanceHours * 3_600_000;
+  const carryIntervalMs = profileSpec.carryRebalanceHours * 3_600_000;
+  const trendHasCache = Object.keys(persisted.cachedTrendWeights).length > 0;
+  const carryHasCache = Object.keys(persisted.cachedCarryWeights).length > 0;
+  const jitterMs = 10 * 60_000;
+  const needTrendRefresh =
+    !trendHasCache ||
+    persisted.lastTrendRebalanceMs <= 0 ||
+    nowMs - persisted.lastTrendRebalanceMs >= trendIntervalMs - jitterMs;
+  const needCarryRefresh =
+    !carryHasCache ||
+    persisted.lastCarryRebalanceMs <= 0 ||
+    nowMs - persisted.lastCarryRebalanceMs >= carryIntervalMs - jitterMs;
+  const profileChangedEarly =
+    persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
+
+  if (!needTrendRefresh && !needCarryRefresh && !profileChangedEarly) {
+    const nextTrendHours = Math.max(
+      0,
+      (persisted.lastTrendRebalanceMs + trendIntervalMs - nowMs) / 3_600_000,
+    );
+    const nextCarryHours = Math.max(
+      0,
+      (persisted.lastCarryRebalanceMs + carryIntervalMs - nowMs) / 3_600_000,
+    );
+    const holdDecisions: Decision[] = localPositions.map((row) => ({
+      symbol: row.symbol,
+      action: 'hold',
+      positionSizeUsd: 0,
+      leverage: row.leverage,
+      stopLoss: row.stop_loss,
+      takeProfit: null,
+      confidence: 80,
+      riskUsd: 0,
+      reducePercent: null,
+      reduceQuantity: null,
+      setupScore: null,
+      setupScoreBasis: 'V4_PATROL',
+      adjustments: [],
+      reasoning: `V4 静默巡检期（距下次趋势 24h 调仓约 ${nextTrendHours.toFixed(1)}h / 资金费 72h 调仓约 ${nextCarryHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
+    }));
+
+    progress.systemPrompt = `AutoQuant V4 自研双引擎组合量化（${profileSpec.label} · 零 LLM）`;
+    progress.userPrompt = `4h 中间巡检周期：未到 24h 趋势或 72h 资金费换仓点，零行情 REST 请求，仅核对净值与交易所保护单。`;
+    progress.cotTrace =
+      `【AutoQuant V4 组合量化 #${cycleNumber} · 静默巡检】\n` +
+      `档位：${profileSpec.label}（总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
+      `距下次 24h 趋势调仓：约 ${nextTrendHours.toFixed(1)} 小时 · 距下次 72h 资金费换仓：约 ${nextCarryHours.toFixed(1)} 小时\n` +
+      `说明：中间 4h 周期不重新拉取全市场行情、不发调仓单，防止灾难硬止损触发后过早接回下跌标的并节省 REST 权重。`;
+    progress.rawResponse = JSON.stringify({
+      mode: 'portfolio_quant',
+      profile: profileSpec.id,
+      patrolOnly: true,
+      nextTrendHours: Number(nextTrendHours.toFixed(2)),
+      nextCarryHours: Number(nextCarryHours.toFixed(2)),
+      openPositions: localPositions.length,
+    });
+    progress.decisions = holdDecisions;
+    progress.candidateSymbols = localPositions.map((p) => p.symbol);
+    progress.executionLog = [];
+    progress.aiLatencyMs = Date.now() - startedAt;
+
+    const endAccount = await ctx.broker.getAccountState();
+    const endPositions = await ctx.effectivePositions();
+    await ctx.recordEquity(endAccount, endPositions);
+
+    const patrolMsg =
+      `[V4组合量化 #${cycleNumber}] 静默巡检（持仓 ${localPositions.length} 个，距趋势换仓 ${nextTrendHours.toFixed(1)}h / 资金费换仓 ${nextCarryHours.toFixed(1)}h）`;
+    ctx.emit('info', patrolMsg);
+    return patrolMsg;
+  }
+
+  /* --- 1. 读取全市场 24h 行情与当前资金费（跨多台 V4 共享 30s 单飞缓存），构建统一流动性宇宙 --- */
   state.phase = 'market';
   const [tickers, premiums] = await Promise.all([
-    ctx.market.ticker24h().catch(() => []),
-    ctx.market.premiumIndex().catch(() => []),
+    fetchTicker24hShared(ctx.market, nowMs),
+    fetchPremiumIndexShared(ctx.market, nowMs),
   ]);
 
   const premiumBySym = new Map<string, BinancePremiumIndex>();
@@ -315,24 +461,7 @@ export async function runPortfolioQuantCycleForTrader(
     heldSymbols: heldSet,
   });
 
-  /* --- 2. 读取持久化 V4 组合状态，判断 24h 趋势 / 72h 资金费是否到点重算 --- */
-  const persisted = readV4PortfolioState(traderId);
-  const trendIntervalMs = profileSpec.trendRebalanceHours * 3_600_000;
-  const carryIntervalMs = profileSpec.carryRebalanceHours * 3_600_000;
-  const trendHasCache = Object.keys(persisted.cachedTrendWeights).length > 0;
-  const carryHasCache = Object.keys(persisted.cachedCarryWeights).length > 0;
-
-  // 允许 10 分钟提前容差，确保对齐 4h K 线收盘时不会被几秒时钟抖动推迟整整 4 小时
-  const jitterMs = 10 * 60_000;
-  const needTrendRefresh =
-    !trendHasCache ||
-    persisted.lastTrendRebalanceMs <= 0 ||
-    nowMs - persisted.lastTrendRebalanceMs >= trendIntervalMs - jitterMs;
-  const needCarryRefresh =
-    !carryHasCache ||
-    persisted.lastCarryRebalanceMs <= 0 ||
-    nowMs - persisted.lastCarryRebalanceMs >= carryIntervalMs - jitterMs;
-
+  /* --- 2. 按需拉取 4h K 线与 7d 资金费历史（带 20m 缓存 + 并发单飞去重） --- */
   const symbolsNeedingKlines = new Set<string>();
   if (needTrendRefresh) {
     for (const sym of universe.trendSymbols) symbolsNeedingKlines.add(sym);

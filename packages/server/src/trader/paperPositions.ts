@@ -14,6 +14,7 @@ import {
   positions as positionStore,
   TERMINAL_ORDER_STATUSES,
 } from '../store/repositories.js';
+import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import type { BrokerPort } from './brokerPort.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
@@ -51,7 +52,8 @@ export async function buildDryRunExchangePositions(input: {
   for (const local of open) {
     let mark = 0;
     try {
-      mark = await input.broker.getMarkPrice(local.symbol);
+      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 15_000);
+      mark = wsPrice !== null && wsPrice > 0 ? wsPrice : await input.broker.getMarkPrice(local.symbol);
     } catch {
       /* 读不到标记价时用入场价兜底（浮盈按 0），保留持仓可见性 */
     }
@@ -109,7 +111,8 @@ export async function settleDryRunPositionsForTrader(input: {
   for (const local of open) {
     let mark = 0;
     try {
-      mark = await input.broker.getMarkPrice(local.symbol);
+      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 15_000);
+      mark = wsPrice !== null && wsPrice > 0 ? wsPrice : await input.broker.getMarkPrice(local.symbol);
     } catch (error) {
       input.onWarn(
         `模拟盘读不到 ${local.symbol} 的标记价（${(error as Error).message}），本轮不结算它。`,
