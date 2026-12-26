@@ -95,8 +95,25 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
     });
 
     const market = {
-      ticker24h: async () =>
-        syms.map((sym, i) => ({
+      ticker24h: async () => [
+        // 混入币安 24h 行情里真实存在的非永续/未登记标的（如股票代币、交割合约），不得抛错
+        {
+          symbol: 'LGELECTRONICSUSDT',
+          lastPrice: '50',
+          quoteVolume: '999999999',
+          priceChangePercent: '2.0',
+          highPrice: '51',
+          lowPrice: '49',
+        },
+        {
+          symbol: 'AMZNUSDT',
+          lastPrice: '210',
+          quoteVolume: '999999999',
+          priceChangePercent: '1.5',
+          highPrice: '212',
+          lowPrice: '208',
+        },
+        ...syms.map((sym, i) => ({
           symbol: sym,
           lastPrice: String(prices[sym]!),
           quoteVolume: String(500_000_000 - i * 20_000_000),
@@ -104,6 +121,7 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
           highPrice: String(prices[sym]! * 1.02),
           lowPrice: String(prices[sym]! * 0.98),
         })),
+      ],
       premiumIndex: async () =>
         syms.map((sym, i) => ({
           symbol: sym,
@@ -114,9 +132,13 @@ test('V4 end-to-end cycle: 100 U 小资金自动跳过 BTC，全链路过 RiskEn
       fundingRateHistory: async (sym: string) => fundingMap.get(sym) ?? [],
     } as unknown as MarketPort;
 
+    const symSet = new Set(syms);
     const registry = {
-      get: (sym: string) => ({ symbol: sym, status: 'TRADING', tickSize: 0.0001 }),
-      minNotional: (sym: string) => (sym === 'BTCUSDT' ? 100 : sym === 'ETHUSDT' ? 20 : 6),
+      get: (sym: string) => (symSet.has(sym) ? { symbol: sym, status: 'TRADING', tickSize: 0.0001 } : undefined),
+      minNotional: (sym: string) => {
+        if (!symSet.has(sym)) throw new Error(`Unknown or non-tradable futures symbol: ${sym}`);
+        return sym === 'BTCUSDT' ? 100 : sym === 'ETHUSDT' ? 20 : 6;
+      },
       notionalToQuantity: (_sym: string, notional: number, price: number) =>
         Math.floor((notional / price) * 1000) / 1000,
       roundQuantityUp: (_sym: string, qty: number) => Math.ceil(qty * 1000) / 1000,

@@ -262,6 +262,16 @@ export async function runPortfolioQuantCycleForTrader(
     status?: string;
   }> = [];
 
+  const safeMinNotionalOf = (sym: string): number => {
+    const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
+    if (!info) return 10;
+    try {
+      return ctx.registry.minNotional(sym);
+    } catch {
+      return 10;
+    }
+  };
+
   for (const t of tickers) {
     const sym = normalizeSymbol(t.symbol);
     if (!sym) continue;
@@ -278,13 +288,22 @@ export async function runPortfolioQuantCycleForTrader(
     qvolBySym.set(sym, Number.isFinite(quoteVol) ? quoteVol : 0);
     fundingFallbackBySym.set(sym, fRate);
 
+    // 只纳入 SymbolRegistry 已登记的可交易 USDT 永续合约，自动跳过交割合约/股票代币/下架标的
     const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
+    if (!info || info.status !== 'TRADING') continue;
+    if (
+      typeof info.deliveryDate === 'number' &&
+      info.deliveryDate > 0 &&
+      info.deliveryDate - nowMs < 7 * 24 * 3_600_000
+    ) {
+      continue;
+    }
     universeCandidates.push({
       symbol: sym,
       price: markPrice,
       avgDailyDollarVolUsd: Number.isFinite(quoteVol) ? quoteVol : 0,
-      minNotionalUsd: ctx.registry.minNotional(sym),
-      ...(info ? { status: info.status } : {}),
+      minNotionalUsd: safeMinNotionalOf(sym),
+      status: info.status,
     });
   }
 
@@ -534,7 +553,7 @@ export async function runPortfolioQuantCycleForTrader(
     carryWeights,
     openPositions: openViews,
     markPriceOf: (sym) => priceBySym.get(sym) ?? null,
-    minNotionalOf: (sym) => ctx.registry.minNotional(sym),
+    minNotionalOf: safeMinNotionalOf,
     exchangeMaxLeverageOf: (sym) => ctx.exchangeMaxLeverageOf(sym),
     allowRiskIncrease,
     trendRefreshed,
