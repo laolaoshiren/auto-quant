@@ -238,3 +238,16 @@ test('★★★ P0：跨分钟跳空新桶纳入 openPrice 计入高低区间且
   assert.ok(gapSig.efficiency15m >= 0 && gapSig.efficiency15m <= 1, `efficiency15m 必须 ∈ [0,1]，实际 ${gapSig.efficiency15m}`);
   assert.ok(gapSig.pulseScore < 50, `pulseScore 必须处于合理量级而非被 1e12 劫持，实际 ${gapSig.pulseScore}`);
 });
+
+test('★★★ MarketPulseTracker.getFreshPrice 命中窗口内实时价且超时返回 null', () => {
+  const tracker = new MarketPulseTracker();
+  const t0 = BASE_MS;
+  tracker.ingestBatch(
+    [{ s: 'BTCUSDT', c: '84250.5', o: '84000', h: '84500', l: '83900', q: '900000000', E: t0 }],
+    t0,
+  );
+  assert.equal(tracker.getFreshPrice('btcusdt', 60_000, t0 + 5_000), 84250.5);
+  assert.equal(tracker.getFreshPrice('BTCUSDT', 60_000, t0 + 60_000), 84250.5);
+  assert.equal(tracker.getFreshPrice('BTCUSDT', 60_000, t0 + 60_001), null);
+  assert.equal(tracker.getFreshPrice('UNKNOWNUSDT', 60_000, t0 + 1_000), null);
+});

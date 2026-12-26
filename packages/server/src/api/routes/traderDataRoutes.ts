@@ -32,6 +32,7 @@ import { managedRadarStore } from '../../managed/radarStore.js';
 import { evaluateTraderManagedReadiness } from '../../managed/readiness.js';
 import { managedThesisStore } from '../../managed/thesis.js';
 import { managedAttributionStore } from '../../radar/attribution.js';
+import { getSharedMarketPulse } from '../../radar/marketPulse.js';
 import type {
   IntelHubSettings as RawIntelHubSettings,
   IntelHubSettingsInput,
@@ -48,6 +49,7 @@ import {
 } from '../../store/aiNativeStore.js';
 import {
   aiModels,
+  attributedEquity,
   computeTraderStats,
   DECISION_PAGE_DEFAULT,
   decisions,
@@ -514,6 +516,17 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const marks = new Map<string, number>();
     if (local.length === 0) return marks;
     const want = new Set(local.map((p) => p.symbol));
+
+    // 币安模拟盘优先直接读进程级 0 REST 权重全市场 WS 实时价，列表与详情页完全同源且零限流压力
+    if (exchange === 'binance') {
+      const pulse = getSharedMarketPulse();
+      for (const sym of want) {
+        const wsPrice = pulse.getFreshPrice(sym, 300_000);
+        if (wsPrice !== null && wsPrice > 0) marks.set(sym, wsPrice);
+      }
+      if (marks.size >= want.size) return marks;
+    }
+
     const premiums =
       exchange === 'gate'
         ? await getPublicGateMarket()
@@ -521,7 +534,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             .catch(() => [])
         : await deps.publicConnection.market.premiumIndex().catch(() => []);
     for (const premium of premiums) {
-      if (!want.has(premium.symbol)) continue;
+      if (!want.has(premium.symbol) || marks.has(premium.symbol)) continue;
       const value = Number(premium.markPrice);
       if (Number.isFinite(value) && value > 0) marks.set(premium.symbol, value);
     }
@@ -849,8 +862,37 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
      */
     const trader = traders.get(id);
     if (!trader) return reply.code(404).send({ error: '找不到该机器人' });
+    let stats = computeTraderStats(id);
+
+    /*
+     * 列表页与详情页浮盈口径实时对齐（2026-12-27 修复）：
+     * `computeTraderStats()` 里的 `unrealizedPnl` 来自最近一条 `equity_snapshots` 快照，
+     * 对 V4（4 小时一轮）这类低频策略会滞后长达数小时，导致列表页与详情页实时浮盈不一致。
+     * 这里在零 REST 权重前提下直接读进程级全市场 WS 实时价重算本机实时浮盈与归属权益，
+     * 与 `/account` 详情页共用同一套实时价源与 `ownUnrealizedPnlOf` 公式，做到秒级一致。
+     */
+    if (
+      stats.openPositions > 0 &&
+      exchangeOfTrader(trader) === 'binance' &&
+      (isPaperTrader(id) || deps.manager.isRunning(id))
+    ) {
+      const local = positionStore.open(id);
+      const pulse = getSharedMarketPulse();
+      const own = ownUnrealizedPnlOf(local, (symbol) => pulse.getFreshPrice(symbol, 300_000) ?? undefined);
+      if (local.length > 0 && own.missingMarkPrice.length === 0) {
+        const liveEquity = attributedEquity(stats.initialEquity, stats.realizedPnl, own.unrealizedPnl);
+        stats = {
+          ...stats,
+          unrealizedPnl: own.unrealizedPnl,
+          equity: liveEquity,
+          totalReturnPercent:
+            stats.initialEquity > 0 ? ((liveEquity - stats.initialEquity) / stats.initialEquity) * 100 : 0,
+        };
+      }
+    }
+
     return {
-      ...computeTraderStats(id),
+      ...stats,
       circuitBreaker: deps.manager.readCircuitBreaker(id),
       /*
        * 有效杠杆表盘的刻度。`null` = 读不到，前端显示"不知道"而不是 0 ——

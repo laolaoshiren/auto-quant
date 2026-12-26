@@ -52,7 +52,7 @@ export async function buildDryRunExchangePositions(input: {
   for (const local of open) {
     let mark = 0;
     try {
-      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 15_000);
+      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 120_000);
       mark = wsPrice !== null && wsPrice > 0 ? wsPrice : await input.broker.getMarkPrice(local.symbol);
     } catch {
       /* 读不到标记价时用入场价兜底（浮盈按 0），保留持仓可见性 */
@@ -111,7 +111,7 @@ export async function settleDryRunPositionsForTrader(input: {
   for (const local of open) {
     let mark = 0;
     try {
-      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 15_000);
+      const wsPrice = getSharedMarketPulse().getFreshPrice(local.symbol, 120_000);
       mark = wsPrice !== null && wsPrice > 0 ? wsPrice : await input.broker.getMarkPrice(local.symbol);
     } catch (error) {
       input.onWarn(
