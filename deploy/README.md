@@ -68,12 +68,14 @@ cd /opt/autoquant/deploy
 ./up.sh              # 拉取最新镜像并（重新）启动 —— 日常就用这条
 ./up.sh logs         # 跟随日志
 ./up.sh status       # 查看状态、健康检查、接口响应
-./up.sh backup       # 备份数据（数据库 + 主密钥）
+./up.sh backup       # 备份数据卷，.env 中的主密钥须单独保管
 ./up.sh reset-password   # 忘记密码时重置为 .env 中的凭据
 ./up.sh import <dir> # 把旧的 data/ 目录导入数据卷（从源码部署迁移过来时用）
 ./up.sh down         # 停止（数据保留）
 ./up.sh help         # 帮助
 ```
+
+`reset-password` 在主容器运行或停止时均使用一次性容器，读取当前部署目录的 `.env`，挂载原数据卷。请先确认镜像版本与数据卷匹配，且配置了 `ADMIN_USERNAME` 和 `ADMIN_PASSWORD`。重置会撤销旧登录令牌，保留交易所凭据。更新旧安装时，须同步更新 `up.sh` 与镜像，安装器会保留已存在的脚本。
 
 ---
 
@@ -157,11 +159,7 @@ ssh -L 27137:127.0.0.1:27137 <你的服务器>
 
 ## 镜像从哪来
 
-推送代码到 `main` → GitHub Actions 跑完 CI → CI 通过后自动构建并推送镜像到
-GHCR（`.github/workflows/docker-publish.yml`）。
-
-**只有通过全部检查的提交才会产出镜像** —— 用的是 `workflow_run` 依赖 CI 成功，
-而不是并行构建。同时会打上 `sha-<短哈希>` 标签，所以任何一次部署都能追溯到确切的提交。
+当前仓库没有自动构建和推送镜像的工作流。部署前请确认指定的镜像标签已发布，或使用本地构建的镜像，详见[部署指南](../docs/DEPLOYMENT.md)。
 
 ---
 
@@ -170,10 +168,10 @@ GHCR（`.github/workflows/docker-publish.yml`）。
 数据在 Docker 命名卷 `autoquant-data` 里，包含：
 
 - SQLite 数据库（账户、凭据密文、交易历史、决策审计）
-- `.master.key` / `.jwt.secret`
+- 使用文件密钥时的 `.master.key` / `.jwt.secret`
 - 服务日志
 
-> ⚠️ **备份文件等同于账户访问权。** 主密钥 + 加密凭据放在一起 = 明文凭据。
-> `./up.sh backup` 生成的文件请妥善保管，不要放进共享目录或代码仓库。
+> ⚠️ `./up.sh backup` 仅打包数据卷。默认安装的 `MASTER_KEY` 保存在部署目录的 `.env` 中，须另行安全备份，恢复时使用原值才能解密交易所凭据。
+> 卷内可能含文件密钥与加密凭据，请勿把备份放进共享目录或代码仓库。
 
 这个卷丢失 = 交易所凭据与全部交易历史丢失，且无法恢复。

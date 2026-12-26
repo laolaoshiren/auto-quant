@@ -5,7 +5,7 @@
 #   ./up.sh              拉取最新镜像并（重新）启动 —— 日常就用这条
 #   ./up.sh logs         跟随日志
 #   ./up.sh status       查看状态与健康检查
-#   ./up.sh backup       备份数据（数据库 + 密钥）
+#   ./up.sh backup       备份数据卷（.env 中的主密钥须单独保管）
 #   ./up.sh import <dir> 把旧的 data/ 目录导入数据卷（从 systemd 迁移时用）
 #   ./up.sh reset-password  把管理员凭据重置为 .env 中的值（忘记密码时用）
 #   ./up.sh down         停止（数据保留）
@@ -281,7 +281,7 @@ print_access_info() {
     echo "     登录账号：$(env_get ADMIN_USERNAME)（已在首次启动时创建）"
     echo "     密码：    首次启动时设置的那个；如已遗忘，见下方说明"
     echo ""
-    echo "     忘记密码时（会丢失加密封存，需重新添加交易所凭据）："
+    echo "     忘记密码时（仅重置登录凭据，交易所凭据不变）："
     echo "         ./up.sh reset-password"
   else
     echo "     ┌──────────────────────────────────────────────┐"
@@ -365,7 +365,7 @@ cmd_up() {
       echo ""
       echo "  常见原因："
       echo "    1) 镜像仓库是私有的但尚未登录 —— 见上面的提示"
-      echo "    2) 镜像还没构建出来 —— 确认 GitHub Actions 的「Docker 镜像」工作流已成功"
+      echo "    2) 镜像还没构建出来 —— 确认镜像及指定标签已发布"
       echo "    3) 服务器无法访问 $(printf '%s' "$image" | cut -d/ -f1)"
       exit 1
     fi
@@ -398,10 +398,10 @@ cmd_status() {
              "$CONTAINER_NAME" 2>/dev/null || echo "未运行")
   echo "  健康: $health"
   echo ""
-  local port; port=$(env_get PORT); port="${port:-27137}"
+  # 这里在容器内请求，宿主机的端口映射不参与。
   echo -n "  接口: "
   if docker exec "$CONTAINER_NAME" node -e \
-       "fetch('http://127.0.0.1:${port}/api/health').then(r=>r.text()).then(t=>{console.log(t);process.exit(0)}).catch(()=>process.exit(1))" 2>/dev/null; then
+       "fetch('http://127.0.0.1:'+(process.env.PORT||27137)+'/api/health').then(r=>r.text()).then(t=>{console.log(t);process.exit(0)}).catch(()=>process.exit(1))" 2>/dev/null; then
     :
   else
     echo "无响应"
@@ -417,8 +417,7 @@ cmd_backup() {
 
   info "备份数据卷 $VOLUME_NAME"
   # 用一次性容器把卷打包出来。
-  # ⚠️ 备份里含 AES 主密钥与加密后的交易所凭据 —— 等同于账户访问权，
-  #    必须与生产环境同等对待：不要放进共享目录、不要提交进任何仓库。
+  # 卷可能含文件形式的主密钥。环境变量中的密钥留在卷外，须另行保管。
   docker run --rm \
     -v "${VOLUME_NAME}:/data:ro" \
     -v "${SCRIPT_DIR}:/backup" \
@@ -428,7 +427,8 @@ cmd_backup() {
   chmod 600 "$out" 2>/dev/null || true
   ok "已备份到 $out"
   echo ""
-  warn "这个文件包含主密钥与交易所凭据，请妥善保管，不要放进共享目录或代码仓库。"
+  warn "备份仅包含数据卷。若使用 .env 中的 MASTER_KEY，请单独安全备份该值，恢复时必须使用原密钥。"
+  warn "卷内可能包含文件密钥及交易所凭据，请勿放进共享目录或代码仓库。"
   echo ""
 }
 
@@ -445,34 +445,17 @@ cmd_down() {
 # 与全部交易历史一起丢掉。对单人部署来说这是必然会发生的情况。
 cmd_reset_password() {
   require_docker
-  ensure_env
+  [ -f "$ENV_FILE" ] || die "缺少部署目录的 .env，请先恢复原配置。"
 
-  # 容器必须在运行才能 exec 进去；没跑就临时起一个
-  local running=false
-  if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null)" = "true" ]; then
-    running=true
-  fi
-
-  warn "即将重置管理员凭据为 .env 中的值："
-  echo "         用户名：$(env_get ADMIN_USERNAME)"
-  echo "         密码：  $(env_get ADMIN_PASSWORD)"
-  echo ""
-  echo "  改完请用这组凭据登录，并在「操作员账户」里改成自己的。"
-  echo ""
+  warn "将使用部署目录 .env 中的 ADMIN_USERNAME 和 ADMIN_PASSWORD 重置管理员登录凭据。"
   confirm "确认重置？" "reset"
 
-  if [ "$running" = "true" ]; then
-    info "在运行中的容器里重置"
-    docker exec "$CONTAINER_NAME" node node_modules/tsx/dist/cli.mjs \
-      packages/server/src/scripts/resetAdminPassword.ts
-  else
-    info "容器未运行，临时启动一个执行重置"
-    $COMPOSE -f "$COMPOSE_FILE" run --rm --entrypoint node autoquant \
-      node_modules/tsx/dist/cli.mjs packages/server/src/scripts/resetAdminPassword.ts
-  fi
+  # exec 会继承旧环境。两种状态都从 Compose 的 env_file 重读配置，共用原卷，只运行维护入口。
+  $COMPOSE -f "$COMPOSE_FILE" run --rm --no-deps -T --entrypoint node autoquant \
+    packages/server/dist/resetAdminPassword.mjs --from-env
 
   echo ""
-  ok "凭据已重置。现在可以用上面的用户名与密码登录。"
+  ok "凭据已重置，请使用 .env 中的管理员用户名与密码登录。"
   echo ""
 }
 

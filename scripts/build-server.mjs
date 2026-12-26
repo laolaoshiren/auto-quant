@@ -1,5 +1,5 @@
 /**
- * 编译打包 `@aq/server`（连同 `@aq/shared`）为单文件 Node 22 ESM 生产产物 `packages/server/dist/index.mjs`。
+ * 编译打包 `@aq/server`（连同 `@aq/shared`）为独立的 Node 22 ESM 服务入口与 Docker 维护命令。
  *
  * 为什么生产必须预编译而非在线跑 `tsx`：
  *   1. `tsx` 生产运行时会额外常驻 2 个辅助进程（`tsx` CLI 约 50MB + `esbuild --service` 约 16.5MB），
@@ -17,8 +17,8 @@ import { build } from 'esbuild';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
-const entry = path.join(repoRoot, 'packages', 'server', 'src', 'index.ts');
-const outfile = path.join(repoRoot, 'packages', 'server', 'dist', 'index.mjs');
+const server = path.join(repoRoot, 'packages', 'server');
+const outdir = path.join(server, 'dist');
 
 /**
  * 仅把第三方运行期依赖标记为 external（从生产 `node_modules` 原生加载）；
@@ -35,8 +35,13 @@ const EXTERNAL_PACKAGES = [
 
 const startedAt = Date.now();
 await build({
-  entryPoints: [entry],
-  outfile,
+  // 独立入口且不拆共享块，systemd 只需 index.mjs，Docker 额外携带离线管理命令。
+  entryPoints: {
+    index: path.join(server, 'src', 'index.ts'),
+    resetAdminPassword: path.join(server, 'src', 'scripts', 'resetAdminPassword.ts'),
+  },
+  outdir,
+  outExtension: { '.js': '.mjs' },
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -51,5 +56,5 @@ await build({
 });
 
 const elapsedMs = Date.now() - startedAt;
-const sizeKb = (statSync(outfile).size / 1024).toFixed(1);
+const sizeKb = (statSync(path.join(outdir, 'index.mjs')).size / 1024).toFixed(1);
 console.log(`built packages/server/dist/index.mjs (${sizeKb} KB) in ${elapsedMs}ms`);

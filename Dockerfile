@@ -57,12 +57,13 @@ COPY package.json package-lock.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/server/package.json ./packages/server/
 COPY packages/web/package.json    ./packages/web/
-RUN npm ci --omit=dev --no-audit --no-fund \
+RUN npm ci --omit=dev --workspace=@aq/server --workspace=@aq/shared --no-audit --no-fund \
  && npm cache clean --force
 
 # --- 编译产物 ---------------------------------------------------------------
 # REPO_ROOT 从 packages/server/dist 向上三级解析为 /app，与源码路径 100% 等价。
 COPY --from=builder /app/packages/server/dist/index.mjs ./packages/server/dist/index.mjs
+COPY --from=builder /app/packages/server/dist/resetAdminPassword.mjs ./packages/server/dist/resetAdminPassword.mjs
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 
 # --- 非 root 运行 -----------------------------------------------------------

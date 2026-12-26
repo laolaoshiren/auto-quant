@@ -7,17 +7,18 @@
  * 一个能重设凭据的入口，比让人去删库安全得多。
  *
  * 凭据来源：环境变量 `ADMIN_USERNAME` / `ADMIN_PASSWORD`（即 `.env`）。
- * 未设置时随机生成并打印，与首次启动的行为一致。
+ * Docker 使用 --from-env，仅接受显式配置且不回显密码。手动运行时仍支持随机生成。
  *
  * 用法（在容器内，或本地）：
- *   node node_modules/tsx/dist/cli.mjs packages/server/src/scripts/resetAdminPassword.ts
+ *   node packages/server/dist/resetAdminPassword.mjs --from-env
  */
 
+import { existsSync } from 'node:fs';
 import { closeDb, initDb } from '../db/index.js';
 import { dbPath, env } from '../env.js';
 import { generatePassword, generateUsername } from '../api/auth.js';
 import { hashPassword } from '../crypto/vault.js';
-import { users } from '../store/repositories.js';
+import { runInTransaction, users } from '../store/repositories.js';
 import { createLogger } from '../logger.js';
 
 const log = createLogger('reset-admin');
@@ -25,39 +26,45 @@ const log = createLogger('reset-admin');
 const OWNER_ROLE = 'owner';
 
 function main(): void {
-  initDb(dbPath);
+  if (process.argv.includes('--from-env')) {
+    // 与登录接口 CredentialsSchema 的长度限制一致，避免重置到无法登录的值。
+    if (!env.adminUsername.trim() || env.adminUsername.length > 64 ||
+        !env.adminPassword.trim() || env.adminPassword.length > 256) {
+      throw new Error('请在 .env 中设置有效的 ADMIN_USERNAME（1–64 字符）和 ADMIN_PASSWORD（1–256 字符）。');
+    }
+    if (!existsSync(dbPath)) {
+      throw new Error('未找到已有数据库，请先核对数据卷和 DATA_DIR。');
+    }
+  }
 
   const username = env.adminUsername || generateUsername();
   const password = env.adminPassword || generatePassword();
-
-  // 优先改现有的 owner，而不是新建 —— 新建会留下一个无法登录的旧账号，
-  // 也可能撞上 users.username 的 UNIQUE 约束。
-  const existing = users.findByUsername(username);
-  const owner =
-    existing ??
-    // .env 里的用户名可能和库里现有的不同（用户改过名），此时取第一个 owner
-    (() => {
-      const byRole = users.listOwners()[0];
-      return byRole ? users.findByUsername(byRole.username) : undefined;
-    })();
-
-  if (owner) {
-    if (owner.username !== username) {
-      users.updateUsername(owner.id, username);
-    }
-    users.updatePassword(owner.id, hashPassword(password));
-    // 立刻作废此前签发的所有 JWT，避免泄漏的旧会话在重置密码后继续有效
-    users.markCredentialsChanged(owner.id);
-    log.warn(`已重置管理员账号：${owner.username} → ${username}`);
-  } else {
-    users.create(username, hashPassword(password), OWNER_ROLE);
-    log.warn(`未找到任何管理员账号，已新建：${username}`);
+  const passwordHash = hashPassword(password);
+  initDb(dbPath);
+  try {
+    // 用户名、口令和会话撤销须同时生效，防止写入中断留下部分更新。
+    runInTransaction(() => {
+      const existing = users.findByUsername(username);
+      if (existing && existing.role !== OWNER_ROLE) {
+        throw new Error('指定用户名已被非管理员账户占用，请更换 ADMIN_USERNAME。');
+      }
+      const owner = existing ?? users.listOwners()[0];
+      if (!owner) {
+        users.create(username, passwordHash, OWNER_ROLE);
+        return;
+      }
+      if (owner.username !== username) users.updateUsername(owner.id, username);
+      users.updatePassword(owner.id, passwordHash);
+      users.markCredentialsChanged(owner.id);
+    });
+  } finally {
+    closeDb();
   }
 
-  // 供部署脚本抓取，格式与首次启动日志保持一致
-  process.stdout.write(`RESET_CREDENTIALS username=${username} password=${password}\n`);
-
-  closeDb();
+  log.warn(`已重置管理员账号：${username}`);
+  if (!env.adminPassword) {
+    process.stdout.write(`RESET_CREDENTIALS username=${username} password=${password}\n`);
+  }
 }
 
 main();

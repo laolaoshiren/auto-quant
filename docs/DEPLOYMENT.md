@@ -110,8 +110,8 @@ sudo systemctl stop autoquant && sudo systemctl disable autoquant
 ./up.sh backup     # 生成 backup-autoquant-<时间戳>.tar.gz
 ```
 
-> ⚠️ **备份文件等同于账户访问权**：里面有 AES 主密钥和加密后的交易所凭据，
-> 两样放在一起就是明文凭据。请妥善保管，不要放进共享目录或代码仓库。
+> ⚠️ **此备份只包含数据卷**。默认安装把 `MASTER_KEY` 写入部署目录的 `.env`，须单独保管并在恢复时使用原值。
+> 卷内可能含文件密钥和加密后的交易所凭据，请勿将备份放进共享目录或代码仓库。
 
 这个卷丢失 = 交易所凭据与全部交易历史丢失，且无法恢复。
 
