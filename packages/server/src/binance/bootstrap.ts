@@ -22,6 +22,8 @@ export interface ExchangeConnection {
   broker: BinanceBroker;
   /** Drift between our clock and Binance's, in milliseconds. */
   clockOffsetMs: number;
+  /** 启动期遭遇交易所限流/网络故障而降级启动（冷却结束后自动补齐合约元信息）。 */
+  degraded?: boolean;
 }
 
 export interface ConnectOptions {
@@ -31,6 +33,8 @@ export interface ConnectOptions {
   dryRun?: boolean;
   /** Override the WebSocket host (testnet hosts are genuinely ambiguous). */
   wsHostOverride?: string;
+  /** 允许在币安 418 冷却期或短时断网时降级启动控制台（仅公共行情连接使用，实盘交易连接禁用）。 */
+  allowDegradedStart?: boolean;
 
   /**
    * 不广播"已连接 / 已加载合约"这两条启动日志。
@@ -89,20 +93,33 @@ export async function connectExchange(options: ConnectOptions): Promise<Exchange
     ...(options.apiSecret ? { apiSecret: options.apiSecret } : {}),
   });
 
-  // 1. Clock sync before anything signed.
-  const clockOffsetMs = await rest.syncTime(true);
-  if (!options.quiet) {
-    log.info(`已连接 ${endpoints.label}（时钟偏移 ${clockOffsetMs}ms）`);
-  }
+  let clockOffsetMs = 0;
+  let registry: SymbolRegistry;
+  let degraded = false;
 
-  // 2 + 3. Exchange metadata: rate limits and symbol filters.
-  const info = await rest.publicGet<BinanceExchangeInfo>('/fapi/v1/exchangeInfo');
-  applyRateLimits(rest, info);
+  try {
+    // 1. Clock sync before anything signed.
+    clockOffsetMs = await rest.syncTime(true);
+    if (!options.quiet) {
+      log.info(`已连接 ${endpoints.label}（时钟偏移 ${clockOffsetMs}ms）`);
+    }
 
-  const registry = SymbolRegistry.fromExchangeInfo(info);
-  if (!options.quiet) {
-    log.info(
-      `已加载 ${registry.size} 个可交易的 USDT 本位永续合约；请求权重上限 ${rest.weightLimitPerMinute}/分钟`,
+    // 2 + 3. Exchange metadata: rate limits and symbol filters.
+    const info = await rest.publicGet<BinanceExchangeInfo>('/fapi/v1/exchangeInfo');
+    applyRateLimits(rest, info);
+
+    registry = SymbolRegistry.fromExchangeInfo(info);
+    if (!options.quiet) {
+      log.info(
+        `已加载 ${registry.size} 个可交易的 USDT 本位永续合约；请求权重上限 ${rest.weightLimitPerMinute}/分钟`,
+      );
+    }
+  } catch (error) {
+    if (!options.allowDegradedStart) throw error;
+    degraded = true;
+    registry = new SymbolRegistry([]);
+    log.warn(
+      `公共行情连接初始化暂时受阻（${(error as Error).message}），已启用降级启动：控制台正常对外服务，待交易所冷却恢复后自动重连并恢复机器人。`,
     );
   }
 
@@ -120,7 +137,21 @@ export async function connectExchange(options: ConnectOptions): Promise<Exchange
     registry,
     broker,
     clockOffsetMs,
+    degraded,
   };
+}
+
+/** 降级启动后在冷却期满时原地补齐时钟偏移、权重上限与全市场合约表。 */
+export async function refreshExchangeMetadata(connection: ExchangeConnection): Promise<number> {
+  connection.clockOffsetMs = await connection.rest.syncTime(true);
+  const info = await connection.rest.publicGet<BinanceExchangeInfo>('/fapi/v1/exchangeInfo');
+  applyRateLimits(connection.rest, info);
+  const count = connection.registry.replaceFromExchangeInfo(info);
+  connection.degraded = false;
+  log.info(
+    `公共行情连接已从降级状态恢复：时钟偏移 ${connection.clockOffsetMs}ms，已加载 ${count} 个可交易合约（权重上限 ${connection.rest.weightLimitPerMinute}/分钟）`,
+  );
+  return count;
 }
 
 /**

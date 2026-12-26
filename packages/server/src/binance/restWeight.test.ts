@@ -14,6 +14,7 @@ import {
   WEIGHT_PAUSE_WARN_MIN_GAP_MS,
   WEIGHT_WINDOW_MS,
 } from './rest.js';
+import { connectExchange, refreshExchangeMetadata } from './bootstrap.js';
 import { setLogSink } from '../logger.js';
 
 /**
@@ -697,6 +698,66 @@ test('★★★ HTTP 418 / 超长 Retry-After 快速失败并激活同域名冷�
         err.httpStatus === 418 && err.code === -1003 && err.message.includes('-1003'),
     );
     assert.equal(urls.length, 1, '冷却期内不得继续向币安外发任何请求');
+  } finally {
+    clearBinanceIpBanCooldown();
+  }
+});
+
+test('★★★ 启动期遇 HTTP 418 时 allowDegradedStart 降级启动不崩溃，冷却结束后自动原地补齐合约表', async () => {
+  clearBinanceIpBanCooldown();
+  try {
+    const connPromise = connectExchange({
+      environment: 'production',
+      dryRun: true,
+      allowDegradedStart: true,
+      quiet: true,
+    });
+    await settle();
+    pending.shift()?.resolve(
+      new Response(
+        JSON.stringify({ code: -1003, msg: 'Way too much request weight used; IP banned until 9999999999999' }),
+        { status: 418, headers: { 'Content-Type': 'application/json', 'retry-after': '1068' } },
+      ),
+    );
+    const conn = await connPromise;
+    assert.equal(conn.degraded, true, '418 时应降级启动而非抛错崩溃');
+    assert.equal(conn.registry.size, 0);
+
+    // 模拟冷却结束：原地 refreshExchangeMetadata 恢复全部合约与权重上限
+    clearBinanceIpBanCooldown();
+    const refreshPromise = refreshExchangeMetadata(conn);
+    await settle();
+    pending.shift()?.resolve(jsonResponse({ serverTime: Date.now() }));
+    await settle();
+    pending.shift()?.resolve(
+      jsonResponse({
+        serverTime: Date.now(),
+        rateLimits: [{ rateLimitType: 'REQUEST_WEIGHT', interval: 'MINUTE', limit: 2400 }],
+        symbols: [
+          {
+            symbol: 'BTCUSDT',
+            pair: 'BTCUSDT',
+            contractType: 'PERPETUAL',
+            status: 'TRADING',
+            baseAsset: 'BTC',
+            quoteAsset: 'USDT',
+            marginAsset: 'USDT',
+            pricePrecision: 2,
+            quantityPrecision: 3,
+            filters: [
+              { filterType: 'PRICE_FILTER', tickSize: '0.10' },
+              { filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '1000' },
+              { filterType: 'MIN_NOTIONAL', notional: '100' },
+            ],
+          },
+        ],
+      }),
+    );
+    const count = await refreshPromise;
+    assert.equal(count, 1);
+    assert.equal(conn.degraded, false);
+    assert.equal(conn.registry.size, 1);
+    assert.equal(conn.registry.get('BTCUSDT')?.tickSize, 0.1);
   } finally {
     clearBinanceIpBanCooldown();
   }

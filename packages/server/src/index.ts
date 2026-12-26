@@ -1,6 +1,7 @@
 import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
-import { connectExchange } from './binance/bootstrap.js';
+import { connectExchange, refreshExchangeMetadata } from './binance/bootstrap.js';
 import type { BinanceEnvironment } from './binance/endpoints.js';
+import { getBinanceIpBanRemainingMs } from './binance/rest.js';
 import { Vault } from './crypto/vault.js';
 import { closeDb, initDb } from './db/index.js';
 import { dbPath, ensureDataDir, env, resolveJwtSecret, resolveMasterKey } from './env.js';
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
   const publicConnection = await connectExchange({
     environment,
     dryRun: true,
+    allowDegradedStart: true,
     ...(process.env.BINANCE_WS_HOST ? { wsHostOverride: process.env.BINANCE_WS_HOST } : {}),
   });
   // 全市场零 REST 权重 WS 实时脉冲雷达（非阻塞启动，失败不影响交易主链路）
@@ -203,25 +205,12 @@ async function main(): Promise<void> {
   }
 
   /* --- Resume previously-running traders -------------------------------- */
-  // Let the HTTP server settle first so the operator can see the console while
-  // traders come back up.
-  setTimeout(() => {
+  let degradedRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  const runPostConnectRecovery = (): void => {
     void manager.resumePersisted(env.dryRun).catch((error) => {
       log.error(`恢复机器人失败：${(error as Error).message}`);
     });
 
-    /*
-     * Reconcile every trader's ledger against the exchange at boot.
-     *
-     * This runs for **stopped** traders too, which is the case that matters: the
-     * way the books went wrong was a position whose exchange-side stop or target
-     * fired while nothing was running, and that trader may stay stopped for days.
-     * Without this pass the console would keep showing a wrong PnL for exactly as
-     * long as nobody restarted it.
-     *
-     * Deliberately after a short delay and never fatal: reconciliation is a
-     * correction, and a failure must not keep the server from serving.
-     */
     setTimeout(() => {
       void manager
         .reconcileAllTraders()
@@ -239,7 +228,36 @@ async function main(): Promise<void> {
         );
       });
     }
-  }, 2000);
+  };
+
+  const scheduleDegradedRecovery = (): void => {
+    const banMs = getBinanceIpBanRemainingMs(publicConnection.rest.baseUrl);
+    const delayMs = banMs > 0 ? banMs + 5_000 : 60_000;
+    log.warn(
+      `当前处于交易所限流/断连降级模式，将于 ${Math.ceil(delayMs / 1000)} 秒后自动重连并恢复机器人（期间静默不发探针，防止封禁升级）。`,
+    );
+    degradedRecoveryTimer = setTimeout(() => {
+      degradedRecoveryTimer = null;
+      void (async () => {
+        try {
+          await refreshExchangeMetadata(publicConnection);
+          runPostConnectRecovery();
+        } catch (error) {
+          log.warn(`降级自动重连暂未就绪：${(error as Error).message}`);
+          if (!shuttingDown) scheduleDegradedRecovery();
+        }
+      })();
+    }, delayMs);
+    degradedRecoveryTimer.unref();
+  };
+
+  if (publicConnection.degraded) {
+    scheduleDegradedRecovery();
+  } else {
+    // Let the HTTP server settle first so the operator can see the console while
+    // traders come back up.
+    setTimeout(runPostConnectRecovery, 2000);
+  }
 
   /* --- Graceful shutdown ------------------------------------------------- */
   let shuttingDown = false;
@@ -249,6 +267,7 @@ async function main(): Promise<void> {
     log.info(`收到 ${signal} 信号，正在关闭`);
     try {
       clearInterval(dbMaintenanceTimer);
+      if (degradedRecoveryTimer) clearTimeout(degradedRecoveryTimer);
       counterfactualScheduler?.stop();
       /*
        * `stopAll` waits for any cycle still in flight before returning.

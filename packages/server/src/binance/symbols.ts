@@ -164,6 +164,13 @@ export class SymbolRegistry {
   }
 
   static fromExchangeInfo(info: BinanceExchangeInfo): SymbolRegistry {
+    const registry = new SymbolRegistry([]);
+    registry.replaceFromExchangeInfo(info);
+    return registry;
+  }
+
+  /** 原地刷新合约元信息（用于启动期遭遇币安限流降级后的冷却恢复）。 */
+  replaceFromExchangeInfo(info: BinanceExchangeInfo): number {
     // 保留全部 TRADING USDT 永续（含刚宣布临近下架的合约），确保已开持仓仍可正常取整、管理与平仓；
     // 临近下架（deliveryDate 落在未来 7 天内）的新开仓预筛排除放在 managed/cycle.ts 候选池层执行。
     const tradable = info.symbols
@@ -181,7 +188,10 @@ export class SymbolRegistry {
           Number.isFinite(s.stepSize) &&
           s.stepSize > 0,
       );
-    return new SymbolRegistry(tradable);
+    this.bySymbol.clear();
+    for (const item of tradable) this.bySymbol.set(item.symbol, item);
+    this.loadedAt = Date.now();
+    return this.bySymbol.size;
   }
 
   get size(): number {
