@@ -20,6 +20,7 @@ import {
   normalizeLlmProtocol,
   normalizeTraderMode,
   providerDefaults,
+  usesLlm,
 } from '@aq/shared';
 import { getDb } from '../db/index.js';
 import { createLogger } from '../logger.js';
@@ -430,8 +431,8 @@ function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProvider
 
   for (const row of rows) {
     const mode = normalizeTraderMode(row.mode);
-    // `quant` 纯量化模式零 LLM，数据库列仅为历史 NOT NULL 外键占位，不算真正占用。
-    if (mode === 'quant') continue;
+    // 零 LLM 模式（`quant` / `portfolio_quant`）数据库列仅为历史 NOT NULL 外键占位，不算真正占用。
+    if (!usesLlm(mode)) continue;
     const usage: AiProviderModelUsage = {
       id: row.id,
       name: row.name,

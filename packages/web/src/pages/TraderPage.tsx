@@ -1902,7 +1902,17 @@ export function TraderPage() {
         |
       </span>
 
-      {trader.mode === 'quant' ? (
+      {trader.mode === 'portfolio_quant' ? (
+        <span
+          className="flex min-w-0 items-center gap-1"
+          title="AutoQuant V4 自研双引擎：7d 跨截面资金费拥挤度套利（72h 换仓）+ Top12 宏观 CTA 趋势（24h 调仓）+ 25% 死区净额调仓 + -15% 灾难硬止损，零 LLM 消耗。"
+        >
+          <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
+            0 Token
+          </span>
+          <span className="min-w-0 truncate text-ink-mid">V4 双引擎</span>
+        </span>
+      ) : trader.mode === 'quant' ? (
         <span
           className="flex min-w-0 items-center gap-1"
           title="纯量化确定性引擎：复用 AI500 雷达 + WFO 验证参数 + 30s 机械保护，零 LLM 消耗。"
