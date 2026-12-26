@@ -81,6 +81,11 @@ export function SideBadge({ side }: { side: string }) {
 
 /** 每种运行模式对应的标签文案与徽章样式（`Record<TraderMode, ...>` 保证编译期穷尽）。 */
 export const MODE_BADGE: Record<TraderMode, { text: string; className: string; experimental?: boolean }> = {
+  portfolio_quant: {
+    text: MODE_LABEL.portfolio_quant,
+    className:
+      "border border-emerald-400/35 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
+  },
   ai_managed: { text: MODE_LABEL.ai_managed, className: 'bg-up/15 text-up' },
   quant: { text: MODE_LABEL.quant, className: 'bg-accent/15 text-accent' },
   ai_native: {
@@ -93,6 +98,7 @@ export const MODE_BADGE: Record<TraderMode, { text: string; className: string; e
 };
 
 const MODE_INLINE_CLASS: Record<TraderMode, string> = {
+  portfolio_quant: "text-emerald-300 [[data-skin='light']_&]:text-emerald-700",
   ai_managed: 'text-up',
   quant: 'text-accent',
   ai_native: "text-violet-300 [[data-skin='light']_&]:text-violet-700",

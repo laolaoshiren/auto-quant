@@ -31,6 +31,15 @@ function fill(over: Partial<BinanceUserTrade> & { id: number; orderId: number; t
 
 const T0 = Date.parse('2026-09-15T16:20:00.000Z');
 
+test('重建成交按带符号手续费合计，Maker 返佣不得丢弃', () => {
+  const [trade] = reconstructRoundTrips([
+    fill({ id: 1, orderId: 101, time: T0, commission: '0.04' }),
+    fill({ id: 2, orderId: 102, time: T0 + 1000, side: 'SELL', maker: true, commission: '-0.02' }),
+  ]);
+  assert.equal(trade?.exitFee, -0.02);
+  assert.equal(trade?.fee, 0.02);
+});
+
 const AKE: BinanceUserTrade[] = [
   fill({ id: 1, orderId: 2302296059, time: T0, symbol: 'AKEUSDT', side: 'BUY', price: '0.0288830', qty: '449', commission: '0.00648423' }),
   fill({ id: 2, orderId: 2302330000, time: T0 + 600_000, symbol: 'AKEUSDT', side: 'SELL', price: '0.0285020', qty: '449', realizedPnl: '-0.17106900', commission: '0.00639869' }),

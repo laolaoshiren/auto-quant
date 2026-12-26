@@ -336,8 +336,9 @@ export function gatePriceOrderToAlgoResponse(
   const initial = order.initial;
   const clientAlgoId = initial?.text ?? order.text ?? '';
   const resolvedKind: 'STOP' | 'TAKE_PROFIT' = kind ?? inferAlgoKindFromText(clientAlgoId) ?? 'STOP';
-  const rawSignedSize = initial?.size !== undefined && initial.size !== 0 ? initial.size : order.size;
-  const size = Math.abs(initial?.size ?? order.size);
+  // 全平单的 0 是有效值。价格单响应可能根本没有顶层 size。
+  const rawSignedSize = num(initial?.size ?? order.size);
+  const size = Math.abs(rawSignedSize);
   const rule = order.trigger?.rule ?? 1;
   const priceText = initial?.price ?? order.price;
   const contractName = initial?.contract ?? order.contract;

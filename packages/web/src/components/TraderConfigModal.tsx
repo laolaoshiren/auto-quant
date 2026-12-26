@@ -368,11 +368,17 @@ export function TraderConfigModal({
               <div className="space-y-2.5 rounded-lg border border-base-750 bg-base-850/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
-                    {trader.mode === 'quant'
-                      ? '纯量化护栏档位对比（保存后下一轮立即生效）'
-                      : '智能托管护栏档位对比（保存后下一轮立即生效）'}
+                    {trader.mode === 'portfolio_quant'
+                      ? 'V4 双引擎杠杆档位（保存后下一轮立即生效）'
+                      : trader.mode === 'quant'
+                        ? '纯量化护栏档位对比（保存后下一轮立即生效）'
+                        : '智能托管护栏档位对比（保存后下一轮立即生效）'}
                   </span>
-                  {trader.mode === 'quant' ? (
+                  {trader.mode === 'portfolio_quant' ? (
+                    <Badge tone="up" className="num">
+                      零 LLM · 7d 资金费 + 宏观趋势
+                    </Badge>
+                  ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
                       零 LLM · 确定性引擎
                     </Badge>
@@ -392,6 +398,7 @@ export function TraderConfigModal({
                 <RiskProfileComparisonCards
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
+                  mode={trader.mode}
                 />
                 {isManagedMode && (
                   <div className="space-y-1.5 border-t border-base-750/80 pt-2.5">
@@ -412,9 +419,11 @@ export function TraderConfigModal({
                   </div>
                 )}
                 <p className="text-[11px] text-ink-faint">
-                  {trader.mode === 'quant'
-                    ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
-                    : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}
+                  {trader.mode === 'portfolio_quant'
+                    ? 'V4 双引擎按 24h 宏观趋势 + 72h 资金费拥挤度套利净额调仓，所有仓位自动配 -15% 灾难硬止损与逐仓安全杠杆。'
+                    : trader.mode === 'quant'
+                      ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
+                      : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}
                 </p>
               </div>
             ) : isNativeMode ? (

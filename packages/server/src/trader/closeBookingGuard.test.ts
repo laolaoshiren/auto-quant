@@ -40,6 +40,7 @@ const SRC = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const CLOSE_BOOKING_SRC = readFileSync(new URL('./closeBooking.ts', import.meta.url), 'utf8');
 const PENDING_ENTRIES_SRC = readFileSync(new URL('./pendingEntries.ts', import.meta.url), 'utf8');
 const AI_NATIVE_CYCLE_SRC = readFileSync(new URL('./aiNativeCycle.ts', import.meta.url), 'utf8');
+const PORTFOLIO_QUANT_CYCLE_SRC = readFileSync(new URL('./portfolioQuantCycle.ts', import.meta.url), 'utf8');
 
 /** 剥注释但保留行号。 */
 function stripCommentsKeepLines(text: string): string {
@@ -149,6 +150,13 @@ test('★★★ 每一个 `positionStore.close` 调用点都必须是"入账"或
     aiNativeDirectCloses.length,
     0,
     '★★★ `aiNativeCycle.ts` 禁止直接调用 `positionStore.close(`，必须委托 `AutoTrader` 统一平仓记账口',
+  );
+  const v4DirectCloses =
+    stripCommentsKeepLines(PORTFOLIO_QUANT_CYCLE_SRC).match(/positionStore\.close\(/g) ?? [];
+  assert.equal(
+    v4DirectCloses.length,
+    0,
+    '★★★ `portfolioQuantCycle.ts` 禁止直接调用 `positionStore.close(`，必须委托 `AutoTrader` 统一平仓记账口',
   );
   assert.ok(
     autoClosers.length + pendingClosers.length >= 4,

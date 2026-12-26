@@ -14,6 +14,16 @@ import { positions as positionStore } from '../store/repositories.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
 
+/** 旧订单可能缺字段；明确非平仓的条件委托、异向委托与终态委托不能充当保护。 */
+export function isProtectiveOrder(
+  order: { side?: string; algoStatus?: string; closePosition?: boolean; reduceOnly?: boolean },
+  exitSide: 'BUY' | 'SELL' | null,
+): boolean {
+  if (exitSide && order.side && order.side !== exitSide) return false;
+  if (order.algoStatus && order.algoStatus !== 'NEW') return false;
+  return order.closePosition !== false || order.reduceOnly !== false;
+}
+
 export interface ReplaceProtectionParams {
   symbol: string;
   side: 'long' | 'short';
@@ -232,6 +242,7 @@ export async function reconcilePositionsForTrader(input: {
           input.getOpenOrders ? input.getOpenOrders(live.symbol).catch(() => []) : Promise.resolve([]),
         ]);
         for (const o of openAlgos) {
+          if (!isProtectiveOrder(o, live.side === 'long' ? 'SELL' : 'BUY')) continue;
           const kind = String((o as { orderType?: string }).orderType ?? '');
           const trigger = Number((o as { triggerPrice?: string | number }).triggerPrice ?? 0);
           const id = String((o as { algoId?: string | number }).algoId ?? '');

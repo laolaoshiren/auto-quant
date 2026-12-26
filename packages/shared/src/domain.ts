@@ -213,10 +213,11 @@ export interface DiscoveredModel {
  * | `ai_managed` | **智能托管**：AI500 雷达 + 三段式原生工具循环 + 不可绕过硬风控 |
  * | `quant` | **纯量化**：零 LLM 确定性代码引擎（AI500 v3 雷达 + WFO 4 切分验证护栏 + 30s 机械守卫） |
  * | `ai_native` | **AI 原生（实验）**：全权工具化自由交易循环 + 旁路情报中枢 + 仅保留防爆仓物理安全带 |
+ * | `portfolio_quant` | **V4 组合量化**：自研双引擎（7d 资金费拥挤度套利 + Top12 多周期宏观趋势）· 净额死区调仓 · 零 LLM |
  *
  * ⚠️ **隔离纪律**：每个模式必须走**独立代码路径**。
  */
-export const TRADER_MODES = ['strategy', 'ai_managed', 'quant', 'ai_native'] as const;
+export const TRADER_MODES = ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant'] as const;
 export type TraderMode = (typeof TRADER_MODES)[number];
 
 /**
@@ -226,7 +227,13 @@ export type TraderMode = (typeof TRADER_MODES)[number];
  * 读库反序列化时统一降级为 `'strategy'`，确保服务启动与列表读取绝不抛出异常。
  */
 export function normalizeTraderMode(raw: string | null | undefined): TraderMode {
-  if (raw === 'ai_managed' || raw === 'strategy' || raw === 'quant' || raw === 'ai_native') {
+  if (
+    raw === 'ai_managed' ||
+    raw === 'strategy' ||
+    raw === 'quant' ||
+    raw === 'ai_native' ||
+    raw === 'portfolio_quant'
+  ) {
     return raw;
   }
   return 'strategy';
@@ -235,7 +242,12 @@ export function normalizeTraderMode(raw: string | null | undefined): TraderMode 
 /**
  * 独立于用户自建策略表（`strategyId === null`）的托管/量化/AI 原生模式 —— 加新模式时**必须**在这里登记。
  */
-export const AI_DRIVEN_MODES: readonly TraderMode[] = ['ai_managed', 'quant', 'ai_native'];
+export const AI_DRIVEN_MODES: readonly TraderMode[] = [
+  'ai_managed',
+  'quant',
+  'ai_native',
+  'portfolio_quant',
+];
 
 /** 这个模式是不是独立运行（不引用用户策略表）。 */
 export function isAiDriven(mode: TraderMode): boolean {
@@ -247,19 +259,24 @@ export function isAiNative(mode: TraderMode): boolean {
   return mode === 'ai_native';
 }
 
+/** 是否为「V4 组合量化」自研双引擎全天候组合模式（资金费拥挤度套利 + 宏观趋势，零 LLM）。 */
+export function isPortfolioQuant(mode: TraderMode): boolean {
+  return mode === 'portfolio_quant';
+}
+
 /** 是否复用 AI500 v3 全市场雷达、CPPI 回撤降档、30s 机械保护与论点/归因闭环。 */
 export function usesManagedRadar(mode: TraderMode): boolean {
   return mode === 'ai_managed' || mode === 'quant';
 }
 
-/** 是否使用稳健 / 均衡 / 进取三档托管护栏配置。 */
+/** 是否使用稳健 / 平衡 / 进取三档风险护栏配置。 */
 export function usesManagedRiskProfile(mode: TraderMode): boolean {
-  return mode === 'ai_managed' || mode === 'quant';
+  return mode === 'ai_managed' || mode === 'quant' || mode === 'portfolio_quant';
 }
 
-/** 是否依赖 LLM 推理（`quant` 纯量化模式完全零 LLM、零 Token 消耗）。 */
+/** 是否依赖 LLM 推理（`quant` 与 `portfolio_quant` 完全零 LLM、零 Token 消耗）。 */
 export function usesLlm(mode: TraderMode): boolean {
-  return mode !== 'quant';
+  return mode !== 'quant' && mode !== 'portfolio_quant';
 }
 
 /**

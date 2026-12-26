@@ -36,7 +36,7 @@ import {
   touchAtr15mCache,
   type DecisionModel,
 } from './autoTrader.js';
-import { bookClosedPositionForTrader } from './closeBooking.js';
+import { bookClosedPositionForTrader, entryFeeForOrder, findRoundTripForPosition, type CloseBookingContext } from './closeBooking.js';
 import { applyBreakevenGuardForTrader } from './mechanicalGuards.js';
 import { managedThesisStore } from '../managed/thesis.js';
 import {
@@ -1020,6 +1020,41 @@ test('★★★ P1-1 roundStopPrice 标记价护栏 & P1-8 -2022 空仓干净平
   assert.equal(positionStore.open(traderId).length, 0);
 });
 
+test('退出明细延迟时不得套用此前同量同价的已平回合，保留本笔实际盈亏与返佣', async () => {
+  const symbol = 'SOLUSDT';
+  positionStore.insert({
+    traderId, symbol, side: 'long', quantity: 1, entryPrice: 100, leverage: 3,
+    liquidationPrice: null, marginUsed: 100 / 3, stopLoss: 95, takeProfit: 115,
+    stopOrderId: null, tpOrderId: null, openReasoning: 'test', entryOrderId: '103',
+  });
+  const local = positionStore.getOpenBySymbol(traderId, symbol)!;
+  const now = Date.parse(local.opened_at);
+  const fills = [
+    { id: 1, orderId: 101, side: 'BUY', price: '100', realizedPnl: '0', time: now - 7200000 },
+    { id: 2, orderId: 102, side: 'SELL', price: '115', realizedPnl: '15', time: now - 3600000 },
+    { id: 3, orderId: 103, side: 'BUY', price: '100', realizedPnl: '0', time: now },
+  ].map((f) => ({
+    ...f, symbol, qty: '1', quoteQty: f.price, positionSide: 'BOTH', marginAsset: 'USDT',
+    commission: '-0.02', commissionAsset: 'USDT', maker: true, buyer: f.side === 'BUY',
+  } as BinanceUserTrade));
+  const ctx: CloseBookingContext = {
+    trader: traders.get(traderId)!, isDryRun: false, effectiveConfig: () => baseConfig(),
+    getUserTrades: async () => fills, getIncome: async () => [], getMarkPrice: async () => 90,
+    settlementFeeOf: (items) => items.reduce((sum, f) => sum + Number(f.commission), 0),
+    emit: () => undefined,
+  };
+  assert.equal(await findRoundTripForPosition(ctx, local), null, '同向但首单号不同');
+  assert.equal(await findRoundTripForPosition(ctx, { ...local, side: 'short', entry_order_id: null }), null,
+    '没有首单号也必须检查方向');
+  assert.equal(await entryFeeForOrder(ctx, symbol, '103'), -0.02);
+  const closed = await bookClosedPositionForTrader(ctx, local, 'manual', 90, -0.04, undefined, { exitOrderId: '104' });
+  assert.equal(closed.grossPnl, -10);
+  assert.equal(closed.netPnl, -9.96);
+  const [trade] = tradeStore.list(traderId, 10);
+  assert.equal(trade?.exitFee, -0.04);
+  assert.equal(tradeStore.feesOf(trade!.id).exitFee, -0.04);
+});
+
 test('★★★ P1-5：加仓 + 部分减仓 + 终平 + openEntryCostsForAccount 精确闭合开仓费，零 gap', async () => {
   const row = traders.get(traderId)!;
   positionStore.insert({
@@ -1036,12 +1071,12 @@ test('★★★ P1-5：加仓 + 部分减仓 + 终平 + openEntryCostsForAccount
     stopOrderId: null,
     tpOrderId: null,
     openReasoning: 'add+reduce',
-    entryOrderId: 'e1',
+    entryOrderId: '101',
   });
   const pos = positionStore.getOpenBySymbol(traderId, 'BTCUSDT')!;
   orderStore.insert({
     traderId,
-    exchangeOrderId: 'e1',
+    exchangeOrderId: '101',
     clientOrderId: 'c-e1',
     symbol: 'BTCUSDT',
     side: 'BUY',
@@ -1057,7 +1092,7 @@ test('★★★ P1-5：加仓 + 部分减仓 + 终平 + openEntryCostsForAccount
   });
   orderStore.insert({
     traderId,
-    exchangeOrderId: 'e2',
+    exchangeOrderId: '102',
     clientOrderId: 'c-e2',
     symbol: 'BTCUSDT',
     side: 'BUY',

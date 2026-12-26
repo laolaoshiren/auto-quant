@@ -287,6 +287,7 @@ export async function applyBreakevenGuardForTrader(input: {
   getEffectivePositions: () => Promise<ExchangePosition[]>;
   toPositionView: (local: PositionRow) => PositionView;
   cancelAllStopProtection: (symbol: string) => Promise<number>;
+  recoverStopAfterCancelFailure?: (local: PositionRow) => Promise<string>;
   cancelAlgoOrder: (symbol: string, orderId: string) => Promise<boolean>;
   placeStopOrder: (params: {
     symbol: string;
@@ -424,7 +425,7 @@ export async function applyBreakevenGuardForTrader(input: {
       input.emitOnChange(
         `breakeven-cancel-fail:${local.id}`,
         'warn',
-        `${local.symbol} 移动止损前撤旧止损失败（${(error as Error).message}）—— 原止损仍然有效，本轮跳过以免撞 -4130 误强平。`,
+        `${local.symbol} 移动止损前撤旧止损失败（${(error as Error).message}）。${await input.recoverStopAfterCancelFailure?.(local) ?? '请核查原止损。'}`,
       );
       continue;
     }
@@ -437,7 +438,7 @@ export async function applyBreakevenGuardForTrader(input: {
         input.emitOnChange(
           `breakeven-cancel-fail:${local.id}`,
           'warn',
-          `${local.symbol} 的旧止损 #${oldStopId} 未能撤掉，本轮不移动止损（原有的仍然有效）。`,
+          `${local.symbol} 的旧止损未确认撤销，本轮不移动止损。${await input.recoverStopAfterCancelFailure?.(local) ?? '请核查原止损。'}`,
         );
         continue;
       }

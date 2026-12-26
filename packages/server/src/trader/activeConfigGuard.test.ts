@@ -53,6 +53,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
     '`effectiveConfig()` 自身实现：AI 原生模式强制钳制在不可绕过物理安全带内。',
   ],
   [
+    'if (isPortfolioQuant(this.deps.trader.mode)) return clampPortfolioQuantConfig(this.activeConfig);',
+    '`effectiveConfig()` 自身实现：V4 组合量化模式强制钳制在低杠杆灾难止损安全边界内。',
+  ],
+  [
     'return this.activeConfig;',
     '`effectiveConfig()` 自身实现：非智能托管模式直接返回原始配置。',
   ],
@@ -69,6 +73,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
   [
     'this.activeConfig = clampAiNativeConfig(parsed.data);',
     '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `ai_native` 数据库配置并钳制物理安全带。',
+  ],
+  [
+    'this.activeConfig = clampPortfolioQuantConfig(parsed.data);',
+    '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `portfolio_quant` 数据库配置并钳制 V4 安全边界。',
   ],
 ]);
 

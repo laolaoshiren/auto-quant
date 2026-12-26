@@ -227,7 +227,7 @@ export async function promotePendingEntryForTrader(
       status: 'FILLED',
       filledQty: executedQty,
       avgPrice,
-      ...(entryFee > 0 ? { fee: entryFee } : {}),
+      ...(entryFee !== 0 ? { fee: entryFee } : {}),
     });
   } else {
     log.warn(

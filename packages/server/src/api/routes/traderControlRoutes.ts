@@ -1,13 +1,17 @@
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
+  PORTFOLIO_QUANT_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  applyPortfolioQuantRiskProfile,
   buildAiNativeDefaultConfig,
+  buildPortfolioQuantDefaultConfig,
   clampAiNativeConfig,
   inferManagedRiskProfile,
   isAiDriven,
   isAiNative,
+  isPortfolioQuant,
   unboundedAiManagedConfig,
   usesManagedRiskProfile,
   usesModelPicker,
@@ -33,6 +37,7 @@ import {
   setAiNativeLiveAck,
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
+import { clearV4PortfolioState } from '../../v4/index.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import {
   TRADER_LIST_ORDER_SETTING_KEY,
@@ -464,7 +469,13 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      *   · `ai_team`    → `defaultAiTeamConfig()`（含**动态标的池**）
      */
     let initialManagedProfile: ManagedRiskProfileId | null = null;
-    if (usesManagedRiskProfile(parsed.data.mode)) {
+    if (isPortfolioQuant(parsed.data.mode)) {
+      initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+      traders.setAgentConfig(
+        trader.id,
+        JSON.stringify(buildPortfolioQuantDefaultConfig(initialManagedProfile)),
+      );
+    } else if (usesManagedRiskProfile(parsed.data.mode)) {
       initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
       traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
       if (isManagedMode) {
@@ -690,7 +701,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     let nextLiveConfig: StrategyConfig | undefined;
     const notes: string[] = [];
 
-    if (managedRiskProfile !== undefined && usesManagedRiskProfile(current.mode)) {
+    if (managedRiskProfile !== undefined && isPortfolioQuant(current.mode)) {
+      const baseCfg =
+        parseAgentConfig(current.agentConfigJson) ??
+        buildPortfolioQuantDefaultConfig(managedRiskProfile);
+      const updatedCfg = applyPortfolioQuantRiskProfile(baseCfg, managedRiskProfile);
+      traders.setAgentConfig(id, JSON.stringify(updatedCfg));
+      nextLiveConfig = updatedCfg;
+      const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
+      notes.push(
+        `V4 组合量化档位已切换为「${spec.label}」（总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 灾难止损 -${spec.catastropheStopPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+      );
+    } else if (managedRiskProfile !== undefined && usesManagedRiskProfile(current.mode)) {
       const baseCfg = parseAgentConfig(current.agentConfigJson) ?? unboundedAiManagedConfig(managedRiskProfile);
       const updatedCfg = applyManagedRiskProfile(baseCfg, managedRiskProfile);
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));
@@ -775,6 +797,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       return reply.code(409).send({ error: '这台机器人还在启动收尾中，请稍等几秒再删除。' });
     }
     traders.remove(id);
+    clearV4PortfolioState(id);
     return { ok: true };
   }));
 

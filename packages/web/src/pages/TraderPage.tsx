@@ -1972,6 +1972,7 @@ export function TraderPage() {
           <ManagedRiskInlineSwitcher
             inline
             value={trader.managedRiskProfile}
+            mode={trader.mode}
             busy={riskProfileBusy}
             disabled={status === 'starting'}
             feedback={riskProfileFeedback}
@@ -2557,6 +2558,7 @@ export function TraderPage() {
         open={pendingRiskProfile !== null}
         current={trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE}
         target={pendingRiskProfile}
+        mode={trader.mode}
         traderName={trader.name}
         running={running}
         busy={riskProfileBusy}

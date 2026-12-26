@@ -1266,7 +1266,7 @@ export function TradersPage() {
                           <div className="flex flex-col gap-0.5">
                             <ModeBadge mode={trader.mode} variant="inline" />
                             {usesManagedRiskProfile(trader.mode) ? (
-                              <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                              <ManagedRiskBadge profile={trader.managedRiskProfile} mode={trader.mode} variant="inline" />
                             ) : (
                               <span className="num text-[11px] text-ink-faint">
                                 {fmtInt(trader.cycleIntervalMinutes)}m / 轮
@@ -1530,7 +1530,7 @@ export function TradersPage() {
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                         <ModeBadge mode={trader.mode} variant="inline" />
                         {usesManagedRiskProfile(trader.mode) ? (
-                          <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                          <ManagedRiskBadge profile={trader.managedRiskProfile} mode={trader.mode} variant="inline" />
                         ) : (
                           <span className="num text-[11px] text-ink-faint">
                             {fmtInt(trader.cycleIntervalMinutes)}m / 轮

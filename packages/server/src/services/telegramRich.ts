@@ -534,7 +534,7 @@ export function tgCompactModelTag(params: {
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
 }): { label: string; tiny: string; isFree: boolean } {
-  if (params.mode === 'quant') {
+  if (params.mode === 'quant' || params.mode === 'portfolio_quant') {
     return { label: '0 Token', tiny: '0 Token', isFree: true };
   }
   const fallbackDefault =

@@ -34,6 +34,7 @@ import {
   exchangeErrorLabel,
   isAiDriven,
   isAiNative,
+  isPortfolioQuant,
   LOG_SCOPE_ICONS,
   LOG_SCOPE_LABELS,
   logScopeKind,
@@ -52,11 +53,15 @@ import {
   AI_MANAGED_HARD_LIMITS,
   AI_NATIVE_SAFETY_BOUNDS,
   MANAGED_RISK_PROFILES,
+  PORTFOLIO_QUANT_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  applyPortfolioQuantRiskProfile,
   buildAiNativeDefaultConfig,
+  buildPortfolioQuantDefaultConfig,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  clampPortfolioQuantConfig,
   computeEffectiveSlotCapacity,
   defaultStrategyConfig,
   inferManagedRiskProfile,
@@ -778,17 +783,70 @@ test('出厂默认值本身不变 —— 传统策略模式仍然有它自己的
 });
 
 test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev / ai_team 与未知模式码', () => {
-  assert.deepEqual(TRADER_MODES, ['strategy', 'ai_managed', 'quant', 'ai_native']);
+  assert.deepEqual(TRADER_MODES, ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant']);
   assert.equal(normalizeTraderMode('strategy'), 'strategy');
   assert.equal(normalizeTraderMode('ai_managed'), 'ai_managed');
   assert.equal(normalizeTraderMode('quant'), 'quant');
   assert.equal(normalizeTraderMode('ai_native'), 'ai_native');
+  assert.equal(normalizeTraderMode('portfolio_quant'), 'portfolio_quant');
   assert.equal(normalizeTraderMode('ai_team'), 'strategy');
   assert.equal(normalizeTraderMode('jev'), 'strategy');
   assert.equal(normalizeTraderMode(''), 'strategy');
   assert.equal(normalizeTraderMode(null), 'strategy');
   assert.equal(normalizeTraderMode(undefined), 'strategy');
   assert.equal(normalizeTraderMode('unknown_future_mode'), 'strategy');
+});
+
+test('★★★ portfolio_quant（V4 组合量化）模式谓词与低杠杆护栏配置正确', () => {
+  assert.ok(AI_DRIVEN_MODES.includes('portfolio_quant'));
+  assert.equal(isAiDriven('portfolio_quant'), true);
+  assert.equal(isPortfolioQuant('portfolio_quant'), true);
+  assert.equal(isPortfolioQuant('quant'), false);
+  assert.equal(isPortfolioQuant('ai_managed'), false);
+  assert.equal(isPortfolioQuant('ai_native'), false);
+  assert.equal(isPortfolioQuant('strategy'), false);
+
+  assert.equal(usesLlm('portfolio_quant'), false);
+  assert.equal(usesModelPicker('portfolio_quant'), false);
+  assert.equal(usesManagedRadar('portfolio_quant'), false);
+  assert.equal(usesManagedRiskProfile('portfolio_quant'), true);
+
+  for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
+    const spec = PORTFOLIO_QUANT_PROFILES[id];
+    const cfg = buildPortfolioQuantDefaultConfig(id);
+    assert.equal(cfg.managedRiskProfile, id);
+    assert.equal(cfg.riskControl.requireStopLoss, true);
+    assert.equal(cfg.riskControl.requireTakeProfit, false);
+    assert.equal(cfg.riskControl.marginMode, 'isolated');
+    assert.equal(cfg.riskControl.btcEthMaxLeverage, spec.maxLeverage);
+    assert.equal(cfg.riskControl.altcoinMaxLeverage, spec.maxLeverage);
+    assert.equal(cfg.circuitBreaker.maxDailyLossPercent, spec.maxDailyLossPercent);
+    assert.equal(cfg.circuitBreaker.maxTotalDrawdownPercent, spec.maxTotalDrawdownPercent);
+  }
+
+  const switched = applyPortfolioQuantRiskProfile(
+    buildPortfolioQuantDefaultConfig('balanced'),
+    'conservative',
+  );
+  assert.equal(switched.managedRiskProfile, 'conservative');
+  assert.equal(switched.riskControl.btcEthMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
+
+  const clamped = clampPortfolioQuantConfig({
+    ...switched,
+    riskControl: {
+      ...switched.riskControl,
+      btcEthMaxLeverage: 50,
+      altcoinMaxLeverage: 50,
+      requireStopLoss: false,
+      requireTakeProfit: true,
+      marginMode: 'crossed',
+    },
+  });
+  assert.equal(clamped.riskControl.btcEthMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
+  assert.equal(clamped.riskControl.altcoinMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
+  assert.equal(clamped.riskControl.requireStopLoss, true);
+  assert.equal(clamped.riskControl.requireTakeProfit, false);
+  assert.equal(clamped.riskControl.marginMode, 'isolated');
 });
 
 test('★★★ ai_native 模式谓词隔离正确且不误套托管雷达/三档护栏', () => {

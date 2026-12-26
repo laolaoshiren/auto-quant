@@ -366,7 +366,7 @@ export function TradersSnapshotTable({
                         <MoneyBadge dryRun={trader.dryRun} />
                         <ModeBadge mode={trader.mode} variant="inline" />
                         {usesManagedRiskProfile(trader.mode) && (
-                          <ManagedRiskBadge profile={trader.managedRiskProfile} variant="inline" />
+                          <ManagedRiskBadge profile={trader.managedRiskProfile} mode={trader.mode} variant="inline" />
                         )}
                       </div>
                     </td>

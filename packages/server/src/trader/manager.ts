@@ -1,11 +1,14 @@
 import {
   StrategyConfigSchema,
   buildAiNativeDefaultConfig,
+  buildPortfolioQuantDefaultConfig,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  clampPortfolioQuantConfig,
   defaultStrategyConfig,
   isAiDriven,
   isAiNative,
+  isPortfolioQuant,
   normalizeLlmProtocol,
   resolveFallbackTokenPricing,
   usesManagedRadar,
@@ -1927,9 +1930,11 @@ export class TraderManager {
           '这个机器人按固定策略运行，但它引用的策略已不存在 —— 请为它重新选择一个策略，或改成 AI 托管模式。',
         );
       }
-      const config: StrategyConfig = isAiNative(trader.mode)
-        ? buildAiNativeDefaultConfig()
-        : this.configOf(strategyRecord);
+      const config: StrategyConfig = isPortfolioQuant(trader.mode)
+        ? buildPortfolioQuantDefaultConfig()
+        : isAiNative(trader.mode)
+          ? buildAiNativeDefaultConfig()
+          : this.configOf(strategyRecord);
 
       /* --- Model -------------------------------------------------------- */
       /*
@@ -1944,20 +1949,31 @@ export class TraderManager {
       let client: LlmClient;
       let modelConfig: ReturnType<typeof aiModels.get>;
 
-      if (trader.mode === 'quant') {
+      if (trader.mode === 'quant' || trader.mode === 'portfolio_quant') {
+        const isV4 = trader.mode === 'portfolio_quant';
         const quantNoopError = (): never => {
-          throw new Error('纯量化模式（quant）禁止调用 LLM 客户端');
+          throw new Error(
+            isV4
+              ? 'V4 组合量化模式（portfolio_quant）禁止调用 LLM 客户端'
+              : '纯量化模式（quant）禁止调用 LLM 客户端',
+          );
         };
         client = {
           complete: async () => quantNoopError(),
           chat: async () => quantNoopError(),
-          testConnection: async () => ({ ok: true, message: '纯量化确定性引擎（零 LLM）', latencyMs: 0 }),
+          testConnection: async () => ({
+            ok: true,
+            message: isV4 ? 'V4 双引擎组合量化（零 LLM）' : '纯量化确定性引擎（零 LLM）',
+            latencyMs: 0,
+          }),
         } as unknown as LlmClient;
         checks.push({
           name: '量化引擎',
           severity: 'ok',
           ok: true,
-          detail: '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
+          detail: isV4
+            ? 'V4 自研双引擎全天候组合量化已就绪（7d 资金费拥挤度套利 + Top12 多周期宏观趋势 · 零 LLM · 零 Token 消耗）。'
+            : '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
           blocking: false,
         });
       } else if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
@@ -2139,9 +2155,11 @@ export class TraderManager {
             if (parsedAi.success) {
               return usesManagedRadar(trader.mode)
                 ? clampAiManagedHardLimits(parsedAi.data)
-                : isAiNative(trader.mode)
-                  ? clampAiNativeConfig(parsedAi.data)
-                  : parsedAi.data;
+                : isPortfolioQuant(trader.mode)
+                  ? clampPortfolioQuantConfig(parsedAi.data)
+                  : isAiNative(trader.mode)
+                    ? clampAiNativeConfig(parsedAi.data)
+                    : parsedAi.data;
             }
           } catch {
             // 坏 JSON 与 schema 不通过走同一条回落路径。
@@ -3146,7 +3164,12 @@ export class TraderManager {
     const record = trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
     if (!record && !isAiDriven(trader.mode)) return null;
     let config: StrategyConfig =
-      record?.config ?? (isAiNative(trader.mode) ? buildAiNativeDefaultConfig() : StrategyConfigSchema.parse({}));
+      record?.config ??
+      (isPortfolioQuant(trader.mode)
+        ? buildPortfolioQuantDefaultConfig()
+        : isAiNative(trader.mode)
+          ? buildAiNativeDefaultConfig()
+          : StrategyConfigSchema.parse({}));
     const raw = trader.agentConfigJson;
     if (isAiDriven(trader.mode) && typeof raw === 'string' && raw.length > 0) {
       try {
@@ -3154,9 +3177,11 @@ export class TraderManager {
         if (parsed.success) {
           config = usesManagedRadar(trader.mode)
             ? clampAiManagedHardLimits(parsed.data)
-            : isAiNative(trader.mode)
-              ? clampAiNativeConfig(parsed.data)
-              : parsed.data;
+            : isPortfolioQuant(trader.mode)
+              ? clampPortfolioQuantConfig(parsed.data)
+              : isAiNative(trader.mode)
+                ? clampAiNativeConfig(parsed.data)
+                : parsed.data;
         }
       } catch {
         // 坏 JSON 与 schema 不通过都回落到策略配置 —— 与可达性检查保持一致。
@@ -3444,9 +3469,11 @@ export class TraderManager {
           );
           const strategyRecord =
             trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
-          const config: StrategyConfig = isAiNative(trader.mode)
-            ? buildAiNativeDefaultConfig()
-            : this.configOf(strategyRecord);
+          const config: StrategyConfig = isPortfolioQuant(trader.mode)
+            ? buildPortfolioQuantDefaultConfig()
+            : isAiNative(trader.mode)
+              ? buildAiNativeDefaultConfig()
+              : this.configOf(strategyRecord);
           const autoTrader = new AutoTrader({
             trader,
             config,

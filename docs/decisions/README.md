@@ -18,3 +18,4 @@
 | [0007](ADR-0007-generic-ai-providers.md) | 通用 AI 厂商模型中心（1 ── N）与解除网关预设特权 | 已采纳 | 2026-12-08 |
 | [0008](ADR-0008-antigravity-workspace-layout.md) | 迁移至 Antigravity 原生双层工作区（`.agents/` + `.local/`） | 已采纳 | 2026-12-19 |
 | [0009](ADR-0009-autoquant-v3-all-weather-upgrade.md) | AutoQuant V3 全天候升级：猎手精简、雷达扩容与 20bps 滑点 90d 四宇宙 WFO 裁决 | 已采纳 | 2026-12-19 |
+| [0010](ADR-0010-autoquant-v4-dual-sleeve-portfolio-quant.md) | AutoQuant V4 自研双引擎全天候组合量化架构（7d 资金费 Carry + Top-12 宏观 CTA，零 LLM） | 已采纳 | 2026-12-27 |

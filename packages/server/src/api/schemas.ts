@@ -296,9 +296,10 @@ export const TraderInputSchema = z.object({
    * - `'strategy'`：固定策略（默认）；
    * - `'ai_managed'`：AI 智能托管 2.0；
    * - `'quant'`：纯量化确定性引擎（零 LLM）；
-   * - `'ai_native'`：AI 原生（实验，全权工具化 + 物理安全带）。
+   * - `'ai_native'`：AI 原生（实验，全权工具化 + 物理安全带）；
+   * - `'portfolio_quant'`：V4 自研双引擎全天候组合量化（7d 资金费拥挤度套利 + Top12 宏观趋势 · 零 LLM）。
    */
-  mode: z.enum(['strategy', 'ai_managed', 'quant', 'ai_native']).default('strategy'),
+  mode: z.enum(['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant']).default('strategy'),
   /**
    * 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
    * 对 `ai_managed` 与 `quant` 生效，默认 `'balanced'`；支持运行中热切换。

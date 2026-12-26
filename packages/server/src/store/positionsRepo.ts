@@ -635,7 +635,7 @@ export const positions = {
       addRealizedPartialPnl?: number;
       /** 部分平仓累计已记的数量（只增不减）。 */
       addBookedPartialQty?: number;
-      /** 部分平仓累计已分摊的开仓手续费（只增不减）。 */
+      /** 部分平仓累计已分摊的开仓手续费（返佣为负）。 */
       addBookedPartialEntryFee?: number;
     },
   ): void {
@@ -660,7 +660,7 @@ export const positions = {
 
   /** 单独累加某当前持仓的已分摊开仓手续费（`booked_partial_entry_fee`）。 */
   addBookedPartialEntryFee(traderId: number, symbol: string, amount: number): void {
-    if (!Number.isFinite(amount) || amount <= 0) return;
+    if (!Number.isFinite(amount) || amount === 0) return;
     const row = this.getOpenBySymbol(traderId, symbol);
     if (!row) return;
     getDb().run(

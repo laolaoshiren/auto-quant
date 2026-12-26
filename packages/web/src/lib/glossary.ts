@@ -39,6 +39,7 @@ export const MODE_LABEL: Record<TraderMode, string> = {
   ai_managed: '智能托管',
   quant: '纯量化',
   ai_native: 'AI 原生',
+  portfolio_quant: 'V4 组合量化',
 };
 
 /** 一句话说明每种模式的**代价**（用户靠它决定"这台要不要一直开着"）。 */
@@ -47,6 +48,7 @@ export const MODE_HINT: Record<TraderMode, string> = {
   ai_managed: '智能托管 2.0 零配置开箱即用，统一走系统预设模型网关 —— 内置 AI500 雷达 + 三段式决策 + 持仓论点硬检查',
   quant: '纯代码确定性量化引擎（0 Token、毫秒级执行）—— 复用 AI500 雷达与自适应 ATR 止损 / Maker 止盈 / 30s 机械保本追踪，零模型费用',
   ai_native: '实验模式：15 工具全权自由交易 + 旁路情报中枢 + 自进化策略手册，强制保留硬止损/防爆仓物理安全带，默认模拟盘运行',
+  portfolio_quant: 'V4 自研全天候双引擎组合量化（0 Token）：7d 跨截面资金费拥挤度套利（72h 调仓）+ Top12 多周期宏观趋势（24h 调仓）+ 净额死区调仓与 -15% 灾难硬止损',
 };
 
 /** 页面名登记（导航、标题、返回链接、FAQ 全部取这里）。 */

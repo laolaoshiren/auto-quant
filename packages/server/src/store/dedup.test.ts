@@ -111,6 +111,22 @@ function book(over: Partial<Parameters<typeof tradeStore.insert>[0]> = {}): numb
   }).id;
 }
 
+test('短时间同量同出场价再入，两个不同首单不能被相似度判重吞掉', () => {
+  traderId = seedTrader();
+  const common = { quantity: 1, exitPrice: 101, entryFee: 0, exitFee: 0, idempotent: true };
+  const first = book({ ...common, entryPrice: 100, grossPnl: 1, entryOrderId: '101', exitOrderId: '102',
+    openedAt: '2026-09-22T10:00:00Z', closedAt: '2026-09-22T10:01:00Z' });
+  const next = { ...common, entryPrice: 102, grossPnl: -1, entryOrderId: '103', exitOrderId: '104',
+    openedAt: '2026-09-22T10:03:00Z', closedAt: '2026-09-22T10:04:00Z' };
+  const second = book(next);
+  assert.notEqual(first, second);
+  assert.equal(book(next), second);
+  assert.equal(book({ ...next, exitOrderId: null }), second);
+  const rows = tradeStore.list(traderId);
+  assert.equal(rows.length, 2);
+  assert.equal(rows.reduce((acc, t) => acc + t.netPnl, 0), 0);
+});
+
 test('★ 共用同一个平仓单号 = 同一个回合，不看数量也不看时间窗', () => {
   /*
    * 实测那一对：ZECUSDT `#107`（0.009）/ `#120`（0.004）共用 `exit_order_id`

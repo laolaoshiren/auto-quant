@@ -1308,6 +1308,209 @@ export function clampAiNativeConfig(cfg: StrategyConfig): StrategyConfig {
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/*  AutoQuant V4: Dual-Sleeve Portfolio Quant (Carry 7d + Macro CTA Trend)     */
+/* -------------------------------------------------------------------------- */
+
+export interface PortfolioQuantProfileSpec {
+  id: ManagedRiskProfileId;
+  label: string;
+  tagline: string;
+  /** 组合总杠杆硬帽（多空名义绝对值之和 / 权益）。 */
+  maxGrossLeverage: number;
+  /** 引擎 B（Top12 宏观 CTA 趋势）组合权重缩放系数。 */
+  ctaScale: number;
+  /** 引擎 A（7d 资金费拥挤度套利）组合权重缩放系数。 */
+  carryScale: number;
+  /** 单币种净敞口占权益硬上限（如 0.28 = 28%）。 */
+  maxSingleWeight: number;
+  /** 交易所侧灾难硬止损百分比（默认 15%，防黑天鹅爆仓且不扼杀大趋势）。 */
+  catastropheStopPct: number;
+  /** 默认单仓逐仓杠杆（满足强平距 ≥ 2.0×灾难止损）。 */
+  defaultLeverage: number;
+  /** 单仓杠杆硬上限。 */
+  maxLeverage: number;
+  /** 引擎 B（宏观趋势）重算间隔（小时）。 */
+  trendRebalanceHours: number;
+  /** 引擎 A（资金费套利）轮动间隔（小时）。 */
+  carryRebalanceHours: number;
+  /** 同方向调仓死区比例（偏差 < 25% 静默持仓防换手磨损）。 */
+  deadbandRatio: number;
+  /** 同方向调仓最小变动名义额（USDT）。 */
+  minTradeDeltaUsd: number;
+  /** 流动性池最低日均成交额（USDT）。 */
+  minDailyDollarVolUsd: number;
+  /** 日亏熔断线（% 权益）。 */
+  maxDailyLossPercent: number;
+  /** 总回撤熔断线（% 权益）。 */
+  maxTotalDrawdownPercent: number;
+}
+
+/**
+ * AutoQuant V4 双引擎全天候组合量化三档配置（4 年 45 币真实资金费实证宽高原参数）：
+ * - `conservative`（稳健 · 1.2x）：低波稳健复利，最大回撤最浅；
+ * - `balanced`（平衡 · 1.6x · 默认）：4 年年化 +59%~+64%，夏普 1.71~1.93，15/16 季度盈利；
+ * - `aggressive`（进取 · 2.2x）：高复利进攻，4 年年化 +81%~+84%，回撤容忍 35%。
+ */
+export const PORTFOLIO_QUANT_PROFILES: Readonly<Record<ManagedRiskProfileId, PortfolioQuantProfileSpec>> = {
+  conservative: {
+    id: 'conservative',
+    label: '稳健 · 1.2x',
+    tagline: '低杠杆全天候复利，控制回撤优先',
+    maxGrossLeverage: 1.2,
+    ctaScale: 0.42,
+    carryScale: 0.65,
+    maxSingleWeight: 0.22,
+    catastropheStopPct: 15,
+    defaultLeverage: 2,
+    maxLeverage: 3,
+    trendRebalanceHours: 24,
+    carryRebalanceHours: 72,
+    deadbandRatio: 0.25,
+    minTradeDeltaUsd: 10,
+    minDailyDollarVolUsd: 10_000_000,
+    maxDailyLossPercent: 8,
+    maxTotalDrawdownPercent: 22,
+  },
+  balanced: {
+    id: 'balanced',
+    label: '平衡 · 1.6x',
+    tagline: '4年实证主力档 · 收益与回撤最优平衡',
+    maxGrossLeverage: 1.6,
+    ctaScale: 0.55,
+    carryScale: 0.85,
+    maxSingleWeight: 0.28,
+    catastropheStopPct: 15,
+    defaultLeverage: 3,
+    maxLeverage: 3,
+    trendRebalanceHours: 24,
+    carryRebalanceHours: 72,
+    deadbandRatio: 0.25,
+    minTradeDeltaUsd: 10,
+    minDailyDollarVolUsd: 10_000_000,
+    maxDailyLossPercent: 12,
+    maxTotalDrawdownPercent: 28,
+  },
+  aggressive: {
+    id: 'aggressive',
+    label: '进取 · 2.2x',
+    tagline: '高复利进攻档 · 放宽杠杆与回撤容忍',
+    maxGrossLeverage: 2.2,
+    ctaScale: 0.75,
+    carryScale: 1.15,
+    maxSingleWeight: 0.30,
+    catastropheStopPct: 15,
+    defaultLeverage: 3,
+    maxLeverage: 3,
+    trendRebalanceHours: 24,
+    carryRebalanceHours: 72,
+    deadbandRatio: 0.25,
+    minTradeDeltaUsd: 10,
+    minDailyDollarVolUsd: 10_000_000,
+    maxDailyLossPercent: 15,
+    maxTotalDrawdownPercent: 35,
+  },
+};
+
+export const PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES = 240;
+
+export function portfolioQuantProfileFor(profile?: ManagedRiskProfileId | null): PortfolioQuantProfileSpec {
+  return PORTFOLIO_QUANT_PROFILES[profile ?? DEFAULT_MANAGED_RISK_PROFILE] ?? PORTFOLIO_QUANT_PROFILES.balanced;
+}
+
+/**
+ * 构建 V4 组合量化模式的默认 `StrategyConfig`（零 LLM，100% 对齐物理安全底线）。
+ */
+export function buildPortfolioQuantDefaultConfig(
+  profile: ManagedRiskProfileId = DEFAULT_MANAGED_RISK_PROFILE,
+): StrategyConfig {
+  const spec = portfolioQuantProfileFor(profile);
+  const singleRatioCap = Math.min(0.45, Math.round((spec.maxSingleWeight + 0.08) * 100) / 100);
+  return StrategyConfigSchema.parse({
+    name: `V4 组合量化（${spec.label}）`,
+    description: '自研双引擎全天候组合量化（7d 资金费拥挤度套利 + Top12 多周期宏观 CTA 趋势 · 零 LLM）',
+    tradingMode: profile === 'aggressive' ? 'aggressive' : 'conservative',
+    managedRiskProfile: spec.id,
+    coinSource: {
+      sourceType: 'coinpool',
+      staticCoins: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'],
+      useCoinPool: true,
+      useOITop: false,
+      coinPoolLimit: 45,
+      coinPoolRank: 'quote_volume',
+      minQuoteVolume24h: spec.minDailyDollarVolUsd,
+      excludeStablecoins: true,
+      minOpenInterestUsd: 0,
+      oiTopLimit: 10,
+      oiTopWindowHours: 4,
+      minScore: 0,
+    },
+    riskControl: {
+      maxPositions: 16,
+      btcEthMaxLeverage: spec.maxLeverage,
+      altcoinMaxLeverage: spec.maxLeverage,
+      defaultLeverage: spec.defaultLeverage,
+      btcEthMaxPositionValueRatio: singleRatioCap,
+      altcoinMaxPositionValueRatio: singleRatioCap,
+      maxMarginUsage: 90,
+      minPositionSize: 5,
+      minRiskRewardRatio: 0,
+      minConfidence: 0,
+      // 单币最大权重 30% × 15% 灾难止损 = 4.5% 权益风险，给 6% 安全上限不误拦合法组合仓
+      riskPerTradePercent: 6,
+      marginBasedLimit: false,
+      requireStopLoss: true,
+      requireTakeProfit: false,
+      marginMode: 'isolated',
+      priceProtectOnStop: false,
+      fallbackStopLossPercent: spec.catastropheStopPct,
+      fallbackTakeProfitPercent: 45,
+      minStopLossFeeMultiple: 3,
+      breakevenTriggerPercent: 0,
+      trailingStopPercent: 0,
+      pendingEntryTimeoutMinutes: 60,
+      fallbackRoundTripFeeRate: 0.001,
+    },
+    drawdownGuard: {
+      enabled: false,
+    },
+    throttle: {
+      minHoldMinutes: 0,
+      reentryCooldownMinutes: 0,
+      maxEntriesPerCycle: 20,
+      maxEntriesPerHour: 40,
+    },
+    circuitBreaker: {
+      maxDailyLossPercent: spec.maxDailyLossPercent,
+      maxTotalDrawdownPercent: spec.maxTotalDrawdownPercent,
+      safeModeAfterFailures: 3,
+    },
+  });
+}
+
+/** 将指定风险档位应用到 V4 组合量化配置（保留熔断高水位重置点等运行态字段）。 */
+export function applyPortfolioQuantRiskProfile(
+  config: StrategyConfig,
+  profile: ManagedRiskProfileId,
+): StrategyConfig {
+  const base = buildPortfolioQuantDefaultConfig(profile);
+  return {
+    ...base,
+    circuitBreaker: {
+      ...base.circuitBreaker,
+      ...(config.circuitBreaker.watermarkResetAt !== undefined
+        ? { watermarkResetAt: config.circuitBreaker.watermarkResetAt }
+        : {}),
+    },
+  };
+}
+
+/** 将任意已落库的 V4 组合量化配置钳制到所属档位安全边界之内。 */
+export function clampPortfolioQuantConfig(config: StrategyConfig): StrategyConfig {
+  const resolvedProfile = config.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+  return applyPortfolioQuantRiskProfile(config, resolvedProfile);
+}
+
 /**
  * Style presets mirroring the three trading modes. These only seed the
  * *prompt* sections and a few numeric knobs — the user is free to edit

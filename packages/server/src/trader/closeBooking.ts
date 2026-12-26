@@ -76,7 +76,7 @@ export async function entryFeeForOrder(ctx: CloseBookingContext, symbol: string,
     const mine = fills.filter((f) => String(f.orderId) === String(orderId));
     if (mine.length === 0) return 0;
     /* 同上：按结算资产口径取，BNB 抵扣不进 USDT 的 `fee`。 */
-    return Math.abs(ctx.settlementFeeOf(mine, symbol));
+    return ctx.settlementFeeOf(mine, symbol);
   } catch {
     /* 拿不到就按 0：宁可这一列暂时空着，也不要让开仓整个失败。 */
     return 0;
@@ -157,7 +157,7 @@ export async function bookClosedPositionForTrader(
    * previously recorded just the exit leg, understating costs by about half.
    * Falls back to the local arithmetic when the fills are unavailable.
    */
-  const roundTripMatch = await findRoundTripWithScope(ctx, local).catch(() => null);
+  const roundTripMatch = await findRoundTripWithScope(ctx, local, extra?.exitOrderId).catch(() => null);
   const authoritative = roundTripMatch?.trip ?? null;
   const authoritativeIncludesPartial = roundTripMatch?.includesPartial ?? false;
   const closedAt = authoritative?.closedAt || closedAtInput || new Date().toISOString();
@@ -257,23 +257,18 @@ export async function bookClosedPositionForTrader(
   const grossPnl =
     authoritativeIncludesPartial && partialGross !== 0 ? grossRaw - partialGross : grossRaw;
 
-  // When the fills are unavailable we know only the exit leg's commission, and
-  // recording that as zero would be worse than recording half of it — the
-  // reconciliation pass corrects it to the true total shortly afterwards.
   const partialShare =
     authoritativeIncludesPartial && partialQty > 0 && local.quantity > 0
       ? Math.min(partialQty / (partialQty + local.quantity), 1)
       : 0;
-  const entryFeeRaw = authoritative?.entryFee ?? extra?.entryFeeFallback ?? 0;
+  // 成交明细延迟时只取本仓已入账的真实开仓费用；模拟盘传入的估算只覆盖尾仓。
+  const recordedEntryFee = !authoritative && !ctx.isDryRun && local.entry_order_id
+    ? positionStore.sumEntryFeesForPosition(traderId, local.symbol, local.opened_at, local.entry_order_id)
+    : 0;
+  const entryFee = authoritative
+    ? authoritative.entryFee - (authoritativeIncludesPartial ? partialEntryFee : 0)
+    : extra?.entryFeeFallback ?? (recordedEntryFee !== 0 ? recordedEntryFee - partialEntryFee : 0);
   const exitFeeRaw = authoritative?.exitFee ?? exitFeeInput;
-  /*
-   * P1-5：最终平仓精确结算剩余未记账开仓费 `max(0, totalEntryFee - booked_partial_entry_fee)`，
-   * 仅当权威值覆盖整段往返（`authoritativeIncludesPartial`）时扣减已分摊部分；
-   * 回退到 `wantedRemaining` 或本地回退路径时不再二次扣除。
-   */
-  const entryFee = authoritativeIncludesPartial
-    ? Math.max(0, entryFeeRaw - partialEntryFee)
-    : entryFeeRaw;
   /*
    * 分批平仓场景下的平仓手续费优先从 `trades` 中已记账 `manual_partial` 行精确扣减
    * （Maker 减仓与 Taker 终平费率可能不同，按数量比例分摊会失真）；
@@ -301,7 +296,7 @@ export async function bookClosedPositionForTrader(
       /* 查不到拆分行时退回到数量分摊 */
     }
     exitFee = hasPartialExitRows
-      ? Math.max(0, exitFeeRaw - partialExitFee)
+      ? exitFeeRaw - partialExitFee
       : exitFeeRaw * (1 - partialShare);
   }
 
@@ -358,7 +353,7 @@ export async function bookClosedPositionForTrader(
    */
   const closeQuantity =
     partialQty > 0 ? local.quantity : (authoritative?.quantity ?? local.quantity);
-  const resolvedEntryOrderId = authoritative?.entryOrderId || local.entry_order_id || null;
+  const resolvedEntryOrderId = local.entry_order_id || authoritative?.entryOrderId || null;
   const resolvedExitOrderId = authoritative?.exitOrderId || extra?.exitOrderId || null;
   const alreadyBooked = tradeStore.findDuplicate({
     traderId,
@@ -400,7 +395,7 @@ export async function bookClosedPositionForTrader(
        * 上面已经算好了扣减已记部分后的 `grossPnl`/`entryFee`/`exitFee` 与剩余量 `local.quantity`，
        * 必须写扣减后口径，绝不可用整腿原始 `authoritative.*` 覆盖，否则已减仓盈亏会被重复计账。
        */
-      if (authoritativeIncludesPartial && (partialQty > 0 || partialGross !== 0 || partialEntryFee > 0)) {
+      if (authoritativeIncludesPartial && (partialQty > 0 || partialGross !== 0 || partialEntryFee !== 0)) {
         const unitPriceDelta = local.quantity > 0 ? grossPnl / local.quantity : 0;
         const derivedRemExit =
           authoritative.entryPrice > 0 && local.quantity > 0
@@ -419,7 +414,7 @@ export async function bookClosedPositionForTrader(
           entryPrice: authoritative.entryPrice,
           exitPrice: remExitPrice,
           quantity: local.quantity,
-          entryOrderId: authoritative.entryOrderId || null,
+          entryOrderId: resolvedEntryOrderId,
           exitOrderId: authoritative.exitOrderId || null,
         };
       } else {
@@ -451,7 +446,7 @@ export async function bookClosedPositionForTrader(
           entryPrice: authoritative.entryPrice,
           exitPrice: authoritative.exitPrice,
           quantity: authoritative.quantity,
-          entryOrderId: authoritative.entryOrderId || null,
+          entryOrderId: resolvedEntryOrderId,
           exitOrderId: authoritative.exitOrderId || null,
         };
       }
@@ -925,17 +920,14 @@ export async function commissionsForWindow(
 async function findRoundTripWithScope(
   ctx: CloseBookingContext,
   local: PositionRow,
+  exitOrderId?: string | null,
 ): Promise<{ trip: ReconstructedTrade; includesPartial: boolean } | null> {
   const fills = await ctx.getUserTrades(local.symbol, 50);
-  const completed = reconstructRoundTrips(fills);
-
-  /*
-   * The entry order id is the exact discriminator when it is known, and the
-   * local position row does not carry one — so this lookup matches on the
-   * descriptive part (symbol + quantity + entry price). That is a **lookup for
-   * figures**, not a key for overwriting another row: the strict key is written
-   * onto the trade row, and it is the trade row that reconciliation matches on.
-   */
+  // 退出明细可能晚于成交回报。同价同量不保证是同一笔，先核对方向和已知首单号。
+  const completed = reconstructRoundTrips(fills).filter((t) => t.side === local.side);
+  const entryMatches = (t: ReconstructedTrade) =>
+    local.entry_order_id ? t.entryOrderId === local.entry_order_id
+      : !exitOrderId || t.exitOrderIds.includes(exitOrderId);
   const partialQty = Math.max(0, positionStore.partialBooked(ctx.trader.id, local.symbol).qty);
   const wantedTotal = roundTripQueryKey({
     symbol: local.symbol,
@@ -945,6 +937,7 @@ async function findRoundTripWithScope(
   let includesPartial = partialQty > 0;
   let matches = completed.filter(
     (t) =>
+      entryMatches(t) &&
       roundTripQueryKey({ symbol: t.symbol, quantity: t.quantity, entryPrice: t.entryPrice }) ===
       wantedTotal,
   );
@@ -957,6 +950,8 @@ async function findRoundTripWithScope(
     });
     matches = completed.filter(
       (t) =>
+        // 尾仓的真实首单可能在历史窗口外，此时用已知退出单号确认。
+        (entryMatches(t) || (!!exitOrderId && t.exitOrderIds.includes(exitOrderId))) &&
         roundTripQueryKey({ symbol: t.symbol, quantity: t.quantity, entryPrice: t.entryPrice }) ===
         wantedRemaining,
     );

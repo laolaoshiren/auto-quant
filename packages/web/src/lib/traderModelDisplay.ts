@@ -90,6 +90,16 @@ export function resolveTraderModelDisplay(
   models: ReadonlyArray<AiModelSummaryRef> | null | undefined,
   defaultAiModelId?: number | null,
 ): TraderModelDisplay {
+  if (trader.mode === 'portfolio_quant') {
+    return {
+      kind: 'none',
+      name: '0 Token',
+      sub: 'V4 双引擎',
+      title: 'V4 组合量化（资金费拥挤度套利 + 宏观趋势）零 LLM、零 Token 消耗',
+      searchText: '0 token v4 组合量化 双引擎 资金费 趋势 portfolio_quant',
+    };
+  }
+
   if (trader.mode === 'quant') {
     return {
       kind: 'none',

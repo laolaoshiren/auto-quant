@@ -138,6 +138,12 @@ test('★★★ 条件单重启无状态恢复：按 initial.text 前缀区分�
   assert.equal(tpMapped.orderType, 'TAKE_PROFIT_MARKET', '重启无内存 Map 时仍须识别为止盈单，不可当成止损');
   assert.equal(tpMapped.side, 'BUY', '空头止盈 rule=2 + size=0 必须反推出 BUY');
   assert.equal(tpMapped.clientAlgoId, 't-tp-abc123');
+  // price_orders 可能只有嵌套的 initial.size=0，顶层不存在 size。
+  for (const order of [shortStop, shortTp]) {
+    const wire = { ...order };
+    Reflect.deleteProperty(wire, 'size');
+    assert.equal(gatePriceOrderToAlgoResponse(wire, BTC).side, 'BUY');
+  }
 });
 
 test('★★★ 价格保护单响应：契约/数量/价格在 initial 嵌套里（顶层没有）', () => {

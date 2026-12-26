@@ -66,7 +66,7 @@ function toTrade(row: TradeRow): TradeRecord {
     leverage: row.leverage,
     pnl: row.pnl,
     entryFee: row.entry_fee,
-    exitFee: Math.max(0, row.fee - row.entry_fee),
+    exitFee: Number((row.fee - row.entry_fee).toFixed(12)),
     fee: row.fee,
     fundingFee: row.funding_fee,
     netPnl: row.net_pnl,
@@ -562,8 +562,8 @@ export const trades = {
     );
     const entryFee = Number(row?.entry_fee) || 0;
     const fee = Number(row?.fee) || 0;
-    /* 夹到 0 以上：手续费有**退费**的负数情形，此时派生的平仓侧不该变成负成本。 */
-    return { entryFee, exitFee: Math.max(0, fee - entryFee) };
+    // 成交返佣是负成本，按原符号回传。
+    return { entryFee, exitFee: Number((fee - entryFee).toFixed(12)) };
   },
   /**
    * 某机器人的成交记录，**最新在前**，一次一页。`before` 是游标：只返回 `id < before` 的行。
@@ -1202,10 +1202,15 @@ export const trades = {
       }
     }
 
-    const byOrder =
-      input.entryOrderId && input.entryOrderId.length > 0
-        ? 'OR entry_order_id = ?'
-        : '';
+    // 确定的开仓单优先。快速再入时即使价格数量相同，也不能合并首单不同的交易。
+    if (input.entryOrderId) {
+      const entry = getDb().get<{ id: number }>(
+        `SELECT id FROM trades WHERE trader_id = ? AND symbol = ? AND entry_order_id = ?
+           AND close_reason <> 'manual_partial' ORDER BY id ASC LIMIT 1`,
+        input.traderId, input.symbol, input.entryOrderId,
+      );
+      if (entry) return entry.id;
+    }
     /*
      * ## ⚠️ 为什么还要一条按**出场价**的判据
      *
@@ -1275,6 +1280,7 @@ export const trades = {
     const sql = `SELECT id FROM trades
        WHERE trader_id = ? AND symbol = ? AND quantity > 0
          AND close_reason <> 'manual_partial'
+         ${input.entryOrderId ? "AND (entry_order_id IS NULL OR entry_order_id = '')" : ''}
          AND (
               (
                 ABS(quantity - ?) <= MAX(1e-6, ABS(?) * ${DUPLICATE_QUANTITY_TOLERANCE})
@@ -1291,7 +1297,6 @@ export const trades = {
             AND ABS(exit_price - ?) <= MAX(1e-9, ABS(?) * ${DUPLICATE_EXIT_PRICE_TOLERANCE})
             AND ABS(julianday(opened_at) - julianday(?)) * 86400000 <= ${DUPLICATE_OPEN_TOLERANCE_MS}
               )
-              ${byOrder}
          )
        ORDER BY id ASC
        LIMIT 1`;
@@ -1340,7 +1345,6 @@ export const trades = {
       input.exitPrice,
       input.openedAt,
     ];
-    if (byOrder) params.push(String(input.entryOrderId));
 
     const row = getDb().get<{ id: number }>(sql, ...params);
     return row?.id ?? null;

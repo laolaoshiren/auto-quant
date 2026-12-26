@@ -1328,8 +1328,13 @@ async function renderRace(deps: TelegramBotDeps, tab: RaceTabKey = 'pnl'): Promi
         { text: '费用', align: 'right' },
       ],
       modelRows.slice(0, 10).map((x) => {
-        if (x.r.trader.mode === 'quant') {
-          return [x.bot, '纯量化', '0ms', theme === 'pills' ? rtPill('免费', 'success') : '免费'];
+        if (x.r.trader.mode === 'quant' || x.r.trader.mode === 'portfolio_quant') {
+          return [
+            x.bot,
+            x.r.trader.mode === 'portfolio_quant' ? 'V4组合' : '纯量化',
+            '0ms',
+            theme === 'pills' ? rtPill('免费', 'success') : '免费',
+          ];
         }
         if (!x.aiNative) {
           return [`${x.r.isLive ? '⚡ ' : ''}${x.bot}`, '托管', '—', '—'];

@@ -99,7 +99,7 @@ const log = createLogger('api');
  * - 其余显式绑定模型（含 `strategy`）：按 `trader.aiModelId` 解析。
  */
 export function resolveBillingModelName(trader: Trader): string {
-  if (trader.mode === 'quant') return '';
+  if (trader.mode === 'quant' || trader.mode === 'portfolio_quant') return '';
   if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
     return resolveExplicitDefaultAiModel()?.model ?? '';
   }

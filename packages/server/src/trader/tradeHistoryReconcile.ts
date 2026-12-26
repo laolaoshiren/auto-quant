@@ -790,8 +790,8 @@ export async function reconcileTradeHistoryForTrader(
         const partialFunding = partialRows.reduce((s, r) => s + r.fundingFee, 0);
         const remQty = Math.max(0, trip.quantity - partialQty);
         const remGross = trip.grossPnl - partialGross;
-        const remEntryFee = Math.max(0, trip.entryFee - partialEntryFee);
-        const remExitFee = Math.max(0, trip.exitFee - partialExitFee);
+        const remEntryFee = trip.entryFee - partialEntryFee;
+        const remExitFee = trip.exitFee - partialExitFee;
         const remFunding = funding - partialFunding;
         /*
          * BUG-3A 修复：分批平仓回合的尾仓行（含补录与修正）只写剩余腿真实出场均价，
@@ -1536,15 +1536,12 @@ export async function reconcileTradeHistoryForTrader(
         0,
       );
       const bookedPartialEntryFees = openPositions.reduce(
-        (sum, p) => sum + Math.max(0, Number(p.booked_partial_entry_fee) || 0),
+        (sum, p) => sum + (Number(p.booked_partial_entry_fee) || 0),
         0,
       );
       return {
         /* 扣除部分减仓已计入 `trades.entry_fee` 的开仓费，消除 `platformSelf` 与 `openEntryFees` 双重扣减。 */
-        entryFees: Math.max(
-          0,
-          orderStore.openEntryCostsForAccount(openPositions) - bookedPartialEntryFees,
-        ),
+        entryFees: orderStore.openEntryCostsForAccount(openPositions) - bookedPartialEntryFees,
         funding,
       };
     } catch {

@@ -5,14 +5,17 @@ import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
+  PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES,
+  PORTFOLIO_QUANT_PROFILES,
   isAiDriven,
   isAiNative,
+  isPortfolioQuant,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
   type TraderMode,
 } from '@aq/shared';
-import { Activity, Bot, Check, Cpu, Flame, FlaskConical, Lock, Scale, Shield, TriangleAlert } from 'lucide-react';
+import { Activity, Bot, Check, Cpu, Flame, FlaskConical, Layers, Lock, Scale, Shield, TriangleAlert } from 'lucide-react';
 import {
   api,
   type AiModelRow,
@@ -168,16 +171,20 @@ export function DrawerSectionHeader({
 export function RiskProfileComparisonCards({
   value,
   onChange,
+  mode,
   disabled = false,
 }: {
   value: ManagedRiskProfileId;
   onChange: (next: ManagedRiskProfileId) => void;
+  mode?: TraderMode;
   disabled?: boolean;
 }) {
+  const isV4 = mode !== undefined && isPortfolioQuant(mode);
   return (
-    <div role="radiogroup" aria-label="智能托管风控护栏档位" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+    <div role="radiogroup" aria-label={isV4 ? 'V4 组合量化杠杆档位' : '智能托管风控护栏档位'} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
       {MANAGED_RISK_PROFILE_IDS.map((id) => {
         const spec = MANAGED_RISK_PROFILES[id];
+        const v4 = PORTFOLIO_QUANT_PROFILES[id];
         const Icon = PROFILE_ICON[id];
         const active = value === id;
         return (
@@ -187,7 +194,7 @@ export function RiskProfileComparisonCards({
             role="radio"
             aria-checked={active}
             disabled={disabled}
-            title={managedRiskProfileTitle(id)}
+            title={managedRiskProfileTitle(id, mode)}
             onClick={() => onChange(id)}
             className={cn(
               'flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition',
@@ -218,26 +225,47 @@ export function RiskProfileComparisonCards({
               </span>
             </div>
 
-            <div className="w-full space-y-0.5 border-t border-base-750/80 pt-1.5 text-[11px]">
-              <div className="flex items-center justify-between text-ink-mid">
-                <span>杠杆上限</span>
-                <span className="num font-semibold text-ink-hi">
-                  {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
-                </span>
+            {isV4 ? (
+              <div className="w-full space-y-0.5 border-t border-base-750/80 pt-1.5 text-[11px]">
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>组合总杠杆</span>
+                  <span className="num font-semibold text-ink-hi">≤ {v4.maxGrossLeverage}x</span>
+                </div>
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>单币 · 止损</span>
+                  <span className="num font-semibold text-ink-hi">
+                    ≤{Math.round(v4.maxSingleWeight * 100)}% · -{v4.catastropheStopPct}%
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-ink-lo">
+                  <span>日亏 · 总回撤</span>
+                  <span className="num">
+                    {v4.maxDailyLossPercent}% · {v4.maxTotalDrawdownPercent}%
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between text-ink-mid">
-                <span>单笔 · 持仓</span>
-                <span className="num font-semibold text-ink-hi">
-                  {spec.riskPerTradePercent}% · {spec.maxPositions}仓
-                </span>
+            ) : (
+              <div className="w-full space-y-0.5 border-t border-base-750/80 pt-1.5 text-[11px]">
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>杠杆上限</span>
+                  <span className="num font-semibold text-ink-hi">
+                    {spec.btcEthMaxLeverage}/{spec.altcoinMaxLeverage}x
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>单笔 · 持仓</span>
+                  <span className="num font-semibold text-ink-hi">
+                    {spec.riskPerTradePercent}% · {spec.maxPositions}仓
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-ink-lo">
+                  <span>日亏熔断</span>
+                  <span className="num">
+                    {spec.maxDailyLossPercent}% · 保证金≤{spec.maxMarginUsage}%
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center justify-between text-ink-lo">
-                <span>日亏熔断</span>
-                <span className="num">
-                  {spec.maxDailyLossPercent}% · 保证金≤{spec.maxMarginUsage}%
-                </span>
-              </div>
-            </div>
+            )}
           </button>
         );
       })}
@@ -254,21 +282,28 @@ const MODE_OPTIONS: ReadonlyArray<{
   label: string;
   desc: string;
   badge: string | null;
-  badgeTone?: 'accent' | 'warn';
+  badgeTone?: 'accent' | 'warn' | 'up';
   icon: typeof Cpu;
 }> = [
   {
+    id: 'portfolio_quant',
+    label: MODE_LABEL.portfolio_quant,
+    desc: '自研双引擎 · 7d 资金费套利 + 宏观趋势',
+    badge: '自研主力',
+    badgeTone: 'up',
+    icon: Layers,
+  },
+  {
     id: 'ai_managed',
     label: MODE_LABEL.ai_managed,
-    desc: 'AI 自主选币与调参',
-    badge: '推荐',
-    badgeTone: 'accent',
+    desc: 'AI 自主选币与调参（旧 15m 路线）',
+    badge: null,
     icon: Cpu,
   },
   {
     id: 'quant',
     label: MODE_LABEL.quant,
-    desc: '零 LLM · 毫秒级量化引擎',
+    desc: '零 LLM · 旧 15m 规则对照',
     badge: '0 Token',
     badgeTone: 'accent',
     icon: Activity,
@@ -311,11 +346,11 @@ export function NewTraderModal({
   const [dryRun, setDryRun] = useState(true);
   const [aiModelId, setAiModelId] = useState<number | ''>('');
   const [strategyId, setStrategyId] = useState<number | ''>('');
-  const [mode, setMode] = useState<TraderMode>('ai_managed');
+  const [mode, setMode] = useState<TraderMode>('portfolio_quant');
   const [managedRiskProfile, setManagedRiskProfile] = useState<ManagedRiskProfileId>(
     DEFAULT_MANAGED_RISK_PROFILE,
   );
-  const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(15);
+  const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
   const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -356,6 +391,11 @@ export function NewTraderModal({
     setMode(nextMode);
     setExperimentalLiveAck(false);
     setError(null);
+    if (isPortfolioQuant(nextMode)) {
+      setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
+      setAiModelId('');
+      return;
+    }
     if (isAiNative(nextMode)) {
       // AI 原生实验模式默认严格落到纯模拟盘 + 100 USDT（与纯量化基准 1:1 公平赛马）
       setExchangeAccountId('');
@@ -364,6 +404,9 @@ export function NewTraderModal({
       setCycleIntervalMinutes(AI_NATIVE_SAFETY_BOUNDS.defaultCycleIntervalMinutes);
       setAiModelId('');
       return;
+    }
+    if (isPortfolioQuant(mode) && cycleIntervalMinutes === PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES) {
+      setCycleIntervalMinutes(15);
     }
     if (isAiNative(mode) && paperBalance === String(AI_NATIVE_DEFAULT_PAPER_BALANCE)) {
       setPaperBalance('1000');
@@ -383,10 +426,10 @@ export function NewTraderModal({
     setBaselineWarning(null);
     setCreatedPending(null);
     setName('');
-    setMode('ai_managed');
+    setMode('portfolio_quant');
     setManagedRiskProfile(DEFAULT_MANAGED_RISK_PROFILE);
     setPaperBalance('1000');
-    setCycleIntervalMinutes(15);
+    setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
     setExperimentalLiveAck(false);
     void Promise.all([api.exchangeAccounts(), api.aiProviders(), api.strategies(), api.catalog()])
       .then(([accountRows, providersData, strategyRows, catalogData]) => {
@@ -721,11 +764,17 @@ export function NewTraderModal({
               <div className="space-y-2.5 rounded-lg border border-base-750 bg-base-850/40 p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
-                    {mode === 'quant'
-                      ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
-                      : '智能托管护栏档位对比（运行中可随时热切换）'}
+                    {mode === 'portfolio_quant'
+                      ? 'V4 双引擎杠杆档位（零 LLM · 资金自适应 ≤8–16 仓 · 运行中可热切换）'
+                      : mode === 'quant'
+                        ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
+                        : '智能托管护栏档位对比（运行中可随时热切换）'}
                   </span>
-                  {mode === 'quant' ? (
+                  {mode === 'portfolio_quant' ? (
+                    <Badge tone="up" className="num">
+                      零 LLM · 7d 资金费 + 宏观趋势
+                    </Badge>
+                  ) : mode === 'quant' ? (
                     <Badge tone="up" className="num">
                       零 LLM · 确定性引擎
                     </Badge>
@@ -743,7 +792,13 @@ export function NewTraderModal({
                 <RiskProfileComparisonCards
                   value={managedRiskProfile}
                   onChange={setManagedRiskProfile}
+                  mode={mode}
                 />
+                {mode === 'portfolio_quant' && (
+                  <p className="text-[11px] leading-relaxed text-ink-lo">
+                    默认按 4h（240m）周期对齐检查：宏观趋势每 24h 重算、7d 资金费拥挤度套利每 72h 轮动（带 2K 迟滞防磨损），同币多空内部净额轧差 + 25% 死区静默持仓，每笔均挂交易所侧 -15% 灾难硬止损。
+                  </p>
+                )}
                 {mode === 'ai_managed' && (
                   <div className="space-y-2 border-t border-base-750/80 pt-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-1 text-xs">

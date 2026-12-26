@@ -407,7 +407,8 @@ function addCommission(
   settlementAsset: string,
   isEntry: boolean,
 ): void {
-  if (!(amount > 0)) return;
+  // 成交返佣是负成本，不能截零。
+  if (!Number.isFinite(amount) || amount === 0) return;
   if (!asset || asset === settlementAsset) {
     leg.fee += amount;
     if (isEntry) leg.entryFee += amount;

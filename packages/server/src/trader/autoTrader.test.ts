@@ -2433,7 +2433,7 @@ test('运行期确实没记的回合，对账必须补录（#4 POWERUSDT 那种�
   assert.ok(Math.abs(rows[0]!.pnl - 0.6563) < 1e-9, '毛盈亏取自交易所，不得重算');
 });
 
-test('★ 同标的、同数量、同入场价的两个回合：必须按开仓时刻挑对那一个', async () => {
+test('★ 同标的、同数量、同入场价的两个回合：必须按真实开仓单号挑对那一个', async () => {
   /*
    * Why this test exists —— 实盘事故（用户的原话：
    * 「机器人未运行时平仓是什么意思？首先我没有关闭过机器人」）。
@@ -2450,7 +2450,7 @@ test('★ 同标的、同数量、同入场价的两个回合：必须按开仓�
    * —— 界面上就成了「机器人未运行时平仓」，而机器人从头到尾没停过、
    * WS 推来了成交、那张止损单在库里是 `FILLED`、本地持仓行也带着 `stop_order_id`。
    *
-   * 这个用例把那两个回合一起摆出来，断言挑中的是**开仓时刻更近**的那一个，
+   * 这个用例把那两个回合一起摆出来，断言挑中的是**开仓单号相符**的那一个，
    * 而且它必须是**运行期记账**（`source: 'bot'`）而不是补录。
    */
   const broker = new FakeBroker();
@@ -2491,15 +2491,20 @@ test('★ 同标的、同数量、同入场价的两个回合：必须按开仓�
     fill(1, 9001, 'BUY', price, earlier, 0),
     fill(2, 9002, 'SELL', price + 100, earlier + 600_000, 20),
     /* ② **本次**的回合 —— 出场价在入场价**之下**，用它来区分挑中的是哪一个。 */
-    fill(3, 9003, 'BUY', price, entryAt, 0),
+    fill(3, Number(open.entry_order_id), 'BUY', price, entryAt, 0),
     fill(4, 9004, 'SELL', price - 100, entryAt + 300_000, -20),
   ];
   broker.simulateExchangeClose();
 
-  await buildTrader(broker, '<decision>[]</decision>').runReconcile();
-
+  // 首次历史同步时新平仓仍在落盘，随后运行期查成交可见。
+  // 如果第一遍已经含完整成交及正确单号，会由历史对账先补录，无法覆盖运行期分支。
+  let reads = 0;
+  broker.getUserTrades = async () => ++reads === 1 ? broker.userTrades.slice(0, 3) : broker.userTrades;
+  const trader = buildTrader(broker, '<decision>[]</decision>');
+  await trader.runReconcile();
   const rows = tradeStore.list(traderId);
   const mine = rows.find((t) => t.exitPrice < price);
+  assert.equal(mine?.pnl, -20, '必须使用该回合的交易所毛盈亏');
   assert.ok(
     mine,
     `必须有一行是**本次**那个回合（出场 ${price - 100}）。实际：` +

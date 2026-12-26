@@ -582,6 +582,27 @@ export class GateMarket {
     return out;
   }
 
+  /**
+   * 兼容 `BinanceMarketData.fundingRateHistory` 的时间窗资金费历史接口（升序）。
+   * 供 V4 组合量化资金费套利引擎双所统一消费。
+   */
+  async fundingRateHistory(
+    symbol: string,
+    startTime: number,
+    endTime: number,
+    limit = 1000,
+  ): Promise<Array<{ fundingTime: number; fundingRate: number }>> {
+    try {
+      const rows = await this.fundingRate(symbol, Math.min(limit, GATE_FUNDING_RATE_MAX_LIMIT));
+      return rows
+        .filter((r) => r.time >= startTime && r.time <= endTime)
+        .map((r) => ({ fundingTime: r.time, fundingRate: r.fundingRate }));
+    } catch (error) {
+      log.debug(`Gate fundingRateHistory failed for ${symbol}: ${(error as Error).message}`);
+      return [];
+    }
+  }
+
   /** 可交易合约列表（排除已下线的）。**这是本项目的 symbols 名单**。 */
   async contractInfos(force = false): Promise<GateContractInfo[]> {
     const map = await this.contractInfoMap(force);

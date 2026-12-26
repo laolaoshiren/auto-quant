@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { defaultStrategyConfig } from '@aq/shared';
+import { defaultStrategyConfig, type Decision } from '@aq/shared';
+import type { BinanceAlgoOrderResponse } from '../binance/types.js';
 
 import { closeDb, getDb, initDb } from '../db/index.js';
 import {
@@ -16,6 +17,9 @@ import {
 } from '../store/repositories.js';
 import {
   cancelSymbolOrdersRespectingPeersForTrader,
+  executeAdjustForTrader,
+  hasLiveStopForTrader,
+  recoverStopAfterCancelFailure,
   type ProtectionFlowContext,
 } from './protectionFlow.js';
 
@@ -252,4 +256,127 @@ test('共享账户多保护单撤单：全部成功时同步清掉本地止损�
   assert.equal(statusOf(traderId, 'sl-own'), 'CANCELED');
   assert.equal(statusOf(traderId, 'tp-own'), 'CANCELED');
   assert.equal(warnCount, 0);
+});
+
+// 查询每次都读取当前挂单，避免只看请求次数却漏掉撤旧成功后止损实际消失。
+function setupAdjustment(shared: boolean) {
+  const traderId = seedTrader();
+  const symbol = 'SOLUSDT';
+  seedOrders(traderId, symbol);
+  const cancelled: string[] = [];
+  const placed: string[] = [];
+  const stops = new Map(shared ? [['sl-peer', 97], ['sl-own', 95]] : [['sl-own', 95]]);
+  const ctx = makeCtx({
+    traderId, peerSymbols: shared ? [symbol] : [],
+    algoOrders: [],
+    regularOrders: [{ orderId: 'tp-own', type: 'LIMIT', reduceOnly: true }],
+    cancelImpl: async (_, id) => {
+      cancelled.push(id);
+      return stops.delete(id); // 止损撤成，止盈撤失败
+    },
+  });
+  ctx.registry.get = () => undefined;
+  ctx.effectivePositions = async () => [{
+    symbol, side: 'long', quantity: 1, entryPrice: 100, markPrice: 101, leverage: 5,
+    liquidationPrice: null, unrealizedPnl: 1, unrealizedPnlPercent: 5,
+    marginUsed: 20, notional: 101, marginType: 'isolated',
+  }];
+  const algo = (id: string, price: number) => ({
+    symbol, algoId: id, side: 'SELL', algoStatus: 'NEW', orderType: 'STOP_MARKET',
+    triggerPrice: String(price), closePosition: true,
+  } as BinanceAlgoOrderResponse);
+  ctx.broker.getOpenAlgoOrders = async () => [...stops].map(([id, price]) => algo(id, price));
+  ctx.broker.getAlgoOrder = async (id) => stops.has(String(id)) ? algo(String(id), stops.get(String(id))!) : 'not-found';
+  ctx.broker.placeOrder = async (req) => {
+    placed.push(req.type);
+    assert.equal(req.type, 'STOP_MARKET');
+    assert.equal(req.closePosition, true);
+    assert.equal(req.side, 'SELL');
+    stops.set('sl-new', req.triggerPrice!);
+    return {
+      kind: 'algo', id: 'sl-new', clientId: 'c-new', symbol, side: req.side, type: req.type,
+      status: 'NEW', terminal: false, executedQty: 0, avgPrice: 0, triggerPrice: req.triggerPrice,
+      raw: algo('sl-new', req.triggerPrice!),
+    };
+  };
+  const decision: Decision = {
+    symbol, action: 'adjust_protection', stopLoss: 97, takeProfit: 119,
+    confidence: 90, reasoning: 'test', leverage: 5, positionSizeUsd: 0, riskUsd: 0,
+    reducePercent: null, reduceQuantity: null, setupScore: null, setupScoreBasis: '', adjustments: [],
+  };
+  return { ctx, decision, cancelled, placed, stops, local: () => positionStore.getOpenBySymbol(traderId, symbol)! };
+}
+
+test('止损撤成但止盈撤失败时，放弃调整并只恢复原止损', async () => {
+  const { ctx, decision, cancelled, placed, stops, local } = setupAdjustment(false);
+  const result = await executeAdjustForTrader(ctx, decision);
+  assert.equal(result.status, 'failed');
+  assert.deepEqual(cancelled, ['sl-own', 'tp-own']);
+  assert.deepEqual(placed, ['STOP_MARKET']);
+  assert.equal(stops.get('sl-new'), 95);
+  assert.equal(local().stop_order_id, 'sl-new');
+  assert.equal(local().tp_order_id, 'tp-own');
+  assert.equal(statusOf(ctx.traderId, 'tp-own'), 'NEW');
+});
+
+test('共享账户同价他机止损排在首位时，不能认领或撤销该单', async () => {
+  const { ctx, decision, cancelled, stops, local } = setupAdjustment(true);
+  assert.equal(await hasLiveStopForTrader(ctx, decision.symbol, 97), 'no');
+  const result = await executeAdjustForTrader(ctx, { ...decision, takeProfit: null });
+  assert.equal(result.status, 'ok');
+  assert.equal(local().stop_order_id, 'sl-new');
+  assert.deepEqual(cancelled, ['sl-own']);
+  assert.equal(stops.get('sl-peer'), 97);
+});
+
+test('撤单回查失败不等同于确认缺失，不能盲目补单或平仓', async () => {
+  const { ctx, placed, local } = setupAdjustment(false);
+  ctx.broker.getOpenAlgoOrders = async () => { throw new Error('timeout'); };
+  ctx.broker.getAlgoOrder = async () => null;
+  assert.match(await recoverStopAfterCancelFailure(ctx, local()), /无法确认/);
+  assert.deepEqual(placed, []);
+});
+
+test('非平仓 STOP 不提供保护，不能掩盖本机止损缺失', async () => {
+  const { ctx, local, placed, stops } = setupAdjustment(false);
+  stops.delete('sl-own');
+  const read = ctx.broker.getOpenAlgoOrders;
+  ctx.broker.getOpenAlgoOrders = async () => [
+    { algoId: 'entry', side: 'SELL', orderType: 'STOP_MARKET', algoStatus: 'NEW',
+      triggerPrice: '95', closePosition: false, reduceOnly: false } as BinanceAlgoOrderResponse,
+    ...await read(),
+  ];
+  await recoverStopAfterCancelFailure(ctx, local());
+  assert.deepEqual(placed, ['STOP_MARKET']);
+  assert.equal(local().stop_order_id, 'sl-new');
+});
+
+test('止损返回已过期的单号，回查确认无保护后才应急减险，不能误报恢复成功', async () => {
+  const { ctx, stops, local } = setupAdjustment(false);
+  stops.clear();
+  const actions: string[] = [];
+  ctx.broker.getPositions = ctx.effectivePositions;
+  ctx.broker.waitForFill = async (order) => order;
+  ctx.broker.getUserTrades = async () => [];
+  ctx.broker.cancelAllOrders = async () => undefined;
+  ctx.broker.placeOrder = async (req) => {
+    actions.push(req.type);
+    const exit = req.type === 'MARKET';
+    if (exit) assert.ok(req.reduceOnly);
+    return { id: exit ? 'exit' : 'expired', kind: exit ? 'order' : 'algo',
+      clientId: 'test', symbol: req.symbol, type: req.type, side: req.side,
+      status: exit ? 'FILLED' : 'EXPIRED', terminal: true, executedQty: exit ? 1 : 0,
+      avgPrice: exit ? 101 : 0, raw: {} as BinanceAlgoOrderResponse };
+  };
+  let booked = 0;
+  ctx.bookClosedPosition = async (position, reason) => {
+    assert.equal(reason, 'protection_unavailable');
+    booked++;
+    positionStore.close(position.id);
+    return { netPnl: 1, grossPnl: 1, exitPrice: 101, quantity: 1 };
+  };
+  const outcome = await recoverStopAfterCancelFailure(ctx, local());
+  assert.deepEqual(actions, ['STOP_MARKET', 'MARKET']);
+  assert.equal(booked, 1);
+  assert.match(outcome, /紧急平仓/);
 });

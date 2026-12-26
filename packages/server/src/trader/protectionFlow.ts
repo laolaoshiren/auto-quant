@@ -30,13 +30,13 @@ import {
 } from '@aq/shared';
 import type { ExchangePosition } from '../binance/broker.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
-import type { BinanceUserTrade } from '../binance/types.js';
+import type { BinanceAlgoOrderResponse, BinanceOrderResponse, BinanceUserTrade } from '../binance/types.js';
 import { managedThesisStore } from '../managed/thesis.js';
 import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
 import { isApprovedAdjust, type ManagedWideTrailFloor } from '../risk/engine.js';
 import { orders as orderStore, positions as positionStore } from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
-import { fallbackStopPrice } from './positionReconcile.js';
+import { fallbackStopPrice, isProtectiveOrder } from './positionReconcile.js';
 import {
   isNoPositionError,
   isPostOnlyRejectError,
@@ -97,6 +97,33 @@ export interface ProtectionFlowContext {
   toPositionView(row: PositionRow, snapshots: Map<string, MarketSnapshot>): PositionView;
 }
 
+/** 同标的有其他机器人时，识别、复核与撤单必须使用相同的归属规则。 */
+export function protectionOrderFilter(ctx: ProtectionFlowContext, symbol: string, newStopId?: string | null) {
+  const shared = ctx.otherTraderOpenSymbolsOnAccount().has(symbol);
+  const local = positionStore.getOpenBySymbol(ctx.traderId, symbol);
+  const side = local ? (local.side === 'long' ? 'SELL' : 'BUY') : null;
+  const stopIds = new Set<string>();
+  const targetIds = new Set<string>();
+  if (shared) {
+    if (local?.stop_order_id) stopIds.add(local.stop_order_id);
+    if (newStopId) stopIds.add(newStopId);
+    if (local?.tp_order_id) targetIds.add(local.tp_order_id);
+    for (const row of orderStore.unsettled(ctx.traderId, new Date(Date.now() + 60_000).toISOString())) {
+      if (row.symbol !== symbol || !row.exchangeOrderId) continue;
+      if (row.purpose === 'stop_loss') stopIds.add(row.exchangeOrderId);
+      if (row.purpose === 'take_profit') targetIds.add(row.exchangeOrderId);
+    }
+  }
+  return (o: BinanceAlgoOrderResponse | BinanceOrderResponse): boolean => {
+    if (o.symbol && o.symbol !== symbol) return false;
+    if (!isProtectiveOrder(o, side)) return false;
+    if (!shared) return true;
+    const id = String('algoId' in o ? o.algoId : o.orderId);
+    const type = 'orderType' in o ? o.orderType : o.type;
+    return type?.includes('STOP') ? stopIds.has(id) : targetIds.has(id);
+  };
+}
+
 /** 仅撤本机保护单（当同账户他机也持有/挂单该标的时）或撤该标的全部挂单，避免误杀共享账户持仓单。 */
 export async function cancelSymbolOrdersRespectingPeersForTrader(
   ctx: ProtectionFlowContext,
@@ -107,8 +134,7 @@ export async function cancelSymbolOrdersRespectingPeersForTrader(
   if (!ctx.isDryRun && ctx.otherTraderOpenSymbolsOnAccount().has(symbol)) {
     try {
       // 共享账户只撤本机保护单，但逐张撤销失败必须向上传播。
-      // 吞掉这里的失败会让手工/模型平仓误以为旧条件单已经消失，
-      // 旧的 closePosition 单随后仍可能在空仓后反向开仓。
+      // 不得将交易所尚未确认撤销的保护单提前标记为已撤。
       await cancelAllProtectionForTrader(ctx, symbol, { stop: true, target: true }, true, cancelSource);
       return true;
     } catch (error) {
@@ -142,18 +168,7 @@ export async function cancelAllProtectionForTrader(
     kind.includes('TAKE_PROFIT') || (kind === 'LIMIT' && reduceOnly === true);
   const wanted = (kind: string, reduceOnly?: boolean): boolean =>
     (kinds.stop && isStopKind(kind)) || (kinds.target && isTargetKind(kind, reduceOnly));
-  const otherTraderOwns = ctx.otherTraderOpenSymbolsOnAccount().has(symbol);
-  const ownIds = new Set<string>();
-  if (otherTraderOwns) {
-    const localPos = positionStore.getOpenBySymbol(ctx.traderId, symbol);
-    if (localPos?.stop_order_id) ownIds.add(String(localPos.stop_order_id));
-    if (localPos?.tp_order_id) ownIds.add(String(localPos.tp_order_id));
-    for (const row of orderStore.unsettled(ctx.traderId, new Date(Date.now() + 60_000).toISOString())) {
-      if (row.symbol === symbol && row.exchangeOrderId) {
-        ownIds.add(String(row.exchangeOrderId));
-      }
-    }
-  }
+  const accepts = protectionOrderFilter(ctx, symbol);
   let cancelled = 0;
   let cancelledStop = 0;
   let cancelledTarget = 0;
@@ -171,7 +186,7 @@ export async function cancelAllProtectionForTrader(
       if (!wanted(kind)) continue;
       const id = String((order as { algoId?: string | number }).algoId ?? '');
       if (id === '') continue;
-      if (otherTraderOwns && !ownIds.has(id)) continue;
+      if (!accepts(order)) continue;
       let errMsg: string | null = null;
       const ok = await ctx.broker.cancelOrder(symbol, id, 'algo').catch((err) => {
         errMsg = (err as Error)?.message ?? String(err);
@@ -194,7 +209,7 @@ export async function cancelAllProtectionForTrader(
       if (!wanted(kind, reduceOnly)) continue;
       const id = String((order as { orderId?: string | number }).orderId ?? '');
       if (id === '') continue;
-      if (otherTraderOwns && !ownIds.has(id)) continue;
+      if (!accepts(order)) continue;
       let errMsg: string | null = null;
       const ok = await ctx.broker.cancelOrder(symbol, id, 'order').catch((err) => {
         errMsg = (err as Error)?.message ?? String(err);
@@ -359,6 +374,13 @@ export async function placeProtectionForTrader(
           raw: placed.raw,
         });
 
+        // 条件单即使有单号也可能已失效。保留真实回执，不把终态交给上层当作活止损。
+        if (isStop && !ctx.isDryRun && (placed.terminal || placed.status !== 'NEW' || !placed.id)) {
+          const reason = `${input.symbol} 止损未处于有效挂单状态（${placed.status}）。`;
+          ctx.emit('error', reason);
+          input.onFailure?.(reason);
+          return null;
+        }
         return {
           id: placed.id,
           triggerPrice: authoritativeTrigger,
@@ -637,13 +659,15 @@ export async function hasLiveStopForTrader(
   ctx: ProtectionFlowContext,
   symbol: string,
   expectedStop: number | null,
+  newStopId?: string | null,
 ): Promise<'yes' | 'no' | 'unknown'> {
+  const accepts = protectionOrderFilter(ctx, symbol, newStopId);
   return ctx.broker
     .getOpenAlgoOrders(symbol)
     .then((orders): 'yes' | 'no' => {
       const found = orders.some((o) => {
         const kind = String((o as { orderType?: string }).orderType ?? '');
-        if (!kind.includes('STOP')) return false;
+        if (!kind.includes('STOP') || !accepts(o)) return false;
         const trigger = Number((o as { triggerPrice?: string | number }).triggerPrice ?? 0);
         if (!(trigger > 0)) return false;
         if (expectedStop === null) return true;
@@ -664,6 +688,79 @@ export async function hasLiveStopForTrader(
       return found ? 'yes' : 'no';
     })
     .catch((): 'unknown' => 'unknown');
+}
+
+/**
+ * 批撤非原子：止损已撤、止盈撤失败也会抛错。此时放弃原操作，
+ * 先查实有无本机止损；只补缺失的止损，不再撤单或覆盖仍在场的止盈。
+ */
+export async function recoverStopAfterCancelFailure(
+  ctx: ProtectionFlowContext,
+  local: PositionRow,
+): Promise<string> {
+  if (ctx.isDryRun) return '模拟仓沿用本地保护位。';
+  const { symbol, stop_loss: stop, stop_order_id: oldId } = local;
+  const warnUnknown = (reason: string) => {
+    const detail = `${symbol} ${reason}，无法确认止损保护，请立即核查交易所。`;
+    ctx.emit('error', detail);
+    return detail;
+  };
+  let state = await hasLiveStopForTrader(ctx, symbol, null);
+  if (state !== 'yes' && oldId) {
+    const previous = await ctx.broker.getAlgoOrder(oldId).catch(() => null);
+    if (previous && previous !== 'not-found' && previous.algoStatus === 'NEW' &&
+        previous.orderType?.includes('STOP') && Number(previous.triggerPrice) > 0 &&
+        protectionOrderFilter(ctx, symbol)(previous)) {
+      state = 'yes';
+    } else if (previous === 'not-found' || (previous && previous.algoStatus !== 'NEW')) {
+      state = 'no';
+    }
+  }
+  if (state === 'yes') return '已回查确认本机止损仍在。';
+  if (state === 'unknown') return warnUnknown('撤单后回查失败');
+
+  const positions = await ctx.effectivePositions(symbol).catch(() => null);
+  if (positions?.length === 0) {
+    await ctx.bookVanishedPosition(local);
+    await ctx.settleStaleOrders(symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+    return '交易所已空仓，已转入平仓对账。';
+  }
+  const live = positions?.find((p) => p.symbol === symbol && p.side === local.side && p.quantity > 0);
+  if (positions && !live) return warnUnknown('持仓方向或数量与本地不符');
+  const quantity = live ? Math.min(local.quantity, live.quantity) : local.quantity;
+  const mark = live?.markPrice ?? 0;
+  const isLong = local.side === 'long';
+  if (stop !== null && stop > 0 && (mark <= 0 || (isLong ? stop < mark : stop > mark))) {
+    const restored = await placeProtectionForTrader(ctx, {
+      traderId: ctx.traderId, symbol, quantity, side: isLong ? 'SELL' : 'BUY',
+      type: 'STOP_MARKET', purpose: 'stop_loss', triggerPrice: stop, skipPreCancel: true,
+    });
+    // 给交易所挂单列表短暂同步时间；回执丢失或单号冲突时也要核实是否已有止损。
+    const price = restored?.triggerPrice ?? stop;
+    const check = () => hasLiveStopForTrader(ctx, symbol, restored ? price : null, restored?.id);
+    let confirmed = await check();
+    if (confirmed === 'no' && restored) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      confirmed = await check();
+    }
+    if (restored && confirmed !== 'no') {
+      positionStore.setProtection(ctx.traderId, symbol, price, local.take_profit, restored.id, local.tp_order_id);
+      await ctx.settleStaleOrders(symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+      if (confirmed === 'unknown') return warnUnknown('止损补挂已受理但回查失败');
+      ctx.emit('warn', `${symbol} 撤单部分失败，已补回原止损 ${price}。`);
+      return '已补回原止损。';
+    }
+    if (restored) confirmed = await hasLiveStopForTrader(ctx, symbol, null, restored.id);
+    if (confirmed === 'yes') return '已回查确认本机止损仍在。';
+    if (confirmed === 'unknown') return warnUnknown('止损补挂结果未知');
+  }
+  if (!live) return warnUnknown('止损缺失且持仓读取失败');
+  if (!ctx.effectiveConfig().riskControl.requireStopLoss && stop === null) return '未设置止损。';
+  ctx.emit('error', `${symbol} 撤单失败后已确认止损缺失且无法恢复，尝试紧急平仓。`);
+  await flattenAndBookForTrader(ctx, symbol, quantity, isLong ? 'long' : 'short', ctx.traderId, mark);
+  return positionStore.getOpenBySymbol(ctx.traderId, symbol)
+    ? '紧急平仓未确认，请立即核查交易所。'
+    : '止损无法恢复，已紧急平仓。';
 }
 
 export async function executeAdjustForTrader(
@@ -771,10 +868,11 @@ export async function executeAdjustForTrader(
       ctx.broker.getOpenOrders(decision.symbol).catch(() => null),
     ]);
     const tick = ctx.registry?.get(decision.symbol)?.tickSize ?? 0;
+    const accepts = protectionOrderFilter(ctx, decision.symbol);
 
     if (openAlgos) {
       const liveStop = openAlgos.find((o) =>
-        String((o as { orderType?: string }).orderType ?? '').includes('STOP'),
+        accepts(o) && String(o.orderType ?? '').includes('STOP'),
       );
       if (liveStop) {
         const trig = Number((liveStop as { triggerPrice?: string | number }).triggerPrice ?? 0);
@@ -786,12 +884,12 @@ export async function executeAdjustForTrader(
     }
 
     const liveTpAlgo = openAlgos?.find((o) =>
-      String((o as { orderType?: string }).orderType ?? '').includes('TAKE_PROFIT'),
+      accepts(o) && String(o.orderType ?? '').includes('TAKE_PROFIT'),
     );
     const liveTpReg = openRegular?.find((o) => {
       const kind = String((o as { type?: string }).type ?? '');
       const reduceOnly = Boolean((o as { reduceOnly?: boolean }).reduceOnly);
-      return kind === 'LIMIT' && reduceOnly && (!o.side || o.side === exitSide);
+      return kind === 'LIMIT' && reduceOnly && accepts(o);
     });
     if (liveTpAlgo) {
       const trig = Number((liveTpAlgo as { triggerPrice?: string | number }).triggerPrice ?? 0);
@@ -877,17 +975,13 @@ export async function executeAdjustForTrader(
     }
   } catch (error) {
     const why = (error as Error).message;
-    ctx.emit(
-      'warn',
-      `${decision.symbol} 调整保护位时撤旧单失败（${why}）—— 旧保护单仍在，本次调整放弃，不动仓位。`,
-    );
+    const recovery = cancelStop ? await recoverStopAfterCancelFailure(ctx, local) : '本次仅调整止盈。';
+    ctx.emit('warn', `${decision.symbol} 调整保护位时撤旧单失败（${why}）。${recovery}`);
     return {
       action: decision.action,
       symbol: decision.symbol,
       status: 'failed',
-      detail:
-        `撤旧保护单失败，已放弃本次调整（${why}）。` +
-        '原保护单仍然有效，仓位没有被裸奔 —— 所以这里不按 §2.6 平仓，下一轮可重试。',
+      detail: `撤旧保护单失败，已放弃本次调整（${why}）。${recovery}`,
     };
   }
 
@@ -1030,11 +1124,11 @@ export async function executeAdjustForTrader(
     ? survivingStop !== null && survivingStop > 0
       ? 'yes'
       : 'no'
-    : await hasLiveStopForTrader(ctx, decision.symbol, survivingStop ?? null);
+    : await hasLiveStopForTrader(ctx, decision.symbol, survivingStop ?? null, expectedStopOrderId);
 
   if (protectionState === 'no' && !ctx.isDryRun && newStop !== null && stopOrderId !== null) {
     await new Promise((resolve) => setTimeout(resolve, 250));
-    protectionState = await hasLiveStopForTrader(ctx, decision.symbol, survivingStop ?? null);
+    protectionState = await hasLiveStopForTrader(ctx, decision.symbol, survivingStop ?? null, expectedStopOrderId);
   }
 
   if (protectionState === 'unknown' && expectedStopOrderId !== null) {

@@ -3,10 +3,12 @@ import {
   AI_NATIVE_SAFETY_BOUNDS,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  clampPortfolioQuantConfig,
   closeReasonLabel,
   CORE_MAJOR_SYMBOL_SET,
   inferManagedRiskProfile,
   isAiNative,
+  isPortfolioQuant,
   isNonCryptoAsset,
   isStableBaseAsset,
   isCloseAction,
@@ -55,6 +57,7 @@ import {
   readAiNativePositionPlaybook,
   runAiNativeCycleForTrader,
 } from './aiNativeCycle.js';
+import { runPortfolioQuantCycleForTrader } from './portfolioQuantCycle.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
 import {
@@ -151,6 +154,8 @@ import {
   flattenAndBookForTrader,
   hasLiveStopForTrader,
   placeProtectionForTrader,
+  protectionOrderFilter,
+  recoverStopAfterCancelFailure,
   replaceProtectionForTrader,
   restoreProtectionForTrader,
   trySettleImmediateMakerTpForTrader,
@@ -760,13 +765,15 @@ export class AutoTrader {
    */
   private syncManagedConfigFromDb(): void {
     const mode = this.deps.trader.mode;
-    if (!usesManagedRadar(mode) && !isAiNative(mode)) return;
+    if (!usesManagedRadar(mode) && !isAiNative(mode) && !isPortfolioQuant(mode)) return;
     try {
       const raw = traderStore.get(this.deps.trader.id)?.agentConfigJson;
       if (typeof raw === 'string' && raw.length > 0) {
         const parsed = StrategyConfigSchema.safeParse(JSON.parse(raw));
         if (parsed.success) {
-          if (isAiNative(mode)) {
+          if (isPortfolioQuant(mode)) {
+            this.activeConfig = clampPortfolioQuantConfig(parsed.data);
+          } else if (isAiNative(mode)) {
             this.activeConfig = clampAiNativeConfig(parsed.data);
           } else {
             this.activeConfig = clampAiManagedHardLimits(parsed.data);
@@ -779,7 +786,11 @@ export class AutoTrader {
   }
 
   private refreshAgentState(): void {
-    if (usesManagedRadar(this.deps.trader.mode) || isAiNative(this.deps.trader.mode)) {
+    if (
+      usesManagedRadar(this.deps.trader.mode) ||
+      isAiNative(this.deps.trader.mode) ||
+      isPortfolioQuant(this.deps.trader.mode)
+    ) {
       this.syncManagedConfigFromDb();
       return;
     }
@@ -903,7 +914,8 @@ export class AutoTrader {
        * 日志要说清"为什么没有立刻跑"，否则操作员会以为启动卡住了
        *（这正是原来那句注释想避免的体验问题）。
        */
-      const isQuant = this.deps.trader.mode === 'quant';
+      const isQuant =
+        this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant';
       const localNowMs = Date.now();
       const alignNowMs = isQuant ? this.marketNowMs() : localNowMs;
       const waitMs = isQuant
@@ -1035,7 +1047,7 @@ export class AutoTrader {
       failed: retrySoon,
       cycleIntervalMinutes: minutes,
       mode,
-      ...(mode === 'quant'
+      ...(mode === 'quant' || mode === 'portfolio_quant'
         ? {
             nowMs: this.marketNowMs(),
             lastCycleAtMs: this.lastCycleFinishedServerMs,
@@ -2216,6 +2228,7 @@ export class AutoTrader {
   private effectiveConfig(): StrategyConfig {
     if (usesManagedRadar(this.deps.trader.mode)) return clampAiManagedHardLimits(this.activeConfig);
     if (isAiNative(this.deps.trader.mode)) return clampAiNativeConfig(this.activeConfig);
+    if (isPortfolioQuant(this.deps.trader.mode)) return clampPortfolioQuantConfig(this.activeConfig);
     return this.activeConfig;
   }
 
@@ -2244,7 +2257,9 @@ export class AutoTrader {
         ? clampAiManagedHardLimits(patch.config)
         : isAiNative(this.deps.trader.mode)
           ? clampAiNativeConfig(patch.config)
-          : patch.config;
+          : isPortfolioQuant(this.deps.trader.mode)
+            ? clampPortfolioQuantConfig(patch.config)
+            : patch.config;
       this.activeConfig = next;
     }
     if (patch.note) {
@@ -2277,10 +2292,10 @@ export class AutoTrader {
    * "请求已经发出、去哪里看结果"，**不能说"它正在审视"** —— 那是编造。
    */
   requestAgentReview(): { accepted: boolean; note: string } {
-    if (this.deps.trader.mode === 'quant') {
+    if (this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant') {
       return {
         accepted: false,
-        note: '纯量化模式由确定性规则引擎执行，零 LLM 调用，无需触发 AI 策略审视。',
+        note: '量化引擎由确定性数学规则执行，零 LLM 调用，无需触发 AI 策略审视。',
       };
     }
     if (this.deps.trader.mode === 'ai_managed') {
@@ -3217,6 +3232,49 @@ export class AutoTrader {
         },
       ];
       return breaker.blocked ? '熔断生效且空仓，本轮跳过模型请求。' : '本小时额度已满且空仓，本轮跳过模型请求。';
+    }
+
+    /* --- 5.4 AutoQuant V4 双引擎全天候组合量化独立执行分支（零 LLM · 零 AI500 15m） --- */
+    if (this.deps.trader.mode === 'portfolio_quant') {
+      return runPortfolioQuantCycleForTrader(
+        {
+          trader: this.deps.trader,
+          isDryRun: this.isDryRun,
+          status: this.status,
+          market: this.deps.market,
+          broker: this.deps.broker,
+          registry: this.deps.registry,
+          risk: this.risk,
+          positionModeBlocked: this.positionModeBlocked,
+          setPositionModeBlocked: (reason) => {
+            this.positionModeBlocked = reason;
+          },
+          emit: (level, message) => this.emit(level, message),
+          withExchangeWriteLock: (work) => this.withExchangeWriteLock(work),
+          effectivePositions: (sym) => this.effectivePositions(sym),
+          toPositionView: (row, snaps) => this.toPositionView(row, snaps),
+          resolveCircuitBreakerHighWater: (cfg, acc) => this.resolveCircuitBreakerHighWater(cfg, acc),
+          exchangeMaxLeverageOf: (sym) => this.leverageCapCache.get(sym) ?? null,
+          reconcilePositions: (pos) => this.reconcilePositions(pos),
+          recordEquity: (acc, pos) => this.recordEquity(acc, pos),
+          executeClose: (dec, rsn) => this.executeClose(dec, rsn),
+          executeAdd: (dec) => this.executeAdd(dec),
+          executeReduce: (dec) => this.executeReduce(dec),
+          executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+        },
+        {
+          cycleNumber,
+          config,
+          account,
+          highWater,
+          dailyRealizedPnl,
+          livePositions,
+          localPositions,
+          entriesLastHour,
+          progress,
+          state,
+        },
+      );
     }
 
     /* --- 5.5 AI 原生（实验）独立执行分支（零 Switch C 休眠，零改动 ai_managed/quant/strategy） --- */
@@ -6093,8 +6151,10 @@ export class AutoTrader {
       getMinRiskRewardRatio: () => this.effectiveConfig().riskControl.minRiskRewardRatio,
       getBreakevenTriggerPercent: () => this.effectiveConfig().riskControl.breakevenTriggerPercent,
       getRequireTakeProfit: () => this.effectiveConfig().riskControl.requireTakeProfit,
-      getOpenOrders: (symbol) => this.deps.broker.getOpenOrders(symbol),
-      getOpenAlgoOrders: (symbol) => this.deps.broker.getOpenAlgoOrders(symbol),
+      getOpenOrders: async (symbol) => (await this.deps.broker.getOpenOrders(symbol))
+        .filter(protectionOrderFilter(this.protectionFlowCtx(), symbol)),
+      getOpenAlgoOrders: async (symbol) => (await this.deps.broker.getOpenAlgoOrders(symbol))
+        .filter(protectionOrderFilter(this.protectionFlowCtx(), symbol)),
       replacePositionProtection: (params) => this.replaceProtection(params),
       emit: (level, message) => this.emit(level, message),
       logWarn: (message) => log.warn(message),
@@ -6717,6 +6777,7 @@ export class AutoTrader {
       toPositionView: (local) => this.toPositionView(local, new Map()),
       cancelAllStopProtection: (symbol) =>
         this.cancelAllProtection(symbol, { stop: true, target: false }, true, 'system_guard'),
+      recoverStopAfterCancelFailure: (local) => recoverStopAfterCancelFailure(this.protectionFlowCtx(), local),
       cancelAlgoOrder: (symbol, orderId) => this.deps.broker.cancelOrder(symbol, orderId, 'algo'),
       placeStopOrder: (params) =>
         this.placeProtection({
@@ -7156,7 +7217,7 @@ export class AutoTrader {
      * 当智能托管当前既无任何持仓也无任何挂单时（例如空仓新开仓被止血 B 或 Switch B 风控拒单），
      * 模型在这一轮物理上什么都做不了，直接跳过避免白耗 30–120s 延迟与全价输入 Token。
      */
-    if (this.deps.trader.mode === 'quant') return [];
+    if (this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant') return [];
     if (this.deps.trader.mode === 'ai_managed') {
       const openNow = positionStore.open(traderId);
       const pendingNow = positionStore.pending(traderId);
@@ -8415,9 +8476,8 @@ export class AutoTrader {
         action: decision.action,
         symbol: decision.symbol,
         status: 'failed',
-        detail:
-          `撤不掉现有的保护单（${(error as Error).message}）—— 已放弃本次加仓：` +
-          '旧保护单只覆盖加仓前的数量，带着它加仓会让多出来的那部分没有保护。',
+        detail: `撤不掉现有的保护单（${(error as Error).message}），已放弃本次加仓。` +
+          await recoverStopAfterCancelFailure(this.protectionFlowCtx(), local),
       };
     }
 
@@ -8796,9 +8856,8 @@ export class AutoTrader {
         action: decision.action,
         symbol: decision.symbol,
         status: 'failed',
-        detail:
-          `撤不掉现有的保护单（${(error as Error).message}）—— 已放弃本次减仓：` +
-          '带着旧保护单重挂会吃 -4130，进而被误判成"没有有效止损"而平掉整个仓位。',
+        detail: `撤不掉现有的保护单（${(error as Error).message}），已放弃本次减仓。` +
+          await recoverStopAfterCancelFailure(this.protectionFlowCtx(), local),
       };
     }
 
@@ -8922,18 +8981,7 @@ export class AutoTrader {
      * `idempotent: false`：这不是"一个仓位的最终成交"，
      * 它没有可与交易所对齐的整段往返身份，也不该被重建逻辑覆盖。
      */
-    /*
-     * ⚠️ 这是**这一笔平仓自己**的净额，**不含开仓费**（实盘口径）——
-     * 开仓费在开仓那一刻就作为持仓成本付掉了，它不重复计在这一笔上。
-     *
-     * ⚠️ 模拟盘是例外（2026-11-09）：它的成本是按整趟往返费率**估**的，没有
-     * "开仓时已付"那笔现实记录 —— 若只减平仓侧，等于把开仓侧从模拟成本里抹掉，
-     * 部分减仓的模拟策略会系统性高估收益。所以模拟盘把两侧都算进这一笔，
-     * 与 `tradeStore.insert` 的 fee 口径保持一致。
-     *
-     * 所以日志里不要把它写成光秃秃的「净 X USDT」（会让人以为已扣开仓费，
-     * 和账户对上时会发现差一点点）。这里明确标成"本笔平仓净额"。
-     */
+    // 实盘按实际成交量分摊开仓费用，模拟按本次减仓量估算双边费用。
     let remaining = local.quantity - filledReduceQty;
     const minStepQty = this.deps.registry.get(decision.symbol)?.minQty ?? 0;
     let exchangeNowFlat = false;
@@ -8985,8 +9033,8 @@ export class AutoTrader {
         local.entry_order_id,
       );
       const alreadyBookedEntryFee = local.booked_partial_entry_fee ?? 0;
-      const remainingEntryFee = Math.max(0, totalEntryFee - alreadyBookedEntryFee);
-      if (remainingEntryFee > 0 && local.quantity > 0) {
+      const remainingEntryFee = totalEntryFee - alreadyBookedEntryFee;
+      if (remainingEntryFee !== 0 && local.quantity > 0) {
         const ratio = Math.min(1, filledReduceQty / local.quantity);
         allocatedEntryFee = remainingEntryFee * ratio;
       }
@@ -8995,7 +9043,7 @@ export class AutoTrader {
     const partialPlaybook = isAiNative(this.deps.trader.mode)
       ? (decision.playbook ?? readAiNativePositionPlaybook(traderId, decision.symbol))
       : null;
-    const netPnl = grossPnl - exitFee - allocatedEntryFee;
+    const netPnl = netPnlOf({ grossPnl, fee: exitFee + allocatedEntryFee, fundingFee: 0 });
     runInTransaction(() => {
       tradeStore.insert({
         traderId,
@@ -9026,7 +9074,7 @@ export class AutoTrader {
         marginUsed: (remaining * local.entry_price) / Math.max(local.leverage, 1),
         addRealizedPartialPnl: grossPnl,
         addBookedPartialQty: filledReduceQty,
-        ...(!this.isDryRun && allocatedEntryFee > 0
+        ...(!this.isDryRun && allocatedEntryFee !== 0
           ? { addBookedPartialEntryFee: allocatedEntryFee }
           : {}),
       });
@@ -9095,7 +9143,7 @@ export class AutoTrader {
       symbol: decision.symbol,
       status: 'ok',
       detail:
-        `减仓 ${filledReduceQty} @ ${exitPrice}，本笔平仓净 ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} USDT（${this.isDryRun ? '模拟盘：含按往返费率估算的两侧手续费' : allocatedEntryFee > 0 ? '含按比例分摊开仓费' : '不含开仓费'}），` +
+        `减仓 ${filledReduceQty} @ ${exitPrice}，本笔平仓净 ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} USDT（${this.isDryRun ? '模拟盘：含按往返费率估算的两侧手续费' : allocatedEntryFee !== 0 ? '含按比例分摊开仓费' : '不含开仓费'}），` +
         `剩余 ${remaining}，保护单已按剩余数量重挂。`,
     };
   }
@@ -9564,7 +9612,7 @@ export class AutoTrader {
     if (input.fee === undefined && input.exchangeOrderId && /FILLED/i.test(input.status)) {
       void this.feeForOrder(input.symbol, String(input.exchangeOrderId))
         .then((resolved) => {
-          if (resolved > 0) orderStore.update(id, { fee: resolved });
+          if (Number.isFinite(resolved) && resolved !== 0) orderStore.update(id, { fee: resolved });
         })
         .catch(() => {
           /* 查不到就保持 0：手续费不该让任何交易路径失败 */
