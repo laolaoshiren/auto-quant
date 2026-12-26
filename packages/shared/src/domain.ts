@@ -2865,3 +2865,75 @@ export interface SectorBreadthView {
   sectors: SectorBreadthItem[];
   computedAt?: string;
 }
+
+/** AutoQuant V4 单个标的的引擎归因类型。 */
+export type V4SleeveSource = 'both' | 'trend' | 'carry' | 'untracked';
+
+/** AutoQuant V4 目标与实际仓位对照项（供详情页组合透视与持仓表归因徽章复用）。 */
+export interface V4AllocationOverviewItem {
+  symbol: string;
+  source: V4SleeveSource;
+  /** 引擎 B（宏观 CTA 趋势）对该币的目标权重贡献（已乘 ctaScale，正多负空）。 */
+  trendContribution: number;
+  /** 引擎 A（7d 资金费套利）对该币的目标权重贡献（已乘 carryScale，正多负空）。 */
+  carryContribution: number;
+  /** 双引擎净额轧差后的最终目标权重（已钳制在单币与总杠杆上限内，正多负空）。 */
+  netWeight: number;
+  /** 按当前权益折算的目标名义金额（带符号，USDT）。 */
+  targetNotionalUsd: number;
+  /** 当前实盘/模拟持仓的名义金额（带符号，USDT；未持仓为 0）。 */
+  currentNotionalUsd: number;
+  /** 相对目标的偏离比例（|current - target| / max(|target|, 1)）。 */
+  driftRatio: number;
+  /** 是否处于 25% 死区静默持仓状态。 */
+  inDeadband: boolean;
+  /** 持仓占用保证金（USDT；未持仓为 0）。 */
+  marginUsedUsd: number;
+  /** 当前实时未实现盈亏（USDT；未持仓为 0）。 */
+  unrealizedPnlUsd: number;
+}
+
+/** AutoQuant V4 双引擎全天候组合量化只读状态视图（`GET /api/traders/:id/v4-state`）。 */
+export interface V4PortfolioOverview {
+  traderId: number;
+  profileId: ManagedRiskProfileId;
+  profileLabel: string;
+  maxGrossLeverage: number;
+  ctaScale: number;
+  carryScale: number;
+  maxSingleWeight: number;
+  catastropheStopPct: number;
+  deadbandRatio: number;
+  trendIntervalHours: number;
+  carryIntervalHours: number;
+  lastTrendRebalanceMs: number;
+  nextTrendRebalanceMs: number;
+  lastCarryRebalanceMs: number;
+  nextCarryRebalanceMs: number;
+  capitalTier: {
+    tierLabel: string;
+    carryK: number;
+    carryHoldRank: number;
+    maxPositions: number;
+    minNotionalCapUsd: number;
+  };
+  heldCarryLongs: string[];
+  heldCarryShorts: string[];
+  skippedByMinNotional: string[];
+  /** 当前组合实时指标（0 权重同源计算）。 */
+  metrics: {
+    equityUsd: number;
+    longNotionalUsd: number;
+    shortNotionalUsd: number;
+    grossLeverage: number;
+    netExposureRatio: number;
+    trendNetWeight: number;
+    trendGrossWeight: number;
+    carryNetWeight: number;
+    carryGrossWeight: number;
+    openCount: number;
+    targetCount: number;
+  };
+  allocations: V4AllocationOverviewItem[];
+  lastUpdatedAt: string | null;
+}

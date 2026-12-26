@@ -19,8 +19,10 @@ import {
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
+  PORTFOLIO_QUANT_PROFILES,
   beijingDayStartMs,
   isAiNative,
+  isPortfolioQuant,
   usesManagedRadar,
   usesManagedRiskProfile,
   type EquitySnapshot,
@@ -47,6 +49,7 @@ import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChi
 import { DecisionFeed } from '../components/DecisionFeed';
 import { AiNativeExportMenu, AiNativePlaybookPanel } from '../components/AiNativePanels';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
+import { V4PortfolioPanel } from '../components/V4PortfolioPanel';
 import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
 import { isPaperView } from '../lib/glossary';
@@ -102,6 +105,7 @@ import {
 import { buildKpiPnlSeries, type SparklineTone } from '../lib/sparkline';
 
 type RightRailTab = 'feed' | 'radar_notes' | 'theses' | 'playbook';
+type V4RightTab = 'v4_portfolio' | 'feed';
 
 export function TraderPage() {
   /*
@@ -111,6 +115,7 @@ export function TraderPage() {
    */
   const [dismissedError, setDismissedError] = useState(dismissedFingerprint);
   const [rightTab, setRightTab] = useState<RightRailTab>('feed');
+  const [v4RightTab, setV4RightTab] = useState<V4RightTab>('v4_portfolio');
   const params = useParams();
   const traderId = Number(params.id);
   const navigate = useNavigate();
@@ -307,8 +312,15 @@ export function TraderPage() {
       deps: [traderId, trader?.mode],
     },
   );
+  const v4StateQuery = usePolled((signal) => api.traderV4State(traderId, signal), {
+    intervalMs: 20_000,
+    enabled: Number.isFinite(traderId) && Boolean(trader && isPortfolioQuant(trader.mode)),
+    paused: !tabVisible,
+    deps: [traderId, trader?.mode],
+  });
   useEffect(() => {
     setRightTab('feed');
+    setV4RightTab('v4_portfolio');
     setActionError(null);
     setConfigOpen(false);
     setStopConfirmOpen(false);
@@ -1728,55 +1740,136 @@ export function TraderPage() {
         </div>
       </MetricCard>
 
-      {/* 5 — 交易胜率 */}
-      <MetricCard
-        className="col-span-2 md:col-span-1"
-        title={
-          stats && stats.totalTrades > 0
-            ? `盈亏比因子（总盈利 ÷ 总亏损）${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 胜 / ${fmtInt(losses)} 负）`
-            : '完成第一个开仓—平仓回合后这里会显示胜率与盈亏比。'
-        }
-      >
-        <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
-          <span className="truncate font-medium text-ink-lo">交易胜率</span>
-          {stats && stats.totalTrades > 0 ? (
-            <span
-              className={cn(
-                'num aq-kpi-pill shrink-0 cursor-help rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px]',
-                (stats.profitFactor ?? 0) >= 1 ? 'text-up' : 'text-ink-lo',
-              )}
-              title="盈亏比因子（总盈利 ÷ 总亏损）"
-              data-aq-tip="盈亏比因子（总盈利 ÷ 总亏损），大于 1 表示总盈利高于总亏损。"
+      {/* 5 — V4 模式显示「净多空敞口与对冲结构」，其余模式显示「交易胜率」 */}
+      {isPortfolioQuant(trader.mode) ? (
+        (() => {
+          const v4Overview = v4StateQuery.data;
+          const v4Spec =
+            PORTFOLIO_QUANT_PROFILES[trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE];
+          // 优先由当前实时持仓即时算出多空名义，秒级联动零滞后
+          let longNotional = 0;
+          let shortNotional = 0;
+          if (ownPositions.length > 0) {
+            for (const p of ownPositions) {
+              const px = p.markPrice > 0 ? p.markPrice : p.entryPrice;
+              const n = Math.abs(p.quantity * px);
+              if (p.side === 'long') longNotional += n;
+              else shortNotional += n;
+            }
+          } else if (v4Overview) {
+            longNotional = v4Overview.metrics.longNotionalUsd;
+            shortNotional = v4Overview.metrics.shortNotionalUsd;
+          }
+          const grossNotional = longNotional + shortNotional;
+          const netNotional = longNotional - shortNotional;
+          const eqDenom = Math.max(
+            1,
+            useSimulatedBalance ? calibratedEquity : (account?.equity ?? v4Overview?.metrics.equityUsd ?? initialEquity),
+          );
+          const grossLev = grossNotional / eqDenom;
+          const netPct = (netNotional / eqDenom) * 100;
+          const longShare = grossNotional > 0 ? (longNotional / grossNotional) * 100 : 50;
+          const shortShare = grossNotional > 0 ? (shortNotional / grossNotional) * 100 : 50;
+          const netTone =
+            Math.abs(netPct) < 3 ? 'text-ink-strong' : netPct > 0 ? 'text-up' : 'text-down';
+          const netLabel =
+            Math.abs(netPct) < 3 ? '市场中性' : netPct > 0 ? '顺势偏多' : '顺势偏空';
+          const closedHint =
+            stats && stats.totalTrades > 0
+              ? ` · 历史平仓 ${fmtInt(stats.totalTrades)} 笔（胜率 ${stats.winRatePercent.toFixed(1)}% · PF ${fmtProfitFactor(stats.profitFactor)}）`
+              : '';
+
+          return (
+            <MetricCard
+              className="col-span-2 md:col-span-1"
+              title={`V4 双引擎实时多空敞口：多头 ${fmtUsd(longNotional, 1)} / 空头 ${fmtUsd(shortNotional, 1)} · 组合总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x）${closedHint}`}
             >
-              PF {fmtProfitFactor(stats.profitFactor)}
-            </span>
-          ) : (
-            <span className="aq-kpi-pill shrink-0 rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px] text-ink-faint">
-              <span className="text-up">胜</span> / <span className="text-down">负</span>
-            </span>
-          )}
-        </div>
-
-        <div className="mt-1.5 flex min-h-[28px] items-center">
-          <span className={cn(kpiHeroClass, 'text-ink-strong')}>
-            {stats && stats.totalTrades > 0 ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
-          </span>
-        </div>
-
-        <div className="mt-auto pt-3">
-          {stats && stats.totalTrades > 0 ? (
-            <WinLossBar wins={wins} losses={losses} />
-          ) : (
-            <div className="flex flex-col gap-2">
-              <div className="aq-kpi-track h-[5px] w-full rounded-full" />
-              <div className="num aq-kpi-foot flex items-center justify-between text-ink-faint">
-                <span>0 胜</span>
-                <span>0 负</span>
+              <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+                <span className="truncate font-medium text-ink-lo">组合敞口</span>
+                <span
+                  className="num aq-kpi-pill shrink-0 rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px] text-emerald-300 [[data-skin='light']_&]:text-emerald-800"
+                  title={`当前组合实际总杠杆 ${grossLev.toFixed(2)}x，所选「${v4Spec.label}」档上限 ${v4Spec.maxGrossLeverage}x`}
+                >
+                  {grossLev.toFixed(2)}x / {v4Spec.maxGrossLeverage}x
+                </span>
               </div>
-            </div>
-          )}
-        </div>
-      </MetricCard>
+
+              <div className="mt-1.5 flex min-h-[28px] items-baseline gap-1.5">
+                <span className={cn(kpiHeroClass, netTone)}>
+                  {grossNotional > 0 ? `${netPct >= 0 ? '+' : ''}${netPct.toFixed(1)}%` : '0.0%'}
+                </span>
+                <span className="truncate text-[11px] font-medium text-ink-lo">{netLabel}</span>
+              </div>
+
+              <div className="mt-auto pt-3">
+                <div className="flex flex-col gap-1.5">
+                  <div
+                    className="flex h-[5px] w-full overflow-hidden rounded-full bg-base-800"
+                    role="img"
+                    aria-label={`多头占比 ${longShare.toFixed(0)}%，空头占比 ${shortShare.toFixed(0)}%`}
+                  >
+                    <span className="h-full bg-up" style={{ width: `${longShare}%` }} />
+                    <span className="h-full bg-down" style={{ width: `${shortShare}%` }} />
+                  </div>
+                  <div className="num aq-kpi-foot flex items-center justify-between gap-1 text-ink-faint">
+                    <span className="truncate text-up">多 {fmtUsd(longNotional, 0)}</span>
+                    <span className="truncate text-down">空 {fmtUsd(shortNotional, 0)}</span>
+                  </div>
+                </div>
+              </div>
+            </MetricCard>
+          );
+        })()
+      ) : (
+        <MetricCard
+          className="col-span-2 md:col-span-1"
+          title={
+            stats && stats.totalTrades > 0
+              ? `盈亏比因子（总盈利 ÷ 总亏损）${fmtProfitFactor(stats.profitFactor)} · ${fmtInt(stats.totalTrades)} 笔已平仓（${fmtInt(wins)} 胜 / ${fmtInt(losses)} 负）`
+              : '完成第一个开仓—平仓回合后这里会显示胜率与盈亏比。'
+          }
+        >
+          <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
+            <span className="truncate font-medium text-ink-lo">交易胜率</span>
+            {stats && stats.totalTrades > 0 ? (
+              <span
+                className={cn(
+                  'num aq-kpi-pill shrink-0 cursor-help rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px]',
+                  (stats.profitFactor ?? 0) >= 1 ? 'text-up' : 'text-ink-lo',
+                )}
+                title="盈亏比因子（总盈利 ÷ 总亏损）"
+                data-aq-tip="盈亏比因子（总盈利 ÷ 总亏损），大于 1 表示总盈利高于总亏损。"
+              >
+                PF {fmtProfitFactor(stats.profitFactor)}
+              </span>
+            ) : (
+              <span className="aq-kpi-pill shrink-0 rounded-md px-1.5 py-[1px] text-[10px] font-medium leading-[14px] text-ink-faint">
+                <span className="text-up">胜</span> / <span className="text-down">负</span>
+              </span>
+            )}
+          </div>
+
+          <div className="mt-1.5 flex min-h-[28px] items-center">
+            <span className={cn(kpiHeroClass, 'text-ink-strong')}>
+              {stats && stats.totalTrades > 0 ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
+            </span>
+          </div>
+
+          <div className="mt-auto pt-3">
+            {stats && stats.totalTrades > 0 ? (
+              <WinLossBar wins={wins} losses={losses} />
+            ) : (
+              <div className="flex flex-col gap-2">
+                <div className="aq-kpi-track h-[5px] w-full rounded-full" />
+                <div className="num aq-kpi-foot flex items-center justify-between text-ink-faint">
+                  <span>0 胜</span>
+                  <span>0 负</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </MetricCard>
+      )}
     </div>
   );
 
@@ -2380,6 +2473,7 @@ export function TraderPage() {
                 onOpenOrdersChange={setSyncedOpenOrders}
                 positions={positions}
                 theses={usesManagedRadar(trader.mode) ? managedIntelQuery.data?.theses : undefined}
+                v4Overview={isPortfolioQuant(trader.mode) ? v4StateQuery.data : null}
                 onPositionsChanged={() => {
                   void api
                     .traderPositions(traderId)
@@ -2387,6 +2481,7 @@ export function TraderPage() {
                     .catch(() => undefined);
                   void accountQuery.reload();
                   void fetchStats(traderId);
+                  if (isPortfolioQuant(trader.mode)) void v4StateQuery.reload();
                   setPickedSymbol(undefined);
                 }}
               />
@@ -2480,8 +2575,43 @@ export function TraderPage() {
               </div>
             )}
 
+            {isPortfolioQuant(trader.mode) && (
+              <div className="aq-detail-panel flex shrink-0 items-center rounded-xl border border-base-700 bg-base-900 p-1">
+                <SegmentedControl
+                  size="xs"
+                  value={v4RightTab}
+                  onChange={setV4RightTab}
+                  className="w-full border-0 bg-transparent p-0 [&>button]:h-8 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5 sm:[&>button]:h-6"
+                  options={[
+                    {
+                      value: 'v4_portfolio',
+                      label: '双引擎组合透视',
+                      badge:
+                        (v4StateQuery.data?.allocations.length ?? 0) > 0 ? (
+                          <span className="num rounded-full bg-emerald-500/18 px-1.5 py-px text-[10px] font-semibold text-emerald-300 [[data-skin='light']_&]:text-emerald-800">
+                            {v4StateQuery.data?.allocations.length}
+                          </span>
+                        ) : undefined,
+                    },
+                    {
+                      value: 'feed',
+                      label: 'V4 调仓日志',
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
             <div className="aq-detail-rail-body flex min-h-0 flex-1 flex-col">
-              {usesManagedRadar(trader.mode) && rightTab === 'radar_notes' ? (
+              {isPortfolioQuant(trader.mode) && v4RightTab === 'v4_portfolio' ? (
+                <V4PortfolioPanel
+                  overview={v4StateQuery.data}
+                  loading={v4StateQuery.loading}
+                  onSelectSymbol={selectChartSymbol}
+                  actions={runNowAction}
+                  fillHeight
+                />
+              ) : usesManagedRadar(trader.mode) && rightTab === 'radar_notes' ? (
                 <ManagedIntelPanel
                   traderId={traderId}
                   view="radar_notes"

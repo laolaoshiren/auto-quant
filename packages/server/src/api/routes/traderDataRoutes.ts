@@ -1,9 +1,11 @@
 import {
   beijingDayStartIso,
   calculateTokenCost,
+  DEFAULT_MANAGED_RISK_PROFILE,
   extractPromptPositionContext,
   isAiNative,
   isOrderActionFilter,
+  portfolioQuantProfileFor,
   type AiTrajectoryView,
   type ExecutionLogEntry,
   type IntelHubDefiFlows,
@@ -12,9 +14,13 @@ import {
   type IntelHubSettings,
   type IntelHubSnapshot,
   type IntelHubSourceHealth,
+  type ManagedRiskProfileId,
   type PositionView,
   type Trader,
   type TraderTokenBillingSummary,
+  type V4AllocationOverviewItem,
+  type V4PortfolioOverview,
+  type V4SleeveSource,
 } from '@aq/shared';
 import type { ExchangeConnection } from '../../binance/bootstrap.js';
 import { paperAccountState, paperPositionTotals } from '../../binance/paperWallet.js';
@@ -73,6 +79,7 @@ import {
 } from '../../trader/aiNativeCycle.js';
 import { resolveModelTokenPricing } from '../../trader/manager.js';
 import { runSelfCheck } from '../../trader/selfcheckRunner.js';
+import { readV4PortfolioState, resolveV4CapitalTier } from '../../v4/index.js';
 import {
   backfillSkippedOutcomes,
   backfillTradeCounterfactuals,
@@ -1005,6 +1012,219 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       readiness: evaluateTraderManagedReadiness(trader.id),
       externalEvents: ctx.eventRadar.getActiveEvents(),
     };
+  });
+
+  /**
+   * AutoQuant V4 双引擎全天候组合量化只读透视视图。
+   * 纯本地 SQLite + 0 REST 权重内存 WS 实时价拼装，毫秒级返回、绝不打交易所 REST。
+   */
+  app.get('/api/traders/:id/v4-state', authed, (request, reply) => {
+    const trader = traders.get(idOf(request));
+    if (!trader) return reply.code(404).send({ error: '找不到该机器人' });
+
+    const persisted = readV4PortfolioState(trader.id);
+    let profileId: ManagedRiskProfileId = persisted.lastAppliedProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+    if (trader.agentConfigJson) {
+      try {
+        const parsed = JSON.parse(trader.agentConfigJson) as { managedRiskProfile?: string };
+        if (
+          parsed.managedRiskProfile === 'conservative' ||
+          parsed.managedRiskProfile === 'balanced' ||
+          parsed.managedRiskProfile === 'aggressive'
+        ) {
+          profileId = parsed.managedRiskProfile;
+        }
+      } catch {
+        /* 沿用默认/持久化档位 */
+      }
+    }
+    const spec = portfolioQuantProfileFor(profileId);
+    const localPositions = positionStore.open(trader.id);
+    const pulse = getSharedMarketPulse();
+    const stats = computeTraderStats(trader.id);
+
+    const own = ownUnrealizedPnlOf(
+      localPositions,
+      (symbol) => pulse.getFreshPrice(symbol, 300_000) ?? undefined,
+    );
+    const liveUnrealized =
+      localPositions.length > 0 && own.missingMarkPrice.length === 0
+        ? own.unrealizedPnl
+        : stats.unrealizedPnl;
+    const equityUsd = Math.max(
+      1,
+      attributedEquity(stats.initialEquity, stats.realizedPnl, liveUnrealized) || trader.initialEquity || 100,
+    );
+    const capitalTier = resolveV4CapitalTier(equityUsd);
+
+    // 从最近一次非静默 V4 决策的 rawResponse 中提取 skippedByMinNotional 等诊断元数据
+    let skippedByMinNotional: string[] = [];
+    const recentDecisions = decisionStore.list(trader.id, 8);
+    for (const dec of recentDecisions) {
+      if (!dec.rawResponse) continue;
+      try {
+        const payload = JSON.parse(dec.rawResponse) as {
+          mode?: string;
+          patrolOnly?: boolean;
+          summary?: { skippedByMinNotional?: string[] };
+        };
+        if (payload.mode === 'portfolio_quant' && !payload.patrolOnly) {
+          if (Array.isArray(payload.summary?.skippedByMinNotional)) {
+            skippedByMinNotional = payload.summary.skippedByMinNotional.filter(
+              (s): s is string => typeof s === 'string',
+            );
+          }
+          break;
+        }
+      } catch {
+        /* 忽略非 JSON */
+      }
+    }
+    if (skippedByMinNotional.length === 0 && equityUsd * 0.45 < 100) {
+      skippedByMinNotional = ['BTCUSDT'];
+    }
+
+    const posBySym = new Map(localPositions.map((p) => [p.symbol, p]));
+    const allSyms = new Set<string>([
+      ...Object.keys(persisted.cachedTrendWeights),
+      ...Object.keys(persisted.cachedCarryWeights),
+      ...posBySym.keys(),
+    ]);
+
+    // 先算原始合成权重并按单币上限 + 总杠杆上限归一化，还原真实目标敞口
+    const rawEntries: Array<{
+      symbol: string;
+      trendC: number;
+      carryC: number;
+      netW: number;
+    }> = [];
+    let trendNetWeight = 0;
+    let trendGrossWeight = 0;
+    let carryNetWeight = 0;
+    let carryGrossWeight = 0;
+
+    for (const sym of allSyms) {
+      const tRaw = persisted.cachedTrendWeights[sym] ?? 0;
+      const cRaw = persisted.cachedCarryWeights[sym] ?? 0;
+      const trendC = tRaw * spec.ctaScale;
+      const carryC = cRaw * spec.carryScale;
+      trendNetWeight += trendC;
+      trendGrossWeight += Math.abs(trendC);
+      carryNetWeight += carryC;
+      carryGrossWeight += Math.abs(carryC);
+      let netW = trendC + carryC;
+      if (Math.abs(netW) > spec.maxSingleWeight) {
+        netW = Math.sign(netW) * spec.maxSingleWeight;
+      }
+      rawEntries.push({ symbol: sym, trendC, carryC, netW });
+    }
+    const rawGross = rawEntries.reduce((s, x) => s + Math.abs(x.netW), 0);
+    const grossScale = rawGross > spec.maxGrossLeverage && rawGross > 0 ? spec.maxGrossLeverage / rawGross : 1;
+
+    let longNotionalUsd = 0;
+    let shortNotionalUsd = 0;
+    let targetCount = 0;
+
+    const allocations: V4AllocationOverviewItem[] = rawEntries
+      .map((entry) => {
+        const netW = entry.netW * grossScale;
+        const targetNotionalUsd = netW * equityUsd;
+        if (Math.abs(netW) >= 0.01) targetCount += 1;
+
+        const pos = posBySym.get(entry.symbol);
+        const livePx = pulse.getFreshPrice(entry.symbol, 300_000) ?? pos?.entry_price ?? 0;
+        const currentNotionalUsd = pos
+          ? (pos.side === 'long' ? 1 : -1) * pos.quantity * (livePx > 0 ? livePx : pos.entry_price)
+          : 0;
+        if (currentNotionalUsd > 0) longNotionalUsd += currentNotionalUsd;
+        else if (currentNotionalUsd < 0) shortNotionalUsd += Math.abs(currentNotionalUsd);
+
+        const unrealizedPnlUsd = pos
+          ? (pos.side === 'long' ? 1 : -1) * ((livePx > 0 ? livePx : pos.entry_price) - pos.entry_price) * pos.quantity
+          : 0;
+        const marginUsedUsd = pos ? pos.margin_used : 0;
+        const denom = Math.max(Math.abs(targetNotionalUsd), 1);
+        const driftRatio = Math.abs(currentNotionalUsd - targetNotionalUsd) / denom;
+        const inDeadband =
+          pos !== undefined &&
+          Math.abs(targetNotionalUsd) > 0 &&
+          Math.sign(currentNotionalUsd) === Math.sign(targetNotionalUsd) &&
+          driftRatio <= spec.deadbandRatio;
+
+        const hasTrend = Math.abs(entry.trendC) >= 0.005;
+        const hasCarry = Math.abs(entry.carryC) >= 0.005;
+        const source: V4SleeveSource =
+          hasTrend && hasCarry ? 'both' : hasTrend ? 'trend' : hasCarry ? 'carry' : 'untracked';
+
+        return {
+          symbol: entry.symbol,
+          source,
+          trendContribution: Number((entry.trendC * grossScale).toFixed(4)),
+          carryContribution: Number((entry.carryC * grossScale).toFixed(4)),
+          netWeight: Number(netW.toFixed(4)),
+          targetNotionalUsd: Number(targetNotionalUsd.toFixed(2)),
+          currentNotionalUsd: Number(currentNotionalUsd.toFixed(2)),
+          driftRatio: Number(driftRatio.toFixed(4)),
+          inDeadband,
+          marginUsedUsd: Number(marginUsedUsd.toFixed(2)),
+          unrealizedPnlUsd: Number(unrealizedPnlUsd.toFixed(4)),
+        };
+      })
+      .filter((item) => Math.abs(item.netWeight) >= 0.005 || Math.abs(item.currentNotionalUsd) > 0)
+      .sort((a, b) => Math.abs(b.currentNotionalUsd || b.targetNotionalUsd) - Math.abs(a.currentNotionalUsd || a.targetNotionalUsd));
+
+    const grossNotional = longNotionalUsd + shortNotionalUsd;
+    const netNotional = longNotionalUsd - shortNotionalUsd;
+
+    const overview: V4PortfolioOverview = {
+      traderId: trader.id,
+      profileId: spec.id,
+      profileLabel: spec.label,
+      maxGrossLeverage: spec.maxGrossLeverage,
+      ctaScale: spec.ctaScale,
+      carryScale: spec.carryScale,
+      maxSingleWeight: spec.maxSingleWeight,
+      catastropheStopPct: spec.catastropheStopPct,
+      deadbandRatio: spec.deadbandRatio,
+      trendIntervalHours: spec.trendRebalanceHours,
+      carryIntervalHours: spec.carryRebalanceHours,
+      lastTrendRebalanceMs: persisted.lastTrendRebalanceMs,
+      nextTrendRebalanceMs:
+        persisted.lastTrendRebalanceMs > 0
+          ? persisted.lastTrendRebalanceMs + spec.trendRebalanceHours * 3_600_000
+          : 0,
+      lastCarryRebalanceMs: persisted.lastCarryRebalanceMs,
+      nextCarryRebalanceMs:
+        persisted.lastCarryRebalanceMs > 0
+          ? persisted.lastCarryRebalanceMs + spec.carryRebalanceHours * 3_600_000
+          : 0,
+      capitalTier: {
+        tierLabel: capitalTier.tierLabel,
+        carryK: capitalTier.carryK,
+        carryHoldRank: capitalTier.carryHoldRank,
+        maxPositions: capitalTier.maxPositions,
+        minNotionalCapUsd: Number((equityUsd * 0.45).toFixed(2)),
+      },
+      heldCarryLongs: persisted.heldCarryLongs,
+      heldCarryShorts: persisted.heldCarryShorts,
+      skippedByMinNotional,
+      metrics: {
+        equityUsd: Number(equityUsd.toFixed(2)),
+        longNotionalUsd: Number(longNotionalUsd.toFixed(2)),
+        shortNotionalUsd: Number(shortNotionalUsd.toFixed(2)),
+        grossLeverage: Number((grossNotional / equityUsd).toFixed(2)),
+        netExposureRatio: Number((netNotional / equityUsd).toFixed(4)),
+        trendNetWeight: Number((trendNetWeight * grossScale).toFixed(4)),
+        trendGrossWeight: Number((trendGrossWeight * grossScale).toFixed(4)),
+        carryNetWeight: Number((carryNetWeight * grossScale).toFixed(4)),
+        carryGrossWeight: Number((carryGrossWeight * grossScale).toFixed(4)),
+        openCount: localPositions.length,
+        targetCount,
+      },
+      allocations,
+      lastUpdatedAt: persisted.lastUpdatedAt || null,
+    };
+    return overview;
   });
 
   /**

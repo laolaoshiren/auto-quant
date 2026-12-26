@@ -48,6 +48,7 @@ import type {
   TraderStats,
   TraderTokenBillingSummary,
   User,
+  V4PortfolioOverview,
   WfoBacktestJobSnapshot,
   WfoBacktestPresetCatalog,
   WfoBacktestRequest,
@@ -1636,6 +1637,8 @@ export const api = {
     request<EquitySnapshot[]>(`/traders/${id}/equity`, { query: { limit }, signal }),
   traderManagedIntel: (id: number, signal?: AbortSignal) =>
     request<ManagedIntelView>(`/traders/${id}/managed-intel`, { signal }),
+  traderV4State: (id: number, signal?: AbortSignal) =>
+    request<V4PortfolioOverview>(`/traders/${id}/v4-state`, { signal }),
   traderTradeQuality: (
     id: number,
     options?: { days?: number | null; refresh?: boolean; signal?: AbortSignal },

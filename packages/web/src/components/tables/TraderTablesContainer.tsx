@@ -26,6 +26,8 @@ import {
   type OrderRecord,
   type TradeRecord,
   type TraderMode,
+  type V4PortfolioOverview,
+  type V4SleeveSource,
 } from '@aq/shared';
 import { api, type ManagedThesisView } from '../../lib/api';
 import { isOpenOrder } from '../../lib/orderMerge';
@@ -109,6 +111,7 @@ export function TraderTables({
   onOpenOrdersChange,
   positions,
   theses,
+  v4Overview,
 }: {
   traderId: number;
   traderMode?: TraderMode;
@@ -133,6 +136,8 @@ export function TraderTables({
   positions?: ReadonlyArray<{ symbol: string; marginType?: MarginMode | null; leverage?: number | null }>;
   /** 智能托管 2.0 活跃持仓论点 —— 供持仓表计算 R 倍数与追踪保护状态。 */
   theses?: ManagedThesisView[];
+  /** AutoQuant V4 双引擎组合透视（供持仓表标注资金费/趋势/共振归因徽章）。 */
+  v4Overview?: V4PortfolioOverview | null;
 }) {
   const [closeTarget, setCloseTarget] = useState<string | null>(null);
   const [ordersRefreshToken, setOrdersRefreshToken] = useState(0);
@@ -153,6 +158,14 @@ export function TraderTables({
     }
     return map;
   }, [positions]);
+
+  const v4SourceBySymbol = useMemo(() => {
+    const map = new Map<string, V4SleeveSource>();
+    for (const row of v4Overview?.allocations ?? []) {
+      map.set(row.symbol, row.source);
+    }
+    return map;
+  }, [v4Overview?.allocations]);
 
   const token = (refreshToken ?? 0) + ordersRefreshToken;
   const isHeavyTab = tab === 'trades' || tab === 'history';
@@ -638,6 +651,8 @@ export function TraderTables({
               onChange('trades');
             }}
             theses={theses}
+            traderMode={traderMode}
+            v4SourceBySymbol={traderMode === 'portfolio_quant' ? v4SourceBySymbol : undefined}
           />
         )}
         {(tab === 'orders' || tab === 'history') && (

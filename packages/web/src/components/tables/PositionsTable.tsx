@@ -1,11 +1,12 @@
 import { Fragment, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import type { MarginMode, PositionView } from '@aq/shared';
+import type { MarginMode, PositionView, TraderMode, V4SleeveSource } from '@aq/shared';
 import { api, type ManagedThesisView } from '../../lib/api';
 import { useEvents } from '../../lib/store';
 import { usePolled, type QueryState } from '../../lib/hooks';
 import { Badge, Button, ErrorNote, Spinner3, cn, type Tone } from '../ui';
 import { SideBadge } from '../Badges';
+import { V4SourceBadge } from '../V4PortfolioPanel';
 import {
   fmtDateTime,
   fmtDuration,
@@ -197,6 +198,8 @@ export function PositionsTable({
   onOpenOrdersTab,
   onOpenTradesForSymbol,
   theses,
+  traderMode,
+  v4SourceBySymbol,
 }: {
   traderId: number;
   /** 手工平仓等写操作后递增，触发持仓表立即重拉，不等待轮询。 */
@@ -216,6 +219,10 @@ export function PositionsTable({
   onOpenTradesForSymbol?: (symbol: string) => void;
   /** 智能托管 2.0 活跃持仓论点：用于判断追踪保护状态。 */
   theses?: ManagedThesisView[];
+  /** 机器人运行模式（用于 V4 专属引擎归因徽章与「再平衡落袋」语义展示）。 */
+  traderMode?: TraderMode;
+  /** V4 双引擎归因映射（symbol -> carry / trend / both）。 */
+  v4SourceBySymbol?: ReadonlyMap<string, V4SleeveSource>;
 }) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const toggleExpanded = (key: string) => {
@@ -383,6 +390,14 @@ export function PositionsTable({
                           tone={symbolTones.get(position.symbol)}
                         />
                         <SideBadge side={position.side} />
+                        {traderMode === 'portfolio_quant' &&
+                          !isForeign &&
+                          v4SourceBySymbol?.get(position.symbol) && (
+                            <V4SourceBadge
+                              source={v4SourceBySymbol.get(position.symbol)!}
+                              compact
+                            />
+                          )}
                         {scaleIns.length > 0 && (
                           <button
                             type="button"
@@ -492,14 +507,24 @@ export function PositionsTable({
 
                     <td className="td num whitespace-nowrap text-right">
                       {tpDisplay.kind === 'trailing' ? (
-                        <Badge
-                          tone="muted"
-                          className="cursor-help text-[11px]"
-                          title={tpDisplay.title}
-                          data-aq-tip={tpDisplay.title}
-                        >
-                          {tpDisplay.text}
-                        </Badge>
+                        traderMode === 'portfolio_quant' ? (
+                          <span
+                            className="inline-flex cursor-help items-center whitespace-nowrap rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-emerald-300 [[data-skin='light']_&]:border-emerald-700/30 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800"
+                            title="V4 不挂固定窄止盈单：引擎 B 每 24h 随趋势衰减分批减仓，引擎 A 每 72h 随资金费回归自动换仓兑现利润。"
+                            data-aq-tip="V4 不挂固定窄止盈单：引擎 B 每 24h 随趋势衰减分批减仓，引擎 A 每 72h 随资金费回归自动换仓兑现利润。"
+                          >
+                            再平衡落袋
+                          </span>
+                        ) : (
+                          <Badge
+                            tone="muted"
+                            className="cursor-help text-[11px]"
+                            title={tpDisplay.title}
+                            data-aq-tip={tpDisplay.title}
+                          >
+                            {tpDisplay.text}
+                          </Badge>
+                        )
                       ) : (
                         <div
                           className={cn(
