@@ -218,6 +218,66 @@ export const TIME_SYNC_INTERVAL_MS = 30 * 60_000;
 export const TIMESTAMP_SAFETY_BUFFER_MS = 200;
 
 /**
+ * 单次请求内允许阻塞重试等待的最长 Retry-After（15 秒）。
+ * 超过此阈值或遭遇 HTTP 418 IP 封禁时必须立即失败，禁止在请求内 `sleep` 几十分钟
+ * 拖死 HTTP 接口（如新建机器人弹窗的 `/api/exchange-accounts`）。
+ */
+export const MAX_INLINE_RATE_LIMIT_WAIT_MS = 15_000;
+
+/** 本地记录的币安 IP 封禁冷却上限（防止异常头值锁死进程）。 */
+const MAX_IP_BAN_COOLDOWN_MS = 60 * 60_000;
+
+/**
+ * 进程内按 `baseUrl` 共享的币安 418 / -1003 封禁冷却截止时刻。
+ * 一旦收到币安 IP 封禁或长周期限流响应，冷却期内禁止任何客户端继续向同一域名
+ * 外发请求，彻底阻断「轮询撞 418 → 2 分钟升级为 30 分钟/3 天封禁」的雪崩螺旋。
+ */
+const ipBanUntilByBaseUrl = new Map<string, number>();
+
+export function clearBinanceIpBanCooldown(baseUrl?: string): void {
+  if (baseUrl) {
+    ipBanUntilByBaseUrl.delete(baseUrl);
+  } else {
+    ipBanUntilByBaseUrl.clear();
+  }
+}
+
+export function getBinanceIpBanRemainingMs(baseUrl: string, nowMs = Date.now()): number {
+  const until = ipBanUntilByBaseUrl.get(baseUrl) ?? 0;
+  if (until <= nowMs) {
+    if (until > 0) ipBanUntilByBaseUrl.delete(baseUrl);
+    return 0;
+  }
+  return until - nowMs;
+}
+
+/**
+ * 从币安 418 / -1003 错误中解析封禁冷却截止时刻（毫秒）；非长周期封禁返回 0。
+ */
+export function parseBinanceBanUntilMs(
+  error: Pick<BinanceApiError, 'httpStatus' | 'code' | 'retryAfterSeconds' | 'message'>,
+  nowMs = Date.now(),
+): number {
+  const isIpBan = error.httpStatus === 418;
+  const msgMatch = /IP banned until\s+(\d{12,15})/i.exec(error.message);
+  if (msgMatch) {
+    const parsedUntil = Number(msgMatch[1]);
+    if (Number.isFinite(parsedUntil) && parsedUntil > nowMs) {
+      return Math.min(nowMs + MAX_IP_BAN_COOLDOWN_MS, parsedUntil + 1_000);
+    }
+  }
+  const retrySec = error.retryAfterSeconds ?? 0;
+  if (isIpBan || (error.code === -1003 && retrySec >= 10)) {
+    const waitMs =
+      retrySec > 0
+        ? Math.min(MAX_IP_BAN_COOLDOWN_MS, retrySec * 1000)
+        : 120_000;
+    return nowMs + Math.max(5_000, waitMs);
+  }
+  return 0;
+}
+
+/**
  * 收到一条新的 `x-mbx-used-weight-1m` 读数时，本地窗口锚点该怎么走。
  *
  * 抽成注入时间的纯函数，与 `decayWeight()` 同一个理由（AGENTS.md §5.4：导出的纯函数
@@ -494,6 +554,18 @@ export class BinanceRest {
     params: Record<string, unknown>,
     options: RequestOptions,
   ): Promise<T> {
+    const banRemainingMs = getBinanceIpBanRemainingMs(this.baseUrl);
+    if (banRemainingMs > 0) {
+      const remSec = Math.max(1, Math.ceil(banRemainingMs / 1000));
+      throw new BinanceApiError(
+        -1003,
+        `IP 处于币安限流冷却期（剩余 ${remSec}s），已暂停外发请求以防封禁升级`,
+        418,
+        remSec,
+        path,
+      );
+    }
+
     const retries = options.retries ?? 0;
     const bypassWeightSoftLimit =
       options.skipWeightGate === true || isTradingPriorityRequest(method, path);
@@ -540,12 +612,30 @@ export class BinanceRest {
               continue;
             }
 
-            // Throttled: honour Retry-After when given, else back off hard.
-            if (error.isRateLimited && attempt < retries) {
-              backoffMs = error.retryAfterSeconds
+            // Throttled: honour short Retry-After (<= 15s), but fail fast on HTTP 418
+            // IP bans or long Retry-After so callers (e.g. UI routes) never hang for 30m.
+            if (error.isRateLimited) {
+              const banUntilMs = parseBinanceBanUntilMs(error);
+              if (banUntilMs > 0) {
+                const prev = ipBanUntilByBaseUrl.get(this.baseUrl) ?? 0;
+                if (banUntilMs > prev) {
+                  ipBanUntilByBaseUrl.set(this.baseUrl, banUntilMs);
+                  const remSec = Math.max(1, Math.ceil((banUntilMs - Date.now()) / 1000));
+                  log.warn(
+                    `${path} 触发币安限流冷却（HTTP ${error.httpStatus} / 错误码 ${error.code}，剩余 ${remSec}s），已激活同域名熔断停止外发请求以防封禁升级`,
+                  );
+                }
+                throw error;
+              }
+              const requestedWaitMs = error.retryAfterSeconds
                 ? error.retryAfterSeconds * 1000
-                : Math.min(30_000, 2 ** attempt * 1000);
-              log.warn(`${path} 被限流（错误码 ${error.code}）；等待 ${backoffMs}ms 后重试`);
+                : Math.min(MAX_INLINE_RATE_LIMIT_WAIT_MS, 2 ** attempt * 1000);
+              if (attempt < retries && requestedWaitMs <= MAX_INLINE_RATE_LIMIT_WAIT_MS) {
+                backoffMs = requestedWaitMs;
+                log.warn(`${path} 被限流（错误码 ${error.code}）；等待 ${backoffMs}ms 后重试`);
+              } else {
+                throw error;
+              }
             } else if (error.isFilterError || error.isSymbolError || error.isInsufficientMargin) {
               // Filter/validation/symbol problems are deterministic — retrying wastes weight.
               throw error;

@@ -121,7 +121,7 @@ export class BalanceService {
       apiKey: row.api_key,
       apiSecret,
       environment: gateEnvironmentOf(row.testnet === 1),
-      timeoutMs: 12_000,
+      timeoutMs: 5_000,
     });
     const reader = new GateAccountReader(rest, new GateContractRegistry(rest));
     this.gateClients.set(accountId, { reader, fingerprint });
@@ -151,9 +151,9 @@ export class BalanceService {
       environment,
       apiKey: row.api_key,
       apiSecret,
-      // A balance read should fail fast rather than hold up the whole list.
-      timeoutMs: 12_000,
-      maxRetries: 1,
+      // A balance read should fail fast rather than hold up the whole list or hang on 418 Retry-After.
+      timeoutMs: 5_000,
+      maxRetries: 0,
     };
     const rest = new BinanceRest(options);
     this.clients.set(accountId, { rest, fingerprint });
@@ -206,11 +206,27 @@ export class BalanceService {
     return { ok: true, balance: snapshot.balance, cached: false };
   }
 
-  /** Read every account in parallel. Failures are per-account. */
+  /** Read every account in parallel with a strict fail-fast deadline so UI lists never time out. */
   async getAll(options: { force?: boolean } = {}): Promise<Map<number, BalanceResult>> {
     const accounts = exchanges.list();
+    const PER_ACCOUNT_DEADLINE_MS = 6_500;
     const entries = await Promise.all(
-      accounts.map(async (account) => [account.id, await this.get(account.id, options)] as const),
+      accounts.map(async (account) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const result = await Promise.race<BalanceResult>([
+          this.get(account.id, options),
+          new Promise<BalanceResult>((resolve) => {
+            timer = setTimeout(
+              () => resolve({ ok: false, error: '余额读取超时，请稍后刷新重试' }),
+              PER_ACCOUNT_DEADLINE_MS,
+            );
+            timer.unref?.();
+          }),
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+        return [account.id, result] as const;
+      }),
     );
     return new Map(entries);
   }

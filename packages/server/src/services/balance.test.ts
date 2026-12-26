@@ -18,6 +18,7 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 
 import { Vault } from '../crypto/vault.js';
+import { clearBinanceIpBanCooldown } from '../binance/rest.js';
 import { closeDb, initDb } from '../db/index.js';
 import { exchanges } from '../store/repositories.js';
 import { BalanceService } from './balance.js';
@@ -167,6 +168,41 @@ test('★★★ P2 #17：并发 invalidate / invalidateAll 阻止在途旧读取
     assert.ok(seenSigns.length >= 4);
     assert.notEqual(seenSigns[seenSigns.length - 1], seenSigns[0], '★ 同长度不同 apiSecret 必须触发重建并改变签名');
   } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('★★★ 币安返回 HTTP 418 超长 Retry-After 时 BalanceService.getAll 必须毫秒级快速失败，不拖死新建弹窗', async () => {
+  const binanceAcc = exchanges.create({
+    exchange: 'binance',
+    label: 'Binance 限流测试',
+    apiKey: 'binance-key-418',
+    apiSecretEnc: vault.encrypt('binance-secret-418'),
+    testnet: false,
+    canTrade: true,
+  });
+
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  clearBinanceIpBanCooldown();
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    return new Response(
+      JSON.stringify({ code: -1003, msg: 'Way too much request weight used; IP banned until 9999999999999' }),
+      { status: 418, headers: { 'Content-Type': 'application/json', 'retry-after': '1778' } },
+    );
+  }) as typeof fetch;
+
+  try {
+    const svc = new BalanceService(vault);
+    const t0 = Date.now();
+    const res = await svc.get(binanceAcc.id, { force: true });
+    const elapsed = Date.now() - t0;
+    assert.equal(res.ok, false, '418 封禁时应返回 balanceError 而非抛异常');
+    assert.ok(elapsed < 1_000, `不得阻塞等待 1778s，实际耗时 ${elapsed}ms`);
+    assert.equal(fetchCalls, 1, '收到 418 后不得重发，避免封禁升级');
+  } finally {
+    clearBinanceIpBanCooldown();
     globalThis.fetch = origFetch;
   }
 });

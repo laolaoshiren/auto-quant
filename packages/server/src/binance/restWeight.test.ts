@@ -2,8 +2,10 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BinanceRest,
+  clearBinanceIpBanCooldown,
   decayWeight,
   evaluateWeightPauseWarn,
+  getBinanceIpBanRemainingMs,
   isTradingPriorityRequest,
   MAX_IN_FLIGHT_REQUESTS,
   preserveBigIds,
@@ -664,5 +666,38 @@ test('★★★ BinanceRest 并发命中 75% 权重软限速时仅输出 1 条 W
     assert.equal(warnings.length, 1);
   } finally {
     setLogSink(null);
+  }
+});
+
+test('★★★ HTTP 418 / 超长 Retry-After 快速失败并激活同域名冷却，彻底阻断封禁升级', async () => {
+  clearBinanceIpBanCooldown();
+  try {
+    const rest1 = makeSignedRest(2400, 6);
+    const rest2 = makeSignedRest(2400, 6);
+
+    const req1 = rest1.publicGet('/fapi/v1/time');
+    await settle();
+    assert.equal(urls.length, 1);
+
+    const t0 = Date.now();
+    pending.shift()?.resolve(
+      new Response(
+        JSON.stringify({ code: -1003, msg: 'Way too much request weight used; IP banned until 9999999999999' }),
+        { status: 418, headers: { 'Content-Type': 'application/json', 'retry-after': '1778' } },
+      ),
+    );
+    await assert.rejects(req1, (err: Error) => err.message.includes('-1003') || err.message.includes('banned'));
+    assert.ok(Date.now() - t0 < 1_000, '遇到 418 超长 Retry-After 不得阻塞休眠');
+    assert.ok(getBinanceIpBanRemainingMs(rest1.baseUrl) > 60_000, '应已登记同域名全局冷却期');
+
+    // 同进程内另一客户端再发请求：必须本地直接短路拒发，fetch 次数仍为 1（0 外发流量防升级）
+    await assert.rejects(
+      rest2.publicGet('/fapi/v1/premiumIndex'),
+      (err: Error & { httpStatus?: number; code?: number }) =>
+        err.httpStatus === 418 && err.code === -1003 && err.message.includes('-1003'),
+    );
+    assert.equal(urls.length, 1, '冷却期内不得继续向币安外发任何请求');
+  } finally {
+    clearBinanceIpBanCooldown();
   }
 });
