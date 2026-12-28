@@ -739,6 +739,14 @@ export function buildStaleNotices(input: {
   return out;
 }
 
+export interface TraderManagerOptions {
+  /** 可选：读取模拟盘当前仍处于 `open` 状态的持仓已结算未平资金费（缺省 0；供 Wave 2C 接入 `v4/fundingAccrual.ts`）。 */
+  getOpenAccruedFunding?: (
+    traderId: number,
+    openPositions: readonly ReturnType<typeof positions.open>[number][],
+  ) => number;
+}
+
 export class TraderManager {
   private readonly running = new Map<number, AutoTrader>();
   /**
@@ -814,8 +822,32 @@ export class TraderManager {
    * 于是**永远不会**被判为卡住，而它恰恰是这个检查要抓的东西。
    */
   private readonly startedAt = new Map<number, number>();
+  private getOpenAccruedFunding?: TraderManagerOptions['getOpenAccruedFunding'];
 
-  constructor(private readonly vault: Vault) {}
+  constructor(private readonly vault: Vault, options?: TraderManagerOptions) {
+    this.getOpenAccruedFunding = options?.getOpenAccruedFunding;
+  }
+
+  /** 挂载或更新模拟盘未平仓实时未结资金费提供者（仅作用于模拟盘钱包与归属权益，不影响实盘）。 */
+  setOpenAccruedFundingProvider(
+    provider: TraderManagerOptions['getOpenAccruedFunding'],
+  ): void {
+    this.getOpenAccruedFunding = provider;
+  }
+
+  /** 读取单台模拟盘机器人当前所有未平仓位的已结算累计资金费（无提供者或空仓时恒返回 0）。 */
+  paperOpenAccruedFundingOf(
+    traderId: number,
+    openPositions: readonly ReturnType<typeof positions.open>[number][] = positions.open(traderId),
+  ): number {
+    if (openPositions.length === 0 || typeof this.getOpenAccruedFunding !== 'function') return 0;
+    try {
+      const value = this.getOpenAccruedFunding(traderId, openPositions);
+      return Number.isFinite(value) ? value : 0;
+    } catch {
+      return 0;
+    }
+  }
 
   /**
    * 读出策略配置，非法则回退到默认值。
@@ -1271,9 +1303,17 @@ export class TraderManager {
      */
     const live = this.running.get(traderId);
     const marks = live ? live.paperMarkPrices() : new Map<string, number>();
-    const { unrealizedPnl, marginUsed } = paperPositionTotals(positions.open(traderId), marks);
+    const openPositions = positions.open(traderId);
+    const { unrealizedPnl, marginUsed } = paperPositionTotals(openPositions, marks);
+    const accruedFunding = this.paperOpenAccruedFundingOf(traderId, openPositions);
 
-    return paperAccountState({ startingBalance, realizedPnl, unrealizedPnl, marginUsed });
+    return paperAccountState({
+      startingBalance,
+      realizedPnl,
+      accruedFunding,
+      unrealizedPnl,
+      marginUsed,
+    });
   }
 
   /**
@@ -2397,6 +2437,9 @@ export class TraderManager {
         // 显式透传实际生效模型（含全局默认 ⭐ 模型）的上下文窗口，避免跟随默认时误读占位 `trader.aiModelId` 的旧窗口。
         ...(modelConfig?.inputTokenLimit && modelConfig.inputTokenLimit > 0
           ? { modelInputTokenLimit: modelConfig.inputTokenLimit }
+          : {}),
+        ...(this.getOpenAccruedFunding
+          ? { getOpenAccruedFunding: this.getOpenAccruedFunding }
           : {}),
         agent: {
           configOverride: () => null,

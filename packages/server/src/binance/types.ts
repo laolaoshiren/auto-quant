@@ -31,6 +31,8 @@ export interface BinanceSymbol {
   pair: string;
   contractType: string;
   deliveryDate: number;
+  /** Contract listing / onboard epoch ms returned by `/fapi/v1/exchangeInfo` (optional). */
+  onboardDate?: number;
   status: string;
   baseAsset: string;
   quoteAsset: string;
@@ -180,6 +182,15 @@ export interface BinanceTicker24h {
   openTime: number;
   closeTime: number;
   count: number;
+}
+
+export interface BinanceBookTicker {
+  symbol: string;
+  bidPrice: string;
+  bidQty: string;
+  askPrice: string;
+  askQty: string;
+  time?: number;
 }
 
 export interface BinancePremiumIndex {

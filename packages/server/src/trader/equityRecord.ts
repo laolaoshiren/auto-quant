@@ -22,15 +22,21 @@ export const SNAPSHOT_SAME_TOLERANCE = 1e-9;
 /** 空仓/无变化时的权益曲线心跳间隔（30 分钟），防止曲线断档同时消灭重复平线。 */
 export const SNAPSHOT_HEARTBEAT_MS = 30 * 60 * 1000;
 
+type OpenPositionRow = ReturnType<typeof positionStore.open>[number];
+
 export interface RecordEquityDeps {
   traderId: number;
   account: AccountState;
   exchangePositions: ExchangePosition[];
   marketData: MarketDataService;
   onWarn: (message: string) => void;
+  /** 可选：仅模拟盘为 true 时叠加未结资金费；实盘资金费已直入钱包余额，绝不重复叠加。 */
+  isDryRun?: boolean;
+  /** 可选：读取模拟盘当前未平仓位已结算累计资金费（缺省 0）。 */
+  getOpenAccruedFunding?: (traderId: number, positions: readonly OpenPositionRow[]) => number;
 }
 
-/** 组装单机器人的归属权益快照（只计自己的平仓净额与持仓浮盈，不混共享钱包）。 */
+/** 组装单机器人的归属权益快照（只计自己的平仓净额、模拟盘未结资金费与持仓浮盈，不混共享钱包）。 */
 export async function buildTraderEquitySnapshot(deps: RecordEquityDeps): Promise<EquitySnapshot> {
   const { traderId, account, exchangePositions, marketData, onWarn } = deps;
   const openPositions = positionStore.open(traderId);
@@ -51,6 +57,16 @@ export async function buildTraderEquitySnapshot(deps: RecordEquityDeps): Promise
     );
   }
 
+  let accruedFunding = 0;
+  if (deps.isDryRun && openPositions.length > 0 && typeof deps.getOpenAccruedFunding === 'function') {
+    try {
+      const rawFunding = deps.getOpenAccruedFunding(traderId, openPositions);
+      if (Number.isFinite(rawFunding)) accruedFunding = rawFunding;
+    } catch {
+      accruedFunding = 0;
+    }
+  }
+
   return {
     traderId,
     timestamp: new Date().toISOString(),
@@ -58,6 +74,7 @@ export async function buildTraderEquitySnapshot(deps: RecordEquityDeps): Promise
       traderStore.get(traderId)?.initialEquity ?? 0,
       tradeStore.stats(traderId).netPnl,
       unrealizedPnl,
+      accruedFunding,
     ),
     availableBalance: account.availableBalance,
     unrealizedPnl,

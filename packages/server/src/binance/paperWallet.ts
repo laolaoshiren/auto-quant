@@ -49,6 +49,11 @@ export interface PaperWalletSnapshotInput {
   unrealizedPnl: number;
   /** 当前所有持仓占用的保证金合计。 */
   marginUsed: number;
+  /**
+   * 模拟盘当前仍处于 `open` 状态的持仓自开仓以来已结算、尚未随平仓落入 `trades` 的累计资金费
+   *（交易所口径：收入为正、支出为负；缺省 0，存量调用行为逐字节不变）。
+   */
+  accruedFunding?: number;
 }
 
 /**
@@ -59,10 +64,11 @@ export interface PaperWalletSnapshotInput {
 export function paperAccountState(input: PaperWalletSnapshotInput): AccountState {
   const startingBalance = finite(input.startingBalance);
   const realizedPnl = finite(input.realizedPnl);
+  const accruedFunding = finite(input.accruedFunding ?? 0);
   const unrealizedPnl = finite(input.unrealizedPnl);
   const marginUsed = finite(input.marginUsed);
 
-  const walletBalance = startingBalance + realizedPnl;
+  const walletBalance = startingBalance + realizedPnl + accruedFunding;
   const equity = walletBalance + unrealizedPnl;
 
   return {

@@ -48,6 +48,7 @@ import test from 'node:test';
 const SRC = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const PENDING_SRC = readFileSync(new URL('./pendingEntries.ts', import.meta.url), 'utf8');
 const PROTECTION_SRC = readFileSync(new URL('./protectionFlow.ts', import.meta.url), 'utf8');
+const SMART_EXEC_SRC = readFileSync(new URL('./smartExecution.ts', import.meta.url), 'utf8');
 
 /** 剥注释但保留行号。 */
 function stripCommentsKeepLines(text: string): string {
@@ -123,6 +124,7 @@ test('★★★ 每一处下单都必须有对应的落库（recordOrder）—�
     ...methods(),
     ...exportedModuleFunctions('pendingEntries.ts', PENDING_SRC),
     ...exportedModuleFunctions('protectionFlow.ts', PROTECTION_SRC),
+    ...exportedModuleFunctions('smartExecution.ts', SMART_EXEC_SRC),
   ];
 
   /* 前置断言：必须真的解析出方法（否则"零个问题"是因为没解析到东西）。 */
@@ -224,6 +226,7 @@ test('★★★ 所有下单都必须发生在 autoTrader.ts —— 别处不许
     'trader/autoTrader.ts', // 核心协调器（且它自己必须配对 recordOrder，由上一条守着）
     'trader/pendingEntries.ts', // AutoTrader 拆分的限价挂单执行子模块（同样受上一条 recordOrder 配对守卫约束）
     'trader/protectionFlow.ts', // AutoTrader 拆分的保护单与紧急平仓执行子模块（同样受上一条 recordOrder 配对守卫约束）
+    'trader/smartExecution.ts', // AutoTrader 拆分的 Maker-First 智能执行子模块（同样受上一条 recordOrder 配对守卫约束）
     'trader/broker.ts', // 接口声明（类型层面）
     'binance/broker.ts', // 实现（真正发请求的那一层）
     'gate/broker.ts', // Gate 实现（同样是真正发请求的那一层，与 binance/broker.ts 同性质）

@@ -3,6 +3,7 @@ import { createLogger } from '../logger.js';
 import type { BinanceRest } from './rest.js';
 import { normalizeSymbol } from './symbols.js';
 import type {
+  BinanceBookTicker,
   BinanceKlineTuple,
   BinanceOpenInterest,
   BinanceOpenInterestHist,
@@ -14,7 +15,17 @@ const log = createLogger('binance:market');
 
 const DEPTH_CACHE_TTL_MS = 15_000;
 const DEPTH_CACHE_MAX_ENTRIES = 200;
+const BOOK_TICKER_CACHE_TTL_MS = 2_000;
+const BOOK_TICKER_CACHE_MAX_ENTRIES = 200;
 const VALID_BINANCE_DEPTH_LIMITS = [5, 10, 20, 50, 100, 500, 1000] as const;
+
+/** Lightweight top-of-book (BBO) snapshot for Maker-First passive pegging. */
+export interface BookTickerSnapshot {
+  bidPrice: number;
+  askPrice: number;
+  bidQty?: number;
+  askQty?: number;
+}
 
 /** Normalized Binance USDⓈ-M order book depth snapshot (`[price, quantity]`). */
 export interface OrderBookDepthSnapshot {
@@ -52,6 +63,10 @@ export class BinanceMarketData {
   private readonly depthCache = new Map<
     string,
     { value: OrderBookDepthSnapshot; expiresAtMs: number }
+  >();
+  private readonly bookTickerCache = new Map<
+    string,
+    { value: BookTickerSnapshot; expiresAtMs: number }
   >();
 
   constructor(private readonly rest: BinanceRest) {}
@@ -302,6 +317,68 @@ export class BinanceMarketData {
       log.debug(`longShortRatio failed for ${symbol}: ${(error as Error).message}`);
       return [];
     }
+  }
+
+  /**
+   * Lightweight top-of-book BBO (`/fapi/v1/ticker/bookTicker?symbol=...`, weight 2)
+   * with a 2s bounded cache. Fail-open (`null`) on any network/parse error.
+   */
+  async bookTicker(symbol: string): Promise<BookTickerSnapshot | null> {
+    const normalized = normalizeSymbol(symbol);
+    if (!normalized) return null;
+    const now = this.serverNowMs();
+
+    const cached = this.bookTickerCache.get(normalized);
+    if (cached) {
+      if (cached.expiresAtMs > now) return cached.value;
+      this.bookTickerCache.delete(normalized);
+    }
+
+    try {
+      const response = await this.rest.publicGet<BinanceBookTicker>('/fapi/v1/ticker/bookTicker', {
+        symbol: normalized,
+      });
+      if (!response || typeof response !== 'object') return null;
+      const bidPrice = Number(response.bidPrice);
+      const askPrice = Number(response.askPrice);
+      if (
+        !Number.isFinite(bidPrice) ||
+        bidPrice <= 0 ||
+        !Number.isFinite(askPrice) ||
+        askPrice <= 0 ||
+        bidPrice > askPrice
+      ) {
+        return null;
+      }
+      const bidQty = Number(response.bidQty);
+      const askQty = Number(response.askQty);
+      const snapshot: BookTickerSnapshot = {
+        bidPrice,
+        askPrice,
+        ...(Number.isFinite(bidQty) && bidQty >= 0 ? { bidQty } : {}),
+        ...(Number.isFinite(askQty) && askQty >= 0 ? { askQty } : {}),
+      };
+      this.putBookTickerCache(normalized, snapshot, this.serverNowMs());
+      return snapshot;
+    } catch (error) {
+      log.debug(`bookTicker failed for ${normalized}: ${(error as Error).message}`);
+      return null;
+    }
+  }
+
+  private putBookTickerCache(key: string, value: BookTickerSnapshot, nowMs: number): void {
+    for (const [k, entry] of this.bookTickerCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.bookTickerCache.delete(k);
+      }
+    }
+    this.bookTickerCache.delete(key);
+    while (this.bookTickerCache.size >= BOOK_TICKER_CACHE_MAX_ENTRIES) {
+      const oldest = this.bookTickerCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.bookTickerCache.delete(oldest);
+    }
+    this.bookTickerCache.set(key, { value, expiresAtMs: nowMs + BOOK_TICKER_CACHE_TTL_MS });
   }
 
   /**

@@ -21,6 +21,7 @@ import {
   validateStartingBalance,
 } from './paperWallet.js';
 import { fundingForWindow, type CloseBookingContext } from '../trader/closeBooking.js';
+import { attributedEquity } from '../store/telemetryRepo.js';
 
 test('★★★ 起始余额就是钱包余额，与任何真实账户无关', () => {
   const state = paperAccountState({
@@ -375,4 +376,61 @@ test('★★★ fundingForWindow 模拟盘优先按真实历史流水结算，�
     { side: 'long', notional: 1000 },
   );
   assert.ok(Math.abs(fallback - 4.0) < 1e-9, `降级单点真实负费率应得 +4.0 U，实得 ${fallback}`);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  V4.5：模拟盘实时未结资金费守恒（开仓累计 → 平仓结转零跳变、零双计）          */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ paperAccountState 与 attributedEquity 在未结资金费结转平仓边界严格守恒（零跳变、零双计）', () => {
+  // 1) 持仓期间：起始 1000，已实现 0，当前未平仓已结算资金费 +6.0，持仓浮盈 +10.0，保证金 200
+  const beforeCloseWallet = paperAccountState({
+    startingBalance: 1000,
+    realizedPnl: 0,
+    accruedFunding: 6.0,
+    unrealizedPnl: 10.0,
+    marginUsed: 200,
+  });
+  assert.equal(beforeCloseWallet.walletBalance, 1006.0, '已结算未结资金费直接入钱包余额（1:1 模拟交易所）');
+  assert.equal(beforeCloseWallet.equity, 1016.0);
+  assert.equal(beforeCloseWallet.availableBalance, 816.0);
+
+  const beforeCloseAttr = attributedEquity(1000, 0, 10.0, 6.0);
+  assert.equal(beforeCloseAttr, 1016.0);
+
+  // 2) 平仓瞬间：持仓移出 open（accruedFunding 归 0、unrealizedPnl 归 0），同期毛盈 +10 + 资金费 +6 = +16 落入 realizedPnl
+  const afterCloseWallet = paperAccountState({
+    startingBalance: 1000,
+    realizedPnl: 16.0,
+    accruedFunding: 0,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+  });
+  const afterCloseAttr = attributedEquity(1000, 16.0, 0, 0);
+
+  assert.equal(afterCloseWallet.equity, beforeCloseWallet.equity, '平仓瞬间模拟钱包总净值必须完全连续、零跳变');
+  assert.equal(afterCloseAttr, beforeCloseAttr, '平仓瞬间归属权益必须完全连续、零双计');
+
+  // 3) 负资金费支出同样如实扣减；缺省或脏值（NaN/Infinity）安全退化为 0，存量调用逐字节不变
+  const negFunding = paperAccountState({
+    startingBalance: 1000,
+    realizedPnl: 50,
+    accruedFunding: -12.5,
+    unrealizedPnl: 0,
+    marginUsed: 100,
+  });
+  assert.equal(negFunding.walletBalance, 1037.5);
+  assert.equal(negFunding.equity, 1037.5);
+  assert.equal(attributedEquity(1000, 50, 0, -12.5), 1037.5);
+  assert.equal(attributedEquity(1000, 50, 0), 1050, '省略第 4 参数时与历史口径逐字节一致');
+  assert.equal(attributedEquity(1000, 50, 0, Number.NaN), 1050);
+
+  const dirtyFunding = paperAccountState({
+    startingBalance: 1000,
+    realizedPnl: 0,
+    accruedFunding: Number.POSITIVE_INFINITY,
+    unrealizedPnl: 0,
+    marginUsed: 0,
+  });
+  assert.equal(dirtyFunding.walletBalance, 1000);
 });

@@ -50,8 +50,10 @@ export function attributedEquity(
   initialEquity: number,
   netRealizedPnl: number,
   unrealizedPnl: number,
+  accruedFunding = 0,
 ): number {
-  return initialEquity + netRealizedPnl + unrealizedPnl;
+  const safeFunding = Number.isFinite(accruedFunding) ? accruedFunding : 0;
+  return initialEquity + netRealizedPnl + safeFunding + unrealizedPnl;
 }
 
 /**
@@ -610,7 +612,10 @@ export const runtimeLogs = {
  * sample size, which is crude but honest — it is labelled as such in the UI and
  * is only comparable between traders on the same cadence.
  */
-export function computeTraderStats(traderId: number): TraderStats {
+export function computeTraderStats(
+  traderId: number,
+  options?: { accruedFunding?: number },
+): TraderStats {
   const trader = traders.get(traderId);
   /*
    * One pass over `trades` for both the totals and the Sharpe input.
@@ -646,9 +651,15 @@ export function computeTraderStats(traderId: number): TraderStats {
    * 浮盈取最近一条快照里**本机器人自己的**那个数（标记价只有周期才会重新读到），
    * 不是账户的总浮盈。
    */
-  // 若所有持仓均已平仓（openPositions.length === 0），浮盈强制归零，避免在下一条快照落库前与已实现盈亏重复计入同一笔成交。
+  // 若所有持仓均已平仓（openPositions.length === 0），浮盈与未结资金费强制归零，避免在下一条快照落库前与已实现盈亏重复计入同一笔成交。
   const unrealizedPnl = openPositions.length > 0 ? (latest?.unrealizedPnl ?? 0) : 0;
-  const equityNow = attributedEquity(initial, realizedPnl, unrealizedPnl);
+  const openAccruedFunding =
+    openPositions.length > 0 &&
+    typeof options?.accruedFunding === 'number' &&
+    Number.isFinite(options.accruedFunding)
+      ? options.accruedFunding
+      : 0;
+  const equityNow = attributedEquity(initial, realizedPnl, unrealizedPnl, openAccruedFunding);
 
   // Sharpe over **net** returns, matching the headline number.
   const returns = closed.map((t) => t.pnl_percent / 100);

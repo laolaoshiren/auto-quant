@@ -144,6 +144,11 @@ function toSymbolInfo(symbol: BinanceSymbol): SymbolInfo {
     minNotional: minNotionalOf(symbol),
     contractSize: 1,
     deliveryDate: Number.isFinite(symbol.deliveryDate) ? symbol.deliveryDate : 0,
+    ...(typeof symbol.onboardDate === 'number' &&
+    Number.isFinite(symbol.onboardDate) &&
+    symbol.onboardDate > 0
+      ? { onboardDate: symbol.onboardDate }
+      : {}),
   };
 }
 

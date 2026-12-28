@@ -9,6 +9,7 @@
 import {
   closeReasonLabel,
   isAiNative,
+  isPortfolioQuant,
   usesManagedRadar,
   type CloseReason,
   type StrategyConfig,
@@ -268,13 +269,38 @@ export async function bookClosedPositionForTrader(
     authoritativeIncludesPartial && partialQty > 0 && local.quantity > 0
       ? Math.min(partialQty / (partialQty + local.quantity), 1)
       : 0;
-  // 成交明细延迟时只取本仓已入账的真实开仓费用；模拟盘传入的估算只覆盖尾仓。
-  const recordedEntryFee = !authoritative && !ctx.isDryRun && local.entry_order_id
-    ? positionStore.sumEntryFeesForPosition(traderId, local.symbol, local.opened_at, local.entry_order_id)
-    : 0;
+  // 成交明细延迟时只取本仓已入账的真实开仓费用；
+  // 模拟盘若入场单已实记 `orders.fee > 0`（如 Maker-First 2bp/5bp 真实落账），优先采用实记开仓费，
+  // 未实记（0）时继续回落 `entryFeeFallback`，所有非 Maker 模拟盘与存量单测逐字节不变。
+  let recordedEntryFee = 0;
+  if (!authoritative && local.entry_order_id) {
+    if (!ctx.isDryRun) {
+      recordedEntryFee = positionStore.sumEntryFeesForPosition(
+        traderId,
+        local.symbol,
+        local.opened_at,
+        local.entry_order_id,
+      );
+    } else {
+      const primaryEntryOrder = orderStore.findByExchangeOrderId(
+        traderId,
+        String(local.entry_order_id),
+      );
+      if (primaryEntryOrder && Number(primaryEntryOrder.fee) > 0) {
+        recordedEntryFee = positionStore.sumEntryFeesForPosition(
+          traderId,
+          local.symbol,
+          local.opened_at,
+          local.entry_order_id,
+        );
+      }
+    }
+  }
   const entryFee = authoritative
     ? authoritative.entryFee - (authoritativeIncludesPartial ? partialEntryFee : 0)
-    : extra?.entryFeeFallback ?? (recordedEntryFee !== 0 ? recordedEntryFee - partialEntryFee : 0);
+    : ctx.isDryRun && recordedEntryFee > 0
+      ? Math.max(0, recordedEntryFee - partialEntryFee)
+      : (extra?.entryFeeFallback ?? (recordedEntryFee !== 0 ? recordedEntryFee - partialEntryFee : 0));
   const exitFeeRaw = authoritative?.exitFee ?? exitFeeInput;
   /*
    * 分批平仓场景下的平仓手续费优先从 `trades` 中已记账 `manual_partial` 行精确扣减
@@ -666,28 +692,32 @@ export async function bookClosedPositionForTrader(
   if (record) eventBus.publish({ type: 'trade', traderId, trade: record });
 
   if (booked.created) {
-    const netForNotify = record?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee });
-    const openedMs = Date.parse(local.opened_at);
-    const closedMs = Date.parse(closedAt);
-    const holdMinutes =
-      Number.isFinite(openedMs) && Number.isFinite(closedMs) && closedMs > openedMs
-        ? (closedMs - openedMs) / 60_000
-        : 1;
-    const latestEq = equityStore.latest(traderId)?.equity;
-    getTelegramNotifier()?.notifyTradeClosed({
-      traderId,
-      traderName: ctx.trader.name,
-      dryRun: ctx.isDryRun,
-      symbol: local.symbol,
-      side: isLong ? 'long' : 'short',
-      leverage: local.leverage,
-      netPnl: netForNotify,
-      fee: entryFee + exitFee,
-      closeReason: reason,
-      holdMinutes,
-      ...(latestEq !== undefined ? { equity: latestEq } : {}),
-      ...(aiNativePlaybook !== null ? { playbook: aiNativePlaybook } : {}),
-    });
+    const skipV4RoutineCloseNotify =
+      isPortfolioQuant(ctx.trader.mode) && reason === 'model_decision';
+    if (!skipV4RoutineCloseNotify) {
+      const netForNotify = record?.netPnl ?? netPnlOf({ grossPnl, fee: entryFee + exitFee, fundingFee });
+      const openedMs = Date.parse(local.opened_at);
+      const closedMs = Date.parse(closedAt);
+      const holdMinutes =
+        Number.isFinite(openedMs) && Number.isFinite(closedMs) && closedMs > openedMs
+          ? (closedMs - openedMs) / 60_000
+          : 1;
+      const latestEq = equityStore.latest(traderId)?.equity;
+      getTelegramNotifier()?.notifyTradeClosed({
+        traderId,
+        traderName: ctx.trader.name,
+        dryRun: ctx.isDryRun,
+        symbol: local.symbol,
+        side: isLong ? 'long' : 'short',
+        leverage: local.leverage,
+        netPnl: netForNotify,
+        fee: entryFee + exitFee,
+        closeReason: reason,
+        holdMinutes,
+        ...(latestEq !== undefined ? { equity: latestEq } : {}),
+        ...(aiNativePlaybook !== null ? { playbook: aiNativePlaybook } : {}),
+      });
+    }
     if (isAiNative(ctx.trader.mode)) {
       try {
         ctx.onAiNativeTradeClosed?.();

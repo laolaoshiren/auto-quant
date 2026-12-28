@@ -35,10 +35,13 @@ import type {
   BinancePremiumIndex,
   BinanceTicker24h,
 } from '../binance/types.js';
+import type { BookTickerSnapshot } from '../binance/market.js';
 import { GateContractRegistry, gateContractToSymbol, num, symbolToGateContract } from './account.js';
 import type { GateRest } from './rest.js';
 
 const log = createLogger('gate:market');
+const GATE_BOOK_TICKER_CACHE_TTL_MS = 2_000;
+const GATE_BOOK_TICKER_CACHE_MAX_ENTRIES = 200;
 
 /* -------------------------------------------------------------------------- */
 /*  Raw response shapes                                                        */
@@ -411,10 +414,80 @@ export const GATE_FUNDING_RATE_MAX_LIMIT = 1000;
  * 与 `GateBroker` 共用同一个实例，避免两处各建一份 5 分钟缓存。
  */
 export class GateMarket {
+  private readonly bookTickerCache = new Map<
+    string,
+    { value: BookTickerSnapshot; expiresAtMs: number }
+  >();
+
   constructor(
     private readonly rest: GateRest,
     private readonly contracts: GateContractRegistry,
   ) {}
+
+  private serverNowMs(): number {
+    const fn = (this.rest as { serverNowMs?: () => number }).serverNowMs;
+    if (typeof fn === 'function') {
+      const t = fn.call(this.rest);
+      if (Number.isFinite(t) && t > 0) return t;
+    }
+    return Date.now();
+  }
+
+  /**
+   * 轻量一档盘口 BBO（`/futures/usdt/order_book?limit=1`，2s 短缓存，失败返回 `null`）。
+   * 供机构级 Maker-First 智能执行双所统一读取买一/卖一。
+   */
+  async bookTicker(symbol: string): Promise<BookTickerSnapshot | null> {
+    const contract = symbolToGateContract(symbol);
+    if (!contract) return null;
+    const now = this.serverNowMs();
+
+    const cached = this.bookTickerCache.get(contract);
+    if (cached) {
+      if (cached.expiresAtMs > now) return cached.value;
+      this.bookTickerCache.delete(contract);
+    }
+
+    try {
+      const response = await this.rest.publicGet<{
+        bids?: unknown;
+        asks?: unknown;
+      }>('/futures/usdt/order_book', {
+        contract,
+        limit: 1,
+      });
+      if (!response || typeof response !== 'object') return null;
+      const topBid = parseGateOrderBookTopLevel(response.bids);
+      const topAsk = parseGateOrderBookTopLevel(response.asks);
+      if (!topBid || !topAsk || topBid.price > topAsk.price) return null;
+      const snapshot: BookTickerSnapshot = {
+        bidPrice: topBid.price,
+        askPrice: topAsk.price,
+        ...(topBid.size !== undefined ? { bidQty: topBid.size } : {}),
+        ...(topAsk.size !== undefined ? { askQty: topAsk.size } : {}),
+      };
+      this.putBookTickerCache(contract, snapshot, this.serverNowMs());
+      return snapshot;
+    } catch (error) {
+      log.debug(`Gate bookTicker(${contract}) 失败：${(error as Error).message}`);
+      return null;
+    }
+  }
+
+  private putBookTickerCache(key: string, value: BookTickerSnapshot, nowMs: number): void {
+    for (const [k, entry] of this.bookTickerCache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        this.bookTickerCache.delete(k);
+      }
+    }
+    this.bookTickerCache.delete(key);
+    while (this.bookTickerCache.size >= GATE_BOOK_TICKER_CACHE_MAX_ENTRIES) {
+      const oldest = this.bookTickerCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.bookTickerCache.delete(oldest);
+    }
+    this.bookTickerCache.set(key, { value, expiresAtMs: nowMs + GATE_BOOK_TICKER_CACHE_TTL_MS });
+  }
 
   /* ------------------------------ K 线 -------------------------------- */
 
@@ -670,4 +743,25 @@ export class GateMarket {
   async longShortRatio(): Promise<Array<{ longAccount: number; shortAccount: number; timestamp: number }>> {
     return [];
   }
+}
+
+function parseGateOrderBookTopLevel(
+  rawLevels: unknown,
+): { price: number; size?: number } | null {
+  if (!Array.isArray(rawLevels) || rawLevels.length === 0) return null;
+  const first = rawLevels[0];
+  if (Array.isArray(first)) {
+    const price = num(first[0]);
+    const size = num(first[1]);
+    if (!(price > 0)) return null;
+    return { price, ...(size >= 0 ? { size } : {}) };
+  }
+  if (first && typeof first === 'object') {
+    const obj = first as { p?: string | number; s?: string | number; price?: string | number; size?: string | number };
+    const price = num(obj.p ?? obj.price);
+    const size = num(obj.s ?? obj.size);
+    if (!(price > 0)) return null;
+    return { price, ...(size >= 0 ? { size } : {}) };
+  }
+  return null;
 }

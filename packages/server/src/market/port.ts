@@ -34,7 +34,10 @@ export type MarketPort = Pick<
   | 'openInterestHist'
   | 'takerBuySellVolume'
   | 'longShortRatio'
->;
+> & {
+  /** 可选轻量一档 BBO 接口（币安 `/fapi/v1/ticker/bookTicker` · Gate `/futures/usdt/order_book?limit=1`）。 */
+  bookTicker?: BinanceMarketData['bookTicker'];
+};
 
 /**
  * 运行期守卫（可选）：只检查**方法存在**，不检查行为。
