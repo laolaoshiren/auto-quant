@@ -5,6 +5,7 @@ export interface TraderModelRef {
   aiModelId: number | null | undefined;
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
+  portfolioAiAssistEnabled?: boolean;
 }
 
 export interface AiModelSummaryRef {
@@ -91,6 +92,38 @@ export function resolveTraderModelDisplay(
   defaultAiModelId?: number | null,
 ): TraderModelDisplay {
   if (trader.mode === 'portfolio_quant') {
+    if (trader.portfolioAiAssistEnabled === true) {
+      if (models == null) {
+        return {
+          kind: 'loading',
+          name: '—',
+          sub: 'V4 · AI 协同',
+          title: '正在加载 V4 AI 投委协同模型信息…',
+          searchText: 'v4 v4.5 组合量化 ai协同 投委',
+        };
+      }
+      const matched =
+        typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId)
+          ? models.find((m) => m.id === trader.aiModelId)
+          : undefined;
+      if (matched) {
+        const parts = splitModelId(matched.model);
+        const via = matched.providerName?.trim() || parts.channel || matched.provider;
+        return {
+          kind: 'custom',
+          name: parts.leaf || matched.label || matched.provider,
+          sub: `V4 AI 协同 · ${via}`,
+          title: `V4.5 机构三引擎 + AI 投委协同：${via ? `${via} · ` : ''}${matched.model}（仅换仓与高危事件复核，异常自动降级纯量化）`,
+          searchText: `v4 v4.5 组合量化 ai协同 投委 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
+        };
+      }
+      const def = formatDefaultDisplay(models, defaultAiModelId, '（V4 AI 投委协同）');
+      return {
+        ...def,
+        sub: `V4 AI 协同 · ${def.sub}`,
+        searchText: `v4 v4.5 ai协同 ${def.searchText}`,
+      };
+    }
     return {
       kind: 'none',
       name: '0 Token',

@@ -5,6 +5,7 @@ import {
   PORTFOLIO_QUANT_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  applyPortfolioAiAssistConfig,
   applyPortfolioQuantRiskProfile,
   buildAiNativeDefaultConfig,
   buildPortfolioQuantDefaultConfig,
@@ -14,6 +15,8 @@ import {
   isAiDriven,
   isAiNative,
   isManagedRiskProfileId,
+  isPortfolioAiAssistEnabled,
+  isPortfolioEventDefenseEnabled,
   isPortfolioQuant,
   isPortfolioQuantProfileId,
   unboundedAiManagedConfig,
@@ -31,6 +34,7 @@ import { createLogger } from '../../logger.js';
 import {
   aiModels,
   exchanges,
+  resolveExplicitDefaultAiModel,
   settings,
   strategies,
   traders,
@@ -172,6 +176,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     return inferManagedRiskProfile(parseAgentConfig(trader.agentConfigJson));
   }
 
+  function portfolioAiAssistFieldsOf(trader: Pick<Trader, 'mode' | 'agentConfigJson'>): {
+    portfolioAiAssistEnabled?: boolean;
+    portfolioAiEventDefenseEnabled?: boolean;
+  } {
+    if (!isPortfolioQuant(trader.mode)) return {};
+    const cfg = parseAgentConfig(trader.agentConfigJson);
+    return {
+      portfolioAiAssistEnabled: isPortfolioAiAssistEnabled(cfg),
+      portfolioAiEventDefenseEnabled: isPortfolioEventDefenseEnabled(cfg),
+    };
+  }
+
   app.get('/api/traders', authed, async () => {
     const running = new Set(deps.manager.runningIds());
     const runningSince = deps.manager.runningSince();
@@ -182,6 +198,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       return {
         ...trader,
         managedRiskProfile: managedRiskProfileOf(trader),
+        ...portfolioAiAssistFieldsOf(trader),
         ...aiNativePresetModelField(trader),
         // The live loop is the source of truth for status, not the stored value.
         status: isRunning ? deps.manager.statusOf(trader.id) : ('stopped' as const),
@@ -249,14 +266,37 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      */
     const isNativeMode = isAiNative(parsed.data.mode);
     const isManagedMode = parsed.data.mode === 'ai_managed';
+    const isPortfolioMode = isPortfolioQuant(parsed.data.mode);
+    const v4WantsAiAssist = isPortfolioMode && parsed.data.portfolioAiAssist?.enabled === true;
+    if (parsed.data.portfolioAiAssist?.enabled === true && !isPortfolioMode) {
+      throw new AppError(
+        '「AI 投委协同（portfolioAiAssist）」仅适用于 V4 组合量化（portfolio_quant）模式。',
+        400,
+      );
+    }
     const hasExplicitAiModelId =
       typeof parsed.data.aiModelId === 'number' && Number.isInteger(parsed.data.aiModelId);
     const needsModelPicker = usesModelPicker(parsed.data.mode);
+    let resolvedV4AiModelId: number | null = null;
     if (parsed.data.mode === 'strategy') {
       if (!hasExplicitAiModelId) throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
     } else if ((isNativeMode || isManagedMode) && hasExplicitAiModelId) {
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
+    } else if (v4WantsAiAssist) {
+      if (hasExplicitAiModelId) {
+        if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
+        resolvedV4AiModelId = parsed.data.aiModelId!;
+      } else {
+        const defModel = resolveExplicitDefaultAiModel();
+        if (!defModel) {
+          throw new AppError(
+            '开启 V4 AI 投委协同需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。',
+            400,
+          );
+        }
+        resolvedV4AiModelId = defModel.id;
+      }
     }
     const aiNativeUsesPreset = isNativeMode && !hasExplicitAiModelId;
     const aiManagedUsesPreset = isManagedMode && !hasExplicitAiModelId;
@@ -425,9 +465,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
        * 显式选中模型时写入其 ID；未选（`quant` 或跟随全局默认 ⭐）时由 `requireAnyModelIdForGateway()` 提供真实存在的占位 ID。
        */
       aiModelId:
-        needsModelPicker && hasExplicitAiModelId
-          ? parsed.data.aiModelId!
-          : requireAnyModelIdForGateway(),
+        resolvedV4AiModelId !== null
+          ? resolvedV4AiModelId
+          : needsModelPicker && hasExplicitAiModelId
+            ? parsed.data.aiModelId!
+            : requireAnyModelIdForGateway(),
       strategyId: requestedStrategyId,
       cycleIntervalMinutes: parsed.data.cycleIntervalMinutes,
       initialEquity,
@@ -492,10 +534,11 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         ? parsed.data.managedRiskProfile
         : DEFAULT_PORTFOLIO_QUANT_PROFILE;
       initialManagedProfile = pqProfile;
-      traders.setAgentConfig(
-        trader.id,
-        JSON.stringify(buildPortfolioQuantDefaultConfig(pqProfile)),
-      );
+      const baseV4Cfg = buildPortfolioQuantDefaultConfig(pqProfile);
+      const finalV4Cfg = parsed.data.portfolioAiAssist
+        ? applyPortfolioAiAssistConfig(baseV4Cfg, parsed.data.portfolioAiAssist)
+        : baseV4Cfg;
+      traders.setAgentConfig(trader.id, JSON.stringify(finalV4Cfg));
     } else if (usesManagedRiskProfile(parsed.data.mode)) {
       const managedProfile: ManagedRiskProfileId = isManagedRiskProfileId(
         parsed.data.managedRiskProfile,
@@ -523,6 +566,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     return {
       ...fresh,
       managedRiskProfile: managedRiskProfileOf(fresh) ?? initialManagedProfile,
+      ...portfolioAiAssistFieldsOf(fresh),
       ...aiNativePresetModelField(fresh),
       equitySource,
     };
@@ -588,6 +632,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         error: '只有 AI 原生（ai_native）模式支持 aiNativeConfig 安全带参数。',
       });
     }
+    const isPortfolioCurrent = isPortfolioQuant(current.mode);
+    if (parsed.data.portfolioAiAssist !== undefined && !isPortfolioCurrent) {
+      return reply.code(400).send({
+        error: '只有 V4 组合量化（portfolio_quant）模式支持 AI 投委协同（portfolioAiAssist）配置。',
+      });
+    }
+    const currentAgentCfg = parseAgentConfig(current.agentConfigJson);
+    const v4WasAiEnabled = isPortfolioCurrent && isPortfolioAiAssistEnabled(currentAgentCfg);
+    const v4NextAiEnabled = isPortfolioCurrent
+      ? (parsed.data.portfolioAiAssist?.enabled ?? v4WasAiEnabled)
+      : false;
+
     /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响；ai_managed/ai_native 从预设切到显式模型时即使 ID 等于占位值也算变更。 */
     const isManagedCurrent = current.mode === 'ai_managed';
     const supportsOptionalPreset = isNativeCurrent || isManagedCurrent;
@@ -597,29 +653,70 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       : isManagedCurrent
         ? isAiManagedUsingPresetModel(id)
         : false;
+    let resolvedPatchAiModelId: number | undefined;
     const modelChanged =
       wantsResetPreset
         ? !wasPreset
         : parsed.data.aiModelId !== undefined &&
           parsed.data.aiModelId !== null &&
           (parsed.data.aiModelId !== current.aiModelId || wasPreset);
-    if (parsed.data.aiModelId === null && !supportsOptionalPreset) {
-      if (current.mode === 'strategy') {
-        throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
+    if (isPortfolioCurrent) {
+      if (v4NextAiEnabled) {
+        if (parsed.data.aiModelId === null) {
+          const defModel = resolveExplicitDefaultAiModel();
+          if (!defModel) {
+            throw new AppError(
+              '开启 V4 AI 投委协同需要先选择一个 AI 模型（或设置全局默认模型）。',
+              400,
+            );
+          }
+          resolvedPatchAiModelId = defModel.id;
+        } else if (typeof parsed.data.aiModelId === 'number') {
+          if (!aiModels.get(parsed.data.aiModelId)) throw new AppError('未知的 AI 模型', 400);
+          resolvedPatchAiModelId = parsed.data.aiModelId;
+        } else if (!aiModels.get(current.aiModelId)) {
+          const defModel = resolveExplicitDefaultAiModel();
+          if (!defModel) {
+            throw new AppError(
+              '开启 V4 AI 投委协同需要先选择一个有效的 AI 模型。',
+              400,
+            );
+          }
+          resolvedPatchAiModelId = defModel.id;
+        }
+        const effectiveModelChanged =
+          resolvedPatchAiModelId !== undefined && resolvedPatchAiModelId !== current.aiModelId;
+        if (isCurrentlyRunning && (!v4WasAiEnabled || effectiveModelChanged)) {
+          return reply.code(409).send({
+            error:
+              '开启 V4 AI 投委协同或切换绑定的 AI 模型需要先停止该机器人；关闭 AI 协同与切换风险档位可直接在线生效。',
+          });
+        }
+      } else if (modelChanged || parsed.data.aiModelId === null) {
+        throw new AppError(
+          '当前未开启 V4 AI 投委协同（纯数学 0 Token 模式），不支持单独修改 AI 模型；请先开启 AI 投委协同后再选模型。',
+          400,
+        );
       }
-      throw new AppError('纯量化模式不依赖 AI 模型，不支持修改 AI 模型。', 400);
-    }
-    if (modelChanged) {
-      if (!usesModelPicker(current.mode)) {
+    } else {
+      if (parsed.data.aiModelId === null && !supportsOptionalPreset) {
+        if (current.mode === 'strategy') {
+          throw new AppError('固定策略模式必须选择一个 AI 模型', 400);
+        }
         throw new AppError('纯量化模式不依赖 AI 模型，不支持修改 AI 模型。', 400);
       }
-      if (isCurrentlyRunning) {
-        return reply.code(409).send({
-          error: '切换 AI 模型需要先停止该机器人；名称、周期、策略与风险档位等配置可直接在线修改。',
-        });
-      }
-      if (!wantsResetPreset && !aiModels.get(parsed.data.aiModelId!)) {
-        throw new AppError('未知的 AI 模型', 400);
+      if (modelChanged) {
+        if (!usesModelPicker(current.mode)) {
+          throw new AppError('纯量化模式不依赖 AI 模型，不支持修改 AI 模型。', 400);
+        }
+        if (isCurrentlyRunning) {
+          return reply.code(409).send({
+            error: '切换 AI 模型需要先停止该机器人；名称、周期、策略与风险档位等配置可直接在线修改。',
+          });
+        }
+        if (!wantsResetPreset && !aiModels.get(parsed.data.aiModelId!)) {
+          throw new AppError('未知的 AI 模型', 400);
+        }
       }
     }
 
@@ -681,6 +778,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const {
       managedRiskProfile,
       aiNativeConfig,
+      portfolioAiAssist,
       experimentalLiveAck,
       dryRun: _ignoredDryRun,
       exchangeAccountId: _ignoredAccountId,
@@ -688,9 +786,15 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       aiModelId: rawAiModelId,
       ...restDbPatch
     } = parsed.data;
+    const effectiveAiModelId =
+      resolvedPatchAiModelId !== undefined
+        ? resolvedPatchAiModelId
+        : typeof rawAiModelId === 'number'
+          ? rawAiModelId
+          : undefined;
     traders.update(id, {
       ...restDbPatch,
-      ...(typeof rawAiModelId === 'number' ? { aiModelId: rawAiModelId } : {}),
+      ...(effectiveAiModelId !== undefined ? { aiModelId: effectiveAiModelId } : {}),
     });
     if (isManagedCurrent) {
       if (wantsResetPreset) {
@@ -732,17 +836,33 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     let nextLiveConfig: StrategyConfig | undefined;
     const notes: string[] = [];
 
-    if (managedRiskProfile !== undefined && isPortfolioQuant(current.mode)) {
-      const baseCfg =
-        parseAgentConfig(current.agentConfigJson) ??
-        buildPortfolioQuantDefaultConfig(managedRiskProfile);
-      const updatedCfg = applyPortfolioQuantRiskProfile(baseCfg, managedRiskProfile);
+    if ((managedRiskProfile !== undefined || portfolioAiAssist !== undefined) && isPortfolioQuant(current.mode)) {
+      const currentProfile = inferPortfolioQuantProfile(currentAgentCfg);
+      const targetProfile: PortfolioQuantProfileId =
+        managedRiskProfile !== undefined && isPortfolioQuantProfileId(managedRiskProfile)
+          ? managedRiskProfile
+          : currentProfile;
+      let updatedCfg =
+        currentAgentCfg ?? buildPortfolioQuantDefaultConfig(targetProfile);
+      if (managedRiskProfile !== undefined && isPortfolioQuantProfileId(managedRiskProfile)) {
+        updatedCfg = applyPortfolioQuantRiskProfile(updatedCfg, managedRiskProfile);
+        const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
+        notes.push(
+          `V4.5 组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+        );
+      }
+      if (portfolioAiAssist !== undefined) {
+        updatedCfg = applyPortfolioAiAssistConfig(updatedCfg, portfolioAiAssist);
+        const aiOn = isPortfolioAiAssistEnabled(updatedCfg);
+        const defOn = isPortfolioEventDefenseEnabled(updatedCfg);
+        notes.push(
+          aiOn
+            ? `V4 AI 投委协同已开启（4h 高危事件避险：${defOn ? '开启' : '关闭'}）`
+            : 'V4 AI 投委协同已关闭（恢复 0 Token 纯数学三引擎）',
+        );
+      }
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));
       nextLiveConfig = updatedCfg;
-      const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
-      notes.push(
-        `V4.5 组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
-      );
     } else if (
       managedRiskProfile !== undefined &&
       usesManagedRiskProfile(current.mode) &&
@@ -803,6 +923,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     return {
       ...updated,
       managedRiskProfile: managedRiskProfileOf(updated),
+      ...portfolioAiAssistFieldsOf(updated),
       ...aiNativePresetModelField(updated),
     };
   }));

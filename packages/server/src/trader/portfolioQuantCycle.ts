@@ -16,6 +16,8 @@ import {
   isMajorSymbol,
   isNonCryptoAsset,
   isOpenAction,
+  isPortfolioAiAssistEnabled,
+  isPortfolioEventDefenseEnabled,
   isResizeAction,
   isStableBaseAsset,
   normalizeSymbol,
@@ -36,6 +38,9 @@ import type { ExchangePosition } from '../binance/broker.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
 import type { BinancePremiumIndex } from '../binance/types.js';
 import type { MarketPort } from '../market/port.js';
+import { getSharedForceOrderStream } from '../radar/derivativesFlow.js';
+import { getSharedEventRadar } from '../radar/eventRadar.js';
+import { getSharedIntelHub, type IntelBriefResult } from '../radar/intelHub.js';
 import { checkCircuitBreakers, type RiskEngine } from '../risk/engine.js';
 import {
   getTelegramNotifier,
@@ -48,6 +53,7 @@ import {
 } from '../store/repositories.js';
 import {
   buildV4RebalancePlan,
+  clampAndApplyV4AiOverlay,
   computeCarrySleeveWeights,
   computeCsmomSleeveWeights,
   computeDailyVol4h,
@@ -55,6 +61,8 @@ import {
   computeOpenAccruedFundingSync,
   computePortfolioRiskScaling,
   computeTrendSleeveWeights,
+  detectCriticalV4PatrolTrigger,
+  evaluateV4AiOverlay,
   fetch4hKlinesShared,
   fetch7dFundingShared,
   fetchPremiumIndexShared,
@@ -64,6 +72,7 @@ import {
   readV4PortfolioState,
   recordToWeightMap,
   selectV4Universe,
+  summarizeKlineStatsForAi,
   V4_CTA_MAJORS,
   V4_MIN_LISTING_AGE_MS,
   V4_MIN_LISTING_BARS_4H,
@@ -71,15 +80,19 @@ import {
   weightMapToRecord,
   writeV4PortfolioState,
   type FundingPoint,
+  type PersistedV4AiOverlaySnapshot,
   type PersistedV4DrawdownState,
   type PersistedV4ExecutionStats,
   type PersistedV4RegimeSnapshot,
+  type V4AiCandidateBrief,
+  type V4AiOverlayOutcome,
   type V4TargetAllocation,
   type V4UniverseCandidate,
 } from '../v4/index.js';
 import type { BrokerPort } from './brokerPort.js';
 import type { CycleFailurePhase } from './cycleFailures.js';
 import type { SmartExecutionTelemetryEvent } from './smartExecution.js';
+import type { DecisionModel } from './traderHelpers.js';
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
 
@@ -92,6 +105,10 @@ interface CycleProgress {
   candidateSymbols: string[];
   executionLog: ExecutionLogEntry[];
   aiLatencyMs: number;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  cachedTokens?: number | null;
+  reasoningTokens?: number | null;
   error: string | null;
 }
 
@@ -99,6 +116,10 @@ export interface PortfolioQuantCycleContext {
   trader: Trader;
   isDryRun: boolean;
   status: TraderStatus;
+  /** 可选绑定模型：仅当 `portfolioAiAssist.enabled === true` 时在换仓或高危事件避险时调用。 */
+  model?: DecisionModel;
+  /** 绑定模型展示名（用于落库快照与通知，缺省时回落 `'AI'`）。 */
+  modelLabel?: string;
   market: MarketPort;
   broker: BrokerPort;
   registry: SymbolRegistry;
@@ -324,6 +345,68 @@ function actionLabelForDecision(
   }
 }
 
+function formatV4IntelBriefText(brief: IntelBriefResult | null | undefined): string | null {
+  if (!brief || !brief.enabled) return null;
+  const lines: string[] = [];
+  if (brief.sentiment && Number.isFinite(brief.sentiment.value)) {
+    const d1 =
+      brief.sentiment.delta1d !== null && Number.isFinite(brief.sentiment.delta1d)
+        ? `（24h ${brief.sentiment.delta1d >= 0 ? '+' : ''}${Math.round(brief.sentiment.delta1d)}）`
+        : '';
+    lines.push(
+      `恐慌贪婪指数=${Math.round(brief.sentiment.value)}（${brief.sentiment.classification}）${d1}`,
+    );
+  }
+  const activeMacro = brief.macro.filter(
+    (m) => m.severity === 'critical' || m.severity === 'warn',
+  );
+  if (activeMacro.length > 0) {
+    lines.push(
+      '宏观日历: ' +
+        activeMacro
+          .slice(0, 3)
+          .map((m) => `[${m.severity}] ${m.title.slice(0, 48)}`)
+          .join('；'),
+    );
+  }
+  const alerts = [
+    ...brief.announcements.filter((a) => a.severity === 'critical' || a.severity === 'warn'),
+    ...brief.news.filter((n) => n.severity === 'critical' || n.severity === 'warn'),
+  ];
+  if (alerts.length > 0) {
+    lines.push(
+      '重点公告/快讯: ' +
+        alerts
+          .slice(0, 4)
+          .map((x) => `[${x.severity}] ${x.title.slice(0, 56)}`)
+          .join('；'),
+    );
+  }
+  return lines.length > 0 ? lines.join('\n') : null;
+}
+
+function formatV4DerivativesFlowText(symbols: readonly string[], nowMs: number): string | null {
+  try {
+    const stream = getSharedForceOrderStream();
+    const bits: string[] = [];
+    for (const sym of symbols) {
+      const snap = stream.getSnapshot(sym, nowMs);
+      if (!snap || snap.window1h.totalLiqUsd < 200_000) continue;
+      const dom =
+        snap.window1h.dominant === 'short_squeeze'
+          ? '空头踩踏'
+          : snap.window1h.dominant === 'long_flush'
+            ? '多头强平'
+            : '多空双爆';
+      bits.push(`${sym}: 1h爆仓$${(snap.window1h.totalLiqUsd / 1_000_000).toFixed(2)}M(${dom})`);
+      if (bits.length >= 6) break;
+    }
+    return bits.length > 0 ? bits.join('；') : null;
+  } catch {
+    return null;
+  }
+}
+
 function buildMinimalSnapshot(
   symbol: string,
   price: number,
@@ -449,7 +532,39 @@ export async function runPortfolioQuantCycleForTrader(
     heldSet,
   );
 
+  const aiAssistOn = isPortfolioAiAssistEnabled(config);
+  const eventDefenseOn = aiAssistOn && isPortfolioEventDefenseEnabled(config);
+  let eventDefenseTriggerSummary: string | null = null;
+
   if (!needTrendRefresh && !needCarryRefresh && !needCsmomRefresh && !profileChangedEarly) {
+    // 若开启可选 AI 投委 + 4h 突发高危事件避险，0ms 内存检测是否命中高危宏观/持仓下架/黑客事件
+    if (eventDefenseOn && ctx.model && localPositions.length > 0) {
+      const radarEvents = getSharedEventRadar()?.getSnapshot(nowMs)?.activeEvents;
+      const intelMacro = getSharedIntelHub().queryBrief({ scope: 'macro', limit: 6 }, nowMs)?.macro;
+      const trigger = detectCriticalV4PatrolTrigger({
+        openSymbols: heldSet,
+        lastEventDefenseMs: persisted.lastAiEventDefenseMs ?? 0,
+        nowMs,
+        eventItems: radarEvents,
+        intelMacroItems: intelMacro,
+      });
+      if (trigger.triggered) {
+        eventDefenseTriggerSummary = trigger.summary;
+        ctx.emit(
+          'warn',
+          `[V4.5 AI投委] 4h 巡检检测到高危外部事件，唤醒防御性复核：${trigger.summary}`,
+        );
+      }
+    }
+  }
+
+  if (
+    !needTrendRefresh &&
+    !needCarryRefresh &&
+    !needCsmomRefresh &&
+    !profileChangedEarly &&
+    eventDefenseTriggerSummary === null
+  ) {
     // 静默巡检期零行情 REST 权重：同步剔除三引擎中本周期已触发硬止损的缓存标的，防后续跨引擎换仓接飞刀
     const patrolTrendWeights = recordToWeightMap(persisted.cachedTrendWeights);
     const patrolCarryWeights = recordToWeightMap(persisted.cachedCarryWeights);
@@ -1057,7 +1172,11 @@ export async function runPortfolioQuantCycleForTrader(
   const profileChanged =
     persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
   const shouldExecuteRebalance =
-    trendRefreshed || carryRefreshed || csmomRefreshed || profileChanged;
+    trendRefreshed ||
+    carryRefreshed ||
+    csmomRefreshed ||
+    profileChanged ||
+    eventDefenseTriggerSummary !== null;
 
   let persistedStateToSave = {
     version: 2 as const,
@@ -1076,6 +1195,8 @@ export async function runPortfolioQuantCycleForTrader(
     drawdownState: nextDrawdownState,
     executionStats: persisted.executionStats,
     skippedByMinNotional: effectiveSkippedByMinNotional,
+    aiOverlaySnapshot: persisted.aiOverlaySnapshot ?? null,
+    lastAiEventDefenseMs: persisted.lastAiEventDefenseMs ?? 0,
     lastUpdatedAt: new Date(nowMs).toISOString(),
   };
 
@@ -1169,9 +1290,156 @@ export async function runPortfolioQuantCycleForTrader(
 
   const openViews = localPositions.map((row) => ctx.toPositionView(row, snapshotBySymbol));
   const openSideBySym = new Map<string, 'long' | 'short'>();
+  const openViewBySym = new Map<string, PositionView>();
   for (const view of openViews) {
     const norm = normalizeSymbol(view.symbol);
-    if (norm) openSideBySym.set(norm, view.side);
+    if (norm) {
+      openSideBySym.set(norm, view.side);
+      openViewBySym.set(norm, view);
+    }
+  }
+
+  /* --- 6.5 可选 AI 投委协同叠加层（默认关闭 = 0 Token；开启时严格有界钳制 + Fail-Open） --- */
+  let effectiveTrendWeights: Map<string, number> = trendWeights;
+  let effectiveCarryWeights: Map<string, number> = carryWeights;
+  let effectiveCsmomWeights: Map<string, number> = csmomWeights;
+  let finalEffectiveRiskScale = riskScaling.effectiveRiskScale;
+  let aiOutcome: V4AiOverlayOutcome | null = null;
+  let freshAiSnapshot: PersistedV4AiOverlaySnapshot | null = null;
+
+  if (aiAssistOn && ctx.model) {
+    const overlayMode: 'rebalance' | 'event_defense' =
+      eventDefenseTriggerSummary !== null ? 'event_defense' : 'rebalance';
+    const candidateSyms = new Set<string>([
+      ...trendWeights.keys(),
+      ...carryWeights.keys(),
+      ...csmomWeights.keys(),
+      ...(overlayMode === 'event_defense' ? heldSet : []),
+    ]);
+
+    const candidates: V4AiCandidateBrief[] = [];
+    for (const sym of candidateSyms) {
+      const tC = (trendWeights.get(sym) ?? 0) * profileSpec.ctaScale * riskScaling.effectiveRiskScale;
+      const cC =
+        (carryWeights.get(sym) ?? 0) * profileSpec.carryScale * riskScaling.effectiveRiskScale;
+      const mC =
+        (csmomWeights.get(sym) ?? 0) * profileSpec.csmomScale * riskScaling.effectiveRiskScale;
+      const netW = tC + cC + mC;
+      const openView = openViewBySym.get(sym);
+      if (Math.abs(netW) < 0.005 && !openView) continue;
+      const bars = klines4hBySym.get(sym);
+      const stats = summarizeKlineStatsForAi(bars);
+      const dVol = bars && bars.length > 0 ? computeDailyVol4h(bars) : null;
+      const fHist = funding7dBySym.get(sym);
+      let funding7dPct: number | null = null;
+      if (fHist && fHist.length > 0) {
+        const sumF = fHist.reduce((acc, p) => acc + (Number.isFinite(p.fundingRate) ? p.fundingRate : 0), 0);
+        funding7dPct = sumF * 100;
+      } else {
+        const fb = fundingFallbackBySym.get(sym);
+        if (typeof fb === 'number' && Number.isFinite(fb)) funding7dPct = fb * 21 * 100;
+      }
+      const side: 'long' | 'short' =
+        Math.abs(netW) >= 0.005 ? (netW >= 0 ? 'long' : 'short') : (openView?.side ?? 'long');
+      candidates.push({
+        symbol: sym,
+        side,
+        netWeight: netW,
+        trendContribution: tC,
+        carryContribution: cC,
+        csmomContribution: mC,
+        ret24hPct: stats.ret24hPct,
+        ret5dPct: stats.ret5dPct,
+        ret7dPct: stats.ret7dPct,
+        dd30dPct: stats.dd30dPct,
+        dailyVolPct: dVol !== null ? dVol * 100 : null,
+        funding7dPct,
+        isOpen: openView !== undefined,
+        openPnlPct: openView ? openView.unrealizedPnlPercent : null,
+      });
+    }
+
+    const candList = candidates.map((c) => c.symbol);
+    const eventRadarContext =
+      getSharedEventRadar()?.buildPromptEventContext(candList, nowMs)?.summaryLine ?? null;
+    const intelBriefText = formatV4IntelBriefText(
+      getSharedIntelHub().queryBrief({ scope: 'all', limit: 6 }, nowMs),
+    );
+    const derivativesFlowText = formatV4DerivativesFlowText(candList, nowMs);
+    const resolvedModelLabel = ctx.modelLabel?.trim() || 'AI';
+
+    aiOutcome = await evaluateV4AiOverlay({
+      mode: overlayMode,
+      cycleNumber,
+      profileLabel: profileSpec.label,
+      equityUsd: account.equity,
+      currentDrawdownPct: riskScaling.currentDrawdownPct,
+      realizedVolPct: riskScaling.realizedVolPct,
+      targetVolPct: riskScaling.targetVolPct,
+      volScale: riskScaling.volTargetScale,
+      ddBrakeScale: riskScaling.ddBrakeScale,
+      regimeLabel: riskScaling.regimeLabel,
+      netBetaToBtc: riskScaling.netBetaToBtc,
+      candidates,
+      eventRadarContext,
+      intelBriefText,
+      derivativesFlowText,
+      criticalTriggerSummary: eventDefenseTriggerSummary,
+      model: ctx.model,
+      modelLabel: resolvedModelLabel,
+      nowMs,
+    });
+
+    if (aiOutcome.status === 'applied' || aiOutcome.status === 'event_defense') {
+      const clamped = clampAndApplyV4AiOverlay({
+        mode: overlayMode,
+        payload: {
+          portfolioRiskMultiplier: aiOutcome.portfolioRiskMultiplier,
+          marketRegimeVerdict: aiOutcome.marketRegimeVerdict,
+          summary: aiOutcome.summary,
+          adjustments: aiOutcome.adjustments,
+        },
+        trendWeights,
+        carryWeights,
+        csmomWeights,
+        openSymbols: heldSet,
+      });
+      effectiveTrendWeights = clamped.trendWeights;
+      effectiveCarryWeights = clamped.carryWeights;
+      effectiveCsmomWeights = clamped.csmomWeights;
+      finalEffectiveRiskScale = riskScaling.effectiveRiskScale * clamped.portfolioRiskMultiplier;
+      freshAiSnapshot = {
+        ...aiOutcome.snapshot,
+        portfolioRiskMultiplier: clamped.portfolioRiskMultiplier,
+        adjustments: clamped.appliedAdjustments,
+        vetoCount: clamped.vetoCount,
+        cutCount: clamped.cutCount,
+        boostCount: clamped.boostCount,
+      };
+      ctx.emit(
+        'info',
+        `[V4.5 AI投委 · ${resolvedModelLabel}] ${aiOutcome.marketRegimeVerdict} · 风险乘数 ×${clamped.portfolioRiskMultiplier.toFixed(2)} · 否决 ${clamped.vetoCount} / 减半 ${clamped.cutCount} / 增权 ${clamped.boostCount}（${(aiOutcome.latencyMs / 1000).toFixed(1)}s）`,
+      );
+    } else {
+      freshAiSnapshot = aiOutcome.snapshot;
+      ctx.emit(
+        'warn',
+        `[V4.5 AI投委 · ${resolvedModelLabel}] ${aiOutcome.summary}`,
+      );
+    }
+
+    if (aiOutcome.promptTokens !== null) progress.promptTokens = aiOutcome.promptTokens;
+    if (aiOutcome.completionTokens !== null) progress.completionTokens = aiOutcome.completionTokens;
+    if (aiOutcome.cachedTokens !== null) progress.cachedTokens = aiOutcome.cachedTokens;
+    if (aiOutcome.reasoningTokens !== null) progress.reasoningTokens = aiOutcome.reasoningTokens;
+
+    persistedStateToSave = {
+      ...persistedStateToSave,
+      aiOverlaySnapshot: freshAiSnapshot,
+      ...(eventDefenseTriggerSummary !== null ? { lastAiEventDefenseMs: nowMs } : {}),
+      lastUpdatedAt: new Date().toISOString(),
+    };
+    writeV4PortfolioState(traderId, persistedStateToSave);
   }
 
   const plan = buildV4RebalancePlan({
@@ -1196,10 +1464,10 @@ export async function runPortfolioQuantCycleForTrader(
       makerFirstEnabled: profileSpec.makerFirstEnabled,
     },
     maxPositions: Math.min(config.riskControl.maxPositions, universe.capitalTier.maxPositions),
-    trendWeights,
-    carryWeights,
-    csmomWeights,
-    effectiveRiskScale: riskScaling.effectiveRiskScale,
+    trendWeights: effectiveTrendWeights,
+    carryWeights: effectiveCarryWeights,
+    csmomWeights: effectiveCsmomWeights,
+    effectiveRiskScale: finalEffectiveRiskScale,
     dailyVolOf: (sym) => {
       const bars = klines4hBySym.get(sym);
       return bars && bars.length > 0 ? computeDailyVol4h(bars) : null;
@@ -1208,7 +1476,7 @@ export async function runPortfolioQuantCycleForTrader(
     markPriceOf: (sym) => priceBySym.get(sym) ?? null,
     minNotionalOf: safeMinNotionalOf,
     exchangeMaxLeverageOf: (sym) => ctx.exchangeMaxLeverageOf(sym),
-    allowRiskIncrease,
+    allowRiskIncrease: eventDefenseTriggerSummary !== null ? false : allowRiskIncrease,
     trendRefreshed,
     carryRefreshed,
     csmomRefreshed,
@@ -1221,12 +1489,17 @@ export async function runPortfolioQuantCycleForTrader(
     ...plan.entryDecisions,
     ...plan.holdDecisions,
   ];
-  progress.systemPrompt = `AutoQuant V4.5 机构三引擎组合量化（${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
-  progress.userPrompt =
-    `可用池：资金费/动量 ${universe.carrySymbols.length} 币（K=${universe.capitalTier.carryK}，7d中位量+30d成熟度）/ 宏观趋势 ${universe.trendSymbols.length} 币（Top12主流）；` +
-    `趋势 ${trendRefreshed ? '已重算' : '复用缓存'} · 动量 ${csmomRefreshed ? '已重算' : '复用缓存'} · 资金费 ${carryRefreshed ? '已重算' : '复用缓存'}；` +
-    `控波缩放 ${riskScaling.volTargetScale.toFixed(2)}x × 回撤制动 ${riskScaling.ddBrakeScale.toFixed(2)}x = ${riskScaling.effectiveRiskScale.toFixed(2)}x（${riskScaling.regimeLabel}）。`;
-  progress.cotTrace = plan.auditReport;
+  progress.systemPrompt = aiOutcome
+    ? aiOutcome.systemPrompt
+    : `AutoQuant V4.5 机构三引擎组合量化（${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
+  progress.userPrompt = aiOutcome
+    ? aiOutcome.userPrompt
+    : `可用池：资金费/动量 ${universe.carrySymbols.length} 币（K=${universe.capitalTier.carryK}，7d中位量+30d成熟度）/ 宏观趋势 ${universe.trendSymbols.length} 币（Top12主流）；` +
+      `趋势 ${trendRefreshed ? '已重算' : '复用缓存'} · 动量 ${csmomRefreshed ? '已重算' : '复用缓存'} · 资金费 ${carryRefreshed ? '已重算' : '复用缓存'}；` +
+      `控波缩放 ${riskScaling.volTargetScale.toFixed(2)}x × 回撤制动 ${riskScaling.ddBrakeScale.toFixed(2)}x = ${riskScaling.effectiveRiskScale.toFixed(2)}x（${riskScaling.regimeLabel}）。`;
+  progress.cotTrace = aiOutcome
+    ? `${aiOutcome.cotTrace}\n\n${plan.auditReport}`
+    : plan.auditReport;
   progress.rawResponse = JSON.stringify({
     mode: 'portfolio_quant',
     engineVersion: 2,
@@ -1234,6 +1507,7 @@ export async function runPortfolioQuantCycleForTrader(
     capitalTier: universe.capitalTier,
     regime: nextRegimeSnapshot,
     drawdown: nextDrawdownState,
+    ...(freshAiSnapshot ? { aiOverlay: freshAiSnapshot } : {}),
     summary: {
       ...plan.summary,
       skippedByMinNotional: effectiveSkippedByMinNotional,
@@ -1243,7 +1517,7 @@ export async function runPortfolioQuantCycleForTrader(
   });
   progress.decisions = allDecisions;
   progress.candidateSymbols = Array.from(allRelevantSyms).slice(0, 60);
-  progress.aiLatencyMs = Date.now() - startedAt;
+  progress.aiLatencyMs = aiOutcome ? aiOutcome.latencyMs : Date.now() - startedAt;
 
   /* --- 7. 两段式风控审查与执行（先平/减释放保证金与槽位，再加/开） --- */
   state.phase = 'execute';
@@ -1618,6 +1892,21 @@ export async function runPortfolioQuantCycleForTrader(
           estimatedFeeSavedUsd: execStats.estimatedFeeSavedUsd,
           openAccruedFundingUsd,
           netOffsetTotalUsd: plan.summary.netOffsetTotalUsd,
+          ...(freshAiSnapshot
+            ? {
+                aiOverlay: {
+                  modelLabel: freshAiSnapshot.modelLabel,
+                  status: freshAiSnapshot.status,
+                  portfolioRiskMultiplier: freshAiSnapshot.portfolioRiskMultiplier,
+                  marketRegimeVerdict: freshAiSnapshot.marketRegimeVerdict,
+                  summary: freshAiSnapshot.summary,
+                  vetoCount: freshAiSnapshot.vetoCount,
+                  cutCount: freshAiSnapshot.cutCount,
+                  boostCount: freshAiSnapshot.boostCount,
+                  eventTriggered: freshAiSnapshot.eventTriggered,
+                },
+              }
+            : {}),
           topChanges,
         });
       }
@@ -1628,9 +1917,12 @@ export async function runPortfolioQuantCycleForTrader(
 
   progress.executionLog = executionLog;
 
+  const aiTag = freshAiSnapshot
+    ? ` · AI投委 ×${freshAiSnapshot.portfolioRiskMultiplier.toFixed(2)}(${freshAiSnapshot.status === 'fallback' ? '降级纯量化' : `否决${freshAiSnapshot.vetoCount}/减半${freshAiSnapshot.cutCount}/增权${freshAiSnapshot.boostCount}`})`
+    : '';
   const summaryMsg =
     `[V4组合量化 #${cycleNumber}] 目标 ${plan.summary.targetCount} 币（总杠杆 ${plan.summary.grossLeverage.toFixed(2)}x，` +
-    `净敞口 ${plan.summary.netExposure >= 0 ? '+' : ''}${(plan.summary.netExposure * 100).toFixed(1)}%，${riskScaling.regimeLabel}）：` +
+    `净敞口 ${plan.summary.netExposure >= 0 ? '+' : ''}${(plan.summary.netExposure * 100).toFixed(1)}%，${riskScaling.regimeLabel}${aiTag}）：` +
     `平/减 ${exitsTaken} · 开/加 ${entriesTaken} · 静默持仓 ${plan.summary.holdCount}` +
     (riskRejected > 0 ? ` · 风控拒单 ${riskRejected}` : '');
   ctx.emit('info', summaryMsg);

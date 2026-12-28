@@ -8,6 +8,7 @@ import {
   defaultStrategyConfig,
   isAiDriven,
   isAiNative,
+  isPortfolioAiAssistEnabled,
   isPortfolioQuant,
   normalizeLlmProtocol,
   resolveFallbackTokenPricing,
@@ -2002,8 +2003,19 @@ export class TraderManager {
        */
       let client: LlmClient;
       let modelConfig: ReturnType<typeof aiModels.get>;
+      const v4ParsedAgentCfg = (() => {
+        if (!isPortfolioQuant(trader.mode) || !trader.agentConfigJson) return null;
+        try {
+          const parsed = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+          return parsed.success ? parsed.data : null;
+        } catch {
+          return null;
+        }
+      })();
+      const v4UsesAiAssist =
+        trader.mode === 'portfolio_quant' && isPortfolioAiAssistEnabled(v4ParsedAgentCfg);
 
-      if (trader.mode === 'quant' || trader.mode === 'portfolio_quant') {
+      if (trader.mode === 'quant' || (trader.mode === 'portfolio_quant' && !v4UsesAiAssist)) {
         const isV4 = trader.mode === 'portfolio_quant';
         const quantNoopError = (): never => {
           throw new Error(
@@ -2017,7 +2029,7 @@ export class TraderManager {
           chat: async () => quantNoopError(),
           testConnection: async () => ({
             ok: true,
-            message: isV4 ? 'V4 双引擎组合量化（零 LLM）' : '纯量化确定性引擎（零 LLM）',
+            message: isV4 ? 'V4.5 三引擎组合量化（零 LLM）' : '纯量化确定性引擎（零 LLM）',
             latencyMs: 0,
           }),
         } as unknown as LlmClient;
@@ -2026,10 +2038,43 @@ export class TraderManager {
           severity: 'ok',
           ok: true,
           detail: isV4
-            ? 'V4 自研双引擎全天候组合量化已就绪（7d 资金费拥挤度套利 + Top12 多周期宏观趋势 · 零 LLM · 零 Token 消耗）。'
+            ? 'V4.5 自研三引擎全天候机构组合量化已就绪（资金费套利 2.0 + 宏观趋势 2.0 + 5日横截面动量 · 零 LLM · 零 Token 消耗）。'
             : '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
           blocking: false,
         });
+      } else if (v4UsesAiAssist) {
+        const targetModelId =
+          aiModels.get(trader.aiModelId)?.id ?? resolveExplicitDefaultAiModel()?.id ?? null;
+        if (targetModelId !== null) {
+          const built = await this.buildModel(targetModelId, trader.id);
+          client = built.client;
+          modelConfig = built.config;
+          checks.push({
+            name: 'V4 AI 投委协同',
+            severity: 'ok',
+            ok: true,
+            detail: `V4.5 三引擎组合量化已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
+            blocking: false,
+          });
+        } else {
+          const detail =
+            'V4 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学三引擎运行。';
+          checks.push({
+            name: 'V4 AI 投委协同',
+            severity: 'warn',
+            ok: true,
+            detail,
+            blocking: false,
+          });
+          const missingError = (): never => {
+            throw new Error(detail);
+          };
+          client = {
+            complete: async () => missingError(),
+            chat: async () => missingError(),
+            testConnection: async () => ({ ok: false, message: detail, latencyMs: 0 }),
+          } as unknown as LlmClient;
+        }
       } else if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
         const defaultModel = resolveExplicitDefaultAiModel();
         if (defaultModel) {

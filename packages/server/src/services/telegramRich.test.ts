@@ -137,6 +137,17 @@ test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持 V4.5 四�
     'V4·进取',
   );
 
+  // 开启可选 AI 投委协同后，展示绑定模型而非 0 Token
+  const v4AiTag = tgCompactModelTag({
+    mode: 'portfolio_quant',
+    managedRiskProfile: 'adaptive',
+    portfolioAiAssistEnabled: true,
+    modelId: 'workbuddy/deepseek-v4.1-flash',
+  });
+  assert.ok(v4AiTag.label.startsWith('V4+AI · '));
+  assert.ok(v4AiTag.label.includes('DS4.1'));
+  assert.ok(v4AiTag.tiny.startsWith('V4·'));
+
   // 未知或空档位安全回落 balanced，绝不把存量 V4 误标为 adaptive
   assert.equal(tgPortfolioQuantProfileLabel('adaptive').label, '智能动态 · 旗舰');
   assert.equal(tgPortfolioQuantProfileLabel(null).id, 'balanced');

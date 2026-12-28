@@ -17,10 +17,11 @@ import type {
 import {
   LLM_PROVIDERS,
   StrategyConfigSchema,
+  isPortfolioAiAssistEnabled,
   normalizeLlmProtocol,
   normalizeTraderMode,
   providerDefaults,
-  usesLlm,
+  traderUsesLlm,
 } from '@aq/shared';
 import { getDb } from '../db/index.js';
 import { createLogger } from '../logger.js';
@@ -404,6 +405,16 @@ function dedupeModelDrafts(items: readonly AiProviderModelDraft[]): AiProviderMo
   return [...seen.values()];
 }
 
+function hasPortfolioAiAssistRaw(agentConfigJson: string | null | undefined): boolean {
+  if (!agentConfigJson) return false;
+  try {
+    const parsed = StrategyConfigSchema.safeParse(JSON.parse(agentConfigJson));
+    return parsed.success && isPortfolioAiAssistEnabled(parsed.data);
+  } catch {
+    return false;
+  }
+}
+
 function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProviderModelUsage[]> {
   const map = new Map<number, AiProviderModelUsage[]>();
   const defaultId = defaultModelSettingId();
@@ -414,7 +425,8 @@ function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProvider
     dry_run: number;
     status: string;
     ai_model_id: number;
-  }>('SELECT id, name, mode, dry_run, status, ai_model_id FROM traders ORDER BY id');
+    agent_config_json: string | null;
+  }>('SELECT id, name, mode, dry_run, status, ai_model_id, agent_config_json FROM traders ORDER BY id');
 
   const settingRows = getDb().all<{ key: string; value: string }>(
     "SELECT key, value FROM settings WHERE key LIKE 'ai_managed_use_custom_model:%' OR key LIKE 'ai_native_use_preset_model:%'",
@@ -431,8 +443,10 @@ function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProvider
 
   for (const row of rows) {
     const mode = normalizeTraderMode(row.mode);
-    // 零 LLM 模式（`quant` / `portfolio_quant`）数据库列仅为历史 NOT NULL 外键占位，不算真正占用。
-    if (!usesLlm(mode)) continue;
+    const portfolioAiAssistEnabled =
+      mode === 'portfolio_quant' ? hasPortfolioAiAssistRaw(row.agent_config_json) : false;
+    // 零 LLM 模式（`quant` 与未开启 AI 协同的 `portfolio_quant`）数据库列仅为外键占位，不算真正占用。
+    if (!traderUsesLlm(mode, { portfolioAiAssistEnabled })) continue;
     const usage: AiProviderModelUsage = {
       id: row.id,
       name: row.name,
@@ -466,6 +480,19 @@ function reassignQuantPlaceholdersFor(removedModelIds: readonly number[], fallba
       ts,
       oldId,
     );
+    const v4Rows = getDb().all<{ id: number; agent_config_json: string | null }>(
+      "SELECT id, agent_config_json FROM traders WHERE ai_model_id = ? AND mode = 'portfolio_quant'",
+      oldId,
+    );
+    for (const r of v4Rows) {
+      if (hasPortfolioAiAssistRaw(r.agent_config_json)) continue;
+      getDb().run(
+        'UPDATE traders SET ai_model_id = ?, updated_at = ? WHERE id = ?',
+        fallbackModelId,
+        ts,
+        r.id,
+      );
+    }
   }
 }
 

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  applyPortfolioAiAssistConfig,
   buildPortfolioQuantDefaultConfig,
   type Decision,
   type ExecutionLogEntry,
@@ -1627,5 +1628,312 @@ test('V4.5 P2 #8b fundingAccrual：60s 失败冷却防轮询轰炸 + 40d 回看�
     assert.deepEqual(settled.missingSymbols, [], '已覆盖至 40d 封顶的老仓不得陷入无限补拉循环');
   } finally {
     clearV4OpenFundingCacheForTest();
+  }
+});
+
+test('V4.5 可选 AI 投委协同端到端集成：关闭时零 LLM 调用，开启时精准否决单币且不污染纯数学缓存权重', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v45-ai-overlay-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  clearV4MarketCacheForTest();
+  clearV4OpenFundingCacheForTest();
+  try {
+    const syms = [
+      'BTCUSDT',
+      'ETHUSDT',
+      'SOLUSDT',
+      'BNBUSDT',
+      'XRPUSDT',
+      'DOGEUSDT',
+      'ADAUSDT',
+      'AVAXUSDT',
+      'LINKUSDT',
+      'LTCUSDT',
+      'BCHUSDT',
+      'SUIUSDT',
+    ];
+    const nowMs = Date.now();
+    const klineMap = new Map<string, Kline[]>();
+    const prices: Record<string, number> = {};
+    syms.forEach((sym, i) => {
+      const px = 10 + i * 5;
+      prices[sym] = px;
+      klineMap.set(sym, synthKlines(390, px, i < 6 ? +0.0025 : -0.0022));
+    });
+
+    const market = {
+      ticker24h: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          lastPrice: String(prices[sym]!),
+          quoteVolume: String(500_000_000 - i * 10_000_000),
+          priceChangePercent: '1.0',
+          highPrice: String(prices[sym]! * 1.02),
+          lowPrice: String(prices[sym]! * 0.98),
+        })),
+      premiumIndex: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          markPrice: String(prices[sym]!),
+          lastFundingRate: i < 6 ? '-0.0004' : '0.0005',
+        })),
+      fetchClosedKlines: async (sym: string) => klineMap.get(sym) ?? [],
+      fundingRateHistory: async (sym: string) => {
+        const idx = syms.indexOf(sym);
+        const rate = idx < 6 ? -0.0004 : 0.0005;
+        return Array.from({ length: 21 }, (_, k) => ({
+          fundingTime: nowMs - (21 - k) * 8 * 3_600_000,
+          fundingRate: rate,
+        }));
+      },
+    } as unknown as MarketPort;
+
+    const registry = {
+      get: (sym: string) => ({
+        symbol: sym,
+        status: 'TRADING',
+        tickSize: 0.01,
+        stepSize: 0.01,
+        minQty: 0.01,
+        minNotional: 10,
+        onboardDate: nowMs - 120 * 24 * 3_600_000,
+      }),
+      minNotional: () => 10,
+      notionalToQuantity: (_s: string, notional: number, price: number) =>
+        Math.round((notional / price) * 100) / 100,
+      roundQuantityUp: (_s: string, qty: number) => Math.ceil(qty * 100) / 100,
+    } as unknown as SymbolRegistry;
+
+    const broker = {
+      getAccountState: async () => ({
+        equity: 1000,
+        walletBalance: 1000,
+        availableBalance: 900,
+        marginUsed: 100,
+        unrealizedPnl: 0,
+      }),
+    } as unknown as BrokerPort;
+
+    const mRow = aiModels.create({
+      provider: 'custom',
+      label: 'ds4.1f',
+      model: 'workbuddy/deepseek-v4.1-flash',
+      baseUrl: 'https://example.invalid/v1',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 16384,
+      timeoutSeconds: 60,
+      maxRetries: 1,
+    });
+
+    // 1. 纯数学 V4.5（默认 portfolioAiAssist 关闭）-> 0 LLM 调用
+    const pureTrader = traders.create({
+      name: 'V4 纯数学对照',
+      exchangeAccountId: null,
+      aiModelId: mRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'portfolio_quant',
+      dryRun: true,
+    });
+    let llmCallsPure = 0;
+    const pureOpened: Decision[] = [];
+    await runPortfolioQuantCycleForTrader(
+      {
+        trader: pureTrader,
+        isDryRun: true,
+        status: 'running',
+        model: {
+          complete: async () => {
+            llmCallsPure += 1;
+            throw new Error('纯数学模式绝不应调用 LLM');
+          },
+        },
+        modelLabel: mRow.model,
+        market,
+        broker,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => {},
+        emit: () => {},
+        withExchangeWriteLock: async (w) => w(),
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        toPositionView: (): PositionView => {
+          throw new Error('no open');
+        },
+        resolveCircuitBreakerHighWater: async () => 1000,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => {},
+        recordEquity: async () => {},
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => {
+          pureOpened.push(d);
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' };
+        },
+      },
+      {
+        cycleNumber: 1,
+        config: buildPortfolioQuantDefaultConfig('adaptive'),
+        account: {
+          equity: 1000,
+          walletBalance: 1000,
+          availableBalance: 1000,
+          marginUsed: 0,
+          openOrderMargin: 0,
+          unrealizedPnl: 0,
+        },
+        highWater: 1000,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: {
+          systemPrompt: '',
+          userPrompt: '',
+          cotTrace: '',
+          rawResponse: '',
+          decisions: [],
+          candidateSymbols: [],
+          executionLog: [],
+          aiLatencyMs: 0,
+          error: null,
+        },
+        state: { phase: 'market' },
+      },
+    );
+    assert.equal(llmCallsPure, 0, '未开启 AI 协同时严禁调用任何 LLM');
+    assert.ok(pureOpened.some((d) => d.symbol === 'BTCUSDT'), '纯数学基线应开出 BTCUSDT');
+
+    // 2. 开启可选 AI 投委协同 -> 调用 1 次模型，否决 BTCUSDT，同时不破坏持久化纯数学缓存权重
+    const aiTrader = traders.create({
+      name: 'V4 AI 协同测试',
+      exchangeAccountId: null,
+      aiModelId: mRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'portfolio_quant',
+      dryRun: true,
+    });
+    const aiCfg = applyPortfolioAiAssistConfig(buildPortfolioQuantDefaultConfig('adaptive'), {
+      enabled: true,
+      eventDefenseEnabled: true,
+    });
+    let llmCallsAi = 0;
+    const aiOpened: Decision[] = [];
+    const aiProgress = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [] as ExecutionLogEntry[],
+      aiLatencyMs: 0,
+      promptTokens: null as number | null,
+      completionTokens: null as number | null,
+      error: null as string | null,
+    };
+    await runPortfolioQuantCycleForTrader(
+      {
+        trader: aiTrader,
+        isDryRun: true,
+        status: 'running',
+        model: {
+          outputBudgetTokens: 131_072,
+          complete: async () => {
+            llmCallsAi += 1;
+            return {
+              text: JSON.stringify({
+                portfolioRiskMultiplier: 0.85,
+                marketRegimeVerdict: '宏观前适度降险',
+                summary: '否决 BTCUSDT 并压降总风险至 0.85x。',
+                adjustments: [
+                  {
+                    symbol: 'BTCUSDT',
+                    action: 'veto',
+                    evidenceTag: 'macro_event',
+                    reason: '测试精准否决',
+                  },
+                ],
+              }),
+              latencyMs: 320,
+              usage: { promptTokens: 1100, completionTokens: 210 },
+            };
+          },
+        },
+        modelLabel: mRow.model,
+        market,
+        broker,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => {},
+        emit: () => {},
+        withExchangeWriteLock: async (w) => w(),
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        toPositionView: (): PositionView => {
+          throw new Error('no open');
+        },
+        resolveCircuitBreakerHighWater: async () => 1000,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => {},
+        recordEquity: async () => {},
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => {
+          aiOpened.push(d);
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' };
+        },
+      },
+      {
+        cycleNumber: 1,
+        config: aiCfg,
+        account: {
+          equity: 1000,
+          walletBalance: 1000,
+          availableBalance: 1000,
+          marginUsed: 0,
+          openOrderMargin: 0,
+          unrealizedPnl: 0,
+        },
+        highWater: 1000,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: aiProgress,
+        state: { phase: 'market' },
+      },
+    );
+
+    assert.equal(llmCallsAi, 1);
+    assert.equal(
+      aiOpened.some((d) => d.symbol === 'BTCUSDT'),
+      false,
+      '被 AI 投委 veto 的 BTCUSDT 不得被开仓',
+    );
+    assert.ok(aiOpened.length >= 2, '其余正常标的仍按 V4.5 三引擎建仓');
+    assert.equal(aiProgress.promptTokens, 1100);
+    assert.equal(aiProgress.completionTokens, 210);
+    const saved = readV4PortfolioState(aiTrader.id);
+    assert.equal(saved.aiOverlaySnapshot?.status, 'applied');
+    assert.equal(saved.aiOverlaySnapshot?.portfolioRiskMultiplier, 0.85);
+    assert.equal(saved.aiOverlaySnapshot?.vetoCount, 1);
+    assert.ok(
+      typeof saved.cachedTrendWeights['BTCUSDT'] === 'number',
+      '纯数学缓存权重必须保留原值，防跨周期叠加衰变且关闭 AI 可立即无损回退',
+    );
+  } finally {
+    clearV4MarketCacheForTest();
+    clearV4OpenFundingCacheForTest();
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

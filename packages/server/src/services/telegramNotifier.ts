@@ -382,6 +382,18 @@ export interface V4RebalanceSummaryNotifyInput {
   estimatedFeeSavedUsd?: number | null;
   openAccruedFundingUsd?: number | null;
   netOffsetTotalUsd?: number | null;
+  /** 若开启可选 V4 AI 投委协同，随单卡汇总一并展示本次复核结果（不发额外消息）。 */
+  aiOverlay?: {
+    modelLabel: string;
+    status: string;
+    portfolioRiskMultiplier: number;
+    marketRegimeVerdict: string;
+    summary: string;
+    vetoCount: number;
+    cutCount: number;
+    boostCount: number;
+    eventTriggered: boolean;
+  };
   topChanges: Array<{
     symbol: string;
     actionLabel: string; // e.g. '新开多' / '清仓空' / '加多' / '减空'
@@ -897,6 +909,14 @@ export function formatV4RebalanceSummary(
     const fundingIcon = openAccruedFundingUsd >= 0 ? '💎' : '💧';
     htmlCardLines.push(`${fundingIcon} 资金费  持仓未结 <b>${fmtTgSignedUsd(openAccruedFundingUsd)}</b>`);
   }
+  const aiOverlayLine = input.aiOverlay
+    ? input.aiOverlay.status === 'fallback'
+      ? `降级纯量化 1.00x（${input.aiOverlay.modelLabel}）`
+      : `${input.aiOverlay.eventTriggered ? '事件避险 · ' : ''}风险 ×${input.aiOverlay.portfolioRiskMultiplier.toFixed(2)} · 否决${input.aiOverlay.vetoCount}/减半${input.aiOverlay.cutCount}/增权${input.aiOverlay.boostCount}${input.aiOverlay.marketRegimeVerdict ? ` · ${input.aiOverlay.marketRegimeVerdict}` : ''}`
+    : null;
+  if (aiOverlayLine) {
+    htmlCardLines.push(`🧠 AI 投委  ${escapeTelegramHtml(aiOverlayLine)}`);
+  }
   htmlCardLines.push(
     `💰 权益  <b>${fmtTgUsd(input.equityUsd)}</b> · 第 ${input.cycleNumber} 轮 · ${escapeTelegramHtml(timeText)}`,
   );
@@ -1006,6 +1026,7 @@ export function formatV4RebalanceSummary(
             }),
           ]
         : null,
+      aiOverlayLine ? ['AI 投委协同', aiOverlayLine] : null,
       ['账户权益', rtBold(fmtTgUsd(input.equityUsd))],
     ]),
     topChangesTable ? richDivider() : null,

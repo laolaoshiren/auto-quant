@@ -35,6 +35,7 @@ import {
   isAiDriven,
   isAiNative,
   isPortfolioQuant,
+  traderUsesLlm,
   LOG_SCOPE_ICONS,
   LOG_SCOPE_LABELS,
   logScopeKind,
@@ -71,6 +72,7 @@ import {
   StrategyConfigSchema,
   TraderRiskProfileSchema,
   applyManagedRiskProfile,
+  applyPortfolioAiAssistConfig,
   applyPortfolioQuantRiskProfile,
   buildAiNativeDefaultConfig,
   buildPortfolioQuantDefaultConfig,
@@ -82,6 +84,8 @@ import {
   inferManagedRiskProfile,
   inferPortfolioQuantProfile,
   isManagedRiskProfileId,
+  isPortfolioAiAssistEnabled,
+  isPortfolioEventDefenseEnabled,
   isPortfolioQuantProfileId,
   isPositionStopAtBreakeven,
   managedProfileLimitsFor,
@@ -1475,4 +1479,29 @@ test('★★★ P2 #11：LOG_SCOPE_LABELS / LOG_SCOPE_ICONS / logScopeKind 覆�
   assert.equal(logScopeKind('managed:cycle'), 'runtime');
   assert.equal(logScopeKind('managed:review'), 'runtime');
   assert.equal(logScopeKind('radar:pulse'), 'runtime');
+});
+
+test('★★★ V4.5 可选 AI 投委协同（portfolioAiAssist）默认关闭且跨档位切换完整保留', () => {
+  assert.equal(usesLlm('portfolio_quant'), false, '模式级 usesLlm 默认保持 false');
+  assert.equal(traderUsesLlm('portfolio_quant'), false);
+  assert.equal(traderUsesLlm('portfolio_quant', { portfolioAiAssistEnabled: false }), false);
+  assert.equal(traderUsesLlm('portfolio_quant', { portfolioAiAssistEnabled: true }), true);
+  assert.equal(traderUsesLlm('quant', { portfolioAiAssistEnabled: true }), false);
+
+  const base = buildPortfolioQuantDefaultConfig('adaptive');
+  assert.equal(isPortfolioAiAssistEnabled(base), false);
+  assert.equal(isPortfolioEventDefenseEnabled(base), false);
+
+  const enabled = applyPortfolioAiAssistConfig(base, { enabled: true, eventDefenseEnabled: true });
+  assert.equal(isPortfolioAiAssistEnabled(enabled), true);
+  assert.equal(isPortfolioEventDefenseEnabled(enabled), true);
+
+  // 热切换风险档位不得悄悄丢失 portfolioAiAssist 开关
+  const switched = applyPortfolioQuantRiskProfile(enabled, 'balanced');
+  assert.equal(switched.managedRiskProfile, 'balanced');
+  assert.equal(isPortfolioAiAssistEnabled(switched), true);
+  assert.equal(isPortfolioEventDefenseEnabled(switched), true);
+
+  const disabled = applyPortfolioAiAssistConfig(switched, { enabled: false });
+  assert.equal(isPortfolioAiAssistEnabled(disabled), false);
 });

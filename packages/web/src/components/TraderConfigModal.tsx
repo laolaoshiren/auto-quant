@@ -81,6 +81,8 @@ export function TraderConfigModal({
   const [managedRiskProfile, setManagedRiskProfile] = useState<TraderRiskProfileId>(
     DEFAULT_MANAGED_RISK_PROFILE,
   );
+  const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
+  const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
   const [aiNativeBounds, setAiNativeBounds] = useState<AiNativeEditableBounds>(() =>
     parseAiNativeEditableBounds(null),
   );
@@ -120,7 +122,13 @@ export function TraderConfigModal({
     prefilledFor.current = fillKey;
 
     setName(trader.name);
-    setAiModelId(initialAiNativeModelSelection(trader));
+    setAiModelId(
+      isPortfolioQuant(trader.mode)
+        ? trader.portfolioAiAssistEnabled && trader.aiModelId > 0
+          ? trader.aiModelId
+          : ''
+        : initialAiNativeModelSelection(trader),
+    );
     setStrategyId(trader.strategyId);
     setManagedRiskProfile(
       isPortfolioQuant(trader.mode)
@@ -128,6 +136,10 @@ export function TraderConfigModal({
         : isManagedRiskProfileId(trader.managedRiskProfile)
           ? trader.managedRiskProfile
           : DEFAULT_MANAGED_RISK_PROFILE,
+    );
+    setV4AiAssistEnabled(isPortfolioQuant(trader.mode) && trader.portfolioAiAssistEnabled === true);
+    setV4EventDefenseEnabled(
+      isPortfolioQuant(trader.mode) ? trader.portfolioAiEventDefenseEnabled !== false : true,
     );
     setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
     setNextDryRun(trader.dryRun !== false);
@@ -160,6 +172,8 @@ export function TraderConfigModal({
   const usesModelPicker = modeUsesModelPicker(trader.mode);
   const isNativeMode = isAiNative(trader.mode);
   const isManagedMode = trader.mode === 'ai_managed';
+  const isPortfolioMode = isPortfolioQuant(trader.mode);
+  const v4WasAiEnabled = isPortfolioMode && trader.portfolioAiAssistEnabled === true;
   const canSwitchPaperToLive = isNativeMode && !trader.isRunning && trader.dryRun !== false;
   const resolvedNextAccountId = canSwitchPaperToLive
     ? nextExchangeAccountId === ''
@@ -226,23 +240,35 @@ export function TraderConfigModal({
           ? trader.aiManagedUsePresetModel !== false || trader.aiModelId == null || trader.aiModelId <= 0
           : false;
       const modelPatch =
-        usesModelPicker && !trader.isRunning
-          ? isNativeMode || isManagedMode
-            ? resolveAiNativeModelPatch({
-                wasPreset: wasOptionalPreset,
-                currentAiModelId: trader.aiModelId,
-                selectedAiModelId: aiModelId,
-              })
-            : aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
-              ? { aiModelId: Number(aiModelId) }
-              : {}
-          : {};
+        isPortfolioMode
+          ? v4AiAssistEnabled && !trader.isRunning && aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
+            ? { aiModelId: Number(aiModelId) }
+            : {}
+          : usesModelPicker && !trader.isRunning
+            ? isNativeMode || isManagedMode
+              ? resolveAiNativeModelPatch({
+                  wasPreset: wasOptionalPreset,
+                  currentAiModelId: trader.aiModelId,
+                  selectedAiModelId: aiModelId,
+                })
+              : aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
+                ? { aiModelId: Number(aiModelId) }
+                : {}
+            : {};
       const safeRiskProfile = normalizeRiskProfileForMode(managedRiskProfile, trader.mode);
       const updated = await api.updateTrader(trader.id, {
         name: name.trim(),
         ...modelPatch,
         ...(isAiDriven(trader.mode) ? {} : { strategyId: strategyId ?? undefined }),
         ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile: safeRiskProfile } : {}),
+        ...(isPortfolioMode
+          ? {
+              portfolioAiAssist: {
+                enabled: v4AiAssistEnabled,
+                eventDefenseEnabled: v4EventDefenseEnabled,
+              },
+            }
+          : {}),
         ...(isNativeMode ? { aiNativeConfig: aiNativeBounds } : {}),
         ...(switchingToLive ? { dryRun: false } : {}),
         ...(switchingToLive && resolvedNextAccountId !== trader.exchangeAccountId
@@ -385,8 +411,8 @@ export function TraderConfigModal({
                         : '智能托管护栏档位对比（保存后下一轮立即生效）'}
                   </span>
                   {trader.mode === 'portfolio_quant' ? (
-                    <Badge tone="up" className="num">
-                      零 LLM · 三引擎 · 智能挂单
+                    <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
+                      {v4AiAssistEnabled ? '三引擎 + AI 投委协同' : '零 LLM · 三引擎 · 智能挂单'}
                     </Badge>
                   ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -410,6 +436,57 @@ export function TraderConfigModal({
                   onChange={setManagedRiskProfile}
                   mode={trader.mode}
                 />
+                {isPortfolioMode && (
+                  <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
+                    <label className="flex cursor-pointer items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink-hi">
+                          接入 AI 投委协同（可选）
+                        </div>
+                        <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
+                          关闭 = 100% 纯数学 0 Token；开启后仅在换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动降级纯量化。
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={v4AiAssistEnabled}
+                        disabled={trader.isRunning && !v4WasAiEnabled}
+                        onChange={(e) => setV4AiAssistEnabled(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                      />
+                    </label>
+                    {trader.isRunning && !v4WasAiEnabled && (
+                      <p className="text-[11px] text-warn">
+                        从纯量化开启 AI 投委协同需先停止机器人；已开启时可在线关闭或调整事件避险开关。
+                      </p>
+                    )}
+                    {v4AiAssistEnabled && (
+                      <div className="space-y-2 rounded-md border border-indigo-500/30 bg-base-900/55 p-2.5">
+                        <label className="flex cursor-pointer items-center justify-between gap-2 text-xs text-ink-mid">
+                          <span>4h 巡检高危外部事件紧急避险（下架/暴雷/宏观冲击）</span>
+                          <input
+                            type="checkbox"
+                            checked={v4EventDefenseEnabled}
+                            onChange={(e) => setV4EventDefenseEnabled(e.target.checked)}
+                            className="h-3.5 w-3.5 shrink-0 accent-accent"
+                          />
+                        </label>
+                        <ModelCascadePicker
+                          value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                          onChange={setAiModelId}
+                          providers={providers}
+                          defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                          allowDefault
+                          disabled={trader.isRunning}
+                          disabledHint="切换绑定的 AI 模型需要先停止该机器人。"
+                          onNavigateModels={onClose}
+                          helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                          compact
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
                 {isManagedMode && (
                   <div className="space-y-1.5 border-t border-base-750/80 pt-2.5">
                     <div className="text-xs font-medium text-ink-hi">

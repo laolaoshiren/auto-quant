@@ -651,5 +651,74 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
     assert.equal(modelDisplay.name, '0 Token');
     assert.equal(modelDisplay.sub, 'V4 机构组合');
     assert.ok(modelDisplay.title.includes('5日横截面动量'));
+
+    const aiDisplay = resolveTraderModelDisplay(
+      { mode: 'portfolio_quant', aiModelId: 13, portfolioAiAssistEnabled: true },
+      [
+        {
+          id: 13,
+          label: 'magpie',
+          model: 'workbuddy/deepseek-v4.1-flash',
+          provider: 'custom',
+          providerName: 'Magpie 网关',
+        },
+      ],
+    );
+    assert.equal(aiDisplay.kind, 'custom');
+    assert.equal(aiDisplay.name, 'deepseek-v4.1-flash');
+    assert.ok(aiDisplay.sub.includes('V4 AI 协同'));
+  });
+
+  it('renders V4 AI Co-Pilot card and per-row badges ONLY when overview.aiOverlay.enabled is true', () => {
+    const pureHtml = renderToStaticMarkup(
+      createElement(V4PortfolioPanel, { overview: makeInstitutionalV45Overview() }),
+    );
+    assert.equal(pureHtml.includes('AI 投委协同'), false, '未开启 AI 协同时绝不渲染 AI 卡片');
+
+    const withAiHtml = renderToStaticMarkup(
+      createElement(V4PortfolioPanel, {
+        overview: makeInstitutionalV45Overview({
+          aiOverlay: {
+            enabled: true,
+            eventDefenseEnabled: true,
+            modelLabel: 'workbuddy/deepseek-v4.1-flash',
+            status: 'applied',
+            portfolioRiskMultiplier: 0.9,
+            marketRegimeVerdict: '宏观前适度控险',
+            summary: 'CPI 前小幅压降风险乘数至 0.90x，剔除单币风险。',
+            adjustments: [
+              {
+                symbol: 'ETHUSDT',
+                action: 'boost',
+                multiplier: 1.25,
+                evidenceTag: 'regime_alignment',
+                reason: '多引擎共振',
+              },
+            ],
+            vetoCount: 0,
+            cutCount: 0,
+            boostCount: 1,
+            latencyMs: 3200,
+            promptTokens: 1200,
+            completionTokens: 280,
+            evaluatedAtMs: Date.now(),
+            eventTriggered: false,
+            error: null,
+          },
+          allocations: [
+            makeAllocation({
+              symbol: 'ETHUSDT',
+              source: 'trend',
+              aiAction: 'boost',
+              aiReason: '多引擎共振',
+            }),
+          ],
+        }),
+      }),
+    );
+    assert.ok(withAiHtml.includes('AI 投委协同'));
+    assert.ok(withAiHtml.includes('风险 ×0.90'));
+    assert.ok(withAiHtml.includes('宏观前适度控险'));
+    assert.ok(withAiHtml.includes('AI增权'));
   });
 });

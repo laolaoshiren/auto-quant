@@ -454,6 +454,8 @@ export function NewTraderModal({
   const [managedRiskProfile, setManagedRiskProfile] = useState<TraderRiskProfileId>(
     DEFAULT_PORTFOLIO_QUANT_PROFILE,
   );
+  const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
+  const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
   const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -503,6 +505,8 @@ export function NewTraderModal({
     });
     if (isPortfolioQuant(nextMode)) {
       setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
+      setV4AiAssistEnabled(false);
+      setV4EventDefenseEnabled(true);
       setAiModelId('');
       return;
     }
@@ -538,6 +542,8 @@ export function NewTraderModal({
     setName('');
     setMode('portfolio_quant');
     setManagedRiskProfile(DEFAULT_PORTFOLIO_QUANT_PROFILE);
+    setV4AiAssistEnabled(false);
+    setV4EventDefenseEnabled(true);
     setPaperBalance('1000');
     setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
     setExperimentalLiveAck(false);
@@ -613,8 +619,9 @@ export function NewTraderModal({
 
     setBusy(true);
     try {
+      const v4UsesAi = isPortfolioQuant(mode) && v4AiAssistEnabled;
       const resolvedModelId =
-        usesModelPicker && aiModelId !== '' ? Number(aiModelId) : undefined;
+        (usesModelPicker || v4UsesAi) && aiModelId !== '' ? Number(aiModelId) : undefined;
 
       const safeRiskProfile = normalizeRiskProfileForMode(managedRiskProfile, mode);
       const manualEquity = equityPayload(equity);
@@ -625,6 +632,14 @@ export function NewTraderModal({
         strategyId: strategyIdFor(mode, Number(strategyId)),
         mode,
         ...(usesManagedRiskProfile(mode) ? { managedRiskProfile: safeRiskProfile } : {}),
+        ...(v4UsesAi
+          ? {
+              portfolioAiAssist: {
+                enabled: true,
+                eventDefenseEnabled: v4EventDefenseEnabled,
+              },
+            }
+          : {}),
         cycleIntervalMinutes,
         ...(manualEquity !== undefined ? { initialEquity: manualEquity } : {}),
         ...(exchangeAccountId === '' && paperAmount > 0
@@ -882,8 +897,8 @@ export function NewTraderModal({
                         : '智能托管护栏档位对比（运行中可随时热切换）'}
                   </span>
                   {mode === 'portfolio_quant' ? (
-                    <Badge tone="up" className="num">
-                      零 LLM · 三引擎 · 智能挂单
+                    <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
+                      {v4AiAssistEnabled ? '三引擎 + AI 投委协同' : '零 LLM · 三引擎 · 智能挂单'}
                     </Badge>
                   ) : mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -906,9 +921,52 @@ export function NewTraderModal({
                   mode={mode}
                 />
                 {mode === 'portfolio_quant' && (
-                  <p className="text-[11px] leading-relaxed text-ink-lo">
-                    默认按 4h（240m）周期对齐检查：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h）三引擎净额轧差协同，事前协方差控波 + 平滑回撤制动 + 16%–24% 波动自适应灾难止损 + 智能挂单省费。
-                  </p>
+                  <>
+                    <p className="text-[11px] leading-relaxed text-ink-lo">
+                      默认按 4h（240m）周期对齐检查：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h）三引擎净额轧差协同，事前协方差控波 + 平滑回撤制动 + 16%–24% 波动自适应灾难止损 + 智能挂单省费。
+                    </p>
+                    <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
+                      <label className="flex cursor-pointer items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-ink-hi">
+                            接入 AI 投委协同（可选）
+                          </div>
+                          <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
+                            默认关闭 = 100% 纯数学 0 Token；开启后仅在 24h/72h 换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动 Fail-Open 降级纯量化。
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={v4AiAssistEnabled}
+                          onChange={(e) => setV4AiAssistEnabled(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                        />
+                      </label>
+                      {v4AiAssistEnabled && (
+                        <div className="space-y-2 rounded-md border border-indigo-500/30 bg-base-900/55 p-2.5">
+                          <label className="flex cursor-pointer items-center justify-between gap-2 text-xs text-ink-mid">
+                            <span>4h 巡检高危外部事件紧急避险（下架/暴雷/宏观冲击）</span>
+                            <input
+                              type="checkbox"
+                              checked={v4EventDefenseEnabled}
+                              onChange={(e) => setV4EventDefenseEnabled(e.target.checked)}
+                              className="h-3.5 w-3.5 shrink-0 accent-accent"
+                            />
+                          </label>
+                          <ModelCascadePicker
+                            value={aiModelId}
+                            onChange={setAiModelId}
+                            providers={providerRows}
+                            defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                            allowDefault
+                            onNavigateModels={onClose}
+                            helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                            compact
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
                 {mode === 'ai_managed' && (
                   <div className="space-y-2 border-t border-base-750/80 pt-2.5">

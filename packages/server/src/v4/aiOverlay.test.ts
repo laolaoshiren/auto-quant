@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import type { Kline } from '@aq/shared';
+import type { DecisionModel } from '../trader/traderHelpers.js';
+import {
+  V4_AI_EVENT_DEFENSE_COOLDOWN_MS,
+  V4_AI_REASONING_MIN_MAX_TOKENS,
+  buildV4AiSystemPrompt,
+  buildV4AiUserPrompt,
+  clampAndApplyV4AiOverlay,
+  detectCriticalV4PatrolTrigger,
+  evaluateV4AiOverlay,
+  parseV4AiOverlayJson,
+  summarizeKlineStatsForAi,
+} from './aiOverlay.js';
+
+function makeKlines(count: number, basePrice = 100, stepPct = 0.005): Kline[] {
+  const bars: Kline[] = [];
+  let px = basePrice;
+  const startMs = Date.UTC(2026, 0, 1);
+  for (let i = 0; i < count; i += 1) {
+    const open = px;
+    const close = px * (1 + stepPct);
+    bars.push({
+      openTime: startMs + i * 4 * 3_600_000,
+      closeTime: startMs + (i + 1) * 4 * 3_600_000 - 1,
+      open,
+      high: Math.max(open, close) * 1.01,
+      low: Math.min(open, close) * 0.99,
+      close,
+      volume: 1000,
+      quoteVolume: close * 1000,
+      trades: 100,
+      takerBuyBase: 500,
+      takerBuyQuote: close * 500,
+    });
+    px = close;
+  }
+  return bars;
+}
+
+describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
+  it('parseV4AiOverlayJson 支持纯 JSON、markdown 围栏与前置杂文本，并过滤非法动作与 keep', () => {
+    const fenced = [
+      '分析完毕，如下：',
+      '```json',
+      JSON.stringify({
+        portfolioRiskMultiplier: 0.85,
+        marketRegimeVerdict: 'CPI 前谨慎降险',
+        summary: '宏观数据发布前适度降低总风险预算，剔除暴雷标的。',
+        adjustments: [
+          { symbol: 'solusdt', action: 'veto', evidenceTag: 'coin_news', reason: '主网宕机快讯' },
+          { symbol: 'BTCUSDT', action: 'keep', evidenceTag: 'quant_core', reason: '维持不变' },
+          { symbol: 'ETHUSDT', action: 'boost', evidenceTag: 'regime_alignment', reason: '三引擎共振' },
+          { symbol: 'XRPUSDT', action: 'flip_short', evidenceTag: 'macro_event', reason: '非法动作' },
+        ],
+      }),
+      '```',
+    ].join('\n');
+
+    const parsed = parseV4AiOverlayJson(fenced);
+    assert.ok(parsed);
+    assert.equal(parsed.portfolioRiskMultiplier, 0.85);
+    assert.equal(parsed.marketRegimeVerdict, 'CPI 前谨慎降险');
+    assert.equal(parsed.adjustments.length, 2);
+    assert.equal(parsed.adjustments[0]?.symbol, 'SOLUSDT');
+    assert.equal(parsed.adjustments[0]?.action, 'veto');
+    assert.equal(parsed.adjustments[1]?.symbol, 'ETHUSDT');
+    assert.equal(parsed.adjustments[1]?.action, 'boost');
+
+    assert.equal(parseV4AiOverlayJson(''), null);
+    assert.equal(parseV4AiOverlayJson('纯文字没有括号'), null);
+  });
+
+  it('clampAndApplyV4AiOverlay 严格钳制全局乘数、防发明池外币、绝不反手且遵守数量上限', () => {
+    const trend = new Map<string, number>([
+      ['BTCUSDT', 0.25],
+      ['ETHUSDT', 0.20],
+      ['SOLUSDT', -0.15],
+      ['BNBUSDT', 0.12],
+    ]);
+    const carry = new Map<string, number>([
+      ['DOGEUSDT', -0.10],
+      ['XRPUSDT', 0.10],
+      ['AVAXUSDT', -0.10],
+      ['LINKUSDT', 0.10],
+    ]);
+    const csmom = new Map<string, number>([
+      ['ADAUSDT', 0.08],
+      ['DOTUSDT', -0.08],
+      ['NEARUSDT', 0.08],
+      ['APTUSDT', -0.08],
+    ]);
+
+    const res = clampAndApplyV4AiOverlay({
+      mode: 'rebalance',
+      payload: {
+        portfolioRiskMultiplier: 3.5, // 超上限应钳到 1.25
+        marketRegimeVerdict: '强趋势',
+        summary: '测试钳制',
+        adjustments: [
+          { symbol: 'FAKECOINUSDT', action: 'boost', evidenceTag: 'coin_news', reason: '池外幻觉币' },
+          { symbol: 'SOLUSDT', action: 'veto', evidenceTag: 'coin_news', reason: '否决1' },
+          { symbol: 'DOGEUSDT', action: 'veto', evidenceTag: 'coin_news', reason: '否决2' },
+          { symbol: 'AVAXUSDT', action: 'veto', evidenceTag: 'coin_news', reason: '否决3' },
+          { symbol: 'DOTUSDT', action: 'veto', evidenceTag: 'coin_news', reason: '否决4超上限应忽略' },
+          { symbol: 'BTCUSDT', action: 'boost', evidenceTag: 'regime_alignment', reason: '增权1' },
+          { symbol: 'ETHUSDT', action: 'cut_half', evidenceTag: 'vol_shock', reason: '减半1' },
+        ],
+      },
+      trendWeights: trend,
+      carryWeights: carry,
+      csmomWeights: csmom,
+    });
+
+    assert.equal(res.portfolioRiskMultiplier, 1.25);
+    assert.equal(res.vetoCount, 3, '12 币组合最多否决 3 个（25% 上限）');
+    assert.equal(res.cutCount, 1);
+    assert.equal(res.boostCount, 1);
+    assert.equal(res.trendWeights.has('FAKECOINUSDT'), false);
+    assert.equal(res.trendWeights.has('SOLUSDT'), false, 'veto 归零移除');
+    assert.equal(res.csmomWeights.get('DOTUSDT'), -0.08, '超额第 4 个 veto 必须被忽略');
+    assert.ok(Math.abs((res.trendWeights.get('BTCUSDT') ?? 0) - 0.3125) < 1e-6, 'BTC 增权 1.25×');
+    assert.ok(Math.abs((res.trendWeights.get('ETHUSDT') ?? 0) - 0.10) < 1e-6, 'ETH 减半 0.5×');
+    assert.ok((res.trendWeights.get('BTCUSDT') ?? 0) > 0, '绝不翻转多空方向');
+  });
+
+  it('event_defense 模式严格限制乘数 ≤1.00、禁止 boost 且只允许对当前持仓降险', () => {
+    const trend = new Map<string, number>([
+      ['BTCUSDT', 0.25],
+      ['ETHUSDT', 0.20],
+    ]);
+    const res = clampAndApplyV4AiOverlay({
+      mode: 'event_defense',
+      payload: {
+        portfolioRiskMultiplier: 1.20,
+        marketRegimeVerdict: '紧急防御',
+        summary: '防御测试',
+        adjustments: [
+          { symbol: 'BTCUSDT', action: 'boost', evidenceTag: 'regime_alignment', reason: '防御态禁增权' },
+          { symbol: 'ETHUSDT', action: 'veto', evidenceTag: 'coin_news', reason: '未持仓不可操作' },
+        ],
+      },
+      trendWeights: trend,
+      carryWeights: new Map(),
+      csmomWeights: new Map(),
+      openSymbols: new Set(['BTCUSDT']),
+    });
+    assert.equal(res.portfolioRiskMultiplier, 1.0);
+    assert.equal(res.boostCount, 0);
+    assert.equal(res.vetoCount, 0);
+    assert.equal(res.trendWeights.get('BTCUSDT'), 0.25);
+  });
+
+  it('detectCriticalV4PatrolTrigger 正确识别高危宏观与持仓下架事件并遵守 3h 冷却', () => {
+    const nowMs = Date.UTC(2026, 11, 29, 8, 0, 0);
+    const held = new Set(['SOLUSDT', 'BTCUSDT']);
+
+    // 空仓不触发
+    assert.equal(
+      detectCriticalV4PatrolTrigger({
+        openSymbols: new Set(),
+        lastEventDefenseMs: 0,
+        nowMs,
+        eventItems: [
+          { severity: 'critical', category: 'macro_calendar', title: 'FOMC 紧急加息', symbols: [] },
+        ],
+      }).triggered,
+      false,
+    );
+
+    // 冷却期内不触发
+    assert.equal(
+      detectCriticalV4PatrolTrigger({
+        openSymbols: held,
+        lastEventDefenseMs: nowMs - V4_AI_EVENT_DEFENSE_COOLDOWN_MS + 60_000,
+        nowMs,
+        eventItems: [
+          { severity: 'critical', category: 'macro_calendar', title: 'FOMC 紧急加息', symbols: [] },
+        ],
+      }).triggered,
+      false,
+    );
+
+    // 命中持仓下架公告 -> 触发
+    const hit = detectCriticalV4PatrolTrigger({
+      openSymbols: held,
+      lastEventDefenseMs: 0,
+      nowMs,
+      eventItems: [
+        {
+          severity: 'warn',
+          category: 'exchange_delist',
+          title: '币安将于明日下架 SOLUSDT 合约',
+          symbols: ['SOLUSDT'],
+          expiresAt: new Date(nowMs + 3_600_000).toISOString(),
+        },
+      ],
+    });
+    assert.equal(hit.triggered, true);
+    assert.ok(hit.summary?.includes('SOLUSDT'));
+
+    // 已过期事件 -> 不触发
+    assert.equal(
+      detectCriticalV4PatrolTrigger({
+        openSymbols: held,
+        lastEventDefenseMs: 0,
+        nowMs,
+        eventItems: [
+          {
+            severity: 'critical',
+            category: 'macro_calendar',
+            title: '过期 CPI',
+            symbols: [],
+            expiresAt: new Date(nowMs - 1000).toISOString(),
+          },
+        ],
+      }).triggered,
+      false,
+    );
+  });
+
+  it('evaluateV4AiOverlay 在首轮空正文截断后自动重试并成功，不压低客户端大输出预算', async () => {
+    let calls = 0;
+    const seenMaxTokens: Array<number | undefined> = [];
+    const mockModel: DecisionModel = {
+      outputBudgetTokens: 131_072,
+      complete: async (_sys, _usr, opts) => {
+        calls += 1;
+        seenMaxTokens.push(opts?.maxTokens);
+        if (calls === 1) {
+          return {
+            text: '',
+            latencyMs: 120,
+            usage: { promptTokens: 800, completionTokens: 1600, reasoningTokens: 1600 },
+          };
+        }
+        return {
+          text: JSON.stringify({
+            portfolioRiskMultiplier: 0.9,
+            marketRegimeVerdict: '温和防御',
+            summary: '轻微降低风险预算至 0.90x。',
+            adjustments: [],
+          }),
+          latencyMs: 200,
+          usage: { promptTokens: 850, completionTokens: 120 },
+        };
+      },
+    };
+
+    const outcome = await evaluateV4AiOverlay({
+      mode: 'rebalance',
+      cycleNumber: 1,
+      profileLabel: '智能动态 · 旗舰',
+      equityUsd: 1000,
+      currentDrawdownPct: 1.2,
+      realizedVolPct: 38.4,
+      targetVolPct: 40,
+      volScale: 1.04,
+      ddBrakeScale: 1.0,
+      regimeLabel: '均衡复合增长',
+      netBetaToBtc: 0.25,
+      candidates: [
+        {
+          symbol: 'BTCUSDT',
+          side: 'long',
+          netWeight: 0.22,
+          trendContribution: 0.22,
+          carryContribution: 0,
+          csmomContribution: 0,
+          ret24hPct: 2.1,
+          ret5dPct: 5.4,
+          ret7dPct: 7.2,
+          dd30dPct: -3.5,
+          dailyVolPct: 2.8,
+          funding7dPct: 0.08,
+          isOpen: false,
+          openPnlPct: null,
+        },
+      ],
+      eventRadarContext: null,
+      intelBriefText: null,
+      derivativesFlowText: null,
+      model: mockModel,
+      modelLabel: 'workbuddy/deepseek-v4.1-flash',
+    });
+
+    assert.equal(calls, 2);
+    assert.equal(seenMaxTokens[0], undefined, '客户端已有 131k 预算时绝不覆写压低');
+    assert.ok((seenMaxTokens[1] ?? 0) >= V4_AI_REASONING_MIN_MAX_TOKENS * 2);
+    assert.equal(outcome.status, 'applied');
+    assert.equal(outcome.portfolioRiskMultiplier, 0.9);
+    assert.equal(outcome.promptTokens, 1650);
+    assert.equal(outcome.completionTokens, 1720);
+  });
+
+  it('evaluateV4AiOverlay 在模型抛错时严格 Fail-Open 回落纯量化 1.00x', async () => {
+    const brokenModel: DecisionModel = {
+      complete: async () => {
+        throw new Error('503 upstream overloaded');
+      },
+    };
+    const outcome = await evaluateV4AiOverlay({
+      mode: 'rebalance',
+      cycleNumber: 2,
+      profileLabel: '智能动态 · 旗舰',
+      equityUsd: 100,
+      currentDrawdownPct: 0,
+      realizedVolPct: 35,
+      targetVolPct: 40,
+      volScale: 1.1,
+      ddBrakeScale: 1.0,
+      regimeLabel: '强趋势驱动',
+      netBetaToBtc: 0.4,
+      candidates: [],
+      eventRadarContext: null,
+      intelBriefText: null,
+      derivativesFlowText: null,
+      model: brokenModel,
+      modelLabel: 'workbuddy/deepseek-v4.1-flash',
+    });
+
+    assert.equal(outcome.status, 'fallback');
+    assert.equal(outcome.portfolioRiskMultiplier, 1.0);
+    assert.deepEqual(outcome.adjustments, []);
+    assert.ok(outcome.error?.includes('503'));
+  });
+
+  it('summarizeKlineStatsForAi 与提示词构建稳定无异常', () => {
+    const bars = makeKlines(60, 100, 0.002);
+    const stats = summarizeKlineStatsForAi(bars);
+    assert.ok(stats.ret24hPct !== null && stats.ret24hPct > 0);
+    assert.ok(stats.ret5dPct !== null && stats.ret5dPct > stats.ret24hPct);
+    assert.ok(stats.ret7dPct !== null && stats.ret7dPct > stats.ret5dPct);
+    assert.ok(stats.dd30dPct !== null && stats.dd30dPct <= 0);
+
+    const sys = buildV4AiSystemPrompt('event_defense');
+    assert.ok(sys.includes('紧急避险'));
+    const usr = buildV4AiUserPrompt({
+      mode: 'rebalance',
+      cycleNumber: 3,
+      profileLabel: '智能动态 · 旗舰',
+      equityUsd: 500,
+      currentDrawdownPct: 2.5,
+      realizedVolPct: 36,
+      targetVolPct: 40,
+      volScale: 1.1,
+      ddBrakeScale: 1.0,
+      regimeLabel: '均衡复合增长',
+      netBetaToBtc: 0.15,
+      candidates: [],
+      eventRadarContext: '宏观：CPI 今晚公布',
+      intelBriefText: null,
+      derivativesFlowText: null,
+    });
+    assert.ok(usr.includes('CPI 今晚公布'));
+  });
+});

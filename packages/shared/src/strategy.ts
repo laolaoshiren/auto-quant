@@ -758,6 +758,20 @@ export const PromptSectionsSchema = z.object({
   entryStandards: z.string().default(''),
   decisionProcess: z.string().default(''),
 });
+
+/**
+ * V4.5 组合量化可选 AI 投委协同配置（默认完全关闭：0 Token、与纯量化 V4.5 逐字节一致）。
+ * 开启后仅作为有界量化基本面风控叠加层（总风险系数 [0.50, 1.25] + 逐币事件否决/减半/增权），
+ * 严禁 AI 发明池外标的、反手翻方向或破坏灾难硬止损。
+ */
+export const PortfolioAiAssistConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  eventDefenseEnabled: z.boolean().default(true),
+});
+/** @public 公共契约：V4.5 组合量化可选 AI 投委协同完整配置类型（与 `PortfolioAiAssistConfigSchema` 成对）。 */
+export type PortfolioAiAssistConfig = z.infer<typeof PortfolioAiAssistConfigSchema>;
+export const PortfolioAiAssistInputSchema = PortfolioAiAssistConfigSchema.partial();
+export type PortfolioAiAssistInput = z.infer<typeof PortfolioAiAssistInputSchema>;
 /**
  * ⚠️ **当前仓库内无人引用** —— 刻意保留，理由同 `RiskControlConfig` 上面那段
  *（成对的 schema 契约 / `z.infer` 不可能腐化 / 删除是不可逆的信息损失）。
@@ -776,6 +790,8 @@ export const StrategyConfigSchema = z.object({
   tradingMode: TradingModeSchema.default('conservative'),
   /** 风险护栏档位（托管/纯量化仅 3 档；V4 组合量化支持 4 档含 `adaptive`；缺省按风险参数或模式安全推断，不破坏存量 JSON）。 */
   managedRiskProfile: TraderRiskProfileSchema.optional(),
+  /** V4.5 组合量化可选 AI 投委协同开关（缺省/false 表示纯数学零 Token 运行）。 */
+  portfolioAiAssist: PortfolioAiAssistConfigSchema.optional(),
 
   coinSource: CoinSourceConfigSchema.prefault({}),
   indicators: IndicatorConfigSchema.prefault({}),
@@ -1677,7 +1693,40 @@ export function buildPortfolioQuantDefaultConfig(
   });
 }
 
-/** 将指定风险档位应用到 V4 组合量化配置（保留熔断高水位重置点等运行态字段）。 */
+/** 读取 V4 组合量化是否启用可选 AI 投委协同（缺省恒为 false，确保纯量化零回归）。 */
+export function isPortfolioAiAssistEnabled(
+  config?: Pick<StrategyConfig, 'portfolioAiAssist'> | null,
+): boolean {
+  return config?.portfolioAiAssist?.enabled === true;
+}
+
+/** 读取 V4 组合量化 AI 协同是否开启 4h 高危外部事件紧急避险复核（需先开启 AI 协同）。 */
+export function isPortfolioEventDefenseEnabled(
+  config?: Pick<StrategyConfig, 'portfolioAiAssist'> | null,
+): boolean {
+  return isPortfolioAiAssistEnabled(config) && config?.portfolioAiAssist?.eventDefenseEnabled !== false;
+}
+
+/** 将可选 AI 投委协同开关合并写入 V4 组合量化配置（纯函数）。 */
+export function applyPortfolioAiAssistConfig(
+  config: StrategyConfig,
+  patch: PortfolioAiAssistInput,
+): StrategyConfig {
+  const prev: PortfolioAiAssistConfig = config.portfolioAiAssist ?? {
+    enabled: false,
+    eventDefenseEnabled: true,
+  };
+  const next: PortfolioAiAssistConfig = PortfolioAiAssistConfigSchema.parse({
+    enabled: patch.enabled ?? prev.enabled,
+    eventDefenseEnabled: patch.eventDefenseEnabled ?? prev.eventDefenseEnabled,
+  });
+  return {
+    ...config,
+    portfolioAiAssist: next,
+  };
+}
+
+/** 将指定风险档位应用到 V4 组合量化配置（保留熔断高水位重置点与可选 AI 投委协同配置）。 */
 export function applyPortfolioQuantRiskProfile(
   config: StrategyConfig,
   profile: PortfolioQuantProfileId,
@@ -1685,6 +1734,9 @@ export function applyPortfolioQuantRiskProfile(
   const base = buildPortfolioQuantDefaultConfig(profile);
   return {
     ...base,
+    ...(config.portfolioAiAssist !== undefined
+      ? { portfolioAiAssist: config.portfolioAiAssist }
+      : {}),
     circuitBreaker: {
       ...base.circuitBreaker,
       ...(config.circuitBreaker.watermarkResetAt !== undefined

@@ -13,6 +13,7 @@ import {
 } from '@aq/shared';
 import {
   Activity,
+  Brain,
   Clock,
   Coins,
   Gauge,
@@ -387,6 +388,11 @@ export function buildAllocationTooltip(
   if (row.riskCapNote?.trim()) {
     parts.push(row.riskCapNote.trim());
   }
+  if (row.aiAction && row.aiAction !== 'keep') {
+    const actLabel =
+      row.aiAction === 'veto' ? 'AI 否决(0×)' : row.aiAction === 'cut_half' ? 'AI 减半(0.5×)' : 'AI 增权(1.25×)';
+    parts.push(row.aiReason?.trim() ? `${actLabel}: ${row.aiReason.trim()}` : actLabel);
+  }
   return parts.join(' · ');
 }
 
@@ -669,6 +675,79 @@ export function V4PortfolioPanel({
                       : '未采集'}
                   </div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* 块 1.5 · 可选 AI 投委协同叠加层（仅在开启 portfolioAiAssist 时渲染，未开启零占空间） */}
+          {overview.aiOverlay?.enabled && (
+            <div className="shrink-0 space-y-1.5 border-b border-base-800/80 bg-indigo-500/[0.04] px-3 py-2 [[data-skin='light']_&]:bg-indigo-500/[0.05]">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-indigo-300 [[data-skin='light']_&]:text-indigo-800">
+                  <Brain aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">AI 投委协同</span>
+                  <span
+                    className={cn(
+                      'shrink-0 rounded border px-1 py-px text-[10px] font-medium leading-tight',
+                      overview.aiOverlay.status === 'fallback'
+                        ? "border-warn/45 bg-warn/12 text-warn"
+                        : overview.aiOverlay.status === 'event_defense'
+                          ? "border-down/45 bg-down/12 text-down"
+                          : overview.aiOverlay.status === 'applied'
+                            ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800"
+                            : "border-base-700 bg-base-850 text-ink-lo",
+                    )}
+                  >
+                    {overview.aiOverlay.status === 'applied'
+                      ? '已复核'
+                      : overview.aiOverlay.status === 'event_defense'
+                        ? '事件避险'
+                        : overview.aiOverlay.status === 'fallback'
+                          ? '降级纯量化'
+                          : '待首轮复核'}
+                  </span>
+                </span>
+                <span
+                  className={cn(
+                    'num shrink-0 rounded border px-1.5 py-px text-[10.5px] font-semibold',
+                    overview.aiOverlay.portfolioRiskMultiplier < 0.99
+                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-300 [[data-skin="light"]_&]:text-amber-800'
+                      : overview.aiOverlay.portfolioRiskMultiplier > 1.01
+                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin="light"]_&]:text-emerald-800'
+                        : 'border-base-700 bg-base-850 text-ink-hi',
+                  )}
+                  title={`全局风险乘数 ×${overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}（合法区间 0.50–1.25）· 模型 ${overview.aiOverlay.modelLabel}`}
+                >
+                  风险 ×{overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}
+                </span>
+              </div>
+
+              <p
+                title={overview.aiOverlay.summary}
+                className="text-[11px] leading-snug text-ink-mid line-clamp-2"
+              >
+                <strong className="font-semibold text-ink-hi">
+                  {overview.aiOverlay.marketRegimeVerdict}
+                </strong>
+                {overview.aiOverlay.summary ? ` · ${overview.aiOverlay.summary}` : ''}
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-ink-faint">
+                <span className="num truncate" title={`绑定模型：${overview.aiOverlay.modelLabel}`}>
+                  {overview.aiOverlay.modelLabel.includes('/')
+                    ? overview.aiOverlay.modelLabel.slice(overview.aiOverlay.modelLabel.lastIndexOf('/') + 1)
+                    : overview.aiOverlay.modelLabel}
+                  {overview.aiOverlay.latencyMs > 0
+                    ? ` · ${(overview.aiOverlay.latencyMs / 1000).toFixed(1)}s`
+                    : ''}
+                  {overview.aiOverlay.promptTokens != null && overview.aiOverlay.completionTokens != null
+                    ? ` · ${overview.aiOverlay.promptTokens + overview.aiOverlay.completionTokens} tok`
+                    : ''}
+                </span>
+                <span className="num shrink-0">
+                  否决 {overview.aiOverlay.vetoCount} · 减半 {overview.aiOverlay.cutCount} · 增权{' '}
+                  {overview.aiOverlay.boostCount}
+                </span>
               </div>
             </div>
           )}
@@ -992,6 +1071,25 @@ export function V4PortfolioPanel({
                         {badgeIsLong ? '多' : '空'}
                       </span>
                       <V4SourceBadge source={row.source} compact />
+                      {row.aiAction && row.aiAction !== 'keep' && (
+                        <span
+                          title={row.aiReason || 'AI 投委协同干预'}
+                          className={cn(
+                            'shrink-0 rounded border px-1 py-px text-[9.5px] font-semibold leading-tight',
+                            row.aiAction === 'veto'
+                              ? 'border-down/45 bg-down/14 text-down'
+                              : row.aiAction === 'cut_half'
+                                ? 'border-warn/45 bg-warn/14 text-warn'
+                                : "border-indigo-400/45 bg-indigo-500/14 text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800",
+                          )}
+                        >
+                          {row.aiAction === 'veto'
+                            ? 'AI否决'
+                            : row.aiAction === 'cut_half'
+                              ? 'AI减半'
+                              : 'AI增权'}
+                        </span>
+                      )}
                     </div>
 
                     {/* 居中对称多空目标权重条（左红空 · 中轴 · 右绿多；待清仓 0% 不绘色条） */}

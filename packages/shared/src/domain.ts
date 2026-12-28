@@ -281,9 +281,22 @@ export function usesManagedRiskProfile(mode: TraderMode): boolean {
   return mode === 'ai_managed' || mode === 'quant' || mode === 'portfolio_quant';
 }
 
-/** 是否依赖 LLM 推理（`quant` 与 `portfolio_quant` 完全零 LLM、零 Token 消耗）。 */
+/** 是否依赖 LLM 推理（`quant` 与默认纯数学 `portfolio_quant` 零 LLM、零 Token 消耗）。 */
 export function usesLlm(mode: TraderMode): boolean {
   return mode !== 'quant' && mode !== 'portfolio_quant';
+}
+
+/**
+ * 实例级 LLM 依赖判定：
+ * - `portfolio_quant` 默认纯数学 0 Token，仅当显式开启 `portfolioAiAssistEnabled` 时调用绑定模型；
+ * - 其余模式与 `usesLlm(mode)` 完全一致。
+ */
+export function traderUsesLlm(
+  mode: TraderMode,
+  options?: { portfolioAiAssistEnabled?: boolean | null },
+): boolean {
+  if (mode === 'portfolio_quant') return options?.portfolioAiAssistEnabled === true;
+  return usesLlm(mode);
 }
 
 /**
@@ -386,6 +399,14 @@ export interface Trader {
    * 由服务端按 `agentConfigJson` 解析/推断并随机器人列表返回，供页面直接展示与在线切换。
    */
   managedRiskProfile?: TraderRiskProfileId | null;
+  /**
+   * V4 组合量化（`portfolio_quant`）是否开启可选「AI 投委协同」叠加层（默认 `false` = 0 Token 纯量化）。
+   */
+  portfolioAiAssistEnabled?: boolean;
+  /**
+   * V4 组合量化开启 AI 协同后，是否在 4h 巡检期检测到高危外部事件时唤醒紧急防御复核（默认 `true`）。
+   */
+  portfolioAiEventDefenseEnabled?: boolean;
   /**
    * 运行模式。
    *
@@ -2967,6 +2988,46 @@ export interface V4ExecutionOverview {
   lastRebalanceMakerPct?: number | null;
 }
 
+/** AutoQuant V4.5 可选 AI 投委协同对单币允许的有界干预动作。 */
+export type V4AiOverlayAction = 'veto' | 'cut_half' | 'keep' | 'boost';
+
+/** AutoQuant V4.5 可选 AI 投委协同最新复核状态。 */
+export type V4AiOverlayStatus = 'applied' | 'event_defense' | 'fallback' | 'skipped' | 'idle';
+
+/** AutoQuant V4.5 可选 AI 投委协同对单币的实际钳制调整记录。 */
+export interface V4AiOverlayAdjustment {
+  symbol: string;
+  action: V4AiOverlayAction;
+  /** 实际作用于三引擎权重的乘数（veto=0, cut_half=0.5, keep=1.0, boost=1.25）。 */
+  multiplier: number;
+  /** 外部证据标签（macro_event / coin_news / crowd_squeeze / regime_alignment / vol_shock / quant_core）。 */
+  evidenceTag: string;
+  /** 中文简短事实依据。 */
+  reason: string;
+}
+
+/** AutoQuant V4.5 可选 AI 投委协同（Quantamental IC Co-Pilot）驾驶舱遥测块。 */
+export interface V4AiOverlayOverview {
+  enabled: boolean;
+  eventDefenseEnabled: boolean;
+  modelLabel: string;
+  status: V4AiOverlayStatus;
+  /** 全局风险乘数（常规换仓 [0.50, 1.25]，4h 高危事件避险 [0.50, 1.00]）。 */
+  portfolioRiskMultiplier: number;
+  marketRegimeVerdict: string;
+  summary: string;
+  adjustments: V4AiOverlayAdjustment[];
+  vetoCount: number;
+  cutCount: number;
+  boostCount: number;
+  latencyMs: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  evaluatedAtMs: number;
+  eventTriggered: boolean;
+  error: string | null;
+}
+
 /** AutoQuant V4 目标与实际仓位对照项（供详情页组合透视与持仓表归因徽章复用）。 */
 export interface V4AllocationOverviewItem {
   symbol: string;
@@ -2987,6 +3048,10 @@ export interface V4AllocationOverviewItem {
   funding7dAnnualizedPct?: number | null;
   /** 触发单币上限 / 总杠杆帽 / 过滤限制时的简短说明。 */
   riskCapNote?: string | null;
+  /** 若开启可选 AI 投委协同且该币被否决/减半/增权，记录实际动作。 */
+  aiAction?: V4AiOverlayAction | null;
+  /** 可选 AI 投委协同对该币的简短中文依据。 */
+  aiReason?: string | null;
   /** 该标的波动自适应灾难硬止损距离（% 价格，如 16..24）。 */
   stopLossPct?: number | null;
   /** 多引擎净额轧差后的最终目标权重（已钳制在单币与总杠杆上限内，正多负空）。 */
@@ -3050,6 +3115,8 @@ export interface V4PortfolioOverview {
   funding?: V4FundingOverview;
   /** 智能挂单（Maker-First）执行质量与省费统计块。 */
   execution?: V4ExecutionOverview;
+  /** 可选 AI 投委协同（Quantamental IC Co-Pilot）遥测块；未开启时省略。 */
+  aiOverlay?: V4AiOverlayOverview;
   /** 当前组合实时指标（0 权重同源计算）。 */
   metrics: {
     equityUsd: number;

@@ -33,6 +33,7 @@ import type {
   LlmProviderDescriptor,
   OrderActionFilter,
   OrderRecord,
+  PortfolioAiAssistInput,
   PositionView,
   CircuitBreakerReading,
   StrategyConfig,
@@ -1099,6 +1100,8 @@ export interface TraderInput {
   experimentalLiveAck?: boolean;
   /** `ai_native` 可调安全带上限参数（仅在物理安全带硬边界内生效）。 */
   aiNativeConfig?: AiNativeBoundsInput;
+  /** V4 组合量化（`portfolio_quant`）可选 AI 投委协同开关（默认关闭 = 0 Token 纯数学三引擎）。 */
+  portfolioAiAssist?: PortfolioAiAssistInput;
 }
 
 export interface AiNativeBoundsInput {

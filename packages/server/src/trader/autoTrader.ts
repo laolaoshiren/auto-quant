@@ -3250,13 +3250,19 @@ export class AutoTrader {
       return breaker.blocked ? '熔断生效且空仓，本轮跳过模型请求。' : '本小时额度已满且空仓，本轮跳过模型请求。';
     }
 
-    /* --- 5.4 AutoQuant V4 双引擎全天候组合量化独立执行分支（零 LLM · 零 AI500 15m） --- */
+    /* --- 5.4 AutoQuant V4.5 三引擎全天候机构组合量化独立执行分支（默认零 LLM，可选 AI 投委协同） --- */
     if (this.deps.trader.mode === 'portfolio_quant') {
+      const boundModelRow =
+        typeof this.deps.trader.aiModelId === 'number' && this.deps.trader.aiModelId > 0
+          ? aiModels.get(this.deps.trader.aiModelId)
+          : undefined;
       return runPortfolioQuantCycleForTrader(
         {
           trader: this.deps.trader,
           isDryRun: this.isDryRun,
           status: this.status,
+          model: this.deps.model,
+          modelLabel: boundModelRow?.model || boundModelRow?.label || undefined,
           market: this.deps.market,
           broker: this.deps.broker,
           registry: this.deps.registry,

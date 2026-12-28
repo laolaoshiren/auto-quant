@@ -5,5 +5,6 @@ export * from './csmomSleeve.js';
 export * from './portfolioRisk.js';
 export * from './rebalancer.js';
 export * from './stateStore.js';
+export * from './aiOverlay.js';
 export * from './marketDataCache.js';
 export * from './fundingAccrual.js';

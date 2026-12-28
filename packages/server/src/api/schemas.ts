@@ -1,6 +1,7 @@
 import {
   ExchangeIdSchema,
   LlmProtocolSchema,
+  PortfolioAiAssistInputSchema,
   StrategyConfigSchema,
   TimeframeSchema,
   TraderRiskProfileSchema,
@@ -313,6 +314,11 @@ export const TraderInputSchema = z.object({
   experimentalLiveAck: z.boolean().optional(),
   /** `ai_native` 可调安全带上限参数（写入 `agent_config_json` 并经 `clampAiNativeConfig` 钳制）。 */
   aiNativeConfig: AiNativeBoundsInputSchema.optional(),
+  /**
+   * 仅适用于 `mode === 'portfolio_quant'`（V4 组合量化）的可选 AI 投委协同开关。
+   * 默认省略/关闭 = 0 Token 纯数学三引擎；开启后由绑定模型提供有界风险乘数与高危事件防御叠加。
+   */
+  portfolioAiAssist: PortfolioAiAssistInputSchema.optional(),
 });
 
 /*

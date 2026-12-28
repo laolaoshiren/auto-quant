@@ -2066,12 +2066,29 @@ export function TraderPage() {
       {trader.mode === 'portfolio_quant' ? (
         <span
           className="flex min-w-0 items-center gap-1.5"
-          title="AutoQuant V4.5 机构三引擎组合：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h），事前协方差控波、平滑回撤制动、16%–24% 波动自适应止损与智能挂单省费，零 LLM 消耗。"
+          title={
+            trader.portfolioAiAssistEnabled
+              ? `AutoQuant V4.5 机构三引擎 + 可选 AI 投委协同（模型：${model?.model || '已绑定'}）：仅在换仓或 4h 高危外部事件时由 AI 提供有界风险乘数与单币排雷，异常自动 Fail-Open 降级纯量化。`
+              : 'AutoQuant V4.5 机构三引擎组合：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h），事前协方差控波、平滑回撤制动、16%–24% 波动自适应止损与智能挂单省费，零 LLM 消耗。'
+          }
         >
-          <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
-            0 Token
-          </span>
-          <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
+          {trader.portfolioAiAssistEnabled ? (
+            <>
+              <span className="shrink-0 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[11px] leading-tight text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800">
+                AI 协同
+              </span>
+              <span className="min-w-0 truncate text-ink-mid">
+                {modelShortName || model?.label || 'V4 机构组合'}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
+                0 Token
+              </span>
+              <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
+            </>
+          )}
           {v4StateQuery.data?.regime && (
             <V4RegimeBadge regime={v4StateQuery.data.regime} compact />
           )}

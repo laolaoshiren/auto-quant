@@ -12,6 +12,9 @@
 import {
   isPortfolioQuantProfileId,
   type PortfolioQuantProfileId,
+  type V4AiOverlayAction,
+  type V4AiOverlayAdjustment,
+  type V4AiOverlayStatus,
   type V4DrawdownBrakeState,
   type V4RegimeId,
 } from '@aq/shared';
@@ -53,6 +56,25 @@ export interface PersistedV4ExecutionStats {
   updatedAtMs: number;
 }
 
+export interface PersistedV4AiOverlaySnapshot {
+  enabled: boolean;
+  modelLabel: string;
+  status: V4AiOverlayStatus;
+  portfolioRiskMultiplier: number;
+  marketRegimeVerdict: string;
+  summary: string;
+  adjustments: V4AiOverlayAdjustment[];
+  vetoCount: number;
+  cutCount: number;
+  boostCount: number;
+  latencyMs: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  evaluatedAtMs: number;
+  eventTriggered: boolean;
+  error: string | null;
+}
+
 export interface PersistedV4PortfolioState {
   version: 2;
   lastTrendRebalanceMs: number;
@@ -70,6 +92,8 @@ export interface PersistedV4PortfolioState {
   drawdownState: PersistedV4DrawdownState | null;
   executionStats: PersistedV4ExecutionStats;
   skippedByMinNotional: string[];
+  aiOverlaySnapshot?: PersistedV4AiOverlaySnapshot | null;
+  lastAiEventDefenseMs?: number;
   lastUpdatedAt: string;
 }
 
@@ -106,6 +130,8 @@ export function emptyV4PortfolioState(): PersistedV4PortfolioState {
     drawdownState: null,
     executionStats: emptyV4ExecutionStats(),
     skippedByMinNotional: [],
+    aiOverlaySnapshot: null,
+    lastAiEventDefenseMs: 0,
     lastUpdatedAt: '',
   };
 }
@@ -201,6 +227,59 @@ function parseExecutionStats(raw: unknown): PersistedV4ExecutionStats {
   };
 }
 
+function isAiOverlayStatus(v: unknown): v is V4AiOverlayStatus {
+  return (
+    v === 'applied' ||
+    v === 'event_defense' ||
+    v === 'fallback' ||
+    v === 'skipped' ||
+    v === 'idle'
+  );
+}
+
+function isAiOverlayAction(v: unknown): v is V4AiOverlayAction {
+  return v === 'veto' || v === 'cut_half' || v === 'boost' || v === 'keep';
+}
+
+function parseAiOverlaySnapshot(raw: unknown): PersistedV4AiOverlaySnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.enabled !== 'boolean') return null;
+  const adjustments: V4AiOverlayAdjustment[] = [];
+  if (Array.isArray(o.adjustments)) {
+    for (const item of o.adjustments) {
+      if (!item || typeof item !== 'object') continue;
+      const a = item as Record<string, unknown>;
+      if (typeof a.symbol !== 'string' || !a.symbol.trim() || !isAiOverlayAction(a.action)) continue;
+      adjustments.push({
+        symbol: a.symbol.trim(),
+        action: a.action,
+        multiplier: toFiniteNumber(a.multiplier, 1),
+        evidenceTag: typeof a.evidenceTag === 'string' ? a.evidenceTag : 'quant_core',
+        reason: typeof a.reason === 'string' ? a.reason : '',
+      });
+    }
+  }
+  return {
+    enabled: o.enabled,
+    modelLabel: typeof o.modelLabel === 'string' ? o.modelLabel : '',
+    status: isAiOverlayStatus(o.status) ? o.status : 'idle',
+    portfolioRiskMultiplier: toFiniteNumber(o.portfolioRiskMultiplier, 1),
+    marketRegimeVerdict: typeof o.marketRegimeVerdict === 'string' ? o.marketRegimeVerdict : '',
+    summary: typeof o.summary === 'string' ? o.summary : '',
+    adjustments,
+    vetoCount: Math.max(0, Math.floor(toFiniteNumber(o.vetoCount, 0))),
+    cutCount: Math.max(0, Math.floor(toFiniteNumber(o.cutCount, 0))),
+    boostCount: Math.max(0, Math.floor(toFiniteNumber(o.boostCount, 0))),
+    latencyMs: Math.max(0, Math.floor(toFiniteNumber(o.latencyMs, 0))),
+    promptTokens: toNullableFiniteNumber(o.promptTokens),
+    completionTokens: toNullableFiniteNumber(o.completionTokens),
+    evaluatedAtMs: toFiniteNumber(o.evaluatedAtMs, 0),
+    eventTriggered: o.eventTriggered === true,
+    error: typeof o.error === 'string' ? o.error : null,
+  };
+}
+
 /**
  * 读取指定机器人的 V4.5 组合持久化状态（100% 向后兼容存量 `version: 1` 行）。
  */
@@ -228,6 +307,8 @@ export function readV4PortfolioState(traderId: number): PersistedV4PortfolioStat
       drawdownState: parseDrawdownState(parsed.drawdownState),
       executionStats: parseExecutionStats(parsed.executionStats),
       skippedByMinNotional: toStringArray(parsed.skippedByMinNotional),
+      aiOverlaySnapshot: parseAiOverlaySnapshot(parsed.aiOverlaySnapshot),
+      lastAiEventDefenseMs: toFiniteNumber(parsed.lastAiEventDefenseMs, 0),
       lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : '',
     };
   } catch {

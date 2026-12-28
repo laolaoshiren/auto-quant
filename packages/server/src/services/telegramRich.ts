@@ -566,8 +566,22 @@ export function tgCompactModelTag(params: {
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
   managedRiskProfile?: TraderRiskProfileId | string | null;
+  portfolioAiAssistEnabled?: boolean;
 }): { label: string; tiny: string; isFree: boolean } {
   if (params.mode === 'portfolio_quant') {
+    if (params.portfolioAiAssistEnabled === true) {
+      const m =
+        params.modelId && params.modelId.trim().length > 0
+          ? prettifyModelLeaf(params.modelId)
+          : params.defaultModelId && params.defaultModelId.trim().length > 0
+            ? prettifyModelLeaf(params.defaultModelId)
+            : { label: 'AI 协同', tiny: 'V4+AI', isFree: false };
+      return {
+        label: `V4+AI · ${m.label}`,
+        tiny: `V4·${m.tiny}`,
+        isFree: m.isFree,
+      };
+    }
     if (isPortfolioQuantProfileId(params.managedRiskProfile)) {
       const spec = PORTFOLIO_QUANT_PROFILES[params.managedRiskProfile];
       const meta = tgPortfolioQuantProfileLabel(spec.id);

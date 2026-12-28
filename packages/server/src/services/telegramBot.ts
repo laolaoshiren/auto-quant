@@ -14,8 +14,10 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  StrategyConfigSchema,
   beijingDayStartIso,
   isAiNative,
+  isPortfolioAiAssistEnabled,
   isPortfolioQuant,
   traderStatusLabel,
   type AiModelConfig,
@@ -337,11 +339,23 @@ function resolveTraderModelTag(
   const managedRiskProfile = isPortfolioQuant(trader.mode)
     ? readV4TelegramSnapshot(trader).profileId
     : trader.managedRiskProfile;
+  const portfolioAiAssistEnabled = (() => {
+    if (!isPortfolioQuant(trader.mode)) return false;
+    if (trader.portfolioAiAssistEnabled === true) return true;
+    if (!trader.agentConfigJson) return false;
+    try {
+      const p = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+      return p.success && isPortfolioAiAssistEnabled(p.data);
+    } catch {
+      return false;
+    }
+  })();
   return tgCompactModelTag({
     mode: trader.mode,
     modelId: matched?.model ?? null,
     defaultModelId,
     managedRiskProfile,
+    portfolioAiAssistEnabled,
     aiNativeUsePresetModel: isAiNative(trader.mode) ? isAiNativeUsingPresetModel(trader.id) : false,
     ...(trader.mode === 'ai_managed'
       ? { aiManagedUsePresetModel: isAiManagedUsingPresetModel(trader.id) }

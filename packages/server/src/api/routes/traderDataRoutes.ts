@@ -1,9 +1,12 @@
 import {
+  StrategyConfigSchema,
   beijingDayStartIso,
   calculateTokenCost,
   extractPromptPositionContext,
   isAiNative,
   isOrderActionFilter,
+  isPortfolioAiAssistEnabled,
+  isPortfolioEventDefenseEnabled,
   isPortfolioQuantProfileId,
   normalizeSymbol,
   portfolioQuantProfileFor,
@@ -19,6 +22,8 @@ import {
   type PositionView,
   type Trader,
   type TraderTokenBillingSummary,
+  type V4AiOverlayAdjustment,
+  type V4AiOverlayOverview,
   type V4AllocationOverviewItem,
   type V4ExecutionOverview,
   type V4FundingOverview,
@@ -121,7 +126,21 @@ const log = createLogger('api');
  * - 其余显式绑定模型（含 `strategy`）：按 `trader.aiModelId` 解析。
  */
 export function resolveBillingModelName(trader: Trader): string {
-  if (trader.mode === 'quant' || trader.mode === 'portfolio_quant') return '';
+  if (trader.mode === 'quant') return '';
+  if (trader.mode === 'portfolio_quant') {
+    let aiEnabled = trader.portfolioAiAssistEnabled === true;
+    if (!aiEnabled && trader.agentConfigJson) {
+      try {
+        const parsed = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+        if (parsed.success) aiEnabled = isPortfolioAiAssistEnabled(parsed.data);
+      } catch {
+        /* 忽略无效 JSON */
+      }
+    }
+    if (!aiEnabled) return '';
+    const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
+    return modelRow?.model ?? '';
+  }
   if (trader.mode === 'ai_managed' && isAiManagedUsingPresetModel(trader.id)) {
     return resolveExplicitDefaultAiModel()?.model ?? '';
   }
@@ -1114,16 +1133,57 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       persisted.lastAppliedProfile && isPortfolioQuantProfileId(persisted.lastAppliedProfile)
         ? persisted.lastAppliedProfile
         : 'balanced';
+    let parsedAgentCfg: ReturnType<typeof StrategyConfigSchema.safeParse>['data'] | null = null;
     if (trader.agentConfigJson) {
       try {
-        const parsed = JSON.parse(trader.agentConfigJson) as { managedRiskProfile?: unknown };
-        if (isPortfolioQuantProfileId(parsed.managedRiskProfile)) {
-          profileId = parsed.managedRiskProfile;
+        const rawJson: unknown = JSON.parse(trader.agentConfigJson);
+        const rawObj = rawJson as { managedRiskProfile?: unknown };
+        if (isPortfolioQuantProfileId(rawObj?.managedRiskProfile)) {
+          profileId = rawObj.managedRiskProfile;
         }
+        const parsed = StrategyConfigSchema.safeParse(rawJson);
+        if (parsed.success) parsedAgentCfg = parsed.data;
       } catch {
         /* 沿用默认/持久化档位 */
       }
     }
+    const aiAssistEnabled = isPortfolioAiAssistEnabled(parsedAgentCfg);
+    const aiEventDefenseEnabled = isPortfolioEventDefenseEnabled(parsedAgentCfg);
+    const aiSnap = aiAssistEnabled ? (persisted.aiOverlaySnapshot ?? null) : null;
+    const aiOverlayActive =
+      aiSnap !== null && (aiSnap.status === 'applied' || aiSnap.status === 'event_defense');
+    const aiAdjBySym = new Map<string, V4AiOverlayAdjustment>();
+    if (aiOverlayActive && aiSnap) {
+      for (const adj of aiSnap.adjustments) {
+        const norm = normalizeSymbol(adj.symbol);
+        if (norm) aiAdjBySym.set(norm, adj);
+      }
+    }
+    const boundAiModel =
+      aiAssistEnabled && trader.aiModelId ? aiModels.get(trader.aiModelId) : undefined;
+    const aiOverlayOverview: V4AiOverlayOverview | undefined = aiAssistEnabled
+      ? {
+          enabled: true,
+          eventDefenseEnabled: aiEventDefenseEnabled,
+          modelLabel: aiSnap?.modelLabel || boundAiModel?.model || boundAiModel?.label || '未绑定模型',
+          status: aiSnap?.status ?? 'idle',
+          portfolioRiskMultiplier: aiSnap?.portfolioRiskMultiplier ?? 1.0,
+          marketRegimeVerdict: aiSnap?.marketRegimeVerdict || '待首轮复核',
+          summary:
+            aiSnap?.summary ||
+            '已开启 V4 AI 投委协同，将在下一次 24h/72h 定时换仓或 4h 高危外部事件触发时介入复核。',
+          adjustments: aiSnap?.adjustments ?? [],
+          vetoCount: aiSnap?.vetoCount ?? 0,
+          cutCount: aiSnap?.cutCount ?? 0,
+          boostCount: aiSnap?.boostCount ?? 0,
+          latencyMs: aiSnap?.latencyMs ?? 0,
+          promptTokens: aiSnap?.promptTokens ?? null,
+          completionTokens: aiSnap?.completionTokens ?? null,
+          evaluatedAtMs: aiSnap?.evaluatedAtMs ?? 0,
+          eventTriggered: aiSnap?.eventTriggered ?? false,
+          error: aiSnap?.error ?? null,
+        }
+      : undefined;
     const spec = portfolioQuantProfileFor(profileId);
     const localPositions = positionStore.open(trader.id);
     const pulse = getSharedMarketPulse();
@@ -1189,7 +1249,8 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
 
     const volScale = persisted.regimeSnapshot?.volScale ?? 1;
     const brakeScale = persisted.drawdownState?.brakeScale ?? 1;
-    const rawRiskScale = volScale * brakeScale;
+    const aiRiskMult = aiOverlayActive && aiSnap ? aiSnap.portfolioRiskMultiplier : 1;
+    const rawRiskScale = volScale * brakeScale * aiRiskMult;
     const effectiveRiskScale =
       Number.isFinite(rawRiskScale) && rawRiskScale > 0 ? rawRiskScale : 1;
 
@@ -1224,9 +1285,11 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     let fullyOffsetSavedUsd = 0;
 
     for (const sym of allSyms) {
-      const tRaw = persisted.cachedTrendWeights[sym] ?? 0;
-      const cRaw = persisted.cachedCarryWeights[sym] ?? 0;
-      const mRaw = persisted.cachedCsmomWeights[sym] ?? 0;
+      const symAdj = aiAdjBySym.get(normalizeSymbol(sym) || sym);
+      const symMult = symAdj ? symAdj.multiplier : 1;
+      const tRaw = (persisted.cachedTrendWeights[sym] ?? 0) * symMult;
+      const cRaw = (persisted.cachedCarryWeights[sym] ?? 0) * symMult;
+      const mRaw = (persisted.cachedCsmomWeights[sym] ?? 0) * symMult;
       const trendC = tRaw * spec.ctaScale * effectiveRiskScale;
       const carryC = cRaw * spec.carryScale * effectiveRiskScale;
       const csmomC = mRaw * spec.csmomScale * effectiveRiskScale;
@@ -1247,7 +1310,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       else if (csmomC < -0.005) csmomShortCount += 1;
 
       const scaledW = trendC + carryC + csmomC;
-      if (Math.abs(scaledW) < 0.005 && !posBySym.has(sym)) {
+      if (Math.abs(scaledW) < 0.005 && !posBySym.has(sym) && !symAdj) {
         const sumAbs = Math.abs(trendC) + Math.abs(carryC) + Math.abs(csmomC);
         if (sumAbs > Math.abs(scaledW)) {
           fullyOffsetSavedUsd += (sumAbs - Math.abs(scaledW)) * equityUsd;
@@ -1321,6 +1384,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
 
         const normSym = normalizeSymbol(entry.symbol) || entry.symbol;
         const symAccrued = openFunding?.bySymbol.get(normSym);
+        const symAiAdj = aiAdjBySym.get(normSym);
         const stopLossPct =
           pos && pos.stop_loss !== null && pos.stop_loss > 0 && pos.entry_price > 0
             ? Number(((Math.abs(pos.entry_price - pos.stop_loss) / pos.entry_price) * 100).toFixed(1))
@@ -1344,6 +1408,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             ? { accruedFundingUsd: Number(symAccrued.toFixed(4)) }
             : {}),
           riskCapNote,
+          ...(symAiAdj ? { aiAction: symAiAdj.action, aiReason: symAiAdj.reason } : {}),
           stopLossPct,
           netWeight: Number(netW.toFixed(4)),
           targetNotionalUsd: Number(targetNotionalUsd.toFixed(2)),
@@ -1354,7 +1419,12 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           unrealizedPnlUsd: Number(unrealizedPnlUsd.toFixed(4)),
         };
       })
-      .filter((item) => Math.abs(item.netWeight) >= 0.005 || Math.abs(item.currentNotionalUsd) > 0)
+      .filter(
+        (item) =>
+          Math.abs(item.netWeight) >= 0.005 ||
+          Math.abs(item.currentNotionalUsd) > 0 ||
+          Boolean(item.aiAction),
+      )
       .sort(
         (a, b) =>
           Math.abs(b.currentNotionalUsd || b.targetNotionalUsd) -
@@ -1543,6 +1613,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       netOffsetTotalUsd,
       funding: fundingOverview,
       execution: executionOverview,
+      ...(aiOverlayOverview ? { aiOverlay: aiOverlayOverview } : {}),
       metrics: {
         equityUsd: Number(equityUsd.toFixed(2)),
         longNotionalUsd: Number(longNotionalUsd.toFixed(2)),
