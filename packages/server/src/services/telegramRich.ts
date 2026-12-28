@@ -9,7 +9,15 @@
  *   4. 所有发送路径都必须同时保留经典 HTML `fallbackText`，配合 `isWithinTelegramRichLimits` 与传输层自动降级，确保零消息丢失。
  */
 
-import { isAiNative, type TraderMode } from '@aq/shared';
+import {
+  isAiNative,
+  isPortfolioQuantProfileId,
+  PORTFOLIO_QUANT_PROFILES,
+  portfolioQuantProfileFor,
+  type PortfolioQuantProfileId,
+  type TraderMode,
+  type TraderRiskProfileId,
+} from '@aq/shared';
 
 /** Telegram Bot API 9.4+ `InlineKeyboardButton.style` 语义色枚举（省略为默认中性色）。 */
 export type TelegramButtonStyle = 'primary' | 'success' | 'danger';
@@ -526,6 +534,30 @@ function prettifyModelLeaf(rawModel: string): { label: string; tiny: string; isF
   };
 }
 
+/** 解析 V4.5 组合量化风险档位的 Telegram 展示标签（缺省安全回落 `balanced`，零飘移存量机器人）。 */
+export function tgPortfolioQuantProfileLabel(
+  profile?: TraderRiskProfileId | string | null,
+): {
+  id: PortfolioQuantProfileId;
+  label: string;
+  shortLabel: string;
+  tiny: string;
+} {
+  const spec = portfolioQuantProfileFor(profile);
+  const tinyMap: Record<PortfolioQuantProfileId, string> = {
+    adaptive: 'V4·动态',
+    conservative: 'V4·稳健',
+    balanced: 'V4·平衡',
+    aggressive: 'V4·进取',
+  };
+  return {
+    id: spec.id,
+    label: spec.label,
+    shortLabel: spec.shortLabel,
+    tiny: tinyMap[spec.id],
+  };
+}
+
 /** 解析机器人展示模型短签（与前端 `resolveTraderModelDisplay` 保持同一口径）。 */
 export function tgCompactModelTag(params: {
   mode: TraderMode;
@@ -533,8 +565,21 @@ export function tgCompactModelTag(params: {
   defaultModelId?: string | null;
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
+  managedRiskProfile?: TraderRiskProfileId | string | null;
 }): { label: string; tiny: string; isFree: boolean } {
-  if (params.mode === 'quant' || params.mode === 'portfolio_quant') {
+  if (params.mode === 'portfolio_quant') {
+    if (isPortfolioQuantProfileId(params.managedRiskProfile)) {
+      const spec = PORTFOLIO_QUANT_PROFILES[params.managedRiskProfile];
+      const meta = tgPortfolioQuantProfileLabel(spec.id);
+      return {
+        label: `0 Token · V4 机构组合 · ${spec.label}`,
+        tiny: meta.tiny,
+        isFree: true,
+      };
+    }
+    return { label: '0 Token · V4 机构组合', tiny: 'V4 机构', isFree: true };
+  }
+  if (params.mode === 'quant') {
     return { label: '0 Token', tiny: '0 Token', isFree: true };
   }
   const fallbackDefault =

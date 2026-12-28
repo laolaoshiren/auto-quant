@@ -15,13 +15,18 @@ import {
   beijingDayStartIso,
   closeReasonLabel,
   fmtBeijingTime,
+  isPortfolioQuant,
+  isPortfolioQuantProfileId,
   normalizeAiNativePlaybook,
+  portfolioQuantProfileFor,
   type AiNativePlaybookTag,
   type EventRadarItem,
+  type PortfolioQuantProfileId,
   type TelegramNotifyEvents,
   type TelegramNotifySettings,
   type TelegramNotifySettingsInput,
   type TelegramTestResult,
+  type Trader,
   type TraderMode,
 } from '@aq/shared';
 
@@ -35,6 +40,7 @@ import {
   traders as traderStore,
   trades as tradeStore,
 } from '../store/repositories.js';
+import { readV4PortfolioState } from '../v4/stateStore.js';
 import {
   buildTradeClosedCardSvg,
   renderSvgToPngAsync,
@@ -331,6 +337,597 @@ export function tgPlaybookLabel(raw?: AiNativePlaybookTag | string | null): stri
 
 /** 无固定止盈时的统一展示文案（供开仓通知与持仓卡片复用）。 */
 export const TG_NO_FIXED_TP_LABEL = '追踪 / 无固定';
+
+/** V4 组合量化无固定止盈时的专属展示文案（止盈由定时再平衡自动落袋）。 */
+export const TG_V4_REBALANCE_TP_LABEL = '再平衡落袋';
+
+/** V4 组合市场姿态动态语义图标（与 `🏛️` 标题、风控/执行/资金费图标互不重复）。 */
+export function tgV4RegimeEmoji(regimeLabel?: string | null, brakeActive = false): string {
+  const label = (regimeLabel ?? '').trim();
+  if (brakeActive || label.includes('防御') || label.includes('防守') || label.includes('熔断')) {
+    return '🛡️';
+  }
+  if (label.includes('趋势') || label.includes('顺势')) return '🚀';
+  if (label.includes('套利') || label.includes('震荡') || label.includes('收息')) return '🌾';
+  if (label.includes('均衡') || label.includes('复合') || label.includes('增长')) return '⚖️';
+  return '🧭';
+}
+
+export interface V4RebalanceSummaryNotifyInput {
+  traderId: number;
+  traderName: string;
+  dryRun: boolean;
+  profileLabel: string;
+  cycleNumber: number;
+  equityUsd: number;
+  grossLeverage: number;
+  maxGrossLeverage: number;
+  netExposurePct: number;
+  regimeLabel?: string | null;
+  postureSummary?: string | null;
+  realizedVolPct?: number | null;
+  targetVolPct?: number | null;
+  drawdownBrakeLabel?: string | null;
+  drawdownBrakeScale?: number | null;
+  sleevesRefreshed: string[]; // e.g. ['趋势', '动量'] or ['资金费', '趋势', '动量']
+  openCount: number;
+  addCount: number;
+  reduceCount: number;
+  closeCount: number;
+  holdCount: number;
+  makerFillRatePct?: number | null;
+  estimatedFeeSavedUsd?: number | null;
+  openAccruedFundingUsd?: number | null;
+  netOffsetTotalUsd?: number | null;
+  topChanges: Array<{
+    symbol: string;
+    actionLabel: string; // e.g. '新开多' / '清仓空' / '加多' / '减空'
+    marginUsd: number;
+    sleeveTag: string; // e.g. '资金费' / '趋势' / '动量' / '多引擎共振'
+  }>;
+}
+
+export interface V4TelegramSnapshot {
+  profileId: PortfolioQuantProfileId;
+  profileLabel: string;
+  profileShortLabel: string;
+  maxGrossLeverage: number;
+  targetVolPct: number;
+  regimeLabel: string | null;
+  postureSummary: string | null;
+  realizedVolPct: number | null;
+  brakeActive: boolean;
+  brakeLabel: string | null;
+  brakeScale: number | null;
+  currentDrawdownPct: number | null;
+  makerFillRatePct: number | null;
+  estimatedFeeSavedUsd: number | null;
+  openAccruedFundingUsd: number | null;
+  sleeves: {
+    carry: { longCount: number; shortCount: number };
+    trend: { longCount: number; shortCount: number };
+    csmom: { longCount: number; shortCount: number };
+  };
+  sleevesSummary: string;
+  sleeveTagOf: (symbol: string) => string;
+}
+
+interface V4RegimeSnapshotCompat {
+  regime?: unknown;
+  regimeLabel?: unknown;
+  postureSummary?: unknown;
+  realizedVolPct?: unknown;
+  targetVolPct?: unknown;
+  drawdownBrakeState?: unknown;
+  drawdownBrakeScale?: unknown;
+  drawdownBrakeLabel?: unknown;
+}
+
+interface V4DrawdownStateCompat {
+  currentDrawdownPct?: unknown;
+  brakeState?: unknown;
+  drawdownBrakeState?: unknown;
+  brakeScale?: unknown;
+  drawdownBrakeScale?: unknown;
+  brakeLabel?: unknown;
+  drawdownBrakeLabel?: unknown;
+}
+
+interface V4ExecutionStatsCompat {
+  totalOrders?: unknown;
+  makerFills?: unknown;
+  estimatedFeeSavedUsd?: unknown;
+  makerFillRatePct?: unknown;
+  lastRebalanceMakerPct?: unknown;
+}
+
+interface V4PersistedStateCompat {
+  version?: unknown;
+  lastAppliedProfile?: unknown;
+  cachedTrendWeights?: unknown;
+  cachedCarryWeights?: unknown;
+  cachedCsmomWeights?: unknown;
+  cachedExtraWeights?: unknown;
+  regimeSnapshot?: V4RegimeSnapshotCompat | null;
+  drawdownState?: V4DrawdownStateCompat | null;
+  executionStats?: V4ExecutionStatsCompat | null;
+  openAccruedFundingUsd?: unknown;
+}
+
+function asFiniteNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function asNonEmptyString(v: unknown): string | null {
+  return typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+}
+
+function asRecordObject(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+function asWeightRecord(v: unknown): Record<string, number> {
+  const obj = asRecordObject(v);
+  if (!obj) return {};
+  const out: Record<string, number> = {};
+  for (const [k, val] of Object.entries(obj)) {
+    if (typeof val === 'number' && Number.isFinite(val) && Math.abs(val) > 1e-8) {
+      out[k] = val;
+    }
+  }
+  return out;
+}
+
+function mapV4RegimeIdToLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  switch (raw.trim()) {
+    case 'trending':
+    case 'trend_bull':
+    case 'trend_bear':
+      return '强趋势驱动';
+    case 'range_carry':
+      return '震荡套利收息';
+    case 'balanced_growth':
+    case 'neutral':
+      return '均衡复合增长';
+    case 'defensive':
+    case 'high_vol_defense':
+      return '高波防御';
+    default:
+      return null;
+  }
+}
+
+function mapV4BrakeStateToLabel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  switch (raw.trim()) {
+    case 'circuit_breaker':
+      return '熔断保护';
+    case 'defensive':
+      return '深度防护';
+    case 'caution':
+      return '轻度减速';
+    case 'normal':
+      return '正常';
+    default:
+      return null;
+  }
+}
+
+function countSleeveSides(weights: Readonly<Record<string, number>>): {
+  longCount: number;
+  shortCount: number;
+} {
+  let longCount = 0;
+  let shortCount = 0;
+  for (const w of Object.values(weights)) {
+    if (w > 0.005) longCount += 1;
+    else if (w < -0.005) shortCount += 1;
+  }
+  return { longCount, shortCount };
+}
+
+function formatSleeveSideCount(c: { longCount: number; shortCount: number }): string {
+  if (c.longCount === 0 && c.shortCount === 0) return '0';
+  if (c.longCount > 0 && c.shortCount > 0) return `${c.longCount}多${c.shortCount}空`;
+  return c.longCount > 0 ? `${c.longCount}多` : `${c.shortCount}空`;
+}
+
+export function formatV4BrakeText(label?: string | null, scale?: number | null): string | null {
+  const cleanLabel = asNonEmptyString(label);
+  const validScale = asFiniteNumber(scale);
+  const hasScale = validScale !== null && validScale > 0;
+  if (!cleanLabel && !hasScale) return null;
+  const pct = hasScale ? `${Math.round(validScale * 100)}%` : '';
+  if (cleanLabel && hasScale) {
+    return cleanLabel.includes('%') ? cleanLabel : `${cleanLabel} ${pct}`;
+  }
+  if (cleanLabel) return cleanLabel;
+  return validScale! < 0.99 ? `减速 ${pct}` : `正常 ${pct}`;
+}
+
+/**
+ * 防御性解析 V4 机器人风险档位（依次检查 `trader.managedRiskProfile`、`agentConfigJson` 与 V4 持久化状态；
+ * 缺省回落 `balanced`，避免老数据静默漂移）。
+ */
+export function resolveV4TraderProfileId(
+  trader: Pick<Trader, 'id' | 'managedRiskProfile' | 'agentConfigJson'>,
+  persistedProfile?: unknown,
+): PortfolioQuantProfileId {
+  if (isPortfolioQuantProfileId(trader.managedRiskProfile)) {
+    return trader.managedRiskProfile;
+  }
+  if (trader.agentConfigJson) {
+    try {
+      const parsed = JSON.parse(trader.agentConfigJson) as { managedRiskProfile?: unknown };
+      if (isPortfolioQuantProfileId(parsed.managedRiskProfile)) {
+        return parsed.managedRiskProfile;
+      }
+    } catch {
+      /* 忽略异常配置 JSON，安全回落 */
+    }
+  }
+  if (isPortfolioQuantProfileId(persistedProfile)) {
+    return persistedProfile;
+  }
+  return portfolioQuantProfileFor(null).id;
+}
+
+/**
+ * 零 REST 防御性读取 V4.5 组合状态快照（通过 `readV4PortfolioState` 主路径读取，
+ * 同时兼容 v1/v2 持久化结构，确保 `regimeSnapshot`/`drawdownState`/`executionStats`/`cachedCsmomWeights`
+ * 在状态存储升级前后均可安全编译与读取）。
+ */
+export function readV4TelegramSnapshot(
+  trader: Pick<Trader, 'id' | 'managedRiskProfile' | 'agentConfigJson'>,
+): V4TelegramSnapshot {
+  let base: V4PersistedStateCompat = {};
+  try {
+    base = readV4PortfolioState(trader.id) as unknown as V4PersistedStateCompat;
+  } catch {
+    base = {};
+  }
+
+  // 若底层 stateStore 仍为 v1（仅解析旧字段），则从同一 settings 键补读可选 v2 遥测块，绝不抛错
+  let rawV2: V4PersistedStateCompat | null = null;
+  if (
+    base.regimeSnapshot === undefined &&
+    base.drawdownState === undefined &&
+    base.executionStats === undefined &&
+    base.cachedCsmomWeights === undefined
+  ) {
+    try {
+      const raw = settings.get(`v4_portfolio_state:${trader.id}`);
+      if (raw) {
+        const parsed = asRecordObject(JSON.parse(raw));
+        if (parsed) rawV2 = parsed as V4PersistedStateCompat;
+      }
+    } catch {
+      rawV2 = null;
+    }
+  }
+
+  const persistedProfile =
+    base.lastAppliedProfile ?? rawV2?.lastAppliedProfile ?? null;
+  const profileId = resolveV4TraderProfileId(trader, persistedProfile);
+  const spec = portfolioQuantProfileFor(profileId);
+
+  const carryWeights = asWeightRecord(base.cachedCarryWeights ?? rawV2?.cachedCarryWeights);
+  const trendWeights = asWeightRecord(base.cachedTrendWeights ?? rawV2?.cachedTrendWeights);
+  const csmomWeights = asWeightRecord(
+    base.cachedCsmomWeights ??
+      base.cachedExtraWeights ??
+      rawV2?.cachedCsmomWeights ??
+      rawV2?.cachedExtraWeights,
+  );
+
+  const regimeSnap = (base.regimeSnapshot ?? rawV2?.regimeSnapshot ?? null) as V4RegimeSnapshotCompat | null;
+  const ddState = (base.drawdownState ?? rawV2?.drawdownState ?? null) as V4DrawdownStateCompat | null;
+  const execStats = (base.executionStats ?? rawV2?.executionStats ?? null) as V4ExecutionStatsCompat | null;
+
+  const regimeLabel =
+    asNonEmptyString(regimeSnap?.regimeLabel) ?? mapV4RegimeIdToLabel(regimeSnap?.regime);
+  const postureSummary = asNonEmptyString(regimeSnap?.postureSummary);
+  const realizedVolPct = asFiniteNumber(regimeSnap?.realizedVolPct);
+  const targetVolPct =
+    asFiniteNumber(regimeSnap?.targetVolPct) ?? Number((spec.targetPortAnnVol * 100).toFixed(2));
+
+  const brakeScale =
+    asFiniteNumber(ddState?.brakeScale) ??
+    asFiniteNumber(ddState?.drawdownBrakeScale) ??
+    asFiniteNumber(regimeSnap?.drawdownBrakeScale);
+  const brakeState =
+    asNonEmptyString(ddState?.brakeState) ??
+    asNonEmptyString(ddState?.drawdownBrakeState) ??
+    asNonEmptyString(regimeSnap?.drawdownBrakeState);
+  const brakeLabel =
+    asNonEmptyString(ddState?.brakeLabel) ??
+    asNonEmptyString(ddState?.drawdownBrakeLabel) ??
+    asNonEmptyString(regimeSnap?.drawdownBrakeLabel) ??
+    mapV4BrakeStateToLabel(brakeState);
+  const brakeActive =
+    (brakeScale !== null && brakeScale < 0.99) ||
+    brakeState === 'caution' ||
+    brakeState === 'defensive' ||
+    brakeState === 'circuit_breaker';
+  const currentDrawdownPct = asFiniteNumber(ddState?.currentDrawdownPct);
+
+  const totalOrders = asFiniteNumber(execStats?.totalOrders) ?? 0;
+  const makerFills = asFiniteNumber(execStats?.makerFills) ?? 0;
+  const makerFillRatePct =
+    asFiniteNumber(execStats?.makerFillRatePct) ??
+    asFiniteNumber(execStats?.lastRebalanceMakerPct) ??
+    (totalOrders > 0 ? Number(((makerFills / totalOrders) * 100).toFixed(2)) : null);
+  const estimatedFeeSavedUsd = asFiniteNumber(execStats?.estimatedFeeSavedUsd);
+  const openAccruedFundingUsd = asFiniteNumber(
+    base.openAccruedFundingUsd ?? rawV2?.openAccruedFundingUsd,
+  );
+
+  const carryCounts = countSleeveSides(carryWeights);
+  const trendCounts = countSleeveSides(trendWeights);
+  const csmomCounts = countSleeveSides(csmomWeights);
+  const totalSleeveSignals =
+    carryCounts.longCount +
+    carryCounts.shortCount +
+    trendCounts.longCount +
+    trendCounts.shortCount +
+    csmomCounts.longCount +
+    csmomCounts.shortCount;
+  const sleevesSummary =
+    totalSleeveSignals > 0
+      ? `资金费 ${formatSleeveSideCount(carryCounts)} · 趋势 ${formatSleeveSideCount(trendCounts)} · 动量 ${formatSleeveSideCount(csmomCounts)}`
+      : '资金费 0 · 趋势 0 · 动量 0（待首次换仓）';
+
+  const sleeveTagOf = (symbol: string): string => {
+    const key = symbol.trim().toUpperCase();
+    const active: string[] = [];
+    if (Math.abs(carryWeights[key] ?? 0) >= 0.005) active.push('资金费');
+    if (Math.abs(trendWeights[key] ?? 0) >= 0.005) active.push('趋势');
+    if (Math.abs(csmomWeights[key] ?? 0) >= 0.005) active.push('动量');
+    if (active.length >= 2) return '多引擎共振';
+    return active[0] ?? '组合持仓';
+  };
+
+  return {
+    profileId: spec.id,
+    profileLabel: spec.label,
+    profileShortLabel: spec.shortLabel,
+    maxGrossLeverage: spec.maxGrossLeverage,
+    targetVolPct,
+    regimeLabel,
+    postureSummary,
+    realizedVolPct,
+    brakeActive,
+    brakeLabel,
+    brakeScale,
+    currentDrawdownPct,
+    makerFillRatePct,
+    estimatedFeeSavedUsd,
+    openAccruedFundingUsd,
+    sleeves: {
+      carry: carryCounts,
+      trend: trendCounts,
+      csmom: csmomCounts,
+    },
+    sleevesSummary,
+    sleeveTagOf,
+  };
+}
+
+/** 格式化 V4.5 组合调仓汇总卡（纯文本 + 原生富卡片双轨，零 PNG 渲染、保证金优先、2 位小数）。 */
+export function formatV4RebalanceSummary(
+  input: V4RebalanceSummaryNotifyInput,
+  nowMs: number = Date.now(),
+  theme: TelegramRichCardTheme = getTelegramRichTheme(),
+): { text: string; richMessage: TelegramInputRichMessage } {
+  const acctBadge = input.dryRun === false ? '实盘' : '模拟';
+  const timeText = fmtTgShortTime(nowMs);
+  const safeGrossLev = Number.isFinite(input.grossLeverage) ? Math.max(0, input.grossLeverage) : 0;
+  const safeMaxLev = Number.isFinite(input.maxGrossLeverage) ? Math.max(0, input.maxGrossLeverage) : 0;
+  const openCount = Math.max(0, Math.trunc(input.openCount));
+  const addCount = Math.max(0, Math.trunc(input.addCount));
+  const reduceCount = Math.max(0, Math.trunc(input.reduceCount));
+  const closeCount = Math.max(0, Math.trunc(input.closeCount));
+  const holdCount = Math.max(0, Math.trunc(input.holdCount));
+
+  const actionBriefParts: string[] = [];
+  if (openCount > 0) actionBriefParts.push(`开${openCount}`);
+  if (addCount > 0) actionBriefParts.push(`加${addCount}`);
+  if (reduceCount > 0) actionBriefParts.push(`减${reduceCount}`);
+  if (closeCount > 0) actionBriefParts.push(`平${closeCount}`);
+  if (holdCount > 0 || actionBriefParts.length === 0) actionBriefParts.push(`持${holdCount}`);
+  const actionBrief = actionBriefParts.join(' ');
+  const actionsDetail = `新开 ${openCount} · 加仓 ${addCount} · 减仓 ${reduceCount} · 清仓 ${closeCount} · 持有 ${holdCount}`;
+
+  const sleevesRefreshed = (input.sleevesRefreshed ?? [])
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const sleevesText = sleevesRefreshed.length > 0 ? sleevesRefreshed.join(' + ') : '组合校准';
+
+  const regimeLabel = asNonEmptyString(input.regimeLabel);
+  const postureSummary = asNonEmptyString(input.postureSummary);
+  const realizedVolPct = asFiniteNumber(input.realizedVolPct);
+  const targetVolPct = asFiniteNumber(input.targetVolPct);
+  const brakeScale = asFiniteNumber(input.drawdownBrakeScale);
+  const brakeActive = brakeScale !== null && brakeScale < 0.99;
+  const brakeText = formatV4BrakeText(input.drawdownBrakeLabel, brakeScale);
+  const regimeEmoji = tgV4RegimeEmoji(regimeLabel, brakeActive);
+
+  let volText: string | null = null;
+  if (realizedVolPct !== null && targetVolPct !== null) {
+    volText = `实际 ${realizedVolPct.toFixed(2)}% / 目标 ${targetVolPct.toFixed(2)}%`;
+  } else if (realizedVolPct !== null) {
+    volText = `实际 ${realizedVolPct.toFixed(2)}%`;
+  } else if (targetVolPct !== null) {
+    volText = `目标 ${targetVolPct.toFixed(2)}%`;
+  }
+
+  const execParts: string[] = [];
+  const makerFillRatePct = asFiniteNumber(input.makerFillRatePct);
+  const estimatedFeeSavedUsd = asFiniteNumber(input.estimatedFeeSavedUsd);
+  const netOffsetTotalUsd = asFiniteNumber(input.netOffsetTotalUsd);
+  if (makerFillRatePct !== null) {
+    execParts.push(`挂单率 ${makerFillRatePct.toFixed(2)}%`);
+  }
+  if (estimatedFeeSavedUsd !== null) {
+    execParts.push(`省费 ${fmtTgUsd(estimatedFeeSavedUsd)}`);
+  }
+  if (netOffsetTotalUsd !== null && netOffsetTotalUsd > 0.005) {
+    execParts.push(`轧差免换手 ${fmtTgUsd(netOffsetTotalUsd)}`);
+  }
+
+  const openAccruedFundingUsd = asFiniteNumber(input.openAccruedFundingUsd);
+  const top5 = (input.topChanges ?? []).slice(0, 5);
+  const extraChangesCount = Math.max(0, (input.topChanges?.length ?? 0) - top5.length);
+
+  const headingPlain = `🏛️ ${input.traderName} [${acctBadge}] · V4 组合调仓`;
+  const pullSummary = `${input.profileLabel} · 权益 ${fmtTgUsd(input.equityUsd)} · 杠杆 ${safeGrossLev.toFixed(2)}x/${safeMaxLev.toFixed(2)}x · 净敞口 ${fmtTgSignedPct(input.netExposurePct, 2)} · ${actionBrief}`;
+
+  // HTML 经典卡片：每行独立语义 emoji，绝不跨行重复，严格使用 verbatim traderName（零 #id）
+  const htmlCardLines: string[] = [];
+  if (regimeLabel || postureSummary) {
+    const postureLine = regimeLabel
+      ? `<b>${escapeTelegramHtml(regimeLabel)}</b>${postureSummary ? ` · ${escapeTelegramHtml(postureSummary)}` : ''}`
+      : escapeTelegramHtml(postureSummary!);
+    htmlCardLines.push(`${regimeEmoji} 姿态  ${postureLine}`);
+  }
+  if (volText || brakeText) {
+    const riskParts: string[] = [];
+    if (volText) riskParts.push(`控波 ${volText}`);
+    if (brakeText) riskParts.push(`制动 ${escapeTelegramHtml(brakeText)}`);
+    htmlCardLines.push(`${brakeActive ? '⚠️' : '📐'} 风控  ${riskParts.join(' · ')}`);
+  }
+  htmlCardLines.push(
+    `📊 敞口  总杠杆 <b>${safeGrossLev.toFixed(2)}x</b> / ${safeMaxLev.toFixed(2)}x · 净敞口 <b>${fmtTgSignedPct(input.netExposurePct, 2)}</b>`,
+    `🔄 调仓  ${escapeTelegramHtml(sleevesText)} · ${actionsDetail}`,
+  );
+  if (execParts.length > 0) {
+    htmlCardLines.push(`⚡ 执行  ${escapeTelegramHtml(execParts.join(' · '))}`);
+  }
+  if (openAccruedFundingUsd !== null) {
+    const fundingIcon = openAccruedFundingUsd >= 0 ? '💎' : '💧';
+    htmlCardLines.push(`${fundingIcon} 资金费  持仓未结 <b>${fmtTgSignedUsd(openAccruedFundingUsd)}</b>`);
+  }
+  htmlCardLines.push(
+    `💰 权益  <b>${fmtTgUsd(input.equityUsd)}</b> · 第 ${input.cycleNumber} 轮 · ${escapeTelegramHtml(timeText)}`,
+  );
+
+  const htmlBlocks: string[] = [
+    `<b>🏛️ ${escapeTelegramHtml(input.traderName)} [${acctBadge}] · V4 组合调仓</b>`,
+    escapeTelegramHtml(pullSummary),
+    tgCard(htmlCardLines),
+  ];
+
+  if (top5.length > 0) {
+    const changeLines = [
+      `📌 <b>Top${top5.length} 变动（占用保证金）</b>`,
+      ...top5.map(
+        (c) =>
+          `• <b>${escapeTelegramHtml(tgShortSymbol(c.symbol))}</b> ${escapeTelegramHtml(c.actionLabel)} · 占用保证金 <b>${fmtTgUsd(c.marginUsd)}</b> · ${escapeTelegramHtml(c.sleeveTag)}`,
+      ),
+    ];
+    if (extraChangesCount > 0) {
+      changeLines.push(`… 另有 ${extraChangesCount} 项变动请点「看持仓」`);
+    }
+    htmlBlocks.push(tgCard(changeLines));
+  }
+
+  // 原生 Telegram RichMessage 卡片（支持方案 A pills / 方案 D bar，零 <mark>）
+  const postureRichVal =
+    regimeLabel && postureSummary
+      ? [rtBold(`${regimeEmoji} ${regimeLabel}`), ` · ${postureSummary}`]
+      : regimeLabel
+        ? rtBold(`${regimeEmoji} ${regimeLabel}`)
+        : postureSummary;
+
+  const brakeRichVal = brakeText
+    ? brakeActive
+      ? theme === 'pills'
+        ? rtPill(`⚠️ ${brakeText}`, 'danger')
+        : rtBold(`⚠️ ${brakeText}`)
+      : brakeText
+    : null;
+
+  const topChangesTable =
+    top5.length > 0
+      ? richDataTable(
+          [
+            { text: '标的', align: 'left' },
+            { text: '动作', align: 'left' },
+            { text: '占用保证金', align: 'right' },
+            { text: '引擎', align: 'right' },
+          ],
+          top5.map((c) => [
+            rtBold(tgShortSymbol(c.symbol)),
+            c.actionLabel,
+            rtBold(fmtTgUsd(c.marginUsd)),
+            c.sleeveTag,
+          ]),
+        )
+      : null;
+
+  const richMessage = buildRichMessage([
+    richHeading(headingPlain),
+    richParagraph(pullSummary),
+    theme === 'bar'
+      ? richButtonRow([
+          {
+            text: `[${acctBadge}] ${input.profileLabel}`,
+            style: input.dryRun === false ? 'danger' : 'primary',
+            callback_data: TELEGRAM_NOOP_CALLBACK,
+          },
+          regimeLabel
+            ? {
+                text: `${regimeEmoji} ${regimeLabel}`,
+                ...(brakeActive ? { style: 'danger' as const } : { style: 'primary' as const }),
+                callback_data: TELEGRAM_NOOP_CALLBACK,
+              }
+            : null,
+          openAccruedFundingUsd !== null
+            ? {
+                text: `未结资金费 ${fmtTgSignedUsd(openAccruedFundingUsd)}`,
+                ...(tgPnlButtonStyle(openAccruedFundingUsd)
+                  ? { style: tgPnlButtonStyle(openAccruedFundingUsd)! }
+                  : {}),
+                callback_data: TELEGRAM_NOOP_CALLBACK,
+              }
+            : null,
+        ])
+      : null,
+    richKvTable([
+      ['档位 / 轮次', [rtBold(input.profileLabel), ` · 第 ${input.cycleNumber} 轮`]],
+      postureRichVal ? ['市场姿态', postureRichVal] : null,
+      volText ? ['波动控仓', volText] : null,
+      brakeRichVal ? ['回撤制动', brakeRichVal] : null,
+      [
+        '杠杆 / 净敞口',
+        [
+          rtBold(`${safeGrossLev.toFixed(2)}x/${safeMaxLev.toFixed(2)}x`),
+          ` · 净 ${fmtTgSignedPct(input.netExposurePct, 2)}`,
+        ],
+      ],
+      ['刷新引擎', sleevesText],
+      ['调仓明细', actionsDetail],
+      execParts.length > 0 ? ['智能挂单', execParts.join(' · ')] : null,
+      openAccruedFundingUsd !== null
+        ? [
+            '持仓未结资金费',
+            rtThemedPnl(theme, fmtTgSignedUsd(openAccruedFundingUsd), openAccruedFundingUsd, {
+              dotOnBar: false,
+            }),
+          ]
+        : null,
+      ['账户权益', rtBold(fmtTgUsd(input.equityUsd))],
+    ]),
+    topChangesTable ? richDivider() : null,
+    topChangesTable,
+    richFooter(
+      `${timeText} · 占用保证金口径${extraChangesCount > 0 ? ` · 另有 ${extraChangesCount} 项变动` : ''}`,
+    ),
+  ]);
+
+  return { text: htmlBlocks.join('\n'), richMessage };
+}
 
 /** 盈亏极性圆点：正绿 / 负红 / 零灰。 */
 export function tgPnlDot(v: number, eps = 0.005): string {
@@ -1593,6 +2190,34 @@ export class TelegramNotifier {
     );
   }
 
+  /**
+   * 2.5 AutoQuant V4.5 组合调仓汇总卡（1 张纯文字/富卡片汇总，零 PNG 渲染、消除 10 腿通知风暴）。
+   * 遵循与 `notifyPositionOpen` / `notifyTradeClosed` 一致的开关、`liveOnly`、免打扰与队列限流策略。
+   */
+  notifyV4RebalanceSummary(
+    input: V4RebalanceSummaryNotifyInput,
+    nowMs: number = Date.now(),
+  ): boolean {
+    const stored = this.readStored();
+    if (!stored.enabled || !stored.events.fills) return false;
+    if (stored.liveOnly && input.dryRun) return false;
+    const { text, richMessage } = formatV4RebalanceSummary(input, nowMs, getTelegramRichTheme());
+    return this.enqueue(
+      text,
+      false,
+      nowMs,
+      {
+        inline_keyboard: [
+          [
+            { text: '📈 看持仓', callback_data: `focus:pos:${input.traderId}`, style: 'primary' },
+            { text: '📊 看总览', callback_data: `focus:ov:${input.traderId}` },
+          ],
+        ],
+      },
+      { richMessage },
+    );
+  }
+
   /** 3. 高危风控 / 熔断 / 异常停机告警（强制穿透免打扰，经典 HTML 保障锁屏/下拉通知直显原因，同 key 5 分钟防刷屏） */
   notifyCriticalAlert(
     dedupKey: string,
@@ -1808,15 +2433,39 @@ export class TelegramNotifier {
       const peerNote = others.length > 0 ? ` · 另${others.length}机运行` : '';
       const pullLine = `${tgAccountTag(primary.trader.dryRun)} · 净值 ${fmtTgUsd(primary.eq)} (${fmtTgSignedPct(primary.retPct, 1)}) · 昨日 ${yTradePart} · ${primary.openPos.length}仓${peerNote}`;
 
+      const v4Snap = isPortfolioQuant(primary.trader.mode)
+        ? readV4TelegramSnapshot(primary.trader)
+        : null;
+      const v4BrakeText = v4Snap ? formatV4BrakeText(v4Snap.brakeLabel, v4Snap.brakeScale) : null;
+      const primaryModeText = v4Snap
+        ? `0 Token · V4 机构组合 · ${v4Snap.profileLabel}`
+        : tgModeLabel(primary.trader.mode);
+      const primaryCardLines: string[] = [
+        `${botIcon} <b>${escapeTelegramHtml(primary.trader.name)}</b> · ${tgAccountTag(primary.trader.dryRun)} · ${escapeTelegramHtml(primaryModeText)}`,
+        `${mood} 昨日  <b>${fmtTgSignedUsd(primary.net)}</b> (${yTradePart})`,
+        `💰 净值  <b>${fmtTgUsd(primary.eq)}</b> (${retIcon} ${fmtTgSignedPct(primary.retPct, 1)})`,
+        `📌 累计  <b>${fmtTgSignedUsd(primary.totalPnl)}</b> · 持仓 ${primary.openPos.length} 笔`,
+      ];
+      if (v4Snap) {
+        if (v4Snap.regimeLabel) {
+          primaryCardLines.push(
+            `${tgV4RegimeEmoji(v4Snap.regimeLabel, v4Snap.brakeActive)} 姿态  <b>${escapeTelegramHtml(v4Snap.regimeLabel)}</b>${v4Snap.brakeActive && v4BrakeText ? ` · ⚠️ ${escapeTelegramHtml(v4BrakeText)}` : ''}`,
+          );
+        } else if (v4Snap.brakeActive && v4BrakeText) {
+          primaryCardLines.push(`⚠️ 制动  <b>${escapeTelegramHtml(v4BrakeText)}</b>`);
+        }
+        primaryCardLines.push(`🧩 三引擎  ${escapeTelegramHtml(v4Snap.sleevesSummary)}`);
+        if (v4Snap.openAccruedFundingUsd !== null) {
+          primaryCardLines.push(
+            `💎 未结资金费  <b>${fmtTgSignedUsd(v4Snap.openAccruedFundingUsd)}</b>`,
+          );
+        }
+      }
+
       lines.push(
         `<b>☀️ 每日早报 · ${escapeTelegramHtml(primary.trader.name)} ${fmtTgSignedUsd(primary.net)}</b>`,
         escapeTelegramHtml(pullLine),
-        tgCard([
-          `${botIcon} <b>${escapeTelegramHtml(primary.trader.name)}</b> · ${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`,
-          `${mood} 昨日  <b>${fmtTgSignedUsd(primary.net)}</b> (${yTradePart})`,
-          `💰 净值  <b>${fmtTgUsd(primary.eq)}</b> (${retIcon} ${fmtTgSignedPct(primary.retPct, 1)})`,
-          `📌 累计  <b>${fmtTgSignedUsd(primary.totalPnl)}</b> · 持仓 ${primary.openPos.length} 笔`,
-        ]),
+        tgCard(primaryCardLines),
       );
 
       if (others.length > 0) {
@@ -1872,7 +2521,7 @@ export class TelegramNotifier {
             ])
           : null,
         richKvTable([
-          ['模式', `${tgAccountTag(primary.trader.dryRun)} · ${tgModeLabel(primary.trader.mode)}`],
+          ['模式', `${tgAccountTag(primary.trader.dryRun)} · ${primaryModeText}`],
           [
             '昨日已实现',
             [rtThemedPnl(theme, fmtTgSignedUsd(primary.net), primary.net, { dotOnBar: false }), ` (${yTradePart})`],
@@ -1882,6 +2531,24 @@ export class TelegramNotifier {
             '累计收益',
             [rtThemedPnl(theme, fmtTgSignedUsd(primary.totalPnl), primary.totalPnl, { dotOnBar: false }), ` · ${primary.openPos.length} 仓`],
           ],
+          v4Snap?.regimeLabel
+            ? ['市场姿态', rtBold(`${tgV4RegimeEmoji(v4Snap.regimeLabel, v4Snap.brakeActive)} ${v4Snap.regimeLabel}`)]
+            : null,
+          v4Snap ? ['三引擎结构', v4Snap.sleevesSummary] : null,
+          v4Snap?.brakeActive && v4BrakeText
+            ? [
+                '回撤制动',
+                theme === 'pills' ? rtPill(`⚠️ ${v4BrakeText}`, 'danger') : rtBold(`⚠️ ${v4BrakeText}`),
+              ]
+            : null,
+          v4Snap && v4Snap.openAccruedFundingUsd !== null
+            ? [
+                '持仓未结资金费',
+                rtThemedPnl(theme, fmtTgSignedUsd(v4Snap.openAccruedFundingUsd), v4Snap.openAccruedFundingUsd, {
+                  dotOnBar: false,
+                }),
+              ]
+            : null,
         ]),
         peerTable ? richDivider() : null,
         peerTable,

@@ -928,3 +928,351 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TelegramBotController V4.5 机构组合总览/持仓/简报/赛马展示与全链路零 #id 泄露守卫', async () => {
+  // 覆盖 V4.5 新增的市场姿态、三引擎结构、回撤制动、再平衡落袋止盈标签，以及防历史 #id 编号泄露回归
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tgbot-v45-'));
+  try {
+    initDb(join(dir, 'test.sqlite'));
+    const vault = new Vault(randomBytes(32));
+    const sent: Array<ReturnType<typeof parseMockTelegramCall>> = [];
+    let rejectRich = false;
+
+    const notifier = new TelegramNotifier(vault, {
+      fetchImpl: async (url, init) => {
+        const call = parseMockTelegramCall(url, init);
+        sent.push(call);
+        if (rejectRich && (call.method === 'sendRichMessage' || (call.method === 'editMessageText' && call.body.rich_message))) {
+          return {
+            ok: false,
+            status: 400,
+            text: async () => '{"ok":false,"description":"Bad Request: unsupported rich_message"}',
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+      },
+    });
+
+    const model = aiModels.create({
+      provider: 'openai',
+      label: 'm',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+
+    const v4Trader = traders.create({
+      name: 'V4 旗舰自适应组合',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      dryRun: true,
+      mode: 'portfolio_quant',
+    });
+    traders.setAgentConfig(v4Trader.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
+
+    // 写入 V4.5 v2 持久化状态（含市场姿态、三引擎权重、回撤制动、智能挂单与未结资金费）
+    settings.set(
+      `v4_portfolio_state:${v4Trader.id}`,
+      JSON.stringify({
+        version: 2,
+        lastTrendRebalanceMs: Date.now() - 3_600_000,
+        lastCarryRebalanceMs: Date.now() - 6 * 3_600_000,
+        lastCsmomRebalanceMs: Date.now() - 3_600_000,
+        lastAppliedProfile: 'adaptive',
+        heldCarryLongs: ['ETHUSDT', 'SOLUSDT'],
+        heldCarryShorts: ['DOGEUSDT'],
+        cachedTrendWeights: { BTCUSDT: 0.35, ETHUSDT: 0.25 },
+        cachedCarryWeights: { ETHUSDT: 0.22, SOLUSDT: 0.18, DOGEUSDT: -0.25 },
+        cachedCsmomWeights: { BTCUSDT: 0.12, AVAXUSDT: -0.15 },
+        regimeSnapshot: {
+          regime: 'range_carry',
+          regimeLabel: '震荡套利收息',
+          postureSummary: '趋势动能放缓，自动侧重资金费收息',
+          realizedVolPct: 33.4,
+          targetVolPct: 40,
+          volScale: 1.15,
+        },
+        drawdownState: {
+          currentDrawdownPct: 14.5,
+          brakeState: 'caution',
+          brakeScale: 0.75,
+          brakeLabel: '轻度减速',
+        },
+        executionStats: {
+          totalOrders: 20,
+          makerFills: 16,
+          takerFallbacks: 4,
+          estimatedFeeSavedUsd: 2.35,
+        },
+        openAccruedFundingUsd: 4.18,
+        lastUpdatedAt: new Date().toISOString(),
+      }),
+    );
+
+    // 持仓：无固定止盈（V4 必须渲染「再平衡落袋」而非「追踪 / 无固定」）
+    positions.insert({
+      traderId: v4Trader.id,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      quantity: 0.2,
+      entryPrice: 3000,
+      leverage: 3,
+      liquidationPrice: null,
+      marginUsed: 200,
+      stopLoss: 2460,
+      takeProfit: null,
+      stopOrderId: 'sl-v4-eth',
+      tpOrderId: null,
+      openReasoning: 'V4 rebalance',
+    });
+    positions.insert({
+      traderId: v4Trader.id,
+      symbol: 'DOGEUSDT',
+      side: 'short',
+      quantity: 1000,
+      entryPrice: 0.2,
+      leverage: 3,
+      liquidationPrice: null,
+      marginUsed: 66.67,
+      stopLoss: 0.244,
+      takeProfit: null,
+      stopOrderId: null,
+      tpOrderId: null,
+      openReasoning: 'V4 limit',
+      status: 'pending',
+      entryOrderId: 'ord-v4-doge',
+    });
+
+    let running = true;
+    const controller = new TelegramBotController(notifier, {
+      manager: {
+        isRunning: () => running,
+        statusOf: () => (running ? 'running' : 'stopped'),
+        stopTrader: async () => {
+          running = false;
+        },
+        prepareAndStartTraderAsync: async () => {
+          running = true;
+          return { ok: true as const, preflight: [] };
+        },
+        startTraderAsync: () => {
+          running = true;
+          return { ok: true as const, preflight: [] };
+        },
+      },
+      publicConnection: {
+        market: {
+          ticker24h: async () => [{ symbol: 'ETHUSDT', lastPrice: '3120.00' }],
+        } as unknown as NonNullable<ConstructorParameters<typeof TelegramBotController>[1]['publicConnection']>['market'],
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idLeak = `#${v4Trader.id}`;
+
+    // 1. /overview：展示 0 Token · V4 机构组合 · 智能动态 · 旗舰 + 市场姿态 + 三引擎 + 回撤制动 + 挂单省费 + 未结资金费
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 401, message: { message_id: 401, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const ovRich = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(ovRich.text.includes('V4 旗舰自适应组合'));
+    assert.ok(ovRich.text.includes('0 Token · V4 机构组合 · 智能动态 · 旗舰'));
+    assert.ok(ovRich.text.includes('震荡套利收息') && ovRich.text.includes('自动侧重资金费收息'));
+    assert.ok(ovRich.text.includes('资金费 2多1空 · 趋势 2多 · 动量 1多1空'));
+    assert.ok(ovRich.text.includes('轻度减速 75%'), '激活中的回撤制动必须在总览显式提醒');
+    assert.ok(ovRich.text.includes('挂单率 80.00%') && ovRich.text.includes('省费 $2.35'));
+    assert.ok(ovRich.text.includes('+$4.18'), '未结资金费应在总览可见');
+    assert.ok(!ovRich.text.includes(idLeak), '总览不得泄露内部编号');
+
+    // 2. /positions：V4 仓位与挂单止盈显示「再平衡落袋」且绝不出现「追踪 / 无固定」，同时带引擎归因（ETH=多引擎共振）
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 402, message: { message_id: 402, date: nowSec, chat: { id: 10001 }, text: '/positions' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const posRich = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(posRich.text.includes('再平衡落袋'), 'V4 持仓止盈列必须展示「再平衡落袋」');
+    assert.ok(!posRich.text.includes('追踪 / 无固定'), 'V4 持仓不得退回通用「追踪 / 无固定」');
+    assert.ok(posRich.text.includes('多引擎共振'), '同时被趋势和资金费选中的 ETH 应标注多引擎共振');
+    assert.ok(posRich.text.includes('震荡套利收息') && posRich.text.includes('轻度减速 75%'));
+    assert.ok(!posRich.text.includes(idLeak));
+
+    // 3. /report：今日简报聚焦 V4 机器人时附带姿态、三引擎、制动与未结资金费
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 403, message: { message_id: 403, date: nowSec, chat: { id: 10001 }, text: '/report' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const repRich = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(repRich.text.includes('智能动态 · 旗舰'));
+    assert.ok(repRich.text.includes('震荡套利收息'));
+    assert.ok(repRich.text.includes('资金费 2多1空 · 趋势 2多 · 动量 1多1空'));
+    assert.ok(repRich.text.includes('轻度减速 75%'));
+    assert.ok(repRich.text.includes('+$4.18'));
+    assert.ok(!repRich.text.includes(idLeak));
+
+    // 4. /race (models tab)：展示紧凑 V4 档位短签 V4·动态
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 404,
+        callback_query: { id: 'cb-v4-race', data: 'race:models', message: { message_id: 403, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const raceModelEdit = sent.find((s) => s.method === 'editMessageText')!;
+    assert.ok(raceModelEdit.text.includes('V4·动态'));
+
+    // 5. 切为 HTML 回退路径，验证 /traders、启停管理、二次确认与执行进度全链路零 #id 泄露且 HTML 严格配对
+    rejectRich = true;
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 405, message: { message_id: 405, date: nowSec, chat: { id: 10001 }, text: '/traders' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const tradersHtml = sent.find((s) => s.method === 'sendMessage')!;
+    assertBalancedTelegramHtml(tradersHtml.text);
+    assert.ok(tradersHtml.text.includes('V4 旗舰自适应组合'));
+    assert.ok(!tradersHtml.text.includes(idLeak), '机器人列表 HTML 不得包含内部 #id');
+    assert.ok(!tradersHtml.markupJson.includes(`"text":"⏸ 停止 ${idLeak}`));
+
+    // 展开启停控制
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 406,
+        callback_query: { id: 'cb-v4-mgr', data: 'traders:manage', message: { message_id: 405, chat: { id: 10001 } } },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const mgrHtml = sent.find((s) => s.method === 'editMessageText' && typeof s.body.text === 'string')!;
+    assertBalancedTelegramHtml(mgrHtml.text);
+    assert.ok(!mgrHtml.text.includes(idLeak), '启停控制视图不得泄露 #id');
+    assert.ok(!mgrHtml.markupJson.includes(`停止 ${idLeak}`), '启停按钮文案不得泄露 #id');
+
+    // 触发停止二次确认 → 必须使用精确 trader.name，零 #id，且保留 60 秒口令 + 左侧取消 + 右侧 danger 确认
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 407,
+        callback_query: {
+          id: 'cb-v4-ask-stop',
+          data: `ask:stop:${v4Trader.id}`,
+          message: { message_id: 405, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const askHtml = sent.find((s) => s.method === 'sendMessage')!;
+    assertBalancedTelegramHtml(askHtml.text);
+    assert.ok(askHtml.text.includes('V4 旗舰自适应组合'), '停止确认卡片必须展示精确 trader.name');
+    assert.ok(!askHtml.text.includes(idLeak), '停止确认卡片严禁泄露 #id');
+    const askRow = (
+      askHtml.body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string; style?: string }>>;
+      }
+    ).inline_keyboard[0]!;
+    assert.ok(askRow[0]!.text.includes('取消') && askRow[0]!.style === undefined);
+    assert.ok(!askRow[1]!.text.includes(idLeak), '确认停止按钮文案不得泄露 #id');
+    assert.equal(askRow[1]!.style, 'danger');
+    const stopNonceCb = askRow[1]!.callback_data;
+
+    // 执行确认停止 → 进度态与完成态均展示精确 trader.name 且零 #id
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 408,
+        callback_query: {
+          id: 'cb-v4-cfm-stop',
+          data: stopNonceCb,
+          message: { message_id: 406, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 5,
+    );
+    const stopEdits = sent.filter((s) => s.method === 'editMessageText' && typeof s.body.text === 'string');
+    assert.ok(stopEdits.length >= 2);
+    for (const e of stopEdits) {
+      assertBalancedTelegramHtml(e.text);
+      assert.ok(e.text.includes('V4 旗舰自适应组合'));
+      assert.ok(!e.text.includes(idLeak), `停止过程与结果不得泄露 #id：${e.text}`);
+    }
+
+    // 触发启动二次确认 → 执行确认启动同样零 #id
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 409,
+        callback_query: {
+          id: 'cb-v4-ask-start',
+          data: `ask:start:${v4Trader.id}`,
+          message: { message_id: 405, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 10,
+    );
+    const askStartHtml = sent.find((s) => s.method === 'sendMessage')!;
+    assertBalancedTelegramHtml(askStartHtml.text);
+    assert.ok(askStartHtml.text.includes('V4 旗舰自适应组合'));
+    assert.ok(!askStartHtml.text.includes(idLeak), '启动确认卡片严禁泄露 #id');
+    const startRow = (
+      askStartHtml.body.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string; style?: string }>>;
+      }
+    ).inline_keyboard[0]!;
+    assert.ok(!startRow[1]!.text.includes(idLeak), '确认启动按钮文案不得泄露 #id');
+    assert.equal(startRow[1]!.style, 'success');
+
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 410,
+        callback_query: {
+          id: 'cb-v4-cfm-start',
+          data: startRow[1]!.callback_data,
+          message: { message_id: 407, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec + 12,
+    );
+    const startEdits = sent.filter((s) => s.method === 'editMessageText' && typeof s.body.text === 'string');
+    assert.ok(startEdits.length >= 2);
+    for (const e of startEdits) {
+      assertBalancedTelegramHtml(e.text);
+      assert.ok(e.text.includes('V4 旗舰自适应组合'));
+      assert.ok(!e.text.includes(idLeak), `启动过程与结果不得泄露 #id：${e.text}`);
+    }
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -19,9 +19,11 @@ import {
   fmtTgSignedPct,
   fmtTgSignedUsd,
   formatTelegramFetchError,
+  formatV4RebalanceSummary,
   isTransientTelegramDeliveryError,
   isWithinBeijingQuietHours,
   maskTelegramToken,
+  TG_V4_REBALANCE_TP_LABEL,
   tgAccountTag,
   tgBotStatusIcon,
   tgCloseOutcomeMeta,
@@ -37,9 +39,11 @@ import {
   tgShortSymbol,
   tgStopSafetyMeta,
   tgTodayMoodEmoji,
+  tgV4RegimeEmoji,
   type TelegramInputRichMessage,
+  type V4RebalanceSummaryNotifyInput,
 } from './telegramNotifier.js';
-import { flattenRichMessageText } from './telegramRich.js';
+import { flattenRichMessageText, isWithinTelegramRichLimits } from './telegramRich.js';
 
 /** 校验 Telegram HTML 标签严格配对，杜绝 `can't parse entities` 400 报错。 */
 function assertBalancedTelegramHtml(html: string): void {
@@ -902,4 +906,202 @@ test('TelegramNotifier 瞬态网络闪断与 429 自动退避重试补发，4xx 
   assert.deepEqual(attempts, ['sendMessage']);
   assert.deepEqual(sleeps, []);
   assert.ok((authFailNotifier.getSettings().lastError ?? '').includes('403'));
+});
+
+test('notifyV4RebalanceSummary 输出保证金优先单卡汇总、零 PNG、零 #id 且严格遵循开关与免打扰', async () => {
+  assert.equal(TG_V4_REBALANCE_TP_LABEL, '再平衡落袋');
+  assert.equal(tgV4RegimeEmoji('高波防御', false), '🛡️');
+  assert.equal(tgV4RegimeEmoji('强趋势驱动', true), '🛡️');
+  assert.equal(tgV4RegimeEmoji('强趋势驱动', false), '🚀');
+  assert.equal(tgV4RegimeEmoji('震荡套利收息', false), '🌾');
+  assert.equal(tgV4RegimeEmoji('均衡复合增长', false), '⚖️');
+
+  // 防止 V4 组合例行 6-12 币换仓触发逐腿开平仓通知风暴与 PNG 渲染尖峰，统一收敛为 1 张纯文本/富卡片汇总
+  const sampleInput: V4RebalanceSummaryNotifyInput = {
+    traderId: 42,
+    traderName: 'V4 旗舰组合 <A&B>',
+    dryRun: true,
+    profileLabel: '智能动态 · 旗舰',
+    cycleNumber: 18,
+    equityUsd: 1052.456,
+    grossLeverage: 1.854,
+    maxGrossLeverage: 2.2,
+    netExposurePct: 14.256,
+    regimeLabel: '震荡套利收息',
+    postureSummary: '行情震荡且资金费分化，自动侧重套利收息',
+    realizedVolPct: 34.52,
+    targetVolPct: 40,
+    drawdownBrakeLabel: '轻度减速',
+    drawdownBrakeScale: 0.75,
+    sleevesRefreshed: ['资金费', '趋势', '动量'],
+    openCount: 2,
+    addCount: 1,
+    reduceCount: 1,
+    closeCount: 1,
+    holdCount: 6,
+    makerFillRatePct: 78.5,
+    estimatedFeeSavedUsd: 1.423,
+    openAccruedFundingUsd: 3.854,
+    netOffsetTotalUsd: 180.5,
+    topChanges: [
+      { symbol: 'BTCUSDT', actionLabel: '新开多', marginUsd: 95.5, sleeveTag: '趋势' },
+      { symbol: 'ETHUSDT', actionLabel: '加多', marginUsd: 62.25, sleeveTag: '多引擎共振' },
+      { symbol: 'SOLUSDT', actionLabel: '新开空', marginUsd: 48.0, sleeveTag: '资金费' },
+      { symbol: 'DOGEUSDT', actionLabel: '减空', marginUsd: 31.1, sleeveTag: '动量' },
+      { symbol: 'XRPUSDT', actionLabel: '清仓空', marginUsd: 24.4, sleeveTag: '资金费' },
+      { symbol: 'ADAUSDT', actionLabel: '新开多', marginUsd: 15.0, sleeveTag: '动量' },
+    ],
+  };
+
+  const nowMs = Date.parse('2026-12-29T02:00:00.000Z'); // 北京时间 10:00（非免打扰）
+  const pillsCard = formatV4RebalanceSummary(sampleInput, nowMs, 'pills');
+  const barCard = formatV4RebalanceSummary(sampleInput, nowMs, 'bar');
+
+  assertBalancedTelegramHtml(pillsCard.text);
+  assert.equal(isWithinTelegramRichLimits(pillsCard.richMessage), true);
+  assert.equal(isWithinTelegramRichLimits(barCard.richMessage), true);
+  assert.ok(!JSON.stringify(pillsCard.richMessage).includes('"type":"marked"'));
+  assert.ok(!JSON.stringify(barCard.richMessage).includes('"type":"marked"'));
+
+  const flatPills = flattenRichMessageText(pillsCard.richMessage);
+  for (const rendered of [pillsCard.text, flatPills]) {
+    assert.ok(rendered.includes('[模拟]'), '必须显式标注 [模拟] 徽章');
+    assert.ok(!rendered.includes('#42'), '绝不能泄露内部机器人编号 #42');
+    assert.ok(rendered.includes('智能动态 · 旗舰'));
+    assert.ok(rendered.includes('震荡套利收息') && rendered.includes('自动侧重套利收息'));
+    assert.ok(rendered.includes('34.52%') && rendered.includes('40.00%'), '波动率应保留 2 位小数');
+    assert.ok(rendered.includes('轻度减速 75%'), '回撤制动状态应清晰展示');
+    assert.ok(rendered.includes('1.85x') && rendered.includes('2.20x') && rendered.includes('+14.26%'));
+    assert.ok(rendered.includes('资金费 + 趋势 + 动量'));
+    assert.ok(rendered.includes('新开 2') && rendered.includes('清仓 1') && rendered.includes('持有 6'));
+    assert.ok(rendered.includes('挂单率 78.50%') && rendered.includes('省费 $1.42') && rendered.includes('轧差免换手 $180.50'));
+    assert.ok(rendered.includes('+$3.85'), '持仓未结资金费应保留 2 位小数并带正负号');
+    assert.ok(rendered.includes('$1052.46'), '账户权益应保留 2 位小数');
+    assert.ok(rendered.includes('占用保证金') && rendered.includes('$95.50') && rendered.includes('多引擎共振'));
+    assert.ok(!rendered.includes('ADA'), 'Top-5 变动应严格截断至前 5 项，不包含第 6 项 ADA');
+    assert.ok(rendered.includes('另有 1 项变动'));
+  }
+  assert.ok(flatPills.includes('V4 旗舰组合 <A&B>'), '富卡片应原样展示完整 traderName');
+  assert.ok(pillsCard.text.includes('V4 旗舰组合 &lt;A&amp;B&gt;'), 'HTML 回退文本必须正确转义尖括号与 &');
+
+  // 验证 HTML 主卡片内各行前导 emoji 互不重复，杜绝视觉刷屏
+  const cardMatch = /<blockquote>([\s\S]*?)<\/blockquote>/.exec(pillsCard.text);
+  assert.ok(cardMatch);
+  const leadingIcons = cardMatch[1]!
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/)[0] ?? '')
+    .filter(Boolean);
+  assert.equal(new Set(leadingIcons).size, leadingIcons.length, `卡片内各行 emoji 不得重复：${leadingIcons.join(', ')}`);
+
+  // 验证实盘 [实盘] 徽章与通道守卫（liveOnly / events.fills / quietHours / 零 PNG sendPhoto）
+  const sent: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (url, init) => {
+      const method = url.split('/').pop() ?? '';
+      sent.push({
+        method,
+        body: init?.body instanceof Uint8Array ? {} : (JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>),
+      });
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:V4_REBAL_TEST_SECRET',
+    chatId: '987654321',
+    liveOnly: true,
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: true,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+
+  // 1) liveOnly=true 拦截模拟盘调仓汇总
+  assert.equal(notifier.notifyV4RebalanceSummary(sampleInput, nowMs), false);
+  // 2) 免打扰时段（北京时间 00:30）拦截非危急调仓汇总
+  const bj0030 = Date.parse('2026-12-28T16:30:00.000Z');
+  assert.equal(notifier.notifyV4RebalanceSummary({ ...sampleInput, dryRun: false }, bj0030), false);
+  // 3) 非免打扰实盘调仓汇总正常发出，走 sendRichMessage（绝不发 sendPhoto），并携带 focus 回调
+  assert.equal(notifier.notifyV4RebalanceSummary({ ...sampleInput, dryRun: false }, nowMs), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.method, 'sendRichMessage', 'V4 调仓汇总必须零 PNG 走文字/富卡片通道');
+  assert.ok(
+    flattenRichMessageText(sent[0]!.body.rich_message as TelegramInputRichMessage).includes('[实盘]'),
+  );
+  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes('focus:pos:42'));
+  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes('focus:ov:42'));
+
+  // 4) events.fills=false 时不推送
+  notifier.saveSettings({
+    enabled: true,
+    chatId: '987654321',
+    liveOnly: false,
+    events: { fills: false, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+  assert.equal(notifier.notifyV4RebalanceSummary(sampleInput, nowMs), false);
+
+  // 5) 每日早报聚焦 V4 组合量化机器人时附带 V4.5 档位、市场姿态、三引擎、回撤制动与未结资金费
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+  const v4Bot = traders.create({
+    name: 'V4 早报测试组合',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: false,
+    mode: 'portfolio_quant',
+  });
+  traders.setAgentConfig(v4Bot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
+  traders.setStatus(v4Bot.id, 'running');
+  settings.set(
+    `v4_portfolio_state:${v4Bot.id}`,
+    JSON.stringify({
+      version: 2,
+      lastAppliedProfile: 'adaptive',
+      cachedTrendWeights: { BTCUSDT: 0.3 },
+      cachedCarryWeights: { ETHUSDT: 0.2, DOGEUSDT: -0.2 },
+      cachedCsmomWeights: { SOLUSDT: 0.15 },
+      regimeSnapshot: { regime: 'trending', regimeLabel: '强趋势驱动' },
+      drawdownState: { brakeState: 'caution', brakeScale: 0.75, brakeLabel: '轻度减速' },
+      openAccruedFundingUsd: 2.45,
+    }),
+  );
+  sent.length = 0;
+  notifier.saveSettings({
+    enabled: true,
+    chatId: '987654321',
+    liveOnly: false,
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+  assert.equal(await notifier.maybeSendDailyReport(nowMs), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  const dailyFlat = flattenRichMessageText(sent[0]!.body.rich_message as TelegramInputRichMessage);
+  assert.ok(dailyFlat.includes('V4 早报测试组合'));
+  assert.ok(dailyFlat.includes('0 Token · V4 机构组合 · 智能动态 · 旗舰'));
+  assert.ok(dailyFlat.includes('强趋势驱动') && dailyFlat.includes('轻度减速 75%'));
+  assert.ok(dailyFlat.includes('资金费 1多1空 · 趋势 1多 · 动量 1多'));
+  assert.ok(dailyFlat.includes('+$2.45'));
+  assert.ok(!dailyFlat.includes(`#${v4Bot.id}`));
 });
