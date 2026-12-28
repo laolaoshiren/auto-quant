@@ -1149,8 +1149,8 @@ export function TradersPage() {
         <>
           {/* 桌面端（md+）：高密度可扫描命令台表格 */}
           <div className="hidden overflow-hidden rounded-lg border border-base-700 bg-base-900 shadow-panel md:block">
-            <div className="scroll-x">
-              <table className="w-full min-w-[920px] border-separate border-spacing-0 [&_tbody_tr:last-child>td]:border-b-0 [&_tbody_tr>td]:border-b [&_tbody_tr>td]:border-base-750/80 [&_td:first-child]:pl-2.5 [&_td:last-child]:pr-2.5 [&_td]:px-1.5 [&_th:first-child]:pl-2.5 [&_th:last-child]:pr-2.5 [&_th]:px-1.5 [&_thead_th]:border-b [&_thead_th]:border-base-750 xl:min-w-0 2xl:[&_td:first-child]:pl-3 2xl:[&_td:last-child]:pr-3 2xl:[&_td]:px-2 2xl:[&_th:first-child]:pl-3 2xl:[&_th:last-child]:pr-3 2xl:[&_th]:px-2">
+            <div className="scroll-x" tabIndex={0} role="region" aria-label="机器人列表">
+              <table className="w-full min-w-[980px] border-separate border-spacing-0 [&_tbody_tr:last-child>td]:border-b-0 [&_tbody_tr>td]:border-b [&_tbody_tr>td]:border-base-750/80 [&_td:first-child]:pl-2.5 [&_td:last-child]:pr-2.5 [&_td]:px-1.5 [&_th:first-child]:pl-2.5 [&_th:last-child]:pr-2.5 [&_th]:px-1.5 [&_thead_th]:border-b [&_thead_th]:border-base-750 xl:min-w-0 2xl:[&_td:first-child]:pl-3 2xl:[&_td:last-child]:pr-3 2xl:[&_td]:px-2 2xl:[&_th:first-child]:pl-3 2xl:[&_th:last-child]:pr-3 2xl:[&_th]:px-2">
                 <thead className="bg-base-850/70">
                   <tr>
                     <th scope="col" className="th whitespace-nowrap">机器人</th>
@@ -1160,7 +1160,8 @@ export function TradersPage() {
                     <th scope="col" className="th whitespace-nowrap">状态</th>
                     <th scope="col" className="th whitespace-nowrap text-right">归属权益</th>
                     <th scope="col" className="th whitespace-nowrap text-right">已实现净盈亏</th>
-                    <th scope="col" className="th whitespace-nowrap text-right">持仓 / 浮盈</th>
+                    <th scope="col" className="th whitespace-nowrap text-right">持仓</th>
+                    <th scope="col" className="th whitespace-nowrap text-right">浮盈</th>
                     <th scope="col" className="th hidden whitespace-nowrap text-right lg:table-cell">胜率 / PF</th>
                     <th scope="col" className="th hidden whitespace-nowrap text-right xl:table-cell">权益趋势 / 周期</th>
                     <th scope="col" className="th col-action-sticky whitespace-nowrap">操作</th>
@@ -1351,25 +1352,27 @@ export function TradersPage() {
                             {stats ? fmtPercent(calibratedOf(trader, stats).returnPercent) : '—'}
                           </div>
                         </td>
-                        <td className="td num text-right">
-                          <div
+                        <td className="td num whitespace-nowrap text-right">
+                          <span
                             className={cn(
                               'font-semibold',
                               stats && stats.openPositions > 0 ? 'text-accent' : 'text-ink-hi',
                             )}
                           >
                             {stats ? `${fmtInt(stats.openPositions)} 笔` : '—'}
-                          </div>
-                          <div
+                          </span>
+                        </td>
+                        <td className="td num whitespace-nowrap text-right">
+                          <span
                             className={cn(
-                              'text-xs',
+                              'font-semibold',
                               stats && Math.abs(stats.unrealizedPnl) >= 0.005
                                 ? pnlColor(stats.unrealizedPnl)
                                 : 'text-ink-faint',
                             )}
                           >
                             {stats ? fmtUsdSigned(stats.unrealizedPnl, 2) : '—'}
-                          </div>
+                          </span>
                         </td>
                         <td className="td num hidden text-right lg:table-cell">
                           {stats ? (
@@ -1623,17 +1626,32 @@ export function TradersPage() {
                     <TraderSparkline snapshots={snapshots} />
                   </div>
 
-                  <div className="grid grid-cols-3 divide-x divide-base-750 border-t border-base-750 bg-base-850/40 text-center text-xs">
-                    <div className="px-2 py-2">
-                      <div className="text-[11px] text-ink-faint">持仓 / 浮盈</div>
-                      <div className="num mt-0.5 font-semibold text-ink-hi">
+                  <div className="grid grid-cols-4 divide-x divide-base-750 border-t border-base-750 bg-base-850/40 text-center text-xs">
+                    <div className="px-1.5 py-2">
+                      <div className="text-[11px] text-ink-faint">持仓</div>
+                      <div
+                        className={cn(
+                          'num mt-0.5 whitespace-nowrap font-semibold',
+                          stats && stats.openPositions > 0 ? 'text-accent' : 'text-ink-hi',
+                        )}
+                      >
                         {stats ? `${fmtInt(stats.openPositions)} 笔` : '—'}
                       </div>
-                      <div className={cn('num text-[11px]', stats ? pnlColor(stats.unrealizedPnl) : 'text-ink-faint')}>
+                    </div>
+                    <div className="px-1.5 py-2">
+                      <div className="text-[11px] text-ink-faint">浮盈</div>
+                      <div
+                        className={cn(
+                          'num mt-0.5 whitespace-nowrap font-semibold',
+                          stats && Math.abs(stats.unrealizedPnl) >= 0.005
+                            ? pnlColor(stats.unrealizedPnl)
+                            : 'text-ink-faint',
+                        )}
+                      >
                         {stats ? fmtUsdSigned(stats.unrealizedPnl, 2) : '—'}
                       </div>
                     </div>
-                    <div className="px-2 py-2">
+                    <div className="px-1.5 py-2">
                       <div className="text-[11px] text-ink-faint">胜率 / PF</div>
                       <div className="num mt-0.5 font-semibold text-ink-hi">
                         {stats ? `${stats.winRatePercent.toFixed(1)}%` : '—'}
@@ -1642,7 +1660,7 @@ export function TradersPage() {
                         {stats ? `PF ${fmtProfitFactor(stats.profitFactor)}` : '—'}
                       </div>
                     </div>
-                    <div className="px-2 py-2">
+                    <div className="px-1.5 py-2">
                       <div className="text-[11px] text-ink-faint">周期 / 时长</div>
                       <div className="num mt-0.5 font-semibold text-ink-hi">
                         #{fmtInt(trader.lastCycleNumber)}
