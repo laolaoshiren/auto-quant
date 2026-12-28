@@ -6,6 +6,8 @@
 
 ## 1. 系统全貌
 
+系统支持 **5 套彼此路径隔离的现役交易模式**（`strategy` 自定义策略、`ai_managed` 智能托管 2.0、`quant` 纯量化、`ai_native` AI 原生实验、以及主力组合路线 **`portfolio_quant` · AutoQuant V4.5 机构三引擎组合量化**），共享同一套交易所连接、Algo 保护单、硬风控、SQLite 账本与对账底座。下方示意为通用决策周期骨架（其中 `quant` 与 `portfolio_quant` 为零 LLM / 零 Token 的确定性量化路径，见 §5.4）：
+
 ```
                           ┌──────────────────────┐
                           │  控制台 (React SPA)   │
@@ -209,6 +211,29 @@ broker 把两者归一化成统一的 `PlacedOrder`，交易循环因此完全�
 - 字段别名：`size`/`sl`/`tp`/`conf`/`lev` 等模型常用简写都能识别。
 - 校验：action 合法性、标的是否在候选集内、平仓方向是否与持仓一致、
   是否重复开仓。**未知 action 会作为"被拒绝"上报并附理由**，而不是静默丢弃。
+
+### 5.4 五套现役交易模式与 AutoQuant V4.5 机构三引擎架构（`portfolio_quant`）
+
+系统保留 **5 套现役交易模式**（已退役 `ai_team` / `jev` 读库自动归一化为 `strategy`），各模式严格走独立代码路径：
+
+| 模式 | 定位 | 核心代码目录 / 入口 | 是否消耗 LLM |
+| --- | --- | --- | :---: |
+| `strategy` | 自定义固定策略（用户编排提示词与风控） | `src/strategy/` | 是 |
+| `ai_managed` | 智能托管 2.0（AI500 雷达 + 三段式原生工具循环 + 3 档风险） | `src/managed/` + `src/radar/` | 是 |
+| `quant` | 纯量化（AI500 v3 确定性规则引擎 + 30s 机械守卫 + 3 档风险） | `src/quant/` + `src/radar/` | 否 |
+| `ai_native` | AI 原生实验（15 工具自由循环 + 旁路情报中枢 + 策略手册反思） | `src/ainative/` + `src/trader/aiNativeCycle.ts` | 是 |
+| **`portfolio_quant`** | **AutoQuant V4.5 机构三引擎组合量化（主力组合路线，4 档含旗舰 `adaptive`）** | `src/v4/` + `src/trader/portfolioQuantCycle.ts` | **否** |
+
+**V4.5 机构三引擎核心设计**（完整实证与参数表见 [`ADR-0011`](decisions/ADR-0011-autoquant-v45-institutional-3sleeve.md)，初代双引擎见 [`ADR-0010`](decisions/ADR-0010-autoquant-v4-dual-sleeve-portfolio-quant.md)）：
+
+- **统一流动性宇宙 2.0 与跨机缓存（`v4/universe.ts`、`v4/marketDataCache.ts`）**：30 天上市成熟度硬闸门（`onboardDate` 前置 + `>= 180` 根 4h K 线权威校验）、真 7 日中位日均成交额（免疫单日脉冲）、按交易所隔离且对齐 4h 收盘边界的单飞缓存，以及小资金自动跳过超 `45%` 权益的 `minNotional` 与 `K=3/4/5` 自适应宽度。
+- **三正交子引擎**：
+  1. `v4/carrySleeve.ts`（**Carry 2.0 · 72h**）：3d/7d 多周期资金费持久度得分 + 非对称防崩盘/死猫跳过滤 + 水漫式单腿封顶；
+  2. `v4/trendSleeve.ts`（**Trend 2.0 · 24h**）：严格限定 Top-12 主流的连续化 Carver EWMAC + 多周期 Donchian + 20d 波动定仓；
+  3. `v4/csmomSleeve.ts`（**CSMOM 5d · 24h**）：Top-45 流动池 5 日零跳过波动率调整跨截面动量（与 Carry/Trend 低相关）+ 迟滞缓冲与水漫式单腿封顶。
+- **组合风控与净额调仓（`v4/portfolioRisk.ts`、`v4/rebalancer.ts`、`v4/stateStore.ts`）**：同币多空内部净额轧差 → 因果事前协方差组合控波（20d/5d 合成波动，零首日预热）→ 高水位平滑线性回撤制动 → 观察态市场姿态遥测 → `25%` 死区与波动自适应灾难硬止损（`16%–24%`、`4.0×dailyVol`、安全逐仓杠杆保证强平距 `≥ 1.45×` 止损）；状态 V2 复用 `settings` 表零迁移。
+- **档位类型隔离**：`@aq/shared` 维持 3 档 `ManagedRiskProfileId` 专供 `ai_managed` / `quant` / WFO 回测页，独立扩展 4 档 `PortfolioQuantProfileId`（旗舰 `adaptive` + `conservative` / `balanced` / `aggressive`），API 拒绝非 V4 模式提交 `adaptive`。
+- **智能执行与纸面资金费守恒（`trader/smartExecution.ts`、`v4/fundingAccrual.ts`）**：常规 V4 调仓 leg 启用同步有界（`≤ 15s`）Post-Only Maker-First（`LIMIT GTX` / Gate `poc`）并在超时后确定性市价兜底，等待期间保留现有灾难止损单消灭裸仓窗口（紧急/反手先平/止损仍 100% 市价）；`v4/fundingAccrual.ts` 0ms 同步汇总活跃持仓未结资金费并在平仓同事务转入已结，确保模拟盘与实盘资金费口径一致、零重复计账。
 
 ---
 

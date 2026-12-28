@@ -43,11 +43,11 @@ export * from './indicators.js'; export * from './symbols.js';
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 | 加新东西时 |
 | --- | --- | --- | --- | --- |
-| `strategy.ts` | **整个策略配置的形状**，zod 定义 + 三个预设 | `StrategyConfigSchema` / `StrategyConfig` / `StrategyConfigInput`、`defaultStrategyConfig()`、`STRATEGY_PRESETS` / `StrategyPreset`、`CoinSourceConfigSchema`、`IndicatorConfigSchema`、`RiskControlConfigSchema`、`DrawdownGuardSchema`、`ThrottleConfigSchema`、`CircuitBreakerConfigSchema`、`PromptSectionsSchema`、`TIMEFRAMES` / `Timeframe`、`TradingModeSchema` | `zod` | **加一个策略配置项**：在这里加字段（**必须带 `.default()`**，否则老策略会读取失败）。新增技术指标、风控规则、策略预设都从这里开始 |
-| `domain.ts` | 枚举、持久化实体的形状、中文标签表、事件总线契约 | `ExchangeIdSchema` / `ExchangeId` / `EXCHANGES`、`LlmProviderIdSchema` / `LlmProviderId` / `LlmProviderDescriptor`、`CLOSE_REASONS`（`as const`）/ `CloseReason`、`CLOSE_REASON_LABELS` / `closeReasonLabel()`、`TRADING_MODE_LABELS`、`TRADER_STATUS_LABELS`、`Trader` / `TraderStatus`、`PositionView`、`OrderRecord`、`TradeRecord`、`DecisionRecord` / `ExecutionLogEntry`、`EquitySnapshot`、`TraderStats`、`ServerEvent` | `zod`、`./strategy.js`、`./decision.js` | **加平仓原因**、**加交易所**：本文件。`TraderStats.winRatePercent` 这类带单位的字段名也在这里定义，改名前先看注释里的历史事故 |
+| `strategy.ts` | **整个策略配置的形状**，zod 定义 + 三个预设 + V4.5 四档组合量化配置（与托管 3 档类型隔离） | `StrategyConfigSchema` / `StrategyConfig` / `StrategyConfigInput`、`defaultStrategyConfig()`、`STRATEGY_PRESETS` / `StrategyPreset`、`MANAGED_RISK_PROFILE_IDS` / `ManagedRiskProfileId`、`PORTFOLIO_QUANT_PROFILE_IDS` / `PortfolioQuantProfileId` / `TraderRiskProfileId`、`PORTFOLIO_QUANT_PROFILES`（含旗舰 `adaptive`）、`portfolioQuantProfileFor()`、`buildPortfolioQuantDefaultConfig()`、`CoinSourceConfigSchema`、`IndicatorConfigSchema`、`RiskControlConfigSchema`、`DrawdownGuardSchema`、`ThrottleConfigSchema`、`CircuitBreakerConfigSchema`、`PromptSectionsSchema`、`TIMEFRAMES` / `Timeframe`、`TradingModeSchema` | `zod` | **加一个策略配置项**：在这里加字段（**必须带 `.default()`**，否则老策略会读取失败）。V4.5 专属参数放 `PORTFOLIO_QUANT_PROFILES`（不污染通用策略 schema）。新增技术指标、风控规则、策略预设都从这里开始 |
+| `domain.ts` | 枚举、持久化实体的形状、中文标签表、V4.5 驾驶舱遥测契约、事件总线契约 | `TRADER_MODES`（5 套现役模式）、`ExchangeIdSchema` / `ExchangeId` / `EXCHANGES`、`LlmProviderIdSchema` / `LlmProviderId` / `LlmProviderDescriptor`、`CLOSE_REASONS`（`as const`）/ `CloseReason`、`CLOSE_REASON_LABELS` / `closeReasonLabel()`、`TRADING_MODE_LABELS`、`TRADER_STATUS_LABELS`、`Trader` / `TraderStatus`、`PositionView`（含 `accruedFundingUsd`）、`OrderRecord`、`TradeRecord`、`DecisionRecord` / `ExecutionLogEntry`、`EquitySnapshot`、`TraderStats`、`V4PortfolioOverview` / `V4RegimeOverview` / `V4SleeveOverviewItem` / `V4FundingOverview` / `V4ExecutionOverview` / `V4AllocationOverviewItem`、`ServerEvent` | `zod`、`./strategy.js`、`./decision.js` | **加平仓原因**、**加交易所**、**扩展 V4 遥测**：本文件。`TraderStats.winRatePercent` 这类带单位的字段名也在这里定义，改名前先看注释里的历史事故 |
 | `llm.ts` | LLM 供应商目录 + 推理默认值 | `LLM_PROVIDERS`（12 家）、`getProvider()`、`providerDefaults()`、`AUTH_STYLE_LABELS` / `authStyleLabel()`、`JSON_MODE_LABELS` / `jsonModeLabel()` | `./domain.js` | **加 LLM 提供商**：本文件 |
-| `indicators.ts` | 指标数学的**输出形状**（不是算法） | `Kline`、`SymbolInfo`、`TimeframeIndicators`、`DerivativeContext`、`QuantContext`、`MarketSnapshot`、`OiRankRow` | `./strategy.js` | **加技术指标**：在 `TimeframeIndicators` 加序列字段 |
-| `decision.ts` | 模型必须说的那门语言 | `DecisionActionSchema` / `DecisionAction`（`open_long`/`open_short`/`close_long`/`close_short`/`hold`/`wait`）、`OPEN_ACTIONS` / `CLOSE_ACTIONS`、`isOpenAction()` / `isCloseAction()`、`RawDecisionSchema` / `RawDecision`、`Decision`、`RejectedDecision`、`ParsedDecisionSet` | `zod` | **加一个模型动作**：在 `DecisionActionSchema` 加值，并检查 `isOpenAction`/`isCloseAction` 与 `strategy/parser.ts` 的 `ACTION_PRIORITY` |
+| `indicators.ts` | 指标数学的**输出形状**（不是算法） | `Kline`、`SymbolInfo`（含 `onboardDate` 上市时间）、`TimeframeIndicators`、`DerivativeContext`、`QuantContext`、`MarketSnapshot`、`OiRankRow` | `./strategy.js` | **加技术指标**：在 `TimeframeIndicators` 加序列字段 |
+| `decision.ts` | 模型必须说的那门语言（及内部执行策略扩展） | `DecisionActionSchema` / `DecisionAction`（`open_long`/`open_short`/`close_long`/`close_short`/`hold`/`wait`）、`OPEN_ACTIONS` / `CLOSE_ACTIONS`、`isOpenAction()` / `isCloseAction()`、`RawDecisionSchema` / `RawDecision`、`Decision`（含内部可选 `executionPolicy?: 'market' \| 'maker_first'`，不暴露给 LLM）、`RejectedDecision`、`ParsedDecisionSet` | `zod` | **加一个模型动作**：在 `DecisionActionSchema` 加值，并检查 `isOpenAction`/`isCloseAction` 与 `strategy/parser.ts` 的 `ACTION_PRIORITY` |
 | `symbols.ts` | 符号规范化与"是否大票" | `normalizeSymbol()`、`baseAssetOf()`、`isMajorSymbol()`、`MAJOR_BASE_ASSETS` | 无 | 改大票定义（目前 `BTC`/`ETH`）：`MAJOR_BASE_ASSETS` |
 
 ### `strategy.ts` 为什么每个字段都必须有默认值
@@ -254,6 +254,25 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 ---
 
+### 6c. `packages/server/src/v4/` —— AutoQuant V4.5 机构三引擎组合量化（`portfolio_quant`）
+
+零 LLM、零 Token 的主力组合量化引擎目录，完整实证与参数锁定见 [`docs/decisions/ADR-0011-autoquant-v45-institutional-3sleeve.md`](decisions/ADR-0011-autoquant-v45-institutional-3sleeve.md)（初代双引擎见 [`ADR-0010`](decisions/ADR-0010-autoquant-v4-dual-sleeve-portfolio-quant.md)）：
+
+| 文件 | 一句话职责 | 关键导出 |
+| --- | --- | --- |
+| `v4/universe.ts` | 统一流动性宇宙 2.0：30 天上市成熟度硬门槛、7 日中位日均成交额 Top-45 筛选、剔除稳定币/非加密资产、自动跳过超权益 `45%` 的最小名义标的与资金自适应宽度（`K=3/4/5`） | `V4_CTA_MAJORS`、`V4_CARRY_UNIVERSE_LIMIT`、`resolveV4CapitalTier()`、`selectV4Universe()` |
+| `v4/marketDataCache.ts` | 跨机单飞共享 V4 行情缓存：按交易所隔离 `${exchangeKey}:${symbol}`、对齐 4h 收盘边界 TTL、基于 42 根 4h K 线派生 7 日中位日均成交额与 180 根成熟度校验、`NODE_TEST_CONTEXT` 绕过 | 共享 4h K 线 / 资金费 / ticker / premiumIndex 拉取、7 日中位成交额派生与 `clearV4MarketCacheForTest()` |
+| `v4/carrySleeve.ts` | **引擎 A · Carry 2.0（72h 轮动）**：3d/7d 多周期资金费持久度得分、非对称防崩盘/死猫跳过滤、小宇宙自适应 `effK/effHold`、迟滞缓冲与水漫式单腿权重上限（`min(0.45, 1.35 / leg.length)`） | `computeCarrySleeveWeights()`、`V4_CARRY_FUNDING_WINDOW_MS` |
+| `v4/trendSleeve.ts` | **引擎 B · Trend 2.0（24h 重算）**：严格限定 Top-12 主流的连续化 Carver EWMAC（3 档）+ 4 周期无前视 Donchian 融合连续信号，按 20d 波动目标定仓 | `computeTrendSleeveWeights()` |
+| `v4/csmomSleeve.ts` | **引擎 C · CSMOM 5d（24h 重算）**：Top-45 流动池 5 日零跳过波动率调整跨截面动量（与 Carry/Trend 低相关）、`2.5×` 迟滞缓冲与水漫式单腿封顶 | `computeCsmomSleeveWeights()` |
+| `v4/portfolioRisk.ts` | 组合级动态风控：因果事前协方差组合年化波动目标（20d/5d 合成波动，零首日预热）、高水位平滑线性回撤制动、观察态市场姿态与 BTC Net Beta 遥测分类 | 事前协方差控波、平滑回撤制动与姿态遥测纯函数 |
+| `v4/rebalancer.ts` | 三引擎净额轧差调仓器：应用 `volTargetScale × ddBrakeScale`、`maxPositions`/总杠杆/单币净敞口上限、`25%` 同向死区、波动自适应灾难硬止损（`4.0×dailyVol ∈ [16%, 24%]`）与安全逐仓杠杆计算 | `buildV4RebalancePlan()`、波动自适应止损与安全杠杆辅助 |
+| `v4/fundingAccrual.ts` | 实时未结资金费守恒引擎：按整点/15m 共享缓存活跃持仓资金费历史、HTTP 路径 0ms 同步算 `(opened_at, nowMs]` 未结资金费，配合平仓同事务转入已结实现零双计 | 实时未结资金费计算与后台预热辅助 |
+| `v4/stateStore.ts` | `PersistedV4PortfolioState` V2 持久化（复用 SQLite `settings` 表零迁移，向后兼容 v1 存量记录），保存 3 引擎缓存、姿态/控波快照、回撤制动高水位、Maker-First 统计与 `skippedByMinNotional` | `readV4PortfolioState()`、`writeV4PortfolioState()`、`recordToWeightMap()`、`weightMapToRecord()` |
+| `v4/index.ts` | `v4/` 子模块统一 re-export barrel | 重导出上述全部 V4.5 纯函数与状态契约 |
+
+---
+
 ## 7. `packages/server/src/risk/engine.ts` —— 硬风控引擎
 
 | 导出 | 职责 |
@@ -291,7 +310,9 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 | 文件 | 一句话职责 | 关键导出 | 依赖 |
 | --- | --- | --- | --- |
-| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与订单执行/主循环入口，将守卫、结清、对账、记账、挂单入场、熔断、保护单流与 `ai_native` 独立分支委托至 14 个同级子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（及各子模块全量 barrel 再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js`、`./protectionFlow.js`、`./pendingEntries.js`、`./circuitBreakerState.js`、`./traderHelpers.js`、`./aiNativeCycle.js` |
+| `autoTrader.ts` | **一个机器人的自主循环**（12 步周期，见 `DEVELOPMENT.md` 第 5 节的表）。保留 façade 与订单执行/主循环入口，将守卫、结清、对账、记账、挂单入场、熔断、保护单流、`ai_native`、`portfolio_quant` 及 `maker_first` 智能执行委托至同级子模块 | `AutoTrader`（`runOnce` / `reconcileTradeHistory` / `currentStatus`）、`AutoTraderDeps`、`DecisionModel`、`ORDER_SETTLE_GRACE_MS`（及各子模块全量 barrel 再导出） | `@aq/shared`、`binance/*`、`market/service.js`、`risk/engine.js`、`strategy/*`、`store/repositories.js`、`./roundTrips.js`、`./mechanicalGuards.js`、`./staleOrders.js`、`./positionReconcile.js`、`./protectionFlow.js`、`./pendingEntries.js`、`./circuitBreakerState.js`、`./traderHelpers.js`、`./aiNativeCycle.js`、`./portfolioQuantCycle.js`、`./smartExecution.js` |
+| `portfolioQuantCycle.ts` | **`portfolio_quant`（V4.5 机构三引擎组合量化）独立执行周期**：串联宇宙 2.0、共享行情缓存、Carry 2.0 / Trend 2.0 / CSMOM 5d、事前控波 + 回撤制动 + 净额死区计划、两段式先平减后加开执行、实时未结资金费与单张组合级 Telegram 汇总推送 | `runPortfolioQuantCycleForTrader()`、`PortfolioQuantCycleContext` | `@aq/shared`、`v4/*`、`risk/engine.js`、`store/repositories.js` |
+| `smartExecution.ts` | **Post-Only Maker-First 同步有界智能执行引擎**：仅对显式标注 `executionPolicy: 'maker_first'` 的非紧急 V4 调仓 leg 生效（`≤ 15s` 耐心、贴 BBO `LIMIT GTX`/Gate `poc`、撤后必查 `getOrder` 防 `-2011`、确定性市价兜底、等待期保留灾难止损防裸仓、模拟盘严格穿价费率建模） | `executeMakerFirstOrder()`（及 Maker/Taker 成交统计与省费核算） | `@aq/shared`、`binance/types.js`、`./brokerPort.js` |
 | `aiNativeCycle.ts` | **`ai_native`（AI 原生 · 实验）周期薄委托模块**：组装 15 个只读/暂存工具、发现标的注册、`aiNativeGuard` 风控审查、模拟盘 L2 盘口滑点估算、轨迹/放弃机会落库、`playbook` 持仓记忆、预设模型标记与 10 笔/72h 异步策略手册反思（不直接下单或关仓） | `runAiNativeCycleForTrader()`、`applyAiNativePaperSlippage()`、`maybeTriggerAiNativePlaybookReflection()`、`readAiNativePositionPlaybook()`、`isAiNativeUsingPresetModel()` | `@aq/shared`、`ainative/*`、`radar/intelHub.js`、`radar/derivativesFlow.js`、`store/aiNativeStore.js`、`risk/engine.js` |
 | `protectionFlow.ts` | **交易所侧保护单流与紧急平仓**：止损/止盈挂单、替换、校验恢复、`flattenAndBook`、`hasLiveStop`、`emergencyFlatten`（§2.6/§2.7 核心，由 `autoTrader.ts` 委托） | `ProtectionFlowContext`、保护单挂单/替换/恢复与紧急平仓导出函数 | `@aq/shared`、`binance/broker.js`、`binance/types.js`、`store/repositories.js` |
 | `pendingEntries.ts` | **限价入场挂单生命周期**：未成交入场挂单跟踪、追价/超时撤单、部分与全量成交转持仓衔接（由 `autoTrader.ts` 委托） | `PendingEntriesContext`、挂单巡检/撤单/转仓导出函数 | `@aq/shared`、`binance/broker.js`、`store/repositories.js` |
@@ -327,7 +348,7 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 
 ### `packages/server/src/ainative/` 与 `radar/intelHub.ts`（`ai_native` 实验模式与情报中枢）
 
-当前系统保留 **4 套现役交易模式**：`strategy`、`ai_managed`、`quant`、`ai_native`（`ai_team` / `jev` 已移除）。`ai_native` 引擎完全隔离于 `packages/server/src/ainative/`，不改动 `ai_managed`/`quant` 的 `managedGuard`（Step `0c`）：
+当前系统保留 **5 套现役交易模式**：`strategy`、`ai_managed`、`quant`、`ai_native`、以及主力组合路线 **`portfolio_quant`（AutoQuant V4.5 机构三引擎组合量化，见 §6c）**（`ai_team` / `jev` 已移除）。`ai_native` 引擎完全隔离于 `packages/server/src/ainative/`，不改动 `ai_managed`/`quant` 的 `managedGuard`（Step `0c`）与 `portfolio_quant` 的 `v4/` 引擎：
 
 | 文件 | 一句话职责 | 关键导出 |
 | --- | --- | --- |
@@ -499,8 +520,10 @@ RSI 与 ATR 的第一个可计算值都在索引 `period`（比同周期 EMA 晚
 | `Layout.tsx` | 外壳与导航 |
 | `Badges.tsx` | `TraderStatusBadge` / `SideBadge` / `CheckList`（预检结果）/ `SectionHeading` |
 | `TraderTables.tsx` | 持仓 / 委托 / 成交 / 历史四个表 + `TraderTabId` |
-| `TraderModals.tsx` | 新建机器人弹窗（运行模式在此选定并固定；启动入口已改为点击即运行，无启动弹窗） |
-| `TraderConfigModal.tsx` | 修改机器人配置 |
+| `TraderModals.tsx` | 新建机器人弹窗（运行模式在此选定并固定；V4 模式呈现 4 档 2×2 含旗舰 `adaptive`，非 V4 模式保持 3 档 1×3；启动入口已改为点击即运行，无启动弹窗） |
+| `TraderConfigModal.tsx` | 修改机器人配置（含按模式隔离的风险档位选择） |
+| `ManagedRiskProfileControl.tsx` | 风险档位徽章、在线热切条与实盘切换对比确认弹窗（自动区分托管 3 档与 V4.5 4 档） |
+| `V4PortfolioPanel.tsx` | AutoQuant V4.5 机构三引擎组合驾驶舱（市场姿态/控波/平滑回撤制动/Maker-First 省费、3 引擎配比与换仓进度、未结/已结资金费收息条、归因筛选与对称权重矩阵） |
 | `BalanceCells.tsx` | 余额单元格与账户条（多资产、单位正确） |
 | `PnlBreakdown.tsx` | 净盈亏拆解（`NET_PNL_FORMULA = '净盈亏 = 毛盈亏 − 手续费 − 资金费'`） |
 | `DecisionFeed.tsx` | 「最近决策」滚动列表（周期元信息 → 决策常显 → 可折叠思维链/提示词） |
