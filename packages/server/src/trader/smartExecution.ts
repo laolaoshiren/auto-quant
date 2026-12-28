@@ -96,6 +96,8 @@ export interface SmartExecutionContext {
   feeForOrder(symbol: string, orderId: string): Promise<number>;
   /** 可选自定义等待函数（供单测注入，生产默认 `setTimeout`）。 */
   sleep?: (ms: number) => Promise<void>;
+  /** 可选停机/中止谓词（轮询等待与重挂前检查；命中时先撤挂单复核真实成交再安全退出）。 */
+  shouldAbort?: () => boolean;
   /** 可选模拟盘实时成交价提供者（供单测确定性注入；生产默认 WS 脉冲 → bookTicker → markPrice）。 */
   getPaperLivePrice?: (symbol: string) => Promise<number | null> | number | null;
   /** 可选轮询时间表覆盖（供单测控制超时行为）。 */
@@ -117,6 +119,8 @@ export interface SmartExecutionInput {
 
 export interface SmartExecutionResult {
   orderId: string;
+  /** 本次智能执行中首笔产生真实成交（`executedQty > 0`）的交易所单号，供 `positions.entry_order_id` 对齐 `reconstructRoundTrips`。 */
+  firstFilledOrderId: string;
   filledQty: number;
   avgPrice: number;
   makerQty: number;
@@ -136,12 +140,19 @@ export interface LiveBboQuote {
   source: 'bookTicker' | 'depth' | 'markFallback';
 }
 
+const URGENT_MAKER_BYPASS_TAG = /\b(?:V4_FLIP_CLOSE|V4_CLOSE_DUST)\b/i;
+
 /** 判定该条决策是否应启用 Post-Only Maker-First 智能执行（严守紧急度分级红线）。 */
 export function shouldUseMakerFirst(decision: Decision, closeReason?: CloseReason): boolean {
   if (decision.executionPolicy !== 'maker_first') return false;
   if (decision.entryType === 'limit') return false;
   if (closeReason !== undefined && closeReason !== 'model_decision') return false;
-  if (/\b(?:V4_FLIP_CLOSE|V4_CLOSE_DUST)\b/i.test(decision.reasoning ?? '')) return false;
+  if (
+    URGENT_MAKER_BYPASS_TAG.test(decision.reasoning ?? '') ||
+    URGENT_MAKER_BYPASS_TAG.test(decision.setupScoreBasis ?? '')
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -238,6 +249,28 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+async function sleepAbortable(
+  ms: number,
+  customSleep: ((ms: number) => Promise<void>) | undefined,
+  shouldAbort: (() => boolean) | undefined,
+): Promise<boolean> {
+  if (shouldAbort?.()) return true;
+  if (!(ms > 0)) return false;
+  if (customSleep) {
+    await customSleep(ms);
+    return Boolean(shouldAbort?.());
+  }
+  const stepMs = 250;
+  let remaining = ms;
+  while (remaining > 0) {
+    if (shouldAbort?.()) return true;
+    const slice = Math.min(stepMs, remaining);
+    await defaultSleep(slice);
+    remaining -= slice;
+  }
+  return Boolean(shouldAbort?.());
+}
+
 function adverseSlipBpsOf(side: 'BUY' | 'SELL', initialRef: number, candidate: number): number {
   if (!(initialRef > 0) || !(candidate > 0)) return 0;
   return side === 'BUY'
@@ -331,9 +364,28 @@ export async function executeMakerFirstOrder(
   let takerQty = 0;
   let takerNotional = 0;
   let takerFee = 0;
+  let firstFilledOrderId = '';
   let lastOrderId = '';
   let lastStatus = 'NEW';
   let lastRaw: unknown;
+  let aborted = Boolean(ctx.shouldAbort?.());
+
+  if (aborted) {
+    return {
+      orderId: '',
+      firstFilledOrderId: '',
+      filledQty: 0,
+      avgPrice: 0,
+      makerQty: 0,
+      takerQty: 0,
+      makerNotionalUsd: 0,
+      takerNotionalUsd: 0,
+      totalFee: 0,
+      estimatedFeeSavedUsd: 0,
+      outcome: 'taker_fallback',
+      status: 'CANCELED',
+    };
+  }
 
   const canLegallyOrder = (qty: number, refPrice: number): boolean => {
     const rounded = roundOrderQty(ctx.registry, symbol, qty);
@@ -350,7 +402,11 @@ export async function executeMakerFirstOrder(
     let currentPeg = bbo0 ? computePassivePegPrice(ctx.registry, symbol, input.side, bbo0) : 0;
     const initialRefPrice = currentPeg > 0 ? currentPeg : input.fallbackPrice;
 
-    for (let attempt = 0; attempt < 2 && remainingQty > 0 && currentPeg > 0; attempt += 1) {
+    for (let attempt = 0; attempt < 2 && remainingQty > 0 && currentPeg > 0 && !aborted; attempt += 1) {
+      if (ctx.shouldAbort?.()) {
+        aborted = true;
+        break;
+      }
       const attemptQty = roundOrderQty(ctx.registry, symbol, remainingQty);
       if (!(attemptQty > 0)) break;
 
@@ -360,7 +416,10 @@ export async function executeMakerFirstOrder(
       let crossedFill = false;
 
       for (const waitMs of schedule) {
-        if (waitMs > 0) await sleep(waitMs);
+        if (await sleepAbortable(waitMs, ctx.sleep, ctx.shouldAbort)) {
+          aborted = true;
+          break;
+        }
         const livePrice = await readPaperLiveCrossPrice(ctx, symbol, input.side);
         const strictlyCrossed =
           livePrice !== null &&
@@ -372,6 +431,7 @@ export async function executeMakerFirstOrder(
           makerNotional += fillNotional;
           makerFee += fee;
           remainingQty = Math.max(0, remainingQty - attemptQty);
+          if (!firstFilledOrderId) firstFilledOrderId = paperOrderId;
           lastOrderId = paperOrderId;
           lastStatus = 'FILLED';
           ctx.recordOrder({
@@ -417,6 +477,11 @@ export async function executeMakerFirstOrder(
         fee: 0,
       });
 
+      if (aborted) {
+        lastStatus = 'CANCELED';
+        break;
+      }
+
       if (attempt === 0 && remainingQty > 0) {
         const bboNext = await fetchLiveBbo(ctx, symbol, input.fallbackPrice);
         const nextPeg = bboNext
@@ -446,9 +511,13 @@ export async function executeMakerFirstOrder(
 
     for (
       let attempt = 0;
-      attempt < 2 && remainingQty > 0 && currentPeg > 0 && !stopMakerAttempts;
+      attempt < 2 && remainingQty > 0 && currentPeg > 0 && !stopMakerAttempts && !aborted;
       attempt += 1
     ) {
+      if (ctx.shouldAbort?.()) {
+        aborted = true;
+        break;
+      }
       const attemptQty = roundOrderQty(ctx.registry, symbol, remainingQty);
       if (!(attemptQty > 0)) break;
       const schedule = attempt === 0 ? schedule0 : schedule1;
@@ -460,6 +529,10 @@ export async function executeMakerFirstOrder(
 
       // 撞 -5022（Post-Only 会立即吃单）时向被动侧退 1 tick 重试一次；再撞则落库 REJECTED 转 Step 3 市价
       for (let retreat = 0; retreat < 2; retreat += 1) {
+        if (ctx.shouldAbort?.()) {
+          aborted = true;
+          break;
+        }
         const clientOrderId = makeClientId(`${prefix}mk${attempt}r${retreat}`, symbol);
         activeClientId = clientOrderId;
         try {
@@ -556,6 +629,7 @@ export async function executeMakerFirstOrder(
             makerNotional += execQty * execAvg;
             makerFee += fee;
             remainingQty = Math.max(0, remainingQty - execQty);
+            if (!firstFilledOrderId && execQty > 0) firstFilledOrderId = placed.id;
             lastOrderId = placed.id;
             lastStatus = 'FILLED';
             lastRaw = placed.raw;
@@ -630,7 +704,10 @@ export async function executeMakerFirstOrder(
         let terminalReached = false;
 
         for (const waitMs of schedule) {
-          if (waitMs > 0) await sleep(waitMs);
+          if (await sleepAbortable(waitMs, ctx.sleep, ctx.shouldAbort)) {
+            aborted = true;
+            break;
+          }
           const latest = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
           if (!latest) continue;
           const execQty = Number(latest.executedQty) || 0;
@@ -668,6 +745,7 @@ export async function executeMakerFirstOrder(
               makerNotional += execQty * execAvg;
               makerFee += fee;
               remainingQty = Math.max(0, remainingQty - execQty);
+              if (!firstFilledOrderId) firstFilledOrderId = activePlaced.id;
               lastOrderId = activePlaced.id;
               lastStatus = latest.status;
               lastRaw = latest;
@@ -677,18 +755,87 @@ export async function executeMakerFirstOrder(
           }
         }
 
-        // 轮询结束仍未终态：撤单 + 强制撤后 getOrder 复核真实成交量（反 -2011 竞态）+ 记终态
+        // 轮询结束仍未终态（或收到停机中止信号）：撤单 + 强制撤后 getOrder 复核真实成交量（反 -2011 竞态）+ 记终态
         if (!terminalReached) {
-          await ctx.broker.cancelOrder(symbol, activePlaced.id, 'order').catch(() => false);
+          let cancelOk = await ctx.broker
+            .cancelOrder(symbol, activePlaced.id, 'order')
+            .catch(() => false);
           let postCancel = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
+
+          if (!cancelOk && postCancel === null) {
+            const verifyBackoffs = isTestEnv ? [10, 10] : [300, 600];
+            for (const delayMs of verifyBackoffs) {
+              await sleep(delayMs);
+              const retried = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
+              if (retried) {
+                postCancel = retried;
+                break;
+              }
+            }
+          }
+
           if (
             postCancel &&
             (postCancel.status === 'NEW' || postCancel.status === 'PARTIALLY_FILLED')
           ) {
             await sleep(isTestEnv ? 10 : 150);
-            await ctx.broker.cancelOrder(symbol, activePlaced.id, 'order').catch(() => false);
-            const retryVerify = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
-            if (retryVerify) postCancel = retryVerify;
+            const retryCancelOk = await ctx.broker
+              .cancelOrder(symbol, activePlaced.id, 'order')
+              .catch(() => false);
+            let retryVerify = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
+            if (!retryVerify && !retryCancelOk) {
+              await sleep(isTestEnv ? 10 : 300);
+              retryVerify = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
+            }
+            if (retryVerify) {
+              postCancel = retryVerify;
+            } else {
+              cancelOk = retryCancelOk;
+              postCancel = null;
+            }
+          }
+
+          // P0 防双倍成交 / 幽灵 GTX：撤单失败且撤后回查仍为 null，或二次撤单后挂单仍未终结时，严禁假设 0 成交并回退市价兜底
+          const stillLive =
+            postCancel !== null &&
+            (postCancel.status === 'NEW' || postCancel.status === 'PARTIALLY_FILLED');
+          if ((!cancelOk && postCancel === null) || stillLive) {
+            const unknownExecQty = Math.max(
+              lastKnownExecQty,
+              Number(postCancel?.executedQty ?? 0) || 0,
+            );
+            const unknownExecAvg =
+              Number(postCancel?.avgPrice) > 0 ? Number(postCancel?.avgPrice) : lastKnownAvgPrice;
+            const unknownStatus =
+              postCancel?.status ?? (unknownExecQty > 0 ? 'PARTIALLY_FILLED' : 'NEW');
+            const unknownFee =
+              unknownExecQty > 0
+                ? await ctx.feeForOrder(symbol, activePlaced.id).catch(() => 0)
+                : 0;
+            const ambiguousError = `${symbol} GTX 挂单撤后状态不明，为防双倍成交已中止市价兜底，待对账核实`;
+            ctx.recordOrder({
+              traderId: ctx.traderId,
+              exchangeOrderId: activePlaced.id,
+              clientOrderId: activeClientId,
+              symbol,
+              side: input.side,
+              type: 'LIMIT',
+              purpose: input.purpose,
+              quantity: attemptQty,
+              price: pegPrice,
+              triggerPrice: null,
+              status: unknownStatus,
+              avgPrice: unknownExecQty > 0 ? unknownExecAvg : null,
+              filledQty: unknownExecQty,
+              fee: unknownFee,
+              ...(input.purpose === 'entry' && unknownExecQty > 0
+                ? { marginUsed: marginOf(unknownExecAvg, unknownExecQty, leverage) }
+                : {}),
+              raw: postCancel ?? lastKnownRaw,
+              error: ambiguousError,
+            });
+            ctx.emit('warn', ambiguousError);
+            throw new Error(ambiguousError);
           }
 
           const finalExecQty = Math.max(
@@ -728,11 +875,18 @@ export async function executeMakerFirstOrder(
             makerNotional += finalExecQty * finalExecAvg;
             makerFee += fee;
             remainingQty = Math.max(0, remainingQty - finalExecQty);
+            if (!firstFilledOrderId) firstFilledOrderId = activePlaced.id;
             lastOrderId = activePlaced.id;
             lastStatus = finalStatus;
             lastRaw = postCancel ?? lastKnownRaw;
+          } else if (aborted) {
+            lastStatus = finalStatus;
           }
         }
+      }
+
+      if (aborted) {
+        break;
       }
 
       if (remainingQty <= 1e-12 || roundOrderQty(ctx.registry, symbol, remainingQty) <= 0) {
@@ -760,10 +914,10 @@ export async function executeMakerFirstOrder(
   }
 
   /* ---------------------------------------------------------------------- */
-  /*  Step 3：确定性市价兜底（实盘与模拟盘共用；不留未完成残单）               */
+  /*  Step 3：确定性市价兜底（实盘与模拟盘共用；中止退出时绝不继续发市价单）    */
   /* ---------------------------------------------------------------------- */
   const fallbackQty = roundOrderQty(ctx.registry, symbol, remainingQty);
-  if (fallbackQty > 0) {
+  if (fallbackQty > 0 && !aborted && !ctx.shouldAbort?.()) {
     const refPrice =
       (await ctx.broker.getMarkPrice(symbol).catch(() => 0)) ||
       (makerQty > 0 ? makerNotional / makerQty : input.fallbackPrice);
@@ -820,6 +974,7 @@ export async function executeMakerFirstOrder(
           takerQty += mktFilledQty;
           takerNotional += mktFilledQty * mktAvgPrice;
           takerFee += mktFee;
+          if (!firstFilledOrderId) firstFilledOrderId = filled.id;
           lastOrderId = filled.id;
           lastStatus = filled.status;
           lastRaw = filled.raw;
@@ -879,6 +1034,7 @@ export async function executeMakerFirstOrder(
 
   return {
     orderId: lastOrderId,
+    firstFilledOrderId,
     filledQty,
     avgPrice,
     makerQty,

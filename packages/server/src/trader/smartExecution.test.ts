@@ -358,6 +358,32 @@ test('★★★ shouldUseMakerFirst 严格守住紧急度分级与 opt-in 契约
     false,
     'V4_CLOSE_DUST 必须立即市价',
   );
+  assert.equal(
+    shouldUseMakerFirst(
+      {
+        ...baseDecision,
+        executionPolicy: 'maker_first',
+        reasoning: '例行调仓',
+        setupScoreBasis: 'V4_FLIP_CLOSE',
+      },
+      'model_decision',
+    ),
+    false,
+    'setupScoreBasis 携带 V4_FLIP_CLOSE 必须立即市价',
+  );
+  assert.equal(
+    shouldUseMakerFirst(
+      {
+        ...baseDecision,
+        executionPolicy: 'maker_first',
+        reasoning: '例行调仓',
+        setupScoreBasis: 'V4_CLOSE_DUST',
+      },
+      'model_decision',
+    ),
+    false,
+    'setupScoreBasis 携带 V4_CLOSE_DUST 必须立即市价',
+  );
 
   const reg = makeRegistry();
   assert.equal(computePassivePegPrice(reg, 'SOLUSDT', 'BUY', { bidPrice: 100.126, askPrice: 100.144 }), 100.12);
@@ -737,6 +763,8 @@ test('★★★ 实盘 1 次重定价 + 部分成交后市价补齐（maker_part
   assert.equal(placedReqs[2]!.quantity, 0.6);
 
   assert.equal(res.outcome, 'maker_partial_plus_taker');
+  assert.equal(res.firstFilledOrderId, '9101', 'firstFilledOrderId 必须锚定首笔实际成交的 Attempt 0 挂单');
+  assert.equal(res.orderId, '9103', 'orderId 保留末笔成交单号');
   assert.ok(Math.abs(res.filledQty - 1.0) < 1e-9);
   assert.ok(Math.abs(res.makerQty - 0.4) < 1e-9);
   assert.ok(Math.abs(res.takerQty - 0.6) < 1e-9);
@@ -897,6 +925,225 @@ test('★★★ 实盘 BBO 超出滑点预算（主流 > 25bp）时跳过重定�
   assert.equal(placedReqs.length, 2, '超 25bp 预算应跳过 Attempt 1 重定价，仅 1 次 GTX + 1 次 MARKET');
   assert.equal(placedReqs[1]!.type, 'MARKET');
   assert.equal(res.outcome, 'taker_fallback');
+});
+
+test('★★★ P0 #1 撤单失败且撤后 getOrder 连续 null：中止市价兜底防双倍成交，并落库未终结单待对账', async () => {
+  const placedReqs: PlaceOrderRequest[] = [];
+  const recorded: RecordOrderInput[] = [];
+  let getOrderCalls = 0;
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      placedReqs.push(req);
+      return makePlacedOrder({
+        id: '9401',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    cancelOrder: async () => false, // 模拟 -2011 或网络超时撤单失败
+    getOrder: async () => {
+      getOrderCalls += 1;
+      return null; // 模拟撤后状态查询持续 5xx / timeout
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      executeMakerFirstOrder(
+        {
+          traderId: 1,
+          isDryRun: false,
+          broker,
+          market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05 })),
+          registry: makeRegistry(),
+          effectiveConfig: () => defaultStrategyConfig(),
+          emit: () => {},
+          recordOrder: (r) => recorded.push(r),
+          feeForOrder: async () => 0,
+          sleep: async () => {},
+        },
+        {
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          quantity: 2,
+          purpose: 'entry',
+          reduceOnly: false,
+          fallbackPrice: 100,
+        },
+      ),
+    /GTX 挂单撤后状态不明，为防双倍成交已中止市价兜底，待对账核实/,
+  );
+
+  assert.equal(placedReqs.length, 1, '撤后状态不明时严禁再发重定价单或 Step 3 MARKET 兜底');
+  assert.ok(getOrderCalls >= 5, `轮询 3 次 + 撤后首次 + 2 次退避复核应至少 6 次，实得 ${getOrderCalls}`);
+  assert.equal(recorded.length, 1, '必须落库该未终结 GTX 单，供 ownOrders 与 settleStaleOrders 对账');
+  assert.equal(recorded[0]!.exchangeOrderId, '9401');
+  assert.equal(recorded[0]!.status, 'NEW');
+});
+
+test('★★★ P1 #5 shouldAbort 中止信号：撤除在途 GTX、复核实成量并跳过重定价与市价兜底', async () => {
+  // Case A: 轮询第 1 步命中停机信号，撤单确认 0 成交，绝不补市价单
+  let abortFlagA = false;
+  let sleepStepA = 0;
+  const placedA: PlaceOrderRequest[] = [];
+  const canceledA: string[] = [];
+  const recordedA: RecordOrderInput[] = [];
+
+  const resA = await executeMakerFirstOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          placedA.push(req);
+          return makePlacedOrder({
+            id: '9501',
+            symbol: req.symbol,
+            side: req.side,
+            type: 'LIMIT',
+            status: 'NEW',
+            price: req.price,
+          });
+        },
+        cancelOrder: async (_sym, id) => {
+          canceledA.push(String(id));
+          return true;
+        },
+        getOrder: async (_sym, id) =>
+          makeOrderResponse({
+            orderId: id,
+            symbol: 'SOLUSDT',
+            side: 'BUY',
+            status: canceledA.includes(String(id)) ? 'CANCELED' : 'NEW',
+            executedQty: '0',
+            origQty: '2',
+            price: '100.00',
+          }),
+      }),
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: (r) => recordedA.push(r),
+      feeForOrder: async () => 0,
+      sleep: async () => {
+        sleepStepA += 1;
+        if (sleepStepA === 1) abortFlagA = true;
+      },
+      shouldAbort: () => abortFlagA,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 2,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+    },
+  );
+
+  assert.equal(placedA.length, 1, '中止后仅保留已挂 Attempt 0，绝不发 Attempt 1 或 MARKET');
+  assert.deepEqual(canceledA, ['9501'], '在途 GTX 必须被干净撤单');
+  assert.equal(resA.filledQty, 0);
+  assert.equal(resA.status, 'CANCELED');
+  assert.equal(recordedA.length, 1);
+  assert.equal(recordedA[0]!.status, 'CANCELED');
+
+  // Case B: 停机撤单复核发现已部分成交 0.8，按实成量返回 maker_partial_only 让调用方挂止损
+  let abortFlagB = false;
+  const placedB: PlaceOrderRequest[] = [];
+  const canceledB: string[] = [];
+  const resB = await executeMakerFirstOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          placedB.push(req);
+          return makePlacedOrder({
+            id: '9502',
+            symbol: req.symbol,
+            side: req.side,
+            type: 'LIMIT',
+            status: 'NEW',
+            price: req.price,
+          });
+        },
+        cancelOrder: async (_sym, id) => {
+          canceledB.push(String(id));
+          return true;
+        },
+        getOrder: async (_sym, id) =>
+          makeOrderResponse({
+            orderId: id,
+            symbol: 'SOLUSDT',
+            side: 'BUY',
+            status: canceledB.includes(String(id)) ? 'CANCELED' : 'PARTIALLY_FILLED',
+            executedQty: '0.8',
+            avgPrice: '100.00',
+            origQty: '2',
+            price: '100.00',
+          }),
+      }),
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.016,
+      sleep: async () => {
+        abortFlagB = true;
+      },
+      shouldAbort: () => abortFlagB,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 2,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+    },
+  );
+  assert.equal(placedB.length, 1, '部分成交后中止仍不得发 Step 3 MARKET');
+  assert.equal(resB.outcome, 'maker_partial_only');
+  assert.equal(resB.firstFilledOrderId, '9502');
+  assert.ok(Math.abs(resB.filledQty - 0.8) < 1e-9);
+});
+
+test('★★★ P2 #8a BinanceMarketData.bookTicker 并发单飞去重合并同标的请求', async () => {
+  let restCalls = 0;
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const fakeRest = {
+    baseUrl: 'https://fapi.binance.com',
+    serverNowMs: () => 2_000_000,
+    publicGet: async () => {
+      restCalls += 1;
+      await gate;
+      return {
+        symbol: 'ETHUSDT',
+        bidPrice: '2500.1',
+        bidQty: '10',
+        askPrice: '2500.2',
+        askQty: '12',
+      };
+    },
+  };
+  const m = new BinanceMarketData(fakeRest as never);
+  const p1 = m.bookTicker('ETHUSDT');
+  const p2 = m.bookTicker('ethusdt');
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(restCalls, 1, '并发同标的 bookTicker 必须单飞合并为 1 次 REST');
+  assert.deepEqual(r1, r2);
+  assert.equal(r1?.bidPrice, 2500.1);
 });
 
 /* -------------------------------------------------------------------------- */
@@ -1211,12 +1458,18 @@ describe('AutoTrader Maker-First 零裸仓、模拟账本与未结资金费守�
     const firstPlaceAdd = callSeq.findIndex((c) => c.startsWith('placeOrder:LIMIT:GTX'));
     const firstCancelAdd = callSeq.findIndex((c) => c.startsWith('cancel'));
     assert.ok(firstPlaceAdd >= 0, `应有 LIMIT GTX 加仓单，实际序列: ${callSeq.join(' -> ')}`);
-    assert.ok(
-      firstCancelAdd === -1 || firstPlaceAdd < firstCancelAdd,
-      `加仓期间绝不可在 LIMIT GTX 成交前撤止损！实际序列: ${callSeq.join(' -> ')}`,
+    assert.equal(
+      firstCancelAdd,
+      -1,
+      `P2 #9 止损价未变且 closePosition 止损存活时，Maker-First 加仓应跳过冗余撤重挂！实际序列: ${callSeq.join(' -> ')}`,
+    );
+    assert.equal(
+      callSeq.includes('placeOrder:STOP_MARKET:MKT'),
+      false,
+      `止损价未变时不得重挂重复 STOP_MARKET！实际序列: ${callSeq.join(' -> ')}`,
     );
 
-    // 2) Maker-First executeReduce：下单必须发生在撤旧止损之前！
+    // 2) Maker-First executeReduce：止损价未变且原 closePosition 止损存活，跳过冗余撤重挂！
     liveQty = 3;
     callSeq.length = 0;
     const reduceOutcome = await (
@@ -1243,10 +1496,40 @@ describe('AutoTrader Maker-First 零裸仓、模拟账本与未结资金费守�
     const firstPlaceReduce = callSeq.findIndex((c) => c.startsWith('placeOrder:LIMIT:GTX'));
     const firstCancelReduce = callSeq.findIndex((c) => c.startsWith('cancel'));
     assert.ok(firstPlaceReduce >= 0);
-    assert.ok(
-      firstCancelReduce === -1 || firstPlaceReduce < firstCancelReduce,
-      `减仓期间绝不可在 LIMIT GTX 成交前撤止损！实际序列: ${callSeq.join(' -> ')}`,
+    assert.equal(
+      firstCancelReduce,
+      -1,
+      `P2 #9 止损价未变且 closePosition 止损存活时，Maker-First 减仓应跳过冗余撤重挂！实际序列: ${callSeq.join(' -> ')}`,
     );
+
+    // 2b) 若止损收紧（85 -> 88），Maker-First 减仓成交后仍必须撤旧挂新（且晚于 GTX 成交）
+    liveQty = 2;
+    callSeq.length = 0;
+    const tightenOutcome = await (
+      auto as unknown as { executeReduce(d: Decision): Promise<{ status: string }> }
+    ).executeReduce({
+      symbol: 'SOLUSDT',
+      action: 'reduce_position',
+      leverage: 2,
+      positionSizeUsd: 50,
+      quantity: 0.5,
+      executionPolicy: 'maker_first',
+      stopLoss: 88,
+      takeProfit: null,
+      confidence: 80,
+      riskUsd: 0,
+      reducePercent: null,
+      reduceQuantity: 0.5,
+      reasoning: 'V4_REDUCE_TIGHTEN',
+      setupScore: null,
+      setupScoreBasis: '',
+      adjustments: [],
+    });
+    assert.equal(tightenOutcome.status, 'ok');
+    const tightenGtxIdx = callSeq.findIndex((c) => c.startsWith('placeOrder:LIMIT:GTX'));
+    const tightenCancelIdx = callSeq.findIndex((c) => c.startsWith('cancel'));
+    assert.ok(tightenGtxIdx >= 0 && tightenCancelIdx > tightenGtxIdx, '止损变动时应在 GTX 成交后更新止损');
+    assert.ok(callSeq.includes('placeOrder:STOP_MARKET:MKT'), '止损变动时必须挂出新 STOP_MARKET');
 
     // 3) Maker-First executeClose（reason='model_decision'）：下单必须发生在撤旧止损之前，平仓后再撤残留止损！
     liveQty = 2;
@@ -1282,9 +1565,9 @@ describe('AutoTrader Maker-First 零裸仓、模拟账本与未结资金费守�
       `Maker-First 平仓必须在成交后才撤残留保护单！实际序列: ${callSeq.join(' -> ')}`,
     );
 
-    // 验证遥测收集器同时通过回调与 drain 暴露完整记录
-    assert.equal(telemetry.length, 3);
-    assert.equal(auto.drainSmartExecutionEvents().length, 3);
+    // 验证遥测收集器同时通过回调与 drain 暴露完整记录（add + reduce + reduce_tighten + close = 4）
+    assert.equal(telemetry.length, 4);
+    assert.equal(auto.drainSmartExecutionEvents().length, 4);
     assert.equal(auto.drainSmartExecutionEvents().length, 0);
 
     // 4) -2022 场景：等待期止损已触发（交易所空仓），Maker-First executeClose 遇 -2022 干净走 bookVanishedPosition
@@ -1564,5 +1847,278 @@ describe('AutoTrader Maker-First 零裸仓、模拟账本与未结资金费守�
     const liveSnap = await buildTraderEquitySnapshot({ ...commonDeps, isDryRun: false });
     // 实盘绝不叠加 getOpenAccruedFunding：1000 + 0 + 14 = 1014
     assert.equal(liveSnap.equity, 1014, '实盘归属权益绝不可叠加未结资金费（防双计）');
+  });
+
+  test('★★★ P0 #2 实盘 maker_partial_plus_taker：entry_order_id 锚定首成单 M1，sumEntryFeesForPosition 完整计入部分成交 CANCELED 挂单费且不串入旧回合', async () => {
+    const traderRow = traderStore.get(traderId)!;
+    const canceledIds = new Set<string>();
+    let orderSeq = 0;
+
+    // 预插入一笔同标的在 10s 前已平仓的历史回合 + 旧开仓单（验证反手开仓绝不把旧开仓费串进新仓位）
+    const oldClosedAt = new Date(Date.now() - 10_000).toISOString();
+    const oldOrderCreatedAt = new Date(Date.now() - 15_000).toISOString();
+    orderStore.insert({
+      traderId,
+      exchangeOrderId: 'OLD-ENTRY-0',
+      clientOrderId: 'old-entry-0',
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      type: 'MARKET',
+      purpose: 'entry',
+      quantity: 1,
+      price: null,
+      stopPrice: null,
+      status: 'FILLED',
+      avgPrice: 95,
+      filledQty: 1,
+      fee: 0.99,
+    });
+    // 把旧订单时间戳拉回到旧平仓之前
+    initDb(path.join(workDir, 'test.sqlite')).run(
+      'UPDATE orders SET created_at = ? WHERE exchange_order_id = ?',
+      oldOrderCreatedAt,
+      'OLD-ENTRY-0',
+    );
+    tradeStore.insert({
+      traderId,
+      symbol: 'SOLUSDT',
+      side: 'long',
+      quantity: 1,
+      entryPrice: 95,
+      exitPrice: 98,
+      leverage: 2,
+      grossPnl: 3,
+      entryFee: 0.99,
+      exitFee: 0.05,
+      fundingFee: 0,
+      closeReason: 'model_decision',
+      openedAt: oldOrderCreatedAt,
+      closedAt: oldClosedAt,
+    });
+
+    const broker = makeBaseBroker({
+      isDryRun: false,
+      getMarkPrice: async () => 100.2,
+      placeOrder: async (req) => {
+        orderSeq += 1;
+        if (req.type === 'STOP_MARKET') {
+          return makePlacedOrder({
+            id: `SL-${orderSeq}`,
+            symbol: req.symbol,
+            side: req.side,
+            type: 'STOP_MARKET',
+            status: 'NEW',
+            triggerPrice: req.triggerPrice,
+          } as never);
+        }
+        if (req.type === 'MARKET') {
+          return makePlacedOrder({
+            id: 'MKT-T2',
+            symbol: req.symbol,
+            side: req.side,
+            type: 'MARKET',
+            status: 'FILLED',
+            executedQty: req.quantity ?? 0,
+            avgPrice: 100.2,
+          });
+        }
+        return makePlacedOrder({
+          id: 'GTX-M1',
+          symbol: req.symbol,
+          side: req.side,
+          type: 'LIMIT',
+          status: 'NEW',
+          price: req.price,
+        });
+      },
+      cancelOrder: async (_sym, id) => {
+        canceledIds.add(String(id));
+        return true;
+      },
+      getOrder: async (_sym, id) =>
+        makeOrderResponse({
+          orderId: id,
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          status: canceledIds.has(String(id)) ? 'CANCELED' : 'PARTIALLY_FILLED',
+          executedQty: '0.4',
+          avgPrice: '100.00',
+          origQty: '1',
+          price: '100.00',
+        }),
+      getUserTrades: async () => [
+        {
+          id: 1,
+          orderId: 'GTX-M1',
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          price: '100',
+          qty: '0.4',
+          quoteQty: '40',
+          realizedPnl: '0',
+          commission: '0.008',
+          commissionAsset: 'USDT',
+          marginAsset: 'USDT',
+          time: Date.now(),
+          buyer: true,
+          maker: true,
+          positionSide: 'BOTH',
+        },
+        {
+          id: 2,
+          orderId: 'MKT-T2',
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          price: '100.2',
+          qty: '0.6',
+          quoteQty: '60.12',
+          realizedPnl: '0',
+          commission: '0.03',
+          commissionAsset: 'USDT',
+          marginAsset: 'USDT',
+          time: Date.now(),
+          buyer: true,
+          maker: false,
+          positionSide: 'BOTH',
+        },
+      ],
+    });
+
+    const auto = new AutoTrader({
+      trader: traderRow,
+      config: buildPortfolioQuantDefaultConfig('balanced'),
+      registry: makeRegistry(),
+      // 两次 BBO 相同 -> 跳过重定价，直接 Attempt 0 部分成 (0.4 @ GTX-M1 CANCELED) + Step 3 MARKET (0.6 @ MKT-T2 FILLED)
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05 })),
+      marketData: { markPricesOf: async () => new Map([['SOLUSDT', 100]]) } as unknown as MarketDataService,
+      broker,
+      model: { complete: async () => { throw new Error('no llm'); } },
+    });
+
+    const snap: MarketSnapshot = {
+      symbol: 'SOLUSDT',
+      sources: ['v4_portfolio'],
+      price: 100,
+      quoteVolume24h: 100_000_000,
+      priceChangePercent24h: 0,
+      high24h: 102,
+      low24h: 98,
+      primary: {
+        timeframe: '4h',
+        klines: [],
+        closes: [100],
+        volumes: [1000],
+        ema: {},
+        rsi: {},
+        atr: {},
+        macd: null,
+      },
+      isMajor: false,
+      timeframes: [],
+      derivatives: {
+        openInterest: null,
+        openInterestUsd: null,
+        openInterestAvg: null,
+        openInterestChangePercent: {},
+        fundingRate: 0,
+        nextFundingTime: null,
+        markPrice: 100,
+        indexPrice: 100,
+      },
+      quant: null,
+    };
+
+    const res = await (
+      auto as unknown as {
+        executeOpen(d: Decision, s: MarketSnapshot, m?: number): Promise<{ status: string; orderId?: string }>;
+      }
+    ).executeOpen(
+      {
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 2,
+        positionSizeUsd: 100,
+        quantity: 1,
+        executionPolicy: 'maker_first',
+        stopLoss: 85,
+        takeProfit: null,
+        confidence: 80,
+        riskUsd: 5,
+        reducePercent: null,
+        reduceQuantity: null,
+        reasoning: 'V4_OPEN',
+        setupScore: null,
+        setupScoreBasis: '',
+        adjustments: [],
+      },
+      snap,
+      500,
+    );
+
+    assert.equal(res.status, 'ok');
+    const pos = positionStore.getOpenBySymbol(traderId, 'SOLUSDT')!;
+    assert.ok(pos);
+    assert.equal(
+      pos.entry_order_id,
+      'GTX-M1',
+      'positions.entry_order_id 必须为首成单 GTX-M1，才能与 reconstructRoundTrips.firstEntryOrderId 精确对齐',
+    );
+    const m1Row = orderStore.findByExchangeOrderId(traderId, 'GTX-M1');
+    assert.equal(m1Row?.status, 'CANCELED');
+    assert.ok((m1Row?.filledQty ?? 0) > 0);
+
+    // 模拟真实时间差：M1/T2 落库早于 positions.opened_at 数秒（但晚于 oldClosedAt）
+    const openedMs = Date.parse(pos.opened_at);
+    const db = initDb(path.join(workDir, 'test.sqlite'));
+    db.run(
+      'UPDATE orders SET created_at = ? WHERE exchange_order_id = ?',
+      new Date(openedMs - 5_000).toISOString(),
+      'GTX-M1',
+    );
+    db.run(
+      'UPDATE orders SET created_at = ? WHERE exchange_order_id = ?',
+      new Date(openedMs - 1_000).toISOString(),
+      'MKT-T2',
+    );
+
+    const summedFee = positionStore.sumEntryFeesForPosition(
+      traderId,
+      'SOLUSDT',
+      pos.opened_at,
+      pos.entry_order_id,
+    );
+    assert.ok(
+      Math.abs(summedFee - 0.038) < 1e-9,
+      `sumEntryFeesForPosition 必须计入 CANCELED 部分成交单 M1(0.008) + 市价补单 T2(0.03) 且排除旧仓 OLD-ENTRY-0(0.99)，实得 ${summedFee}`,
+    );
+
+    // 同步验证 maker_partial_only（仅 1 笔 CANCELED 部分成交挂单、无市价补单）同样精确计费
+    orderStore.insert({
+      traderId,
+      exchangeOrderId: 'GTX-ONLY-1',
+      clientOrderId: 'gtx-only-1',
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      type: 'LIMIT',
+      purpose: 'entry',
+      quantity: 0.003,
+      price: 68000,
+      stopPrice: null,
+      status: 'CANCELED',
+      avgPrice: 68000,
+      filledQty: 0.002,
+      fee: 0.0272,
+    });
+    const partialOnlyOpenedAt = new Date(Date.now() + 2_000).toISOString();
+    const partialOnlyFee = positionStore.sumEntryFeesForPosition(
+      traderId,
+      'BTCUSDT',
+      partialOnlyOpenedAt,
+      'GTX-ONLY-1',
+    );
+    assert.ok(
+      Math.abs(partialOnlyFee - 0.0272) < 1e-9,
+      `maker_partial_only 的 CANCELED 部分成交单费用必须被完整计入，实得 ${partialOnlyFee}`,
+    );
   });
 });

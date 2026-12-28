@@ -125,7 +125,14 @@ export interface PortfolioQuantCycleContext {
   ): Promise<ExecutionLogEntry>;
   /** 读取并清空本轮调仓期间记录的 Maker-First 智能执行单腿遥测。 */
   drainSmartExecutionEvents?: () => SmartExecutionTelemetryEvent[];
+  /** 可选停机信号（接入 `AutoTrader.stopRequested`）：收到停机请求时在每条调仓腿开始前优雅中止。 */
+  isStopping?: () => boolean;
+  /** 可选单轮调仓累计 Maker 挂单耐心总预算（默认 90s）；超额后剩余非紧急腿切换市价直达。 */
+  makerPatienceBudgetMs?: number;
 }
+
+/** 单轮 V4 多腿调仓累计 Maker 耐心上限（90s）：防止 16–20 腿调仓把停机/守卫拖到 4–5 分钟。 */
+export const V4_CYCLE_MAKER_PATIENCE_BUDGET_MS = 90_000;
 
 /** 按交易所隔离缓存最近一次看到的标的最新资金费率（0 REST 权重供 `/v4-state` 估算日收息）。 */
 const latestFundingRatesByExchange = new Map<string, Map<string, number>>();
@@ -408,7 +415,7 @@ export async function runPortfolioQuantCycleForTrader(
   const csmomIntervalMs = profileSpec.csmomRebalanceHours * 3_600_000;
   const jitterMs = 10 * 60_000;
 
-  const needTrendRefresh =
+  let needTrendRefresh =
     persisted.lastTrendRebalanceMs <= 0 ||
     nowMs - persisted.lastTrendRebalanceMs >= trendIntervalMs - jitterMs;
   const needCarryRefresh =
@@ -418,6 +425,11 @@ export async function runPortfolioQuantCycleForTrader(
     csmomEnabled &&
     (persisted.lastCsmomRebalanceMs <= 0 ||
       nowMs - persisted.lastCsmomRebalanceMs >= csmomIntervalMs - jitterMs);
+  // P1 冷升级相位锁（v1 -> v2）：存量机器人首次刷新 CSMOM 时同轮协同重算 Trend
+  // （V4_CTA_MAJORS 已在 preScreenedSet，0 额外 REST 权重），使两者永久锁在同一 24h 相位并立得 meanAbsTrendSignal。
+  if (persisted.lastCsmomRebalanceMs === 0 && needCsmomRefresh) {
+    needTrendRefresh = true;
+  }
   const profileChangedEarly =
     persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
 
@@ -677,31 +689,25 @@ export async function runPortfolioQuantCycleForTrader(
   const symbolsNeedingKlines = new Set<string>();
   if (needCarryRefresh || needCsmomRefresh) {
     for (const sym of preScreenedSet) symbolsNeedingKlines.add(sym);
-  } else if (needTrendRefresh) {
+  } else {
     for (const major of V4_CTA_MAJORS) {
       if (stageAMap.has(major)) symbolsNeedingKlines.add(major);
     }
     for (const held of heldSet) {
       if (stageAMap.has(held)) symbolsNeedingKlines.add(held);
-    }
-  } else if (profileChangedEarly) {
-    // 仅热切风险档位时，补拉主流、当前持仓与缓存权重涉及标的的 4h K 线，保证事前协方差控波与自适应止损准确
-    for (const major of V4_CTA_MAJORS) {
-      if (stageAMap.has(major)) symbolsNeedingKlines.add(major);
-    }
-    for (const held of heldSet) {
-      if (stageAMap.has(held)) symbolsNeedingKlines.add(held);
-    }
-    for (const sym of Object.keys(persisted.cachedTrendWeights)) {
-      if (stageAMap.has(sym)) symbolsNeedingKlines.add(sym);
-    }
-    for (const sym of Object.keys(persisted.cachedCarryWeights)) {
-      if (stageAMap.has(sym)) symbolsNeedingKlines.add(sym);
-    }
-    for (const sym of Object.keys(persisted.cachedCsmomWeights)) {
-      if (stageAMap.has(sym)) symbolsNeedingKlines.add(sym);
     }
   }
+  // 无论本轮刷新哪几个引擎，均将缓存权重中通过 Stage A 交易/成熟度检查（或已持仓）的标的并入 4h K 线拉取集，
+  // 确保 computeExAntePortfolioVol 与 dailyVolOf 绝不因缓存 Carry/CSMOM 标的缺 K 线而低估组合波动率。
+  const unionCachedKlineSymbols = (weightsRec: Record<string, number>) => {
+    for (const rawSym of Object.keys(weightsRec)) {
+      const sym = normalizeSymbol(rawSym);
+      if (sym && stageAMap.has(sym)) symbolsNeedingKlines.add(sym);
+    }
+  };
+  unionCachedKlineSymbols(persisted.cachedTrendWeights);
+  unionCachedKlineSymbols(persisted.cachedCarryWeights);
+  if (csmomEnabled) unionCachedKlineSymbols(persisted.cachedCsmomWeights);
 
   const klines4hBySym = new Map<string, Kline[]>();
   const funding7dBySym = new Map<string, FundingPoint[]>();
@@ -907,8 +913,82 @@ export async function runPortfolioQuantCycleForTrader(
     );
   }
 
+  // P1 冷升级 / 未刷新缓存成熟度硬闸门：剔除未刷新缓存权重中未持仓且未通过 Stage A（非 TRADING / <30d 上市成熟度）
+  // 或 4h K 线不足 180 根的标的，严禁从旧 v1 缓存中对 <30d 次新币新开仓。
+  const prunedIneligible: string[] = [];
+  const isUnheldIneligible = (sym: string): boolean => {
+    if (heldSet.has(sym)) return false;
+    if (!stageAMap.has(sym)) return true;
+    const bars = klines4hBySym.get(sym);
+    return !bars || bars.length < V4_MIN_LISTING_BARS_4H;
+  };
+  if (!trendRefreshed) {
+    for (const sym of [...trendWeights.keys()]) {
+      if (isUnheldIneligible(sym)) {
+        trendWeights.delete(sym);
+        prunedIneligible.push(sym);
+      }
+    }
+  }
+  if (!carryRefreshed) {
+    const prunedCarryIneligible = new Set<string>();
+    for (const sym of [...carryWeights.keys()]) {
+      if (isUnheldIneligible(sym)) {
+        carryWeights.delete(sym);
+        prunedCarryIneligible.add(sym);
+        prunedIneligible.push(sym);
+      }
+    }
+    if (prunedCarryIneligible.size > 0) {
+      nextHeldCarryLongs = nextHeldCarryLongs.filter(
+        (s) => !prunedCarryIneligible.has(normalizeSymbol(s)),
+      );
+      nextHeldCarryShorts = nextHeldCarryShorts.filter(
+        (s) => !prunedCarryIneligible.has(normalizeSymbol(s)),
+      );
+    }
+  }
+  if (!csmomRefreshed && csmomEnabled) {
+    const prunedCsmomIneligible = new Set<string>();
+    for (const sym of [...csmomWeights.keys()]) {
+      if (isUnheldIneligible(sym)) {
+        csmomWeights.delete(sym);
+        prunedCsmomIneligible.add(sym);
+        prunedIneligible.push(sym);
+      }
+    }
+    if (prunedCsmomIneligible.size > 0) {
+      nextHeldCsmomLongs = nextHeldCsmomLongs.filter(
+        (s) => !prunedCsmomIneligible.has(normalizeSymbol(s)),
+      );
+      nextHeldCsmomShorts = nextHeldCsmomShorts.filter(
+        (s) => !prunedCsmomIneligible.has(normalizeSymbol(s)),
+      );
+    }
+  }
+  if (prunedIneligible.length > 0) {
+    const uniq = [...new Set(prunedIneligible)];
+    ctx.emit(
+      'info',
+      `[V4.5] 已剔除未通过成熟度/可交易性校验的未持仓缓存标的（${uniq.join('、')}）`,
+    );
+  }
+
+  // 当本轮既未刷新 Carry 也未刷新 CSMOM（如仅 Trend 刷新或热切档位）时，保留存量 skippedByMinNotional，
+  // 仅更新本轮实际评估过候选集合内的标的，绝不用 Trend-only 小子集覆写全市场跳过列表。
+  const evaluatedCandidateSet = new Set(universeCandidates.map((c) => c.symbol));
+  const effectiveSkippedByMinNotional =
+    carryRefreshed || csmomRefreshed
+      ? universe.skippedByMinNotional
+      : [
+          ...new Set([
+            ...persisted.skippedByMinNotional.filter((s) => !evaluatedCandidateSet.has(s)),
+            ...universe.skippedByMinNotional,
+          ]),
+        ].sort();
+
   // 剔除当前账户体量不再支持的最小下单额超标币种（如资金回撤到 <223U 时不再尝试新开 BTC）
-  const skippedSet = new Set(universe.skippedByMinNotional);
+  const skippedSet = new Set(effectiveSkippedByMinNotional);
   for (const sym of skippedSet) {
     if (!heldSet.has(sym)) {
       trendWeights.delete(sym);
@@ -995,7 +1075,7 @@ export async function runPortfolioQuantCycleForTrader(
     regimeSnapshot: nextRegimeSnapshot,
     drawdownState: nextDrawdownState,
     executionStats: persisted.executionStats,
-    skippedByMinNotional: universe.skippedByMinNotional,
+    skippedByMinNotional: effectiveSkippedByMinNotional,
     lastUpdatedAt: new Date(nowMs).toISOString(),
   };
 
@@ -1003,6 +1083,7 @@ export async function runPortfolioQuantCycleForTrader(
     shouldExecuteRebalance ||
     persisted.lastAppliedProfile === null ||
     prunedStopped.length > 0 ||
+    prunedIneligible.length > 0 ||
     hysteresisPruned
   ) {
     writeV4PortfolioState(traderId, persistedStateToSave);
@@ -1132,7 +1213,7 @@ export async function runPortfolioQuantCycleForTrader(
     carryRefreshed,
     csmomRefreshed,
     regimeLabel: riskScaling.regimeLabel,
-    skippedByMinNotional: universe.skippedByMinNotional,
+    skippedByMinNotional: effectiveSkippedByMinNotional,
   });
 
   const allDecisions: Decision[] = [
@@ -1155,7 +1236,7 @@ export async function runPortfolioQuantCycleForTrader(
     drawdown: nextDrawdownState,
     summary: {
       ...plan.summary,
-      skippedByMinNotional: universe.skippedByMinNotional,
+      skippedByMinNotional: effectiveSkippedByMinNotional,
       skippedByMaturity: universe.skippedByMaturity,
     },
     allocations: plan.allocations,
@@ -1186,30 +1267,66 @@ export async function runPortfolioQuantCycleForTrader(
     // 清理本轮调仓前可能残留的智能执行事件，确保只统计本轮调仓腿
     ctx.drainSmartExecutionEvents?.();
 
-    await ctx.withExchangeWriteLock(async () => {
-      const readFreshState = async () => {
-        const freshAccount = await ctx.broker.getAccountState();
-        const freshLive = await ctx.effectivePositions();
-        await ctx.reconcilePositions(freshLive);
-        const freshLocal = positionStore.open(traderId);
-        const freshPosMap = new Map<string, PositionView>();
-        for (const row of freshLocal) {
-          freshPosMap.set(row.symbol, ctx.toPositionView(row, snapshotBySymbol));
-        }
-        const freshHighWater = await ctx
-          .resolveCircuitBreakerHighWater(config, freshAccount)
-          .catch(() => highWater);
-        const freshDailyPnl = tradeStore.realizedPnlToday(traderId);
-        const freshBreaker = checkCircuitBreakers(config, freshAccount.equity, {
-          highWaterEquity: freshHighWater,
-          dailyRealizedPnl: freshDailyPnl,
-        });
-        return { freshAccount, freshLocal, freshPosMap, freshBreaker };
-      };
+    const makerBudgetMs =
+      typeof ctx.makerPatienceBudgetMs === 'number' &&
+      Number.isFinite(ctx.makerPatienceBudgetMs) &&
+      ctx.makerPatienceBudgetMs >= 0
+        ? ctx.makerPatienceBudgetMs
+        : V4_CYCLE_MAKER_PATIENCE_BUDGET_MS;
+    let makerPatienceUsedMs = 0;
+    let makerBudgetExhaustedNotified = false;
+    let stoppedEarlyNotified = false;
 
-      const runBatch = async (batch: readonly Decision[], entriesAlreadyTaken: number) => {
-        if (batch.length === 0) return;
-        const { freshAccount, freshLocal, freshPosMap, freshBreaker } = await readFreshState();
+    const readFreshState = async () => {
+      const freshAccount = await ctx.broker.getAccountState();
+      const freshLive = await ctx.effectivePositions();
+      await ctx.reconcilePositions(freshLive);
+      const freshLocal = positionStore.open(traderId);
+      const freshPosMap = new Map<string, PositionView>();
+      for (const row of freshLocal) {
+        freshPosMap.set(row.symbol, ctx.toPositionView(row, snapshotBySymbol));
+      }
+      const freshHighWater = await ctx
+        .resolveCircuitBreakerHighWater(config, freshAccount)
+        .catch(() => highWater);
+      const freshDailyPnl = tradeStore.realizedPnlToday(traderId);
+      const freshBreaker = checkCircuitBreakers(config, freshAccount.equity, {
+        highWaterEquity: freshHighWater,
+        dailyRealizedPnl: freshDailyPnl,
+      });
+      return { freshAccount, freshLocal, freshPosMap, freshBreaker, freshHighWater };
+    };
+
+    const recordStoppedRemaining = (remainingList: readonly Decision[]) => {
+      if (remainingList.length === 0) return;
+      if (!stoppedEarlyNotified) {
+        stoppedEarlyNotified = true;
+        ctx.emit(
+          'info',
+          `[V4.5] 检测到停机请求，已中止本轮剩余 ${remainingList.length} 腿调仓，已成交仓位保护单均已就位。`,
+        );
+      }
+      for (const pending of remainingList) {
+        executionLog.push({
+          action: pending.action,
+          symbol: pending.symbol,
+          status: 'skipped',
+          detail: '检测到停机请求，跳过剩余调仓腿。',
+        });
+      }
+    };
+
+    const runBatch = async (batch: readonly Decision[], entriesAlreadyTaken: number) => {
+      if (batch.length === 0) return;
+      if (ctx.isStopping?.()) {
+        recordStoppedRemaining(batch);
+        return;
+      }
+
+      // 仅用短锁完成批次状态核对与风控审批，随后逐腿加锁执行，杜绝多腿调仓数分钟霸占写锁
+      const reviewResult = await ctx.withExchangeWriteLock(async () => {
+        if (ctx.isStopping?.()) return null;
+        const { freshAccount, freshLocal, freshPosMap, freshHighWater } = await readFreshState();
 
         const verdict = ctx.risk.review([...batch], {
           config,
@@ -1236,40 +1353,92 @@ export async function runPortfolioQuantCycleForTrader(
           // 组合多币分散时单币风险可低至 0.5% 权益，允许低于单币风控下限比例
           minRiskBudgetRatio: 0.05,
         });
+        return { verdict, freshPosMap, freshHighWater };
+      });
 
-        for (const r of verdict.rejected) {
-          riskRejected += 1;
-          executionLog.push({
-            action: r.decision.action,
-            symbol: r.decision.symbol,
-            status: 'rejected',
-            detail: r.reason,
-          });
+      if (!reviewResult) {
+        recordStoppedRemaining(batch);
+        return;
+      }
+
+      const { verdict, freshPosMap, freshHighWater } = reviewResult;
+
+      for (const r of verdict.rejected) {
+        riskRejected += 1;
+        executionLog.push({
+          action: r.decision.action,
+          symbol: r.decision.symbol,
+          status: 'rejected',
+          detail: r.reason,
+        });
+      }
+
+      for (let i = 0; i < verdict.approved.length; i += 1) {
+        const rawDecision = verdict.approved[i]!;
+        if (ctx.isStopping?.()) {
+          recordStoppedRemaining(verdict.approved.slice(i));
+          break;
         }
 
-        for (const decision of verdict.approved) {
-          if (ctx.positionModeBlocked !== null) {
+        if (ctx.positionModeBlocked !== null) {
+          executionLog.push({
+            action: rawDecision.action,
+            symbol: rawDecision.symbol,
+            status: 'skipped',
+            detail: ctx.positionModeBlocked,
+          });
+          continue;
+        }
+
+        // 本轮累计 Maker 耐心达到上限（默认 90s）后，剩余腿自动切立即市价直达，限制整轮调仓耗时
+        let decision = rawDecision;
+        if (decision.executionPolicy === 'maker_first' && makerPatienceUsedMs >= makerBudgetMs) {
+          decision = { ...decision, executionPolicy: 'market' };
+          if (!makerBudgetExhaustedNotified) {
+            makerBudgetExhaustedNotified = true;
+            ctx.emit(
+              'info',
+              `[V4.5] 本轮累计 Maker 挂单耗时已达 ${(makerBudgetMs / 1000).toFixed(0)}s 上限，剩余调仓腿自动切换立即市价执行。`,
+            );
+          }
+        }
+        const trackMakerElapsed = decision.executionPolicy === 'maker_first';
+        const legStartedAt = Date.now();
+
+        // 逐腿持有交易所写锁：单腿耗时 ≤15s，间隙立即释放给 30s 守卫与手工平仓，消除锁饥饿与停机超时
+        await ctx.withExchangeWriteLock(async () => {
+          if (ctx.isStopping?.()) {
             executionLog.push({
               action: decision.action,
               symbol: decision.symbol,
               status: 'skipped',
-              detail: ctx.positionModeBlocked,
+              detail: '检测到停机请求，跳过剩余调仓腿。',
             });
-            continue;
+            return;
           }
 
           const riskIncreasing =
             isOpenAction(decision.action) || decision.action === 'add_to_position';
-          if (riskIncreasing && (freshBreaker.blocked || ctx.status === 'safe_mode')) {
-            executionLog.push({
-              action: decision.action,
-              symbol: decision.symbol,
-              status: 'skipped',
-              detail: freshBreaker.blocked
-                ? freshBreaker.reason
-                : '当前处于安全模式，暂停新开与加仓。',
+          let legAvailableBalance: number | null = null;
+          if (riskIncreasing) {
+            const latestAcct = await ctx.broker.getAccountState();
+            legAvailableBalance = latestAcct.availableBalance;
+            const legDailyPnl = tradeStore.realizedPnlToday(traderId);
+            const legBreaker = checkCircuitBreakers(config, latestAcct.equity, {
+              highWaterEquity: freshHighWater,
+              dailyRealizedPnl: legDailyPnl,
             });
-            continue;
+            if (legBreaker.blocked || ctx.status === 'safe_mode') {
+              executionLog.push({
+                action: decision.action,
+                symbol: decision.symbol,
+                status: 'skipped',
+                detail: legBreaker.blocked
+                  ? legBreaker.reason
+                  : '当前处于安全模式，暂停新开与加仓。',
+              });
+              return;
+            }
           }
 
           const normSym = normalizeSymbol(decision.symbol) || decision.symbol;
@@ -1318,11 +1487,12 @@ export async function runPortfolioQuantCycleForTrader(
                 });
               }
             } else if (isOpenAction(decision.action)) {
-              const latestAcct = await ctx.broker.getAccountState();
+              const avail =
+                legAvailableBalance ?? (await ctx.broker.getAccountState()).availableBalance;
               const outcome = await ctx.executeOpen(
                 decision,
                 snapshotBySymbol.get(normSym),
-                latestAcct.availableBalance,
+                avail,
               );
               executionLog.push(outcome);
               if (outcome.status === 'ok') {
@@ -1351,15 +1521,21 @@ export async function runPortfolioQuantCycleForTrader(
               );
             }
           }
+        });
+
+        if (trackMakerElapsed) {
+          makerPatienceUsedMs += Math.max(0, Date.now() - legStartedAt);
         }
-      };
+      }
+    };
 
-      // 第一批：全部清仓（含反手先平）与减仓
-      await runBatch(plan.exitDecisions, 0);
-      // 第二批：全部加仓与新开（含反手后新开），读取最新释放后的保证金与空槽
-      await runBatch(plan.entryDecisions, 0);
+    // 第一批：全部清仓（含反手先平）与减仓
+    await runBatch(plan.exitDecisions, 0);
+    // 第二批：全部加仓与新开（含反手后新开），读取最新释放后的保证金与空槽
+    await runBatch(plan.entryDecisions, 0);
 
-      // 调仓收尾刷新账户与权益快照
+    // 调仓收尾刷新账户与权益快照
+    await ctx.withExchangeWriteLock(async () => {
       const endAccount = await ctx.broker.getAccountState();
       finalEquityUsd = endAccount.equity;
       const endPositions = await ctx.effectivePositions();

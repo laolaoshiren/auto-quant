@@ -670,30 +670,104 @@ export const positions = {
     );
   },
 
-  /** 汇总某持仓自 `opened_at` 以来全部 `purpose='entry'` 成交单（含初始开仓与全部加仓单）的手续费总额。 */
+  /**
+   * 汇总某持仓自开仓以来全部 `purpose='entry'` 成交单（含初始开仓 Maker 部分成交单、市价补单与后续加仓单）的手续费总额。
+   *
+   * 注意：Maker-First 分批成交（`maker_partial_plus_taker` / `maker_partial_only`）中，
+   * Attempt 0/1 被撤的限价单状态为 `CANCELED` 但 `filled_qty > 0` 且落库早于 `positions.opened_at` 数秒：
+   * - 当 `entryOrderId`（首笔实际成交单 `firstFilledOrderId`）可命中本地 `orders` 行时，
+   *   直接以该行自增主键 `id >= anchor.id` 为精确边界，囊括首单、市价补单与后续全部加仓单，
+   *   同时天然免疫同一毫秒内快速反手或模拟回放（`trades.closed_at` 用 K 线历史时间而 `orders.created_at` 用系统时钟）导致的串单；
+   * - 仅当无 `entryOrderId` 锚点时回退到 `opened_at - 30s` 时间窗，并严格截断在上一笔已平仓之后。
+   */
   sumEntryFeesForPosition(
     traderId: number,
     symbol: string,
     openedAt: string,
     entryOrderId: string | null,
   ): number {
+    const db = getDb();
     const entryId = entryOrderId && entryOrderId.length > 0 ? entryOrderId : null;
-    const row = getDb().get<{ total: number | null }>(
+    if (entryId !== null) {
+      const anchor = db.get<{ id: number }>(
+        `SELECT id
+           FROM orders
+          WHERE trader_id = ?
+            AND symbol = ?
+            AND exchange_order_id = ?
+          ORDER BY id ASC
+          LIMIT 1`,
+        traderId,
+        symbol,
+        entryId,
+      );
+      if (anchor) {
+        const row = db.get<{ total: number | null }>(
+          `SELECT SUM(COALESCE(fee, 0)) AS total
+             FROM orders
+            WHERE trader_id = ?
+              AND symbol = ?
+              AND purpose = 'entry'
+              AND (status = 'FILLED' OR filled_qty > 0)
+              AND id >= ?`,
+          traderId,
+          symbol,
+          anchor.id,
+        );
+        return Number(row?.total ?? 0);
+      }
+    }
+
+    const openedMs = Date.parse(openedAt);
+    const windowStartIso = Number.isFinite(openedMs)
+      ? new Date(openedMs - 30_000).toISOString()
+      : openedAt;
+    const prevTrade = db.get<{ lastClosedAt: string | null }>(
+      `SELECT MAX(closed_at) AS lastClosedAt
+         FROM trades
+        WHERE trader_id = ?
+          AND symbol = ?
+          AND close_reason != 'manual_partial'
+          AND closed_at < ?`,
+      traderId,
+      symbol,
+      openedAt,
+    );
+    const prevClosedPos = db.get<{ lastOpenedAt: string | null }>(
+      `SELECT MAX(opened_at) AS lastOpenedAt
+         FROM positions
+        WHERE trader_id = ?
+          AND symbol = ?
+          AND status = 'closed'
+          AND opened_at < ?`,
+      traderId,
+      symbol,
+      openedAt,
+    );
+    let strictAfter: string | null = null;
+    for (const candidate of [prevTrade?.lastClosedAt, prevClosedPos?.lastOpenedAt]) {
+      if (candidate && candidate > windowStartIso && (!strictAfter || candidate > strictAfter)) {
+        strictAfter = candidate;
+      }
+    }
+    const timeCondition = strictAfter ? 'created_at > ?' : 'created_at >= ?';
+    const timeBound = strictAfter ?? windowStartIso;
+    const row = db.get<{ total: number | null }>(
       `SELECT SUM(COALESCE(fee, 0)) AS total
          FROM orders
         WHERE trader_id = ?
           AND symbol = ?
           AND purpose = 'entry'
-          AND status = 'FILLED'
+          AND (status = 'FILLED' OR filled_qty > 0)
           AND (
                 (? IS NOT NULL AND exchange_order_id = ?)
-             OR created_at >= ?
+             OR ${timeCondition}
           )`,
       traderId,
       symbol,
       entryId,
       entryId,
-      openedAt,
+      timeBound,
     );
     return Number(row?.total ?? 0);
   },

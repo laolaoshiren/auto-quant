@@ -28,7 +28,10 @@ import {
 } from './marketDataCache.js';
 
 export const V4_OPEN_FUNDING_CACHE_MAX_TTL_MS = 15 * 60_000;
-const MAX_LOOKBACK_MS = 90 * 24 * 3_600_000;
+/** 单标的资金费历史拉取失败后的冷却退避（60s），避免高频 HTTP 轮询持续轰炸失败标的。 */
+export const V4_OPEN_FUNDING_FAILURE_BACKOFF_MS = 60_000;
+/** 上限收紧至 40 天（960 小时 < 单次 `limit=1000`），确保 1h 结算周期币种永不静默截断。 */
+const MAX_LOOKBACK_MS = 40 * 24 * 3_600_000;
 const DEFAULT_LOOKBACK_MS = 7 * 24 * 3_600_000;
 
 interface OpenFundingCacheEntry {
@@ -40,6 +43,7 @@ interface OpenFundingCacheEntry {
 
 const openFundingCache = new Map<string, OpenFundingCacheEntry>();
 const openFundingInFlight = new Map<string, Promise<boolean>>();
+const openFundingFailUntil = new Map<string, number>();
 
 /** 同时兼容数据库行（snake_case）与视图模型（camelCase）的开放持仓输入形状。 */
 export interface OpenFundingPositionInput {
@@ -126,14 +130,18 @@ export function computeOpenAccruedFundingSync(input: {
     const openedMs = Date.parse(openedAt);
     if (!Number.isFinite(openedMs)) continue;
 
-    const entry = openFundingCache.get(cacheKey(exKey, sym));
+    const key = cacheKey(exKey, sym);
+    const failUntil = openFundingFailUntil.get(key) ?? 0;
+    const inBackoff = failUntil > nowMs;
+    const entry = openFundingCache.get(key);
     if (!entry) {
       anyCold = true;
-      missingSet.add(sym);
+      if (!inBackoff) missingSet.add(sym);
       if (!bySymbol.has(sym)) bySymbol.set(sym, 0);
       continue;
     }
-    if (entry.expiresAtMs <= nowMs || openedMs < entry.coveredFromMs - 60_000) {
+    const effectiveOpenedMs = Math.max(openedMs, nowMs - MAX_LOOKBACK_MS);
+    if (!inBackoff && (entry.expiresAtMs <= nowMs || effectiveOpenedMs < entry.coveredFromMs - 60_000)) {
       missingSet.add(sym);
     }
 
@@ -193,6 +201,15 @@ export async function warmOpenFundingHistory(input: {
 
   await mapWithConcurrency(uniqSyms, input.concurrency ?? 4, async (sym) => {
     const key = cacheKey(exKey, sym);
+    const failUntil = openFundingFailUntil.get(key);
+    if (failUntil !== undefined) {
+      if (failUntil > nowMs) {
+        failed += 1;
+        return;
+      }
+      openFundingFailUntil.delete(key);
+    }
+
     const existing = openFundingCache.get(key);
     if (
       existing &&
@@ -216,6 +233,7 @@ export async function warmOpenFundingHistory(input: {
       .then((rows) => {
         const merged = mergeHistoryPoints(existing?.history, rows);
         const storedAt = input.nowMs ?? Date.now();
+        openFundingFailUntil.delete(key);
         openFundingCache.set(key, {
           history: merged,
           coveredFromMs: existing ? Math.min(existing.coveredFromMs, startTime) : startTime,
@@ -227,7 +245,11 @@ export async function warmOpenFundingHistory(input: {
         });
         return true;
       })
-      .catch(() => false)
+      .catch(() => {
+        const failedAt = input.nowMs ?? Date.now();
+        openFundingFailUntil.set(key, failedAt + V4_OPEN_FUNDING_FAILURE_BACKOFF_MS);
+        return false;
+      })
       .finally(() => {
         openFundingInFlight.delete(key);
       });
@@ -290,4 +312,5 @@ export function estimateDailyFundingUsd(
 export function clearV4OpenFundingCacheForTest(): void {
   openFundingCache.clear();
   openFundingInFlight.clear();
+  openFundingFailUntil.clear();
 }

@@ -3278,6 +3278,7 @@ export class AutoTrader {
           executeReduce: (dec) => this.executeReduce(dec),
           executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
           drainSmartExecutionEvents: () => this.drainSmartExecutionEvents(),
+          isStopping: () => this.stopRequested,
         },
         {
           cycleNumber,
@@ -6871,7 +6872,44 @@ export class AutoTrader {
       emit: (level, message) => this.emit(level, message),
       recordOrder: (input) => this.recordOrder(input),
       feeForOrder: (symbol, orderId) => this.feeForOrder(symbol, orderId),
+      shouldAbort: () => this.stopRequested,
     };
+  }
+
+  /** 检查原 `closePosition: true` 止损单是否价位未变且仍在交易所活跃（用于 Maker-First 加减仓免去冗余撤重挂）。 */
+  private async isUnchangedClosePositionStopLive(
+    symbol: string,
+    localStop: number | null,
+    localStopOrderId: string | null,
+    nextStop: number | null,
+  ): Promise<boolean> {
+    if (
+      localStop === null ||
+      nextStop === null ||
+      !(localStop > 0) ||
+      !localStopOrderId ||
+      Math.abs(nextStop - localStop) > Math.max(localStop * 1e-8, 1e-12)
+    ) {
+      return false;
+    }
+    if (this.isDryRun) return true;
+    try {
+      const algos = await this.deps.broker.getOpenAlgoOrders(symbol);
+      return algos.some((o) => {
+        const id = String((o as { algoId?: string | number }).algoId ?? '');
+        const kind = String((o as { orderType?: string }).orderType ?? '');
+        const status = String((o as { algoStatus?: string }).algoStatus ?? '');
+        const closePos = Boolean((o as { closePosition?: boolean }).closePosition);
+        return (
+          id === localStopOrderId &&
+          kind.includes('STOP') &&
+          closePos &&
+          (status === 'NEW' || status === '')
+        );
+      });
+    } catch {
+      return false;
+    }
   }
 
   private recordSmartExecutionTelemetry(event: SmartExecutionTelemetryEvent): void {
@@ -8043,7 +8081,7 @@ export class AutoTrader {
         });
         filledQty = smartResult.filledQty;
         entryPrice = smartResult.avgPrice || price;
-        entryOrderId = smartResult.orderId;
+        entryOrderId = smartResult.firstFilledOrderId || smartResult.orderId;
 
         if (!(filledQty > 0)) {
           this.emit(
@@ -8946,14 +8984,29 @@ export class AutoTrader {
       );
     }
 
-    const protection = await this.replaceProtection({
-      symbol: decision.symbol,
-      side: local.side === 'long' ? 'long' : 'short',
-      quantity: newQty,
-      stop: stopForProtection,
-      target: decision.takeProfit ?? local.take_profit,
-      traderId,
-    });
+    const targetForAddProtection = decision.takeProfit ?? local.take_profit;
+    const keepLiveAddStop =
+      useMakerFirst &&
+      (await this.isUnchangedClosePositionStopLive(
+        decision.symbol,
+        local.stop_loss,
+        local.stop_order_id,
+        stopForProtection,
+      ));
+    const protection =
+      keepLiveAddStop && targetForAddProtection === null && local.take_profit === null
+        ? { stopPlaced: true, targetPlaced: false, settledImmediately: false, failures: [] as string[] }
+        : await this.replaceProtection({
+            symbol: decision.symbol,
+            side: local.side === 'long' ? 'long' : 'short',
+            quantity: newQty,
+            stop: keepLiveAddStop ? null : stopForProtection,
+            target: targetForAddProtection,
+            traderId,
+            ...(keepLiveAddStop
+              ? { preserveStop: { stop: local.stop_loss, stopOrderId: local.stop_order_id } }
+              : {}),
+          });
 
     if (protection.settledImmediately) {
       return {
@@ -9455,14 +9508,29 @@ export class AutoTrader {
       );
     }
 
-    const protection = await this.replaceProtection({
-      symbol: decision.symbol,
-      side: isLong ? 'long' : 'short',
-      quantity: remaining,
-      stop: stopForProtection,
-      target: decision.takeProfit ?? local.take_profit,
-      traderId,
-    });
+    const targetForReduceProtection = decision.takeProfit ?? local.take_profit;
+    const keepLiveReduceStop =
+      useMakerFirst &&
+      (await this.isUnchangedClosePositionStopLive(
+        decision.symbol,
+        local.stop_loss,
+        local.stop_order_id,
+        stopForProtection,
+      ));
+    const protection =
+      keepLiveReduceStop && targetForReduceProtection === null && local.take_profit === null
+        ? { stopPlaced: true, targetPlaced: false, settledImmediately: false, failures: [] as string[] }
+        : await this.replaceProtection({
+            symbol: decision.symbol,
+            side: isLong ? 'long' : 'short',
+            quantity: remaining,
+            stop: keepLiveReduceStop ? null : stopForProtection,
+            target: targetForReduceProtection,
+            traderId,
+            ...(keepLiveReduceStop
+              ? { preserveStop: { stop: local.stop_loss, stopOrderId: local.stop_order_id } }
+              : {}),
+          });
 
     if (protection.settledImmediately) {
       return {

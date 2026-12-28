@@ -19,6 +19,22 @@ const BOOK_TICKER_CACHE_TTL_MS = 2_000;
 const BOOK_TICKER_CACHE_MAX_ENTRIES = 200;
 const VALID_BINANCE_DEPTH_LIMITS = [5, 10, 20, 50, 100, 500, 1000] as const;
 
+type BookTickerCacheMap = Map<string, { value: BookTickerSnapshot; expiresAtMs: number }>;
+
+/**
+ * 进程级 BBO 共享缓存与并发单飞去重表（按 `${baseUrl}:${symbol}` 隔离主网/测试网）。
+ * 多台同机机器人（实盘 + 模拟盘）在 08:00 调仓窗口共享 2s BBO，削减约 80% 公开 BBO 权重；
+ * 在 `NODE_TEST_CONTEXT` 单测环境中自动退回实例级隔离，防止不同单测桩相互串扰。
+ */
+const sharedBookTickerCache: BookTickerCacheMap = new Map();
+const sharedBookTickerInFlight = new Map<string, Promise<BookTickerSnapshot | null>>();
+
+/** 清空进程级 `bookTicker` 共享缓存（仅供单测隔离使用）。 */
+export function clearBinanceBookTickerCacheForTest(): void {
+  sharedBookTickerCache.clear();
+  sharedBookTickerInFlight.clear();
+}
+
 /** Lightweight top-of-book (BBO) snapshot for Maker-First passive pegging. */
 export interface BookTickerSnapshot {
   bidPrice: number;
@@ -64,10 +80,8 @@ export class BinanceMarketData {
     string,
     { value: OrderBookDepthSnapshot; expiresAtMs: number }
   >();
-  private readonly bookTickerCache = new Map<
-    string,
-    { value: BookTickerSnapshot; expiresAtMs: number }
-  >();
+  private readonly bookTickerCache: BookTickerCacheMap = new Map();
+  private readonly bookTickerInFlight = new Map<string, Promise<BookTickerSnapshot | null>>();
 
   constructor(private readonly rest: BinanceRest) {}
 
@@ -321,64 +335,88 @@ export class BinanceMarketData {
 
   /**
    * Lightweight top-of-book BBO (`/fapi/v1/ticker/bookTicker?symbol=...`, weight 2)
-   * with a 2s bounded cache. Fail-open (`null`) on any network/parse error.
+   * with a 2s bounded module-level single-flight cache (keyed by `${baseUrl}:${symbol}`,
+   * falling back to per-instance isolation in `NODE_TEST_CONTEXT`). Fail-open (`null`) on error.
    */
   async bookTicker(symbol: string): Promise<BookTickerSnapshot | null> {
     const normalized = normalizeSymbol(symbol);
     if (!normalized) return null;
     const now = this.serverNowMs();
+    const useShared = !process.env.NODE_TEST_CONTEXT;
+    const cache = useShared ? sharedBookTickerCache : this.bookTickerCache;
+    const inFlightMap = useShared ? sharedBookTickerInFlight : this.bookTickerInFlight;
+    const rawBaseUrl = (this.rest as { baseUrl?: string }).baseUrl;
+    const baseUrl = typeof rawBaseUrl === 'string' && rawBaseUrl.length > 0 ? rawBaseUrl : 'default';
+    const key = useShared ? `${baseUrl}:${normalized}` : normalized;
 
-    const cached = this.bookTickerCache.get(normalized);
+    const cached = cache.get(key);
     if (cached) {
       if (cached.expiresAtMs > now) return cached.value;
-      this.bookTickerCache.delete(normalized);
+      cache.delete(key);
     }
 
-    try {
-      const response = await this.rest.publicGet<BinanceBookTicker>('/fapi/v1/ticker/bookTicker', {
-        symbol: normalized,
-      });
-      if (!response || typeof response !== 'object') return null;
-      const bidPrice = Number(response.bidPrice);
-      const askPrice = Number(response.askPrice);
-      if (
-        !Number.isFinite(bidPrice) ||
-        bidPrice <= 0 ||
-        !Number.isFinite(askPrice) ||
-        askPrice <= 0 ||
-        bidPrice > askPrice
-      ) {
-        return null;
-      }
-      const bidQty = Number(response.bidQty);
-      const askQty = Number(response.askQty);
-      const snapshot: BookTickerSnapshot = {
-        bidPrice,
-        askPrice,
-        ...(Number.isFinite(bidQty) && bidQty >= 0 ? { bidQty } : {}),
-        ...(Number.isFinite(askQty) && askQty >= 0 ? { askQty } : {}),
-      };
-      this.putBookTickerCache(normalized, snapshot, this.serverNowMs());
-      return snapshot;
-    } catch (error) {
-      log.debug(`bookTicker failed for ${normalized}: ${(error as Error).message}`);
-      return null;
+    const inflight = inFlightMap.get(key);
+    if (inflight) {
+      return inflight;
     }
+
+    const req = (async (): Promise<BookTickerSnapshot | null> => {
+      try {
+        const response = await this.rest.publicGet<BinanceBookTicker>('/fapi/v1/ticker/bookTicker', {
+          symbol: normalized,
+        });
+        if (!response || typeof response !== 'object') return null;
+        const bidPrice = Number(response.bidPrice);
+        const askPrice = Number(response.askPrice);
+        if (
+          !Number.isFinite(bidPrice) ||
+          bidPrice <= 0 ||
+          !Number.isFinite(askPrice) ||
+          askPrice <= 0 ||
+          bidPrice > askPrice
+        ) {
+          return null;
+        }
+        const bidQty = Number(response.bidQty);
+        const askQty = Number(response.askQty);
+        const snapshot: BookTickerSnapshot = {
+          bidPrice,
+          askPrice,
+          ...(Number.isFinite(bidQty) && bidQty >= 0 ? { bidQty } : {}),
+          ...(Number.isFinite(askQty) && askQty >= 0 ? { askQty } : {}),
+        };
+        this.putBookTickerCache(cache, key, snapshot, this.serverNowMs());
+        return snapshot;
+      } catch (error) {
+        log.debug(`bookTicker failed for ${normalized}: ${(error as Error).message}`);
+        return null;
+      } finally {
+        inFlightMap.delete(key);
+      }
+    })();
+
+    inFlightMap.set(key, req);
+    return req;
   }
 
-  private putBookTickerCache(key: string, value: BookTickerSnapshot, nowMs: number): void {
-    for (const [k, entry] of this.bookTickerCache.entries()) {
+  private putBookTickerCache(
+    cache: BookTickerCacheMap,
+    key: string,
+    value: BookTickerSnapshot,
+    nowMs: number,
+  ): void {
+    for (const [k, entry] of cache.entries()) {
       if (entry.expiresAtMs <= nowMs) {
-        this.bookTickerCache.delete(k);
+        cache.delete(k);
       }
     }
-    this.bookTickerCache.delete(key);
-    while (this.bookTickerCache.size >= BOOK_TICKER_CACHE_MAX_ENTRIES) {
-      const oldest = this.bookTickerCache.keys().next().value;
+    cache.delete(key);
+    while (cache.size >= BOOK_TICKER_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
-      this.bookTickerCache.delete(oldest);
+      cache.delete(oldest);
     }
-    this.bookTickerCache.set(key, { value, expiresAtMs: nowMs + BOOK_TICKER_CACHE_TTL_MS });
+    cache.set(key, { value, expiresAtMs: nowMs + BOOK_TICKER_CACHE_TTL_MS });
   }
 
   /**
