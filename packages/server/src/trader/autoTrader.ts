@@ -3277,6 +3277,7 @@ export class AutoTrader {
           executeAdd: (dec) => this.executeAdd(dec),
           executeReduce: (dec) => this.executeReduce(dec),
           executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+          drainSmartExecutionEvents: () => this.drainSmartExecutionEvents(),
         },
         {
           cycleNumber,

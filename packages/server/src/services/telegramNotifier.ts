@@ -35,11 +35,13 @@ import { fetchGuarded } from '../llm/http.js';
 import { createLogger } from '../logger.js';
 import {
   computeTraderStats,
+  exchanges,
   positions as positionStore,
   settings,
   traders as traderStore,
   trades as tradeStore,
 } from '../store/repositories.js';
+import { computeOpenAccruedFundingSync } from '../v4/fundingAccrual.js';
 import { readV4PortfolioState } from '../v4/stateStore.js';
 import {
   buildTradeClosedCardSvg,
@@ -659,9 +661,40 @@ export function readV4TelegramSnapshot(
     asFiniteNumber(execStats?.lastRebalanceMakerPct) ??
     (totalOrders > 0 ? Number(((makerFills / totalOrders) * 100).toFixed(2)) : null);
   const estimatedFeeSavedUsd = asFiniteNumber(execStats?.estimatedFeeSavedUsd);
-  const openAccruedFundingUsd = asFiniteNumber(
+  let openAccruedFundingUsd = asFiniteNumber(
     base.openAccruedFundingUsd ?? rawV2?.openAccruedFundingUsd,
   );
+  if (openAccruedFundingUsd === null) {
+    try {
+      const raw = settings.get(`v4_portfolio_state:${trader.id}`);
+      if (raw) {
+        const parsed = asRecordObject(JSON.parse(raw));
+        openAccruedFundingUsd = asFiniteNumber(parsed?.openAccruedFundingUsd);
+      }
+    } catch {
+      /* 忽略旧行或非 JSON */
+    }
+  }
+  if (openAccruedFundingUsd === null) {
+    const openPos = positionStore.open(trader.id);
+    if (openPos.length > 0) {
+      const fullTrader = traderStore.get(trader.id);
+      const isPaper = fullTrader ? (fullTrader.dryRun ?? true) : false;
+      if (isPaper) {
+        const exKey =
+          fullTrader?.exchangeAccountId !== null && fullTrader?.exchangeAccountId !== undefined
+            ? (exchanges.get(fullTrader.exchangeAccountId)?.exchange ?? 'binance')
+            : 'binance';
+        const accrued = computeOpenAccruedFundingSync({
+          exchangeKey: exKey,
+          positions: openPos,
+        });
+        if (accrued.totalSettlements > 0 || Math.abs(accrued.totalAccruedUsd) > 1e-9) {
+          openAccruedFundingUsd = accrued.totalAccruedUsd;
+        }
+      }
+    }
+  }
 
   const carryCounts = countSleeveSides(carryWeights);
   const trendCounts = countSleeveSides(trendWeights);

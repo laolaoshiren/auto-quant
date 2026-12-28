@@ -166,10 +166,16 @@ function parseRegimeSnapshot(raw: unknown): PersistedV4RegimeSnapshot | null {
 function parseDrawdownState(raw: unknown): PersistedV4DrawdownState | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  const hw = toFiniteNumber(o.highWaterEquityUsd, -1);
-  if (!(hw >= 0)) return null;
+  const hasHw =
+    typeof o.highWaterEquityUsd === 'number' &&
+    Number.isFinite(o.highWaterEquityUsd) &&
+    o.highWaterEquityUsd >= 0;
+  const hasBrake =
+    isDrawdownBrakeState(o.brakeState) ||
+    (typeof o.brakeScale === 'number' && Number.isFinite(o.brakeScale));
+  if (!hasHw && !hasBrake) return null;
   return {
-    highWaterEquityUsd: hw,
+    highWaterEquityUsd: hasHw ? (o.highWaterEquityUsd as number) : 0,
     currentDrawdownPct: Math.max(0, toFiniteNumber(o.currentDrawdownPct, 0)),
     brakeState: isDrawdownBrakeState(o.brakeState) ? o.brakeState : 'normal',
     brakeScale: toFiniteNumber(o.brakeScale, 1),

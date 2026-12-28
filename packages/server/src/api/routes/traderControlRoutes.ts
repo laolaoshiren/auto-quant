@@ -1,5 +1,6 @@
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
+  DEFAULT_PORTFOLIO_QUANT_PROFILE,
   MANAGED_RISK_PROFILES,
   PORTFOLIO_QUANT_PROFILES,
   StrategyConfigSchema,
@@ -9,15 +10,20 @@ import {
   buildPortfolioQuantDefaultConfig,
   clampAiNativeConfig,
   inferManagedRiskProfile,
+  inferPortfolioQuantProfile,
   isAiDriven,
   isAiNative,
+  isManagedRiskProfileId,
   isPortfolioQuant,
+  isPortfolioQuantProfileId,
   unboundedAiManagedConfig,
   usesManagedRiskProfile,
   usesModelPicker,
   type ManagedRiskProfileId,
+  type PortfolioQuantProfileId,
   type StrategyConfig,
   type Trader,
+  type TraderRiskProfileId,
 } from '@aq/shared';
 import { validateStartingBalance } from '../../binance/paperWallet.js';
 import { env } from '../../env.js';
@@ -158,7 +164,10 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
   }
 
-  function managedRiskProfileOf(trader: Pick<Trader, 'mode' | 'agentConfigJson'>): ManagedRiskProfileId | null {
+  function managedRiskProfileOf(trader: Pick<Trader, 'mode' | 'agentConfigJson'>): TraderRiskProfileId | null {
+    if (isPortfolioQuant(trader.mode)) {
+      return inferPortfolioQuantProfile(parseAgentConfig(trader.agentConfigJson));
+    }
     if (!usesManagedRiskProfile(trader.mode)) return null;
     return inferManagedRiskProfile(parseAgentConfig(trader.agentConfigJson));
   }
@@ -393,6 +402,13 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         400,
       );
     }
+    if (parsed.data.managedRiskProfile === 'adaptive' && !isPortfolioQuant(parsed.data.mode)) {
+      throw new AppError(
+        '「智能动态（adaptive）」风险档位仅适用于 V4 组合量化（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
+        400,
+      );
+    }
+
     if (isNativeMode && account != null && !account.testnet && parsed.data.experimentalLiveAck !== true) {
       throw new AppError(
         '「AI 原生（实验）」模式绑定真实非测试网交易所账户时，必须先显式确认实盘风险（experimentalLiveAck: true）。',
@@ -468,16 +484,26 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
      *   · `ai_managed` → `unboundedAiManagedConfig()`（单智能体口径）
      *   · `ai_team`    → `defaultAiTeamConfig()`（含**动态标的池**）
      */
-    let initialManagedProfile: ManagedRiskProfileId | null = null;
+    let initialManagedProfile: TraderRiskProfileId | null = null;
     if (isPortfolioQuant(parsed.data.mode)) {
-      initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+      const pqProfile: PortfolioQuantProfileId = isPortfolioQuantProfileId(
+        parsed.data.managedRiskProfile,
+      )
+        ? parsed.data.managedRiskProfile
+        : DEFAULT_PORTFOLIO_QUANT_PROFILE;
+      initialManagedProfile = pqProfile;
       traders.setAgentConfig(
         trader.id,
-        JSON.stringify(buildPortfolioQuantDefaultConfig(initialManagedProfile)),
+        JSON.stringify(buildPortfolioQuantDefaultConfig(pqProfile)),
       );
     } else if (usesManagedRiskProfile(parsed.data.mode)) {
-      initialManagedProfile = parsed.data.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
-      traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(initialManagedProfile)));
+      const managedProfile: ManagedRiskProfileId = isManagedRiskProfileId(
+        parsed.data.managedRiskProfile,
+      )
+        ? parsed.data.managedRiskProfile
+        : DEFAULT_MANAGED_RISK_PROFILE;
+      initialManagedProfile = managedProfile;
+      traders.setAgentConfig(trader.id, JSON.stringify(unboundedAiManagedConfig(managedProfile)));
       if (isManagedMode) {
         setAiManagedUsingPresetModel(trader.id, aiManagedUsesPreset);
       }
@@ -549,7 +575,12 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     if (parsed.data.managedRiskProfile !== undefined && !usesManagedRiskProfile(current.mode)) {
       return reply.code(400).send({
-        error: '只有智能托管（ai_managed）与纯量化（quant）模式支持风险护栏档位。',
+        error: '只有智能托管（ai_managed）、纯量化（quant）与 V4 组合量化（portfolio_quant）模式支持风险护栏档位。',
+      });
+    }
+    if (parsed.data.managedRiskProfile === 'adaptive' && !isPortfolioQuant(current.mode)) {
+      return reply.code(400).send({
+        error: '「智能动态（adaptive）」风险档位仅适用于 V4 组合量化（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
       });
     }
     if (parsed.data.aiNativeConfig !== undefined && !isNativeCurrent) {
@@ -710,9 +741,13 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       nextLiveConfig = updatedCfg;
       const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
       notes.push(
-        `V4 组合量化档位已切换为「${spec.label}」（总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 灾难止损 -${spec.catastropheStopPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+        `V4.5 组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
       );
-    } else if (managedRiskProfile !== undefined && usesManagedRiskProfile(current.mode)) {
+    } else if (
+      managedRiskProfile !== undefined &&
+      usesManagedRiskProfile(current.mode) &&
+      isManagedRiskProfileId(managedRiskProfile)
+    ) {
       const baseCfg = parseAgentConfig(current.agentConfigJson) ?? unboundedAiManagedConfig(managedRiskProfile);
       const updatedCfg = applyManagedRiskProfile(baseCfg, managedRiskProfile);
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));

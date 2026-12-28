@@ -193,17 +193,21 @@ test('★★★ `calibratedEquity` 与列表页「归属权益」必须是同一
    *
    * 服务端的 `attributedEquity()` 是：
    * ```
-   *   initialEquity + netRealizedPnl + unrealizedPnl
+   *   initialEquity + netRealizedPnl + safeFunding + unrealizedPnl
    * ```
    * 而详情页的 `calibratedEquity` 是：
    * ```
-   *   initialEquity + realized + unrealized
+   *   initialEquity + realized + openAccruedFunding + unrealized
    * ```
-   * 两者同构（`realized` 就是校准后的净额）。
+   * 两者同构（`realized` 就是校准后的净额；`openAccruedFunding` 仅模拟盘生效，实盘恒为 0 防双计）。
    */
   const page = codeOnly(PAGE);
   assert.ok(
-    /const calibratedEquity = initialEquity \+ realized \+ unrealized;/.test(page),
+    /const openAccruedFunding = isDryRun\s*\?/.test(page),
+    '★ openAccruedFunding 必须严格限定 isDryRun（实盘绝不双计资金费）',
+  );
+  assert.ok(
+    /const calibratedEquity = initialEquity \+ realized \+ openAccruedFunding \+ unrealized;/.test(page),
     '★ calibratedEquity 必须与 attributedEquity 同构',
   );
   const repo = readFileSync(
@@ -211,7 +215,7 @@ test('★★★ `calibratedEquity` 与列表页「归属权益」必须是同一
     'utf8',
   );
   assert.ok(
-    /return initialEquity \+ netRealizedPnl \+ unrealizedPnl;/.test(repo),
+    /return initialEquity \+ netRealizedPnl \+ safeFunding \+ unrealizedPnl;/.test(repo),
     '★ 服务端的 attributedEquity 仍是同一个公式',
   );
 });

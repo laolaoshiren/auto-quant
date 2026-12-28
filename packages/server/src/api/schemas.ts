@@ -1,9 +1,9 @@
 import {
   ExchangeIdSchema,
   LlmProtocolSchema,
-  ManagedRiskProfileSchema,
   StrategyConfigSchema,
   TimeframeSchema,
+  TraderRiskProfileSchema,
 } from '@aq/shared';
 import { z } from 'zod';
 import { env } from '../env.js';
@@ -297,14 +297,16 @@ export const TraderInputSchema = z.object({
    * - `'ai_managed'`：AI 智能托管 2.0；
    * - `'quant'`：纯量化确定性引擎（零 LLM）；
    * - `'ai_native'`：AI 原生（实验，全权工具化 + 物理安全带）；
-   * - `'portfolio_quant'`：V4 自研双引擎全天候组合量化（7d 资金费拥挤度套利 + Top12 宏观趋势 · 零 LLM）。
+   * - `'portfolio_quant'`：V4.5 自研三引擎全天候机构组合量化（资金费套利 2.0 + 宏观趋势 2.0 + 5d 跨截面动量 · 零 LLM）。
    */
   mode: z.enum(['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant']).default('strategy'),
   /**
-   * 风险护栏档位（`conservative` / `balanced` / `aggressive`）。
-   * 对 `ai_managed` 与 `quant` 生效，默认 `'balanced'`；支持运行中热切换。
+   * 风险护栏档位：
+   * - `ai_managed` / `quant`：`conservative` / `balanced` / `aggressive`（默认 `'balanced'`）；
+   * - `portfolio_quant`：`adaptive`（智能动态 · 旗舰，新建默认）/ `conservative` / `balanced` / `aggressive`；
+   * - 非 `portfolio_quant` 模式提交 `'adaptive'` 将在路由层返回 HTTP 400。
    */
-  managedRiskProfile: ManagedRiskProfileSchema.optional(),
+  managedRiskProfile: TraderRiskProfileSchema.optional(),
   /**
    * 仅当 `mode === 'ai_native'` 绑定真实非测试网交易所账户（或由模拟盘切实盘）时必填 `true`。
    */

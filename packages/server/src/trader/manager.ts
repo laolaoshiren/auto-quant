@@ -54,6 +54,7 @@ import {
 } from './aiNativeCycle.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
+import { computeOpenAccruedFundingSync } from '../v4/fundingAccrual.js';
 import { runSelfCheck } from './selfcheckRunner.js';
 
 const log = createLogger('manager');
@@ -825,7 +826,20 @@ export class TraderManager {
   private getOpenAccruedFunding?: TraderManagerOptions['getOpenAccruedFunding'];
 
   constructor(private readonly vault: Vault, options?: TraderManagerOptions) {
-    this.getOpenAccruedFunding = options?.getOpenAccruedFunding;
+    this.getOpenAccruedFunding =
+      options?.getOpenAccruedFunding ??
+      ((traderId, openPositions) => {
+        if (openPositions.length === 0) return 0;
+        const trader = traders.get(traderId);
+        const exchangeKey =
+          trader?.exchangeAccountId !== null && trader?.exchangeAccountId !== undefined
+            ? (exchanges.get(trader.exchangeAccountId)?.exchange ?? 'binance')
+            : 'binance';
+        return computeOpenAccruedFundingSync({
+          exchangeKey,
+          positions: openPositions,
+        }).totalAccruedUsd;
+      });
   }
 
   /** 挂载或更新模拟盘未平仓实时未结资金费提供者（仅作用于模拟盘钱包与归属权益，不影响实盘）。 */

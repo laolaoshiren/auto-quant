@@ -19,7 +19,15 @@ import { startSharedOiSurge, stopSharedOiSurge } from './radar/oiSurge.js';
 import { initSharedEventRadar, stopSharedEventRadar } from './radar/eventRadar.js';
 import { initSharedIntelHub, stopSharedIntelHub } from './radar/intelHub.js';
 import { TraderManager } from './trader/manager.js';
-import { backfillAiProviders, runtimeLogs, strategies } from './store/repositories.js';
+import {
+  backfillAiProviders,
+  exchanges,
+  positions as positionStore,
+  runtimeLogs,
+  strategies,
+  traders as traderStore,
+} from './store/repositories.js';
+import { computeOpenAccruedFundingSync, warmOpenFundingHistory } from './v4/fundingAccrual.js';
 import { defaultStrategyConfig } from '@aq/shared';
 
 const log = createLogger('main');
@@ -149,6 +157,48 @@ async function main(): Promise<void> {
 
   /* --- Services --------------------------------------------------------- */
   const manager = new TraderManager(vault);
+  manager.setOpenAccruedFundingProvider((traderId, openPositions) => {
+    if (openPositions.length === 0) return 0;
+    const trader = traderStore.get(traderId);
+    const exchangeKey =
+      trader?.exchangeAccountId !== null && trader?.exchangeAccountId !== undefined
+        ? (exchanges.get(trader.exchangeAccountId)?.exchange ?? 'binance')
+        : 'binance';
+    return computeOpenAccruedFundingSync({
+      exchangeKey,
+      positions: openPositions,
+    }).totalAccruedUsd;
+  });
+
+  // 模拟盘未结资金费历史后台轻预热（15m 节拍 + 单飞去重 + 整点 :00:08 缓存，6 台 V4 仅 ~12-16 权重/小时，零阻塞 HTTP）
+  const warmAllPaperOpenFunding = (): void => {
+    const binanceSymbols = new Set<string>();
+    let oldestMs = Date.now();
+    for (const trader of traderStore.list()) {
+      const isPaper = trader.dryRun ?? env.dryRun;
+      if (!isPaper) continue;
+      const exKey =
+        trader.exchangeAccountId !== null
+          ? (exchanges.get(trader.exchangeAccountId)?.exchange ?? 'binance')
+          : 'binance';
+      if (exKey !== 'binance') continue;
+      for (const pos of positionStore.open(trader.id)) {
+        binanceSymbols.add(pos.symbol);
+        const ms = Date.parse(pos.opened_at);
+        if (Number.isFinite(ms) && ms > 0 && ms < oldestMs) oldestMs = ms;
+      }
+    }
+    if (binanceSymbols.size === 0) return;
+    void warmOpenFundingHistory({
+      exchangeKey: 'binance',
+      market: publicConnection.market,
+      symbols: [...binanceSymbols],
+      oldestOpenedAtMs: oldestMs,
+    }).catch(() => undefined);
+  };
+  const paperFundingWarmTimer = setInterval(warmAllPaperOpenFunding, 15 * 60_000);
+  paperFundingWarmTimer.unref();
+
   const balance = new BalanceService(vault);
   const telegramNotifier = initTelegramNotifier(vault);
   const eventRadar = initSharedEventRadar({
@@ -215,6 +265,7 @@ async function main(): Promise<void> {
       void manager
         .reconcileAllTraders()
         .catch((error) => log.warn(`启动对账失败：${(error as Error).message}`));
+      warmAllPaperOpenFunding();
     }, 4000);
 
     if (process.env.AQ_GATEWAY_CONTRACT === 'on') {
@@ -267,6 +318,7 @@ async function main(): Promise<void> {
     log.info(`收到 ${signal} 信号，正在关闭`);
     try {
       clearInterval(dbMaintenanceTimer);
+      clearInterval(paperFundingWarmTimer);
       if (degradedRecoveryTimer) clearTimeout(degradedRecoveryTimer);
       counterfactualScheduler?.stop();
       /*

@@ -11,8 +11,15 @@ import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { Vault, hashPassword } from '../crypto/vault.js';
 import { closeDb, getDb, initDb } from '../db/index.js';
 import type { BalanceService } from '../services/balance.js';
-import { aiModels, decisions, exchanges, settings, strategies, traders, users } from '../store/repositories.js';
+import { aiModels, decisions, exchanges, positions, settings, strategies, trades, traders, users } from '../store/repositories.js';
 import type { TraderManager } from '../trader/manager.js';
+import type { MarketPort } from '../market/port.js';
+import {
+  clearV4OpenFundingCacheForTest,
+  emptyV4ExecutionStats,
+  warmOpenFundingHistory,
+  writeV4PortfolioState,
+} from '../v4/index.js';
 import { AppError, buildServer, type ApiDependencies } from './server.js';
 
 const OWNER = 'trader_control_owner';
@@ -56,6 +63,12 @@ function stubDependencies(withStaticDir: string): ApiDependencies {
       isRunning: (id: number) => runningSet.has(id),
       isStarting: (id: number) => startingSet.has(id),
       dryRunOf: () => null,
+      readCircuitBreaker: () => null,
+      leverageCap: () => null,
+      paperStartingBalanceOf: (id: number) => {
+        const row = traders.get(id);
+        return row?.paperStartingBalance || row?.initialEquity || 1000;
+      },
       invalidateConnectionsForAccount: () => 0,
       startTraderAsync: (id: number, dryRun: boolean) => startBehavior(id, dryRun),
       prepareAndStartTraderAsync: async (
@@ -75,7 +88,12 @@ function stubDependencies(withStaticDir: string): ApiDependencies {
       applyLiveUpdate: () => false,
     } as unknown as TraderManager,
     jwtSecret: JWT_SECRET,
-    publicConnection: { environment: 'demo' } as unknown as ExchangeConnection,
+    publicConnection: {
+      environment: 'demo',
+      market: {
+        premiumIndex: async () => [],
+      },
+    } as unknown as ExchangeConnection,
     balance: {
       invalidate: () => undefined,
       invalidateAll: () => undefined,
@@ -519,4 +537,300 @@ test('PUT /api/traders/order 需鉴权、去重落库并经 GET /api/catalog 回
   });
   assert.equal(catalog.statusCode, 200);
   assert.deepEqual((catalog.json() as { traderOrder?: number[] }).traderOrder, [29, 21, 27, 25]);
+});
+
+test('V4.5 API：adaptive 档位仅允许 portfolio_quant（默认 adaptive），非 V4 拒绝 400，且 /v4-state 返回 engineVersion: 2 机构遥测与实时纸面资金费', async () => {
+  clearV4OpenFundingCacheForTest();
+  seedModel('deepseek-chat', '默认模型');
+
+  // 1) 新建 portfolio_quant 省略 managedRiskProfile → 默认 'adaptive'
+  const createV4 = await app.inject({
+    method: 'POST',
+    url: '/api/traders',
+    headers: auth(),
+    payload: {
+      name: 'V4.5 旗舰测试机',
+      mode: 'portfolio_quant',
+      exchangeAccountId: null,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      paperStartingBalance: 1000,
+      dryRun: true,
+    },
+  });
+  assert.equal(createV4.statusCode, 200, createV4.payload);
+  const v4Bot = createV4.json() as { id: number; managedRiskProfile: string };
+  assert.equal(v4Bot.managedRiskProfile, 'adaptive');
+
+  // GET /api/traders 回读同样必须为 'adaptive'（回归修复 managedRiskProfileOf 误回落）
+  const listRes = await app.inject({ method: 'GET', url: '/api/traders', headers: auth() });
+  assert.equal(listRes.statusCode, 200);
+  const listedV4 = (listRes.json() as Array<{ id: number; managedRiskProfile: string }>).find(
+    (t) => t.id === v4Bot.id,
+  );
+  assert.equal(listedV4?.managedRiskProfile, 'adaptive');
+
+  // 2) 非 portfolio_quant 创建或 PATCH 提交 'adaptive' 必须返回 HTTP 400 + 清晰中文提示
+  for (const nonV4Mode of ['ai_managed', 'quant'] as const) {
+    const badCreate = await app.inject({
+      method: 'POST',
+      url: '/api/traders',
+      headers: auth(),
+      payload: {
+        name: `非法_${nonV4Mode}`,
+        mode: nonV4Mode,
+        managedRiskProfile: 'adaptive',
+        exchangeAccountId: null,
+        strategyId: null,
+        cycleIntervalMinutes: 15,
+        paperStartingBalance: 100,
+        dryRun: true,
+      },
+    });
+    assert.equal(badCreate.statusCode, 400, `${nonV4Mode} 创建 adaptive 应返回 400`);
+    assert.match(badCreate.payload, /portfolio_quant|V4/);
+
+    const okCreate = await app.inject({
+      method: 'POST',
+      url: '/api/traders',
+      headers: auth(),
+      payload: {
+        name: `正常_${nonV4Mode}`,
+        mode: nonV4Mode,
+        managedRiskProfile: 'balanced',
+        exchangeAccountId: null,
+        strategyId: null,
+        cycleIntervalMinutes: 15,
+        paperStartingBalance: 100,
+        dryRun: true,
+      },
+    });
+    assert.equal(okCreate.statusCode, 200);
+    const createdId = (okCreate.json() as { id: number }).id;
+
+    const badPatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/traders/${createdId}`,
+      headers: auth(),
+      payload: { managedRiskProfile: 'adaptive' },
+    });
+    assert.equal(badPatch.statusCode, 400, `${nonV4Mode} PATCH adaptive 应返回 400`);
+    assert.match(badPatch.payload, /portfolio_quant|V4/);
+  }
+
+  // 3) V4 机器人热切档位（adaptive -> balanced -> adaptive）正常 200
+  const switchBalanced = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${v4Bot.id}`,
+    headers: auth(),
+    payload: { managedRiskProfile: 'balanced' },
+  });
+  assert.equal(switchBalanced.statusCode, 200);
+  assert.equal((switchBalanced.json() as { managedRiskProfile: string }).managedRiskProfile, 'balanced');
+
+  const switchBack = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${v4Bot.id}`,
+    headers: auth(),
+    payload: { managedRiskProfile: 'adaptive' },
+  });
+  assert.equal(switchBack.statusCode, 200);
+  assert.equal((switchBack.json() as { managedRiskProfile: string }).managedRiskProfile, 'adaptive');
+
+  // 4) 写入 V2 持久化状态 + 模拟盘未平仓 + 预热资金费历史，核查 /v4-state、/positions、/stats 实时资金费与机构遥测
+  const nowMs = Date.now();
+  const openedIso = new Date(nowMs - 24 * 3_600_000).toISOString();
+  const posId = positions.insert({
+    traderId: v4Bot.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    leverage: 3,
+    marginUsed: 333.33,
+    liquidationPrice: 67,
+    stopLoss: 82,
+    takeProfit: null,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'V4.5 test',
+  });
+  getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', openedIso, posId);
+  trades.insert({
+    traderId: v4Bot.id,
+    symbol: 'ETHUSDT',
+    side: 'short',
+    quantity: 0.1,
+    entryPrice: 2500,
+    exitPrice: 2450,
+    leverage: 3,
+    grossPnl: 5,
+    entryFee: 0.05,
+    exitFee: 0.05,
+    fundingFee: 1.25,
+    closeReason: 'model_decision',
+    openedAt: new Date(nowMs - 48 * 3_600_000).toISOString(),
+    closedAt: new Date(nowMs - 12 * 3_600_000).toISOString(),
+  });
+
+  // 预热 SOLUSDT 负资金费历史（多头 1000U × (-0.001) × 2 次结算 → 收息 +$2.00）
+  await warmOpenFundingHistory({
+    exchangeKey: 'binance',
+    market: {
+      fundingRateHistory: async () => [
+        { fundingTime: nowMs - 16 * 3_600_000, fundingRate: -0.001 },
+        { fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.001 },
+      ],
+    } as unknown as MarketPort,
+    symbols: ['SOLUSDT'],
+    oldestOpenedAtMs: nowMs - 24 * 3_600_000,
+    nowMs,
+  });
+
+  writeV4PortfolioState(v4Bot.id, {
+    version: 2,
+    lastTrendRebalanceMs: nowMs - 2 * 3_600_000,
+    lastCarryRebalanceMs: nowMs - 10 * 3_600_000,
+    lastCsmomRebalanceMs: nowMs - 2 * 3_600_000,
+    lastAppliedProfile: 'adaptive',
+    heldCarryLongs: ['SOLUSDT'],
+    heldCarryShorts: ['ADAUSDT'],
+    heldCsmomLongs: ['SOLUSDT'],
+    heldCsmomShorts: ['XRPUSDT'],
+    cachedTrendWeights: { SOLUSDT: 0.2 },
+    cachedCarryWeights: { SOLUSDT: 0.25, ADAUSDT: -0.25 },
+    cachedCsmomWeights: { SOLUSDT: 0.15, XRPUSDT: -0.15 },
+    regimeSnapshot: {
+      regime: 'trending',
+      regimeLabel: '强趋势驱动',
+      postureSummary: '主流趋势方向一致，三引擎顺势放大复利敞口',
+      meanAbsTrendSignal: 0.68,
+      realizedVolPct: 36.2,
+      targetVolPct: 40,
+      volScale: 1.1,
+      netBetaToBtc: 0.22,
+      computedAtMs: nowMs,
+    },
+    drawdownState: {
+      highWaterEquityUsd: 1050,
+      currentDrawdownPct: 4.5,
+      brakeState: 'normal',
+      brakeScale: 1,
+      brakeLabel: '正常 100%',
+      updatedAtMs: nowMs,
+    },
+    executionStats: {
+      ...emptyV4ExecutionStats(),
+      totalOrders: 6,
+      makerFills: 4,
+      takerFallbacks: 2,
+      makerNotionalUsd: 800,
+      takerNotionalUsd: 200,
+      estimatedFeeSavedUsd: 0.24,
+      lastRebalanceMakerPct: 80,
+      updatedAtMs: nowMs,
+    },
+    skippedByMinNotional: [],
+    lastUpdatedAt: new Date(nowMs).toISOString(),
+  });
+
+  const v4StateRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v4Bot.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(v4StateRes.statusCode, 200, v4StateRes.payload);
+  const overview = v4StateRes.json() as {
+    engineVersion: number;
+    profileId: string;
+    regime: { regime: string; volScale: number; realizedVolPct: number; targetVolPct: number };
+    sleeves: Array<{ id: string; enabled: boolean }>;
+    funding: {
+      openAccruedFundingUsd: number;
+      realizedFundingUsd: number;
+      totalNetFundingUsd: number;
+      source: string;
+    };
+    execution: {
+      makerFirstEnabled: boolean;
+      totalOrders: number;
+      makerFills: number;
+      makerFillRatePct: number;
+      estimatedFeeSavedUsd: number;
+    };
+    allocations: Array<{
+      symbol: string;
+      source: string;
+      csmomContribution?: number;
+      activeSleeves?: string[];
+      accruedFundingUsd?: number;
+    }>;
+  };
+  assert.equal(overview.engineVersion, 2);
+  assert.equal(overview.profileId, 'adaptive');
+  assert.equal(overview.regime.regime, 'trending');
+  assert.equal(overview.regime.realizedVolPct, 36.2);
+  assert.equal(overview.regime.targetVolPct, 40);
+  assert.deepEqual(
+    overview.sleeves.map((s) => s.id),
+    ['carry', 'trend', 'csmom'],
+  );
+  assert.ok(Math.abs(overview.funding.openAccruedFundingUsd - 2.0) < 1e-6);
+  assert.ok(Math.abs(overview.funding.realizedFundingUsd - 1.25) < 1e-6);
+  assert.ok(Math.abs(overview.funding.totalNetFundingUsd - 3.25) < 1e-6);
+  assert.equal(overview.funding.source, 'exact_history');
+  assert.equal(overview.execution.makerFirstEnabled, true);
+  assert.equal(overview.execution.makerFillRatePct, 80);
+  assert.equal(overview.execution.estimatedFeeSavedUsd, 0.24);
+
+  const solAlloc = overview.allocations.find((a) => a.symbol === 'SOLUSDT');
+  assert.ok(solAlloc, 'SOLUSDT 应出现在目标权重矩阵');
+  assert.equal(solAlloc!.source, 'multi');
+  assert.deepEqual(solAlloc!.activeSleeves, ['carry', 'trend', 'csmom']);
+  assert.ok((solAlloc!.csmomContribution ?? 0) > 0);
+  assert.ok(Math.abs((solAlloc!.accruedFundingUsd ?? 0) - 2.0) < 1e-6);
+
+  const xrpAlloc = overview.allocations.find((a) => a.symbol === 'XRPUSDT');
+  assert.equal(xrpAlloc?.source, 'csmom');
+
+  // /positions（未运行模拟盘读本地镜像）应返回 accruedFundingUsd = +2.0
+  const posRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v4Bot.id}/positions`,
+    headers: auth(),
+  });
+  assert.equal(posRes.statusCode, 200);
+  const posList = posRes.json() as Array<{ symbol: string; accruedFundingUsd?: number }>;
+  assert.equal(posList.length, 1);
+  assert.ok(Math.abs((posList[0]!.accruedFundingUsd ?? 0) - 2.0) < 1e-6);
+
+  // /stats 归属权益应纳入模拟盘未结资金费 +2.0：1000 + (5 - 0.1 + 1.25) + 2.0 = 1008.15
+  const statsRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v4Bot.id}/stats`,
+    headers: auth(),
+  });
+  assert.equal(statsRes.statusCode, 200);
+  const statsBody = statsRes.json() as { equity: number; realizedPnl: number };
+  assert.ok(Math.abs(statsBody.realizedPnl - 6.15) < 1e-6);
+  assert.ok(Math.abs(statsBody.equity - 1008.15) < 1e-6);
+
+  // /account（运行中模拟盘）钱包余额应同样纳入未结资金费 +2.0（1000 + 6.15 + 2.0 = 1008.15）
+  runningSet.add(v4Bot.id);
+  const accRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v4Bot.id}/account`,
+    headers: auth(),
+  });
+  assert.equal(accRes.statusCode, 200, accRes.payload);
+  const accBody = accRes.json() as {
+    live: boolean;
+    account: { walletBalance: number; equity: number } | null;
+    positions: Array<{ symbol: string; accruedFundingUsd?: number }>;
+  };
+  assert.equal(accBody.live, true);
+  assert.ok(accBody.account !== null);
+  assert.ok(Math.abs(accBody.account!.walletBalance - 1008.15) < 1e-6);
+  assert.ok(Math.abs((accBody.positions[0]?.accruedFundingUsd ?? 0) - 2.0) < 1e-6);
+  runningSet.delete(v4Bot.id);
 });

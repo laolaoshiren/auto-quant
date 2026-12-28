@@ -707,7 +707,17 @@ export function TraderPage() {
    * `todayPnl = equity − 今日基线`、`totalReturnPercent` 也基于 `equity`。
    * 也就是说：这一处是**全卡唯一的例外**，改完三者才一致。
    */
-  const totalPnl = realized + unrealized;
+  const openAccruedFunding = isDryRun
+    ? ownPositions.reduce(
+        (sum, p) =>
+          sum +
+          (typeof p.accruedFundingUsd === 'number' && Number.isFinite(p.accruedFundingUsd)
+            ? p.accruedFundingUsd
+            : 0),
+        0,
+      )
+    : 0;
+  const totalPnl = realized + openAccruedFunding + unrealized;
   /*
    * ⚠️ **卡片上的三个数必须同口径 —— 否则它们之差就是账本的那个 gap。**
    *
@@ -716,13 +726,14 @@ export function TraderPage() {
    * 走未校准的账本权益（`stats.equity`，里面含 `platformNet`）。
    * 三个数的差恰好等于 `ledger.gap`（当时 0.175728）。
    *
-   * 修法：用**同一个** `realized`（已校准）与**同一个** `unrealized`（实时）
+   * 修法：用**同一个** `realized`（已校准）、`openAccruedFunding`（仅模拟盘未结资金费，与
+   * 服务端 `attributedEquity` 严格同构；实盘恒为 0 防双计）与**同一个** `unrealized`（实时）
    * 重算"归属权益"，让卡片的每个数都从它派生。
    * 服务端的 `computeTraderStats` 本身没算错 —— 它只是不知道账本已被校准，
    * 所以这一层校准只能在前端做（或者把校准下沉到服务端，那是更大的改动）。
    */
   const initialEquity = trader?.initialEquity ?? 0;
-  const calibratedEquity = initialEquity + realized + unrealized;
+  const calibratedEquity = initialEquity + realized + openAccruedFunding + unrealized;
   const effectiveLeverage = computeEffectiveLeverage(notional, calibratedEquity);
   const cardReturnPercent = initialEquity > 0 ? ((calibratedEquity - initialEquity) / initialEquity) * 100 : 0;
   // Real counts straight from the API. Deriving them from `winRatePercent` was
