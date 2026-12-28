@@ -37,6 +37,8 @@ export interface SymbolInfo {
   contractSize: number;
   /** Scheduled delivery/delisting epoch ms (`0` or far-future placeholder for standard perps). */
   deliveryDate?: number;
+  /** Contract listing / onboard epoch ms from exchangeInfo (used for maturity gating; omitted when unavailable). */
+  onboardDate?: number;
 }
 
 /** Everything derived for one timeframe of one symbol. */

@@ -534,6 +534,40 @@ export const MANAGED_RISK_PROFILE_IDS = ['conservative', 'balanced', 'aggressive
 export const ManagedRiskProfileSchema = z.enum(MANAGED_RISK_PROFILE_IDS);
 export type ManagedRiskProfileId = z.infer<typeof ManagedRiskProfileSchema>;
 
+/**
+ * AutoQuant V4.5 机构多引擎组合量化风险档位（4 档，旗舰 `adaptive` 置首）。
+ *
+ * ⚠️ 严格与 3 档 `MANAGED_RISK_PROFILE_IDS`（智能托管 / 纯量化 / WFO 回测）分离，
+ * 避免 `'adaptive'` 污染非 V4 模式的穷尽 `Record<ManagedRiskProfileId, ...>` 映射。
+ */
+export const PORTFOLIO_QUANT_PROFILE_IDS = [
+  'adaptive',
+  'conservative',
+  'balanced',
+  'aggressive',
+] as const;
+export const PortfolioQuantProfileSchema = z.enum(PORTFOLIO_QUANT_PROFILE_IDS);
+/** @public 公共契约：V4.5 组合量化 4 档风险档位 ID（与 `PortfolioQuantProfileSchema` 成对）。 */
+export type PortfolioQuantProfileId = z.infer<typeof PortfolioQuantProfileSchema>;
+
+/** 全系统机器人风险档位联合 Schema（托管/纯量化 3 档 ∪ V4 组合量化 4 档）。 */
+export const TraderRiskProfileSchema = PortfolioQuantProfileSchema;
+/** @public 公共契约：跨模式机器人风险档位联合类型（与 `TraderRiskProfileSchema` 成对）。 */
+export type TraderRiskProfileId = PortfolioQuantProfileId;
+
+/** 新建 V4.5 组合量化机器人的默认旗舰档位（存量缺省配置推断仍安全回落 `'balanced'`）。 */
+export const DEFAULT_PORTFOLIO_QUANT_PROFILE: PortfolioQuantProfileId = 'adaptive';
+
+/** 类型守卫：判断值是否为智能托管 / 纯量化 3 档风险护栏 ID。 */
+export function isManagedRiskProfileId(v: unknown): v is ManagedRiskProfileId {
+  return v === 'conservative' || v === 'balanced' || v === 'aggressive';
+}
+
+/** 类型守卫：判断值是否为 V4 组合量化 4 档风险档位 ID。 */
+export function isPortfolioQuantProfileId(v: unknown): v is PortfolioQuantProfileId {
+  return v === 'adaptive' || v === 'conservative' || v === 'balanced' || v === 'aggressive';
+}
+
 export interface ManagedRiskProfileSpec {
   id: ManagedRiskProfileId;
   label: string;
@@ -740,8 +774,8 @@ export const StrategyConfigSchema = z.object({
   description: z.string().max(500).default(''),
 
   tradingMode: TradingModeSchema.default('conservative'),
-  /** 智能托管 2.0 风险护栏档位（可选，缺省按风险控制参数自动推断，不破坏存量 JSON）。 */
-  managedRiskProfile: ManagedRiskProfileSchema.optional(),
+  /** 风险护栏档位（托管/纯量化仅 3 档；V4 组合量化支持 4 档含 `adaptive`；缺省按风险参数或模式安全推断，不破坏存量 JSON）。 */
+  managedRiskProfile: TraderRiskProfileSchema.optional(),
 
   coinSource: CoinSourceConfigSchema.prefault({}),
   indicators: IndicatorConfigSchema.prefault({}),
@@ -885,18 +919,40 @@ export const AI_MANAGED_HARD_LIMITS = {
 
 /**
  * 从智能托管配置中推断当前生效的风险护栏档位（优先读取显式字段，兼容历史未落库该字段的老配置）。
+ * 若误传入仅属于 V4 组合量化的 `'adaptive'`，防御性收窄回落 `'balanced'`。
  */
 export function inferManagedRiskProfile(
   config: StrategyConfig | null | undefined,
 ): ManagedRiskProfileId {
   if (!config) return DEFAULT_MANAGED_RISK_PROFILE;
-  if (config.managedRiskProfile && MANAGED_RISK_PROFILES[config.managedRiskProfile]) {
+  if (isManagedRiskProfileId(config.managedRiskProfile)) {
     return config.managedRiskProfile;
+  }
+  if (config.managedRiskProfile === 'adaptive') {
+    return DEFAULT_MANAGED_RISK_PROFILE;
   }
   const rc = config.riskControl;
   if (rc.btcEthMaxLeverage >= 25 || rc.altcoinMaxLeverage >= 12) return 'aggressive';
   if (rc.btcEthMaxLeverage >= 15 || rc.altcoinMaxLeverage >= 8) return 'balanced';
   return 'conservative';
+}
+
+/**
+ * 从 V4 组合量化配置中安全解析当前生效档位。
+ * 存量配置若缺少 `managedRiskProfile` 或为无法识别的值，一律回落 `'balanced'`，
+ * 保证既有线上 V4 机器人零静默漂移。
+ */
+export function inferPortfolioQuantProfile(
+  config:
+    | Pick<StrategyConfig, 'managedRiskProfile'>
+    | { managedRiskProfile?: unknown }
+    | null
+    | undefined,
+): PortfolioQuantProfileId {
+  if (config && isPortfolioQuantProfileId(config.managedRiskProfile)) {
+    return config.managedRiskProfile;
+  }
+  return 'balanced';
 }
 
 /**
@@ -933,10 +989,16 @@ export function applyManagedRiskProfile(
 }
 
 /**
- * 取指定托管风险档位对应的物理硬上限（未指定时默认 `balanced`，保证旧数据与未显式选激进档的机器人不越界）。
+ * 取指定托管风险档位对应的物理硬上限（未指定或误传入 V4 专属 `'adaptive'` 时安全回落 `balanced`，
+ * 保证旧数据与非激进档机器人绝不越界）。
  */
-export function managedProfileLimitsFor(profile?: ManagedRiskProfileId) {
-  return MANAGED_RISK_PROFILES[profile ?? DEFAULT_MANAGED_RISK_PROFILE];
+export function managedProfileLimitsFor(
+  profile?: TraderRiskProfileId | string | null,
+): ManagedRiskProfileSpec {
+  const id: ManagedRiskProfileId = isManagedRiskProfileId(profile)
+    ? profile
+    : DEFAULT_MANAGED_RISK_PROFILE;
+  return MANAGED_RISK_PROFILES[id];
 }
 
 /**
@@ -952,7 +1014,9 @@ export function managedProfileLimitsFor(profile?: ManagedRiskProfileId) {
 export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig {
   const rc = config.riskControl;
   const cb = config.circuitBreaker;
-  const resolvedProfile = config.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+  const resolvedProfile: ManagedRiskProfileId = isManagedRiskProfileId(config.managedRiskProfile)
+    ? config.managedRiskProfile
+    : DEFAULT_MANAGED_RISK_PROFILE;
   const limits = managedProfileLimitsFor(resolvedProfile);
   const dailyLoss =
     cb.maxDailyLossPercent <= 0 || cb.maxDailyLossPercent > limits.maxDailyLossPercent
@@ -994,6 +1058,7 @@ export function clampAiManagedHardLimits(config: StrategyConfig): StrategyConfig
 
   return {
     ...config,
+    ...(config.managedRiskProfile === 'adaptive' ? { managedRiskProfile: resolvedProfile } : {}),
     riskControl: {
       ...rc,
       requireStopLoss: true,
@@ -1309,127 +1374,251 @@ export function clampAiNativeConfig(cfg: StrategyConfig): StrategyConfig {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  AutoQuant V4: Dual-Sleeve Portfolio Quant (Carry 7d + Macro CTA Trend)     */
+/*  AutoQuant V4.5: Institutional 3-Sleeve Portfolio Quant                     */
+/*  (Carry 2.0 + Macro CTA Trend 2.0 + 5d CSMOM + Cov VolTarget + DD Brake)    */
 /* -------------------------------------------------------------------------- */
 
 export interface PortfolioQuantProfileSpec {
-  id: ManagedRiskProfileId;
+  id: PortfolioQuantProfileId;
   label: string;
+  /** 紧凑短标签（列表徽章与切换按钮展示）。 */
+  shortLabel: string;
   tagline: string;
+  /** 档位详细说明（与 `tagline` 同源，供卡片与弹窗展示）。 */
+  description: string;
   /** 组合总杠杆硬帽（多空名义绝对值之和 / 权益）。 */
   maxGrossLeverage: number;
-  /** 引擎 B（Top12 宏观 CTA 趋势）组合权重缩放系数。 */
+  /** 引擎 B（Top12 宏观 CTA 趋势 2.0）组合权重缩放系数。 */
   ctaScale: number;
-  /** 引擎 A（7d 资金费拥挤度套利）组合权重缩放系数。 */
+  /** 引擎 A（7d/3d 资金费拥挤度套利 2.0）组合权重缩放系数。 */
   carryScale: number;
+  /** 引擎 C（5d 跨截面动量 CSMOM）组合权重缩放系数。 */
+  csmomScale: number;
   /** 单币种净敞口占权益硬上限（如 0.28 = 28%）。 */
   maxSingleWeight: number;
-  /** 交易所侧灾难硬止损百分比（默认 15%，防黑天鹅爆仓且不扼杀大趋势）。 */
+  /** 交易所侧灾难硬止损回退百分比（默认 20%，实际按标的日化波动自适应计算于 [16%, 24%]）。 */
   catastropheStopPct: number;
-  /** 默认单仓逐仓杠杆（满足强平距 ≥ 2.0×灾难止损）。 */
+  /** 波动自适应灾难止损的日化波动倍数（4.0 × dailyVol）。 */
+  catastropheStopVolMult: number;
+  /** 波动自适应灾难止损下限（% 价格，16%）。 */
+  catastropheStopMinPct: number;
+  /** 波动自适应灾难止损上限（% 价格，24%）。 */
+  catastropheStopMaxPct: number;
+  /** 事前协方差组合目标年化波动率（小数，如 0.40 = 40%）。 */
+  targetPortAnnVol: number;
+  /** 事前控波缩放系数下限（如 0.50）。 */
+  minVolScale: number;
+  /** 事前控波缩放系数上限（如 1.55）。 */
+  maxVolScale: number;
+  /** 平滑回撤制动起始阈值（% 回撤，如 12 表示 12% 回撤起线性降风险）。 */
+  ddBrakeStartPct: number;
+  /** 平滑回撤制动满载阈值（% 回撤，如 26 表示 26% 回撤触达底仓系数）。 */
+  ddBrakeEndPct: number;
+  /** 平滑回撤制动最低缩放地板（如 0.55）。 */
+  ddBrakeFloor: number;
+  /** 默认单仓逐仓杠杆（满足强平距 ≥ 1.45×..2.0×灾难止损）。 */
   defaultLeverage: number;
   /** 单仓杠杆硬上限。 */
   maxLeverage: number;
   /** 引擎 B（宏观趋势）重算间隔（小时）。 */
   trendRebalanceHours: number;
+  /** 引擎 C（跨截面动量 CSMOM）重算间隔（小时）。 */
+  csmomRebalanceHours: number;
   /** 引擎 A（资金费套利）轮动间隔（小时）。 */
   carryRebalanceHours: number;
   /** 同方向调仓死区比例（偏差 < 25% 静默持仓防换手磨损）。 */
   deadbandRatio: number;
   /** 同方向调仓最小变动名义额（USDT）。 */
   minTradeDeltaUsd: number;
-  /** 流动性池最低日均成交额（USDT）。 */
+  /** 流动性池最低 7 日中位日均成交额（USDT）。 */
   minDailyDollarVolUsd: number;
   /** 日亏熔断线（% 权益）。 */
   maxDailyLossPercent: number;
   /** 总回撤熔断线（% 权益）。 */
   maxTotalDrawdownPercent: number;
+  /** 是否对非紧急 V4 调仓 leg 启用 Post-Only Maker-First 智能挂单。 */
+  makerFirstEnabled: boolean;
 }
 
 /**
- * AutoQuant V4 双引擎全天候组合量化三档配置（4 年 45 币真实资金费实证宽高原参数）：
- * - `conservative`（稳健 · 1.2x）：低波稳健复利，最大回撤最浅；
- * - `balanced`（平衡 · 1.6x · 默认）：4 年年化 +59%~+64%，夏普 1.71~1.93，15/16 季度盈利；
- * - `aggressive`（进取 · 2.2x）：高复利进攻，4 年年化 +81%~+84%，回撤容忍 35%。
+ * AutoQuant V4.5 三引擎机构组合量化 4 档锁定参数（4 年 45 币 + 嵌套 WFO OOS 实证宽高原）：
+ * - `adaptive`（智能动态 · 旗舰）：目标年化波动 40%，事前协方差控波 + 12%→26% 平滑回撤制动，动态杠杆 ≤2.2x；
+ * - `conservative`（稳健 · 控波24%）：低波控撤优先，10%→22% 回撤制动，动态杠杆 ≤1.3x；
+ * - `balanced`（平衡 · 控波32%）：经典均衡档，12%→25% 回撤制动，动态杠杆 ≤1.7x；
+ * - `aggressive`（进取 · 控波48%）：高复利进攻档，15%→30% 回撤制动，动态杠杆 ≤2.4x。
  */
-export const PORTFOLIO_QUANT_PROFILES: Readonly<Record<ManagedRiskProfileId, PortfolioQuantProfileSpec>> = {
+export const PORTFOLIO_QUANT_PROFILES: Readonly<
+  Record<PortfolioQuantProfileId, PortfolioQuantProfileSpec>
+> = {
+  adaptive: {
+    id: 'adaptive',
+    label: '智能动态 · 旗舰',
+    shortLabel: '智能动态',
+    tagline: '三引擎自适应控波40% · 12%→26%平滑回撤制动 · 动态杠杆≤2.2x',
+    description:
+      '旗舰机构档：资金费套利 + 宏观趋势 + 5d跨截面动量三引擎协同，事前协方差控波 40% 并叠加平滑回撤制动与智能挂单省费。',
+    maxGrossLeverage: 2.2,
+    ctaScale: 0.60,
+    carryScale: 0.80,
+    csmomScale: 0.30,
+    maxSingleWeight: 0.28,
+    catastropheStopPct: 20,
+    catastropheStopVolMult: 4.0,
+    catastropheStopMinPct: 16,
+    catastropheStopMaxPct: 24,
+    targetPortAnnVol: 0.40,
+    minVolScale: 0.50,
+    maxVolScale: 1.55,
+    ddBrakeStartPct: 12,
+    ddBrakeEndPct: 26,
+    ddBrakeFloor: 0.55,
+    defaultLeverage: 3,
+    maxLeverage: 3,
+    trendRebalanceHours: 24,
+    csmomRebalanceHours: 24,
+    carryRebalanceHours: 72,
+    deadbandRatio: 0.25,
+    minTradeDeltaUsd: 10,
+    minDailyDollarVolUsd: 10_000_000,
+    maxDailyLossPercent: 14,
+    maxTotalDrawdownPercent: 32,
+    makerFirstEnabled: true,
+  },
   conservative: {
     id: 'conservative',
-    label: '稳健 · 1.2x',
-    tagline: '低杠杆全天候复利，控制回撤优先',
-    maxGrossLeverage: 1.2,
-    ctaScale: 0.42,
+    label: '稳健 · 控波24%',
+    shortLabel: '稳健',
+    tagline: '低波控波24% · 10%→22%平滑制动 · 控制回撤优先',
+    description:
+      '稳健控撤档：目标年化波动 24%，总杠杆封顶 1.3x，回撤 10% 起平滑减速至 0.50x 风险暴露。',
+    maxGrossLeverage: 1.3,
+    ctaScale: 0.45,
     carryScale: 0.65,
+    csmomScale: 0.22,
     maxSingleWeight: 0.22,
-    catastropheStopPct: 15,
+    catastropheStopPct: 20,
+    catastropheStopVolMult: 4.0,
+    catastropheStopMinPct: 16,
+    catastropheStopMaxPct: 24,
+    targetPortAnnVol: 0.24,
+    minVolScale: 0.55,
+    maxVolScale: 1.35,
+    ddBrakeStartPct: 10,
+    ddBrakeEndPct: 22,
+    ddBrakeFloor: 0.50,
     defaultLeverage: 2,
     maxLeverage: 3,
     trendRebalanceHours: 24,
+    csmomRebalanceHours: 24,
     carryRebalanceHours: 72,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
     maxDailyLossPercent: 8,
     maxTotalDrawdownPercent: 22,
+    makerFirstEnabled: true,
   },
   balanced: {
     id: 'balanced',
-    label: '平衡 · 1.6x',
-    tagline: '4年实证主力档 · 收益与回撤最优平衡',
-    maxGrossLeverage: 1.6,
-    ctaScale: 0.55,
-    carryScale: 0.85,
-    maxSingleWeight: 0.28,
-    catastropheStopPct: 15,
+    label: '平衡 · 控波32%',
+    shortLabel: '平衡',
+    tagline: '三引擎控波32% · 12%→25%平滑制动 · 收益与回撤经典均衡',
+    description:
+      '经典平衡档：目标年化波动 32%，总杠杆封顶 1.7x，回撤 12% 起平滑制动至 0.55x，兼顾夏普与稳定复利。',
+    maxGrossLeverage: 1.7,
+    ctaScale: 0.58,
+    carryScale: 0.80,
+    csmomScale: 0.28,
+    maxSingleWeight: 0.26,
+    catastropheStopPct: 20,
+    catastropheStopVolMult: 4.0,
+    catastropheStopMinPct: 16,
+    catastropheStopMaxPct: 24,
+    targetPortAnnVol: 0.32,
+    minVolScale: 0.55,
+    maxVolScale: 1.40,
+    ddBrakeStartPct: 12,
+    ddBrakeEndPct: 25,
+    ddBrakeFloor: 0.55,
     defaultLeverage: 3,
     maxLeverage: 3,
     trendRebalanceHours: 24,
+    csmomRebalanceHours: 24,
     carryRebalanceHours: 72,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
     maxDailyLossPercent: 12,
     maxTotalDrawdownPercent: 28,
+    makerFirstEnabled: true,
   },
   aggressive: {
     id: 'aggressive',
-    label: '进取 · 2.2x',
-    tagline: '高复利进攻档 · 放宽杠杆与回撤容忍',
-    maxGrossLeverage: 2.2,
-    ctaScale: 0.75,
-    carryScale: 1.15,
+    label: '进取 · 控波48%',
+    shortLabel: '进取',
+    tagline: '高复利控波48% · 15%→30%平滑制动 · 动态杠杆≤2.4x',
+    description:
+      '高复利进攻档：目标年化波动 48%，总杠杆封顶 2.4x，回撤 15% 起平滑制动至 0.60x，放大长期复利弹性。',
+    maxGrossLeverage: 2.4,
+    ctaScale: 0.72,
+    carryScale: 0.98,
+    csmomScale: 0.36,
     maxSingleWeight: 0.30,
-    catastropheStopPct: 15,
+    catastropheStopPct: 20,
+    catastropheStopVolMult: 4.0,
+    catastropheStopMinPct: 16,
+    catastropheStopMaxPct: 24,
+    targetPortAnnVol: 0.48,
+    minVolScale: 0.55,
+    maxVolScale: 1.55,
+    ddBrakeStartPct: 15,
+    ddBrakeEndPct: 30,
+    ddBrakeFloor: 0.60,
     defaultLeverage: 3,
     maxLeverage: 3,
     trendRebalanceHours: 24,
+    csmomRebalanceHours: 24,
     carryRebalanceHours: 72,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
-    maxDailyLossPercent: 15,
-    maxTotalDrawdownPercent: 35,
+    maxDailyLossPercent: 16,
+    maxTotalDrawdownPercent: 36,
+    makerFirstEnabled: true,
   },
 };
 
 export const PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES = 240;
 
-export function portfolioQuantProfileFor(profile?: ManagedRiskProfileId | null): PortfolioQuantProfileSpec {
-  return PORTFOLIO_QUANT_PROFILES[profile ?? DEFAULT_MANAGED_RISK_PROFILE] ?? PORTFOLIO_QUANT_PROFILES.balanced;
+/**
+ * 读取 V4 组合量化档位规格；缺省或无法识别的存量配置安全回落 `'balanced'`，
+ * 绝不把既有在跑 V4 机器人静默切到 `'adaptive'`。
+ */
+export function portfolioQuantProfileFor(
+  profile?: TraderRiskProfileId | string | null,
+): PortfolioQuantProfileSpec {
+  if (isPortfolioQuantProfileId(profile)) {
+    return PORTFOLIO_QUANT_PROFILES[profile];
+  }
+  return PORTFOLIO_QUANT_PROFILES.balanced;
 }
 
 /**
- * 构建 V4 组合量化模式的默认 `StrategyConfig`（零 LLM，100% 对齐物理安全底线）。
+ * 构建 V4.5 组合量化模式的默认 `StrategyConfig`（新建默认旗舰 `'adaptive'`，零 LLM，100% 对齐物理安全底线）。
  */
 export function buildPortfolioQuantDefaultConfig(
-  profile: ManagedRiskProfileId = DEFAULT_MANAGED_RISK_PROFILE,
+  profile: PortfolioQuantProfileId = DEFAULT_PORTFOLIO_QUANT_PROFILE,
 ): StrategyConfig {
   const spec = portfolioQuantProfileFor(profile);
-  const singleRatioCap = Math.min(0.45, Math.round((spec.maxSingleWeight + 0.08) * 100) / 100);
+  // 留足 10pp 缓冲以容纳 25% 死区漂移与 2.4x 进取档单币 30% 上限，防 RiskEngine 误拒合法调仓
+  const singleRatioCap = Math.min(0.50, Math.round((spec.maxSingleWeight + 0.10) * 100) / 100);
+  // 2.2x–2.4x 高档在部分高波山寨降为 2x 安全逐仓杠杆时保证金占用可达 85%–93%，放宽至 95% 避免误拒
+  const maxMarginUsage = spec.maxGrossLeverage >= 2.2 ? 95 : 90;
   return StrategyConfigSchema.parse({
     name: `V4 组合量化（${spec.label}）`,
-    description: '自研双引擎全天候组合量化（7d 资金费拥挤度套利 + Top12 多周期宏观 CTA 趋势 · 零 LLM）',
-    tradingMode: profile === 'aggressive' ? 'aggressive' : 'conservative',
+    description:
+      '自研三引擎全天候机构组合量化（7d/3d 资金费拥挤度套利 + Top12 宏观 CTA 趋势 + 5d 跨截面动量 · 协方差控波与平滑回撤制动 · 零 LLM）',
+    tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
     managedRiskProfile: spec.id,
     coinSource: {
       sourceType: 'coinpool',
@@ -1452,12 +1641,12 @@ export function buildPortfolioQuantDefaultConfig(
       defaultLeverage: spec.defaultLeverage,
       btcEthMaxPositionValueRatio: singleRatioCap,
       altcoinMaxPositionValueRatio: singleRatioCap,
-      maxMarginUsage: 90,
+      maxMarginUsage,
       minPositionSize: 5,
       minRiskRewardRatio: 0,
       minConfidence: 0,
-      // 单币最大权重 30% × 15% 灾难止损 = 4.5% 权益风险，给 6% 安全上限不误拦合法组合仓
-      riskPerTradePercent: 6,
+      // 单币最大权重 30% × 24% 自适应灾难止损上限 = 7.2% 权益风险，给 8% 安全上限不误拦合法组合仓
+      riskPerTradePercent: 8,
       marginBasedLimit: false,
       requireStopLoss: true,
       requireTakeProfit: false,
@@ -1491,7 +1680,7 @@ export function buildPortfolioQuantDefaultConfig(
 /** 将指定风险档位应用到 V4 组合量化配置（保留熔断高水位重置点等运行态字段）。 */
 export function applyPortfolioQuantRiskProfile(
   config: StrategyConfig,
-  profile: ManagedRiskProfileId,
+  profile: PortfolioQuantProfileId,
 ): StrategyConfig {
   const base = buildPortfolioQuantDefaultConfig(profile);
   return {
@@ -1505,9 +1694,9 @@ export function applyPortfolioQuantRiskProfile(
   };
 }
 
-/** 将任意已落库的 V4 组合量化配置钳制到所属档位安全边界之内。 */
+/** 将任意已落库的 V4 组合量化配置钳制到所属档位安全边界之内（缺省老配置保持 `'balanced'` 零漂移）。 */
 export function clampPortfolioQuantConfig(config: StrategyConfig): StrategyConfig {
-  const resolvedProfile = config.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE;
+  const resolvedProfile = inferPortfolioQuantProfile(config);
   return applyPortfolioQuantRiskProfile(config, resolvedProfile);
 }
 

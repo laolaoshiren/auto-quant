@@ -392,6 +392,14 @@ export interface Decision {
    */
   entryType?: 'market' | 'limit';
   /**
+   * 内部下单执行策略提示（**不在 `RawDecisionSchema` 中**，LLM 永远不可见，解析器忽略）。
+   *
+   * - 省略或 `'market'`：沿用既有执行路径（`strategy` / `ai_managed` / `quant` / `ai_native` 逐字节不变）；
+   * - `'maker_first'`：仅 V4 组合量化非紧急调仓 leg 显式启用，先被动挂 `LIMIT GTX`（Post-Only）
+   *   省双边手续费，超时或拒单后确定性回退市价兜底，绝不留异步幽灵挂单。
+   */
+  executionPolicy?: 'market' | 'maker_first';
+  /**
    * **这一笔**开仓用逐仓还是全仓。省略 = 用策略配置（`riskControl.marginMode`）。
    *
    * ## 为什么要有它（2026-10-18 · 用户实测）

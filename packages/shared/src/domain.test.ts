@@ -43,18 +43,33 @@ import {
   normalizeAiNativePlaybook,
   normalizeTraderMode,
   TRADER_MODES,
+  type PositionView,
+  type V4AllocationOverviewItem,
+  type V4PortfolioOverview,
+  type V4RegimeId,
+  type V4SleeveId,
+  type V4SleeveSource,
+  type V4DrawdownBrakeState,
   usesLlm,
   usesManagedRadar,
   usesManagedRiskProfile,
   usesModelPicker,
 } from './domain.js';
-import { RawDecisionSchema } from './decision.js';
+import { RawDecisionSchema, type Decision } from './decision.js';
+import type { SymbolInfo } from './indicators.js';
 import {
   AI_MANAGED_HARD_LIMITS,
   AI_NATIVE_SAFETY_BOUNDS,
+  DEFAULT_MANAGED_RISK_PROFILE,
+  DEFAULT_PORTFOLIO_QUANT_PROFILE,
   MANAGED_RISK_PROFILES,
+  MANAGED_RISK_PROFILE_IDS,
+  ManagedRiskProfileSchema,
   PORTFOLIO_QUANT_PROFILES,
+  PORTFOLIO_QUANT_PROFILE_IDS,
+  PortfolioQuantProfileSchema,
   StrategyConfigSchema,
+  TraderRiskProfileSchema,
   applyManagedRiskProfile,
   applyPortfolioQuantRiskProfile,
   buildAiNativeDefaultConfig,
@@ -65,7 +80,12 @@ import {
   computeEffectiveSlotCapacity,
   defaultStrategyConfig,
   inferManagedRiskProfile,
+  inferPortfolioQuantProfile,
+  isManagedRiskProfileId,
+  isPortfolioQuantProfileId,
   isPositionStopAtBreakeven,
+  managedProfileLimitsFor,
+  portfolioQuantProfileFor,
   unboundedAiManagedConfig,
 } from './strategy.js';
 
@@ -797,7 +817,7 @@ test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev / ai_team
   assert.equal(normalizeTraderMode('unknown_future_mode'), 'strategy');
 });
 
-test('★★★ portfolio_quant（V4 组合量化）模式谓词与低杠杆护栏配置正确', () => {
+test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定参数与 3/4 档隔离正确', () => {
   assert.ok(AI_DRIVEN_MODES.includes('portfolio_quant'));
   assert.equal(isAiDriven('portfolio_quant'), true);
   assert.equal(isPortfolioQuant('portfolio_quant'), true);
@@ -811,28 +831,246 @@ test('★★★ portfolio_quant（V4 组合量化）模式谓词与低杠杆护�
   assert.equal(usesManagedRadar('portfolio_quant'), false);
   assert.equal(usesManagedRiskProfile('portfolio_quant'), true);
 
-  for (const id of ['conservative', 'balanced', 'aggressive'] as const) {
+  // 3 档 vs 4 档严格分离：绝不把 'adaptive' 污染进智能托管 / 纯量化 / WFO 3 档
+  assert.deepEqual(MANAGED_RISK_PROFILE_IDS, ['conservative', 'balanced', 'aggressive']);
+  assert.deepEqual(PORTFOLIO_QUANT_PROFILE_IDS, ['adaptive', 'conservative', 'balanced', 'aggressive']);
+  assert.equal(DEFAULT_MANAGED_RISK_PROFILE, 'balanced');
+  assert.equal(DEFAULT_PORTFOLIO_QUANT_PROFILE, 'adaptive');
+  assert.equal(ManagedRiskProfileSchema.safeParse('adaptive').success, false);
+  assert.equal(PortfolioQuantProfileSchema.safeParse('adaptive').success, true);
+  assert.equal(TraderRiskProfileSchema.safeParse('adaptive').success, true);
+
+  // 类型守卫
+  assert.equal(isManagedRiskProfileId('conservative'), true);
+  assert.equal(isManagedRiskProfileId('balanced'), true);
+  assert.equal(isManagedRiskProfileId('aggressive'), true);
+  assert.equal(isManagedRiskProfileId('adaptive'), false);
+  assert.equal(isManagedRiskProfileId(null), false);
+  assert.equal(isPortfolioQuantProfileId('adaptive'), true);
+  assert.equal(isPortfolioQuantProfileId('balanced'), true);
+  assert.equal(isPortfolioQuantProfileId('unknown'), false);
+
+  // 4 档锁定参数精确核验（1:1 对齐 #244 §5.7）
+  assert.deepEqual(
+    {
+      label: PORTFOLIO_QUANT_PROFILES.adaptive.label,
+      shortLabel: PORTFOLIO_QUANT_PROFILES.adaptive.shortLabel,
+      targetPortAnnVol: PORTFOLIO_QUANT_PROFILES.adaptive.targetPortAnnVol,
+      minVolScale: PORTFOLIO_QUANT_PROFILES.adaptive.minVolScale,
+      maxVolScale: PORTFOLIO_QUANT_PROFILES.adaptive.maxVolScale,
+      maxGrossLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage,
+      maxSingleWeight: PORTFOLIO_QUANT_PROFILES.adaptive.maxSingleWeight,
+      ctaScale: PORTFOLIO_QUANT_PROFILES.adaptive.ctaScale,
+      carryScale: PORTFOLIO_QUANT_PROFILES.adaptive.carryScale,
+      csmomScale: PORTFOLIO_QUANT_PROFILES.adaptive.csmomScale,
+      ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeStartPct,
+      ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeEndPct,
+      ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeFloor,
+      defaultLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.defaultLeverage,
+      maxLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.maxLeverage,
+      maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.adaptive.maxDailyLossPercent,
+      maxTotalDrawdownPercent: PORTFOLIO_QUANT_PROFILES.adaptive.maxTotalDrawdownPercent,
+    },
+    {
+      label: '智能动态 · 旗舰',
+      shortLabel: '智能动态',
+      targetPortAnnVol: 0.40,
+      minVolScale: 0.50,
+      maxVolScale: 1.55,
+      maxGrossLeverage: 2.2,
+      maxSingleWeight: 0.28,
+      ctaScale: 0.60,
+      carryScale: 0.80,
+      csmomScale: 0.30,
+      ddBrakeStartPct: 12,
+      ddBrakeEndPct: 26,
+      ddBrakeFloor: 0.55,
+      defaultLeverage: 3,
+      maxLeverage: 3,
+      maxDailyLossPercent: 14,
+      maxTotalDrawdownPercent: 32,
+    },
+  );
+  assert.deepEqual(
+    {
+      label: PORTFOLIO_QUANT_PROFILES.conservative.label,
+      shortLabel: PORTFOLIO_QUANT_PROFILES.conservative.shortLabel,
+      targetPortAnnVol: PORTFOLIO_QUANT_PROFILES.conservative.targetPortAnnVol,
+      minVolScale: PORTFOLIO_QUANT_PROFILES.conservative.minVolScale,
+      maxVolScale: PORTFOLIO_QUANT_PROFILES.conservative.maxVolScale,
+      maxGrossLeverage: PORTFOLIO_QUANT_PROFILES.conservative.maxGrossLeverage,
+      maxSingleWeight: PORTFOLIO_QUANT_PROFILES.conservative.maxSingleWeight,
+      ctaScale: PORTFOLIO_QUANT_PROFILES.conservative.ctaScale,
+      carryScale: PORTFOLIO_QUANT_PROFILES.conservative.carryScale,
+      csmomScale: PORTFOLIO_QUANT_PROFILES.conservative.csmomScale,
+      ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeStartPct,
+      ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeEndPct,
+      ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeFloor,
+      defaultLeverage: PORTFOLIO_QUANT_PROFILES.conservative.defaultLeverage,
+      maxLeverage: PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage,
+      maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.conservative.maxDailyLossPercent,
+      maxTotalDrawdownPercent: PORTFOLIO_QUANT_PROFILES.conservative.maxTotalDrawdownPercent,
+    },
+    {
+      label: '稳健 · 控波24%',
+      shortLabel: '稳健',
+      targetPortAnnVol: 0.24,
+      minVolScale: 0.55,
+      maxVolScale: 1.35,
+      maxGrossLeverage: 1.3,
+      maxSingleWeight: 0.22,
+      ctaScale: 0.45,
+      carryScale: 0.65,
+      csmomScale: 0.22,
+      ddBrakeStartPct: 10,
+      ddBrakeEndPct: 22,
+      ddBrakeFloor: 0.50,
+      defaultLeverage: 2,
+      maxLeverage: 3,
+      maxDailyLossPercent: 8,
+      maxTotalDrawdownPercent: 22,
+    },
+  );
+  assert.deepEqual(
+    {
+      label: PORTFOLIO_QUANT_PROFILES.balanced.label,
+      shortLabel: PORTFOLIO_QUANT_PROFILES.balanced.shortLabel,
+      targetPortAnnVol: PORTFOLIO_QUANT_PROFILES.balanced.targetPortAnnVol,
+      minVolScale: PORTFOLIO_QUANT_PROFILES.balanced.minVolScale,
+      maxVolScale: PORTFOLIO_QUANT_PROFILES.balanced.maxVolScale,
+      maxGrossLeverage: PORTFOLIO_QUANT_PROFILES.balanced.maxGrossLeverage,
+      maxSingleWeight: PORTFOLIO_QUANT_PROFILES.balanced.maxSingleWeight,
+      ctaScale: PORTFOLIO_QUANT_PROFILES.balanced.ctaScale,
+      carryScale: PORTFOLIO_QUANT_PROFILES.balanced.carryScale,
+      csmomScale: PORTFOLIO_QUANT_PROFILES.balanced.csmomScale,
+      ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeStartPct,
+      ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeEndPct,
+      ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeFloor,
+      defaultLeverage: PORTFOLIO_QUANT_PROFILES.balanced.defaultLeverage,
+      maxLeverage: PORTFOLIO_QUANT_PROFILES.balanced.maxLeverage,
+      maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.balanced.maxDailyLossPercent,
+      maxTotalDrawdownPercent: PORTFOLIO_QUANT_PROFILES.balanced.maxTotalDrawdownPercent,
+    },
+    {
+      label: '平衡 · 控波32%',
+      shortLabel: '平衡',
+      targetPortAnnVol: 0.32,
+      minVolScale: 0.55,
+      maxVolScale: 1.40,
+      maxGrossLeverage: 1.7,
+      maxSingleWeight: 0.26,
+      ctaScale: 0.58,
+      carryScale: 0.80,
+      csmomScale: 0.28,
+      ddBrakeStartPct: 12,
+      ddBrakeEndPct: 25,
+      ddBrakeFloor: 0.55,
+      defaultLeverage: 3,
+      maxLeverage: 3,
+      maxDailyLossPercent: 12,
+      maxTotalDrawdownPercent: 28,
+    },
+  );
+  assert.deepEqual(
+    {
+      label: PORTFOLIO_QUANT_PROFILES.aggressive.label,
+      shortLabel: PORTFOLIO_QUANT_PROFILES.aggressive.shortLabel,
+      targetPortAnnVol: PORTFOLIO_QUANT_PROFILES.aggressive.targetPortAnnVol,
+      minVolScale: PORTFOLIO_QUANT_PROFILES.aggressive.minVolScale,
+      maxVolScale: PORTFOLIO_QUANT_PROFILES.aggressive.maxVolScale,
+      maxGrossLeverage: PORTFOLIO_QUANT_PROFILES.aggressive.maxGrossLeverage,
+      maxSingleWeight: PORTFOLIO_QUANT_PROFILES.aggressive.maxSingleWeight,
+      ctaScale: PORTFOLIO_QUANT_PROFILES.aggressive.ctaScale,
+      carryScale: PORTFOLIO_QUANT_PROFILES.aggressive.carryScale,
+      csmomScale: PORTFOLIO_QUANT_PROFILES.aggressive.csmomScale,
+      ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeStartPct,
+      ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeEndPct,
+      ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeFloor,
+      defaultLeverage: PORTFOLIO_QUANT_PROFILES.aggressive.defaultLeverage,
+      maxLeverage: PORTFOLIO_QUANT_PROFILES.aggressive.maxLeverage,
+      maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.aggressive.maxDailyLossPercent,
+      maxTotalDrawdownPercent: PORTFOLIO_QUANT_PROFILES.aggressive.maxTotalDrawdownPercent,
+    },
+    {
+      label: '进取 · 控波48%',
+      shortLabel: '进取',
+      targetPortAnnVol: 0.48,
+      minVolScale: 0.55,
+      maxVolScale: 1.55,
+      maxGrossLeverage: 2.4,
+      maxSingleWeight: 0.30,
+      ctaScale: 0.72,
+      carryScale: 0.98,
+      csmomScale: 0.36,
+      ddBrakeStartPct: 15,
+      ddBrakeEndPct: 30,
+      ddBrakeFloor: 0.60,
+      defaultLeverage: 3,
+      maxLeverage: 3,
+      maxDailyLossPercent: 16,
+      maxTotalDrawdownPercent: 36,
+    },
+  );
+
+  // 新建默认走旗舰 'adaptive'；存量缺省配置推断安全回落 'balanced'（既有在跑机器人零漂移）
+  assert.equal(buildPortfolioQuantDefaultConfig().managedRiskProfile, 'adaptive');
+  assert.equal(portfolioQuantProfileFor(undefined).id, 'balanced');
+  assert.equal(portfolioQuantProfileFor(null).id, 'balanced');
+  assert.equal(portfolioQuantProfileFor('unknown').id, 'balanced');
+  assert.equal(portfolioQuantProfileFor('adaptive').id, 'adaptive');
+  assert.equal(inferPortfolioQuantProfile(null), 'balanced');
+  assert.equal(inferPortfolioQuantProfile({ managedRiskProfile: undefined }), 'balanced');
+  assert.equal(inferPortfolioQuantProfile({ managedRiskProfile: 'unknown' }), 'balanced');
+  assert.equal(inferPortfolioQuantProfile({ managedRiskProfile: 'adaptive' }), 'adaptive');
+
+  for (const id of PORTFOLIO_QUANT_PROFILE_IDS) {
     const spec = PORTFOLIO_QUANT_PROFILES[id];
+    assert.equal(spec.csmomRebalanceHours, 24);
+    assert.equal(spec.trendRebalanceHours, 24);
+    assert.equal(spec.carryRebalanceHours, 72);
+    assert.equal(spec.catastropheStopPct, 20);
+    assert.equal(spec.catastropheStopVolMult, 4.0);
+    assert.equal(spec.catastropheStopMinPct, 16);
+    assert.equal(spec.catastropheStopMaxPct, 24);
+    assert.equal(spec.makerFirstEnabled, true);
+    assert.ok(spec.description.length > 0 && spec.tagline.length > 0);
+
     const cfg = buildPortfolioQuantDefaultConfig(id);
     assert.equal(cfg.managedRiskProfile, id);
     assert.equal(cfg.riskControl.requireStopLoss, true);
     assert.equal(cfg.riskControl.requireTakeProfit, false);
     assert.equal(cfg.riskControl.marginMode, 'isolated');
+    assert.equal(cfg.riskControl.riskPerTradePercent, 8);
     assert.equal(cfg.riskControl.btcEthMaxLeverage, spec.maxLeverage);
     assert.equal(cfg.riskControl.altcoinMaxLeverage, spec.maxLeverage);
+    assert.ok(
+      cfg.riskControl.btcEthMaxPositionValueRatio >= spec.maxSingleWeight + 0.08,
+      `${id} 单币名义上限需为单币权重留足死区缓冲`,
+    );
+    assert.ok(
+      cfg.riskControl.maxMarginUsage >= (spec.maxGrossLeverage >= 2.2 ? 95 : 90),
+      `${id} 保证金上限需容纳安全逐仓杠杆下的目标总杠杆`,
+    );
     assert.equal(cfg.circuitBreaker.maxDailyLossPercent, spec.maxDailyLossPercent);
     assert.equal(cfg.circuitBreaker.maxTotalDrawdownPercent, spec.maxTotalDrawdownPercent);
   }
 
   const switched = applyPortfolioQuantRiskProfile(
-    buildPortfolioQuantDefaultConfig('balanced'),
-    'conservative',
+    {
+      ...buildPortfolioQuantDefaultConfig('balanced'),
+      circuitBreaker: {
+        ...buildPortfolioQuantDefaultConfig('balanced').circuitBreaker,
+        watermarkResetAt: '2026-12-01T00:00:00.000Z',
+      },
+    },
+    'adaptive',
   );
-  assert.equal(switched.managedRiskProfile, 'conservative');
-  assert.equal(switched.riskControl.btcEthMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
+  assert.equal(switched.managedRiskProfile, 'adaptive');
+  assert.equal(switched.circuitBreaker.watermarkResetAt, '2026-12-01T00:00:00.000Z');
+  assert.equal(switched.circuitBreaker.maxDailyLossPercent, PORTFOLIO_QUANT_PROFILES.adaptive.maxDailyLossPercent);
 
   const clamped = clampPortfolioQuantConfig({
-    ...switched,
+    ...applyPortfolioQuantRiskProfile(switched, 'conservative'),
     riskControl: {
       ...switched.riskControl,
       btcEthMaxLeverage: 50,
@@ -842,11 +1080,213 @@ test('★★★ portfolio_quant（V4 组合量化）模式谓词与低杠杆护�
       marginMode: 'crossed',
     },
   });
+  assert.equal(clamped.managedRiskProfile, 'conservative');
   assert.equal(clamped.riskControl.btcEthMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
   assert.equal(clamped.riskControl.altcoinMaxLeverage, PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage);
   assert.equal(clamped.riskControl.requireStopLoss, true);
   assert.equal(clamped.riskControl.requireTakeProfit, false);
   assert.equal(clamped.riskControl.marginMode, 'isolated');
+
+  // 存量无 managedRiskProfile 字段的 V4 配置经 clampPortfolioQuantConfig 保持 balanced 零漂移
+  const legacyV4 = StrategyConfigSchema.parse({
+    ...buildPortfolioQuantDefaultConfig('balanced'),
+    managedRiskProfile: undefined,
+  });
+  assert.equal(clampPortfolioQuantConfig(legacyV4).managedRiskProfile, 'balanced');
+
+  // 防御性收窄：若 'adaptive' 误入 3 档托管辅助函数，一律安全回落 'balanced'
+  const rogueAdaptiveOnManaged = StrategyConfigSchema.parse({
+    ...unboundedAiManagedConfig('balanced'),
+    managedRiskProfile: 'adaptive',
+  });
+  assert.equal(inferManagedRiskProfile(rogueAdaptiveOnManaged), 'balanced');
+  assert.equal(managedProfileLimitsFor('adaptive').id, 'balanced');
+  const clampedManaged = clampAiManagedHardLimits(rogueAdaptiveOnManaged);
+  assert.equal(clampedManaged.managedRiskProfile, 'balanced');
+  assert.equal(clampedManaged.riskControl.btcEthMaxLeverage, MANAGED_RISK_PROFILES.balanced.btcEthMaxLeverage);
+});
+
+test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionSchema 剥离）+ SymbolInfo/PositionView/V4 遥测契约', () => {
+  // RawDecisionSchema 绝不暴露 executionPolicy 给模型，传入也会被 zod strip 掉
+  const rawParsed = RawDecisionSchema.parse({
+    symbol: 'ETHUSDT',
+    action: 'open_long',
+    executionPolicy: 'maker_first',
+    execution_policy: 'maker_first',
+  }) as Record<string, unknown>;
+  assert.equal('executionPolicy' in rawParsed, false);
+  assert.equal('execution_policy' in rawParsed, false);
+
+  // 内部 Decision / SymbolInfo / PositionView / V4PortfolioOverview 契约编译与字段验证
+  const internalDecision: Decision = {
+    symbol: 'ETHUSDT',
+    action: 'open_long',
+    leverage: 3,
+    positionSizeUsd: 120,
+    executionPolicy: 'maker_first',
+    stopLoss: 2000,
+    takeProfit: null,
+    confidence: 80,
+    riskUsd: 24,
+    reducePercent: null,
+    reduceQuantity: null,
+    reasoning: 'V4 rebalance',
+    setupScore: null,
+    setupScoreBasis: 'V4_OPEN',
+    adjustments: [],
+  };
+  assert.equal(internalDecision.executionPolicy, 'maker_first');
+
+  const symInfo: SymbolInfo = {
+    symbol: 'ETHUSDT',
+    baseAsset: 'ETH',
+    quoteAsset: 'USDT',
+    status: 'TRADING',
+    pricePrecision: 2,
+    quantityPrecision: 3,
+    tickSize: 0.01,
+    stepSize: 0.001,
+    minQty: 0.001,
+    maxQty: 10000,
+    minNotional: 20,
+    contractSize: 1,
+    onboardDate: Date.UTC(2020, 0, 1),
+  };
+  assert.equal(symInfo.onboardDate, Date.UTC(2020, 0, 1));
+
+  const posView: Pick<PositionView, 'symbol' | 'accruedFundingUsd'> = {
+    symbol: 'ETHUSDT',
+    accruedFundingUsd: 0.42,
+  };
+  assert.equal(posView.accruedFundingUsd, 0.42);
+
+  const sleeveId: V4SleeveId = 'csmom';
+  const source: V4SleeveSource = 'multi';
+  const regimeId: V4RegimeId = 'balanced_growth';
+  const brakeState: V4DrawdownBrakeState = 'caution';
+  const alloc: V4AllocationOverviewItem = {
+    symbol: 'ETHUSDT',
+    source,
+    trendContribution: 0.15,
+    carryContribution: 0.1,
+    csmomContribution: 0.05,
+    activeSleeves: ['trend', 'carry', sleeveId],
+    netOffsetSavedUsd: 45,
+    accruedFundingUsd: 0.42,
+    funding7dAnnualizedPct: 18.5,
+    riskCapNote: null,
+    stopLossPct: 18.4,
+    netWeight: 0.28,
+    targetNotionalUsd: 280,
+    currentNotionalUsd: 270,
+    driftRatio: 0.0357,
+    inDeadband: true,
+    marginUsedUsd: 90,
+    unrealizedPnlUsd: 4.5,
+  };
+  const overview: V4PortfolioOverview = {
+    traderId: 1,
+    profileId: 'adaptive',
+    profileLabel: PORTFOLIO_QUANT_PROFILES.adaptive.label,
+    maxGrossLeverage: 2.2,
+    ctaScale: 0.6,
+    carryScale: 0.8,
+    csmomScale: 0.3,
+    maxSingleWeight: 0.28,
+    catastropheStopPct: 20,
+    deadbandRatio: 0.25,
+    trendIntervalHours: 24,
+    carryIntervalHours: 72,
+    csmomIntervalHours: 24,
+    lastTrendRebalanceMs: 1,
+    nextTrendRebalanceMs: 2,
+    lastCarryRebalanceMs: 1,
+    nextCarryRebalanceMs: 2,
+    lastCsmomRebalanceMs: 1,
+    nextCsmomRebalanceMs: 2,
+    capitalTier: {
+      tierLabel: '旗舰档',
+      carryK: 5,
+      carryHoldRank: 10,
+      maxPositions: 16,
+      minNotionalCapUsd: 450,
+    },
+    heldCarryLongs: ['ETHUSDT'],
+    heldCarryShorts: ['DOGEUSDT'],
+    skippedByMinNotional: [],
+    engineVersion: 2,
+    regime: {
+      regime: regimeId,
+      regimeLabel: '均衡复合增长',
+      postureSummary: '三引擎均衡共振，控波 1.05x 运行',
+      riskScale: 0.945,
+      realizedVolPct: 38.1,
+      targetVolPct: 40,
+      volScale: 1.05,
+      currentDrawdownPct: 14.2,
+      drawdownBrakeState: brakeState,
+      drawdownBrakeScale: 0.9,
+      drawdownBrakeLabel: '轻度减速 90%',
+      netBetaToBtc: 0.18,
+    },
+    sleeves: [
+      {
+        id: 'csmom',
+        label: '跨截面动量',
+        shortLabel: '动量',
+        enabled: true,
+        budgetShare: 0.18,
+        effectiveScale: 0.28,
+        grossWeight: 0.28,
+        netWeight: 0.0,
+        longCount: 5,
+        shortCount: 5,
+        rebalanceHours: 24,
+        lastRebalanceMs: 1,
+        nextRebalanceMs: 2,
+      },
+    ],
+    netOffsetTotalUsd: 120,
+    funding: {
+      openAccruedFundingUsd: 1.25,
+      realizedFundingUsd: 8.4,
+      totalNetFundingUsd: 9.65,
+      estimatedDailyFundingUsd: 0.62,
+      estimatedAnnualizedCarryPct: 22.6,
+      source: 'exact_history',
+    },
+    execution: {
+      makerFirstEnabled: true,
+      totalOrders: 20,
+      makerFills: 16,
+      takerFallbacks: 4,
+      makerFillRatePct: 80,
+      estimatedFeeSavedUsd: 2.34,
+      lastRebalanceMakerPct: 85,
+    },
+    metrics: {
+      equityUsd: 1000,
+      longNotionalUsd: 900,
+      shortNotionalUsd: 700,
+      grossLeverage: 1.6,
+      netExposureRatio: 0.2,
+      trendNetWeight: 0.2,
+      trendGrossWeight: 0.5,
+      carryNetWeight: 0,
+      carryGrossWeight: 0.8,
+      csmomNetWeight: 0,
+      csmomGrossWeight: 0.3,
+      openCount: 10,
+      targetCount: 10,
+    },
+    allocations: [alloc],
+    lastUpdatedAt: '2026-12-28T00:00:00.000Z',
+  };
+  assert.equal(overview.engineVersion, 2);
+  assert.equal(overview.regime?.regime, 'balanced_growth');
+  assert.equal(overview.sleeves?.[0]?.id, 'csmom');
+  assert.equal(overview.funding?.totalNetFundingUsd, 9.65);
+  assert.equal(overview.execution?.makerFillRatePct, 80);
 });
 
 test('★★★ ai_native 模式谓词隔离正确且不误套托管雷达/三档护栏', () => {

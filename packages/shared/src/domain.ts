@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import type { CoinSourceType, ManagedRiskProfileId, StrategyConfig, TradingMode } from './strategy.js';
+import type {
+  CoinSourceType,
+  ManagedRiskProfileId,
+  PortfolioQuantProfileId,
+  StrategyConfig,
+  TraderRiskProfileId,
+  TradingMode,
+} from './strategy.js';
 import type { AiNativePlaybookTag, Decision } from './decision.js';
 export {
   AI_NATIVE_PLAYBOOK_TAGS,
@@ -372,10 +379,13 @@ export interface Trader {
    */
   agentConfigJson: string | null;
   /**
-   * 智能托管 2.0 风险护栏档位（仅 `mode === 'ai_managed'` 有效；其它模式为 `null`）。
+   * 风险护栏档位：
+   * - `ai_managed` / `quant` 仅允许 3 档（`conservative` | `balanced` | `aggressive`）；
+   * - `portfolio_quant`（V4.5）支持 4 档（含旗舰 `adaptive`）；
+   * - 其它模式为 `null`。
    * 由服务端按 `agentConfigJson` 解析/推断并随机器人列表返回，供页面直接展示与在线切换。
    */
-  managedRiskProfile?: ManagedRiskProfileId | null;
+  managedRiskProfile?: TraderRiskProfileId | null;
   /**
    * 运行模式。
    *
@@ -568,6 +578,11 @@ export interface PositionView {
   partialCloses?: PositionPartialClose[];
   /** 本持仓期间发生的顺势加仓明细记录（按时间倒序；未加仓时省略）。 */
   scaleIns?: PositionScaleIn[];
+  /**
+   * 当前持仓开仓至今实时累计的未结资金费（USDT，带符号：收息为正、付息为负；可选）。
+   * 模拟盘持仓期间实时展示 Carry 收息，平仓时统一结算至 `TradeRecord.fundingFee`（零重复计账）。
+   */
+  accruedFundingUsd?: number;
 }
 
 /**
@@ -2866,8 +2881,89 @@ export interface SectorBreadthView {
   computedAt?: string;
 }
 
-/** AutoQuant V4 单个标的的引擎归因类型。 */
-export type V4SleeveSource = 'both' | 'trend' | 'carry' | 'untracked';
+/** @public 公共契约：AutoQuant V4.5 三大机构子引擎标识（资金费套利 / 宏观趋势 / 跨截面动量）。 */
+export type V4SleeveId = 'carry' | 'trend' | 'csmom';
+
+/** @public 公共契约：AutoQuant V4.5 单个标的的引擎归因类型（向后兼容双引擎 `both` 与多引擎 `multi` / `csmom`）。 */
+export type V4SleeveSource = 'both' | 'multi' | 'trend' | 'carry' | 'csmom' | 'untracked';
+
+/** @public 公共契约：AutoQuant V4.5 组合观察态市场姿态标识（与 #244 量化研究定义统一）。 */
+export type V4RegimeId = 'trending' | 'range_carry' | 'balanced_growth' | 'defensive';
+
+/** @public 公共契约：AutoQuant V4.5 平滑回撤制动状态标识。 */
+export type V4DrawdownBrakeState = 'normal' | 'caution' | 'defensive' | 'circuit_breaker';
+
+/** AutoQuant V4.5 市场姿态、事前协方差控波与平滑回撤制动只读遥测块。 */
+export interface V4RegimeOverview {
+  regime: V4RegimeId;
+  regimeLabel: string;
+  postureSummary: string;
+  /** 最终生效风险缩放倍数（`volScale × drawdownBrakeScale`）。 */
+  riskScale: number;
+  /** 组合事前年化波动率估计（%，冷启动缺失时为 `null`）。 */
+  realizedVolPct: number | null;
+  /** 当前档位目标年化波动率（%）。 */
+  targetVolPct: number | null;
+  /** 事前控波缩放系数（钳制于 `[minVolScale, maxVolScale]`）。 */
+  volScale: number;
+  /** 相对高水位的当前回撤百分比（%，非负）。 */
+  currentDrawdownPct: number;
+  drawdownBrakeState: V4DrawdownBrakeState;
+  /** 平滑回撤制动缩放系数（`1.0` = 全速，`ddBrakeFloor` = 满载减速）。 */
+  drawdownBrakeScale: number;
+  drawdownBrakeLabel: string;
+  /** 组合对 BTC 的净 Beta 估计（缺失时为 `null`）。 */
+  netBetaToBtc: number | null;
+}
+
+/** AutoQuant V4.5 单个子引擎配比与换仓进度遥测项。 */
+export interface V4SleeveOverviewItem {
+  id: V4SleeveId;
+  label: string;
+  shortLabel: string;
+  enabled: boolean;
+  /** 该引擎在当前组合中的总预算占比（0..1）。 */
+  budgetShare: number;
+  /** 该引擎当前生效权重缩放系数。 */
+  effectiveScale: number;
+  grossWeight: number;
+  netWeight: number;
+  longCount: number;
+  shortCount: number;
+  rebalanceHours: number;
+  lastRebalanceMs: number;
+  nextRebalanceMs: number;
+  filterNote?: string | null;
+}
+
+/** AutoQuant V4.5 资金费收息透明化汇总块（未结 + 已结严格守恒、零重复计账）。 */
+export interface V4FundingOverview {
+  /** 当前持仓实时累计未结资金费（USDT）。 */
+  openAccruedFundingUsd: number;
+  /** 历史已平仓累计结算资金费（USDT）。 */
+  realizedFundingUsd: number;
+  /** 净资金费合计（`openAccruedFundingUsd + realizedFundingUsd`）。 */
+  totalNetFundingUsd: number;
+  /** 按当前持仓估算的日均资金费收支（USDT/天）。 */
+  estimatedDailyFundingUsd: number;
+  /** 预估资金费年化收益率（% 权益）。 */
+  estimatedAnnualizedCarryPct: number;
+  source: 'exact_history' | 'estimated';
+}
+
+/** AutoQuant V4.5 智能挂单（Post-Only Maker-First）执行质量与省费统计块。 */
+export interface V4ExecutionOverview {
+  makerFirstEnabled: boolean;
+  totalOrders: number;
+  makerFills: number;
+  takerFallbacks: number;
+  /** Maker 成交占比（0..100%，尚无订单时为 `null`）。 */
+  makerFillRatePct: number | null;
+  /** 相对全吃单估算累计节省手续费（USDT）。 */
+  estimatedFeeSavedUsd: number;
+  /** 最近一次换仓的 Maker 成交占比（0..100%，可选）。 */
+  lastRebalanceMakerPct?: number | null;
+}
 
 /** AutoQuant V4 目标与实际仓位对照项（供详情页组合透视与持仓表归因徽章复用）。 */
 export interface V4AllocationOverviewItem {
@@ -2877,7 +2973,21 @@ export interface V4AllocationOverviewItem {
   trendContribution: number;
   /** 引擎 A（7d 资金费套利）对该币的目标权重贡献（已乘 carryScale，正多负空）。 */
   carryContribution: number;
-  /** 双引擎净额轧差后的最终目标权重（已钳制在单币与总杠杆上限内，正多负空）。 */
+  /** 引擎 C（5d 跨截面动量 CSMOM）对该币的目标权重贡献（已乘 csmomScale，正多负空）。 */
+  csmomContribution?: number;
+  /** 激活该标的的所有子引擎列表（供多引擎归因与悬停明细拆解）。 */
+  activeSleeves?: V4SleeveId[];
+  /** 多引擎同币多空内部净额轧差省下的单边换手名义（USDT）。 */
+  netOffsetSavedUsd?: number;
+  /** 该持仓开仓至今实时累计的未结资金费（USDT，带符号）。 */
+  accruedFundingUsd?: number;
+  /** 该标的 7d 资金费年化率（%，供悬停诊断）。 */
+  funding7dAnnualizedPct?: number | null;
+  /** 触发单币上限 / 总杠杆帽 / 过滤限制时的简短说明。 */
+  riskCapNote?: string | null;
+  /** 该标的波动自适应灾难硬止损距离（% 价格，如 16..24）。 */
+  stopLossPct?: number | null;
+  /** 多引擎净额轧差后的最终目标权重（已钳制在单币与总杠杆上限内，正多负空）。 */
   netWeight: number;
   /** 按当前权益折算的目标名义金额（带符号，USDT）。 */
   targetNotionalUsd: number;
@@ -2893,23 +3003,29 @@ export interface V4AllocationOverviewItem {
   unrealizedPnlUsd: number;
 }
 
-/** AutoQuant V4 双引擎全天候组合量化只读状态视图（`GET /api/traders/:id/v4-state`）。 */
+/** AutoQuant V4/V4.5 全天候机构组合量化只读状态视图（`GET /api/traders/:id/v4-state`）。 */
 export interface V4PortfolioOverview {
   traderId: number;
-  profileId: ManagedRiskProfileId;
+  profileId: PortfolioQuantProfileId;
   profileLabel: string;
   maxGrossLeverage: number;
   ctaScale: number;
   carryScale: number;
+  /** 引擎 C（5d 跨截面动量 CSMOM）基准缩放系数（V4.5 可选）。 */
+  csmomScale?: number;
   maxSingleWeight: number;
   catastropheStopPct: number;
   deadbandRatio: number;
   trendIntervalHours: number;
   carryIntervalHours: number;
+  /** 引擎 C（跨截面动量）换仓间隔（小时，V4.5 可选）。 */
+  csmomIntervalHours?: number;
   lastTrendRebalanceMs: number;
   nextTrendRebalanceMs: number;
   lastCarryRebalanceMs: number;
   nextCarryRebalanceMs: number;
+  lastCsmomRebalanceMs?: number;
+  nextCsmomRebalanceMs?: number;
   capitalTier: {
     tierLabel: string;
     carryK: number;
@@ -2920,6 +3036,18 @@ export interface V4PortfolioOverview {
   heldCarryLongs: string[];
   heldCarryShorts: string[];
   skippedByMinNotional: string[];
+  /** 引擎版本（`1` = V4.0 双引擎，`2` = V4.5 三引擎机构版）。 */
+  engineVersion?: number;
+  /** 市场姿态、事前协方差控波与平滑回撤制动遥测块。 */
+  regime?: V4RegimeOverview;
+  /** 多引擎配比与换仓进度列表（2 引擎或 3 引擎动态驱动）。 */
+  sleeves?: V4SleeveOverviewItem[];
+  /** 同币多空内部净额轧差累计省下的换手名义金额（USDT）。 */
+  netOffsetTotalUsd?: number;
+  /** 资金费收息透明化汇总块（持仓未结 + 已结累计）。 */
+  funding?: V4FundingOverview;
+  /** 智能挂单（Maker-First）执行质量与省费统计块。 */
+  execution?: V4ExecutionOverview;
   /** 当前组合实时指标（0 权重同源计算）。 */
   metrics: {
     equityUsd: number;
@@ -2931,6 +3059,8 @@ export interface V4PortfolioOverview {
     trendGrossWeight: number;
     carryNetWeight: number;
     carryGrossWeight: number;
+    csmomNetWeight?: number;
+    csmomGrossWeight?: number;
     openCount: number;
     targetCount: number;
   };
