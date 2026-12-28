@@ -41,6 +41,9 @@ function distancePercent(basePrice: number, level: number | null): string | null
 const FOREIGN_BADGE_TIP = '该持仓由同交易所账户下的其他机器人或手动在交易所开立，不属于本机器人管理。';
 const FOREIGN_PROTECTION_TIP = '他机/手动持仓：不由本机器人管理止损单，请前往所属机器人或交易所查看保护状态。';
 const FOREIGN_CLOSE_TIP = '该持仓属于同账户其他机器人或交易所手动仓位，不支持从本机器人平仓。';
+const V4_REBALANCE_TP_TIP =
+  'V4 机构组合不挂固定窄止盈单：宏观趋势与 5日横截面动量每 24h 随信号衰减分批减仓，资金费套利每 72h 随费率回归自动换仓落袋。';
+const V4_ACCRUED_FUNDING_TIP = '持仓期间累计未结资金费，平仓时统一结算入账，不重复计入';
 
 function formatPartialRealizedPnl(value: number): string {
   const abs = Math.abs(value);
@@ -200,6 +203,7 @@ export function PositionsTable({
   theses,
   traderMode,
   v4SourceBySymbol,
+  v4AccruedFundingBySymbol,
 }: {
   traderId: number;
   /** 手工平仓等写操作后递增，触发持仓表立即重拉，不等待轮询。 */
@@ -219,10 +223,12 @@ export function PositionsTable({
   onOpenTradesForSymbol?: (symbol: string) => void;
   /** 智能托管 2.0 活跃持仓论点：用于判断追踪保护状态。 */
   theses?: ManagedThesisView[];
-  /** 机器人运行模式（用于 V4 专属引擎归因徽章与「再平衡落袋」语义展示）。 */
+  /** 机器人运行模式（用于 V4 专属引擎归因徽章、「再平衡落袋」与实时未结资金费展示）。 */
   traderMode?: TraderMode;
-  /** V4 双引擎归因映射（symbol -> carry / trend / both）。 */
+  /** V4 多引擎归因映射（symbol -> carry / trend / csmom / both / multi）。 */
   v4SourceBySymbol?: ReadonlyMap<string, V4SleeveSource>;
+  /** V4 持仓实时未结资金费兜底映射（优先使用 PositionView.accruedFundingUsd）。 */
+  v4AccruedFundingBySymbol?: ReadonlyMap<string, number>;
 }) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const toggleExpanded = (key: string) => {
@@ -510,8 +516,8 @@ export function PositionsTable({
                         traderMode === 'portfolio_quant' ? (
                           <span
                             className="inline-flex cursor-help items-center whitespace-nowrap rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-emerald-300 [[data-skin='light']_&]:border-emerald-700/30 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800"
-                            title="V4 不挂固定窄止盈单：引擎 B 每 24h 随趋势衰减分批减仓，引擎 A 每 72h 随资金费回归自动换仓兑现利润。"
-                            data-aq-tip="V4 不挂固定窄止盈单：引擎 B 每 24h 随趋势衰减分批减仓，引擎 A 每 72h 随资金费回归自动换仓兑现利润。"
+                            title={V4_REBALANCE_TP_TIP}
+                            data-aq-tip={V4_REBALANCE_TP_TIP}
                           >
                             再平衡落袋
                           </span>
@@ -574,6 +580,26 @@ export function PositionsTable({
                       <div className={cn('mt-0.5 text-[12px] font-medium leading-tight', pnlColor(position.unrealizedPnl))}>
                         {fmtPercent(position.unrealizedPnlPercent)}
                       </div>
+                      {(() => {
+                        if (traderMode !== 'portfolio_quant' || isForeign) return null;
+                        const accruedFunding =
+                          typeof position.accruedFundingUsd === 'number' && Number.isFinite(position.accruedFundingUsd)
+                            ? position.accruedFundingUsd
+                            : v4AccruedFundingBySymbol?.get(position.symbol);
+                        if (typeof accruedFunding !== 'number' || Math.abs(accruedFunding) < 0.005) return null;
+                        return (
+                          <div
+                            className={cn(
+                              'mt-0.5 cursor-help text-[10.5px] font-medium leading-tight opacity-90',
+                              pnlColor(accruedFunding),
+                            )}
+                            title={V4_ACCRUED_FUNDING_TIP}
+                            data-aq-tip={V4_ACCRUED_FUNDING_TIP}
+                          >
+                            资 {fmtUsdSigned(accruedFunding, 2)}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="td num whitespace-nowrap text-right">
@@ -885,6 +911,14 @@ export function PositionsTable({
                   tone={symbolTones.get(position.symbol)}
                 />
                 <SideBadge side={position.side} />
+                {traderMode === 'portfolio_quant' &&
+                  !isForeign &&
+                  v4SourceBySymbol?.get(position.symbol) && (
+                    <V4SourceBadge
+                      source={v4SourceBySymbol.get(position.symbol)!}
+                      compact
+                    />
+                  )}
                 {isForeign && (
                   <Badge tone="muted" title={FOREIGN_BADGE_TIP}>
                     他机/手动
@@ -954,6 +988,26 @@ export function PositionsTable({
                   <span className={cn('text-[11px]', pnlColor(position.unrealizedPnl))}>
                     {fmtPercent(position.unrealizedPnlPercent)}
                   </span>
+                  {(() => {
+                    if (traderMode !== 'portfolio_quant' || isForeign) return null;
+                    const accruedFunding =
+                      typeof position.accruedFundingUsd === 'number' && Number.isFinite(position.accruedFundingUsd)
+                        ? position.accruedFundingUsd
+                        : v4AccruedFundingBySymbol?.get(position.symbol);
+                    if (typeof accruedFunding !== 'number' || Math.abs(accruedFunding) < 0.005) return null;
+                    return (
+                      <span
+                        className={cn(
+                          'cursor-help text-[10.5px] font-medium leading-tight opacity-90',
+                          pnlColor(accruedFunding),
+                        )}
+                        title={V4_ACCRUED_FUNDING_TIP}
+                        data-aq-tip={V4_ACCRUED_FUNDING_TIP}
+                      >
+                        资 {fmtUsdSigned(accruedFunding, 2)}
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <div className="flex min-w-0 flex-col items-end gap-0.5 text-right">
@@ -1001,14 +1055,24 @@ export function PositionsTable({
                   <span className="text-[11px] text-ink-lo">止盈</span>
                   {tpDisplay.kind === 'trailing' ? (
                     <span className="inline-flex items-center">
-                      <Badge
-                        tone="muted"
-                        className="cursor-help text-[11px]"
-                        title={tpDisplay.title}
-                        data-aq-tip={tpDisplay.title}
-                      >
-                        {tpDisplay.text}
-                      </Badge>
+                      {traderMode === 'portfolio_quant' ? (
+                        <span
+                          className="inline-flex cursor-help items-center whitespace-nowrap rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-emerald-300 [[data-skin='light']_&]:border-emerald-700/30 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800"
+                          title={V4_REBALANCE_TP_TIP}
+                          data-aq-tip={V4_REBALANCE_TP_TIP}
+                        >
+                          再平衡落袋
+                        </span>
+                      ) : (
+                        <Badge
+                          tone="muted"
+                          className="cursor-help text-[11px]"
+                          title={tpDisplay.title}
+                          data-aq-tip={tpDisplay.title}
+                        >
+                          {tpDisplay.text}
+                        </Badge>
+                      )}
                     </span>
                   ) : (
                     <span

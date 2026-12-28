@@ -19,15 +19,17 @@ import {
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
-  PORTFOLIO_QUANT_PROFILES,
   beijingDayStartMs,
+  inferPortfolioQuantProfile,
   isAiNative,
+  isManagedRiskProfileId,
   isPortfolioQuant,
+  portfolioQuantProfileFor,
   usesManagedRadar,
   usesManagedRiskProfile,
   type EquitySnapshot,
-  type ManagedRiskProfileId,
   type OrderRecord,
+  type TraderRiskProfileId,
 } from '@aq/shared';
 import { ApiError, api, extractStartConflict, type StartConflict, type TraderRow } from '../lib/api';
 import { useApp, useEvents } from '../lib/store';
@@ -49,7 +51,7 @@ import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChi
 import { DecisionFeed } from '../components/DecisionFeed';
 import { AiNativeExportMenu, AiNativePlaybookPanel } from '../components/AiNativePanels';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
-import { V4PortfolioPanel } from '../components/V4PortfolioPanel';
+import { V4PortfolioPanel, V4RegimeBadge } from '../components/V4PortfolioPanel';
 import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
 import { isPaperView } from '../lib/glossary';
@@ -152,7 +154,7 @@ export function TraderPage() {
   const [busy, setBusy] = useState(false);
   const [riskProfileBusy, setRiskProfileBusy] = useState(false);
   const [riskProfileFeedback, setRiskProfileFeedback] = useState<string | null>(null);
-  const [pendingRiskProfile, setPendingRiskProfile] = useState<ManagedRiskProfileId | null>(null);
+  const [pendingRiskProfile, setPendingRiskProfile] = useState<TraderRiskProfileId | null>(null);
   const riskFeedbackTimerRef = useRef<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [tableTab, setTableTab] = useState<TraderTabId>('positions');
@@ -1030,7 +1032,7 @@ export function TraderPage() {
     [],
   );
 
-  const switchRiskProfile = async (nextProfile: ManagedRiskProfileId) => {
+  const switchRiskProfile = async (nextProfile: TraderRiskProfileId) => {
     if (!trader || riskProfileBusy) return;
     setRiskProfileBusy(true);
     setActionError(null);
@@ -1038,7 +1040,14 @@ export function TraderPage() {
     try {
       await api.updateTrader(trader.id, { managedRiskProfile: nextProfile });
       tradersQuery.reload();
-      const label = MANAGED_RISK_PROFILES[nextProfile].label;
+      if (isPortfolioQuant(trader.mode)) {
+        void v4StateQuery.reload();
+      }
+      const label = isPortfolioQuant(trader.mode)
+        ? portfolioQuantProfileFor(nextProfile).label
+        : MANAGED_RISK_PROFILES[
+            isManagedRiskProfileId(nextProfile) ? nextProfile : DEFAULT_MANAGED_RISK_PROFILE
+          ].label;
       setRiskProfileFeedback(running ? `已切至「${label}」· 下一轮立即生效` : `已切至「${label}」`);
       if (riskFeedbackTimerRef.current !== null) {
         window.clearTimeout(riskFeedbackTimerRef.current);
@@ -1465,7 +1474,7 @@ export function TraderPage() {
       ? ((displayMarginUsed(displayInput)! / account.equity) * 100)
       : null;
 
-  const requestRiskProfileChange = (nextProfile: ManagedRiskProfileId) => {
+  const requestRiskProfileChange = (nextProfile: TraderRiskProfileId) => {
     if (!trader || riskProfileBusy) return;
     if (!isDryRun) {
       setPendingRiskProfile(nextProfile);
@@ -1744,36 +1753,67 @@ export function TraderPage() {
       {isPortfolioQuant(trader.mode) ? (
         (() => {
           const v4Overview = v4StateQuery.data;
-          const v4Spec =
-            PORTFOLIO_QUANT_PROFILES[trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE];
-          // 优先由当前实时持仓即时算出多空名义，秒级联动零滞后
+          const v4Spec = portfolioQuantProfileFor(trader.managedRiskProfile);
+          // 优先由当前实时持仓即时算出多空保证金与名义，秒级联动零滞后
           let longNotional = 0;
           let shortNotional = 0;
+          let longMargin = 0;
+          let shortMargin = 0;
           if (ownPositions.length > 0) {
             for (const p of ownPositions) {
               const px = p.markPrice > 0 ? p.markPrice : p.entryPrice;
               const n = Math.abs(p.quantity * px);
-              if (p.side === 'long') longNotional += n;
-              else shortNotional += n;
+              const m =
+                Number.isFinite(p.marginUsed) && p.marginUsed > 0
+                  ? p.marginUsed
+                  : n / Math.max(1, p.leverage || v4Spec.defaultLeverage);
+              if (p.side === 'long') {
+                longNotional += n;
+                longMargin += m;
+              } else {
+                shortNotional += n;
+                shortMargin += m;
+              }
             }
           } else if (v4Overview) {
             longNotional = v4Overview.metrics.longNotionalUsd;
             shortNotional = v4Overview.metrics.shortNotionalUsd;
+            for (const item of v4Overview.allocations) {
+              if (!(item.marginUsedUsd > 0)) continue;
+              const signed = item.currentNotionalUsd !== 0 ? item.currentNotionalUsd : item.netWeight;
+              if (signed >= 0) longMargin += item.marginUsedUsd;
+              else shortMargin += item.marginUsedUsd;
+            }
+            if (longMargin === 0 && shortMargin === 0 && (longNotional > 0 || shortNotional > 0)) {
+              const div = Math.max(1, v4Spec.defaultLeverage);
+              longMargin = longNotional / div;
+              shortMargin = shortNotional / div;
+            }
           }
           const grossNotional = longNotional + shortNotional;
           const netNotional = longNotional - shortNotional;
+          const grossMargin = longMargin + shortMargin;
           const eqDenom = Math.max(
             1,
             useSimulatedBalance ? calibratedEquity : (account?.equity ?? v4Overview?.metrics.equityUsd ?? initialEquity),
           );
           const grossLev = grossNotional / eqDenom;
           const netPct = (netNotional / eqDenom) * 100;
-          const longShare = grossNotional > 0 ? (longNotional / grossNotional) * 100 : 50;
-          const shortShare = grossNotional > 0 ? (shortNotional / grossNotional) * 100 : 50;
+          const longMarginShare = grossMargin > 0 ? (longMargin / grossMargin) * 100 : 50;
+          const shortMarginShare = grossMargin > 0 ? (shortMargin / grossMargin) * 100 : 50;
           const netTone =
             Math.abs(netPct) < 3 ? 'text-ink-strong' : netPct > 0 ? 'text-up' : 'text-down';
           const netLabel =
             Math.abs(netPct) < 3 ? '市场中性' : netPct > 0 ? '顺势偏多' : '顺势偏空';
+          const regime = v4Overview?.regime;
+          const brakeActive = Boolean(regime && regime.drawdownBrakeState !== 'normal');
+          const btcBetaNote =
+            regime?.netBetaToBtc != null && Number.isFinite(regime.netBetaToBtc)
+              ? ` · BTC 净 Beta ${regime.netBetaToBtc >= 0 ? '+' : ''}${regime.netBetaToBtc.toFixed(2)}`
+              : '';
+          const brakeNote = brakeActive && regime
+            ? ` · 回撤制动 ${regime.drawdownBrakeLabel}（${Math.round(regime.drawdownBrakeScale * 100)}%）`
+            : '';
           const closedHint =
             stats && stats.totalTrades > 0
               ? ` · 历史平仓 ${fmtInt(stats.totalTrades)} 笔（胜率 ${stats.winRatePercent.toFixed(1)}% · PF ${fmtProfitFactor(stats.profitFactor)}）`
@@ -1782,7 +1822,7 @@ export function TraderPage() {
           return (
             <MetricCard
               className="col-span-2 md:col-span-1"
-              title={`V4 双引擎实时多空敞口：多头 ${fmtUsd(longNotional, 1)} / 空头 ${fmtUsd(shortNotional, 1)} · 组合总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x）${closedHint}`}
+              title={`V4.5 机构组合实时敞口：多头保证金 ${fmtUsd(longMargin, 2)}（${longMarginShare.toFixed(0)}%）/ 空头保证金 ${fmtUsd(shortMargin, 2)}（${shortMarginShare.toFixed(0)}%）· 原始名义：多 ${fmtUsd(longNotional, 2)} / 空 ${fmtUsd(shortNotional, 2)} · 总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x）${btcBetaNote}${brakeNote}${closedHint}`}
             >
               <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
                 <span className="truncate font-medium text-ink-lo">组合敞口</span>
@@ -1799,6 +1839,19 @@ export function TraderPage() {
                   {grossNotional > 0 ? `${netPct >= 0 ? '+' : ''}${netPct.toFixed(1)}%` : '0.0%'}
                 </span>
                 <span className="truncate text-[11px] font-medium text-ink-lo">{netLabel}</span>
+                {brakeActive && regime && (
+                  <span
+                    className={cn(
+                      'num ml-auto shrink-0 rounded border px-1 py-px text-[10px] font-semibold leading-tight',
+                      regime.drawdownBrakeState === 'caution'
+                        ? "border-amber-500/45 bg-amber-500/15 text-amber-300 [[data-skin='light']_&]:border-amber-700/35 [[data-skin='light']_&]:text-amber-800"
+                        : 'border-down/45 bg-down/15 text-down',
+                    )}
+                    title={`平滑回撤制动生效中：${regime.drawdownBrakeLabel}（当前回撤 -${regime.currentDrawdownPct.toFixed(2)}%，生效仓位系数 ${Math.round(regime.drawdownBrakeScale * 100)}%）`}
+                  >
+                    制动 {Math.round(regime.drawdownBrakeScale * 100)}%
+                  </span>
+                )}
               </div>
 
               <div className="mt-auto pt-3">
@@ -1806,14 +1859,18 @@ export function TraderPage() {
                   <div
                     className="flex h-[5px] w-full overflow-hidden rounded-full bg-base-800"
                     role="img"
-                    aria-label={`多头占比 ${longShare.toFixed(0)}%，空头占比 ${shortShare.toFixed(0)}%`}
+                    aria-label={`多头保证金占比 ${longMarginShare.toFixed(0)}%，空头保证金占比 ${shortMarginShare.toFixed(0)}%`}
                   >
-                    <span className="h-full bg-up" style={{ width: `${longShare}%` }} />
-                    <span className="h-full bg-down" style={{ width: `${shortShare}%` }} />
+                    <span className="h-full bg-up" style={{ width: `${longMarginShare}%` }} />
+                    <span className="h-full bg-down" style={{ width: `${shortMarginShare}%` }} />
                   </div>
                   <div className="num aq-kpi-foot flex items-center justify-between gap-1 text-ink-faint">
-                    <span className="truncate text-up">多 {fmtUsd(longNotional, 0)}</span>
-                    <span className="truncate text-down">空 {fmtUsd(shortNotional, 0)}</span>
+                    <span className="truncate text-up" title={`多头占用保证金 ${fmtUsd(longMargin, 2)}（名义 ${fmtUsd(longNotional, 2)}）`}>
+                      多 {fmtUsd(longMargin, 2)}
+                    </span>
+                    <span className="truncate text-down" title={`空头占用保证金 ${fmtUsd(shortMargin, 2)}（名义 ${fmtUsd(shortNotional, 2)}）`}>
+                      空 {fmtUsd(shortMargin, 2)}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1997,13 +2054,16 @@ export function TraderPage() {
 
       {trader.mode === 'portfolio_quant' ? (
         <span
-          className="flex min-w-0 items-center gap-1"
-          title="AutoQuant V4 自研双引擎：7d 跨截面资金费拥挤度套利（72h 换仓）+ Top12 宏观 CTA 趋势（24h 调仓）+ 25% 死区净额调仓 + -15% 灾难硬止损，零 LLM 消耗。"
+          className="flex min-w-0 items-center gap-1.5"
+          title="AutoQuant V4.5 机构三引擎组合：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h），事前协方差控波、平滑回撤制动、16%–24% 波动自适应止损与智能挂单省费，零 LLM 消耗。"
         >
           <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
             0 Token
           </span>
-          <span className="min-w-0 truncate text-ink-mid">V4 双引擎</span>
+          <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
+          {v4StateQuery.data?.regime && (
+            <V4RegimeBadge regime={v4StateQuery.data.regime} compact />
+          )}
         </span>
       ) : trader.mode === 'quant' ? (
         <span
@@ -2585,7 +2645,7 @@ export function TraderPage() {
                   options={[
                     {
                       value: 'v4_portfolio',
-                      label: '双引擎组合透视',
+                      label: '组合透视',
                       badge:
                         (v4StateQuery.data?.allocations.length ?? 0) > 0 ? (
                           <span className="num rounded-full bg-emerald-500/18 px-1.5 py-px text-[10px] font-semibold text-emerald-300 [[data-skin='light']_&]:text-emerald-800">
@@ -2696,7 +2756,13 @@ export function TraderPage() {
 
       <ManagedRiskConfirmModal
         open={pendingRiskProfile !== null}
-        current={trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE}
+        current={
+          isPortfolioQuant(trader.mode)
+            ? inferPortfolioQuantProfile({ managedRiskProfile: trader.managedRiskProfile })
+            : isManagedRiskProfileId(trader.managedRiskProfile)
+              ? trader.managedRiskProfile
+              : DEFAULT_MANAGED_RISK_PROFILE
+        }
         target={pendingRiskProfile}
         mode={trader.mode}
         traderName={trader.name}

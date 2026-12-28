@@ -2,11 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
+  inferPortfolioQuantProfile,
   isAiDriven,
   isAiNative,
+  isManagedRiskProfileId,
+  isPortfolioQuant,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
-  type ManagedRiskProfileId,
+  type TraderRiskProfileId,
 } from '@aq/shared';
 import { FlaskConical, Lock, TriangleAlert } from 'lucide-react';
 import {
@@ -45,7 +48,7 @@ import {
 } from './ui';
 import { EquitySourceField, equityPayload, useExchangeEquity } from './EquitySourceField';
 import { ModelCascadePicker } from './ModelCascadePicker';
-import { DrawerSectionHeader, RiskProfileComparisonCards } from './TraderModals';
+import { DrawerSectionHeader, RiskProfileComparisonCards, normalizeRiskProfileForMode } from './TraderModals';
 
 /**
  * 编辑机器人配置抽屉（支持运行中在线热更新名称、周期间隔、策略与智能托管风险护栏档位）。
@@ -75,7 +78,7 @@ export function TraderConfigModal({
   const [name, setName] = useState('');
   const [aiModelId, setAiModelId] = useState<number | ''>('');
   const [strategyId, setStrategyId] = useState<number | null>(null);
-  const [managedRiskProfile, setManagedRiskProfile] = useState<ManagedRiskProfileId>(
+  const [managedRiskProfile, setManagedRiskProfile] = useState<TraderRiskProfileId>(
     DEFAULT_MANAGED_RISK_PROFILE,
   );
   const [aiNativeBounds, setAiNativeBounds] = useState<AiNativeEditableBounds>(() =>
@@ -119,7 +122,13 @@ export function TraderConfigModal({
     setName(trader.name);
     setAiModelId(initialAiNativeModelSelection(trader));
     setStrategyId(trader.strategyId);
-    setManagedRiskProfile(trader.managedRiskProfile ?? DEFAULT_MANAGED_RISK_PROFILE);
+    setManagedRiskProfile(
+      isPortfolioQuant(trader.mode)
+        ? inferPortfolioQuantProfile({ managedRiskProfile: trader.managedRiskProfile })
+        : isManagedRiskProfileId(trader.managedRiskProfile)
+          ? trader.managedRiskProfile
+          : DEFAULT_MANAGED_RISK_PROFILE,
+    );
     setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
     setNextDryRun(trader.dryRun !== false);
     setNextExchangeAccountId(trader.exchangeAccountId ?? '');
@@ -228,11 +237,12 @@ export function TraderConfigModal({
               ? { aiModelId: Number(aiModelId) }
               : {}
           : {};
+      const safeRiskProfile = normalizeRiskProfileForMode(managedRiskProfile, trader.mode);
       const updated = await api.updateTrader(trader.id, {
         name: name.trim(),
         ...modelPatch,
         ...(isAiDriven(trader.mode) ? {} : { strategyId: strategyId ?? undefined }),
-        ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile } : {}),
+        ...(usesManagedRiskProfile(trader.mode) ? { managedRiskProfile: safeRiskProfile } : {}),
         ...(isNativeMode ? { aiNativeConfig: aiNativeBounds } : {}),
         ...(switchingToLive ? { dryRun: false } : {}),
         ...(switchingToLive && resolvedNextAccountId !== trader.exchangeAccountId
@@ -369,14 +379,14 @@ export function TraderConfigModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
                     {trader.mode === 'portfolio_quant'
-                      ? 'V4 双引擎杠杆档位（保存后下一轮立即生效）'
+                      ? 'V4.5 机构多引擎风控档位（保存后下一轮立即生效）'
                       : trader.mode === 'quant'
                         ? '纯量化护栏档位对比（保存后下一轮立即生效）'
                         : '智能托管护栏档位对比（保存后下一轮立即生效）'}
                   </span>
                   {trader.mode === 'portfolio_quant' ? (
                     <Badge tone="up" className="num">
-                      零 LLM · 7d 资金费 + 宏观趋势
+                      零 LLM · 三引擎 · 智能挂单
                     </Badge>
                   ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -420,7 +430,7 @@ export function TraderConfigModal({
                 )}
                 <p className="text-[11px] text-ink-faint">
                   {trader.mode === 'portfolio_quant'
-                    ? 'V4 双引擎按 24h 宏观趋势 + 72h 资金费拥挤度套利净额调仓，所有仓位自动配 -15% 灾难硬止损与逐仓安全杠杆。'
+                    ? 'V4.5 三引擎按 72h 资金费套利 2.0 + 24h 宏观趋势 2.0 + 24h 5日横截面动量净额轧差调仓，叠加事前协方差控波、平滑回撤制动与 16%–24% 波动自适应灾难硬止损。'
                     : trader.mode === 'quant'
                       ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
                       : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}

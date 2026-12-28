@@ -45,6 +45,7 @@ import type {
   TradeRecord,
   Trader,
   TraderMode,
+  TraderRiskProfileId,
   TraderStats,
   TraderTokenBillingSummary,
   User,
@@ -1089,8 +1090,8 @@ export interface TraderInput {
    * `'strategy'` 时 `strategyId` 必须是一个真实存在的策略 id。
    */
   mode?: TraderMode;
-  /** 智能托管 2.0 风险护栏档位（仅 `mode === 'ai_managed'` / `'quant'` 生效，支持运行中热切换）。 */
-  managedRiskProfile?: import('@aq/shared').ManagedRiskProfileId;
+  /** 风险护栏档位（`ai_managed`/`quant` 仅 3 档；`portfolio_quant` 支持 4 档含旗舰 `adaptive`，支持运行中热切换）。 */
+  managedRiskProfile?: TraderRiskProfileId;
   /**
    * 仅当 `mode === 'ai_native'` 且绑定真实交易所账户（或由模拟盘切实盘）时，
    * 在操作员显式勾选风险确认框后传 `true`。

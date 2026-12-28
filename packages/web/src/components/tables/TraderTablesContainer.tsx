@@ -167,6 +167,16 @@ export function TraderTables({
     return map;
   }, [v4Overview?.allocations]);
 
+  const v4AccruedFundingBySymbol = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const row of v4Overview?.allocations ?? []) {
+      if (typeof row.accruedFundingUsd === 'number' && Number.isFinite(row.accruedFundingUsd)) {
+        map.set(row.symbol, row.accruedFundingUsd);
+      }
+    }
+    return map;
+  }, [v4Overview?.allocations]);
+
   const token = (refreshToken ?? 0) + ordersRefreshToken;
   const isHeavyTab = tab === 'trades' || tab === 'history';
 
@@ -653,6 +663,7 @@ export function TraderTables({
             theses={theses}
             traderMode={traderMode}
             v4SourceBySymbol={traderMode === 'portfolio_quant' ? v4SourceBySymbol : undefined}
+            v4AccruedFundingBySymbol={traderMode === 'portfolio_quant' ? v4AccruedFundingBySymbol : undefined}
           />
         )}
         {(tab === 'orders' || tab === 'history') && (

@@ -94,9 +94,9 @@ export function resolveTraderModelDisplay(
     return {
       kind: 'none',
       name: '0 Token',
-      sub: 'V4 双引擎',
-      title: 'V4 组合量化（资金费拥挤度套利 + 宏观趋势）零 LLM、零 Token 消耗',
-      searchText: '0 token v4 组合量化 双引擎 资金费 趋势 portfolio_quant',
+      sub: 'V4 机构组合',
+      title: 'V4.5 机构三引擎组合量化（资金费套利 2.0 + 宏观趋势 2.0 + 5日横截面动量 · 智能动态控波）零 LLM、零 Token 消耗',
+      searchText: '0 token v4 v4.5 组合量化 机构组合 三引擎 资金费 趋势 动量 智能动态 portfolio_quant',
     };
   }
 

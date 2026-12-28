@@ -1,46 +1,71 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import type { V4AllocationOverviewItem, V4PortfolioOverview, V4SleeveSource } from '@aq/shared';
+import {
+  PORTFOLIO_QUANT_PROFILES,
+  isPortfolioQuantProfileId,
+  type V4AllocationOverviewItem,
+  type V4DrawdownBrakeState,
+  type V4PortfolioOverview,
+  type V4RegimeId,
+  type V4RegimeOverview,
+  type V4SleeveId,
+  type V4SleeveOverviewItem,
+  type V4SleeveSource,
+} from '@aq/shared';
 import {
   Activity,
-  ArrowDownRight,
-  ArrowUpRight,
   Clock,
   Coins,
+  Gauge,
   Layers,
   Scale,
   ShieldAlert,
   Sparkles,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
-import { fmtUsd, fmtUsdSigned, pnlColor } from '../lib/format';
+import { fmtPercent, fmtUsd, fmtUsdSigned, pnlColor } from '../lib/format';
 import { cn } from './ui';
 
-type AllocationFilter = 'all' | 'long' | 'short' | 'carry' | 'trend';
+export type AllocationFilter = 'all' | 'long' | 'short' | 'carry' | 'trend' | 'csmom';
 
-const SOURCE_META: Record<
+export const SOURCE_META: Record<
   V4SleeveSource,
   { label: string; shortLabel: string; className: string; title: string }
 > = {
   both: {
-    label: '双引擎共振',
+    label: '多引擎共振',
     shortLabel: '共振',
     className:
       "border-emerald-500/40 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
-    title: '引擎 A（7d 资金费套利）与引擎 B（宏观 CTA 趋势）同时给出权重贡献，内部自动净额轧差。',
+    title: '资金费套利与宏观趋势引擎同时给出权重贡献，内部自动净额轧差。',
+  },
+  multi: {
+    label: '多引擎共振',
+    shortLabel: '共振',
+    className:
+      "border-emerald-500/40 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
+    title: '多个子引擎（资金费套利 / 宏观趋势 / 5日横截面动量）协同触发，同币多空自动净额轧差。',
   },
   carry: {
     label: '资金费',
     shortLabel: '资金费',
     className:
       "border-sky-500/35 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/30 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
-    title: '引擎 A（7d 跨截面资金费拥挤度套利）：每 72h 换仓，做多极负 / 做空极正资金费标的并做波动率中性对冲。',
+    title: '引擎 A（资金费套利 2.0）：每 72h 轮动，做多极负 / 做空极正资金费标的并做波动率中性对冲。',
   },
   trend: {
     label: '宏观趋势',
     shortLabel: '趋势',
     className:
       "border-violet-500/35 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800",
-    title: '引擎 B（Top-12 多周期宏观 CTA 趋势）：融合 5d/15d、10d/30d、20d/60d EMA 与 20d Donchian 中轴，每 24h 调仓。',
+    title: '引擎 B（宏观 CTA 趋势 2.0）：Top-12 流动性主流连续 EWMAC 与多周期 Donchian 融合，每 24h 调仓。',
+  },
+  csmom: {
+    label: '跨截面动量',
+    shortLabel: '动量',
+    className:
+      "border-teal-500/40 bg-teal-500/14 text-teal-300 [[data-skin='light']_&]:border-teal-700/35 [[data-skin='light']_&]:bg-teal-500/12 [[data-skin='light']_&]:text-teal-800",
+    title: '引擎 C（5日横截面动量 CSMOM）：按 5 日相对强弱分层多空轮动，与趋势/资金费低相关互补，每 24h 重算。',
   },
   untracked: {
     label: '待清仓',
@@ -51,6 +76,77 @@ const SOURCE_META: Record<
   },
 };
 
+const REGIME_VISUAL: Record<
+  V4RegimeId,
+  { defaultLabel: string; className: string; Icon: typeof TrendingUp }
+> = {
+  trending: {
+    defaultLabel: '强趋势驱动',
+    className:
+      "border-emerald-500/40 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
+    Icon: TrendingUp,
+  },
+  range_carry: {
+    defaultLabel: '震荡套利收息',
+    className:
+      "border-sky-500/40 bg-sky-500/14 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
+    Icon: Coins,
+  },
+  balanced_growth: {
+    defaultLabel: '均衡复合增长',
+    className:
+      "border-indigo-400/45 bg-indigo-500/14 text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:bg-indigo-500/12 [[data-skin='light']_&]:text-indigo-800",
+    Icon: Scale,
+  },
+  defensive: {
+    defaultLabel: '高波防御',
+    className:
+      "border-amber-500/45 bg-amber-500/15 text-amber-300 [[data-skin='light']_&]:border-amber-700/40 [[data-skin='light']_&]:bg-amber-500/15 [[data-skin='light']_&]:text-amber-800",
+    Icon: ShieldAlert,
+  },
+};
+
+const SLEEVE_STYLE: Record<
+  V4SleeveId,
+  {
+    textClass: string;
+    pillClass: string;
+    progressClass: string;
+    Icon: typeof Coins;
+  }
+> = {
+  carry: {
+    textClass: "text-sky-300 [[data-skin='light']_&]:text-sky-800",
+    pillClass:
+      "border-sky-500/35 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/30 [[data-skin='light']_&]:text-sky-800",
+    progressClass:
+      'accent-sky-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-sky-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-sky-400',
+    Icon: Coins,
+  },
+  trend: {
+    textClass: "text-violet-300 [[data-skin='light']_&]:text-violet-800",
+    pillClass:
+      "border-violet-500/35 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:text-violet-800",
+    progressClass:
+      'accent-violet-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-violet-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-violet-400',
+    Icon: TrendingUp,
+  },
+  csmom: {
+    textClass: "text-teal-300 [[data-skin='light']_&]:text-teal-800",
+    pillClass:
+      "border-teal-500/35 bg-teal-500/12 text-teal-300 [[data-skin='light']_&]:border-teal-700/30 [[data-skin='light']_&]:text-teal-800",
+    progressClass:
+      'accent-teal-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-teal-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-teal-400',
+    Icon: Zap,
+  },
+};
+
+function brakeStateTone(state: V4DrawdownBrakeState): string {
+  if (state === 'normal') return 'text-up';
+  if (state === 'caution') return 'text-warn';
+  return 'text-down';
+}
+
 export function V4SourceBadge({
   source,
   compact = false,
@@ -58,7 +154,7 @@ export function V4SourceBadge({
   source: V4SleeveSource;
   compact?: boolean;
 }) {
-  const meta = SOURCE_META[source];
+  const meta = SOURCE_META[source] ?? SOURCE_META.untracked;
   return (
     <span
       title={meta.title}
@@ -73,7 +169,35 @@ export function V4SourceBadge({
   );
 }
 
-function fmtCountdown(nextMs: number, nowMs: number): string {
+/** 紧凑市场姿态胶囊（供驾驶舱 Block 1 与详情页次要信息栏复用，零重复定义）。 */
+export function V4RegimeBadge({
+  regime,
+  compact = false,
+}: {
+  regime: Pick<V4RegimeOverview, 'regime' | 'regimeLabel' | 'postureSummary'>;
+  compact?: boolean;
+}) {
+  const visual = REGIME_VISUAL[regime.regime] ?? REGIME_VISUAL.balanced_growth;
+  const Icon = visual.Icon;
+  const label = regime.regimeLabel?.trim() || visual.defaultLabel;
+  const tip = regime.postureSummary?.trim() || label;
+  return (
+    <span
+      title={tip}
+      data-aq-tip={tip}
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border font-medium leading-tight',
+        compact ? 'px-1.5 py-px text-[10.5px]' : 'px-1.5 py-0.5 text-[11px]',
+        visual.className,
+      )}
+    >
+      <Icon aria-hidden className={cn('shrink-0', compact ? 'h-3 w-3' : 'h-3.5 w-3.5')} />
+      <span>{label}</span>
+    </span>
+  );
+}
+
+export function fmtCountdown(nextMs: number, nowMs: number): string {
   if (!(nextMs > 0)) return '待首次计算';
   const diffMs = nextMs - nowMs;
   if (diffMs <= 60_000) return '即将到期';
@@ -88,7 +212,7 @@ function fmtCountdown(nextMs: number, nowMs: number): string {
   return hours > 0 ? `${hours}时${mins}分` : `${mins}分钟`;
 }
 
-function cycleProgressPct(lastMs: number, intervalHours: number, nowMs: number): number {
+export function cycleProgressPct(lastMs: number, intervalHours: number, nowMs: number): number {
   if (!(lastMs > 0) || !(intervalHours > 0)) return 0;
   const elapsed = Math.max(0, nowMs - lastMs);
   const total = intervalHours * 3_600_000;
@@ -100,12 +224,163 @@ function stripUsdt(symbol: string): string {
 }
 
 /**
- * AutoQuant V4 双引擎全天候组合透视面板（详情页右侧专属指挥舱）。
- *
- * 桌面端高密度信息层次：
- *  1. 双引擎 24h / 72h 换仓倒计时与原生 `<progress>` 周期进度；
- *  2. 资金体量分层、25% 死区护栏与小资金自动跳过说明（如 100 U 自动跳过 BTC）；
- *  3. 居中对称多空权重条矩阵（按引擎归因筛选，点击任意币种直切左侧 K 线图）。
+ * 动态计算小资金跳过（minNotional）的解锁净值门槛：
+ * 依据当前 `capitalTier.minNotionalCapUsd` 与组合净值反推单腿最小名义占比（回落 0.45），
+ * 动态计算主流合约（100 USDT 门槛）自动解锁所需净值（如 `Math.ceil(100 / 0.45) = 223 U`），
+ * 替代旧版固定解锁净值文案。
+ */
+export function computeMinNotionalUnlockInfo(
+  overview: Pick<V4PortfolioOverview, 'capitalTier' | 'metrics'>,
+): { capUsd: number; capRatioPct: number; unlockEquityUsd: number } {
+  const capUsd =
+    Number.isFinite(overview.capitalTier.minNotionalCapUsd) && overview.capitalTier.minNotionalCapUsd > 0
+      ? overview.capitalTier.minNotionalCapUsd
+      : Math.max(0, overview.metrics.equityUsd * 0.45);
+  const ratio =
+    overview.metrics.equityUsd > 0 && capUsd > 0
+      ? Math.min(0.95, Math.max(0.05, capUsd / overview.metrics.equityUsd))
+      : 0.45;
+  const unlockEquityUsd = Math.ceil(100 / ratio);
+  return {
+    capUsd,
+    capRatioPct: Math.round(ratio * 100),
+    unlockEquityUsd,
+  };
+}
+
+/**
+ * 解析当前生效的子引擎列表：
+ * - V4.5 新载荷直接读取 `overview.sleeves`（仅展示启用项；若全关则原样保留）；
+ * - 兼容 V4.0 老载荷（无 `sleeves` 字段）：按顶层 carry / trend 字段合成 2 引擎视图，零崩零空白。
+ */
+export function resolveEffectiveSleeves(overview: V4PortfolioOverview): V4SleeveOverviewItem[] {
+  if (Array.isArray(overview.sleeves) && overview.sleeves.length > 0) {
+    const enabled = overview.sleeves.filter((s) => s.enabled);
+    return enabled.length > 0 ? enabled : overview.sleeves;
+  }
+
+  const totalScale = Math.max(1e-6, overview.carryScale + overview.ctaScale);
+  let trendLongs = 0;
+  let trendShorts = 0;
+  for (const row of overview.allocations) {
+    if (row.trendContribution > 1e-6) trendLongs += 1;
+    else if (row.trendContribution < -1e-6) trendShorts += 1;
+  }
+  return [
+    {
+      id: 'carry',
+      label: '资金费套利',
+      shortLabel: '资金费',
+      enabled: true,
+      budgetShare: overview.carryScale / totalScale,
+      effectiveScale: overview.carryScale,
+      grossWeight: overview.metrics.carryGrossWeight,
+      netWeight: overview.metrics.carryNetWeight,
+      longCount: overview.heldCarryLongs.length,
+      shortCount: overview.heldCarryShorts.length,
+      rebalanceHours: overview.carryIntervalHours,
+      lastRebalanceMs: overview.lastCarryRebalanceMs,
+      nextRebalanceMs: overview.nextCarryRebalanceMs,
+      filterNote: null,
+    },
+    {
+      id: 'trend',
+      label: '宏观趋势',
+      shortLabel: '趋势',
+      enabled: true,
+      budgetShare: overview.ctaScale / totalScale,
+      effectiveScale: overview.ctaScale,
+      grossWeight: overview.metrics.trendGrossWeight,
+      netWeight: overview.metrics.trendNetWeight,
+      longCount: trendLongs,
+      shortCount: trendShorts,
+      rebalanceHours: overview.trendIntervalHours,
+      lastRebalanceMs: overview.lastTrendRebalanceMs,
+      nextRebalanceMs: overview.nextTrendRebalanceMs,
+      filterNote: null,
+    },
+  ];
+}
+
+/** 判断当前组合是否启用了第 3 引擎（5日横截面动量 CSMOM）。 */
+export function hasCsmomSleeve(overview: V4PortfolioOverview): boolean {
+  if (overview.sleeves?.some((s) => s.id === 'csmom' && s.enabled)) return true;
+  if ((overview.csmomScale ?? 0) > 0) return true;
+  return overview.allocations.some(
+    (r) =>
+      r.source === 'csmom' ||
+      r.activeSleeves?.includes('csmom') ||
+      Math.abs(r.csmomContribution ?? 0) > 1e-6,
+  );
+}
+
+/** 判断单个标的归属是否命中筛选胶囊（支持双引擎与三引擎 `activeSleeves` 精确归因）。 */
+export function matchesAllocationFilter(
+  row: V4AllocationOverviewItem,
+  filter: AllocationFilter,
+): boolean {
+  if (filter === 'all') return true;
+  const signed = row.currentNotionalUsd !== 0 ? row.currentNotionalUsd : row.netWeight;
+  if (filter === 'long') return signed > 0;
+  if (filter === 'short') return signed < 0;
+  if (filter === 'carry') {
+    if (row.activeSleeves && row.activeSleeves.length > 0) return row.activeSleeves.includes('carry');
+    return row.source === 'carry' || row.source === 'both' || Math.abs(row.carryContribution) > 1e-6;
+  }
+  if (filter === 'trend') {
+    if (row.activeSleeves && row.activeSleeves.length > 0) return row.activeSleeves.includes('trend');
+    return row.source === 'trend' || row.source === 'both' || Math.abs(row.trendContribution) > 1e-6;
+  }
+  if (filter === 'csmom') {
+    if (row.activeSleeves && row.activeSleeves.length > 0) return row.activeSleeves.includes('csmom');
+    return row.source === 'csmom' || Math.abs(row.csmomContribution ?? 0) > 1e-6;
+  }
+  return true;
+}
+
+/** 构造标的权重行悬停详单（含三引擎权重拆解、目标名义、自适应止损、实时未结资金费与风控说明）。 */
+export function buildAllocationTooltip(
+  row: V4AllocationOverviewItem,
+  showCsmom: boolean,
+): string {
+  const signedWeight = row.netWeight;
+  const parts: string[] = [
+    `目标净权重 ${signedWeight >= 0 ? '+' : ''}${(signedWeight * 100).toFixed(1)}%`,
+  ];
+  const breakdown: string[] = [
+    `趋势 ${row.trendContribution >= 0 ? '+' : ''}${(row.trendContribution * 100).toFixed(1)}%`,
+    `资金费 ${row.carryContribution >= 0 ? '+' : ''}${(row.carryContribution * 100).toFixed(1)}%`,
+  ];
+  if (showCsmom || Math.abs(row.csmomContribution ?? 0) > 1e-6) {
+    const csmomVal = row.csmomContribution ?? 0;
+    breakdown.push(`动量 ${csmomVal >= 0 ? '+' : ''}${(csmomVal * 100).toFixed(1)}%`);
+  }
+  parts.push(`引擎拆解：${breakdown.join(' / ')}`);
+  parts.push(`目标名义 ${fmtUsdSigned(row.targetNotionalUsd, 2)}`);
+  if (row.stopLossPct != null && Number.isFinite(row.stopLossPct) && row.stopLossPct > 0) {
+    parts.push(`波动自适应止损 -${row.stopLossPct.toFixed(1)}%`);
+  }
+  if (row.accruedFundingUsd != null && Math.abs(row.accruedFundingUsd) >= 0.005) {
+    parts.push(`未结资金费 ${fmtUsdSigned(row.accruedFundingUsd, 2)}`);
+  }
+  if (row.funding7dAnnualizedPct != null && Number.isFinite(row.funding7dAnnualizedPct)) {
+    parts.push(`7d 资金费年化 ${fmtPercent(row.funding7dAnnualizedPct, 1)}`);
+  }
+  if (row.netOffsetSavedUsd != null && row.netOffsetSavedUsd > 0.005) {
+    parts.push(`内部轧差免换手 ${fmtUsd(row.netOffsetSavedUsd, 2)}`);
+  }
+  if (row.riskCapNote?.trim()) {
+    parts.push(row.riskCapNote.trim());
+  }
+  return parts.join(' · ');
+}
+
+/**
+ * AutoQuant V4.5 机构多引擎组合透视驾驶舱（适配 `xl:400px` / `2xl:430px` 右栏，零横向滚动）：
+ *  - 块 1 · 机构姿态与风控预算头卡（市场姿态胶囊 + 中文姿态解释 + 组合控波 / 回撤制动 / 智能挂单 3 格遥测）
+ *  - 块 2 · 多引擎配比与换仓进度（3 引擎自动切换为 3 行高密度进度列表；2 引擎维持 2 列卡 + 内部轧差免换手摘要）
+ *  - 块 3 · 资金费收息条（持仓未结资金费 / 预估日收息·年化 / 已结累计资金费）
+ *  - 块 4 · 动态归因筛选与对称多空权重矩阵（保证金优先 + 浮盈 + 联动 K 线 + 全维度悬停拆解）
  */
 export function V4PortfolioPanel({
   overview,
@@ -123,34 +398,36 @@ export function V4PortfolioPanel({
   const [filter, setFilter] = useState<AllocationFilter>('all');
   const nowMs = Date.now();
 
+  const csmomActive = useMemo(() => (overview ? hasCsmomSleeve(overview) : false), [overview]);
+  const effectiveFilter: AllocationFilter = filter === 'csmom' && !csmomActive ? 'all' : filter;
+
+  const sleeves = useMemo(
+    () => (overview ? resolveEffectiveSleeves(overview) : []),
+    [overview],
+  );
+
   const counts = useMemo(() => {
     const rows = overview?.allocations ?? [];
     let long = 0;
     let short = 0;
     let carry = 0;
     let trend = 0;
+    let csmom = 0;
     for (const r of rows) {
-      const signed = r.currentNotionalUsd !== 0 ? r.currentNotionalUsd : r.netWeight;
-      if (signed > 0) long += 1;
-      else if (signed < 0) short += 1;
-      if (r.source === 'carry' || r.source === 'both') carry += 1;
-      if (r.source === 'trend' || r.source === 'both') trend += 1;
+      if (matchesAllocationFilter(r, 'long')) long += 1;
+      if (matchesAllocationFilter(r, 'short')) short += 1;
+      if (matchesAllocationFilter(r, 'carry')) carry += 1;
+      if (matchesAllocationFilter(r, 'trend')) trend += 1;
+      if (matchesAllocationFilter(r, 'csmom')) csmom += 1;
     }
-    return { all: rows.length, long, short, carry, trend };
+    return { all: rows.length, long, short, carry, trend, csmom };
   }, [overview?.allocations]);
 
   const visibleRows = useMemo<V4AllocationOverviewItem[]>(() => {
     const rows = overview?.allocations ?? [];
-    if (filter === 'all') return rows;
-    return rows.filter((r) => {
-      const signed = r.currentNotionalUsd !== 0 ? r.currentNotionalUsd : r.netWeight;
-      if (filter === 'long') return signed > 0;
-      if (filter === 'short') return signed < 0;
-      if (filter === 'carry') return r.source === 'carry' || r.source === 'both';
-      if (filter === 'trend') return r.source === 'trend' || r.source === 'both';
-      return true;
-    });
-  }, [overview?.allocations, filter]);
+    if (effectiveFilter === 'all') return rows;
+    return rows.filter((r) => matchesAllocationFilter(r, effectiveFilter));
+  }, [overview?.allocations, effectiveFilter]);
 
   const maxAbsWeight = useMemo(() => {
     const rows = overview?.allocations ?? [];
@@ -162,42 +439,69 @@ export function V4PortfolioPanel({
     return peak;
   }, [overview?.allocations, overview?.maxSingleWeight]);
 
-  const carryPct = overview ? cycleProgressPct(overview.lastCarryRebalanceMs, overview.carryIntervalHours, nowMs) : 0;
-  const trendPct = overview ? cycleProgressPct(overview.lastTrendRebalanceMs, overview.trendIntervalHours, nowMs) : 0;
-  const trendNetPct = overview ? overview.metrics.trendNetWeight * 100 : 0;
-  const trendBias =
-    trendNetPct >= 8
-      ? { label: '顺势偏多', tone: 'text-up', Icon: ArrowUpRight }
-      : trendNetPct <= -8
-        ? { label: '顺势偏空', tone: 'text-down', Icon: ArrowDownRight }
-        : { label: '多空均衡', tone: 'text-ink-mid', Icon: Scale };
-
   const filterOptions: Array<{ id: AllocationFilter; label: string; count: number }> = [
     { id: 'all', label: '全部', count: counts.all },
     { id: 'long', label: '多头', count: counts.long },
     { id: 'short', label: '空头', count: counts.short },
     { id: 'carry', label: '资金费', count: counts.carry },
     { id: 'trend', label: '趋势', count: counts.trend },
+    ...(csmomActive ? [{ id: 'csmom' as const, label: '动量', count: counts.csmom }] : []),
   ];
+
+  const profileShortLabel = overview
+    ? isPortfolioQuantProfileId(overview.profileId)
+      ? PORTFOLIO_QUANT_PROFILES[overview.profileId].shortLabel
+      : overview.profileLabel
+    : '';
+  const isAdaptiveProfile = overview?.profileId === 'adaptive';
+  const profileSpec =
+    overview && isPortfolioQuantProfileId(overview.profileId)
+      ? PORTFOLIO_QUANT_PROFILES[overview.profileId]
+      : null;
+  const stopRangeText =
+    overview && (overview.engineVersion ?? 1) >= 2 && profileSpec
+      ? `${profileSpec.catastropheStopMinPct}%–${profileSpec.catastropheStopMaxPct}%`
+      : overview
+        ? `-${overview.catastropheStopPct}%`
+        : '';
+  const unlockInfo = overview ? computeMinNotionalUnlockInfo(overview) : null;
+  const showRegimeHeader = Boolean(overview && (overview.regime || overview.execution));
+  const useThreeRowSleeves = sleeves.length >= 3;
 
   return (
     <section
-      aria-label="V4 双引擎组合透视"
+      aria-label="V4.5 机构组合透视"
       className={cn(
         'aq-detail-panel flex flex-col overflow-hidden rounded-xl border border-base-700 bg-base-900',
         fillHeight ? 'min-h-0 flex-1' : '',
       )}
     >
       {/* 顶栏 */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-base-800 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
-          <Sparkles aria-hidden className="h-4 w-4 shrink-0 text-emerald-400 [[data-skin='light']_&]:text-emerald-700" />
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-base-800 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Sparkles
+            aria-hidden
+            className={cn(
+              'h-4 w-4 shrink-0',
+              isAdaptiveProfile
+                ? "text-indigo-300 [[data-skin='light']_&]:text-indigo-700"
+                : "text-emerald-400 [[data-skin='light']_&]:text-emerald-700",
+            )}
+          />
           <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-ink-strong">
-            双引擎组合透视
+            组合透视
           </h2>
           {overview && (
-            <span className="num hidden shrink-0 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-px text-[10.5px] font-medium text-emerald-300 sm:inline-flex [[data-skin='light']_&]:border-emerald-700/30 [[data-skin='light']_&]:text-emerald-800">
-              {overview.profileLabel} · ≤{overview.maxGrossLeverage}x
+            <span
+              title={`${overview.profileLabel} · 总杠杆上限 ≤${overview.maxGrossLeverage}x`}
+              className={cn(
+                'num hidden shrink-0 rounded-md border px-1.5 py-px text-[10.5px] font-medium sm:inline-flex',
+                isAdaptiveProfile
+                  ? "border-indigo-400/45 bg-indigo-500/14 text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:bg-indigo-500/12 [[data-skin='light']_&]:text-indigo-800"
+                  : "border-emerald-500/35 bg-emerald-500/10 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/30 [[data-skin='light']_&]:text-emerald-800",
+              )}
+            >
+              {profileShortLabel} · ≤{overview.maxGrossLeverage}x
             </span>
           )}
         </div>
@@ -207,115 +511,370 @@ export function V4PortfolioPanel({
       {!overview ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-ink-lo">
           <Activity aria-hidden className="h-5 w-5 text-ink-faint" />
-          <p>{loading ? '正在加载 V4 双引擎组合状态…' : '等待首轮 4h 建仓后生成组合权重透视'}</p>
+          <p>{loading ? '正在加载 V4.5 机构组合状态…' : '等待首轮 4h 建仓后生成组合权重透视'}</p>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* 1. 双引擎倒计时与周期进度卡 */}
-          <div className="grid shrink-0 grid-cols-2 gap-2 border-b border-base-800/80 p-3">
-            {/* 引擎 A · 7d 资金费套利 */}
-            <div className="rounded-lg border border-base-750/90 bg-base-950/55 px-2.5 py-2">
-              <div className="flex items-center justify-between gap-1 text-[11px]">
-                <span className="inline-flex items-center gap-1 font-medium text-sky-300 [[data-skin='light']_&]:text-sky-800">
-                  <Coins aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                  <span>引擎 A · 资金费</span>
-                </span>
-                <span className="num text-[10.5px] text-ink-faint">{overview.carryIntervalHours}h</span>
-              </div>
-              <div className="mt-1.5 flex items-baseline justify-between gap-1">
-                <span className="num text-[13px] font-semibold text-ink-strong">
-                  多 {overview.heldCarryLongs.length} · 空 {overview.heldCarryShorts.length}
-                </span>
-                <span
-                  className="num inline-flex items-center gap-0.5 text-[11px] text-ink-lo"
-                  title="距离下次 72h 资金费拥挤度全市场重算换仓的剩余时间"
+        <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden">
+          {/* 块 1 · 机构姿态与风控预算头卡（兼容老版 v1 载荷，缺省时优雅隐藏） */}
+          {showRegimeHeader && (
+            <div className="shrink-0 space-y-2 border-b border-base-800/80 bg-base-950/35 px-3 py-2.5">
+              {overview.regime && (
+                <div className="flex items-start gap-2">
+                  <V4RegimeBadge regime={overview.regime} />
+                  <p
+                    title={overview.regime.postureSummary}
+                    className="min-w-0 flex-1 text-[11px] leading-snug text-ink-mid line-clamp-2"
+                  >
+                    {overview.regime.postureSummary}
+                  </p>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {/* 1. 组合控波 */}
+                <div
+                  className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5"
+                  title={
+                    overview.regime
+                      ? `事前协方差控波：当前估计年化波动 ${
+                          overview.regime.realizedVolPct != null
+                            ? `${overview.regime.realizedVolPct.toFixed(1)}%`
+                            : '冷启动待采样'
+                        } / 目标 ${
+                          overview.regime.targetVolPct != null
+                            ? `${overview.regime.targetVolPct.toFixed(0)}%`
+                            : '—'
+                        } · 控波系数 ${overview.regime.volScale.toFixed(2)}x · 综合风险缩放 ${overview.regime.riskScale.toFixed(2)}x`
+                      : '组合年化波动率控制遥测'
+                  }
                 >
-                  <Clock aria-hidden className="h-3 w-3 opacity-75" />
-                  {fmtCountdown(overview.nextCarryRebalanceMs, nowMs)}
-                </span>
-              </div>
-              <progress
-                aria-label="引擎 A 资金费套利 72 小时换仓周期进度"
-                max={100}
-                value={carryPct}
-                className="mt-1.5 block h-1.5 w-full overflow-hidden rounded-full accent-sky-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-sky-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-sky-400"
-              />
-            </div>
+                  <div className="flex items-center gap-1 text-[10px] text-ink-faint">
+                    <Gauge aria-hidden className="h-3 w-3 shrink-0" />
+                    <span className="truncate">组合控波</span>
+                  </div>
+                  <div className="num mt-0.5 truncate text-[12px] font-semibold text-ink-strong">
+                    {overview.regime ? (
+                      overview.regime.realizedVolPct != null && overview.regime.targetVolPct != null ? (
+                        <>
+                          {overview.regime.realizedVolPct.toFixed(0)}%
+                          <span className="font-normal text-ink-faint">
+                            /{overview.regime.targetVolPct.toFixed(0)}%
+                          </span>
+                        </>
+                      ) : overview.regime.targetVolPct != null ? (
+                        `目标 ${overview.regime.targetVolPct.toFixed(0)}%`
+                      ) : (
+                        '—'
+                      )
+                    ) : (
+                      '—'
+                    )}
+                  </div>
+                  <div className="num truncate text-[10px] text-ink-lo">
+                    {overview.regime ? `缩放 ${overview.regime.volScale.toFixed(2)}x` : '未采集'}
+                  </div>
+                </div>
 
-            {/* 引擎 B · 宏观 CTA 趋势 */}
-            <div className="rounded-lg border border-base-750/90 bg-base-950/55 px-2.5 py-2">
-              <div className="flex items-center justify-between gap-1 text-[11px]">
-                <span className="inline-flex items-center gap-1 font-medium text-violet-300 [[data-skin='light']_&]:text-violet-800">
-                  <TrendingUp aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                  <span>引擎 B · 宏观趋势</span>
-                </span>
-                <span className="num text-[10.5px] text-ink-faint">{overview.trendIntervalHours}h</span>
-              </div>
-              <div className="mt-1.5 flex items-baseline justify-between gap-1">
-                <span className={cn('inline-flex items-center gap-0.5 text-[13px] font-semibold', trendBias.tone)}>
-                  <trendBias.Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                  <span>{trendBias.label}</span>
-                  <span className="num text-[11.5px] opacity-90">
-                    {trendNetPct >= 0 ? '+' : ''}
-                    {trendNetPct.toFixed(0)}%
-                  </span>
-                </span>
-                <span
-                  className="num inline-flex items-center gap-0.5 text-[11px] text-ink-lo"
-                  title="距离下次 24h Top-12 主流宏观趋势重算调仓的剩余时间"
+                {/* 2. 回撤制动 */}
+                <div
+                  className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5"
+                  title={
+                    overview.regime
+                      ? `平滑回撤制动：${overview.regime.drawdownBrakeLabel} · 当前相对高水位回撤 -${overview.regime.currentDrawdownPct.toFixed(2)}% · 生效仓位系数 ${Math.round(overview.regime.drawdownBrakeScale * 100)}%`
+                      : '平滑回撤制动遥测'
+                  }
                 >
-                  <Clock aria-hidden className="h-3 w-3 opacity-75" />
-                  {fmtCountdown(overview.nextTrendRebalanceMs, nowMs)}
-                </span>
+                  <div className="flex items-center gap-1 text-[10px] text-ink-faint">
+                    <ShieldAlert aria-hidden className="h-3 w-3 shrink-0" />
+                    <span className="truncate">回撤制动</span>
+                  </div>
+                  <div
+                    className={cn(
+                      'num mt-0.5 truncate text-[12px] font-semibold',
+                      overview.regime
+                        ? brakeStateTone(overview.regime.drawdownBrakeState)
+                        : 'text-ink-faint',
+                    )}
+                  >
+                    {overview.regime ? `${Math.round(overview.regime.drawdownBrakeScale * 100)}%` : '—'}
+                  </div>
+                  <div className="truncate text-[10px] text-ink-lo">
+                    {overview.regime ? overview.regime.drawdownBrakeLabel : '未采集'}
+                  </div>
+                </div>
+
+                {/* 3. 智能挂单 */}
+                <div
+                  className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5"
+                  title={
+                    overview.execution
+                      ? `Post-Only 智能挂单：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                      : '智能挂单统计'
+                  }
+                >
+                  <div className="flex items-center gap-1 text-[10px] text-ink-faint">
+                    <Sparkles aria-hidden className="h-3 w-3 shrink-0" />
+                    <span className="truncate">智能挂单</span>
+                  </div>
+                  <div className="num mt-0.5 truncate text-[12px] font-semibold text-ink-strong">
+                    {overview.execution
+                      ? overview.execution.makerFillRatePct != null
+                        ? `${overview.execution.makerFillRatePct.toFixed(0)}%`
+                        : overview.execution.makerFirstEnabled
+                          ? '待成交'
+                          : '未开启'
+                      : '—'}
+                  </div>
+                  <div className="num truncate text-[10px] text-up">
+                    {overview.execution
+                      ? `省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                      : '未采集'}
+                  </div>
+                </div>
               </div>
-              <progress
-                aria-label="引擎 B 宏观趋势 24 小时调仓周期进度"
-                max={100}
-                value={trendPct}
-                className="mt-1.5 block h-1.5 w-full overflow-hidden rounded-full accent-violet-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-violet-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-violet-400"
-              />
             </div>
-          </div>
+          )}
 
-          {/* 2. 资金体量分层 & 风控护栏摘要 */}
-          <div className="flex shrink-0 flex-col gap-1.5 border-b border-base-800/80 bg-base-950/30 px-3 py-2 text-[11.5px]">
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-ink-lo">
-              <span className="inline-flex items-center gap-1 font-medium text-ink-mid">
-                <Layers aria-hidden className="h-3.5 w-3.5 shrink-0 text-emerald-400 [[data-skin='light']_&]:text-emerald-700" />
-                <span>{overview.capitalTier.tierLabel}</span>
-                <span className="num text-ink-faint">
-                  （{overview.metrics.openCount}/{overview.capitalTier.maxPositions} 仓 · K={overview.capitalTier.carryK}）
-                </span>
-              </span>
-              <span className="num inline-flex items-center gap-1.5 text-[11px] text-ink-faint">
-                <span>死区 {Math.round(overview.deadbandRatio * 100)}%</span>
-                <span>·</span>
-                <span className="inline-flex items-center gap-0.5 text-warn">
-                  <ShieldAlert aria-hidden className="h-3 w-3 shrink-0" />
-                  止损 -{overview.catastropheStopPct}%
-                </span>
-              </span>
-            </div>
-
-            {overview.skippedByMinNotional.length > 0 && (
-              <div className="rounded-md border border-base-750/80 bg-base-900/75 px-2 py-1 text-[11px] leading-snug text-ink-lo">
-                小资金自适应跳过{' '}
-                <strong className="num font-semibold text-ink-hi">
-                  {overview.skippedByMinNotional.map(stripUsdt).join(' / ')}
-                </strong>
-                （最小下单额超过权益 45%，净值满 <span className="num font-medium text-ink-hi">225 U</span> 自动解锁）
+          {/* 块 2 · 多引擎配比与换仓进度（3 引擎使用 3 行高密度进度列表防 400px 挤压；2 引擎维持 2 列卡） */}
+          <div className="shrink-0 border-b border-base-800/80 p-2.5">
+            {useThreeRowSleeves ? (
+              <div className="space-y-1.5">
+                {sleeves.map((sleeve) => {
+                  const style = SLEEVE_STYLE[sleeve.id] ?? SLEEVE_STYLE.carry;
+                  const Icon = style.Icon;
+                  const pct = cycleProgressPct(sleeve.lastRebalanceMs, sleeve.rebalanceHours, nowMs);
+                  const budgetPct = Math.round(sleeve.budgetShare * 100);
+                  return (
+                    <div
+                      key={sleeve.id}
+                      className="rounded-lg border border-base-750/90 bg-base-950/55 px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <span className={cn('inline-flex shrink-0 items-center gap-1 font-medium', style.textClass)}>
+                            <Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                            <span>{sleeve.label}</span>
+                          </span>
+                          <span
+                            className={cn(
+                              'num shrink-0 rounded border px-1 py-px text-[10px] font-medium leading-tight',
+                              style.pillClass,
+                            )}
+                            title={`预算占比 ${budgetPct}% · 生效缩放 ${sleeve.effectiveScale.toFixed(2)}x · 总权重 ${(sleeve.grossWeight * 100).toFixed(0)}%`}
+                          >
+                            {budgetPct}%
+                          </span>
+                        </div>
+                        <div className="num flex shrink-0 items-center gap-2 text-[10.5px]">
+                          <span className="font-semibold text-ink-hi">
+                            多{sleeve.longCount} 空{sleeve.shortCount}
+                          </span>
+                          <span
+                            className="inline-flex items-center gap-0.5 text-ink-lo"
+                            title={`每 ${sleeve.rebalanceHours}h 重算 · 距下次换仓剩余 ${fmtCountdown(sleeve.nextRebalanceMs, nowMs)}`}
+                          >
+                            <Clock aria-hidden className="h-3 w-3 opacity-75" />
+                            {fmtCountdown(sleeve.nextRebalanceMs, nowMs)}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mt-1 flex items-center gap-2">
+                        <progress
+                          aria-label={`${sleeve.label} ${sleeve.rebalanceHours} 小时换仓周期进度`}
+                          max={100}
+                          value={pct}
+                          className={cn(
+                            'block h-1.5 flex-1 overflow-hidden rounded-full',
+                            style.progressClass,
+                          )}
+                        />
+                        <span className="num shrink-0 text-[10px] text-ink-faint">
+                          {sleeve.rebalanceHours}h
+                        </span>
+                      </div>
+                      {sleeve.filterNote && (
+                        <div
+                          title={sleeve.filterNote}
+                          className="mt-0.5 truncate text-[10px] text-ink-faint"
+                        >
+                          {sleeve.filterNote}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                {sleeves.map((sleeve) => {
+                  const style = SLEEVE_STYLE[sleeve.id] ?? SLEEVE_STYLE.carry;
+                  const Icon = style.Icon;
+                  const pct = cycleProgressPct(sleeve.lastRebalanceMs, sleeve.rebalanceHours, nowMs);
+                  const budgetPct = Math.round(sleeve.budgetShare * 100);
+                  return (
+                    <div
+                      key={sleeve.id}
+                      className="min-w-0 rounded-lg border border-base-750/90 bg-base-950/55 px-2.5 py-2"
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[11px]">
+                        <span className={cn('inline-flex min-w-0 items-center gap-1 font-medium', style.textClass)}>
+                          <Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{sleeve.shortLabel}</span>
+                        </span>
+                        <span className="num shrink-0 text-[10px] text-ink-faint">
+                          {budgetPct}% · {sleeve.rebalanceHours}h
+                        </span>
+                      </div>
+                      <div className="mt-1.5 flex items-baseline justify-between gap-1">
+                        <span className="num text-[12.5px] font-semibold text-ink-strong">
+                          多 {sleeve.longCount} · 空 {sleeve.shortCount}
+                        </span>
+                        <span
+                          className="num inline-flex shrink-0 items-center gap-0.5 text-[10.5px] text-ink-lo"
+                          title={`距下次 ${sleeve.rebalanceHours}h 换仓剩余时间`}
+                        >
+                          <Clock aria-hidden className="h-3 w-3 opacity-75" />
+                          {fmtCountdown(sleeve.nextRebalanceMs, nowMs)}
+                        </span>
+                      </div>
+                      <progress
+                        aria-label={`${sleeve.label} ${sleeve.rebalanceHours} 小时换仓周期进度`}
+                        max={100}
+                        value={pct}
+                        className={cn(
+                          'mt-1.5 block h-1.5 w-full overflow-hidden rounded-full',
+                          style.progressClass,
+                        )}
+                      />
+                      {sleeve.filterNote && (
+                        <div
+                          title={sleeve.filterNote}
+                          className="mt-1 truncate text-[10px] text-ink-faint"
+                        >
+                          {sleeve.filterNote}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
+
+            {/* 资金体量分层、护栏参数与内部轧差免换手摘要 */}
+            <div className="mt-2 space-y-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-ink-lo">
+                <span className="inline-flex min-w-0 items-center gap-1 font-medium text-ink-mid">
+                  <Layers
+                    aria-hidden
+                    className="h-3.5 w-3.5 shrink-0 text-emerald-400 [[data-skin='light']_&]:text-emerald-700"
+                  />
+                  <span className="truncate">{overview.capitalTier.tierLabel}</span>
+                  <span className="num shrink-0 text-ink-faint">
+                    （{overview.metrics.openCount}/{overview.capitalTier.maxPositions} 仓 · K={overview.capitalTier.carryK}）
+                  </span>
+                </span>
+                <span className="num inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-ink-faint">
+                  <span>死区 {Math.round(overview.deadbandRatio * 100)}%</span>
+                  <span>·</span>
+                  <span className="inline-flex items-center gap-0.5 text-warn">
+                    <ShieldAlert aria-hidden className="h-3 w-3 shrink-0" />
+                    止损 {stopRangeText}
+                  </span>
+                </span>
+              </div>
+
+              {(overview.netOffsetTotalUsd ?? 0) > 0.005 && (
+                <div
+                  className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/8 px-2 py-1 text-[11px] [[data-skin='light']_&]:border-emerald-700/25 [[data-skin='light']_&]:bg-emerald-500/10"
+                  title="不同子引擎对同一币种给出相反方向信号时，系统在组合层先净额抵消再下单，直接省去双边换手与手续费。"
+                >
+                  <span className="text-emerald-300 [[data-skin='light']_&]:text-emerald-800">
+                    内部轧差免换手
+                  </span>
+                  <span className="num font-semibold text-emerald-200 [[data-skin='light']_&]:text-emerald-900">
+                    {fmtUsd(overview.netOffsetTotalUsd, 2)}
+                  </span>
+                </div>
+              )}
+
+              {overview.skippedByMinNotional.length > 0 && unlockInfo && (
+                <div className="rounded-md border border-base-750/80 bg-base-950/60 px-2 py-1 text-[10.5px] leading-snug text-ink-lo">
+                  小资金自适应跳过{' '}
+                  <strong className="num font-semibold text-ink-hi">
+                    {overview.skippedByMinNotional.map(stripUsdt).join(' / ')}
+                  </strong>
+                  （单腿最小下单额超当前上限{' '}
+                  <span className="num font-medium text-ink-hi">{fmtUsd(unlockInfo.capUsd, 2)}</span> /{' '}
+                  {unlockInfo.capRatioPct}% 权益，净值满{' '}
+                  <span className="num font-medium text-ink-hi">{unlockInfo.unlockEquityUsd} U</span> 自动解锁）
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* 3. 归因筛选条 */}
+          {/* 块 3 · 资金费收息条（实时透明展示持仓未结 / 预估日收息 / 已结累计） */}
+          {overview.funding && (
+            <div className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-base-800/80 bg-base-950/30 px-3 py-2">
+              <div
+                className="min-w-0"
+                title="当前在途持仓累计未结资金费，平仓时统一结算入账，不与已实现盈亏重复计入。"
+              >
+                <div className="truncate text-[10px] text-ink-faint">持仓未结资金费</div>
+                <div
+                  className={cn(
+                    'num mt-0.5 truncate text-[12px] font-semibold',
+                    pnlColor(overview.funding.openAccruedFundingUsd),
+                  )}
+                >
+                  {fmtUsdSigned(overview.funding.openAccruedFundingUsd, 2)}
+                </div>
+              </div>
+
+              <div
+                className="min-w-0 border-x border-base-800/80 px-1.5"
+                title={`按当前持仓估算的日均资金费收支及折算年化收益率（${
+                  overview.funding.source === 'exact_history' ? '真实流水口径' : '费率估算口径'
+                }）。`}
+              >
+                <div className="truncate text-[10px] text-ink-faint">预估日收息 · 年化</div>
+                <div
+                  className={cn(
+                    'num mt-0.5 truncate text-[12px] font-semibold',
+                    pnlColor(overview.funding.estimatedDailyFundingUsd),
+                  )}
+                >
+                  {fmtUsdSigned(overview.funding.estimatedDailyFundingUsd, 2)}
+                  <span className="ml-1 text-[10px] font-medium opacity-85">
+                    {fmtPercent(overview.funding.estimatedAnnualizedCarryPct, 1)}
+                  </span>
+                </div>
+              </div>
+
+              <div
+                className="min-w-0 text-right"
+                title={`已平仓历史累计结算资金费 ${fmtUsdSigned(overview.funding.realizedFundingUsd, 2)} · 加上在途未结合计净资金费 ${fmtUsdSigned(overview.funding.totalNetFundingUsd, 2)}。`}
+              >
+                <div className="truncate text-[10px] text-ink-faint">已结累计资金费</div>
+                <div
+                  className={cn(
+                    'num mt-0.5 truncate text-[12px] font-semibold',
+                    pnlColor(overview.funding.realizedFundingUsd),
+                  )}
+                >
+                  {fmtUsdSigned(overview.funding.realizedFundingUsd, 2)}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 块 4 · 动态归因筛选条与居中对称多空权重矩阵 */}
           <div
             role="group"
             aria-label="按方向或引擎筛选组合标的"
-            className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-base-800/80 px-3 py-2"
+            className="flex shrink-0 flex-wrap items-center gap-1 border-b border-base-800/80 px-3 py-2"
           >
             {filterOptions.map((opt) => {
-              const active = filter === opt.id;
+              const active = effectiveFilter === opt.id;
               return (
                 <button
                   key={opt.id}
@@ -323,21 +882,22 @@ export function V4PortfolioPanel({
                   aria-pressed={active}
                   onClick={() => setFilter(opt.id)}
                   className={cn(
-                    'inline-flex min-h-[26px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11.5px] font-medium transition',
+                    'inline-flex min-h-[24px] shrink-0 items-center gap-1 whitespace-nowrap rounded-md border px-1.5 text-[11px] font-medium transition',
                     active
-                      ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200 [[data-skin='light']_&]:border-emerald-700/45 [[data-skin='light']_&]:bg-emerald-500/14 [[data-skin='light']_&]:text-emerald-900"
+                      ? opt.id === 'csmom'
+                        ? "border-teal-500/45 bg-teal-500/15 text-teal-200 [[data-skin='light']_&]:border-teal-700/45 [[data-skin='light']_&]:bg-teal-500/14 [[data-skin='light']_&]:text-teal-900"
+                        : "border-emerald-500/45 bg-emerald-500/15 text-emerald-200 [[data-skin='light']_&]:border-emerald-700/45 [[data-skin='light']_&]:bg-emerald-500/14 [[data-skin='light']_&]:text-emerald-900"
                       : 'border-base-750/80 bg-base-950/40 text-ink-lo hover:border-base-600 hover:text-ink-hi',
                   )}
                 >
                   <span>{opt.label}</span>
-                  <span className="num text-[10.5px] opacity-80">{opt.count}</span>
+                  <span className="num text-[10px] opacity-80">{opt.count}</span>
                 </button>
               );
             })}
           </div>
 
-          {/* 4. 居中对称多空权重矩阵 */}
-          <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-base-800/70">
+          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden divide-y divide-base-800/70">
             {visibleRows.length === 0 ? (
               <div className="px-4 py-8 text-center text-xs text-ink-faint">当前筛选下暂无标的</div>
             ) : (
@@ -346,14 +906,17 @@ export function V4PortfolioPanel({
                 const isLong = (row.currentNotionalUsd !== 0 ? row.currentNotionalUsd : signedWeight) >= 0;
                 const barWidthPct = Math.min(100, (Math.abs(signedWeight) / maxAbsWeight) * 100);
                 const hasPosition = Math.abs(row.currentNotionalUsd) > 0;
+                const rowTip = buildAllocationTooltip(row, csmomActive);
 
                 return (
                   <div
                     key={row.symbol}
-                    className="grid grid-cols-[minmax(0,1.15fr)_minmax(76px,0.95fr)_auto] items-center gap-2 px-3 py-2 text-xs transition hover:bg-base-850/55"
+                    title={rowTip}
+                    data-aq-tip={rowTip}
+                    className="grid grid-cols-[minmax(0,1.2fr)_minmax(72px,0.9fr)_auto] items-center gap-2 px-3 py-2 text-xs transition hover:bg-base-850/55"
                   >
                     {/* 币种 + 方向 + 引擎归因 */}
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1">
                       <button
                         type="button"
                         onClick={() => onSelectSymbol?.(row.symbol)}
@@ -376,10 +939,7 @@ export function V4PortfolioPanel({
                     </div>
 
                     {/* 居中对称多空目标权重条（左红空 · 中轴 · 右绿多） */}
-                    <div
-                      className="flex flex-col gap-0.5"
-                      title={`目标权重 ${(signedWeight * 100).toFixed(1)}%（趋势 ${(row.trendContribution * 100).toFixed(1)}% / 资金费 ${(row.carryContribution * 100).toFixed(1)}%）· 目标名义 ${fmtUsdSigned(row.targetNotionalUsd, 1)}`}
-                    >
+                    <div className="flex min-w-0 flex-col gap-0.5">
                       <div className="relative grid h-2 w-full grid-cols-2 items-center overflow-hidden rounded-full bg-base-850">
                         <div className="flex h-full justify-end pr-px">
                           {!isLong && (
@@ -411,12 +971,17 @@ export function V4PortfolioPanel({
                       </div>
                     </div>
 
-                    {/* 占用保证金 & 实时浮盈 */}
+                    {/* 占用保证金（保证金优先，2位小数）& 实时浮盈 */}
                     <div className="num text-right leading-tight">
                       <div className="text-[12px] font-semibold text-ink-hi">
                         {hasPosition ? fmtUsd(row.marginUsedUsd, 2) : '—'}
                       </div>
-                      <div className={cn('text-[10.5px] font-medium', hasPosition ? pnlColor(row.unrealizedPnlUsd) : 'text-ink-faint')}>
+                      <div
+                        className={cn(
+                          'text-[10.5px] font-medium',
+                          hasPosition ? pnlColor(row.unrealizedPnlUsd) : 'text-ink-faint',
+                        )}
+                      >
                         {hasPosition ? fmtUsdSigned(row.unrealizedPnlUsd, 2) : '目标待开'}
                       </div>
                     </div>
@@ -427,8 +992,8 @@ export function V4PortfolioPanel({
           </div>
 
           {/* 底部说明条 */}
-          <div className="shrink-0 border-t border-base-800 bg-base-950/40 px-3 py-1.5 text-[11px] text-ink-faint">
-            点击币种联动左侧 K 线 · 偏离 ≤{Math.round(overview.deadbandRatio * 100)}% 死区内静默持仓不换手
+          <div className="shrink-0 truncate border-t border-base-800 bg-base-950/40 px-3 py-1.5 text-[10.5px] text-ink-faint">
+            点击币种联动 K 线 · 悬停查看引擎拆解与未结资金费 · 偏离 ≤{Math.round(overview.deadbandRatio * 100)}% 死区静默
           </div>
         </div>
       )}

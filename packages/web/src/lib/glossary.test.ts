@@ -132,6 +132,12 @@ test('★ 所有模式的用户可见名称必须唯一且齐全', () => {
   for (const mode of ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant'] as const) {
     assert.ok(MODE_HINT[mode].length > 6, `★ ${mode} 的 hint 不能是空话`);
   }
+  /* V4.5 组合量化说明必须反映三引擎机构架构与旗舰智能动态档，不得退回旧版双引擎/-15% 措辞。 */
+  assert.ok(MODE_HINT.portfolio_quant.includes('资金费套利 2.0'), '★ V4.5 hint 应包含资金费套利 2.0');
+  assert.ok(MODE_HINT.portfolio_quant.includes('宏观趋势 2.0'), '★ V4.5 hint 应包含宏观趋势 2.0');
+  assert.ok(MODE_HINT.portfolio_quant.includes('5日横截面动量'), '★ V4.5 hint 应包含 5日横截面动量');
+  assert.ok(MODE_HINT.portfolio_quant.includes('智能动态'), '★ V4.5 hint 应包含智能动态旗舰档');
+  assert.equal(MODE_HINT.portfolio_quant.includes('双引擎'), false, '★ V4.5 hint 不得停留在旧版双引擎措辞');
 });
 
 test('★ 页面名与模板名也各只有一份', () => {
