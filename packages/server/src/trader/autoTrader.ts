@@ -6349,6 +6349,14 @@ export class AutoTrader {
    * "这笔开仓到底付了多少佣金"才第一次真的取得回来。
    */
   private closeBookingCtx(): CloseBookingContext {
+    const marketWithFunding = this.deps.market as MarketPort & {
+      fundingRateHistory?: (
+        symbol: string,
+        startTime: number,
+        endTime: number,
+        limit?: number,
+      ) => Promise<Array<{ fundingTime: number; fundingRate: number }>>;
+    };
     return {
       trader: this.deps.trader,
       isDryRun: this.isDryRun,
@@ -6361,6 +6369,11 @@ export class AutoTrader {
       getFundingRate: this.deps.marketData.getFundingRate
         ? (symbol) => this.deps.marketData.getFundingRate!(symbol)
         : undefined,
+      getFundingHistory:
+        typeof marketWithFunding.fundingRateHistory === 'function'
+          ? (symbol, startTime, endTime) =>
+              marketWithFunding.fundingRateHistory!(symbol, startTime, endTime, 1000)
+          : undefined,
       agent: this.deps.agent,
       ...(isAiNative(this.deps.trader.mode)
         ? {

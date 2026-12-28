@@ -23,6 +23,8 @@ import {
 import {
   countFundingSettlements,
   estimatePaperFundingFee,
+  sumActualPaperFundingFee,
+  type PaperFundingHistoryPoint,
 } from '../binance/paperWallet.js';
 import { eventBus } from '../events.js';
 import { createLogger } from '../logger.js';
@@ -65,6 +67,11 @@ export interface CloseBookingContext {
   getIncome: BrokerPort['getIncome'];
   getMarkPrice: BrokerPort['getMarkPrice'];
   getFundingRate?: (symbol: string) => Promise<number | null>;
+  getFundingHistory?: (
+    symbol: string,
+    startTime: number,
+    endTime: number,
+  ) => Promise<readonly PaperFundingHistoryPoint[]>;
   agent?: AgentHook;
   /** 可选：`ai_native` 新成交平仓落库后触发低频 10 笔 / 72h 统计反思检查（fire-and-forget）。 */
   onAiNativeTradeClosed?: () => void;
@@ -808,14 +815,41 @@ export async function fundingForWindow(
 ): Promise<number> {
   if (ctx.isDryRun) {
     /*
-     * M1.4（2026-11-24）：模拟盘跨过 8 小时整点结算时，按标的真实资金费率估算资金费
-     *（可用 `AQ_PAPER_FUNDING_ENABLED=false` 关闭；同 8h 窗口内结算数为 0 直接返回 0）。
+     * 模拟盘资金费结算（交易所口径：支出为负、收入为正）：
+     * 1) 优先按交易所真实历史资金费流水（`fundingRateHistory`）逐次累加，
+     *    自动精确兼容 1h / 2h / 4h / 8h 动态结算频率，根治 8h 硬编码严重低估；
+     * 2) 仅当历史接口不可用，或跨过 8h 结算点却未拉到流水时，退回单点真实费率估算；
+     *    若当前费率同样缺失（`null`），诚实记 0（绝不伪造 `+0.0001` 把负资金费收入翻成支出）。
      */
     if (process.env.AQ_PAPER_FUNDING_ENABLED === 'false' || !paperCtx) return 0;
-    const settlements = countFundingSettlements(Date.parse(openedAt), Date.parse(closedAt));
+    const openedMs = Date.parse(openedAt);
+    const closedMs = Date.parse(closedAt);
+    if (!Number.isFinite(openedMs) || !Number.isFinite(closedMs) || closedMs <= openedMs) {
+      return 0;
+    }
+
+    if (ctx.getFundingHistory) {
+      try {
+        const history = await ctx.getFundingHistory(symbol, openedMs, closedMs);
+        const actual = sumActualPaperFundingFee({
+          side: paperCtx.side,
+          notional: paperCtx.notional,
+          openedAt,
+          closedAt,
+          history,
+        });
+        if (actual.settlements > 0 || countFundingSettlements(openedMs, closedMs) <= 0) {
+          return actual.fundingFee;
+        }
+      } catch {
+        /* 历史资金费接口异常时降级至单点真实费率估算 */
+      }
+    }
+
+    const settlements = countFundingSettlements(openedMs, closedMs);
     if (settlements <= 0) return 0;
-    const rate =
-      (await ctx.getFundingRate?.(symbol).catch(() => null)) ?? 0.0001;
+    const rate = await ctx.getFundingRate?.(symbol).catch(() => null);
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate === 0) return 0;
     return estimatePaperFundingFee({
       side: paperCtx.side,
       notional: paperCtx.notional,

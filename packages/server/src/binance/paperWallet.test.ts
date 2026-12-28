@@ -17,8 +17,10 @@ import {
   estimatePaperFundingFee,
   paperAccountState,
   paperPositionTotals,
+  sumActualPaperFundingFee,
   validateStartingBalance,
 } from './paperWallet.js';
+import { fundingForWindow, type CloseBookingContext } from '../trader/closeBooking.js';
 
 test('★★★ 起始余额就是钱包余额，与任何真实账户无关', () => {
   const state = paperAccountState({
@@ -275,4 +277,102 @@ test('★ M1.4 estimatePaperFundingFee 符号与交易所口径一致（支出�
     closedAt: '2026-11-24T08:30:00Z',
   });
   assert.ok(Math.abs(longReceived - 0.2) < 1e-9, `负费率多头应收入 +0.20，实得 ${longReceived}`);
+});
+
+test('★★★ sumActualPaperFundingFee 精确累加 1h/4h 高频资金费流水，去重并严守 (opened, closed] 边界', () => {
+  const openIso = '2026-12-27T00:00:00.000Z';
+  const closeIso = '2026-12-27T05:30:00.000Z';
+  const openMs = Date.parse(openIso);
+  // 模拟 1h 结算周期负费率（如高费率山寨）：开仓瞬间 00:00 不计入，01:00..05:00 共 5 次有效结算（其中 02:00 有重复点应去重），06:00 平仓后不计入
+  const history = [
+    { fundingTime: openMs, fundingRate: -0.002 }, // 恰好等于 openedAt：排除
+    { fundingTime: openMs + 1 * 3_600_000, fundingRate: -0.001 },
+    { fundingTime: openMs + 2 * 3_600_000, fundingRate: -0.002 },
+    { fundingTime: openMs + 2 * 3_600_000 + 200, fundingRate: -0.002 }, // 同秒重复：去重
+    { fundingTime: openMs + 3 * 3_600_000, fundingRate: -0.0015 },
+    { fundingTime: openMs + 4 * 3_600_000, fundingRate: -0.0005 },
+    { fundingTime: openMs + 5 * 3_600_000, fundingRate: -0.001 },
+    { fundingTime: openMs + 6 * 3_600_000, fundingRate: -0.005 }, // 晚于 closedAt：排除
+  ];
+  // 有效费率合计 = -(0.001 + 0.002 + 0.0015 + 0.0005 + 0.001) = -0.006；名义 1000 U
+  const longRes = sumActualPaperFundingFee({
+    side: 'long',
+    notional: 1000,
+    openedAt: openIso,
+    closedAt: closeIso,
+    history,
+  });
+  assert.equal(longRes.settlements, 5);
+  assert.ok(Math.abs(longRes.fundingFee - 6.0) < 1e-9, `多头吃负资金费应收入 +6.0 U，实得 ${longRes.fundingFee}`);
+
+  const shortRes = sumActualPaperFundingFee({
+    side: 'short',
+    notional: 1000,
+    openedAt: openIso,
+    closedAt: closeIso,
+    history,
+  });
+  assert.equal(shortRes.settlements, 5);
+  assert.ok(Math.abs(shortRes.fundingFee - -6.0) < 1e-9, `空头付负资金费应支出 -6.0 U，实得 ${shortRes.fundingFee}`);
+});
+
+test('★★★ fundingForWindow 模拟盘优先按真实历史流水结算，缺失费率时绝不伪造 +0.0001 翻号', async () => {
+  const baseCtx = {
+    trader: { id: 1, name: 'paper-test' },
+    isDryRun: true,
+    effectiveConfig: () => ({}) as never,
+    emit: () => {},
+    settlementFeeOf: () => 0,
+    getUserTrades: async () => [],
+    getIncome: async () => [],
+    getMarkPrice: async () => 1,
+  } as unknown as CloseBookingContext;
+
+  // 1) 同 8h 窗口内（01:00 -> 05:30，countFundingSettlements=0），1h 结算标的仍按真实流水计入 4 次结算
+  const h1 = await fundingForWindow(
+    {
+      ...baseCtx,
+      getFundingHistory: async () => [
+        { fundingTime: Date.parse('2026-12-27T02:00:00Z'), fundingRate: -0.001 },
+        { fundingTime: Date.parse('2026-12-27T03:00:00Z'), fundingRate: -0.001 },
+        { fundingTime: Date.parse('2026-12-27T04:00:00Z'), fundingRate: -0.001 },
+        { fundingTime: Date.parse('2026-12-27T05:00:00Z'), fundingRate: -0.001 },
+      ],
+    },
+    'MOVEUSDT',
+    '2026-12-27T01:00:00Z',
+    '2026-12-27T05:30:00Z',
+    { side: 'long', notional: 500 },
+  );
+  assert.ok(Math.abs(h1 - 2.0) < 1e-9, `1h 频次标的在 8h 窗口内也应准确记入 +2.0 U，实得 ${h1}`);
+
+  // 2) 历史流水为空且单点费率缺失（null）：必须诚实记 0，绝不再伪造 +0.0001 把多头收益翻成负扣款
+  const missing = await fundingForWindow(
+    {
+      ...baseCtx,
+      getFundingHistory: async () => [],
+      getFundingRate: async () => null,
+    },
+    'BTWUSDT',
+    '2026-12-27T01:00:00Z',
+    '2026-12-27T22:00:00Z',
+    { side: 'long', notional: 100 },
+  );
+  assert.equal(missing, 0, '历史与单点费率均缺失时应诚实记 0，禁止用 +0.0001 造假扣款');
+
+  // 3) 历史接口异常时自动降级到真实单点费率估算（跨 2 次 8h 结算）
+  const fallback = await fundingForWindow(
+    {
+      ...baseCtx,
+      getFundingHistory: async () => {
+        throw new Error('network error');
+      },
+      getFundingRate: async () => -0.002,
+    },
+    'MEUSDT',
+    '2026-12-27T01:00:00Z',
+    '2026-12-27T17:00:00Z',
+    { side: 'long', notional: 1000 },
+  );
+  assert.ok(Math.abs(fallback - 4.0) < 1e-9, `降级单点真实负费率应得 +4.0 U，实得 ${fallback}`);
 });

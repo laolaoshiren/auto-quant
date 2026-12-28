@@ -231,6 +231,28 @@ function isHedgeModeError(message: string): boolean {
   return message.includes('-4061') || /position side does not match/i.test(message);
 }
 
+/**
+ * 收集某引擎自上次换仓以来已经触发灾难硬止损（或强平）且当前已空仓的标的。
+ * 用于在同一换仓周期内剔除缓存目标权重，杜绝 24h 趋势换仓 / 热切档位时对已止损标的"接飞刀"重新开仓。
+ */
+function collectStoppedSymbolsSince(
+  recentTrades: ReadonlyArray<{ symbol: string; closeReason: string; closedAt: string }>,
+  sinceMs: number,
+  heldSet: ReadonlySet<string>,
+): Set<string> {
+  const out = new Set<string>();
+  if (!(sinceMs > 0)) return out;
+  for (const t of recentTrades) {
+    if (t.closeReason !== 'stop_loss' && t.closeReason !== 'liquidation') continue;
+    const closedMs = Date.parse(t.closedAt);
+    if (!Number.isFinite(closedMs) || closedMs <= sinceMs) continue;
+    const sym = normalizeSymbol(t.symbol);
+    if (!sym || heldSet.has(sym)) continue;
+    out.add(sym);
+  }
+  return out;
+}
+
 function buildMinimalSnapshot(
   symbol: string,
   price: number,
@@ -312,23 +334,69 @@ export async function runPortfolioQuantCycleForTrader(
 
   /* --- 0. 先判是否处于非换仓 4h 中间周期（零 REST 权重静默巡检） --- */
   const persisted = readV4PortfolioState(traderId);
+  const heldSet = new Set(localPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
+  const recentTrades = tradeStore.list(traderId, 120);
   const trendIntervalMs = profileSpec.trendRebalanceHours * 3_600_000;
   const carryIntervalMs = profileSpec.carryRebalanceHours * 3_600_000;
-  const trendHasCache = Object.keys(persisted.cachedTrendWeights).length > 0;
-  const carryHasCache = Object.keys(persisted.cachedCarryWeights).length > 0;
   const jitterMs = 10 * 60_000;
   const needTrendRefresh =
-    !trendHasCache ||
     persisted.lastTrendRebalanceMs <= 0 ||
     nowMs - persisted.lastTrendRebalanceMs >= trendIntervalMs - jitterMs;
   const needCarryRefresh =
-    !carryHasCache ||
     persisted.lastCarryRebalanceMs <= 0 ||
     nowMs - persisted.lastCarryRebalanceMs >= carryIntervalMs - jitterMs;
   const profileChangedEarly =
     persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
 
+  const stoppedSinceTrend = collectStoppedSymbolsSince(
+    recentTrades,
+    persisted.lastTrendRebalanceMs,
+    heldSet,
+  );
+  const stoppedSinceCarry = collectStoppedSymbolsSince(
+    recentTrades,
+    persisted.lastCarryRebalanceMs,
+    heldSet,
+  );
+
   if (!needTrendRefresh && !needCarryRefresh && !profileChangedEarly) {
+    // 静默巡检期零 REST 权重：顺手从持久化缓存剔除本周期已触发硬止损的标的，确保面板与后续 24h 换仓完全一致
+    const patrolTrendWeights = recordToWeightMap(persisted.cachedTrendWeights);
+    const patrolCarryWeights = recordToWeightMap(persisted.cachedCarryWeights);
+    const patrolPruned: string[] = [];
+    for (const sym of stoppedSinceTrend) {
+      if (patrolTrendWeights.delete(sym)) patrolPruned.push(sym);
+    }
+    for (const sym of stoppedSinceCarry) {
+      if (patrolCarryWeights.delete(sym)) patrolPruned.push(sym);
+    }
+    const patrolHeldLongs = persisted.heldCarryLongs.filter(
+      (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+    );
+    const patrolHeldShorts = persisted.heldCarryShorts.filter(
+      (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+    );
+    const patrolHysteresisChanged =
+      patrolHeldLongs.length !== persisted.heldCarryLongs.length ||
+      patrolHeldShorts.length !== persisted.heldCarryShorts.length;
+    if (patrolPruned.length > 0 || patrolHysteresisChanged) {
+      writeV4PortfolioState(traderId, {
+        ...persisted,
+        heldCarryLongs: patrolHeldLongs,
+        heldCarryShorts: patrolHeldShorts,
+        cachedTrendWeights: weightMapToRecord(patrolTrendWeights),
+        cachedCarryWeights: weightMapToRecord(patrolCarryWeights),
+        lastUpdatedAt: new Date(nowMs).toISOString(),
+      });
+      if (patrolPruned.length > 0) {
+        const uniq = [...new Set(patrolPruned)];
+        ctx.emit(
+          'info',
+          `[V4] 巡检同步剔除本周期已触发硬止损的缓存标的（${uniq.join('、')}），本换仓周期内不再接回`,
+        );
+      }
+    }
+
     const nextTrendHours = Math.max(
       0,
       (persisted.lastTrendRebalanceMs + trendIntervalMs - nowMs) / 3_600_000,
@@ -453,7 +521,6 @@ export async function runPortfolioQuantCycleForTrader(
     });
   }
 
-  const heldSet = new Set(localPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
   const universe = selectV4Universe({
     candidates: universeCandidates,
     equityUsd: account.equity,
@@ -533,8 +600,12 @@ export async function runPortfolioQuantCycleForTrader(
         nowMs,
         k: universe.capitalTier.carryK,
         holdRank: universe.capitalTier.carryHoldRank,
-        prevHeldLongs: persisted.heldCarryLongs,
-        prevHeldShorts: persisted.heldCarryShorts,
+        prevHeldLongs: persisted.heldCarryLongs.filter(
+          (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+        ),
+        prevHeldShorts: persisted.heldCarryShorts.filter(
+          (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+        ),
       });
       if (res.weights.size > 0) {
         carryWeights = res.weights;
@@ -544,6 +615,33 @@ export async function runPortfolioQuantCycleForTrader(
         carryRefreshed = true;
       }
     }
+  }
+
+  // 防同周期止损后"接飞刀"：未刷新的缓存引擎中，凡在本周期内已触发灾难硬止损/强平的标的强制剔除，
+  // 禁止在另一引擎换仓（如 24h 趋势刷新）或热切风险档位时被旧缓存权重重新开仓。
+  const prunedStopped: string[] = [];
+  if (!trendRefreshed) {
+    for (const sym of stoppedSinceTrend) {
+      if (trendWeights.delete(sym)) prunedStopped.push(sym);
+    }
+  }
+  if (!carryRefreshed) {
+    for (const sym of stoppedSinceCarry) {
+      if (carryWeights.delete(sym)) prunedStopped.push(sym);
+    }
+    nextHeldLongs = nextHeldLongs.filter((s) => !stoppedSinceCarry.has(normalizeSymbol(s)));
+    nextHeldShorts = nextHeldShorts.filter((s) => !stoppedSinceCarry.has(normalizeSymbol(s)));
+  }
+  const hysteresisPruned =
+    !carryRefreshed &&
+    (nextHeldLongs.length !== persisted.heldCarryLongs.length ||
+      nextHeldShorts.length !== persisted.heldCarryShorts.length);
+  if (prunedStopped.length > 0) {
+    const uniq = [...new Set(prunedStopped)];
+    ctx.emit(
+      'info',
+      `[V4] 已剔除同周期硬止损标的（${uniq.join('、')}），禁止在跨引擎换仓时重新接回`,
+    );
   }
 
   // 剔除当前账户体量不再支持的最小下单额超标币种（如资金回撤到 <225U 时不再尝试新开 BTC）
@@ -560,7 +658,14 @@ export async function runPortfolioQuantCycleForTrader(
   const shouldExecuteRebalance = trendRefreshed || carryRefreshed || profileChanged;
 
   // 持久化最新双引擎权重、生效档位与迟滞名单
-  if (trendRefreshed || carryRefreshed || profileChanged || persisted.lastAppliedProfile === null) {
+  if (
+    trendRefreshed ||
+    carryRefreshed ||
+    profileChanged ||
+    persisted.lastAppliedProfile === null ||
+    prunedStopped.length > 0 ||
+    hysteresisPruned
+  ) {
     writeV4PortfolioState(traderId, {
       version: 1,
       lastTrendRebalanceMs: nextTrendMs,

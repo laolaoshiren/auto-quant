@@ -208,3 +208,47 @@ export function estimatePaperFundingFee(input: {
   const sign = input.side === 'long' ? -1 : 1;
   return sign * input.notional * input.fundingRate * settlements;
 }
+
+export interface PaperFundingHistoryPoint {
+  fundingTime: number;
+  fundingRate: number;
+}
+
+/**
+ * 按交易所真实历史资金费结算流水汇总模拟盘单笔持仓的资金费
+ * （自动精确兼容 1h / 2h / 4h / 8h 动态结算频率；交易所口径：支出为负、收入为正）。
+ *
+ * - 严格按 `(openedAtMs, closedAtMs]` 左开右闭窗口过滤，与交易所真实结算归属一致；
+ * - 按秒级时间戳去重，避免分页/边界重叠导致的重复计费；
+ * - 资金费率 > 0：多头付（负）、空头收（正）；资金费率 < 0：多头收（正）、空头付（负）。
+ */
+export function sumActualPaperFundingFee(input: {
+  side: 'long' | 'short';
+  notional: number;
+  openedAt: string;
+  closedAt: string;
+  history: readonly PaperFundingHistoryPoint[];
+}): { fundingFee: number; settlements: number } {
+  if (!Number.isFinite(input.notional) || input.notional <= 0) {
+    return { fundingFee: 0, settlements: 0 };
+  }
+  const openedMs = Date.parse(input.openedAt);
+  const closedMs = Date.parse(input.closedAt);
+  if (!Number.isFinite(openedMs) || !Number.isFinite(closedMs) || closedMs <= openedMs) {
+    return { fundingFee: 0, settlements: 0 };
+  }
+  const sign = input.side === 'long' ? -1 : 1;
+  const seenSec = new Set<number>();
+  let fundingFee = 0;
+  let settlements = 0;
+  for (const row of input.history) {
+    if (!row || !Number.isFinite(row.fundingTime) || !Number.isFinite(row.fundingRate)) continue;
+    if (row.fundingTime <= openedMs || row.fundingTime > closedMs) continue;
+    const secKey = Math.round(row.fundingTime / 1000);
+    if (seenSec.has(secKey)) continue;
+    seenSec.add(secKey);
+    settlements += 1;
+    fundingFee += sign * input.notional * row.fundingRate;
+  }
+  return { fundingFee, settlements };
+}
