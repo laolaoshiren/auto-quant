@@ -147,6 +147,21 @@ function brakeStateTone(state: V4DrawdownBrakeState): string {
   return 'text-down';
 }
 
+/** 回撤制动卡片次行文案：简洁状态 + 当前回撤（如 `正常 · 回撤 -3.4%` 或 `正常 · 无回撤`），避免与主值 `%` 垂直重复。 */
+export function formatDrawdownBrakeSubline(
+  regime: Pick<V4RegimeOverview, 'drawdownBrakeState' | 'currentDrawdownPct'>,
+): string {
+  const statusMap: Record<V4DrawdownBrakeState, string> = {
+    normal: '正常',
+    caution: '减速',
+    defensive: '深减',
+    circuit_breaker: '熔断',
+  };
+  const statusText = statusMap[regime.drawdownBrakeState] ?? '正常';
+  const dd = Number.isFinite(regime.currentDrawdownPct) ? Math.max(0, regime.currentDrawdownPct) : 0;
+  return dd >= 0.05 ? `${statusText} · 回撤 -${dd.toFixed(1)}%` : `${statusText} · 无回撤`;
+}
+
 export function V4SourceBadge({
   source,
   compact = false,
@@ -518,7 +533,7 @@ export function V4PortfolioPanel({
           {/* 块 1 · 机构姿态与风控预算头卡（兼容老版 v1 载荷，缺省时优雅隐藏） */}
           {showRegimeHeader && (
             <div className="shrink-0 space-y-2 border-b border-base-800/80 bg-base-950/35 px-3 py-2.5">
-              {overview.regime && (
+              {overview.regime ? (
                 <div className="flex items-start gap-2">
                   <V4RegimeBadge regime={overview.regime} />
                   <p
@@ -527,6 +542,16 @@ export function V4PortfolioPanel({
                   >
                     {overview.regime.postureSummary}
                   </p>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-[11px] text-ink-lo">
+                  <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-base-700 bg-base-850/90 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-lo">
+                    <Scale aria-hidden className="h-3 w-3 shrink-0" />
+                    <span>待首轮 V4.5 重算采样</span>
+                  </span>
+                  <span className="min-w-0 truncate text-[10.5px] text-ink-faint">
+                    姿态与风控遥测将在首轮换仓后写入
+                  </span>
                 </div>
               )}
 
@@ -545,7 +570,7 @@ export function V4PortfolioPanel({
                             ? `${overview.regime.targetVolPct.toFixed(0)}%`
                             : '—'
                         } · 控波系数 ${overview.regime.volScale.toFixed(2)}x · 综合风险缩放 ${overview.regime.riskScale.toFixed(2)}x`
-                      : '组合年化波动率控制遥测'
+                      : '待首轮 V4.5 重算采样后展示组合年化波动率与控波缩放系数'
                   }
                 >
                   <div className="flex items-center gap-1 text-[10px] text-ink-faint">
@@ -571,7 +596,7 @@ export function V4PortfolioPanel({
                     )}
                   </div>
                   <div className="num truncate text-[10px] text-ink-lo">
-                    {overview.regime ? `缩放 ${overview.regime.volScale.toFixed(2)}x` : '未采集'}
+                    {overview.regime ? `缩放 ${overview.regime.volScale.toFixed(2)}x` : '待采样'}
                   </div>
                 </div>
 
@@ -581,7 +606,7 @@ export function V4PortfolioPanel({
                   title={
                     overview.regime
                       ? `平滑回撤制动：${overview.regime.drawdownBrakeLabel} · 当前相对高水位回撤 -${overview.regime.currentDrawdownPct.toFixed(2)}% · 生效仓位系数 ${Math.round(overview.regime.drawdownBrakeScale * 100)}%`
-                      : '平滑回撤制动遥测'
+                      : '待首轮 V4.5 重算采样后展示高水位回撤与制动系数'
                   }
                 >
                   <div className="flex items-center gap-1 text-[10px] text-ink-faint">
@@ -598,8 +623,8 @@ export function V4PortfolioPanel({
                   >
                     {overview.regime ? `${Math.round(overview.regime.drawdownBrakeScale * 100)}%` : '—'}
                   </div>
-                  <div className="truncate text-[10px] text-ink-lo">
-                    {overview.regime ? overview.regime.drawdownBrakeLabel : '未采集'}
+                  <div className="num truncate text-[10px] text-ink-lo">
+                    {overview.regime ? formatDrawdownBrakeSubline(overview.regime) : '待采样'}
                   </div>
                 </div>
 
@@ -608,7 +633,9 @@ export function V4PortfolioPanel({
                   className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5"
                   title={
                     overview.execution
-                      ? `Post-Only 智能挂单：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                      ? overview.execution.totalOrders > 0
+                        ? `Post-Only 智能挂单：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                        : 'Post-Only 智能挂单已就绪，首轮换仓成交后开始统计 Maker 成交率与累计省费。'
                       : '智能挂单统计'
                   }
                 >
@@ -625,9 +652,20 @@ export function V4PortfolioPanel({
                           : '未开启'
                       : '—'}
                   </div>
-                  <div className="num truncate text-[10px] text-up">
+                  <div
+                    className={cn(
+                      'num truncate text-[10px]',
+                      overview.execution &&
+                        overview.execution.totalOrders > 0 &&
+                        overview.execution.estimatedFeeSavedUsd > 0
+                        ? 'text-up'
+                        : 'text-ink-lo',
+                    )}
+                  >
                     {overview.execution
-                      ? `省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                      ? overview.execution.totalOrders > 0
+                        ? `省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                        : '首轮换仓后统计'
                       : '未采集'}
                   </div>
                 </div>
@@ -812,23 +850,35 @@ export function V4PortfolioPanel({
             </div>
           </div>
 
-          {/* 块 3 · 资金费收息条（实时透明展示持仓未结 / 预估日收息 / 已结累计） */}
+          {/* 块 3 · 资金费收息条（实时透明展示持仓未结/实盘直入钱包 · 预估日收息 · 已结累计） */}
           {overview.funding && (
             <div className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-base-800/80 bg-base-950/30 px-3 py-2">
-              <div
-                className="min-w-0"
-                title="当前在途持仓累计未结资金费，平仓时统一结算入账，不与已实现盈亏重复计入。"
-              >
-                <div className="truncate text-[10px] text-ink-faint">持仓未结资金费</div>
+              {overview.funding.settlementMode === 'live_wallet' ? (
                 <div
-                  className={cn(
-                    'num mt-0.5 truncate text-[12px] font-semibold',
-                    pnlColor(overview.funding.openAccruedFundingUsd),
-                  )}
+                  className="min-w-0"
+                  title="实盘（Binance / Gate）资金费在每个结算周期（通常每 8 小时）由交易所自动直接划入钱包余额，已实时计入账户权益，此处不再重复累加。"
                 >
-                  {fmtUsdSigned(overview.funding.openAccruedFundingUsd, 2)}
+                  <div className="truncate text-[10px] text-ink-faint">实盘资金费结算</div>
+                  <div className="mt-0.5 truncate text-[12px] font-semibold text-ink-lo">
+                    每8h直入钱包
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div
+                  className="min-w-0"
+                  title="当前在途持仓累计未结资金费，平仓时统一结算入账，不与已实现盈亏重复计入。"
+                >
+                  <div className="truncate text-[10px] text-ink-faint">持仓未结资金费</div>
+                  <div
+                    className={cn(
+                      'num mt-0.5 truncate text-[12px] font-semibold',
+                      pnlColor(overview.funding.openAccruedFundingUsd),
+                    )}
+                  >
+                    {fmtUsdSigned(overview.funding.openAccruedFundingUsd, 2)}
+                  </div>
+                </div>
+              )}
 
               <div
                 className="min-w-0 border-x border-base-800/80 px-1.5"
@@ -852,7 +902,11 @@ export function V4PortfolioPanel({
 
               <div
                 className="min-w-0 text-right"
-                title={`已平仓历史累计结算资金费 ${fmtUsdSigned(overview.funding.realizedFundingUsd, 2)} · 加上在途未结合计净资金费 ${fmtUsdSigned(overview.funding.totalNetFundingUsd, 2)}。`}
+                title={
+                  overview.funding.settlementMode === 'live_wallet'
+                    ? `已平仓历史累计结算资金费 ${fmtUsdSigned(overview.funding.realizedFundingUsd, 2)}（在途持仓的实盘资金费每期已直入交易所钱包余额）。`
+                    : `已平仓历史累计结算资金费 ${fmtUsdSigned(overview.funding.realizedFundingUsd, 2)} · 加上在途未结合计净资金费 ${fmtUsdSigned(overview.funding.totalNetFundingUsd, 2)}。`
+                }
               >
                 <div className="truncate text-[10px] text-ink-faint">已结累计资金费</div>
                 <div
@@ -903,7 +957,9 @@ export function V4PortfolioPanel({
             ) : (
               visibleRows.map((row) => {
                 const signedWeight = row.netWeight;
-                const isLong = (row.currentNotionalUsd !== 0 ? row.currentNotionalUsd : signedWeight) >= 0;
+                const hasTargetWeight = Math.abs(signedWeight) >= 1e-4;
+                const targetIsLong = signedWeight >= 0;
+                const badgeIsLong = hasTargetWeight ? targetIsLong : row.currentNotionalUsd >= 0;
                 const barWidthPct = Math.min(100, (Math.abs(signedWeight) / maxAbsWeight) * 100);
                 const hasPosition = Math.abs(row.currentNotionalUsd) > 0;
                 const rowTip = buildAllocationTooltip(row, csmomActive);
@@ -928,21 +984,21 @@ export function V4PortfolioPanel({
                       <span
                         className={cn(
                           'shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight',
-                          isLong
+                          badgeIsLong
                             ? "bg-up/15 text-up [[data-skin='light']_&]:bg-up/12"
                             : "bg-down/15 text-down [[data-skin='light']_&]:bg-down/12",
                         )}
                       >
-                        {isLong ? '多' : '空'}
+                        {badgeIsLong ? '多' : '空'}
                       </span>
                       <V4SourceBadge source={row.source} compact />
                     </div>
 
-                    {/* 居中对称多空目标权重条（左红空 · 中轴 · 右绿多） */}
+                    {/* 居中对称多空目标权重条（左红空 · 中轴 · 右绿多；待清仓 0% 不绘色条） */}
                     <div className="flex min-w-0 flex-col gap-0.5">
                       <div className="relative grid h-2 w-full grid-cols-2 items-center overflow-hidden rounded-full bg-base-850">
                         <div className="flex h-full justify-end pr-px">
-                          {!isLong && (
+                          {hasTargetWeight && !targetIsLong && (
                             <span
                               className="block h-full rounded-l-full bg-down/85"
                               style={{ width: `${Math.max(8, barWidthPct)}%` }}
@@ -950,7 +1006,7 @@ export function V4PortfolioPanel({
                           )}
                         </div>
                         <div className="flex h-full justify-start pl-px">
-                          {isLong && (
+                          {hasTargetWeight && targetIsLong && (
                             <span
                               className="block h-full rounded-r-full bg-up/85"
                               style={{ width: `${Math.max(8, barWidthPct)}%` }}
@@ -964,7 +1020,7 @@ export function V4PortfolioPanel({
                       </div>
                       <div className="num flex items-center justify-between text-[10px] text-ink-faint">
                         <span>
-                          {signedWeight >= 0 ? '+' : ''}
+                          {hasTargetWeight && signedWeight > 0 ? '+' : ''}
                           {(signedWeight * 100).toFixed(1)}%
                         </span>
                         <span>{row.inDeadband ? '死区静默' : hasPosition ? '已持仓' : '未建仓'}</span>

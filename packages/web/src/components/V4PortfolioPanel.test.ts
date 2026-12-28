@@ -17,6 +17,7 @@ import {
   V4PortfolioPanel,
   buildAllocationTooltip,
   computeMinNotionalUnlockInfo,
+  formatDrawdownBrakeSubline,
   hasCsmomSleeve,
   matchesAllocationFilter,
   resolveEffectiveSleeves,
@@ -407,6 +408,123 @@ describe('V4PortfolioPanel SSR rendering (V4.5 institutional vs legacy v1)', () 
     assert.equal(html.includes('>动量<'), false);
     assert.ok(html.includes('-15%'));
     assert.ok(html.includes('grid-cols-2'));
+  });
+
+  it('renders honest cold-upgrade unsampled regime & neutral zero-order execution tile without green $0.00', () => {
+    const coldUpgradeV1 = makeLegacyV1Overview({
+      engineVersion: 2,
+      regime: undefined,
+      execution: {
+        makerFirstEnabled: true,
+        totalOrders: 0,
+        makerFills: 0,
+        takerFallbacks: 0,
+        makerFillRatePct: null,
+        estimatedFeeSavedUsd: 0,
+        lastRebalanceMakerPct: null,
+      },
+    });
+    const html = renderToStaticMarkup(createElement(V4PortfolioPanel, { overview: coldUpgradeV1 }));
+    assert.ok(html.includes('待首轮 V4.5 重算采样'), '未采样态应展示中性提示');
+    assert.ok(html.includes('待采样'), '控波与制动在未采样态应显示待采样');
+    assert.ok(html.includes('首轮换仓后统计'), '0 订单时智能挂单次行应显示首轮换仓后统计');
+    assert.equal(html.includes('省费 $0.00'), false, '0 订单不得误显绿色省费 $0.00');
+    assert.equal(html.includes('均衡复合增长'), false, '不得伪造均衡复合增长姿态');
+  });
+
+  it('renders live_wallet funding mode honestly without paper accrual copy', () => {
+    const liveOverview = makeInstitutionalV45Overview({
+      funding: {
+        openAccruedFundingUsd: 0,
+        realizedFundingUsd: 4.5,
+        totalNetFundingUsd: 4.5,
+        estimatedDailyFundingUsd: 0.35,
+        estimatedAnnualizedCarryPct: 12.8,
+        source: 'exact_history',
+        settlementMode: 'live_wallet',
+      },
+    });
+    const html = renderToStaticMarkup(createElement(V4PortfolioPanel, { overview: liveOverview }));
+    assert.ok(html.includes('实盘资金费结算'));
+    assert.ok(html.includes('每8h直入钱包'));
+    assert.ok(html.includes('Binance / Gate'), '实盘资金费应附带直入钱包且防双计的提示');
+    assert.equal(html.includes('持仓未结资金费'), false, '实盘模式不得误显模拟盘未结资金费标签');
+    assert.equal(html.includes('平仓时统一结算入账'), false, '实盘模式不得误显平仓结算文案');
+  });
+
+  it('formats drawdown brake subline concisely without vertical % duplication and draws allocation bars by target weight', () => {
+    assert.equal(
+      formatDrawdownBrakeSubline({ drawdownBrakeState: 'normal', currentDrawdownPct: 0 }),
+      '正常 · 无回撤',
+    );
+    assert.equal(
+      formatDrawdownBrakeSubline({ drawdownBrakeState: 'normal', currentDrawdownPct: 3.4 }),
+      '正常 · 回撤 -3.4%',
+    );
+    assert.equal(
+      formatDrawdownBrakeSubline({ drawdownBrakeState: 'caution', currentDrawdownPct: 14.5 }),
+      '减速 · 回撤 -14.5%',
+    );
+    assert.equal(
+      formatDrawdownBrakeSubline({ drawdownBrakeState: 'defensive', currentDrawdownPct: 18.2 }),
+      '深减 · 回撤 -18.2%',
+    );
+    assert.equal(
+      formatDrawdownBrakeSubline({ drawdownBrakeState: 'circuit_breaker', currentDrawdownPct: 22.0 }),
+      '熔断 · 回撤 -22.0%',
+    );
+
+    // 校验回撤制动卡片不再垂直重复 100% / 正常 100%
+    const v45NoDd = makeInstitutionalV45Overview({
+      regime: {
+        ...makeInstitutionalV45Overview().regime!,
+        currentDrawdownPct: 0,
+        drawdownBrakeScale: 1,
+        drawdownBrakeState: 'normal',
+        drawdownBrakeLabel: '正常 100%',
+      },
+      allocations: [
+        // 1) 待清仓（netWeight = 0，现有多仓）：严禁画 8% 色条
+        makeAllocation({
+          symbol: 'EXITUSDT',
+          source: 'untracked',
+          trendContribution: 0,
+          carryContribution: 0,
+          netWeight: 0,
+          targetNotionalUsd: 0,
+          currentNotionalUsd: 120,
+          marginUsedUsd: 40,
+          inDeadband: false,
+        }),
+        // 2) 反手待调仓（现有多仓 +120，目标权重翻空 -0.18）：色条必须随目标权重向左绘红条而非绿条
+        makeAllocation({
+          symbol: 'FLIPUSDT',
+          source: 'trend',
+          trendContribution: -0.18,
+          carryContribution: 0,
+          netWeight: -0.18,
+          targetNotionalUsd: -180,
+          currentNotionalUsd: 120,
+          marginUsedUsd: 40,
+          inDeadband: false,
+        }),
+      ],
+    });
+    const html = renderToStaticMarkup(createElement(V4PortfolioPanel, { overview: v45NoDd }));
+    assert.ok(html.includes('正常 · 无回撤'));
+    assert.equal(html.includes('>正常 100%<'), false, '制动次行不得再与主值 100% 垂直重复');
+
+    // 提取 EXIT 与 FLIP 两行 HTML 分别断言权重条方向与 0% 空白
+    const exitIdx = html.indexOf('>EXIT<');
+    const flipIdx = html.indexOf('>FLIP<');
+    assert.ok(exitIdx > 0 && flipIdx > exitIdx);
+    const exitRowHtml = html.slice(exitIdx, flipIdx);
+    const flipRowHtml = html.slice(flipIdx);
+    assert.equal(exitRowHtml.includes('bg-up/85'), false, '待清仓 0% 不得绘制多头绿条');
+    assert.equal(exitRowHtml.includes('bg-down/85'), false, '待清仓 0% 不得绘制空头红条');
+    assert.equal(exitRowHtml.includes('width:8%'), false, '待清仓 0% 不得强行渲染 8% 色条');
+    assert.ok(flipRowHtml.includes('bg-down/85'), '反手目标为负权重时必须绘制左红空条');
+    assert.equal(flipRowHtml.includes('bg-up/85'), false, '反手目标为负权重时不得按旧多仓绘绿条');
   });
 });
 

@@ -2949,6 +2949,8 @@ export interface V4FundingOverview {
   /** 预估资金费年化收益率（% 权益）。 */
   estimatedAnnualizedCarryPct: number;
   source: 'exact_history' | 'estimated';
+  /** 资金费结算口径：`live_wallet` 表示实盘每期直入交易所钱包余额，`paper_accrual` 表示模拟盘在途累计并于平仓时结算。 */
+  settlementMode?: 'live_wallet' | 'paper_accrual';
 }
 
 /** AutoQuant V4.5 智能挂单（Post-Only Maker-First）执行质量与省费统计块。 */

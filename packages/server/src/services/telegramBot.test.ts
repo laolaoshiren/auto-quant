@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Vault } from '../crypto/vault.js';
-import { closeDb, initDb } from '../db/index.js';
+import { closeDb, getDb, initDb } from '../db/index.js';
+import type { MarketPort } from '../market/port.js';
 import { aiTrajectories } from '../store/aiNativeStore.js';
 import { aiModels, positions, settings, traders, trades } from '../store/repositories.js';
+import { clearV4OpenFundingCacheForTest, warmOpenFundingHistory } from '../v4/index.js';
 import { ACTIVE_TRADER_SETTINGS_KEY, TelegramBotController } from './telegramBot.js';
 import {
   getTelegramRichTheme,
@@ -1271,6 +1273,150 @@ test('TelegramBotController V4.5 机构组合总览/持仓/简报/赛马展示�
       assert.ok(e.text.includes('V4 旗舰自适应组合'));
       assert.ok(!e.text.includes(idLeak), `启动过程与结果不得泄露 #id：${e.text}`);
     }
+
+    // 6. 验证总览 HTML 回退卡片使用 🏦（而非 💎）展示未结资金费，避免与低费损 💎 碰撞
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 411, message: { message_id: 411, date: nowSec + 15, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec + 15,
+    );
+    const ovHtml = sent.find((s) => s.method === 'sendMessage')!;
+    assertBalancedTelegramHtml(ovHtml.text);
+    assert.ok(ovHtml.text.includes('🏦 未结资金费'), '总览卡片未结资金费应使用 🏦 避免与 💎 费损碰撞');
+    assert.ok(!ovHtml.text.includes('💎 未结资金费'));
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TelegramBotController 模拟盘净值/累计盈亏与实时未结资金费 1:1 守恒，实盘严格 0 双计', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tgbot-funding-parity-'));
+  try {
+    clearV4OpenFundingCacheForTest();
+    initDb(join(dir, 'test.sqlite'));
+    const vault = new Vault(randomBytes(32));
+    const sent: Array<ReturnType<typeof parseMockTelegramCall>> = [];
+    const notifier = new TelegramNotifier(vault, {
+      fetchImpl: async (url, init) => {
+        sent.push(parseMockTelegramCall(url, init));
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+      },
+    });
+    const model = aiModels.create({
+      provider: 'openai',
+      label: 'm',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+    const paperV4 = traders.create({
+      name: 'V4 模拟资金费一致',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      dryRun: true,
+      mode: 'portfolio_quant',
+    });
+    const liveV4 = traders.create({
+      name: 'V4 实盘零双计',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      dryRun: false,
+      mode: 'portfolio_quant',
+    });
+
+    const nowMs = Date.now();
+    const openedIso = new Date(nowMs - 24 * 3_600_000).toISOString();
+    for (const bot of [paperV4, liveV4]) {
+      const pid = positions.insert({
+        traderId: bot.id,
+        symbol: 'SOLUSDT',
+        side: 'long',
+        quantity: 10,
+        entryPrice: 100,
+        leverage: 3,
+        liquidationPrice: 67,
+        marginUsed: 333.33,
+        stopLoss: 82,
+        takeProfit: null,
+        stopOrderId: null,
+        tpOrderId: null,
+        openReasoning: 'V4 funding parity test',
+      });
+      getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', openedIso, pid);
+    }
+
+    // 预热 SOLUSDT 负资金费历史：多头 1000U × (-0.001) × 2 次结算 → +$2.00
+    await warmOpenFundingHistory({
+      exchangeKey: 'binance',
+      market: {
+        fundingRateHistory: async () => [
+          { fundingTime: nowMs - 16 * 3_600_000, fundingRate: -0.001 },
+          { fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.001 },
+        ],
+      } as unknown as MarketPort,
+      symbols: ['SOLUSDT'],
+      oldestOpenedAtMs: nowMs - 24 * 3_600_000,
+      nowMs,
+    });
+
+    const controller = new TelegramBotController(notifier, {
+      manager: {
+        isRunning: () => true,
+        statusOf: () => 'running',
+        stopTrader: async () => undefined,
+        prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
+        startTraderAsync: () => ({ ok: true as const, preflight: [] }),
+      },
+      publicConnection: {
+        market: {
+          // 现价等于入场价（浮盈 $0），净值变化纯粹反映纸面未结资金费 +$2.00
+          ticker24h: async () => [{ symbol: 'SOLUSDT', lastPrice: '100.00' }],
+        } as unknown as NonNullable<ConstructorParameters<typeof TelegramBotController>[1]['publicConnection']>['market'],
+      },
+    });
+
+    const nowSec = Math.floor(nowMs / 1000);
+
+    // 1. 聚焦模拟盘：净值 $1002.00、累计 +$2.00、未结资金费 +$2.00 与 Web 1:1 一致
+    settings.set(ACTIVE_TRADER_SETTINGS_KEY, String(paperV4.id));
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 501, message: { message_id: 501, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const paperOv = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(paperOv.text.includes('$1002.00'), `模拟盘净值应计入 +$2.00 未结资金费，实际：${paperOv.text}`);
+    assert.ok(paperOv.text.includes('+$2.00'), `模拟盘累计与未结资金费应为 +$2.00，实际：${paperOv.text}`);
+
+    // 2. 聚焦实盘：净值保持 $1000.00，绝不双计纸面未结资金费
+    settings.set(ACTIVE_TRADER_SETTINGS_KEY, String(liveV4.id));
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 502, message: { message_id: 502, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    const liveOv = sent.find((s) => s.method === 'sendRichMessage')!;
+    assert.ok(liveOv.text.includes('$1000.00'), `实盘净值必须保持 $1000.00 零双计，实际：${liveOv.text}`);
+    assert.ok(!liveOv.text.includes('$1002.00'), '实盘净值严禁双计未结资金费');
+    assert.ok(!liveOv.text.includes('持仓未结资金费'), '实盘总览不应显示纸面未结资金费行');
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });

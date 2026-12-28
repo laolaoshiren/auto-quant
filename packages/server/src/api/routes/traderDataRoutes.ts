@@ -1158,9 +1158,9 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     );
     const capitalTier = resolveV4CapitalTier(equityUsd);
 
-    // 优先直接读取 V2 持久化 `skippedByMinNotional`；仅在首轮尚未持久化时按净值估算兜底
+    // 优先直接读取 V2 持久化 `skippedByMinNotional`；仅在首轮尚未持久化或 v1 冷升级尚未落库 v2 字段时兜底
     let skippedByMinNotional = [...persisted.skippedByMinNotional];
-    if (skippedByMinNotional.length === 0 && !persisted.lastUpdatedAt) {
+    if (skippedByMinNotional.length === 0 && (!persisted.lastUpdatedAt || !persisted.regimeSnapshot)) {
       const recentDecisions = decisionStore.list(trader.id, 8);
       for (const dec of recentDecisions) {
         if (!dec.rawResponse) continue;
@@ -1367,22 +1367,25 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
 
     const regimeSnap = persisted.regimeSnapshot;
     const ddState = persisted.drawdownState;
-    const regimeOverview: V4RegimeOverview = {
-      regime: regimeSnap?.regime ?? 'balanced_growth',
-      regimeLabel: regimeSnap?.regimeLabel || '均衡复合增长',
-      postureSummary:
-        regimeSnap?.postureSummary ||
-        '资金费套利 2.0、宏观趋势 2.0 与 5d 跨截面动量三引擎就绪，按事前目标波动稳步复利',
-      riskScale: Number(effectiveRiskScale.toFixed(3)),
-      realizedVolPct: regimeSnap?.realizedVolPct ?? null,
-      targetVolPct: regimeSnap?.targetVolPct ?? Number((spec.targetPortAnnVol * 100).toFixed(1)),
-      volScale: Number((regimeSnap?.volScale ?? 1).toFixed(3)),
-      currentDrawdownPct: ddState?.currentDrawdownPct ?? 0,
-      drawdownBrakeState: ddState?.brakeState ?? 'normal',
-      drawdownBrakeScale: Number((ddState?.brakeScale ?? 1).toFixed(3)),
-      drawdownBrakeLabel: ddState?.brakeLabel || '正常 100%',
-      netBetaToBtc: regimeSnap?.netBetaToBtc ?? null,
-    };
+    const regimeOverview: V4RegimeOverview | undefined =
+      regimeSnap || ddState
+        ? {
+            regime: regimeSnap?.regime ?? 'balanced_growth',
+            regimeLabel: regimeSnap?.regimeLabel || '均衡复合增长',
+            postureSummary:
+              regimeSnap?.postureSummary ||
+              '资金费套利 2.0、宏观趋势 2.0 与 5d 跨截面动量三引擎就绪，按事前目标波动稳步复利',
+            riskScale: Number(effectiveRiskScale.toFixed(3)),
+            realizedVolPct: regimeSnap?.realizedVolPct ?? null,
+            targetVolPct: regimeSnap?.targetVolPct ?? Number((spec.targetPortAnnVol * 100).toFixed(1)),
+            volScale: Number((regimeSnap?.volScale ?? 1).toFixed(3)),
+            currentDrawdownPct: ddState?.currentDrawdownPct ?? 0,
+            drawdownBrakeState: ddState?.brakeState ?? 'normal',
+            drawdownBrakeScale: Number((ddState?.brakeScale ?? 1).toFixed(3)),
+            drawdownBrakeLabel: ddState?.brakeLabel || '正常 100%',
+            netBetaToBtc: regimeSnap?.netBetaToBtc ?? null,
+          }
+        : undefined;
 
     const totalScale = Math.max(1e-6, spec.carryScale + spec.ctaScale + spec.csmomScale);
     const sleeves: V4SleeveOverviewItem[] = [
@@ -1472,6 +1475,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       estimatedDailyFundingUsd,
       estimatedAnnualizedCarryPct,
       source: openFunding ? openFunding.source : 'exact_history',
+      settlementMode: paper ? 'paper_accrual' : 'live_wallet',
     };
 
     const exec = persisted.executionStats;
@@ -1534,7 +1538,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       heldCarryShorts: persisted.heldCarryShorts,
       skippedByMinNotional,
       engineVersion: 2,
-      regime: regimeOverview,
+      ...(regimeOverview ? { regime: regimeOverview } : {}),
       sleeves,
       netOffsetTotalUsd,
       funding: fundingOverview,

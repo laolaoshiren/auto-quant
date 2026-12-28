@@ -31,6 +31,7 @@ import {
 } from '@aq/shared';
 
 import type { Vault } from '../crypto/vault.js';
+import { env } from '../env.js';
 import { fetchGuarded } from '../llm/http.js';
 import { createLogger } from '../logger.js';
 import {
@@ -438,8 +439,11 @@ interface V4DrawdownStateCompat {
 interface V4ExecutionStatsCompat {
   totalOrders?: unknown;
   makerFills?: unknown;
+  makerPartialFills?: unknown;
+  takerFallbacks?: unknown;
+  makerNotionalUsd?: unknown;
+  takerNotionalUsd?: unknown;
   estimatedFeeSavedUsd?: unknown;
-  makerFillRatePct?: unknown;
   lastRebalanceMakerPct?: unknown;
 }
 
@@ -576,6 +580,55 @@ export function resolveV4TraderProfileId(
 }
 
 /**
+ * 统一判定某个机器人是否为本地纸面撮合模拟盘（与 `traderDataRoutes.isPaperTrader` 同源）：
+ * - Gate 账户无本地纸面撮合分支，恒返回 `isPaper: false`；
+ * - 其余优先尊重运行时 `runtimeDryRun`，缺省遵循 `trader.dryRun ?? env.dryRun`（不硬编码 `?? true`）。
+ */
+export function resolveTelegramTraderPaperState(
+  trader: Pick<Trader, 'dryRun' | 'exchangeAccountId'> | null | undefined,
+  runtimeDryRun?: boolean | null,
+): { isPaper: boolean; exchangeKey: 'binance' | 'gate' } {
+  let exchangeKey: 'binance' | 'gate' = 'binance';
+  if (trader && trader.exchangeAccountId !== null && trader.exchangeAccountId !== undefined) {
+    try {
+      const acc = exchanges.get(trader.exchangeAccountId);
+      if (acc?.exchange === 'gate') exchangeKey = 'gate';
+    } catch {
+      /* 只读容错 */
+    }
+  }
+  if (exchangeKey === 'gate') {
+    return { isPaper: false, exchangeKey };
+  }
+  if (typeof runtimeDryRun === 'boolean') {
+    return { isPaper: runtimeDryRun, exchangeKey };
+  }
+  return {
+    isPaper: trader ? (trader.dryRun ?? env.dryRun) : false,
+    exchangeKey,
+  };
+}
+
+/**
+ * 0ms 同步计算模拟盘在途持仓的未结资金费，用于让 Telegram 净值/累计盈亏与 Web 控制台完全同口径。
+ * 实盘（`dryRun === false`）与 Gate 账户严格返回 `0`，绝不与交易所钱包余额重复计账。
+ */
+export function computeTelegramPaperAccruedFunding(
+  trader: Pick<Trader, 'id' | 'dryRun' | 'exchangeAccountId'>,
+  openPositions: readonly ReturnType<typeof positionStore.open>[number][],
+  runtimeDryRun?: boolean | null,
+): number {
+  if (openPositions.length === 0) return 0;
+  const { isPaper, exchangeKey } = resolveTelegramTraderPaperState(trader, runtimeDryRun);
+  if (!isPaper) return 0;
+  const accrued = computeOpenAccruedFundingSync({
+    exchangeKey,
+    positions: openPositions,
+  });
+  return Number.isFinite(accrued.totalAccruedUsd) ? accrued.totalAccruedUsd : 0;
+}
+
+/**
  * 零 REST 防御性读取 V4.5 组合状态快照（通过 `readV4PortfolioState` 主路径读取，
  * 同时兼容 v1/v2 持久化结构，确保 `regimeSnapshot`/`drawdownState`/`executionStats`/`cachedCsmomWeights`
  * 在状态存储升级前后均可安全编译与读取）。
@@ -654,12 +707,19 @@ export function readV4TelegramSnapshot(
     brakeState === 'circuit_breaker';
   const currentDrawdownPct = asFiniteNumber(ddState?.currentDrawdownPct);
 
-  const totalOrders = asFiniteNumber(execStats?.totalOrders) ?? 0;
-  const makerFills = asFiniteNumber(execStats?.makerFills) ?? 0;
+  const makerFills = Math.max(0, asFiniteNumber(execStats?.makerFills) ?? 0);
+  const makerPartialFills = Math.max(0, asFiniteNumber(execStats?.makerPartialFills) ?? 0);
+  const takerFallbacks = Math.max(0, asFiniteNumber(execStats?.takerFallbacks) ?? 0);
+  const makerNotionalUsd = Math.max(0, asFiniteNumber(execStats?.makerNotionalUsd) ?? 0);
+  const takerNotionalUsd = Math.max(0, asFiniteNumber(execStats?.takerNotionalUsd) ?? 0);
+  const totalMakerTakerNotional = makerNotionalUsd + takerNotionalUsd;
+  const makerEligibleOrders = makerFills + makerPartialFills + takerFallbacks;
   const makerFillRatePct =
-    asFiniteNumber(execStats?.makerFillRatePct) ??
-    asFiniteNumber(execStats?.lastRebalanceMakerPct) ??
-    (totalOrders > 0 ? Number(((makerFills / totalOrders) * 100).toFixed(2)) : null);
+    totalMakerTakerNotional > 0
+      ? Number(((makerNotionalUsd / totalMakerTakerNotional) * 100).toFixed(1))
+      : makerEligibleOrders > 0
+        ? Number((((makerFills + makerPartialFills) / makerEligibleOrders) * 100).toFixed(1))
+        : asFiniteNumber(execStats?.lastRebalanceMakerPct);
   const estimatedFeeSavedUsd = asFiniteNumber(execStats?.estimatedFeeSavedUsd);
   let openAccruedFundingUsd = asFiniteNumber(
     base.openAccruedFundingUsd ?? rawV2?.openAccruedFundingUsd,
@@ -679,14 +739,10 @@ export function readV4TelegramSnapshot(
     const openPos = positionStore.open(trader.id);
     if (openPos.length > 0) {
       const fullTrader = traderStore.get(trader.id);
-      const isPaper = fullTrader ? (fullTrader.dryRun ?? true) : false;
+      const { isPaper, exchangeKey } = resolveTelegramTraderPaperState(fullTrader);
       if (isPaper) {
-        const exKey =
-          fullTrader?.exchangeAccountId !== null && fullTrader?.exchangeAccountId !== undefined
-            ? (exchanges.get(fullTrader.exchangeAccountId)?.exchange ?? 'binance')
-            : 'binance';
         const accrued = computeOpenAccruedFundingSync({
-          exchangeKey: exKey,
+          exchangeKey,
           positions: openPos,
         });
         if (accrued.totalSettlements > 0 || Math.abs(accrued.totalAccruedUsd) > 1e-9) {
@@ -2396,14 +2452,18 @@ export class TelegramNotifier {
         const fees = recentTrades.reduce((s, t) => s + t.fee, 0);
         const wins = recentTrades.filter((t) => t.netPnl > 0).length;
         const wr = recentTrades.length > 0 ? Math.round((wins / recentTrades.length) * 100) : 0;
-        const stats = computeTraderStats(trader.id);
+        const openAccruedFunding = computeTelegramPaperAccruedFunding(trader, openPos);
+        const stats = computeTraderStats(
+          trader.id,
+          openAccruedFunding !== 0 ? { accruedFunding: openAccruedFunding } : undefined,
+        );
         const initial =
           stats.initialEquity > 0
             ? stats.initialEquity
             : trader.paperStartingBalance > 0
               ? trader.paperStartingBalance
               : 0;
-        const totalPnl = stats.realizedPnl + stats.unrealizedPnl;
+        const totalPnl = stats.realizedPnl + openAccruedFunding + stats.unrealizedPnl;
         const eq = initial > 0 ? initial + totalPnl : stats.equity;
         const retPct = initial > 0 ? (totalPnl / initial) * 100 : 0;
         return {
@@ -2490,7 +2550,7 @@ export class TelegramNotifier {
         primaryCardLines.push(`🧩 三引擎  ${escapeTelegramHtml(v4Snap.sleevesSummary)}`);
         if (v4Snap.openAccruedFundingUsd !== null) {
           primaryCardLines.push(
-            `💎 未结资金费  <b>${fmtTgSignedUsd(v4Snap.openAccruedFundingUsd)}</b>`,
+            `🏦 未结资金费  <b>${fmtTgSignedUsd(v4Snap.openAccruedFundingUsd)}</b>`,
           );
         }
       }

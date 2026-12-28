@@ -49,6 +49,7 @@ import {
   type OverviewCardTrader,
 } from './telegramCardRenderer.js';
 import {
+  computeTelegramPaperAccruedFunding,
   escapeTelegramHtml,
   fmtTgHoldMinutes,
   fmtTgPrice,
@@ -155,7 +156,8 @@ export interface TelegramBotDeps {
   manager: Pick<
     TraderManager,
     'isRunning' | 'statusOf' | 'stopTrader' | 'prepareAndStartTraderAsync' | 'startTraderAsync'
-  >;
+  > &
+    Partial<Pick<TraderManager, 'dryRunOf'>>;
   publicConnection?: Pick<ExchangeConnection, 'market'>;
 }
 
@@ -403,9 +405,14 @@ async function collectLiveTraderMetrics(
     const running = deps.manager.isRunning(t.id);
     const st = deps.manager.statusOf(t.id);
     const modelTag = resolveTraderModelTag(t, modelMap);
-    const stats = computeTraderStats(t.id);
     const open = openByTrader.get(t.id) ?? [];
     const pending = pendingByTrader.get(t.id) ?? [];
+    const runtimeDryRun = deps.manager.dryRunOf?.(t.id) ?? null;
+    const openAccruedFunding = computeTelegramPaperAccruedFunding(t, open, runtimeDryRun);
+    const stats = computeTraderStats(
+      t.id,
+      openAccruedFunding !== 0 ? { accruedFunding: openAccruedFunding } : undefined,
+    );
 
     const positionSnapshots: LivePositionSnapshot[] = open.map((p) => {
       const isLong = p.side === 'long';
@@ -453,7 +460,7 @@ async function collectLiveTraderMetrics(
         : t.paperStartingBalance > 0
           ? t.paperStartingBalance
           : 0;
-    const totalPnl = stats.realizedPnl + unrealizedPnl;
+    const totalPnl = stats.realizedPnl + openAccruedFunding + unrealizedPnl;
     const equity = initial > 0 ? initial + totalPnl : stats.equity;
     const returnPct = initial > 0 ? (totalPnl / initial) * 100 : 0;
     const todayTrades = tradeStore.list(t.id, 200).filter((tr) => tr.closedAt >= todayStart);
@@ -808,7 +815,7 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
       card2Lines.push(`⚡ 挂单  ${escapeTelegramHtml(v4ExecParts.join(' · '))}`);
     }
     if (v4.openAccruedFundingUsd !== null) {
-      card2Lines.push(`💎 未结资金费  <b>${fmtTgSignedUsd(v4.openAccruedFundingUsd)}</b>`);
+      card2Lines.push(`🏦 未结资金费  <b>${fmtTgSignedUsd(v4.openAccruedFundingUsd)}</b>`);
     }
   }
   if (m.stats.totalTrades > 0) {
@@ -1066,7 +1073,7 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
       v4ContextLines.push(`⚠️ 回撤制动生效：${v4BrakeText}`);
     }
     if (v4.openAccruedFundingUsd !== null) {
-      v4ContextLines.push(`💎 持仓未结资金费：${fmtTgSignedUsd(v4.openAccruedFundingUsd)}`);
+      v4ContextLines.push(`🏦 持仓未结资金费：${fmtTgSignedUsd(v4.openAccruedFundingUsd)}`);
     }
   }
 

@@ -6,8 +6,11 @@ import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
 
 import { Vault } from '../crypto/vault.js';
-import { closeDb, initDb } from '../db/index.js';
-import { aiModels, settings, traders } from '../store/repositories.js';
+import { closeDb, getDb, initDb } from '../db/index.js';
+import { env } from '../env.js';
+import type { MarketPort } from '../market/port.js';
+import { aiModels, exchanges, positions, settings, traders } from '../store/repositories.js';
+import { clearV4OpenFundingCacheForTest, warmOpenFundingHistory } from '../v4/index.js';
 import {
   TelegramNotifier,
   beijingDateKeyOf,
@@ -23,6 +26,8 @@ import {
   isTransientTelegramDeliveryError,
   isWithinBeijingQuietHours,
   maskTelegramToken,
+  readV4TelegramSnapshot,
+  resolveTelegramTraderPaperState,
   TG_V4_REBALANCE_TP_LABEL,
   tgAccountTag,
   tgBotStatusIcon,
@@ -79,7 +84,9 @@ after(() => {
 
 beforeEach(() => {
   const db = initDb(path.join(workDir, 'test.sqlite'));
-  db.exec('DELETE FROM trades; DELETE FROM positions; DELETE FROM traders; DELETE FROM ai_models; DELETE FROM settings;');
+  db.exec(
+    'DELETE FROM trades; DELETE FROM positions; DELETE FROM traders; DELETE FROM exchange_accounts; DELETE FROM ai_models; DELETE FROM settings;',
+  );
 });
 
 test('maskTelegramToken / escapeTelegramHtml / fmtTgPrice / 动态语义表情辅助函数边界准确', () => {
@@ -1104,4 +1111,228 @@ test('notifyV4RebalanceSummary 输出保证金优先单卡汇总、零 PNG、零
   assert.ok(dailyFlat.includes('资金费 1多1空 · 趋势 1多 · 动量 1多'));
   assert.ok(dailyFlat.includes('+$2.45'));
   assert.ok(!dailyFlat.includes(`#${v4Bot.id}`));
+});
+
+test('readV4TelegramSnapshot 挂单率与 Web /v4-state 同源、dryRun 回落遵循 env.dryRun 且早报模拟盘净值含未结资金费', async () => {
+  clearV4OpenFundingCacheForTest();
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+
+  // 1) 挂单率优先级 1：名义金额加权 makerNotionalUsd / (makerNotionalUsd + takerNotionalUsd)（不得被单次 lastRebalanceMakerPct 覆盖）
+  const v4Paper = traders.create({
+    name: 'V4 挂单与资金费口径验证',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    paperStartingBalance: 1000,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  settings.set(
+    `v4_portfolio_state:${v4Paper.id}`,
+    JSON.stringify({
+      version: 2,
+      executionStats: {
+        totalOrders: 15,
+        makerFills: 6,
+        makerPartialFills: 2,
+        takerFallbacks: 2,
+        urgentMarketOrders: 5,
+        makerNotionalUsd: 750,
+        takerNotionalUsd: 250,
+        estimatedFeeSavedUsd: 1.5,
+        lastRebalanceMakerPct: 100,
+      },
+    }),
+  );
+  const snapNotional = readV4TelegramSnapshot(v4Paper);
+  assert.equal(snapNotional.makerFillRatePct, 75, '有成交名义时必须按名义加权计算，与 /v4-state 一致');
+
+  // 2) 挂单率优先级 2：名义为 0 时按 (makerFills + makerPartialFills) / (makerFills + makerPartialFills + takerFallbacks)，排除 urgentMarketOrders
+  settings.set(
+    `v4_portfolio_state:${v4Paper.id}`,
+    JSON.stringify({
+      version: 2,
+      executionStats: {
+        totalOrders: 15,
+        makerFills: 6,
+        makerPartialFills: 2,
+        takerFallbacks: 2,
+        urgentMarketOrders: 5,
+        makerNotionalUsd: 0,
+        takerNotionalUsd: 0,
+        estimatedFeeSavedUsd: 1.5,
+        lastRebalanceMakerPct: 100,
+      },
+    }),
+  );
+  const snapOrders = readV4TelegramSnapshot(v4Paper);
+  assert.equal(snapOrders.makerFillRatePct, 80, '名义为 0 时必须计入 makerPartialFills 且分母排除 urgentMarketOrders');
+
+  // 3) 挂单率优先级 3：无名义且无 eligible 笔数时回落 lastRebalanceMakerPct
+  settings.set(
+    `v4_portfolio_state:${v4Paper.id}`,
+    JSON.stringify({
+      version: 2,
+      executionStats: {
+        totalOrders: 0,
+        makerFills: 0,
+        makerPartialFills: 0,
+        takerFallbacks: 0,
+        makerNotionalUsd: 0,
+        takerNotionalUsd: 0,
+        lastRebalanceMakerPct: 88.5,
+      },
+    }),
+  );
+  assert.equal(readV4TelegramSnapshot(v4Paper).makerFillRatePct, 88.5);
+
+  // 4) resolveTelegramTraderPaperState：dryRun=undefined 遵循 env.dryRun；Gate 账户恒返回 isPaper=false
+  assert.equal(
+    resolveTelegramTraderPaperState({ dryRun: undefined, exchangeAccountId: null }).isPaper,
+    env.dryRun,
+  );
+  const gateAcc = exchanges.create({
+    exchange: 'gate',
+    label: 'gate-testnet',
+    apiKey: 'gate-key-1234567890',
+    apiSecretEnc: 'v1:00:00:00',
+    testnet: true,
+    canTrade: true,
+  });
+  assert.deepEqual(
+    resolveTelegramTraderPaperState({ dryRun: true, exchangeAccountId: gateAcc.id }),
+    { isPaper: false, exchangeKey: 'gate' },
+  );
+
+  // 5) 每日早报（maybeSendDailyReport）：模拟盘净值与累计盈亏计入未结资金费 +$2.00；实盘严格为 0
+  const nowMs = Date.parse('2026-12-29T02:00:00.000Z');
+  const openedIso = new Date(nowMs - 24 * 3_600_000).toISOString();
+  const posId = positions.insert({
+    traderId: v4Paper.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    leverage: 3,
+    liquidationPrice: 67,
+    marginUsed: 333.33,
+    stopLoss: 82,
+    takeProfit: null,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'daily report parity test',
+  });
+  getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', openedIso, posId);
+  traders.setStatus(v4Paper.id, 'running');
+  settings.set('telegram_active_trader_id', String(v4Paper.id));
+  await warmOpenFundingHistory({
+    exchangeKey: 'binance',
+    market: {
+      fundingRateHistory: async () => [
+        { fundingTime: nowMs - 16 * 3_600_000, fundingRate: -0.001 },
+        { fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.001 },
+      ],
+    } as unknown as MarketPort,
+    symbols: ['SOLUSDT'],
+    oldestOpenedAtMs: nowMs - 24 * 3_600_000,
+    nowMs,
+  });
+
+  const sent: Array<{ text: string; html?: string }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        text?: string;
+        rich_message?: TelegramInputRichMessage;
+      };
+      sent.push({
+        text: body.rich_message ? flattenRichMessageText(body.rich_message) : String(body.text ?? ''),
+        html: body.text,
+      });
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:DAILY_PARITY_SECRET',
+    chatId: '987654321',
+    liveOnly: false,
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+
+  assert.equal(await notifier.maybeSendDailyReport(nowMs), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.includes('$1002.00'), `早报模拟盘净值应计入 +$2.00 未结资金费，实际：${sent[0]!.text}`);
+  assert.ok(sent[0]!.text.includes('+$2.00'), `早报模拟盘累计收益与未结资金费应为 +$2.00，实际：${sent[0]!.text}`);
+
+  // 6) 实盘早报（dryRun: false）：即便存在同名持仓与已预热资金费历史，净值仍严格为 $1000.00 零双计
+  const v4Live = traders.create({
+    name: 'V4 实盘早报零双计',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: false,
+    mode: 'portfolio_quant',
+  });
+  const livePosId = positions.insert({
+    traderId: v4Live.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    leverage: 3,
+    liquidationPrice: 67,
+    marginUsed: 333.33,
+    stopLoss: 82,
+    takeProfit: null,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'live daily report zero double count',
+  });
+  getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', openedIso, livePosId);
+  traders.setStatus(v4Live.id, 'running');
+  settings.set('telegram_active_trader_id', String(v4Live.id));
+  sent.length = 0;
+  // 次日 10:00 触发另一份早报（重新预热以匹配次日时间窗口）
+  const nextDayMs = nowMs + 24 * 3_600_000;
+  await warmOpenFundingHistory({
+    exchangeKey: 'binance',
+    market: {
+      fundingRateHistory: async () => [
+        { fundingTime: nextDayMs - 16 * 3_600_000, fundingRate: -0.001 },
+        { fundingTime: nextDayMs - 8 * 3_600_000, fundingRate: -0.001 },
+      ],
+    } as unknown as MarketPort,
+    symbols: ['SOLUSDT'],
+    oldestOpenedAtMs: nowMs - 24 * 3_600_000,
+    nowMs: nextDayMs,
+  });
+  assert.equal(await notifier.maybeSendDailyReport(nextDayMs), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  const [liveSection = '', peerSection = ''] = sent[0]!.text.split('其他机器人');
+  assert.ok(liveSection.includes('V4 实盘早报零双计'));
+  assert.ok(liveSection.includes('$1000.00'), `实盘早报净值必须保持 $1000.00，实际：${liveSection}`);
+  assert.ok(!liveSection.includes('$1002.00'), `实盘早报严禁双计纸面资金费，实际：${liveSection}`);
+  assert.ok(!liveSection.includes('持仓未结资金费'), `实盘早报不应显示模拟盘未结资金费行，实际：${liveSection}`);
+  assert.ok(peerSection.includes('$1002.00'), `同报中模拟盘队友行仍应准确包含 +$2.00 纸面未结资金费，实际：${peerSection}`);
 });

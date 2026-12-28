@@ -834,3 +834,170 @@ test('V4.5 API：adaptive 档位仅允许 portfolio_quant（默认 adaptive）�
   assert.ok(Math.abs((accBody.positions[0]?.accruedFundingUsd ?? 0) - 2.0) < 1e-6);
   runningSet.delete(v4Bot.id);
 });
+
+test('V4.5 冷升级 v1 回落（skippedByMinNotional + 省略伪造 regime）与实盘 funding.settlementMode 隔离', async () => {
+  clearV4OpenFundingCacheForTest();
+  const modelId = seedModel('deepseek-chat', '默认模型');
+  const nowMs = Date.now();
+
+  // 1) 模拟存量运行中的小资金（100 U）v1 V4 机器人：已有 lastUpdatedAt，但无 regimeSnapshot / drawdownState / skippedByMinNotional
+  const v1SmallBot = traders.create({
+    name: 'v1-small-v4',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 100,
+    paperStartingBalance: 100,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  settings.set(
+    `v4_portfolio_state:${v1SmallBot.id}`,
+    JSON.stringify({
+      version: 1,
+      lastTrendRebalanceMs: nowMs - 3_600_000,
+      lastCarryRebalanceMs: nowMs - 12 * 3_600_000,
+      lastAppliedProfile: 'balanced',
+      heldCarryLongs: ['DOGEUSDT'],
+      heldCarryShorts: ['LINKUSDT'],
+      cachedTrendWeights: { ETHUSDT: 0.2 },
+      cachedCarryWeights: { DOGEUSDT: 0.15, LINKUSDT: -0.15 },
+      lastUpdatedAt: new Date(nowMs - 3_600_000).toISOString(),
+    }),
+  );
+
+  const v1Res = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v1SmallBot.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(v1Res.statusCode, 200, v1Res.payload);
+  const v1Body = v1Res.json() as {
+    regime?: unknown;
+    skippedByMinNotional: string[];
+    funding: { settlementMode?: string; openAccruedFundingUsd: number };
+    execution: { totalOrders: number };
+  };
+  assert.equal(v1Body.regime, undefined, '冷升级 v1 未采样前不得伪造 regimeOverview');
+  assert.deepEqual(
+    v1Body.skippedByMinNotional,
+    ['BTCUSDT'],
+    '冷升级 v1 小资金机器人应保留 skippedByMinNotional 回落提示直至首轮 v2 写入',
+  );
+  assert.equal(v1Body.funding.settlementMode, 'paper_accrual');
+  assert.equal(v1Body.execution.totalOrders, 0);
+
+  // 2) 一旦落库 v2（含 regimeSnapshot 与显式空 skippedByMinNotional），不得误触发回落伪造 BTCUSDT
+  writeV4PortfolioState(v1SmallBot.id, {
+    version: 2,
+    lastTrendRebalanceMs: nowMs,
+    lastCarryRebalanceMs: nowMs,
+    lastCsmomRebalanceMs: nowMs,
+    lastAppliedProfile: 'balanced',
+    heldCarryLongs: [],
+    heldCarryShorts: [],
+    heldCsmomLongs: [],
+    heldCsmomShorts: [],
+    cachedTrendWeights: {},
+    cachedCarryWeights: {},
+    cachedCsmomWeights: {},
+    regimeSnapshot: {
+      regime: 'balanced_growth',
+      regimeLabel: '均衡复合增长',
+      postureSummary: '已采样',
+      meanAbsTrendSignal: 0.2,
+      realizedVolPct: 28,
+      targetVolPct: 32,
+      volScale: 1,
+      netBetaToBtc: 0.1,
+      computedAtMs: nowMs,
+    },
+    drawdownState: {
+      highWaterEquityUsd: 100,
+      currentDrawdownPct: 0,
+      brakeState: 'normal',
+      brakeScale: 1,
+      brakeLabel: '正常 100%',
+      updatedAtMs: nowMs,
+    },
+    executionStats: emptyV4ExecutionStats(),
+    skippedByMinNotional: [],
+    lastUpdatedAt: new Date(nowMs).toISOString(),
+  });
+  const v2EmptySkipRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${v1SmallBot.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(v2EmptySkipRes.statusCode, 200);
+  const v2Body = v2EmptySkipRes.json() as { regime?: { regime: string }; skippedByMinNotional: string[] };
+  assert.equal(v2Body.regime?.regime, 'balanced_growth');
+  assert.deepEqual(v2Body.skippedByMinNotional, [], 'v2 已落库空跳过列表后不应误回落');
+
+  // 3) 实盘 V4 机器人：funding.settlementMode === 'live_wallet' 且严格 0 双计
+  const liveAcc = exchanges.create({
+    exchange: 'binance',
+    label: 'live-binance',
+    apiKey: 'live-key-placeholder-123456',
+    apiSecretEnc: 'v1:00:00:00',
+    testnet: false,
+    canTrade: true,
+  });
+  const liveV4Bot = traders.create({
+    name: 'live-v4',
+    exchangeAccountId: liveAcc.id,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: false,
+    mode: 'portfolio_quant',
+  });
+  const livePosId = positions.insert({
+    traderId: liveV4Bot.id,
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 10,
+    entryPrice: 100,
+    leverage: 3,
+    marginUsed: 333.33,
+    liquidationPrice: 67,
+    stopLoss: 82,
+    takeProfit: null,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'live V4 test',
+  });
+  getDb().run(
+    'UPDATE positions SET opened_at = ? WHERE id = ?',
+    new Date(nowMs - 24 * 3_600_000).toISOString(),
+    livePosId,
+  );
+  await warmOpenFundingHistory({
+    exchangeKey: 'binance',
+    market: {
+      fundingRateHistory: async () => [
+        { fundingTime: nowMs - 16 * 3_600_000, fundingRate: -0.001 },
+        { fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.001 },
+      ],
+    } as unknown as MarketPort,
+    symbols: ['SOLUSDT'],
+    oldestOpenedAtMs: nowMs - 24 * 3_600_000,
+    nowMs,
+  });
+
+  const liveV4Res = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${liveV4Bot.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(liveV4Res.statusCode, 200, liveV4Res.payload);
+  const liveOverview = liveV4Res.json() as {
+    funding: { settlementMode?: string; openAccruedFundingUsd: number };
+    metrics: { equityUsd: number };
+  };
+  assert.equal(liveOverview.funding.settlementMode, 'live_wallet');
+  assert.equal(liveOverview.funding.openAccruedFundingUsd, 0, '实盘未结资金费必须严格为 0 防双计');
+  assert.equal(liveOverview.metrics.equityUsd, 1000, '实盘净值绝不得重复累加纸面资金费');
+});
