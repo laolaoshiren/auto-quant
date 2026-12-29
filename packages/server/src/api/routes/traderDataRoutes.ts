@@ -96,6 +96,7 @@ import {
   estimateDailyFundingUsd,
   readV4PortfolioState,
   resolveV4CapitalTier,
+  V4_MAX_MIN_NOTIONAL_EQUITY_RATIO,
   warmOpenFundingHistory,
 } from '../../v4/index.js';
 import {
@@ -1254,20 +1255,38 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const effectiveRiskScale =
       Number.isFinite(rawRiskScale) && rawRiskScale > 0 ? rawRiskScale : 1;
 
+    // 判定当前机器人是否处于 V5 四引擎分舱态（新机或已落盘 V3/FlowAttn/Dual-Pod 字段为 true；存量 v1/v2 未升级行保持兼容回退）
+    const hasV5State =
+      !persisted.lastUpdatedAt ||
+      persisted.lastFlowAttnRebalanceMs > 0 ||
+      Object.keys(persisted.cachedFlowAttnWeights).length > 0 ||
+      Object.keys(persisted.prevCarryTrancheWeights).length > 0 ||
+      Object.keys(persisted.prevEngineEWeights).length > 0 ||
+      persisted.heldTbfaLongs.length > 0 ||
+      persisted.heldTbfaShorts.length > 0 ||
+      persisted.crisisClampActive === true ||
+      persisted.regimeSnapshot?.dirVolScale !== undefined ||
+      persisted.regimeSnapshot?.neutVolScale !== undefined ||
+      persisted.regimeSnapshot?.crisisBetaClampActive !== undefined ||
+      persisted.regimeSnapshot?.corr72h !== undefined;
+    const v5Active = hasV5State && spec.flowAttnScale > 0;
+
     const posBySym = new Map(localPositions.map((p) => [p.symbol, p]));
     const allSyms = new Set<string>([
       ...Object.keys(persisted.cachedTrendWeights),
       ...Object.keys(persisted.cachedCarryWeights),
       ...Object.keys(persisted.cachedCsmomWeights),
+      ...(v5Active ? Object.keys(persisted.cachedFlowAttnWeights) : []),
       ...posBySym.keys(),
     ]);
 
-    // 按与 rebalancer.ts 同源顺序计算三引擎净额权重、内部轧差节省、总杠杆帽与单币封顶
+    // 按与 rebalancer.ts 同源顺序计算四引擎净额权重、内部轧差节省、总杠杆帽与单币封顶
     const rawEntries: Array<{
       symbol: string;
       trendC: number;
       carryC: number;
       csmomC: number;
+      flowAttnC: number;
       scaledW: number;
     }> = [];
     let trendNetWeight = 0;
@@ -1276,12 +1295,16 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     let carryGrossWeight = 0;
     let csmomNetWeight = 0;
     let csmomGrossWeight = 0;
+    let flowAttnNetWeight = 0;
+    let flowAttnGrossWeight = 0;
     let trendLongCount = 0;
     let trendShortCount = 0;
     let carryLongCount = 0;
     let carryShortCount = 0;
     let csmomLongCount = 0;
     let csmomShortCount = 0;
+    let flowAttnLongCount = 0;
+    let flowAttnShortCount = 0;
     let fullyOffsetSavedUsd = 0;
 
     for (const sym of allSyms) {
@@ -1290,9 +1313,11 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       const tRaw = (persisted.cachedTrendWeights[sym] ?? 0) * symMult;
       const cRaw = (persisted.cachedCarryWeights[sym] ?? 0) * symMult;
       const mRaw = (persisted.cachedCsmomWeights[sym] ?? 0) * symMult;
+      const fRaw = v5Active ? (persisted.cachedFlowAttnWeights[sym] ?? 0) * symMult : 0;
       const trendC = tRaw * spec.ctaScale * effectiveRiskScale;
       const carryC = cRaw * spec.carryScale * effectiveRiskScale;
       const csmomC = mRaw * spec.csmomScale * effectiveRiskScale;
+      const flowAttnC = v5Active ? fRaw * spec.flowAttnScale * effectiveRiskScale : 0;
 
       trendNetWeight += trendC;
       trendGrossWeight += Math.abs(trendC);
@@ -1309,15 +1334,23 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       if (csmomC > 0.005) csmomLongCount += 1;
       else if (csmomC < -0.005) csmomShortCount += 1;
 
-      const scaledW = trendC + carryC + csmomC;
+      if (v5Active) {
+        flowAttnNetWeight += flowAttnC;
+        flowAttnGrossWeight += Math.abs(flowAttnC);
+        if (flowAttnC > 0.005) flowAttnLongCount += 1;
+        else if (flowAttnC < -0.005) flowAttnShortCount += 1;
+      }
+
+      const scaledW = trendC + carryC + csmomC + flowAttnC;
       if (Math.abs(scaledW) < 0.005 && !posBySym.has(sym) && !symAdj) {
-        const sumAbs = Math.abs(trendC) + Math.abs(carryC) + Math.abs(csmomC);
+        const sumAbs =
+          Math.abs(trendC) + Math.abs(carryC) + Math.abs(csmomC) + Math.abs(flowAttnC);
         if (sumAbs > Math.abs(scaledW)) {
           fullyOffsetSavedUsd += (sumAbs - Math.abs(scaledW)) * equityUsd;
         }
         continue;
       }
-      rawEntries.push({ symbol: sym, trendC, carryC, csmomC, scaledW });
+      rawEntries.push({ symbol: sym, trendC, carryC, csmomC, flowAttnC, scaledW });
     }
 
     const rawGross = rawEntries.reduce((s, x) => s + Math.abs(x.scaledW), 0);
@@ -1334,6 +1367,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         const tFinal = entry.trendC * grossScale;
         const cFinal = entry.carryC * grossScale;
         const mFinal = entry.csmomC * grossScale;
+        const fFinal = entry.flowAttnC * grossScale;
         const scaledAfterGross = entry.scaledW * grossScale;
         const hitSingleCap = Math.abs(scaledAfterGross) > spec.maxSingleWeight + 1e-4;
         const netW =
@@ -1341,7 +1375,8 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         const targetNotionalUsd = netW * equityUsd;
         if (Math.abs(netW) >= 0.01) targetCount += 1;
 
-        const sumAbs = Math.abs(tFinal) + Math.abs(cFinal) + Math.abs(mFinal);
+        const sumAbs =
+          Math.abs(tFinal) + Math.abs(cFinal) + Math.abs(mFinal) + Math.abs(fFinal);
         const netOffsetSavedUsd = Math.max(0, (sumAbs - Math.abs(scaledAfterGross)) * equityUsd);
         pickedOffsetSavedUsd += netOffsetSavedUsd;
 
@@ -1371,6 +1406,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         if (Math.abs(cFinal) >= 0.005) activeSleeves.push('carry');
         if (Math.abs(tFinal) >= 0.005) activeSleeves.push('trend');
         if (Math.abs(mFinal) >= 0.005) activeSleeves.push('csmom');
+        if (v5Active && Math.abs(fFinal) >= 0.005) activeSleeves.push('flow_attn');
 
         let source: V4SleeveSource = 'untracked';
         if (activeSleeves.length >= 3) {
@@ -1402,6 +1438,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           trendContribution: Number(tFinal.toFixed(4)),
           carryContribution: Number(cFinal.toFixed(4)),
           csmomContribution: Number(mFinal.toFixed(4)),
+          ...(v5Active ? { flowAttnContribution: Number(fFinal.toFixed(4)) } : {}),
           activeSleeves,
           netOffsetSavedUsd: Number(netOffsetSavedUsd.toFixed(2)),
           ...(typeof symAccrued === 'number' && Number.isFinite(symAccrued)
@@ -1444,7 +1481,9 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             regimeLabel: regimeSnap?.regimeLabel || '均衡复合增长',
             postureSummary:
               regimeSnap?.postureSummary ||
-              '资金费套利 2.0、宏观趋势 2.0 与 5d 跨截面动量三引擎就绪，按事前目标波动稳步复利',
+              (v5Active
+                ? 'V5 四引擎 Dual-Pod 分舱控波就绪，按目标波动稳步复利'
+                : '资金费套利 2.0、宏观趋势 2.0 与 5d 跨截面动量三引擎就绪，按事前目标波动稳步复利'),
             riskScale: Number(effectiveRiskScale.toFixed(3)),
             realizedVolPct: regimeSnap?.realizedVolPct ?? null,
             targetVolPct: regimeSnap?.targetVolPct ?? Number((spec.targetPortAnnVol * 100).toFixed(1)),
@@ -1454,14 +1493,34 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             drawdownBrakeScale: Number((ddState?.brakeScale ?? 1).toFixed(3)),
             drawdownBrakeLabel: ddState?.brakeLabel || '正常 100%',
             netBetaToBtc: regimeSnap?.netBetaToBtc ?? null,
+            ...(regimeSnap?.dirVolScale !== undefined && regimeSnap.dirVolScale !== null
+              ? { dirVolScale: Number(regimeSnap.dirVolScale.toFixed(3)) }
+              : {}),
+            ...(regimeSnap?.neutVolScale !== undefined && regimeSnap.neutVolScale !== null
+              ? { neutVolScale: Number(regimeSnap.neutVolScale.toFixed(3)) }
+              : {}),
+            ...(regimeSnap?.crisisBetaClampActive !== undefined || persisted.crisisClampActive
+              ? {
+                  crisisBetaClampActive:
+                    regimeSnap?.crisisBetaClampActive ?? persisted.crisisClampActive,
+                }
+              : {}),
+            ...(regimeSnap?.crisisBetaClampScale !== undefined &&
+            regimeSnap.crisisBetaClampScale !== null
+              ? { crisisBetaClampScale: Number(regimeSnap.crisisBetaClampScale.toFixed(3)) }
+              : {}),
+            ...(regimeSnap?.corr72h !== undefined ? { corr72h: regimeSnap.corr72h } : {}),
           }
         : undefined;
 
-    const totalScale = Math.max(1e-6, spec.carryScale + spec.ctaScale + spec.csmomScale);
+    const totalScale = Math.max(
+      1e-6,
+      spec.carryScale + spec.ctaScale + spec.csmomScale + (v5Active ? spec.flowAttnScale : 0),
+    );
     const sleeves: V4SleeveOverviewItem[] = [
       {
         id: 'carry',
-        label: '资金费套利 2.0',
+        label: v5Active ? '资金费套利 3.0' : '资金费套利 2.0',
         shortLabel: '资金费',
         enabled: spec.carryScale > 0,
         budgetShare: Number((spec.carryScale / totalScale).toFixed(4)),
@@ -1476,11 +1535,13 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           persisted.lastCarryRebalanceMs > 0
             ? persisted.lastCarryRebalanceMs + spec.carryRebalanceHours * 3_600_000
             : 0,
-        filterNote: '30d 成熟度 · 7d 中位量 · 防崩盘/死猫跳',
+        filterNote: v5Active
+          ? '24h 重叠分批 · 资金费夏普 · 防崩盘/死猫跳'
+          : '30d 成熟度 · 7d 中位量 · 防崩盘/死猫跳',
       },
       {
         id: 'trend',
-        label: '宏观趋势 2.0',
+        label: v5Active ? '宏观趋势 3.0' : '宏观趋势 2.0',
         shortLabel: '趋势',
         enabled: spec.ctaScale > 0,
         budgetShare: Number((spec.ctaScale / totalScale).toFixed(4)),
@@ -1495,7 +1556,9 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           persisted.lastTrendRebalanceMs > 0
             ? persisted.lastTrendRebalanceMs + spec.trendRebalanceHours * 3_600_000
             : 0,
-        filterNote: 'Top-12 高流主流 · 连续 EWMAC + Donchian',
+        filterNote: v5Active
+          ? 'Top-12 高流主流 · 连续 EWMAC/Donchian + BTC 先验'
+          : 'Top-12 高流主流 · 连续 EWMAC + Donchian',
       },
       {
         id: 'csmom',
@@ -1516,6 +1579,29 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             : 0,
         filterNote: '30d 成熟度 · 7d 中位量 · 2.5K 迟滞轮动',
       },
+      ...(v5Active
+        ? [
+            {
+              id: 'flow_attn' as const,
+              label: '资金流突破',
+              shortLabel: '资金流',
+              enabled: spec.flowAttnScale > 0,
+              budgetShare: Number((spec.flowAttnScale / totalScale).toFixed(4)),
+              effectiveScale: Number((spec.flowAttnScale * effectiveRiskScale).toFixed(3)),
+              grossWeight: Number((flowAttnGrossWeight * grossScale).toFixed(4)),
+              netWeight: Number((flowAttnNetWeight * grossScale).toFixed(4)),
+              longCount: flowAttnLongCount || persisted.heldTbfaLongs.length,
+              shortCount: flowAttnShortCount || persisted.heldTbfaShorts.length,
+              rebalanceHours: spec.flowAttnRebalanceHours,
+              lastRebalanceMs: persisted.lastFlowAttnRebalanceMs,
+              nextRebalanceMs:
+                persisted.lastFlowAttnRebalanceMs > 0
+                  ? persisted.lastFlowAttnRebalanceMs + spec.flowAttnRebalanceHours * 3_600_000
+                  : 0,
+              filterNote: 'TBFA 买流加速 + 零 Beta 放量突破',
+            },
+          ]
+        : []),
     ];
 
     const realizedFundingUsd = Number((stats.totalFunding ?? 0).toFixed(4));
@@ -1576,12 +1662,14 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       ctaScale: spec.ctaScale,
       carryScale: spec.carryScale,
       csmomScale: spec.csmomScale,
+      ...(v5Active ? { flowAttnScale: spec.flowAttnScale } : {}),
       maxSingleWeight: spec.maxSingleWeight,
       catastropheStopPct: spec.catastropheStopPct,
       deadbandRatio: spec.deadbandRatio,
       trendIntervalHours: spec.trendRebalanceHours,
       carryIntervalHours: spec.carryRebalanceHours,
       csmomIntervalHours: spec.csmomRebalanceHours,
+      ...(v5Active ? { flowAttnIntervalHours: spec.flowAttnRebalanceHours } : {}),
       lastTrendRebalanceMs: persisted.lastTrendRebalanceMs,
       nextTrendRebalanceMs:
         persisted.lastTrendRebalanceMs > 0
@@ -1597,17 +1685,28 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         persisted.lastCsmomRebalanceMs > 0
           ? persisted.lastCsmomRebalanceMs + spec.csmomRebalanceHours * 3_600_000
           : 0,
+      ...(v5Active
+        ? {
+            lastFlowAttnRebalanceMs: persisted.lastFlowAttnRebalanceMs,
+            nextFlowAttnRebalanceMs:
+              persisted.lastFlowAttnRebalanceMs > 0
+                ? persisted.lastFlowAttnRebalanceMs + spec.flowAttnRebalanceHours * 3_600_000
+                : 0,
+          }
+        : {}),
       capitalTier: {
         tierLabel: capitalTier.tierLabel,
         carryK: capitalTier.carryK,
         carryHoldRank: capitalTier.carryHoldRank,
         maxPositions: capitalTier.maxPositions,
-        minNotionalCapUsd: Number((equityUsd * 0.45).toFixed(2)),
+        minNotionalCapUsd: Number(
+          (equityUsd * (v5Active ? V4_MAX_MIN_NOTIONAL_EQUITY_RATIO : 0.45)).toFixed(2),
+        ),
       },
       heldCarryLongs: persisted.heldCarryLongs,
       heldCarryShorts: persisted.heldCarryShorts,
       skippedByMinNotional,
-      engineVersion: 2,
+      engineVersion: v5Active ? 3 : 2,
       ...(regimeOverview ? { regime: regimeOverview } : {}),
       sleeves,
       netOffsetTotalUsd,
@@ -1626,6 +1725,12 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         carryGrossWeight: Number((carryGrossWeight * grossScale).toFixed(4)),
         csmomNetWeight: Number((csmomNetWeight * grossScale).toFixed(4)),
         csmomGrossWeight: Number((csmomGrossWeight * grossScale).toFixed(4)),
+        ...(v5Active
+          ? {
+              flowAttnNetWeight: Number((flowAttnNetWeight * grossScale).toFixed(4)),
+              flowAttnGrossWeight: Number((flowAttnGrossWeight * grossScale).toFixed(4)),
+            }
+          : {}),
         openCount: localPositions.length,
         targetCount,
       },

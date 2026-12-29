@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,15 +11,27 @@ import {
   type ExecutionLogEntry,
   type Kline,
   type PositionView,
+  type V4PortfolioOverview,
 } from '@aq/shared';
+import { Vault, hashPassword } from '../crypto/vault.js';
 import { closeDb, initDb } from '../db/index.js';
+import { buildServer, type ApiDependencies } from '../api/server.js';
+import type { ExchangeConnection } from '../binance/bootstrap.js';
+import type { BalanceService } from '../services/balance.js';
+import type { TraderManager } from '../trader/manager.js';
 import { RiskEngine } from '../risk/engine.js';
 import {
   aiModels,
+  orders as orderStore,
+  positions as positionStore,
   settings,
   traders,
   trades as tradeStore,
+  users,
 } from '../store/repositories.js';
+import { AutoTrader } from '../trader/autoTrader.js';
+import type { MarketDataService } from '../market/service.js';
+import type { PlacedOrder } from '../binance/broker.js';
 import {
   clearV4MarketCacheForTest,
   clearV4OpenFundingCacheForTest,
@@ -29,8 +42,15 @@ import {
   warmOpenFundingHistory,
   writeV4PortfolioState,
 } from './index.js';
-import { runPortfolioQuantCycleForTrader } from '../trader/portfolioQuantCycle.js';
-import type { SmartExecutionTelemetryEvent } from '../trader/smartExecution.js';
+import {
+  computeFundingShockBlackoutDelayMs,
+  runPortfolioQuantCycleForTrader,
+} from '../trader/portfolioQuantCycle.js';
+import {
+  V5_ENTRY_PATIENCE_MS,
+  V5_EXIT_PATIENCE_MS,
+  type SmartExecutionTelemetryEvent,
+} from '../trader/smartExecution.js';
 import type { MarketPort } from '../market/port.js';
 import type { BrokerPort } from '../trader/brokerPort.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
@@ -345,7 +365,7 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
     );
 
     assert.ok(msg.includes('V4组合量化 #1'));
-    // 100 U 账户自动跳过 BTCUSDT（minNotional=100 > 45U），且反样本（次新/短历史/单日量尖峰）一律拦截
+    // 100 U 小资金平权：自动跳过 BTCUSDT（minNotional=100 > 25U），反样本一律拦截，且分散开仓 ≥ 8 腿
     for (const forbidden of ['BTCUSDT', immatureOnboardSym, shortHistorySym, spikeOnlySym]) {
       assert.equal(
         opened.some((d) => d.symbol === forbidden),
@@ -353,30 +373,35 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
         `${forbidden} 不得被新开仓`,
       );
     }
-    assert.ok(opened.length >= 4 && opened.length <= 8, `expected 4..8 opens, got ${opened.length}`);
+    assert.ok(opened.length >= 8 && opened.length <= 14, `expected 8..14 V5 small-cap parity opens, got ${opened.length}`);
     for (const d of opened) {
-      assert.equal(d.takeProfit, null, `${d.symbol} V4.5 不设窄止盈`);
+      assert.equal(d.takeProfit, null, `${d.symbol} V5 不设窄止盈`);
       assert.ok(d.stopLoss !== null && d.stopLoss > 0, `${d.symbol} 必须带波动自适应硬止损`);
-      assert.ok(d.leverage <= 3, `${d.symbol} 杠杆应 ≤ 3x`);
+      assert.ok(d.leverage <= 4, `${d.symbol} 安全逐仓杠杆应 ≤ 4x`);
       assert.equal(d.executionPolicy, 'maker_first', `${d.symbol} 新开应标注 maker_first`);
     }
     const rejected = progress.executionLog.filter((v) => v.status === 'rejected');
     assert.equal(rejected.length, 0, `不应存在风控拒单：${JSON.stringify(rejected)}`);
 
     const saved = readV4PortfolioState(traderId);
-    assert.equal(saved.version, 2);
+    assert.equal(saved.version, 3);
     assert.ok(saved.lastTrendRebalanceMs > 0);
     assert.ok(saved.lastCarryRebalanceMs > 0);
     assert.ok(saved.lastCsmomRebalanceMs > 0, 'CSMOM 5d 引擎应完成首次刷新');
+    assert.ok(saved.lastFlowAttnRebalanceMs > 0, 'FlowAttn 引擎 D 应完成首次刷新');
     assert.equal(saved.lastAppliedProfile, 'adaptive');
-    assert.equal(saved.heldCarryLongs.length, 3);
-    assert.equal(saved.heldCarryShorts.length, 3);
-    assert.equal(saved.heldCsmomLongs.length, 3);
-    assert.equal(saved.heldCsmomShorts.length, 3);
-    assert.ok(Object.keys(saved.cachedCsmomWeights).length >= 6);
+    assert.ok(saved.heldCarryLongs.length >= 2, 'Carry 3.0 连续分批应选出多头');
+    assert.ok(saved.heldCarryShorts.length >= 2, 'Carry 3.0 连续分批应选出空头');
+    assert.ok(Object.keys(saved.prevCarryTrancheWeights).length >= 4, '应持久化 Carry 3.0 重叠分批权重');
+    assert.ok(saved.heldCsmomLongs.length >= 2);
+    assert.ok(saved.heldCsmomShorts.length >= 2);
+    assert.ok(Object.keys(saved.cachedCsmomWeights).length >= 4);
+    assert.ok(Object.keys(saved.cachedFlowAttnWeights).length >= 4, '应持久化引擎 D FlowAttn 缓存权重');
     assert.deepEqual(saved.skippedByMinNotional, ['BTCUSDT']);
-    assert.ok(saved.regimeSnapshot !== null, '必须持久化观察态市场姿态与控波快照');
+    assert.ok(saved.regimeSnapshot !== null, '必须持久化观察态市场姿态与 Dual-Pod 控波快照');
     assert.equal(saved.regimeSnapshot!.targetVolPct, 40);
+    assert.equal(typeof saved.regimeSnapshot!.dirVolScale, 'number');
+    assert.equal(typeof saved.regimeSnapshot!.neutVolScale, 'number');
     assert.ok(saved.drawdownState !== null, '必须持久化平滑回撤制动高水位状态');
     assert.equal(saved.drawdownState!.brakeState, 'normal');
     assert.equal(saved.executionStats.totalOrders, opened.length);
@@ -801,14 +826,16 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
       '首轮 MOM1USDT 应进入 CSMOM 动量多头缓存',
     );
 
-    // 模拟 25 小时前建仓（24h 趋势+动量到期刷新，72h 资金费未到期沿用缓存），
-    // 且 ALT1USDT 在 10 小时前已经触发灾难硬止损
-    const simulatedCarryMs = nowMs - 25 * 3_600_000;
+    // 模拟 25 小时前刷新 Trend+CSMOM（到期刷新），而 Carry 3.0 与 FlowAttn 仅 4 小时前刷新（24h 窗口未到期沿用缓存），
+    // 且 ALT1USDT 在 2 小时前已经触发灾难硬止损
+    const simulatedTrendMs = nowMs - 25 * 3_600_000;
+    const simulatedCarryMs = nowMs - 4 * 3_600_000;
     writeV4PortfolioState(traderId, {
       ...state1,
-      lastTrendRebalanceMs: simulatedCarryMs,
-      lastCsmomRebalanceMs: simulatedCarryMs,
+      lastTrendRebalanceMs: simulatedTrendMs,
+      lastCsmomRebalanceMs: simulatedTrendMs,
       lastCarryRebalanceMs: simulatedCarryMs,
+      lastFlowAttnRebalanceMs: simulatedCarryMs,
     });
     tradeStore.insert({
       traderId,
@@ -824,14 +851,14 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
       fundingFee: 0.5,
       closeReason: 'stop_loss',
       openedAt: new Date(simulatedCarryMs + 1000).toISOString(),
-      closedAt: new Date(nowMs - 10 * 3_600_000).toISOString(),
+      closedAt: new Date(nowMs - 2 * 3_600_000).toISOString(),
     });
 
-    // 第 2 轮：触发 24h 趋势+动量刷新（needCarryRefresh=false）
-    // ALT1USDT 必须被剔除 Carry 缓存、不得被重新开多，且 ALT2USDT 仍保留
+    // 第 2 轮：触发 24h 趋势+动量刷新（needCarryRefresh=false, needFlowAttnRefresh=false）
+    // ALT1USDT 必须被剔除 Carry 缓存（含 prevCarryTrancheWeights）且不得被重新开多，而 ALT2USDT 仍保留
     const carryCallsBeforeCycle2 = carryHistoryCalls;
     const cycle2 = await runCycle(2);
-    assert.equal(carryHistoryCalls, carryCallsBeforeCycle2, '72h 资金费未到期不应重拉资金费历史');
+    assert.equal(carryHistoryCalls, carryCallsBeforeCycle2, '24h 资金费未到期不应重拉资金费历史');
     assert.equal(
       cycle2.openedList.some((d) => d.symbol === 'ALT1USDT'),
       false,
@@ -839,6 +866,7 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
     );
     const state2 = readV4PortfolioState(traderId);
     assert.equal(state2.cachedCarryWeights['ALT1USDT'], undefined, 'ALT1USDT 应已从 Carry 缓存权重剔除');
+    assert.equal(state2.prevCarryTrancheWeights['ALT1USDT'], undefined, 'ALT1USDT 应已从 Carry 分批权重剔除');
     assert.equal(state2.heldCarryLongs.includes('ALT1USDT'), false, 'ALT1USDT 应已移出 Carry 迟滞多头名单');
     assert.ok(
       typeof state2.cachedCarryWeights['ALT2USDT'] === 'number' &&
@@ -847,7 +875,7 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
     );
 
     // 第 3 轮：模拟 MOM1USDT（CSMOM 缓存标的）与剩余所有 Carry 缓存标的触发 stop_loss，
-    // 验证静默巡检一次性同步剔除 Carry + CSMOM 缓存，且不提前触发 72h 换仓
+    // 验证静默巡检一次性同步剔除 Carry + prevCarryTrancheWeights + CSMOM 缓存，且不提前触发 24h 换仓
     const csmomStopTime = new Date(state2.lastCsmomRebalanceMs + 5_000).toISOString();
     tradeStore.insert({
       traderId,
@@ -881,13 +909,14 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
         fundingFee: 0,
         closeReason: 'stop_loss',
         openedAt: new Date(simulatedCarryMs + 1000).toISOString(),
-        closedAt: new Date(nowMs - 2 * 3_600_000).toISOString(),
+        closedAt: new Date(nowMs - 1 * 3_600_000).toISOString(),
       });
     }
     const cycle3 = await runCycle(3);
     assert.ok(cycle3.msg.includes('静默巡检'), `第 3 轮应为静默巡检，实际：${cycle3.msg}`);
     const state3 = readV4PortfolioState(traderId);
     assert.equal(Object.keys(state3.cachedCarryWeights).length, 0, '静默巡检应清零已全止损的 Carry 缓存');
+    assert.equal(Object.keys(state3.prevCarryTrancheWeights).length, 0, '静默巡检应清零已全止损的 Carry 分批缓存');
     assert.equal(
       state3.cachedCsmomWeights['MOM1USDT'],
       undefined,
@@ -895,10 +924,10 @@ test('V4.5 三引擎止损防接飞刀：Carry/CSMOM 缓存标的触发 stop_los
     );
     assert.equal(state3.heldCsmomLongs.includes('MOM1USDT'), false);
 
-    // 第 4 轮：即使 Carry 缓存为空，因 72h 未到期仍应继续静默巡检
+    // 第 4 轮：即使 Carry 缓存为空，因 24h 未到期仍应继续静默巡检
     const cycle4 = await runCycle(4);
-    assert.ok(cycle4.msg.includes('静默巡检'), `缓存清空但 72h 未到期仍应静默巡检，实际：${cycle4.msg}`);
-    assert.equal(carryHistoryCalls, carryCallsBeforeCycle2, '不得因全止损清零缓存而提前触发 72h 换仓');
+    assert.ok(cycle4.msg.includes('静默巡检'), `缓存清空但 24h 未到期仍应静默巡检，实际：${cycle4.msg}`);
+    assert.equal(carryHistoryCalls, carryCallsBeforeCycle2, '不得因全止损清零缓存而提前触发 24h 换仓');
   } finally {
     closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -928,14 +957,22 @@ test('V4.5 v1 -> v2 状态向后兼容：存量 v1 SQLite JSON 无损升维并�
     );
 
     const upgraded = readV4PortfolioState(traderId);
-    assert.equal(upgraded.version, 2);
+    assert.equal(upgraded.version, 3);
     assert.equal(upgraded.lastAppliedProfile, 'balanced');
     assert.deepEqual(upgraded.heldCarryLongs, ['SOLUSDT', 'DOGEUSDT']);
     assert.deepEqual(upgraded.heldCarryShorts, ['ADAUSDT', 'XRPUSDT']);
     assert.equal(upgraded.cachedTrendWeights['ETHUSDT'], 0.25);
     assert.equal(upgraded.cachedCarryWeights['SOLUSDT'], 0.2);
     assert.equal(upgraded.lastCsmomRebalanceMs, 0);
+    assert.equal(upgraded.lastFlowAttnRebalanceMs, 0);
     assert.deepEqual(upgraded.cachedCsmomWeights, {});
+    assert.deepEqual(upgraded.cachedFlowAttnWeights, {});
+    assert.deepEqual(upgraded.prevCarryTrancheWeights, {});
+    assert.deepEqual(upgraded.prevEngineEWeights, {});
+    assert.deepEqual(upgraded.heldTbfaLongs, []);
+    assert.deepEqual(upgraded.heldTbfaShorts, []);
+    assert.equal(upgraded.crisisClampActive, false);
+    assert.equal(upgraded.urgentMarketNotionalUsd, 0);
     assert.equal(upgraded.regimeSnapshot, null);
     assert.equal(upgraded.drawdownState, null);
     assert.equal(upgraded.executionStats.totalOrders, 0);
@@ -1932,6 +1969,1012 @@ test('V4.5 可选 AI 投委协同端到端集成：关闭时零 LLM 调用，开
     );
   } finally {
     clearV4MarketCacheForTest();
+    clearV4OpenFundingCacheForTest();
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V5 四引擎全量换仓：Carry 3.0 24h 重叠分批 + Trend 3.0 + CSMOM + 引擎 D FlowAttn + Dual-Pod 分舱 + 危机反向 Beta 钳制 + 黑窗与紧急市价分离统计', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-full-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  clearV4MarketCacheForTest();
+  clearV4OpenFundingCacheForTest();
+  try {
+    const traderId = 9996;
+    clearV4PortfolioState(traderId);
+
+    const syms = [
+      'BTCUSDT',
+      'ETHUSDT',
+      'SOLUSDT',
+      'BNBUSDT',
+      'XRPUSDT',
+      'DOGEUSDT',
+      'ADAUSDT',
+      'AVAXUSDT',
+      'LINKUSDT',
+      'LTCUSDT',
+      'BCHUSDT',
+      'SUIUSDT',
+      'APTUSDT',
+      'ARBUSDT',
+      'OPUSDT',
+      'NEARUSDT',
+      'FILUSDT',
+      'ATOMUSDT',
+      'INJUSDT',
+      'TIAUSDT',
+    ];
+    const nowMs = Date.now();
+    const klineMap = new Map<string, Kline[]>();
+    const fundingMap = new Map<string, Array<{ fundingTime: number; fundingRate: number }>>();
+    const prices: Record<string, number> = {};
+
+    // 构造 390 根 4h K 线：前 372 根单边上升让 Trend 3.0 呈正 BTC Beta，
+    // 最后 18 根（72h）全市场高度同向暴跌（corr72h > 0.72 且 btcRet72h < -4%）触发 Post-Merge Crisis Beta Clamp；
+    // 同时给前半标的最近 72h 极强 takerBuyQuote + 上涨放量（触发 TBFA + Engine E 引擎 D 信号）
+    const start = Date.UTC(2025, 6, 1);
+    syms.forEach((sym, idx) => {
+      const basePx = idx === 0 ? 80000 : 10 + idx * 4;
+      let px = basePx;
+      const bars: Kline[] = [];
+      for (let i = 0; i < 390; i += 1) {
+        const isCrisisTail = i >= 372;
+        const isFlowTail = i >= 360;
+        const drift = isCrisisTail
+          ? -0.0045 - (idx % 3) * 0.0002
+          : idx < 12
+            ? 0.0024
+            : -0.0012;
+        const open = px;
+        const wave = isCrisisTail
+          ? Math.sin(i * 1.1) * 0.006
+          : Math.sin(i * 0.4 + idx * 0.25) * 0.007;
+        const close = Math.max(0.01, open * (1 + drift + wave));
+        const qv = isFlowTail
+          ? idx < 10
+            ? 12_000_000
+            : 1_800_000
+          : 3_000_000;
+        const tbq = isFlowTail
+          ? idx < 10
+            ? qv * 0.85
+            : qv * 0.15
+          : qv * 0.5;
+        bars.push({
+          openTime: start + i * 4 * 3_600_000,
+          closeTime: start + (i + 1) * 4 * 3_600_000 - 1,
+          open,
+          high: Math.max(open, close) * 1.005,
+          low: Math.min(open, close) * 0.995,
+          close,
+          volume: 1000,
+          quoteVolume: qv,
+          trades: 100,
+          takerBuyBase: 500,
+          takerBuyQuote: tbq,
+        });
+        px = close;
+      }
+      prices[sym] = px;
+      klineMap.set(sym, bars);
+      const rate = (idx - 9.5) * 0.00025;
+      fundingMap.set(
+        sym,
+        Array.from({ length: 21 }, (_, k) => ({
+          fundingTime: nowMs - (21 - k) * 8 * 3_600_000,
+          fundingRate: rate,
+        })),
+      );
+    });
+
+    const market = {
+      ticker24h: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          lastPrice: String(prices[sym]!),
+          quoteVolume: String(600_000_000 - i * 15_000_000),
+          priceChangePercent: '-2.0',
+          highPrice: String(prices[sym]! * 1.03),
+          lowPrice: String(prices[sym]! * 0.97),
+        })),
+      premiumIndex: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          markPrice: String(prices[sym]!),
+          lastFundingRate: String((i - 9.5) * 0.00025),
+        })),
+      fetchClosedKlines: async (sym: string) => klineMap.get(sym) ?? [],
+      fundingRateHistory: async (sym: string) => fundingMap.get(sym) ?? [],
+    } as unknown as MarketPort;
+
+    const symSet = new Set(syms);
+    const registry = {
+      get: (sym: string) =>
+        symSet.has(sym)
+          ? { symbol: sym, status: 'TRADING', tickSize: 0.0001, onboardDate: nowMs - 200 * 86_400_000 }
+          : undefined,
+      minNotional: (sym: string) => (sym === 'BTCUSDT' ? 100 : 6),
+      notionalToQuantity: (_sym: string, notional: number, price: number) =>
+        Math.floor((notional / price) * 1000) / 1000,
+      roundQuantityUp: (_sym: string, qty: number) => Math.ceil(qty * 1000) / 1000,
+    } as unknown as SymbolRegistry;
+
+    const account = {
+      equity: 1000,
+      walletBalance: 1000,
+      availableBalance: 1000,
+      unrealizedPnl: 0,
+      marginUsed: 0,
+      openOrderMargin: 0,
+    };
+    const broker = { getAccountState: async () => account } as unknown as BrokerPort;
+    const config = buildPortfolioQuantDefaultConfig('adaptive');
+    const smartEventsQueue: SmartExecutionTelemetryEvent[] = [];
+    const batchCalls: Array<{
+      phase: 'exit' | 'entry';
+      count: number;
+      patienceMs?: number;
+      availableMarginUsd?: number;
+      insideWriteLock: boolean;
+    }> = [];
+    let writeLockDepth = 0;
+
+    const progress = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [] as ExecutionLogEntry[],
+      aiLatencyMs: 0,
+      error: null as string | null,
+    };
+
+    await runPortfolioQuantCycleForTrader(
+      {
+        trader: {
+          id: traderId,
+          name: 'V5 四引擎全量测试',
+          exchangeAccountId: null,
+          aiModelId: 1,
+          strategyId: null,
+          cycleIntervalMinutes: 240,
+          initialEquity: 1000,
+          paperStartingBalance: 1000,
+          status: 'running',
+          lastCycleAt: null,
+          lastCycleNumber: 0,
+          lastError: null,
+          consecutiveFailures: 0,
+          agentConfigJson: JSON.stringify(config),
+          mode: 'portfolio_quant',
+          dryRun: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        isDryRun: true,
+        status: 'running',
+        market,
+        broker,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => {},
+        emit: () => {},
+        withExchangeWriteLock: async (work) => {
+          writeLockDepth += 1;
+          try {
+            return await work();
+          } finally {
+            writeLockDepth -= 1;
+          }
+        },
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        toPositionView: (): PositionView => {
+          throw new Error('no positions');
+        },
+        resolveCircuitBreakerHighWater: async () => 1000,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => {},
+        recordEquity: async () => {},
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeSmartBatch: async (b) => {
+          batchCalls.push({
+            phase: b.phase,
+            count: b.decisions.length,
+            patienceMs: b.patienceMs,
+            availableMarginUsd: b.availableMarginUsd,
+            insideWriteLock: writeLockDepth > 0,
+          });
+          // 注入 1 笔 Maker 满成 + 1 笔紧急市价，验证紧急市价不拉低 Maker 成交率
+          smartEventsQueue.push(
+            {
+              symbol: b.decisions[0]!.symbol,
+              action: b.decisions[0]!.action,
+              purpose: 'entry',
+              policy: 'maker_first',
+              makerQty: 1,
+              takerQty: 0,
+              makerNotionalUsd: 200,
+              takerNotionalUsd: 0,
+              urgentMarketNotionalUsd: 0,
+              estimatedFeeSavedUsd: 0.06,
+              outcome: 'maker_full',
+              atMs: Date.now(),
+            },
+            {
+              symbol: 'FLIPUSDT',
+              action: 'close_long',
+              purpose: 'exit',
+              policy: 'market',
+              makerQty: 0,
+              takerQty: 1,
+              makerNotionalUsd: 0,
+              takerNotionalUsd: 0,
+              urgentMarketNotionalUsd: 300,
+              estimatedFeeSavedUsd: 0,
+              outcome: 'urgent_market',
+              atMs: Date.now(),
+            },
+          );
+          return b.decisions.map((d) => ({
+            decision: d,
+            outcome: { action: d.action, symbol: d.symbol, status: 'ok' as const, detail: 'batch ok' },
+          }));
+        },
+        drainSmartExecutionEvents: () => {
+          const out = [...smartEventsQueue];
+          smartEventsQueue.length = 0;
+          return out;
+        },
+      },
+      {
+        cycleNumber: 1,
+        config,
+        account,
+        highWater: 1000,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress,
+        state: { phase: 'market' },
+      },
+    );
+
+    const saved = readV4PortfolioState(traderId);
+    assert.equal(saved.version, 3);
+    assert.ok(saved.lastCarryRebalanceMs > 0);
+    assert.ok(saved.lastTrendRebalanceMs > 0);
+    assert.ok(saved.lastCsmomRebalanceMs > 0);
+    assert.ok(saved.lastFlowAttnRebalanceMs > 0, '第 4 引擎 FlowAttn 必须完成刷新并落库');
+    assert.ok(Object.keys(saved.prevCarryTrancheWeights).length >= 4, 'Carry 3.0 24h 重叠分批权重必须持久化');
+    assert.ok(Object.keys(saved.cachedFlowAttnWeights).length >= 4, 'FlowAttn 缓存权重必须持久化');
+    assert.ok(Object.keys(saved.prevEngineEWeights).length >= 4, 'Engine E 平滑状态权重必须持久化');
+    assert.ok(saved.heldTbfaLongs.length >= 2 && saved.heldTbfaShorts.length >= 2, 'TBFA 迟滞名单必须持久化');
+    assert.ok(saved.regimeSnapshot !== null);
+    assert.ok((saved.regimeSnapshot!.dirVolScale ?? 0) > 0, 'Dual-Pod 方向舱波动缩放必须落库');
+    assert.ok((saved.regimeSnapshot!.neutVolScale ?? 0) > 0, 'Dual-Pod 中性舱波动缩放必须落库');
+    assert.ok((saved.regimeSnapshot!.corr72h ?? 0) > 0.72, `极端共振暴跌下 corr72h 应 > 0.72，实得 ${saved.regimeSnapshot!.corr72h}`);
+    assert.equal(saved.regimeSnapshot!.crisisBetaClampActive, true, '必须触发并持久化合并后危机反向 Beta 钳制');
+    assert.equal(saved.crisisClampActive, true, '顶层 crisisClampActive 必须同步为 true');
+    assert.ok(
+      (saved.regimeSnapshot!.crisisBetaClampScale ?? 1) < 1,
+      `危机钳制乘数应 < 1，实得 ${saved.regimeSnapshot!.crisisBetaClampScale}`,
+    );
+
+    // 验证并发批量入口被锁外调用，且 Phase 2 传入 40s 耐心与保证金池
+    assert.equal(batchCalls.length, 1);
+    assert.equal(batchCalls[0]!.phase, 'entry');
+    assert.equal(batchCalls[0]!.patienceMs, V5_ENTRY_PATIENCE_MS);
+    assert.equal(batchCalls[0]!.availableMarginUsd, 1000);
+    assert.equal(batchCalls[0]!.insideWriteLock, false, 'executeSmartBatch 绝不得在持写锁状态下被调用');
+
+    // 验证 urgentMarketNotionalUsd 独立统计且不拖累 Maker 成交率（200 Maker / 0 Taker = 100%）
+    assert.equal(saved.executionStats.makerNotionalUsd, 200);
+    assert.equal(saved.executionStats.takerNotionalUsd, 0);
+    assert.equal(saved.executionStats.urgentMarketNotionalUsd, 300);
+    assert.equal(saved.urgentMarketNotionalUsd, 300);
+    assert.equal(saved.executionStats.lastRebalanceMakerPct, 100);
+
+    // 验证资金费冲击黑窗纯函数：8h 整点前 10s 且 |nextFundingRate|=8bp -> 触发等待 20s；非黑窗或 <5bp -> 0ms
+    const t8h = Date.UTC(2026, 5, 1, 8, 0, 0);
+    const shockPre = computeFundingShockBlackoutDelayMs(
+      t8h - 10_000,
+      ['SOLUSDT'],
+      () => ({ nextFundingRate: -0.0008 }),
+    );
+    assert.equal(shockPre.delayMs, 20_000);
+    assert.deepEqual(shockPre.shockSymbols, ['SOLUSDT']);
+    const shockPost = computeFundingShockBlackoutDelayMs(
+      t8h + 12_000,
+      ['SOLUSDT'],
+      () => ({ nextFundingRate: 0.0006 }),
+    );
+    assert.equal(shockPost.delayMs, 8_000);
+    const mildRate = computeFundingShockBlackoutDelayMs(
+      t8h - 5_000,
+      ['SOLUSDT'],
+      () => ({ nextFundingRate: 0.0002 }),
+    );
+    assert.equal(mildRate.delayMs, 0, '低于 5bp 不应触发黑窗等待');
+    const outsideWindow = computeFundingShockBlackoutDelayMs(
+      t8h + 45_000,
+      ['SOLUSDT'],
+      () => ({ nextFundingRate: 0.0015 }),
+    );
+    assert.equal(outsideWindow.delayMs, 0, '黑窗外不应触发等待');
+    assert.equal(V5_EXIT_PATIENCE_MS, 35_000);
+  } finally {
+    clearV4MarketCacheForTest();
+    clearV4OpenFundingCacheForTest();
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V5 可选 AI 投委协同跨四引擎集成：FlowAttn 独有标的亦可被精准 veto 且纯数学四引擎缓存零污染', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-ai-4sleeve-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  clearV4MarketCacheForTest();
+  clearV4OpenFundingCacheForTest();
+  try {
+    const syms = [
+      'BTCUSDT',
+      'ETHUSDT',
+      'SOLUSDT',
+      'BNBUSDT',
+      'XRPUSDT',
+      'DOGEUSDT',
+      'ADAUSDT',
+      'AVAXUSDT',
+      'LINKUSDT',
+      'LTCUSDT',
+      'BCHUSDT',
+      'SUIUSDT',
+      'FLOWONLYUSDT',
+      'APTUSDT',
+      'ARBUSDT',
+      'OPUSDT',
+    ];
+    const nowMs = Date.now();
+    const start = Date.UTC(2025, 6, 1);
+    const klineMap = new Map<string, Kline[]>();
+    const prices: Record<string, number> = {};
+    syms.forEach((sym, idx) => {
+      const basePx = 15 + idx * 3;
+      let px = basePx;
+      const bars: Kline[] = [];
+      for (let i = 0; i < 390; i += 1) {
+        const isFlowTail = i >= 360;
+        const drift = sym === 'FLOWONLYUSDT' ? 0.0001 : idx < 8 ? 0.002 : -0.002;
+        const open = px;
+        const close = Math.max(0.01, open * (1 + drift + Math.sin(i * 0.5) * (sym === 'FLOWONLYUSDT' && isFlowTail ? 0.025 : 0.007)));
+        const qv = sym === 'FLOWONLYUSDT' && isFlowTail ? 25_000_000 : 3_000_000;
+        const tbq = sym === 'FLOWONLYUSDT' && isFlowTail ? qv * 0.92 : qv * (idx < 8 ? 0.55 : 0.45);
+        bars.push({
+          openTime: start + i * 4 * 3_600_000,
+          closeTime: start + (i + 1) * 4 * 3_600_000 - 1,
+          open,
+          high: Math.max(open, close) * 1.006,
+          low: Math.min(open, close) * 0.994,
+          close,
+          volume: 1000,
+          quoteVolume: qv,
+          trades: 100,
+          takerBuyBase: 500,
+          takerBuyQuote: tbq,
+        });
+        px = close;
+      }
+      prices[sym] = px;
+      klineMap.set(sym, bars);
+    });
+
+    const market = {
+      ticker24h: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          lastPrice: String(prices[sym]!),
+          quoteVolume: String(500_000_000 - i * 10_000_000),
+          priceChangePercent: '1.0',
+          highPrice: String(prices[sym]! * 1.02),
+          lowPrice: String(prices[sym]! * 0.98),
+        })),
+      premiumIndex: async () =>
+        syms.map((sym, i) => ({
+          symbol: sym,
+          markPrice: String(prices[sym]!),
+          lastFundingRate: sym === 'FLOWONLYUSDT' ? '0.0000' : i < 8 ? '-0.0005' : '0.0005',
+        })),
+      fetchClosedKlines: async (sym: string) => klineMap.get(sym) ?? [],
+      fundingRateHistory: async (sym: string) => {
+        const idx = syms.indexOf(sym);
+        const rate = sym === 'FLOWONLYUSDT' ? 0 : idx < 8 ? -0.0005 : 0.0005;
+        return Array.from({ length: 21 }, (_, k) => ({
+          fundingTime: nowMs - (21 - k) * 8 * 3_600_000,
+          fundingRate: rate,
+        }));
+      },
+    } as unknown as MarketPort;
+
+    const registry = {
+      get: (sym: string) => ({
+        symbol: sym,
+        status: 'TRADING',
+        tickSize: 0.01,
+        stepSize: 0.01,
+        minQty: 0.01,
+        minNotional: 10,
+        onboardDate: nowMs - 180 * 24 * 3_600_000,
+      }),
+      minNotional: () => 10,
+      notionalToQuantity: (_s: string, notional: number, price: number) =>
+        Math.round((notional / price) * 100) / 100,
+      roundQuantityUp: (_s: string, qty: number) => Math.ceil(qty * 100) / 100,
+    } as unknown as SymbolRegistry;
+
+    const broker = {
+      getAccountState: async () => ({
+        equity: 1000,
+        walletBalance: 1000,
+        availableBalance: 1000,
+        marginUsed: 0,
+        openOrderMargin: 0,
+        unrealizedPnl: 0,
+      }),
+    } as unknown as BrokerPort;
+
+    const mRow = aiModels.create({
+      provider: 'custom',
+      label: 'v5-ic-model',
+      model: 'v5-ic-test',
+      baseUrl: 'https://example.invalid/v1',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 16384,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const traderRow = traders.create({
+      name: 'V5 四引擎 AI 协同测试',
+      exchangeAccountId: null,
+      aiModelId: mRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'portfolio_quant',
+      dryRun: true,
+    });
+
+    const aiCfg = applyPortfolioAiAssistConfig(buildPortfolioQuantDefaultConfig('adaptive'), {
+      enabled: true,
+      eventDefenseEnabled: true,
+    });
+    const opened: Decision[] = [];
+    await runPortfolioQuantCycleForTrader(
+      {
+        trader: traderRow,
+        isDryRun: true,
+        status: 'running',
+        model: {
+          outputBudgetTokens: 131_072,
+          complete: async () => ({
+            text: JSON.stringify({
+              portfolioRiskMultiplier: 0.8,
+              marketRegimeVerdict: '四引擎精准否决测试',
+              summary: '精准否决 FLOWONLYUSDT。',
+              adjustments: [
+                {
+                  symbol: 'FLOWONLYUSDT',
+                  action: 'veto',
+                  evidenceTag: 'coin_news',
+                  reason: '验证第 4 引擎独有标的受 AI 有界钳制',
+                },
+              ],
+            }),
+            latencyMs: 120,
+            usage: { promptTokens: 800, completionTokens: 120 },
+          }),
+        },
+        modelLabel: mRow.model,
+        market,
+        broker,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => {},
+        emit: () => {},
+        withExchangeWriteLock: async (w) => w(),
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        toPositionView: (): PositionView => {
+          throw new Error('no open');
+        },
+        resolveCircuitBreakerHighWater: async () => 1000,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => {},
+        recordEquity: async () => {},
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => {
+          opened.push(d);
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' };
+        },
+      },
+      {
+        cycleNumber: 1,
+        config: aiCfg,
+        account: {
+          equity: 1000,
+          walletBalance: 1000,
+          availableBalance: 1000,
+          marginUsed: 0,
+          openOrderMargin: 0,
+          unrealizedPnl: 0,
+        },
+        highWater: 1000,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: {
+          systemPrompt: '',
+          userPrompt: '',
+          cotTrace: '',
+          rawResponse: '',
+          decisions: [],
+          candidateSymbols: [],
+          executionLog: [],
+          aiLatencyMs: 0,
+          error: null,
+        },
+        state: { phase: 'market' },
+      },
+    );
+
+    const saved = readV4PortfolioState(traderRow.id);
+    assert.ok(
+      typeof saved.cachedFlowAttnWeights['FLOWONLYUSDT'] === 'number' &&
+        saved.cachedFlowAttnWeights['FLOWONLYUSDT'] > 0,
+      'FLOWONLYUSDT 必须在纯数学第 4 引擎 FlowAttn 缓存中保留原权重',
+    );
+    assert.equal(
+      opened.some((d) => d.symbol === 'FLOWONLYUSDT'),
+      false,
+      '被 AI 投委 veto 的第 4 引擎独有标的 FLOWONLYUSDT 不得被开仓',
+    );
+    assert.equal(saved.aiOverlaySnapshot?.vetoCount, 1);
+  } finally {
+    clearV4MarketCacheForTest();
+    clearV4OpenFundingCacheForTest();
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V5 AutoTrader 运行时安全修复：P0 撤后不明仍建仓挂 STOP_MARKET（0 裸仓）+ 模拟盘市价加仓记模拟 takerFee', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-autotrader-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'dummy',
+      model: 'dummy',
+      baseUrl: 'https://example.invalid/v1',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 1024,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const traderRow = traders.create({
+      name: 'V5 AutoTrader P0 安全回归',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'portfolio_quant',
+      dryRun: true,
+    });
+    const traderId = traderRow.id;
+    const placedStops: Array<{ symbol: string; triggerPrice?: number }> = [];
+    let orderSeq = 0;
+
+    const broker = {
+      isDryRun: true,
+      getAccountState: async () => ({
+        equity: 1000,
+        walletBalance: 1000,
+        availableBalance: 900,
+        marginUsed: 100,
+        openOrderMargin: 0,
+        unrealizedPnl: 0,
+      }),
+      getMarkPrice: async () => 100,
+      getPositions: async () => [],
+      getOpenOrders: async () => [],
+      getOpenAlgoOrders: async () => [],
+      getUserTrades: async () => [],
+      getIncome: async () => [],
+      setMarginType: async () => true,
+      setLeverage: async (_s: string, lev: number) => ({ ok: true, leverage: lev }),
+      cancelAllOrders: async () => {},
+      cancelOrder: async () => true,
+      placeOrder: async (req: {
+        symbol: string;
+        side: 'BUY' | 'SELL';
+        type: string;
+        quantity?: number;
+        triggerPrice?: number;
+      }): Promise<PlacedOrder> => {
+        orderSeq += 1;
+        if (req.type === 'STOP_MARKET') {
+          placedStops.push({ symbol: req.symbol, triggerPrice: req.triggerPrice });
+          return {
+            kind: 'algo',
+            id: `SL-${orderSeq}`,
+            clientId: `sl-${orderSeq}`,
+            symbol: req.symbol,
+            side: req.side,
+            type: 'STOP_MARKET',
+            status: 'NEW',
+            avgPrice: 0,
+            executedQty: 0,
+            triggerPrice: req.triggerPrice,
+            terminal: false,
+            raw: {} as never,
+          };
+        }
+        return {
+          kind: 'order',
+          id: `MKT-${orderSeq}`,
+          clientId: `mkt-${orderSeq}`,
+          symbol: req.symbol,
+          side: req.side,
+          type: req.type,
+          status: 'FILLED',
+          avgPrice: 100,
+          executedQty: req.quantity ?? 0,
+          terminal: true,
+          raw: {} as never,
+        };
+      },
+      waitForFill: async (p: PlacedOrder) => p,
+    } as unknown as BrokerPort;
+
+    const registry = {
+      get: (sym: string) => ({
+        symbol: sym,
+        status: 'TRADING',
+        tickSize: 0.01,
+        stepSize: 0.01,
+        minQty: 0.01,
+        minNotional: 5,
+      }),
+      minNotional: () => 5,
+      notionalToQuantity: (_s: string, notional: number, price: number) =>
+        Math.floor((notional / price) * 100) / 100,
+      roundQuantity: (_s: string, qty: number) => Math.floor(qty * 100) / 100,
+      roundQuantityUp: (_s: string, qty: number) => Math.ceil(qty * 100) / 100,
+      roundLimitPrice: (_s: string, px: number) => Math.round(px * 100) / 100,
+      roundTriggerPrice: (_s: string, px: number) => Math.round(px * 100) / 100,
+      roundPriceValue: (_s: string, px: number) => Math.round(px * 100) / 100,
+      isValidTrigger: () => true,
+    } as unknown as SymbolRegistry;
+
+    const auto = new AutoTrader({
+      trader: traderRow,
+      config: buildPortfolioQuantDefaultConfig('adaptive'),
+      registry,
+      market: { bookTicker: async () => ({ bidPrice: 99.99, askPrice: 100.01 }) } as unknown as MarketPort,
+      marketData: { markPricesOf: async () => new Map([['SOLUSDT', 100]]) } as unknown as MarketDataService,
+      broker,
+      model: { complete: async () => { throw new Error('no llm'); } },
+    });
+
+    // 1) P0 零裸仓修复：executeOpen 收到 ambiguous=true 且 filledQty > 0，仍必须建仓并挂出 STOP_MARKET
+    const openOutcome = await (
+      auto as unknown as {
+        executeOpen(
+          d: Decision,
+          snap: unknown,
+          maxMarginUsd: number | undefined,
+          preExecuted: { smartResult: unknown; quantity: number },
+        ): Promise<ExecutionLogEntry>;
+      }
+    ).executeOpen(
+      {
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        leverage: 3,
+        positionSizeUsd: 100,
+        quantity: 1,
+        executionPolicy: 'maker_first',
+        stopLoss: 82,
+        takeProfit: null,
+        confidence: 100,
+        riskUsd: 18,
+        reducePercent: null,
+        reduceQuantity: null,
+        setupScore: null,
+        setupScoreBasis: 'V4_OPEN',
+        adjustments: [],
+        reasoning: 'V5 P0 ambiguity test',
+      },
+      { symbol: 'SOLUSDT', price: 100 },
+      undefined,
+      {
+        quantity: 1,
+        smartResult: {
+          orderId: 'AMB-1',
+          firstFilledOrderId: 'AMB-1',
+          filledOrderIds: ['AMB-1'],
+          filledQty: 0.6,
+          avgPrice: 100,
+          makerQty: 0.6,
+          takerQty: 0,
+          makerNotionalUsd: 60,
+          takerNotionalUsd: 0,
+          urgentMarketNotionalUsd: 0,
+          totalFee: 0.012,
+          estimatedFeeSavedUsd: 0.018,
+          outcome: 'maker_partial_only',
+          status: 'PARTIALLY_FILLED',
+          ambiguous: true,
+          ambiguousReason: 'SOLUSDT GTX 撤后不明测试',
+        },
+      },
+    );
+    assert.equal(openOutcome.status, 'ok');
+    assert.ok(openOutcome.detail.includes('撤后状态不明'), 'detail 应清晰标注撤后不明保护状态');
+    const openedPos = positionStore.getOpenBySymbol(traderId, 'SOLUSDT');
+    assert.ok(openedPos !== undefined, 'ambiguous && filledQty > 0 必须建仓');
+    assert.equal(openedPos!.quantity, 0.6);
+    assert.ok(openedPos!.stop_order_id !== null, 'ambiguous && filledQty > 0 必须立即挂出 STOP_MARKET');
+    assert.equal(placedStops.length, 1);
+
+    // 2) 模拟盘 executeAdd 市价加仓必须记录模拟 takerFee > 0（不再误记 0）
+    const addOutcome = await (
+      auto as unknown as { executeAdd(d: Decision): Promise<ExecutionLogEntry> }
+    ).executeAdd({
+      symbol: 'SOLUSDT',
+      action: 'add_to_position',
+      leverage: 3,
+      positionSizeUsd: 100,
+      quantity: 1,
+      executionPolicy: 'market',
+      stopLoss: 82,
+      takeProfit: null,
+      confidence: 100,
+      riskUsd: 18,
+      reducePercent: null,
+      reduceQuantity: null,
+      setupScore: null,
+      setupScoreBasis: 'V4_ADD',
+      adjustments: [],
+      reasoning: 'V5 dry-run market add fee test',
+    });
+    assert.equal(addOutcome.status, 'ok');
+    const recentOrders = orderStore.list(traderId, 20);
+    const addOrder = recentOrders.find(
+      (o) => o.symbol === 'SOLUSDT' && o.purpose === 'entry' && o.type === 'MARKET',
+    );
+    assert.ok(addOrder !== undefined, '模拟盘市价加仓必须落入 orders 表');
+    const expectedTakerFee =
+      1 * 100 * (buildPortfolioQuantDefaultConfig('adaptive').riskControl.fallbackRoundTripFeeRate / 2);
+    assert.ok(
+      Math.abs((addOrder!.fee ?? 0) - expectedTakerFee) < 1e-9 && (addOrder!.fee ?? 0) > 0,
+      `模拟盘市价加仓应记录模拟 takerFee=${expectedTakerFee}，实得 ${addOrder!.fee}`,
+    );
+
+    // 3) activeMakerLegs 抢占取消：手工平仓 closeManually 必须 0ms 中止同标的活跃 GTX 控制器
+    let preempted = false;
+    const legCtrl = new AbortController();
+    legCtrl.signal.addEventListener('abort', () => {
+      preempted = true;
+    });
+    const regFn = (
+      auto as unknown as {
+        registerActiveMakerLeg(sym: string, ctrl: AbortController): () => void;
+      }
+    ).registerActiveMakerLeg.bind(auto);
+    const unregister = regFn('SOLUSDT', legCtrl);
+    await auto.closeManually('SOLUSDT');
+    unregister();
+    assert.equal(preempted, true, 'closeManually 必须 0ms 抢占取消同标的活跃 Maker GTX 腿');
+  } finally {
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('V5 GET /api/traders/:id/v4-state：返回 engineVersion=3、第 4 引擎 flow_attn、Dual-Pod 遥测与四引擎内部轧差省费', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-api-state-'));
+  const staticDir = path.join(tmpDir, 'web');
+  fs.mkdirSync(staticDir, { recursive: true });
+  fs.writeFileSync(path.join(staticDir, 'index.html'), '<html></html>');
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  clearV4OpenFundingCacheForTest();
+  let app: Awaited<ReturnType<typeof buildServer>> | null = null;
+  try {
+    users.create('v5_owner', hashPassword('v5-pass-123456'), 'owner');
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'v5-dummy',
+      model: 'v5-dummy',
+      baseUrl: 'https://example.invalid/v1',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 16384,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const bot = traders.create({
+      name: 'V5 API 遥测测试机',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      paperStartingBalance: 1000,
+      mode: 'portfolio_quant',
+      dryRun: true,
+    });
+    const nowMs = Date.now();
+    // 构造 SOLUSDT 跨四引擎净额对冲场景：Carry +0.30, Trend +0.20, CSMOM +0.10, FlowAttn -0.40 -> 存在显著四引擎内部轧差
+    writeV4PortfolioState(bot.id, {
+      version: 3,
+      lastTrendRebalanceMs: nowMs - 3_600_000,
+      lastCarryRebalanceMs: nowMs - 3_600_000,
+      lastCsmomRebalanceMs: nowMs - 3_600_000,
+      lastFlowAttnRebalanceMs: nowMs - 3_600_000,
+      lastAppliedProfile: 'adaptive',
+      heldCarryLongs: ['SOLUSDT'],
+      heldCarryShorts: ['ADAUSDT'],
+      heldCsmomLongs: ['SOLUSDT'],
+      heldCsmomShorts: ['XRPUSDT'],
+      heldTbfaLongs: ['AVAXUSDT'],
+      heldTbfaShorts: ['SOLUSDT'],
+      cachedTrendWeights: { SOLUSDT: 0.25 },
+      cachedCarryWeights: { SOLUSDT: 0.30, ADAUSDT: -0.30 },
+      cachedCsmomWeights: { SOLUSDT: 0.20, XRPUSDT: -0.20 },
+      cachedFlowAttnWeights: { AVAXUSDT: 0.40, SOLUSDT: -0.40 },
+      prevCarryTrancheWeights: { SOLUSDT: 0.30, ADAUSDT: -0.30 },
+      prevEngineEWeights: { AVAXUSDT: 0.35, SOLUSDT: -0.35 },
+      crisisClampActive: true,
+      urgentMarketNotionalUsd: 150,
+      regimeSnapshot: {
+        regime: 'defensive',
+        regimeLabel: '危机防御',
+        postureSummary: '触发危机反向 Beta 钳制',
+        meanAbsTrendSignal: 0.52,
+        realizedVolPct: 38.4,
+        targetVolPct: 40,
+        volScale: 1.05,
+        netBetaToBtc: 0.11,
+        dirVolScale: 0.62,
+        neutVolScale: 1.48,
+        crisisBetaClampActive: true,
+        crisisBetaClampScale: 0.45,
+        corr72h: 0.785,
+        computedAtMs: nowMs,
+      },
+      drawdownState: {
+        highWaterEquityUsd: 1050,
+        currentDrawdownPct: 4.8,
+        brakeState: 'normal',
+        brakeScale: 1,
+        brakeLabel: '正常 100%',
+        updatedAtMs: nowMs,
+      },
+      executionStats: {
+        totalOrders: 10,
+        makerFills: 8,
+        makerPartialFills: 0,
+        takerFallbacks: 1,
+        urgentMarketOrders: 1,
+        makerNotionalUsd: 800,
+        takerNotionalUsd: 100,
+        urgentMarketNotionalUsd: 150,
+        estimatedFeeSavedUsd: 0.24,
+        lastRebalanceMakerPct: 88.9,
+        updatedAtMs: nowMs,
+      },
+      skippedByMinNotional: [],
+      lastUpdatedAt: new Date(nowMs).toISOString(),
+    });
+
+    const deps: ApiDependencies = {
+      vault: new Vault(randomBytes(32)),
+      webDistDir: staticDir,
+      manager: {
+        runningSince: () => new Map<number, number>(),
+        runningIds: () => [],
+        statusOf: () => 'stopped',
+        nextCycleAtOf: () => null,
+        isRunning: () => false,
+        isStarting: () => false,
+        dryRunOf: () => null,
+        readCircuitBreaker: () => null,
+        leverageCap: () => null,
+        paperMarkPricesOf: () => null,
+        activeConnectionOf: () => null,
+        paperAccruedFundingOf: () => 0,
+      } as unknown as TraderManager,
+      balance: {
+        invalidate: () => undefined,
+        invalidateAll: () => undefined,
+        getAll: async () => new Map(),
+        get: async () => ({ ok: false as const, error: 'stub' }),
+        walletBalanceOf: async () => 1000,
+      } as unknown as BalanceService,
+      publicConnection: {
+        environment: 'demo',
+        market: { premiumIndex: async () => [] },
+        registry: { size: 0, list: () => [] },
+      } as unknown as ExchangeConnection,
+      jwtSecret: 'v5-test-jwt-secret-placeholder-123456',
+    };
+    app = await buildServer(deps);
+    const loginRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/login',
+      payload: { username: 'v5_owner', password: 'v5-pass-123456' },
+    });
+    assert.equal(loginRes.statusCode, 200);
+    const token = (loginRes.json() as { token: string }).token;
+
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/traders/${bot.id}/v4-state`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(res.statusCode, 200, res.payload);
+    const overview = res.json() as V4PortfolioOverview;
+
+    assert.equal(overview.engineVersion, 3);
+    assert.deepEqual(
+      overview.sleeves?.map((s) => s.id),
+      ['carry', 'trend', 'csmom', 'flow_attn'],
+    );
+    const flowSleeve = overview.sleeves?.find((s) => s.id === 'flow_attn');
+    assert.ok(flowSleeve);
+    assert.equal(flowSleeve!.label, '资金流突破');
+    assert.equal(flowSleeve!.shortLabel, '资金流');
+    assert.equal(flowSleeve!.rebalanceHours, 24);
+    assert.equal(flowSleeve!.filterNote, 'TBFA 买流加速 + 零 Beta 放量突破');
+    assert.equal(overview.flowAttnIntervalHours, 24);
+    assert.ok((overview.lastFlowAttnRebalanceMs ?? 0) > 0);
+    assert.equal(overview.regime?.dirVolScale, 0.62);
+    assert.equal(overview.regime?.neutVolScale, 1.48);
+    assert.equal(overview.regime?.crisisBetaClampActive, true);
+    assert.equal(overview.regime?.crisisBetaClampScale, 0.45);
+    assert.equal(overview.regime?.corr72h, 0.785);
+    assert.ok((overview.metrics.flowAttnGrossWeight ?? 0) > 0);
+    assert.ok((overview.netOffsetTotalUsd ?? 0) > 100, '四引擎多空内部轧差应准确计入 FlowAttn 反向对冲节省');
+
+    const avaxAlloc = overview.allocations.find((a) => a.symbol === 'AVAXUSDT');
+    assert.ok(avaxAlloc);
+    assert.equal(avaxAlloc!.source, 'flow_attn');
+    assert.ok((avaxAlloc!.flowAttnContribution ?? 0) > 0);
+
+    const solAlloc = overview.allocations.find((a) => a.symbol === 'SOLUSDT');
+    assert.ok(solAlloc);
+    assert.ok(solAlloc!.activeSleeves?.includes('flow_attn'));
+    assert.ok((solAlloc!.flowAttnContribution ?? 0) < 0);
+    assert.ok((solAlloc!.netOffsetSavedUsd ?? 0) > 100);
+  } finally {
+    if (app) await app.close();
     clearV4OpenFundingCacheForTest();
     closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });

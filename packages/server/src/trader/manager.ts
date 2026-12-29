@@ -20,6 +20,7 @@ import {
   type TraderStatus,
 } from '@aq/shared';
 import { connectExchange, preflight, type ExchangeConnection, type PreflightCheck } from '../binance/bootstrap.js';
+import { BinanceBroker } from '../binance/broker.js';
 import type { BinanceEnvironment } from '../binance/endpoints.js';
 import type { AccountState } from '../binance/account.js';
 import { connectGate, gateEnvironmentOf, gateStartupChecks, type GateConnection } from '../gate/connection.js';
@@ -55,6 +56,11 @@ import {
 } from './aiNativeCycle.js';
 import { ModelsDevStore, type ModelsDevLookup } from '../llm/modelsDev.js';
 import { getTelegramNotifier } from '../services/telegramNotifier.js';
+import {
+  getSharedMarketStreams,
+  startSharedMarketStreams,
+  stopSharedMarketStreams,
+} from '../radar/sharedMarketStreams.js';
 import { computeOpenAccruedFundingSync } from '../v4/fundingAccrual.js';
 import { runSelfCheck } from './selfcheckRunner.js';
 
@@ -769,6 +775,12 @@ export class TraderManager {
   private readonly startingLiveAccounts = new Map<number, number>();
   private readonly connections = new Map<string, AnyExchangeConnection>();
   /**
+   * 跨纯模拟盘币安机器人共享的单一公开只读底层连接（按 `environment:wsHost` 分桶）。
+   * 10+ 台纯模拟盘机器人共享 1 份 `BinanceRest`/`BinanceMarketData`/`SymbolRegistry`，
+   * 各自持独立轻量 `BinanceBroker(dryRun: true, paperAccount)` 隔离钱包余额，杜绝重复拉取 `/time` 与 600KB `exchangeInfo`。
+   */
+  private readonly sharedPaperPublicConnections = new Map<string, Promise<ExchangeConnection>>();
+  /**
    * 跨机器人共享的公开行情服务（按 `exchange:environment` 分桶）。
    *
    * 全市场 `ticker/24hr`（40 权重）、`premiumIndex`（10 权重）与 K 线都是公开事实，
@@ -958,6 +970,7 @@ export class TraderManager {
     }
     /* 判定与登记之间不能有 await —— 否则又留出一个"停止落在中间"的窗口。 */
     if (this.stopping || this.cancelledStarts.has(traderId) || !this.running.has(traderId)) {
+      getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, false);
       await stream.stop().catch(() => undefined);
       return false;
     }
@@ -992,6 +1005,8 @@ export class TraderManager {
         );
       },
       onOrderUpdate: (event) => {
+        const streams = getSharedMarketStreams();
+        streams.publishOrderUpdate(traderId, event);
         const o = event.o;
         // Only surface the transitions an operator cares about.
         if (o.X === 'FILLED' || o.X === 'CANCELED' || o.X === 'EXPIRED') {
@@ -1000,19 +1015,28 @@ export class TraderManager {
         /*
          * 成交 → 立刻把账本对齐。
          *
-         * 这里原来只写一行日志，配一句注释说"成交以 REST 对账为准"。那句话在
-         * "对账是唯一写者"这一层仍然成立，但它掩盖了一个代价：**账本最长滞后
-         * 一整个周期**（生产里 45 分钟）。对账仍是唯一写者，现在只是多了一个
-         * 触发时机 —— 见 `scheduleFillReconcile()`。
-         *
-         * 撤单 / 过期不动账本（它们不改变持仓），仍由周期对账收拾。
+         * Smart Execution 2.0 主动托管中的订单由 `OrderFillBus` 亚 50ms 唤醒并由执行器直接结算，
+         * 跳过冗余 5s 去抖对账以避免并发 REST 权重浪费；其余订单（SL/TP 触发、限价挂单、手工单等）照常触发即时对账。
          */
-        if (o.X === 'FILLED') this.scheduleFillReconcile(traderId);
+        const isManagedSmartOrder =
+          streams.orderFillBus.isOrderManaged(traderId, String(o.i)) ||
+          (typeof o.c === 'string' &&
+            o.c.length > 0 &&
+            streams.orderFillBus.isOrderManaged(traderId, o.c));
+        if (o.X === 'FILLED' && !isManagedSmartOrder) this.scheduleFillReconcile(traderId);
+      },
+      onStateChange: (state) => {
+        if (state === 'live') {
+          getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, true);
+        } else if (state === 'reconnecting' || state === 'closed') {
+          getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, false);
+        }
       },
       onListenKeyExpired: () => {
         emit('warn', '用户数据流的 listenKey 已过期，已重新创建并重连。');
       },
       onReconnected: (reason) => {
+        getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, true);
         emit('info', `用户数据流已重连（${reason}）。`);
         /*
          * ⚠️ **重连（以及首次连接）之后立刻对齐一次。**
@@ -1372,7 +1396,7 @@ export class TraderManager {
     const existing = this.connections.get(cacheKey);
     if (existing) return existing;
 
-    /* --- 纯模拟盘：没有账户，只要一条公开行情连接 + 本地钱包 --------- */
+    /* --- 纯模拟盘：没有账户，跨多台模拟盘机器人共享 1 条公开只读连接 + 独立本地钱包 --- */
     if (exchangeAccountId === null) {
       if (!dryRun) {
         throw new Error(
@@ -1380,14 +1404,23 @@ export class TraderManager {
             '要跑实盘，请先在「交易所」页添加凭证并在创建/编辑时绑定。',
         );
       }
-      const connection = await connectExchange({
-        /* 模拟盘无账户时与全局公开行情保持同一环境（生产默认连主网公开行情，避免 demo-fapi 僵尸合约与虚假成交量失真）。 */
-        environment: resolvePaperPublicEnvironment(env.binanceUseTestnet),
+      const paperEnv = resolvePaperPublicEnvironment(env.binanceUseTestnet);
+      const wsHostOverride = process.env.BINANCE_WS_HOST || undefined;
+      const base = await this.getSharedPaperPublicConnection(paperEnv, wsHostOverride);
+      const broker = new BinanceBroker(base.rest, base.market, base.registry, {
         dryRun: true,
-        quiet: true,
         paperAccount: () => this.paperAccountStateOf(traderId),
-        ...(process.env.BINANCE_WS_HOST ? { wsHostOverride: process.env.BINANCE_WS_HOST } : {}),
       });
+      const connection: ExchangeConnection = {
+        environment: base.environment,
+        endpoints: base.endpoints,
+        rest: base.rest,
+        market: base.market,
+        registry: base.registry,
+        broker,
+        clockOffsetMs: base.clockOffsetMs,
+        ...(base.degraded !== undefined ? { degraded: base.degraded } : {}),
+      };
       this.connections.set(cacheKey, connection);
       return connection;
     }
@@ -1446,6 +1479,31 @@ export class TraderManager {
    * ⇒ 对账 / 手工平仓 / 撤销挂单这些"跨交易所通用"的路径不再需要分叉 ——
    * 用同一条连接组装同一个 `AutoTrader` 即可。
    */
+  /**
+   * 为无绑定凭据的纯模拟盘币安机器人返回进程共享的单一公开只读连接（单飞去重 + 失败自动淘汰）。
+   */
+  private getSharedPaperPublicConnection(
+    environment: BinanceEnvironment,
+    wsHostOverride?: string,
+  ): Promise<ExchangeConnection> {
+    const key = `${environment}:${wsHostOverride ?? ''}`;
+    const existing = this.sharedPaperPublicConnections.get(key);
+    if (existing) return existing;
+    const pending = connectExchange({
+      environment,
+      dryRun: true,
+      quiet: true,
+      ...(wsHostOverride ? { wsHostOverride } : {}),
+    }).catch((err) => {
+      if (this.sharedPaperPublicConnections.get(key) === pending) {
+        this.sharedPaperPublicConnections.delete(key);
+      }
+      throw err;
+    });
+    this.sharedPaperPublicConnections.set(key, pending);
+    return pending;
+  }
+
   private requireTradingConnection(
     connection: AnyExchangeConnection,
     _purpose: string,
@@ -2623,6 +2681,9 @@ export class TraderManager {
         if (!dryRun) {
           await this.startUserStream(traderId, connection);
         }
+        void startSharedMarketStreams(connection.endpoints).catch((err) => {
+          log.warn(`启动共享行情流失败（自动回退 REST）：${(err as Error).message}`);
+        });
       }
 
       /*
@@ -2644,6 +2705,7 @@ export class TraderManager {
         const leftover = this.userStreams.get(traderId);
         if (leftover) {
           this.userStreams.delete(traderId);
+          getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, false);
           await leftover.stop().catch(() => undefined);
         }
         dropConnections(this.connections, traderId);
@@ -3164,6 +3226,7 @@ export class TraderManager {
       if (this.traderGenerations.get(traderId) === stopGen) {
         const stream = this.userStreams.get(traderId);
         if (stream) {
+          getSharedMarketStreams().orderFillBus.setUserStreamLive(traderId, false);
           await stream.stop().catch(() => undefined);
           if (this.traderGenerations.get(traderId) === stopGen) {
             this.userStreams.delete(traderId);
@@ -3706,6 +3769,7 @@ export class TraderManager {
 
       await Promise.all(
         [...this.userStreams.entries()].map(async ([id, stream]) => {
+          getSharedMarketStreams().orderFillBus.setUserStreamLive(id, false);
           try {
             await stream.stop();
           } catch (error) {
@@ -3731,9 +3795,13 @@ export class TraderManager {
       );
       /* 等待已有单台 stopTrader 排空结束，避免关闭数据库时仍有在途写入。 */
       await Promise.all([...this.stoppingTraders.values()].map((p) => p.catch(() => undefined)));
+      await stopSharedMarketStreams().catch((error) => {
+        log.warn(`停止共享行情流失败：${(error as Error).message}`);
+      });
       this.running.clear();
       this.startedAt.clear();
       this.connections.clear();
+      this.sharedPaperPublicConnections.clear();
       this.sharedMarketData.clear();
       log.info('所有机器人已停止');
     } finally {
