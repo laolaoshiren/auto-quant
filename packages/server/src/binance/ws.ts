@@ -171,6 +171,7 @@ export class ResilientStream {
     this.stopped = false;
     this.attempt = 0;
     await this.connect('startup');
+    if (this.stopped) return;
     this.startWatchdog();
   }
 
@@ -343,6 +344,11 @@ export class ResilientStream {
    * liveness cannot see this; only the absence of data can.
    */
   private startWatchdog(): void {
+    if (this.stopped) return;
+    if (this.watchdog) {
+      clearInterval(this.watchdog);
+      this.watchdog = null;
+    }
     const intervalMs = Math.max(20, this.options.watchdogIntervalMs ?? ResilientStream.WATCHDOG_INTERVAL_MS);
     this.watchdog = setInterval(() => {
       if (this.stopped) return;

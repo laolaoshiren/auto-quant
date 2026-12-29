@@ -12,7 +12,12 @@ import {
 import { BinanceMarketData, type BookTickerSnapshot } from '../binance/market.js';
 import { BinanceBroker, type ExchangePosition, type PlaceOrderRequest, type PlacedOrder } from '../binance/broker.js';
 import type { BinanceRest } from '../binance/rest.js';
-import { OrderFillBus, SharedMarketStreams } from '../radar/sharedMarketStreams.js';
+import {
+  getSharedMarketStreams,
+  OrderFillBus,
+  resetSharedMarketStreamsForTest,
+  SharedMarketStreams,
+} from '../radar/sharedMarketStreams.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import {
   BinanceApiError,
@@ -3137,4 +3142,427 @@ test('★★★ V5 executeConcurrentMakerBatch：10 腿并发监控、紧急市�
   assert.ok(canceledOrderIds.includes('Q-SYM8USDT'));
   assert.ok(canceledOrderIds.includes('Q-SYM9USDT'));
   assert.equal(streams.getSubscribedBookTickerSymbols().length, 0);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  7. Wave 2D Execution Safety Regression Tests (P0 REST Fallback + P1 Gate) */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ P0 回归(a)：传入生产形态 orderFillBus 但 isUserStreamLive=false（Gate.io / 币安 WS 断连）时 REST getOrder 立刻轮询捕获成交，不等 40s 超时', async () => {
+  const bus = new OrderFillBus();
+  // 显式保持未 live（生产中 Gate.io 无币安 UserDataStream 或币安 WS 断开时均为 false）
+  assert.equal(bus.isUserStreamLive(77), false);
+
+  let getOrderCalls = 0;
+  let feeForOrderCalls = 0;
+  const broker = makeBaseBroker({
+    placeOrder: async (req) =>
+      makePlacedOrder({
+        id: 'REST-FB-1',
+        clientId: req.clientOrderId ?? 'rest-fb-1',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      }),
+    getOrder: async (_sym, id) => {
+      getOrderCalls += 1;
+      return makeOrderResponse({
+        orderId: id,
+        symbol: 'SOLUSDT',
+        side: 'BUY',
+        // 首次 REST 轮询即发现已在交易所成交
+        status: 'FILLED',
+        executedQty: '2',
+        avgPrice: '100.01',
+        origQty: '2',
+        price: '100.01',
+      });
+    },
+  });
+
+  const t0 = Date.now();
+  const res = await executeSmartOrder(
+    {
+      traderId: 77,
+      isDryRun: false,
+      broker,
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => {
+        feeForOrderCalls += 1;
+        return 0.04;
+      },
+      // 生产形态：ctx 与 input 同时注入 orderFillBus
+      orderFillBus: bus,
+      repegIntervalMs: 6_000,
+      userStreamRestFallbackMs: 15,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 2,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+      patienceMs: 5_000,
+      orderFillBus: bus,
+    },
+  );
+  const elapsed = Date.now() - t0;
+
+  assert.equal(res.outcome, 'maker_full');
+  assert.equal(res.filledQty, 2);
+  assert.equal(res.makerQty, 2);
+  assert.equal(res.takerQty, 0);
+  assert.ok(getOrderCalls >= 1, `isUserStreamLive=false 时必须执行 REST getOrder 轮询，实得 ${getOrderCalls}`);
+  assert.equal(feeForOrderCalls, 1);
+  assert.ok(elapsed < 1_000, `应在首次 REST 轮询内立即检出成交（<< 5s/40s 耐心窗），实耗时 ${elapsed}ms`);
+});
+
+test('★★★ P0 回归(b)：等待中途 isUserStreamLive 由 true 翻为 false（币安 WS 断流）时，下一拍自动切入 REST getOrder 轮询捕获成交', async () => {
+  const bus = new OrderFillBus();
+  bus.setUserStreamLive(88, true);
+
+  let getOrderCalls = 0;
+  let filledOnExchange = false;
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      // 模拟挂单后 15ms 币安 UserDataStream 断流（true -> false），随后 35ms 挂单在交易所撮合成交（无 WS 推送）
+      setTimeout(() => {
+        bus.setUserStreamLive(88, false);
+      }, 15);
+      setTimeout(() => {
+        filledOnExchange = true;
+      }, 35);
+      return makePlacedOrder({
+        id: 'MID-DROP-1',
+        clientId: req.clientOrderId ?? 'mid-drop-1',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    getOrder: async (_sym, id) => {
+      getOrderCalls += 1;
+      return makeOrderResponse({
+        orderId: id,
+        symbol: 'SOLUSDT',
+        side: 'BUY',
+        status: filledOnExchange ? 'FILLED' : 'NEW',
+        executedQty: filledOnExchange ? '1.5' : '0',
+        avgPrice: filledOnExchange ? '100.01' : '0',
+        origQty: '1.5',
+        price: '100.01',
+      });
+    },
+  });
+
+  const t0 = Date.now();
+  const res = await executeSmartOrder(
+    {
+      traderId: 88,
+      isDryRun: false,
+      broker,
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.03,
+      orderFillBus: bus,
+      repegIntervalMs: 25,
+      userStreamRestFallbackMs: 15,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 1.5,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+      patienceMs: 5_000,
+      orderFillBus: bus,
+    },
+  );
+  const elapsed = Date.now() - t0;
+
+  assert.equal(res.outcome, 'maker_full');
+  assert.equal(res.filledQty, 1.5);
+  assert.ok(getOrderCalls >= 2, `WS 中途掉线后必须动态切回 REST 轮询直至检出成交，实得 ${getOrderCalls} 次`);
+  assert.ok(elapsed < 1_000, `应在 WS 掉线后的后续 REST 轮询内迅速检出成交，实耗时 ${elapsed}ms`);
+});
+
+test('★★★ P1 回归：Gate.io 机器人严禁读取或订阅币安 SharedMarketStreams，严格使用自有 bookTickerSource（含 -5022 bypassCache 与批量执行）', async () => {
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'aq-gate-isolation-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  resetSharedMarketStreamsForTest();
+
+  try {
+    // 1) 向进程共享币安 SharedMarketStreams 注入截然不同的 SOLUSDT 盘口（$200.00 / $200.02），
+    //    模拟同进程币安机器人已启动 SharedMarketStreams 时的跨所污染风险！
+    const shared = getSharedMarketStreams();
+    shared.ingestBookTicker({
+      s: 'SOLUSDT',
+      b: '200.00',
+      B: '500',
+      a: '200.02',
+      A: '500',
+      E: Date.now(),
+      T: Date.now(),
+    });
+
+    // 1a) fetchLiveBbo 在 useSharedBinanceStreams=false / exchangeKey='gate' 下绝不读取币安共享流（即使 bypassCache=true）
+    const gateBookCalls: Array<{ sym: string; bypassCache: boolean }> = [];
+    const gateMarket = makeBaseMarket((async (sym: string, opts?: { bypassCache?: boolean }) => {
+      gateBookCalls.push({ sym, bypassCache: Boolean(opts?.bypassCache) });
+      return opts?.bypassCache
+        ? { bidPrice: 99.9, askPrice: 99.95, bidQty: 40, askQty: 40 }
+        : { bidPrice: 100.0, askPrice: 100.05, bidQty: 40, askQty: 40 };
+    }) as MarketPort['bookTicker']);
+
+    const bboNoShared = await fetchLiveBbo(
+      {
+        market: gateMarket,
+        broker: makeBaseBroker({ getMarkPrice: async () => 100 }),
+        registry: makeRegistry(),
+        exchangeKey: 'gate',
+      },
+      'SOLUSDT',
+      100,
+      { bypassCache: true },
+    );
+    assert.ok(bboNoShared);
+    assert.equal(bboNoShared!.bidPrice, 99.9, 'Gate fetchLiveBbo(bypassCache=true) 必须读 Gate 盘口，严禁读币安 200.00');
+    assert.equal(bboNoShared!.askPrice, 99.95);
+    assert.deepEqual(gateBookCalls[0], { sym: 'SOLUSDT', bypassCache: true });
+
+    // 2) AutoTrader 绑定 Gate.io 账户跑 executeV5SmartBatch：
+    //    - 零币安 @bookTicker 订阅（getSubscribedBookTickerSymbols().length === 0）
+    //    - 首次挂单用 Gate BBO（100.01），撞 -5022 后以 bypassCache=true 刷新 Gate BBO 到 99.90 退 1 tick -> 99.89
+    //    - 无币安 UserDataStream，自动走 REST getOrder 轮询立即检出成交
+    const gateAccount = exchanges.create({
+      exchange: 'gate',
+      label: 'gate-v5-test',
+      apiKey: 'gate-k',
+      apiSecretEnc: 'v1:00:00:00',
+      testnet: true,
+      canTrade: true,
+    });
+    const model = aiModels.create({
+      provider: 'deepseek',
+      label: 'gate-v5-none',
+      model: 'deepseek-chat',
+      baseUrl: 'https://api.example.com',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const strategy = strategyStore.create({
+      name: 'gate-v5-strat',
+      description: '',
+      config: buildPortfolioQuantDefaultConfig('adaptive'),
+      presetId: null,
+    });
+    const gateTrader = traderStore.create({
+      name: 'Gate-V5-Bot',
+      strategyId: strategy.id,
+      aiModelId: model.id,
+      exchangeAccountId: gateAccount.id,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      mode: 'portfolio_quant',
+      dryRun: false,
+    });
+
+    // 就算进程单例上其它 ID 误置 live 或注入了币安 BBO，Gate 机器人也绝不触碰 sharedMarketStreams
+    let acquireCalled = false;
+    const origAcquire = shared.acquireBookTickers.bind(shared);
+    shared.acquireBookTickers = (...args) => {
+      acquireCalled = true;
+      return origAcquire(...args);
+    };
+
+    const gtxPrices: number[] = [];
+    let getOrderPolls = 0;
+    const gateBroker = makeBaseBroker({
+      isDryRun: false,
+      getMarkPrice: async () => 100,
+      placeOrder: async (req) => {
+        if (req.type === 'STOP_MARKET') {
+          return makePlacedOrder({
+            id: 'GATE-SL-1',
+            symbol: req.symbol,
+            side: req.side,
+            type: 'STOP_MARKET',
+            status: 'NEW',
+            triggerPrice: req.triggerPrice,
+          } as never);
+        }
+        gtxPrices.push(req.price ?? 0);
+        if (gtxPrices.length === 1) {
+          throw new BinanceApiError(-5022, 'POC_FILL_IMMEDIATELY (-5022)', 400, null, '/futures/usdt/orders');
+        }
+        return makePlacedOrder({
+          id: 'GATE-GTX-2',
+          clientId: req.clientOrderId ?? 'gate-gtx-2',
+          symbol: req.symbol,
+          side: req.side,
+          type: 'LIMIT',
+          status: 'NEW',
+          price: req.price,
+        });
+      },
+      getOrder: async (_sym, id) => {
+        getOrderPolls += 1;
+        return makeOrderResponse({
+          orderId: id,
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          status: 'FILLED',
+          executedQty: '2',
+          avgPrice: '99.89',
+          origQty: '2',
+          price: '99.89',
+        });
+      },
+      getUserTrades: async () => [
+        {
+          id: 101,
+          orderId: 'GATE-GTX-2',
+          symbol: 'SOLUSDT',
+          side: 'BUY',
+          price: '99.89',
+          qty: '2',
+          quoteQty: '199.78',
+          realizedPnl: '0',
+          commission: '0.0399',
+          commissionAsset: 'USDT',
+          marginAsset: 'USDT',
+          time: Date.now(),
+          buyer: true,
+          maker: true,
+          positionSide: 'BOTH',
+        },
+      ],
+    });
+
+    gateBookCalls.length = 0;
+    const autoGate = new AutoTrader({
+      trader: gateTrader,
+      config: buildPortfolioQuantDefaultConfig('adaptive'),
+      registry: makeRegistry(),
+      market: gateMarket,
+      marketData: { markPricesOf: async () => new Map([['SOLUSDT', 100]]) } as unknown as MarketDataService,
+      broker: gateBroker,
+      model: { complete: async () => { throw new Error('no llm'); } },
+    });
+
+    const snap: MarketSnapshot = {
+      symbol: 'SOLUSDT',
+      sources: ['v4_portfolio'],
+      price: 100,
+      quoteVolume24h: 100_000_000,
+      priceChangePercent24h: 0,
+      high24h: 102,
+      low24h: 98,
+      primary: {
+        timeframe: '4h',
+        klines: [],
+        closes: [100],
+        volumes: [1000],
+        ema: {},
+        rsi: {},
+        atr: {},
+        macd: null,
+      },
+      isMajor: false,
+      timeframes: [],
+      derivatives: {
+        openInterest: null,
+        openInterestUsd: null,
+        openInterestAvg: null,
+        openInterestChangePercent: {},
+        fundingRate: 0,
+        nextFundingTime: null,
+        markPrice: 100,
+        indexPrice: 100,
+      },
+      quant: null,
+    };
+
+    try {
+      const batchOutcomes = await (
+        autoGate as unknown as {
+          executeV5SmartBatch(input: {
+            phase: 'entry' | 'exit';
+            decisions: readonly Decision[];
+            snapshots: Map<string, MarketSnapshot>;
+            availableMarginUsd?: number;
+            freshHighWater: number;
+            config: ReturnType<typeof buildPortfolioQuantDefaultConfig>;
+            patienceMs?: number;
+          }): Promise<Array<{ decision: Decision; outcome: { status: string; detail: string } }>>;
+        }
+      ).executeV5SmartBatch({
+        phase: 'entry',
+        decisions: [
+          {
+            symbol: 'SOLUSDT',
+            action: 'open_long',
+            leverage: 2,
+            positionSizeUsd: 200,
+            quantity: 2,
+            executionPolicy: 'maker_first',
+            stopLoss: 85,
+            takeProfit: null,
+            confidence: 100,
+            riskUsd: 15,
+            reducePercent: null,
+            reduceQuantity: null,
+            reasoning: 'GATE_V5_OPEN',
+            setupScore: null,
+            setupScoreBasis: 'V4_OPEN',
+            adjustments: [],
+          },
+        ],
+        snapshots: new Map([['SOLUSDT', snap]]),
+        availableMarginUsd: 500,
+        freshHighWater: 1000,
+        config: buildPortfolioQuantDefaultConfig('adaptive'),
+        patienceMs: 2_000,
+      });
+
+      assert.equal(batchOutcomes.length, 1);
+      assert.equal(batchOutcomes[0]!.outcome.status, 'ok');
+      assert.equal(acquireCalled, false, 'Gate.io 机器人严禁向币安 SharedMarketStreams 订阅 @bookTicker');
+      assert.deepEqual(shared.getSubscribedBookTickerSymbols(), []);
+      // Gate 盘口 100.00/100.05 -> 首次 inside-spread 100.01；撞 -5022 -> bypassCache=true 刷新 Gate 到 99.90 退 1 tick -> 99.89！
+      // 若误读币安 SharedMarketStreams，价格会变成 200.00/200.01！
+      assert.deepEqual(gtxPrices, [100.01, 99.89]);
+      assert.deepEqual(gateBookCalls, [
+        { sym: 'SOLUSDT', bypassCache: false },
+        { sym: 'SOLUSDT', bypassCache: true },
+      ]);
+      assert.ok(getOrderPolls >= 1, 'Gate.io 必须走 REST getOrder 轮询检出成交');
+      const pos = positionStore.getOpenBySymbol(gateTrader.id, 'SOLUSDT');
+      assert.ok(pos);
+      assert.equal(pos!.entry_price, 99.89);
+      assert.equal(pos!.stop_order_id, 'GATE-SL-1');
+    } finally {
+      shared.acquireBookTickers = origAcquire;
+    }
+  } finally {
+    resetSharedMarketStreamsForTest();
+    closeDb();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

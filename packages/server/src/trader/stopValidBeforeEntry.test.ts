@@ -48,11 +48,34 @@ import { codeOnly } from '../testUtils/sourceText.js';
 const AUTO = readFileSync(new URL('./autoTrader.ts', import.meta.url), 'utf8');
 const CODE = codeOnly(AUTO);
 
+/** 抽取 `AutoTrader` 中指定方法的方法体（按两格缩进成员边界）。 */
+function methodBodyOf(name: string): string {
+  const lines = CODE.split('\n');
+  const isMember = (line: string): boolean =>
+    /^ {2}(?:private |public |protected |static |async |readonly )*[a-zA-Z_$][\w$]*\s*[(<]/.test(line);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^ {2}(?:private |public |protected )?(?:static )?(?:async )?([a-zA-Z_$][\w$]*)\s*[(<]/.exec(
+      lines[i] ?? '',
+    );
+    if (!m || m[1] !== name) continue;
+    let end = lines.length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (isMember(lines[j] ?? '') || /^\}/.test(lines[j] ?? '')) {
+        end = j;
+        break;
+      }
+    }
+    return lines.slice(i, end).join('\n');
+  }
+  assert.fail(`★ 在 autoTrader.ts 中找不到方法 ${name}`);
+}
+
 /** 取 `executeOpen` 里"市价开仓之前"那一段。 */
 function preMarketSection(): string {
-  const at = CODE.indexOf('开仓前止损已失效');
-  assert.ok(at > 0, '★ 应当能找到那段新增的检查');
-  return CODE.slice(Math.max(0, at - 2500), at + 1200);
+  const openBody = methodBodyOf('executeOpen');
+  const at = openBody.indexOf('开仓前止损已失效');
+  assert.ok(at > 0, '★ 应当能在 executeOpen 内找到那段开仓前止损失效检查');
+  return openBody.slice(Math.max(0, at - 2500), at + 1200);
 }
 
 test('★★★ 市价开仓【之前】必须检查止损是否已失效', () => {
@@ -125,5 +148,31 @@ test('★★ 只在市价路径检查（限价单成交在未来，此刻检查�
   assert.ok(
     limitAt < at,
     '★ 检查必须排在那段限价分支【之后】（限价单已经 return 了，不该被它拦）',
+  );
+});
+
+test('★★★ V5 并发入场准备 prepareOpenForMaker 同样必须在开仓前检查 isValidTrigger 并留痕拒单', () => {
+  const prepBody = methodBodyOf('prepareOpenForMaker');
+  const checkAt = prepBody.indexOf('开仓前止损已失效');
+  const okReturnAt = prepBody.lastIndexOf('ok: true');
+  assert.ok(checkAt > 0, '★ prepareOpenForMaker 必须包含“开仓前止损已失效”门禁');
+  assert.ok(okReturnAt > checkAt, '★ prepareOpenForMaker 的止损校验必须排在返回 ok: true（放行并发挂单）之前');
+  assert.ok(
+    /const markBefore = await this\.deps\.broker\.getMarkPrice\(symbol\)/.test(prepBody),
+    '★ prepareOpenForMaker 必须在放行前重读最新标记价',
+  );
+  assert.ok(
+    /if \(preparedDecision\.stopLoss && preparedDecision\.stopLoss > 0\)/.test(prepBody),
+    '★ prepareOpenForMaker 只在有止损时检查',
+  );
+  assert.ok(
+    /markBefore > 0 &&[\s\S]{0,80}!this\.deps\.registry\.isValidTrigger\(preparedDecision\.stopLoss, 'STOP_MARKET', exitSide, markBefore\)/.test(
+      prepBody,
+    ),
+    '★ prepareOpenForMaker 必须使用与 executeOpen 完全一致的 isValidTrigger 判据',
+  );
+  assert.ok(
+    /status: 'rejected'/.test(prepBody) && /this\.recordOrder\(/.test(prepBody) && /error: detail/.test(prepBody),
+    '★ prepareOpenForMaker 拦截失效止损单时同样必须返回 rejected 并记录进 orders 表',
   );
 });
