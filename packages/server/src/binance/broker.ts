@@ -5,6 +5,7 @@ import { isMajorSymbol } from '@aq/shared';
 import type { BinanceMarketData } from './market.js';
 import type { BinanceRest } from './rest.js';
 import { fetchIncome } from './income.js';
+import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
 import { normalizeSymbol, type SymbolRegistry } from './symbols.js';
 import {
   BinanceApiError,
@@ -1370,8 +1371,13 @@ export class BinanceBroker {
     return fetchIncome(this.rest, options);
   }
 
-  /** Mark price straight from the exchange — used to price fallback stops. */
+  /** Mark price straight from the exchange — reads 0-weight WS `!markPrice@arr@1s` first when live. */
   async getMarkPrice(symbol: string): Promise<number> {
+    const normalized = normalizeSymbol(symbol);
+    const liveMark = getSharedMarketStreams().getLiveMarkInfo(normalized, 5_000);
+    if (liveMark && Number.isFinite(liveMark.markPrice) && liveMark.markPrice > 0) {
+      return liveMark.markPrice;
+    }
     const [premium] = await this.market.premiumIndex(symbol);
     const value = Number(premium?.markPrice);
     if (Number.isFinite(value) && value > 0) return value;
@@ -1429,7 +1435,7 @@ export class BinanceBroker {
     return normalizeStandard(response);
   }
 
-  /** 模拟盘的 LIMIT 单：价格已经穿过就成交，否则挂进本地模拟账；GTX 穿过即拒单 (-5022)。 */
+  /** 模拟盘的 LIMIT 单：优先用实时盘口 BBO 判穿价/GTX `-5022`，BBO 不可用时回退标记价。 */
   private async simulateLimit(request: PlaceOrderRequest & { symbol: string }): Promise<PlacedOrder> {
     this.pruneSimulatedOrders();
     const at = Date.now();
@@ -1438,15 +1444,39 @@ export class BinanceBroker {
     if (!(Number.isFinite(limitPrice) && limitPrice > 0)) {
       throw new Error(`${request.symbol} 的 LIMIT 模拟委托缺少有效的正限价（price=${String(request.price)}）`);
     }
-    const markPrice = (await this.getMarkPrice(request.symbol)) || 0;
+
+    // 优先读取实时盘口 BBO（0 权重共享 WS -> market.bookTicker），消除标记价基差噪声导致的误拒 -5022
+    const wsBbo = getSharedMarketStreams().getLiveBookTicker(request.symbol, 5_000);
+    const restBbo =
+      wsBbo ??
+      (typeof this.market.bookTicker === 'function'
+        ? await this.market.bookTicker(request.symbol).catch(() => null)
+        : null);
+    const hasBbo =
+      restBbo !== null &&
+      Number.isFinite(restBbo.bidPrice) &&
+      restBbo.bidPrice > 0 &&
+      Number.isFinite(restBbo.askPrice) &&
+      restBbo.askPrice > 0 &&
+      restBbo.bidPrice <= restBbo.askPrice;
+
+    const markPrice = hasBbo ? 0 : (await this.getMarkPrice(request.symbol)) || 0;
     const tif = request.timeInForce ?? 'GTC';
-    const touched =
-      markPrice > 0 && (request.side === 'BUY' ? limitPrice >= markPrice : limitPrice <= markPrice);
+    const touched = hasBbo
+      ? request.side === 'BUY'
+        ? limitPrice >= restBbo.askPrice
+        : limitPrice <= restBbo.bidPrice
+      : markPrice > 0 && (request.side === 'BUY' ? limitPrice >= markPrice : limitPrice <= markPrice);
 
     if (tif === 'GTX' && touched) {
+      const refDesc = hasBbo
+        ? request.side === 'BUY'
+          ? `bestAsk=${restBbo.askPrice}`
+          : `bestBid=${restBbo.bidPrice}`
+        : `mark=${markPrice}`;
       throw new BinanceApiError(
         -5022,
-        `Post Only order will be rejected because it would immediately match (limit=${limitPrice}, mark=${markPrice})`,
+        `Post Only order will be rejected because it would immediately match (limit=${limitPrice}, ${refDesc})`,
         400,
         null,
         '/fapi/v1/order',
@@ -1483,9 +1513,12 @@ export class BinanceBroker {
       this.simulatedRestingOrders.set(order.orderId, order);
     }
 
+    const refLog = hasBbo
+      ? `bbo=${restBbo.bidPrice}/${restBbo.askPrice}`
+      : `mark=${markPrice}`;
     log.info(
       `[dry-run] LIMIT ${request.side} ${request.symbol} qty=${quantity} limit=${limitPrice} tif=${tif} ` +
-        `mark=${markPrice} → ${touched ? `FILLED @ ${limitPrice}` : isImmediateOnly ? 'EXPIRED（未立即成交已撤）' : 'NEW（挂单等待）'}`,
+        `${refLog} → ${touched ? `FILLED @ ${limitPrice}` : isImmediateOnly ? 'EXPIRED（未立即成交已撤）' : 'NEW（挂单等待）'}`,
     );
     return normalizeStandard(this.simulatedResponse(order));
   }

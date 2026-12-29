@@ -40,8 +40,23 @@ import { GateContractRegistry, gateContractToSymbol, num, symbolToGateContract }
 import type { GateRest } from './rest.js';
 
 const log = createLogger('gate:market');
-const GATE_BOOK_TICKER_CACHE_TTL_MS = 2_000;
+const GATE_BOOK_TICKER_CACHE_TTL_MS = 1_500;
 const GATE_BOOK_TICKER_CACHE_MAX_ENTRIES = 200;
+
+type GateBookTickerCacheMap = Map<string, { value: BookTickerSnapshot; expiresAtMs: number }>;
+
+/**
+ * 进程级 Gate BBO 共享短期缓存与并发单飞去重表（按 `${baseUrl}:${contract}` 隔离主网/测试网）。
+ * `NODE_TEST_CONTEXT` 单测环境下自动退回实例级隔离，防止不同单测桩相互串扰。
+ */
+const sharedGateBookTickerCache: GateBookTickerCacheMap = new Map();
+const sharedGateBookTickerInFlight = new Map<string, Promise<BookTickerSnapshot | null>>();
+
+/** 清空进程级 Gate `bookTicker` 共享缓存（仅供单测隔离使用）。 */
+export function clearGateBookTickerCacheForTest(): void {
+  sharedGateBookTickerCache.clear();
+  sharedGateBookTickerInFlight.clear();
+}
 
 /* -------------------------------------------------------------------------- */
 /*  Raw response shapes                                                        */
@@ -414,10 +429,8 @@ export const GATE_FUNDING_RATE_MAX_LIMIT = 1000;
  * 与 `GateBroker` 共用同一个实例，避免两处各建一份 5 分钟缓存。
  */
 export class GateMarket {
-  private readonly bookTickerCache = new Map<
-    string,
-    { value: BookTickerSnapshot; expiresAtMs: number }
-  >();
+  private readonly bookTickerCache: GateBookTickerCacheMap = new Map();
+  private readonly bookTickerInFlight = new Map<string, Promise<BookTickerSnapshot | null>>();
 
   constructor(
     private readonly rest: GateRest,
@@ -434,59 +447,93 @@ export class GateMarket {
   }
 
   /**
-   * 轻量一档盘口 BBO（`/futures/usdt/order_book?limit=1`，2s 短缓存，失败返回 `null`）。
-   * 供机构级 Maker-First 智能执行双所统一读取买一/卖一。
+   * 轻量一档盘口 BBO（`/futures/usdt/order_book?limit=1`，1.5s 进程共享并发单飞短缓存，失败返回 `null`）。
+   * 供机构级 Maker-First 智能执行双所统一读取买一/卖一（支持 `bypassCache` 供 `-5022` 强制刷新）。
    */
-  async bookTicker(symbol: string): Promise<BookTickerSnapshot | null> {
+  async bookTicker(
+    symbol: string,
+    options?: { bypassCache?: boolean },
+  ): Promise<BookTickerSnapshot | null> {
     const contract = symbolToGateContract(symbol);
     if (!contract) return null;
     const now = this.serverNowMs();
+    const useShared = !process.env.NODE_TEST_CONTEXT;
+    const cache = useShared ? sharedGateBookTickerCache : this.bookTickerCache;
+    const inFlightMap = useShared ? sharedGateBookTickerInFlight : this.bookTickerInFlight;
+    const restMeta = this.rest as unknown as { baseUrl?: string; endpoints?: { rest?: string } };
+    const rawBaseUrl = restMeta.endpoints?.rest ?? restMeta.baseUrl;
+    const baseUrl = typeof rawBaseUrl === 'string' && rawBaseUrl.length > 0 ? rawBaseUrl : 'default';
+    const key = useShared ? `${baseUrl}:${contract}` : contract;
+    const bypass = options?.bypassCache === true;
 
-    const cached = this.bookTickerCache.get(contract);
-    if (cached) {
-      if (cached.expiresAtMs > now) return cached.value;
-      this.bookTickerCache.delete(contract);
-    }
+    if (!bypass) {
+      const cached = cache.get(key);
+      if (cached) {
+        if (cached.expiresAtMs > now) return cached.value;
+        cache.delete(key);
+      }
 
-    try {
-      const response = await this.rest.publicGet<{
-        bids?: unknown;
-        asks?: unknown;
-      }>('/futures/usdt/order_book', {
-        contract,
-        limit: 1,
-      });
-      if (!response || typeof response !== 'object') return null;
-      const topBid = parseGateOrderBookTopLevel(response.bids);
-      const topAsk = parseGateOrderBookTopLevel(response.asks);
-      if (!topBid || !topAsk || topBid.price > topAsk.price) return null;
-      const snapshot: BookTickerSnapshot = {
-        bidPrice: topBid.price,
-        askPrice: topAsk.price,
-        ...(topBid.size !== undefined ? { bidQty: topBid.size } : {}),
-        ...(topAsk.size !== undefined ? { askQty: topAsk.size } : {}),
-      };
-      this.putBookTickerCache(contract, snapshot, this.serverNowMs());
-      return snapshot;
-    } catch (error) {
-      log.debug(`Gate bookTicker(${contract}) 失败：${(error as Error).message}`);
-      return null;
-    }
-  }
-
-  private putBookTickerCache(key: string, value: BookTickerSnapshot, nowMs: number): void {
-    for (const [k, entry] of this.bookTickerCache.entries()) {
-      if (entry.expiresAtMs <= nowMs) {
-        this.bookTickerCache.delete(k);
+      const inflight = inFlightMap.get(key);
+      if (inflight) {
+        return inflight;
       }
     }
-    this.bookTickerCache.delete(key);
-    while (this.bookTickerCache.size >= GATE_BOOK_TICKER_CACHE_MAX_ENTRIES) {
-      const oldest = this.bookTickerCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.bookTickerCache.delete(oldest);
+
+    const req = (async (): Promise<BookTickerSnapshot | null> => {
+      try {
+        const response = await this.rest.publicGet<{
+          bids?: unknown;
+          asks?: unknown;
+        }>('/futures/usdt/order_book', {
+          contract,
+          limit: 1,
+        });
+        if (!response || typeof response !== 'object') return null;
+        const topBid = parseGateOrderBookTopLevel(response.bids);
+        const topAsk = parseGateOrderBookTopLevel(response.asks);
+        if (!topBid || !topAsk || topBid.price > topAsk.price) return null;
+        const snapshot: BookTickerSnapshot = {
+          bidPrice: topBid.price,
+          askPrice: topAsk.price,
+          ...(topBid.size !== undefined ? { bidQty: topBid.size } : {}),
+          ...(topAsk.size !== undefined ? { askQty: topAsk.size } : {}),
+        };
+        this.putBookTickerCache(cache, key, snapshot, this.serverNowMs());
+        return snapshot;
+      } catch (error) {
+        log.debug(`Gate bookTicker(${contract}) 失败：${(error as Error).message}`);
+        return null;
+      } finally {
+        if (!bypass) {
+          inFlightMap.delete(key);
+        }
+      }
+    })();
+
+    if (!bypass) {
+      inFlightMap.set(key, req);
     }
-    this.bookTickerCache.set(key, { value, expiresAtMs: nowMs + GATE_BOOK_TICKER_CACHE_TTL_MS });
+    return req;
+  }
+
+  private putBookTickerCache(
+    cache: GateBookTickerCacheMap,
+    key: string,
+    value: BookTickerSnapshot,
+    nowMs: number,
+  ): void {
+    for (const [k, entry] of cache.entries()) {
+      if (entry.expiresAtMs <= nowMs) {
+        cache.delete(k);
+      }
+    }
+    cache.delete(key);
+    while (cache.size >= GATE_BOOK_TICKER_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(key, { value, expiresAtMs: nowMs + GATE_BOOK_TICKER_CACHE_TTL_MS });
   }
 
   /* ------------------------------ K 线 -------------------------------- */
