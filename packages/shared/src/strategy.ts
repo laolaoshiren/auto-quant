@@ -1390,8 +1390,8 @@ export function clampAiNativeConfig(cfg: StrategyConfig): StrategyConfig {
 }
 
 /* -------------------------------------------------------------------------- */
-/*  AutoQuant V4.5: Institutional 3-Sleeve Portfolio Quant                     */
-/*  (Carry 2.0 + Macro CTA Trend 2.0 + 5d CSMOM + Cov VolTarget + DD Brake)    */
+/*  AutoQuant V5: Institutional 4-Sleeve Dual-Pod Portfolio Quant              */
+/*  (Carry 3.0 24h Tranche + Trend 3.0 BTC-Prior + CSMOM 5d + FlowAttn Sleeve) */
 /* -------------------------------------------------------------------------- */
 
 export interface PortfolioQuantProfileSpec {
@@ -1404,13 +1404,15 @@ export interface PortfolioQuantProfileSpec {
   description: string;
   /** 组合总杠杆硬帽（多空名义绝对值之和 / 权益）。 */
   maxGrossLeverage: number;
-  /** 引擎 B（Top12 宏观 CTA 趋势 2.0）组合权重缩放系数。 */
+  /** 引擎 B（Top12 宏观 CTA 趋势 3.0）组合权重缩放系数。 */
   ctaScale: number;
-  /** 引擎 A（7d/3d 资金费拥挤度套利 2.0）组合权重缩放系数。 */
+  /** 引擎 A（Carry 3.0 24h 连续重叠分批资金费套利）基准权重缩放系数。 */
   carryScale: number;
-  /** 引擎 C（5d 跨截面动量 CSMOM）组合权重缩放系数。 */
+  /** 引擎 C（5d 跨截面动量 CSMOM）基准权重缩放系数。 */
   csmomScale: number;
-  /** 单币种净敞口占权益硬上限（如 0.28 = 28%）。 */
+  /** 引擎 D（量价秩序流突破：50% TBFA-48/72 + 50% Engine E 注意力波动突破）基准权重缩放系数。 */
+  flowAttnScale: number;
+  /** 单币种净敞口占权益硬上限（如 0.30 = 30%）。 */
   maxSingleWeight: number;
   /** 交易所侧灾难硬止损回退百分比（默认 20%，实际按标的日化波动自适应计算于 [16%, 24%]）。 */
   catastropheStopPct: number;
@@ -1422,26 +1424,56 @@ export interface PortfolioQuantProfileSpec {
   catastropheStopMaxPct: number;
   /** 事前协方差组合目标年化波动率（小数，如 0.40 = 40%）。 */
   targetPortAnnVol: number;
-  /** 事前控波缩放系数下限（如 0.50）。 */
+  /** 事前控波缩放系数下限（兼容 V4.5 单舱路径）。 */
   minVolScale: number;
-  /** 事前控波缩放系数上限（如 1.55）。 */
+  /** 事前控波缩放系数上限（兼容 V4.5 单舱路径）。 */
   maxVolScale: number;
+  /** Dual-Pod 方向舱目标年化波动占比（0.40 × targetPortAnnVol）。 */
+  dirVolCapShare: number;
+  /** Dual-Pod 方向舱波动缩放下限（0.35）。 */
+  dirMinScale: number;
+  /** Dual-Pod 方向舱波动缩放上限（1.00，永不放大震荡低信念噪声）。 */
+  dirMaxScale: number;
+  /** Dual-Pod 市场中性舱目标年化波动乘数（0.94 × targetPortAnnVol）。 */
+  neutTargetMult: number;
+  /** Dual-Pod 市场中性舱波动缩放下限（0.45）。 */
+  neutMinScale: number;
+  /** Dual-Pod 市场中性舱波动缩放上限（2.80）。 */
+  neutMaxScale: number;
+  /** Dual-Pod 合并后组合事前协方差波动上限倍数（1.05 × targetPortAnnVol × ddBrakePort）。 */
+  portVolCeilingMult: number;
+  /** Dual-Pod 市场中性舱三引擎因果对角逆波动率风险预算占比（56/22/22）。 */
+  neutBudgetShares: {
+    carry: number;
+    csmom: number;
+    flowAttn: number;
+  };
   /** 平滑回撤制动起始阈值（% 回撤，如 12 表示 12% 回撤起线性降风险）。 */
   ddBrakeStartPct: number;
   /** 平滑回撤制动满载阈值（% 回撤，如 26 表示 26% 回撤触达底仓系数）。 */
   ddBrakeEndPct: number;
-  /** 平滑回撤制动最低缩放地板（如 0.55）。 */
+  /** 组合级平滑回撤制动最低缩放地板（如 0.55）。 */
   ddBrakeFloor: number;
-  /** 默认单仓逐仓杠杆（满足强平距 ≥ 1.45×..2.0×灾难止损）。 */
+  /** 方向优先非对称回撤制动：方向舱满载缩放下限（0.20..0.22）。 */
+  ddBrakeDirFloor: number;
+  /** 方向优先非对称回撤制动：中性舱满载缩放下限（0.72..0.78）。 */
+  ddBrakeNeutFloor: number;
+  /** 档位允许的最大保证金占用百分比（90 / 92 / 95）。 */
+  maxMarginUsage: number;
+  /** 默认单仓逐仓杠杆（4x 仅在 SL ≤ 16.55% 时由 safeLiqCap 放行，否则自动降档 3x/2x）。 */
   defaultLeverage: number;
-  /** 单仓杠杆硬上限。 */
+  /** 单仓杠杆硬上限（稳健 3x，平衡/旗舰/进取 4x 配合 safeAddStopPct 零强平守卫）。 */
   maxLeverage: number;
-  /** 引擎 B（宏观趋势）重算间隔（小时）。 */
+  /** 引擎 B（宏观趋势 3.0）重算间隔（小时）。 */
   trendRebalanceHours: number;
   /** 引擎 C（跨截面动量 CSMOM）重算间隔（小时）。 */
   csmomRebalanceHours: number;
-  /** 引擎 A（资金费套利）轮动间隔（小时）。 */
+  /** 引擎 A（Carry 3.0 24h 连续重叠分批资金费套利）轮动间隔（小时，24h）。 */
   carryRebalanceHours: number;
+  /** Carry 3.0 24h 连续重叠分批 EMA 平滑系数（0.35）。 */
+  carryTrancheAlpha: number;
+  /** 引擎 D（量价秩序流突破：TBFA-48/72 + Engine E）重算间隔（小时，24h）。 */
+  flowAttnRebalanceHours: number;
   /** 同方向调仓死区比例（偏差 < 25% 静默持仓防换手磨损）。 */
   deadbandRatio: number;
   /** 同方向调仓最小变动名义额（USDT）。 */
@@ -1452,16 +1484,16 @@ export interface PortfolioQuantProfileSpec {
   maxDailyLossPercent: number;
   /** 总回撤熔断线（% 权益）。 */
   maxTotalDrawdownPercent: number;
-  /** 是否对非紧急 V4 调仓 leg 启用 Post-Only Maker-First 智能挂单。 */
+  /** 是否对非紧急组合调仓 leg 启用 Post-Only Maker-First 智能挂单。 */
   makerFirstEnabled: boolean;
 }
 
 /**
- * AutoQuant V4.5 三引擎机构组合量化 4 档锁定参数（4 年 45 币 + 嵌套 WFO OOS 实证宽高原）：
- * - `adaptive`（智能动态 · 旗舰）：目标年化波动 40%，事前协方差控波 + 12%→26% 平滑回撤制动，动态杠杆 ≤2.2x；
- * - `conservative`（稳健 · 控波24%）：低波控撤优先，10%→22% 回撤制动，动态杠杆 ≤1.3x；
- * - `balanced`（平衡 · 控波32%）：经典均衡档，12%→25% 回撤制动，动态杠杆 ≤1.7x；
- * - `aggressive`（进取 · 控波48%）：高复利进攻档，15%→30% 回撤制动，动态杠杆 ≤2.4x。
+ * AutoQuant V5 四引擎分舱控波机构组合量化 4 档锁定参数（严格 4 档无 turbo，4Y-45 + 2Y-35 + U16 + 嵌套 WFO OOS 认证）：
+ * - `adaptive`（智能动态 · 旗舰）：V40% / G2.8x / S30% / L4 / DD 12→26% [0.55 / 0.22 / 0.78] / 95%；
+ * - `conservative`（稳健 · 控波24%）：V24% / G1.6x / S22% / L3 / DD 10→22% [0.50 / 0.20 / 0.72] / 90%；
+ * - `balanced`（平衡 · 控波32%）：V32% / G2.2x / S26% / L4 / DD 11→24% [0.55 / 0.22 / 0.75] / 92%；
+ * - `aggressive`（进取 · 控波48%）：V48% / G3.1x / S32% / L4 / DD 12→25% [0.50 / 0.20 / 0.72] / 95%。
  */
 export const PORTFOLIO_QUANT_PROFILES: Readonly<
   Record<PortfolioQuantProfileId, PortfolioQuantProfileSpec>
@@ -1470,14 +1502,15 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'adaptive',
     label: '智能动态 · 旗舰',
     shortLabel: '智能动态',
-    tagline: '三引擎自适应控波40% · 12%→26%平滑回撤制动 · 动态杠杆≤2.2x',
+    tagline: 'V5四引擎分舱控波40% · 12%→26%方向优先制动 · 安全逐仓≤4x / 总杠杆≤2.8x',
     description:
-      '旗舰机构档：资金费套利 + 宏观趋势 + 5d跨截面动量三引擎协同，事前协方差控波 40% 并叠加平滑回撤制动与智能挂单省费。',
-    maxGrossLeverage: 2.2,
+      'V5 旗舰机构档：Carry 3.0（24h分批）+ Trend 3.0 + CSMOM 5d + 量价秩序流突破四引擎分舱控波 40%，叠加方向优先回撤制动、危机反向 Beta 钳制与智能挂单省费。',
+    maxGrossLeverage: 2.8,
     ctaScale: 0.60,
     carryScale: 0.80,
     csmomScale: 0.30,
-    maxSingleWeight: 0.28,
+    flowAttnScale: 0.30,
+    maxSingleWeight: 0.30,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
     catastropheStopMinPct: 16,
@@ -1485,14 +1518,27 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     targetPortAnnVol: 0.40,
     minVolScale: 0.50,
     maxVolScale: 1.55,
+    dirVolCapShare: 0.40,
+    dirMinScale: 0.35,
+    dirMaxScale: 1.00,
+    neutTargetMult: 0.94,
+    neutMinScale: 0.45,
+    neutMaxScale: 2.80,
+    portVolCeilingMult: 1.05,
+    neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
     ddBrakeStartPct: 12,
     ddBrakeEndPct: 26,
     ddBrakeFloor: 0.55,
-    defaultLeverage: 3,
-    maxLeverage: 3,
+    ddBrakeDirFloor: 0.22,
+    ddBrakeNeutFloor: 0.78,
+    maxMarginUsage: 95,
+    defaultLeverage: 4,
+    maxLeverage: 4,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
-    carryRebalanceHours: 72,
+    carryRebalanceHours: 24,
+    carryTrancheAlpha: 0.35,
+    flowAttnRebalanceHours: 24,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
@@ -1504,13 +1550,14 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'conservative',
     label: '稳健 · 控波24%',
     shortLabel: '稳健',
-    tagline: '低波控波24% · 10%→22%平滑制动 · 控制回撤优先',
+    tagline: 'V5低波分舱控波24% · 10%→22%方向优先制动 · 总杠杆≤1.6x / 逐仓≤3x',
     description:
-      '稳健控撤档：目标年化波动 24%，总杠杆封顶 1.3x，回撤 10% 起平滑减速至 0.50x 风险暴露。',
-    maxGrossLeverage: 1.3,
+      'V5 稳健控撤档：目标年化波动 24%，总杠杆封顶 1.6x，单仓逐仓上限 3x，回撤 10% 起优先收紧方向舱（地板 0.20x）同时保留中性收息。',
+    maxGrossLeverage: 1.6,
     ctaScale: 0.45,
     carryScale: 0.65,
     csmomScale: 0.22,
+    flowAttnScale: 0.22,
     maxSingleWeight: 0.22,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
@@ -1519,14 +1566,27 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     targetPortAnnVol: 0.24,
     minVolScale: 0.55,
     maxVolScale: 1.35,
+    dirVolCapShare: 0.40,
+    dirMinScale: 0.35,
+    dirMaxScale: 1.00,
+    neutTargetMult: 0.94,
+    neutMinScale: 0.45,
+    neutMaxScale: 2.80,
+    portVolCeilingMult: 1.05,
+    neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
     ddBrakeStartPct: 10,
     ddBrakeEndPct: 22,
     ddBrakeFloor: 0.50,
-    defaultLeverage: 2,
+    ddBrakeDirFloor: 0.20,
+    ddBrakeNeutFloor: 0.72,
+    maxMarginUsage: 90,
+    defaultLeverage: 3,
     maxLeverage: 3,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
-    carryRebalanceHours: 72,
+    carryRebalanceHours: 24,
+    carryTrancheAlpha: 0.35,
+    flowAttnRebalanceHours: 24,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
@@ -1538,13 +1598,14 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'balanced',
     label: '平衡 · 控波32%',
     shortLabel: '平衡',
-    tagline: '三引擎控波32% · 12%→25%平滑制动 · 收益与回撤经典均衡',
+    tagline: 'V5四引擎分舱控波32% · 11%→24%方向优先制动 · 总杠杆≤2.2x / 逐仓≤4x',
     description:
-      '经典平衡档：目标年化波动 32%，总杠杆封顶 1.7x，回撤 12% 起平滑制动至 0.55x，兼顾夏普与稳定复利。',
-    maxGrossLeverage: 1.7,
+      'V5 经典平衡档：目标年化波动 32%，总杠杆封顶 2.2x，回撤 11%→24% 方向优先制动（方向 0.22x / 中性 0.75x），兼顾高夏普与低回撤复利。',
+    maxGrossLeverage: 2.2,
     ctaScale: 0.58,
     carryScale: 0.80,
     csmomScale: 0.28,
+    flowAttnScale: 0.28,
     maxSingleWeight: 0.26,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
@@ -1553,14 +1614,27 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     targetPortAnnVol: 0.32,
     minVolScale: 0.55,
     maxVolScale: 1.40,
-    ddBrakeStartPct: 12,
-    ddBrakeEndPct: 25,
+    dirVolCapShare: 0.40,
+    dirMinScale: 0.35,
+    dirMaxScale: 1.00,
+    neutTargetMult: 0.94,
+    neutMinScale: 0.45,
+    neutMaxScale: 2.80,
+    portVolCeilingMult: 1.05,
+    neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
+    ddBrakeStartPct: 11,
+    ddBrakeEndPct: 24,
     ddBrakeFloor: 0.55,
-    defaultLeverage: 3,
-    maxLeverage: 3,
+    ddBrakeDirFloor: 0.22,
+    ddBrakeNeutFloor: 0.75,
+    maxMarginUsage: 92,
+    defaultLeverage: 4,
+    maxLeverage: 4,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
-    carryRebalanceHours: 72,
+    carryRebalanceHours: 24,
+    carryTrancheAlpha: 0.35,
+    flowAttnRebalanceHours: 24,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
@@ -1572,14 +1646,15 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'aggressive',
     label: '进取 · 控波48%',
     shortLabel: '进取',
-    tagline: '高复利控波48% · 15%→30%平滑制动 · 动态杠杆≤2.4x',
+    tagline: 'V5高复利分舱控波48% · 12%→25%方向优先制动 · 总杠杆≤3.1x / 逐仓≤4x',
     description:
-      '高复利进攻档：目标年化波动 48%，总杠杆封顶 2.4x，回撤 15% 起平滑制动至 0.60x，放大长期复利弹性。',
-    maxGrossLeverage: 2.4,
+      'V5 高复利进攻档：目标年化波动 48%，总杠杆封顶 3.1x，单币上限 32%，回撤 12%→25% 方向优先制动（方向 0.20x / 中性 0.72x），放大长期复利弹性。',
+    maxGrossLeverage: 3.1,
     ctaScale: 0.72,
     carryScale: 0.98,
     csmomScale: 0.36,
-    maxSingleWeight: 0.30,
+    flowAttnScale: 0.36,
+    maxSingleWeight: 0.32,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
     catastropheStopMinPct: 16,
@@ -1587,14 +1662,27 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     targetPortAnnVol: 0.48,
     minVolScale: 0.55,
     maxVolScale: 1.55,
-    ddBrakeStartPct: 15,
-    ddBrakeEndPct: 30,
-    ddBrakeFloor: 0.60,
-    defaultLeverage: 3,
-    maxLeverage: 3,
+    dirVolCapShare: 0.40,
+    dirMinScale: 0.35,
+    dirMaxScale: 1.00,
+    neutTargetMult: 0.94,
+    neutMinScale: 0.45,
+    neutMaxScale: 2.80,
+    portVolCeilingMult: 1.05,
+    neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
+    ddBrakeStartPct: 12,
+    ddBrakeEndPct: 25,
+    ddBrakeFloor: 0.50,
+    ddBrakeDirFloor: 0.20,
+    ddBrakeNeutFloor: 0.72,
+    maxMarginUsage: 95,
+    defaultLeverage: 4,
+    maxLeverage: 4,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
-    carryRebalanceHours: 72,
+    carryRebalanceHours: 24,
+    carryTrancheAlpha: 0.35,
+    flowAttnRebalanceHours: 24,
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
@@ -1620,20 +1708,19 @@ export function portfolioQuantProfileFor(
 }
 
 /**
- * 构建 V4.5 组合量化模式的默认 `StrategyConfig`（新建默认旗舰 `'adaptive'`，零 LLM，100% 对齐物理安全底线）。
+ * 构建 V5 组合量化模式的默认 `StrategyConfig`（新建默认旗舰 `'adaptive'`，零 LLM，100% 对齐物理安全底线）。
  */
 export function buildPortfolioQuantDefaultConfig(
   profile: PortfolioQuantProfileId = DEFAULT_PORTFOLIO_QUANT_PROFILE,
 ): StrategyConfig {
   const spec = portfolioQuantProfileFor(profile);
-  // 留足 10pp 缓冲以容纳 25% 死区漂移与 2.4x 进取档单币 30% 上限，防 RiskEngine 误拒合法调仓
+  // 留足 10pp 缓冲以容纳 25% 死区漂移与进取档单币 32% 上限，防 RiskEngine 误拒合法调仓
   const singleRatioCap = Math.min(0.50, Math.round((spec.maxSingleWeight + 0.10) * 100) / 100);
-  // 2.2x–2.4x 高档在部分高波山寨降为 2x 安全逐仓杠杆时保证金占用可达 85%–93%，放宽至 95% 避免误拒
-  const maxMarginUsage = spec.maxGrossLeverage >= 2.2 ? 95 : 90;
+  const maxMarginUsage = spec.maxMarginUsage;
   return StrategyConfigSchema.parse({
-    name: `V4 组合量化（${spec.label}）`,
+    name: `V5 组合量化（${spec.label}）`,
     description:
-      '自研三引擎全天候机构组合量化（7d/3d 资金费拥挤度套利 + Top12 宏观 CTA 趋势 + 5d 跨截面动量 · 协方差控波与平滑回撤制动 · 零 LLM）',
+      '自研四引擎分舱控波机构组合量化（Carry 3.0 24h分批 + Trend 3.0 + CSMOM 5d + 量价秩序流突破 · Dual-Pod 控波与方向优先回撤制动 · 零 LLM）',
     tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
     managedRiskProfile: spec.id,
     coinSource: {
@@ -1661,7 +1748,7 @@ export function buildPortfolioQuantDefaultConfig(
       minPositionSize: 5,
       minRiskRewardRatio: 0,
       minConfidence: 0,
-      // 单币最大权重 30% × 24% 自适应灾难止损上限 = 7.2% 权益风险，给 8% 安全上限不误拦合法组合仓
+      // 单币最大权重 32% × 24% 自适应灾难止损上限 = 7.68% 权益风险，给 8% 安全上限不误拦合法组合仓
       riskPerTradePercent: 8,
       marginBasedLimit: false,
       requireStopLoss: true,

@@ -1,18 +1,16 @@
 /**
- * AutoQuant V4.5 引擎 A：Carry 2.0 跨截面多周期资金费拥挤度套利（`packages/server/src/v4/carrySleeve.ts`）
+ * AutoQuant V5 引擎 A：Carry 3.0 跨截面资金费夏普持久度 + 24h 连续重叠分批套利（`packages/server/src/v4/carrySleeve.ts`）
  *
- * V4.5 实证升级要点（4 年 45 币 + 16 币未见新世代 + 10 币小池全面验证）：
- *   1. 多周期因果资金费持久度评分：`0.40 * clamp(f3 * 7/3, ±5%) + 0.60 * clamp(f7, ±5%)`，
- *      既保留 7d 稳定拥挤度排序，又及时响应近 3d 费率反转并削平极端异常值；
- *   2. 有效波动率定仓：`volEff = max(vol5d, vol20d)`，遇突发暴波即时缩权；
- *   3. 迭代注水单腿集中度封顶（Water-Filling Leg Cap）：单腿单币占比封顶 `min(0.45, 1.35 / leg.length)`
- *      （K=5 → 27.0%、K=4 → 33.8%、K=3 → 45.0%），消除安静单币独占 40–59% 腿权重隐患；
- *   4. 非对称崩盘 / 死猫跳过滤器：
- *      - 仅阻断极端恐慌崩盘接飞刀做多（`(ret7d<-28% && dd30d<-40% && <EMA120) || (vol5/20>2.0 && ret7d<-18%)`），
- *        保留常规下跌轧空 Alpha；
- *      - 阻断滞后费率追空已大跌标的（`ret7d < -15%`），规避死猫跳亏损陷阱；
- *   5. 小宇宙自适应安全护栏：`effK = max(2, min(k, floor(N/4)))`、`effHold = max(effK, min(holdRank, floor(N*0.40)))`，
- *      10 币小池同样稳健出单不瘫痪。
+ * V5 实证升级要点（4Y-45 + 2Y-35 + U16 + 6 相位日内对称 + 嵌套 WFO 认证）：
+ *   1. 资金费夏普持久度融合评分：
+ *      - `rawCarry = 0.40 * clamp(f3 * 7/3, ±5%) + 0.60 * clamp(f7, ±5%)`；
+ *      - `fSharpe = rawCarry / max(std_f7d * 21, fFloor)`（`fFloor = 0.0015`），识别结构性粘性费率与单棒噪声；
+ *      - `score = 0.50 * z(rawCarry) + 0.50 * z(fSharpe)`（跨截面 z-score 钳制于 `[-3, +3]`）；
+ *   2. 连续 24h 重叠分批模式（`continuous: true, trancheAlpha: 0.35`）：
+ *      - 选取多空两端满足 `|z| > 0.25` 的前 `min(floor(N/3), effK+3)` 标的，按 `|z| * invVol` 迭代注水封顶，
+ *        每日与前一日分批权重做 `trancheAlpha = 0.35` EMA 平滑并归零已止损/新拦截标的，彻底消除 72h 相位彩票与日内悬崖；
+ *      - 兼容 V4.5 离散迟滞模式（当未传入 `continuous` / `prevTrancheWeights` / `trancheAlpha` 时保持离散 Top/Bottom K 迟滞输出）；
+ *   3. 完整保留 V4.5 非对称崩盘/死猫跳过滤、有效波动率 `max(vol5d, vol20d)` 与单腿注水封顶。
  */
 
 import type { Kline } from '@aq/shared';
@@ -21,6 +19,9 @@ export const V4_CARRY_FUNDING_WINDOW_MS = 7 * 24 * 3_600_000;
 export const V4_CARRY_FUNDING_SHORT_WINDOW_MS = 3 * 24 * 3_600_000;
 export const V4_CARRY_BASE_GROSS = 1.2;
 export const V4_CARRY_MIN_BARS_4H = 180;
+export const V5_CARRY_WFSH = 0.50;
+export const V5_CARRY_FFLOOR = 0.0015;
+export const V5_CARRY_TRANCHE_ALPHA = 0.35;
 
 const MIN_BAR_VOL = 0.005;
 const FUNDING_CLAMP_ABS = 0.05;
@@ -42,8 +43,14 @@ export interface CarrySymbolInput {
 
 export interface CarryDiagnosticRow {
   symbol: string;
-  /** 多周期资金费持久度综合得分：`0.40 * clamp(f3*7/3, ±0.05) + 0.60 * clamp(f7, ±0.05)`。 */
+  /** Carry 3.0 资金费夏普持久度综合得分：`0.50 * z(rawCarry) + 0.50 * z(fSharpe)`（`wFSh=0` 时退化为 z(rawCarry)）。 */
   score: number;
+  /** 原始多周期资金费混合值：`0.40 * clamp(f3*7/3, ±0.05) + 0.60 * clamp(f7, ±0.05)`。 */
+  rawCarry: number;
+  /** 资金费夏普比率：`rawCarry / max(fundingStd7d * 21, fFloor)`。 */
+  fSharpe: number;
+  /** 近 7 日资金费标准差（样本 < 6 时为 `null`）。 */
+  fundingStd7d: number | null;
   /** 近 3 日累计资金费率（小数）。 */
   funding3d: number;
   /** 近 7 日累计资金费率（小数，如 0.0045 表示 7 天累计 +0.45%）。 */
@@ -83,6 +90,21 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+/**
+ * 跨截面 z-score 标准化（钳制于 `[-3, +3]`；样本 < 3 返回全 0）。
+ */
+export function zNormScores(arr: readonly number[]): number[] {
+  const n = arr.length;
+  if (n < 3) return arr.map(() => 0);
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) sum += arr[i]!;
+  const m = sum / n;
+  let v = 0;
+  for (let i = 0; i < n; i += 1) v += (arr[i]! - m) ** 2;
+  const sd = Math.sqrt(v / Math.max(1, n - 1)) || 1e-9;
+  return arr.map((x) => clamp((x - m) / sd, -3, 3));
+}
+
 function emaLast(values: readonly number[], period: number): number | null {
   if (values.length < period || period < 2) return null;
   const k = 2 / (period + 1);
@@ -96,17 +118,17 @@ function emaLast(values: readonly number[], period: number): number | null {
 }
 
 /**
- * 计算严格因果的滚动窗口累计资金费（按秒级时间戳去重，只计入 `(nowMs - windowMs, nowMs]`）。
+ * 计算严格因果的滚动窗口累计资金费与标准差（按秒级时间戳去重，只计入 `(nowMs - windowMs, nowMs]`）。
  */
-export function computeTrailingFundingSum(
+export function computeTrailingFundingStats(
   history: readonly FundingPoint[],
   nowMs: number,
   windowMs = V4_CARRY_FUNDING_WINDOW_MS,
-): { sum: number; count: number } {
+): { sum: number; count: number; std: number | null } {
   const cutoff = nowMs - windowMs;
   const seenSec = new Set<number>();
+  const vals: number[] = [];
   let sum = 0;
-  let count = 0;
   for (const row of history) {
     if (!Number.isFinite(row.fundingTime) || !Number.isFinite(row.fundingRate)) continue;
     if (row.fundingTime > nowMs || row.fundingTime <= cutoff) continue;
@@ -114,8 +136,28 @@ export function computeTrailingFundingSum(
     if (seenSec.has(secKey)) continue;
     seenSec.add(secKey);
     sum += row.fundingRate;
-    count += 1;
+    vals.push(row.fundingRate);
   }
+  const n = vals.length;
+  let std: number | null = null;
+  if (n >= 6) {
+    const m = sum / n;
+    let s2 = 0;
+    for (let i = 0; i < n; i += 1) s2 += (vals[i]! - m) ** 2;
+    std = Math.sqrt(Math.max(1e-14, s2 / n));
+  }
+  return { sum, count: n, std };
+}
+
+/**
+ * 计算严格因果的滚动窗口累计资金费（按秒级时间戳去重，只计入 `(nowMs - windowMs, nowMs]`）。
+ */
+export function computeTrailingFundingSum(
+  history: readonly FundingPoint[],
+  nowMs: number,
+  windowMs = V4_CARRY_FUNDING_WINDOW_MS,
+): { sum: number; count: number } {
+  const { sum, count } = computeTrailingFundingStats(history, nowMs, windowMs);
   return { sum, count };
 }
 
@@ -257,7 +299,13 @@ export function waterfillLegWeights(
 }
 
 /**
- * 计算引擎 A（Carry 2.0 跨截面多周期资金费拥挤度套利）目标权重与最新迟滞持仓名单（纯函数）。
+ * 计算引擎 A（Carry 3.0 资金费夏普持久度 + 可选 24h 连续重叠分批套利）目标权重与最新持仓名单（纯函数）。
+ *
+ * 向后兼容语义：
+ *   - 始终采用 Carry 3.0 资金费夏普持久度得分（`0.50 * z(rawCarry) + 0.50 * z(fSharpe)`）；
+ *   - 当传入 `continuous: true`、或提供 `prevTrancheWeights` / `trancheAlpha` 时，自动启用 V5 24h 连续重叠分批模式
+ *     （`|z| > 0.25` 连续选币 + `trancheAlpha = 0.35` EMA 平滑 + 归零已止损/新拦截标的）；
+ *   - 未传入上述参数时，保持离散 Top-K/Bottom-K 迟滞模式以向后兼容存量调用方与旧测试。
  */
 export function computeCarrySleeveWeights(input: {
   items: readonly CarrySymbolInput[];
@@ -266,8 +314,20 @@ export function computeCarrySleeveWeights(input: {
   holdRank: number;
   prevHeldLongs: readonly string[];
   prevHeldShorts: readonly string[];
-  /** 引擎基础总杠杆（默认 1.2，即多头 +0.6 / 空头 -0.6，后续再由档位 `carryScale` 缩放）。 */
+  /** 引擎基础总杠杆（默认 1.2，即多头 +0.6 / 空头 -0.6）。 */
   baseGross?: number;
+  /** Carry 3.0 资金费夏普权重（默认 0.50）。 */
+  wFSh?: number;
+  /** Carry 3.0 资金费标准差地板（默认 0.0015）。 */
+  fFloor?: number;
+  /** 是否启用 V5 连续 `|z|>0.25` 选币模式（提供 `prevTrancheWeights` 或 `trancheAlpha` 时默认 `true`，否则默认 `false`）。 */
+  continuous?: boolean;
+  /** 上一轮 24h 连续分批权重（提供后按 `trancheAlpha` 做重叠分批 EMA 平滑）。 */
+  prevTrancheWeights?: ReadonlyMap<string, number> | null;
+  /** 24h 重叠分批 EMA 平滑系数（启用连续分批模式时默认 0.35；设为 1.0 关闭平滑）。 */
+  trancheAlpha?: number;
+  /** 同周期已触发硬止损/强平的标的集合（EMA 平滑时强制清零禁止接飞刀）。 */
+  stoppedSymbols?: ReadonlySet<string> | null;
   /** 是否严格要求 30 天成熟度（默认 `true`，要求 ≥ 180 根 4h K 线；传 `false` 时允许旧测试 61 根起）。 */
   requireMaturity?: boolean;
   /** 显式覆盖最小 4h K 线数（默认 180；`requireMaturity: false` 时回落 61）。 */
@@ -276,6 +336,19 @@ export function computeCarrySleeveWeights(input: {
   const k = Math.max(1, Math.floor(input.k));
   const holdRank = Math.max(k, Math.floor(input.holdRank));
   const baseGross = input.baseGross ?? V4_CARRY_BASE_GROSS;
+  const wFSh = clamp(input.wFSh ?? V5_CARRY_WFSH, 0, 1);
+  const fFloor =
+    input.fFloor !== undefined && Number.isFinite(input.fFloor) && input.fFloor > 0
+      ? input.fFloor
+      : V5_CARRY_FFLOOR;
+  const hasTrancheHint =
+    input.prevTrancheWeights !== undefined || input.trancheAlpha !== undefined;
+  const continuous = input.continuous ?? hasTrancheHint;
+  const trancheAlpha = clamp(
+    input.trancheAlpha ?? (continuous ? V5_CARRY_TRANCHE_ALPHA : 1.0),
+    0.05,
+    1.0,
+  );
   const minBars =
     input.minBars !== undefined
       ? Math.max(61, Math.floor(input.minBars))
@@ -285,9 +358,12 @@ export function computeCarrySleeveWeights(input: {
 
   const ranked: Array<{
     symbol: string;
+    rawCarry: number;
+    fSharpe: number;
     score: number;
     funding3d: number;
     funding7d: number;
+    fundingStd7d: number | null;
     fundingCount: number;
     vol5d: number | null;
     vol20d: number;
@@ -311,8 +387,12 @@ export function computeCarrySleeveWeights(input: {
     const lastClose = bars[lastIdx]!.close;
     if (!Number.isFinite(lastClose) || lastClose <= 0) continue;
 
-    const trailing7d = computeTrailingFundingSum(item.fundingHistory, input.nowMs, V4_CARRY_FUNDING_WINDOW_MS);
-    const trailing3d = computeTrailingFundingSum(
+    const trailing7d = computeTrailingFundingStats(
+      item.fundingHistory,
+      input.nowMs,
+      V4_CARRY_FUNDING_WINDOW_MS,
+    );
+    const trailing3d = computeTrailingFundingStats(
       item.fundingHistory,
       input.nowMs,
       V4_CARRY_FUNDING_SHORT_WINDOW_MS,
@@ -321,6 +401,7 @@ export function computeCarrySleeveWeights(input: {
     let funding7d = trailing7d.sum;
     let funding3d = trailing3d.sum;
     let fundingCount = trailing7d.count;
+    const fundingStd7d = trailing7d.std;
 
     if (fundingCount === 0) {
       if (
@@ -338,7 +419,10 @@ export function computeCarrySleeveWeights(input: {
 
     const f3Eq7 = clamp(funding3d * (7 / 3), -FUNDING_CLAMP_ABS, FUNDING_CLAMP_ABS);
     const f7Cl = clamp(funding7d, -FUNDING_CLAMP_ABS, FUNDING_CLAMP_ABS);
-    const score = 0.40 * f3Eq7 + 0.60 * f7Cl;
+    const rawCarry = 0.40 * f3Eq7 + 0.60 * f7Cl;
+    const denomStd =
+      fundingStd7d !== null ? Math.max(fundingStd7d * 21, fFloor) : Math.max(0.0002 * 21, fFloor);
+    const fSharpe = rawCarry / denomStd;
 
     // 非对称崩盘 / 死猫跳过滤器（1:1 严格对齐实证公式）
     const ret7dBase = lastIdx >= 42 ? bars[lastIdx - 42]!.close : NaN;
@@ -365,9 +449,12 @@ export function computeCarrySleeveWeights(input: {
 
     ranked.push({
       symbol: item.symbol,
-      score,
+      rawCarry,
+      fSharpe,
+      score: rawCarry,
       funding3d,
       funding7d,
+      fundingStd7d,
       fundingCount,
       vol5d,
       vol20d,
@@ -379,12 +466,21 @@ export function computeCarrySleeveWeights(input: {
     });
   }
 
-  // 升序排列：index 0 = 资金费得分最低/最负（做多），index N-1 = 得分最高（做空）；平局按字典序打破
-  ranked.sort((a, b) => (a.score !== b.score ? a.score - b.score : a.symbol.localeCompare(b.symbol)));
-
   const n = ranked.length;
   const effK = Math.max(2, Math.min(k, Math.floor(n / 4)));
   const effHold = Math.max(effK, Math.min(holdRank, Math.floor(n * 0.40)));
+
+  // 计算 Carry 3.0 跨截面资金费夏普持久度综合得分：0.50 * z(rawCarry) + 0.50 * z(fSharpe)
+  if (n >= 3) {
+    const zRaw = zNormScores(ranked.map((r) => r.rawCarry));
+    const zFsh = zNormScores(ranked.map((r) => r.fSharpe));
+    for (let i = 0; i < n; i += 1) {
+      ranked[i]!.score = (1 - wFSh) * zRaw[i]! + wFSh * zFsh[i]!;
+    }
+  }
+
+  // 升序排列：index 0 = 资金费得分最低/最负（做多），index N-1 = 得分最高（做空）；平局按字典序打破
+  ranked.sort((a, b) => (a.score !== b.score ? a.score - b.score : a.symbol.localeCompare(b.symbol)));
 
   if (n < 2 * effK + 2) {
     return {
@@ -394,6 +490,9 @@ export function computeCarrySleeveWeights(input: {
       diagnostics: ranked.map((r, idx) => ({
         symbol: r.symbol,
         score: r.score,
+        rawCarry: r.rawCarry,
+        fSharpe: r.fSharpe,
+        fundingStd7d: r.fundingStd7d,
         funding3d: r.funding3d,
         funding7d: r.funding7d,
         fundingCount: r.fundingCount,
@@ -418,68 +517,113 @@ export function computeCarrySleeveWeights(input: {
 
   const prevLongSet = new Set(input.prevHeldLongs);
   const prevShortSet = new Set(input.prevHeldShorts);
+  const halfGross = baseGross / 2;
 
-  // 迟滞保留（被非对称过滤拦截的标的不得保留）
+  let targetWeights = new Map<string, number>();
   const nextLongSet = new Set<string>();
   const nextShortSet = new Set<string>();
-  for (const sym of input.prevHeldLongs) {
-    const idx = rankMap.get(sym);
-    const row = rowMap.get(sym);
-    if (idx !== undefined && row && idx < effHold && !row.blockLong && nextLongSet.size < effK) {
-      nextLongSet.add(sym);
+
+  if (continuous) {
+    const topN = Math.min(Math.floor(n / 3), effK + 3);
+    const ls = ranked.filter((r) => !r.blockLong && r.score < -0.25).slice(0, topN);
+    const ss = ranked.filter((r) => !r.blockShort && r.score > 0.25).slice(-topN);
+    if (ls.length >= 2 && ss.length >= 2) {
+      const sharesL = waterfillLegWeights(
+        ls.map((r) => ({ symbol: r.symbol, invVol: -r.score * r.invVol })),
+        Math.min(0.45, 1.35 / ls.length),
+      );
+      const sharesS = waterfillLegWeights(
+        ss.map((r) => ({ symbol: r.symbol, invVol: r.score * r.invVol })),
+        Math.min(0.45, 1.35 / ss.length),
+      );
+      for (const [sym, share] of sharesL.entries()) targetWeights.set(sym, +share * halfGross);
+      for (const [sym, share] of sharesS.entries()) targetWeights.set(sym, -share * halfGross);
+      for (const r of ls) nextLongSet.add(r.symbol);
+      for (const r of ss) nextShortSet.add(r.symbol);
     }
-  }
-  for (const sym of input.prevHeldShorts) {
-    const idx = rankMap.get(sym);
-    const row = rowMap.get(sym);
-    if (
-      idx !== undefined &&
-      row &&
-      idx >= n - effHold &&
-      !row.blockShort &&
-      !nextLongSet.has(sym) &&
-      nextShortSet.size < effK
-    ) {
-      nextShortSet.add(sym);
+  } else {
+    // 迟滞保留（被非对称过滤拦截的标的不得保留）
+    for (const sym of input.prevHeldLongs) {
+      const idx = rankMap.get(sym);
+      const row = rowMap.get(sym);
+      if (idx !== undefined && row && idx < effHold && !row.blockLong && nextLongSet.size < effK) {
+        nextLongSet.add(sym);
+      }
+    }
+    for (const sym of input.prevHeldShorts) {
+      const idx = rankMap.get(sym);
+      const row = rowMap.get(sym);
+      if (
+        idx !== undefined &&
+        row &&
+        idx >= n - effHold &&
+        !row.blockShort &&
+        !nextLongSet.has(sym) &&
+        nextShortSet.size < effK
+      ) {
+        nextShortSet.add(sym);
+      }
+    }
+
+    // 补齐空槽至 effK 个（跳过被过滤拦截的标的）
+    for (let i = 0; i < n && nextLongSet.size < effK; i += 1) {
+      const row = ranked[i]!;
+      if (!nextShortSet.has(row.symbol) && !row.blockLong) {
+        nextLongSet.add(row.symbol);
+      }
+    }
+    for (let i = n - 1; i >= 0 && nextShortSet.size < effK; i -= 1) {
+      const row = ranked[i]!;
+      if (!nextLongSet.has(row.symbol) && !row.blockShort) {
+        nextShortSet.add(row.symbol);
+      }
+    }
+
+    const longs = [...nextLongSet].map((s) => rowMap.get(s)!);
+    const shorts = [...nextShortSet].map((s) => rowMap.get(s)!);
+    if (longs.length > 0) {
+      const legCapL = Math.min(0.45, 1.35 / longs.length);
+      const sharesL = waterfillLegWeights(longs, legCapL);
+      for (const [sym, share] of sharesL.entries()) {
+        targetWeights.set(sym, +share * halfGross);
+      }
+    }
+    if (shorts.length > 0) {
+      const legCapS = Math.min(0.45, 1.35 / shorts.length);
+      const sharesS = waterfillLegWeights(shorts, legCapS);
+      for (const [sym, share] of sharesS.entries()) {
+        targetWeights.set(sym, -share * halfGross);
+      }
     }
   }
 
-  // 补齐空槽至 effK 个（跳过被过滤拦截的标的）
-  for (let i = 0; i < n && nextLongSet.size < effK; i += 1) {
-    const row = ranked[i]!;
-    if (!nextShortSet.has(row.symbol) && !row.blockLong) {
-      nextLongSet.add(row.symbol);
+  let outWeights = targetWeights;
+  if (trancheAlpha < 1.0 && input.prevTrancheWeights && input.prevTrancheWeights.size > 0) {
+    const sm = new Map<string, number>();
+    let gross = 0;
+    const unionSyms = new Set<string>([...targetWeights.keys(), ...input.prevTrancheWeights.keys()]);
+    for (const sym of unionSyms) {
+      if (input.stoppedSymbols && input.stoppedSymbols.has(sym)) continue;
+      const r = rowMap.get(sym);
+      if (!r) continue;
+      let pVal = input.prevTrancheWeights.get(sym) ?? 0;
+      if ((pVal > 0 && r.blockLong) || (pVal < 0 && r.blockShort)) pVal = 0;
+      const w = trancheAlpha * (targetWeights.get(sym) ?? 0) + (1 - trancheAlpha) * pVal;
+      if (Math.abs(w) > 0.015) {
+        sm.set(sym, w);
+        gross += Math.abs(w);
+      }
     }
-  }
-  for (let i = n - 1; i >= 0 && nextShortSet.size < effK; i -= 1) {
-    const row = ranked[i]!;
-    if (!nextLongSet.has(row.symbol) && !row.blockShort) {
-      nextShortSet.add(row.symbol);
-    }
-  }
-
-  const longs = [...nextLongSet].map((s) => rowMap.get(s)!);
-  const shorts = [...nextShortSet].map((s) => rowMap.get(s)!);
-
-  const weights = new Map<string, number>();
-  const halfGross = baseGross / 2;
-  if (longs.length > 0) {
-    const legCapL = Math.min(0.45, 1.35 / longs.length);
-    const sharesL = waterfillLegWeights(longs, legCapL);
-    for (const [sym, share] of sharesL.entries()) {
-      weights.set(sym, +share * halfGross);
-    }
-  }
-  if (shorts.length > 0) {
-    const legCapS = Math.min(0.45, 1.35 / shorts.length);
-    const sharesS = waterfillLegWeights(shorts, legCapS);
-    for (const [sym, share] of sharesS.entries()) {
-      weights.set(sym, -share * halfGross);
+    if (gross > 1e-6) {
+      outWeights = new Map<string, number>();
+      for (const [sym, w] of sm.entries()) {
+        outWeights.set(sym, (w / gross) * baseGross);
+      }
     }
   }
 
   const diagnostics: CarryDiagnosticRow[] = ranked.map((r, idx) => {
-    const w = weights.get(r.symbol) ?? 0;
+    const w = outWeights.get(r.symbol) ?? 0;
     let hysteresis: CarryDiagnosticRow['hysteresis'] = 'none';
     if (nextLongSet.has(r.symbol)) {
       hysteresis = prevLongSet.has(r.symbol) ? 'kept' : 'entered';
@@ -491,6 +635,9 @@ export function computeCarrySleeveWeights(input: {
     return {
       symbol: r.symbol,
       score: r.score,
+      rawCarry: r.rawCarry,
+      fSharpe: r.fSharpe,
+      fundingStd7d: r.fundingStd7d,
       funding3d: r.funding3d,
       funding7d: r.funding7d,
       fundingCount: r.fundingCount,
@@ -505,7 +652,7 @@ export function computeCarrySleeveWeights(input: {
   });
 
   return {
-    weights,
+    weights: outWeights,
     heldLongs: [...nextLongSet],
     heldShorts: [...nextShortSet],
     diagnostics,

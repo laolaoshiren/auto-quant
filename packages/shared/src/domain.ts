@@ -2902,11 +2902,11 @@ export interface SectorBreadthView {
   computedAt?: string;
 }
 
-/** @public 公共契约：AutoQuant V4.5 三大机构子引擎标识（资金费套利 / 宏观趋势 / 跨截面动量）。 */
-export type V4SleeveId = 'carry' | 'trend' | 'csmom';
+/** @public 公共契约：AutoQuant V5 四大机构子引擎标识（资金费套利 / 宏观趋势 / 跨截面动量 / 量价秩序流突破）。 */
+export type V4SleeveId = 'carry' | 'trend' | 'csmom' | 'flow_attn';
 
-/** @public 公共契约：AutoQuant V4.5 单个标的的引擎归因类型（向后兼容双引擎 `both` 与多引擎 `multi` / `csmom`）。 */
-export type V4SleeveSource = 'both' | 'multi' | 'trend' | 'carry' | 'csmom' | 'untracked';
+/** @public 公共契约：AutoQuant V5 单个标的的引擎归因类型（向后兼容双引擎 `both` 与多引擎 `multi` / `csmom` / `flow_attn`）。 */
+export type V4SleeveSource = 'both' | 'multi' | 'trend' | 'carry' | 'csmom' | 'flow_attn' | 'untracked';
 
 /** @public 公共契约：AutoQuant V4.5 组合观察态市场姿态标识（与 #244 量化研究定义统一）。 */
 export type V4RegimeId = 'trending' | 'range_carry' | 'balanced_growth' | 'defensive';
@@ -2935,6 +2935,16 @@ export interface V4RegimeOverview {
   drawdownBrakeLabel: string;
   /** 组合对 BTC 的净 Beta 估计（缺失时为 `null`）。 */
   netBetaToBtc: number | null;
+  /** Dual-Pod 方向舱生效波动缩放系数（V5 可选）。 */
+  dirVolScale?: number;
+  /** Dual-Pod 市场中性舱生效波动缩放系数（V5 可选）。 */
+  neutVolScale?: number;
+  /** 危机反向 BTC Beta 钳制是否触发（V5 可选）。 */
+  crisisBetaClampActive?: boolean;
+  /** 危机反向 BTC Beta 钳制生效乘数（1.0 = 未触发，[0.25, 1.0]，V5 可选）。 */
+  crisisBetaClampScale?: number;
+  /** 近 72h 头部流动合约跨截面平均两两相关性（V5 可选）。 */
+  corr72h?: number | null;
 }
 
 /** AutoQuant V4.5 单个子引擎配比与换仓进度遥测项。 */
@@ -3038,6 +3048,8 @@ export interface V4AllocationOverviewItem {
   carryContribution: number;
   /** 引擎 C（5d 跨截面动量 CSMOM）对该币的目标权重贡献（已乘 csmomScale，正多负空）。 */
   csmomContribution?: number;
+  /** 引擎 D（量价秩序流突破：TBFA-48/72 + Engine E）对该币的目标权重贡献（正多负空，V5 可选）。 */
+  flowAttnContribution?: number;
   /** 激活该标的的所有子引擎列表（供多引擎归因与悬停明细拆解）。 */
   activeSleeves?: V4SleeveId[];
   /** 多引擎同币多空内部净额轧差省下的单边换手名义（USDT）。 */
@@ -3080,6 +3092,8 @@ export interface V4PortfolioOverview {
   carryScale: number;
   /** 引擎 C（5d 跨截面动量 CSMOM）基准缩放系数（V4.5 可选）。 */
   csmomScale?: number;
+  /** 引擎 D（量价秩序流突破）基准缩放系数（V5 可选）。 */
+  flowAttnScale?: number;
   maxSingleWeight: number;
   catastropheStopPct: number;
   deadbandRatio: number;
@@ -3087,12 +3101,16 @@ export interface V4PortfolioOverview {
   carryIntervalHours: number;
   /** 引擎 C（跨截面动量）换仓间隔（小时，V4.5 可选）。 */
   csmomIntervalHours?: number;
+  /** 引擎 D（量价秩序流突破）换仓间隔（小时，V5 可选）。 */
+  flowAttnIntervalHours?: number;
   lastTrendRebalanceMs: number;
   nextTrendRebalanceMs: number;
   lastCarryRebalanceMs: number;
   nextCarryRebalanceMs: number;
   lastCsmomRebalanceMs?: number;
   nextCsmomRebalanceMs?: number;
+  lastFlowAttnRebalanceMs?: number;
+  nextFlowAttnRebalanceMs?: number;
   capitalTier: {
     tierLabel: string;
     carryK: number;
@@ -3103,7 +3121,7 @@ export interface V4PortfolioOverview {
   heldCarryLongs: string[];
   heldCarryShorts: string[];
   skippedByMinNotional: string[];
-  /** 引擎版本（`1` = V4.0 双引擎，`2` = V4.5 三引擎机构版）。 */
+  /** 引擎版本（`1` = V4.0 双引擎，`2` = V4.5 三引擎机构版，`3` = V5 四引擎分舱控波版）。 */
   engineVersion?: number;
   /** 市场姿态、事前协方差控波与平滑回撤制动遥测块。 */
   regime?: V4RegimeOverview;
@@ -3130,6 +3148,8 @@ export interface V4PortfolioOverview {
     carryGrossWeight: number;
     csmomNetWeight?: number;
     csmomGrossWeight?: number;
+    flowAttnNetWeight?: number;
+    flowAttnGrossWeight?: number;
     openCount: number;
     targetCount: number;
   };

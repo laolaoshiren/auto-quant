@@ -19,10 +19,16 @@ import {
   clearV4OpenFundingCacheForTest,
   clearV4PortfolioState,
   computeCarrySleeveWeights,
+  computeCausalBtcBetaMap,
+  computeCrossSectionalCorrelation4h,
   computeCsmomSleeveWeights,
   computeDailyVol4h,
+  computeDualPodPortfolioRiskScaling,
   computeEffectiveVol4h,
+  computeEngineEAttentionVolWeights,
   computeExAntePortfolioVol,
+  computeFlowAttnSleeveWeights,
+  computeMaxSafeStopPctForLeverage,
   computeMedianDailyDollarVol,
   computeNext1hFundingCacheExpiryMs,
   computeNext4hCacheExpiryMs,
@@ -30,7 +36,9 @@ import {
   computePortfolioRiskScaling,
   computeRealizedVol20d4h,
   computeRealizedVolNd4h,
+  computeSafeAddStopPct,
   computeSafeIsolatedLeverage,
+  computeTbfaSleeveWeights,
   computeTrailingFundingSum,
   computeTrendSleeveWeights,
   computeVolAdaptiveStopPct,
@@ -40,9 +48,11 @@ import {
   fetch7dFundingShared,
   fetchPremiumIndexShared,
   fetchTicker24hShared,
+  filterSmallCapNeutralPool,
   readV4PortfolioState,
   resolveV4CapitalTier,
   selectV4Universe,
+  V4_MAX_MIN_NOTIONAL_EQUITY_RATIO,
   V4_MIN_LISTING_AGE_MS,
   V4_MIN_LISTING_BARS_4H,
   warmOpenFundingHistory,
@@ -218,20 +228,46 @@ test('V4.5 universe: 资金自适应过滤 + 30天上市成熟度硬闸门 + 已
     nowMs,
     heldSymbols: new Set(['HELDNEWUSDT']),
   });
+  assert.equal(V4_MAX_MIN_NOTIONAL_EQUITY_RATIO, 0.25);
   assert.deepEqual(small.skippedByMinNotional, ['BTCUSDT']);
   assert.deepEqual(small.skippedByMaturity, ['NEWBARUSDT', 'NEWDATEUSDT']);
   assert.deepEqual(small.carrySymbols, ['ETHUSDT', 'SOLUSDT', 'HELDNEWUSDT']);
   assert.deepEqual(small.trendSymbols, ['ETHUSDT', 'SOLUSDT']);
-  assert.equal(small.capitalTier.carryK, 3);
-  assert.equal(small.capitalTier.maxPositions, 8);
+  assert.equal(small.capitalTier.carryK, 5);
+  assert.equal(small.capitalTier.carryHoldRank, 10);
+  assert.equal(small.capitalTier.maxPositions, 14);
 
-  const medium = selectV4Universe({ candidates: cands, equityUsd: 350, nowMs });
+  // < $250U 中性池优先过滤 minNotional <= max($10, 12% * eq)（满足 >= 14 币时剔除 $20 币但保留在 trendSymbols）
+  const richSmallCands = [
+    ...cands,
+    ...Array.from({ length: 15 }, (_, idx) => ({
+      symbol: `ALT${String(idx).padStart(2, '0')}USDT`,
+      price: 1,
+      avgDailyDollarVolUsd: 2e8 - idx * 1e6,
+      minNotionalUsd: 6,
+      bars4hCount: 300,
+      onboardDate: nowMs - 200 * 86_400_000,
+    })),
+  ];
+  const smallParity = selectV4Universe({
+    candidates: richSmallCands,
+    equityUsd: 100,
+    nowMs,
+  });
+  assert.ok(smallParity.trendSymbols.includes('ETHUSDT'), 'ETH ($20 <= 25% of $100) 应保留在 Trend 池');
+  assert.ok(!smallParity.carrySymbols.includes('ETHUSDT'), 'ETH ($20 > max($10, 12%*$100)=$12) 在 ≥14 币时应从中性池滤除');
+  assert.ok(smallParity.liquidSymbols.includes('ETHUSDT'), 'liquidSymbols 应保留全部全局合格标的供相关性计算');
+  assert.equal(filterSmallCapNeutralPool(['A', 'B'], 100, (s) => (s === 'A' ? 20 : 6)).length, 2, '<14 币时自动回退全池');
+
+  const medium = selectV4Universe({ candidates: cands, equityUsd: 400, nowMs });
   assert.deepEqual(medium.skippedByMinNotional, []);
   assert.ok(medium.trendSymbols.includes('BTCUSDT'));
   assert.ok(medium.skippedByMaturity.includes('HELDNEWUSDT'));
-  assert.equal(medium.capitalTier.carryK, 4);
-  assert.equal(medium.capitalTier.maxPositions, 12);
+  assert.equal(medium.capitalTier.carryK, 5);
+  assert.equal(medium.capitalTier.maxPositions, 16);
 
+  assert.equal(resolveV4CapitalTier(249).maxPositions, 14);
+  assert.equal(resolveV4CapitalTier(250).maxPositions, 16);
   assert.equal(resolveV4CapitalTier(1000).carryK, 5);
   assert.equal(resolveV4CapitalTier(1000).maxPositions, 16);
 });
@@ -354,13 +390,14 @@ test('V4.5 carry sleeve: 因果资金费多周期得分 + 30d 成熟度 + 迟滞
   assert.ok(Math.abs(sumLong - 0.6) < 1e-6);
   assert.ok(Math.abs(sumShort + 0.6) < 1e-6);
 
-  // 验证 3d+7d 混合得分与异常值 ±0.05 钳制
+  // 验证 3d+7d 原始混合得分 rawCarry 与 Carry 3.0 资金费夏普 z-score 综合得分
   const diag0 = smallPool.diagnostics.find((d) => d.symbol === 'S00USDT')!;
   const expectedF3 = -4.5 * 0.0005 * 2;
   const expectedF7 = -4.5 * 0.0005 * 3;
   assert.ok(Math.abs(diag0.funding3d - expectedF3) < 1e-12);
   assert.ok(Math.abs(diag0.funding7d - expectedF7) < 1e-12);
-  assert.ok(Math.abs(diag0.score - (0.4 * expectedF3 * (7 / 3) + 0.6 * expectedF7)) < 1e-12);
+  assert.ok(Math.abs(diag0.rawCarry - (0.4 * expectedF3 * (7 / 3) + 0.6 * expectedF7)) < 1e-12);
+  assert.ok(diag0.score < -1.0, '最负资金费标的 Carry 3.0 跨截面 z-score 应显著为负');
 
   // 迟滞验证：S02 排第 3 名（idx=2 < effHold=4）保留，S07 排倒数第 3（idx=7 >= 10-4）保留
   const hyst = computeCarrySleeveWeights({
@@ -478,7 +515,7 @@ test('V4.5 carry sleeve: 非对称崩盘/死猫跳过滤（阻断极端恐慌做
 /*  3. Trend 2.0: Continuous Carver EWMAC + Multi-Horizon Donchian + vol20d   */
 /* -------------------------------------------------------------------------- */
 
-test('V4.5 trend sleeve: 连续 Carver EWMAC + 多周期 Donchian + meanAbsSignal + 严守 vol20d', () => {
+test('V5 trend sleeve (Trend 3.0): 连续 Carver EWMAC + Donchian + 因果 BTC 0.25 先验 + 缺失优雅退化 + 100% 对称', () => {
   const bull = make4hKlines(380, 100, +0.004, 0.004);
   const bear = make4hKlines(380, 100, -0.004, 0.004);
   const chop = make4hKlines(380, 100, 0, 0.015);
@@ -498,11 +535,30 @@ test('V4.5 trend sleeve: 连续 Carver EWMAC + 多周期 Donchian + meanAbsSigna
   const eth = res.diagnostics.find((d) => d.symbol === 'ETHUSDT')!;
   const sol = res.diagnostics.find((d) => d.symbol === 'SOLUSDT')!;
 
-  assert.ok(btc.signal > 0.85 && btc.signal <= 1, `强上涨应输出近 +1 连续信号，实际 ${btc.signal}`);
-  assert.ok(eth.signal < -0.85 && eth.signal >= -1, `强下跌应输出近 -1 连续信号，实际 ${eth.signal}`);
-  assert.ok(Math.abs(sol.signal) < 0.45, `横盘震荡应输出低幅连续信号而非离散 ±1，实际 ${sol.signal}`);
+  assert.ok(btc.signal > 0.85 && btc.signal <= 1, `BTC 本身不受先验改写，应近 +1，实际 ${btc.signal}`);
+  assert.ok(Math.abs(btc.signal - btc.rawSignal) < 1e-12);
+  // ETH 原始信号 ≈ -1，受 BTC (+1) 25% 因果收缩先验影响：0.75 * raw + 0.25 * btc
+  assert.ok(Math.abs(eth.signal - (0.75 * eth.rawSignal + 0.25 * btc.rawSignal)) < 1e-12);
+  assert.ok(Math.abs(sol.signal - (0.75 * sol.rawSignal + 0.25 * btc.rawSignal)) < 1e-12);
   assert.ok((res.weights.get('BTCUSDT') ?? 0) > 0);
   assert.ok((res.weights.get('ETHUSDT') ?? 0) < 0);
+
+  // BTC 缺失时优雅退化：完全等于 rawSignal，无 NaN/抛错
+  const noBtc = computeTrendSleeveWeights({
+    items: [
+      { symbol: 'ETHUSDT', klines4h: bear },
+      { symbol: 'SOLUSDT', klines4h: chop },
+    ],
+  });
+  const ethNoBtc = noBtc.diagnostics.find((d) => d.symbol === 'ETHUSDT')!;
+  assert.ok(Math.abs(ethNoBtc.signal - ethNoBtc.rawSignal) < 1e-12);
+  assert.ok(ethNoBtc.signal < -0.85);
+
+  // 100% 多空对称（shortMult = 1.00）：完全镜像涨跌应输出相反信号
+  const mirrorLong = computeTrendSleeveWeights({ items: [{ symbol: 'ETHUSDT', klines4h: bull }], btcPrior: 0 });
+  const mirrorShort = computeTrendSleeveWeights({ items: [{ symbol: 'ETHUSDT', klines4h: bear }], btcPrior: 0 });
+  assert.ok((mirrorLong.weights.get('ETHUSDT') ?? 0) > 0);
+  assert.ok((mirrorShort.weights.get('ETHUSDT') ?? 0) < 0);
 
   const expectedMeanAbs = (Math.abs(btc.signal) + Math.abs(eth.signal) + Math.abs(sol.signal)) / 3;
   assert.ok(Math.abs(res.meanAbsSignal - expectedMeanAbs) < 1e-12);
@@ -812,14 +868,14 @@ test('V4.5 rebalancer: 波动自适应止损 16%-24% + 安全逐仓杠杆降档 
 /*  7. StateStore V2: backward-compatible V1 -> V2 read + full V2 round-trip  */
 /* -------------------------------------------------------------------------- */
 
-test('V4.5 stateStore V2: 100% 向后兼容存量 v1 SQLite 行并完整读写 v2/adaptive 状态', () => {
+test('V5 stateStore V3: 100% 向后兼容存量 v1 与 v2 SQLite 行并完整读写 v3/adaptive 状态', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v4-state-'));
   initDb(path.join(tmpDir, 'test.sqlite'));
   try {
     const traderId = 7701;
     clearV4PortfolioState(traderId);
 
-    // 模拟线上存量 v1 JSON 落库行
+    // 1) 模拟线上存量 v1 JSON 落库行 -> 升级读出 v3
     settings.set(
       `v4_portfolio_state:${traderId}`,
       JSON.stringify({
@@ -835,65 +891,146 @@ test('V4.5 stateStore V2: 100% 向后兼容存量 v1 SQLite 行并完整读写 v
       }),
     );
 
-    const upgraded = readV4PortfolioState(traderId);
-    assert.equal(upgraded.version, 2);
-    assert.equal(upgraded.lastAppliedProfile, 'balanced');
-    assert.equal(upgraded.lastTrendRebalanceMs, 1_700_000_000_000);
-    assert.deepEqual(upgraded.heldCarryLongs, ['DOGEUSDT', 'ADAUSDT']);
-    assert.equal(upgraded.lastCsmomRebalanceMs, 0);
-    assert.deepEqual(upgraded.heldCsmomLongs, []);
-    assert.deepEqual(upgraded.cachedCsmomWeights, {});
-    assert.equal(upgraded.regimeSnapshot, null);
-    assert.equal(upgraded.drawdownState, null);
-    assert.equal(upgraded.executionStats.totalOrders, 0);
-    assert.deepEqual(upgraded.skippedByMinNotional, []);
+    const upgradedFromV1 = readV4PortfolioState(traderId);
+    assert.equal(upgradedFromV1.version, 3);
+    assert.equal(upgradedFromV1.lastAppliedProfile, 'balanced');
+    assert.equal(upgradedFromV1.lastTrendRebalanceMs, 1_700_000_000_000);
+    assert.deepEqual(upgradedFromV1.heldCarryLongs, ['DOGEUSDT', 'ADAUSDT']);
+    assert.equal(upgradedFromV1.lastCsmomRebalanceMs, 0);
+    assert.equal(upgradedFromV1.lastFlowAttnRebalanceMs, 0);
+    assert.deepEqual(upgradedFromV1.heldCsmomLongs, []);
+    assert.deepEqual(upgradedFromV1.heldTbfaLongs, []);
+    assert.deepEqual(upgradedFromV1.heldTbfaShorts, []);
+    assert.deepEqual(upgradedFromV1.cachedCsmomWeights, {});
+    assert.deepEqual(upgradedFromV1.cachedFlowAttnWeights, {});
+    assert.deepEqual(upgradedFromV1.prevCarryTrancheWeights, {});
+    assert.deepEqual(upgradedFromV1.prevEngineEWeights, {});
+    assert.equal(upgradedFromV1.crisisClampActive, false);
+    assert.equal(upgradedFromV1.urgentMarketNotionalUsd, 0);
+    assert.equal(upgradedFromV1.regimeSnapshot, null);
+    assert.equal(upgradedFromV1.drawdownState, null);
+    assert.equal(upgradedFromV1.executionStats.totalOrders, 0);
+    assert.deepEqual(upgradedFromV1.skippedByMinNotional, []);
 
-    // 写入完整 V2 + adaptive 旗舰档状态并回读校验
+    // 2) 模拟存量 v2 JSON 落库行 -> 升级读出 v3 且保留全部 v2 字段
+    settings.set(
+      `v4_portfolio_state:${traderId}`,
+      JSON.stringify({
+        version: 2,
+        lastTrendRebalanceMs: 1_700_010_000_000,
+        lastCarryRebalanceMs: 1_700_005_000_000,
+        lastCsmomRebalanceMs: 1_700_010_000_000,
+        lastAppliedProfile: 'adaptive',
+        heldCarryLongs: ['DOGEUSDT'],
+        heldCarryShorts: ['SOLUSDT'],
+        heldCsmomLongs: ['SUIUSDT'],
+        heldCsmomShorts: ['LTCUSDT'],
+        cachedTrendWeights: { BTCUSDT: 0.2 },
+        cachedCarryWeights: { DOGEUSDT: 0.3, SOLUSDT: -0.3 },
+        cachedCsmomWeights: { SUIUSDT: 0.5, LTCUSDT: -0.5 },
+        regimeSnapshot: {
+          regime: 'trending',
+          regimeLabel: '强趋势驱动',
+          postureSummary: '主流趋势一致',
+          meanAbsTrendSignal: 0.68,
+          realizedVolPct: 34.5,
+          targetVolPct: 40,
+          volScale: 1.16,
+          netBetaToBtc: 0.42,
+          computedAtMs: 1_700_010_000_000,
+        },
+        drawdownState: {
+          highWaterEquityUsd: 1500,
+          currentDrawdownPct: 4.2,
+          brakeState: 'normal',
+          brakeScale: 1.0,
+          brakeLabel: '正常 100%',
+          updatedAtMs: 1_700_010_000_000,
+        },
+        executionStats: {
+          totalOrders: 10,
+          makerFills: 8,
+          makerPartialFills: 0,
+          takerFallbacks: 2,
+          urgentMarketOrders: 1,
+          makerNotionalUsd: 800,
+          takerNotionalUsd: 200,
+          estimatedFeeSavedUsd: 1.2,
+          lastRebalanceMakerPct: 80,
+          updatedAtMs: 1_700_010_000_000,
+        },
+        skippedByMinNotional: ['BTCUSDT'],
+        lastUpdatedAt: '2026-06-02T00:00:00.000Z',
+      }),
+    );
+
+    const upgradedFromV2 = readV4PortfolioState(traderId);
+    assert.equal(upgradedFromV2.version, 3);
+    assert.equal(upgradedFromV2.lastAppliedProfile, 'adaptive');
+    assert.deepEqual(upgradedFromV2.heldCsmomLongs, ['SUIUSDT']);
+    assert.equal(upgradedFromV2.lastFlowAttnRebalanceMs, 0);
+    assert.deepEqual(upgradedFromV2.cachedFlowAttnWeights, {});
+    assert.equal(upgradedFromV2.crisisClampActive, false);
+    assert.equal(upgradedFromV2.urgentMarketNotionalUsd, 0);
+
+    // 3) 写入完整 V3 状态并回读校验
     writeV4PortfolioState(traderId, {
-      ...upgraded,
-      version: 2,
-      lastAppliedProfile: 'adaptive',
-      lastCsmomRebalanceMs: 1_700_050_000_000,
-      heldCsmomLongs: ['SUIUSDT'],
-      heldCsmomShorts: ['LTCUSDT'],
-      cachedCsmomWeights: { SUIUSDT: 0.5, LTCUSDT: -0.5 },
+      ...upgradedFromV2,
+      version: 3,
+      lastFlowAttnRebalanceMs: 1_700_050_000_000,
+      heldTbfaLongs: ['AVAXUSDT', 'LINKUSDT'],
+      heldTbfaShorts: ['ADAUSDT', 'XRPUSDT'],
+      cachedFlowAttnWeights: { AVAXUSDT: 0.25, ADAUSDT: -0.25 },
+      prevCarryTrancheWeights: { DOGEUSDT: 0.6, SOLUSDT: -0.6 },
+      prevEngineEWeights: { LINKUSDT: 0.5, XRPUSDT: -0.5 },
+      crisisClampActive: true,
+      urgentMarketNotionalUsd: 245.5,
       regimeSnapshot: {
-        regime: 'trending',
-        regimeLabel: '强趋势驱动',
-        postureSummary: '主流趋势一致',
+        regime: 'defensive',
+        regimeLabel: '危机防御',
+        postureSummary: '触发危机反向 Beta 钳制',
         meanAbsTrendSignal: 0.68,
-        realizedVolPct: 34.5,
+        realizedVolPct: 38.2,
         targetVolPct: 40,
         volScale: 1.16,
-        netBetaToBtc: 0.42,
+        dirVolScale: 0.72,
+        neutVolScale: 1.54,
+        crisisBetaClampActive: true,
+        crisisBetaClampScale: 0.45,
+        corr72h: 0.81,
+        netBetaToBtc: 0.12,
         computedAtMs: 1_700_050_000_000,
-      },
-      drawdownState: {
-        highWaterEquityUsd: 1500,
-        currentDrawdownPct: 4.2,
-        brakeState: 'normal',
-        brakeScale: 1.0,
-        brakeLabel: '正常 100%',
-        updatedAtMs: 1_700_050_000_000,
       },
       executionStats: {
         ...emptyV4ExecutionStats(),
         totalOrders: 12,
         makerFills: 9,
         takerFallbacks: 3,
+        urgentMarketNotionalUsd: 245.5,
         estimatedFeeSavedUsd: 1.85,
         lastRebalanceMakerPct: 75,
         updatedAtMs: 1_700_050_000_000,
       },
-      skippedByMinNotional: ['BTCUSDT'],
-      lastUpdatedAt: '2026-06-02T00:00:00.000Z',
+      lastUpdatedAt: '2026-06-03T00:00:00.000Z',
     });
 
     const roundTrip = readV4PortfolioState(traderId);
-    assert.equal(roundTrip.version, 2);
+    assert.equal(roundTrip.version, 3);
     assert.equal(roundTrip.lastAppliedProfile, 'adaptive');
-    assert.deepEqual(roundTrip.heldCsmomLongs, ['SUIUSDT']);
-    assert.equal(roundTrip.regimeSnapshot?.regime, 'trending');
+    assert.equal(roundTrip.lastFlowAttnRebalanceMs, 1_700_050_000_000);
+    assert.deepEqual(roundTrip.heldTbfaLongs, ['AVAXUSDT', 'LINKUSDT']);
+    assert.deepEqual(roundTrip.heldTbfaShorts, ['ADAUSDT', 'XRPUSDT']);
+    assert.deepEqual(roundTrip.cachedFlowAttnWeights, { AVAXUSDT: 0.25, ADAUSDT: -0.25 });
+    assert.deepEqual(roundTrip.prevCarryTrancheWeights, { DOGEUSDT: 0.6, SOLUSDT: -0.6 });
+    assert.deepEqual(roundTrip.prevEngineEWeights, { LINKUSDT: 0.5, XRPUSDT: -0.5 });
+    assert.equal(roundTrip.crisisClampActive, true);
+    assert.equal(roundTrip.urgentMarketNotionalUsd, 245.5);
+    assert.equal(roundTrip.executionStats.urgentMarketNotionalUsd, 245.5);
+    assert.equal(roundTrip.regimeSnapshot?.dirVolScale, 0.72);
+    assert.equal(roundTrip.regimeSnapshot?.neutVolScale, 1.54);
+    assert.equal(roundTrip.regimeSnapshot?.crisisBetaClampActive, true);
+    assert.equal(roundTrip.regimeSnapshot?.crisisBetaClampScale, 0.45);
+    assert.equal(roundTrip.regimeSnapshot?.corr72h, 0.81);
     assert.equal(roundTrip.drawdownState?.highWaterEquityUsd, 1500);
     assert.equal(roundTrip.executionStats.makerFills, 9);
     assert.equal(roundTrip.executionStats.estimatedFeeSavedUsd, 1.85);
@@ -1121,4 +1258,593 @@ test('V4.5 fundingAccrual: 0ms 同步读取 + 平仓边界零重复计账守恒 
   } finally {
     clearV4OpenFundingCacheForTest();
   }
+});
+
+
+/* -------------------------------------------------------------------------- */
+/*  10. V5 Carry 3.0: Funding Sharpe + 24h Continuous Overlapping Tranche     */
+/* -------------------------------------------------------------------------- */
+
+test('V5 Carry 3.0: Funding Sharpe 区分稳定粘性费率与脉冲噪音 + 24h 连续重叠分批 EMA 平滑与止损清零', () => {
+  const nowMs = Date.UTC(2026, 6, 15, 0, 0, 0);
+  const klines = make4hKlines(190, 100, 0.0002, 0.01);
+
+  // 构造 21 笔 7d 资金费：STICKY 稳定持续正费率 vs NOISY 同等累计费率但高方差脉冲
+  const stickyFunding = Array.from({ length: 21 }, (_, idx) => ({
+    fundingTime: nowMs - (idx + 1) * 8 * 3_600_000,
+    fundingRate: 0.0005, // sum = +0.0105, std ≈ 0
+  }));
+  const noisyFunding = Array.from({ length: 21 }, (_, idx) => ({
+    fundingTime: nowMs - (idx + 1) * 8 * 3_600_000,
+    fundingRate: idx === 0 ? 0.0105 : idx % 2 === 0 ? 0.002 : -0.002, // high std!
+  }));
+
+  const items = [
+    { symbol: 'STICKYUSDT', klines4h: klines, fundingHistory: stickyFunding },
+    { symbol: 'NOISYUSDT', klines4h: klines, fundingHistory: noisyFunding },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      symbol: `C${String(i).padStart(2, '0')}USDT`,
+      klines4h: klines,
+      fundingHistory: Array.from({ length: 21 }, (_, j) => ({
+        fundingTime: nowMs - (j + 1) * 8 * 3_600_000,
+        fundingRate: (i - 5.5) * 0.00012,
+      })),
+    })),
+  ];
+
+  // 1) Carry 3.0 fSharpe 应给 STICKYUSDT 远高于同均值高波动 NOISYUSDT 的综合得分
+  const cold = computeCarrySleeveWeights({
+    items,
+    nowMs,
+    k: 5,
+    holdRank: 10,
+    prevHeldLongs: [],
+    prevHeldShorts: [],
+    continuous: true,
+    trancheAlpha: 0.35,
+  });
+  const dSticky = cold.diagnostics.find((d) => d.symbol === 'STICKYUSDT')!;
+  const dNoisy = cold.diagnostics.find((d) => d.symbol === 'NOISYUSDT')!;
+  assert.ok(dSticky.fSharpe > dNoisy.fSharpe * 2, '稳定粘性费率 fSharpe 应显著高于脉冲噪音费率');
+  assert.ok(dSticky.score > dNoisy.score, 'Carry 3.0 综合得分应优先做空稳定粘性高费率标的');
+  const coldGross = [...cold.weights.values()].reduce((a, w) => a + Math.abs(w), 0);
+  assert.ok(Math.abs(coldGross - 1.2) < 1e-6, '连续模式基础总杠杆须精确等于 baseGross = 1.2');
+
+  // 2) 24h 重叠分批 EMA 平滑（trancheAlpha = 0.35）：保留前序分批延续性，并立即清零已止损标的
+  const prevTranche = new Map<string, number>([
+    ['C00USDT', +0.40],
+    ['C01USDT', +0.20],
+    ['STOPPEDUSDT', +0.30], // 不在池中或已止损须被剔除
+    ['STICKYUSDT', -0.40],
+    ['C11USDT', -0.20],
+  ]);
+  const smoothed = computeCarrySleeveWeights({
+    items,
+    nowMs,
+    k: 5,
+    holdRank: 10,
+    prevHeldLongs: [],
+    prevHeldShorts: [],
+    continuous: true,
+    prevTrancheWeights: prevTranche,
+    trancheAlpha: 0.35,
+    stoppedSymbols: new Set(['C00USDT']),
+  });
+  assert.equal(smoothed.weights.get('C00USDT'), undefined, '同周期已止损标的在 EMA 分批中必须强制清零');
+  assert.ok((smoothed.weights.get('STICKYUSDT') ?? 0) < 0, '未止损原分批标的应平滑延续');
+  const smGross = [...smoothed.weights.values()].reduce((a, w) => a + Math.abs(w), 0);
+  assert.ok(Math.abs(smGross - 1.2) < 1e-6, 'EMA 分批重归一后总杠杆须精确等于 baseGross = 1.2');
+});
+
+/* -------------------------------------------------------------------------- */
+/*  11. V5 Sleeve D (flowAttnSleeve): TBFA-48/72 + Engine E Beta-Zero         */
+/* -------------------------------------------------------------------------- */
+
+test('V5 Sleeve D (flowAttnSleeve): TBFA-48/72 纯订单流加速 + Engine E 因果 Beta=0 + 50/50 融合与缺字段兜底', () => {
+  // 构造 16 币：按索引递增构造不同的近期 48h/72h takerBuyQuote 加速与上行成交量激增/波幅扩张
+  const btcBars = make4hKlines(200, 50_000, 0.0005, 0.015, 10_000_000);
+  const items = [
+    { symbol: 'BTCUSDT', klines4h: btcBars },
+    ...Array.from({ length: 15 }, (_, idx) => {
+      const betaFactor = 0.6 + (idx % 5) * 0.35; // 构造不同 BTC Beta（0.6 .. 2.0）
+      const out: Kline[] = [];
+      let px = 100;
+      const baseMs = Date.UTC(2026, 0, 1);
+      for (let i = 0; i < 200; i += 1) {
+        const btcPrev = i > 0 ? btcBars[i - 1]!.close : btcBars[0]!.close;
+        const btcRet = i > 0 ? Math.log(btcBars[i]!.close / btcPrev) : 0;
+        const isRecent5d = i >= 170;
+        const isRecent72h = i >= 182;
+        // 高索引币种近期上行放量 + 波动扩张 + takerBuyQuote 飙升；低索引币种近期萎缩
+        const idioAmp = isRecent5d ? 0.003 + (idx / 14) * 0.018 : 0.008;
+        const idioRet = Math.sin(i * 1.1 + idx) * idioAmp + (isRecent5d ? (idx - 7) * 0.0004 : 0);
+        const open = px;
+        const close = Math.max(0.01, open * Math.exp(betaFactor * btcRet + idioRet));
+        const high = Math.max(open, close) * 1.005;
+        const low = Math.min(open, close) * 0.995;
+        const qVolMult = isRecent5d && close > open ? 0.3 + (idx / 14) * 3.5 : 1.0;
+        const tbqMult = isRecent72h ? 0.25 + (idx / 14) * 3.5 : 1.0;
+        out.push({
+          openTime: baseMs + i * 4 * 3_600_000,
+          closeTime: baseMs + (i + 1) * 4 * 3_600_000 - 1,
+          open,
+          high,
+          low,
+          close,
+          volume: 1000,
+          quoteVolume: 1_000_000 * qVolMult,
+          trades: 100,
+          takerBuyBase: 500,
+          takerBuyQuote: 500_000 * tbqMult,
+        });
+        px = close;
+      }
+      return { symbol: `F${String(idx).padStart(2, '0')}USDT`, klines4h: out };
+    }),
+  ];
+
+  // 1) TBFA-48/72 验证：纯 takerBuyQuote 排序 + 2.5x 迟滞 + 多空各 0.50
+  const tbfa = computeTbfaSleeveWeights({ items, k: 4, prevHeldLongs: [], prevHeldShorts: [] });
+  assert.equal(tbfa.eligibleCount, 16);
+  assert.equal(tbfa.heldLongs.length, 4);
+  assert.equal(tbfa.heldShorts.length, 4);
+  assert.ok(tbfa.heldLongs.includes('F14USDT'), '最高 takerBuyQuote 加速标的应做多');
+  assert.ok(tbfa.heldShorts.includes('F00USDT'), '最萎缩 takerBuyQuote 标的应做空');
+  const tbfaL = [...tbfa.weights.values()].filter((w) => w > 0).reduce((a, b) => a + b, 0);
+  const tbfaS = [...tbfa.weights.values()].filter((w) => w < 0).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(tbfaL - 0.5) < 1e-6);
+  assert.ok(Math.abs(tbfaS + 0.5) < 1e-6);
+
+  // 2) Engine E 验证：因果 20d BTC Beta 中性化 sum(w_i * beta_i) ≈ 0 + EMA 平滑与止损清零
+  const engE = computeEngineEAttentionVolWeights({ items, k: 4, btcKlines4h: btcBars });
+  assert.ok(engE.weights.size >= 4);
+  const betaMap = computeCausalBtcBetaMap(items, btcBars, 120);
+  let netBetaE = 0;
+  let grossE = 0;
+  for (const [s, w] of engE.weights.entries()) {
+    netBetaE += w * (betaMap.get(s) ?? 1.0);
+    grossE += Math.abs(w);
+  }
+  assert.ok(Math.abs(grossE - 1.0) < 1e-6, `Engine E 总杠杆须为 1.0，实际 ${grossE}`);
+  assert.ok(Math.abs(netBetaE) < 1e-4, `Engine E 经 BTC Beta 中性化后净 Beta 须趋近 0，实际 ${netBetaE}`);
+
+  // 3) Unified Sleeve D 50/50 融合校验
+  const unified = computeFlowAttnSleeveWeights({
+    items,
+    k: 4,
+    btcKlines4h: btcBars,
+    prevHeldTbfaLongs: tbfa.heldLongs,
+    prevHeldTbfaShorts: tbfa.heldShorts,
+    prevEngineEWeights: engE.weights,
+    stoppedSymbols: new Set(['F14USDT']),
+  });
+  assert.ok(unified.weights.size >= 4);
+  assert.equal(unified.engineEWeights.get('F14USDT'), undefined, '已止损标的在 Engine E 平滑中须被清零');
+  for (const [s, w] of unified.weights.entries()) {
+    const expected = 0.5 * (unified.tbfaWeights.get(s) ?? 0) + 0.5 * (unified.engineEWeights.get(s) ?? 0);
+    assert.ok(Math.abs(w - expected) < 1e-9, 'Sleeve D 权重必须精确等于 50% TBFA + 50% Engine E');
+  }
+
+  // 4) 缺失 takerBuyQuote 时（如部分非币安交易所）优雅回退至 100% Engine E
+  const noTbqItems = items.map((it) => ({
+    symbol: it.symbol,
+    klines4h: it.klines4h.map((b) => ({ ...b, takerBuyQuote: 0 })),
+  }));
+  const fallbackD = computeFlowAttnSleeveWeights({ items: noTbqItems, k: 4, btcKlines4h: btcBars });
+  assert.equal(fallbackD.tbfaWeights.size, 0);
+  assert.ok(fallbackD.engineEWeights.size >= 4);
+  assert.equal(fallbackD.weights.size, fallbackD.engineEWeights.size);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  12. V5 Dual-Pod Risk Engine + Asymmetric DD Brake + Crisis Beta Clamp     */
+/* -------------------------------------------------------------------------- */
+
+test('V5 portfolioRisk Dual-Pod: 分舱独立控波 + 方向优先回撤制动 + 危机反向 Beta 钳制（仅拦错向不反填中性）', () => {
+  const adaptive = PORTFOLIO_QUANT_PROFILES.adaptive;
+
+  // 构造 12 个高度同向崩盘的标的（最后 18 根 4h = 72h 同步暴跌 -12%，模拟系统性黑天鹅 corr72h > 0.72 & |retBTC| >= 4%）
+  const makeCrashCorrelated = (seed: number, beta: number, crashDir: -1 | 1): Kline[] => {
+    const out: Kline[] = [];
+    let px = 100;
+    const baseMs = Date.UTC(2026, 0, 1);
+    for (let i = 0; i < 190; i += 1) {
+      const inCrisis = i >= 172; // 最后 18 根同步剧烈单边波动
+      const commonShock = inCrisis
+        ? crashDir * (0.006 + (i % 3 === 0 ? 0.012 : 0.002))
+        : Math.sin(i * 0.45) * 0.012;
+      const noise = inCrisis
+        ? Math.sin(i * (2.1 + seed * 0.31) + seed) * 0.0005
+        : Math.sin(i * (1.3 + seed * 0.43) + seed * 2.1) * 0.009;
+      const open = px;
+      const close = Math.max(0.01, open * Math.exp(beta * commonShock + noise));
+      out.push({
+        openTime: baseMs + i * 4 * 3_600_000,
+        closeTime: baseMs + (i + 1) * 4 * 3_600_000 - 1,
+        open,
+        high: Math.max(open, close) * 1.003,
+        low: Math.min(open, close) * 0.997,
+        close,
+        volume: 1000,
+        quoteVolume: 5_000_000,
+        trades: 100,
+        takerBuyBase: 500,
+        takerBuyQuote: 2_500_000,
+      });
+      px = close;
+    }
+    return out;
+  };
+
+  const klinesMap = new Map<string, Kline[]>();
+  const syms = [
+    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT',
+    'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'LTCUSDT', 'BCHUSDT', 'SUIUSDT',
+  ];
+  syms.forEach((s, idx) => {
+    klinesMap.set(s, makeCrashCorrelated(idx + 1, 1.0, -1));
+  });
+
+  // 确认 72h 跨截面相关性 > 0.72
+  const corr72h = computeCrossSectionalCorrelation4h(klinesMap, syms, 18);
+  assert.ok(corr72h !== null && corr72h > 0.72, `同步暴跌期 72h 相关性应 > 0.72，实际 ${corr72h}`);
+
+  const carryW = new Map<string, number>([
+    ['DOGEUSDT', +0.3], ['ADAUSDT', +0.3], ['AVAXUSDT', -0.3], ['LINKUSDT', -0.3],
+  ]);
+  const csmomW = new Map<string, number>([
+    ['LTCUSDT', +0.25], ['BCHUSDT', +0.25], ['SUIUSDT', -0.25], ['XRPUSDT', -0.25],
+  ]);
+  const flowW = new Map<string, number>([
+    ['SOLUSDT', +0.25], ['BNBUSDT', +0.25], ['ADAUSDT', -0.25], ['LTCUSDT', -0.25],
+  ]);
+
+  // (a) 危机暴跌 + 站错方向（Trend 净做多 BTC/ETH）→ 触发 Crisis Beta Clamp，方向舱被压缩，中性舱绝对不变！
+  const wrongWay = computeDualPodPortfolioRiskScaling({
+    trendWeights: new Map([['BTCUSDT', +0.8], ['ETHUSDT', +0.6]]),
+    carryWeights: carryW,
+    csmomWeights: csmomW,
+    flowAttnWeights: flowW,
+    klines4hBySym: klinesMap,
+    topLiquidSymbols: syms,
+    profile: adaptive,
+    equityUsd: 1000,
+    prevHighWaterUsd: 1000,
+    meanAbsTrendSignal: 0.7,
+  });
+  assert.equal(wrongWay.crisisBetaClampActive, true, '同步暴跌 + 净多 Beta > 0.12 必须触发危机 Beta 钳制');
+  assert.ok(wrongWay.crisisBetaClampScale >= 0.25 && wrongWay.crisisBetaClampScale < 1.0);
+  assert.ok(wrongWay.dirVolScale >= 0.35 && wrongWay.dirVolScale <= 1.0, '方向舱 volScale 严守 [0.35, 1.00]');
+  assert.ok(wrongWay.neutVolScale >= 0.45 && wrongWay.neutVolScale <= 2.80, '中性舱 volScale 严守 [0.45, 2.80]');
+  assert.equal(wrongWay.regime, 'defensive');
+
+  // 验证四引擎 scaledSleeves 逐币相加精确等于 finalWeights
+  for (const [sym, w] of wrongWay.finalWeights.entries()) {
+    const sumSleeves =
+      (wrongWay.scaledSleeves.trend.get(sym) ?? 0) +
+      (wrongWay.scaledSleeves.carry.get(sym) ?? 0) +
+      (wrongWay.scaledSleeves.csmom.get(sym) ?? 0) +
+      (wrongWay.scaledSleeves.flowAttn.get(sym) ?? 0);
+    assert.ok(Math.abs(w - sumSleeves) < 1e-10, `scaledSleeves 求和须 1:1 等于 finalWeights (${sym})`);
+  }
+
+  // (b) 危机暴跌 + 顺势做空（right-way crash shorts）→ 绝不误拦！
+  const rightWay = computeDualPodPortfolioRiskScaling({
+    trendWeights: new Map([['BTCUSDT', -0.8], ['ETHUSDT', -0.6]]),
+    carryWeights: carryW,
+    csmomWeights: csmomW,
+    flowAttnWeights: flowW,
+    klines4hBySym: klinesMap,
+    topLiquidSymbols: syms,
+    profile: adaptive,
+    equityUsd: 1000,
+    prevHighWaterUsd: 1000,
+    meanAbsTrendSignal: 0.7,
+  });
+  assert.equal(rightWay.crisisBetaClampActive, false, '顺势暴跌做空绝不得触发反向危机钳制');
+  assert.equal(rightWay.crisisBetaClampScale, 1.0);
+
+  // (c) 验证关闭 crisisClamp 时中性舱权重与开启时 100% 相同（证明中性舱绝不回填方向舱被砍掉的波动！）
+  const noClamp = computeDualPodPortfolioRiskScaling({
+    trendWeights: new Map([['BTCUSDT', +0.8], ['ETHUSDT', +0.6]]),
+    carryWeights: carryW,
+    csmomWeights: csmomW,
+    flowAttnWeights: flowW,
+    klines4hBySym: klinesMap,
+    topLiquidSymbols: syms,
+    profile: adaptive,
+    equityUsd: 1000,
+    prevHighWaterUsd: 1000,
+    meanAbsTrendSignal: 0.7,
+    crisisClamp: { enabled: false },
+  });
+  for (const [sym, w] of wrongWay.scaledSleeves.carry.entries()) {
+    assert.ok(Math.abs(w - (noClamp.scaledSleeves.carry.get(sym) ?? 0)) < 1e-12, '危机钳制严禁让中性舱反填');
+  }
+  assert.ok(
+    Math.abs(wrongWay.scaledSleeves.trend.get('BTCUSDT') ?? 0) <
+      Math.abs(noClamp.scaledSleeves.trend.get('BTCUSDT') ?? 0),
+    '危机钳制必须真正压缩站错方向的方向舱权重',
+  );
+
+  // (d) 方向优先非对称回撤制动：26% 满载回撤时 dirDdScale === 0.22 远低于 neutDdScale === 0.78
+  const fullDd = computeDualPodPortfolioRiskScaling({
+    trendWeights: new Map([['BTCUSDT', -0.5]]),
+    carryWeights: carryW,
+    csmomWeights: csmomW,
+    flowAttnWeights: flowW,
+    klines4hBySym: klinesMap,
+    topLiquidSymbols: syms,
+    profile: adaptive,
+    equityUsd: 740,
+    prevHighWaterUsd: 1000,
+    meanAbsTrendSignal: 0.5,
+  });
+  assert.ok(Math.abs(fullDd.dirDdScale - 0.22) < 1e-6);
+  assert.ok(Math.abs(fullDd.neutDdScale - 0.78) < 1e-6);
+  assert.ok(Math.abs(fullDd.ddBrakeScale - 0.55) < 1e-6);
+  assert.ok(fullDd.dirDdScale < fullDd.neutDdScale, '回撤制动必须优先压低方向舱、保留中性收息舱');
+});
+
+/* -------------------------------------------------------------------------- */
+/*  13. P0 safeAddStopPct Liq=0 Guard + 4x Safe Lev + Margin Cap + RedistOnly */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ P0 safeAddStopPct Liq=0 守卫 + 4x 安全逐仓杠杆 + 死区感知保证金守恒 + 小资金 RedistOnly', () => {
+  const adaptive = PORTFOLIO_QUANT_PROFILES.adaptive;
+
+  // 1) 4x 安全逐仓杠杆与最大安全止损边界精确校验
+  assert.equal(computeSafeIsolatedLeverage(16.0, 4, 4, 50), 4);
+  assert.equal(computeSafeIsolatedLeverage(16.55, 4, 4, 50), 4);
+  assert.equal(computeSafeIsolatedLeverage(16.56, 4, 4, 50), 3);
+  assert.equal(computeSafeIsolatedLeverage(22.0, 4, 4, 50), 3);
+  assert.equal(computeSafeIsolatedLeverage(22.30, 4, 4, 50), 2);
+  assert.equal(computeSafeIsolatedLeverage(24.0, 4, 4, 50), 2);
+
+  assert.equal(computeMaxSafeStopPctForLeverage(4), 16.55);
+  assert.equal(computeMaxSafeStopPctForLeverage(3), 22.29);
+  assert.equal(computeMaxSafeStopPctForLeverage(2), 33.79);
+  assert.equal(computeSafeAddStopPct(24.0, 4), 16.55);
+  assert.equal(computeSafeAddStopPct(16.0, 4), 16.0);
+  assert.equal(computeSafeAddStopPct(24.0, 3), 22.29);
+
+  // 2) P0 Liq=0 场景复现：已有 4x 多仓（低波时开仓 entry=100, stop=84），
+  //    之后行情上涨到 130 且波动率暴涨（dailyVol=0.07 -> desired SL=24%）触发 add_to_position：
+  //    - 若不守卫直接按 24% 放宽 SL，强平距（1/4 - 1% = 24%）直接等于 SL 导致强平！
+  //    - 若沿用旧止损 84，则加仓均价升至 ~112 时强平价 85.12 > 84 同样先爆仓！
+  //    - P0 守卫必须按加仓后均价 blendedEntry 钳制 SL <= 16.55%，严格高于强平价！
+  const existing4xLong = makeOpenPosition({
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 1,
+    entryPrice: 100,
+    markPrice: 130,
+    leverage: 4,
+    notional: 130,
+    stopLoss: 84,
+  });
+  const existing4xShort = makeOpenPosition({
+    symbol: 'XRPUSDT',
+    side: 'short',
+    quantity: 100,
+    entryPrice: 1.0,
+    markPrice: 0.80,
+    leverage: 4,
+    notional: 80,
+    stopLoss: 1.16,
+  });
+
+  const addPlan = buildV4RebalancePlan({
+    cycleNumber: 20,
+    equityUsd: 1000,
+    profile: { ...adaptive, profileId: adaptive.id },
+    maxPositions: 16,
+    trendWeights: new Map(),
+    carryWeights: new Map(),
+    dualPodWeights: {
+      trend: new Map([['SOLUSDT', +0.28], ['XRPUSDT', -0.24]]),
+      carry: new Map(),
+      csmom: new Map(),
+      flowAttn: new Map([['AVAXUSDT', +0.20]]),
+    },
+    dailyVolOf: (s) => (s === 'SOLUSDT' || s === 'XRPUSDT' ? 0.07 : 0.03), // 24% desired SL on 4x legs, 16% on AVAX
+    openPositions: [existing4xLong, existing4xShort],
+    markPriceOf: (s) => (s === 'SOLUSDT' ? 130 : s === 'XRPUSDT' ? 0.80 : 20),
+    minNotionalOf: () => 6,
+  });
+
+  const solAdd = addPlan.entryDecisions.find((d) => d.symbol === 'SOLUSDT')!;
+  assert.equal(solAdd.action, 'add_to_position');
+  assert.equal(solAdd.leverage, 4);
+  const solAddQty = solAdd.positionSizeUsd / 130;
+  const solBlendedEntry = (100 * 1 + 130 * solAddQty) / (1 + solAddQty);
+  const solLiqPx = solBlendedEntry * (1 - (1 / 4 - 0.01)); // 1% MMR conservative isolated liq
+  assert.ok(solAdd.stopLoss !== null && solAdd.stopLoss > solLiqPx * 1.05, '4x 多仓加仓止损必须严格高于逐仓强平价且保留 1.45× 缓冲');
+  const solActualStopPct = ((solBlendedEntry - solAdd.stopLoss!) / solBlendedEntry) * 100;
+  assert.ok(solActualStopPct <= 16.56, `4x 多仓加仓止损距不得超过 16.55%，实际 ${solActualStopPct.toFixed(2)}%`);
+
+  const xrpAdd = addPlan.entryDecisions.find((d) => d.symbol === 'XRPUSDT')!;
+  assert.equal(xrpAdd.action, 'add_to_position');
+  const xrpAddQty = xrpAdd.positionSizeUsd / 0.80;
+  const xrpBlendedEntry = (1.0 * 100 + 0.80 * xrpAddQty) / (100 + xrpAddQty);
+  const xrpLiqPx = xrpBlendedEntry * (1 + (1 / 4 - 0.01));
+  assert.ok(xrpAdd.stopLoss !== null && xrpAdd.stopLoss < xrpLiqPx * 0.95, '4x 空仓加仓止损必须严格低于逐仓强平价');
+  const xrpActualStopPct = ((xrpAdd.stopLoss! - xrpBlendedEntry) / xrpBlendedEntry) * 100;
+  assert.ok(xrpActualStopPct <= 16.56, `4x 空仓加仓止损距不得超过 16.55%，实际 ${xrpActualStopPct.toFixed(2)}%`);
+
+  // 新开低波 16% SL 标的应获 4x 安全逐仓杠杆
+  const avaxOpen = addPlan.entryDecisions.find((d) => d.symbol === 'AVAXUSDT')!;
+  assert.equal(avaxOpen.leverage, 4);
+
+  // 3) 小资金 RedistOnly：100U 账户下子腿名义 < minNotional 被剔除并同向再分配给存活腿，保持多空名义与单币上限
+  const smallPlan = buildV4RebalancePlan({
+    cycleNumber: 21,
+    equityUsd: 100,
+    profile: { ...adaptive, profileId: adaptive.id },
+    maxPositions: 14,
+    trendWeights: new Map(),
+    carryWeights: new Map(),
+    dualPodWeights: {
+      trend: new Map(),
+      carry: new Map([
+        ['L1USDT', +0.20],
+        ['L2USDT', +0.20],
+        ['L3USDT', +0.04], // $4 < $6 minNotional -> dropped & redistributed to L1, L2 (+0.02 each -> +0.22)!
+        ['S1USDT', -0.20],
+        ['S2USDT', -0.20],
+        ['S3USDT', -0.04], // -$4 < $6 -> dropped & redistributed to S1, S2!
+      ]),
+    },
+    dailyVolOf: () => 0.04,
+    openPositions: [],
+    markPriceOf: () => 10,
+    minNotionalOf: () => 6,
+  });
+  assert.equal(smallPlan.summary.droppedByMinNotionalCount, 2);
+  assert.equal(smallPlan.entryDecisions.find((d) => d.symbol === 'L3USDT'), undefined);
+  assert.equal(smallPlan.entryDecisions.find((d) => d.symbol === 'S3USDT'), undefined);
+  const l1 = smallPlan.entryDecisions.find((d) => d.symbol === 'L1USDT')!;
+  const l2 = smallPlan.entryDecisions.find((d) => d.symbol === 'L2USDT')!;
+  assert.ok(Math.abs(l1.positionSizeUsd - 22) < 0.05, `L1 应接收同向再分配权重至 $22，实际 ${l1.positionSizeUsd}`);
+  assert.ok(Math.abs(l2.positionSizeUsd - 22) < 0.05, `L2 应接收同向再分配权重至 $22，实际 ${l2.positionSizeUsd}`);
+  assert.ok(Math.abs(smallPlan.summary.longNotionalUsd - smallPlan.summary.shortNotionalUsd) < 0.1, 'RedistOnly 后多空应继续保持美元中性');
+
+  // 4) 死区感知事前保证金守恒：全部标的处于高波 2x 安全杠杆且总目标名义 2.6x（裸保证金 130% >> 0.90*95%=85.5%）
+  //    必须自动压缩至 <= 0.90 * 0.95 = 85.5% 保证金预算，确保实盘 RiskEngine 0 拒单！
+  const highVolTargets = new Map<string, number>();
+  for (let i = 0; i < 10; i += 1) {
+    highVolTargets.set(`H${i}USDT`, i < 5 ? +0.26 : -0.26); // gross = 2.6x @ 2x lev -> raw margin 1.30
+  }
+  const marginPlan = buildV4RebalancePlan({
+    cycleNumber: 22,
+    equityUsd: 1000,
+    profile: { ...adaptive, profileId: adaptive.id },
+    maxPositions: 16,
+    trendWeights: new Map(),
+    carryWeights: new Map(),
+    dualPodWeights: { trend: new Map(), carry: highVolTargets },
+    dailyVolOf: () => 0.075, // SL 24% -> lev 2x
+    openPositions: [],
+    markPriceOf: () => 10,
+    minNotionalOf: () => 6,
+  });
+  assert.ok(
+    (marginPlan.summary.estimatedMarginRatio ?? 1) <= 0.95 * 0.90 + 1e-3,
+    `死区感知保证金守恒必须将估算保证金压至 <= 85.5%，实际 ${marginPlan.summary.estimatedMarginRatio}`,
+  );
+});
+
+/* -------------------------------------------------------------------------- */
+/*  14. V5 Zero-Lookahead Truncation Proof (maxWeightDiff === 0.00e+0)        */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ V5 零前视截断铁证：在任意截断点 t 之后投毒未来 K 线与资金费，四引擎 + Dual-Pod 权重偏差恒为 0', () => {
+  const cutBars = 220;
+  const totalBars = 260;
+  const baseMs = Date.UTC(2026, 0, 1);
+  const cutoffMs = baseMs + cutBars * 4 * 3_600_000 - 1;
+  const adaptive = PORTFOLIO_QUANT_PROFILES.adaptive;
+
+  const syms = [
+    'BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'DOGEUSDT',
+    'ADAUSDT', 'AVAXUSDT', 'LINKUSDT', 'LTCUSDT', 'BCHUSDT', 'SUIUSDT',
+  ];
+
+  // 生成干净截断序列（严格 <= cutBars）与投毒未来序列（cutBars 之后全量极端暴涨暴跌+天量+极端费率）
+  const cleanKlines = new Map<string, Kline[]>();
+  const poisonedKlines = new Map<string, Kline[]>();
+  const cleanFunding = new Map<string, Array<{ fundingTime: number; fundingRate: number }>>();
+  const poisonedFunding = new Map<string, Array<{ fundingTime: number; fundingRate: number }>>();
+
+  syms.forEach((sym, idx) => {
+    const full = make4hKlines(totalBars, 50 + idx * 10, (idx - 5.5) * 0.0005, 0.012, 2_000_000 + idx * 100_000);
+    const trunc = full.slice(0, cutBars);
+    const pois = full.map((b, i) =>
+      i < cutBars
+        ? { ...b }
+        : {
+            ...b,
+            open: 999_999,
+            high: 999_999,
+            low: 0.0001,
+            close: 999_999,
+            quoteVolume: 9e14,
+            takerBuyQuote: 9e14,
+          },
+    );
+    cleanKlines.set(sym, trunc);
+    poisonedKlines.set(sym, pois);
+
+    const fClean = Array.from({ length: 21 }, (_, j) => ({
+      fundingTime: cutoffMs - j * 8 * 3_600_000,
+      fundingRate: (idx - 5.5) * 0.00015,
+    }));
+    const fPois = [
+      ...fClean,
+      { fundingTime: cutoffMs + 1_000, fundingRate: 0.5 },
+      { fundingTime: cutoffMs + 8 * 3_600_000, fundingRate: -0.5 },
+    ];
+    cleanFunding.set(sym, fClean);
+    poisonedFunding.set(sym, fPois);
+  });
+
+  const evalAllAtCut = (
+    kMap: Map<string, Kline[]>,
+    fMap: Map<string, Array<{ fundingTime: number; fundingRate: number }>>,
+  ) => {
+    // 调用方严格按截断点切片（模拟实盘只见已收盘 K 线），但资金费直接传入含未来时间戳数组检验引擎因果过滤
+    const slicedMap = new Map<string, Kline[]>();
+    for (const [s, arr] of kMap.entries()) slicedMap.set(s, arr.slice(0, cutBars));
+
+    const trend = computeTrendSleeveWeights({
+      items: syms.map((s) => ({ symbol: s, klines4h: slicedMap.get(s)! })),
+    });
+    const carry = computeCarrySleeveWeights({
+      items: syms.map((s) => ({
+        symbol: s,
+        klines4h: slicedMap.get(s)!,
+        fundingHistory: fMap.get(s)!,
+      })),
+      nowMs: cutoffMs,
+      k: 5,
+      holdRank: 10,
+      prevHeldLongs: [],
+      prevHeldShorts: [],
+      continuous: true,
+      trancheAlpha: 0.35,
+    });
+    const csmom = computeCsmomSleeveWeights({
+      items: syms.map((s) => ({ symbol: s, klines4h: slicedMap.get(s)! })),
+      k: 5,
+      prevHeldLongs: [],
+      prevHeldShorts: [],
+    });
+    const flowAttn = computeFlowAttnSleeveWeights({
+      items: syms.map((s) => ({ symbol: s, klines4h: slicedMap.get(s)! })),
+      k: 5,
+    });
+    return computeDualPodPortfolioRiskScaling({
+      trendWeights: trend.weights,
+      carryWeights: carry.weights,
+      csmomWeights: csmom.weights,
+      flowAttnWeights: flowAttn.weights,
+      klines4hBySym: slicedMap,
+      topLiquidSymbols: syms,
+      profile: adaptive,
+      equityUsd: 1000,
+      prevHighWaterUsd: 1000,
+      meanAbsTrendSignal: trend.meanAbsSignal,
+    }).finalWeights;
+  };
+
+  const wClean = evalAllAtCut(cleanKlines, cleanFunding);
+  const wPoisoned = evalAllAtCut(poisonedKlines, poisonedFunding);
+
+  assert.ok(wClean.size >= 4, '截断点必须产出有效组合权重');
+  let maxDiff = 0;
+  for (const sym of new Set([...wClean.keys(), ...wPoisoned.keys()])) {
+    const diff = Math.abs((wClean.get(sym) ?? 0) - (wPoisoned.get(sym) ?? 0));
+    if (diff > maxDiff) maxDiff = diff;
+  }
+  assert.equal(maxDiff, 0, `零前视截断测试最大权重差必须严格为 0，实际 ${maxDiff}`);
 });

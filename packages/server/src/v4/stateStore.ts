@@ -1,12 +1,14 @@
 /**
- * AutoQuant V4.5 机构组合状态持久化 V2（`packages/server/src/v4/stateStore.ts`）
+ * AutoQuant V5 机构组合状态持久化 V3（`packages/server/src/v4/stateStore.ts`）
  *
  * 复用现有 SQLite `settings` 表（零 SQLite schema 破坏性迁移），按 `traderId` 隔离持久化：
- *   - 三引擎（Trend 24h / Carry 72h / CSMOM 24h）上次换仓时刻、缓存权重与迟滞名单；
- *   - 生效的 4 档 V4.5 风险档位（通过 `isPortfolioQuantProfileId` 放行旗舰 `adaptive`）；
- *   - 观察态市场姿态与事前控波快照（`regimeSnapshot`）、平滑回撤制动高水位状态（`drawdownState`）；
- *   - Maker-First 智能执行质量与省费累计统计（`executionStats`）及资金自适应跳过名单（`skippedByMinNotional`）；
- *   - 100% 向后兼容存量线上 `version: 1` SQLite JSON 行，缺失的新字段自动补安全零/空默认值。
+ *   - 四引擎（Trend 24h / Carry 3.0 24h 分批 / CSMOM 24h / FlowAttn 24h）上次换仓时刻、缓存权重与迟滞名单；
+ *   - Carry 3.0 24h 重叠分批权重（`prevCarryTrancheWeights`）、Engine E 平滑权重（`prevEngineEWeights`）、
+ *     TBFA 迟滞名单（`heldTbfaLongs` / `heldTbfaShorts`）、引擎 D 缓存权重（`cachedFlowAttnWeights`）；
+ *   - 观察态市场姿态与 Dual-Pod 分舱控波快照（`regimeSnapshot`）、危机反向 Beta 钳制状态（`crisisClampActive`）、
+ *     平滑回撤制动高水位状态（`drawdownState`）；
+ *   - Maker-First 智能执行质量与省费累计统计（`executionStats` 含 `urgentMarketNotionalUsd`）及资金自适应跳过名单；
+ *   - 100% 向后兼容存量线上 `version: 1` 与 `version: 2` SQLite JSON 行，缺失的新字段自动补安全零/空默认值。
  */
 
 import {
@@ -31,6 +33,16 @@ export interface PersistedV4RegimeSnapshot {
   targetVolPct: number | null;
   volScale: number;
   netBetaToBtc: number | null;
+  /** Dual-Pod 方向舱波动缩放系数（V5 可选）。 */
+  dirVolScale?: number | null;
+  /** Dual-Pod 市场中性舱波动缩放系数（V5 可选）。 */
+  neutVolScale?: number | null;
+  /** 危机反向 BTC Beta 钳制是否生效（V5 可选）。 */
+  crisisBetaClampActive?: boolean;
+  /** 危机反向 BTC Beta 钳制乘数（V5 可选）。 */
+  crisisBetaClampScale?: number | null;
+  /** 近 72h 跨截面平均两两相关性（V5 可选）。 */
+  corr72h?: number | null;
   computedAtMs: number;
 }
 
@@ -51,6 +63,8 @@ export interface PersistedV4ExecutionStats {
   urgentMarketOrders: number;
   makerNotionalUsd: number;
   takerNotionalUsd: number;
+  /** 紧急市价单累计名义金额（USDT，V5 可选以向后兼容 V2 构造器，读出恒补数值）。 */
+  urgentMarketNotionalUsd?: number;
   estimatedFeeSavedUsd: number;
   lastRebalanceMakerPct: number | null;
   updatedAtMs: number;
@@ -76,18 +90,26 @@ export interface PersistedV4AiOverlaySnapshot {
 }
 
 export interface PersistedV4PortfolioState {
-  version: 2;
+  version: 3;
   lastTrendRebalanceMs: number;
   lastCarryRebalanceMs: number;
   lastCsmomRebalanceMs: number;
+  lastFlowAttnRebalanceMs: number;
   lastAppliedProfile: PortfolioQuantProfileId | null;
   heldCarryLongs: string[];
   heldCarryShorts: string[];
   heldCsmomLongs: string[];
   heldCsmomShorts: string[];
+  heldTbfaLongs: string[];
+  heldTbfaShorts: string[];
   cachedTrendWeights: Record<string, number>;
   cachedCarryWeights: Record<string, number>;
   cachedCsmomWeights: Record<string, number>;
+  cachedFlowAttnWeights: Record<string, number>;
+  prevCarryTrancheWeights: Record<string, number>;
+  prevEngineEWeights: Record<string, number>;
+  crisisClampActive: boolean;
+  urgentMarketNotionalUsd: number;
   regimeSnapshot: PersistedV4RegimeSnapshot | null;
   drawdownState: PersistedV4DrawdownState | null;
   executionStats: PersistedV4ExecutionStats;
@@ -96,6 +118,32 @@ export interface PersistedV4PortfolioState {
   lastAiEventDefenseMs?: number;
   lastUpdatedAt: string;
 }
+
+/**
+ * @public 公共契约：允许 V2 与 V3 调用方写入 `writeV4PortfolioState`（缺省 V3 字段自动补安全空/零值并归一化落盘 `version: 3`）。
+ */
+export type PersistedV4PortfolioStateInput = Omit<
+  PersistedV4PortfolioState,
+  | 'version'
+  | 'lastFlowAttnRebalanceMs'
+  | 'heldTbfaLongs'
+  | 'heldTbfaShorts'
+  | 'cachedFlowAttnWeights'
+  | 'prevCarryTrancheWeights'
+  | 'prevEngineEWeights'
+  | 'crisisClampActive'
+  | 'urgentMarketNotionalUsd'
+> & {
+  version?: 2 | 3;
+  lastFlowAttnRebalanceMs?: number;
+  heldTbfaLongs?: string[];
+  heldTbfaShorts?: string[];
+  cachedFlowAttnWeights?: Record<string, number>;
+  prevCarryTrancheWeights?: Record<string, number>;
+  prevEngineEWeights?: Record<string, number>;
+  crisisClampActive?: boolean;
+  urgentMarketNotionalUsd?: number;
+};
 
 export function emptyV4ExecutionStats(): PersistedV4ExecutionStats {
   return {
@@ -106,6 +154,7 @@ export function emptyV4ExecutionStats(): PersistedV4ExecutionStats {
     urgentMarketOrders: 0,
     makerNotionalUsd: 0,
     takerNotionalUsd: 0,
+    urgentMarketNotionalUsd: 0,
     estimatedFeeSavedUsd: 0,
     lastRebalanceMakerPct: null,
     updatedAtMs: 0,
@@ -114,18 +163,26 @@ export function emptyV4ExecutionStats(): PersistedV4ExecutionStats {
 
 export function emptyV4PortfolioState(): PersistedV4PortfolioState {
   return {
-    version: 2,
+    version: 3,
     lastTrendRebalanceMs: 0,
     lastCarryRebalanceMs: 0,
     lastCsmomRebalanceMs: 0,
+    lastFlowAttnRebalanceMs: 0,
     lastAppliedProfile: null,
     heldCarryLongs: [],
     heldCarryShorts: [],
     heldCsmomLongs: [],
     heldCsmomShorts: [],
+    heldTbfaLongs: [],
+    heldTbfaShorts: [],
     cachedTrendWeights: {},
     cachedCarryWeights: {},
     cachedCsmomWeights: {},
+    cachedFlowAttnWeights: {},
+    prevCarryTrancheWeights: {},
+    prevEngineEWeights: {},
+    crisisClampActive: false,
+    urgentMarketNotionalUsd: 0,
     regimeSnapshot: null,
     drawdownState: null,
     executionStats: emptyV4ExecutionStats(),
@@ -176,6 +233,10 @@ function parseRegimeSnapshot(raw: unknown): PersistedV4RegimeSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
   if (!isRegimeId(o.regime)) return null;
+  const dirVolScale = toNullableFiniteNumber(o.dirVolScale);
+  const neutVolScale = toNullableFiniteNumber(o.neutVolScale);
+  const crisisBetaClampScale = toNullableFiniteNumber(o.crisisBetaClampScale);
+  const corr72h = toNullableFiniteNumber(o.corr72h);
   return {
     regime: o.regime,
     regimeLabel: typeof o.regimeLabel === 'string' ? o.regimeLabel : '',
@@ -185,6 +246,13 @@ function parseRegimeSnapshot(raw: unknown): PersistedV4RegimeSnapshot | null {
     targetVolPct: toNullableFiniteNumber(o.targetVolPct),
     volScale: toFiniteNumber(o.volScale, 1),
     netBetaToBtc: toNullableFiniteNumber(o.netBetaToBtc),
+    ...(dirVolScale !== null ? { dirVolScale } : {}),
+    ...(neutVolScale !== null ? { neutVolScale } : {}),
+    ...(typeof o.crisisBetaClampActive === 'boolean'
+      ? { crisisBetaClampActive: o.crisisBetaClampActive }
+      : {}),
+    ...(crisisBetaClampScale !== null ? { crisisBetaClampScale } : {}),
+    ...(corr72h !== null ? { corr72h } : {}),
     computedAtMs: toFiniteNumber(o.computedAtMs, 0),
   };
 }
@@ -221,6 +289,7 @@ function parseExecutionStats(raw: unknown): PersistedV4ExecutionStats {
     urgentMarketOrders: Math.max(0, Math.floor(toFiniteNumber(o.urgentMarketOrders, 0))),
     makerNotionalUsd: Math.max(0, toFiniteNumber(o.makerNotionalUsd, 0)),
     takerNotionalUsd: Math.max(0, toFiniteNumber(o.takerNotionalUsd, 0)),
+    urgentMarketNotionalUsd: Math.max(0, toFiniteNumber(o.urgentMarketNotionalUsd, 0)),
     estimatedFeeSavedUsd: toFiniteNumber(o.estimatedFeeSavedUsd, 0),
     lastRebalanceMakerPct: toNullableFiniteNumber(o.lastRebalanceMakerPct),
     updatedAtMs: toFiniteNumber(o.updatedAtMs, 0),
@@ -281,18 +350,27 @@ function parseAiOverlaySnapshot(raw: unknown): PersistedV4AiOverlaySnapshot | nu
 }
 
 /**
- * 读取指定机器人的 V4.5 组合持久化状态（100% 向后兼容存量 `version: 1` 行）。
+ * 读取指定机器人的 V5 组合持久化状态（100% 向后兼容存量 `version: 1` 与 `version: 2` 行）。
  */
 export function readV4PortfolioState(traderId: number): PersistedV4PortfolioState {
   const raw = settings.get(`${KEY_PREFIX}${traderId}`);
   if (!raw) return emptyV4PortfolioState();
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const regimeSnapshot = parseRegimeSnapshot(parsed.regimeSnapshot);
+    const executionStats = parseExecutionStats(parsed.executionStats);
+    const urgentMarketNotionalUsd = Math.max(
+      0,
+      toFiniteNumber(parsed.urgentMarketNotionalUsd, executionStats.urgentMarketNotionalUsd ?? 0),
+    );
+    executionStats.urgentMarketNotionalUsd = urgentMarketNotionalUsd;
+
     return {
-      version: 2,
+      version: 3,
       lastTrendRebalanceMs: toFiniteNumber(parsed.lastTrendRebalanceMs, 0),
       lastCarryRebalanceMs: toFiniteNumber(parsed.lastCarryRebalanceMs, 0),
       lastCsmomRebalanceMs: toFiniteNumber(parsed.lastCsmomRebalanceMs, 0),
+      lastFlowAttnRebalanceMs: toFiniteNumber(parsed.lastFlowAttnRebalanceMs, 0),
       lastAppliedProfile: isPortfolioQuantProfileId(parsed.lastAppliedProfile)
         ? parsed.lastAppliedProfile
         : null,
@@ -300,12 +378,22 @@ export function readV4PortfolioState(traderId: number): PersistedV4PortfolioStat
       heldCarryShorts: toStringArray(parsed.heldCarryShorts),
       heldCsmomLongs: toStringArray(parsed.heldCsmomLongs),
       heldCsmomShorts: toStringArray(parsed.heldCsmomShorts),
+      heldTbfaLongs: toStringArray(parsed.heldTbfaLongs),
+      heldTbfaShorts: toStringArray(parsed.heldTbfaShorts),
       cachedTrendWeights: toWeightRecord(parsed.cachedTrendWeights),
       cachedCarryWeights: toWeightRecord(parsed.cachedCarryWeights),
       cachedCsmomWeights: toWeightRecord(parsed.cachedCsmomWeights),
-      regimeSnapshot: parseRegimeSnapshot(parsed.regimeSnapshot),
+      cachedFlowAttnWeights: toWeightRecord(parsed.cachedFlowAttnWeights),
+      prevCarryTrancheWeights: toWeightRecord(parsed.prevCarryTrancheWeights),
+      prevEngineEWeights: toWeightRecord(parsed.prevEngineEWeights),
+      crisisClampActive:
+        typeof parsed.crisisClampActive === 'boolean'
+          ? parsed.crisisClampActive
+          : regimeSnapshot?.crisisBetaClampActive === true,
+      urgentMarketNotionalUsd,
+      regimeSnapshot,
       drawdownState: parseDrawdownState(parsed.drawdownState),
-      executionStats: parseExecutionStats(parsed.executionStats),
+      executionStats,
       skippedByMinNotional: toStringArray(parsed.skippedByMinNotional),
       aiOverlaySnapshot: parseAiOverlaySnapshot(parsed.aiOverlaySnapshot),
       lastAiEventDefenseMs: toFiniteNumber(parsed.lastAiEventDefenseMs, 0),
@@ -316,10 +404,32 @@ export function readV4PortfolioState(traderId: number): PersistedV4PortfolioStat
   }
 }
 
-export function writeV4PortfolioState(traderId: number, state: PersistedV4PortfolioState): void {
+export function writeV4PortfolioState(
+  traderId: number,
+  state: PersistedV4PortfolioStateInput,
+): void {
+  const urgentNotional = Math.max(
+    0,
+    toFiniteNumber(state.urgentMarketNotionalUsd, state.executionStats.urgentMarketNotionalUsd ?? 0),
+  );
   const normalized: PersistedV4PortfolioState = {
     ...state,
-    version: 2,
+    version: 3,
+    lastFlowAttnRebalanceMs: toFiniteNumber(state.lastFlowAttnRebalanceMs, 0),
+    heldTbfaLongs: toStringArray(state.heldTbfaLongs),
+    heldTbfaShorts: toStringArray(state.heldTbfaShorts),
+    cachedFlowAttnWeights: toWeightRecord(state.cachedFlowAttnWeights),
+    prevCarryTrancheWeights: toWeightRecord(state.prevCarryTrancheWeights),
+    prevEngineEWeights: toWeightRecord(state.prevEngineEWeights),
+    crisisClampActive:
+      typeof state.crisisClampActive === 'boolean'
+        ? state.crisisClampActive
+        : state.regimeSnapshot?.crisisBetaClampActive === true,
+    urgentMarketNotionalUsd: urgentNotional,
+    executionStats: {
+      ...state.executionStats,
+      urgentMarketNotionalUsd: urgentNotional,
+    },
   };
   settings.set(`${KEY_PREFIX}${traderId}`, JSON.stringify(normalized));
 }

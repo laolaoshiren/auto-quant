@@ -854,7 +854,7 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
   assert.equal(isPortfolioQuantProfileId('balanced'), true);
   assert.equal(isPortfolioQuantProfileId('unknown'), false);
 
-  // 4 档锁定参数精确核验（1:1 对齐 #244 §5.7）
+  // 4 档锁定参数精确核验（1:1 对齐 V5 锁定蓝图，严格 4 档无 turbo）
   assert.deepEqual(
     {
       label: PORTFOLIO_QUANT_PROFILES.adaptive.label,
@@ -867,9 +867,13 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       ctaScale: PORTFOLIO_QUANT_PROFILES.adaptive.ctaScale,
       carryScale: PORTFOLIO_QUANT_PROFILES.adaptive.carryScale,
       csmomScale: PORTFOLIO_QUANT_PROFILES.adaptive.csmomScale,
+      flowAttnScale: PORTFOLIO_QUANT_PROFILES.adaptive.flowAttnScale,
       ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeStartPct,
       ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeEndPct,
       ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeFloor,
+      ddBrakeDirFloor: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeDirFloor,
+      ddBrakeNeutFloor: PORTFOLIO_QUANT_PROFILES.adaptive.ddBrakeNeutFloor,
+      maxMarginUsage: PORTFOLIO_QUANT_PROFILES.adaptive.maxMarginUsage,
       defaultLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.defaultLeverage,
       maxLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.maxLeverage,
       maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.adaptive.maxDailyLossPercent,
@@ -881,16 +885,20 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       targetPortAnnVol: 0.40,
       minVolScale: 0.50,
       maxVolScale: 1.55,
-      maxGrossLeverage: 2.2,
-      maxSingleWeight: 0.28,
+      maxGrossLeverage: 2.8,
+      maxSingleWeight: 0.30,
       ctaScale: 0.60,
       carryScale: 0.80,
       csmomScale: 0.30,
+      flowAttnScale: 0.30,
       ddBrakeStartPct: 12,
       ddBrakeEndPct: 26,
       ddBrakeFloor: 0.55,
-      defaultLeverage: 3,
-      maxLeverage: 3,
+      ddBrakeDirFloor: 0.22,
+      ddBrakeNeutFloor: 0.78,
+      maxMarginUsage: 95,
+      defaultLeverage: 4,
+      maxLeverage: 4,
       maxDailyLossPercent: 14,
       maxTotalDrawdownPercent: 32,
     },
@@ -907,9 +915,13 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       ctaScale: PORTFOLIO_QUANT_PROFILES.conservative.ctaScale,
       carryScale: PORTFOLIO_QUANT_PROFILES.conservative.carryScale,
       csmomScale: PORTFOLIO_QUANT_PROFILES.conservative.csmomScale,
+      flowAttnScale: PORTFOLIO_QUANT_PROFILES.conservative.flowAttnScale,
       ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeStartPct,
       ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeEndPct,
       ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeFloor,
+      ddBrakeDirFloor: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeDirFloor,
+      ddBrakeNeutFloor: PORTFOLIO_QUANT_PROFILES.conservative.ddBrakeNeutFloor,
+      maxMarginUsage: PORTFOLIO_QUANT_PROFILES.conservative.maxMarginUsage,
       defaultLeverage: PORTFOLIO_QUANT_PROFILES.conservative.defaultLeverage,
       maxLeverage: PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage,
       maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.conservative.maxDailyLossPercent,
@@ -921,15 +933,19 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       targetPortAnnVol: 0.24,
       minVolScale: 0.55,
       maxVolScale: 1.35,
-      maxGrossLeverage: 1.3,
+      maxGrossLeverage: 1.6,
       maxSingleWeight: 0.22,
       ctaScale: 0.45,
       carryScale: 0.65,
       csmomScale: 0.22,
+      flowAttnScale: 0.22,
       ddBrakeStartPct: 10,
       ddBrakeEndPct: 22,
       ddBrakeFloor: 0.50,
-      defaultLeverage: 2,
+      ddBrakeDirFloor: 0.20,
+      ddBrakeNeutFloor: 0.72,
+      maxMarginUsage: 90,
+      defaultLeverage: 3,
       maxLeverage: 3,
       maxDailyLossPercent: 8,
       maxTotalDrawdownPercent: 22,
@@ -947,9 +963,13 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       ctaScale: PORTFOLIO_QUANT_PROFILES.balanced.ctaScale,
       carryScale: PORTFOLIO_QUANT_PROFILES.balanced.carryScale,
       csmomScale: PORTFOLIO_QUANT_PROFILES.balanced.csmomScale,
+      flowAttnScale: PORTFOLIO_QUANT_PROFILES.balanced.flowAttnScale,
       ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeStartPct,
       ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeEndPct,
       ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeFloor,
+      ddBrakeDirFloor: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeDirFloor,
+      ddBrakeNeutFloor: PORTFOLIO_QUANT_PROFILES.balanced.ddBrakeNeutFloor,
+      maxMarginUsage: PORTFOLIO_QUANT_PROFILES.balanced.maxMarginUsage,
       defaultLeverage: PORTFOLIO_QUANT_PROFILES.balanced.defaultLeverage,
       maxLeverage: PORTFOLIO_QUANT_PROFILES.balanced.maxLeverage,
       maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.balanced.maxDailyLossPercent,
@@ -961,16 +981,20 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       targetPortAnnVol: 0.32,
       minVolScale: 0.55,
       maxVolScale: 1.40,
-      maxGrossLeverage: 1.7,
+      maxGrossLeverage: 2.2,
       maxSingleWeight: 0.26,
       ctaScale: 0.58,
       carryScale: 0.80,
       csmomScale: 0.28,
-      ddBrakeStartPct: 12,
-      ddBrakeEndPct: 25,
+      flowAttnScale: 0.28,
+      ddBrakeStartPct: 11,
+      ddBrakeEndPct: 24,
       ddBrakeFloor: 0.55,
-      defaultLeverage: 3,
-      maxLeverage: 3,
+      ddBrakeDirFloor: 0.22,
+      ddBrakeNeutFloor: 0.75,
+      maxMarginUsage: 92,
+      defaultLeverage: 4,
+      maxLeverage: 4,
       maxDailyLossPercent: 12,
       maxTotalDrawdownPercent: 28,
     },
@@ -987,9 +1011,13 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       ctaScale: PORTFOLIO_QUANT_PROFILES.aggressive.ctaScale,
       carryScale: PORTFOLIO_QUANT_PROFILES.aggressive.carryScale,
       csmomScale: PORTFOLIO_QUANT_PROFILES.aggressive.csmomScale,
+      flowAttnScale: PORTFOLIO_QUANT_PROFILES.aggressive.flowAttnScale,
       ddBrakeStartPct: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeStartPct,
       ddBrakeEndPct: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeEndPct,
       ddBrakeFloor: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeFloor,
+      ddBrakeDirFloor: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeDirFloor,
+      ddBrakeNeutFloor: PORTFOLIO_QUANT_PROFILES.aggressive.ddBrakeNeutFloor,
+      maxMarginUsage: PORTFOLIO_QUANT_PROFILES.aggressive.maxMarginUsage,
       defaultLeverage: PORTFOLIO_QUANT_PROFILES.aggressive.defaultLeverage,
       maxLeverage: PORTFOLIO_QUANT_PROFILES.aggressive.maxLeverage,
       maxDailyLossPercent: PORTFOLIO_QUANT_PROFILES.aggressive.maxDailyLossPercent,
@@ -1001,16 +1029,20 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       targetPortAnnVol: 0.48,
       minVolScale: 0.55,
       maxVolScale: 1.55,
-      maxGrossLeverage: 2.4,
-      maxSingleWeight: 0.30,
+      maxGrossLeverage: 3.1,
+      maxSingleWeight: 0.32,
       ctaScale: 0.72,
       carryScale: 0.98,
       csmomScale: 0.36,
-      ddBrakeStartPct: 15,
-      ddBrakeEndPct: 30,
-      ddBrakeFloor: 0.60,
-      defaultLeverage: 3,
-      maxLeverage: 3,
+      flowAttnScale: 0.36,
+      ddBrakeStartPct: 12,
+      ddBrakeEndPct: 25,
+      ddBrakeFloor: 0.50,
+      ddBrakeDirFloor: 0.20,
+      ddBrakeNeutFloor: 0.72,
+      maxMarginUsage: 95,
+      defaultLeverage: 4,
+      maxLeverage: 4,
       maxDailyLossPercent: 16,
       maxTotalDrawdownPercent: 36,
     },
@@ -1021,6 +1053,7 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
   assert.equal(portfolioQuantProfileFor(undefined).id, 'balanced');
   assert.equal(portfolioQuantProfileFor(null).id, 'balanced');
   assert.equal(portfolioQuantProfileFor('unknown').id, 'balanced');
+  assert.equal(portfolioQuantProfileFor('turbo').id, 'balanced');
   assert.equal(portfolioQuantProfileFor('adaptive').id, 'adaptive');
   assert.equal(inferPortfolioQuantProfile(null), 'balanced');
   assert.equal(inferPortfolioQuantProfile({ managedRiskProfile: undefined }), 'balanced');
@@ -1031,7 +1064,17 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
     const spec = PORTFOLIO_QUANT_PROFILES[id];
     assert.equal(spec.csmomRebalanceHours, 24);
     assert.equal(spec.trendRebalanceHours, 24);
-    assert.equal(spec.carryRebalanceHours, 72);
+    assert.equal(spec.carryRebalanceHours, 24);
+    assert.equal(spec.carryTrancheAlpha, 0.35);
+    assert.equal(spec.flowAttnRebalanceHours, 24);
+    assert.equal(spec.dirVolCapShare, 0.40);
+    assert.equal(spec.dirMinScale, 0.35);
+    assert.equal(spec.dirMaxScale, 1.00);
+    assert.equal(spec.neutTargetMult, 0.94);
+    assert.equal(spec.neutMinScale, 0.45);
+    assert.equal(spec.neutMaxScale, 2.80);
+    assert.equal(spec.portVolCeilingMult, 1.05);
+    assert.deepEqual(spec.neutBudgetShares, { carry: 0.56, csmom: 0.22, flowAttn: 0.22 });
     assert.equal(spec.catastropheStopPct, 20);
     assert.equal(spec.catastropheStopVolMult, 4.0);
     assert.equal(spec.catastropheStopMinPct, 16);
@@ -1047,13 +1090,11 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
     assert.equal(cfg.riskControl.riskPerTradePercent, 8);
     assert.equal(cfg.riskControl.btcEthMaxLeverage, spec.maxLeverage);
     assert.equal(cfg.riskControl.altcoinMaxLeverage, spec.maxLeverage);
+    assert.equal(cfg.riskControl.defaultLeverage, spec.defaultLeverage);
+    assert.equal(cfg.riskControl.maxMarginUsage, spec.maxMarginUsage);
     assert.ok(
       cfg.riskControl.btcEthMaxPositionValueRatio >= spec.maxSingleWeight + 0.08,
       `${id} 单币名义上限需为单币权重留足死区缓冲`,
-    );
-    assert.ok(
-      cfg.riskControl.maxMarginUsage >= (spec.maxGrossLeverage >= 2.2 ? 95 : 90),
-      `${id} 保证金上限需容纳安全逐仓杠杆下的目标总杠杆`,
     );
     assert.equal(cfg.circuitBreaker.maxDailyLossPercent, spec.maxDailyLossPercent);
     assert.equal(cfg.circuitBreaker.maxTotalDrawdownPercent, spec.maxTotalDrawdownPercent);
@@ -1164,8 +1205,8 @@ test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionS
   };
   assert.equal(posView.accruedFundingUsd, 0.42);
 
-  const sleeveId: V4SleeveId = 'csmom';
-  const source: V4SleeveSource = 'multi';
+  const sleeveId: V4SleeveId = 'flow_attn';
+  const source: V4SleeveSource = 'flow_attn';
   const regimeId: V4RegimeId = 'balanced_growth';
   const brakeState: V4DrawdownBrakeState = 'caution';
   const alloc: V4AllocationOverviewItem = {
@@ -1174,7 +1215,8 @@ test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionS
     trendContribution: 0.15,
     carryContribution: 0.1,
     csmomContribution: 0.05,
-    activeSleeves: ['trend', 'carry', sleeveId],
+    flowAttnContribution: 0.04,
+    activeSleeves: ['trend', 'carry', 'csmom', sleeveId],
     netOffsetSavedUsd: 45,
     accruedFundingUsd: 0.42,
     funding7dAnnualizedPct: 18.5,
@@ -1192,41 +1234,50 @@ test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionS
     traderId: 1,
     profileId: 'adaptive',
     profileLabel: PORTFOLIO_QUANT_PROFILES.adaptive.label,
-    maxGrossLeverage: 2.2,
+    maxGrossLeverage: 2.8,
     ctaScale: 0.6,
     carryScale: 0.8,
     csmomScale: 0.3,
-    maxSingleWeight: 0.28,
+    flowAttnScale: 0.3,
+    maxSingleWeight: 0.30,
     catastropheStopPct: 20,
     deadbandRatio: 0.25,
     trendIntervalHours: 24,
-    carryIntervalHours: 72,
+    carryIntervalHours: 24,
     csmomIntervalHours: 24,
+    flowAttnIntervalHours: 24,
     lastTrendRebalanceMs: 1,
     nextTrendRebalanceMs: 2,
     lastCarryRebalanceMs: 1,
     nextCarryRebalanceMs: 2,
     lastCsmomRebalanceMs: 1,
     nextCsmomRebalanceMs: 2,
+    lastFlowAttnRebalanceMs: 1,
+    nextFlowAttnRebalanceMs: 2,
     capitalTier: {
-      tierLabel: '旗舰档',
+      tierLabel: '标准全分散档(≥250U · K=5/≤16仓)',
       carryK: 5,
       carryHoldRank: 10,
       maxPositions: 16,
-      minNotionalCapUsd: 450,
+      minNotionalCapUsd: 250,
     },
     heldCarryLongs: ['ETHUSDT'],
     heldCarryShorts: ['DOGEUSDT'],
     skippedByMinNotional: [],
-    engineVersion: 2,
+    engineVersion: 3,
     regime: {
       regime: regimeId,
       regimeLabel: '均衡复合增长',
-      postureSummary: '三引擎均衡共振，控波 1.05x 运行',
+      postureSummary: 'V5 四引擎分舱控波均衡共振',
       riskScale: 0.945,
       realizedVolPct: 38.1,
       targetVolPct: 40,
       volScale: 1.05,
+      dirVolScale: 0.72,
+      neutVolScale: 1.48,
+      crisisBetaClampActive: false,
+      crisisBetaClampScale: 1.0,
+      corr72h: 0.41,
       currentDrawdownPct: 14.2,
       drawdownBrakeState: brakeState,
       drawdownBrakeScale: 0.9,
@@ -1235,11 +1286,11 @@ test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionS
     },
     sleeves: [
       {
-        id: 'csmom',
-        label: '跨截面动量',
-        shortLabel: '动量',
+        id: 'flow_attn',
+        label: '量价秩序流突破',
+        shortLabel: '量价流',
         enabled: true,
-        budgetShare: 0.18,
+        budgetShare: 0.22,
         effectiveScale: 0.28,
         grossWeight: 0.28,
         netWeight: 0.0,
@@ -1280,15 +1331,23 @@ test('★★★ V4.5 Decision.executionPolicy 仅内部可见（LLM RawDecisionS
       carryGrossWeight: 0.8,
       csmomNetWeight: 0,
       csmomGrossWeight: 0.3,
+      flowAttnNetWeight: 0,
+      flowAttnGrossWeight: 0.3,
       openCount: 10,
       targetCount: 10,
     },
     allocations: [alloc],
     lastUpdatedAt: '2026-12-28T00:00:00.000Z',
   };
-  assert.equal(overview.engineVersion, 2);
+  assert.equal(overview.engineVersion, 3);
   assert.equal(overview.regime?.regime, 'balanced_growth');
-  assert.equal(overview.sleeves?.[0]?.id, 'csmom');
+  assert.equal(overview.regime?.dirVolScale, 0.72);
+  assert.equal(overview.regime?.neutVolScale, 1.48);
+  assert.equal(overview.regime?.crisisBetaClampActive, false);
+  assert.equal(overview.regime?.corr72h, 0.41);
+  assert.equal(overview.sleeves?.[0]?.id, 'flow_attn');
+  assert.equal(overview.allocations[0]?.flowAttnContribution, 0.04);
+  assert.equal(overview.metrics.flowAttnGrossWeight, 0.3);
   assert.equal(overview.funding?.totalNetFundingUsd, 9.65);
   assert.equal(overview.execution?.makerFillRatePct, 80);
 });
