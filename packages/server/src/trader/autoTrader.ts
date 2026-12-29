@@ -221,12 +221,18 @@ import {
   type CloseBookingContext,
 } from './closeBooking.js';
 import {
+  BATCH_PLACE_CONCURRENCY,
+  executeConcurrentMakerBatch,
   executeMakerFirstOrder,
   shouldUseMakerFirst,
+  V5_ENTRY_PATIENCE_MS,
+  V5_EXIT_PATIENCE_MS,
+  type ConcurrentMakerLegSpec,
   type SmartExecutionContext,
   type SmartExecutionResult,
   type SmartExecutionTelemetryEvent,
 } from './smartExecution.js';
+import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
 import {
   reconcileTradeHistoryForTrader,
   type ReconcileSymbolFillCacheEntry,
@@ -682,6 +688,10 @@ export class AutoTrader {
   private readonly risk = new RiskEngine();
   /** 本周期累计的智能执行单腿遥测（供 V4 周期汇总持久化 `executionStats`）。 */
   private cycleSmartExecutions: SmartExecutionTelemetryEvent[] = [];
+  /** 停机信号控制器（`stop()` 瞬间 0ms 唤醒所有挂单协程并并行撤单复核）。 */
+  private readonly stopAbortController = new AbortController();
+  /** V5 活跃 Maker GTX 挂单按标的索引（供 30s 止损守卫与手工平仓 0ms 精准抢占取消）。 */
+  private readonly activeMakerLegs = new Map<string, AbortController>();
 
   constructor(private readonly deps: AutoTraderRuntimeDeps) {
     // Resume numbering so the audit trail stays continuous across restarts.
@@ -1588,6 +1598,10 @@ export class AutoTrader {
      * 而在那个窗口里循环仍会认为"没被要求停止"。
      */
     this.stopRequested = true;
+    if (!this.stopAbortController.signal.aborted) {
+      this.stopAbortController.abort('stop');
+    }
+    this.abortAllActiveMakerLegs('stop');
     if (persist) {
       this.abortCurrentCycle?.abort('lifecycle');
     }
@@ -1616,6 +1630,7 @@ export class AutoTrader {
    * 幂等，没有在途轮次时是空操作。
    */
   abortInFlightCycle(): void {
+    this.abortAllActiveMakerLegs('lifecycle');
     this.abortCurrentCycle?.abort('lifecycle');
   }
 
@@ -3283,6 +3298,7 @@ export class AutoTrader {
           executeAdd: (dec) => this.executeAdd(dec),
           executeReduce: (dec) => this.executeReduce(dec),
           executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+          executeSmartBatch: (batchInput) => this.executeV5SmartBatch(batchInput),
           drainSmartExecutionEvents: () => this.drainSmartExecutionEvents(),
           isStopping: () => this.stopRequested,
         },
@@ -6129,11 +6145,13 @@ export class AutoTrader {
       traderId: this.deps.trader.id,
       broker: this.deps.broker,
       dryRunRoundTripFee: (exitPrice, quantity) => this.dryRunRoundTripFee(exitPrice, quantity),
-      bookClosedPosition: (local, reason, exitPrice, exitFee, entryFeeFallback, exitOrderId) =>
-        this.bookClosedPosition(local, reason, exitPrice, exitFee, undefined, {
+      bookClosedPosition: (local, reason, exitPrice, exitFee, entryFeeFallback, exitOrderId) => {
+        this.preemptActiveMakerLeg(local.symbol, 'dry_run_stop_settle');
+        return this.bookClosedPosition(local, reason, exitPrice, exitFee, undefined, {
           entryFeeFallback,
           ...(exitOrderId ? { exitOrderId } : {}),
-        }),
+        });
+      },
       onInfo: (msg) => this.emit('info', msg),
       onWarn: (msg) => this.emit('warn', msg),
     });
@@ -6681,7 +6699,10 @@ export class AutoTrader {
       getEffectivePositions: () => this.effectivePositions(),
       toPositionView: (local) => this.toPositionView(local, new Map()),
       getEffectiveConfig: () => this.effectiveConfig(),
-      closePosition: (decision, reason) => this.executeClose(decision, reason),
+      closePosition: (decision, reason) => {
+        this.preemptActiveMakerLeg(decision.symbol, 'drawdown_guard');
+        return this.executeClose(decision, reason);
+      },
       emit: (level, message) => this.emit(level, message),
     });
   }
@@ -6693,7 +6714,10 @@ export class AutoTrader {
       mode: this.deps.trader.mode,
       getEffectivePositions: () => this.effectivePositions(),
       getMarkPrice: (symbol) => this.deps.broker.getMarkPrice(symbol),
-      closePosition: (decision, reason) => this.executeClose(decision, reason),
+      closePosition: (decision, reason) => {
+        this.preemptActiveMakerLeg(decision.symbol, 'drawdown_guard');
+        return this.executeClose(decision, reason);
+      },
       emit: (level, message) => this.emit(level, message),
     });
   }
@@ -6812,8 +6836,10 @@ export class AutoTrader {
       },
       getEffectivePositions: () => this.effectivePositions(),
       toPositionView: (local) => this.toPositionView(local, new Map()),
-      cancelAllStopProtection: (symbol) =>
-        this.cancelAllProtection(symbol, { stop: true, target: false }, true, 'system_guard'),
+      cancelAllStopProtection: (symbol) => {
+        this.preemptActiveMakerLeg(symbol, 'breakeven_guard');
+        return this.cancelAllProtection(symbol, { stop: true, target: false }, true, 'system_guard');
+      },
       recoverStopAfterCancelFailure: (local) => recoverStopAfterCancelFailure(this.protectionFlowCtx(), local),
       cancelAlgoOrder: (symbol, orderId) => this.deps.broker.cancelOrder(symbol, orderId, 'algo'),
       placeStopOrder: (params) =>
@@ -6867,6 +6893,43 @@ export class AutoTrader {
     return events;
   }
 
+  /** 登记某个标的当前活跃的 Maker GTX 挂单控制器，供 30s 守卫 / 手工平仓 / 停机精准抢占取消。 */
+  private registerActiveMakerLeg(symbol: string, controller: AbortController): () => void {
+    const norm = normalizeSymbol(symbol) || symbol;
+    const prev = this.activeMakerLegs.get(norm);
+    if (prev && prev !== controller && !prev.signal.aborted) {
+      prev.abort('superseded');
+    }
+    this.activeMakerLegs.set(norm, controller);
+    return () => {
+      if (this.activeMakerLegs.get(norm) === controller) {
+        this.activeMakerLegs.delete(norm);
+      }
+    };
+  }
+
+  /** 抢占取消指定标的正在锁外等待的活跃 Maker GTX 挂单（0ms 唤醒撤单核查）。 */
+  private preemptActiveMakerLeg(symbol: string, reason = 'preempted'): boolean {
+    const norm = normalizeSymbol(symbol) || symbol;
+    const active = this.activeMakerLegs.get(norm);
+    if (!active) return false;
+    this.activeMakerLegs.delete(norm);
+    if (!active.signal.aborted) {
+      active.abort(reason);
+    }
+    return true;
+  }
+
+  /** 停机或周期中止时并行唤醒并取消全部活跃 Maker GTX 挂单。 */
+  private abortAllActiveMakerLegs(reason = 'stop'): void {
+    for (const [sym, ctrl] of this.activeMakerLegs.entries()) {
+      this.activeMakerLegs.delete(sym);
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(reason);
+      }
+    }
+  }
+
   private smartExecutionCtx(): SmartExecutionContext {
     return {
       traderId: this.deps.trader.id,
@@ -6879,6 +6942,8 @@ export class AutoTrader {
       recordOrder: (input) => this.recordOrder(input),
       feeForOrder: (symbol, orderId) => this.feeForOrder(symbol, orderId),
       shouldAbort: () => this.stopRequested,
+      signal: this.stopAbortController.signal,
+      orderFillBus: getSharedMarketStreams().orderFillBus,
     };
   }
 
@@ -6935,11 +7000,16 @@ export class AutoTrader {
       smart.estimatedFeeSavedUsd > 0
         ? `，预估省费 $${smart.estimatedFeeSavedUsd.toFixed(4)}`
         : '';
-    return `（Maker优先: ${smart.outcome}${saved}）`;
+    const ambig = smart.ambiguous ? '，撤后状态不明已按实成量立即挂止损待对账' : '';
+    return `（Maker优先: ${smart.outcome}${saved}${ambig}）`;
   }
 
   /** Market-close an entire position, then cancel its leftover protection. */
-  private async executeClose(decision: Decision, reason: CloseReason): Promise<ExecutionLogEntry> {
+  private async executeClose(
+    decision: Decision,
+    reason: CloseReason,
+    preExecuted?: { smartResult: SmartExecutionResult; expectedQty: number },
+  ): Promise<ExecutionLogEntry> {
     const traderId = this.deps.trader.id;
     const symbol = normalizeSymbol(decision.symbol);
     const local = positionStore.getOpenBySymbol(traderId, symbol);
@@ -6956,8 +7026,8 @@ export class AutoTrader {
     const side: 'BUY' | 'SELL' = local.side === 'long' ? 'SELL' : 'BUY';
 
     /* P0-3 & P1-8：实盘平仓前查交易所实际持仓量，空仓直接路由干净对账，绝不对残仓/空仓错发数量。 */
-    let closeQty = local.quantity;
-    if (!this.isDryRun) {
+    let closeQty = preExecuted ? preExecuted.expectedQty : local.quantity;
+    if (!preExecuted && !this.isDryRun) {
       const livePositions = await this.deps.broker.getPositions(symbol).catch(() => null);
       if (livePositions !== null && livePositions.length === 0) {
         await this.bookVanishedPosition(local);
@@ -6974,7 +7044,7 @@ export class AutoTrader {
       }
     }
 
-    const useMakerFirst = shouldUseMakerFirst(decision, reason);
+    const useMakerFirst = preExecuted !== undefined || shouldUseMakerFirst(decision, reason);
 
     // 常规市价平仓沿用「先撤保护再市价平」；Maker-First 例行调仓平仓绝不在 15s 等待期提前撤除
     // closePosition: true 止损（§2.6 零裸仓窗口），待成交结清后再撤除残留保护单。
@@ -6999,15 +7069,28 @@ export class AutoTrader {
       let smartResult: SmartExecutionResult | null = null;
 
       if (useMakerFirst) {
-        smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
-          symbol,
-          side,
-          quantity: closeQty,
-          purpose: 'exit',
-          reduceOnly: true,
-          fallbackPrice: local.entry_price,
-          clientOrderIdPrefix: 'exit',
-        });
+        if (preExecuted) {
+          smartResult = preExecuted.smartResult;
+        } else {
+          const legController = new AbortController();
+          const unregisterLeg = this.registerActiveMakerLeg(symbol, legController);
+          try {
+            smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
+              symbol,
+              side,
+              quantity: closeQty,
+              purpose: 'exit',
+              isEntry: false,
+              reduceOnly: true,
+              fallbackPrice: local.entry_price,
+              clientOrderIdPrefix: 'exit',
+              orderFillBus: getSharedMarketStreams().orderFillBus,
+              signal: legController.signal,
+            });
+          } finally {
+            unregisterLeg();
+          }
+        }
         filledQty = smartResult.filledQty;
         exitOrderId = smartResult.orderId;
         exitStatus = smartResult.status;
@@ -7198,6 +7281,7 @@ export class AutoTrader {
           takerQty: smartResult.takerQty,
           makerNotionalUsd: smartResult.makerNotionalUsd,
           takerNotionalUsd: smartResult.takerNotionalUsd,
+          urgentMarketNotionalUsd: smartResult.urgentMarketNotionalUsd,
           estimatedFeeSavedUsd: smartResult.estimatedFeeSavedUsd,
           outcome: smartResult.outcome,
           atMs: Date.now(),
@@ -7211,7 +7295,8 @@ export class AutoTrader {
           makerQty: 0,
           takerQty: filledQty,
           makerNotionalUsd: 0,
-          takerNotionalUsd: filledQty * exitPrice,
+          takerNotionalUsd: 0,
+          urgentMarketNotionalUsd: filledQty * exitPrice,
           estimatedFeeSavedUsd: 0,
           outcome: 'urgent_market',
           atMs: Date.now(),
@@ -7775,12 +7860,13 @@ export class AutoTrader {
     decision: Decision,
     snapshot: MarketSnapshot | undefined,
     maxMarginUsd?: number,
+    preExecuted?: { smartResult: SmartExecutionResult; quantity: number },
   ): Promise<ExecutionLogEntry> {
     const traderId = this.deps.trader.id;
     const symbol = normalizeSymbol(decision.symbol);
     const isLong = decision.action === 'open_long';
 
-    if (!snapshot) {
+    if (!preExecuted && !snapshot) {
       return {
         action: decision.action,
         symbol,
@@ -7789,7 +7875,7 @@ export class AutoTrader {
       };
     }
 
-    if (this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
+    if (!preExecuted && this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
       return {
         action: decision.action,
         symbol,
@@ -7798,149 +7884,109 @@ export class AutoTrader {
       };
     }
 
-    /* --- Margin mode FIRST (before setLeverage, critical for Gate & post-restart safety) --- */
-    const wantedMode =
-      decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
-    if (this.verifiedExchangeMarginMode.get(symbol) !== wantedMode) {
-      const ok = await this.deps.broker.setMarginType(
-        symbol,
-        wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
-      );
-      if (ok) {
-        this.verifiedExchangeMarginMode.set(symbol, wantedMode);
-        this.marginSet.set(symbol, wantedMode);
-      } else {
+    let price = snapshot?.price ?? preExecuted?.smartResult.avgPrice ?? 0;
+    let quantity = preExecuted?.quantity ?? 0;
+    let resolvedMarkBefore = price;
+
+    if (!preExecuted) {
+      /* --- Margin mode FIRST (before setLeverage, critical for Gate & post-restart safety) --- */
+      const wantedMode =
+        decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
+      if (this.verifiedExchangeMarginMode.get(symbol) !== wantedMode) {
+        const ok = await this.deps.broker.setMarginType(
+          symbol,
+          wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
+        );
+        if (ok) {
+          this.verifiedExchangeMarginMode.set(symbol, wantedMode);
+          this.marginSet.set(symbol, wantedMode);
+        } else {
+          this.emit(
+            'warn',
+            `${symbol} 的保证金模式未能设为${wantedMode === 'isolated' ? '逐仓' : '全仓'}（该标的可能已有持仓或挂单）—— 本次开仓继续，但这一仓的损失上限按当前模式计算。`,
+          );
+        }
+      }
+
+      /* --- Leverage -------------------------------------------------------- */
+      const leverageResult = await this.deps.broker.setLeverage(symbol, decision.leverage);
+      if (leverageResult.note) this.emit('warn', leverageResult.note);
+
+      if (!leverageResult.ok) {
+        return {
+          action: decision.action,
+          symbol,
+          status: 'skipped',
+          detail:
+            `${symbol} 的杠杆未能设为风控批准的 ${decision.leverage}x` +
+            `${leverageResult.note ? `（${leverageResult.note}）` : ''} —— ` +
+            '无法确认实际杠杆与保证金占用，本笔不开。',
+        };
+      }
+      const actualLeverage = Number(leverageResult.leverage);
+      if (Number.isFinite(actualLeverage) && actualLeverage > 0 && actualLeverage < decision.leverage) {
+        const ratio = actualLeverage / decision.leverage;
+        const scaledUsd = decision.positionSizeUsd * ratio;
+        const cached = this.leverageCapCache.get(symbol);
+        if (cached === undefined || actualLeverage < cached) {
+          this.leverageCapCache.set(symbol, actualLeverage);
+        }
         this.emit(
           'warn',
-          `${symbol} 的保证金模式未能设为${wantedMode === 'isolated' ? '逐仓' : '全仓'}（该标的可能已有持仓或挂单）—— 本次开仓继续，但这一仓的损失上限按当前模式计算。`,
+          `${symbol} 交易所只接受 ${actualLeverage}x（风控批准 ${decision.leverage}x）—— ` +
+            `名义已按比例从 $${decision.positionSizeUsd.toFixed(2)} 缩到 $${scaledUsd.toFixed(2)}，` +
+            '保证金占用不超过风控核定值。',
         );
+        const scaled: Decision = { ...decision, leverage: actualLeverage, positionSizeUsd: scaledUsd };
+        delete scaled.quantity;
+        decision = scaled;
       }
-    }
 
-    /* --- Leverage -------------------------------------------------------- */
-    const leverageResult = await this.deps.broker.setLeverage(symbol, decision.leverage);
-    if (leverageResult.note) this.emit('warn', leverageResult.note);
-
-    /*
-     * ⚠️ **交易所给的杠杆不是风控批的那个时，仓位必须跟着缩**（2026-11-10 修复）。
-     */
-    if (!leverageResult.ok) {
-      return {
-        action: decision.action,
-        symbol,
-        status: 'skipped',
-        detail:
-          `${symbol} 的杠杆未能设为风控批准的 ${decision.leverage}x` +
-          `${leverageResult.note ? `（${leverageResult.note}）` : ''} —— ` +
-          '无法确认实际杠杆与保证金占用，本笔不开。',
-      };
-    }
-    const actualLeverage = Number(leverageResult.leverage);
-    if (Number.isFinite(actualLeverage) && actualLeverage > 0 && actualLeverage < decision.leverage) {
-      const ratio = actualLeverage / decision.leverage;
-      const scaledUsd = decision.positionSizeUsd * ratio;
-      const cached = this.leverageCapCache.get(symbol);
-      if (cached === undefined || actualLeverage < cached) {
-        this.leverageCapCache.set(symbol, actualLeverage);
+      /* --- Size ------------------------------------------------------------ */
+      price = await this.deps.broker.getMarkPrice(symbol).catch(() => snapshot!.price);
+      if (!(price > 0)) {
+        return { action: decision.action, symbol, status: 'skipped', detail: '没有可用价格。' };
       }
-      this.emit(
-        'warn',
-        `${symbol} 交易所只接受 ${actualLeverage}x（风控批准 ${decision.leverage}x）—— ` +
-          `名义已按比例从 $${decision.positionSizeUsd.toFixed(2)} 缩到 $${scaledUsd.toFixed(2)}，` +
-          '保证金占用不超过风控核定值。',
-      );
-      const scaled: Decision = { ...decision, leverage: actualLeverage, positionSizeUsd: scaledUsd };
-      delete scaled.quantity;
-      decision = scaled;
-    }
 
-    /* --- Size ------------------------------------------------------------ */
-    const price = await this.deps.broker.getMarkPrice(symbol).catch(() => snapshot.price);
-    if (!(price > 0)) {
-      return { action: decision.action, symbol, status: 'skipped', detail: '没有可用价格。' };
-    }
-
-    /*
-     * ⚠️ **向下取整掉到最低名义之下时，上取一档 —— 不要把这笔丢掉。**
-     *
-     * 实测三次真实失败（2026-09-24 ~ 09-26），交易所原文：
-     *
-     *     LTCUSDT 的名义价值不足：0.275 × 72.55 = 19.9513 USDT，
-     *     低于交易所下限 20 USDT。（数量 0.275 按步长取整为 0.275 之后才不足
-     *     —— 调整仓位时要把这一步算进去。）
-     *
-     * 成因是**两次向下取整**：风控引擎按挂单价放行时给的名义是 $20.02，
-     * 而这里又按挂单价 `floor(20.02 / 72.55)` → **0.275 → $19.95**，
-     * 恰好掉回门槛之下。引擎第 12 步早就为这种"差一档"做了进位
-     * （见 `reviewOpen` 里那段长注释），**下单这一层漏了**。
-     *
-     * 进位只加一个步长（这里约 $0.07），而且**只在确实能越过门槛时才加** ——
-     * 越不过就照原样交给交易所拒绝，不掩盖真实的"这个标的在当前规模下做不了"。
-     */
-    /*
-     * ⚠️ **优先用风控引擎算好的数量（`decision.quantity`），不要在这里重算。**
-     *
-     * 这个系统里数量曾经由**两条路径各算一次**：引擎第 12 步算一遍（用它校验最低名义、
-     * 并把结果写进 `adjustments`），下单这里再拿 `positionSizeUsd` 除以价格算一遍。
-     * 两处口径一旦不同就分叉 —— 实测（2026-09-24 ~ 09-26，三次真实失败）：
-     * 引擎按市价放行、这里按挂单价向下取整，`0.275 × 72.55 = 19.9513 < 20`，
-     * 整笔被交易所拒绝，**白丢一次机会**。
-     *
-     * 所以引擎现在把 `quantity` 一起交出来，这里直接用。**回退路径保留**：
-     * 字段缺失时（回放数据、别的调用方）仍按原来的算法算，并保留"差一档就进位"的兜底。
-     */
-    const sizingPrice =
-      decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0
-        ? (decision.limitPrice as number)
-        : price;
-    let quantity: number;
-    if (decision.quantity && decision.quantity > 0) {
-      quantity = decision.quantity;
-    } else {
-      quantity = this.deps.registry.notionalToQuantity(symbol, decision.positionSizeUsd, sizingPrice);
-    }
-    const minNotional = this.deps.registry.minNotional(symbol);
-    if (minNotional > 0 && quantity > 0 && quantity * sizingPrice < minNotional) {
-      const bumped = this.deps.registry.roundQuantityUp(symbol, quantity);
-      const bumpedMargin = (bumped * sizingPrice) / Math.max(1, decision.leverage);
-      const withinMarginBudget =
-        maxMarginUsd === undefined || !Number.isFinite(maxMarginUsd) || bumpedMargin <= maxMarginUsd;
-      if (bumped > quantity && bumped * sizingPrice >= minNotional && withinMarginBudget) {
-        this.emit(
-          'info',
-          `${symbol} 的数量按挂单价 ${sizingPrice} 向下取整后只有 $${(quantity * sizingPrice).toFixed(4)}` +
-            `（低于交易所下限 $${minNotional}）—— 已上取一档到 ${bumped}（$${(bumped * sizingPrice).toFixed(4)}）。`,
-        );
-        quantity = bumped;
+      const sizingPrice =
+        decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0
+          ? (decision.limitPrice as number)
+          : price;
+      if (decision.quantity && decision.quantity > 0) {
+        quantity = decision.quantity;
+      } else {
+        quantity = this.deps.registry.notionalToQuantity(symbol, decision.positionSizeUsd, sizingPrice);
       }
-    }
-    if (quantity <= 0) {
-      return {
-        action: decision.action,
-        symbol,
-        status: 'rejected',
-        detail: `名义价值 ${decision.positionSizeUsd.toFixed(2)} 在价格 ${price} 下取整后为 0 张。`,
-      };
+      const minNotional = this.deps.registry.minNotional(symbol);
+      if (minNotional > 0 && quantity > 0 && quantity * sizingPrice < minNotional) {
+        const bumped = this.deps.registry.roundQuantityUp(symbol, quantity);
+        const bumpedMargin = (bumped * sizingPrice) / Math.max(1, decision.leverage);
+        const withinMarginBudget =
+          maxMarginUsd === undefined || !Number.isFinite(maxMarginUsd) || bumpedMargin <= maxMarginUsd;
+        if (bumped > quantity && bumped * sizingPrice >= minNotional && withinMarginBudget) {
+          this.emit(
+            'info',
+            `${symbol} 的数量按挂单价 ${sizingPrice} 向下取整后只有 $${(quantity * sizingPrice).toFixed(4)}` +
+              `（低于交易所下限 $${minNotional}）—— 已上取一档到 ${bumped}（$${(bumped * sizingPrice).toFixed(4)}）。`,
+          );
+          quantity = bumped;
+        }
+      }
+      if (quantity <= 0) {
+        return {
+          action: decision.action,
+          symbol,
+          status: 'rejected',
+          detail: `名义价值 ${decision.positionSizeUsd.toFixed(2)} 在价格 ${price} 下取整后为 0 张。`,
+        };
+      }
     }
 
     const clientOrderId = makeClientId('entry', symbol);
     const side: 'BUY' | 'SELL' = isLong ? 'BUY' : 'SELL';
 
-    /*
-     * ⚠️ **限价入场走另一条路。**
-     *
-     * 市价那条路的核心是"下单 → 等成交 → 建仓"，三步连着做完；而限价入场
-     * **下单之后就结束了** —— 单挂在交易所上等价格过来，这一轮**不建仓**。
-     *
-     * 它会在 `positions` 里留下一行 `status='pending'`（不是持仓，`open()` 看不到），
-     * 由 `settlePendingEntries` 在后续周期里问交易所"成交了吗"，成交那一刻才
-     * 转正并**立刻补挂保护单**。
-     *
-     * 这是整个限价入场机制里唯一有风险的地方：**从成交到挂上保护单之间有一个窗口**。
-     * 所以转正与挂保护单必须在同一段代码里连着做（见 `settlePendingEntries`）。
-     */
-    if (decision.entryType === 'limit' && (decision.limitPrice ?? 0) > 0) {
-      return this.submitLimitEntry(decision, snapshot, {
+    if (decision.entryType === 'limit' && !preExecuted && (decision.limitPrice ?? 0) > 0) {
+      return this.submitLimitEntry(decision, snapshot!, {
         traderId,
         symbol,
         side,
@@ -7972,80 +8018,78 @@ export class AutoTrader {
       return { action: decision.action, symbol, status: 'rejected' as const, detail };
     };
 
-    const markBefore = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
-    if (decision.stopLoss && decision.stopLoss > 0) {
-      const exitSide: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
-      if (
-        markBefore > 0 &&
-        !this.deps.registry.isValidTrigger(decision.stopLoss, 'STOP_MARKET', exitSide, markBefore)
-      ) {
-        return rejectBeforeMarketPlace(
-          `开仓前止损已失效：触发价 ${decision.stopLoss} 位于当前标记价 ${markBefore} 的错误一侧` +
-            '（挂上去会立即触发），说明这笔的入场论点在执行前已被市场否定，**本次不开仓**。' +
-            '（这样比"开了再立刻平掉"少付一次往返手续费。）',
-        );
-      }
-    }
-
-    /* Switch B：市价入场前重查实时标记价，拦截不利滑点追单及反向逼近止损导致缓冲塌缩的失真单。 */
-    const refPrice = snapshot.price;
-    if (markBefore > 0 && refPrice > 0) {
-      const adverseDrift = isLong ? markBefore - refPrice : refPrice - markBefore;
-      const adverseDriftPct = (adverseDrift / refPrice) * 100;
-      const maxDriftPct = isMajorSymbol(symbol) ? 0.8 : 1.5;
-      const stopDist = decision.stopLoss && decision.stopLoss > 0 ? Math.abs(refPrice - decision.stopLoss) : 0;
-      const stopEaten = stopDist > 0 && adverseDrift > stopDist * 0.5;
-      if (adverseDriftPct > maxDriftPct || stopEaten) {
-        return rejectBeforeMarketPlace(
-          `市价入场滑点漂移门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
-            `不利漂移 ${adverseDriftPct.toFixed(2)}%（阈值 ${maxDriftPct}%` +
-            `${stopDist > 0 ? `，已侵蚀止损距 ${((adverseDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 拒绝追单。`,
-        );
-      }
-
-      const towardSlDrift = -adverseDrift;
-      const towardSlDriftPct = (towardSlDrift / refPrice) * 100;
-      const maxTowardSlDriftPct = maxDriftPct * 1.5;
-      const slBufferCollapsed = stopDist > 0 && towardSlDrift > stopDist * 0.5;
-      if (towardSlDrift > 0 && (slBufferCollapsed || towardSlDriftPct > maxTowardSlDriftPct)) {
-        return rejectBeforeMarketPlace(
-          `市价入场反向逼近止损门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
-            `向止损方向漂移 ${towardSlDriftPct.toFixed(2)}%（阈值 ${maxTowardSlDriftPct.toFixed(2)}%` +
-            `${stopDist > 0 ? `，已压缩止损缓冲 ${((towardSlDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 入场论点已失真，拒绝发单。`,
-        );
-      }
-
-      /*
-       * 不利漂移等比例缩量（VVV #1245 回归）：
-       * 快照到真实下单之间价格若向不利方向漂移，实际止损距会被拉宽；若继续沿用旧数量会把单笔风险
-       * 顶穿 3.5% 硬上限（实盘 VVV +0.34% 漂移使风险由 $3.57 放大至 -$4.39 / -4.3%）。
-       * 在保持原止损不变的前提下按 oldStopDist / liveStopDist 等比例收紧 quantity，严守单笔风险预算。
-       */
+    if (!preExecuted) {
+      const markBefore = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
+      resolvedMarkBefore = markBefore;
       if (decision.stopLoss && decision.stopLoss > 0) {
-        const oldStopDist = Math.abs(refPrice - decision.stopLoss);
-        const liveStopDist = Math.abs(markBefore - decision.stopLoss);
-        if (adverseDrift > 0 && oldStopDist > 0 && liveStopDist > oldStopDist * 1.01) {
-          const scaledNotional = quantity * (oldStopDist / liveStopDist) * markBefore;
-          const shrunkQty = this.deps.registry.notionalToQuantity(symbol, scaledNotional, markBefore);
-          if (shrunkQty <= 0 || (minNotional > 0 && shrunkQty * markBefore < minNotional)) {
-            return rejectBeforeMarketPlace(
-              `市价入场不利漂移缩量后低于最小下单额：参考价 ${refPrice} → 标记价 ${markBefore}，` +
-                `按风险上限等比收紧数量 ${quantity} → ${shrunkQty} 后名义低于 $${minNotional}，拒绝超风险开仓。`,
-            );
-          }
-          if (shrunkQty < quantity) {
-            this.emit(
-              'info',
-              `${symbol} 市价不利漂移（${refPrice} → ${markBefore}），自动收紧下单数量 ${quantity} → ${shrunkQty} 以严守单笔风险上限。`,
-            );
-            quantity = shrunkQty;
+        const exitSide: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
+        if (
+          markBefore > 0 &&
+          !this.deps.registry.isValidTrigger(decision.stopLoss, 'STOP_MARKET', exitSide, markBefore)
+        ) {
+          return rejectBeforeMarketPlace(
+            `开仓前止损已失效：触发价 ${decision.stopLoss} 位于当前标记价 ${markBefore} 的错误一侧` +
+              '（挂上去会立即触发），说明这笔的入场论点在执行前已被市场否定，**本次不开仓**。' +
+              '（这样比"开了再立刻平掉"少付一次往返手续费。）',
+          );
+        }
+      }
+
+      /* Switch B：市价入场前重查实时标记价，拦截不利滑点追单及反向逼近止损导致缓冲塌缩的失真单。 */
+      const refPrice = snapshot!.price;
+      const minNotional = this.deps.registry.minNotional(symbol);
+      if (markBefore > 0 && refPrice > 0) {
+        const adverseDrift = isLong ? markBefore - refPrice : refPrice - markBefore;
+        const adverseDriftPct = (adverseDrift / refPrice) * 100;
+        const maxDriftPct = isMajorSymbol(symbol) ? 0.8 : 1.5;
+        const stopDist = decision.stopLoss && decision.stopLoss > 0 ? Math.abs(refPrice - decision.stopLoss) : 0;
+        const stopEaten = stopDist > 0 && adverseDrift > stopDist * 0.5;
+        if (adverseDriftPct > maxDriftPct || stopEaten) {
+          return rejectBeforeMarketPlace(
+            `市价入场滑点漂移门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
+              `不利漂移 ${adverseDriftPct.toFixed(2)}%（阈值 ${maxDriftPct}%` +
+              `${stopDist > 0 ? `，已侵蚀止损距 ${((adverseDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 拒绝追单。`,
+          );
+        }
+
+        const towardSlDrift = -adverseDrift;
+        const towardSlDriftPct = (towardSlDrift / refPrice) * 100;
+        const maxTowardSlDriftPct = maxDriftPct * 1.5;
+        const slBufferCollapsed = stopDist > 0 && towardSlDrift > stopDist * 0.5;
+        if (towardSlDrift > 0 && (slBufferCollapsed || towardSlDriftPct > maxTowardSlDriftPct)) {
+          return rejectBeforeMarketPlace(
+            `市价入场反向逼近止损门禁拦截：决策参考价 ${refPrice}，实时标记价 ${markBefore}，` +
+              `向止损方向漂移 ${towardSlDriftPct.toFixed(2)}%（阈值 ${maxTowardSlDriftPct.toFixed(2)}%` +
+              `${stopDist > 0 ? `，已压缩止损缓冲 ${((towardSlDrift / stopDist) * 100).toFixed(1)}% / 上限 50%` : ''}）—— 入场论点已失真，拒绝发单。`,
+          );
+        }
+
+        if (decision.stopLoss && decision.stopLoss > 0) {
+          const oldStopDist = Math.abs(refPrice - decision.stopLoss);
+          const liveStopDist = Math.abs(markBefore - decision.stopLoss);
+          if (adverseDrift > 0 && oldStopDist > 0 && liveStopDist > oldStopDist * 1.01) {
+            const scaledNotional = quantity * (oldStopDist / liveStopDist) * markBefore;
+            const shrunkQty = this.deps.registry.notionalToQuantity(symbol, scaledNotional, markBefore);
+            if (shrunkQty <= 0 || (minNotional > 0 && shrunkQty * markBefore < minNotional)) {
+              return rejectBeforeMarketPlace(
+                `市价入场不利漂移缩量后低于最小下单额：参考价 ${refPrice} → 标记价 ${markBefore}，` +
+                  `按风险上限等比收紧数量 ${quantity} → ${shrunkQty} 后名义低于 $${minNotional}，拒绝超风险开仓。`,
+              );
+            }
+            if (shrunkQty < quantity) {
+              this.emit(
+                'info',
+                `${symbol} 市价不利漂移（${refPrice} → ${markBefore}），自动收紧下单数量 ${quantity} → ${shrunkQty} 以严守单笔风险上限。`,
+              );
+              quantity = shrunkQty;
+            }
           }
         }
       }
     }
 
     /* 智能托管实盘吃单滑点保护：改发带 0.25%(主流)/0.30%(山寨) 上限的可成交 LIMIT IOC，薄盘砸超直接撤销不接盘。 */
-    const useMakerFirst = shouldUseMakerFirst(decision);
+    const useMakerFirst = preExecuted !== undefined || shouldUseMakerFirst(decision);
     const iocSlipCapRate = isMajorSymbol(symbol) ? 0.0025 : 0.003;
     let entryOrderType: 'MARKET' | 'LIMIT' = 'MARKET';
     let entryLimitPrice: number | null = null;
@@ -8053,13 +8097,13 @@ export class AutoTrader {
       !useMakerFirst &&
       usesManagedRadar(this.deps.trader.mode) &&
       !this.isDryRun &&
-      markBefore > 0 &&
+      resolvedMarkBefore > 0 &&
       typeof this.deps.registry.roundLimitPrice === 'function' &&
       this.deps.registry.get(symbol)
     ) {
-      const rawCap = isLong ? markBefore * (1 + iocSlipCapRate) : markBefore * (1 - iocSlipCapRate);
+      const rawCap = isLong ? resolvedMarkBefore * (1 + iocSlipCapRate) : resolvedMarkBefore * (1 - iocSlipCapRate);
       let capped = this.deps.registry.roundLimitPrice(symbol, rawCap, isLong ? 'down' : 'up');
-      if (!(capped > 0) || (isLong ? capped < markBefore : capped > markBefore)) {
+      if (!(capped > 0) || (isLong ? capped < resolvedMarkBefore : capped > resolvedMarkBefore)) {
         capped = this.deps.registry.roundLimitPrice(symbol, rawCap, isLong ? 'up' : 'down');
       }
       if (capped > 0) {
@@ -8075,16 +8119,29 @@ export class AutoTrader {
       let smartResult: SmartExecutionResult | null = null;
 
       if (useMakerFirst) {
-        smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
-          symbol,
-          side,
-          quantity,
-          purpose: 'entry',
-          reduceOnly: false,
-          leverage: decision.leverage,
-          fallbackPrice: markBefore > 0 ? markBefore : price,
-          clientOrderIdPrefix: 'entry',
-        });
+        if (preExecuted) {
+          smartResult = preExecuted.smartResult;
+        } else {
+          const legController = new AbortController();
+          const unregisterLeg = this.registerActiveMakerLeg(symbol, legController);
+          try {
+            smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
+              symbol,
+              side,
+              quantity,
+              purpose: 'entry',
+              isEntry: true,
+              reduceOnly: false,
+              leverage: decision.leverage,
+              fallbackPrice: resolvedMarkBefore > 0 ? resolvedMarkBefore : price,
+              clientOrderIdPrefix: 'entry',
+              orderFillBus: getSharedMarketStreams().orderFillBus,
+              signal: legController.signal,
+            });
+          } finally {
+            unregisterLeg();
+          }
+        }
         filledQty = smartResult.filledQty;
         entryPrice = smartResult.avgPrice || price;
         entryOrderId = smartResult.firstFilledOrderId || smartResult.orderId;
@@ -8097,10 +8154,19 @@ export class AutoTrader {
           return {
             action: decision.action,
             symbol,
-            status: 'failed',
+            status: smartResult.outcome === 'skipped' ? 'skipped' : 'failed',
             detail: `Maker 优先开仓未确认成交（状态 ${smartResult.status}），未建仓，等待对账。`,
             ...(entryOrderId ? { orderId: entryOrderId } : {}),
           };
+        }
+
+        // P0 零裸仓修复：撤后状态不明但已知 filledQty > 0，仍必须继续插入持仓并挂出+验证 STOP_MARKET！
+        if (smartResult.ambiguous) {
+          this.emit(
+            'warn',
+            `[P0零裸仓保护] ${symbol} Maker 入场撤后状态不明（${smartResult.ambiguousReason ?? '待对账'}），` +
+              `仍按已确认成交量 ${filledQty} 立即建仓并挂出 STOP_MARKET 保护单！`,
+          );
         }
       } else {
         const placed = await this.deps.broker.placeOrder(
@@ -8178,13 +8244,13 @@ export class AutoTrader {
             const capPctText = (iocSlipCapRate * 100).toFixed(2);
             this.emit(
               'warn',
-              `[IOC滑点保护] ${symbol} 盘口吃单滑点超过上限 ${capPctText}%（限价 ${entryLimitPrice}，标记价 ${markBefore}），委托已自动撤销，本次未建仓。`,
+              `[IOC滑点保护] ${symbol} 盘口吃单滑点超过上限 ${capPctText}%（限价 ${entryLimitPrice}，标记价 ${resolvedMarkBefore}），委托已自动撤销，本次未建仓。`,
             );
             return {
               action: decision.action,
               symbol,
               status: 'skipped',
-              detail: `IOC 滑点保护撤单（上限 ${capPctText}%，限价 ${entryLimitPrice}，标记价 ${markBefore}），拒绝薄盘追滑。`,
+              detail: `IOC 滑点保护撤单（上限 ${capPctText}%，限价 ${entryLimitPrice}，标记价 ${resolvedMarkBefore}），拒绝薄盘追滑。`,
               orderId: filled.id,
             };
           }
@@ -8491,6 +8557,7 @@ export class AutoTrader {
           takerQty: smartResult.takerQty,
           makerNotionalUsd: smartResult.makerNotionalUsd,
           takerNotionalUsd: smartResult.takerNotionalUsd,
+          urgentMarketNotionalUsd: smartResult.urgentMarketNotionalUsd,
           estimatedFeeSavedUsd: smartResult.estimatedFeeSavedUsd,
           outcome: smartResult.outcome,
           atMs: Date.now(),
@@ -8504,7 +8571,8 @@ export class AutoTrader {
           makerQty: 0,
           takerQty: filledQty,
           makerNotionalUsd: 0,
-          takerNotionalUsd: notional,
+          takerNotionalUsd: 0,
+          urgentMarketNotionalUsd: notional,
           estimatedFeeSavedUsd: 0,
           outcome: 'urgent_market',
           atMs: Date.now(),
@@ -8640,7 +8708,10 @@ export class AutoTrader {
    *    敞口变大而保护没跟上。
    * 3. 顺序照 §2.7：**先撤旧单，再按新数量挂新单**（币安不允许两张条件单并存）。
    */
-  private async executeAdd(decision: Decision): Promise<ExecutionLogEntry> {
+  private async executeAdd(
+    decision: Decision,
+    preExecuted?: { smartResult: SmartExecutionResult; quantity: number; effectiveLeverage: number },
+  ): Promise<ExecutionLogEntry> {
     const traderId = this.deps.trader.id;
     const local = positionStore.getOpenBySymbol(traderId, decision.symbol);
     if (!local) {
@@ -8652,77 +8723,82 @@ export class AutoTrader {
       };
     }
 
-    const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
-    const price = mark > 0 ? mark : local.entry_price;
-    if (!(price > 0)) {
-      return {
-        action: decision.action,
-        symbol: decision.symbol,
-        status: 'failed',
-        detail: `${decision.symbol} 拿不到价格，无法加仓。`,
-      };
-    }
+    let price = preExecuted?.smartResult.avgPrice || local.entry_price;
+    let effectiveLeverage = preExecuted?.effectiveLeverage ?? local.leverage;
+    let addQty = preExecuted?.quantity ?? 0;
 
-    const wantedLeverage =
-      Number.isFinite(decision.leverage) && decision.leverage > 0
-        ? decision.leverage
-        : local.leverage;
-    let effectiveLeverage = local.leverage;
-    if (wantedLeverage !== local.leverage) {
-      const leverageResult = await this.deps.broker.setLeverage(decision.symbol, wantedLeverage);
-      if (leverageResult.note) this.emit('warn', leverageResult.note);
-      if (!leverageResult.ok) {
+    if (!preExecuted) {
+      const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
+      price = mark > 0 ? mark : local.entry_price;
+      if (!(price > 0)) {
+        return {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'failed',
+          detail: `${decision.symbol} 拿不到价格，无法加仓。`,
+        };
+      }
+
+      const wantedLeverage =
+        Number.isFinite(decision.leverage) && decision.leverage > 0
+          ? decision.leverage
+          : local.leverage;
+      if (wantedLeverage !== local.leverage) {
+        const leverageResult = await this.deps.broker.setLeverage(decision.symbol, wantedLeverage);
+        if (leverageResult.note) this.emit('warn', leverageResult.note);
+        if (!leverageResult.ok) {
+          return {
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'skipped',
+            detail:
+              `${decision.symbol} 加仓需将杠杆设为风控核定的 ${wantedLeverage}x，但交易所设置失败` +
+              `${leverageResult.note ? `（${leverageResult.note}）` : ''}，为防高杠杆超过强平安全线已跳过本次加仓。`,
+          };
+        }
+        const actualLeverage = Number(leverageResult.leverage);
+        effectiveLeverage =
+          Number.isFinite(actualLeverage) && actualLeverage > 0 ? actualLeverage : wantedLeverage;
+        if (effectiveLeverage < wantedLeverage) {
+          const cached = this.leverageCapCache.get(decision.symbol);
+          if (cached === undefined || effectiveLeverage < cached) {
+            this.leverageCapCache.set(decision.symbol, effectiveLeverage);
+          }
+          const ratio = effectiveLeverage / wantedLeverage;
+          const scaled: Decision = {
+            ...decision,
+            leverage: effectiveLeverage,
+            positionSizeUsd: decision.positionSizeUsd * ratio,
+          };
+          delete scaled.quantity;
+          decision = scaled;
+          this.emit(
+            'warn',
+            `${decision.symbol} 加仓杠杆被交易所进一步钳至 ${effectiveLeverage}x（风控批准 ${wantedLeverage}x），拟加名义等比缩至 $${decision.positionSizeUsd.toFixed(2)}。`,
+          );
+        }
+      }
+
+      // P1-2：优先采用 RiskEngine 按交易所 stepSize 精确核准的 decision.quantity，避免市价微抖重算造成超额加仓或跳单
+      addQty =
+        typeof decision.quantity === 'number' && Number.isFinite(decision.quantity) && decision.quantity > 0
+          ? decision.quantity
+          : this.deps.registry.notionalToQuantity(
+              decision.symbol,
+              decision.positionSizeUsd,
+              price,
+            );
+      if (!(addQty > 0)) {
         return {
           action: decision.action,
           symbol: decision.symbol,
           status: 'skipped',
-          detail:
-            `${decision.symbol} 加仓需将杠杆设为风控核定的 ${wantedLeverage}x，但交易所设置失败` +
-            `${leverageResult.note ? `（${leverageResult.note}）` : ''}，为防高杠杆超过强平安全线已跳过本次加仓。`,
+          detail: `拟加仓名义 $${decision.positionSizeUsd.toFixed(2)} 按步长取整后为 0，没有可下数量。`,
         };
-      }
-      const actualLeverage = Number(leverageResult.leverage);
-      effectiveLeverage =
-        Number.isFinite(actualLeverage) && actualLeverage > 0 ? actualLeverage : wantedLeverage;
-      if (effectiveLeverage < wantedLeverage) {
-        const cached = this.leverageCapCache.get(decision.symbol);
-        if (cached === undefined || effectiveLeverage < cached) {
-          this.leverageCapCache.set(decision.symbol, effectiveLeverage);
-        }
-        const ratio = effectiveLeverage / wantedLeverage;
-        const scaled: Decision = {
-          ...decision,
-          leverage: effectiveLeverage,
-          positionSizeUsd: decision.positionSizeUsd * ratio,
-        };
-        delete scaled.quantity;
-        decision = scaled;
-        this.emit(
-          'warn',
-          `${decision.symbol} 加仓杠杆被交易所进一步钳至 ${effectiveLeverage}x（风控批准 ${wantedLeverage}x），拟加名义等比缩至 $${decision.positionSizeUsd.toFixed(2)}。`,
-        );
       }
     }
 
-    // P1-2：优先采用 RiskEngine 按交易所 stepSize 精确核准的 decision.quantity，避免市价微抖重算造成超额加仓或跳单
-    const addQty =
-      typeof decision.quantity === 'number' && Number.isFinite(decision.quantity) && decision.quantity > 0
-        ? decision.quantity
-        : this.deps.registry.notionalToQuantity(
-            decision.symbol,
-            decision.positionSizeUsd,
-            price,
-          );
-    if (!(addQty > 0)) {
-      return {
-        action: decision.action,
-        symbol: decision.symbol,
-        status: 'skipped',
-        detail: `拟加仓名义 $${decision.positionSizeUsd.toFixed(2)} 按步长取整后为 0，没有可下数量。`,
-      };
-    }
-
-    const useMakerFirst = shouldUseMakerFirst(decision);
+    const useMakerFirst = preExecuted !== undefined || shouldUseMakerFirst(decision);
 
     /* ① 常规市价加仓先撤旧保护单；Maker-First 期间绝不提前撤除 closePosition: true 止损（§2.6 零裸仓窗口）。 */
     if (!useMakerFirst) {
@@ -8788,16 +8864,29 @@ export class AutoTrader {
     let smartResult: SmartExecutionResult | null = null;
     try {
       if (useMakerFirst) {
-        smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
-          symbol: decision.symbol,
-          side,
-          quantity: addQty,
-          purpose: 'entry',
-          reduceOnly: false,
-          leverage: effectiveLeverage,
-          fallbackPrice: price,
-          clientOrderIdPrefix: 'add',
-        });
+        if (preExecuted) {
+          smartResult = preExecuted.smartResult;
+        } else {
+          const legController = new AbortController();
+          const unregisterLeg = this.registerActiveMakerLeg(decision.symbol, legController);
+          try {
+            smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
+              symbol: decision.symbol,
+              side,
+              quantity: addQty,
+              purpose: 'entry',
+              isEntry: true,
+              reduceOnly: false,
+              leverage: effectiveLeverage,
+              fallbackPrice: price,
+              clientOrderIdPrefix: 'add',
+              orderFillBus: getSharedMarketStreams().orderFillBus,
+              signal: legController.signal,
+            });
+          } finally {
+            unregisterLeg();
+          }
+        }
         filledId = smartResult.orderId;
         fillPrice = smartResult.avgPrice || price;
         filledAddQty = smartResult.filledQty;
@@ -8805,9 +8894,16 @@ export class AutoTrader {
           return {
             action: decision.action,
             symbol: decision.symbol,
-            status: 'failed',
+            status: smartResult.outcome === 'skipped' ? 'skipped' : 'failed',
             detail: `Maker 优先加仓在 ${smartResult.status} 状态下没有确认成交（原有止损全程保持未撤），本次不加仓；等待下一轮对账。`,
           };
+        }
+        if (smartResult.ambiguous) {
+          this.emit(
+            'warn',
+            `[P0零裸仓保护] ${decision.symbol} Maker 加仓撤后状态不明（${smartResult.ambiguousReason ?? '待对账'}），` +
+              `仍按已确认成交量 ${filledAddQty} 更新持仓并核查 STOP_MARKET 保护单覆盖新仓位！`,
+          );
         }
       } else {
         const placed = await this.deps.broker.placeOrder(
@@ -8893,7 +8989,10 @@ export class AutoTrader {
 
     const addMargin = marginOf(fillPrice, filledAddQty, effectiveLeverage);
     if (!useMakerFirst) {
-      const addFee = await this.entryFeeFor(decision.symbol, filledId);
+      // V5 模拟盘市价加仓手续费对齐：记录模拟 takerFee（而非 0），防止平仓 sumEntryFeesForPosition 漏记加仓腿手续费
+      const addFee = this.isDryRun
+        ? filledAddQty * fillPrice * (this.effectiveConfig().riskControl.fallbackRoundTripFeeRate / 2)
+        : await this.entryFeeFor(decision.symbol, filledId);
       this.recordOrder({
         traderId,
         exchangeOrderId: filledId,
@@ -9053,6 +9152,7 @@ export class AutoTrader {
         takerQty: smartResult.takerQty,
         makerNotionalUsd: smartResult.makerNotionalUsd,
         takerNotionalUsd: smartResult.takerNotionalUsd,
+        urgentMarketNotionalUsd: smartResult.urgentMarketNotionalUsd,
         estimatedFeeSavedUsd: smartResult.estimatedFeeSavedUsd,
         outcome: smartResult.outcome,
         atMs: Date.now(),
@@ -9066,7 +9166,8 @@ export class AutoTrader {
         makerQty: 0,
         takerQty: filledAddQty,
         makerNotionalUsd: 0,
-        takerNotionalUsd: filledAddQty * fillPrice,
+        takerNotionalUsd: 0,
+        urgentMarketNotionalUsd: filledAddQty * fillPrice,
         estimatedFeeSavedUsd: 0,
         outcome: 'urgent_market',
         atMs: Date.now(),
@@ -9101,7 +9202,10 @@ export class AutoTrader {
    * 卖掉一部分不改变剩余部分当初的买入价 —— 那正是"加权平均"的含义。
    * 改它会让剩余部分的盈亏算错。
    */
-  private async executeReduce(decision: Decision): Promise<ExecutionLogEntry> {
+  private async executeReduce(
+    decision: Decision,
+    preExecuted?: { smartResult: SmartExecutionResult; expectedQty: number; refPrice: number },
+  ): Promise<ExecutionLogEntry> {
     const traderId = this.deps.trader.id;
     const local = positionStore.getOpenBySymbol(traderId, decision.symbol);
     if (!local) {
@@ -9115,53 +9219,58 @@ export class AutoTrader {
 
     const otherTraderOwns = !this.isDryRun && this.otherTraderOpenSymbolsOnAccount().has(decision.symbol);
     let liveCapQty = local.quantity;
-    if (!this.isDryRun) {
-      const liveBefore = await this.deps.broker.getPositions(decision.symbol).catch(() => null);
-      if (liveBefore !== null && liveBefore.length === 0) {
-        await this.bookVanishedPosition(local);
-        await this.settleStaleOrders(decision.symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+    let refPrice = preExecuted?.refPrice || local.entry_price;
+    let reduceQty = preExecuted?.expectedQty ?? 0;
+
+    if (!preExecuted) {
+      if (!this.isDryRun) {
+        const liveBefore = await this.deps.broker.getPositions(decision.symbol).catch(() => null);
+        if (liveBefore !== null && liveBefore.length === 0) {
+          await this.bookVanishedPosition(local);
+          await this.settleStaleOrders(decision.symbol, { ignoreGraceWindow: true }).catch(() => undefined);
+          return {
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'ok',
+            detail: `${decision.symbol} 减仓前核查交易所已无持仓，已按干净平仓对账结清本地记录。`,
+          };
+        }
+        if (liveBefore && liveBefore[0] && liveBefore[0].quantity > 0 && !otherTraderOwns) {
+          liveCapQty = Math.min(local.quantity, liveBefore[0].quantity);
+        }
+      }
+
+      const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
+      refPrice = mark > 0 ? mark : local.entry_price;
+
+      // P1-2：优先采用 RiskEngine.reviewReduce 按 stepSize 与余仓 minQty 精确核准的 decision.quantity，防粉尘残仓或静默跳单
+      const rawReduceQty =
+        typeof decision.quantity === 'number' &&
+        Number.isFinite(decision.quantity) &&
+        decision.quantity > 0 &&
+        decision.quantity < local.quantity
+          ? decision.quantity
+          : this.deps.registry.notionalToQuantity(
+              decision.symbol,
+              decision.positionSizeUsd,
+              refPrice > 0 ? refPrice : local.entry_price,
+            );
+      reduceQty = Math.min(rawReduceQty, liveCapQty);
+      if (!(reduceQty > 0) || (reduceQty >= local.quantity && liveCapQty >= local.quantity)) {
+        const detail =
+          `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行，当前持仓数量 100% 未变（仍持有 ${local.quantity}）` +
+          `—— 要全部平掉请用 close_${local.side}。`;
+        this.emit('warn', `[减仓未执行] ${decision.symbol}：${detail}`);
         return {
           action: decision.action,
           symbol: decision.symbol,
-          status: 'ok',
-          detail: `${decision.symbol} 减仓前核查交易所已无持仓，已按干净平仓对账结清本地记录。`,
+          status: 'skipped',
+          detail,
         };
       }
-      if (liveBefore && liveBefore[0] && liveBefore[0].quantity > 0 && !otherTraderOwns) {
-        liveCapQty = Math.min(local.quantity, liveBefore[0].quantity);
-      }
     }
 
-    const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
-    const refPrice = mark > 0 ? mark : local.entry_price;
-
-    // P1-2：优先采用 RiskEngine.reviewReduce 按 stepSize 与余仓 minQty 精确核准的 decision.quantity，防粉尘残仓或静默跳单
-    const rawReduceQty =
-      typeof decision.quantity === 'number' &&
-      Number.isFinite(decision.quantity) &&
-      decision.quantity > 0 &&
-      decision.quantity < local.quantity
-        ? decision.quantity
-        : this.deps.registry.notionalToQuantity(
-            decision.symbol,
-            decision.positionSizeUsd,
-            refPrice > 0 ? refPrice : local.entry_price,
-          );
-    const reduceQty = Math.min(rawReduceQty, liveCapQty);
-    if (!(reduceQty > 0) || (reduceQty >= local.quantity && liveCapQty >= local.quantity)) {
-      const detail =
-        `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行，当前持仓数量 100% 未变（仍持有 ${local.quantity}）` +
-        `—— 要全部平掉请用 close_${local.side}。`;
-      this.emit('warn', `[减仓未执行] ${decision.symbol}：${detail}`);
-      return {
-        action: decision.action,
-        symbol: decision.symbol,
-        status: 'skipped',
-        detail,
-      };
-    }
-
-    const useMakerFirst = shouldUseMakerFirst(decision);
+    const useMakerFirst = preExecuted !== undefined || shouldUseMakerFirst(decision);
 
     /* ① 常规市价减仓先撤保护单；Maker-First 期间绝不提前撤除 closePosition: true 止损（§2.6 零裸仓窗口）。 */
     if (!useMakerFirst) {
@@ -9205,15 +9314,28 @@ export class AutoTrader {
     let smartResult: SmartExecutionResult | null = null;
     try {
       if (useMakerFirst) {
-        smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
-          symbol: decision.symbol,
-          side,
-          quantity: reduceQty,
-          purpose: 'exit',
-          reduceOnly: true,
-          fallbackPrice: refPrice,
-          clientOrderIdPrefix: 'reduce',
-        });
+        if (preExecuted) {
+          smartResult = preExecuted.smartResult;
+        } else {
+          const legController = new AbortController();
+          const unregisterLeg = this.registerActiveMakerLeg(decision.symbol, legController);
+          try {
+            smartResult = await executeMakerFirstOrder(this.smartExecutionCtx(), {
+              symbol: decision.symbol,
+              side,
+              quantity: reduceQty,
+              purpose: 'exit',
+              isEntry: false,
+              reduceOnly: true,
+              fallbackPrice: refPrice,
+              clientOrderIdPrefix: 'reduce',
+              orderFillBus: getSharedMarketStreams().orderFillBus,
+              signal: legController.signal,
+            });
+          } finally {
+            unregisterLeg();
+          }
+        }
         filledId = smartResult.orderId;
         exitPrice = smartResult.avgPrice || refPrice;
         filledReduceQty = smartResult.filledQty;
@@ -9388,6 +9510,7 @@ export class AutoTrader {
           takerQty: smartResult.takerQty,
           makerNotionalUsd: smartResult.makerNotionalUsd,
           takerNotionalUsd: smartResult.takerNotionalUsd,
+          urgentMarketNotionalUsd: smartResult.urgentMarketNotionalUsd,
           estimatedFeeSavedUsd: smartResult.estimatedFeeSavedUsd,
           outcome: smartResult.outcome,
           atMs: Date.now(),
@@ -9567,6 +9690,7 @@ export class AutoTrader {
         takerQty: smartResult.takerQty,
         makerNotionalUsd: smartResult.makerNotionalUsd,
         takerNotionalUsd: smartResult.takerNotionalUsd,
+        urgentMarketNotionalUsd: smartResult.urgentMarketNotionalUsd,
         estimatedFeeSavedUsd: smartResult.estimatedFeeSavedUsd,
         outcome: smartResult.outcome,
         atMs: Date.now(),
@@ -9580,7 +9704,8 @@ export class AutoTrader {
         makerQty: 0,
         takerQty: filledReduceQty,
         makerNotionalUsd: 0,
-        takerNotionalUsd: filledReduceQty * exitPrice,
+        takerNotionalUsd: 0,
+        urgentMarketNotionalUsd: filledReduceQty * exitPrice,
         estimatedFeeSavedUsd: 0,
         outcome: 'urgent_market',
         atMs: Date.now(),
@@ -9596,6 +9721,799 @@ export class AutoTrader {
         `剩余 ${remaining}，保护单已按剩余数量重挂。` +
         (smartResult ? this.buildSmartExecutionNote(smartResult) : ''),
     };
+  }
+
+  /**
+   * V5 并发入场前短锁准备（`executeOpen` 前半段：设保证金模式/杠杆、算数量、校止损触发侧与漂移门禁）。
+   * 绝不持锁发 Maker 单或睡眠，准备完毕立即释放写锁。
+   */
+  private async prepareOpenForMaker(
+    decision: Decision,
+    snapshot: MarketSnapshot | undefined,
+    maxMarginUsd?: number,
+  ): Promise<
+    | { ok: false; outcome: ExecutionLogEntry }
+    | { ok: true; decision: Decision; quantity: number; fallbackPrice: number }
+  > {
+    const traderId = this.deps.trader.id;
+    const symbol = normalizeSymbol(decision.symbol);
+    const isLong = decision.action === 'open_long';
+
+    if (!snapshot) {
+      return {
+        ok: false,
+        outcome: { action: decision.action, symbol, status: 'skipped', detail: '该标的没有可用的行情快照。' },
+      };
+    }
+
+    if (this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
+      return {
+        ok: false,
+        outcome: {
+          action: decision.action,
+          symbol,
+          status: 'rejected',
+          detail: `同账户其它机器人已持有或挂单 ${symbol}，单向持仓模式下禁止共享同一标的开仓。`,
+        },
+      };
+    }
+
+    const wantedMode = decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
+    if (this.verifiedExchangeMarginMode.get(symbol) !== wantedMode) {
+      const ok = await this.deps.broker.setMarginType(
+        symbol,
+        wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
+      );
+      if (ok) {
+        this.verifiedExchangeMarginMode.set(symbol, wantedMode);
+        this.marginSet.set(symbol, wantedMode);
+      } else {
+        this.emit(
+          'warn',
+          `${symbol} 的保证金模式未能设为${wantedMode === 'isolated' ? '逐仓' : '全仓'}（该标的可能已有持仓或挂单）—— 本次开仓继续，但这一仓的损失上限按当前模式计算。`,
+        );
+      }
+    }
+
+    const leverageResult = await this.deps.broker.setLeverage(symbol, decision.leverage);
+    if (leverageResult.note) this.emit('warn', leverageResult.note);
+    if (!leverageResult.ok) {
+      return {
+        ok: false,
+        outcome: {
+          action: decision.action,
+          symbol,
+          status: 'skipped',
+          detail:
+            `${symbol} 的杠杆未能设为风控批准的 ${decision.leverage}x` +
+            `${leverageResult.note ? `（${leverageResult.note}）` : ''} —— 无法确认实际杠杆与保证金占用，本笔不开。`,
+        },
+      };
+    }
+
+    let preparedDecision = decision;
+    const actualLeverage = Number(leverageResult.leverage);
+    if (Number.isFinite(actualLeverage) && actualLeverage > 0 && actualLeverage < preparedDecision.leverage) {
+      const ratio = actualLeverage / preparedDecision.leverage;
+      const scaledUsd = preparedDecision.positionSizeUsd * ratio;
+      const cached = this.leverageCapCache.get(symbol);
+      if (cached === undefined || actualLeverage < cached) {
+        this.leverageCapCache.set(symbol, actualLeverage);
+      }
+      this.emit(
+        'warn',
+        `${symbol} 交易所只接受 ${actualLeverage}x（风控批准 ${preparedDecision.leverage}x）—— ` +
+          `名义已按比例从 $${preparedDecision.positionSizeUsd.toFixed(2)} 缩到 $${scaledUsd.toFixed(2)}，` +
+          '保证金占用不超过风控核定值。',
+      );
+      const scaled: Decision = { ...preparedDecision, leverage: actualLeverage, positionSizeUsd: scaledUsd };
+      delete scaled.quantity;
+      preparedDecision = scaled;
+    }
+
+    const price = await this.deps.broker.getMarkPrice(symbol).catch(() => snapshot.price);
+    if (!(price > 0)) {
+      return {
+        ok: false,
+        outcome: { action: preparedDecision.action, symbol, status: 'skipped', detail: '没有可用价格。' },
+      };
+    }
+
+    let quantity =
+      preparedDecision.quantity && preparedDecision.quantity > 0
+        ? preparedDecision.quantity
+        : this.deps.registry.notionalToQuantity(symbol, preparedDecision.positionSizeUsd, price);
+    const minNotional = this.deps.registry.minNotional(symbol);
+    if (minNotional > 0 && quantity > 0 && quantity * price < minNotional) {
+      const bumped = this.deps.registry.roundQuantityUp(symbol, quantity);
+      const bumpedMargin = (bumped * price) / Math.max(1, preparedDecision.leverage);
+      const withinMarginBudget =
+        maxMarginUsd === undefined || !Number.isFinite(maxMarginUsd) || bumpedMargin <= maxMarginUsd;
+      if (bumped > quantity && bumped * price >= minNotional && withinMarginBudget) {
+        quantity = bumped;
+      }
+    }
+    if (quantity <= 0) {
+      return {
+        ok: false,
+        outcome: {
+          action: preparedDecision.action,
+          symbol,
+          status: 'rejected',
+          detail: `名义价值 ${preparedDecision.positionSizeUsd.toFixed(2)} 在价格 ${price} 下取整后为 0 张。`,
+        },
+      };
+    }
+
+    const side: 'BUY' | 'SELL' = isLong ? 'BUY' : 'SELL';
+    const rejectBefore = (detail: string) => {
+      this.emit('warn', `${symbol} ${detail}`);
+      this.recordOrder({
+        traderId,
+        exchangeOrderId: null,
+        clientOrderId: makeClientId('entry', symbol),
+        symbol,
+        side,
+        type: 'MARKET',
+        purpose: 'entry',
+        quantity,
+        price: null,
+        triggerPrice: null,
+        status: 'REJECTED',
+        avgPrice: null,
+        filledQty: 0,
+        error: detail,
+      });
+      return {
+        ok: false as const,
+        outcome: { action: preparedDecision.action, symbol, status: 'rejected' as const, detail },
+      };
+    };
+
+    const markBefore = await this.deps.broker.getMarkPrice(symbol).catch(() => price);
+    if (preparedDecision.stopLoss && preparedDecision.stopLoss > 0) {
+      const exitSide: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
+      if (
+        markBefore > 0 &&
+        !this.deps.registry.isValidTrigger(preparedDecision.stopLoss, 'STOP_MARKET', exitSide, markBefore)
+      ) {
+        return rejectBefore(
+          `开仓前止损已失效：触发价 ${preparedDecision.stopLoss} 位于当前标记价 ${markBefore} 的错误一侧，本次不开仓。`,
+        );
+      }
+    }
+
+    const refPrice = snapshot.price;
+    if (markBefore > 0 && refPrice > 0) {
+      const adverseDrift = isLong ? markBefore - refPrice : refPrice - markBefore;
+      const adverseDriftPct = (adverseDrift / refPrice) * 100;
+      const maxDriftPct = isMajorSymbol(symbol) ? 0.8 : 1.5;
+      const stopDist =
+        preparedDecision.stopLoss && preparedDecision.stopLoss > 0
+          ? Math.abs(refPrice - preparedDecision.stopLoss)
+          : 0;
+      if (adverseDriftPct > maxDriftPct || (stopDist > 0 && adverseDrift > stopDist * 0.5)) {
+        return rejectBefore(
+          `入场滑点漂移门禁拦截：参考价 ${refPrice}，标记价 ${markBefore}，不利漂移 ${adverseDriftPct.toFixed(2)}%，拒绝追单。`,
+        );
+      }
+    }
+
+    return {
+      ok: true,
+      decision: preparedDecision,
+      quantity,
+      fallbackPrice: markBefore > 0 ? markBefore : price,
+    };
+  }
+
+  /** V5 并发加仓前短锁准备（检查持仓、同步风控降档杠杆与精确数量）。 */
+  private async prepareAddForMaker(decision: Decision): Promise<
+    | { ok: false; outcome: ExecutionLogEntry }
+    | {
+        ok: true;
+        decision: Decision;
+        quantity: number;
+        effectiveLeverage: number;
+        side: 'BUY' | 'SELL';
+        fallbackPrice: number;
+      }
+  > {
+    const traderId = this.deps.trader.id;
+    const local = positionStore.getOpenBySymbol(traderId, decision.symbol);
+    if (!local) {
+      return {
+        ok: false,
+        outcome: {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'failed',
+          detail: `${decision.symbol} 没有持仓，不能加仓。`,
+        },
+      };
+    }
+
+    const mark = await this.deps.broker.getMarkPrice(decision.symbol).catch(() => 0);
+    const price = mark > 0 ? mark : local.entry_price;
+    if (!(price > 0)) {
+      return {
+        ok: false,
+        outcome: {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'failed',
+          detail: `${decision.symbol} 拿不到价格，无法加仓。`,
+        },
+      };
+    }
+
+    let preparedDecision = decision;
+    const wantedLeverage =
+      Number.isFinite(preparedDecision.leverage) && preparedDecision.leverage > 0
+        ? preparedDecision.leverage
+        : local.leverage;
+    let effectiveLeverage = local.leverage;
+    if (wantedLeverage !== local.leverage) {
+      const leverageResult = await this.deps.broker.setLeverage(preparedDecision.symbol, wantedLeverage);
+      if (leverageResult.note) this.emit('warn', leverageResult.note);
+      if (!leverageResult.ok) {
+        return {
+          ok: false,
+          outcome: {
+            action: preparedDecision.action,
+            symbol: preparedDecision.symbol,
+            status: 'skipped',
+            detail: `${preparedDecision.symbol} 加仓调整杠杆至 ${wantedLeverage}x 失败，已跳过本次加仓。`,
+          },
+        };
+      }
+      const actualLeverage = Number(leverageResult.leverage);
+      effectiveLeverage =
+        Number.isFinite(actualLeverage) && actualLeverage > 0 ? actualLeverage : wantedLeverage;
+      if (effectiveLeverage < wantedLeverage) {
+        const cached = this.leverageCapCache.get(preparedDecision.symbol);
+        if (cached === undefined || effectiveLeverage < cached) {
+          this.leverageCapCache.set(preparedDecision.symbol, effectiveLeverage);
+        }
+        const ratio = effectiveLeverage / wantedLeverage;
+        const scaled: Decision = {
+          ...preparedDecision,
+          leverage: effectiveLeverage,
+          positionSizeUsd: preparedDecision.positionSizeUsd * ratio,
+        };
+        delete scaled.quantity;
+        preparedDecision = scaled;
+      }
+    }
+
+    const addQty =
+      typeof preparedDecision.quantity === 'number' &&
+      Number.isFinite(preparedDecision.quantity) &&
+      preparedDecision.quantity > 0
+        ? preparedDecision.quantity
+        : this.deps.registry.notionalToQuantity(
+            preparedDecision.symbol,
+            preparedDecision.positionSizeUsd,
+            price,
+          );
+    if (!(addQty > 0)) {
+      return {
+        ok: false,
+        outcome: {
+          action: preparedDecision.action,
+          symbol: preparedDecision.symbol,
+          status: 'skipped',
+          detail: `拟加仓名义 $${preparedDecision.positionSizeUsd.toFixed(2)} 按步长取整后为 0，没有可下数量。`,
+        },
+      };
+    }
+
+    return {
+      ok: true,
+      decision: preparedDecision,
+      quantity: addQty,
+      effectiveLeverage,
+      side: local.side === 'long' ? 'BUY' : 'SELL',
+      fallbackPrice: price,
+    };
+  }
+
+  /**
+   * V5 Smart Execution 2.0 并发两段式批量执行器（供 `portfolioQuantCycle.ts` 接入）。
+   *
+   * - 紧急市价腿先行（短锁执行，不污染 Maker 成交率统计）；
+   * - 非紧急 Maker 腿全并发锁外运行（`executeConcurrentMakerBatch`：平仓 35s / 入场 40s，初始放置并发 6）；
+   * - 仅在 `< 250ms` 准备阶段与 `< 300ms` 结算阶段获取 `withExchangeWriteLock`，绝不持锁睡眠；
+   * - 入场腿启用事前保证金预留（`availableMarginUsd`）防多腿并发 `-2019`；单腿成交瞬间立刻建仓并挂出 `STOP_MARKET`；
+   * - 全部活跃 Maker 腿注册进 `this.activeMakerLegs`，30s 止损守卫/手工平仓/停机可 0ms 精准抢占。
+   */
+  private async executeV5SmartBatch(input: {
+    phase: 'exit' | 'entry';
+    decisions: readonly Decision[];
+    snapshots: Map<string, MarketSnapshot>;
+    availableMarginUsd?: number;
+    freshHighWater: number;
+    config: StrategyConfig;
+    patienceMs?: number;
+  }): Promise<Array<{ decision: Decision; outcome: ExecutionLogEntry }>> {
+    const traderId = this.deps.trader.id;
+    const total = input.decisions.length;
+    const resultsByIndex = new Array<{ decision: Decision; outcome: ExecutionLogEntry }>(total);
+    if (total === 0) return [];
+
+    const isExitPhase = input.phase === 'exit';
+    const forceMarket = input.patienceMs === 0;
+    const urgentItems: Array<{ index: number; decision: Decision }> = [];
+    const makerItems: Array<{ index: number; decision: Decision }> = [];
+
+    for (let i = 0; i < total; i += 1) {
+      const dec = input.decisions[i]!;
+      const makerEligible =
+        !forceMarket && shouldUseMakerFirst(dec, isExitPhase ? 'model_decision' : undefined);
+      if (makerEligible) {
+        makerItems.push({ index: i, decision: dec });
+      } else {
+        urgentItems.push({
+          index: i,
+          decision:
+            forceMarket && dec.executionPolicy === 'maker_first'
+              ? { ...dec, executionPolicy: 'market' }
+              : dec,
+        });
+      }
+    }
+
+    // 1) 紧急市价腿优先执行（短锁逐笔完成，立即释放保证金与仓位）
+    for (const item of urgentItems) {
+      const dec = item.decision;
+      if (this.stopRequested) {
+        resultsByIndex[item.index] = {
+          decision: dec,
+          outcome: { action: dec.action, symbol: dec.symbol, status: 'skipped', detail: '检测到停机请求，跳过剩余调仓腿。' },
+        };
+        continue;
+      }
+      if (this.positionModeBlocked !== null) {
+        resultsByIndex[item.index] = {
+          decision: dec,
+          outcome: { action: dec.action, symbol: dec.symbol, status: 'skipped', detail: this.positionModeBlocked },
+        };
+        continue;
+      }
+      await this.withExchangeWriteLock(async () => {
+        if (this.stopRequested) {
+          resultsByIndex[item.index] = {
+            decision: dec,
+            outcome: { action: dec.action, symbol: dec.symbol, status: 'skipped', detail: '检测到停机请求，跳过剩余调仓腿。' },
+          };
+          return;
+        }
+        const riskIncreasing = isOpenAction(dec.action) || dec.action === 'add_to_position';
+        let availForOpen: number | undefined;
+        if (riskIncreasing) {
+          const latestAcct = await this.deps.broker.getAccountState();
+          availForOpen = latestAcct.availableBalance;
+          const legDailyPnl = tradeStore.realizedPnlToday(traderId);
+          const legBreaker = checkCircuitBreakers(input.config, latestAcct.equity, {
+            highWaterEquity: input.freshHighWater,
+            dailyRealizedPnl: legDailyPnl,
+          });
+          if (legBreaker.blocked || this.status === 'safe_mode') {
+            resultsByIndex[item.index] = {
+              decision: dec,
+              outcome: {
+                action: dec.action,
+                symbol: dec.symbol,
+                status: 'skipped',
+                detail: legBreaker.blocked ? legBreaker.reason : '当前处于安全模式，暂停新开与加仓。',
+              },
+            };
+            return;
+          }
+        }
+        const normSym = normalizeSymbol(dec.symbol) || dec.symbol;
+        try {
+          let outcome: ExecutionLogEntry;
+          if (isCloseAction(dec.action)) {
+            outcome = await this.executeClose(dec, 'model_decision');
+          } else if (dec.action === 'reduce_position') {
+            outcome = await this.executeReduce(dec);
+          } else if (dec.action === 'add_to_position') {
+            outcome = await this.executeAdd(dec);
+          } else {
+            outcome = await this.executeOpen(dec, input.snapshots.get(normSym), availForOpen);
+          }
+          resultsByIndex[item.index] = { decision: dec, outcome };
+        } catch (error) {
+          const detail = (error as Error).message;
+          this.emit('error', `[V5] ${dec.action} ${dec.symbol} 执行失败：${detail}`);
+          resultsByIndex[item.index] = {
+            decision: dec,
+            outcome: { action: dec.action, symbol: dec.symbol, status: 'failed', detail },
+          };
+          if (isHedgeModeError(detail) && this.positionModeBlocked === null) {
+            this.positionModeBlocked =
+              '账户当前是双向持仓模式（Hedge Mode），而本机器人只按单向持仓模式下单。';
+          }
+        }
+      });
+    }
+
+    // 2) 非紧急 Maker 腿全并发锁外执行（短锁准备 → 锁外并发监控 → 成交瞬间短锁结算与即刻 SL 保护）
+    if (makerItems.length > 0) {
+      interface V5BatchLegMeta {
+        originalIndex: number;
+        decision: Decision;
+        preparedDecision: Decision;
+        preparedQuantity: number;
+        preparedEffectiveLeverage: number;
+        preparedRefPrice: number;
+        preSettledOutcome?: ExecutionLogEntry;
+      }
+
+      const legs: ConcurrentMakerLegSpec<V5BatchLegMeta>[] = makerItems.map(({ index, decision }) => {
+        const normSym = normalizeSymbol(decision.symbol) || decision.symbol;
+        const snap = input.snapshots.get(normSym);
+        const local = positionStore.getOpenBySymbol(traderId, normSym);
+        const isEntryLeg = isOpenAction(decision.action) || decision.action === 'add_to_position';
+        const fallbackPrice = snap?.price || local?.entry_price || 0;
+        let side: 'BUY' | 'SELL';
+        let prefix: string;
+        if (decision.action === 'open_long') {
+          side = 'BUY';
+          prefix = 'entry';
+        } else if (decision.action === 'open_short') {
+          side = 'SELL';
+          prefix = 'entry';
+        } else if (decision.action === 'close_long') {
+          side = 'SELL';
+          prefix = 'exit';
+        } else if (decision.action === 'close_short') {
+          side = 'BUY';
+          prefix = 'exit';
+        } else if (decision.action === 'add_to_position') {
+          side = local?.side === 'short' ? 'SELL' : 'BUY';
+          prefix = 'add';
+        } else {
+          side = local?.side === 'short' ? 'BUY' : 'SELL';
+          prefix = 'reduce';
+        }
+        const initialQty =
+          isCloseAction(decision.action) && local
+            ? local.quantity
+            : typeof decision.quantity === 'number' && decision.quantity > 0
+              ? decision.quantity
+              : fallbackPrice > 0
+                ? this.deps.registry.notionalToQuantity(normSym, decision.positionSizeUsd, fallbackPrice)
+                : 0;
+        const lev = Math.max(1, decision.leverage || local?.leverage || 1);
+
+        return {
+          id: `${input.phase}-${normSym}-${index}`,
+          estimatedNotionalUsd: Math.abs(decision.positionSizeUsd || initialQty * fallbackPrice),
+          input: {
+            symbol: normSym,
+            side,
+            quantity: initialQty,
+            purpose: isEntryLeg ? 'entry' : 'exit',
+            isEntry: isEntryLeg,
+            reduceOnly: !isEntryLeg,
+            leverage: lev,
+            fallbackPrice,
+            clientOrderIdPrefix: prefix,
+            orderFillBus: getSharedMarketStreams().orderFillBus,
+          },
+          meta: {
+            originalIndex: index,
+            decision,
+            preparedDecision: decision,
+            preparedQuantity: initialQty,
+            preparedEffectiveLeverage: lev,
+            preparedRefPrice: fallbackPrice,
+          },
+        };
+      });
+
+      const batchPatienceMs =
+        typeof input.patienceMs === 'number' && Number.isFinite(input.patienceMs) && input.patienceMs > 0
+          ? input.patienceMs
+          : isExitPhase
+            ? V5_EXIT_PATIENCE_MS
+            : V5_ENTRY_PATIENCE_MS;
+
+      await executeConcurrentMakerBatch<V5BatchLegMeta>(this.smartExecutionCtx(), legs, {
+        placeConcurrency: BATCH_PLACE_CONCURRENCY,
+        batchPatienceMs,
+        signal: this.stopAbortController.signal,
+        ...(input.phase === 'entry' && input.availableMarginUsd !== undefined
+          ? { availableMarginUsd: input.availableMarginUsd }
+          : {}),
+        bookTickerOwnerId: `v5-${input.phase}-${traderId}`,
+        onBeforeLeg: async (leg) => {
+          const meta = leg.meta!;
+          const dec = meta.decision;
+          const normSym = normalizeSymbol(dec.symbol) || dec.symbol;
+          return this.withExchangeWriteLock(async () => {
+            if (this.stopRequested) {
+              meta.preSettledOutcome = {
+                action: dec.action,
+                symbol: normSym,
+                status: 'skipped',
+                detail: '检测到停机请求，跳过剩余调仓腿。',
+              };
+              return { proceed: false, skipReason: 'stopping' };
+            }
+            if (this.positionModeBlocked !== null) {
+              meta.preSettledOutcome = {
+                action: dec.action,
+                symbol: normSym,
+                status: 'skipped',
+                detail: this.positionModeBlocked,
+              };
+              return { proceed: false, skipReason: 'position_mode_blocked' };
+            }
+
+            if (isCloseAction(dec.action)) {
+              const local = positionStore.getOpenBySymbol(traderId, normSym);
+              if (!local) {
+                meta.preSettledOutcome = {
+                  action: dec.action,
+                  symbol: normSym,
+                  status: 'skipped',
+                  detail: '本地没有该持仓的记录，无法平仓。',
+                };
+                return { proceed: false, skipReason: 'no_local_position' };
+              }
+              let closeQty = local.quantity;
+              if (!this.isDryRun) {
+                const livePositions = await this.deps.broker.getPositions(normSym).catch(() => null);
+                if (livePositions !== null && livePositions.length === 0) {
+                  await this.bookVanishedPosition(local);
+                  await this.settleStaleOrders(normSym, { ignoreGraceWindow: true }).catch(() => undefined);
+                  meta.preSettledOutcome = {
+                    action: dec.action,
+                    symbol: normSym,
+                    status: 'ok',
+                    detail: `${normSym} 在交易所侧已无持仓，已按干净平仓对账结清本地记录。`,
+                  };
+                  return { proceed: false, skipReason: 'already_flat' };
+                }
+                if (livePositions && livePositions[0] && livePositions[0].quantity > 0) {
+                  closeQty = Math.min(local.quantity, livePositions[0].quantity);
+                }
+              }
+              meta.preparedQuantity = closeQty;
+              meta.preparedRefPrice = local.entry_price;
+              return {
+                proceed: true,
+                inputOverride: {
+                  quantity: closeQty,
+                  side: local.side === 'long' ? 'SELL' : 'BUY',
+                  fallbackPrice: local.entry_price,
+                },
+              };
+            }
+
+            if (dec.action === 'reduce_position') {
+              const local = positionStore.getOpenBySymbol(traderId, normSym);
+              if (!local) {
+                meta.preSettledOutcome = {
+                  action: dec.action,
+                  symbol: normSym,
+                  status: 'failed',
+                  detail: `${normSym} 没有持仓，无法减仓。`,
+                };
+                return { proceed: false, skipReason: 'no_local_position' };
+              }
+              const otherTraderOwns = !this.isDryRun && this.otherTraderOpenSymbolsOnAccount().has(normSym);
+              let liveCapQty = local.quantity;
+              if (!this.isDryRun) {
+                const liveBefore = await this.deps.broker.getPositions(normSym).catch(() => null);
+                if (liveBefore !== null && liveBefore.length === 0) {
+                  await this.bookVanishedPosition(local);
+                  await this.settleStaleOrders(normSym, { ignoreGraceWindow: true }).catch(() => undefined);
+                  meta.preSettledOutcome = {
+                    action: dec.action,
+                    symbol: normSym,
+                    status: 'ok',
+                    detail: `${normSym} 减仓前核查交易所已无持仓，已按干净平仓对账结清本地记录。`,
+                  };
+                  return { proceed: false, skipReason: 'already_flat' };
+                }
+                if (liveBefore && liveBefore[0] && liveBefore[0].quantity > 0 && !otherTraderOwns) {
+                  liveCapQty = Math.min(local.quantity, liveBefore[0].quantity);
+                }
+              }
+              const mark = await this.deps.broker.getMarkPrice(normSym).catch(() => 0);
+              const refPrice = mark > 0 ? mark : local.entry_price;
+              const rawReduceQty =
+                typeof dec.quantity === 'number' &&
+                Number.isFinite(dec.quantity) &&
+                dec.quantity > 0 &&
+                dec.quantity < local.quantity
+                  ? dec.quantity
+                  : this.deps.registry.notionalToQuantity(
+                      normSym,
+                      dec.positionSizeUsd,
+                      refPrice > 0 ? refPrice : local.entry_price,
+                    );
+              const reduceQty = Math.min(rawReduceQty, liveCapQty);
+              if (!(reduceQty > 0) || (reduceQty >= local.quantity && liveCapQty >= local.quantity)) {
+                meta.preSettledOutcome = {
+                  action: dec.action,
+                  symbol: normSym,
+                  status: 'skipped',
+                  detail: `拟减数量 ${reduceQty} 不合法（持仓 ${local.quantity}），本次减仓未执行。`,
+                };
+                return { proceed: false, skipReason: 'invalid_reduce_qty' };
+              }
+              meta.preparedQuantity = reduceQty;
+              meta.preparedRefPrice = refPrice;
+              return {
+                proceed: true,
+                inputOverride: {
+                  quantity: reduceQty,
+                  side: local.side === 'long' ? 'SELL' : 'BUY',
+                  fallbackPrice: refPrice,
+                },
+              };
+            }
+
+            // 入场 / 加仓短锁检查熔断与安全模式
+            const latestAcct = await this.deps.broker.getAccountState();
+            const legDailyPnl = tradeStore.realizedPnlToday(traderId);
+            const legBreaker = checkCircuitBreakers(input.config, latestAcct.equity, {
+              highWaterEquity: input.freshHighWater,
+              dailyRealizedPnl: legDailyPnl,
+            });
+            if (legBreaker.blocked || this.status === 'safe_mode') {
+              meta.preSettledOutcome = {
+                action: dec.action,
+                symbol: normSym,
+                status: 'skipped',
+                detail: legBreaker.blocked ? legBreaker.reason : '当前处于安全模式，暂停新开与加仓。',
+              };
+              return { proceed: false, skipReason: 'circuit_breaker' };
+            }
+
+            if (dec.action === 'add_to_position') {
+              const prep = await this.prepareAddForMaker(dec);
+              if (!prep.ok) {
+                meta.preSettledOutcome = prep.outcome;
+                return { proceed: false, skipReason: 'add_prep_skipped' };
+              }
+              meta.preparedDecision = prep.decision;
+              meta.preparedQuantity = prep.quantity;
+              meta.preparedEffectiveLeverage = prep.effectiveLeverage;
+              meta.preparedRefPrice = prep.fallbackPrice;
+              return {
+                proceed: true,
+                inputOverride: {
+                  quantity: prep.quantity,
+                  side: prep.side,
+                  leverage: prep.effectiveLeverage,
+                  fallbackPrice: prep.fallbackPrice,
+                },
+              };
+            }
+
+            const prep = await this.prepareOpenForMaker(
+              dec,
+              input.snapshots.get(normSym),
+              input.availableMarginUsd,
+            );
+            if (!prep.ok) {
+              meta.preSettledOutcome = prep.outcome;
+              return { proceed: false, skipReason: 'open_prep_skipped' };
+            }
+            meta.preparedDecision = prep.decision;
+            meta.preparedQuantity = prep.quantity;
+            meta.preparedEffectiveLeverage = prep.decision.leverage;
+            meta.preparedRefPrice = prep.fallbackPrice;
+            return {
+              proceed: true,
+              inputOverride: {
+                quantity: prep.quantity,
+                leverage: prep.decision.leverage,
+                fallbackPrice: prep.fallbackPrice,
+              },
+            };
+          });
+        },
+        onLegActive: (symbol, abortLeg) => {
+          const ctrl = new AbortController();
+          ctrl.signal.addEventListener('abort', () => abortLeg(), { once: true });
+          return this.registerActiveMakerLeg(symbol, ctrl);
+        },
+        onLegSettled: async (legResult) => {
+          const meta = legResult.meta!;
+          const dec = meta.preparedDecision;
+          const normSym = normalizeSymbol(dec.symbol) || dec.symbol;
+          if (meta.preSettledOutcome) {
+            resultsByIndex[meta.originalIndex] = { decision: meta.decision, outcome: meta.preSettledOutcome };
+            return;
+          }
+          if (!legResult.result) {
+            if (legResult.status === 'skipped') {
+              const detail =
+                legResult.skipReason === 'insufficient_pre_reserved_margin'
+                  ? `${normSym} 并发入场保证金预留不足，已跳过以防 -2019 撞单。`
+                  : legResult.skipReason === 'aborted'
+                    ? '检测到停机或抢占中止，跳过该 Maker 调仓腿。'
+                    : `${normSym} 跳过（${legResult.skipReason ?? 'skipped'}）。`;
+              resultsByIndex[meta.originalIndex] = {
+                decision: dec,
+                outcome: { action: dec.action, symbol: normSym, status: 'skipped', detail },
+              };
+              return;
+            }
+            const errMsg = legResult.error ?? 'Smart Execution 批量腿执行失败';
+            this.emit('error', `[V5] ${dec.action} ${normSym} 并发执行失败：${errMsg}`);
+            if (isHedgeModeError(errMsg) && this.positionModeBlocked === null) {
+              this.positionModeBlocked =
+                '账户当前是双向持仓模式（Hedge Mode），而本机器人只按单向持仓模式下单。';
+            }
+            resultsByIndex[meta.originalIndex] = {
+              decision: dec,
+              outcome: { action: dec.action, symbol: normSym, status: 'failed', detail: errMsg },
+            };
+            return;
+          }
+
+          const smartRes = legResult.result;
+          if (smartRes.filledQty <= 0 && (smartRes.outcome === 'skipped' || legResult.status === 'skipped')) {
+            const detail = smartRes.driftCapped
+              ? `${normSym} Maker 耐心窗结束时逆向漂移超上限，拒绝市价追顶跳过。`
+              : `${normSym} Maker 挂单已撤（未成交，状态 ${smartRes.status}）。`;
+            resultsByIndex[meta.originalIndex] = {
+              decision: dec,
+              outcome: { action: dec.action, symbol: normSym, status: 'skipped', detail },
+            };
+            return;
+          }
+
+          // 单腿成交瞬间立刻短锁结算并挂出 STOP_MARKET（绝不等兄弟腿！）
+          await this.withExchangeWriteLock(async () => {
+            try {
+              let outcome: ExecutionLogEntry;
+              if (isCloseAction(dec.action)) {
+                outcome = await this.executeClose(dec, 'model_decision', {
+                  smartResult: smartRes,
+                  expectedQty: meta.preparedQuantity,
+                });
+              } else if (dec.action === 'reduce_position') {
+                outcome = await this.executeReduce(dec, {
+                  smartResult: smartRes,
+                  expectedQty: meta.preparedQuantity,
+                  refPrice: meta.preparedRefPrice,
+                });
+              } else if (dec.action === 'add_to_position') {
+                outcome = await this.executeAdd(dec, {
+                  smartResult: smartRes,
+                  quantity: meta.preparedQuantity,
+                  effectiveLeverage: meta.preparedEffectiveLeverage,
+                });
+              } else {
+                outcome = await this.executeOpen(dec, input.snapshots.get(normSym), undefined, {
+                  smartResult: smartRes,
+                  quantity: meta.preparedQuantity,
+                });
+              }
+              resultsByIndex[meta.originalIndex] = { decision: dec, outcome };
+            } catch (error) {
+              const detail = (error as Error).message;
+              this.emit('error', `[V5] ${dec.action} ${normSym} 结算失败：${detail}`);
+              resultsByIndex[meta.originalIndex] = {
+                decision: dec,
+                outcome: { action: dec.action, symbol: normSym, status: 'failed', detail },
+              };
+            }
+          });
+        },
+      });
+    }
+
+    return resultsByIndex.filter((r): r is { decision: Decision; outcome: ExecutionLogEntry } => Boolean(r));
   }
 
   /**
@@ -9700,6 +10618,8 @@ export class AutoTrader {
    */
   async closeManually(symbol: string): Promise<{ avgPrice: number; fee: number } | null> {
     const norm = normalizeSymbol(symbol);
+    // 0ms 抢占取消同标的正在锁外等待的活跃 Maker GTX 挂单，杜绝与手工平仓竞态
+    this.preemptActiveMakerLeg(norm, 'manual_close');
     /*
      * AQ-2020 修复：与在途决策周期及同标的并发手工平仓互斥。
      * 先等待当前正在执行的周期（含开仓挂保护）收尾，再加同标的平仓锁，
