@@ -1422,3 +1422,262 @@ test('TelegramBotController 模拟盘净值/累计盈亏与实时未结资金费
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('TelegramBotController V5 四引擎文案 + crisisBetaClampActive 护盾与 🛡️ 去重 + 存量 v1/v2 三引擎向后兼容', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tgbot-v5-surface-'));
+  try {
+    initDb(join(dir, 'test.sqlite'));
+    const vault = new Vault(randomBytes(32));
+    const sent: Array<ReturnType<typeof parseMockTelegramCall>> = [];
+    let rejectRich = false;
+
+    const notifier = new TelegramNotifier(vault, {
+      fetchImpl: async (url, init) => {
+        const call = parseMockTelegramCall(url, init);
+        sent.push(call);
+        if (rejectRich && (call.method === 'sendRichMessage' || (call.method === 'editMessageText' && call.body.rich_message))) {
+          return {
+            ok: false,
+            status: 400,
+            text: async () => '{"ok":false,"description":"Bad Request: unsupported rich_message"}',
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+      },
+    });
+
+    const model = aiModels.create({
+      provider: 'openai',
+      label: 'm',
+      model: 'gpt-4o',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 2,
+    });
+
+    const v5CrisisBot = traders.create({
+      name: 'V5 危机防御组合',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      dryRun: true,
+      mode: 'portfolio_quant',
+    });
+    traders.setAgentConfig(v5CrisisBot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
+    settings.set(
+      `v4_portfolio_state:${v5CrisisBot.id}`,
+      JSON.stringify({
+        version: 3,
+        lastTrendRebalanceMs: Date.now() - 3_600_000,
+        lastCarryRebalanceMs: Date.now() - 3_600_000,
+        lastCsmomRebalanceMs: Date.now() - 3_600_000,
+        lastFlowAttnRebalanceMs: Date.now() - 3_600_000,
+        lastAppliedProfile: 'adaptive',
+        cachedTrendWeights: { BTCUSDT: 0.30 },
+        cachedCarryWeights: { ETHUSDT: 0.25, DOGEUSDT: -0.25 },
+        cachedCsmomWeights: { SOLUSDT: 0.15, XRPUSDT: -0.15 },
+        cachedFlowAttnWeights: { AVAXUSDT: 0.20, ADAUSDT: -0.20 },
+        crisisClampActive: true,
+        regimeSnapshot: {
+          regime: 'defensive',
+          regimeLabel: '危机防御',
+          postureSummary: '72h 跨截面相关性飙升，方向舱已钳制',
+          meanAbsTrendSignal: 0.48,
+          realizedVolPct: 37.2,
+          targetVolPct: 40,
+          volScale: 1.45,
+          dirVolScale: 0.55,
+          neutVolScale: 1.45,
+          crisisBetaClampActive: true,
+          crisisBetaClampScale: 0.35,
+          corr72h: 0.81,
+          computedAtMs: Date.now(),
+        },
+        drawdownState: {
+          highWaterEquityUsd: 1050,
+          currentDrawdownPct: 4.8,
+          brakeState: 'normal',
+          brakeScale: 1,
+          brakeLabel: '正常 100%',
+          updatedAtMs: Date.now(),
+        },
+        executionStats: {
+          totalOrders: 10,
+          makerFills: 8,
+          takerFallbacks: 2,
+          estimatedFeeSavedUsd: 1.25,
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      }),
+    );
+
+    positions.insert({
+      traderId: v5CrisisBot.id,
+      symbol: 'AVAXUSDT',
+      side: 'long',
+      quantity: 10,
+      entryPrice: 30,
+      leverage: 3,
+      liquidationPrice: 20,
+      marginUsed: 100,
+      stopLoss: 24,
+      takeProfit: null,
+      stopOrderId: 'sl-v5-avax',
+      tpOrderId: null,
+      openReasoning: 'V5 flow_attn',
+    });
+
+    const v5CalmBot = traders.create({
+      name: 'V5 常态四引擎',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      dryRun: true,
+      mode: 'portfolio_quant',
+    });
+    traders.setAgentConfig(v5CalmBot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
+    settings.set(
+      `v4_portfolio_state:${v5CalmBot.id}`,
+      JSON.stringify({
+        version: 3,
+        lastTrendRebalanceMs: Date.now() - 3_600_000,
+        lastCarryRebalanceMs: Date.now() - 3_600_000,
+        lastCsmomRebalanceMs: Date.now() - 3_600_000,
+        lastFlowAttnRebalanceMs: Date.now() - 3_600_000,
+        lastAppliedProfile: 'adaptive',
+        cachedTrendWeights: { BTCUSDT: 0.25 },
+        cachedCarryWeights: { ETHUSDT: 0.25, DOGEUSDT: -0.25 },
+        cachedCsmomWeights: { SOLUSDT: 0.15, XRPUSDT: -0.15 },
+        cachedFlowAttnWeights: { AVAXUSDT: 0.20 },
+        crisisClampActive: false,
+        regimeSnapshot: {
+          regime: 'balanced_growth',
+          regimeLabel: '均衡复合增长',
+          postureSummary: 'Dual-Pod 均衡运行',
+          meanAbsTrendSignal: 0.45,
+          realizedVolPct: 35.0,
+          targetVolPct: 40,
+          volScale: 1.2,
+          dirVolScale: 0.7,
+          neutVolScale: 1.2,
+          crisisBetaClampActive: false,
+          crisisBetaClampScale: 1.0,
+          corr72h: 0.45,
+          computedAtMs: Date.now(),
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      }),
+    );
+
+    const legacyV2Bot = traders.create({
+      name: 'V4.5 存量三引擎',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 1000,
+      dryRun: true,
+      mode: 'portfolio_quant',
+    });
+    settings.set(
+      `v4_portfolio_state:${legacyV2Bot.id}`,
+      JSON.stringify({
+        version: 2,
+        lastTrendRebalanceMs: Date.now() - 3_600_000,
+        lastCarryRebalanceMs: Date.now() - 3_600_000,
+        lastCsmomRebalanceMs: Date.now() - 3_600_000,
+        lastAppliedProfile: 'balanced',
+        cachedTrendWeights: { BTCUSDT: 0.25 },
+        cachedCarryWeights: { ETHUSDT: 0.25, DOGEUSDT: -0.25 },
+        cachedCsmomWeights: { SOLUSDT: 0.15 },
+        regimeSnapshot: {
+          regime: 'balanced_growth',
+          regimeLabel: '均衡复合增长',
+          postureSummary: '三引擎运行',
+          realizedVolPct: 31.0,
+          targetVolPct: 32,
+          volScale: 1.0,
+          computedAtMs: Date.now(),
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      }),
+    );
+
+    const controller = new TelegramBotController(notifier, {
+      manager: {
+        isRunning: () => true,
+        statusOf: () => 'running',
+        stopTrader: async () => undefined,
+        prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
+        startTraderAsync: () => ({ ok: true as const, preflight: [] }),
+      },
+      publicConnection: {
+        market: {
+          ticker24h: async () => [{ symbol: 'AVAXUSDT', lastPrice: '31.50' }],
+        } as unknown as NonNullable<ConstructorParameters<typeof TelegramBotController>[1]['publicConnection']>['market'],
+      },
+    });
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    let updateId = 600;
+    const ask = async (cmd: string, wantHtml: boolean) => {
+      rejectRich = wantHtml;
+      sent.length = 0;
+      updateId += 1;
+      await controller.handleUpdate(
+        { update_id: updateId, message: { message_id: updateId, date: nowSec, chat: { id: 10001 }, text: cmd } },
+        '123:TOKEN',
+        '10001',
+        nowSec,
+      );
+      const msg = sent.find((s) => s.method === (wantHtml ? 'sendMessage' : 'sendRichMessage'))!;
+      assert.ok(msg, `${cmd} (${wantHtml ? 'HTML' : 'Rich'}) 应有输出`);
+      if (wantHtml) assertBalancedTelegramHtml(msg.text);
+      return msg.text;
+    };
+
+    // 1. V5 危机护盾触发：/overview, /positions, /report 在 Rich + HTML 均展示「四引擎」+「🛡️ 错向贝塔护盾触发」，且单卡仅 1 枚 🛡️
+    settings.set(ACTIVE_TRADER_SETTINGS_KEY, String(v5CrisisBot.id));
+    for (const cmd of ['/overview', '/positions', '/report'] as const) {
+      for (const wantHtml of [false, true] as const) {
+        const out = await ask(cmd, wantHtml);
+        assert.ok(out.includes('四引擎'), `${cmd} (${wantHtml ? 'HTML' : 'Rich'}) 应显示四引擎：${out}`);
+        assert.equal(out.includes('三引擎'), false, `${cmd} 不得残留三引擎`);
+        assert.ok(out.includes('资金流 1多1空'), `${cmd} 应包含第 4 引擎资金流计数`);
+        assert.ok(out.includes('🛡️ 错向贝塔护盾触发'), `${cmd} 危机触发时必须展示错向贝塔护盾提示`);
+        const shieldCount = (out.match(/🛡️/g) ?? []).length;
+        assert.equal(shieldCount, 1, `${cmd} (${wantHtml ? 'HTML' : 'Rich'}) 防御姿态与危机护盾不得重复渲染两个 🛡️`);
+        assert.ok(out.includes('🧭'), `${cmd} 防御姿态在危机护盾触发时应回退 🧭 实现 🛡️ 去重`);
+      }
+    }
+
+    // 2. V5 常态四引擎（crisisBetaClampActive: false）：显示「四引擎」，严格零护盾行噪音
+    settings.set(ACTIVE_TRADER_SETTINGS_KEY, String(v5CalmBot.id));
+    for (const cmd of ['/overview', '/positions', '/report'] as const) {
+      const richOut = await ask(cmd, false);
+      assert.ok(richOut.includes('四引擎'), `${cmd} 常态 V5 应显示四引擎`);
+      assert.equal(richOut.includes('三引擎'), false);
+      assert.equal(richOut.includes('错向贝塔护盾触发'), false, `${cmd} 常规态严禁渲染危机护盾噪音`);
+      assert.equal(richOut.includes('危机护盾'), false);
+    }
+
+    // 3. 存量 v2 三引擎（无 flowAttn、无危机护盾）：优雅显示「三引擎」，零护盾噪音
+    settings.set(ACTIVE_TRADER_SETTINGS_KEY, String(legacyV2Bot.id));
+    for (const cmd of ['/overview', '/positions', '/report'] as const) {
+      const htmlOut = await ask(cmd, true);
+      assert.ok(htmlOut.includes('三引擎'), `${cmd} 存量 v2 应向后兼容显示三引擎`);
+      assert.equal(htmlOut.includes('四引擎'), false);
+      assert.equal(htmlOut.includes('错向贝塔护盾触发'), false);
+    }
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

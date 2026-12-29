@@ -326,7 +326,7 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
     assert.ok(outcome.error?.includes('503'));
   });
 
-  it('summarizeKlineStatsForAi 与提示词构建稳定无异常', () => {
+  it('summarizeKlineStatsForAi 与 V5 四引擎提示词构建稳定无异常（含 flowAttnWeight 与向后兼容）', () => {
     const bars = makeKlines(60, 100, 0.002);
     const stats = summarizeKlineStatsForAi(bars);
     assert.ok(stats.ret24hPct !== null && stats.ret24hPct > 0);
@@ -336,6 +336,11 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
 
     const sys = buildV4AiSystemPrompt('event_defense');
     assert.ok(sys.includes('紧急避险'));
+    assert.ok(sys.includes('AutoQuant V5 机构级四引擎'));
+    assert.ok(sys.includes('FlowAttn'));
+    assert.equal(sys.includes('V4.5'), false);
+    assert.equal(sys.includes('三引擎'), false);
+
     const usr = buildV4AiUserPrompt({
       mode: 'rebalance',
       cycleNumber: 3,
@@ -348,11 +353,52 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
       ddBrakeScale: 1.0,
       regimeLabel: '均衡复合增长',
       netBetaToBtc: 0.15,
-      candidates: [],
+      candidates: [
+        {
+          symbol: 'SOLUSDT',
+          side: 'long',
+          netWeight: 0.28,
+          trendContribution: 0.10,
+          carryContribution: 0.08,
+          csmomContribution: 0.04,
+          flowAttnWeight: 0.06,
+          ret24hPct: 3.2,
+          ret5dPct: 8.1,
+          ret7dPct: 11.4,
+          dd30dPct: -4.2,
+          dailyVolPct: 4.1,
+          funding7dPct: 0.05,
+          isOpen: true,
+          openPnlPct: 5.5,
+        },
+        {
+          symbol: 'BTCUSDT',
+          side: 'long',
+          netWeight: 0.15,
+          trendContribution: 0.15,
+          carryContribution: 0,
+          csmomContribution: 0,
+          // 省略 flowAttnWeight 保持向后兼容，应渲染为 0
+          ret24hPct: 1.1,
+          ret5dPct: 2.2,
+          ret7dPct: 3.3,
+          dd30dPct: -2.0,
+          dailyVolPct: 2.5,
+          funding7dPct: 0.02,
+          isOpen: false,
+          openPnlPct: null,
+        },
+      ],
       eventRadarContext: '宏观：CPI 今晚公布',
       intelBriefText: null,
       derivativesFlowText: null,
     });
     assert.ok(usr.includes('CPI 今晚公布'));
+    assert.ok(usr.includes('V5 四引擎拟定组合清单'));
+    assert.ok(usr.includes('Sleeves(T/C/M/F)'));
+    assert.ok(usr.includes('SOLUSDT | LONG | +28.0% | 10/8/4/6'));
+    assert.ok(usr.includes('BTCUSDT | LONG | +15.0% | 15/0/0/0'));
+    assert.equal(usr.includes('V4.5'), false);
+    assert.equal(usr.includes('Sleeves(T/C/M)'), false);
   });
 });

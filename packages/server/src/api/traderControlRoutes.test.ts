@@ -1001,3 +1001,265 @@ test('V4.5 冷升级 v1 回落（skippedByMinNotional + 省略伪造 regime）�
   assert.equal(liveOverview.funding.openAccruedFundingUsd, 0, '实盘未结资金费必须严格为 0 防双计');
   assert.equal(liveOverview.metrics.equityUsd, 1000, '实盘净值绝不得重复累加纸面资金费');
 });
+
+test('V5 /v4-state Dual-Pod 分舱目标权重对齐、冷启动 0.25 阈值、严密 hasV5State 与 V5 提示文案', async () => {
+  clearV4OpenFundingCacheForTest();
+  const modelId = seedModel('deepseek-chat', '默认模型');
+  const nowMs = Date.now();
+
+  // 1) 全新空态 $300 V5 机器人（未跑首轮）：engineVersion=3，skippedByMinNotional 按 0.25 阈值跳过 BTCUSDT，且 AI 协同空态文案无 72h
+  const fresh300 = traders.create({
+    name: 'v5-fresh-300',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 300,
+    paperStartingBalance: 300,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  const patchAiOn = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${fresh300.id}`,
+    headers: auth(),
+    payload: {
+      managedRiskProfile: 'adaptive',
+      portfolioAiAssist: { enabled: true, eventDefenseEnabled: true },
+    },
+  });
+  assert.equal(patchAiOn.statusCode, 200, patchAiOn.payload);
+  const fresh300Res = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${fresh300.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(fresh300Res.statusCode, 200, fresh300Res.payload);
+  const fresh300Body = fresh300Res.json() as {
+    engineVersion: number;
+    skippedByMinNotional: string[];
+    capitalTier: { minNotionalCapUsd: number };
+    sleeves: Array<{ id: string }>;
+    aiOverlay?: { summary: string };
+  };
+  assert.equal(fresh300Body.engineVersion, 3, '全新空态 V5 机器人应返回 engineVersion: 3');
+  assert.deepEqual(
+    fresh300Body.sleeves.map((s) => s.id),
+    ['carry', 'trend', 'csmom', 'flow_attn'],
+  );
+  assert.deepEqual(
+    fresh300Body.skippedByMinNotional,
+    ['BTCUSDT'],
+    '$300 账户 300*0.25=75 < 100，首轮前应与线上调仓器一致标记跳过 BTCUSDT',
+  );
+  assert.equal(fresh300Body.capitalTier.minNotionalCapUsd, 75);
+  assert.ok(fresh300Body.aiOverlay?.summary.includes('24h 四引擎持续分批调仓'));
+  assert.equal(fresh300Body.aiOverlay?.summary.includes('72h'), false);
+
+  // PATCH 关闭 AI 协同：日志文案应反映四引擎且无残留 V4.5/三引擎
+  const patchAiOff = await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${fresh300.id}`,
+    headers: auth(),
+    payload: { portfolioAiAssist: { enabled: false, eventDefenseEnabled: false } },
+  });
+  assert.equal(patchAiOff.statusCode, 200);
+
+  // 全新空态 $400 V5 机器人：400*0.25=100 不低于 100，不应误报跳过 BTCUSDT
+  const fresh400 = traders.create({
+    name: 'v5-fresh-400',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 400,
+    paperStartingBalance: 400,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  const fresh400Res = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${fresh400.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(fresh400Res.statusCode, 200);
+  const fresh400Body = fresh400Res.json() as {
+    engineVersion: number;
+    skippedByMinNotional: string[];
+    capitalTier: { minNotionalCapUsd: number };
+  };
+  assert.equal(fresh400Body.engineVersion, 3);
+  assert.deepEqual(fresh400Body.skippedByMinNotional, []);
+  assert.equal(fresh400Body.capitalTier.minNotionalCapUsd, 100);
+
+  // 2) 严密 hasV5State：缺失 lastUpdatedAt 但含存量 v1/v2 权重/时间戳的行必须归类 engineVersion: 2
+  const legacyMissingTs = traders.create({
+    name: 'legacy-no-ts',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    paperStartingBalance: 1000,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  settings.set(
+    `v4_portfolio_state:${legacyMissingTs.id}`,
+    JSON.stringify({
+      version: 2,
+      lastTrendRebalanceMs: nowMs - 3_600_000,
+      cachedTrendWeights: { BTCUSDT: 0.2 },
+      cachedCarryWeights: { ETHUSDT: 0.25, DOGEUSDT: -0.25 },
+      // 刻意省略 lastUpdatedAt，验证不会被误判为 V5 全新空态
+    }),
+  );
+  const legacyRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${legacyMissingTs.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(legacyRes.statusCode, 200);
+  const legacyBody = legacyRes.json() as {
+    engineVersion: number;
+    sleeves: Array<{ id: string }>;
+  };
+  assert.equal(legacyBody.engineVersion, 2, '缺失 lastUpdatedAt 但含存量 v1/v2 缓存的行必须保持 engineVersion: 2');
+  assert.deepEqual(
+    legacyBody.sleeves.map((s) => s.id),
+    ['carry', 'trend', 'csmom'],
+  );
+
+  // 3) Dual-Pod 目标权重对齐：高 neutVolScale(2.0) + 低 dirVolScale(0.5) + crisisBetaClampScale(0.4) + 方向优先回撤制动
+  const dualPodBot = traders.create({
+    name: 'v5-dualpod-align',
+    exchangeAccountId: null,
+    aiModelId: modelId,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    paperStartingBalance: 1000,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  await app.inject({
+    method: 'PATCH',
+    url: `/api/traders/${dualPodBot.id}`,
+    headers: auth(),
+    payload: { managedRiskProfile: 'adaptive' },
+  });
+  // adaptive: ctaScale=0.60, carryScale=0.80, csmomScale=0.30, flowAttnScale=0.30, ddStart=12, ddEnd=26, portFloor=0.55, dirFloor=0.22, neutFloor=0.78
+  // 在 currentDrawdownPct=19（半程）下：portDd=0.775, dirDd=0.61, neutDd=0.89
+  // dirVolScale=0.50, neutVolScale=2.0, volScale=2.0 (portCapScale=1.0), crisisBetaClampScale=0.40
+  // -> dirEffective = 0.50 * 0.61 * 1.0 * 0.40 = 0.122 -> BTC trendC = 0.40 * 0.60 * 0.122 = 0.02928 -> targetNotionalUsd ≈ $29.28
+  // -> neutEffective = 2.0 * 0.89 * 1.0 = 1.78 -> AVAX flowAttnC = 0.20 * 0.30 * 1.78 = 0.1068 -> targetNotionalUsd ≈ $106.80
+  writeV4PortfolioState(dualPodBot.id, {
+    version: 3,
+    lastTrendRebalanceMs: nowMs - 3_600_000,
+    lastCarryRebalanceMs: nowMs - 3_600_000,
+    lastCsmomRebalanceMs: nowMs - 3_600_000,
+    lastFlowAttnRebalanceMs: nowMs - 3_600_000,
+    lastAppliedProfile: 'adaptive',
+    heldCarryLongs: ['ETHUSDT'],
+    heldCarryShorts: ['DOGEUSDT'],
+    heldCsmomLongs: [],
+    heldCsmomShorts: [],
+    heldTbfaLongs: ['AVAXUSDT'],
+    heldTbfaShorts: [],
+    cachedTrendWeights: { BTCUSDT: 0.40 },
+    cachedCarryWeights: { ETHUSDT: 0.10, DOGEUSDT: -0.10 },
+    cachedCsmomWeights: { SOLUSDT: 0.10 },
+    cachedFlowAttnWeights: { AVAXUSDT: 0.20 },
+    prevCarryTrancheWeights: { ETHUSDT: 0.10, DOGEUSDT: -0.10 },
+    prevEngineEWeights: { AVAXUSDT: 0.20 },
+    crisisClampActive: true,
+    urgentMarketNotionalUsd: 0,
+    regimeSnapshot: {
+      regime: 'defensive',
+      regimeLabel: '危机防御',
+      postureSummary: '危机钳制生效',
+      meanAbsTrendSignal: 0.45,
+      realizedVolPct: 39,
+      targetVolPct: 40,
+      volScale: 2.0,
+      netBetaToBtc: 0.11,
+      dirVolScale: 0.50,
+      neutVolScale: 2.0,
+      crisisBetaClampActive: true,
+      crisisBetaClampScale: 0.40,
+      corr72h: 0.82,
+      computedAtMs: nowMs,
+    },
+    drawdownState: {
+      highWaterEquityUsd: 1235,
+      currentDrawdownPct: 19,
+      brakeState: 'caution',
+      brakeScale: 0.775,
+      brakeLabel: '平滑减速 78%',
+      updatedAtMs: nowMs,
+    },
+    executionStats: emptyV4ExecutionStats(),
+    skippedByMinNotional: [],
+    lastUpdatedAt: new Date(nowMs).toISOString(),
+  });
+  // 开立一笔与 Dual-Pod 精确目标（$29.28）一致的 BTCUSDT 持仓，验证 inDeadband === true（旧 flat 算法会算成 $300 而误判为偏离死区）
+  positions.insert({
+    traderId: dualPodBot.id,
+    symbol: 'BTCUSDT',
+    side: 'long',
+    quantity: 0.0003,
+    entryPrice: 100_000,
+    leverage: 3,
+    marginUsed: 10,
+    liquidationPrice: 67_000,
+    stopLoss: 82_000,
+    takeProfit: null,
+    stopOrderId: null,
+    tpOrderId: null,
+    openReasoning: 'V5 Dual-Pod alignment test',
+  });
+
+  const dualPodRes = await app.inject({
+    method: 'GET',
+    url: `/api/traders/${dualPodBot.id}/v4-state`,
+    headers: auth(),
+  });
+  assert.equal(dualPodRes.statusCode, 200, dualPodRes.payload);
+  const dualPodBody = dualPodRes.json() as {
+    engineVersion: number;
+    sleeves: Array<{ id: string; effectiveScale: number }>;
+    allocations: Array<{
+      symbol: string;
+      trendContribution: number;
+      carryContribution: number;
+      csmomContribution: number;
+      flowAttnContribution?: number;
+      targetNotionalUsd: number;
+      inDeadband: boolean;
+    }>;
+  };
+  assert.equal(dualPodBody.engineVersion, 3);
+  const btcAlloc = dualPodBody.allocations.find((a) => a.symbol === 'BTCUSDT');
+  assert.ok(btcAlloc, 'BTCUSDT 应在 allocations 中');
+  assert.ok(
+    Math.abs(btcAlloc!.trendContribution - 0.0293) < 0.001,
+    `BTC trendContribution 应按 dirVolScale*dirDd*crisisScale 计算约为 0.0293，实际 ${btcAlloc!.trendContribution}`,
+  );
+  assert.ok(
+    Math.abs(btcAlloc!.targetNotionalUsd - 29.28) < 1.0,
+    `BTC targetNotionalUsd 应约为 $29.28，实际 ${btcAlloc!.targetNotionalUsd}`,
+  );
+  assert.equal(btcAlloc!.inDeadband, true, '$30 持仓相对 $29.28 目标应在 25% 死区内');
+
+  const avaxAlloc = dualPodBody.allocations.find((a) => a.symbol === 'AVAXUSDT');
+  assert.ok(avaxAlloc, 'AVAXUSDT 应在 allocations 中');
+  assert.ok(
+    Math.abs((avaxAlloc!.flowAttnContribution ?? 0) - 0.1068) < 0.001,
+    `AVAX flowAttnContribution 应按 neutVolScale*neutDd 计算（不受危机钳制）约为 0.1068，实际 ${avaxAlloc!.flowAttnContribution}`,
+  );
+
+  const trendSleeve = dualPodBody.sleeves.find((s) => s.id === 'trend');
+  const flowSleeve = dualPodBody.sleeves.find((s) => s.id === 'flow_attn');
+  assert.ok(Math.abs((trendSleeve?.effectiveScale ?? 0) - 0.073) < 0.002);
+  assert.ok(Math.abs((flowSleeve?.effectiveScale ?? 0) - 0.534) < 0.002);
+});

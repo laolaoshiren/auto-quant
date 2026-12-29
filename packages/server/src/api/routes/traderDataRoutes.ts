@@ -1122,7 +1122,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
   });
 
   /**
-   * AutoQuant V4.5 三引擎全天候机构组合量化只读透视视图。
+   * AutoQuant V5 四引擎分舱控波机构组合量化只读透视视图（兼容存量 v1/v2 状态回退）。
    * 纯本地 SQLite + 0 REST 权重内存 WS 实时价与资金费缓存拼装，毫秒级返回、绝不阻塞 HTTP。
    */
   app.get('/api/traders/:id/v4-state', authed, (request, reply) => {
@@ -1172,7 +1172,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           marketRegimeVerdict: aiSnap?.marketRegimeVerdict || '待首轮复核',
           summary:
             aiSnap?.summary ||
-            '已开启 V4 AI 投委协同，将在下一次 24h/72h 定时换仓或 4h 高危外部事件触发时介入复核。',
+            '已开启 V4 AI 投委协同，将在下一次 24h 四引擎持续分批调仓或 4h 高危外部事件触发时介入复核。',
           adjustments: aiSnap?.adjustments ?? [],
           vetoCount: aiSnap?.vetoCount ?? 0,
           cutCount: aiSnap?.cutCount ?? 0,
@@ -1219,7 +1219,41 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     );
     const capitalTier = resolveV4CapitalTier(equityUsd);
 
-    // 优先直接读取 V2 持久化 `skippedByMinNotional`；仅在首轮尚未持久化或 v1 冷升级尚未落库 v2 字段时兜底
+    // 判定当前机器人是否处于 V5 四引擎分舱态（仅真正全新空态或已落盘 V3/FlowAttn/Dual-Pod 字段为 true；
+    // 存量 v1/v2 未升级行即使缺失 lastUpdatedAt 只要含任一 v1/v2 权重/时间戳/快照仍严格归类 engineVersion: 2）
+    const hasLegacyV12State =
+      persisted.lastTrendRebalanceMs > 0 ||
+      persisted.lastCarryRebalanceMs > 0 ||
+      persisted.lastCsmomRebalanceMs > 0 ||
+      persisted.lastAppliedProfile !== null ||
+      Object.keys(persisted.cachedTrendWeights).length > 0 ||
+      Object.keys(persisted.cachedCarryWeights).length > 0 ||
+      Object.keys(persisted.cachedCsmomWeights).length > 0 ||
+      persisted.heldCarryLongs.length > 0 ||
+      persisted.heldCarryShorts.length > 0 ||
+      persisted.heldCsmomLongs.length > 0 ||
+      persisted.heldCsmomShorts.length > 0 ||
+      persisted.regimeSnapshot !== null ||
+      persisted.drawdownState !== null ||
+      persisted.executionStats.totalOrders > 0;
+    const isFreshEmptyState = !persisted.lastUpdatedAt && !hasLegacyV12State;
+    const hasV5State =
+      isFreshEmptyState ||
+      persisted.lastFlowAttnRebalanceMs > 0 ||
+      Object.keys(persisted.cachedFlowAttnWeights).length > 0 ||
+      Object.keys(persisted.prevCarryTrancheWeights).length > 0 ||
+      Object.keys(persisted.prevEngineEWeights).length > 0 ||
+      persisted.heldTbfaLongs.length > 0 ||
+      persisted.heldTbfaShorts.length > 0 ||
+      persisted.crisisClampActive === true ||
+      persisted.regimeSnapshot?.dirVolScale !== undefined ||
+      persisted.regimeSnapshot?.neutVolScale !== undefined ||
+      persisted.regimeSnapshot?.crisisBetaClampActive !== undefined ||
+      persisted.regimeSnapshot?.corr72h !== undefined;
+    const v5Active = hasV5State && spec.flowAttnScale > 0;
+    const minNotionalEquityRatio = v5Active ? V4_MAX_MIN_NOTIONAL_EQUITY_RATIO : 0.45;
+
+    // 优先直接读取持久化 `skippedByMinNotional`；仅在首轮尚未持久化或 v1 冷升级尚未落库时兜底
     let skippedByMinNotional = [...persisted.skippedByMinNotional];
     if (skippedByMinNotional.length === 0 && (!persisted.lastUpdatedAt || !persisted.regimeSnapshot)) {
       const recentDecisions = decisionStore.list(trader.id, 8);
@@ -1243,7 +1277,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           /* 忽略非 JSON */
         }
       }
-      if (skippedByMinNotional.length === 0 && equityUsd * 0.45 < 100) {
+      if (skippedByMinNotional.length === 0 && equityUsd * minNotionalEquityRatio < 100) {
         skippedByMinNotional = ['BTCUSDT'];
       }
     }
@@ -1255,21 +1289,96 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const effectiveRiskScale =
       Number.isFinite(rawRiskScale) && rawRiskScale > 0 ? rawRiskScale : 1;
 
-    // 判定当前机器人是否处于 V5 四引擎分舱态（新机或已落盘 V3/FlowAttn/Dual-Pod 字段为 true；存量 v1/v2 未升级行保持兼容回退）
-    const hasV5State =
-      !persisted.lastUpdatedAt ||
-      persisted.lastFlowAttnRebalanceMs > 0 ||
-      Object.keys(persisted.cachedFlowAttnWeights).length > 0 ||
-      Object.keys(persisted.prevCarryTrancheWeights).length > 0 ||
-      Object.keys(persisted.prevEngineEWeights).length > 0 ||
-      persisted.heldTbfaLongs.length > 0 ||
-      persisted.heldTbfaShorts.length > 0 ||
-      persisted.crisisClampActive === true ||
-      persisted.regimeSnapshot?.dirVolScale !== undefined ||
-      persisted.regimeSnapshot?.neutVolScale !== undefined ||
-      persisted.regimeSnapshot?.crisisBetaClampActive !== undefined ||
-      persisted.regimeSnapshot?.corr72h !== undefined;
-    const v5Active = hasV5State && spec.flowAttnScale > 0;
+    // V5 Dual-Pod 分舱缩放对齐（对齐 portfolioRisk.ts::computeDualPodPortfolioRiskScaling）：
+    // - 方向舱 Trend 乘以 dirVolScale * dirDdScale * portCapScale * crisisBetaClampScale * aiRiskMult；
+    // - 中性舱 Carry/CSMOM/FlowAttn 乘以 neutVolScale * neutDdScale * portCapScale * aiRiskMult（不受危机 Beta 钳制反填）；
+    // - 存量 v1/v2 无 Dual-Pod 字段时严格保持 legacy effectiveRiskScale 逐位一致。
+    const snapForPod = persisted.regimeSnapshot;
+    const hasDualPodSnapshot =
+      v5Active &&
+      snapForPod !== null &&
+      (snapForPod.dirVolScale !== undefined ||
+        snapForPod.neutVolScale !== undefined ||
+        snapForPod.crisisBetaClampActive !== undefined ||
+        snapForPod.crisisBetaClampScale !== undefined);
+
+    const evalLinearDdBrake = (
+      ddPct: number,
+      startPct: number,
+      endPct: number,
+      floorScale: number,
+    ): number => {
+      const safeFloor = Math.max(0.1, Math.min(1, Number.isFinite(floorScale) ? floorScale : 0.55));
+      if (ddPct <= startPct) return 1;
+      const span = Math.max(1, endPct - startPct);
+      const frac = Math.min(1, (ddPct - startPct) / span);
+      return 1 - frac * (1 - safeFloor);
+    };
+
+    let dirEffectiveRiskScale = effectiveRiskScale;
+    let neutEffectiveRiskScale = effectiveRiskScale;
+    if (hasDualPodSnapshot && snapForPod) {
+      const hasNeutVol =
+        typeof snapForPod.neutVolScale === 'number' &&
+        Number.isFinite(snapForPod.neutVolScale) &&
+        snapForPod.neutVolScale > 0;
+      const neutVolRaw = hasNeutVol ? snapForPod.neutVolScale! : volScale;
+      const dirVolRaw =
+        typeof snapForPod.dirVolScale === 'number' &&
+        Number.isFinite(snapForPod.dirVolScale) &&
+        snapForPod.dirVolScale >= 0
+          ? snapForPod.dirVolScale
+          : volScale;
+      // portfolioRisk.ts 中 volScale = neutVolScale * portCapScale (portCapScale <= 1)
+      const portCapScale =
+        hasNeutVol && Number.isFinite(volScale) && volScale > 0
+          ? Math.min(1, Math.max(0.1, volScale / snapForPod.neutVolScale!))
+          : 1;
+      const crisisActive =
+        snapForPod.crisisBetaClampActive === true || persisted.crisisClampActive === true;
+      const crisisScale =
+        crisisActive &&
+        typeof snapForPod.crisisBetaClampScale === 'number' &&
+        Number.isFinite(snapForPod.crisisBetaClampScale) &&
+        snapForPod.crisisBetaClampScale > 0
+          ? Math.min(1, snapForPod.crisisBetaClampScale)
+          : 1;
+
+      let dirDdScale = brakeScale;
+      let neutDdScale = brakeScale;
+      if (persisted.drawdownState !== null) {
+        const ddPct = persisted.drawdownState.currentDrawdownPct;
+        const expectedPortDd = evalLinearDdBrake(
+          ddPct,
+          spec.ddBrakeStartPct,
+          spec.ddBrakeEndPct,
+          spec.ddBrakeFloor,
+        );
+        if (ddPct > spec.ddBrakeStartPct && Math.abs(expectedPortDd - brakeScale) <= 0.05) {
+          dirDdScale = evalLinearDdBrake(
+            ddPct,
+            spec.ddBrakeStartPct,
+            spec.ddBrakeEndPct,
+            spec.ddBrakeDirFloor,
+          );
+          neutDdScale = evalLinearDdBrake(
+            ddPct,
+            spec.ddBrakeStartPct,
+            spec.ddBrakeEndPct,
+            spec.ddBrakeNeutFloor,
+          );
+        }
+      }
+
+      const rawDirScale = dirVolRaw * dirDdScale * portCapScale * crisisScale * aiRiskMult;
+      const rawNeutScale = neutVolRaw * neutDdScale * portCapScale * aiRiskMult;
+      if (Number.isFinite(rawDirScale) && rawDirScale >= 0) {
+        dirEffectiveRiskScale = rawDirScale;
+      }
+      if (Number.isFinite(rawNeutScale) && rawNeutScale > 0) {
+        neutEffectiveRiskScale = rawNeutScale;
+      }
+    }
 
     const posBySym = new Map(localPositions.map((p) => [p.symbol, p]));
     const allSyms = new Set<string>([
@@ -1314,10 +1423,10 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       const cRaw = (persisted.cachedCarryWeights[sym] ?? 0) * symMult;
       const mRaw = (persisted.cachedCsmomWeights[sym] ?? 0) * symMult;
       const fRaw = v5Active ? (persisted.cachedFlowAttnWeights[sym] ?? 0) * symMult : 0;
-      const trendC = tRaw * spec.ctaScale * effectiveRiskScale;
-      const carryC = cRaw * spec.carryScale * effectiveRiskScale;
-      const csmomC = mRaw * spec.csmomScale * effectiveRiskScale;
-      const flowAttnC = v5Active ? fRaw * spec.flowAttnScale * effectiveRiskScale : 0;
+      const trendC = tRaw * spec.ctaScale * dirEffectiveRiskScale;
+      const carryC = cRaw * spec.carryScale * neutEffectiveRiskScale;
+      const csmomC = mRaw * spec.csmomScale * neutEffectiveRiskScale;
+      const flowAttnC = v5Active ? fRaw * spec.flowAttnScale * neutEffectiveRiskScale : 0;
 
       trendNetWeight += trendC;
       trendGrossWeight += Math.abs(trendC);
@@ -1524,7 +1633,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         shortLabel: '资金费',
         enabled: spec.carryScale > 0,
         budgetShare: Number((spec.carryScale / totalScale).toFixed(4)),
-        effectiveScale: Number((spec.carryScale * effectiveRiskScale).toFixed(3)),
+        effectiveScale: Number((spec.carryScale * neutEffectiveRiskScale).toFixed(3)),
         grossWeight: Number((carryGrossWeight * grossScale).toFixed(4)),
         netWeight: Number((carryNetWeight * grossScale).toFixed(4)),
         longCount: carryLongCount || persisted.heldCarryLongs.length,
@@ -1545,7 +1654,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         shortLabel: '趋势',
         enabled: spec.ctaScale > 0,
         budgetShare: Number((spec.ctaScale / totalScale).toFixed(4)),
-        effectiveScale: Number((spec.ctaScale * effectiveRiskScale).toFixed(3)),
+        effectiveScale: Number((spec.ctaScale * dirEffectiveRiskScale).toFixed(3)),
         grossWeight: Number((trendGrossWeight * grossScale).toFixed(4)),
         netWeight: Number((trendNetWeight * grossScale).toFixed(4)),
         longCount: trendLongCount,
@@ -1566,7 +1675,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         shortLabel: '动量',
         enabled: spec.csmomScale > 0,
         budgetShare: Number((spec.csmomScale / totalScale).toFixed(4)),
-        effectiveScale: Number((spec.csmomScale * effectiveRiskScale).toFixed(3)),
+        effectiveScale: Number((spec.csmomScale * neutEffectiveRiskScale).toFixed(3)),
         grossWeight: Number((csmomGrossWeight * grossScale).toFixed(4)),
         netWeight: Number((csmomNetWeight * grossScale).toFixed(4)),
         longCount: csmomLongCount || persisted.heldCsmomLongs.length,
@@ -1587,7 +1696,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
               shortLabel: '资金流',
               enabled: spec.flowAttnScale > 0,
               budgetShare: Number((spec.flowAttnScale / totalScale).toFixed(4)),
-              effectiveScale: Number((spec.flowAttnScale * effectiveRiskScale).toFixed(3)),
+              effectiveScale: Number((spec.flowAttnScale * neutEffectiveRiskScale).toFixed(3)),
               grossWeight: Number((flowAttnGrossWeight * grossScale).toFixed(4)),
               netWeight: Number((flowAttnNetWeight * grossScale).toFixed(4)),
               longCount: flowAttnLongCount || persisted.heldTbfaLongs.length,
@@ -1699,9 +1808,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
         carryK: capitalTier.carryK,
         carryHoldRank: capitalTier.carryHoldRank,
         maxPositions: capitalTier.maxPositions,
-        minNotionalCapUsd: Number(
-          (equityUsd * (v5Active ? V4_MAX_MIN_NOTIONAL_EQUITY_RATIO : 0.45)).toFixed(2),
-        ),
+        minNotionalCapUsd: Number((equityUsd * minNotionalEquityRatio).toFixed(2)),
       },
       heldCarryLongs: persisted.heldCarryLongs,
       heldCarryShorts: persisted.heldCarryShorts,

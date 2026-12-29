@@ -848,7 +848,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         updatedCfg = applyPortfolioQuantRiskProfile(updatedCfg, managedRiskProfile);
         const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
         notes.push(
-          `V4.5 组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+          `V5 四引擎组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
         );
       }
       if (portfolioAiAssist !== undefined) {
@@ -858,7 +858,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         notes.push(
           aiOn
             ? `V4 AI 投委协同已开启（4h 高危事件避险：${defOn ? '开启' : '关闭'}）`
-            : 'V4 AI 投委协同已关闭（恢复 0 Token 纯数学三引擎）',
+            : 'V4 AI 投委协同已关闭（恢复 0 Token 纯数学四引擎）',
         );
       }
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));

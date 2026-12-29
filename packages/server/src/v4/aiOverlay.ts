@@ -1,9 +1,9 @@
 /**
- * AutoQuant V4.5 可选机构级「AI 投委协同」叠加层（`packages/server/src/v4/aiOverlay.ts`）
+ * AutoQuant V5 可选机构级「AI 投委协同」叠加层（`packages/server/src/v4/aiOverlay.ts`）
  *
  * 设计哲学（Quantamental Investment Committee Overlay — 非 15m 猜涨跌）：
- *   1. **完全可选 · 默认关闭**：关闭时 0 LLM 调用、0 Token、与纯数学 V4.5 逐字节一致；
- *   2. **数学底座不可篡改**：三引擎（Carry 2.0 / Trend 2.0 / CSMOM 5d）与事前协方差控波始终先产出确定性基准权重；
+ *   1. **完全可选 · 默认关闭**：关闭时 0 LLM 调用、0 Token、与纯数学 V5 逐字节一致；
+ *   2. **数学底座不可篡改**：四引擎（Carry 3.0 / Trend 3.0 / CSMOM 5d / FlowAttn 量价秩序流突破）与 Dual-Pod 事前协方差控波始终先产出确定性基准权重；
  *   3. **信息正交增量**：AI 聚焦纯 OHLCV 看不到的非结构化信息（宏观日历 CPI/FOMC、币安下架/公告、RSS 突发快讯、
  *      恐慌贪婪与衍生品爆仓/OI 拥挤流），充当机构风控官与投委复核员；
  *   4. **严格有界护栏（硬编码钳制，LLM 绝无法击穿）**：
@@ -49,6 +49,10 @@ export interface V4AiCandidateBrief {
   trendContribution: number;
   carryContribution: number;
   csmomContribution: number;
+  /** 第 4 引擎（FlowAttn 量价秩序流突破）权重贡献（可选，向后兼容存量调用方）。 */
+  flowAttnWeight?: number;
+  /** `flowAttnWeight` 的等价别名，兼容按 `*Contribution` 命名的调用方。 */
+  flowAttnContribution?: number;
   ret24hPct: number | null;
   ret5dPct: number | null;
   ret7dPct: number | null;
@@ -176,10 +180,10 @@ export function summarizeKlineStatsForAi(klines4h: readonly Kline[] | undefined)
 export function buildV4AiSystemPrompt(mode: 'rebalance' | 'event_defense'): string {
   const isDefense = mode === 'event_defense';
   return [
-    '你是 AutoQuant V4.5 机构级三引擎量化组合（Carry 2.0 资金费套利 + Trend 2.0 宏观趋势 + CSMOM 5d 跨截面动量）的首席风控与投委复核官（Quantamental IC Co-Pilot）。',
+    '你是 AutoQuant V5 机构级四引擎量化组合（Carry 3.0 资金费套利 + Trend 3.0 宏观趋势 + CSMOM 5d 跨截面动量 + FlowAttn 量价秩序流突破）的首席风控与投委复核官（Quantamental IC Co-Pilot）。',
     '',
     '核心原则（必须严格遵守）：',
-    '1. 默认信任数学底座：V4.5 三引擎已通过 4 年真实币安数据与嵌套样本外验证（夏普 >2.2）。没有确凿的外部事件、流动性/挤仓风险或结构性共振证据时，请保持 `portfolioRiskMultiplier = 1.0` 且 `adjustments = []`（宁可不干预，绝不凭直觉微调噪音）。',
+    '1. 默认信任数学底座：V5 四引擎分舱控波底座已通过 4 年真实币安数据与嵌套样本外验证（夏普 >2.2）。没有确凿的外部事件、流动性/挤仓风险或结构性共振证据时，请保持 `portfolioRiskMultiplier = 1.0` 且 `adjustments = []`（宁可不干预，绝不凭直觉微调噪音）。',
     '2. 你的真正价值在于纯 K 线看不到的信息：重大宏观事件（FOMC/CPI/地缘冲击）、币安下架/解锁/黑客暴雷新闻、衍生品极端挤仓与强平潮、以及跨引擎高度共振确认。',
     isDefense
       ? '3. 当前为【4h 突发高危事件紧急避险复核】：只允许防御性降险（`portfolioRiskMultiplier` ∈ [0.50, 1.00]；单币只允许 `veto` 清仓或 `cut_half` 减半，严禁 `boost` 加仓）。若事件与持仓无实质冲击，返回 `1.0` 与空数组。'
@@ -215,15 +219,16 @@ export function buildV4AiUserPrompt(input: Omit<V4AiOverlayInput, 'model' | 'mod
   }
 
   lines.push('');
-  lines.push('【V4.5 三引擎拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】');
-  lines.push('Symbol | Dir | NetWt | Sleeves(T/C/M) | 24h | 5d | 7d | DD30d | dVol | Fund7d | OpenPnL');
+  lines.push('【V5 四引擎拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】');
+  lines.push('Symbol | Dir | NetWt | Sleeves(T/C/M/F) | 24h | 5d | 7d | DD30d | dVol | Fund7d | OpenPnL');
   const sorted = [...input.candidates]
     .sort((a, b) => Math.abs(b.netWeight) - Math.abs(a.netWeight))
     .slice(0, 24);
   for (const c of sorted) {
     const dir = c.side === 'long' ? 'LONG' : 'SHORT';
     const wt = `${c.netWeight >= 0 ? '+' : ''}${(c.netWeight * 100).toFixed(1)}%`;
-    const slv = `${(c.trendContribution * 100).toFixed(0)}/${(c.carryContribution * 100).toFixed(0)}/${(c.csmomContribution * 100).toFixed(0)}`;
+    const flowW = c.flowAttnWeight ?? c.flowAttnContribution ?? 0;
+    const slv = `${(c.trendContribution * 100).toFixed(0)}/${(c.carryContribution * 100).toFixed(0)}/${(c.csmomContribution * 100).toFixed(0)}/${(flowW * 100).toFixed(0)}`;
     const dv = c.dailyVolPct !== null ? `${c.dailyVolPct.toFixed(1)}%` : '—';
     const f7 = c.funding7dPct !== null ? pctStr(c.funding7dPct, 2) : '—';
     const op = c.isOpen ? `持仓(${pctStr(c.openPnlPct, 1)})` : '拟开';
@@ -585,7 +590,7 @@ export async function evaluateV4AiOverlay(input: V4AiOverlayInput): Promise<V4Ai
             cotLines.push(`  · [${a.action.toUpperCase()} ×${a.multiplier}] ${a.symbol}（${a.evidenceTag}）：${a.reason}`);
           }
         } else {
-          cotLines.push('- 单币干预：无（维持纯数学三引擎基准配权）');
+          cotLines.push('- 单币干预：无（维持纯数学四引擎基准配权）');
         }
         return {
           status,
@@ -616,9 +621,9 @@ export async function evaluateV4AiOverlay(input: V4AiOverlayInput): Promise<V4Ai
     }
   }
 
-  // Fail-Open：任何异常绝不阻断 V4.5 量化主链路，回退 1.0× 纯数学权重
+  // Fail-Open：任何异常绝不阻断 V5 量化主链路，回退 1.0× 纯数学权重
   const latencyMs = Date.now() - startedAt;
-  const fallbackSummary = `AI 投委暂不可用（${lastError ?? '未知异常'}），已自动 Fail-Open 保持纯数学三引擎 1.00× 执行。`;
+  const fallbackSummary = `AI 投委暂不可用（${lastError ?? '未知异常'}），已自动 Fail-Open 保持纯数学四引擎 1.00× 执行。`;
   const snapshot: PersistedV4AiOverlaySnapshot = {
     enabled: true,
     modelLabel: input.modelLabel,

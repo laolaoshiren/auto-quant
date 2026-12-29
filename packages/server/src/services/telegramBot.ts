@@ -89,6 +89,7 @@ import {
   type TelegramNotifier,
   type TelegramReplyMarkup,
   type TelegramRichCardTheme,
+  type V4TelegramSnapshot,
 } from './telegramNotifier.js';
 import {
   buildRichMessage,
@@ -716,6 +717,30 @@ function renderWelcome(): RenderedView {
   return { text, richMessage, replyMarkup: TELEGRAM_MAIN_KEYBOARD };
 }
 
+/** 解析 V4/V5 卡片公共文案与图标元信息（动态切换四引擎/三引擎，危机护盾触发时对 🛡️ 严格去重）。 */
+function resolveV4CardMeta(v4: V4TelegramSnapshot | null): {
+  hasFlowAttn: boolean;
+  engineLabel: '四引擎' | '三引擎';
+  engineKvLabel: '四引擎结构' | '三引擎结构';
+  crisisActive: boolean;
+  regimeEmoji: string;
+} {
+  const hasFlowAttn = Boolean(
+    v4 && v4.sleeves.flowAttn.longCount + v4.sleeves.flowAttn.shortCount > 0,
+  );
+  const crisisActive = v4?.crisisBetaClampActive === true;
+  const rawEmoji = v4 ? tgV4RegimeEmoji(v4.regimeLabel, v4.brakeActive) : '🧭';
+  // 危机护盾触发时将 🛡️ 专属留给「🛡️ 错向贝塔护盾触发」，杜绝单卡内两个 🛡️ 重复
+  const regimeEmoji = crisisActive && rawEmoji === '🛡️' ? '🧭' : rawEmoji;
+  return {
+    hasFlowAttn,
+    engineLabel: hasFlowAttn ? '四引擎' : '三引擎',
+    engineKvLabel: hasFlowAttn ? '四引擎结构' : '三引擎结构',
+    crisisActive,
+    regimeEmoji,
+  };
+}
+
 /** 1. 账户总览（单机器人聚焦，原生紧凑 KPI 表 + 持仓速览 + 折叠限价挂单） */
 async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
   const list = traderStore.list();
@@ -753,8 +778,9 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
   const stateSuffix = m.running && m.st === 'running' ? '' : ` · ${traderStatusLabel(m.st)}`;
   const isV4 = isPortfolioQuant(m.trader.mode);
   const v4 = isV4 ? readV4TelegramSnapshot(m.trader) : null;
+  const v4Meta = resolveV4CardMeta(v4);
   const v4BrakeText = v4 ? formatV4BrakeText(v4.brakeLabel, v4.brakeScale) : null;
-  const v4RegimeEmoji = v4 ? tgV4RegimeEmoji(v4.regimeLabel, v4.brakeActive) : '🧭';
+  const v4RegimeEmoji = v4Meta.regimeEmoji;
   const v4ExecParts: string[] = [];
   if (v4?.makerFillRatePct !== null && v4?.makerFillRatePct !== undefined) {
     v4ExecParts.push(`挂单率 ${v4.makerFillRatePct.toFixed(2)}%`);
@@ -814,7 +840,10 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
         `🏛️ 档位  <b>${escapeTelegramHtml(v4.profileLabel)}</b> · 上限 ${v4.maxGrossLeverage.toFixed(1)}x`,
       );
     }
-    card2Lines.push(`🧩 三引擎  ${escapeTelegramHtml(v4.sleevesSummary)}`);
+    card2Lines.push(`🧩 ${v4Meta.engineLabel}  ${escapeTelegramHtml(v4.sleevesSummary)}`);
+    if (v4Meta.crisisActive) {
+      card2Lines.push('🛡️ 错向贝塔护盾触发');
+    }
     if (v4.brakeActive && v4BrakeText) {
       card2Lines.push(
         `⚠️ 制动  <b>${escapeTelegramHtml(v4BrakeText)}</b>${v4.currentDrawdownPct !== null ? ` (回撤 ${v4.currentDrawdownPct.toFixed(2)}%)` : ''}`,
@@ -977,7 +1006,15 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
               : rtBold(v4.profileLabel),
           ]
         : null,
-      v4 ? ['三引擎结构', v4.sleevesSummary] : null,
+      v4 ? [v4Meta.engineKvLabel, v4.sleevesSummary] : null,
+      v4Meta.crisisActive
+        ? [
+            '危机护盾',
+            theme === 'pills'
+              ? rtPill('🛡️ 错向贝塔护盾触发', 'danger')
+              : rtBold('🛡️ 错向贝塔护盾触发'),
+          ]
+        : null,
       v4?.brakeActive && v4BrakeText
         ? [
             '回撤制动',
@@ -1070,8 +1107,9 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
   const botIcon = m ? tgBotStatusIcon(m.st, m.running, m.isLive) : '⚡';
   const isV4 = isPortfolioQuant(focused.mode);
   const v4 = isV4 ? readV4TelegramSnapshot(focused) : null;
+  const v4Meta = resolveV4CardMeta(v4);
   const v4BrakeText = v4 ? formatV4BrakeText(v4.brakeLabel, v4.brakeScale) : null;
-  const v4RegimeEmoji = v4 ? tgV4RegimeEmoji(v4.regimeLabel, v4.brakeActive) : '🧭';
+  const v4RegimeEmoji = v4Meta.regimeEmoji;
   const noTpLabel = isV4 ? TG_V4_REBALANCE_TP_LABEL : TG_NO_FIXED_TP_LABEL;
   const pendingNoTpLabel = isV4 ? TG_V4_REBALANCE_TP_LABEL : '追踪';
 
@@ -1082,7 +1120,10 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
         ? `${v4RegimeEmoji} ${v4.regimeLabel}${v4.postureSummary ? ` · ${v4.postureSummary}` : ''}`
         : `🏛️ ${v4.profileLabel}`,
     );
-    v4ContextLines.push(`🧩 三引擎：${v4.sleevesSummary}`);
+    v4ContextLines.push(`🧩 ${v4Meta.engineLabel}：${v4.sleevesSummary}`);
+    if (v4Meta.crisisActive) {
+      v4ContextLines.push('🛡️ 错向贝塔护盾触发');
+    }
     if (v4.brakeActive && v4BrakeText) {
       v4ContextLines.push(`⚠️ 回撤制动生效：${v4BrakeText}`);
     }
@@ -2029,8 +2070,9 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
   const mood = tgTodayMoodEmoji(m.todayNet, m.todayTrades.length, m.openPositions.length);
   const retIcon = tgReturnEmoji(m.returnPct);
   const v4 = isPortfolioQuant(m.trader.mode) ? readV4TelegramSnapshot(m.trader) : null;
+  const v4Meta = resolveV4CardMeta(v4);
   const v4BrakeText = v4 ? formatV4BrakeText(v4.brakeLabel, v4.brakeScale) : null;
-  const v4RegimeEmoji = v4 ? tgV4RegimeEmoji(v4.regimeLabel, v4.brakeActive) : '🧭';
+  const v4RegimeEmoji = v4Meta.regimeEmoji;
   const v4ExecParts: string[] = [];
   if (v4?.makerFillRatePct !== null && v4?.makerFillRatePct !== undefined) {
     v4ExecParts.push(`挂单率 ${v4.makerFillRatePct.toFixed(2)}%`);
@@ -2070,7 +2112,10 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
     } else {
       cardLines.push(`🏛️ 档位  <b>${escapeTelegramHtml(v4.profileLabel)}</b>`);
     }
-    cardLines.push(`🧩 三引擎  ${escapeTelegramHtml(v4.sleevesSummary)}`);
+    cardLines.push(`🧩 ${v4Meta.engineLabel}  ${escapeTelegramHtml(v4.sleevesSummary)}`);
+    if (v4Meta.crisisActive) {
+      cardLines.push('🛡️ 错向贝塔护盾触发');
+    }
     if (v4.brakeActive && v4BrakeText) {
       cardLines.push(`⚠️ 制动  <b>${escapeTelegramHtml(v4BrakeText)}</b>`);
     }
@@ -2148,7 +2193,15 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
               : rtBold(v4.profileLabel),
           ]
         : null,
-      v4 ? ['三引擎结构', v4.sleevesSummary] : null,
+      v4 ? [v4Meta.engineKvLabel, v4.sleevesSummary] : null,
+      v4Meta.crisisActive
+        ? [
+            '危机护盾',
+            theme === 'pills'
+              ? rtPill('🛡️ 错向贝塔护盾触发', 'danger')
+              : rtBold('🛡️ 错向贝塔护盾触发'),
+          ]
+        : null,
       v4?.brakeActive && v4BrakeText
         ? [
             '回撤制动',
