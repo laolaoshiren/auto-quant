@@ -545,10 +545,10 @@ export function tgPortfolioQuantProfileLabel(
 } {
   const spec = portfolioQuantProfileFor(profile);
   const tinyMap: Record<PortfolioQuantProfileId, string> = {
-    adaptive: 'V4·动态',
-    conservative: 'V4·稳健',
-    balanced: 'V4·平衡',
-    aggressive: 'V4·进取',
+    adaptive: '组合·动态',
+    conservative: '组合·稳健',
+    balanced: '组合·平衡',
+    aggressive: '组合·进取',
   };
   return {
     id: spec.id,
@@ -575,10 +575,10 @@ export function tgCompactModelTag(params: {
           ? prettifyModelLeaf(params.modelId)
           : params.defaultModelId && params.defaultModelId.trim().length > 0
             ? prettifyModelLeaf(params.defaultModelId)
-            : { label: 'AI 协同', tiny: 'V4+AI', isFree: false };
+            : { label: 'AI 协同', tiny: '组合+AI', isFree: false };
       return {
-        label: `V4+AI · ${m.label}`,
-        tiny: `V4·${m.tiny}`,
+        label: `量化组合+AI · ${m.label}`,
+        tiny: `组合·${m.tiny}`,
         isFree: m.isFree,
       };
     }
@@ -586,12 +586,12 @@ export function tgCompactModelTag(params: {
       const spec = PORTFOLIO_QUANT_PROFILES[params.managedRiskProfile];
       const meta = tgPortfolioQuantProfileLabel(spec.id);
       return {
-        label: `0 Token · V4 机构组合 · ${spec.label}`,
+        label: `0 Token · 量化组合 · ${spec.label}`,
         tiny: meta.tiny,
         isFree: true,
       };
     }
-    return { label: '0 Token · V4 机构组合', tiny: 'V4 机构', isFree: true };
+    return { label: '0 Token · 量化组合', tiny: '量化组合', isFree: true };
   }
   if (params.mode === 'quant') {
     return { label: '0 Token', tiny: '0 Token', isFree: true };

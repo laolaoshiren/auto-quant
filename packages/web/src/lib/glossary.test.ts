@@ -127,7 +127,7 @@ test('★ 所有模式的用户可见名称必须唯一且齐全', () => {
   assert.equal(MODE_LABEL.ai_managed, '智能托管');
   assert.equal(MODE_LABEL.quant, '纯量化');
   assert.equal(MODE_LABEL.ai_native, 'AI 原生');
-  assert.equal(MODE_LABEL.portfolio_quant, 'V4 组合量化');
+  assert.equal(MODE_LABEL.portfolio_quant, '量化组合');
   /* 每种模式都要有一句"代价"说明 —— 用户靠它决定要不要一直开着。 */
   for (const mode of ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant'] as const) {
     assert.ok(MODE_HINT[mode].length > 6, `★ ${mode} 的 hint 不能是空话`);

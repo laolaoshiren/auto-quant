@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   inferPortfolioQuantProfile,
   isAiDriven,
   isAiNative,
@@ -406,7 +408,7 @@ export function TraderConfigModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
                     {trader.mode === 'portfolio_quant'
-                      ? 'V5 机构四引擎风控档位（保存后下一轮立即生效）'
+                      ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位（${PORTFOLIO_QUANT_ENGINE_VERSION} · 保存后下一轮立即生效）`
                       : trader.mode === 'quant'
                         ? '纯量化护栏档位对比（保存后下一轮立即生效）'
                         : '智能托管护栏档位对比（保存后下一轮立即生效）'}
@@ -510,7 +512,7 @@ export function TraderConfigModal({
                   {trader.mode === 'portfolio_quant'
                     ? (() => {
                         const v4Spec = portfolioQuantProfileFor(managedRiskProfile);
-                        return `V5 四引擎（${v4Spec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 方向优先回撤制动 · 安全 ${v4Spec.maxLeverage}× · ${v4Spec.catastropheStopMinPct}%–${v4Spec.catastropheStopMaxPct}% 波动自适应灾难硬止损 · 智能挂单 2.0。`;
+                        return `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎：${v4Spec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 方向优先回撤制动 · 安全 ${v4Spec.maxLeverage}× · ${v4Spec.catastropheStopMinPct}%–${v4Spec.catastropheStopMaxPct}% 波动自适应灾难硬止损 · 智能挂单 2.0。`;
                       })()
                     : trader.mode === 'quant'
                       ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'

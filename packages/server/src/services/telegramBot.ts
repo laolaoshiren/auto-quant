@@ -944,7 +944,7 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
             text: v4
               ? v4.regimeLabel
                 ? `${v4RegimeEmoji} ${v4.regimeLabel}`
-                : `V4 · ${v4.profileShortLabel}`
+                : `量化组合 · ${v4.profileShortLabel}`
               : `${tgAccountTag(m.trader.dryRun)} · ${tgModeLabel(m.trader.mode)}`,
             style: v4?.brakeActive ? 'danger' : 'primary',
             callback_data: TELEGRAM_NOOP_CALLBACK,

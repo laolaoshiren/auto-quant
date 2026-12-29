@@ -598,7 +598,7 @@ describe('V4PortfolioPanel SSR rendering (V5 4-sleeve, V4.5 3-sleeve, vs legacy 
       },
     });
     const html = renderToStaticMarkup(createElement(V4PortfolioPanel, { overview: coldUpgradeV1 }));
-    assert.ok(html.includes('待首轮 V4.5 重算采样'), '未采样态应展示中性提示');
+    assert.ok(html.includes('待首轮重算采样（v4.5）'), '未采样态应展示中性提示');
     assert.ok(html.includes('待采样'), '控波与制动在未采样态应显示待采样');
     assert.ok(html.includes('首轮换仓后统计'), '0 订单时智能挂单次行应显示首轮换仓后统计');
     assert.equal(html.includes('省费 $0.00'), false, '0 订单不得误显绿色省费 $0.00');
@@ -818,7 +818,7 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
       false,
       'TraderPage 热切档位不得再直接用 nextProfile 索引 3 档 MANAGED_RISK_PROFILES',
     );
-    assert.ok(traderPageSrc.includes('V4 机构组合'), 'TraderPage 次要信息栏应保留「V4 机构组合」');
+    assert.ok(traderPageSrc.includes('PORTFOLIO_QUANT_BRAND_NAME'), 'TraderPage 次要信息栏应使用统一「量化组合」品牌常量');
     assert.ok(traderPageSrc.includes("label: '组合透视'"), 'TraderPage 右栏标签应精简为「组合透视」');
     assert.ok(traderPageSrc.includes('多头保证金占比'), 'TraderPage KPI 卡 #5 底栏必须为保证金优先');
     assert.ok(traderPageSrc.includes('资金流突破'), 'TraderPage 说明文案应同步升级至 V5 四引擎');
@@ -835,7 +835,7 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
     const modelDisplay = resolveTraderModelDisplay({ mode: 'portfolio_quant', aiModelId: null }, undefined);
     assert.equal(modelDisplay.kind, 'none');
     assert.equal(modelDisplay.name, '0 Token');
-    assert.equal(modelDisplay.sub, 'V4 机构组合');
+    assert.equal(modelDisplay.sub, '量化组合 · v5.0');
     assert.ok(modelDisplay.title.includes('5日横截面动量'));
 
     const aiDisplay = resolveTraderModelDisplay(
@@ -852,7 +852,7 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
     );
     assert.equal(aiDisplay.kind, 'custom');
     assert.equal(aiDisplay.name, 'deepseek-v4.1-flash');
-    assert.ok(aiDisplay.sub.includes('V4 AI 协同'));
+    assert.ok(aiDisplay.sub.includes('量化组合 · AI 协同'));
   });
 
   it('renders V4 AI Co-Pilot card and per-row badges ONLY when overview.aiOverlay.enabled is true', () => {

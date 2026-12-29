@@ -1495,6 +1495,10 @@ export interface PortfolioQuantProfileSpec {
  * - `balanced`（平衡 · 控波32%）：V32% / G2.2x / S26% / L4 / DD 11→24% [0.55 / 0.22 / 0.75] / 92%；
  * - `aggressive`（进取 · 控波48%）：V48% / G3.1x / S32% / L4 / DD 12→25% [0.50 / 0.20 / 0.72] / 95%。
  */
+/** 「量化组合」模式统一对外产品名称与当前引擎版本号备注（后续版本迭代只改此处版本号，产品名保持稳定）。 */
+export const PORTFOLIO_QUANT_BRAND_NAME = '量化组合' as const;
+export const PORTFOLIO_QUANT_ENGINE_VERSION = 'v5.0' as const;
+
 export const PORTFOLIO_QUANT_PROFILES: Readonly<
   Record<PortfolioQuantProfileId, PortfolioQuantProfileSpec>
 > = {
@@ -1502,9 +1506,9 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'adaptive',
     label: '智能动态 · 旗舰',
     shortLabel: '智能动态',
-    tagline: 'V5四引擎分舱控波40% · 12%→26%方向优先制动 · 安全逐仓≤4x / 总杠杆≤2.8x',
+    tagline: '四引擎分舱控波40% · 12%→26%方向优先制动 · 安全逐仓≤4x / 总杠杆≤2.8x',
     description:
-      'V5 旗舰机构档：Carry 3.0（24h分批）+ Trend 3.0 + CSMOM 5d + 量价秩序流突破四引擎分舱控波 40%，叠加方向优先回撤制动、危机反向 Beta 钳制与智能挂单省费。',
+      '量化组合旗舰档（v5.0）：Carry 3.0（24h分批）+ Trend 3.0 + CSMOM 5d + 量价秩序流突破四引擎分舱控波 40%，叠加方向优先回撤制动、危机反向 Beta 钳制与智能挂单省费。',
     maxGrossLeverage: 2.8,
     ctaScale: 0.60,
     carryScale: 0.80,
@@ -1550,9 +1554,9 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'conservative',
     label: '稳健 · 控波24%',
     shortLabel: '稳健',
-    tagline: 'V5低波分舱控波24% · 10%→22%方向优先制动 · 总杠杆≤1.6x / 逐仓≤3x',
+    tagline: '低波分舱控波24% · 10%→22%方向优先制动 · 总杠杆≤1.6x / 逐仓≤3x',
     description:
-      'V5 稳健控撤档：目标年化波动 24%，总杠杆封顶 1.6x，单仓逐仓上限 3x，回撤 10% 起优先收紧方向舱（地板 0.20x）同时保留中性收息。',
+      '量化组合稳健档（v5.0）：目标年化波动 24%，总杠杆封顶 1.6x，单仓逐仓上限 3x，回撤 10% 起优先收紧方向舱（地板 0.20x）同时保留中性收息。',
     maxGrossLeverage: 1.6,
     ctaScale: 0.45,
     carryScale: 0.65,
@@ -1598,9 +1602,9 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'balanced',
     label: '平衡 · 控波32%',
     shortLabel: '平衡',
-    tagline: 'V5四引擎分舱控波32% · 11%→24%方向优先制动 · 总杠杆≤2.2x / 逐仓≤4x',
+    tagline: '四引擎分舱控波32% · 11%→24%方向优先制动 · 总杠杆≤2.2x / 逐仓≤4x',
     description:
-      'V5 经典平衡档：目标年化波动 32%，总杠杆封顶 2.2x，回撤 11%→24% 方向优先制动（方向 0.22x / 中性 0.75x），兼顾高夏普与低回撤复利。',
+      '量化组合平衡档（v5.0）：目标年化波动 32%，总杠杆封顶 2.2x，回撤 11%→24% 方向优先制动（方向 0.22x / 中性 0.75x），兼顾高夏普与低回撤复利。',
     maxGrossLeverage: 2.2,
     ctaScale: 0.58,
     carryScale: 0.80,
@@ -1646,9 +1650,9 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'aggressive',
     label: '进取 · 控波48%',
     shortLabel: '进取',
-    tagline: 'V5高复利分舱控波48% · 12%→25%方向优先制动 · 总杠杆≤3.1x / 逐仓≤4x',
+    tagline: '高复利分舱控波48% · 12%→25%方向优先制动 · 总杠杆≤3.1x / 逐仓≤4x',
     description:
-      'V5 高复利进攻档：目标年化波动 48%，总杠杆封顶 3.1x，单币上限 32%，回撤 12%→25% 方向优先制动（方向 0.20x / 中性 0.72x），放大长期复利弹性。',
+      '量化组合进取档（v5.0）：目标年化波动 48%，总杠杆封顶 3.1x，单币上限 32%，回撤 12%→25% 方向优先制动（方向 0.20x / 中性 0.72x），放大长期复利弹性。',
     maxGrossLeverage: 3.1,
     ctaScale: 0.72,
     carryScale: 0.98,
@@ -1718,9 +1722,9 @@ export function buildPortfolioQuantDefaultConfig(
   const singleRatioCap = Math.min(0.50, Math.round((spec.maxSingleWeight + 0.10) * 100) / 100);
   const maxMarginUsage = spec.maxMarginUsage;
   return StrategyConfigSchema.parse({
-    name: `V5 组合量化（${spec.label}）`,
+    name: `${PORTFOLIO_QUANT_BRAND_NAME}（${spec.label}）· ${PORTFOLIO_QUANT_ENGINE_VERSION}`,
     description:
-      '自研四引擎分舱控波机构组合量化（Carry 3.0 24h分批 + Trend 3.0 + CSMOM 5d + 量价秩序流突破 · Dual-Pod 控波与方向优先回撤制动 · 零 LLM）',
+      `自研四引擎分舱控波量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION}：Carry 3.0 24h分批 + Trend 3.0 + CSMOM 5d + 量价秩序流突破 · Dual-Pod 控波与方向优先回撤制动 · 零 LLM）`,
     tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
     managedRiskProfile: spec.id,
     coinSource: {

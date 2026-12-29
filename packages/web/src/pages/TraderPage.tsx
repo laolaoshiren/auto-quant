@@ -19,6 +19,8 @@ import {
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   beijingDayStartMs,
   inferPortfolioQuantProfile,
   isAiNative,
@@ -1841,7 +1843,7 @@ export function TraderPage() {
           return (
             <MetricCard
               className="col-span-2 md:col-span-1"
-              title={`V5 机构组合实时敞口：多头保证金 ${fmtUsd(longMargin, 2)}（${longMarginShare.toFixed(0)}%）/ 空头保证金 ${fmtUsd(shortMargin, 2)}（${shortMarginShare.toFixed(0)}%）· 原始名义：多 ${fmtUsd(longNotional, 2)} / 空 ${fmtUsd(shortNotional, 2)} · 总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x · 安全逐仓 ≤${v4Spec.maxLeverage}×）${btcBetaNote}${brakeNote}${crisisNote}${closedHint}`}
+              title={`${PORTFOLIO_QUANT_BRAND_NAME}实时敞口：多头保证金 ${fmtUsd(longMargin, 2)}（${longMarginShare.toFixed(0)}%）/ 空头保证金 ${fmtUsd(shortMargin, 2)}（${shortMarginShare.toFixed(0)}%）· 原始名义：多 ${fmtUsd(longNotional, 2)} / 空 ${fmtUsd(shortNotional, 2)} · 总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x · 安全逐仓 ≤${v4Spec.maxLeverage}×）${btcBetaNote}${brakeNote}${crisisNote}${closedHint}`}
             >
               <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
                 <span className="truncate font-medium text-ink-lo">组合敞口</span>
@@ -2079,8 +2081,8 @@ export function TraderPage() {
             className="flex min-w-0 items-center gap-1.5"
             title={
               trader.portfolioAiAssistEnabled
-                ? `AutoQuant V5 ${v5Summary} + 可选 AI 投委协同（模型：${model?.model || '已绑定'}）：仅在换仓或 4h 高危外部事件时由 AI 提供有界风险乘数与单币排雷，异常自动 Fail-Open 降级纯量化。`
-                : `AutoQuant V5 ${v5Summary}，零 LLM 消耗。`
+                ? `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION}）${v5Summary} + 可选 AI 投委协同（模型：${model?.model || '已绑定'}）：仅在换仓或 4h 高危外部事件时由 AI 提供有界风险乘数与单币排雷，异常自动 Fail-Open 降级纯量化。`
+                : `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION}）${v5Summary}，零 LLM 消耗。`
             }
           >
             {trader.portfolioAiAssistEnabled ? (
@@ -2089,7 +2091,7 @@ export function TraderPage() {
                   AI 协同
                 </span>
                 <span className="min-w-0 truncate text-ink-mid">
-                  {modelShortName || model?.label || 'V4 机构组合'}
+                  {modelShortName || model?.label || `${PORTFOLIO_QUANT_BRAND_NAME} · ${PORTFOLIO_QUANT_ENGINE_VERSION}`}
                 </span>
               </>
             ) : (
@@ -2097,7 +2099,7 @@ export function TraderPage() {
                 <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
                   0 Token
                 </span>
-                <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
+                <span className="min-w-0 truncate text-ink-mid">{`${PORTFOLIO_QUANT_BRAND_NAME} · ${PORTFOLIO_QUANT_ENGINE_VERSION}`}</span>
               </>
             )}
             {v4StateQuery.data?.regime && (
@@ -2695,7 +2697,7 @@ export function TraderPage() {
                     },
                     {
                       value: 'feed',
-                      label: 'V4 调仓日志',
+                      label: '调仓日志',
                     },
                   ]}
                 />

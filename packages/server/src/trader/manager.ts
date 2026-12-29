@@ -2078,7 +2078,7 @@ export class TraderManager {
         const quantNoopError = (): never => {
           throw new Error(
             isV4
-              ? 'V4 组合量化模式（portfolio_quant）禁止调用 LLM 客户端'
+              ? '量化组合模式（portfolio_quant）禁止调用 LLM 客户端'
               : '纯量化模式（quant）禁止调用 LLM 客户端',
           );
         };
@@ -2087,7 +2087,7 @@ export class TraderManager {
           chat: async () => quantNoopError(),
           testConnection: async () => ({
             ok: true,
-            message: isV4 ? 'V4.5 三引擎组合量化（零 LLM）' : '纯量化确定性引擎（零 LLM）',
+            message: isV4 ? '量化组合四引擎（v5.0 · 零 LLM）' : '纯量化确定性引擎（零 LLM）',
             latencyMs: 0,
           }),
         } as unknown as LlmClient;
@@ -2096,7 +2096,7 @@ export class TraderManager {
           severity: 'ok',
           ok: true,
           detail: isV4
-            ? 'V4.5 自研三引擎全天候机构组合量化已就绪（资金费套利 2.0 + 宏观趋势 2.0 + 5日横截面动量 · 零 LLM · 零 Token 消耗）。'
+            ? '量化组合四引擎（v5.0）全天候分舱控波已就绪（资金费套利 3.0 + 宏观趋势 3.0 + 5日横截面动量 + 资金流突破 · 零 LLM · 零 Token 消耗）。'
             : '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
           blocking: false,
         });
@@ -2108,17 +2108,17 @@ export class TraderManager {
           client = built.client;
           modelConfig = built.config;
           checks.push({
-            name: 'V4 AI 投委协同',
+            name: '量化组合 AI 投委协同',
             severity: 'ok',
             ok: true,
-            detail: `V4.5 三引擎组合量化已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
+            detail: `量化组合四引擎（v5.0）已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
             blocking: false,
           });
         } else {
           const detail =
-            'V4 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学三引擎运行。';
+            '量化组合 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学四引擎运行。';
           checks.push({
-            name: 'V4 AI 投委协同',
+            name: '量化组合 AI 投委协同',
             severity: 'warn',
             ok: true,
             detail,

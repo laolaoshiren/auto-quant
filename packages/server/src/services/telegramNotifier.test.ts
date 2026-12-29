@@ -1106,7 +1106,7 @@ test('notifyV4RebalanceSummary 输出保证金优先单卡汇总、零 PNG、零
   assert.equal(sent.length, 1);
   const dailyFlat = flattenRichMessageText(sent[0]!.body.rich_message as TelegramInputRichMessage);
   assert.ok(dailyFlat.includes('V4 早报测试组合'));
-  assert.ok(dailyFlat.includes('0 Token · V4 机构组合 · 智能动态 · 旗舰'));
+  assert.ok(dailyFlat.includes('0 Token · 量化组合 · 智能动态 · 旗舰'));
   assert.ok(dailyFlat.includes('强趋势驱动') && dailyFlat.includes('轻度减速 75%'));
   assert.ok(dailyFlat.includes('资金费 1多1空 · 趋势 1多 · 动量 1多'));
   assert.ok(dailyFlat.includes('+$2.45'));

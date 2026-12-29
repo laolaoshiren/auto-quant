@@ -610,7 +610,7 @@ export function buildV4RebalancePlan(input: {
     }
 
     const sleeveDesc =
-      `[V5四引擎] 趋势${trendC >= 0 ? '+' : ''}${(trendC * 100).toFixed(1)}% / ` +
+      `[量化组合四引擎] 趋势${trendC >= 0 ? '+' : ''}${(trendC * 100).toFixed(1)}% / ` +
       `资金费${carryC >= 0 ? '+' : ''}${(carryC * 100).toFixed(1)}% / ` +
       `动量${csmomC >= 0 ? '+' : ''}${(csmomC * 100).toFixed(1)}% / ` +
       `量价流${flowAttnC >= 0 ? '+' : ''}${(flowAttnC * 100).toFixed(1)}% → 净目标${netW >= 0 ? '+' : ''}${(netW * 100).toFixed(1)}%`;
@@ -984,7 +984,7 @@ export function buildV4RebalancePlan(input: {
   const regimeSuffix = input.regimeLabel ? ` · 姿态：${input.regimeLabel}` : '';
   const policyLabel = nonUrgentPolicy === 'maker_first' ? 'Maker-First 智能挂单' : '市价直出';
   const lines: string[] = [
-    `【AutoQuant V5 四引擎分舱组合 · 周期 #${input.cycleNumber}】零 LLM 确定性组合调仓（档位：${profile.label} · 杠杆帽 ${profile.maxGrossLeverage}x · 风险缩放 ${riskScale.toFixed(2)}x${regimeSuffix}）`,
+    `【量化组合 · v5.0 周期 #${input.cycleNumber}】零 LLM 四引擎确定性组合调仓（档位：${profile.label} · 杠杆帽 ${profile.maxGrossLeverage}x · 风险缩放 ${riskScale.toFixed(2)}x${regimeSuffix}）`,
     `- 账户权益：${eq.toFixed(2)} U | 目标仓位：${targetBySym.size}/${input.maxPositions} 币 | 目标总杠杆：${grossLeverage.toFixed(2)}x | 估算保证金：${(finalEstimatedMarginRatio * 100).toFixed(1)}% | 净多空敞口：${netExposure >= 0 ? '+' : ''}${(netExposure * 100).toFixed(1)}%（多 ${longNotionalUsd.toFixed(1)} U / 空 ${shortNotionalUsd.toFixed(1)} U）`,
     `- 引擎刷新：趋势(24h)=${input.trendRefreshed ? '已重算' : '复用缓存'} · 资金费(24h分批)=${input.carryRefreshed ? '已重算' : '复用缓存'} · 动量(24h)=${input.csmomRefreshed ? '已重算' : '复用缓存'} · 量价流(24h)=${input.flowAttnRefreshed ? '已重算' : '复用缓存'} | 执行策略：${policyLabel}`,
     `- 动作汇总：平仓 ${exitCount} · 减仓 ${reduceCount} · 加仓 ${addCount} · 新开 ${openCount} · 静默持仓 ${holdCount} | 内部净额轧差省换手：$${netOffsetTotalUsd.toFixed(1)}`,

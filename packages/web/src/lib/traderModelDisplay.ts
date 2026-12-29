@@ -1,4 +1,9 @@
-import { isAiNative, type TraderMode } from '@aq/shared';
+import {
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
+  isAiNative,
+  type TraderMode,
+} from '@aq/shared';
 
 export interface TraderModelRef {
   mode: TraderMode;
@@ -97,9 +102,9 @@ export function resolveTraderModelDisplay(
         return {
           kind: 'loading',
           name: '—',
-          sub: 'V4 · AI 协同',
-          title: '正在加载 V4 AI 投委协同模型信息…',
-          searchText: 'v4 v5 组合量化 四引擎 ai协同 投委',
+          sub: `${PORTFOLIO_QUANT_BRAND_NAME} · AI 协同`,
+          title: `正在加载${PORTFOLIO_QUANT_BRAND_NAME} AI 投委协同模型信息…`,
+          searchText: `量化组合 ${PORTFOLIO_QUANT_ENGINE_VERSION} 组合量化 四引擎 ai协同 投委`,
         };
       }
       const matched =
@@ -112,24 +117,24 @@ export function resolveTraderModelDisplay(
         return {
           kind: 'custom',
           name: parts.leaf || matched.label || matched.provider,
-          sub: `V4 AI 协同 · ${via}`,
-          title: `V5 机构四引擎 + AI 投委协同：${via ? `${via} · ` : ''}${matched.model}（仅换仓与高危事件复核，异常自动降级纯量化）`,
-          searchText: `v4 v5 组合量化 四引擎 ai协同 投委 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
+          sub: `${PORTFOLIO_QUANT_BRAND_NAME} · AI 协同${via ? ` · ${via}` : ''}`,
+          title: `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎）+ AI 投委协同：${via ? `${via} · ` : ''}${matched.model}（仅换仓与高危事件复核，异常自动降级纯量化）`,
+          searchText: `量化组合 ${PORTFOLIO_QUANT_ENGINE_VERSION} 组合量化 四引擎 ai协同 投委 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
         };
       }
-      const def = formatDefaultDisplay(models, defaultAiModelId, '（V4 AI 投委协同）');
+      const def = formatDefaultDisplay(models, defaultAiModelId, `（${PORTFOLIO_QUANT_BRAND_NAME} AI 投委协同）`);
       return {
         ...def,
-        sub: `V4 AI 协同 · ${def.sub}`,
-        searchText: `v4 v5 四引擎 ai协同 ${def.searchText}`,
+        sub: `${PORTFOLIO_QUANT_BRAND_NAME} · AI 协同 · ${def.sub}`,
+        searchText: `量化组合 ${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎 ai协同 ${def.searchText}`,
       };
     }
     return {
       kind: 'none',
       name: '0 Token',
-      sub: 'V4 机构组合',
-      title: 'V5 机构四引擎组合量化（资金费套利 3.0 + 宏观趋势 3.0 + 5日横截面动量 + 资金流突破 · Dual-Pod 分舱控波）零 LLM、零 Token 消耗',
-      searchText: '0 token v4 v5 组合量化 机构组合 四引擎 资金费 趋势 动量 资金流 智能动态 portfolio_quant',
+      sub: `${PORTFOLIO_QUANT_BRAND_NAME} · ${PORTFOLIO_QUANT_ENGINE_VERSION}`,
+      title: `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎：资金费套利 3.0 + 宏观趋势 3.0 + 5日横截面动量 + 资金流突破 · Dual-Pod 分舱控波）零 LLM、零 Token 消耗`,
+      searchText: `0 token 量化组合 ${PORTFOLIO_QUANT_ENGINE_VERSION} 组合量化 机构组合 四引擎 资金费 趋势 动量 资金流 智能动态 portfolio_quant`,
     };
   }
 

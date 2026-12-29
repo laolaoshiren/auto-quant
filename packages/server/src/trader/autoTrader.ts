@@ -10435,7 +10435,7 @@ export class AutoTrader {
           resultsByIndex[item.index] = { decision: dec, outcome };
         } catch (error) {
           const detail = (error as Error).message;
-          this.emit('error', `[V5] ${dec.action} ${dec.symbol} 执行失败：${detail}`);
+          this.emit('error', `[量化组合] ${dec.action} ${dec.symbol} 执行失败：${detail}`);
           resultsByIndex[item.index] = {
             decision: dec,
             outcome: { action: dec.action, symbol: dec.symbol, status: 'failed', detail },
@@ -10760,7 +10760,7 @@ export class AutoTrader {
               return;
             }
             const errMsg = legResult.error ?? 'Smart Execution 批量腿执行失败';
-            this.emit('error', `[V5] ${dec.action} ${normSym} 并发执行失败：${errMsg}`);
+            this.emit('error', `[量化组合] ${dec.action} ${normSym} 并发执行失败：${errMsg}`);
             if (isHedgeModeError(errMsg) && this.positionModeBlocked === null) {
               this.positionModeBlocked =
                 '账户当前是双向持仓模式（Hedge Mode），而本机器人只按单向持仓模式下单。';
@@ -10815,7 +10815,7 @@ export class AutoTrader {
               resultsByIndex[meta.originalIndex] = { decision: dec, outcome };
             } catch (error) {
               const detail = (error as Error).message;
-              this.emit('error', `[V5] ${dec.action} ${normSym} 结算失败：${detail}`);
+              this.emit('error', `[量化组合] ${dec.action} ${normSym} 结算失败：${detail}`);
               resultsByIndex[meta.originalIndex] = {
                 decision: dec,
                 outcome: { action: dec.action, symbol: normSym, status: 'failed', detail },

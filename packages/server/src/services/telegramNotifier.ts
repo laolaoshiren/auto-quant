@@ -322,7 +322,7 @@ export const TG_MODE_LABELS: Record<TraderMode, string> = {
   quant: '纯量化',
   strategy: '固定策略',
   ai_native: '🧪 AI 原生',
-  portfolio_quant: '🏛️ V4 组合量化',
+  portfolio_quant: '🏛️ 量化组合',
 };
 
 export function tgModeLabel(mode: TraderMode): string {
@@ -935,7 +935,7 @@ export function formatV4RebalanceSummary(
   const top5 = (input.topChanges ?? []).slice(0, 5);
   const extraChangesCount = Math.max(0, (input.topChanges?.length ?? 0) - top5.length);
 
-  const headingPlain = `🏛️ ${input.traderName} [${acctBadge}] · V4 组合调仓`;
+  const headingPlain = `🏛️ ${input.traderName} [${acctBadge}] · 量化组合调仓`;
   const pullSummary = `${input.profileLabel} · 权益 ${fmtTgUsd(input.equityUsd)} · 杠杆 ${safeGrossLev.toFixed(2)}x/${safeMaxLev.toFixed(2)}x · 净敞口 ${fmtTgSignedPct(input.netExposurePct, 2)} · ${actionBrief}`;
 
   // HTML 经典卡片：每行独立语义 emoji，绝不跨行重复，严格使用 verbatim traderName（零 #id）
@@ -980,7 +980,7 @@ export function formatV4RebalanceSummary(
   );
 
   const htmlBlocks: string[] = [
-    `<b>🏛️ ${escapeTelegramHtml(input.traderName)} [${acctBadge}] · V4 组合调仓</b>`,
+    `<b>🏛️ ${escapeTelegramHtml(input.traderName)} [${acctBadge}] · 量化组合调仓</b>`,
     escapeTelegramHtml(pullSummary),
     tgCard(htmlCardLines),
   ];
@@ -2633,7 +2633,7 @@ export class TelegramNotifier {
       const v4RegimeEmoji =
         v4CrisisActive && v4RawRegimeEmoji === '🛡️' ? '🧭' : v4RawRegimeEmoji;
       const primaryModeText = v4Snap
-        ? `0 Token · V4 机构组合 · ${v4Snap.profileLabel}`
+        ? `0 Token · 量化组合 · ${v4Snap.profileLabel}`
         : tgModeLabel(primary.trader.mode);
       const primaryCardLines: string[] = [
         `${botIcon} <b>${escapeTelegramHtml(primary.trader.name)}</b> · ${tgAccountTag(primary.trader.dryRun)} · ${escapeTelegramHtml(primaryModeText)}`,

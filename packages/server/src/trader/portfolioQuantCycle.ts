@@ -649,7 +649,7 @@ export async function runPortfolioQuantCycleForTrader(
         eventDefenseTriggerSummary = trigger.summary;
         ctx.emit(
           'warn',
-          `[V5 AI投委] 4h 巡检检测到高危外部事件，唤醒防御性复核：${trigger.summary}`,
+          `[量化组合 AI投委] 4h 巡检检测到高危外部事件，唤醒防御性复核：${trigger.summary}`,
         );
       }
     }
@@ -735,7 +735,7 @@ export async function runPortfolioQuantCycleForTrader(
         const uniq = [...new Set(patrolPruned)];
         ctx.emit(
           'info',
-          `[V5] 巡检同步剔除本周期已触发硬止损的缓存标的（${uniq.join('、')}），本换仓周期内不再接回`,
+          `[量化组合] 巡检同步剔除本周期已触发硬止损的缓存标的（${uniq.join('、')}），本换仓周期内不再接回`,
         );
       }
     }
@@ -772,15 +772,15 @@ export async function runPortfolioQuantCycleForTrader(
       setupScoreBasis: 'V4_PATROL',
       adjustments: [],
       reasoning:
-        `V5 静默巡检期（距下次 24h 四引擎调仓约 ${nextTrendHours.toFixed(1)}h / ` +
+        `量化组合静默巡检期（距下次 24h 四引擎调仓约 ${nextTrendHours.toFixed(1)}h / ` +
         `资金费 ${nextCarryHours.toFixed(1)}h / 资金流 ${nextFlowAttnHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
     }));
 
-    progress.systemPrompt = `AutoQuant V5 机构四引擎分舱控波组合量化（${profileSpec.label} · 零 LLM）`;
+    progress.systemPrompt = `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM）`;
     progress.userPrompt =
       '4h 中间巡检周期：未到 24h 四引擎换仓点，零行情 REST 请求，仅核对净值与交易所保护单。';
     progress.cotTrace =
-      `【AutoQuant V5 组合量化 #${cycleNumber} · 静默巡检】\n` +
+      `【量化组合 #${cycleNumber} · v5.0 静默巡检】\n` +
       `档位：${profileSpec.label}（目标控波 ${Math.round(profileSpec.targetPortAnnVol * 100)}% · 总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
       `距下次 24h 四引擎调仓：趋势 ${nextTrendHours.toFixed(1)}h · 资金费 ${nextCarryHours.toFixed(1)}h · 动量 ${nextCsmomHours.toFixed(1)}h · 资金流 ${nextFlowAttnHours.toFixed(1)}h\n` +
       '说明：中间 4h 周期不重新拉取全市场行情、不发调仓单，防止灾难硬止损触发后过早接回下跌标的并节省 REST 权重。';
@@ -805,7 +805,7 @@ export async function runPortfolioQuantCycleForTrader(
     await ctx.recordEquity(endAccount, endPositions);
 
     const patrolMsg =
-      `[V4组合量化 #${cycleNumber}] 静默巡检（持仓 ${localPositions.length} 个，距四引擎换仓 ${nextTrendHours.toFixed(1)}h / 资金费 ${nextCarryHours.toFixed(1)}h）`;
+      `[量化组合 #${cycleNumber}] 静默巡检（持仓 ${localPositions.length} 个，距四引擎换仓 ${nextTrendHours.toFixed(1)}h / 资金费 ${nextCarryHours.toFixed(1)}h）`;
     ctx.emit('info', patrolMsg);
     return patrolMsg;
   }
@@ -967,7 +967,7 @@ export async function runPortfolioQuantCycleForTrader(
         });
         if (bars.length > 0) klines4hBySym.set(sym, bars);
       } catch (err) {
-        ctx.emit('warn', `[V4.5] 拉取 ${sym} 4h K线失败：${(err as Error).message}`);
+        ctx.emit('warn', `[量化组合] 拉取 ${sym} 4h K线失败：${(err as Error).message}`);
       }
     });
   }
@@ -1019,7 +1019,7 @@ export async function runPortfolioQuantCycleForTrader(
         const rows = await fetch7dFundingShared(ctx.market, exchangeKey, sym, { nowMs });
         funding7dBySym.set(sym, rows);
       } catch (err) {
-        ctx.emit('warn', `[V4.5] 拉取 ${sym} 7d 资金费历史失败：${(err as Error).message}`);
+        ctx.emit('warn', `[量化组合] 拉取 ${sym} 7d 资金费历史失败：${(err as Error).message}`);
       }
     });
   }
@@ -1223,7 +1223,7 @@ export async function runPortfolioQuantCycleForTrader(
     const uniq = [...new Set(prunedStopped)];
     ctx.emit(
       'info',
-      `[V5] 已剔除同周期硬止损标的（${uniq.join('、')}），禁止在跨引擎换仓时重新接回`,
+      `[量化组合] 已剔除同周期硬止损标的（${uniq.join('、')}），禁止在跨引擎换仓时重新接回`,
     );
   }
 
@@ -1314,7 +1314,7 @@ export async function runPortfolioQuantCycleForTrader(
     const uniq = [...new Set(prunedIneligible)];
     ctx.emit(
       'info',
-      `[V5] 已剔除未通过成熟度/可交易性校验的未持仓缓存标的（${uniq.join('、')}）`,
+      `[量化组合] 已剔除未通过成熟度/可交易性校验的未持仓缓存标的（${uniq.join('、')}）`,
     );
   }
 
@@ -1485,14 +1485,14 @@ export async function runPortfolioQuantCycleForTrader(
       setupScoreBasis: 'V4_PATROL',
       adjustments: [],
       reasoning:
-        `V5 静默巡检期（距下次 24h 四引擎调仓约 ${nextTrendHours.toFixed(1)}h / ` +
+        `量化组合静默巡检期（距下次 24h 四引擎调仓约 ${nextTrendHours.toFixed(1)}h / ` +
         `资金费 ${nextCarryHours.toFixed(1)}h / 资金流 ${nextFlowAttnHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
     }));
 
-    progress.systemPrompt = `AutoQuant V5 机构四引擎分舱控波组合量化（${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
+    progress.systemPrompt = `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
     progress.userPrompt = '4h 中间巡检周期：未触发有效引擎换仓，仅核对净值与交易所保护单，不发调仓单。';
     progress.cotTrace =
-      `【AutoQuant V5 组合量化 #${cycleNumber} · 静默巡检】\n` +
+      `【量化组合 #${cycleNumber} · v5.0 静默巡检】\n` +
       `档位：${profileSpec.label}（总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
       `距下次 24h 趋势/资金费/资金流调仓：约 ${nextTrendHours.toFixed(1)} 小时 / ${nextCarryHours.toFixed(1)} 小时 / ${nextFlowAttnHours.toFixed(1)} 小时`;
     progress.rawResponse = JSON.stringify({
@@ -1515,7 +1515,7 @@ export async function runPortfolioQuantCycleForTrader(
     await ctx.recordEquity(endAccount, endPositions);
 
     const patrolMsg =
-      `[V4组合量化 #${cycleNumber}] 静默巡检（持仓 ${localPositions.length} 个，距四引擎换仓 ${nextTrendHours.toFixed(1)}h / 资金费 ${nextCarryHours.toFixed(1)}h）`;
+      `[量化组合 #${cycleNumber}] 静默巡检（持仓 ${localPositions.length} 个，距四引擎换仓 ${nextTrendHours.toFixed(1)}h / 资金费 ${nextCarryHours.toFixed(1)}h）`;
     ctx.emit('info', patrolMsg);
     return patrolMsg;
   }
@@ -1716,13 +1716,13 @@ export async function runPortfolioQuantCycleForTrader(
       };
       ctx.emit(
         'info',
-        `[V5 AI投委 · ${resolvedModelLabel}] ${aiOutcome.marketRegimeVerdict} · 风险乘数 ×${clamped.portfolioRiskMultiplier.toFixed(2)} · 否决 ${clamped.vetoCount} / 减半 ${clamped.cutCount} / 增权 ${clamped.boostCount}（${(aiOutcome.latencyMs / 1000).toFixed(1)}s）`,
+        `[量化组合 AI投委 · ${resolvedModelLabel}] ${aiOutcome.marketRegimeVerdict} · 风险乘数 ×${clamped.portfolioRiskMultiplier.toFixed(2)} · 否决 ${clamped.vetoCount} / 减半 ${clamped.cutCount} / 增权 ${clamped.boostCount}（${(aiOutcome.latencyMs / 1000).toFixed(1)}s）`,
       );
     } else {
       freshAiSnapshot = aiOutcome.snapshot;
       ctx.emit(
         'warn',
-        `[V5 AI投委 · ${resolvedModelLabel}] ${aiOutcome.summary}`,
+        `[量化组合 AI投委 · ${resolvedModelLabel}] ${aiOutcome.summary}`,
       );
     }
 
@@ -1799,7 +1799,7 @@ export async function runPortfolioQuantCycleForTrader(
   ];
   progress.systemPrompt = aiOutcome
     ? aiOutcome.systemPrompt
-    : `AutoQuant V5 机构四引擎分舱控波组合量化（${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
+    : `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
   progress.userPrompt = aiOutcome
     ? aiOutcome.userPrompt
     : `可用池：中性池 ${universe.carrySymbols.length} 币（K=${universe.capitalTier.carryK}，7d中位量+30d成熟度+小资金平权）/ 宏观趋势 ${universe.trendSymbols.length} 币（Top12主流）；` +
@@ -1860,7 +1860,7 @@ export async function runPortfolioQuantCycleForTrader(
       if (blackout.delayMs > 0) {
         ctx.emit(
           'info',
-          `[V5] 命中 8h 资金费冲击黑窗（${blackout.shockSymbols.slice(0, 5).join('、')} |rate|≥5bp），暂避 ${(blackout.delayMs / 1000).toFixed(1)}s 后再执行调仓。`,
+          `[量化组合] 命中 8h 资金费冲击黑窗（${blackout.shockSymbols.slice(0, 5).join('、')} |rate|≥5bp），暂避 ${(blackout.delayMs / 1000).toFixed(1)}s 后再执行调仓。`,
         );
         let remaining = blackout.delayMs;
         while (remaining > 0 && !ctx.isStopping?.()) {
@@ -1907,7 +1907,7 @@ export async function runPortfolioQuantCycleForTrader(
         stoppedEarlyNotified = true;
         ctx.emit(
           'info',
-          `[V5] 检测到停机请求，已中止本轮剩余 ${remainingList.length} 腿调仓，已成交仓位保护单均已就位。`,
+          `[量化组合] 检测到停机请求，已中止本轮剩余 ${remainingList.length} 腿调仓，已成交仓位保护单均已就位。`,
         );
       }
       for (const pending of remainingList) {
@@ -2062,7 +2062,7 @@ export async function runPortfolioQuantCycleForTrader(
             makerBudgetExhaustedNotified = true;
             ctx.emit(
               'info',
-              `[V5] 本轮累计 Maker 挂单耗时已达 ${(makerBudgetMs / 1000).toFixed(0)}s 上限，剩余调仓腿自动切换立即市价执行。`,
+              `[量化组合] 本轮累计 Maker 挂单耗时已达 ${(makerBudgetMs / 1000).toFixed(0)}s 上限，剩余调仓腿自动切换立即市价执行。`,
             );
           }
         }
@@ -2128,7 +2128,7 @@ export async function runPortfolioQuantCycleForTrader(
             }
           } catch (error) {
             const detail = (error as Error).message;
-            ctx.emit('error', `[V5] ${decision.action} ${decision.symbol} 执行失败：${detail}`);
+            ctx.emit('error', `[量化组合] ${decision.action} ${decision.symbol} 执行失败：${detail}`);
             executionLog.push({
               action: decision.action,
               symbol: decision.symbol,
@@ -2272,7 +2272,7 @@ export async function runPortfolioQuantCycleForTrader(
     ? ` · AI投委 ×${freshAiSnapshot.portfolioRiskMultiplier.toFixed(2)}(${freshAiSnapshot.status === 'fallback' ? '降级纯量化' : `否决${freshAiSnapshot.vetoCount}/减半${freshAiSnapshot.cutCount}/增权${freshAiSnapshot.boostCount}`})`
     : '';
   const summaryMsg =
-    `[V4组合量化 #${cycleNumber}] 目标 ${plan.summary.targetCount} 币（总杠杆 ${plan.summary.grossLeverage.toFixed(2)}x，` +
+    `[量化组合 #${cycleNumber}] 目标 ${plan.summary.targetCount} 币（总杠杆 ${plan.summary.grossLeverage.toFixed(2)}x，` +
     `净敞口 ${plan.summary.netExposure >= 0 ? '+' : ''}${(plan.summary.netExposure * 100).toFixed(1)}%，${riskScaling.regimeLabel}${aiTag}）：` +
     `平/减 ${exitsTaken} · 开/加 ${entriesTaken} · 静默持仓 ${plan.summary.holdCount}` +
     (riskRejected > 0 ? ` · 风控拒单 ${riskRejected}` : '');

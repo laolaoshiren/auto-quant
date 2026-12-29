@@ -270,7 +270,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const v4WantsAiAssist = isPortfolioMode && parsed.data.portfolioAiAssist?.enabled === true;
     if (parsed.data.portfolioAiAssist?.enabled === true && !isPortfolioMode) {
       throw new AppError(
-        '「AI 投委协同（portfolioAiAssist）」仅适用于 V4 组合量化（portfolio_quant）模式。',
+        '「AI 投委协同（portfolioAiAssist）」仅适用于量化组合（portfolio_quant）模式。',
         400,
       );
     }
@@ -291,7 +291,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         const defModel = resolveExplicitDefaultAiModel();
         if (!defModel) {
           throw new AppError(
-            '开启 V4 AI 投委协同需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。',
+            '开启量化组合 AI 投委协同需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。',
             400,
           );
         }
@@ -444,7 +444,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     if (parsed.data.managedRiskProfile === 'adaptive' && !isPortfolioQuant(parsed.data.mode)) {
       throw new AppError(
-        '「智能动态（adaptive）」风险档位仅适用于 V4 组合量化（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
+        '「智能动态（adaptive）」风险档位仅适用于量化组合（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
         400,
       );
     }
@@ -619,12 +619,12 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     if (parsed.data.managedRiskProfile !== undefined && !usesManagedRiskProfile(current.mode)) {
       return reply.code(400).send({
-        error: '只有智能托管（ai_managed）、纯量化（quant）与 V4 组合量化（portfolio_quant）模式支持风险护栏档位。',
+        error: '只有智能托管（ai_managed）、纯量化（quant）与量化组合（portfolio_quant）模式支持风险护栏档位。',
       });
     }
     if (parsed.data.managedRiskProfile === 'adaptive' && !isPortfolioQuant(current.mode)) {
       return reply.code(400).send({
-        error: '「智能动态（adaptive）」风险档位仅适用于 V4 组合量化（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
+        error: '「智能动态（adaptive）」风险档位仅适用于量化组合（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
       });
     }
     if (parsed.data.aiNativeConfig !== undefined && !isNativeCurrent) {
@@ -635,7 +635,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const isPortfolioCurrent = isPortfolioQuant(current.mode);
     if (parsed.data.portfolioAiAssist !== undefined && !isPortfolioCurrent) {
       return reply.code(400).send({
-        error: '只有 V4 组合量化（portfolio_quant）模式支持 AI 投委协同（portfolioAiAssist）配置。',
+        error: '只有量化组合（portfolio_quant）模式支持 AI 投委协同（portfolioAiAssist）配置。',
       });
     }
     const currentAgentCfg = parseAgentConfig(current.agentConfigJson);
@@ -666,7 +666,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           const defModel = resolveExplicitDefaultAiModel();
           if (!defModel) {
             throw new AppError(
-              '开启 V4 AI 投委协同需要先选择一个 AI 模型（或设置全局默认模型）。',
+              '开启量化组合 AI 投委协同需要先选择一个 AI 模型（或设置全局默认模型）。',
               400,
             );
           }
@@ -678,7 +678,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           const defModel = resolveExplicitDefaultAiModel();
           if (!defModel) {
             throw new AppError(
-              '开启 V4 AI 投委协同需要先选择一个有效的 AI 模型。',
+              '开启量化组合 AI 投委协同需要先选择一个有效的 AI 模型。',
               400,
             );
           }
@@ -689,12 +689,12 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         if (isCurrentlyRunning && (!v4WasAiEnabled || effectiveModelChanged)) {
           return reply.code(409).send({
             error:
-              '开启 V4 AI 投委协同或切换绑定的 AI 模型需要先停止该机器人；关闭 AI 协同与切换风险档位可直接在线生效。',
+              '开启量化组合 AI 投委协同或切换绑定的 AI 模型需要先停止该机器人；关闭 AI 协同与切换风险档位可直接在线生效。',
           });
         }
       } else if (modelChanged || parsed.data.aiModelId === null) {
         throw new AppError(
-          '当前未开启 V4 AI 投委协同（纯数学 0 Token 模式），不支持单独修改 AI 模型；请先开启 AI 投委协同后再选模型。',
+          '当前未开启量化组合 AI 投委协同（纯数学 0 Token 模式），不支持单独修改 AI 模型；请先开启 AI 投委协同后再选模型。',
           400,
         );
       }
@@ -848,7 +848,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         updatedCfg = applyPortfolioQuantRiskProfile(updatedCfg, managedRiskProfile);
         const spec = PORTFOLIO_QUANT_PROFILES[managedRiskProfile];
         notes.push(
-          `V5 四引擎组合量化档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
+          `量化组合（v5.0）档位已切换为「${spec.label}」（目标控波 ${Math.round(spec.targetPortAnnVol * 100)}% · 总杠杆 ≤ ${spec.maxGrossLeverage}x · 单币 ≤ ${Math.round(spec.maxSingleWeight * 100)}% · 自适应止损 ${spec.catastropheStopMinPct}%–${spec.catastropheStopMaxPct}% · 日亏熔断 ${spec.maxDailyLossPercent}%）`,
         );
       }
       if (portfolioAiAssist !== undefined) {
@@ -857,8 +857,8 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         const defOn = isPortfolioEventDefenseEnabled(updatedCfg);
         notes.push(
           aiOn
-            ? `V4 AI 投委协同已开启（4h 高危事件避险：${defOn ? '开启' : '关闭'}）`
-            : 'V4 AI 投委协同已关闭（恢复 0 Token 纯数学四引擎）',
+            ? `量化组合 AI 投委协同已开启（4h 高危事件避险：${defOn ? '开启' : '关闭'}）`
+            : '量化组合 AI 投委协同已关闭（恢复 0 Token 纯数学四引擎）',
         );
       }
       traders.setAgentConfig(id, JSON.stringify(updatedCfg));

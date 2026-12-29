@@ -107,34 +107,34 @@ test('tgCompactModelTag 与 tgCompactCloseLabel 准确映射常见模型与平�
   assert.equal(tgCompactCloseLabel('liquidation', -10), '强平');
 });
 
-test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持 V4.5 四档与智能动态旗舰标签', () => {
-  // 缺省无档位时展示 0 Token · V4 机构组合
+test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持量化组合四档与智能动态旗舰标签', () => {
+  // 缺省无档位时展示 0 Token · 量化组合
   assert.deepEqual(tgCompactModelTag({ mode: 'portfolio_quant' }), {
-    label: '0 Token · V4 机构组合',
-    tiny: 'V4 机构',
+    label: '0 Token · 量化组合',
+    tiny: '量化组合',
     isFree: true,
   });
 
-  // 旗舰 adaptive 档位显式呈现「智能动态 · 旗舰」与紧凑短签「V4·动态」
+  // 旗舰 adaptive 档位显式呈现「智能动态 · 旗舰」与紧凑短签「组合·动态」
   assert.deepEqual(
     tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'adaptive' }),
     {
-      label: '0 Token · V4 机构组合 · 智能动态 · 旗舰',
-      tiny: 'V4·动态',
+      label: '0 Token · 量化组合 · 智能动态 · 旗舰',
+      tiny: '组合·动态',
       isFree: true,
     },
   );
   assert.equal(
     tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'conservative' }).label,
-    '0 Token · V4 机构组合 · 稳健 · 控波24%',
+    '0 Token · 量化组合 · 稳健 · 控波24%',
   );
   assert.equal(
     tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'balanced' }).tiny,
-    'V4·平衡',
+    '组合·平衡',
   );
   assert.equal(
     tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'aggressive' }).tiny,
-    'V4·进取',
+    '组合·进取',
   );
 
   // 开启可选 AI 投委协同后，展示绑定模型而非 0 Token
@@ -144,11 +144,11 @@ test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持 V4.5 四�
     portfolioAiAssistEnabled: true,
     modelId: 'workbuddy/deepseek-v4.1-flash',
   });
-  assert.ok(v4AiTag.label.startsWith('V4+AI · '));
+  assert.ok(v4AiTag.label.startsWith('量化组合+AI · '));
   assert.ok(v4AiTag.label.includes('DS4.1'));
-  assert.ok(v4AiTag.tiny.startsWith('V4·'));
+  assert.ok(v4AiTag.tiny.startsWith('组合·'));
 
-  // 未知、已废弃或空档位（含已否决的 turbo）安全回落 balanced，绝不把存量 V4 误标为 adaptive
+  // 未知、已废弃或空档位（含已否决的 turbo）安全回落 balanced，绝不把存量误标为 adaptive
   assert.equal(tgPortfolioQuantProfileLabel('adaptive').label, '智能动态 · 旗舰');
   assert.equal(tgPortfolioQuantProfileLabel('conservative').shortLabel, '稳健');
   assert.equal(tgPortfolioQuantProfileLabel('balanced').label, '平衡 · 控波32%');
@@ -158,7 +158,7 @@ test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持 V4.5 四�
   assert.equal(tgPortfolioQuantProfileLabel('turbo').id, 'balanced');
   assert.deepEqual(
     tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'turbo' }),
-    { label: '0 Token · V4 机构组合', tiny: 'V4 机构', isFree: true },
+    { label: '0 Token · 量化组合', tiny: '量化组合', isFree: true },
   );
 });
 

@@ -1,5 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import {
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   PORTFOLIO_QUANT_PROFILES,
   isPortfolioQuantProfileId,
   type V4AllocationOverviewItem,
@@ -580,14 +582,15 @@ export function V4PortfolioPanel({
   const useDenseSleeveRows = sleeves.length >= 3;
   const isFourSleeves = sleeves.length >= 4;
   const isV5Payload = (overview?.engineVersion ?? 2) >= 3;
+  const payloadVersionTag = isV5Payload ? PORTFOLIO_QUANT_ENGINE_VERSION : 'v4.5';
   const volControlTip = overview?.regime
     ? buildVolControlTooltip(overview.regime)
-    : `待首轮 ${isV5Payload ? 'V5' : 'V4.5'} 重算采样后展示组合年化波动率与控波缩放系数`;
+    : `待首轮重算采样（${payloadVersionTag}）后展示组合年化波动率与控波缩放系数`;
   const crisisClampTip = overview?.regime ? buildCrisisBetaClampTooltip(overview.regime) : '';
 
   return (
     <section
-      aria-label="V5 机构组合透视"
+      aria-label={`${PORTFOLIO_QUANT_BRAND_NAME}透视`}
       className={cn(
         'aq-detail-panel flex flex-col overflow-hidden rounded-xl border border-base-700 bg-base-900',
         fillHeight ? 'min-h-0 flex-1' : '',
@@ -610,6 +613,14 @@ export function V4PortfolioPanel({
           </h2>
           {overview && (
             <span
+              title={`${PORTFOLIO_QUANT_BRAND_NAME}引擎版本 ${payloadVersionTag}`}
+              className="num shrink-0 rounded border border-base-750 bg-base-850/90 px-1 py-px text-[10px] font-medium text-ink-lo"
+            >
+              {payloadVersionTag}
+            </span>
+          )}
+          {overview && (
+            <span
               title={`${overview.profileLabel} · 总杠杆上限 ≤${overview.maxGrossLeverage}x`}
               className={cn(
                 'num hidden shrink-0 rounded-md border px-1.5 py-px text-[10.5px] font-medium sm:inline-flex',
@@ -628,7 +639,7 @@ export function V4PortfolioPanel({
       {!overview ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-ink-lo">
           <Activity aria-hidden className="h-5 w-5 text-ink-faint" />
-          <p>{loading ? '正在加载 V5 机构组合状态…' : '等待首轮 4h 建仓后生成组合权重透视'}</p>
+          <p>{loading ? `正在加载${PORTFOLIO_QUANT_BRAND_NAME}状态…` : '等待首轮 4h 建仓后生成组合权重透视'}</p>
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden">
@@ -680,7 +691,7 @@ export function V4PortfolioPanel({
                 <div className="flex items-center gap-2 text-[11px] text-ink-lo">
                   <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-base-700 bg-base-850/90 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-lo">
                     <Scale aria-hidden className="h-3 w-3 shrink-0" />
-                    <span>{isV5Payload ? '待首轮 V5 重算采样' : '待首轮 V4.5 重算采样'}</span>
+                    <span>{`待首轮重算采样（${payloadVersionTag}）`}</span>
                   </span>
                   <span className="min-w-0 truncate text-[10.5px] text-ink-faint">
                     姿态与风控遥测将在首轮换仓后写入
@@ -728,7 +739,7 @@ export function V4PortfolioPanel({
                   title={
                     overview.regime
                       ? `平滑回撤制动：${overview.regime.drawdownBrakeLabel} · 当前相对高水位回撤 -${overview.regime.currentDrawdownPct.toFixed(2)}% · 生效仓位系数 ${Math.round(overview.regime.drawdownBrakeScale * 100)}%`
-                      : `待首轮 ${isV5Payload ? 'V5' : 'V4.5'} 重算采样后展示高水位回撤与制动系数`
+                      : `待首轮重算采样（${payloadVersionTag}）后展示高水位回撤与制动系数`
                   }
                 >
                   <div className="flex items-center gap-1 text-[10px] text-ink-faint">

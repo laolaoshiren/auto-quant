@@ -6,7 +6,9 @@ import {
   DEFAULT_PORTFOLIO_QUANT_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
+  PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   PORTFOLIO_QUANT_PROFILES,
   PORTFOLIO_QUANT_PROFILE_IDS,
   isAiDriven,
@@ -210,7 +212,7 @@ export function RiskProfileComparisonCards({
     return (
       <div
         role="radiogroup"
-        aria-label="V5 机构组合风控档位"
+        aria-label={`${PORTFOLIO_QUANT_BRAND_NAME}风控档位`}
         className="grid grid-cols-1 gap-2 sm:grid-cols-2"
       >
         {PORTFOLIO_QUANT_PROFILE_IDS.map((id) => {
@@ -396,7 +398,7 @@ const MODE_OPTIONS: ReadonlyArray<{
     id: 'portfolio_quant',
     label: MODE_LABEL.portfolio_quant,
     desc: '四引擎双池控波 · 资金费 3.0 + 趋势 3.0 + 5d 动量 + 资金流突破',
-    badge: '自研主力',
+    badge: `主力 · ${PORTFOLIO_QUANT_ENGINE_VERSION}`,
     badgeTone: 'up',
     icon: Layers,
   },
@@ -894,7 +896,7 @@ export function NewTraderModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
                     {mode === 'portfolio_quant'
-                      ? 'V5 机构四引擎风控档位（零 LLM · 双池控波 · 运行中可热切换）'
+                      ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位（${PORTFOLIO_QUANT_ENGINE_VERSION} · 零 LLM · 双池控波 · 运行中可热切换）`
                       : mode === 'quant'
                         ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
                         : '智能托管护栏档位对比（运行中可随时热切换）'}

@@ -1089,7 +1089,7 @@ test('TelegramBotController V4.5 机构组合总览/持仓/简报/赛马展示�
     );
     const ovRich = sent.find((s) => s.method === 'sendRichMessage')!;
     assert.ok(ovRich.text.includes('V4 旗舰自适应组合'));
-    assert.ok(ovRich.text.includes('0 Token · V4 机构组合 · 智能动态 · 旗舰'));
+    assert.ok(ovRich.text.includes('0 Token · 量化组合 · 智能动态 · 旗舰'));
     assert.ok(ovRich.text.includes('震荡套利收息') && ovRich.text.includes('自动侧重资金费收息'));
     assert.ok(ovRich.text.includes('资金费 2多1空 · 趋势 2多 · 动量 1多1空'));
     assert.ok(ovRich.text.includes('轻度减速 75%'), '激活中的回撤制动必须在总览显式提醒');
@@ -1140,7 +1140,7 @@ test('TelegramBotController V4.5 机构组合总览/持仓/简报/赛马展示�
       nowSec,
     );
     const raceModelEdit = sent.find((s) => s.method === 'editMessageText')!;
-    assert.ok(raceModelEdit.text.includes('V4·动态'));
+    assert.ok(raceModelEdit.text.includes('组合·动态'));
 
     // 5. 切为 HTML 回退路径，验证 /traders、启停管理、二次确认与执行进度全链路零 #id 泄露且 HTML 严格配对
     rejectRich = true;

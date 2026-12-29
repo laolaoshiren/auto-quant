@@ -42,7 +42,7 @@ const FOREIGN_BADGE_TIP = '该持仓由同交易所账户下的其他机器人�
 const FOREIGN_PROTECTION_TIP = '他机/手动持仓：不由本机器人管理止损单，请前往所属机器人或交易所查看保护状态。';
 const FOREIGN_CLOSE_TIP = '该持仓属于同账户其他机器人或交易所手动仓位，不支持从本机器人平仓。';
 const V4_REBALANCE_TP_TIP =
-  'V5 四引擎机构组合不挂固定窄止盈单：宏观趋势 3.0、资金费套利 3.0、5日横截面动量与资金流突破每 24h 持续分批调仓，随信号衰减与费率回归自动换仓落袋。';
+  '量化组合不挂固定窄止盈单：宏观趋势 3.0、资金费套利 3.0、5日横截面动量与资金流突破每 24h 持续分批调仓，随信号衰减与费率回归自动换仓落袋。';
 const V4_ACCRUED_FUNDING_TIP = '持仓期间累计未结资金费，平仓时统一结算入账，不重复计入';
 
 function formatPartialRealizedPnl(value: number): string {

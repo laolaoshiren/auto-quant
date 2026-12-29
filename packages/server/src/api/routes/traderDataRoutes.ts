@@ -1172,7 +1172,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
           marketRegimeVerdict: aiSnap?.marketRegimeVerdict || '待首轮复核',
           summary:
             aiSnap?.summary ||
-            '已开启 V4 AI 投委协同，将在下一次 24h 四引擎持续分批调仓或 4h 高危外部事件触发时介入复核。',
+            '已开启量化组合 AI 投委协同，将在下一次 24h 四引擎持续分批调仓或 4h 高危外部事件触发时介入复核。',
           adjustments: aiSnap?.adjustments ?? [],
           vetoCount: aiSnap?.vetoCount ?? 0,
           cutCount: aiSnap?.cutCount ?? 0,
@@ -1591,7 +1591,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
             postureSummary:
               regimeSnap?.postureSummary ||
               (v5Active
-                ? 'V5 四引擎 Dual-Pod 分舱控波就绪，按目标波动稳步复利'
+                ? '量化组合四引擎（v5.0）Dual-Pod 分舱控波就绪，按目标波动稳步复利'
                 : '资金费套利 2.0、宏观趋势 2.0 与 5d 跨截面动量三引擎就绪，按事前目标波动稳步复利'),
             riskScale: Number(effectiveRiskScale.toFixed(3)),
             realizedVolPct: regimeSnap?.realizedVolPct ?? null,

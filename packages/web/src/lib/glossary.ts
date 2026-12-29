@@ -25,7 +25,12 @@
  * 将来若要给服务端日志也用同一套名字，应当把这份表上移到 `@aq/shared`。
  */
 
-import { STRATEGY_PRESETS, type TraderMode } from '@aq/shared';
+import {
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
+  STRATEGY_PRESETS,
+  type TraderMode,
+} from '@aq/shared';
 
 /**
  * 四种运行模式的用户可见名称。
@@ -39,7 +44,7 @@ export const MODE_LABEL: Record<TraderMode, string> = {
   ai_managed: '智能托管',
   quant: '纯量化',
   ai_native: 'AI 原生',
-  portfolio_quant: 'V4 组合量化',
+  portfolio_quant: PORTFOLIO_QUANT_BRAND_NAME,
 };
 
 /** 一句话说明每种模式的**代价**（用户靠它决定"这台要不要一直开着"）。 */
@@ -49,7 +54,7 @@ export const MODE_HINT: Record<TraderMode, string> = {
   quant: '纯代码确定性量化引擎（0 Token、毫秒级执行）—— 复用 AI500 雷达与自适应 ATR 止损 / Maker 止盈 / 30s 机械保本追踪，零模型费用',
   ai_native: '实验模式：15 工具全权自由交易 + 旁路情报中枢 + 自进化策略手册，强制保留硬止损/防爆仓物理安全带，默认模拟盘运行',
   portfolio_quant:
-    'V5 机构全天候四引擎组合量化（0 Token · 旗舰智能动态档）：资金费套利 3.0（24h 分批）+ 宏观趋势 3.0（24h）+ 5日横截面动量（24h）+ 资金流突破（24h），Dual-Pod 分舱控波、方向优先回撤制动、危机贝塔护盾、16%–24% 波动自适应止损与智能挂单省费',
+    `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} · 0 Token · 旗舰智能动态档）：资金费套利 3.0（24h 分批）+ 宏观趋势 3.0（24h）+ 5日横截面动量（24h）+ 资金流突破（24h），Dual-Pod 分舱控波、方向优先回撤制动、危机贝塔护盾、16%–24% 波动自适应止损与智能挂单省费`,
 };
 
 /** 页面名登记（导航、标题、返回链接、FAQ 全部取这里）。 */

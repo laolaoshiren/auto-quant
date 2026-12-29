@@ -364,7 +364,7 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
       },
     );
 
-    assert.ok(msg.includes('V4组合量化 #1'));
+    assert.ok(msg.includes('量化组合 #1'));
     // 100 U 小资金平权：自动跳过 BTCUSDT（minNotional=100 > 25U），反样本一律拦截，且分散开仓 ≥ 8 腿
     for (const forbidden of ['BTCUSDT', immatureOnboardSym, shortHistorySym, spikeOnlySym]) {
       assert.equal(

@@ -2,6 +2,8 @@ import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
+  PORTFOLIO_QUANT_BRAND_NAME,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   PORTFOLIO_QUANT_PROFILES,
   PORTFOLIO_QUANT_PROFILE_IDS,
   isManagedRiskProfileId,
@@ -80,7 +82,7 @@ export function managedRiskProfileTitle(
     const v4 = PORTFOLIO_QUANT_PROFILES[id];
     const targetVolPct = Math.round(v4.targetPortAnnVol * 100);
     return (
-      `V5 机构组合（四引擎 · 双池控波）· ${v4.label}：目标年化波动 ${targetVolPct}% · 动态杠杆 ≤ ${v4.maxGrossLeverage}x · 安全逐仓 ≤ ${v4.maxLeverage}× · ` +
+      `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} · 四引擎双池控波）· ${v4.label}：目标年化波动 ${targetVolPct}% · 动态杠杆 ≤ ${v4.maxGrossLeverage}x · 安全逐仓 ≤ ${v4.maxLeverage}× · ` +
       `方向优先回撤制动 ${v4.ddBrakeStartPct}%→${v4.ddBrakeEndPct}%（底仓 ${Math.round(v4.ddBrakeFloor * 100)}%，方向 ${Math.round(v4.ddBrakeDirFloor * 100)}% / 中性 ${Math.round(v4.ddBrakeNeutFloor * 100)}%）· ` +
       `单币敞口 ≤ ${Math.round(v4.maxSingleWeight * 100)}% · 波动自适应止损 ${v4.catastropheStopMinPct}%–${v4.catastropheStopMaxPct}% · ` +
       `保证金 ≤ ${v4.maxMarginUsage}% · 日亏熔断 ${v4.maxDailyLossPercent}% / 总回撤 ${v4.maxTotalDrawdownPercent}%。`
@@ -185,7 +187,7 @@ export function ManagedRiskInlineSwitcher({
   const segmentGroup = (
     <div
       role="group"
-      aria-label={v4Spec ? 'V5 机构组合风控档位' : '智能托管风险护栏档位'}
+      aria-label={v4Spec ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位` : '智能托管风险护栏档位'}
       className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-base-750 bg-base-950/70 p-0.5"
     >
       {profileIds.map((id) => {
