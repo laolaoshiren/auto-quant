@@ -534,7 +534,7 @@ function prettifyModelLeaf(rawModel: string): { label: string; tiny: string; isF
   };
 }
 
-/** 解析 V4.5 组合量化风险档位的 Telegram 展示标签（缺省安全回落 `balanced`，零飘移存量机器人）。 */
+/** 解析 V4.5 / V5 组合量化四档（严格 4 档无 turbo）的 Telegram 展示标签（缺省安全回落 `balanced`，零飘移存量机器人）。 */
 export function tgPortfolioQuantProfileLabel(
   profile?: TraderRiskProfileId | string | null,
 ): {
