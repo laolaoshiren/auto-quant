@@ -168,6 +168,14 @@ export interface SmartExecutionContext {
   orderFillBus?: OrderFillBus;
   /** 可选 BBO 盘口源（默认优先 0 权重共享 `@bookTicker` WS，回落 `market.bookTicker`）。 */
   bookTickerSource?: BookTickerSource;
+  /**
+   * 是否允许访问进程共享的币安 `SharedMarketStreams` / `SharedMarketPulse`（默认 `true`）。
+   * 非币安交易所（如 Gate.io）必须传 `false`（或传入非 `'binance'` 的 `exchangeKey`），
+   * 杜绝币安 BBO / WS 订阅跨所污染。
+   */
+  useSharedBinanceStreams?: boolean;
+  /** 交易所标识（如 `'binance'` / `'gate'`）；非 `'binance'` 时自动禁用币安共享流。 */
+  exchangeKey?: string;
   /** 可选模拟盘实时成交价提供者（供单测确定性注入；生产默认 WS 脉冲 → bookTicker → markPrice）。 */
   getPaperLivePrice?: (symbol: string) => Promise<number | null> | number | null;
   /** 可选模拟盘完整盘口+成交额快照提供者（供 `PaperOrderBookMatcher` 确定性测试队列成交）。 */
@@ -205,6 +213,10 @@ export interface SmartExecutionInput {
   orderFillBus?: OrderFillBus;
   /** V5：覆盖上下文中的 `BookTickerSource`。 */
   bookTickerSource?: BookTickerSource;
+  /** V5：覆盖上下文中的 `useSharedBinanceStreams`（非币安交易所必须为 `false`）。 */
+  useSharedBinanceStreams?: boolean;
+  /** V5：覆盖上下文中的 `exchangeKey`。 */
+  exchangeKey?: string;
   /** V5：是否入场腿（默认 `purpose === 'entry'`，决定漂移拒绝追顶与耐心默认时长）。 */
   isEntry?: boolean;
   /** V5：硬逆向漂移封顶（bps；默认主流 15 bp / 山寨 25 bp）。 */
@@ -547,25 +559,50 @@ export function computeAdverseDriftBps(
     : ((initialMid - currentPrice) / initialMid) * 10_000;
 }
 
+/** 判定当前执行上下文是否允许读取/订阅币安进程共享流（Gate.io 等非币安交易所恒返回 `false`）。 */
+function shouldUseSharedBinanceStreams(
+  override?: { useSharedBinanceStreams?: boolean; exchangeKey?: string },
+  ctx?: { useSharedBinanceStreams?: boolean; exchangeKey?: string },
+): boolean {
+  if (override?.useSharedBinanceStreams !== undefined) return override.useSharedBinanceStreams;
+  if (typeof override?.exchangeKey === 'string' && override.exchangeKey.trim().length > 0) {
+    return override.exchangeKey.trim().toLowerCase() === 'binance';
+  }
+  if (ctx?.useSharedBinanceStreams !== undefined) return ctx.useSharedBinanceStreams;
+  if (typeof ctx?.exchangeKey === 'string' && ctx.exchangeKey.trim().length > 0) {
+    return ctx.exchangeKey.trim().toLowerCase() === 'binance';
+  }
+  return true;
+}
+
 /**
  * 读取实时 BBO：
- * 1. 优先自定义 `bookTickerSource`（或 0 权重进程共享定向 `@bookTicker` WS，当 `!bypassCache` 时）；
- * 2. 回落 `market.bookTicker(sym)`（支持 Gate `bypassCache`）；
- * 3. 回落 L2 `orderBookDepth(sym, 5)`；
- * 4. 最终回落 `markPrice ± 1 tick`。
+ * 1. 优先自定义 `bookTickerSource`（提供后严禁回读币安共享流，即使 `bypassCache: true`）；
+ * 2. 仅当允许币安共享流（`useSharedBinanceStreams !== false` 且 `exchangeKey === 'binance'`）时读 0 权重共享 `@bookTicker` WS；
+ * 3. 回落 `market.bookTicker(sym)`（支持 Gate `bypassCache`）；
+ * 4. 回落 L2 `orderBookDepth(sym, 5)`；
+ * 5. 最终回落 `markPrice ± 1 tick`。
  */
 export async function fetchLiveBbo(
   ctx: Pick<SmartExecutionContext, 'market' | 'broker' | 'registry'> & {
     bookTickerSource?: BookTickerSource;
+    useSharedBinanceStreams?: boolean;
+    exchangeKey?: string;
   },
   symbol: string,
   fallbackPrice: number,
-  options?: { bypassCache?: boolean; bookTickerSource?: BookTickerSource },
+  options?: {
+    bypassCache?: boolean;
+    bookTickerSource?: BookTickerSource;
+    useSharedBinanceStreams?: boolean;
+    exchangeKey?: string;
+  },
 ): Promise<LiveBboQuote | null> {
   const sym = normalizeSymbol(symbol);
   if (!sym) return null;
   const bypassCache = options?.bypassCache === true;
   const sourceFn = options?.bookTickerSource ?? ctx.bookTickerSource;
+  const useSharedBinance = shouldUseSharedBinanceStreams(options, ctx);
 
   if (typeof sourceFn === 'function') {
     const ticker = await Promise.resolve(sourceFn(sym, { bypassCache })).catch(() => null);
@@ -586,10 +623,10 @@ export async function fetchLiveBbo(
         ...(typeof ticker.askQty === 'number' && Number.isFinite(ticker.askQty) && ticker.askQty >= 0
           ? { askQty: ticker.askQty }
           : {}),
-        source: 'wsBookTicker',
+        source: useSharedBinance ? 'wsBookTicker' : 'bookTicker',
       };
     }
-  } else {
+  } else if (useSharedBinance) {
     // 0 权重进程共享定向 `@bookTicker` WS（live 时实时推流，绕过缓存时要求 <= 1000ms 超新鲜快照）
     const wsSnap = getSharedMarketStreams().getLiveBookTicker(sym, bypassCache ? 1_000 : 5_000);
     if (
@@ -881,6 +918,7 @@ async function readPaperTick(
   side: 'BUY' | 'SELL',
   nowMs: number,
   bookTickerSource?: BookTickerSource,
+  useSharedBinance = true,
 ): Promise<PaperBookTick> {
   if (typeof ctx.paperBookSource === 'function') {
     const custom = await Promise.resolve(ctx.paperBookSource(symbol)).catch(() => null);
@@ -898,8 +936,13 @@ async function readPaperTick(
   const wsBook =
     typeof bookTickerSource === 'function'
       ? await Promise.resolve(bookTickerSource(symbol, { bypassCache: false })).catch(() => null)
-      : getSharedMarketStreams().getLiveBookTicker(symbol, 5_000);
-  const wsPulsePrice = getSharedMarketPulse().getFreshPrice(symbol, 15_000);
+      : useSharedBinance
+        ? getSharedMarketStreams().getLiveBookTicker(symbol, 5_000)
+        : null;
+  const wsPulsePrice =
+    typeof bookTickerSource === 'function' || !useSharedBinance
+      ? null
+      : getSharedMarketPulse().getFreshPrice(symbol, 15_000);
 
   if (wsBook && wsBook.bidPrice > 0 && wsBook.askPrice > 0) {
     return {
@@ -979,7 +1022,11 @@ export async function executeMakerFirstOrder(
   const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT);
   const sleep = ctx.sleep ?? defaultSleep;
   const bookTickerSource = input.bookTickerSource ?? ctx.bookTickerSource;
-  const fillBus = input.orderFillBus ?? ctx.orderFillBus ?? getSharedMarketStreams().orderFillBus;
+  const useSharedBinance = shouldUseSharedBinanceStreams(input, ctx);
+  const fillBus =
+    input.orderFillBus ??
+    ctx.orderFillBus ??
+    (useSharedBinance ? getSharedMarketStreams().orderFillBus : null);
   const useVirtualClock = typeof ctx.sleep === 'function';
   const isMajor = isMajorSymbol(symbol);
 
@@ -1107,7 +1154,10 @@ export async function executeMakerFirstOrder(
       /* ------------------------------------------------------------------ */
       /*  分支 A：模拟盘校准零 RNG 撮合（PaperOrderBookMatcher + 6s 队列保留） */
       /* ------------------------------------------------------------------ */
-      const bbo0 = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, { bookTickerSource });
+      const bbo0 = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
+        bookTickerSource,
+        useSharedBinanceStreams: useSharedBinance,
+      });
       initialMid = midOfBbo(bbo0, input.fallbackPrice);
       const pegInfo0 = bbo0
         ? computeAdaptivePassivePeg(ctx.registry, symbol, input.side, bbo0, { enableInsideSpread })
@@ -1146,7 +1196,11 @@ export async function executeMakerFirstOrder(
         let wsWakeResolve: (() => void) | null = null;
         let wsFilledEarly = false;
         const unsubWs =
-          !useVirtualClock && typeof ctx.getPaperLivePrice !== 'function' && typeof ctx.paperBookSource !== 'function'
+          useSharedBinance &&
+          typeof bookTickerSource !== 'function' &&
+          !useVirtualClock &&
+          typeof ctx.getPaperLivePrice !== 'function' &&
+          typeof ctx.paperBookSource !== 'function'
             ? getSharedMarketStreams().onBookTickerUpdate(symbol, (snap: SharedBookTickerSnapshot) => {
                 const m = matcher.onTick({
                   nowMs: snap.updatedAtMs || Date.now(),
@@ -1209,7 +1263,14 @@ export async function executeMakerFirstOrder(
               break;
             }
 
-            const tick = await readPaperTick(ctx, symbol, input.side, currentNowMs(), bookTickerSource);
+            const tick = await readPaperTick(
+              ctx,
+              symbol,
+              input.side,
+              currentNowMs(),
+              bookTickerSource,
+              useSharedBinance,
+            );
             const match = matcher.onTick(tick);
             if (match.filled) {
               filledHere = true;
@@ -1223,6 +1284,7 @@ export async function executeMakerFirstOrder(
               nextRepegAtElapsed = nowElapsed + repegIntervalMs;
               const bboNow = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
                 bookTickerSource,
+                useSharedBinanceStreams: useSharedBinance,
               });
               if (bboNow) {
                 const curMid = midOfBbo(bboNow, initialMid);
@@ -1325,7 +1387,10 @@ export async function executeMakerFirstOrder(
       /* ------------------------------------------------------------------ */
       /*  分支 B：实盘 Post-Only LIMIT GTX（WS OrderFillBus + 6s 队列保留）   */
       /* ------------------------------------------------------------------ */
-      const bbo0 = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, { bookTickerSource });
+      const bbo0 = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
+        bookTickerSource,
+        useSharedBinanceStreams: useSharedBinance,
+      });
       initialMid = midOfBbo(bbo0, input.fallbackPrice);
       const pegInfo0 = bbo0
         ? computeAdaptivePassivePeg(ctx.registry, symbol, input.side, bbo0, { enableInsideSpread })
@@ -1402,6 +1467,7 @@ export async function executeMakerFirstOrder(
                   const freshBbo = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
                     bypassCache: true,
                     bookTickerSource,
+                    useSharedBinanceStreams: useSharedBinance,
                   });
                   const freshBase = freshBbo
                     ? computePassivePegPrice(ctx.registry, symbol, input.side, freshBbo)
@@ -1490,6 +1556,7 @@ export async function executeMakerFirstOrder(
                   const freshBbo = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
                     bypassCache: true,
                     bookTickerSource,
+                    useSharedBinanceStreams: useSharedBinance,
                   });
                   const freshBase = freshBbo
                     ? computePassivePegPrice(ctx.registry, symbol, input.side, freshBbo)
@@ -1568,7 +1635,7 @@ export async function executeMakerFirstOrder(
         }
 
         // 托管该挂单（供 WS 侧抑制冗余对账）
-        fillBus.markOrderManaged(ctx.traderId, activePlaced.id, activeClientId);
+        fillBus?.markOrderManaged(ctx.traderId, activePlaced.id, activeClientId);
         let lastKnownExecQty = activePlaced.executedQty > 0 ? activePlaced.executedQty : 0;
         let lastKnownAvgPrice = activePlaced.avgPrice > 0 ? activePlaced.avgPrice : pegPrice;
         let lastKnownRaw: unknown = activePlaced.raw;
@@ -1578,20 +1645,20 @@ export async function executeMakerFirstOrder(
         let earlyExitSweep = false;
         let nextRepegAtElapsed = elapsedMs() + repegIntervalMs;
 
-        const wsLive = fillBus.isUserStreamLive(ctx.traderId) || Boolean(input.orderFillBus || ctx.orderFillBus);
-
         try {
           while (!aborted && elapsedMs() < patienceMs) {
             const leftMs = patienceMs - elapsedMs();
             if (leftMs <= 0) break;
 
+            // P0 修复：每轮动态读取真实 WS 存活态，杜绝因传入 orderFillBus 实例把非 live（Gate.io / WS 断线）误判成 live 导致 REST 兜底死代码！
+            const wsLive = fillBus ? fillBus.isUserStreamLive(ctx.traderId) : false;
             const timeToRepeg = Math.max(1, nextRepegAtElapsed - elapsedMs());
             const waitSlice = wsLive
               ? Math.min(leftMs, timeToRepeg)
               : Math.min(leftMs, restPollIntervalMs);
 
             let wsTerminal: OrderFillUpdate | null = null;
-            if (wsLive && !useVirtualClock) {
+            if (wsLive && fillBus && !useVirtualClock) {
               wsTerminal = await fillBus.waitForOrderTerminal(
                 ctx.traderId,
                 activeClientId,
@@ -1606,8 +1673,9 @@ export async function executeMakerFirstOrder(
             } else {
               // 同步检查是否已有缓存 WS 终态（即便注入了 custom sleep 也能命中 WS 推送）
               const cachedWs =
-                fillBus.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
-                fillBus.getLatestOrderUpdate(ctx.traderId, activePlaced.id);
+                fillBus?.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
+                fillBus?.getLatestOrderUpdate(ctx.traderId, activePlaced.id) ??
+                null;
               if (cachedWs?.terminal) {
                 wsTerminal = cachedWs;
               } else {
@@ -1623,8 +1691,9 @@ export async function executeMakerFirstOrder(
                   break;
                 }
                 const afterSleepWs =
-                  fillBus.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
-                  fillBus.getLatestOrderUpdate(ctx.traderId, activePlaced.id);
+                  fillBus?.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
+                  fillBus?.getLatestOrderUpdate(ctx.traderId, activePlaced.id) ??
+                  null;
                 if (afterSleepWs?.terminal) {
                   wsTerminal = afterSleepWs;
                 }
@@ -1674,8 +1743,8 @@ export async function executeMakerFirstOrder(
               break;
             }
 
-            // WS 非 live 时走低频 REST 轮询兜底
-            if (!wsLive) {
+            // WS 非 live 时（含等待切片期间中途断流）立即走低频 REST 轮询兜底
+            if (!wsLive || !(fillBus?.isUserStreamLive(ctx.traderId) ?? false)) {
               const latest = await ctx.broker.getOrder(symbol, activePlaced.id).catch(() => null);
               if (latest) {
                 const execQty = Number(latest.executedQty) || 0;
@@ -1731,6 +1800,7 @@ export async function executeMakerFirstOrder(
               nextRepegAtElapsed = nowElapsed + repegIntervalMs;
               const bboNow = await fetchLiveBbo(ctx, symbol, input.fallbackPrice, {
                 bookTickerSource,
+                useSharedBinanceStreams: useSharedBinance,
               });
               if (bboNow) {
                 const curMid = midOfBbo(bboNow, initialMid);
@@ -1815,8 +1885,9 @@ export async function executeMakerFirstOrder(
               (postCancel.status === 'NEW' || postCancel.status === 'PARTIALLY_FILLED');
             if ((!cancelOk && postCancel === null) || stillLive) {
               const wsSnapshot =
-                fillBus.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
-                fillBus.getLatestOrderUpdate(ctx.traderId, activePlaced.id);
+                fillBus?.getLatestOrderUpdate(ctx.traderId, activeClientId) ??
+                fillBus?.getLatestOrderUpdate(ctx.traderId, activePlaced.id) ??
+                null;
               const unknownExecQty = Math.max(
                 lastKnownExecQty,
                 Number(postCancel?.executedQty ?? 0) || 0,
@@ -1948,7 +2019,7 @@ export async function executeMakerFirstOrder(
             }
           }
         } finally {
-          fillBus.unmarkOrderManaged(ctx.traderId, activePlaced.id, activeClientId);
+          fillBus?.unmarkOrderManaged(ctx.traderId, activePlaced.id, activeClientId);
         }
 
         if (aborted) break;
@@ -2258,8 +2329,9 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
 
   const placeConcurrency = Math.max(1, Math.floor(options.placeConcurrency ?? BATCH_PLACE_CONCURRENCY));
   const placeSem = new SimpleSemaphore(placeConcurrency);
-  const streams = options.sharedStreams ?? getSharedMarketStreams();
-  const ownerId = options.bookTickerOwnerId?.trim() || '';
+  const useSharedBinance = shouldUseSharedBinanceStreams(undefined, ctx);
+  const ownerId = useSharedBinance ? (options.bookTickerOwnerId?.trim() || '') : '';
+  const streams = ownerId ? (options.sharedStreams ?? getSharedMarketStreams()) : null;
   const marginBuffer =
     typeof options.marginReserveBuffer === 'number' &&
     Number.isFinite(options.marginReserveBuffer) &&
@@ -2271,7 +2343,7 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
   let remainingMarginUsd = useMarginReserve ? Math.max(0, options.availableMarginUsd!) : Number.POSITIVE_INFINITY;
 
   const uniqueSymbols = [...new Set(legs.map((l) => normalizeSymbol(l.input.symbol) || l.input.symbol))];
-  if (ownerId && uniqueSymbols.length > 0) {
+  if (ownerId && streams && uniqueSymbols.length > 0) {
     streams.acquireBookTickers(ownerId, uniqueSymbols);
   }
 
@@ -2459,7 +2531,7 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
     }
   } finally {
     batchAbort.cleanup();
-    if (ownerId) {
+    if (ownerId && streams) {
       streams.releaseBookTickers(ownerId);
     }
   }

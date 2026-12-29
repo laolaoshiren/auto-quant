@@ -39,6 +39,7 @@ import {
   type Timeframe,
 } from '@aq/shared';
 import type { ExchangePosition } from '../binance/broker.js';
+import type { BookTickerSnapshot } from '../binance/market.js';
 import type { BrokerPort } from './brokerPort.js';
 import type { PositionSide } from '@aq/shared';
 import type { AccountState } from '../binance/account.js';
@@ -68,8 +69,13 @@ import {
   type DynamicRiskThrottleResult,
 } from '../risk/drawdownThrottle.js';
 import {
+  resolveManagedBreakevenParams,
+  shouldMoveStopToBreakeven,
+} from '../risk/breakeven.js';
+import {
   checkCircuitBreakers,
   RiskEngine,
+  shouldCloseForDrawdown,
   type CircuitBreakerVerdict,
   type ManagedEntryGuardContext,
   type ManagedWideTrailFloor,
@@ -112,6 +118,7 @@ import {
   aiModels,
   decisions as decisionStore,
   equity as equityStore,
+  exchanges,
   marginOf,
   normalizeMarginMode,
   orderIdIn,
@@ -429,6 +436,8 @@ function formatManagedIntelSummary(brief: IntelBriefResult | null | undefined): 
 }
 
 export interface AutoTraderRuntimeDeps extends AutoTraderDeps {
+  /** 可选：显式指定交易所标识（如 `'binance'` / `'gate'`）；缺省时按 `trader.exchangeAccountId` 查库与行情实例特征自动识别。 */
+  exchangeKey?: string;
   /** 可选：模拟盘未平仓位已结算未平资金费提供者（仅 dryRun 生效，缺省 0）。 */
   getOpenAccruedFunding?: (traderId: number, positions: readonly PositionRow[]) => number;
   /** 可选：智能执行（Maker-First / 紧急市价）单腿遥测钩子，供 V4 周期汇总持久化 `executionStats`。 */
@@ -690,8 +699,11 @@ export class AutoTrader {
   private cycleSmartExecutions: SmartExecutionTelemetryEvent[] = [];
   /** 停机信号控制器（`stop()` 瞬间 0ms 唤醒所有挂单协程并并行撤单复核）。 */
   private readonly stopAbortController = new AbortController();
-  /** V5 活跃 Maker GTX 挂单按标的索引（供 30s 止损守卫与手工平仓 0ms 精准抢占取消）。 */
-  private readonly activeMakerLegs = new Map<string, AbortController>();
+  /** V5 活跃 Maker GTX 挂单按标的索引（供 30s 止损守卫与手工平仓 0ms 精准抢占并等待撤单结算排空）。 */
+  private readonly activeMakerLegs = new Map<
+    string,
+    { controller: AbortController; done: Promise<void>; resolveDone: () => void }
+  >();
 
   constructor(private readonly deps: AutoTraderRuntimeDeps) {
     // Resume numbering so the audit trail stays continuous across restarts.
@@ -1489,6 +1501,8 @@ export class AutoTrader {
       done = resolve;
     });
     try {
+      // P1 修复：锁外先对即将被 30s 守卫触及的活跃 Maker GTX 腿执行抢占 + 排空等待（零死锁，避免锁内 fire-and-forget 竞态）
+      await this.preemptGuardAffectedActiveMakerLegs('guard_tick');
       await this.withExchangeWriteLock(() =>
         runMechanicalGuardTick({
           traderId: this.deps.trader.id,
@@ -3035,6 +3049,7 @@ export class AutoTrader {
     const config = this.effectiveConfig();
 
     /* --- 1..3.5. Authoritative state + reconcile + mechanical guards (inside write lock) --- */
+    await this.preemptGuardAffectedActiveMakerLegs('cycle_guard');
     const { account, closedByGuard } = await this.withExchangeWriteLock(async () => {
       /* --- 1. Authoritative account state ---------------------------------- */
       const nextAccount = await this.deps.broker.getAccountState();
@@ -6893,44 +6908,258 @@ export class AutoTrader {
     return events;
   }
 
-  /** 登记某个标的当前活跃的 Maker GTX 挂单控制器，供 30s 守卫 / 手工平仓 / 停机精准抢占取消。 */
-  private registerActiveMakerLeg(symbol: string, controller: AbortController): () => void {
+  /** 登记某个标的当前活跃的 Maker GTX 挂单控制器与排空 Promise，供 30s 守卫 / 手工平仓 / 停机精准抢占并等待结算收尾。 */
+  private registerActiveMakerLeg(
+    symbol: string,
+    controller: AbortController,
+    externalDone?: Promise<void>,
+  ): () => void {
     const norm = normalizeSymbol(symbol) || symbol;
     const prev = this.activeMakerLegs.get(norm);
-    if (prev && prev !== controller && !prev.signal.aborted) {
-      prev.abort('superseded');
+    if (prev && prev.controller !== controller && !prev.controller.signal.aborted) {
+      prev.controller.abort('superseded');
     }
-    this.activeMakerLegs.set(norm, controller);
+    let resolveDone!: () => void;
+    const internalDone = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const done = externalDone
+      ? Promise.allSettled([internalDone, externalDone]).then(() => undefined)
+      : internalDone;
+    const entry = { controller, done, resolveDone };
+    this.activeMakerLegs.set(norm, entry);
+    let settled = false;
     return () => {
-      if (this.activeMakerLegs.get(norm) === controller) {
+      if (settled) return;
+      settled = true;
+      if (this.activeMakerLegs.get(norm) === entry) {
         this.activeMakerLegs.delete(norm);
       }
+      resolveDone();
     };
   }
 
-  /** 抢占取消指定标的正在锁外等待的活跃 Maker GTX 挂单（0ms 唤醒撤单核查）。 */
+  /** 非阻塞抢占取消指定标的正在锁外等待的活跃 Maker GTX 挂单（锁内二次兜底，不提前删除登记项以供外层排空）。 */
   private preemptActiveMakerLeg(symbol: string, reason = 'preempted'): boolean {
     const norm = normalizeSymbol(symbol) || symbol;
     const active = this.activeMakerLegs.get(norm);
     if (!active) return false;
-    this.activeMakerLegs.delete(norm);
-    if (!active.signal.aborted) {
-      active.abort(reason);
+    if (!active.controller.signal.aborted) {
+      active.controller.abort(reason);
     }
     return true;
   }
 
+  private awaitWithTimeout(promise: Promise<void>, timeoutMs: number): Promise<void> {
+    const cap = Math.max(1, timeoutMs);
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, cap);
+      timer.unref?.();
+      promise.then(finish, finish);
+    });
+  }
+
+  /**
+   * 抢占取消指定标的正在锁外等待的活跃 Maker GTX 挂单，并等待其撤单复核与 `onLegSettled` 完整落账（带超时上限）。
+   *
+   * ⚠️ **零死锁不变量**：绝不可在已持有 `withExchangeWriteLock` 时 await `entry.done`
+   * （被中止的 Maker 腿在 `onLegSettled` 中同样需要获取 `withExchangeWriteLock`）。
+   */
+  private async preemptAndDrainActiveMakerLeg(
+    symbol: string,
+    reason = 'preempted',
+    timeoutMs = 5_000,
+  ): Promise<void> {
+    const norm = normalizeSymbol(symbol) || symbol;
+    const entry = this.activeMakerLegs.get(norm);
+    if (!entry) return;
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(reason);
+    }
+    if (this.writeLockCtx.getStore() === true) return;
+    await this.awaitWithTimeout(entry.done, timeoutMs);
+  }
+
+  /** 并行抢占取消全部（或指定标的集合的）活跃 Maker GTX 挂单，并在写锁外等待其撤单与结算排空。 */
+  private async preemptAndDrainAllActiveMakerLegs(
+    reason = 'preempted',
+    symbols?: Iterable<string>,
+    timeoutMs = 5_000,
+  ): Promise<void> {
+    const entries: Array<{ controller: AbortController; done: Promise<void> }> = [];
+    if (symbols) {
+      const seen = new Set<string>();
+      for (const raw of symbols) {
+        const norm = normalizeSymbol(raw) || raw;
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        const entry = this.activeMakerLegs.get(norm);
+        if (entry) entries.push(entry);
+      }
+    } else {
+      entries.push(...this.activeMakerLegs.values());
+    }
+    if (entries.length === 0) return;
+    for (const entry of entries) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(reason);
+      }
+    }
+    if (this.writeLockCtx.getStore() === true) return;
+    const allDone = Promise.allSettled(entries.map((e) => e.done)).then(() => undefined);
+    await this.awaitWithTimeout(allDone, timeoutMs);
+  }
+
+  /**
+   * 锁外预检 30s 机械守卫（回撤守卫 / 模拟盘止损止盈结算 / 保本移动止损 / 论点硬检查）将触及哪些持仓标的，
+   * 仅对同时存在活跃 Maker GTX 挂单且即将触发守卫的标的执行「抢占 + 排空等待」，再进入 `withExchangeWriteLock`。
+   */
+  private async preemptGuardAffectedActiveMakerLegs(reason = 'guard_tick'): Promise<void> {
+    if (this.activeMakerLegs.size === 0) return;
+    if (this.writeLockCtx.getStore() === true) return;
+
+    const traderId = this.deps.trader.id;
+    const openWithActiveMaker = positionStore
+      .open(traderId)
+      .filter((p) => this.activeMakerLegs.has(normalizeSymbol(p.symbol) || p.symbol));
+    if (openWithActiveMaker.length === 0) return;
+
+    const cfg = this.effectiveConfig();
+    const drawdownEnabled = Boolean(cfg.drawdownGuard?.enabled && cfg.drawdownGuard.activationPercent > 0);
+    const breakevenEnabled = cfg.riskControl.breakevenTriggerPercent > 0;
+    const isManagedV2 = usesManagedRadar(this.deps.trader.mode);
+    if (!this.isDryRun && !drawdownEnabled && !breakevenEnabled && !isManagedV2) return;
+
+    const livePositions = await this.effectivePositions().catch(() => [] as ExchangePosition[]);
+    const liveBySymbol = new Map(livePositions.map((p) => [p.symbol, p]));
+    const affected = new Set<string>();
+    const configuredTrail = cfg.riskControl.trailingStopPercent;
+    const managedParams = isManagedV2 ? resolveManagedBreakevenParams(cfg, configuredTrail) : null;
+
+    for (const local of openWithActiveMaker) {
+      const norm = normalizeSymbol(local.symbol) || local.symbol;
+      const live = liveBySymbol.get(local.symbol);
+      const mark = live?.markPrice ?? 0;
+
+      if (this.isDryRun && mark > 0) {
+        const isLong = local.side === 'long';
+        const hitStop =
+          local.stop_loss !== null &&
+          local.stop_loss > 0 &&
+          (isLong ? mark <= local.stop_loss : mark >= local.stop_loss);
+        const hitTp =
+          local.take_profit !== null &&
+          local.take_profit > 0 &&
+          (isLong ? mark >= local.take_profit : mark <= local.take_profit);
+        if (hitStop || hitTp) {
+          affected.add(norm);
+          continue;
+        }
+      }
+
+      if (live && drawdownEnabled) {
+        const peakPnlPercent = Math.max(local.peak_pnl_percent ?? 0, live.unrealizedPnlPercent);
+        const view: PositionView = {
+          ...this.toPositionView(local, new Map()),
+          markPrice: live.markPrice,
+          unrealizedPnl: live.unrealizedPnl,
+          unrealizedPnlPercent: live.unrealizedPnlPercent,
+          peakPnlPercent,
+        };
+        if (shouldCloseForDrawdown(view, cfg).close) {
+          affected.add(norm);
+          continue;
+        }
+      }
+
+      if (live && breakevenEnabled) {
+        const activeThesis = isManagedV2 ? managedThesisStore.getActive(traderId, local.symbol) : null;
+        const beVerdict = shouldMoveStopToBreakeven({
+          side: local.side === 'short' ? 'short' : 'long',
+          entryPrice: local.entry_price,
+          currentStop: local.stop_loss,
+          markPrice: live.markPrice,
+          unrealizedPnlPercent: live.unrealizedPnlPercent,
+          triggerPercent: cfg.riskControl.breakevenTriggerPercent,
+          trailPercent: managedParams ? managedParams.trailFloorPct : configuredTrail,
+          ...(managedParams
+            ? {
+                breakevenTriggerR: managedParams.breakevenTriggerR,
+                minBreakevenPriceMovePct: managedParams.minBreakevenPriceMovePct,
+                maxBreakevenPriceMovePct: managedParams.maxBreakevenPriceMovePct,
+                breakevenFeeBufferPct: managedParams.breakevenFeeBufferPct,
+                minBreakevenBreathingAtr: managedParams.minBreakevenBreathingAtr,
+                profitLockTriggerR: managedParams.profitLockTriggerR,
+                profitLockFloorR: managedParams.profitLockFloorR,
+                trailTriggerR: managedParams.trailTriggerR,
+                initialStopLoss: activeThesis?.initialStopLoss ?? local.stop_loss,
+                atr15mPct: this.lastAtr15mBySymbol.get(norm) ?? null,
+                trailAtrMultiplier: managedParams.trailAtrMultiplier,
+              }
+            : {}),
+        });
+        if (beVerdict.move && beVerdict.newStop !== null) {
+          affected.add(norm);
+          continue;
+        }
+      }
+
+      if (isManagedV2 && managedThesisStore.getActive(traderId, local.symbol)) {
+        affected.add(norm);
+      }
+    }
+
+    if (affected.size > 0) {
+      await this.preemptAndDrainAllActiveMakerLegs(reason, affected);
+    }
+  }
+
   /** 停机或周期中止时并行唤醒并取消全部活跃 Maker GTX 挂单。 */
   private abortAllActiveMakerLegs(reason = 'stop'): void {
-    for (const [sym, ctrl] of this.activeMakerLegs.entries()) {
-      this.activeMakerLegs.delete(sym);
-      if (!ctrl.signal.aborted) {
-        ctrl.abort(reason);
+    for (const entry of this.activeMakerLegs.values()) {
+      if (!entry.controller.signal.aborted) {
+        entry.controller.abort(reason);
       }
     }
   }
 
+  /** 解析当前机器人绑定的交易所标识（用于隔离 Binance 专属 SharedMarketStreams，杜绝 Gate.io 跨所污染）。 */
+  private resolveExchangeKey(): string {
+    const explicit = this.deps.exchangeKey?.trim().toLowerCase();
+    if (explicit) return explicit;
+    const accountId = this.deps.trader.exchangeAccountId;
+    if (typeof accountId === 'number' && accountId > 0) {
+      try {
+        const acc = exchanges.get(accountId);
+        const kind = acc?.exchange?.trim().toLowerCase();
+        if (kind) return kind;
+      } catch {
+        /* 查库失败时回落实例特征 */
+      }
+    }
+    if (this.deps.market?.constructor?.name === 'GateMarket') {
+      return 'gate';
+    }
+    return 'binance';
+  }
+
+  private isBinanceExchange(): boolean {
+    return this.resolveExchangeKey() === 'binance';
+  }
+
   private smartExecutionCtx(): SmartExecutionContext {
+    const exchangeKey = this.resolveExchangeKey();
+    const isBinance = exchangeKey === 'binance';
+    const marketBookTicker = this.deps.market.bookTicker as
+      | ((symbol: string, options?: { bypassCache?: boolean }) => Promise<BookTickerSnapshot | null>)
+      | undefined;
     return {
       traderId: this.deps.trader.id,
       isDryRun: this.isDryRun,
@@ -6943,7 +7172,20 @@ export class AutoTrader {
       feeForOrder: (symbol, orderId) => this.feeForOrder(symbol, orderId),
       shouldAbort: () => this.stopRequested,
       signal: this.stopAbortController.signal,
-      orderFillBus: getSharedMarketStreams().orderFillBus,
+      exchangeKey,
+      useSharedBinanceStreams: isBinance,
+      ...(isBinance
+        ? { orderFillBus: getSharedMarketStreams().orderFillBus }
+        : {
+            bookTickerSource: async (sym, opts) =>
+              typeof marketBookTicker === 'function'
+                ? ((await marketBookTicker.call(
+                    this.deps.market,
+                    sym,
+                    opts?.bypassCache ? { bypassCache: true } : undefined,
+                  )) ?? null)
+                : null,
+          }),
     };
   }
 
@@ -7084,7 +7326,6 @@ export class AutoTrader {
               reduceOnly: true,
               fallbackPrice: local.entry_price,
               clientOrderIdPrefix: 'exit',
-              orderFillBus: getSharedMarketStreams().orderFillBus,
               signal: legController.signal,
             });
           } finally {
@@ -8135,7 +8376,6 @@ export class AutoTrader {
               leverage: decision.leverage,
               fallbackPrice: resolvedMarkBefore > 0 ? resolvedMarkBefore : price,
               clientOrderIdPrefix: 'entry',
-              orderFillBus: getSharedMarketStreams().orderFillBus,
               signal: legController.signal,
             });
           } finally {
@@ -8710,11 +8950,82 @@ export class AutoTrader {
    */
   private async executeAdd(
     decision: Decision,
-    preExecuted?: { smartResult: SmartExecutionResult; quantity: number; effectiveLeverage: number },
+    preExecuted?: {
+      smartResult: SmartExecutionResult;
+      quantity: number;
+      effectiveLeverage: number;
+      side?: 'BUY' | 'SELL';
+    },
   ): Promise<ExecutionLogEntry> {
     const traderId = this.deps.trader.id;
     const local = positionStore.getOpenBySymbol(traderId, decision.symbol);
     if (!local) {
+      // P1 纵深防御：若并发 Maker 加仓已产生真实成交，但结算时原持仓已被手工平仓/守卫平掉，
+      // 严禁静默返回 failed 留下无止损裸仓——立即触发紧急市价平仓核清残余成交量！
+      if (preExecuted && preExecuted.smartResult.filledQty > 0) {
+        const symbol = normalizeSymbol(decision.symbol) || decision.symbol;
+        const residualQty = preExecuted.smartResult.filledQty;
+        const filledId =
+          preExecuted.smartResult.firstFilledOrderId || preExecuted.smartResult.orderId;
+        const recordedAdd = filledId
+          ? orderStore.findByExchangeOrderId(traderId, filledId)
+          : undefined;
+        const lastClosed = positionStore.lastBySymbol(traderId, decision.symbol);
+        let addSide: 'BUY' | 'SELL' =
+          preExecuted.side ??
+          (recordedAdd?.side === 'SELL'
+            ? 'SELL'
+            : recordedAdd?.side === 'BUY'
+              ? 'BUY'
+              : lastClosed?.side === 'short'
+                ? 'SELL'
+                : 'BUY');
+        if (!this.isDryRun) {
+          const liveNow = await this.deps.broker.getPositions(symbol).catch(() => null);
+          if (liveNow && liveNow[0] && liveNow[0].quantity > 0) {
+            addSide = liveNow[0].side === 'short' ? 'SELL' : 'BUY';
+          }
+        }
+        const exitSide: 'BUY' | 'SELL' = addSide === 'BUY' ? 'SELL' : 'BUY';
+        this.emit(
+          'error',
+          `[P0零裸仓保护] ${symbol} 并发 Maker 加仓已成交 ${residualQty}，但结算时本地原持仓已平仓消失；` +
+            `为杜绝无止损裸仓残留，立即触发紧急市价平仓核清！`,
+        );
+        const flattened = await this.emergencyFlatten(
+          symbol,
+          residualQty,
+          exitSide,
+          traderId,
+          'protection_failure',
+        );
+        if (flattened) {
+          const fillPx =
+            preExecuted.smartResult.avgPrice > 0
+              ? preExecuted.smartResult.avgPrice
+              : flattened.avgPrice;
+          this.emit(
+            'warn',
+            `[P0零裸仓保护] ${symbol} 并发加仓残留成交 ${residualQty}（约 @ ${fillPx}）已完成紧急市价平仓 @ ${flattened.avgPrice}，零裸仓残留。`,
+          );
+          return {
+            action: decision.action,
+            symbol: decision.symbol,
+            status: 'failed',
+            detail: `${symbol} 并发加仓结算时原持仓已平，已对残留成交 ${residualQty} 执行紧急市价平仓 @ ${flattened.avgPrice}（零裸仓）。`,
+          };
+        }
+        this.emit(
+          'error',
+          `[P0严重告警] ${symbol} 并发加仓残留成交 ${residualQty} 紧急平仓失败！交易所可能残留无止损裸仓，急需对账与人工核查！`,
+        );
+        return {
+          action: decision.action,
+          symbol: decision.symbol,
+          status: 'failed',
+          detail: `${symbol} 并发加仓结算时原持仓已平，且对残留成交 ${residualQty} 的紧急平仓失败，需立刻对账核查！`,
+        };
+      }
       return {
         action: decision.action,
         symbol: decision.symbol,
@@ -8880,7 +9191,6 @@ export class AutoTrader {
               leverage: effectiveLeverage,
               fallbackPrice: price,
               clientOrderIdPrefix: 'add',
-              orderFillBus: getSharedMarketStreams().orderFillBus,
               signal: legController.signal,
             });
           } finally {
@@ -9329,7 +9639,6 @@ export class AutoTrader {
               reduceOnly: true,
               fallbackPrice: refPrice,
               clientOrderIdPrefix: 'reduce',
-              orderFillBus: getSharedMarketStreams().orderFillBus,
               signal: legController.signal,
             });
           } finally {
@@ -10141,6 +10450,7 @@ export class AutoTrader {
 
     // 2) 非紧急 Maker 腿全并发锁外执行（短锁准备 → 锁外并发监控 → 成交瞬间短锁结算与即刻 SL 保护）
     if (makerItems.length > 0) {
+      const isBinance = this.isBinanceExchange();
       interface V5BatchLegMeta {
         originalIndex: number;
         decision: Decision;
@@ -10148,6 +10458,7 @@ export class AutoTrader {
         preparedQuantity: number;
         preparedEffectiveLeverage: number;
         preparedRefPrice: number;
+        preparedSide: 'BUY' | 'SELL';
         preSettledOutcome?: ExecutionLogEntry;
       }
 
@@ -10201,7 +10512,6 @@ export class AutoTrader {
             leverage: lev,
             fallbackPrice,
             clientOrderIdPrefix: prefix,
-            orderFillBus: getSharedMarketStreams().orderFillBus,
           },
           meta: {
             originalIndex: index,
@@ -10210,6 +10520,7 @@ export class AutoTrader {
             preparedQuantity: initialQty,
             preparedEffectiveLeverage: lev,
             preparedRefPrice: fallbackPrice,
+            preparedSide: side,
           },
         };
       });
@@ -10228,7 +10539,7 @@ export class AutoTrader {
         ...(input.phase === 'entry' && input.availableMarginUsd !== undefined
           ? { availableMarginUsd: input.availableMarginUsd }
           : {}),
-        bookTickerOwnerId: `v5-${input.phase}-${traderId}`,
+        ...(isBinance ? { bookTickerOwnerId: `v5-${input.phase}-${traderId}` } : {}),
         onBeforeLeg: async (leg) => {
           const meta = leg.meta!;
           const dec = meta.decision;
@@ -10386,6 +10697,7 @@ export class AutoTrader {
               meta.preparedQuantity = prep.quantity;
               meta.preparedEffectiveLeverage = prep.effectiveLeverage;
               meta.preparedRefPrice = prep.fallbackPrice;
+              meta.preparedSide = prep.side;
               return {
                 proceed: true,
                 inputOverride: {
@@ -10492,6 +10804,7 @@ export class AutoTrader {
                   smartResult: smartRes,
                   quantity: meta.preparedQuantity,
                   effectiveLeverage: meta.preparedEffectiveLeverage,
+                  side: meta.preparedSide,
                 });
               } else {
                 outcome = await this.executeOpen(dec, input.snapshots.get(normSym), undefined, {
@@ -10618,19 +10931,21 @@ export class AutoTrader {
    */
   async closeManually(symbol: string): Promise<{ avgPrice: number; fee: number } | null> {
     const norm = normalizeSymbol(symbol);
-    // 0ms 抢占取消同标的正在锁外等待的活跃 Maker GTX 挂单，杜绝与手工平仓竞态
-    this.preemptActiveMakerLeg(norm, 'manual_close');
     /*
      * AQ-2020 修复：与在途决策周期及同标的并发手工平仓互斥。
-     * 先等待当前正在执行的周期（含开仓挂保护）收尾，再加同标的平仓锁，
-     * 避免手工撤单平仓与决策周期并发挂保护单互相踩踏。
+     * 先加同标的平仓锁，再在写锁外抢占并等待活跃 Maker GTX 腿完成撤单核查与结算，
+     * 最后进入写锁执行手工平仓（零死锁，杜绝部分加仓成交遗留为裸仓）。
      */
     if (this.manualCloseInFlight.has(norm)) {
       throw new Error(`${norm} 正在执行手工平仓，请勿重复操作。`);
     }
     this.manualCloseInFlight.add(norm);
     try {
+      // P1 修复：在获取 withExchangeWriteLock 之前先抢占并等待活跃 Maker GTX 腿排空（零死锁！）
+      await this.preemptAndDrainActiveMakerLeg(norm, 'manual_close');
       return await this.withExchangeWriteLock(async () => {
+        // 锁内二次非阻塞抢占兜底（防排空与进锁极短缝隙新起挂单）
+        this.preemptActiveMakerLeg(norm, 'manual_close');
         const traderId = this.deps.trader.id;
         const local = positionStore.getOpenBySymbol(traderId, symbol);
         if (!local) return null;

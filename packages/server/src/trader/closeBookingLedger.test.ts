@@ -163,6 +163,7 @@ const MUST_REACH_BOOKING: ReadonlyMap<string, string> = new Map([
   ['executeAdjust', '调整保护位失败后的收尾平仓。'],
   ['applyBreakevenGuard', '保本止损触发后的平仓。'],
   ['closeManually', '人工平仓。'],
+  ['executeV5SmartBatch', 'V5 并发批量调仓入口（须经由 bookVanishedPosition / executeClose / executeReduce 汇入入账口）。'],
 ]);
 
 /* -------------------------------------------------------------------------- */

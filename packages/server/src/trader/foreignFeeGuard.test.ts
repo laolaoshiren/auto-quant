@@ -43,9 +43,11 @@ const pendingEntriesSrc = readFileSync(join(here, 'pendingEntries.ts'), 'utf8');
 const aiNativeCycleSrc = readFileSync(join(here, 'aiNativeCycle.ts'), 'utf8');
 const portfolioQuantCycleSrc = readFileSync(join(here, 'portfolioQuantCycle.ts'), 'utf8');
 const smartExecutionSrc = readFileSync(join(here, 'smartExecution.ts'), 'utf8');
+const sharedMarketStreamsSrc = readFileSync(join(here, '..', 'radar', 'sharedMarketStreams.ts'), 'utf8');
 const incomeSrc = readFileSync(join(here, '..', 'binance', 'income.ts'), 'utf8');
 const autoTraderCode = codeOnly(autoTraderSrc);
-const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}\n${codeOnly(aiNativeCycleSrc)}\n${codeOnly(portfolioQuantCycleSrc)}\n${codeOnly(smartExecutionSrc)}`;
+const sharedMarketStreamsCode = codeOnly(sharedMarketStreamsSrc);
+const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}\n${codeOnly(aiNativeCycleSrc)}\n${codeOnly(portfolioQuantCycleSrc)}\n${codeOnly(smartExecutionSrc)}\n${sharedMarketStreamsCode}`;
 const incomeCode = codeOnly(incomeSrc);
 
 test('★ autoTrader 里不能再有裸的手续费累加（§2.5 的六份副本）', () => {
@@ -103,5 +105,12 @@ test('★ income 流水口径同样只认结算资产', () => {
   assert.ok(
     ledgerGuards.length >= 1,
     '总账校验的 exchangeNet 缺少 asset 过滤 —— 两边口径不同会让差额告警永久响',
+  );
+});
+
+test('★ sharedMarketStreams WS 订单成交推送手续费同样只认结算资产', () => {
+  assert.ok(
+    /isSettlementAsset\(feeAsset\)/.test(sharedMarketStreamsCode),
+    'radar/sharedMarketStreams.ts 必须经 isSettlementAsset(feeAsset) 过滤 WS 成交手续费，防止非结算资产混入 USDT fee',
   );
 });
