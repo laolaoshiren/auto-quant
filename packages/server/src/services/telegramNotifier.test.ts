@@ -1312,7 +1312,8 @@ test('readV4TelegramSnapshot 挂单率与 Web /v4-state 同源、dryRun 回落�
   traders.setStatus(v4Live.id, 'running');
   settings.set('telegram_active_trader_id', String(v4Live.id));
   sent.length = 0;
-  // 次日 10:00 触发另一份早报（重新预热以匹配次日时间窗口）
+  // 次日 10:00 触发另一份早报（先清空上一窗口的资金费缓存，避免 mergeHistoryPoints 叠加前一日结算点随真实时钟跨过 10:00Z 后漂移成 3/4 笔）
+  clearV4OpenFundingCacheForTest();
   const nextDayMs = nowMs + 24 * 3_600_000;
   await warmOpenFundingHistory({
     exchangeKey: 'binance',
@@ -1335,4 +1336,224 @@ test('readV4TelegramSnapshot 挂单率与 Web /v4-state 同源、dryRun 回落�
   assert.ok(!liveSection.includes('$1002.00'), `实盘早报严禁双计纸面资金费，实际：${liveSection}`);
   assert.ok(!liveSection.includes('持仓未结资金费'), `实盘早报不应显示模拟盘未结资金费行，实际：${liveSection}`);
   assert.ok(peerSection.includes('$1002.00'), `同报中模拟盘队友行仍应准确包含 +$2.00 纸面未结资金费，实际：${peerSection}`);
+});
+
+test('V5 四引擎 flowAttn 快照、crisisBetaClampActive 护盾与分舱控波卡片渲染（零冗余、零重复图标、零 #id）', async () => {
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+
+  // 1) 存量 V4.5 三引擎状态（无 cachedFlowAttnWeights / 无危机护盾）：100% 向后兼容，不追加资金流与护盾噪声
+  const legacyV4 = traders.create({
+    name: 'V4.5 三引擎兼容',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: true,
+    mode: 'portfolio_quant',
+  });
+  settings.set(
+    `v4_portfolio_state:${legacyV4.id}`,
+    JSON.stringify({
+      version: 2,
+      lastAppliedProfile: 'balanced',
+      cachedCarryWeights: { ETHUSDT: 0.25 },
+      cachedTrendWeights: { BTCUSDT: 0.3 },
+      cachedCsmomWeights: { SOLUSDT: -0.2 },
+      regimeSnapshot: { regime: 'balanced_growth', regimeLabel: '均衡复合增长' },
+    }),
+  );
+  const legacySnap = readV4TelegramSnapshot(legacyV4);
+  assert.deepEqual(legacySnap.sleeves.flowAttn, { longCount: 0, shortCount: 0 });
+  assert.equal(legacySnap.sleevesSummary, '资金费 1多 · 趋势 1多 · 动量 1空');
+  assert.equal(legacySnap.crisisBetaClampActive, false);
+  assert.equal(legacySnap.dirVolScale, null);
+  assert.equal(legacySnap.neutVolScale, null);
+
+  // 2) V5 四引擎状态（含 cachedFlowAttnWeights + Dual-Pod dirVolScale/neutVolScale + crisisBetaClampActive）
+  const v5Bot = traders.create({
+    name: 'V5 四引擎旗舰',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: false,
+    mode: 'portfolio_quant',
+  });
+  traders.setAgentConfig(v5Bot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
+  traders.setStatus(v5Bot.id, 'running');
+  settings.set(
+    `v4_portfolio_state:${v5Bot.id}`,
+    JSON.stringify({
+      version: 3,
+      lastAppliedProfile: 'adaptive',
+      cachedCarryWeights: { ETHUSDT: 0.22, DOGEUSDT: -0.18 },
+      cachedTrendWeights: { BTCUSDT: 0.35 },
+      cachedCsmomWeights: { SOLUSDT: 0.16 },
+      cachedFlowAttnWeights: { SUIUSDT: 0.18, AVAXUSDT: 0.14, XRPUSDT: -0.15, SOLUSDT: 0.12 },
+      crisisClampActive: false,
+      regimeSnapshot: {
+        regime: 'defensive',
+        regimeLabel: '高波防御',
+        postureSummary: '相关性急升，触发方向舱压缩',
+        realizedVolPct: 42.3,
+        targetVolPct: 40,
+        dirVolScale: 0.58,
+        neutVolScale: 1.45,
+        crisisBetaClampActive: true,
+        crisisBetaClampScale: 0.32,
+      },
+      drawdownState: {
+        highWaterEquityUsd: 1120,
+        currentDrawdownPct: 14.5,
+        brakeState: 'caution',
+        brakeScale: 0.78,
+        brakeLabel: '轻度减速',
+      },
+    }),
+  );
+
+  const v5Snap = readV4TelegramSnapshot(v5Bot);
+  assert.deepEqual(v5Snap.sleeves.flowAttn, { longCount: 3, shortCount: 1 });
+  assert.equal(v5Snap.sleeveTagOf('SUIUSDT'), '资金流', '单资金流持仓应标注为「资金流」');
+  assert.equal(v5Snap.sleeveTagOf('SOLUSDT'), '多引擎共振', '动量+资金流共振应标注为「多引擎共振」');
+  assert.equal(v5Snap.sleevesSummary, '资金费 1多1空 · 趋势 1多 · 动量 1多 · 资金流 3多1空');
+  assert.equal(v5Snap.crisisBetaClampActive, true, '应从 regimeSnapshot.crisisBetaClampActive 读取护盾激活态');
+  assert.equal(v5Snap.dirVolScale, 0.58);
+  assert.equal(v5Snap.neutVolScale, 1.45);
+
+  // 2b) 顶层 v4_portfolio_state.crisisClampActive=true 同样能激活危机护盾标记（即使 regimeSnapshot 缺失）
+  settings.set(
+    `v4_portfolio_state:${legacyV4.id}`,
+    JSON.stringify({
+      version: 3,
+      cachedFlowAttnWeights: { NEARUSDT: -0.2 },
+      crisisClampActive: true,
+    }),
+  );
+  const topClampSnap = readV4TelegramSnapshot(legacyV4);
+  assert.equal(topClampSnap.crisisBetaClampActive, true);
+  assert.deepEqual(topClampSnap.sleeves.flowAttn, { longCount: 0, shortCount: 1 });
+  assert.equal(topClampSnap.sleeveTagOf('NEARUSDT'), '资金流');
+  assert.ok(topClampSnap.sleevesSummary.includes('资金流 1空'));
+
+  // 3) formatV4RebalanceSummary：常规周期（crisisBetaClampActive=false/未传）绝不渲染危机护盾，零多余膨胀
+  const nowMs = Date.parse('2026-12-29T04:00:00.000Z');
+  const normalInput: V4RebalanceSummaryNotifyInput = {
+    traderId: v5Bot.id,
+    traderName: 'V5 四引擎旗舰',
+    dryRun: false,
+    profileLabel: '智能动态 · 旗舰',
+    cycleNumber: 24,
+    equityUsd: 1088.126,
+    grossLeverage: 2.145,
+    maxGrossLeverage: 2.8,
+    netExposurePct: 6.421,
+    regimeLabel: '高波防御',
+    postureSummary: '波动抬升自动控仓',
+    realizedVolPct: 41.25,
+    targetVolPct: 40,
+    drawdownBrakeLabel: '轻度减速',
+    drawdownBrakeScale: 0.78,
+    crisisBetaClampActive: false,
+    sleevesRefreshed: ['资金费', '趋势', '动量', '资金流'],
+    openCount: 1,
+    addCount: 1,
+    reduceCount: 0,
+    closeCount: 0,
+    holdCount: 10,
+    topChanges: [{ symbol: 'SUIUSDT', actionLabel: '新开多', marginUsd: 68.5, sleeveTag: '资金流' }],
+  };
+  const normalPills = formatV4RebalanceSummary(normalInput, nowMs, 'pills');
+  assert.ok(!normalPills.text.includes('错向贝塔护盾触发'), '常规周期不得渲染危机护盾文案');
+  assert.ok(!flattenRichMessageText(normalPills.richMessage).includes('错向贝塔护盾触发'));
+  assert.ok(normalPills.text.includes('资金流'), '刷新引擎与变动标签应支持第 4 引擎资金流');
+  assert.ok(normalPills.text.includes('🛡️ 姿态'), '常规高波防御姿态仍保留 🛡️ 图标');
+
+  // 4) formatV4RebalanceSummary：crisisBetaClampActive=true 时在高波防御+回撤制动叠加态下仍严格保证卡片内零重复 emoji
+  const crisisInput: V4RebalanceSummaryNotifyInput = {
+    ...normalInput,
+    crisisBetaClampActive: true,
+    dirVolScale: 0.584,
+    neutVolScale: 1.452,
+  };
+  const crisisPills = formatV4RebalanceSummary(crisisInput, nowMs, 'pills');
+  const crisisBar = formatV4RebalanceSummary(crisisInput, nowMs, 'bar');
+  assertBalancedTelegramHtml(crisisPills.text);
+  assert.equal(isWithinTelegramRichLimits(crisisPills.richMessage), true);
+  assert.equal(isWithinTelegramRichLimits(crisisBar.richMessage), true);
+  assert.ok(!JSON.stringify(crisisPills.richMessage).includes('"type":"marked"'));
+  assert.ok(!JSON.stringify(crisisBar.richMessage).includes('"type":"marked"'));
+
+  for (const rendered of [
+    crisisPills.text,
+    flattenRichMessageText(crisisPills.richMessage),
+    flattenRichMessageText(crisisBar.richMessage),
+  ]) {
+    assert.ok(rendered.includes('🛡️ 错向贝塔护盾触发'), `危机态必须清晰展示护盾提示：${rendered}`);
+    assert.ok(rendered.includes('方向 0.58x / 中性 1.45x'), `分舱控波缩放应保留 2 位小数：${rendered}`);
+    assert.ok(rendered.includes('$1088.13') && rendered.includes('$68.50'), '金额必须保持 2 位小数保证金口径');
+    assert.ok(!rendered.includes(`#${v5Bot.id}`), '严禁泄露内部 #id');
+  }
+
+  // 防回归：即便姿态为「高波防御」且回撤制动激活，HTML 主卡片内所有行首 emoji 严格互异，且 🛡️ 只出现 1 次
+  const crisisBlock = /<blockquote>([\s\S]*?)<\/blockquote>/.exec(crisisPills.text);
+  assert.ok(crisisBlock);
+  const leadingIcons = crisisBlock[1]!
+    .split('\n')
+    .map((line) => line.trim().split(/\s+/)[0] ?? '')
+    .filter(Boolean);
+  assert.equal(
+    new Set(leadingIcons).size,
+    leadingIcons.length,
+    `危机护盾卡片内各行 emoji 绝不能重复：${leadingIcons.join(', ')}`,
+  );
+  const shieldOccurrences = [...crisisBlock[1]!.matchAll(/🛡️/g)].length;
+  assert.equal(shieldOccurrences, 1, `主卡片内 🛡️ 只允许出现 1 次，实际出现 ${shieldOccurrences} 次`);
+
+  // 5) 每日早报聚焦 V5 四引擎危机护盾机器人时展示四引擎结构与护盾提示且零 #id 泄露
+  const sent: Array<{ text: string; html: string }> = [];
+  const notifier = new TelegramNotifier(vault, {
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        text?: string;
+        rich_message?: TelegramInputRichMessage;
+      };
+      sent.push({
+        text: body.rich_message ? flattenRichMessageText(body.rich_message) : String(body.text ?? ''),
+        html: String(body.text ?? ''),
+      });
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+  notifier.saveSettings({
+    enabled: true,
+    botToken: '123456789:V5_DAILY_TEST_SECRET',
+    chatId: '987654321',
+    liveOnly: false,
+    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
+    dailyReportHourBeijing: 8,
+    quietHoursEnabled: false,
+    quietStartHourBeijing: 23,
+    quietEndHourBeijing: 8,
+  });
+  settings.set('telegram_active_trader_id', String(v5Bot.id));
+  assert.equal(await notifier.maybeSendDailyReport(nowMs), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.includes('四引擎结构'));
+  assert.ok(sent[0]!.text.includes('资金流 3多1空'));
+  assert.ok(sent[0]!.text.includes('🛡️ 错向贝塔护盾触发'));
+  assert.ok(!sent[0]!.text.includes(`#${v5Bot.id}`));
 });

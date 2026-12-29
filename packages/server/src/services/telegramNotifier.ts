@@ -372,7 +372,13 @@ export interface V4RebalanceSummaryNotifyInput {
   targetVolPct?: number | null;
   drawdownBrakeLabel?: string | null;
   drawdownBrakeScale?: number | null;
-  sleevesRefreshed: string[]; // e.g. ['趋势', '动量'] or ['资金费', '趋势', '动量']
+  /** V5 危机反向 BTC Beta 钳制触发标记（仅 true 时渲染紧凑护盾提示，常规周期零噪音）。 */
+  crisisBetaClampActive?: boolean;
+  /** V5 Dual-Pod 方向舱波动缩放系数（可选，省略时不占用卡片行）。 */
+  dirVolScale?: number | null;
+  /** V5 Dual-Pod 市场中性舱波动缩放系数（可选，省略时不占用卡片行）。 */
+  neutVolScale?: number | null;
+  sleevesRefreshed: string[]; // e.g. ['趋势', '动量'] or ['资金费', '趋势', '动量', '资金流']
   openCount: number;
   addCount: number;
   reduceCount: number;
@@ -415,6 +421,12 @@ export interface V4TelegramSnapshot {
   brakeLabel: string | null;
   brakeScale: number | null;
   currentDrawdownPct: number | null;
+  /** V5 危机反向 BTC Beta 钳制是否生效（从 `regimeSnapshot` / `v4_portfolio_state` 读取）。 */
+  crisisBetaClampActive?: boolean;
+  /** V5 Dual-Pod 方向舱波动缩放系数（可选）。 */
+  dirVolScale?: number | null;
+  /** V5 Dual-Pod 市场中性舱波动缩放系数（可选）。 */
+  neutVolScale?: number | null;
   makerFillRatePct: number | null;
   estimatedFeeSavedUsd: number | null;
   openAccruedFundingUsd: number | null;
@@ -422,6 +434,7 @@ export interface V4TelegramSnapshot {
     carry: { longCount: number; shortCount: number };
     trend: { longCount: number; shortCount: number };
     csmom: { longCount: number; shortCount: number };
+    flowAttn: { longCount: number; shortCount: number };
   };
   sleevesSummary: string;
   sleeveTagOf: (symbol: string) => string;
@@ -436,6 +449,10 @@ interface V4RegimeSnapshotCompat {
   drawdownBrakeState?: unknown;
   drawdownBrakeScale?: unknown;
   drawdownBrakeLabel?: unknown;
+  dirVolScale?: unknown;
+  neutVolScale?: unknown;
+  crisisBetaClampActive?: unknown;
+  crisisBetaClampScale?: unknown;
 }
 
 interface V4DrawdownStateCompat {
@@ -465,7 +482,10 @@ interface V4PersistedStateCompat {
   cachedTrendWeights?: unknown;
   cachedCarryWeights?: unknown;
   cachedCsmomWeights?: unknown;
+  cachedFlowAttnWeights?: unknown;
   cachedExtraWeights?: unknown;
+  crisisClampActive?: unknown;
+  crisisBetaClampActive?: unknown;
   regimeSnapshot?: V4RegimeSnapshotCompat | null;
   drawdownState?: V4DrawdownStateCompat | null;
   executionStats?: V4ExecutionStatsCompat | null;
@@ -629,6 +649,7 @@ export function computeTelegramPaperAccruedFunding(
   trader: Pick<Trader, 'id' | 'dryRun' | 'exchangeAccountId'>,
   openPositions: readonly ReturnType<typeof positionStore.open>[number][],
   runtimeDryRun?: boolean | null,
+  nowMs?: number,
 ): number {
   if (openPositions.length === 0) return 0;
   const { isPaper, exchangeKey } = resolveTelegramTraderPaperState(trader, runtimeDryRun);
@@ -636,14 +657,15 @@ export function computeTelegramPaperAccruedFunding(
   const accrued = computeOpenAccruedFundingSync({
     exchangeKey,
     positions: openPositions,
+    ...(nowMs !== undefined ? { nowMs } : {}),
   });
   return Number.isFinite(accrued.totalAccruedUsd) ? accrued.totalAccruedUsd : 0;
 }
 
 /**
- * 零 REST 防御性读取 V4.5 组合状态快照（通过 `readV4PortfolioState` 主路径读取，
- * 同时兼容 v1/v2 持久化结构，确保 `regimeSnapshot`/`drawdownState`/`executionStats`/`cachedCsmomWeights`
- * 在状态存储升级前后均可安全编译与读取）。
+ * 零 REST 防御性读取 V4.5 / V5 组合状态快照（通过 `readV4PortfolioState` 主路径读取，
+ * 同时兼容 v1/v2/v3 持久化结构，确保 `regimeSnapshot`/`drawdownState`/`executionStats`/
+ * `cachedCsmomWeights`/`cachedFlowAttnWeights`/`crisisBetaClampActive` 均可安全编译与读取）。
  */
 export function readV4TelegramSnapshot(
   trader: Pick<Trader, 'id' | 'managedRiskProfile' | 'agentConfigJson'>,
@@ -655,23 +677,16 @@ export function readV4TelegramSnapshot(
     base = {};
   }
 
-  // 若底层 stateStore 仍为 v1（仅解析旧字段），则从同一 settings 键补读可选 v2 遥测块，绝不抛错
+  // 同时防守性读取原始 JSON，兼容未带 regime id 的精简遥测块、v1/v2 遗留字段及顶层可选遥测键
   let rawV2: V4PersistedStateCompat | null = null;
-  if (
-    base.regimeSnapshot === undefined &&
-    base.drawdownState === undefined &&
-    base.executionStats === undefined &&
-    base.cachedCsmomWeights === undefined
-  ) {
-    try {
-      const raw = settings.get(`v4_portfolio_state:${trader.id}`);
-      if (raw) {
-        const parsed = asRecordObject(JSON.parse(raw));
-        if (parsed) rawV2 = parsed as V4PersistedStateCompat;
-      }
-    } catch {
-      rawV2 = null;
+  try {
+    const raw = settings.get(`v4_portfolio_state:${trader.id}`);
+    if (raw) {
+      const parsed = asRecordObject(JSON.parse(raw));
+      if (parsed) rawV2 = parsed as V4PersistedStateCompat;
     }
+  } catch {
+    rawV2 = null;
   }
 
   const persistedProfile =
@@ -687,30 +702,58 @@ export function readV4TelegramSnapshot(
       rawV2?.cachedCsmomWeights ??
       rawV2?.cachedExtraWeights,
   );
+  const flowAttnWeights = asWeightRecord(
+    base.cachedFlowAttnWeights ?? rawV2?.cachedFlowAttnWeights,
+  );
 
   const regimeSnap = (base.regimeSnapshot ?? rawV2?.regimeSnapshot ?? null) as V4RegimeSnapshotCompat | null;
+  const rawRegimeSnap = (rawV2?.regimeSnapshot ?? null) as V4RegimeSnapshotCompat | null;
   const ddState = (base.drawdownState ?? rawV2?.drawdownState ?? null) as V4DrawdownStateCompat | null;
   const execStats = (base.executionStats ?? rawV2?.executionStats ?? null) as V4ExecutionStatsCompat | null;
 
   const regimeLabel =
-    asNonEmptyString(regimeSnap?.regimeLabel) ?? mapV4RegimeIdToLabel(regimeSnap?.regime);
-  const postureSummary = asNonEmptyString(regimeSnap?.postureSummary);
-  const realizedVolPct = asFiniteNumber(regimeSnap?.realizedVolPct);
+    asNonEmptyString(regimeSnap?.regimeLabel) ??
+    asNonEmptyString(rawRegimeSnap?.regimeLabel) ??
+    mapV4RegimeIdToLabel(regimeSnap?.regime ?? rawRegimeSnap?.regime);
+  const postureSummary =
+    asNonEmptyString(regimeSnap?.postureSummary) ??
+    asNonEmptyString(rawRegimeSnap?.postureSummary);
+  const realizedVolPct =
+    asFiniteNumber(regimeSnap?.realizedVolPct) ??
+    asFiniteNumber(rawRegimeSnap?.realizedVolPct);
   const targetVolPct =
-    asFiniteNumber(regimeSnap?.targetVolPct) ?? Number((spec.targetPortAnnVol * 100).toFixed(2));
+    asFiniteNumber(regimeSnap?.targetVolPct) ??
+    asFiniteNumber(rawRegimeSnap?.targetVolPct) ??
+    Number((spec.targetPortAnnVol * 100).toFixed(2));
+  const dirVolScale =
+    asFiniteNumber(regimeSnap?.dirVolScale) ??
+    asFiniteNumber(rawRegimeSnap?.dirVolScale);
+  const neutVolScale =
+    asFiniteNumber(regimeSnap?.neutVolScale) ??
+    asFiniteNumber(rawRegimeSnap?.neutVolScale);
+  const crisisBetaClampActive =
+    base.crisisClampActive === true ||
+    base.crisisBetaClampActive === true ||
+    regimeSnap?.crisisBetaClampActive === true ||
+    rawRegimeSnap?.crisisBetaClampActive === true ||
+    rawV2?.crisisClampActive === true ||
+    rawV2?.crisisBetaClampActive === true;
 
   const brakeScale =
     asFiniteNumber(ddState?.brakeScale) ??
     asFiniteNumber(ddState?.drawdownBrakeScale) ??
-    asFiniteNumber(regimeSnap?.drawdownBrakeScale);
+    asFiniteNumber(regimeSnap?.drawdownBrakeScale) ??
+    asFiniteNumber(rawRegimeSnap?.drawdownBrakeScale);
   const brakeState =
     asNonEmptyString(ddState?.brakeState) ??
     asNonEmptyString(ddState?.drawdownBrakeState) ??
-    asNonEmptyString(regimeSnap?.drawdownBrakeState);
+    asNonEmptyString(regimeSnap?.drawdownBrakeState) ??
+    asNonEmptyString(rawRegimeSnap?.drawdownBrakeState);
   const brakeLabel =
     asNonEmptyString(ddState?.brakeLabel) ??
     asNonEmptyString(ddState?.drawdownBrakeLabel) ??
     asNonEmptyString(regimeSnap?.drawdownBrakeLabel) ??
+    asNonEmptyString(rawRegimeSnap?.drawdownBrakeLabel) ??
     mapV4BrakeStateToLabel(brakeState);
   const brakeActive =
     (brakeScale !== null && brakeScale < 0.99) ||
@@ -737,17 +780,6 @@ export function readV4TelegramSnapshot(
     base.openAccruedFundingUsd ?? rawV2?.openAccruedFundingUsd,
   );
   if (openAccruedFundingUsd === null) {
-    try {
-      const raw = settings.get(`v4_portfolio_state:${trader.id}`);
-      if (raw) {
-        const parsed = asRecordObject(JSON.parse(raw));
-        openAccruedFundingUsd = asFiniteNumber(parsed?.openAccruedFundingUsd);
-      }
-    } catch {
-      /* 忽略旧行或非 JSON */
-    }
-  }
-  if (openAccruedFundingUsd === null) {
     const openPos = positionStore.open(trader.id);
     if (openPos.length > 0) {
       const fullTrader = traderStore.get(trader.id);
@@ -767,16 +799,19 @@ export function readV4TelegramSnapshot(
   const carryCounts = countSleeveSides(carryWeights);
   const trendCounts = countSleeveSides(trendWeights);
   const csmomCounts = countSleeveSides(csmomWeights);
+  const flowAttnCounts = countSleeveSides(flowAttnWeights);
+  const flowAttnActiveCount = flowAttnCounts.longCount + flowAttnCounts.shortCount;
   const totalSleeveSignals =
     carryCounts.longCount +
     carryCounts.shortCount +
     trendCounts.longCount +
     trendCounts.shortCount +
     csmomCounts.longCount +
-    csmomCounts.shortCount;
+    csmomCounts.shortCount +
+    flowAttnActiveCount;
   const sleevesSummary =
     totalSleeveSignals > 0
-      ? `资金费 ${formatSleeveSideCount(carryCounts)} · 趋势 ${formatSleeveSideCount(trendCounts)} · 动量 ${formatSleeveSideCount(csmomCounts)}`
+      ? `资金费 ${formatSleeveSideCount(carryCounts)} · 趋势 ${formatSleeveSideCount(trendCounts)} · 动量 ${formatSleeveSideCount(csmomCounts)}${flowAttnActiveCount > 0 ? ` · 资金流 ${formatSleeveSideCount(flowAttnCounts)}` : ''}`
       : '资金费 0 · 趋势 0 · 动量 0（待首次换仓）';
 
   const sleeveTagOf = (symbol: string): string => {
@@ -785,6 +820,7 @@ export function readV4TelegramSnapshot(
     if (Math.abs(carryWeights[key] ?? 0) >= 0.005) active.push('资金费');
     if (Math.abs(trendWeights[key] ?? 0) >= 0.005) active.push('趋势');
     if (Math.abs(csmomWeights[key] ?? 0) >= 0.005) active.push('动量');
+    if (Math.abs(flowAttnWeights[key] ?? 0) >= 0.005) active.push('资金流');
     if (active.length >= 2) return '多引擎共振';
     return active[0] ?? '组合持仓';
   };
@@ -802,6 +838,9 @@ export function readV4TelegramSnapshot(
     brakeLabel,
     brakeScale,
     currentDrawdownPct,
+    crisisBetaClampActive,
+    dirVolScale,
+    neutVolScale,
     makerFillRatePct,
     estimatedFeeSavedUsd,
     openAccruedFundingUsd,
@@ -809,6 +848,7 @@ export function readV4TelegramSnapshot(
       carry: carryCounts,
       trend: trendCounts,
       csmom: csmomCounts,
+      flowAttn: flowAttnCounts,
     },
     sleevesSummary,
     sleeveTagOf,
@@ -852,7 +892,12 @@ export function formatV4RebalanceSummary(
   const brakeScale = asFiniteNumber(input.drawdownBrakeScale);
   const brakeActive = brakeScale !== null && brakeScale < 0.99;
   const brakeText = formatV4BrakeText(input.drawdownBrakeLabel, brakeScale);
-  const regimeEmoji = tgV4RegimeEmoji(regimeLabel, brakeActive);
+  const crisisClampActive = input.crisisBetaClampActive === true;
+  const dirVolScale = asFiniteNumber(input.dirVolScale);
+  const neutVolScale = asFiniteNumber(input.neutVolScale);
+  const rawRegimeEmoji = tgV4RegimeEmoji(regimeLabel, brakeActive);
+  // 危机护盾触发时将 🛡️ 专属留给「🛡️ 错向贝塔护盾触发」，杜绝单卡内两个 🛡️ 重复
+  const regimeEmoji = crisisClampActive && rawRegimeEmoji === '🛡️' ? '🧭' : rawRegimeEmoji;
 
   let volText: string | null = null;
   if (realizedVolPct !== null && targetVolPct !== null) {
@@ -862,6 +907,15 @@ export function formatV4RebalanceSummary(
   } else if (targetVolPct !== null) {
     volText = `目标 ${targetVolPct.toFixed(2)}%`;
   }
+
+  const podVolParts: string[] = [];
+  if (dirVolScale !== null && dirVolScale > 0) {
+    podVolParts.push(`方向 ${dirVolScale.toFixed(2)}x`);
+  }
+  if (neutVolScale !== null && neutVolScale > 0) {
+    podVolParts.push(`中性 ${neutVolScale.toFixed(2)}x`);
+  }
+  const podVolText = podVolParts.length > 0 ? podVolParts.join(' / ') : null;
 
   const execParts: string[] = [];
   const makerFillRatePct = asFiniteNumber(input.makerFillRatePct);
@@ -892,11 +946,15 @@ export function formatV4RebalanceSummary(
       : escapeTelegramHtml(postureSummary!);
     htmlCardLines.push(`${regimeEmoji} 姿态  ${postureLine}`);
   }
-  if (volText || brakeText) {
+  if (volText || podVolText || brakeText) {
     const riskParts: string[] = [];
     if (volText) riskParts.push(`控波 ${volText}`);
+    if (podVolText) riskParts.push(`分舱 ${podVolText}`);
     if (brakeText) riskParts.push(`制动 ${escapeTelegramHtml(brakeText)}`);
     htmlCardLines.push(`${brakeActive ? '⚠️' : '📐'} 风控  ${riskParts.join(' · ')}`);
+  }
+  if (crisisClampActive) {
+    htmlCardLines.push('🛡️ 错向贝塔护盾触发');
   }
   htmlCardLines.push(
     `📊 敞口  总杠杆 <b>${safeGrossLev.toFixed(2)}x</b> / ${safeMaxLev.toFixed(2)}x · 净敞口 <b>${fmtTgSignedPct(input.netExposurePct, 2)}</b>`,
@@ -1007,7 +1065,16 @@ export function formatV4RebalanceSummary(
       ['档位 / 轮次', [rtBold(input.profileLabel), ` · 第 ${input.cycleNumber} 轮`]],
       postureRichVal ? ['市场姿态', postureRichVal] : null,
       volText ? ['波动控仓', volText] : null,
+      podVolText ? ['分舱缩放', podVolText] : null,
       brakeRichVal ? ['回撤制动', brakeRichVal] : null,
+      crisisClampActive
+        ? [
+            '危机护盾',
+            theme === 'pills'
+              ? rtPill('🛡️ 错向贝塔护盾触发', 'danger')
+              : rtBold('🛡️ 错向贝塔护盾触发'),
+          ]
+        : null,
       [
         '杠杆 / 净敞口',
         [
@@ -2473,7 +2540,12 @@ export class TelegramNotifier {
         const fees = recentTrades.reduce((s, t) => s + t.fee, 0);
         const wins = recentTrades.filter((t) => t.netPnl > 0).length;
         const wr = recentTrades.length > 0 ? Math.round((wins / recentTrades.length) * 100) : 0;
-        const openAccruedFunding = computeTelegramPaperAccruedFunding(trader, openPos);
+        const openAccruedFunding = computeTelegramPaperAccruedFunding(
+          trader,
+          openPos,
+          undefined,
+          nowMs,
+        );
         const stats = computeTraderStats(
           trader.id,
           openAccruedFunding !== 0 ? { accruedFunding: openAccruedFunding } : undefined,
@@ -2551,6 +2623,15 @@ export class TelegramNotifier {
         ? readV4TelegramSnapshot(primary.trader)
         : null;
       const v4BrakeText = v4Snap ? formatV4BrakeText(v4Snap.brakeLabel, v4Snap.brakeScale) : null;
+      const v4HasFlowAttn = Boolean(
+        v4Snap && v4Snap.sleeves.flowAttn.longCount + v4Snap.sleeves.flowAttn.shortCount > 0,
+      );
+      const v4CrisisActive = v4Snap?.crisisBetaClampActive === true;
+      const v4RawRegimeEmoji = v4Snap
+        ? tgV4RegimeEmoji(v4Snap.regimeLabel, v4Snap.brakeActive)
+        : '🧭';
+      const v4RegimeEmoji =
+        v4CrisisActive && v4RawRegimeEmoji === '🛡️' ? '🧭' : v4RawRegimeEmoji;
       const primaryModeText = v4Snap
         ? `0 Token · V4 机构组合 · ${v4Snap.profileLabel}`
         : tgModeLabel(primary.trader.mode);
@@ -2563,12 +2644,17 @@ export class TelegramNotifier {
       if (v4Snap) {
         if (v4Snap.regimeLabel) {
           primaryCardLines.push(
-            `${tgV4RegimeEmoji(v4Snap.regimeLabel, v4Snap.brakeActive)} 姿态  <b>${escapeTelegramHtml(v4Snap.regimeLabel)}</b>${v4Snap.brakeActive && v4BrakeText ? ` · ⚠️ ${escapeTelegramHtml(v4BrakeText)}` : ''}`,
+            `${v4RegimeEmoji} 姿态  <b>${escapeTelegramHtml(v4Snap.regimeLabel)}</b>${v4Snap.brakeActive && v4BrakeText ? ` · ⚠️ ${escapeTelegramHtml(v4BrakeText)}` : ''}`,
           );
         } else if (v4Snap.brakeActive && v4BrakeText) {
           primaryCardLines.push(`⚠️ 制动  <b>${escapeTelegramHtml(v4BrakeText)}</b>`);
         }
-        primaryCardLines.push(`🧩 三引擎  ${escapeTelegramHtml(v4Snap.sleevesSummary)}`);
+        if (v4CrisisActive) {
+          primaryCardLines.push('🛡️ 错向贝塔护盾触发');
+        }
+        primaryCardLines.push(
+          `🧩 ${v4HasFlowAttn ? '四引擎' : '三引擎'}  ${escapeTelegramHtml(v4Snap.sleevesSummary)}`,
+        );
         if (v4Snap.openAccruedFundingUsd !== null) {
           primaryCardLines.push(
             `🏦 未结资金费  <b>${fmtTgSignedUsd(v4Snap.openAccruedFundingUsd)}</b>`,
@@ -2646,13 +2732,21 @@ export class TelegramNotifier {
             [rtThemedPnl(theme, fmtTgSignedUsd(primary.totalPnl), primary.totalPnl, { dotOnBar: false }), ` · ${primary.openPos.length} 仓`],
           ],
           v4Snap?.regimeLabel
-            ? ['市场姿态', rtBold(`${tgV4RegimeEmoji(v4Snap.regimeLabel, v4Snap.brakeActive)} ${v4Snap.regimeLabel}`)]
+            ? ['市场姿态', rtBold(`${v4RegimeEmoji} ${v4Snap.regimeLabel}`)]
             : null,
-          v4Snap ? ['三引擎结构', v4Snap.sleevesSummary] : null,
+          v4Snap ? [v4HasFlowAttn ? '四引擎结构' : '三引擎结构', v4Snap.sleevesSummary] : null,
           v4Snap?.brakeActive && v4BrakeText
             ? [
                 '回撤制动',
                 theme === 'pills' ? rtPill(`⚠️ ${v4BrakeText}`, 'danger') : rtBold(`⚠️ ${v4BrakeText}`),
+              ]
+            : null,
+          v4CrisisActive
+            ? [
+                '危机护盾',
+                theme === 'pills'
+                  ? rtPill('🛡️ 错向贝塔护盾触发', 'danger')
+                  : rtBold('🛡️ 错向贝塔护盾触发'),
               ]
             : null,
           v4Snap && v4Snap.openAccruedFundingUsd !== null

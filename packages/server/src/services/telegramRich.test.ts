@@ -148,10 +148,18 @@ test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持 V4.5 四�
   assert.ok(v4AiTag.label.includes('DS4.1'));
   assert.ok(v4AiTag.tiny.startsWith('V4·'));
 
-  // 未知或空档位安全回落 balanced，绝不把存量 V4 误标为 adaptive
+  // 未知、已废弃或空档位（含已否决的 turbo）安全回落 balanced，绝不把存量 V4 误标为 adaptive
   assert.equal(tgPortfolioQuantProfileLabel('adaptive').label, '智能动态 · 旗舰');
+  assert.equal(tgPortfolioQuantProfileLabel('conservative').shortLabel, '稳健');
+  assert.equal(tgPortfolioQuantProfileLabel('balanced').label, '平衡 · 控波32%');
+  assert.equal(tgPortfolioQuantProfileLabel('aggressive').label, '进取 · 控波48%');
   assert.equal(tgPortfolioQuantProfileLabel(null).id, 'balanced');
   assert.equal(tgPortfolioQuantProfileLabel('unknown_profile').id, 'balanced');
+  assert.equal(tgPortfolioQuantProfileLabel('turbo').id, 'balanced');
+  assert.deepEqual(
+    tgCompactModelTag({ mode: 'portfolio_quant', managedRiskProfile: 'turbo' }),
+    { label: '0 Token · V4 机构组合', tiny: 'V4 机构', isFree: true },
+  );
 });
 
 test('rich builder 结构、字符/块数限制校验与纯文本展平准确', () => {
