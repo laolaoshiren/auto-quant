@@ -1825,6 +1825,14 @@ export function TraderPage() {
           const brakeNote = brakeActive && regime
             ? ` · 回撤制动 ${regime.drawdownBrakeLabel}（${Math.round(regime.drawdownBrakeScale * 100)}%）`
             : '';
+          const crisisNote =
+            regime?.crisisBetaClampActive
+              ? ` · 危机贝塔护盾${
+                  regime.crisisBetaClampScale != null && Number.isFinite(regime.crisisBetaClampScale)
+                    ? ` ×${regime.crisisBetaClampScale.toFixed(2)}`
+                    : ''
+                }`
+              : '';
           const closedHint =
             stats && stats.totalTrades > 0
               ? ` · 历史平仓 ${fmtInt(stats.totalTrades)} 笔（胜率 ${stats.winRatePercent.toFixed(1)}% · PF ${fmtProfitFactor(stats.profitFactor)}）`
@@ -1833,7 +1841,7 @@ export function TraderPage() {
           return (
             <MetricCard
               className="col-span-2 md:col-span-1"
-              title={`V4.5 机构组合实时敞口：多头保证金 ${fmtUsd(longMargin, 2)}（${longMarginShare.toFixed(0)}%）/ 空头保证金 ${fmtUsd(shortMargin, 2)}（${shortMarginShare.toFixed(0)}%）· 原始名义：多 ${fmtUsd(longNotional, 2)} / 空 ${fmtUsd(shortNotional, 2)} · 总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x）${btcBetaNote}${brakeNote}${closedHint}`}
+              title={`V5 机构组合实时敞口：多头保证金 ${fmtUsd(longMargin, 2)}（${longMarginShare.toFixed(0)}%）/ 空头保证金 ${fmtUsd(shortMargin, 2)}（${shortMarginShare.toFixed(0)}%）· 原始名义：多 ${fmtUsd(longNotional, 2)} / 空 ${fmtUsd(shortNotional, 2)} · 总杠杆 ${grossLev.toFixed(2)}x（档位上限 ${v4Spec.maxGrossLeverage}x · 安全逐仓 ≤${v4Spec.maxLeverage}×）${btcBetaNote}${brakeNote}${crisisNote}${closedHint}`}
             >
               <div className="flex items-center justify-between gap-1 text-[11.5px] leading-4">
                 <span className="truncate font-medium text-ink-lo">组合敞口</span>
@@ -2063,37 +2071,41 @@ export function TraderPage() {
         |
       </span>
 
-      {trader.mode === 'portfolio_quant' ? (
-        <span
-          className="flex min-w-0 items-center gap-1.5"
-          title={
-            trader.portfolioAiAssistEnabled
-              ? `AutoQuant V4.5 机构三引擎 + 可选 AI 投委协同（模型：${model?.model || '已绑定'}）：仅在换仓或 4h 高危外部事件时由 AI 提供有界风险乘数与单币排雷，异常自动 Fail-Open 降级纯量化。`
-              : 'AutoQuant V4.5 机构三引擎组合：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h），事前协方差控波、平滑回撤制动、16%–24% 波动自适应止损与智能挂单省费，零 LLM 消耗。'
-          }
-        >
-          {trader.portfolioAiAssistEnabled ? (
-            <>
-              <span className="shrink-0 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[11px] leading-tight text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800">
-                AI 协同
-              </span>
-              <span className="min-w-0 truncate text-ink-mid">
-                {modelShortName || model?.label || 'V4 机构组合'}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
-                0 Token
-              </span>
-              <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
-            </>
-          )}
-          {v4StateQuery.data?.regime && (
-            <V4RegimeBadge regime={v4StateQuery.data.regime} compact />
-          )}
-        </span>
-      ) : trader.mode === 'quant' ? (
+      {trader.mode === 'portfolio_quant' ? (() => {
+        const v4ProfileSpec = portfolioQuantProfileFor(trader.managedRiskProfile);
+        const v5Summary = `四引擎（${v4ProfileSpec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 安全 ${v4ProfileSpec.maxLeverage}× · 智能挂单 2.0`;
+        return (
+          <span
+            className="flex min-w-0 items-center gap-1.5"
+            title={
+              trader.portfolioAiAssistEnabled
+                ? `AutoQuant V5 ${v5Summary} + 可选 AI 投委协同（模型：${model?.model || '已绑定'}）：仅在换仓或 4h 高危外部事件时由 AI 提供有界风险乘数与单币排雷，异常自动 Fail-Open 降级纯量化。`
+                : `AutoQuant V5 ${v5Summary}，零 LLM 消耗。`
+            }
+          >
+            {trader.portfolioAiAssistEnabled ? (
+              <>
+                <span className="shrink-0 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[11px] leading-tight text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800">
+                  AI 协同
+                </span>
+                <span className="min-w-0 truncate text-ink-mid">
+                  {modelShortName || model?.label || 'V4 机构组合'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-px text-[11px] leading-tight text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800">
+                  0 Token
+                </span>
+                <span className="min-w-0 truncate text-ink-mid">V4 机构组合</span>
+              </>
+            )}
+            {v4StateQuery.data?.regime && (
+              <V4RegimeBadge regime={v4StateQuery.data.regime} compact />
+            )}
+          </span>
+        );
+      })() : trader.mode === 'quant' ? (
         <span
           className="flex min-w-0 items-center gap-1"
           title="纯量化确定性引擎：复用 AI500 雷达 + WFO 验证参数 + 30s 机械保护，零 LLM 消耗。"

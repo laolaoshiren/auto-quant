@@ -14,6 +14,7 @@ import {
   isManagedRiskProfileId,
   isPortfolioQuant,
   isPortfolioQuantProfileId,
+  portfolioQuantProfileFor,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type ManagedRiskProfileId,
@@ -209,7 +210,7 @@ export function RiskProfileComparisonCards({
     return (
       <div
         role="radiogroup"
-        aria-label="V4.5 机构组合风控档位"
+        aria-label="V5 机构组合风控档位"
         className="grid grid-cols-1 gap-2 sm:grid-cols-2"
       >
         {PORTFOLIO_QUANT_PROFILE_IDS.map((id) => {
@@ -280,17 +281,19 @@ export function RiskProfileComparisonCards({
                   <span className="num font-semibold text-ink-hi">{targetVolPct}%</span>
                 </div>
                 <div className="flex items-center justify-between gap-2 text-ink-mid">
-                  <span>动态杠杆上限</span>
-                  <span className="num font-semibold text-ink-hi">≤ {v4.maxGrossLeverage}x</span>
+                  <span>动态杠杆 · 安全逐仓</span>
+                  <span className="num font-semibold text-ink-hi">
+                    ≤ {v4.maxGrossLeverage}x · {v4.maxLeverage}×
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-2 text-ink-mid">
-                  <span>平滑回撤制动</span>
+                  <span>方向优先回撤制动</span>
                   <span className="num font-semibold text-ink-hi">
                     {v4.ddBrakeStartPct}%→{v4.ddBrakeEndPct}%（{Math.round(v4.ddBrakeFloor * 100)}%）
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2 text-ink-lo">
-                  <span>三引擎自动平衡</span>
+                  <span>四引擎双池控波</span>
                   <span className="num">
                     单币≤{Math.round(v4.maxSingleWeight * 100)}% · 熔断 {v4.maxDailyLossPercent}%
                   </span>
@@ -392,7 +395,7 @@ const MODE_OPTIONS: ReadonlyArray<{
   {
     id: 'portfolio_quant',
     label: MODE_LABEL.portfolio_quant,
-    desc: '三引擎机构组合 · 资金费 + 宏观趋势 + 5d 动量',
+    desc: '四引擎双池控波 · 资金费 3.0 + 趋势 3.0 + 5d 动量 + 资金流突破',
     badge: '自研主力',
     badgeTone: 'up',
     icon: Layers,
@@ -891,14 +894,14 @@ export function NewTraderModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
                     {mode === 'portfolio_quant'
-                      ? 'V4.5 机构多引擎风控档位（零 LLM · 协方差控波 · 运行中可热切换）'
+                      ? 'V5 机构四引擎风控档位（零 LLM · 双池控波 · 运行中可热切换）'
                       : mode === 'quant'
                         ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
                         : '智能托管护栏档位对比（运行中可随时热切换）'}
                   </span>
                   {mode === 'portfolio_quant' ? (
                     <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
-                      {v4AiAssistEnabled ? '三引擎 + AI 投委协同' : '零 LLM · 三引擎 · 智能挂单'}
+                      {v4AiAssistEnabled ? '四引擎 + AI 投委协同' : '零 LLM · 四引擎 · 双池控波 · 智能挂单 2.0'}
                     </Badge>
                   ) : mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -920,54 +923,57 @@ export function NewTraderModal({
                   onChange={setManagedRiskProfile}
                   mode={mode}
                 />
-                {mode === 'portfolio_quant' && (
-                  <>
-                    <p className="text-[11px] leading-relaxed text-ink-lo">
-                      默认按 4h（240m）周期对齐检查：资金费套利 2.0（72h）+ 宏观趋势 2.0（24h）+ 5日横截面动量（24h）三引擎净额轧差协同，事前协方差控波 + 平滑回撤制动 + 16%–24% 波动自适应灾难止损 + 智能挂单省费。
-                    </p>
-                    <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
-                      <label className="flex cursor-pointer items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-ink-hi">
-                            接入 AI 投委协同（可选）
+                {mode === 'portfolio_quant' && (() => {
+                  const v4Spec = portfolioQuantProfileFor(managedRiskProfile);
+                  return (
+                    <>
+                      <p className="text-[11px] leading-relaxed text-ink-lo">
+                        默认按 4h（240m）周期对齐检查：四引擎（{v4Spec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 安全 {v4Spec.maxLeverage}× · {v4Spec.catastropheStopMinPct}%–{v4Spec.catastropheStopMaxPct}% 波动自适应灾难止损 · 智能挂单 2.0。
+                      </p>
+                      <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
+                        <label className="flex cursor-pointer items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-ink-hi">
+                              接入 AI 投委协同（可选）
+                            </div>
+                            <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
+                              默认关闭 = 100% 纯数学 0 Token；开启后仅在 24h 换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动 Fail-Open 降级纯量化。
+                            </div>
                           </div>
-                          <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                            默认关闭 = 100% 纯数学 0 Token；开启后仅在 24h/72h 换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动 Fail-Open 降级纯量化。
-                          </div>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={v4AiAssistEnabled}
-                          onChange={(e) => setV4AiAssistEnabled(e.target.checked)}
-                          className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
-                        />
-                      </label>
-                      {v4AiAssistEnabled && (
-                        <div className="space-y-2 rounded-md border border-indigo-500/30 bg-base-900/55 p-2.5">
-                          <label className="flex cursor-pointer items-center justify-between gap-2 text-xs text-ink-mid">
-                            <span>4h 巡检高危外部事件紧急避险（下架/暴雷/宏观冲击）</span>
-                            <input
-                              type="checkbox"
-                              checked={v4EventDefenseEnabled}
-                              onChange={(e) => setV4EventDefenseEnabled(e.target.checked)}
-                              className="h-3.5 w-3.5 shrink-0 accent-accent"
-                            />
-                          </label>
-                          <ModelCascadePicker
-                            value={aiModelId}
-                            onChange={setAiModelId}
-                            providers={providerRows}
-                            defaultAiModelId={catalog?.defaultAiModelId ?? null}
-                            allowDefault
-                            onNavigateModels={onClose}
-                            helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
-                            compact
+                          <input
+                            type="checkbox"
+                            checked={v4AiAssistEnabled}
+                            onChange={(e) => setV4AiAssistEnabled(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
                           />
-                        </div>
-                      )}
-                    </div>
-                  </>
-                )}
+                        </label>
+                        {v4AiAssistEnabled && (
+                          <div className="space-y-2 rounded-md border border-indigo-500/30 bg-base-900/55 p-2.5">
+                            <label className="flex cursor-pointer items-center justify-between gap-2 text-xs text-ink-mid">
+                              <span>4h 巡检高危外部事件紧急避险（下架/暴雷/宏观冲击）</span>
+                              <input
+                                type="checkbox"
+                                checked={v4EventDefenseEnabled}
+                                onChange={(e) => setV4EventDefenseEnabled(e.target.checked)}
+                                className="h-3.5 w-3.5 shrink-0 accent-accent"
+                              />
+                            </label>
+                            <ModelCascadePicker
+                              value={aiModelId}
+                              onChange={setAiModelId}
+                              providers={providerRows}
+                              defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                              allowDefault
+                              onNavigateModels={onClose}
+                              helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                              compact
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
                 {mode === 'ai_managed' && (
                   <div className="space-y-2 border-t border-base-750/80 pt-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-1 text-xs">

@@ -16,6 +16,7 @@ import {
   Brain,
   Clock,
   Coins,
+  Flame,
   Gauge,
   Layers,
   Scale,
@@ -27,7 +28,14 @@ import {
 import { fmtPercent, fmtUsd, fmtUsdSigned, pnlColor } from '../lib/format';
 import { cn } from './ui';
 
-export type AllocationFilter = 'all' | 'long' | 'short' | 'carry' | 'trend' | 'csmom';
+export type AllocationFilter =
+  | 'all'
+  | 'long'
+  | 'short'
+  | 'carry'
+  | 'trend'
+  | 'csmom'
+  | 'flow_attn';
 
 export const SOURCE_META: Record<
   V4SleeveSource,
@@ -45,21 +53,21 @@ export const SOURCE_META: Record<
     shortLabel: '共振',
     className:
       "border-emerald-500/40 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
-    title: '多个子引擎（资金费套利 / 宏观趋势 / 5日横截面动量）协同触发，同币多空自动净额轧差。',
+    title: '多个子引擎（资金费套利 / 宏观趋势 / 5日横截面动量 / 资金流突破）协同触发，同币多空自动净额轧差。',
   },
   carry: {
     label: '资金费',
     shortLabel: '资金费',
     className:
       "border-sky-500/35 bg-sky-500/12 text-sky-300 [[data-skin='light']_&]:border-sky-700/30 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
-    title: '引擎 A（资金费套利 2.0）：每 72h 轮动，做多极负 / 做空极正资金费标的并做波动率中性对冲。',
+    title: '引擎 A（24h 资金费分批 3.0）：每 24h 连续重叠分批轮动，融合 Carry 与费率夏普并做波动率中性对冲。',
   },
   trend: {
     label: '宏观趋势',
     shortLabel: '趋势',
     className:
       "border-violet-500/35 bg-violet-500/12 text-violet-300 [[data-skin='light']_&]:border-violet-700/30 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800",
-    title: '引擎 B（宏观 CTA 趋势 2.0）：Top-12 流动性主流连续 EWMAC 与多周期 Donchian 融合，每 24h 调仓。',
+    title: '引擎 B（宏观趋势 3.0）：Top-12 流动性主流多周期趋势叠加 BTC 先验融合，每 24h 调仓。',
   },
   csmom: {
     label: '跨截面动量',
@@ -67,6 +75,13 @@ export const SOURCE_META: Record<
     className:
       "border-teal-500/40 bg-teal-500/14 text-teal-300 [[data-skin='light']_&]:border-teal-700/35 [[data-skin='light']_&]:bg-teal-500/12 [[data-skin='light']_&]:text-teal-800",
     title: '引擎 C（5日横截面动量 CSMOM）：按 5 日相对强弱分层多空轮动，与趋势/资金费低相关互补，每 24h 重算。',
+  },
+  flow_attn: {
+    label: '资金流突破',
+    shortLabel: '资金流',
+    className:
+      "border-amber-500/40 bg-amber-500/14 text-amber-300 [[data-skin='light']_&]:border-amber-700/35 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800",
+    title: '引擎 D（资金流突破）：50% TBFA-48/72 主动买盘流加速度 + 50% Beta-Zero 注意力波动突破（因果 BTC Beta 中性化），每 24h 重算。',
   },
   untracked: {
     label: '待清仓',
@@ -139,6 +154,14 @@ const SLEEVE_STYLE: Record<
     progressClass:
       'accent-teal-400 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-teal-400 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-teal-400',
     Icon: Zap,
+  },
+  flow_attn: {
+    textClass: "text-amber-300 [[data-skin='light']_&]:text-amber-800",
+    pillClass:
+      "border-amber-500/35 bg-amber-500/12 text-amber-300 [[data-skin='light']_&]:border-amber-700/30 [[data-skin='light']_&]:bg-amber-500/12 [[data-skin='light']_&]:text-amber-800",
+    progressClass:
+      "accent-amber-400 [[data-skin='light']_&]:accent-amber-600 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-amber-400 [[data-skin='light']_&]:[&::-moz-progress-bar]:bg-amber-600 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-base-800 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-amber-400 [[data-skin='light']_&]:[&::-webkit-progress-value]:bg-amber-600",
+    Icon: Flame,
   },
 };
 
@@ -266,7 +289,7 @@ export function computeMinNotionalUnlockInfo(
 
 /**
  * 解析当前生效的子引擎列表：
- * - V4.5 新载荷直接读取 `overview.sleeves`（仅展示启用项；若全关则原样保留）；
+ * - V4.5 / V5 新载荷直接读取 `overview.sleeves`（仅展示启用项；若全关则原样保留）；
  * - 兼容 V4.0 老载荷（无 `sleeves` 字段）：按顶层 carry / trend 字段合成 2 引擎视图，零崩零空白。
  */
 export function resolveEffectiveSleeves(overview: V4PortfolioOverview): V4SleeveOverviewItem[] {
@@ -330,7 +353,19 @@ export function hasCsmomSleeve(overview: V4PortfolioOverview): boolean {
   );
 }
 
-/** 判断单个标的归属是否命中筛选胶囊（支持双引擎与三引擎 `activeSleeves` 精确归因）。 */
+/** 判断当前组合是否启用了第 4 引擎（资金流突破：TBFA-48/72 + Beta-Zero 注意力波动突破）。 */
+export function hasFlowAttnSleeve(overview: V4PortfolioOverview): boolean {
+  if (overview.sleeves?.some((s) => s.id === 'flow_attn' && s.enabled)) return true;
+  if ((overview.flowAttnScale ?? 0) > 0) return true;
+  return overview.allocations.some(
+    (r) =>
+      r.source === 'flow_attn' ||
+      r.activeSleeves?.includes('flow_attn') ||
+      Math.abs(r.flowAttnContribution ?? 0) > 1e-6,
+  );
+}
+
+/** 判断单个标的归属是否命中筛选胶囊（支持双/三/四引擎 `activeSleeves` 精确归因）。 */
 export function matchesAllocationFilter(
   row: V4AllocationOverviewItem,
   filter: AllocationFilter,
@@ -351,10 +386,46 @@ export function matchesAllocationFilter(
     if (row.activeSleeves && row.activeSleeves.length > 0) return row.activeSleeves.includes('csmom');
     return row.source === 'csmom' || Math.abs(row.csmomContribution ?? 0) > 1e-6;
   }
+  if (filter === 'flow_attn') {
+    if (row.activeSleeves && row.activeSleeves.length > 0) return row.activeSleeves.includes('flow_attn');
+    return row.source === 'flow_attn' || Math.abs(row.flowAttnContribution ?? 0) > 1e-6;
+  }
   return true;
 }
 
-/** 构造标的权重行悬停详单（含三引擎权重拆解、目标名义、自适应止损、实时未结资金费与风控说明）。 */
+/** 构造 Block 1 组合控波卡片悬停详单（V5 有 Dual-Pod 字段时附带方向池/中性池明细）。 */
+export function buildVolControlTooltip(regime: V4RegimeOverview): string {
+  const base = `事前协方差控波：当前估计年化波动 ${
+    regime.realizedVolPct != null ? `${regime.realizedVolPct.toFixed(1)}%` : '冷启动待采样'
+  } / 目标 ${
+    regime.targetVolPct != null ? `${regime.targetVolPct.toFixed(0)}%` : '—'
+  } · 控波系数 ${regime.volScale.toFixed(2)}x · 综合风险缩放 ${regime.riskScale.toFixed(2)}x`;
+  const podParts: string[] = [];
+  if (regime.dirVolScale != null && Number.isFinite(regime.dirVolScale)) {
+    podParts.push(`方向池 ×${regime.dirVolScale.toFixed(2)}`);
+  }
+  if (regime.neutVolScale != null && Number.isFinite(regime.neutVolScale)) {
+    podParts.push(`中性池 ×${regime.neutVolScale.toFixed(2)}`);
+  }
+  return podParts.length > 0 ? `${base} · 双池控波：${podParts.join(' · ')}` : base;
+}
+
+/** 构造 Block 1 危机贝塔护盾悬停详单（展示 72h 跨截面相关性与危机贝塔缩放乘数）。 */
+export function buildCrisisBetaClampTooltip(
+  regime: Pick<V4RegimeOverview, 'corr72h' | 'crisisBetaClampScale'>,
+): string {
+  const corrText =
+    regime.corr72h != null && Number.isFinite(regime.corr72h)
+      ? `72h 跨截面相关性 ${regime.corr72h.toFixed(2)}`
+      : '72h 跨截面相关性高位共振';
+  const scaleText =
+    regime.crisisBetaClampScale != null && Number.isFinite(regime.crisisBetaClampScale)
+      ? `危机贝塔缩放 ×${regime.crisisBetaClampScale.toFixed(2)}`
+      : '危机贝塔保护缩放生效';
+  return `危机贝塔护盾已触发：${corrText} · ${scaleText}（极端联动行情下自动压降反向 BTC 风险敞口）`;
+}
+
+/** 构造标的权重行悬停详单（含四引擎权重拆解、目标名义、自适应止损、实时未结资金费与风控说明）。 */
 export function buildAllocationTooltip(
   row: V4AllocationOverviewItem,
   showCsmom: boolean,
@@ -370,6 +441,15 @@ export function buildAllocationTooltip(
   if (showCsmom || Math.abs(row.csmomContribution ?? 0) > 1e-6) {
     const csmomVal = row.csmomContribution ?? 0;
     breakdown.push(`动量 ${csmomVal >= 0 ? '+' : ''}${(csmomVal * 100).toFixed(1)}%`);
+  }
+  if (
+    row.flowAttnContribution != null &&
+    Number.isFinite(row.flowAttnContribution) &&
+    Math.abs(row.flowAttnContribution) >= 0.005
+  ) {
+    breakdown.push(
+      `资金流 ${row.flowAttnContribution >= 0 ? '+' : ''}${(row.flowAttnContribution * 100).toFixed(1)}%`,
+    );
   }
   parts.push(`引擎拆解：${breakdown.join(' / ')}`);
   parts.push(`目标名义 ${fmtUsdSigned(row.targetNotionalUsd, 2)}`);
@@ -397,9 +477,9 @@ export function buildAllocationTooltip(
 }
 
 /**
- * AutoQuant V4.5 机构多引擎组合透视驾驶舱（适配 `xl:400px` / `2xl:430px` 右栏，零横向滚动）：
- *  - 块 1 · 机构姿态与风控预算头卡（市场姿态胶囊 + 中文姿态解释 + 组合控波 / 回撤制动 / 智能挂单 3 格遥测）
- *  - 块 2 · 多引擎配比与换仓进度（3 引擎自动切换为 3 行高密度进度列表；2 引擎维持 2 列卡 + 内部轧差免换手摘要）
+ * AutoQuant V5 机构多引擎组合透视驾驶舱（适配 `xl:400px` / `2xl:430px` 右栏，零横向滚动）：
+ *  - 块 1 · 机构姿态与风控预算头卡（市场姿态胶囊 + 危机贝塔护盾 + 中文姿态解释 + 双池组合控波 / 回撤制动 / 智能挂单 2.0 3 格遥测）
+ *  - 块 2 · 多引擎配比与换仓进度（3/4 引擎自动切换为紧凑高密度进度列表；2 引擎维持 2 列卡 + 内部轧差免换手摘要）
  *  - 块 3 · 资金费收息条（持仓未结资金费 / 预估日收息·年化 / 已结累计资金费）
  *  - 块 4 · 动态归因筛选与对称多空权重矩阵（保证金优先 + 浮盈 + 联动 K 线 + 全维度悬停拆解）
  */
@@ -420,7 +500,14 @@ export function V4PortfolioPanel({
   const nowMs = Date.now();
 
   const csmomActive = useMemo(() => (overview ? hasCsmomSleeve(overview) : false), [overview]);
-  const effectiveFilter: AllocationFilter = filter === 'csmom' && !csmomActive ? 'all' : filter;
+  const flowAttnActive = useMemo(
+    () => (overview ? hasFlowAttnSleeve(overview) : false),
+    [overview],
+  );
+  const effectiveFilter: AllocationFilter =
+    (filter === 'csmom' && !csmomActive) || (filter === 'flow_attn' && !flowAttnActive)
+      ? 'all'
+      : filter;
 
   const sleeves = useMemo(
     () => (overview ? resolveEffectiveSleeves(overview) : []),
@@ -434,14 +521,16 @@ export function V4PortfolioPanel({
     let carry = 0;
     let trend = 0;
     let csmom = 0;
+    let flow_attn = 0;
     for (const r of rows) {
       if (matchesAllocationFilter(r, 'long')) long += 1;
       if (matchesAllocationFilter(r, 'short')) short += 1;
       if (matchesAllocationFilter(r, 'carry')) carry += 1;
       if (matchesAllocationFilter(r, 'trend')) trend += 1;
       if (matchesAllocationFilter(r, 'csmom')) csmom += 1;
+      if (matchesAllocationFilter(r, 'flow_attn')) flow_attn += 1;
     }
-    return { all: rows.length, long, short, carry, trend, csmom };
+    return { all: rows.length, long, short, carry, trend, csmom, flow_attn };
   }, [overview?.allocations]);
 
   const visibleRows = useMemo<V4AllocationOverviewItem[]>(() => {
@@ -467,6 +556,7 @@ export function V4PortfolioPanel({
     { id: 'carry', label: '资金费', count: counts.carry },
     { id: 'trend', label: '趋势', count: counts.trend },
     ...(csmomActive ? [{ id: 'csmom' as const, label: '动量', count: counts.csmom }] : []),
+    ...(flowAttnActive ? [{ id: 'flow_attn' as const, label: '资金流', count: counts.flow_attn }] : []),
   ];
 
   const profileShortLabel = overview
@@ -487,11 +577,17 @@ export function V4PortfolioPanel({
         : '';
   const unlockInfo = overview ? computeMinNotionalUnlockInfo(overview) : null;
   const showRegimeHeader = Boolean(overview && (overview.regime || overview.execution));
-  const useThreeRowSleeves = sleeves.length >= 3;
+  const useDenseSleeveRows = sleeves.length >= 3;
+  const isFourSleeves = sleeves.length >= 4;
+  const isV5Payload = (overview?.engineVersion ?? 2) >= 3;
+  const volControlTip = overview?.regime
+    ? buildVolControlTooltip(overview.regime)
+    : `待首轮 ${isV5Payload ? 'V5' : 'V4.5'} 重算采样后展示组合年化波动率与控波缩放系数`;
+  const crisisClampTip = overview?.regime ? buildCrisisBetaClampTooltip(overview.regime) : '';
 
   return (
     <section
-      aria-label="V4.5 机构组合透视"
+      aria-label="V5 机构组合透视"
       className={cn(
         'aq-detail-panel flex flex-col overflow-hidden rounded-xl border border-base-700 bg-base-900',
         fillHeight ? 'min-h-0 flex-1' : '',
@@ -532,7 +628,7 @@ export function V4PortfolioPanel({
       {!overview ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs text-ink-lo">
           <Activity aria-hidden className="h-5 w-5 text-ink-faint" />
-          <p>{loading ? '正在加载 V4.5 机构组合状态…' : '等待首轮 4h 建仓后生成组合权重透视'}</p>
+          <p>{loading ? '正在加载 V5 机构组合状态…' : '等待首轮 4h 建仓后生成组合权重透视'}</p>
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden">
@@ -540,20 +636,51 @@ export function V4PortfolioPanel({
           {showRegimeHeader && (
             <div className="shrink-0 space-y-2 border-b border-base-800/80 bg-base-950/35 px-3 py-2.5">
               {overview.regime ? (
-                <div className="flex items-start gap-2">
-                  <V4RegimeBadge regime={overview.regime} />
-                  <p
-                    title={overview.regime.postureSummary}
-                    className="min-w-0 flex-1 text-[11px] leading-snug text-ink-mid line-clamp-2"
-                  >
-                    {overview.regime.postureSummary}
-                  </p>
-                </div>
+                overview.regime.crisisBetaClampActive ? (
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <V4RegimeBadge regime={overview.regime} />
+                      <span
+                        title={crisisClampTip}
+                        data-aq-tip={crisisClampTip}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold leading-tight text-amber-200 [[data-skin='light']_&]:border-red-700/45 [[data-skin='light']_&]:bg-red-500/12 [[data-skin='light']_&]:text-red-800"
+                      >
+                        <ShieldAlert
+                          aria-hidden
+                          className="h-3 w-3 shrink-0 text-amber-300 [[data-skin='light']_&]:text-red-700"
+                        />
+                        <span>危机贝塔护盾</span>
+                        {overview.regime.crisisBetaClampScale != null &&
+                          Number.isFinite(overview.regime.crisisBetaClampScale) && (
+                            <span className="num opacity-95">
+                              ×{overview.regime.crisisBetaClampScale.toFixed(2)}
+                            </span>
+                          )}
+                      </span>
+                    </div>
+                    <p
+                      title={overview.regime.postureSummary}
+                      className="text-[11px] leading-snug text-ink-mid line-clamp-2"
+                    >
+                      {overview.regime.postureSummary}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex items-start gap-2">
+                    <V4RegimeBadge regime={overview.regime} />
+                    <p
+                      title={overview.regime.postureSummary}
+                      className="min-w-0 flex-1 text-[11px] leading-snug text-ink-mid line-clamp-2"
+                    >
+                      {overview.regime.postureSummary}
+                    </p>
+                  </div>
+                )
               ) : (
                 <div className="flex items-center gap-2 text-[11px] text-ink-lo">
                   <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-base-700 bg-base-850/90 px-1.5 py-0.5 text-[10.5px] font-medium text-ink-lo">
                     <Scale aria-hidden className="h-3 w-3 shrink-0" />
-                    <span>待首轮 V4.5 重算采样</span>
+                    <span>{isV5Payload ? '待首轮 V5 重算采样' : '待首轮 V4.5 重算采样'}</span>
                   </span>
                   <span className="min-w-0 truncate text-[10.5px] text-ink-faint">
                     姿态与风控遥测将在首轮换仓后写入
@@ -565,19 +692,8 @@ export function V4PortfolioPanel({
                 {/* 1. 组合控波 */}
                 <div
                   className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5"
-                  title={
-                    overview.regime
-                      ? `事前协方差控波：当前估计年化波动 ${
-                          overview.regime.realizedVolPct != null
-                            ? `${overview.regime.realizedVolPct.toFixed(1)}%`
-                            : '冷启动待采样'
-                        } / 目标 ${
-                          overview.regime.targetVolPct != null
-                            ? `${overview.regime.targetVolPct.toFixed(0)}%`
-                            : '—'
-                        } · 控波系数 ${overview.regime.volScale.toFixed(2)}x · 综合风险缩放 ${overview.regime.riskScale.toFixed(2)}x`
-                      : '待首轮 V4.5 重算采样后展示组合年化波动率与控波缩放系数'
-                  }
+                  title={volControlTip}
+                  data-aq-tip={volControlTip}
                 >
                   <div className="flex items-center gap-1 text-[10px] text-ink-faint">
                     <Gauge aria-hidden className="h-3 w-3 shrink-0" />
@@ -612,7 +728,7 @@ export function V4PortfolioPanel({
                   title={
                     overview.regime
                       ? `平滑回撤制动：${overview.regime.drawdownBrakeLabel} · 当前相对高水位回撤 -${overview.regime.currentDrawdownPct.toFixed(2)}% · 生效仓位系数 ${Math.round(overview.regime.drawdownBrakeScale * 100)}%`
-                      : '待首轮 V4.5 重算采样后展示高水位回撤与制动系数'
+                      : `待首轮 ${isV5Payload ? 'V5' : 'V4.5'} 重算采样后展示高水位回撤与制动系数`
                   }
                 >
                   <div className="flex items-center gap-1 text-[10px] text-ink-faint">
@@ -640,8 +756,8 @@ export function V4PortfolioPanel({
                   title={
                     overview.execution
                       ? overview.execution.totalOrders > 0
-                        ? `Post-Only 智能挂单：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
-                        : 'Post-Only 智能挂单已就绪，首轮换仓成交后开始统计 Maker 成交率与累计省费。'
+                        ? `Post-Only 智能挂单 2.0：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                        : 'Post-Only 智能挂单 2.0 已就绪，首轮换仓成交后开始统计 Maker 成交率与累计省费。'
                       : '智能挂单统计'
                   }
                 >
@@ -752,10 +868,10 @@ export function V4PortfolioPanel({
             </div>
           )}
 
-          {/* 块 2 · 多引擎配比与换仓进度（3 引擎使用 3 行高密度进度列表防 400px 挤压；2 引擎维持 2 列卡） */}
+          {/* 块 2 · 多引擎配比与换仓进度（3/4 引擎使用高密度进度列表防 400px 挤压；2 引擎维持 2 列卡） */}
           <div className="shrink-0 border-b border-base-800/80 p-2.5">
-            {useThreeRowSleeves ? (
-              <div className="space-y-1.5">
+            {useDenseSleeveRows ? (
+              <div className={cn(isFourSleeves ? 'space-y-1' : 'space-y-1.5')}>
                 {sleeves.map((sleeve) => {
                   const style = SLEEVE_STYLE[sleeve.id] ?? SLEEVE_STYLE.carry;
                   const Icon = style.Icon;
@@ -764,13 +880,21 @@ export function V4PortfolioPanel({
                   return (
                     <div
                       key={sleeve.id}
-                      className="rounded-lg border border-base-750/90 bg-base-950/55 px-2.5 py-1.5"
+                      className={cn(
+                        'min-w-0 rounded-lg border border-base-750/90 bg-base-950/55',
+                        isFourSleeves ? 'px-2 py-1' : 'px-2.5 py-1.5',
+                      )}
                     >
-                      <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                      <div className="flex min-w-0 items-center justify-between gap-1.5 text-[11px]">
                         <div className="flex min-w-0 items-center gap-1.5">
-                          <span className={cn('inline-flex shrink-0 items-center gap-1 font-medium', style.textClass)}>
+                          <span
+                            className={cn(
+                              'inline-flex min-w-0 items-center gap-1 font-medium',
+                              style.textClass,
+                            )}
+                          >
                             <Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                            <span>{sleeve.label}</span>
+                            <span className="truncate">{sleeve.label}</span>
                           </span>
                           <span
                             className={cn(
@@ -1019,7 +1143,9 @@ export function V4PortfolioPanel({
                     active
                       ? opt.id === 'csmom'
                         ? "border-teal-500/45 bg-teal-500/15 text-teal-200 [[data-skin='light']_&]:border-teal-700/45 [[data-skin='light']_&]:bg-teal-500/14 [[data-skin='light']_&]:text-teal-900"
-                        : "border-emerald-500/45 bg-emerald-500/15 text-emerald-200 [[data-skin='light']_&]:border-emerald-700/45 [[data-skin='light']_&]:bg-emerald-500/14 [[data-skin='light']_&]:text-emerald-900"
+                        : opt.id === 'flow_attn'
+                          ? "border-amber-500/45 bg-amber-500/15 text-amber-200 [[data-skin='light']_&]:border-amber-700/45 [[data-skin='light']_&]:bg-amber-500/14 [[data-skin='light']_&]:text-amber-900"
+                          : "border-emerald-500/45 bg-emerald-500/15 text-emerald-200 [[data-skin='light']_&]:border-emerald-700/45 [[data-skin='light']_&]:bg-emerald-500/14 [[data-skin='light']_&]:text-emerald-900"
                       : 'border-base-750/80 bg-base-950/40 text-ink-lo hover:border-base-600 hover:text-ink-hi',
                   )}
                 >
