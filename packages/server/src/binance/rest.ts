@@ -36,6 +36,180 @@ const WEIGHT_SOFT_LIMIT = 0.75;
  */
 export const MAX_IN_FLIGHT_REQUESTS = 6;
 
+/**
+ * 进程级共享出口 IP 最大并发请求数（多台同机 V5 机器人共享 2400 w/min 限额）。
+ * 12 路总并发中固定预留 4 路快车道（Fast-Lane）给下单/撤单/查单/保护单等高优先级交易请求，
+ * 后台行情/K 线/OI 请求最多占 8 路，确保任何多机器人行情扇出绝不阻塞交易与止损。
+ */
+export const SHARED_IP_MAX_IN_FLIGHT = 12;
+export const SHARED_IP_TRADING_FAST_LANE_SLOTS = 4;
+
+interface SharedSlotWaiter {
+  priority: boolean;
+  canProceed: () => boolean;
+  grant: () => void;
+}
+
+/** 规范化按出口域名分桶的键名（去尾斜杠、统一小写）。 */
+export function normalizeGovernorBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '').toLowerCase() || 'default';
+}
+
+/**
+ * 进程级按 `baseUrl` 共享的币安出口 IP 限流与并发闸门。
+ *
+ * 多台同机机器人（10-12 台）虽然各自持有独立的 `BinanceRest`（独立 API Key），
+ * 但出口公网 IP 共享同一个 `2400 w/min` 限额。将 `usedWeight1m`、`weightWindowStart`、
+ * `weightLimitPerMinute`、`weightPauseWarnState` 与 IP 级并发信号量上移至此处后，
+ * 任意机器人收到的 `X-MBX-USED-WEIGHT-1M` 响应头会立即保护全服所有同域名客户端。
+ */
+export class SharedIpRateGovernor {
+  usedWeight1m = 0;
+  weightLimitPerMinute = WEIGHT_LIMIT_DEFAULT;
+  weightWindowStart = 0;
+  weightPauseWarnState: WeightPauseWarnState = {
+    lastWarnAt: 0,
+    suppressedUntil: 0,
+    suppressedCount: 0,
+  };
+
+  readonly maxInFlight: number;
+  readonly fastLaneSlots: number;
+  readonly maxBackgroundInFlight: number;
+
+  private inFlight = 0;
+  private backgroundInFlight = 0;
+  private priorityInFlight = 0;
+  private readonly waiters: SharedSlotWaiter[] = [];
+
+  constructor(
+    readonly baseUrlKey: string,
+    maxInFlight = SHARED_IP_MAX_IN_FLIGHT,
+    fastLaneSlots = SHARED_IP_TRADING_FAST_LANE_SLOTS,
+  ) {
+    this.maxInFlight = Math.max(1, Math.floor(maxInFlight));
+    this.fastLaneSlots = Math.max(0, Math.min(this.maxInFlight - 1, Math.floor(fastLaneSlots)));
+    this.maxBackgroundInFlight = Math.max(1, this.maxInFlight - this.fastLaneSlots);
+  }
+
+  get inFlightCount(): number {
+    return this.inFlight;
+  }
+
+  get backgroundInFlightCount(): number {
+    return this.backgroundInFlight;
+  }
+
+  get priorityInFlightCount(): number {
+    return this.priorityInFlight;
+  }
+
+  canAcquire(priority: boolean): boolean {
+    if (this.inFlight >= this.maxInFlight) return false;
+    if (!priority && this.backgroundInFlight >= this.maxBackgroundInFlight) return false;
+    return true;
+  }
+
+  takeSlot(priority: boolean): void {
+    this.inFlight += 1;
+    if (priority) this.priorityInFlight += 1;
+    else this.backgroundInFlight += 1;
+  }
+
+  releaseSlot(priority: boolean): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    if (priority) this.priorityInFlight = Math.max(0, this.priorityInFlight - 1);
+    else this.backgroundInFlight = Math.max(0, this.backgroundInFlight - 1);
+    this.drainWaiters();
+  }
+
+  enqueueWaiter(waiter: SharedSlotWaiter): void {
+    this.waiters.push(waiter);
+  }
+
+  /**
+   * 原子唤醒同时满足「IP 并发上限 + 实例自身并发上限」的等待者。
+   * 永远先放行交易快车道（`priority === true`），再放行后台行情等待者，绝不持空槽阻塞或死锁。
+   */
+  drainWaiters(): void {
+    let progressed = true;
+    while (progressed && this.waiters.length > 0) {
+      progressed = false;
+      // 1) 优先扫描高优先级交易快车道等待者（FIFO）
+      for (let i = 0; i < this.waiters.length; i += 1) {
+        const w = this.waiters[i]!;
+        if (!w.priority) continue;
+        if (this.canAcquire(true) && w.canProceed()) {
+          this.waiters.splice(i, 1);
+          this.takeSlot(true);
+          w.grant();
+          progressed = true;
+          break;
+        }
+      }
+      if (progressed) continue;
+      // 2) 再扫描普通行情等待者（FIFO，受 maxBackgroundInFlight 约束）
+      for (let i = 0; i < this.waiters.length; i += 1) {
+        const w = this.waiters[i]!;
+        if (w.priority) continue;
+        if (this.canAcquire(false) && w.canProceed()) {
+          this.waiters.splice(i, 1);
+          this.takeSlot(false);
+          w.grant();
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  currentUsedWeight1m(nowMs = Date.now()): number {
+    return Math.round(decayWeight(this.usedWeight1m, this.weightWindowStart, nowMs));
+  }
+
+  reset(): void {
+    this.usedWeight1m = 0;
+    this.weightLimitPerMinute = WEIGHT_LIMIT_DEFAULT;
+    this.weightWindowStart = 0;
+    this.weightPauseWarnState = {
+      lastWarnAt: 0,
+      suppressedUntil: 0,
+      suppressedCount: 0,
+    };
+    this.inFlight = 0;
+    this.backgroundInFlight = 0;
+    this.priorityInFlight = 0;
+    this.waiters.length = 0;
+  }
+}
+
+const sharedIpGovernors = new Map<string, SharedIpRateGovernor>();
+
+/** 获取按规范化 `baseUrl` 隔离的进程级共享 IP 限流器。 */
+export function getSharedIpRateGovernor(baseUrl: string): SharedIpRateGovernor {
+  const key = normalizeGovernorBaseUrl(baseUrl);
+  let gov = sharedIpGovernors.get(key);
+  if (!gov) {
+    gov = new SharedIpRateGovernor(key);
+    sharedIpGovernors.set(key, gov);
+  }
+  return gov;
+}
+
+/** 重置共享 IP 限流器状态（供单元测试隔离使用）。 */
+export function resetSharedIpRateGovernorForTest(baseUrl?: string): void {
+  if (baseUrl) {
+    const key = normalizeGovernorBaseUrl(baseUrl);
+    sharedIpGovernors.get(key)?.reset();
+    sharedIpGovernors.delete(key);
+  } else {
+    for (const gov of sharedIpGovernors.values()) {
+      gov.reset();
+    }
+    sharedIpGovernors.clear();
+  }
+}
+
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 export interface BinanceRestOptions {
@@ -49,6 +223,12 @@ export interface BinanceRestOptions {
   maxRetries?: number;
   /** Override the fan-out ceiling. Defaults to `MAX_IN_FLIGHT_REQUESTS`. */
   maxInFlight?: number;
+  /**
+   * Whether to join the process-shared `SharedIpRateGovernor` keyed by normalized `baseUrl`.
+   * Defaults to `true` in production and `false` in `NODE_TEST_CONTEXT` so isolated legacy unit
+   * tests never cross-contaminate rate-limit state; pass `true` in tests to exercise IP sharing.
+   */
+  useSharedGovernor?: boolean;
 }
 
 interface RequestOptions {
@@ -383,39 +563,20 @@ export class BinanceRest {
   /** 单飞校时 Promise 锁：并发 `-1021` 或定时重校时共用同一个 `/fapi/v1/time` 探针。 */
   private syncTimeInFlight: Promise<number> | null = null;
 
-  /** Most recent weight reading, surfaced on the dashboard. */
-  usedWeight1m = 0;
-  /**
-   * Per-minute weight budget. Seeded with the production figure and replaced
-   * from `exchangeInfo.rateLimits` during bootstrap, because testnet allows
-   * 6000/min while production allows 2400/min.
-   */
-  weightLimitPerMinute = WEIGHT_LIMIT_DEFAULT;
-  /**
-   * When the *server's* current weight window started, in local time.
-   *
-   * Binance resets `X-MBX-USED-WEIGHT-1M` on its own minute boundary, which is
-   * not our minute boundary. Everything that decays `usedWeight1m` needs to know
-   * where that boundary is, otherwise the counter either never resets (a stalled
-   * bot) or resets too early (a burst straight into a 429).
-   */
-  private weightWindowStart = 0;
-  /** 权重软限速告警合并状态：避免并发扇出命中 75% 时同毫秒刷屏数十条 WARN。 */
-  private weightPauseWarnState: WeightPauseWarnState = {
-    lastWarnAt: 0,
-    suppressedUntil: 0,
-    suppressedCount: 0,
-  };
-  /** Requests currently in flight, used to bound fan-out width. */
+  /** 进程级按 `baseUrl` 共享的出口 IP 权重与快车道并发闸门。 */
+  private readonly governor: SharedIpRateGovernor;
+  /** Requests currently in flight on THIS client instance, used to bound per-client fan-out width. */
   private inFlight = 0;
   private readonly maxInFlight: number;
-  /** Resolvers waiting for a request slot, in FIFO order. */
-  private readonly slotWaiters: Array<() => void> = [];
 
   constructor(options: BinanceRestOptions = {}) {
     const environment: BinanceEnvironment = options.environment ?? 'production';
     this.endpoints = resolveEndpoints(environment);
     this.baseUrl = this.endpoints.rest;
+    const useShared = options.useSharedGovernor ?? !process.env.NODE_TEST_CONTEXT;
+    this.governor = useShared
+      ? getSharedIpRateGovernor(this.baseUrl)
+      : new SharedIpRateGovernor(normalizeGovernorBaseUrl(this.baseUrl));
 
     this.apiKey = options.apiKey ?? '';
     this.apiSecret = options.apiSecret ?? '';
@@ -423,6 +584,53 @@ export class BinanceRest {
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.maxRetries = options.maxRetries ?? 3;
     this.maxInFlight = Math.max(1, options.maxInFlight ?? MAX_IN_FLIGHT_REQUESTS);
+  }
+
+  /** Most recent IP-shared weight reading, surfaced on the dashboard. */
+  get usedWeight1m(): number {
+    return this.governor.usedWeight1m;
+  }
+
+  set usedWeight1m(value: number) {
+    this.governor.usedWeight1m = value;
+  }
+
+  /**
+   * Per-minute weight budget shared per baseUrl. Seeded with the production figure
+   * and replaced from `exchangeInfo.rateLimits` during bootstrap.
+   */
+  get weightLimitPerMinute(): number {
+    return this.governor.weightLimitPerMinute;
+  }
+
+  set weightLimitPerMinute(value: number) {
+    this.governor.weightLimitPerMinute = value;
+  }
+
+  private get weightWindowStart(): number {
+    return this.governor.weightWindowStart;
+  }
+
+  private set weightWindowStart(value: number) {
+    this.governor.weightWindowStart = value;
+  }
+
+  private get weightPauseWarnState(): WeightPauseWarnState {
+    return this.governor.weightPauseWarnState;
+  }
+
+  private set weightPauseWarnState(value: WeightPauseWarnState) {
+    this.governor.weightPauseWarnState = value;
+  }
+
+  /** 当前域名共享 IP 级总并发在途数（跨本进程所有同域名客户端）。 */
+  get sharedInFlightCount(): number {
+    return this.governor.inFlightCount;
+  }
+
+  /** 当前域名共享 IP 级最大总并发数。 */
+  get sharedMaxInFlight(): number {
+    return this.governor.maxInFlight;
   }
 
   get isTestnet(): boolean {
@@ -567,8 +775,8 @@ export class BinanceRest {
     }
 
     const retries = options.retries ?? 0;
-    const bypassWeightSoftLimit =
-      options.skipWeightGate === true || isTradingPriorityRequest(method, path);
+    const isPriority = isTradingPriorityRequest(method, path);
+    const bypassWeightSoftLimit = options.skipWeightGate === true || isPriority;
     let lastError: unknown;
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -580,7 +788,7 @@ export class BinanceRest {
       const holdsSlot = options.skipSlot !== true;
       let backoffMs = 0;
       if (holdsSlot) {
-        await this.acquireSlotWithWeightGate(bypassWeightSoftLimit);
+        await this.acquireSlotWithWeightGate(bypassWeightSoftLimit, isPriority);
       } else if (!bypassWeightSoftLimit) {
         await this.respectWeightBudget();
       }
@@ -678,7 +886,7 @@ export class BinanceRest {
          * 原实现在 try/catch 内 `await sleep(...)`，6 个并发请求同时撞 429 时会死锁
          * 全部并发槽位长达 30 秒，连止损/紧急平仓都被行情重试卡死。
          */
-        if (holdsSlot) this.releaseSlot();
+        if (holdsSlot) this.releaseSlot(isPriority);
       }
       if (backoffMs > 0) await sleep(backoffMs);
     }
@@ -691,36 +899,46 @@ export class BinanceRest {
    * 若入队拿到槽后发现权重已被其它响应推高到 75%+，立刻释放槽位再 sleep，
    * 绝不持槽休眠 10 秒而把止损/平仓等高优先级请求堵死在队列外。
    */
-  private async acquireSlotWithWeightGate(bypassWeightSoftLimit: boolean): Promise<void> {
+  private async acquireSlotWithWeightGate(
+    bypassWeightSoftLimit: boolean,
+    isPriority: boolean,
+  ): Promise<void> {
     for (;;) {
       if (!bypassWeightSoftLimit) {
         await this.respectWeightBudget();
       }
-      await this.acquireSlot();
+      await this.acquireSlot(isPriority);
       if (bypassWeightSoftLimit) return;
       if (this.weightPauseMs() <= 0) return;
-      this.releaseSlot();
+      this.releaseSlot(isPriority);
     }
   }
 
   /**
-   * Block until a request slot is free, then take it.
-   *
-   * A plain counter plus a waiter queue rather than a semaphore object: the
-   * number of waiters is bounded by the fan-out that is already in memory, so
-   * there is nothing to clean up.
+   * 原子申请「实例自身并发槽 + 同域名 IP 级共享并发槽（含 4 路交易快车道预留）」。
+   * 只有当两道上限同时允许时才占用槽位，确保零空槽占压、零跨客户端饥饿与零死锁。
    */
-  private async acquireSlot(): Promise<void> {
-    while (this.inFlight >= this.maxInFlight) {
-      await new Promise<void>((resolve) => this.slotWaiters.push(resolve));
+  private async acquireSlot(isPriority: boolean): Promise<void> {
+    if (this.inFlight < this.maxInFlight && this.governor.canAcquire(isPriority)) {
+      this.inFlight += 1;
+      this.governor.takeSlot(isPriority);
+      return;
     }
-    this.inFlight += 1;
+    await new Promise<void>((resolve) => {
+      this.governor.enqueueWaiter({
+        priority: isPriority,
+        canProceed: () => this.inFlight < this.maxInFlight,
+        grant: () => {
+          this.inFlight += 1;
+          resolve();
+        },
+      });
+    });
   }
 
-  private releaseSlot(): void {
+  private releaseSlot(isPriority: boolean): void {
     this.inFlight = Math.max(0, this.inFlight - 1);
-    const next = this.slotWaiters.shift();
-    if (next) next();
+    this.governor.releaseSlot(isPriority);
   }
 
   /** Requests in flight right now. Exposed for tests and for the dashboard. */

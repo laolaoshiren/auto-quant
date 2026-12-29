@@ -10,7 +10,9 @@ import {
   type MarketSnapshot,
 } from '@aq/shared';
 import { BinanceMarketData, type BookTickerSnapshot } from '../binance/market.js';
-import type { ExchangePosition, PlaceOrderRequest, PlacedOrder } from '../binance/broker.js';
+import { BinanceBroker, type ExchangePosition, type PlaceOrderRequest, type PlacedOrder } from '../binance/broker.js';
+import type { BinanceRest } from '../binance/rest.js';
+import { OrderFillBus, SharedMarketStreams } from '../radar/sharedMarketStreams.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import {
   BinanceApiError,
@@ -35,10 +37,16 @@ import { AutoTrader } from './autoTrader.js';
 import type { BrokerPort } from './brokerPort.js';
 import { buildTraderEquitySnapshot } from './equityRecord.js';
 import {
+  computeAdaptivePassivePeg,
+  computeAdverseDriftBps,
+  computeOrderBookImbalance,
   computePassivePegPrice,
+  executeConcurrentMakerBatch,
   executeMakerFirstOrder,
+  executeSmartOrder,
   fetchLiveBbo,
   PAPER_MAKER_FEE_RATE,
+  PaperOrderBookMatcher,
   shouldUseMakerFirst,
   stepPassiveOneTick,
   type SmartExecutionContext,
@@ -563,12 +571,13 @@ test('★★★ 实盘 -5022 向被动侧退 1 tick 重试一次成功；连撞�
       fallbackPrice: 100.05,
     },
   );
-  assert.equal(reqsB.length, 3, '2 次 GTX + 1 次 MARKET 兜底');
+  assert.equal(reqsB.length, 4, 'V5：首次 + 最多 2 次 -5022 退 tick 重试（共 3 次 GTX）+ 1 次 MARKET 兜底');
   assert.deepEqual(
     reqsB.map((r) => [r.type, r.price]),
     [
       ['LIMIT', 100.05],
       ['LIMIT', 100.06],
+      ['LIMIT', 100.07],
       ['MARKET', undefined],
     ],
   );
@@ -855,6 +864,7 @@ test('★★★ 实盘 BBO 超出滑点预算（主流 > 25bp）时跳过重定�
 
   const placedReqs: PlaceOrderRequest[] = [];
   let bboStep = 0;
+  let canceled1 = false;
   const broker = makeBaseBroker({
     placeOrder: async (req) => {
       placedReqs.push(req);
@@ -866,7 +876,7 @@ test('★★★ 实盘 BBO 超出滑点预算（主流 > 25bp）时跳过重定�
           type: 'MARKET',
           status: 'FILLED',
           executedQty: req.quantity ?? 0,
-          avgPrice: 68300,
+          avgPrice: 68140,
         });
       }
       return makePlacedOrder({
@@ -878,32 +888,36 @@ test('★★★ 实盘 BBO 超出滑点预算（主流 > 25bp）时跳过重定�
         price: req.price,
       });
     },
+    cancelOrder: async () => {
+      canceled1 = true;
+      return true;
+    },
     getOrder: async (_sym, id) =>
       makeOrderResponse({
         orderId: id,
         symbol: 'BTCUSDT',
         side: 'BUY',
-        status: 'CANCELED',
+        status: canceled1 ? 'CANCELED' : 'NEW',
         executedQty: '0',
         origQty: '0.002',
         price: '68000',
       }),
-    getMarkPrice: async () => 68300,
+    getMarkPrice: async () => 68140,
   });
 
   const market = makeBaseMarket(async () => {
     bboStep += 1;
-    // 第 2 次拉 BBO 上移 +300 (+44bp > BTC 25bp 上限)
+    // 第 2 次拉 BBO 上移 +140 (+20.6bp：超过 BTC 15bp 重挂漂移封顶，但仍在 35bp 入场市价兜底上限内)
     return bboStep === 1
       ? { bidPrice: 68000, askPrice: 68001 }
-      : { bidPrice: 68300, askPrice: 68301 };
+      : { bidPrice: 68140, askPrice: 68141 };
   });
 
   const res = await executeMakerFirstOrder(
     {
       traderId: 1,
       isDryRun: false,
-      broker,
+      broker: { ...broker, getMarkPrice: async () => 68140 },
       market,
       registry: reg,
       effectiveConfig: () => defaultStrategyConfig(),
@@ -922,9 +936,68 @@ test('★★★ 实盘 BBO 超出滑点预算（主流 > 25bp）时跳过重定�
     },
   );
 
-  assert.equal(placedReqs.length, 2, '超 25bp 预算应跳过 Attempt 1 重定价，仅 1 次 GTX + 1 次 MARKET');
+  assert.equal(placedReqs.length, 2, '超 15bp 漂移封顶跳过重挂，窗口末 20.6bp <= 35bp 转 MARKET 兜底');
   assert.equal(placedReqs[1]!.type, 'MARKET');
   assert.equal(res.outcome, 'taker_fallback');
+  assert.equal(res.driftCapped, true);
+
+  // V5 防追插针顶：当 BTC 逆向飙升 +44bp (> 35bp 入场追单上限) 时，拒发市价单并返回 skipped
+  const spikeReqs: PlaceOrderRequest[] = [];
+  let spikeBboCall = 0;
+  const spikeRes = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          spikeReqs.push(req);
+          return makePlacedOrder({
+            id: '9399',
+            symbol: req.symbol,
+            side: req.side,
+            type: req.type,
+            status: 'NEW',
+            price: req.price,
+          });
+        },
+        getOrder: async (_sym, id) =>
+          makeOrderResponse({
+            orderId: id,
+            symbol: 'BTCUSDT',
+            side: 'BUY',
+            status: 'CANCELED',
+            executedQty: '0',
+            origQty: '0.002',
+            price: '68000',
+          }),
+        getMarkPrice: async () => 68300,
+      }),
+      market: makeBaseMarket(async () => {
+        spikeBboCall += 1;
+        return spikeBboCall === 1
+          ? { bidPrice: 68000, askPrice: 68001 }
+          : { bidPrice: 68300, askPrice: 68301 };
+      }),
+      registry: reg,
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0,
+      sleep: async () => {},
+    },
+    {
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantity: 0.002,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 68000,
+    },
+  );
+  assert.equal(spikeReqs.length, 1, '超 35bp 入场追顶上限时严禁补发 MARKET 单');
+  assert.equal(spikeRes.outcome, 'skipped');
+  assert.equal(spikeRes.filledQty, 0);
+  assert.equal(spikeRes.driftCapped, true);
 });
 
 test('★★★ P0 #1 撤单失败且撤后 getOrder 连续 null：中止市价兜底防双倍成交，并落库未终结单待对账', async () => {
@@ -2121,4 +2194,947 @@ describe('AutoTrader Maker-First 零裸仓、模拟账本与未结资金费守�
       `maker_partial_only 的 CANCELED 部分成交单费用必须被完整计入，实得 ${partialOnlyFee}`,
     );
   });
+});
+
+/* -------------------------------------------------------------------------- */
+/*  6. V5 Smart Execution 2.0 Comprehensive Tests                             */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ V5 自适应 OBI 1-Tick 盘口内改善（computeAdaptivePassivePeg）严格 Post-Only 与 OBI 门控', () => {
+  const reg = makeRegistry();
+  // SOL tickSize = 0.01；5-tick spread (100.00 / 100.05)
+  assert.equal(computeOrderBookImbalance(60, 40), 0.2);
+  assert.equal(computeOrderBookImbalance(undefined, 40), null);
+  assert.ok(Math.abs(computeAdverseDriftBps('BUY', 100, 100.2) - 20) < 1e-9);
+  assert.ok(Math.abs(computeAdverseDriftBps('SELL', 100, 99.8) - 20) < 1e-9);
+
+  // BUY: spreadTicks=5 >= 2 && OBI=0.2 >= -0.35 -> 改善 1 tick 到 100.01 (< 100.05)
+  const buyImp = computeAdaptivePassivePeg(reg, 'SOLUSDT', 'BUY', {
+    bidPrice: 100.0,
+    askPrice: 100.05,
+    bidQty: 60,
+    askQty: 40,
+  });
+  assert.equal(buyImp.pegPrice, 100.01);
+  assert.equal(buyImp.improvedInsideSpread, true);
+  assert.equal(buyImp.spreadTicks, 5);
+
+  // BUY: 极端卖压 OBI = -0.60 < -0.35 -> 拒绝前插，保守贴 bestBid=100.00
+  const buyAdverseObi = computeAdaptivePassivePeg(reg, 'SOLUSDT', 'BUY', {
+    bidPrice: 100.0,
+    askPrice: 100.05,
+    bidQty: 20,
+    askQty: 80,
+  });
+  assert.equal(buyAdverseObi.pegPrice, 100.0);
+  assert.equal(buyAdverseObi.improvedInsideSpread, false);
+
+  // SELL: spreadTicks=5 >= 2 && OBI=-0.2 <= +0.35 -> 改善 1 tick 到 100.04 (> 100.00)
+  const sellImp = computeAdaptivePassivePeg(reg, 'SOLUSDT', 'SELL', {
+    bidPrice: 100.0,
+    askPrice: 100.05,
+    bidQty: 40,
+    askQty: 60,
+  });
+  assert.equal(sellImp.pegPrice, 100.04);
+  assert.equal(sellImp.improvedInsideSpread, true);
+
+  // SELL: 极端买压 OBI = +0.60 > +0.35 -> 拒绝前插，保守贴 bestAsk=100.05
+  const sellAdverseObi = computeAdaptivePassivePeg(reg, 'SOLUSDT', 'SELL', {
+    bidPrice: 100.0,
+    askPrice: 100.05,
+    bidQty: 80,
+    askQty: 20,
+  });
+  assert.equal(sellAdverseObi.pegPrice, 100.05);
+  assert.equal(sellAdverseObi.improvedInsideSpread, false);
+
+  // 1-tick 价差（100.00 / 100.01）严禁前插（否则必撞 -5022）
+  const oneTick = computeAdaptivePassivePeg(reg, 'SOLUSDT', 'BUY', {
+    bidPrice: 100.0,
+    askPrice: 100.01,
+    bidQty: 80,
+    askQty: 20,
+  });
+  assert.equal(oneTick.pegPrice, 100.0);
+  assert.equal(oneTick.improvedInsideSpread, false);
+  assert.equal(oneTick.spreadTicks, 1);
+});
+
+test('★★★ V5 -5022 刷新最新 BBO（bypassCache=true）后再退 1 tick 重试，避免陈旧缓存连续拒单', async () => {
+  const seenBypassFlags: boolean[] = [];
+  const placedPrices: number[] = [];
+  let bboReads = 0;
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      placedPrices.push(req.price ?? 0);
+      if (placedPrices.length === 1) {
+        throw new BinanceApiError(-5022, 'Post Only order rejected', 400, null, '/fapi/v1/order');
+      }
+      return makePlacedOrder({
+        id: '9801',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'FILLED',
+        executedQty: req.quantity ?? 0,
+        avgPrice: req.price ?? 0,
+        price: req.price,
+      });
+    },
+  });
+
+  const res = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker,
+      market: makeBaseMarket(),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.02,
+      sleep: async () => {},
+      bookTickerSource: (_sym, opts) => {
+        bboReads += 1;
+        seenBypassFlags.push(Boolean(opts?.bypassCache));
+        // 首次读到 100.00/100.05；撞 -5022 后刷新盘口发现已跌到 99.90/99.93！
+        if (bboReads === 1) {
+          return { bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 };
+        }
+        return { bidPrice: 99.9, askPrice: 99.93, bidQty: 50, askQty: 50 };
+      },
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 1,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+    },
+  );
+
+  // 首次 inside-spread = 100.01 撞 -5022 -> bypassCache=true 刷新到 99.90 -> 退 1 tick 到 99.89 一次成交！
+  assert.deepEqual(seenBypassFlags, [false, true]);
+  assert.deepEqual(placedPrices, [100.01, 99.89]);
+  assert.equal(res.outcome, 'maker_full');
+  assert.deepEqual(res.filledOrderIds, ['9801']);
+});
+
+test('★★★ V5 Queue Preservation（平静盘口/有利变动绝不撤单）+ 最大 4 次重挂与末 4s 冻结 + 平仓超 1.4x 漂移提前市价清仓', async () => {
+  // Case A: 平静盘口 + 有利下跌（BUY 时 bestBid 从 100.00 跌向 99.98）绝不撤单丢队
+  const placedCalm: PlaceOrderRequest[] = [];
+  const canceledCalm: string[] = [];
+  let pollIdx = 0;
+
+  const calmRes = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          placedCalm.push(req);
+          return makePlacedOrder({
+            id: `CALM-${placedCalm.length}`,
+            symbol: req.symbol,
+            side: req.side,
+            type: req.type,
+            status: 'NEW',
+            price: req.price,
+          });
+        },
+        cancelOrder: async (_s, id) => {
+          canceledCalm.push(String(id));
+          return true;
+        },
+        getOrder: async (_s, id) => {
+          pollIdx += 1;
+          // 第 5 次检查时成交（期间跨越多次 6s 重挂检查点）
+          const done = pollIdx >= 5;
+          return makeOrderResponse({
+            orderId: id,
+            symbol: 'SOLUSDT',
+            side: 'BUY',
+            status: done ? 'FILLED' : 'NEW',
+            executedQty: done ? '1' : '0',
+            avgPrice: done ? '100.00' : '0',
+            origQty: '1',
+            price: '100.00',
+          });
+        },
+      }),
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.01 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.02,
+      sleep: async () => {},
+      repegIntervalMs: 6_000,
+      freezeFinalMs: 4_000,
+      userStreamRestFallbackMs: 4_000,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 1,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+      patienceMs: 35_000,
+    },
+  );
+  assert.equal(placedCalm.length, 1, '平静盘口跨越多个 6s 检查点绝不撤单重挂');
+  assert.equal(canceledCalm.length, 0);
+  assert.equal(calmRes.outcome, 'maker_full');
+  assert.equal(calmRes.repegCount, 0);
+
+  // Case B: 温和逆向漂移（每次 +3bp，在 25bp 山寨上限内）最多重挂 4 次且末 4s 冻结不再重挂
+  const placedRepeg: PlaceOrderRequest[] = [];
+  const canceledRepeg = new Set<string>();
+  let bboIdx = 0;
+  const repegRes = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          placedRepeg.push(req);
+          const id = `RP-${placedRepeg.length}`;
+          if (req.type === 'MARKET') {
+            return makePlacedOrder({
+              id,
+              symbol: req.symbol,
+              side: req.side,
+              type: 'MARKET',
+              status: 'FILLED',
+              executedQty: req.quantity ?? 0,
+              avgPrice: 100.18,
+            });
+          }
+          return makePlacedOrder({
+            id,
+            symbol: req.symbol,
+            side: req.side,
+            type: 'LIMIT',
+            status: 'NEW',
+            price: req.price,
+          });
+        },
+        cancelOrder: async (_s, id) => {
+          canceledRepeg.add(String(id));
+          return true;
+        },
+        getOrder: async (_s, id) =>
+          makeOrderResponse({
+            orderId: id,
+            symbol: 'SOLUSDT',
+            side: 'BUY',
+            status: canceledRepeg.has(String(id)) ? 'CANCELED' : 'NEW',
+            executedQty: '0',
+            origQty: '1',
+            price: '100',
+          }),
+        getMarkPrice: async () => 100.18,
+      }),
+      market: makeBaseMarket(async () => {
+        // 每次上涨 0.03（+3bp）：6次检查最多 +18bp < 25bp，测试 maxRepegs=4 硬上限
+        const px = Number((100 + bboIdx * 0.03).toFixed(2));
+        bboIdx += 1;
+        return { bidPrice: px, askPrice: Number((px + 0.01).toFixed(2)) };
+      }),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.05,
+      sleep: async () => {},
+      repegIntervalMs: 6_000,
+      maxRepegs: 4,
+      freezeFinalMs: 4_000,
+      userStreamRestFallbackMs: 2_000,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 1,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+      patienceMs: 40_000,
+    },
+  );
+  // 1 初始 GTX + 最多 4 次重挂 GTX = 5 张 LIMIT + 1 张 MARKET = 6
+  assert.equal(repegRes.repegCount, 4, '单腿最多重挂 4 次');
+  assert.equal(placedRepeg.filter((r) => r.type === 'LIMIT').length, 5);
+  assert.equal(placedRepeg.filter((r) => r.type === 'MARKET').length, 1);
+
+  // Case C: 平仓腿（SELL exit）逆向大跌 > 1.4 × 15bp = 21bp（BTC 跌 30bp）时提前中止等待并市价清仓
+  const exitReqs: PlaceOrderRequest[] = [];
+  const exitCanceled = new Set<string>();
+  let exitBboCalls = 0;
+  const exitRes = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker: makeBaseBroker({
+        placeOrder: async (req) => {
+          exitReqs.push(req);
+          const id = `EX-${exitReqs.length}`;
+          return makePlacedOrder({
+            id,
+            symbol: req.symbol,
+            side: req.side,
+            type: req.type,
+            status: req.type === 'MARKET' ? 'FILLED' : 'NEW',
+            executedQty: req.type === 'MARKET' ? (req.quantity ?? 0) : 0,
+            avgPrice: req.type === 'MARKET' ? 67790 : 0,
+            price: req.price,
+          });
+        },
+        cancelOrder: async (_s, id) => {
+          exitCanceled.add(String(id));
+          return true;
+        },
+        getOrder: async (_s, id) =>
+          makeOrderResponse({
+            orderId: id,
+            symbol: 'BTCUSDT',
+            side: 'SELL',
+            status: exitCanceled.has(String(id)) ? 'CANCELED' : 'NEW',
+            executedQty: '0',
+            origQty: '0.01',
+            price: '68001',
+          }),
+        getMarkPrice: async () => 67790,
+      }),
+      market: makeBaseMarket(async () => {
+        exitBboCalls += 1;
+        return exitBboCalls === 1
+          ? { bidPrice: 68000, askPrice: 68001 }
+          : { bidPrice: 67790, askPrice: 67791 }; // -30.9bp > 21bp (1.4 * 15bp)
+      }),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.3,
+      sleep: async () => {},
+      repegIntervalMs: 6_000,
+      userStreamRestFallbackMs: 2_000,
+    },
+    {
+      symbol: 'BTCUSDT',
+      side: 'SELL',
+      quantity: 0.01,
+      purpose: 'exit',
+      reduceOnly: true,
+      fallbackPrice: 68000,
+      patienceMs: 35_000,
+    },
+  );
+  assert.equal(exitRes.outcome, 'taker_fallback');
+  assert.equal(exitRes.driftCapped, true);
+  assert.ok((exitRes.waitedMs ?? 999_999) < 15_000, `平仓暴跌应提前清仓，实际等待 ${exitRes.waitedMs}ms`);
+  assert.equal(exitReqs.length, 2, '1 次 GTX + 提前中止 1 次 MARKET，绝不追低重挂');
+});
+
+test('★★★ V5 实盘 OrderFillBus <50ms WS 唤醒：0 次 REST getOrder 轮询、直读 USDT 手续费、BNB 自动回落 feeForOrder', async () => {
+  const bus = new OrderFillBus();
+  bus.setUserStreamLive(1, true);
+  let getOrderCalls = 0;
+  let feeForOrderCalls = 0;
+  let capturedClientId = '';
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      capturedClientId = req.clientOrderId ?? '';
+      // 模拟币安 8ms 后通过 UserDataStream 推送 FILLED（含 USDT 结算资产手续费）
+      setTimeout(() => {
+        bus.publishOrderUpdate(1, {
+          e: 'ORDER_TRADE_UPDATE',
+          E: Date.now(),
+          T: Date.now(),
+          o: {
+            s: req.symbol,
+            c: capturedClientId,
+            S: req.side,
+            o: 'LIMIT',
+            f: 'GTX',
+            q: String(req.quantity),
+            p: String(req.price),
+            ap: String(req.price),
+            sp: '0',
+            x: 'TRADE',
+            X: 'FILLED',
+            i: '8389766285736312999',
+            l: String(req.quantity),
+            z: String(req.quantity),
+            L: String(req.price),
+            n: '0.04',
+            N: 'USDT',
+            T: Date.now(),
+            t: '55001',
+            b: '0',
+            a: '0',
+            m: true,
+            R: false,
+            wt: 'MARK_PRICE',
+            ot: 'LIMIT',
+            ps: 'BOTH',
+            cp: false,
+            AP: '0',
+            cr: '0',
+            rp: '0',
+            pP: false,
+            si: 0,
+            ss: 0,
+            V: 'NONE',
+            pm: 'NONE',
+            gtd: 0,
+          },
+        });
+      }, 8);
+      return makePlacedOrder({
+        id: '8389766285736312999',
+        clientId: capturedClientId,
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    getOrder: async () => {
+      getOrderCalls += 1;
+      return null;
+    },
+  });
+
+  const t0 = Date.now();
+  const res = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker,
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => {
+        feeForOrderCalls += 1;
+        return 0.04;
+      },
+      orderFillBus: bus,
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 2,
+      purpose: 'entry',
+      reduceOnly: false,
+      fallbackPrice: 100,
+      patienceMs: 5_000,
+    },
+  );
+  const elapsed = Date.now() - t0;
+
+  assert.equal(res.outcome, 'maker_full');
+  assert.equal(getOrderCalls, 0, 'WS live 时必须 0 次 REST getOrder 轮询');
+  assert.equal(feeForOrderCalls, 0, 'WS 已带权威 USDT 结算手续费时免打 userTrades REST');
+  assert.ok(elapsed < 100, `WS 唤醒应 < 100ms（目标 < 50ms），实得 ${elapsed}ms`);
+  assert.equal(res.totalFee, 0.04);
+  assert.deepEqual(res.filledOrderIds, ['8389766285736312999']);
+  assert.equal(bus.isOrderManaged(1, '8389766285736312999'), false, '结束后必须清理托管标记');
+});
+
+test('★★★ V5 确定性零 RNG PaperOrderBookMatcher：严格穿价、盘口内 Queue #1 (>=500ms 驻留) 与排队耗尽触价', () => {
+  // 1) Rule A: 严格穿价立即成（含连续 minTradePrice 水印）
+  const mCross = new PaperOrderBookMatcher({
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    pegPrice: 95_000,
+    orderNotionalUsd: 500,
+    initialBid: 95_000,
+    initialAsk: 95_000.1,
+    initialBidQty: 1,
+    initialAskQty: 1,
+    placedAtMs: 1_000,
+  });
+  assert.equal(mCross.onTick({ nowMs: 1_200, bidPrice: 95_000, askPrice: 95_000.1, lastPrice: 95_000 }).filled, false);
+  const crossRes = mCross.onTick({ nowMs: 1_400, minTradePrice: 94_999.9 });
+  assert.equal(crossRes.filled, true);
+  assert.equal(crossRes.reason, 'strict_cross');
+
+  // 2) Rule B1: 盘口内改善（Queue #1）在 < 500ms 驻留前不成交，>= 500ms 后首次触价即成
+  const mInside = new PaperOrderBookMatcher({
+    symbol: 'SOLUSDT',
+    side: 'BUY',
+    pegPrice: 100.01,
+    orderNotionalUsd: 200,
+    initialBid: 100.0,
+    initialAsk: 100.05,
+    placedAtMs: 10_000,
+    insideSpreadDwellMs: 500,
+  });
+  assert.equal(mInside.placedInsideSpread, true);
+  assert.equal(mInside.onTick({ nowMs: 10_300, lastPrice: 100.01 }).filled, false, '未满 500ms 驻留不得成');
+  const insideFill = mInside.onTick({ nowMs: 10_500, lastPrice: 100.01 });
+  assert.equal(insideFill.filled, true);
+  assert.equal(insideFill.reason, 'inside_spread_touch');
+
+  // 3) Rule B2: 贴盘挂单（1-tick BTC）按 clamp(topLevelUsd, $2k, $250k) + orderNotional 与 OBI 份额消耗队列
+  const mQueue = new PaperOrderBookMatcher({
+    symbol: 'BTCUSDT',
+    side: 'BUY',
+    pegPrice: 100_000,
+    orderNotionalUsd: 1_000,
+    initialBid: 100_000,
+    initialAsk: 100_000.1,
+    initialBidQty: 0.1, // topLevelUsd = $10,000（在 $2k..$250k 内）-> queueAheadUsd = $11,000
+    initialAskQty: 0.1, // OBI = 0 -> directionalShare = 0.5
+    placedAtMs: 20_000,
+  });
+  assert.equal(mQueue.queueAheadUsd, 11_000);
+  // 触价成交 $10,000 × 0.5 = $5,000 < $11,000 -> 仍在排队
+  const q1 = mQueue.onTick({ nowMs: 21_000, lastPrice: 100_000, deltaQuoteVolUsd: 10_000 });
+  assert.equal(q1.filled, false);
+  assert.equal(q1.touchedVolUsd, 5_000);
+  // 再触价成交 $12,000 × 0.5 = $6,000 -> 累计 $11,000 >= $11,000 -> 确定性队列耗尽成交！
+  const q2 = mQueue.onTick({ nowMs: 22_000, lastPrice: 100_000, deltaQuoteVolUsd: 12_000 });
+  assert.equal(q2.filled, true);
+  assert.equal(q2.reason, 'queue_cleared');
+});
+
+test('★★★ V5 MANDATORY P0 FIX：入场撤后不明且 unknownExecQty > 0 返回结构化 { ambiguous: true, filledQty }，绝不裸抛丢止损', async () => {
+  const placedReqs: PlaceOrderRequest[] = [];
+  const recorded: RecordOrderInput[] = [];
+  const warns: string[] = [];
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      placedReqs.push(req);
+      return makePlacedOrder({
+        id: '9777',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    cancelOrder: async () => false,
+    getOrder: async (_sym, id) =>
+      makeOrderResponse({
+        orderId: id,
+        symbol: 'SOLUSDT',
+        side: 'BUY',
+        // 二次撤单后仍显示 PARTIALLY_FILLED（stillLive 撤后不明），但明确已成交 1.2 SOL！
+        status: 'PARTIALLY_FILLED',
+        executedQty: '1.2',
+        avgPrice: '100.00',
+        origQty: '2',
+        price: '100.00',
+      }),
+  });
+
+  const res = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: false,
+      broker,
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05 })),
+      registry: makeRegistry(),
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: (level, msg) => {
+        if (level === 'warn') warns.push(msg);
+      },
+      recordOrder: (r) => recorded.push(r),
+      feeForOrder: async () => 0.024,
+      sleep: async () => {},
+    },
+    {
+      symbol: 'SOLUSDT',
+      side: 'BUY',
+      quantity: 2,
+      purpose: 'entry',
+      reduceOnly: false,
+      leverage: 2,
+      fallbackPrice: 100,
+    },
+  );
+
+  assert.equal(placedReqs.length, 1, '撤后不明绝不可补发市价单（防双倍成交）');
+  assert.equal(res.ambiguous, true, '必须返回结构化 ambiguous: true 供调用方立刻挂 STOP_MARKET');
+  assert.ok(res.ambiguousReason && res.ambiguousReason.includes('撤后状态不明'));
+  assert.equal(res.filledQty, 1.2);
+  assert.equal(res.makerQty, 1.2);
+  assert.equal(res.takerQty, 0);
+  assert.equal(res.avgPrice, 100);
+  assert.equal(res.firstFilledOrderId, '9777');
+  assert.deepEqual(res.filledOrderIds, ['9777']);
+  assert.equal(res.outcome, 'maker_partial_only');
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]!.filledQty, 1.2);
+  assert.ok(warns.length >= 1);
+});
+
+test('★★★ V5 BinanceBroker.simulateLimit() -5022 改用实时 BBO 校验，消除 markPrice 基差噪声误拒', async () => {
+  const rest = {} as unknown as BinanceRest;
+  const market = {
+    // 模拟永续基差噪声：markPrice=99.90 低于盘口 bestBid=100.00 / bestAsk=100.05
+    async premiumIndex() {
+      return [{ symbol: 'SOLUSDT', markPrice: '99.90' }];
+    },
+    async ticker24h() {
+      return [{ symbol: 'SOLUSDT', lastPrice: '100.00' }];
+    },
+    async bookTicker() {
+      return { bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 };
+    },
+  } as unknown as BinanceMarketData;
+
+  const broker = new BinanceBroker(rest, market, makeRegistry(), { dryRun: true });
+
+  // 旧代码按 markPrice=99.90 会对 BUY limit=100.00 误抛 -5022；新代码按 bestAsk=100.05 正确放行 NEW！
+  const passiveBuy = await broker.placeOrder({
+    symbol: 'SOLUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    quantity: 1,
+    price: 100.0,
+    timeInForce: 'GTX',
+  });
+  assert.equal(passiveBuy.status, 'NEW');
+
+  // 盘口内 1-tick 改善 BUY 100.01 < bestAsk 100.05 同样放行 NEW
+  const insideBuy = await broker.placeOrder({
+    symbol: 'SOLUSDT',
+    side: 'BUY',
+    type: 'LIMIT',
+    quantity: 1,
+    price: 100.01,
+    timeInForce: 'GTX',
+  });
+  assert.equal(insideBuy.status, 'NEW');
+
+  // BUY >= bestAsk (100.05) 必须精确抛 -5022
+  await assert.rejects(
+    () =>
+      broker.placeOrder({
+        symbol: 'SOLUSDT',
+        side: 'BUY',
+        type: 'LIMIT',
+        quantity: 1,
+        price: 100.05,
+        timeInForce: 'GTX',
+      }),
+    /-5022|Post Only/i,
+  );
+
+  // SELL <= bestBid (100.00) 必须精确抛 -5022
+  await assert.rejects(
+    () =>
+      broker.placeOrder({
+        symbol: 'SOLUSDT',
+        side: 'SELL',
+        type: 'LIMIT',
+        quantity: 1,
+        price: 100.0,
+        timeInForce: 'GTX',
+      }),
+    /-5022|Post Only/i,
+  );
+});
+
+test('★★★ V5 executeConcurrentMakerBatch：10 腿并发监控、紧急市价分离统计、快腿 0ms 即刻回调、保证金预留与 AbortSignal 瞬时取消', async () => {
+  const streams = new SharedMarketStreams();
+  const bus = new OrderFillBus();
+  bus.setUserStreamLive(1, true);
+
+  let activePlace = 0;
+  let maxActivePlace = 0;
+  const settledOrder: string[] = [];
+  const executionPhaseOrder: string[] = [];
+  const canceledOrderIds: string[] = [];
+
+  const reg = new SymbolRegistry(
+    Array.from({ length: 10 }, (_, idx) => ({
+      symbol: `SYM${idx}USDT`,
+      baseAsset: `SYM${idx}`,
+      quoteAsset: 'USDT',
+      status: 'TRADING',
+      pricePrecision: 2,
+      quantityPrecision: 1,
+      tickSize: 0.01,
+      stepSize: 0.1,
+      minQty: 0.1,
+      maxQty: 10000,
+      minNotional: 5,
+      contractSize: 1,
+    })),
+  );
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      activePlace += 1;
+      maxActivePlace = Math.max(maxActivePlace, activePlace);
+      await new Promise((r) => setTimeout(r, 3));
+      activePlace -= 1;
+
+      const id = `B-${req.symbol}-${req.type}`;
+      executionPhaseOrder.push(`${req.type}:${req.symbol}`);
+
+      if (req.type === 'MARKET') {
+        return makePlacedOrder({
+          id,
+          clientId: req.clientOrderId ?? id,
+          symbol: req.symbol,
+          side: req.side,
+          type: 'MARKET',
+          status: 'FILLED',
+          executedQty: req.quantity ?? 0,
+          avgPrice: 100,
+        });
+      }
+
+      // SYM1 最快（5ms 成交），SYM2 较慢（45ms 成交），其余 15ms 成交
+      const fillDelayMs = req.symbol === 'SYM1USDT' ? 5 : req.symbol === 'SYM2USDT' ? 45 : 15;
+      setTimeout(() => {
+        bus.publishOrderUpdate(1, {
+          e: 'ORDER_TRADE_UPDATE',
+          E: Date.now(),
+          T: Date.now(),
+          o: {
+            s: req.symbol,
+            c: req.clientOrderId ?? id,
+            S: req.side,
+            o: 'LIMIT',
+            f: 'GTX',
+            q: String(req.quantity),
+            p: String(req.price),
+            ap: String(req.price),
+            sp: '0',
+            x: 'TRADE',
+            X: 'FILLED',
+            i: id,
+            l: String(req.quantity),
+            z: String(req.quantity),
+            L: String(req.price),
+            n: '0.02',
+            N: 'USDT',
+            T: Date.now(),
+            t: `T-${id}`,
+            b: '0',
+            a: '0',
+            m: true,
+            R: false,
+            wt: 'MARK_PRICE',
+            ot: 'LIMIT',
+            ps: 'BOTH',
+            cp: false,
+            AP: '0',
+            cr: '0',
+            rp: '0',
+            pP: false,
+            si: 0,
+            ss: 0,
+            V: 'NONE',
+            pm: 'NONE',
+            gtd: 0,
+          },
+        });
+      }, fillDelayMs);
+
+      return makePlacedOrder({
+        id,
+        clientId: req.clientOrderId ?? id,
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    cancelOrder: async (_sym, id) => {
+      canceledOrderIds.push(String(id));
+      return true;
+    },
+    getOrder: async (sym, id) =>
+      makeOrderResponse({
+        orderId: id,
+        symbol: sym,
+        side: 'BUY',
+        status: 'CANCELED',
+        executedQty: '0',
+        origQty: '1',
+        price: '100',
+      }),
+    getMarkPrice: async () => 100,
+  });
+
+  const baseCtx: SmartExecutionContext = {
+    traderId: 1,
+    isDryRun: false,
+    broker,
+    market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 })),
+    registry: reg,
+    effectiveConfig: () => defaultStrategyConfig(),
+    emit: () => {},
+    recordOrder: () => {},
+    feeForOrder: async () => 0.02,
+    orderFillBus: bus,
+  };
+
+  // 1) 1 条紧急市价腿 + 6 条 Maker 入场腿 + 1 条超出保证金池的入场腿（每条 notional=$100, lev=2 -> 需 $51 含 1.02 缓冲）
+  //    保证金池 = $310 -> 放行 6 条 entry ($306)，第 7 条 entry (SYM7) 必须被确定性跳过！
+  const batchRes = await executeConcurrentMakerBatch(
+    baseCtx,
+    [
+      {
+        id: 'urgent-0',
+        urgentMarket: true,
+        input: {
+          symbol: 'SYM0USDT',
+          side: 'SELL',
+          quantity: 1,
+          purpose: 'exit',
+          reduceOnly: true,
+          fallbackPrice: 100,
+        },
+      },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `entry-${i + 1}`,
+        input: {
+          symbol: `SYM${i + 1}USDT`,
+          side: 'BUY' as const,
+          quantity: 1,
+          purpose: 'entry' as const,
+          reduceOnly: false,
+          leverage: 2,
+          fallbackPrice: 100,
+        },
+      })),
+    ],
+    {
+      placeConcurrency: 3,
+      batchPatienceMs: 2_000,
+      availableMarginUsd: 310,
+      marginReserveBuffer: 1.02,
+      bookTickerOwnerId: 'batch-owner-1',
+      sharedStreams: streams,
+      onLegSettled: (r) => {
+        settledOrder.push(r.symbol);
+      },
+    },
+  );
+
+  // 断言：紧急市价腿最先发出，独立计入 urgentMarketNotionalUsd 且不污染 Maker 成交率
+  assert.equal(executionPhaseOrder[0], 'MARKET:SYM0USDT');
+  assert.equal(batchRes.summary.urgentMarketNotionalUsd, 100);
+  assert.equal(batchRes.summary.takerNotionalUsd, 0);
+  assert.equal(batchRes.summary.makerFillRatePct, 100);
+
+  // 断言：并发放置度严格 <= 3
+  assert.ok(maxActivePlace <= 3, `初始放置并发度应 <= 3，实得 ${maxActivePlace}`);
+
+  // 断言：SYM7 被保证金预留门禁确定性跳过，不发单
+  const sym7 = batchRes.legs.find((l) => l.symbol === 'SYM7USDT');
+  assert.equal(sym7?.status, 'skipped');
+  assert.equal(sym7?.skipReason, 'insufficient_pre_reserved_margin');
+
+  // 断言：快腿 SYM1 在慢腿 SYM2 之前即刻触发 onLegSettled（0ms 等待兄弟腿）
+  assert.ok(
+    settledOrder.indexOf('SYM1USDT') < settledOrder.indexOf('SYM2USDT'),
+    `快腿 SYM1 应先于慢腿 SYM2 结算：${settledOrder.join(' -> ')}`,
+  );
+
+  // 断言：finally 已自动释放 @bookTicker 引用计数
+  assert.equal(streams.getSubscribedBookTickerSymbols().length, 0);
+
+  // 2) 测试单标的抢占（onLegActive）与批次级 AbortSignal 瞬时唤醒
+  const batchAc = new AbortController();
+  const quietBus = new OrderFillBus();
+  quietBus.setUserStreamLive(2, true);
+  const quietBroker = makeBaseBroker({
+    placeOrder: async (req) =>
+      makePlacedOrder({
+        id: `Q-${req.symbol}`,
+        clientId: req.clientOrderId ?? `Q-${req.symbol}`,
+        symbol: req.symbol,
+        side: req.side,
+        type: req.type,
+        status: 'NEW',
+        price: req.price,
+      }),
+    cancelOrder: async (_s, id) => {
+      canceledOrderIds.push(String(id));
+      return true;
+    },
+    getOrder: async (sym, id) =>
+      makeOrderResponse({
+        orderId: id,
+        symbol: sym,
+        side: 'BUY',
+        status: 'CANCELED',
+        executedQty: '0',
+        origQty: '1',
+        price: '100',
+      }),
+  });
+
+  const tAbort0 = Date.now();
+  const activeAborts = new Map<string, () => void>();
+  const abortedBatch = await executeConcurrentMakerBatch(
+    { ...baseCtx, traderId: 2, broker: quietBroker, orderFillBus: quietBus },
+    [
+      {
+        input: {
+          symbol: 'SYM8USDT',
+          side: 'BUY',
+          quantity: 1,
+          purpose: 'entry',
+          reduceOnly: false,
+          fallbackPrice: 100,
+        },
+      },
+      {
+        input: {
+          symbol: 'SYM9USDT',
+          side: 'BUY',
+          quantity: 1,
+          purpose: 'entry',
+          reduceOnly: false,
+          fallbackPrice: 100,
+        },
+      },
+    ],
+    {
+      batchPatienceMs: 10_000,
+      signal: batchAc.signal,
+      bookTickerOwnerId: 'batch-abort-test',
+      sharedStreams: streams,
+      onLegActive: (sym, abortLeg) => {
+        activeAborts.set(sym, abortLeg);
+        if (sym === 'SYM8USDT') {
+          // 单标的抢占 SYM8，随后触发整批 SIGTERM AbortSignal
+          setTimeout(() => abortLeg(), 5);
+          setTimeout(() => batchAc.abort(), 15);
+        }
+      },
+    },
+  );
+  const abortElapsed = Date.now() - tAbort0;
+
+  assert.ok(abortElapsed < 500, `AbortSignal 必须瞬时唤醒并并行撤单（<500ms），实得 ${abortElapsed}ms`);
+  assert.equal(abortedBatch.summary.aborted, true);
+  assert.equal(abortedBatch.summary.okLegs, 0);
+  assert.equal(abortedBatch.summary.takerNotionalUsd, 0, '停机撤单绝不触发市价兜底');
+  assert.ok(canceledOrderIds.includes('Q-SYM8USDT'));
+  assert.ok(canceledOrderIds.includes('Q-SYM9USDT'));
+  assert.equal(streams.getSubscribedBookTickerSymbols().length, 0);
 });
