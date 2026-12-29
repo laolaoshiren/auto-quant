@@ -3,7 +3,11 @@ import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { V4AllocationOverviewItem, V4PortfolioOverview } from '@aq/shared';
+import {
+  PORTFOLIO_QUANT_PROFILES,
+  type V4AllocationOverviewItem,
+  type V4PortfolioOverview,
+} from '@aq/shared';
 import { resolveTraderModelDisplay } from '../lib/traderModelDisplay';
 import {
   ManagedRiskBadge,
@@ -16,9 +20,12 @@ import {
   SOURCE_META,
   V4PortfolioPanel,
   buildAllocationTooltip,
+  buildCrisisBetaClampTooltip,
+  buildVolControlTooltip,
   computeMinNotionalUnlockInfo,
   formatDrawdownBrakeSubline,
   hasCsmomSleeve,
+  hasFlowAttnSleeve,
   matchesAllocationFilter,
   resolveEffectiveSleeves,
 } from './V4PortfolioPanel';
@@ -260,17 +267,105 @@ function makeInstitutionalV45Overview(
   });
 }
 
-describe('V4PortfolioPanel V4.5 multi-sleeve helpers', () => {
-  it('defines badge metadata for all 6 V4SleeveSource values including csmom and multi', () => {
+function makeInstitutionalV5Overview(
+  overrides: Partial<V4PortfolioOverview> = {},
+): V4PortfolioOverview {
+  const now = Date.now();
+  const base = makeInstitutionalV45Overview();
+  return {
+    ...base,
+    engineVersion: 3,
+    maxGrossLeverage: PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage,
+    carryIntervalHours: 24,
+    flowAttnScale: 0.30,
+    flowAttnIntervalHours: 24,
+    lastFlowAttnRebalanceMs: now - 3 * 3_600_000,
+    nextFlowAttnRebalanceMs: now + 21 * 3_600_000,
+    regime: {
+      ...base.regime!,
+      postureSummary: '四引擎分舱控波 40%，双池协方差控波平稳运行',
+      dirVolScale: 0.78,
+      neutVolScale: 1.42,
+      crisisBetaClampActive: true,
+      crisisBetaClampScale: 0.55,
+      corr72h: 0.84,
+    },
+    sleeves: [
+      {
+        ...base.sleeves![0]!,
+        label: '24h 资金费分批 3.0',
+        budgetShare: 0.38,
+        rebalanceHours: 24,
+        filterNote: '24h 连续重叠分批 / 50% Carry + 50% 费率夏普',
+      },
+      {
+        ...base.sleeves![1]!,
+        label: '宏观趋势 3.0',
+        budgetShare: 0.28,
+        filterNote: 'Top-12 高流动性主流 + BTC 先验融合',
+      },
+      {
+        ...base.sleeves![2]!,
+        budgetShare: 0.17,
+      },
+      {
+        id: 'flow_attn',
+        label: '资金流突破',
+        shortLabel: '资金流',
+        enabled: true,
+        budgetShare: 0.17,
+        effectiveScale: 0.30,
+        grossWeight: 0.26,
+        netWeight: 0.01,
+        longCount: 3,
+        shortCount: 3,
+        rebalanceHours: 24,
+        lastRebalanceMs: now - 3 * 3_600_000,
+        nextRebalanceMs: now + 21 * 3_600_000,
+        filterNote: '50% TBFA-48/72 + 50% 注意力波动突破 · Beta=0',
+      },
+    ],
+    allocations: [
+      ...base.allocations,
+      makeAllocation({
+        symbol: 'AVAXUSDT',
+        source: 'flow_attn',
+        trendContribution: 0,
+        carryContribution: 0,
+        csmomContribution: 0,
+        flowAttnContribution: 0.085,
+        activeSleeves: ['flow_attn'],
+        stopLossPct: 18.4,
+        netWeight: 0.085,
+        targetNotionalUsd: 85,
+        currentNotionalUsd: 84,
+        marginUsedUsd: 21.0,
+        unrealizedPnlUsd: 2.35,
+      }),
+    ],
+    ...overrides,
+  };
+}
+
+describe('V4PortfolioPanel V4.5/V5 multi-sleeve helpers', () => {
+  it('defines badge metadata for all 7 V4SleeveSource values including csmom, flow_attn, and multi', () => {
     const keys = Object.keys(SOURCE_META).sort();
-    assert.deepEqual(keys, ['both', 'carry', 'csmom', 'multi', 'trend', 'untracked']);
+    assert.deepEqual(keys, ['both', 'carry', 'csmom', 'flow_attn', 'multi', 'trend', 'untracked']);
     assert.equal(SOURCE_META.csmom.shortLabel, '动量');
     assert.ok(SOURCE_META.csmom.className.includes('teal'), 'csmom 徽章应使用 teal 青绿色');
+    assert.equal(SOURCE_META.flow_attn.label, '资金流突破');
+    assert.equal(SOURCE_META.flow_attn.shortLabel, '资金流');
+    assert.ok(SOURCE_META.flow_attn.className.includes('amber'), 'flow_attn 徽章应使用 amber 暖琥珀色');
+    assert.ok(
+      SOURCE_META.flow_attn.className.includes("[[data-skin='light']_&]:"),
+      'flow_attn 徽章必须同时兼容浅色皮肤',
+    );
+    assert.ok(SOURCE_META.flow_attn.title.includes('TBFA-48/72'), 'flow_attn 悬停说明应包含 TBFA-48/72');
     assert.equal(SOURCE_META.multi.shortLabel, '共振');
     assert.ok(SOURCE_META.multi.className.includes('emerald'), 'multi 徽章应使用 emerald 翡翠绿');
   });
 
-  it('synthesizes 2 legacy sleeves for v1 payloads and preserves 3 enabled sleeves for V4.5', () => {
+  it('synthesizes 2 legacy sleeves for v1, preserves 3 sleeves for V4.5, and supports 4 sleeves for V5', () => {
     const legacy = makeLegacyV1Overview();
     const legacySleeves = resolveEffectiveSleeves(legacy);
     assert.equal(legacySleeves.length, 2);
@@ -279,6 +374,7 @@ describe('V4PortfolioPanel V4.5 multi-sleeve helpers', () => {
       ['carry', 'trend'],
     );
     assert.equal(hasCsmomSleeve(legacy), false);
+    assert.equal(hasFlowAttnSleeve(legacy), false);
 
     const v45 = makeInstitutionalV45Overview();
     const v45Sleeves = resolveEffectiveSleeves(v45);
@@ -288,9 +384,19 @@ describe('V4PortfolioPanel V4.5 multi-sleeve helpers', () => {
       ['carry', 'trend', 'csmom'],
     );
     assert.equal(hasCsmomSleeve(v45), true);
+    assert.equal(hasFlowAttnSleeve(v45), false);
+
+    const v5 = makeInstitutionalV5Overview();
+    const v5Sleeves = resolveEffectiveSleeves(v5);
+    assert.equal(v5Sleeves.length, 4);
+    assert.deepEqual(
+      v5Sleeves.map((s) => s.id),
+      ['carry', 'trend', 'csmom', 'flow_attn'],
+    );
+    assert.equal(hasFlowAttnSleeve(v5), true);
   });
 
-  it('filters multi-sleeve rows accurately by activeSleeves without cross-bleeding trend', () => {
+  it('filters multi-sleeve rows accurately by activeSleeves without cross-bleeding trend or flow_attn', () => {
     const carryAndCsmom = makeAllocation({
       symbol: 'DOGEUSDT',
       source: 'multi',
@@ -306,6 +412,21 @@ describe('V4PortfolioPanel V4.5 multi-sleeve helpers', () => {
     assert.equal(matchesAllocationFilter(carryAndCsmom, 'carry'), true);
     assert.equal(matchesAllocationFilter(carryAndCsmom, 'csmom'), true);
     assert.equal(matchesAllocationFilter(carryAndCsmom, 'trend'), false);
+    assert.equal(matchesAllocationFilter(carryAndCsmom, 'flow_attn'), false);
+
+    const flowOnly = makeAllocation({
+      symbol: 'AVAXUSDT',
+      source: 'flow_attn',
+      trendContribution: 0,
+      carryContribution: 0,
+      flowAttnContribution: 0.085,
+      activeSleeves: ['flow_attn'],
+      netWeight: 0.085,
+      currentNotionalUsd: 84,
+    });
+    assert.equal(matchesAllocationFilter(flowOnly, 'flow_attn'), true);
+    assert.equal(matchesAllocationFilter(flowOnly, 'carry'), false);
+    assert.equal(matchesAllocationFilter(flowOnly, 'csmom'), false);
   });
 
   it('computes dynamic minNotional unlock equity instead of hardcoding 225 U', () => {
@@ -349,21 +470,70 @@ describe('V4PortfolioPanel V4.5 multi-sleeve helpers', () => {
     assert.equal(atTighterRatio.unlockEquityUsd, Math.ceil(100 / 0.35));
   });
 
-  it('builds rich hover tooltip with 3-sleeve breakdown, adaptive stop %, and live accrued funding', () => {
+  it('builds rich hover tooltip with 3/4-sleeve breakdown, flowAttnContribution threshold, adaptive stop %, and live accrued funding', () => {
     const row = makeInstitutionalV45Overview().allocations[0]!;
     const tip = buildAllocationTooltip(row, true);
     assert.ok(tip.includes('趋势 +14.0%'));
     assert.ok(tip.includes('资金费 +8.0%'));
     assert.ok(tip.includes('动量 +6.0%'));
+    assert.equal(tip.includes('资金流'), false, '无 flowAttnContribution 时不拼接资金流');
     assert.ok(tip.includes('目标名义 +$280.00'));
     assert.ok(tip.includes('波动自适应止损 -19.5%'));
     assert.ok(tip.includes('未结资金费 +$0.74'));
     assert.ok(tip.includes('内部轧差免换手 $22.40'));
+
+    const withFlow = buildAllocationTooltip({ ...row, flowAttnContribution: -0.052 }, true);
+    assert.ok(withFlow.includes('资金流 -5.2%'), 'abs >= 0.005 时应输出资金流贡献');
+
+    const belowThreshold = buildAllocationTooltip({ ...row, flowAttnContribution: 0.004 }, true);
+    assert.equal(belowThreshold.includes('资金流'), false, 'abs < 0.005 时应忽略噪声贡献');
+
+    const v5Regime = makeInstitutionalV5Overview().regime!;
+    const volTip = buildVolControlTooltip(v5Regime);
+    assert.ok(volTip.includes('方向池 ×0.78 · 中性池 ×1.42'), '双池控波字段应写入控波 tooltip');
+
+    const legacyVolTip = buildVolControlTooltip(makeInstitutionalV45Overview().regime!);
+    assert.equal(legacyVolTip.includes('方向池'), false, '无双池字段时不输出双池文案');
+
+    const crisisTip = buildCrisisBetaClampTooltip(v5Regime);
+    assert.ok(crisisTip.includes('0.84'), '危机护盾 tooltip 应展示 corr72h');
+    assert.ok(crisisTip.includes('×0.55'), '危机护盾 tooltip 应展示 crisisBetaClampScale');
   });
 });
 
-describe('V4PortfolioPanel SSR rendering (V4.5 institutional vs legacy v1)', () => {
-  it('renders all 4 institutional blocks for V4.5 3-sleeve adaptive payload', () => {
+describe('V4PortfolioPanel SSR rendering (V5 4-sleeve, V4.5 3-sleeve, vs legacy v1)', () => {
+  it('renders V5 4-sleeve cockpit with flow_attn pill/filter, Crisis Beta Clamp pill, and Dual-Pod vol tooltip', () => {
+    const html = renderToStaticMarkup(
+      createElement(V4PortfolioPanel, { overview: makeInstitutionalV5Overview() }),
+    );
+    assert.ok(html.includes('组合透视'));
+    assert.ok(html.includes(`智能动态 · ≤${PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage}x`));
+    assert.ok(html.includes('危机贝塔护盾'), 'crisisBetaClampActive=true 应渲染危机贝塔护盾胶囊');
+    assert.ok(html.includes('×0.55'));
+    assert.ok(html.includes('0.84'), '危机贝塔护盾 tooltip 应含 corr72h');
+    assert.ok(html.includes('方向池 ×0.78 · 中性池 ×1.42'), '组合控波卡 tooltip 应含双池控波明细');
+    assert.ok(html.includes('24h 资金费分批 3.0'));
+    assert.ok(html.includes('宏观趋势 3.0'));
+    assert.ok(html.includes('5日横截面动量'));
+    assert.ok(html.includes('资金流突破'));
+    assert.ok(html.includes('>资金流<'), 'V5 载荷应渲染资金流筛选胶囊');
+    assert.ok(html.includes('资金流 +8.5%'), '活跃 flowAttnContribution 应出现在标的悬停拆解中');
+
+    const noCrisisHtml = renderToStaticMarkup(
+      createElement(V4PortfolioPanel, {
+        overview: makeInstitutionalV5Overview({
+          regime: {
+            ...makeInstitutionalV5Overview().regime!,
+            crisisBetaClampActive: false,
+            crisisBetaClampScale: 1,
+          },
+        }),
+      }),
+    );
+    assert.equal(noCrisisHtml.includes('危机贝塔护盾'), false, 'crisisBetaClampActive=false 不得渲染护盾胶囊');
+  });
+
+  it('renders all 4 institutional blocks for V4.5 3-sleeve adaptive payload and hides flow_attn filter on legacy v2', () => {
     const html = renderToStaticMarkup(
       createElement(V4PortfolioPanel, { overview: makeInstitutionalV45Overview() }),
     );
@@ -375,6 +545,7 @@ describe('V4PortfolioPanel SSR rendering (V4.5 institutional vs legacy v1)', () 
     assert.ok(html.includes('回撤制动'));
     assert.ok(html.includes('智能挂单'));
     assert.ok(html.includes('省费 $9.75'));
+    assert.equal(html.includes('危机贝塔护盾'), false);
     // Block 2 (3-row dense sleeve list + internal net offset + dynamic unlock)
     assert.ok(html.includes('资金费套利 2.0'));
     assert.ok(html.includes('宏观趋势 2.0'));
@@ -391,13 +562,14 @@ describe('V4PortfolioPanel SSR rendering (V4.5 institutional vs legacy v1)', () 
     assert.ok(html.includes('+$0.62'));
     assert.ok(html.includes('已结累计资金费'));
     assert.ok(html.includes('+$12.46'));
-    // Block 4 (dynamic csmom filter + margin-first 2-decimal amounts)
+    // Block 4 (dynamic csmom filter + margin-first 2-decimal amounts; flow_attn gracefully hidden on v2)
     assert.ok(html.includes('>动量<'));
+    assert.equal(html.includes('>资金流<'), false, 'V4.5 v2 载荷不得显示资金流筛选按钮');
     assert.ok(html.includes('$92.00'));
     assert.ok(html.includes('+$11.45'));
   });
 
-  it('falls back gracefully for legacy v1 payloads without regime, funding, execution, or csmom', () => {
+  it('falls back gracefully for legacy v1 payloads without regime, funding, execution, csmom, or flow_attn', () => {
     const html = renderToStaticMarkup(
       createElement(V4PortfolioPanel, { overview: makeLegacyV1Overview() }),
     );
@@ -406,6 +578,7 @@ describe('V4PortfolioPanel SSR rendering (V4.5 institutional vs legacy v1)', () 
     assert.equal(html.includes('组合控波'), false);
     assert.equal(html.includes('持仓未结资金费'), false);
     assert.equal(html.includes('>动量<'), false);
+    assert.equal(html.includes('>资金流<'), false);
     assert.ok(html.includes('-15%'));
     assert.ok(html.includes('grid-cols-2'));
   });
@@ -548,9 +721,10 @@ describe('4-tier V4 flagship adaptive vs strict 3-tier non-V4 isolation', () => 
       v4Rows.map((r) => r.label),
       ['目标年化波动率', '动态杠杆上限', '平滑回撤制动', '单币敞口上限', '波动自适应止损', '日亏熔断 / 总回撤'],
     );
-    assert.equal(v4Rows[0]?.prev, '32%');
-    assert.equal(v4Rows[0]?.next, '40%');
-    assert.equal(v4Rows[1]?.next, '≤ 2.2x');
+    assert.equal(v4Rows[0]?.prev, `${Math.round(PORTFOLIO_QUANT_PROFILES.balanced.targetPortAnnVol * 100)}%`);
+    assert.equal(v4Rows[0]?.next, `${Math.round(PORTFOLIO_QUANT_PROFILES.adaptive.targetPortAnnVol * 100)}%`);
+    assert.equal(v4Rows[1]?.prev, `≤ ${PORTFOLIO_QUANT_PROFILES.balanced.maxGrossLeverage}x`);
+    assert.equal(v4Rows[1]?.next, `≤ ${PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage}x`);
     assert.equal(v4Rows[4]?.next, '16%–24%');
 
     const managedRows = buildRiskConfirmComparisonRows('balanced', 'aggressive', 'ai_managed');
@@ -558,12 +732,12 @@ describe('4-tier V4 flagship adaptive vs strict 3-tier non-V4 isolation', () => 
     assert.equal(managedRows[0]?.label, '单笔风险上限');
   });
 
-  it('renders 4-tier 2x2 cards & inline switcher for V4 and strictly 3-tier for non-V4', () => {
+  it('renders 4-tier 2x2 cards & inline switcher for V4/V5 and strictly 3-tier for non-V4', () => {
     const v4Badge = renderToStaticMarkup(
       createElement(ManagedRiskBadge, { profile: 'adaptive', mode: 'portfolio_quant' }),
     );
     assert.ok(v4Badge.includes('智能动态'));
-    assert.ok(v4Badge.includes('≤2.2x'));
+    assert.ok(v4Badge.includes(`≤${PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage}x`));
     assert.ok(v4Badge.includes('indigo'));
 
     const v4Switcher = renderToStaticMarkup(
@@ -598,7 +772,9 @@ describe('4-tier V4 flagship adaptive vs strict 3-tier non-V4 isolation', () => 
     assert.ok(v4Cards.includes('sm:grid-cols-2'), 'V4 卡片必须使用 2x2 网格');
     assert.ok(v4Cards.includes('智能动态 · 旗舰'));
     assert.ok(v4Cards.includes('旗舰推荐'));
-    assert.ok(v4Cards.includes('三引擎自动平衡'));
+    assert.ok(v4Cards.includes('四引擎双池控波'));
+    assert.ok(v4Cards.includes(`≤ ${PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage}x · ${PORTFOLIO_QUANT_PROFILES.adaptive.maxLeverage}×`));
+    assert.ok(v4Cards.includes(`≤ ${PORTFOLIO_QUANT_PROFILES.conservative.maxGrossLeverage}x · ${PORTFOLIO_QUANT_PROFILES.conservative.maxLeverage}×`));
 
     const managedCards = renderToStaticMarkup(
       createElement(RiskProfileComparisonCards, {
@@ -642,9 +818,19 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
       false,
       'TraderPage 热切档位不得再直接用 nextProfile 索引 3 档 MANAGED_RISK_PROFILES',
     );
-    assert.ok(traderPageSrc.includes('V4 机构组合'), 'TraderPage 次要信息栏应升级为「V4 机构组合」');
+    assert.ok(traderPageSrc.includes('V4 机构组合'), 'TraderPage 次要信息栏应保留「V4 机构组合」');
     assert.ok(traderPageSrc.includes("label: '组合透视'"), 'TraderPage 右栏标签应精简为「组合透视」');
     assert.ok(traderPageSrc.includes('多头保证金占比'), 'TraderPage KPI 卡 #5 底栏必须为保证金优先');
+    assert.ok(traderPageSrc.includes('资金流突破'), 'TraderPage 说明文案应同步升级至 V5 四引擎');
+    assert.equal(traderPageSrc.includes('72h'), false, 'TraderPage 不得残留旧版 72h 资金费文案');
+
+    const modalsSrc = readFileSync(new URL('./TraderModals.tsx', import.meta.url), 'utf8');
+    assert.ok(modalsSrc.includes('资金流突破'), 'TraderModals 应包含 V5 四引擎文案');
+    assert.equal(modalsSrc.includes('72h'), false, 'TraderModals 不得残留旧版 72h 资金费文案');
+
+    const configModalSrc = readFileSync(new URL('./TraderConfigModal.tsx', import.meta.url), 'utf8');
+    assert.ok(configModalSrc.includes('资金流突破'), 'TraderConfigModal 应包含 V5 四引擎文案');
+    assert.equal(configModalSrc.includes('72h'), false, 'TraderConfigModal 不得残留旧版 72h 资金费文案');
 
     const modelDisplay = resolveTraderModelDisplay({ mode: 'portfolio_quant', aiModelId: null }, undefined);
     assert.equal(modelDisplay.kind, 'none');

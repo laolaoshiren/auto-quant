@@ -7,6 +7,7 @@ import {
   isAiNative,
   isManagedRiskProfileId,
   isPortfolioQuant,
+  portfolioQuantProfileFor,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
   type TraderRiskProfileId,
@@ -405,14 +406,14 @@ export function TraderConfigModal({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-medium text-ink-hi">
                     {trader.mode === 'portfolio_quant'
-                      ? 'V4.5 机构多引擎风控档位（保存后下一轮立即生效）'
+                      ? 'V5 机构四引擎风控档位（保存后下一轮立即生效）'
                       : trader.mode === 'quant'
                         ? '纯量化护栏档位对比（保存后下一轮立即生效）'
                         : '智能托管护栏档位对比（保存后下一轮立即生效）'}
                   </span>
                   {trader.mode === 'portfolio_quant' ? (
                     <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
-                      {v4AiAssistEnabled ? '三引擎 + AI 投委协同' : '零 LLM · 三引擎 · 智能挂单'}
+                      {v4AiAssistEnabled ? '四引擎 + AI 投委协同' : '零 LLM · 四引擎 · 双池控波 · 智能挂单 2.0'}
                     </Badge>
                   ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -507,7 +508,10 @@ export function TraderConfigModal({
                 )}
                 <p className="text-[11px] text-ink-faint">
                   {trader.mode === 'portfolio_quant'
-                    ? 'V4.5 三引擎按 72h 资金费套利 2.0 + 24h 宏观趋势 2.0 + 24h 5日横截面动量净额轧差调仓，叠加事前协方差控波、平滑回撤制动与 16%–24% 波动自适应灾难硬止损。'
+                    ? (() => {
+                        const v4Spec = portfolioQuantProfileFor(managedRiskProfile);
+                        return `V5 四引擎（${v4Spec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 方向优先回撤制动 · 安全 ${v4Spec.maxLeverage}× · ${v4Spec.catastropheStopMinPct}%–${v4Spec.catastropheStopMaxPct}% 波动自适应灾难硬止损 · 智能挂单 2.0。`;
+                      })()
                     : trader.mode === 'quant'
                       ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
                       : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}

@@ -80,10 +80,10 @@ export function managedRiskProfileTitle(
     const v4 = PORTFOLIO_QUANT_PROFILES[id];
     const targetVolPct = Math.round(v4.targetPortAnnVol * 100);
     return (
-      `V4.5 机构组合 · ${v4.label}：目标年化波动 ${targetVolPct}% · 动态杠杆 ≤ ${v4.maxGrossLeverage}x · ` +
-      `平滑回撤制动 ${v4.ddBrakeStartPct}%→${v4.ddBrakeEndPct}%（底仓 ${Math.round(v4.ddBrakeFloor * 100)}%）· ` +
+      `V5 机构组合（四引擎 · 双池控波）· ${v4.label}：目标年化波动 ${targetVolPct}% · 动态杠杆 ≤ ${v4.maxGrossLeverage}x · 安全逐仓 ≤ ${v4.maxLeverage}× · ` +
+      `方向优先回撤制动 ${v4.ddBrakeStartPct}%→${v4.ddBrakeEndPct}%（底仓 ${Math.round(v4.ddBrakeFloor * 100)}%，方向 ${Math.round(v4.ddBrakeDirFloor * 100)}% / 中性 ${Math.round(v4.ddBrakeNeutFloor * 100)}%）· ` +
       `单币敞口 ≤ ${Math.round(v4.maxSingleWeight * 100)}% · 波动自适应止损 ${v4.catastropheStopMinPct}%–${v4.catastropheStopMaxPct}% · ` +
-      `日亏熔断 ${v4.maxDailyLossPercent}% / 总回撤 ${v4.maxTotalDrawdownPercent}%。`
+      `保证金 ≤ ${v4.maxMarginUsage}% · 日亏熔断 ${v4.maxDailyLossPercent}% / 总回撤 ${v4.maxTotalDrawdownPercent}%。`
     );
   }
   const id: ManagedRiskProfileId = isManagedRiskProfileId(profile)
@@ -98,7 +98,7 @@ export function managedRiskProfileTitle(
   );
 }
 
-/** 列表页 / 总览页行内展示的紧凑风险档位徽章（支持智能托管/纯量化 3 档与 V4.5 机构组合 4 档，零额外请求）。 */
+/** 列表页 / 总览页行内展示的紧凑风险档位徽章（支持智能托管/纯量化 3 档与 V5 机构组合 4 档，零额外请求）。 */
 export function ManagedRiskBadge({
   profile,
   mode,
@@ -185,7 +185,7 @@ export function ManagedRiskInlineSwitcher({
   const segmentGroup = (
     <div
       role="group"
-      aria-label={v4Spec ? 'V4.5 机构组合风控档位' : '智能托管风险护栏档位'}
+      aria-label={v4Spec ? 'V5 机构组合风控档位' : '智能托管风险护栏档位'}
       className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-base-750 bg-base-950/70 p-0.5"
     >
       {profileIds.map((id) => {
@@ -265,7 +265,8 @@ export function ManagedRiskInlineSwitcher({
         {v4Spec ? (
           <>
             目标波动 <strong className="font-semibold text-ink-hi">{Math.round(v4Spec.targetPortAnnVol * 100)}%</strong> · 动态杠杆 ≤{' '}
-            <strong className="font-semibold text-ink-hi">{v4Spec.maxGrossLeverage}x</strong> · 回撤制动{' '}
+            <strong className="font-semibold text-ink-hi">{v4Spec.maxGrossLeverage}x</strong> · 安全逐仓 ≤{' '}
+            <strong className="font-semibold text-ink-hi">{v4Spec.maxLeverage}×</strong> · 回撤制动{' '}
             <strong className="font-semibold text-ink-hi">
               {v4Spec.ddBrakeStartPct}%→{v4Spec.ddBrakeEndPct}%
             </strong>{' '}
