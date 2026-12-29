@@ -11,6 +11,7 @@ import {
   type ExecutionLogEntry,
   type Kline,
   type PositionView,
+  type SymbolInfo,
   type V4PortfolioOverview,
 } from '@aq/shared';
 import { Vault, hashPassword } from '../crypto/vault.js';
@@ -3396,6 +3397,316 @@ test('V5 Wave 2D P1 回归：closeManually / 30s 守卫先抢占并排空活跃 
     const paperTrades = tradeStore.list(paperTrader.id, 10);
     assert.ok(paperTrades.some((t) => t.symbol === 'ETHUSDT' && t.closeReason === 'stop_loss'));
   } finally {
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('量化组合 v5.0 实盘级回归：minRiskBudgetRatio=0 放行稳健档分散小额对冲腿 + stepSize 最小张数名义纳入 safeMinNotionalOf 防 0 张拒单', async () => {
+  const risk = new RiskEngine();
+  const consCfg = buildPortfolioQuantDefaultConfig('conservative');
+  const snap = {
+    symbol: 'DOGEUSDT',
+    price: 0.15,
+    markPrice: 0.15,
+    indexPrice: 0.15,
+    fundingRate: 0.0001,
+    openInterest: 1e8,
+    change24hPercent: 0,
+    volume24hUsd: 2e8,
+    candles: { '4h': [] },
+    indicators: {},
+  };
+  const smallLeg: Decision = {
+    symbol: 'DOGEUSDT',
+    action: 'open_short',
+    positionSizeUsd: 18,
+    leverage: 3,
+    stopLoss: 0.15 * 1.16,
+    takeProfit: null,
+    confidence: 90,
+    riskUsd: 2.88,
+    reducePercent: null,
+    reduceQuantity: null,
+    setupScore: null,
+    setupScoreBasis: 'V4_OPEN',
+    adjustments: [],
+    reasoning: '1000U 稳健档 16 币分散空头腿（单币止损风险 0.29% 权益）',
+  };
+  const baseEnv = {
+    config: consCfg,
+    account: { equity: 1000, availableBalance: 900, marginUsed: 100, positionCount: 5 },
+    positions: new Map(),
+    snapshots: new Map([['DOGEUSDT', snap as never]]),
+    minNotionalOf: () => 5,
+    quantityFor: (_s: string, usd: number, px: number) => Math.floor(usd / px),
+    quantityUpFor: (_s: string, q: number) => Math.floor(q) + 1,
+    entriesThisCycle: 0,
+    entriesLastHour: 0,
+    roundTripFeeRate: 0.001,
+    exchangeMaxLeverageOf: () => 20,
+    tickSizeOf: () => 0.0001,
+    minLiquidationToStopMultiple: 1.4,
+  };
+
+  // 生产 .env 开启 AQ_ENFORCE_RISK_BUDGET=true，必须在此模式下实测 §9b
+  const prevEnforce = process.env.AQ_ENFORCE_RISK_BUDGET;
+  process.env.AQ_ENFORCE_RISK_BUDGET = 'true';
+  try {
+    // 1) 未传 minRiskBudgetRatio（默认 0.5）或传旧值 0.05 时会被单笔风险预算下限误拒
+    const rejectedLegacy = risk.review([smallLeg], { ...baseEnv, minRiskBudgetRatio: 0.05 });
+    assert.equal(rejectedLegacy.approved.length, 0);
+    assert.equal(rejectedLegacy.rejected.length, 1);
+    assert.ok(rejectedLegacy.rejected[0]!.reason.includes('只有风险预算'));
+
+    // 2) 量化组合传 minRiskBudgetRatio: 0 后放行该合法分散腿，同时仍严守 0 张与强平安全底线
+    const approvedPortfolio = risk.review([smallLeg], { ...baseEnv, minRiskBudgetRatio: 0 });
+    assert.equal(
+      approvedPortfolio.approved.length,
+      1,
+      `minRiskBudgetRatio=0 应放行稳健档分散小额腿: ${JSON.stringify(approvedPortfolio.rejected)}`,
+    );
+    assert.equal(approvedPortfolio.rejected.length, 0);
+  } finally {
+    if (prevEnforce === undefined) delete process.env.AQ_ENFORCE_RISK_BUDGET;
+    else process.env.AQ_ENFORCE_RISK_BUDGET = prevEnforce;
+  }
+
+  // 3) 100U 稳健档遇到 stepSize=1、单价 $9（MIN_NOTIONAL=5 但 1 张即 $9）的 AVAXUSDT：
+  // safeMinNotionalOf 必须计入 stepSize * markPrice，绝不出现“按交易所最小变动单位取整后为 0 张”的风控拒单
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-lotfloor-'));
+  try {
+    initDb(path.join(tmpDir, 'test.sqlite'));
+    const traderModel = aiModels.create({
+      provider: 'openai',
+      label: 'm-lotfloor',
+      model: 'gpt-test',
+      apiKeyEnc: '',
+      baseUrl: '',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 1,
+    });
+    const trader = traders.create({
+      name: '100U 稳健 lot-floor 回归',
+      mode: 'portfolio_quant',
+      dryRun: true,
+      paperStartingBalance: 100,
+      initialEquity: 100,
+      cycleIntervalMinutes: 240,
+      aiModelId: traderModel.id,
+      strategyId: null,
+      exchangeAccountId: null,
+    });
+    traders.setAgentConfig(trader.id, JSON.stringify(consCfg));
+
+    const nowMs = Date.now();
+    const syms = [
+      'BTCUSDT',
+      'ETHUSDT',
+      'SOLUSDT',
+      'BNBUSDT',
+      'XRPUSDT',
+      'DOGEUSDT',
+      'ADAUSDT',
+      'AVAXUSDT',
+      'SUIUSDT',
+      'LINKUSDT',
+      'LTCUSDT',
+      'ARBUSDT',
+      'OPUSDT',
+      'NEARUSDT',
+      'APTUSDT',
+      'AAVEUSDT',
+    ];
+    const priceMap = new Map<string, number>([
+      ['BTCUSDT', 90000],
+      ['ETHUSDT', 3000],
+      ['SOLUSDT', 150],
+      ['BNBUSDT', 600],
+      ['XRPUSDT', 2.0],
+      ['DOGEUSDT', 0.15],
+      ['ADAUSDT', 0.5],
+      ['AVAXUSDT', 9.0],
+      ['SUIUSDT', 2.0],
+      ['LINKUSDT', 15.0],
+      ['LTCUSDT', 80.0],
+      ['ARBUSDT', 0.5],
+      ['OPUSDT', 1.0],
+      ['NEARUSDT', 3.0],
+      ['APTUSDT', 5.0],
+      ['AAVEUSDT', 200.0],
+    ]);
+    const symbolInfoMap = new Map<string, SymbolInfo>();
+    for (const s of syms) {
+      const isAvax = s === 'AVAXUSDT';
+      symbolInfoMap.set(s, {
+        symbol: s,
+        baseAsset: s.replace('USDT', ''),
+        quoteAsset: 'USDT',
+        status: 'TRADING',
+        pricePrecision: 4,
+        quantityPrecision: isAvax ? 0 : 3,
+        tickSize: 0.0001,
+        stepSize: isAvax ? 1 : 0.001,
+        minQty: isAvax ? 1 : 0.001,
+        maxQty: 1_000_000,
+        minNotional: s === 'BTCUSDT' ? 100 : 5,
+        contractSize: 1,
+        deliveryDate: 0,
+        onboardDate: nowMs - 120 * 24 * 3_600_000,
+      });
+    }
+
+    const registry = {
+      get: (s: string) => symbolInfoMap.get(s),
+      minNotional: (s: string) => symbolInfoMap.get(s)?.minNotional ?? 5,
+      notionalToQuantity: (s: string, usd: number, px: number) => {
+        const info = symbolInfoMap.get(s)!;
+        const raw = usd / px;
+        const qty = Math.floor(raw / info.stepSize) * info.stepSize;
+        return qty >= info.minQty ? Number(qty.toFixed(info.quantityPrecision)) : 0;
+      },
+      roundQuantityUp: (s: string, q: number) => {
+        const info = symbolInfoMap.get(s)!;
+        return Number(((Math.floor(q / info.stepSize + 1e-9) + 1) * info.stepSize).toFixed(info.quantityPrecision));
+      },
+    } as unknown as SymbolRegistry;
+
+    const klines4h = new Map<string, Kline[]>();
+    const fundingMap = new Map<string, Array<{ symbol: string; fundingRate: string; fundingTime: number }>>();
+    for (let i = 0; i < syms.length; i += 1) {
+      const s = syms[i]!;
+      const basePx = priceMap.get(s)!;
+      const drift = i % 2 === 0 ? -0.0004 : 0.0003;
+      const bars: Kline[] = [];
+      let p = basePx;
+      for (let b = 0; b < 200; b += 1) {
+        const openTime = nowMs - (200 - b) * 4 * 3_600_000;
+        const nextP = p * (1 + drift + Math.sin(b * 0.3 + i) * 0.006);
+        bars.push({
+          openTime,
+          closeTime: openTime + 4 * 3_600_000 - 1,
+          open: p,
+          high: Math.max(p, nextP) * 1.005,
+          low: Math.min(p, nextP) * 0.995,
+          close: nextP,
+          volume: 1_000_000 / basePx,
+          quoteVolume: 20_000_000,
+          trades: 5000,
+          takerBuyBase: 500_000 / basePx,
+          takerBuyQuote: (i % 2 === 0 ? 0.42 : 0.58) * 20_000_000,
+        });
+        p = nextP;
+      }
+      klines4h.set(s, bars);
+      fundingMap.set(
+        s,
+        Array.from({ length: 21 }, (_, k) => ({
+          symbol: s,
+          fundingRate: String(i % 2 === 0 ? 0.00035 : -0.00025),
+          fundingTime: nowMs - (21 - k) * 8 * 3_600_000,
+        })),
+      );
+    }
+
+    const market = {
+      ticker24h: async () =>
+        syms.map((s) => ({
+          symbol: s,
+          lastPrice: String(priceMap.get(s)!),
+          quoteVolume: '120000000',
+          priceChangePercent: '0',
+        })),
+      premiumIndex: async () =>
+        syms.map((s, idx) => ({
+          symbol: s,
+          markPrice: String(priceMap.get(s)!),
+          indexPrice: String(priceMap.get(s)!),
+          lastFundingRate: String(idx % 2 === 0 ? 0.00035 : -0.00025),
+          nextFundingTime: nowMs + 4 * 3_600_000,
+        })),
+      fetchClosedKlines: async (s: string) => klines4h.get(s) ?? [],
+      fundingRateHistory: async (s: string) => fundingMap.get(s) ?? [],
+    } as unknown as MarketPort;
+
+    const executed: Decision[] = [];
+    const account = {
+      equity: 100,
+      availableBalance: 100,
+      marginUsed: 0,
+      openOrderMargin: 0,
+      unrealizedPnl: 0,
+      walletBalance: 100,
+    };
+    const progress = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [] as ExecutionLogEntry[],
+      aiLatencyMs: 0,
+      error: null as string | null,
+    };
+    await runPortfolioQuantCycleForTrader(
+      {
+        trader,
+        isDryRun: true,
+        status: 'running',
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => undefined,
+        registry,
+        market,
+        broker: {
+          getAccountState: async () => account,
+        } as unknown as BrokerPort,
+        risk,
+        emit: () => undefined,
+        withExchangeWriteLock: async <T,>(fn: () => Promise<T>) => fn(),
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        reconcilePositions: async () => undefined,
+        toPositionView: (): PositionView => {
+          throw new Error('no existing positions');
+        },
+        resolveCircuitBreakerHighWater: async () => 100,
+        recordEquity: async () => undefined,
+        exchangeMaxLeverageOf: () => 20,
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => {
+          executed.push(d);
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' };
+        },
+      },
+      {
+        cycleNumber: 1,
+        config: consCfg,
+        account,
+        highWater: 100,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress,
+        state: { phase: 'market' },
+      },
+    );
+
+    const zeroLotRejects = progress.executionLog.filter(
+      (x) => x.status === 'rejected' && x.detail.includes('取整后为 0 张'),
+    );
+    const riskFloorRejects = progress.executionLog.filter(
+      (x) => x.status === 'rejected' && x.detail.includes('只有风险预算'),
+    );
+    assert.equal(zeroLotRejects.length, 0, `不应出现 0 张拒单: ${JSON.stringify(zeroLotRejects)}`);
+    assert.equal(riskFloorRejects.length, 0, `不应出现单笔风险下限拒单: ${JSON.stringify(riskFloorRejects)}`);
+    assert.ok(executed.length >= 4, `100U 稳健档应成功开仓多腿，实际=${executed.length}`);
+  } finally {
+    clearV4OpenFundingCacheForTest();
     closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -3644,12 +3644,15 @@ export class RiskEngine {
         const minBudgetRatio =
           env.minRiskBudgetRatio !== undefined &&
           Number.isFinite(env.minRiskBudgetRatio) &&
-          env.minRiskBudgetRatio > 0 &&
+          env.minRiskBudgetRatio >= 0 &&
           env.minRiskBudgetRatio <= 1
             ? env.minRiskBudgetRatio
             : 0.5;
         const minAcceptableUsd = riskBudgetUsd * minBudgetRatio;
-        if (!Number.isFinite(stopRiskUsd) || stopRiskUsd + 1e-9 < minAcceptableUsd) {
+        if (
+          minBudgetRatio > 0 &&
+          (!Number.isFinite(stopRiskUsd) || stopRiskUsd + 1e-9 < minAcceptableUsd)
+        ) {
           const suggestedNotionalUsd = (riskBudgetUsd / stopDistancePercent) * 100;
           const reason = marginClamped
             ? `剩余可用保证金不足（仅剩 $${spendable.toFixed(2)}，最多开名义 $${safeNotional.toFixed(0)}），` +

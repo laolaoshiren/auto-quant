@@ -847,11 +847,24 @@ export async function runPortfolioQuantCycleForTrader(
   const safeMinNotionalOf = (sym: string): number => {
     const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
     if (!info) return 10;
+    let baseMin = 10;
     try {
-      return ctx.registry.minNotional(sym);
+      baseMin = ctx.registry.minNotional(sym);
     } catch {
-      return 10;
+      baseMin = 10;
     }
+    // 物理最小可下单名义 = max(MIN_NOTIONAL, max(minQty, stepSize) * markPrice * 1.02)
+    // 防止类似 AVAXUSDT（MIN_NOTIONAL=5 但 stepSize=1、单价 ~$9）在小资金账户被取整为 0 张拒单
+    const mark = priceBySym.get(sym);
+    const minLot = Math.max(
+      Number.isFinite(info.minQty) && info.minQty > 0 ? info.minQty : 0,
+      Number.isFinite(info.stepSize) && info.stepSize > 0 ? info.stepSize : 0,
+    );
+    const lotFloorUsd =
+      mark !== undefined && Number.isFinite(mark) && mark > 0 && minLot > 0
+        ? Math.ceil(minLot * mark * 1.02 * 100) / 100
+        : 0;
+    return Math.max(baseMin, lotFloorUsd);
   };
 
   const stageAMap = new Map<string, StageACandidate>();
@@ -1989,8 +2002,9 @@ export async function runPortfolioQuantCycleForTrader(
           tickSizeOf: (sym: string) => ctx.registry.get(sym)?.tickSize ?? null,
           // 对齐 V5 安全逐仓杠杆公式 floor(100 / (stopPct * 1.45 + 1.0))（最高 4x）：
           minLiquidationToStopMultiple: 1.4,
-          // 组合多币分散时单币风险可低至 0.5% 权益，允许低于单币风控下限比例
-          minRiskBudgetRatio: 0.05,
+          // 量化组合由 rebalancer.ts 统一管控 16 币分散仓位、minNotional 与最小变动额；
+          // 稳健档单币止损风险可低至 0.25%–0.4% 权益，传 0 避免单币风控下限误拒合法多空对冲腿
+          minRiskBudgetRatio: 0,
         });
         return { verdict, freshPosMap, freshHighWater, availableBalance: freshAccount.availableBalance };
       });
