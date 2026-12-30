@@ -725,7 +725,10 @@ describe('4-tier V4 flagship adaptive vs strict 3-tier non-V4 isolation', () => 
     assert.equal(v4Rows[0]?.next, `${Math.round(PORTFOLIO_QUANT_PROFILES.adaptive.targetPortAnnVol * 100)}%`);
     assert.equal(v4Rows[1]?.prev, `≤ ${PORTFOLIO_QUANT_PROFILES.balanced.maxGrossLeverage}x`);
     assert.equal(v4Rows[1]?.next, `≤ ${PORTFOLIO_QUANT_PROFILES.adaptive.maxGrossLeverage}x`);
-    assert.equal(v4Rows[4]?.next, '16%–24%');
+    assert.equal(
+      v4Rows[4]?.next,
+      `${PORTFOLIO_QUANT_PROFILES.adaptive.catastropheStopMinPct}%–${PORTFOLIO_QUANT_PROFILES.adaptive.catastropheStopMaxPct}%`,
+    );
 
     const managedRows = buildRiskConfirmComparisonRows('balanced', 'aggressive', 'ai_managed');
     assert.equal(managedRows.length, 5);
@@ -835,7 +838,7 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
     const modelDisplay = resolveTraderModelDisplay({ mode: 'portfolio_quant', aiModelId: null }, undefined);
     assert.equal(modelDisplay.kind, 'none');
     assert.equal(modelDisplay.name, '0 Token');
-    assert.equal(modelDisplay.sub, '量化组合 · v5.0');
+    assert.equal(modelDisplay.sub, '量化组合 · v5.1');
     assert.ok(modelDisplay.title.includes('5日横截面动量'));
 
     const aiDisplay = resolveTraderModelDisplay(

@@ -672,7 +672,8 @@ test('V4.5 portfolioRisk: 事前协方差控波识别对冲抵消 + BTC 净 Beta
   assert.equal(trendingRes.regimeLabel, '强趋势驱动');
   assert.equal(trendingRes.drawdownBrakeState, 'normal');
 
-  // (b) 19% 回撤（正好处于 12%→26% 正中点 frac=0.5）→ ddBrakeScale = 1 - 0.5*(1 - 0.55) = 0.775 → 高波防御
+  // (b) 半程回撤（正好处于 ddBrakeStartPct→ddBrakeEndPct 正中点 frac=0.5）→ ddBrakeScale = 1 - 0.5*(1 - 0.55) = 0.775 → 高波防御
+  const midDdPct = (adaptive.ddBrakeStartPct + adaptive.ddBrakeEndPct) / 2;
   const midDdRes = computePortfolioRiskScaling({
     rawWeights: new Map([
       ['BTCUSDT', +0.6],
@@ -680,7 +681,7 @@ test('V4.5 portfolioRisk: 事前协方差控波识别对冲抵消 + BTC 净 Beta
     ]),
     klines4hBySym: klinesMap,
     profile: adaptive,
-    equityUsd: 810,
+    equityUsd: 1000 * (1 - midDdPct / 100),
     prevHighWaterUsd: 1000,
     meanAbsTrendSignal: 0.70,
   });
@@ -689,7 +690,7 @@ test('V4.5 portfolioRisk: 事前协方差控波识别对冲抵消 + BTC 净 Beta
   assert.equal(midDdRes.regimeLabel, '高波防御');
   assert.equal(midDdRes.drawdownBrakeState, 'caution');
 
-  // (c) 30% 回撤（超过 26% 满载）→ ddBrakeScale 锁死在 floor=0.55
+  // (c) 满载回撤（超过 ddBrakeEndPct 满载）→ ddBrakeScale 锁死在 floor=0.55
   const fullDdRes = computePortfolioRiskScaling({
     rawWeights: new Map([
       ['BTCUSDT', +0.6],
@@ -697,7 +698,7 @@ test('V4.5 portfolioRisk: 事前协方差控波识别对冲抵消 + BTC 净 Beta
     ]),
     klines4hBySym: klinesMap,
     profile: adaptive,
-    equityUsd: 700,
+    equityUsd: 1000 * (1 - (adaptive.ddBrakeEndPct + 4) / 100),
     prevHighWaterUsd: 1000,
     meanAbsTrendSignal: 0.30,
   });
@@ -1514,8 +1515,14 @@ test('V5 portfolioRisk Dual-Pod: 分舱独立控波 + 方向优先回撤制动 +
   });
   assert.equal(wrongWay.crisisBetaClampActive, true, '同步暴跌 + 净多 Beta > 0.12 必须触发危机 Beta 钳制');
   assert.ok(wrongWay.crisisBetaClampScale >= 0.25 && wrongWay.crisisBetaClampScale < 1.0);
-  assert.ok(wrongWay.dirVolScale >= 0.35 && wrongWay.dirVolScale <= 1.0, '方向舱 volScale 严守 [0.35, 1.00]');
-  assert.ok(wrongWay.neutVolScale >= 0.45 && wrongWay.neutVolScale <= 2.80, '中性舱 volScale 严守 [0.45, 2.80]');
+  assert.ok(
+    wrongWay.dirVolScale >= adaptive.dirMinScale && wrongWay.dirVolScale <= adaptive.dirMaxScale,
+    `方向舱 volScale 严守 [${adaptive.dirMinScale}, ${adaptive.dirMaxScale}]`,
+  );
+  assert.ok(
+    wrongWay.neutVolScale >= adaptive.neutMinScale && wrongWay.neutVolScale <= adaptive.neutMaxScale,
+    `中性舱 volScale 严守 [${adaptive.neutMinScale}, ${adaptive.neutMaxScale}]`,
+  );
   assert.equal(wrongWay.regime, 'defensive');
 
   // 验证四引擎 scaledSleeves 逐币相加精确等于 finalWeights
@@ -1567,7 +1574,7 @@ test('V5 portfolioRisk Dual-Pod: 分舱独立控波 + 方向优先回撤制动 +
     '危机钳制必须真正压缩站错方向的方向舱权重',
   );
 
-  // (d) 方向优先非对称回撤制动：26% 满载回撤时 dirDdScale === 0.22 远低于 neutDdScale === 0.78
+  // (d) 方向优先非对称回撤制动：满载回撤（ddBrakeEndPct）时 dirDdScale === 0.22 远低于 neutDdScale === 0.78
   const fullDd = computeDualPodPortfolioRiskScaling({
     trendWeights: new Map([['BTCUSDT', -0.5]]),
     carryWeights: carryW,
@@ -1576,7 +1583,7 @@ test('V5 portfolioRisk Dual-Pod: 分舱独立控波 + 方向优先回撤制动 +
     klines4hBySym: klinesMap,
     topLiquidSymbols: syms,
     profile: adaptive,
-    equityUsd: 740,
+    equityUsd: 1000 * (1 - adaptive.ddBrakeEndPct / 100),
     prevHighWaterUsd: 1000,
     meanAbsTrendSignal: 0.5,
   });
@@ -1593,7 +1600,13 @@ test('V5 portfolioRisk Dual-Pod: 分舱独立控波 + 方向优先回撤制动 +
 test('★★★ P0 safeAddStopPct Liq=0 守卫 + 4x 安全逐仓杠杆 + 死区感知保证金守恒 + 小资金 RedistOnly', () => {
   const adaptive = PORTFOLIO_QUANT_PROFILES.adaptive;
 
-  // 1) 4x 安全逐仓杠杆与最大安全止损边界精确校验
+  // 1) 7x/5x/4x/3x/2x 安全逐仓杠杆与最大安全止损边界精确校验（v5.1 低波安全逐仓零强平铁律）
+  assert.equal(computeSafeIsolatedLeverage(9.0, 7, 7, 50), 7);
+  assert.equal(computeSafeIsolatedLeverage(9.16, 7, 7, 50), 7);
+  assert.equal(computeSafeIsolatedLeverage(9.18, 7, 7, 50), 6);
+  assert.equal(computeSafeIsolatedLeverage(13.0, 5, 5, 50), 5);
+  assert.equal(computeSafeIsolatedLeverage(13.10, 5, 5, 50), 5);
+  assert.equal(computeSafeIsolatedLeverage(13.15, 5, 5, 50), 4);
   assert.equal(computeSafeIsolatedLeverage(16.0, 4, 4, 50), 4);
   assert.equal(computeSafeIsolatedLeverage(16.55, 4, 4, 50), 4);
   assert.equal(computeSafeIsolatedLeverage(16.56, 4, 4, 50), 3);
@@ -1601,9 +1614,13 @@ test('★★★ P0 safeAddStopPct Liq=0 守卫 + 4x 安全逐仓杠杆 + 死区�
   assert.equal(computeSafeIsolatedLeverage(22.30, 4, 4, 50), 2);
   assert.equal(computeSafeIsolatedLeverage(24.0, 4, 4, 50), 2);
 
+  assert.equal(computeMaxSafeStopPctForLeverage(7), 9.16);
+  assert.equal(computeMaxSafeStopPctForLeverage(5), 13.10);
   assert.equal(computeMaxSafeStopPctForLeverage(4), 16.55);
   assert.equal(computeMaxSafeStopPctForLeverage(3), 22.29);
   assert.equal(computeMaxSafeStopPctForLeverage(2), 33.79);
+  assert.equal(computeSafeAddStopPct(24.0, 7), 9.16);
+  assert.equal(computeSafeAddStopPct(24.0, 5), 13.10);
   assert.equal(computeSafeAddStopPct(24.0, 4), 16.55);
   assert.equal(computeSafeAddStopPct(16.0, 4), 16.0);
   assert.equal(computeSafeAddStopPct(24.0, 3), 22.29);
@@ -1672,9 +1689,9 @@ test('★★★ P0 safeAddStopPct Liq=0 守卫 + 4x 安全逐仓杠杆 + 死区�
   const xrpActualStopPct = ((xrpAdd.stopLoss! - xrpBlendedEntry) / xrpBlendedEntry) * 100;
   assert.ok(xrpActualStopPct <= 16.56, `4x 空仓加仓止损距不得超过 16.55%，实际 ${xrpActualStopPct.toFixed(2)}%`);
 
-  // 新开低波 16% SL 标的应获 4x 安全逐仓杠杆
+  // 新开低波标的（dailyVol=3% → 4×3%=12% 钳制至 13% SL）在 v5.1 adaptive 下应获 5x 安全逐仓杠杆
   const avaxOpen = addPlan.entryDecisions.find((d) => d.symbol === 'AVAXUSDT')!;
-  assert.equal(avaxOpen.leverage, 4);
+  assert.equal(avaxOpen.leverage, 5);
 
   // 3) 小资金 RedistOnly：100U 账户下子腿名义 < minNotional 被剔除并同向再分配给存活腿，保持多空名义与单币上限
   const smallPlan = buildV4RebalancePlan({

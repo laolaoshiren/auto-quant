@@ -336,7 +336,7 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
 
     const sys = buildV4AiSystemPrompt('event_defense');
     assert.ok(sys.includes('紧急避险'));
-    assert.ok(sys.includes('AutoQuant 量化组合（v5.0 四引擎'));
+    assert.ok(sys.includes('AutoQuant 量化组合（v5.1 四引擎'));
     assert.ok(sys.includes('FlowAttn'));
     assert.equal(sys.includes('V4.5'), false);
     assert.equal(sys.includes('三引擎'), false);
@@ -394,7 +394,7 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
       derivativesFlowText: null,
     });
     assert.ok(usr.includes('CPI 今晚公布'));
-    assert.ok(usr.includes('量化组合四引擎（v5.0）拟定组合清单'));
+    assert.ok(usr.includes('量化组合四引擎（v5.1）拟定组合清单'));
     assert.ok(usr.includes('Sleeves(T/C/M/F)'));
     assert.ok(usr.includes('SOLUSDT | LONG | +28.0% | 10/8/4/6'));
     assert.ok(usr.includes('BTCUSDT | LONG | +15.0% | 15/0/0/0'));

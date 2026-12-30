@@ -16,6 +16,7 @@
 
 import {
   normalizeSymbol,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   type Kline,
   type V4AiOverlayAction,
   type V4AiOverlayAdjustment,
@@ -186,10 +187,10 @@ export function summarizeKlineStatsForAi(klines4h: readonly Kline[] | undefined)
 export function buildV4AiSystemPrompt(mode: 'rebalance' | 'event_defense'): string {
   const isDefense = mode === 'event_defense';
   return [
-    '你是 AutoQuant 量化组合（v5.0 四引擎：Carry 3.0 资金费套利 + Trend 3.0 宏观趋势 + CSMOM 5d 跨截面动量 + FlowAttn 量价秩序流突破）的首席风控与投委复核官（Quantamental IC Co-Pilot）。',
+    `你是 AutoQuant 量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎：Carry 3.0 资金费套利 + Trend 3.0 宏观趋势 + CSMOM 5d 跨截面动量 + FlowAttn 量价秩序流突破）的首席风控与投委复核官（Quantamental IC Co-Pilot）。`,
     '',
     '核心原则（必须严格遵守）：',
-    '1. 默认信任数学底座：量化组合 v5.0 四引擎分舱控波底座已通过 4 年真实币安数据与嵌套样本外验证（夏普 >2.2）。没有确凿的外部事件、流动性/挤仓风险或结构性共振证据时，请保持 `portfolioRiskMultiplier = 1.0` 且 `adjustments = []`（宁可不干预，绝不凭直觉微调噪音）。',
+    `1. 默认信任数学底座：量化组合 ${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎分舱控波底座已通过 4 年真实币安数据与嵌套样本外验证（夏普 >2.2）。没有确凿的外部事件、流动性/挤仓风险或结构性共振证据时，请保持 \`portfolioRiskMultiplier = 1.0\` 且 \`adjustments = []\`（宁可不干预，绝不凭直觉微调噪音）。`,
     '2. 你的真正价值在于纯 K 线看不到的信息：重大宏观事件（FOMC/CPI/地缘冲击）、币安下架/解锁/黑客暴雷新闻、衍生品极端挤仓与强平潮、以及跨引擎高度共振确认。',
     isDefense
       ? '3. 当前为【4h 突发高危事件紧急避险复核】：只允许防御性降险（`portfolioRiskMultiplier` ∈ [0.50, 1.00]；单币只允许 `veto` 清仓或 `cut_half` 减半，严禁 `boost` 加仓）。若事件与持仓无实质冲击，返回 `1.0` 与空数组。'
@@ -226,7 +227,7 @@ export function buildV4AiUserPrompt(input: Omit<V4AiOverlayInput, 'model' | 'mod
   }
 
   lines.push('');
-  lines.push('【量化组合四引擎（v5.0）拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】');
+  lines.push(`【量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】`);
   const formatCandidateRow = (c: V4AiCandidateBrief): string => {
     const dir = c.side === 'long' ? 'LONG' : 'SHORT';
     const wt = `${c.netWeight >= 0 ? '+' : ''}${(c.netWeight * 100).toFixed(1)}%`;

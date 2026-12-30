@@ -21,6 +21,7 @@ import {
   isResizeAction,
   isStableBaseAsset,
   normalizeSymbol,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   portfolioQuantProfileFor,
   type CloseReason,
   type Decision,
@@ -776,11 +777,11 @@ export async function runPortfolioQuantCycleForTrader(
         `资金费 ${nextCarryHours.toFixed(1)}h / 资金流 ${nextFlowAttnHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
     }));
 
-    progress.systemPrompt = `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM）`;
+    progress.systemPrompt = `AutoQuant 量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎分舱控波 · ${profileSpec.label} · 零 LLM）`;
     progress.userPrompt =
       '4h 中间巡检周期：未到 24h 四引擎换仓点，零行情 REST 请求，仅核对净值与交易所保护单。';
     progress.cotTrace =
-      `【量化组合 #${cycleNumber} · v5.0 静默巡检】\n` +
+      `【量化组合 #${cycleNumber} · ${PORTFOLIO_QUANT_ENGINE_VERSION} 静默巡检】\n` +
       `档位：${profileSpec.label}（目标控波 ${Math.round(profileSpec.targetPortAnnVol * 100)}% · 总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
       `距下次 24h 四引擎调仓：趋势 ${nextTrendHours.toFixed(1)}h · 资金费 ${nextCarryHours.toFixed(1)}h · 动量 ${nextCsmomHours.toFixed(1)}h · 资金流 ${nextFlowAttnHours.toFixed(1)}h\n` +
       '说明：中间 4h 周期不重新拉取全市场行情、不发调仓单，防止灾难硬止损触发后过早接回下跌标的并节省 REST 权重。';
@@ -1502,10 +1503,10 @@ export async function runPortfolioQuantCycleForTrader(
         `资金费 ${nextCarryHours.toFixed(1)}h / 资金流 ${nextFlowAttnHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
     }));
 
-    progress.systemPrompt = `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
+    progress.systemPrompt = `AutoQuant 量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
     progress.userPrompt = '4h 中间巡检周期：未触发有效引擎换仓，仅核对净值与交易所保护单，不发调仓单。';
     progress.cotTrace =
-      `【量化组合 #${cycleNumber} · v5.0 静默巡检】\n` +
+      `【量化组合 #${cycleNumber} · ${PORTFOLIO_QUANT_ENGINE_VERSION} 静默巡检】\n` +
       `档位：${profileSpec.label}（总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
       `距下次 24h 趋势/资金费/资金流调仓：约 ${nextTrendHours.toFixed(1)} 小时 / ${nextCarryHours.toFixed(1)} 小时 / ${nextFlowAttnHours.toFixed(1)} 小时`;
     progress.rawResponse = JSON.stringify({
@@ -1878,7 +1879,7 @@ export async function runPortfolioQuantCycleForTrader(
   ];
   progress.systemPrompt = aiOutcome
     ? aiOutcome.systemPrompt
-    : `AutoQuant 量化组合（v5.0 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
+    : `AutoQuant 量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎分舱控波 · ${profileSpec.label} · 零 LLM · ${universe.capitalTier.tierLabel}）`;
   progress.userPrompt = aiOutcome
     ? aiOutcome.userPrompt
     : `可用池：中性池 ${universe.carrySymbols.length} 币（K=${universe.capitalTier.carryK}，7d中位量+30d成熟度+小资金平权）/ 宏观趋势 ${universe.trendSymbols.length} 币（Top12主流）；` +

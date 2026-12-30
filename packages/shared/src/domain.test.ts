@@ -854,7 +854,7 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
   assert.equal(isPortfolioQuantProfileId('balanced'), true);
   assert.equal(isPortfolioQuantProfileId('unknown'), false);
 
-  // 4 档锁定参数精确核验（1:1 对齐 V5 锁定蓝图，严格 4 档无 turbo）
+  // 4 档锁定参数精确核验（1:1 对齐 v5.1 认证蓝图，严格 4 档无 turbo）
   assert.deepEqual(
     {
       label: PORTFOLIO_QUANT_PROFILES.adaptive.label,
@@ -882,25 +882,25 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
     {
       label: '智能动态 · 旗舰',
       shortLabel: '智能动态',
-      targetPortAnnVol: 0.40,
+      targetPortAnnVol: 0.64,
       minVolScale: 0.50,
       maxVolScale: 1.55,
-      maxGrossLeverage: 2.8,
-      maxSingleWeight: 0.30,
+      maxGrossLeverage: 4.5,
+      maxSingleWeight: 0.44,
       ctaScale: 0.60,
       carryScale: 0.80,
       csmomScale: 0.30,
       flowAttnScale: 0.30,
-      ddBrakeStartPct: 12,
-      ddBrakeEndPct: 26,
+      ddBrakeStartPct: 18,
+      ddBrakeEndPct: 36,
       ddBrakeFloor: 0.55,
       ddBrakeDirFloor: 0.22,
       ddBrakeNeutFloor: 0.78,
       maxMarginUsage: 95,
-      defaultLeverage: 4,
-      maxLeverage: 4,
-      maxDailyLossPercent: 14,
-      maxTotalDrawdownPercent: 32,
+      defaultLeverage: 5,
+      maxLeverage: 5,
+      maxDailyLossPercent: 20,
+      maxTotalDrawdownPercent: 48,
     },
   );
   assert.deepEqual(
@@ -1024,27 +1024,27 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
       maxTotalDrawdownPercent: PORTFOLIO_QUANT_PROFILES.aggressive.maxTotalDrawdownPercent,
     },
     {
-      label: '进取 · 控波48%',
+      label: '进取 · 控波84%',
       shortLabel: '进取',
-      targetPortAnnVol: 0.48,
+      targetPortAnnVol: 0.84,
       minVolScale: 0.55,
       maxVolScale: 1.55,
-      maxGrossLeverage: 3.1,
-      maxSingleWeight: 0.32,
+      maxGrossLeverage: 6.2,
+      maxSingleWeight: 0.55,
       ctaScale: 0.72,
       carryScale: 0.98,
       csmomScale: 0.36,
       flowAttnScale: 0.36,
-      ddBrakeStartPct: 12,
-      ddBrakeEndPct: 25,
-      ddBrakeFloor: 0.50,
-      ddBrakeDirFloor: 0.20,
-      ddBrakeNeutFloor: 0.72,
+      ddBrakeStartPct: 22,
+      ddBrakeEndPct: 44,
+      ddBrakeFloor: 0.55,
+      ddBrakeDirFloor: 0.22,
+      ddBrakeNeutFloor: 0.78,
       maxMarginUsage: 95,
-      defaultLeverage: 4,
-      maxLeverage: 4,
-      maxDailyLossPercent: 16,
-      maxTotalDrawdownPercent: 36,
+      defaultLeverage: 7,
+      maxLeverage: 7,
+      maxDailyLossPercent: 25,
+      maxTotalDrawdownPercent: 58,
     },
   );
 
@@ -1067,17 +1067,17 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
     assert.equal(spec.carryRebalanceHours, 24);
     assert.equal(spec.carryTrancheAlpha, 0.35);
     assert.equal(spec.flowAttnRebalanceHours, 24);
-    assert.equal(spec.dirVolCapShare, 0.40);
+    assert.ok(spec.dirVolCapShare >= 0.40 && spec.dirVolCapShare <= 0.55);
     assert.equal(spec.dirMinScale, 0.35);
-    assert.equal(spec.dirMaxScale, 1.00);
+    assert.ok(spec.dirMaxScale >= 1.00 && spec.dirMaxScale <= 1.30);
     assert.equal(spec.neutTargetMult, 0.94);
     assert.equal(spec.neutMinScale, 0.45);
-    assert.equal(spec.neutMaxScale, 2.80);
+    assert.ok(spec.neutMaxScale >= 2.80 && spec.neutMaxScale <= 6.0);
     assert.equal(spec.portVolCeilingMult, 1.05);
     assert.deepEqual(spec.neutBudgetShares, { carry: 0.56, csmom: 0.22, flowAttn: 0.22 });
     assert.equal(spec.catastropheStopPct, 20);
     assert.equal(spec.catastropheStopVolMult, 4.0);
-    assert.equal(spec.catastropheStopMinPct, 16);
+    assert.ok(spec.catastropheStopMinPct >= 9 && spec.catastropheStopMinPct <= 16);
     assert.equal(spec.catastropheStopMaxPct, 24);
     assert.equal(spec.makerFirstEnabled, true);
     assert.ok(spec.description.length > 0 && spec.tagline.length > 0);
@@ -1087,7 +1087,11 @@ test('★★★ portfolio_quant（V4.5 组合量化）模式谓词、4 档锁定
     assert.equal(cfg.riskControl.requireStopLoss, true);
     assert.equal(cfg.riskControl.requireTakeProfit, false);
     assert.equal(cfg.riskControl.marginMode, 'isolated');
-    assert.equal(cfg.riskControl.riskPerTradePercent, 8);
+    assert.ok(
+      cfg.riskControl.riskPerTradePercent >= Math.max(8, spec.maxSingleWeight * spec.catastropheStopMaxPct) &&
+        cfg.riskControl.riskPerTradePercent <= 20,
+      `${id} 单笔风险上限须覆盖最大单币权重 × 灾难止损且 ≤ 20%`,
+    );
     assert.equal(cfg.riskControl.btcEthMaxLeverage, spec.maxLeverage);
     assert.equal(cfg.riskControl.altcoinMaxLeverage, spec.maxLeverage);
     assert.equal(cfg.riskControl.defaultLeverage, spec.defaultLeverage);

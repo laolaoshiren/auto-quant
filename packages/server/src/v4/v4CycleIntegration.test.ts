@@ -7,6 +7,7 @@ import test from 'node:test';
 import {
   applyPortfolioAiAssistConfig,
   buildPortfolioQuantDefaultConfig,
+  PORTFOLIO_QUANT_PROFILES,
   type Decision,
   type ExecutionLogEntry,
   type Kline,
@@ -378,7 +379,10 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
     for (const d of opened) {
       assert.equal(d.takeProfit, null, `${d.symbol} V5 不设窄止盈`);
       assert.ok(d.stopLoss !== null && d.stopLoss > 0, `${d.symbol} 必须带波动自适应硬止损`);
-      assert.ok(d.leverage <= 4, `${d.symbol} 安全逐仓杠杆应 ≤ 4x`);
+      assert.ok(
+        d.leverage <= PORTFOLIO_QUANT_PROFILES.adaptive.maxLeverage,
+        `${d.symbol} 安全逐仓杠杆应 ≤ ${PORTFOLIO_QUANT_PROFILES.adaptive.maxLeverage}x`,
+      );
       assert.equal(d.executionPolicy, 'maker_first', `${d.symbol} 新开应标注 maker_first`);
     }
     const rejected = progress.executionLog.filter((v) => v.status === 'rejected');
@@ -400,7 +404,10 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
     assert.ok(Object.keys(saved.cachedFlowAttnWeights).length >= 4, '应持久化引擎 D FlowAttn 缓存权重');
     assert.deepEqual(saved.skippedByMinNotional, ['BTCUSDT']);
     assert.ok(saved.regimeSnapshot !== null, '必须持久化观察态市场姿态与 Dual-Pod 控波快照');
-    assert.equal(saved.regimeSnapshot!.targetVolPct, 40);
+    assert.equal(
+      saved.regimeSnapshot!.targetVolPct,
+      Math.round(PORTFOLIO_QUANT_PROFILES.adaptive.targetPortAnnVol * 100),
+    );
     assert.equal(typeof saved.regimeSnapshot!.dirVolScale, 'number');
     assert.equal(typeof saved.regimeSnapshot!.neutVolScale, 'number');
     assert.ok(saved.drawdownState !== null, '必须持久化平滑回撤制动高水位状态');

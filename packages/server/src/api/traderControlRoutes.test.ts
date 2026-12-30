@@ -1148,8 +1148,8 @@ test('V5 /v4-state Dual-Pod 分舱目标权重对齐、冷启动 0.25 阈值、�
     headers: auth(),
     payload: { managedRiskProfile: 'adaptive' },
   });
-  // adaptive: ctaScale=0.60, carryScale=0.80, csmomScale=0.30, flowAttnScale=0.30, ddStart=12, ddEnd=26, portFloor=0.55, dirFloor=0.22, neutFloor=0.78
-  // 在 currentDrawdownPct=19（半程）下：portDd=0.775, dirDd=0.61, neutDd=0.89
+  // adaptive: ctaScale=0.60, carryScale=0.80, csmomScale=0.30, flowAttnScale=0.30, ddStart=18, ddEnd=36, portFloor=0.55, dirFloor=0.22, neutFloor=0.78
+  // 在 currentDrawdownPct=27（半程）下：portDd=0.775, dirDd=0.61, neutDd=0.89
   // dirVolScale=0.50, neutVolScale=2.0, volScale=2.0 (portCapScale=1.0), crisisBetaClampScale=0.40
   // -> dirEffective = 0.50 * 0.61 * 1.0 * 0.40 = 0.122 -> BTC trendC = 0.40 * 0.60 * 0.122 = 0.02928 -> targetNotionalUsd ≈ $29.28
   // -> neutEffective = 2.0 * 0.89 * 1.0 = 1.78 -> AVAX flowAttnC = 0.20 * 0.30 * 1.78 = 0.1068 -> targetNotionalUsd ≈ $106.80
@@ -1191,8 +1191,8 @@ test('V5 /v4-state Dual-Pod 分舱目标权重对齐、冷启动 0.25 阈值、�
       computedAtMs: nowMs,
     },
     drawdownState: {
-      highWaterEquityUsd: 1235,
-      currentDrawdownPct: 19,
+      highWaterEquityUsd: 1370,
+      currentDrawdownPct: 27,
       brakeState: 'caution',
       brakeScale: 0.775,
       brakeLabel: '平滑减速 78%',

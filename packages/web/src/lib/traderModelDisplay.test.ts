@@ -111,8 +111,8 @@ describe('resolveTraderModelDisplay', () => {
     const pure = resolveTraderModelDisplay({ mode: 'portfolio_quant', aiModelId: null }, undefined);
     assert.equal(pure.kind, 'none');
     assert.equal(pure.name, '0 Token');
-    assert.equal(pure.sub, '量化组合 · v5.0');
-    assert.ok(pure.title.includes('量化组合（v5.0 四引擎'));
+    assert.equal(pure.sub, '量化组合 · v5.1');
+    assert.ok(pure.title.includes('量化组合（v5.1 四引擎'));
     assert.ok(pure.title.includes('资金流突破'));
     assert.equal(pure.title.includes('V4.5'), false);
     assert.equal(pure.title.includes('三引擎'), false);
@@ -123,7 +123,7 @@ describe('resolveTraderModelDisplay', () => {
     );
     assert.equal(withAi.kind, 'custom');
     assert.equal(withAi.sub, '量化组合 · AI 协同 · Magpie 网关');
-    assert.ok(withAi.title.includes('量化组合（v5.0 四引擎）+ AI 投委协同'));
+    assert.ok(withAi.title.includes('量化组合（v5.1 四引擎）+ AI 投委协同'));
     assert.equal(withAi.title.includes('V4.5'), false);
     assert.equal(withAi.title.includes('三引擎'), false);
   });

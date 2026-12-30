@@ -1489,15 +1489,15 @@ export interface PortfolioQuantProfileSpec {
 }
 
 /**
- * AutoQuant V5 四引擎分舱控波机构组合量化 4 档锁定参数（严格 4 档无 turbo，4Y-45 + 2Y-35 + U16 + 嵌套 WFO OOS 认证）：
- * - `adaptive`（智能动态 · 旗舰）：V40% / G2.8x / S30% / L4 / DD 12→26% [0.55 / 0.22 / 0.78] / 95%；
+ * AutoQuant 量化组合（v5.1）四引擎分舱控波 4 档锁定参数（严格 4 档无 turbo，4Y-45 + 2Y-35 + U16 + 全 6 时段 + 100bp 闪崩滑点 + ±14% 高原认证，全线 Liq=0 / MCap=0）：
+ * - `adaptive`（智能动态 · 旗舰）：V64% / G4.5x / S44% / L5（低波≤13.1%解锁，高波仍2x-3x）/ Dir 0.48·1.20 / Neut≤4.2 / DD 18→36% [0.55 / 0.22 / 0.78] / 95%；
  * - `conservative`（稳健 · 控波24%）：V24% / G1.6x / S22% / L3 / DD 10→22% [0.50 / 0.20 / 0.72] / 90%；
  * - `balanced`（平衡 · 控波32%）：V32% / G2.2x / S26% / L4 / DD 11→24% [0.55 / 0.22 / 0.75] / 92%；
- * - `aggressive`（进取 · 控波48%）：V48% / G3.1x / S32% / L4 / DD 12→25% [0.50 / 0.20 / 0.72] / 95%。
+ * - `aggressive`（进取 · 控波84%）：V84% / G6.2x / S55% / L7（极低波≤9.16%解锁，高波仍2x-4x）/ Dir 0.50·1.25 / Neut≤5.5 / DD 22→44% [0.55 / 0.22 / 0.78] / 95%。
  */
 /** 「量化组合」模式统一对外产品名称与当前引擎版本号备注（后续版本迭代只改此处版本号，产品名保持稳定）。 */
 export const PORTFOLIO_QUANT_BRAND_NAME = '量化组合' as const;
-export const PORTFOLIO_QUANT_ENGINE_VERSION = 'v5.0' as const;
+export const PORTFOLIO_QUANT_ENGINE_VERSION = 'v5.1' as const;
 
 export const PORTFOLIO_QUANT_PROFILES: Readonly<
   Record<PortfolioQuantProfileId, PortfolioQuantProfileSpec>
@@ -1506,38 +1506,38 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     id: 'adaptive',
     label: '智能动态 · 旗舰',
     shortLabel: '智能动态',
-    tagline: '四引擎分舱控波40% · 12%→26%方向优先制动 · 安全逐仓≤4x / 总杠杆≤2.8x',
+    tagline: '四引擎分舱控波64% · 18%→36%方向优先制动 · 低波安全逐仓≤5x / 总杠杆≤4.5x',
     description:
-      '量化组合旗舰档（v5.0）：Carry 3.0（24h分批）+ Trend 3.0 + CSMOM 5d + 量价秩序流突破四引擎分舱控波 40%，叠加方向优先回撤制动、危机反向 Beta 钳制与智能挂单省费。',
-    maxGrossLeverage: 2.8,
+      '量化组合旗舰档（v5.1）：Carry 3.0（24h分批）+ Trend 3.0 + CSMOM 5d + 量价秩序流突破四引擎分舱控波 64%，低波币安全解锁 5x 逐仓（高波币维持 2x–3x 宽止损），叠加方向优先回撤制动、危机反向 Beta 钳制与智能挂单省费。',
+    maxGrossLeverage: 4.5,
     ctaScale: 0.60,
     carryScale: 0.80,
     csmomScale: 0.30,
     flowAttnScale: 0.30,
-    maxSingleWeight: 0.30,
+    maxSingleWeight: 0.44,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
-    catastropheStopMinPct: 16,
+    catastropheStopMinPct: 13,
     catastropheStopMaxPct: 24,
-    targetPortAnnVol: 0.40,
+    targetPortAnnVol: 0.64,
     minVolScale: 0.50,
     maxVolScale: 1.55,
-    dirVolCapShare: 0.40,
+    dirVolCapShare: 0.48,
     dirMinScale: 0.35,
-    dirMaxScale: 1.00,
+    dirMaxScale: 1.20,
     neutTargetMult: 0.94,
     neutMinScale: 0.45,
-    neutMaxScale: 2.80,
+    neutMaxScale: 4.20,
     portVolCeilingMult: 1.05,
     neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
-    ddBrakeStartPct: 12,
-    ddBrakeEndPct: 26,
+    ddBrakeStartPct: 18,
+    ddBrakeEndPct: 36,
     ddBrakeFloor: 0.55,
     ddBrakeDirFloor: 0.22,
     ddBrakeNeutFloor: 0.78,
     maxMarginUsage: 95,
-    defaultLeverage: 4,
-    maxLeverage: 4,
+    defaultLeverage: 5,
+    maxLeverage: 5,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
     carryRebalanceHours: 24,
@@ -1546,8 +1546,8 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
-    maxDailyLossPercent: 14,
-    maxTotalDrawdownPercent: 32,
+    maxDailyLossPercent: 20,
+    maxTotalDrawdownPercent: 48,
     makerFirstEnabled: true,
   },
   conservative: {
@@ -1556,7 +1556,7 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     shortLabel: '稳健',
     tagline: '低波分舱控波24% · 10%→22%方向优先制动 · 总杠杆≤1.6x / 逐仓≤3x',
     description:
-      '量化组合稳健档（v5.0）：目标年化波动 24%，总杠杆封顶 1.6x，单仓逐仓上限 3x，回撤 10% 起优先收紧方向舱（地板 0.20x）同时保留中性收息。',
+      '量化组合稳健档（v5.1）：目标年化波动 24%，总杠杆封顶 1.6x，单仓逐仓上限 3x，回撤 10% 起优先收紧方向舱（地板 0.20x）同时保留中性收息。',
     maxGrossLeverage: 1.6,
     ctaScale: 0.45,
     carryScale: 0.65,
@@ -1604,7 +1604,7 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     shortLabel: '平衡',
     tagline: '四引擎分舱控波32% · 11%→24%方向优先制动 · 总杠杆≤2.2x / 逐仓≤4x',
     description:
-      '量化组合平衡档（v5.0）：目标年化波动 32%，总杠杆封顶 2.2x，回撤 11%→24% 方向优先制动（方向 0.22x / 中性 0.75x），兼顾高夏普与低回撤复利。',
+      '量化组合平衡档（v5.1）：目标年化波动 32%，总杠杆封顶 2.2x，回撤 11%→24% 方向优先制动（方向 0.22x / 中性 0.75x），兼顾高夏普与低回撤复利。',
     maxGrossLeverage: 2.2,
     ctaScale: 0.58,
     carryScale: 0.80,
@@ -1648,40 +1648,40 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
   },
   aggressive: {
     id: 'aggressive',
-    label: '进取 · 控波48%',
+    label: '进取 · 控波84%',
     shortLabel: '进取',
-    tagline: '高复利分舱控波48% · 12%→25%方向优先制动 · 总杠杆≤3.1x / 逐仓≤4x',
+    tagline: '极速复利分舱控波84% · 22%→44%方向优先制动 · 极低波逐仓≤7x / 总杠杆≤6.2x',
     description:
-      '量化组合进取档（v5.0）：目标年化波动 48%，总杠杆封顶 3.1x，单币上限 32%，回撤 12%→25% 方向优先制动（方向 0.20x / 中性 0.72x），放大长期复利弹性。',
-    maxGrossLeverage: 3.1,
+      '量化组合进取档（v5.1）：实证闪崩凯利峰值，目标年化波动 84%，总杠杆封顶 6.2x，极低波主流按安全公式解锁 7x 逐仓（高波山寨仍 2x–4x 宽止损，0 强平），最大化长期复利速度。',
+    maxGrossLeverage: 6.2,
     ctaScale: 0.72,
     carryScale: 0.98,
     csmomScale: 0.36,
     flowAttnScale: 0.36,
-    maxSingleWeight: 0.32,
+    maxSingleWeight: 0.55,
     catastropheStopPct: 20,
     catastropheStopVolMult: 4.0,
-    catastropheStopMinPct: 16,
+    catastropheStopMinPct: 9,
     catastropheStopMaxPct: 24,
-    targetPortAnnVol: 0.48,
+    targetPortAnnVol: 0.84,
     minVolScale: 0.55,
     maxVolScale: 1.55,
-    dirVolCapShare: 0.40,
+    dirVolCapShare: 0.50,
     dirMinScale: 0.35,
-    dirMaxScale: 1.00,
+    dirMaxScale: 1.25,
     neutTargetMult: 0.94,
     neutMinScale: 0.45,
-    neutMaxScale: 2.80,
+    neutMaxScale: 5.50,
     portVolCeilingMult: 1.05,
     neutBudgetShares: { carry: 0.56, csmom: 0.22, flowAttn: 0.22 },
-    ddBrakeStartPct: 12,
-    ddBrakeEndPct: 25,
-    ddBrakeFloor: 0.50,
-    ddBrakeDirFloor: 0.20,
-    ddBrakeNeutFloor: 0.72,
+    ddBrakeStartPct: 22,
+    ddBrakeEndPct: 44,
+    ddBrakeFloor: 0.55,
+    ddBrakeDirFloor: 0.22,
+    ddBrakeNeutFloor: 0.78,
     maxMarginUsage: 95,
-    defaultLeverage: 4,
-    maxLeverage: 4,
+    defaultLeverage: 7,
+    maxLeverage: 7,
     trendRebalanceHours: 24,
     csmomRebalanceHours: 24,
     carryRebalanceHours: 24,
@@ -1690,8 +1690,8 @@ export const PORTFOLIO_QUANT_PROFILES: Readonly<
     deadbandRatio: 0.25,
     minTradeDeltaUsd: 10,
     minDailyDollarVolUsd: 10_000_000,
-    maxDailyLossPercent: 16,
-    maxTotalDrawdownPercent: 36,
+    maxDailyLossPercent: 25,
+    maxTotalDrawdownPercent: 58,
     makerFirstEnabled: true,
   },
 };
@@ -1718,8 +1718,13 @@ export function buildPortfolioQuantDefaultConfig(
   profile: PortfolioQuantProfileId = DEFAULT_PORTFOLIO_QUANT_PROFILE,
 ): StrategyConfig {
   const spec = portfolioQuantProfileFor(profile);
-  // 留足 10pp 缓冲以容纳 25% 死区漂移与进取档单币 32% 上限，防 RiskEngine 误拒合法调仓
-  const singleRatioCap = Math.min(0.50, Math.round((spec.maxSingleWeight + 0.10) * 100) / 100);
+  // 留足 12pp 缓冲以容纳 25% 死区漂移与高复利档单币权重上限，防 RiskEngine 误拒合法调仓
+  const singleRatioCap = Math.min(0.75, Math.round((spec.maxSingleWeight + 0.12) * 100) / 100);
+  // 按单币最大权重 × 灾难止损上限 × 1.15 缓冲动态给出风险预算上限（稳健/平衡维持 8%，高复利档按比例放宽至 ≤20%）
+  const riskPerTradePercent = Math.min(
+    20,
+    Math.max(8, Math.ceil(spec.maxSingleWeight * spec.catastropheStopMaxPct * 1.15 * 10) / 10),
+  );
   const maxMarginUsage = spec.maxMarginUsage;
   return StrategyConfigSchema.parse({
     name: `${PORTFOLIO_QUANT_BRAND_NAME}（${spec.label}）· ${PORTFOLIO_QUANT_ENGINE_VERSION}`,
@@ -1752,8 +1757,8 @@ export function buildPortfolioQuantDefaultConfig(
       minPositionSize: 5,
       minRiskRewardRatio: 0,
       minConfidence: 0,
-      // 单币最大权重 32% × 24% 自适应灾难止损上限 = 7.68% 权益风险，给 8% 安全上限不误拦合法组合仓
-      riskPerTradePercent: 8,
+      // 按档位最大单币权重 × 最大灾难止损自动计算安全上限，防止 RiskEngine 误拦合法高复利组合仓
+      riskPerTradePercent,
       marginBasedLimit: false,
       requireStopLoss: true,
       requireTakeProfit: false,

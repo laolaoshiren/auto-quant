@@ -18,6 +18,7 @@
 
 import {
   normalizeSymbol,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   type Decision,
   type PortfolioQuantProfileId,
   type PositionView,
@@ -189,6 +190,8 @@ export function computeSafeIsolatedLeverage(
 /**
  * **MANDATORY P0 `Liq=0` SAFETY INVARIANT**：
  * 计算现有逐仓杠杆 `currentLeverage` 所能安全承受的最大止损百分比（严格满足 `stopPct * 1.45 + 1.0 <= 100 / lev`）：
+ * - `7x` → `9.16%`
+ * - `5x` → `13.10%`
  * - `4x` → `16.55%`
  * - `3x` → `22.29%`
  * - `2x` → `33.79%`
@@ -984,7 +987,7 @@ export function buildV4RebalancePlan(input: {
   const regimeSuffix = input.regimeLabel ? ` · 姿态：${input.regimeLabel}` : '';
   const policyLabel = nonUrgentPolicy === 'maker_first' ? 'Maker-First 智能挂单' : '市价直出';
   const lines: string[] = [
-    `【量化组合 · v5.0 周期 #${input.cycleNumber}】零 LLM 四引擎确定性组合调仓（档位：${profile.label} · 杠杆帽 ${profile.maxGrossLeverage}x · 风险缩放 ${riskScale.toFixed(2)}x${regimeSuffix}）`,
+    `【量化组合 · ${PORTFOLIO_QUANT_ENGINE_VERSION} 周期 #${input.cycleNumber}】零 LLM 四引擎确定性组合调仓（档位：${profile.label} · 杠杆帽 ${profile.maxGrossLeverage}x · 风险缩放 ${riskScale.toFixed(2)}x${regimeSuffix}）`,
     `- 账户权益：${eq.toFixed(2)} U | 目标仓位：${targetBySym.size}/${input.maxPositions} 币 | 目标总杠杆：${grossLeverage.toFixed(2)}x | 估算保证金：${(finalEstimatedMarginRatio * 100).toFixed(1)}% | 净多空敞口：${netExposure >= 0 ? '+' : ''}${(netExposure * 100).toFixed(1)}%（多 ${longNotionalUsd.toFixed(1)} U / 空 ${shortNotionalUsd.toFixed(1)} U）`,
     `- 引擎刷新：趋势(24h)=${input.trendRefreshed ? '已重算' : '复用缓存'} · 资金费(24h分批)=${input.carryRefreshed ? '已重算' : '复用缓存'} · 动量(24h)=${input.csmomRefreshed ? '已重算' : '复用缓存'} · 量价流(24h)=${input.flowAttnRefreshed ? '已重算' : '复用缓存'} | 执行策略：${policyLabel}`,
     `- 动作汇总：平仓 ${exitCount} · 减仓 ${reduceCount} · 加仓 ${addCount} · 新开 ${openCount} · 静默持仓 ${holdCount} | 内部净额轧差省换手：$${netOffsetTotalUsd.toFixed(1)}`,

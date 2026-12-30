@@ -152,7 +152,7 @@ test('tgCompactModelTag 与 tgPortfolioQuantProfileLabel 准确支持量化组�
   assert.equal(tgPortfolioQuantProfileLabel('adaptive').label, '智能动态 · 旗舰');
   assert.equal(tgPortfolioQuantProfileLabel('conservative').shortLabel, '稳健');
   assert.equal(tgPortfolioQuantProfileLabel('balanced').label, '平衡 · 控波32%');
-  assert.equal(tgPortfolioQuantProfileLabel('aggressive').label, '进取 · 控波48%');
+  assert.equal(tgPortfolioQuantProfileLabel('aggressive').label, '进取 · 控波84%');
   assert.equal(tgPortfolioQuantProfileLabel(null).id, 'balanced');
   assert.equal(tgPortfolioQuantProfileLabel('unknown_profile').id, 'balanced');
   assert.equal(tgPortfolioQuantProfileLabel('turbo').id, 'balanced');

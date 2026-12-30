@@ -20,6 +20,7 @@
 
 import {
   normalizeSymbol,
+  PORTFOLIO_QUANT_ENGINE_VERSION,
   type Kline,
   type V4DrawdownBrakeState,
   type V4RegimeId,
@@ -859,7 +860,7 @@ export function computeDualPodPortfolioRiskScaling(
   } else {
     regime = 'balanced_growth';
     regimeLabel = '均衡复合增长';
-    postureSummary = '量化组合四引擎（v5.0）Dual-Pod 分舱控波均衡协同，按目标波动稳步复利';
+    postureSummary = `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）Dual-Pod 分舱控波均衡协同，按目标波动稳步复利`;
   }
 
   return {
