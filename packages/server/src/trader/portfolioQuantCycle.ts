@@ -600,8 +600,15 @@ export async function runPortfolioQuantCycleForTrader(
   ) {
     needTrendRefresh = true;
   }
+  const targetVolPctExpected = Math.round(profileSpec.targetPortAnnVol * 100);
+  const prevTargetVolPct = persisted.regimeSnapshot?.targetVolPct;
+  const profileSpecUpgraded =
+    typeof prevTargetVolPct === 'number' &&
+    Number.isFinite(prevTargetVolPct) &&
+    Math.round(prevTargetVolPct) !== targetVolPctExpected;
   const profileChangedEarly =
-    persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
+    (persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id) ||
+    profileSpecUpgraded;
 
   const stoppedSinceTrend = collectStoppedSymbolsSince(
     recentTrades,
@@ -1426,7 +1433,8 @@ export async function runPortfolioQuantCycleForTrader(
   };
 
   const profileChanged =
-    persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id;
+    (persisted.lastAppliedProfile !== null && persisted.lastAppliedProfile !== profileSpec.id) ||
+    profileSpecUpgraded;
   const shouldExecuteRebalance =
     trendRefreshed ||
     carryRefreshed ||
@@ -2280,7 +2288,9 @@ export async function runPortfolioQuantCycleForTrader(
         if (trendRefreshed) sleevesRefreshed.push('趋势');
         if (csmomRefreshed) sleevesRefreshed.push('动量');
         if (flowAttnRefreshed) sleevesRefreshed.push('资金流');
-        if (sleevesRefreshed.length === 0 && profileChanged) sleevesRefreshed.push('档位切换');
+        if (sleevesRefreshed.length === 0 && profileChanged) {
+          sleevesRefreshed.push(profileSpecUpgraded ? '档位参数升级' : '档位切换');
+        }
 
         const openAccruedFundingUsd =
           ctx.isDryRun && postOpenPositions.length > 0

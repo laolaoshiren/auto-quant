@@ -596,6 +596,95 @@ test('V4.5 end-to-end 3-sleeve cycle: adaptive 旗舰档、30d成熟度/7d中位
       `20% 回撤在稳健档(10%->22%->0.50)应触发平滑深度减速，实际 brakeScale=${switchedSaved.drawdownState!.brakeScale}`,
     );
     assert.equal(switchedSaved.regimeSnapshot!.regime, 'defensive');
+
+    // 第 4 轮：模拟同档位控波参数版本升级（lastAppliedProfile 未变，但 regimeSnapshot.targetVolPct 为旧版值），
+    // 验证下个周期自动退出静默巡检并按新目标波动重算调仓，随后下一轮恢复零 REST 静默巡检
+    writeV4PortfolioState(traderId, {
+      ...switchedSaved,
+      regimeSnapshot: {
+        ...switchedSaved.regimeSnapshot!,
+        targetVolPct: 18, // 模拟旧版本控波值（当前 conservative 为 24%）
+      },
+    });
+    const openedOnSpecUpgrade: Decision[] = [];
+    const upgradeProgress = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [] as ExecutionLogEntry[],
+      aiLatencyMs: 0,
+      error: null as string | null,
+    };
+    const upgradeMsg = await runPortfolioQuantCycleForTrader(
+      {
+        trader: {
+          id: traderId,
+          name: 'V4.5 旗舰集成测试',
+          exchangeAccountId: null,
+          aiModelId: 1,
+          strategyId: null,
+          cycleIntervalMinutes: 240,
+          initialEquity: 100,
+          paperStartingBalance: 100,
+          status: 'running',
+          lastCycleAt: null,
+          lastCycleNumber: 3,
+          lastError: null,
+          consecutiveFailures: 0,
+          agentConfigJson: JSON.stringify(switchedCfg),
+          mode: 'portfolio_quant',
+          dryRun: true,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        isDryRun: true,
+        status: 'running',
+        market,
+        broker: { getAccountState: async () => ddAccount } as unknown as BrokerPort,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => {},
+        emit: () => {},
+        withExchangeWriteLock: async (work) => work(),
+        effectivePositions: async (): Promise<ExchangePosition[]> => [],
+        toPositionView: (): PositionView => {
+          throw new Error('no existing positions');
+        },
+        resolveCircuitBreakerHighWater: async () => 100,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => {},
+        recordEquity: async () => {},
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'closed' }),
+        executeAdd: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'added' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'reduced' }),
+        executeOpen: async (d) => {
+          openedOnSpecUpgrade.push(d);
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'opened' };
+        },
+      },
+      {
+        cycleNumber: 4,
+        config: switchedCfg,
+        account: ddAccount,
+        highWater: 100,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: upgradeProgress,
+        state: { phase: 'market' },
+      },
+    );
+    assert.equal(upgradeMsg.includes('静默巡检'), false, `同档位控波参数升级后不得继续静默巡检，实际：${upgradeMsg}`);
+    assert.ok(openedOnSpecUpgrade.length >= 2, '同档位控波参数升级后应立即按新参数执行调仓');
+    assert.equal(
+      readV4PortfolioState(traderId).regimeSnapshot!.targetVolPct,
+      Math.round(PORTFOLIO_QUANT_PROFILES.conservative.targetPortAnnVol * 100),
+    );
   } finally {
     closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
