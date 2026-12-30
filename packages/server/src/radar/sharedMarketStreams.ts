@@ -100,6 +100,26 @@ export interface MarkPriceInfo {
   updatedAtMs: number;
 }
 
+/** 标的一段时间窗口内的标记价极值水位（供模拟盘与实盘 `STOP_MARKET` 1:1 同步触发，0 REST 权重）。 */
+export interface MarkPriceRangeWindow {
+  symbol: string;
+  minMark: number;
+  maxMark: number;
+  lastMark: number;
+  samples: number;
+  firstAtMs: number;
+  updatedAtMs: number;
+}
+
+interface MarkHistoryRing {
+  times: Float64Array;
+  prices: Float64Array;
+  head: number;
+  count: number;
+}
+
+/** 每标的保留最近 90 秒 1s 标记价样本（400 币总内存 < 600 KB，零每秒 GC 分配）。 */
+export const MARK_HISTORY_RING_CAPACITY = 90;
 /** 缓存的实时盘口 BBO 快照（扩展自 `BookTickerSnapshot`，含单调序列号）。 */
 export interface SharedBookTickerSnapshot extends BookTickerSnapshot {
   symbol: string;
@@ -557,6 +577,7 @@ export class SharedMarketStreams {
   readonly orderFillBus = new OrderFillBus();
 
   private readonly markBySymbol = new Map<string, MarkPriceInfo>();
+  private readonly markHistoryBySymbol = new Map<string, MarkHistoryRing>();
   private readonly bookTickerBySymbol = new Map<string, SharedBookTickerSnapshot>();
   private readonly bookTickerListeners = new Map<
     string,
@@ -670,6 +691,21 @@ export class SharedMarketStreams {
         eventTimeMs,
         updatedAtMs: nowMs,
       });
+
+      let ring = this.markHistoryBySymbol.get(symbol);
+      if (!ring) {
+        ring = {
+          times: new Float64Array(MARK_HISTORY_RING_CAPACITY),
+          prices: new Float64Array(MARK_HISTORY_RING_CAPACITY),
+          head: 0,
+          count: 0,
+        };
+        this.markHistoryBySymbol.set(symbol, ring);
+      }
+      ring.times[ring.head] = nowMs;
+      ring.prices[ring.head] = markPrice;
+      ring.head = (ring.head + 1) % MARK_HISTORY_RING_CAPACITY;
+      if (ring.count < MARK_HISTORY_RING_CAPACITY) ring.count += 1;
     }
 
     if (nowMs - this.lastPruneAtMs >= STALE_CACHE_PRUNE_MS) {
@@ -700,6 +736,65 @@ export class SharedMarketStreams {
   ): MarkPriceInfo | null {
     if (!this.running || this.markStream?.currentState !== 'live') return null;
     return this.getMarkInfo(symbol, maxAgeMs, nowMs);
+  }
+
+  /**
+   * 读取 `sinceMs` 至今的 1s 标记价区间 `[minMark, maxMark]`（毫秒级精确过滤，零桶边界假触发）。
+   * 若区间内无样本或最新样本已超过 `maxAgeMs`，返回 `null`。
+   */
+  getMarkRangeSince(
+    symbol: string,
+    sinceMs: number,
+    maxAgeMs = 15_000,
+    nowMs = Date.now(),
+  ): MarkPriceRangeWindow | null {
+    const sym = normalizeSymbol(symbol);
+    if (!sym) return null;
+    const ring = this.markHistoryBySymbol.get(sym);
+    if (!ring || ring.count === 0) return null;
+
+    let minMark = Number.POSITIVE_INFINITY;
+    let maxMark = 0;
+    let lastMark = 0;
+    let firstAtMs = Number.POSITIVE_INFINITY;
+    let updatedAtMs = -1;
+    let samples = 0;
+
+    for (let i = 0; i < ring.count; i += 1) {
+      const t = ring.times[i]!;
+      const p = ring.prices[i]!;
+      if (!(p > 0) || t < sinceMs || t > nowMs) continue;
+      samples += 1;
+      if (p < minMark) minMark = p;
+      if (p > maxMark) maxMark = p;
+      if (t < firstAtMs) firstAtMs = t;
+      if (t >= updatedAtMs) {
+        updatedAtMs = t;
+        lastMark = p;
+      }
+    }
+
+    if (samples === 0 || updatedAtMs < 0 || nowMs - updatedAtMs > maxAgeMs) return null;
+    return {
+      symbol: sym,
+      minMark,
+      maxMark,
+      lastMark,
+      samples,
+      firstAtMs,
+      updatedAtMs,
+    };
+  }
+
+  /** 仅当底层 `!markPrice@arr@1s` WS 连接 `live` 且数据新鲜时返回 `sinceMs` 至今的标记价极值区间。 */
+  getLiveMarkRangeSince(
+    symbol: string,
+    sinceMs: number,
+    maxAgeMs = 15_000,
+    nowMs = Date.now(),
+  ): MarkPriceRangeWindow | null {
+    if (!this.running || this.markStream?.currentState !== 'live') return null;
+    return this.getMarkRangeSince(symbol, sinceMs, maxAgeMs, nowMs);
   }
 
   /** 获取全部新鲜标的的标记价与资金费缓存列表。 */
@@ -1026,6 +1121,7 @@ export class SharedMarketStreams {
     for (const [sym, info] of this.markBySymbol) {
       if (nowMs - info.updatedAtMs > STALE_CACHE_TTL_MS) {
         this.markBySymbol.delete(sym);
+        this.markHistoryBySymbol.delete(sym);
       }
     }
     for (const [sym, snap] of this.bookTickerBySymbol) {
@@ -1063,6 +1159,7 @@ export class SharedMarketStreams {
       this.bookTickerStream = null;
     }
     this.markBySymbol.clear();
+    this.markHistoryBySymbol.clear();
     this.bookTickerBySymbol.clear();
     this.bookTickerListeners.clear();
     this.ownerBookTickerSets.clear();

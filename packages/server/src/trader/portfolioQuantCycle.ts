@@ -1589,9 +1589,71 @@ export async function runPortfolioQuantCycleForTrader(
   let aiOutcome: V4AiOverlayOutcome | null = null;
   let freshAiSnapshot: PersistedV4AiOverlaySnapshot | null = null;
 
+  const effectiveMaxMarginUsage =
+    Number.isFinite(config.riskControl.maxMarginUsage) && config.riskControl.maxMarginUsage > 0
+      ? Math.min(config.riskControl.maxMarginUsage, profileSpec.maxMarginUsage)
+      : profileSpec.maxMarginUsage;
+  const effectiveMaxPositions = Math.min(
+    config.riskControl.maxPositions,
+    universe.capitalTier.maxPositions,
+  );
+  const rebalanceProfileParams = {
+    profileId: profileSpec.id,
+    label: profileSpec.label,
+    maxGrossLeverage: profileSpec.maxGrossLeverage,
+    ctaScale: profileSpec.ctaScale,
+    carryScale: profileSpec.carryScale,
+    csmomScale: profileSpec.csmomScale,
+    flowAttnScale: profileSpec.flowAttnScale,
+    maxSingleWeight: profileSpec.maxSingleWeight,
+    catastropheStopPct: profileSpec.catastropheStopPct,
+    catastropheStopVolMult: profileSpec.catastropheStopVolMult,
+    catastropheStopMinPct: profileSpec.catastropheStopMinPct,
+    catastropheStopMaxPct: profileSpec.catastropheStopMaxPct,
+    defaultLeverage: profileSpec.defaultLeverage,
+    maxLeverage: profileSpec.maxLeverage,
+    deadbandRatio: profileSpec.deadbandRatio,
+    minTradeDeltaUsd: profileSpec.minTradeDeltaUsd,
+    maxMarginUsage: effectiveMaxMarginUsage,
+    makerFirstEnabled: profileSpec.makerFirstEnabled,
+  };
+  const dailyVolOfSym = (sym: string): number | null => {
+    const bars = klines4hBySym.get(sym);
+    return bars && bars.length > 0 ? computeDailyVol4h(bars) : null;
+  };
+
   if (aiAssistOn && ctx.model) {
     const overlayMode: 'rebalance' | 'event_defense' =
       eventDefenseTriggerSummary !== null ? 'event_defense' : 'rebalance';
+    // 先用纯数学底座做零副作用预演，精准识别哪些标的真会进入前 maxPositions 仓下单/调仓，哪些仅是候补
+    const previewPlan = buildV4RebalancePlan({
+      cycleNumber,
+      equityUsd: account.equity,
+      profile: rebalanceProfileParams,
+      maxPositions: effectiveMaxPositions,
+      trendWeights: effectiveTrendWeights,
+      carryWeights: effectiveCarryWeights,
+      csmomWeights: effectiveCsmomWeights,
+      flowAttnWeights: effectiveFlowAttnWeights,
+      dualPodWeights: effectiveDualPodWeights,
+      effectiveRiskScale: finalEffectiveRiskScale,
+      dailyVolOf: dailyVolOfSym,
+      openPositions: openViews,
+      markPriceOf: (sym) => priceBySym.get(sym) ?? null,
+      minNotionalOf: safeMinNotionalOf,
+      exchangeMaxLeverageOf: (sym) => ctx.exchangeMaxLeverageOf(sym),
+      allowRiskIncrease: eventDefenseTriggerSummary !== null ? false : allowRiskIncrease,
+      trendRefreshed,
+      carryRefreshed,
+      csmomRefreshed,
+      flowAttnRefreshed,
+      regimeLabel: riskScaling.regimeLabel,
+      skippedByMinNotional: effectiveSkippedByMinNotional,
+    });
+    const previewAllocBySym = new Map(
+      previewPlan.allocations.map((a) => [normalizeSymbol(a.symbol) || a.symbol, a]),
+    );
+
     const candidateSyms = new Set<string>([
       ...riskScaling.scaledSleeves.trend.keys(),
       ...riskScaling.scaledSleeves.carry.keys(),
@@ -1623,6 +1685,30 @@ export async function runPortfolioQuantCycleForTrader(
       }
       const side: 'long' | 'short' =
         Math.abs(netW) >= 0.005 ? (netW >= 0 ? 'long' : 'short') : (openView?.side ?? 'long');
+      const previewAlloc = previewAllocBySym.get(sym);
+      let plannedAction: V4AiCandidateBrief['plannedAction'] = 'bench';
+      let selectionTier: V4AiCandidateBrief['selectionTier'] = 'bench';
+      if (previewAlloc && previewAlloc.action !== 'skip_min') {
+        if (previewAlloc.action === 'open_long' || previewAlloc.action === 'open_short') {
+          plannedAction = 'open';
+          selectionTier = 'selected';
+        } else if (previewAlloc.action === 'add') {
+          plannedAction = 'add';
+          selectionTier = 'selected';
+        } else if (previewAlloc.action === 'reduce') {
+          plannedAction = 'reduce';
+          selectionTier = 'selected';
+        } else if (previewAlloc.action === 'flip') {
+          plannedAction = 'flip';
+          selectionTier = 'selected';
+        } else if (previewAlloc.action === 'hold') {
+          plannedAction = 'hold';
+          selectionTier = 'selected';
+        } else if (previewAlloc.action === 'close') {
+          plannedAction = 'close';
+          selectionTier = 'bench';
+        }
+      }
       candidates.push({
         symbol: sym,
         side,
@@ -1639,10 +1725,16 @@ export async function runPortfolioQuantCycleForTrader(
         funding7dPct,
         isOpen: openView !== undefined,
         openPnlPct: openView ? openView.unrealizedPnlPercent : null,
+        selectionTier,
+        plannedAction,
       });
     }
 
-    const candList = candidates.map((c) => c.symbol);
+    // 优先把「拟入选」标的排在前面，确保事件雷达与爆仓流聚焦真实要交易的仓位
+    const candList = [
+      ...candidates.filter((c) => c.selectionTier === 'selected').map((c) => c.symbol),
+      ...candidates.filter((c) => c.selectionTier !== 'selected').map((c) => c.symbol),
+    ];
     const eventRadarContext =
       getSharedEventRadar()?.buildPromptEventContext(candList, nowMs)?.summaryLine ?? null;
     const intelBriefText = formatV4IntelBriefText(
@@ -1663,6 +1755,7 @@ export async function runPortfolioQuantCycleForTrader(
       ddBrakeScale: riskScaling.ddBrakeScale,
       regimeLabel: riskScaling.regimeLabel,
       netBetaToBtc: riskScaling.netBetaToBtc,
+      maxPositions: effectiveMaxPositions,
       candidates,
       eventRadarContext,
       intelBriefText,
@@ -1753,45 +1846,18 @@ export async function runPortfolioQuantCycleForTrader(
     writeV4PortfolioState(traderId, persistedStateToSave);
   }
 
-  const effectiveMaxMarginUsage =
-    Number.isFinite(config.riskControl.maxMarginUsage) && config.riskControl.maxMarginUsage > 0
-      ? Math.min(config.riskControl.maxMarginUsage, profileSpec.maxMarginUsage)
-      : profileSpec.maxMarginUsage;
-
   const plan = buildV4RebalancePlan({
     cycleNumber,
     equityUsd: account.equity,
-    profile: {
-      profileId: profileSpec.id,
-      label: profileSpec.label,
-      maxGrossLeverage: profileSpec.maxGrossLeverage,
-      ctaScale: profileSpec.ctaScale,
-      carryScale: profileSpec.carryScale,
-      csmomScale: profileSpec.csmomScale,
-      flowAttnScale: profileSpec.flowAttnScale,
-      maxSingleWeight: profileSpec.maxSingleWeight,
-      catastropheStopPct: profileSpec.catastropheStopPct,
-      catastropheStopVolMult: profileSpec.catastropheStopVolMult,
-      catastropheStopMinPct: profileSpec.catastropheStopMinPct,
-      catastropheStopMaxPct: profileSpec.catastropheStopMaxPct,
-      defaultLeverage: profileSpec.defaultLeverage,
-      maxLeverage: profileSpec.maxLeverage,
-      deadbandRatio: profileSpec.deadbandRatio,
-      minTradeDeltaUsd: profileSpec.minTradeDeltaUsd,
-      maxMarginUsage: effectiveMaxMarginUsage,
-      makerFirstEnabled: profileSpec.makerFirstEnabled,
-    },
-    maxPositions: Math.min(config.riskControl.maxPositions, universe.capitalTier.maxPositions),
+    profile: rebalanceProfileParams,
+    maxPositions: effectiveMaxPositions,
     trendWeights: effectiveTrendWeights,
     carryWeights: effectiveCarryWeights,
     csmomWeights: effectiveCsmomWeights,
     flowAttnWeights: effectiveFlowAttnWeights,
     dualPodWeights: effectiveDualPodWeights,
     effectiveRiskScale: finalEffectiveRiskScale,
-    dailyVolOf: (sym) => {
-      const bars = klines4hBySym.get(sym);
-      return bars && bars.length > 0 ? computeDailyVol4h(bars) : null;
-    },
+    dailyVolOf: dailyVolOfSym,
     openPositions: openViews,
     markPriceOf: (sym) => priceBySym.get(sym) ?? null,
     minNotionalOf: safeMinNotionalOf,

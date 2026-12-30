@@ -61,6 +61,10 @@ export interface V4AiCandidateBrief {
   funding7dPct: number | null;
   isOpen: boolean;
   openPnlPct: number | null;
+  /** 候选在真实调仓计划中的分层：`'selected'`=拟入选实盘交易清单（会真实下单/持有），`'bench'`=排在仓位上限外的候补标的。 */
+  selectionTier?: 'selected' | 'bench';
+  /** 预演调仓动作（精准告知 AI 该币将新开/加仓/减仓/持有/清仓或处于候补）。 */
+  plannedAction?: 'open' | 'add' | 'reduce' | 'hold' | 'close' | 'flip' | 'bench';
 }
 
 export interface V4AiOverlayInput {
@@ -75,6 +79,8 @@ export interface V4AiOverlayInput {
   ddBrakeScale: number;
   regimeLabel: string;
   netBetaToBtc: number | null;
+  /** 当前账户允许的最大持仓数（可选，用于在 A 表标题显式标明入选上限）。 */
+  maxPositions?: number;
   candidates: readonly V4AiCandidateBrief[];
   eventRadarContext: string | null;
   intelBriefText: string | null;
@@ -189,6 +195,7 @@ export function buildV4AiSystemPrompt(mode: 'rebalance' | 'event_defense'): stri
       ? '3. 当前为【4h 突发高危事件紧急避险复核】：只允许防御性降险（`portfolioRiskMultiplier` ∈ [0.50, 1.00]；单币只允许 `veto` 清仓或 `cut_half` 减半，严禁 `boost` 加仓）。若事件与持仓无实质冲击，返回 `1.0` 与空数组。'
       : '3. 允许的唯一有界动作：`portfolioRiskMultiplier` ∈ [0.50, 1.25]；单币 `adjustments` 仅可从候选表中挑选并设为 `veto`（0×，最多 3 币，仅限确凿事件雷区或极端踩踏）、`cut_half`（0.5×，最多 5 币，轻度降险）、`boost`（1.25×，最多 4 币，仅限多引擎共振+外部顺风）。',
     '4. 绝对禁止：发明候选表以外的币种、改变任何币的多空方向、建议修改止损或增加窄止盈。',
+    '5. 聚焦拟入选实盘标的：若清单分为【A. 拟入选实盘交易清单】与【B. 候补观察清单】，请优先审查 A 表（本轮真实下单/调仓/持仓的标的）；B 表排在仓位上限之外默认不会建仓，切勿把有限的 veto/cut_half 配额浪费在 B 表上（除非 A 表已有标的被你否决后该候补会顺位替补且存在确凿暴雷）。',
     '',
     '必须只输出一个合法 JSON 对象（不要 markdown 围栏外废话，字段精简）：',
     '{"portfolioRiskMultiplier":1.0,"marketRegimeVerdict":"一句≤16字中文市场定性","summary":"一句≤60字中文投委复核结论","adjustments":[{"symbol":"BTCUSDT","action":"veto|cut_half|boost","evidenceTag":"macro_event|coin_news|crowd_squeeze|regime_alignment|vol_shock","reason":"≤35字中文事实依据"}]}',
@@ -220,21 +227,83 @@ export function buildV4AiUserPrompt(input: Omit<V4AiOverlayInput, 'model' | 'mod
 
   lines.push('');
   lines.push('【量化组合四引擎（v5.0）拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】');
-  lines.push('Symbol | Dir | NetWt | Sleeves(T/C/M/F) | 24h | 5d | 7d | DD30d | dVol | Fund7d | OpenPnL');
-  const sorted = [...input.candidates]
-    .sort((a, b) => Math.abs(b.netWeight) - Math.abs(a.netWeight))
-    .slice(0, 24);
-  for (const c of sorted) {
+  const formatCandidateRow = (c: V4AiCandidateBrief): string => {
     const dir = c.side === 'long' ? 'LONG' : 'SHORT';
     const wt = `${c.netWeight >= 0 ? '+' : ''}${(c.netWeight * 100).toFixed(1)}%`;
     const flowW = c.flowAttnWeight ?? c.flowAttnContribution ?? 0;
     const slv = `${(c.trendContribution * 100).toFixed(0)}/${(c.carryContribution * 100).toFixed(0)}/${(c.csmomContribution * 100).toFixed(0)}/${(flowW * 100).toFixed(0)}`;
     const dv = c.dailyVolPct !== null ? `${c.dailyVolPct.toFixed(1)}%` : '—';
     const f7 = c.funding7dPct !== null ? pctStr(c.funding7dPct, 2) : '—';
-    const op = c.isOpen ? `持仓(${pctStr(c.openPnlPct, 1)})` : '拟开';
+    let op: string;
+    if (c.plannedAction) {
+      const heldPrefix = c.isOpen ? `持仓(${pctStr(c.openPnlPct, 1)})·` : '';
+      switch (c.plannedAction) {
+        case 'open':
+          op = '拟新开';
+          break;
+        case 'add':
+          op = `${heldPrefix}拟加仓`;
+          break;
+        case 'reduce':
+          op = `${heldPrefix}拟减仓`;
+          break;
+        case 'flip':
+          op = `${heldPrefix}拟反手`;
+          break;
+        case 'hold':
+          op = `${heldPrefix}静默持有`;
+          break;
+        case 'close':
+          op = `${heldPrefix}拟清仓`;
+          break;
+        case 'bench':
+        default:
+          op = c.isOpen ? `${heldPrefix}候补` : '候补(未入选)';
+          break;
+      }
+    } else {
+      op = c.isOpen ? `持仓(${pctStr(c.openPnlPct, 1)})` : '拟开';
+    }
+    return `${c.symbol} | ${dir} | ${wt} | ${slv} | ${pctStr(c.ret24hPct)} | ${pctStr(c.ret5dPct)} | ${pctStr(c.ret7dPct)} | ${pctStr(c.dd30dPct)} | ${dv} | ${f7} | ${op}`;
+  };
+
+  const hasTiering = input.candidates.some((c) => c.selectionTier !== undefined);
+  if (hasTiering) {
+    const selected = input.candidates
+      .filter((c) => c.selectionTier === 'selected')
+      .sort((a, b) => Math.abs(b.netWeight) - Math.abs(a.netWeight))
+      .slice(0, 24);
+    const bench = input.candidates
+      .filter((c) => c.selectionTier !== 'selected')
+      .sort((a, b) => Math.abs(b.netWeight) - Math.abs(a.netWeight))
+      .slice(0, 6);
+    const capNote =
+      typeof input.maxPositions === 'number' && input.maxPositions > 0
+        ? `/${input.maxPositions}`
+        : '';
     lines.push(
-      `${c.symbol} | ${dir} | ${wt} | ${slv} | ${pctStr(c.ret24hPct)} | ${pctStr(c.ret5dPct)} | ${pctStr(c.ret7dPct)} | ${pctStr(c.dd30dPct)} | ${dv} | ${f7} | ${op}`,
+      `--- A. 拟入选实盘交易清单（共 ${selected.length}${capNote} 仓 · 会真实下单/调仓，请优先复核排雷） ---`,
     );
+    lines.push('Symbol | Dir | NetWt | Sleeves(T/C/M/F) | 24h | 5d | 7d | DD30d | dVol | Fund7d | Plan');
+    for (const c of selected) {
+      lines.push(formatCandidateRow(c));
+    }
+    if (bench.length > 0) {
+      lines.push(
+        `--- B. 候补观察清单（排在仓位上限外，共 ${bench.length} 币 · 默认不下单，勿浪费 veto/cut_half 配额） ---`,
+      );
+      for (const c of bench) {
+        lines.push(formatCandidateRow(c));
+      }
+    }
+  } else {
+    lines.push('Symbol | Dir | NetWt | Sleeves(T/C/M/F) | 24h | 5d | 7d | DD30d | dVol | Fund7d | OpenPnL');
+    const sorted = [...input.candidates]
+      .sort((a, b) => Math.abs(b.netWeight) - Math.abs(a.netWeight))
+      .slice(0, 24);
+    for (const c of sorted) {
+      lines.push(formatCandidateRow(c));
+    }
   }
   lines.push('');
   lines.push('请直接返回严格 JSON（无确凿理由时保持 portfolioRiskMultiplier=1.0 且 adjustments=[]）。');

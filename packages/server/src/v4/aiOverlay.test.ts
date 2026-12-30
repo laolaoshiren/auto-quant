@@ -401,4 +401,100 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
     assert.equal(usr.includes('V4.5'), false);
     assert.equal(usr.includes('Sleeves(T/C/M)'), false);
   });
+
+  it('stratifies selected Top-N vs bench candidates cleanly in A/B sections so AI focuses vetoes on traded legs', () => {
+    const sys = buildV4AiSystemPrompt('rebalance');
+    assert.ok(sys.includes('A. 拟入选实盘交易清单'));
+    assert.ok(sys.includes('切勿把有限的 veto/cut_half 配额浪费在 B 表'));
+
+    const usr = buildV4AiUserPrompt({
+      mode: 'rebalance',
+      cycleNumber: 8,
+      profileLabel: '智能动态 · 旗舰',
+      equityUsd: 1000,
+      currentDrawdownPct: 0.2,
+      realizedVolPct: 28,
+      targetVolPct: 40,
+      volScale: 1.0,
+      ddBrakeScale: 1.0,
+      regimeLabel: '震荡套利收息',
+      netBetaToBtc: -0.1,
+      maxPositions: 16,
+      candidates: [
+        {
+          symbol: 'ICNTUSDT',
+          side: 'long',
+          netWeight: 0.087,
+          trendContribution: 0,
+          carryContribution: 0.07,
+          csmomContribution: 0,
+          flowAttnContribution: 0.017,
+          ret24hPct: -18.2,
+          ret5dPct: 7.2,
+          ret7dPct: -20.1,
+          dd30dPct: -44.5,
+          dailyVolPct: 20.9,
+          funding7dPct: -6.11,
+          isOpen: true,
+          openPnlPct: -37.2,
+          selectionTier: 'selected',
+          plannedAction: 'add',
+        },
+        {
+          symbol: 'STRKUSDT',
+          side: 'long',
+          netWeight: 0.06,
+          trendContribution: 0,
+          carryContribution: 0.04,
+          csmomContribution: 0.02,
+          flowAttnContribution: 0,
+          ret24hPct: 5.5,
+          ret5dPct: 12.1,
+          ret7dPct: 8.4,
+          dd30dPct: -15,
+          dailyVolPct: 8.2,
+          funding7dPct: -0.1,
+          isOpen: false,
+          openPnlPct: null,
+          selectionTier: 'selected',
+          plannedAction: 'open',
+        },
+        {
+          symbol: 'TAOUSDT',
+          side: 'long',
+          netWeight: 0.032,
+          trendContribution: 0,
+          carryContribution: 0,
+          csmomContribution: 0,
+          flowAttnContribution: 0.032,
+          ret24hPct: -11.9,
+          ret5dPct: -10.0,
+          ret7dPct: -5.7,
+          dd30dPct: -19.4,
+          dailyVolPct: 6.4,
+          funding7dPct: 0.06,
+          isOpen: false,
+          openPnlPct: null,
+          selectionTier: 'bench',
+          plannedAction: 'bench',
+        },
+      ],
+      eventRadarContext: 'Bittensor 疑似遭攻击停止出块',
+      intelBriefText: null,
+      derivativesFlowText: null,
+    });
+
+    const idxA = usr.indexOf('A. 拟入选实盘交易清单（共 2/16 仓');
+    const idxB = usr.indexOf('B. 候补观察清单（排在仓位上限外，共 1 币');
+    const idxIcnt = usr.indexOf('ICNTUSDT | LONG | +8.7%');
+    const idxStrk = usr.indexOf('STRKUSDT | LONG | +6.0%');
+    const idxTao = usr.indexOf('TAOUSDT | LONG | +3.2%');
+    assert.ok(idxA > 0 && idxB > idxA, '应将拟入选 A 表与候补 B 表清晰分段');
+    assert.ok(idxIcnt > idxA && idxIcnt < idxB, '拟加仓持仓 ICNT 必须在 A 表');
+    assert.ok(idxStrk > idxA && idxStrk < idxB, '拟新开 STRK 必须在 A 表');
+    assert.ok(idxTao > idxB, '排在截断线外的 TAO 必须在 B 表候补区');
+    assert.ok(usr.includes('持仓(-37.2%)·拟加仓'));
+    assert.ok(usr.includes('拟新开'));
+    assert.ok(usr.includes('候补(未入选)'));
+  });
 });

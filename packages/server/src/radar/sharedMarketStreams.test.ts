@@ -25,6 +25,7 @@ import {
 import {
   getSharedMarketStreams,
   isSharedMarketStreamsDisabled,
+  MARK_HISTORY_RING_CAPACITY,
   MAX_TARGETED_BOOK_TICKER_STREAMS,
   OrderFillBus,
   resetSharedMarketStreamsForTest,
@@ -618,4 +619,33 @@ test('★★★ GateMarket.bookTicker 1.5s 短期单飞并发去重与 bypassCac
   const expired = await gMarket.bookTicker('SOLUSDT');
   assert.equal(calls, 3);
   assert.equal(expired?.bidPrice, 103);
+});
+
+test('★★★ SharedMarketStreams 1s 标记价极值水位环形缓冲：毫秒级精确过滤、超容量回卷与过期保护', () => {
+  const streams = new SharedMarketStreams();
+  const t0 = 1_750_000_000_000;
+
+  // 写入 > MARK_HISTORY_RING_CAPACITY 帧验证循环覆盖零溢出，中间在 t0 + 100s 注入瞬时插针 1.685
+  for (let i = 0; i < MARK_HISTORY_RING_CAPACITY + 25; i += 1) {
+    const px = i === 100 ? 1.685 : i === 105 ? 1.612 : 1.64;
+    streams.ingestMarkPriceBatch([{ s: 'RIVERUSDT', p: String(px) }], t0 + i * 1_000);
+  }
+  const latestT = t0 + (MARK_HISTORY_RING_CAPACITY + 24) * 1_000;
+
+  // 包含 t0+100s 针尖的 30s 窗口必须捕获 maxMark=1.685 与 minMark=1.612
+  const withSpike = streams.getMarkRangeSince('RIVERUSDT', t0 + 95_000, 15_000, latestT);
+  assert.ok(withSpike);
+  assert.equal(withSpike.maxMark, 1.685);
+  assert.equal(withSpike.minMark, 1.612);
+  assert.equal(withSpike.lastMark, 1.64);
+  assert.equal(withSpike.samples, 20);
+
+  // 起点设在针尖之后（t0+101s）：严禁被建仓前的旧针尖 1.685 误触发
+  const afterSpike = streams.getMarkRangeSince('RIVERUSDT', t0 + 101_000, 15_000, latestT);
+  assert.ok(afterSpike);
+  assert.equal(afterSpike.maxMark, 1.64);
+  assert.equal(afterSpike.minMark, 1.612);
+
+  // 最新样本超过 maxAgeMs 时返回 null
+  assert.equal(streams.getMarkRangeSince('RIVERUSDT', t0 + 95_000, 15_000, latestT + 16_000), null);
 });

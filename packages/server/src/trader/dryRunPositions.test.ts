@@ -84,7 +84,9 @@ test('★★★ 必须有 effectivePositions()，且模拟盘走本地持仓', (
     '★ 模拟盘必须用本地持仓合成（那些仓位本来就是本地模拟的）',
   );
   assert.ok(
-    /getMarkPrice\(local\.symbol\)/.test(paperBody),
+    (/resolvePaperMarkPrice\(local\.symbol,/.test(paperBody) &&
+      /broker\.getMarkPrice\(symbol\)/.test(PAPER_CODE)) ||
+      /getMarkPrice\(local\.symbol\)/.test(paperBody),
     '★ 必须取真实标记价 —— 行情不是模拟的，浮盈要按它算',
   );
 });
@@ -122,15 +124,17 @@ test('★★★ 模拟盘的保护单必须真的会触发（不能永远停在 
   );
 
   const settleAt = PAPER_CODE.indexOf('export async function settleDryRunPositionsForTrader');
-  const body = PAPER_CODE.slice(settleAt, settleAt + 3200);
+  const body = PAPER_CODE.slice(settleAt);
   assert.ok(
-    /const hitStop = stop !== null && stop > 0 && \(isLong \? mark <= stop : mark >= stop\)/.test(body),
+    /const hitStop =\s*\r?\n?\s*stop !== null && stop > 0 && \(isLong \? (?:mark|stopCheckMark) <= stop : (?:mark|stopCheckMark) >= stop\)/.test(
+      body,
+    ),
     '★ 做多的止损判据是"标记价 ≤ 止损"（做空反过来）',
   );
   assert.ok(
-    /const hitTarget =\s*\r?\n?\s*target !== null && target > 0 && \(isLong \? mark >= target : mark <= target\)/.test(
+    /target !== null &&\s*\r?\n?\s*target > 0 &&\s*\r?\n?\s*\(isLong \? (?:mark|targetCheckMark) >= target : (?:mark|targetCheckMark) <= target\)/.test(
       body,
-    ) || /target !== null && target > 0 && \(isLong \? mark >= target : mark <= target\)/.test(body),
+    ) || /target !== null && target > 0 && \(isLong \? (?:mark|targetCheckMark) >= target : (?:mark|targetCheckMark) <= target\)/.test(body),
     '★ 止盈判据同理',
   );
   assert.ok(
@@ -152,7 +156,7 @@ test('★★★ 模拟盘的保护单必须真的会触发（不能永远停在 
 
 test('★★★ 止损优先：同一轮同时穿过止损与止盈时按保守方向处理', () => {
   const settleAt = PAPER_CODE.indexOf('export async function settleDryRunPositionsForTrader');
-  const body = PAPER_CODE.slice(settleAt, settleAt + 3200);
+  const body = PAPER_CODE.slice(settleAt);
   assert.ok(
     /const reason: CloseReason = hitStop \? 'stop_loss' : 'take_profit'/.test(body),
     '★ 两个都碰到时按止损处理（少赚好过多亏）',
@@ -161,7 +165,7 @@ test('★★★ 止损优先：同一轮同时穿过止损与止盈时按保守�
 
 test('★★★ 模拟盘的结算必须记手续费（记 0 会让它比现实更容易赚）', () => {
   const at = CODE.indexOf('private async settleDryRunPositions');
-  const delegateBody = CODE.slice(at, at + 1000);
+  const delegateBody = CODE.slice(at, at + 1200);
   assert.ok(
     /dryRunRoundTripFee:\s*\(exitPrice, quantity\) => this\.dryRunRoundTripFee\(exitPrice, quantity\)/.test(
       delegateBody,
@@ -173,7 +177,7 @@ test('★★★ 模拟盘的结算必须记手续费（记 0 会让它比现实�
     '★ 拆出来的开仓侧费用必须交给 bookClosedPosition 的回退路径',
   );
   const settleAt = PAPER_CODE.indexOf('export async function settleDryRunPositionsForTrader');
-  const body = PAPER_CODE.slice(settleAt, settleAt + 3200);
+  const body = PAPER_CODE.slice(settleAt);
   assert.ok(
     /const \{ entryFee, exitFee \} = input\.dryRunRoundTripFee\(exitPrice, local\.quantity\)/.test(body),
     '★ paperPositions 内部必须调用注入的 dryRunRoundTripFee()',

@@ -21,7 +21,10 @@ import {
   traders as traderStore,
 } from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
-import { settleDryRunPositionsForTrader } from './paperPositions.js';
+import {
+  settleDryRunPositionsForTrader,
+  type DryRunStopWatermarkAnchor,
+} from './paperPositions.js';
 
 let workDir = '';
 let traderId = 0;
@@ -289,4 +292,102 @@ test('★★★ 模拟盘多头止损触发真实滑点：主流 BTC 按 -5bps �
   assert.ok(
     Math.abs((orderStore.findByExchangeOrderId(traderId, 'paper-btc-sl-long')?.avgPrice ?? 0) - expectedBtcLongSl) < 1e-9,
   );
+});
+
+test('★★★ 模拟盘 WS 标记价高低水位同步触发：现价已回落但 30s 窗口内瞬时插针穿止损必须同步止损，且改 SL 后重锚零误触发', async () => {
+  const tOpen = Date.now() - 60_000;
+  const tCheck1 = tOpen + 30_000;
+  const tCheck2 = tOpen + 60_000;
+
+  // 1) 空头 SL=1.6808，现价已回落到 1.65，但 30s 窗口内 WS 最高标记价触及 1.6850 -> 必须触发止损
+  seedPaperPositionWithProtections({
+    symbol: 'RIVERUSDT',
+    side: 'short',
+    quantity: 10,
+    entryPrice: 1.3562,
+    stopLoss: 1.6808,
+    takeProfit: 1.1,
+    stopOrderId: 'river-sl-wick',
+    tpOrderId: 'river-tp-wick',
+  });
+  // 将开仓时间早于窗口起点
+  const riverPos = positionStore.open(traderId).find((p) => p.symbol === 'RIVERUSDT')!;
+  const anchors = new Map<string, DryRunStopWatermarkAnchor>();
+  anchors.set('RIVERUSDT', {
+    stopKey: `${riverPos.id}:${riverPos.stop_loss}:${riverPos.take_profit}`,
+    anchoredAtMs: tOpen,
+  });
+
+  const infoLogs: string[] = [];
+  const booked: Array<{ reason: string; exitPrice: number }> = [];
+  const rangeQueries: Array<{ symbol: string; sinceMs: number; nowMs: number }> = [];
+  await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ RIVERUSDT: 1.65 }),
+    lastSettledAtMs: tCheck1,
+    stopWatermarkAnchorBySymbol: anchors,
+    nowMs: tCheck2,
+    markRangeProvider: (symbol, sinceMs, nowMs) => {
+      rangeQueries.push({ symbol, sinceMs, nowMs });
+      return { minMark: 1.63, maxMark: 1.685, lastMark: 1.65, samples: 30 };
+    },
+    dryRunRoundTripFee: (exitPrice, qty) => ({
+      entryFee: exitPrice * qty * 0.0005,
+      exitFee: exitPrice * qty * 0.0005,
+    }),
+    bookClosedPosition: async (local, reason, exitPrice) => {
+      booked.push({ reason, exitPrice });
+      positionStore.close(local.id);
+    },
+    onInfo: (msg) => infoLogs.push(msg),
+    onWarn: () => undefined,
+  });
+
+  assert.equal(rangeQueries.length, 1);
+  assert.equal(rangeQueries[0]!.sinceMs, tCheck1);
+  assert.equal(booked.length, 1);
+  assert.equal(booked[0]!.reason, 'stop_loss');
+  assert.ok(infoLogs.some((l) => l.includes('WS 窗口极值 1.685')));
+  assert.equal(anchors.has('RIVERUSDT'), false, '平仓后应清理该标的锚点');
+
+  // 2) 修改/收紧止损后，stopKey 变化必须将水位重锚至 nowMs，绝不拿修改前的历史旧针尖误触发新止损
+  seedPaperPositionWithProtections({
+    symbol: 'SOLUSDT',
+    side: 'long',
+    quantity: 2,
+    entryPrice: 150,
+    stopLoss: 148,
+    takeProfit: 170,
+    stopOrderId: 'sol-sl-reanchor',
+    tpOrderId: 'sol-tp-reanchor',
+  });
+  const solPos = positionStore.open(traderId).find((p) => p.symbol === 'SOLUSDT')!;
+  const anchors2 = new Map<string, DryRunStopWatermarkAnchor>();
+  // 模拟上一轮旧止损是 140，本轮刚被收紧到 148
+  anchors2.set('SOLUSDT', {
+    stopKey: `${solPos.id}:140:170`,
+    anchoredAtMs: tOpen,
+  });
+  let providerCalledAfterEdit = false;
+  const booked2: string[] = [];
+  await settleDryRunPositionsForTrader({
+    traderId,
+    broker: fakeBrokerWithMarks({ SOLUSDT: 151 }),
+    lastSettledAtMs: tCheck1,
+    stopWatermarkAnchorBySymbol: anchors2,
+    nowMs: tCheck2,
+    markRangeProvider: () => {
+      providerCalledAfterEdit = true;
+      return { minMark: 145, maxMark: 152, lastMark: 151, samples: 30 };
+    },
+    dryRunRoundTripFee: () => ({ entryFee: 0.1, exitFee: 0.1 }),
+    bookClosedPosition: async (_local, reason) => {
+      booked2.push(reason);
+    },
+    onInfo: () => undefined,
+    onWarn: () => undefined,
+  });
+  assert.equal(providerCalledAfterEdit, false, 'SL 刚变更的当拍应重锚至 nowMs，跳过修改前旧窗口');
+  assert.equal(booked2.length, 0, '现价 151 高于新 SL 148，不应被修改前旧低点 145 误触发');
+  assert.equal(anchors2.get('SOLUSDT')?.anchoredAtMs, tCheck2);
 });

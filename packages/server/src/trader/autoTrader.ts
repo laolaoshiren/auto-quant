@@ -187,6 +187,7 @@ import {
   buildDryRunExchangePositions,
   dryRunUnrealizedPercent,
   settleDryRunPositionsForTrader,
+  type DryRunStopWatermarkAnchor,
 } from './paperPositions.js';
 import {
   buildPromptMemory as buildTraderPromptMemory,
@@ -6151,14 +6152,24 @@ export class AutoTrader {
       traderId: this.deps.trader.id,
       broker: this.deps.broker,
       symbol,
+      useSharedBinanceStreams: this.isBinanceExchange(),
     });
   }
 
-  /** 模拟盘持仓结算（委托 `paperPositions.ts`，行为逐字节一致）。 */
+  /** 上次完成模拟盘保护单结算的时间戳（ms）与各持仓 SL/TP 重锚表（供 WS 极值水位防漏针）。 */
+  private lastDryRunSettleAtMs: number | null = null;
+  private readonly dryRunStopWatermarkAnchors = new Map<string, DryRunStopWatermarkAnchor>();
+
+  /** 模拟盘持仓结算（委托 `paperPositions.ts`，币安自动接入共享 1s WS 标记价高低水位）。 */
   private async settleDryRunPositions(): Promise<void> {
+    const settleNowMs = Date.now();
     const marks = await settleDryRunPositionsForTrader({
       traderId: this.deps.trader.id,
       broker: this.deps.broker,
+      useSharedBinanceStreams: this.isBinanceExchange(),
+      lastSettledAtMs: this.lastDryRunSettleAtMs,
+      stopWatermarkAnchorBySymbol: this.dryRunStopWatermarkAnchors,
+      nowMs: settleNowMs,
       dryRunRoundTripFee: (exitPrice, quantity) => this.dryRunRoundTripFee(exitPrice, quantity),
       bookClosedPosition: (local, reason, exitPrice, exitFee, entryFeeFallback, exitOrderId) => {
         this.preemptActiveMakerLeg(local.symbol, 'dry_run_stop_settle');
@@ -6170,6 +6181,7 @@ export class AutoTrader {
       onInfo: (msg) => this.emit('info', msg),
       onWarn: (msg) => this.emit('warn', msg),
     });
+    this.lastDryRunSettleAtMs = settleNowMs;
     if (marks.length === 0) {
       this.markPriceSnapshot.clear();
       return;
