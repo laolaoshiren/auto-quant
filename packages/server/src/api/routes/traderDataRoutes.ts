@@ -1171,6 +1171,7 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const boundModel = aiConfirmEnabled && trader.aiModelId ? aiModels.get(trader.aiModelId) : undefined;
     const sniperState = readSniperState(trader.id);
     const localPositions = positionStore.open(trader.id);
+    const pendingPositions = positionStore.pending(trader.id);
     const pulse = getSharedMarketPulse();
     const paper = isPaperTrader(trader.id);
     const stats = computeTraderStats(trader.id);
@@ -1270,6 +1271,35 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       });
     }
 
+    const nowMs = Date.now();
+    const pendingEntries = pendingPositions.map((row) => {
+      const sym = normalizeSymbol(row.symbol);
+      const side: 'long' | 'short' = row.side === 'short' ? 'short' : 'long';
+      const pPlan = sniperState.pendingPlans[sym] ?? null;
+      const markPrice = pulse.getFreshPrice(sym, 300_000) ?? row.entry_price;
+      const initialRiskUsd =
+        pPlan?.initialRiskUsd ??
+        (row.stop_loss ? Math.abs(row.entry_price - row.stop_loss) * row.quantity : 0);
+      openHeatUsd += initialRiskUsd;
+      const placedAtMs = pPlan?.placedAtMs ?? (Date.parse(row.opened_at) || nowMs);
+      return {
+        symbol: sym,
+        side,
+        limitPrice: row.entry_price,
+        markPrice,
+        qty: row.quantity,
+        leverage: row.leverage,
+        initialSl: pPlan?.initialSl ?? (row.stop_loss ?? 0),
+        tp1Price: pPlan?.tp1Price ?? (row.take_profit ?? 0),
+        tp2Price: pPlan?.tp2Price ?? (row.take_profit ?? 0),
+        initialRiskUsd: Number(initialRiskUsd.toFixed(4)),
+        thesis: pPlan?.thesis ?? row.open_reasoning ?? '回踩平台限价挂单',
+        placedAt: new Date(placedAtMs).toISOString(),
+        elapsedMinutes: Math.max(0, Math.round((nowMs - placedAtMs) / 60_000)),
+        maxWaitMinutes: pPlan?.maxWaitMinutes ?? 120,
+      };
+    });
+
     const maxPositions = cooldownActive ? spec.cooldownMaxPositions : spec.maxPositions;
     const targetRiskPct = cooldownActive ? spec.cooldownRiskPct : spec.targetRiskPct;
     const maxRiskPct = cooldownActive ? spec.cooldownMaxRiskPct : spec.maxRiskPct;
@@ -1293,10 +1323,12 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       openHeatPct,
       maxHeatPct,
       openPositionsCount: localPositions.length,
+      pendingEntriesCount: pendingEntries.length,
       freeRolledCount,
       maxPositions,
       btcContext: sniperState.lastBtcContext,
       positions: positionViews,
+      pendingEntries,
       radarCandidates: sniperState.lastRadarCandidates,
       stats: sniperState.stats,
       lastScanAt: sniperState.lastRadarScanAtMs

@@ -61,6 +61,16 @@ const CANDIDATE_STATUS_META: Record<
     className:
       "border-emerald-500/40 bg-emerald-500/14 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:bg-emerald-500/12 [[data-skin='light']_&]:text-emerald-800",
   },
+  limit_placed: {
+    label: '限价挂单',
+    className:
+      "border-sky-500/40 bg-sky-500/14 text-sky-300 [[data-skin='light']_&]:border-sky-700/35 [[data-skin='light']_&]:bg-sky-500/12 [[data-skin='light']_&]:text-sky-800",
+  },
+  ai_wait: {
+    label: 'AI 观察',
+    className:
+      "border-violet-400/45 bg-violet-500/14 text-violet-300 [[data-skin='light']_&]:border-violet-700/35 [[data-skin='light']_&]:bg-violet-500/12 [[data-skin='light']_&]:text-violet-800",
+  },
   micro_rejected: {
     label: '盘口拦截',
     className:
@@ -316,11 +326,15 @@ export function SniperPanel({
           </span>
           {overview?.aiConfirmEnabled && (
             <span
-              title={overview.aiModelLabel ? `AI 终审模型：${overview.aiModelLabel}` : '已开启 AI 指挥官终审'}
+              title={
+                overview.aiModelLabel
+                  ? `Solo Commander V2 AI 指挥官：${overview.aiModelLabel}`
+                  : '已开启 Solo Commander V2 AI 指挥官操盘'
+              }
               className="hidden shrink-0 items-center gap-0.5 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[10px] font-medium text-indigo-300 sm:inline-flex [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800"
             >
               <Sparkles aria-hidden className="h-2.5 w-2.5" />
-              <span>AI终审</span>
+              <span>AI指挥官</span>
             </span>
           )}
         </div>
@@ -409,13 +423,15 @@ export function SniperPanel({
               <div className="min-w-0 rounded-md border border-base-750/90 bg-base-900/75 px-2 py-1.5">
                 <div className="text-[10px] text-ink-faint">狙击槽位</div>
                 <div className="num mt-0.5 text-[13px] font-semibold text-ink-strong">
-                  {overview.openPositionsCount}
+                  {overview.openPositionsCount + (overview.pendingEntriesCount ?? 0)}
                   <span className="text-[10.5px] font-normal text-ink-lo">
                     /{overview.maxPositions}
                   </span>
                 </div>
                 <div className="num truncate text-[10px] text-ink-lo">
-                  {overview.freeRolledCount > 0 ? (
+                  {(overview.pendingEntriesCount ?? 0) > 0 ? (
+                    <span className="text-accent">含 {overview.pendingEntriesCount} 限价挂单</span>
+                  ) : overview.freeRolledCount > 0 ? (
                     <span className="text-up">含 {overview.freeRolledCount} 免费奔跑</span>
                   ) : (
                     <span>同向 ≤2 仓</span>
@@ -451,6 +467,71 @@ export function SniperPanel({
                 </div>
               )}
             </div>
+
+            {/* 待成交回踩平台限价挂单（ENTER_LIMIT） */}
+            {(overview.pendingEntries?.length ?? 0) > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-ink-hi">
+                    待成交回踩限价单 ({overview.pendingEntries.length})
+                  </span>
+                  <span className="text-[10.5px] text-ink-faint">触 TP1 踏空 / 破 SL 自动撤单</span>
+                </div>
+                <div className="space-y-1.5">
+                  {overview.pendingEntries.map((pe) => {
+                    const isLong = pe.side === 'long';
+                    return (
+                      <div
+                        key={`pend-${pe.symbol}-${pe.side}`}
+                        className="space-y-1 rounded-lg border border-sky-500/30 bg-sky-500/6 p-2 text-xs [[data-skin='light']_&]:border-sky-700/25"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onSelectSymbol?.(pe.symbol)}
+                              className="truncate font-semibold text-ink-strong hover:text-accent"
+                            >
+                              {stripUsdt(pe.symbol)}
+                            </button>
+                            <span
+                              className={cn(
+                                'shrink-0 rounded px-1 py-px text-[10px] font-semibold leading-tight',
+                                isLong ? 'bg-up/15 text-up' : 'bg-down/15 text-down',
+                              )}
+                            >
+                              {isLong ? '多' : '空'}
+                            </span>
+                            <span className="num shrink-0 rounded border border-base-750 bg-base-900 px-1 py-px text-[10px] text-ink-mid">
+                              {pe.leverage}×
+                            </span>
+                          </div>
+                          <span className="num text-[10.5px] text-ink-lo">
+                            已等 {pe.elapsedMinutes}m / {pe.maxWaitMinutes}m
+                          </span>
+                        </div>
+                        <div className="num grid grid-cols-3 gap-x-2 text-[10.5px] text-ink-lo">
+                          <div>
+                            挂单 <span className="font-semibold text-ink-hi">{fmtPriceUsd(pe.limitPrice)}</span>
+                          </div>
+                          <div>
+                            SL <span className="font-medium text-down">{fmtPriceUsd(pe.initialSl)}</span>
+                          </div>
+                          <div>
+                            TP1 <span className="font-medium text-up">{fmtPriceUsd(pe.tp1Price)}</span>
+                          </div>
+                        </div>
+                        {pe.thesis && (
+                          <div className="truncate text-[10.5px] text-ink-mid" title={pe.thesis}>
+                            {pe.thesis}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* 最新 Top-60 A+ 雷达候选 */}
             <div className="space-y-1.5">
@@ -585,9 +666,12 @@ export function SniperPanel({
 
           {/* 底部累计统计条 */}
           <div className="num shrink-0 truncate border-t border-base-800 bg-base-950/40 px-3 py-1.5 text-[10.5px] text-ink-faint">
-            扫描 {overview.stats.totalScans} · 命中 {overview.stats.radarHits} · 开仓{' '}
-            {overview.stats.entriesPlaced} · TP1落袋 {overview.stats.tp1BankedCount} · 锁TP1{' '}
-            {overview.stats.shelf2LockedCount} · 满贯 {overview.stats.tp2GrandSlamCount}
+            扫描 {overview.stats.totalScans} · 命中 {overview.stats.radarHits}
+            {(overview.stats.aiWaits ?? 0) > 0 ? ` · 观察 ${overview.stats.aiWaits}` : ''} · 开仓{' '}
+            {overview.stats.entriesPlaced}
+            {(overview.stats.limitEntriesPlaced ?? 0) > 0 ? ` · 限价 ${overview.stats.limitEntriesPlaced}` : ''} · TP1落袋{' '}
+            {overview.stats.tp1BankedCount} · 锁TP1 {overview.stats.shelf2LockedCount} · 满贯{' '}
+            {overview.stats.tp2GrandSlamCount}
           </div>
         </div>
       )}

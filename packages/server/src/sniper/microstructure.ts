@@ -22,6 +22,9 @@ export interface SniperMicrostructureCheck {
 
 export interface SniperMicrostructureVerdict {
   approved: boolean;
+  /** 仅针对纸薄盘口（<$12k）与极端点差（>10 bps）的物理硬地板：AI 指挥官模式下只用此地板预过滤垃圾币，避免漏掉可 WAIT/限价回踩的潜力标的。 */
+  liquiditySafe: boolean;
+  liquidityRejectReasons: string[];
   rejectReasons: string[];
   bonusScore: number;
   adjustedScore: number;
@@ -30,6 +33,7 @@ export interface SniperMicrostructureVerdict {
   spreadBps: number | null;
   bestBid: number | null;
   bestAsk: number | null;
+  depth: OrderBookDepthSnapshot | null;
   checks: SniperMicrostructureCheck[];
 }
 
@@ -83,6 +87,7 @@ export function evaluateSniperMicrostructurePure(input: {
   const { hit, btcContext, depth } = input;
   const isLong = hit.side === 'long';
   const checks: SniperMicrostructureCheck[] = [];
+  const liquidityRejectReasons: string[] = [];
   const rejectReasons: string[] = [];
   let bonusScore = 0;
 
@@ -119,7 +124,9 @@ export function evaluateSniperMicrostructurePure(input: {
       detail: `Top20 $${Math.round(effectiveDepthUsd)} (Bid $${Math.round(bidUsd)} / Ask $${Math.round(askUsd)})`,
     });
     if (!depthOk) {
-      rejectReasons.push(`纸薄盘口（深度 $${Math.round(effectiveDepthUsd)} < $${SNIPER_MIN_TOP20_DEPTH_USD}）`);
+      const msg = `纸薄盘口（深度 $${Math.round(effectiveDepthUsd)} < $${SNIPER_MIN_TOP20_DEPTH_USD}）`;
+      liquidityRejectReasons.push(msg);
+      rejectReasons.push(msg);
     }
 
     const spreadOk = depth.spreadBps <= SNIPER_MAX_SPREAD_BPS;
@@ -129,7 +136,9 @@ export function evaluateSniperMicrostructurePure(input: {
       detail: `${depth.spreadBps.toFixed(2)} bps`,
     });
     if (!spreadOk) {
-      rejectReasons.push(`盘口点差过大（${depth.spreadBps.toFixed(2)} bps > ${SNIPER_MAX_SPREAD_BPS} bps）`);
+      const msg = `盘口点差过大（${depth.spreadBps.toFixed(2)} bps > ${SNIPER_MAX_SPREAD_BPS} bps）`;
+      liquidityRejectReasons.push(msg);
+      rejectReasons.push(msg);
     }
   } else {
     checks.push({
@@ -228,6 +237,8 @@ export function evaluateSniperMicrostructurePure(input: {
 
   return {
     approved: rejectReasons.length === 0,
+    liquiditySafe: liquidityRejectReasons.length === 0,
+    liquidityRejectReasons,
     rejectReasons,
     bonusScore: Number(bonusScore.toFixed(1)),
     adjustedScore: Number((hit.score + bonusScore).toFixed(1)),
@@ -236,12 +247,13 @@ export function evaluateSniperMicrostructurePure(input: {
     spreadBps,
     bestBid,
     bestAsk,
+    depth,
     checks,
   };
 }
 
 /**
- * 实时拉取单个雷达候选的 L2 盘口深度（自动处理细跳动币 Top-50 复核）并执行 6 点微观门禁。
+ * 实时拉取单个雷达候选的 L2 盘口深度（单次 Top-50 拉取，权重与 Top-20 相同且同时覆盖细跳动大盘币与挂单墙检测）并执行 6 点微观门禁。
  */
 export async function evaluateSniperMicrostructure(input: {
   market: MarketPort;
@@ -250,18 +262,7 @@ export async function evaluateSniperMicrostructure(input: {
 }): Promise<SniperMicrostructureVerdict> {
   let depth: OrderBookDepthSnapshot | null = null;
   if (typeof input.market.orderBookDepth === 'function') {
-    depth = await input.market.orderBookDepth(input.hit.symbol, 20).catch(() => null);
-    // 细跳动高流动性大盘币（如 ZEC 0.01 tick）Top-20 跨度极窄，补查 Top-50 防误杀
-    if (
-      depth &&
-      depth.bestBid > 0 &&
-      depth.bids.length >= 20 &&
-      ((depth.bestBid - depth.bids[19]![0]) / depth.bestBid) * 100 < 0.05 &&
-      sumLevelNotional(depth.bids, 20) + sumLevelNotional(depth.asks, 20) < SNIPER_MIN_TOP20_DEPTH_USD
-    ) {
-      const deeper = await input.market.orderBookDepth(input.hit.symbol, 50).catch(() => null);
-      if (deeper) depth = deeper;
-    }
+    depth = await input.market.orderBookDepth(input.hit.symbol, 50).catch(() => null);
   }
   return evaluateSniperMicrostructurePure({
     hit: input.hit,

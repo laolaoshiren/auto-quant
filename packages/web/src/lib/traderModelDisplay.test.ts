@@ -128,7 +128,7 @@ describe('resolveTraderModelDisplay', () => {
     assert.equal(withAi.title.includes('三引擎'), false);
   });
 
-  it('uses unified 动量狙击 naming for momentum_sniper (0 Token & optional AI confirm)', () => {
+  it('uses unified 动量狙击 naming for momentum_sniper (AI Commander & 0 Token control)', () => {
     const pure = resolveTraderModelDisplay({ mode: 'momentum_sniper', aiModelId: null }, undefined);
     assert.equal(pure.kind, 'none');
     assert.equal(pure.name, '0 Token');
@@ -140,7 +140,7 @@ describe('resolveTraderModelDisplay', () => {
       SAMPLE_MODELS,
     );
     assert.equal(withAi.kind, 'custom');
-    assert.equal(withAi.sub, '动量狙击 · AI 终审 · Magpie 网关');
-    assert.ok(withAi.title.includes('AI 指挥官终审'));
+    assert.equal(withAi.sub, '动量狙击 · AI 指挥官 · Magpie 网关');
+    assert.ok(withAi.title.includes('AI 指挥官操盘'));
   });
 });

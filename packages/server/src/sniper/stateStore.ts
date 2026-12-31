@@ -52,13 +52,45 @@ export interface PersistedSniperBtcSnapshot {
   tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
 }
 
+export interface PersistedSniperPendingPlan {
+  symbol: string;
+  side: PositionSide;
+  limitPrice: number;
+  qty: number;
+  tp1Qty: number;
+  leverage: number;
+  initialSl: number;
+  bePlusSl: number;
+  tp1Price: number;
+  shelf2Trigger: number;
+  tp2Price: number;
+  initialRiskUsd: number;
+  radarScore: number;
+  atr1hPct: number;
+  basisPct: number | null;
+  top20Imb: number | null;
+  thesis: string;
+  placedAtMs: number;
+  maxWaitMinutes: number;
+}
+
+export interface PersistedSniperWatchNote {
+  symbol: string;
+  side: PositionSide;
+  note: string;
+  price: number;
+  atMs: number;
+}
+
 export interface PersistedSniperStats {
   totalScans: number;
   radarHits: number;
   microRejects: number;
   auditRejects: number;
   aiRejects: number;
+  aiWaits: number;
   entriesPlaced: number;
+  limitEntriesPlaced: number;
   tp1BankedCount: number;
   shelf2LockedCount: number;
   tp2GrandSlamCount: number;
@@ -69,6 +101,8 @@ export interface PersistedSniperState {
   cooldownActive: boolean;
   consecutiveLosses: number;
   positions: Record<string, PersistedSniperPositionPlan>;
+  pendingPlans: Record<string, PersistedSniperPendingPlan>;
+  watchNotes: Record<string, PersistedSniperWatchNote>;
   lastRadarScanAtMs: number;
   lastBtcContext: PersistedSniperBtcSnapshot | null;
   lastRadarCandidates: SniperRadarCandidateView[];
@@ -82,6 +116,8 @@ export function createEmptySniperState(nowMs = Date.now()): PersistedSniperState
     cooldownActive: false,
     consecutiveLosses: 0,
     positions: {},
+    pendingPlans: {},
+    watchNotes: {},
     lastRadarScanAtMs: 0,
     lastBtcContext: null,
     lastRadarCandidates: [],
@@ -91,7 +127,9 @@ export function createEmptySniperState(nowMs = Date.now()): PersistedSniperState
       microRejects: 0,
       auditRejects: 0,
       aiRejects: 0,
+      aiWaits: 0,
       entriesPlaced: 0,
+      limitEntriesPlaced: 0,
       tp1BankedCount: 0,
       shelf2LockedCount: 0,
       tp2GrandSlamCount: 0,
@@ -115,6 +153,12 @@ export function readSniperState(traderId: number): PersistedSniperState {
           : 0,
       positions:
         parsed.positions && typeof parsed.positions === 'object' ? { ...parsed.positions } : {},
+      pendingPlans:
+        parsed.pendingPlans && typeof parsed.pendingPlans === 'object'
+          ? { ...parsed.pendingPlans }
+          : {},
+      watchNotes:
+        parsed.watchNotes && typeof parsed.watchNotes === 'object' ? { ...parsed.watchNotes } : {},
       lastRadarScanAtMs:
         typeof parsed.lastRadarScanAtMs === 'number' && Number.isFinite(parsed.lastRadarScanAtMs)
           ? parsed.lastRadarScanAtMs

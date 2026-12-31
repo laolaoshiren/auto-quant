@@ -2126,7 +2126,7 @@ export class TraderManager {
           blocking: false,
         });
       } else if (v4UsesAiAssist || sniperUsesAiConfirm) {
-        const modeTitle = sniperUsesAiConfirm ? '动量狙击 AI 指挥官终审' : '量化组合 AI 投委协同';
+        const modeTitle = sniperUsesAiConfirm ? '动量狙击 AI 指挥官操盘' : '量化组合 AI 投委协同';
         const targetModelId =
           aiModels.get(trader.aiModelId)?.id ?? resolveExplicitDefaultAiModel()?.id ?? null;
         if (targetModelId !== null) {
@@ -2138,13 +2138,13 @@ export class TraderManager {
             severity: 'ok',
             ok: true,
             detail: sniperUsesAiConfirm
-              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已启用可选 AI 指挥官终审（模型 ${built.config?.model ?? 'AI'} · 仅对过关 A+ 信号单次把关）。`
+              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已启用原版 AI 指挥官操盘（模型 ${built.config?.model ?? 'AI'} · 平时 0-Token 扫雷达，命中 A+ 后看 1D–1m 全周期 K 线与盘口墙决策）。`
               : `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
             blocking: false,
           });
         } else {
           const detail = sniperUsesAiConfirm
-            ? '动量狙击 AI 指挥官终审未找到有效 AI 模型，将按纯算法审计策略降级处理。'
+            ? '动量狙击 AI 指挥官操盘未找到有效 AI 模型，请绑定模型或设置全局默认模型（或关闭 AI 切回纯算法对照）。'
             : '量化组合 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学四引擎运行。';
           checks.push({
             name: modeTitle,

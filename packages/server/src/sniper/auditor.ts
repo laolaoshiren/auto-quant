@@ -54,6 +54,16 @@ export interface SniperAuditInput {
   cooldownActive: boolean;
   profile: MomentumSniperProfileSpec;
   spec: SniperSymbolSpec;
+  /** 可选：AI 指挥官结合多周期 K 线亲自指定的结构止损位（经 tick 对齐与硬上下限校验）。 */
+  overrideSl?: number | null;
+  /** 可选：AI 指挥官建议的逐仓杠杆（硬钳制在档位上限、交易所上限与 LiqRatio 安全垫内）。 */
+  overrideLeverage?: number | null;
+  /** 可选：AI 指挥官微调的 TP1 R 倍数（钳制在 [1.10, 1.80]）。 */
+  overrideTp1R?: number | null;
+  /** 可选：AI 指挥官微调的 TP2 R 倍数（钳制在 [2.40, 4.50]）。 */
+  overrideTp2R?: number | null;
+  /** 可选：AI 结构止损最小距离下限（默认 1.50%，对齐 Playbook V2 §3.3 硬地板）。 */
+  overrideMinSlPct?: number | null;
 }
 
 export interface SniperAuditResult {
@@ -139,58 +149,88 @@ export function computeSniperStructuralLevels(input: {
   atr1hPct: number;
   profile: MomentumSniperProfileSpec;
   spec: SniperSymbolSpec;
+  overrideSl?: number | null;
+  overrideLeverage?: number | null;
+  overrideTp1R?: number | null;
+  overrideTp2R?: number | null;
 }): SniperStructuralLevels {
-  const { symbol, side, entryPrice, k1h, k15m, atr1hPct, profile, spec } = input;
+  const {
+    symbol,
+    side,
+    entryPrice,
+    k1h,
+    k15m,
+    atr1hPct,
+    profile,
+    spec,
+    overrideSl,
+    overrideLeverage,
+    overrideTp1R,
+    overrideTp2R,
+  } = input;
   const isLong = side === 'long';
   const tick = spec.tickSize > 0 ? spec.tickSize : entryPrice * 1e-4;
   const pE = roundToStep(entryPrice, tick, 'round');
 
-  // 1. 寻找近 12 根 15m（3 小时）与近 6 根 1H 的真实结构拐点，并与 1.10×ATR1H 融合
-  const recent15 = k15m.slice(-12);
-  const recent1h = k1h.slice(-6);
-  const swing15 = isLong
-    ? Math.min(...recent15.map((k) => k.low))
-    : Math.max(...recent15.map((k) => k.high));
-  const swing1h = isLong
-    ? Math.min(...recent1h.map((k) => k.low))
-    : Math.max(...recent1h.map((k) => k.high));
-
-  // 给结构低点/高点外加 0.25% 防扫损呼吸垫
-  const pad = 0.0025;
-  const structDist15 = Number.isFinite(swing15) && swing15 > 0
-    ? Math.abs(pE - swing15) / pE + pad
-    : 0;
-  const structDist1h = Number.isFinite(swing1h) && swing1h > 0
-    ? Math.abs(pE - swing1h) / pE + pad
-    : 0;
-  const atrFloorDist = Math.max(profile.minSlPct / 100, (atr1hPct / 100) * 1.05);
-
-  // 优先落在结构外沿（15m 优先，若 15m 太近则看 1H 结构或 1.05×ATR），最终硬钳进 [minSlPct, maxSlPct]
+  // 1. 优先尊重 AI 指挥官结合多周期结构选出的止损位；否则由 15m/1H 结构拐点 + 1H ATR 自动构建
   const minSl = profile.minSlPct / 100;
   const maxSl = profile.maxSlPct / 100;
-  let chosenDist = atrFloorDist;
-  if (structDist15 >= minSl && structDist15 <= maxSl) {
-    chosenDist = Math.max(structDist15, atrFloorDist * 0.88);
-  } else if (structDist1h >= minSl && structDist1h <= maxSl) {
-    chosenDist = Math.max(structDist1h, atrFloorDist * 0.88);
-  }
-  const dSl = Math.min(maxSl, Math.max(minSl, chosenDist));
+  let pSl: number;
+  const hasOverrideSl =
+    typeof overrideSl === 'number' &&
+    Number.isFinite(overrideSl) &&
+    overrideSl > 0 &&
+    (isLong ? overrideSl < pE : overrideSl > pE);
 
-  const rawSl = isLong ? pE * (1 - dSl) : pE * (1 + dSl);
-  let pSl = roundToStep(rawSl, tick, isLong ? 'floor' : 'ceil');
-  // 确保对齐 tick 后仍严格满足 dSL >= minSlPct
-  if (Math.abs(pE - pSl) / pE < minSl) {
-    pSl = roundToStep(isLong ? pE * (1 - minSl) : pE * (1 + minSl), tick, isLong ? 'floor' : 'ceil');
-  }
-  const actualDSl = Math.abs(pE - pSl) / pE;
+  if (hasOverrideSl) {
+    pSl = roundToStep(overrideSl!, tick, isLong ? 'floor' : 'ceil');
+  } else {
+    const recent15 = k15m.slice(-12);
+    const recent1h = k1h.slice(-6);
+    const swing15 = isLong
+      ? Math.min(...recent15.map((k) => k.low))
+      : Math.max(...recent15.map((k) => k.high));
+    const swing1h = isLong
+      ? Math.min(...recent1h.map((k) => k.low))
+      : Math.max(...recent1h.map((k) => k.high));
 
-  // 2. 按 ATR% 选择初始逐仓杠杆，并逐档下调直至严格满足 LiqRatio >= minLiqToSlRatio & 交易所杠杆上限
-  let lev =
+    // 给结构低点/高点外加 0.25% 防扫损呼吸垫
+    const pad = 0.0025;
+    const structDist15 = Number.isFinite(swing15) && swing15 > 0
+      ? Math.abs(pE - swing15) / pE + pad
+      : 0;
+    const structDist1h = Number.isFinite(swing1h) && swing1h > 0
+      ? Math.abs(pE - swing1h) / pE + pad
+      : 0;
+    const atrFloorDist = Math.max(minSl, (atr1hPct / 100) * 1.05);
+
+    let chosenDist = atrFloorDist;
+    if (structDist15 >= minSl && structDist15 <= maxSl) {
+      chosenDist = Math.max(structDist15, atrFloorDist * 0.88);
+    } else if (structDist1h >= minSl && structDist1h <= maxSl) {
+      chosenDist = Math.max(structDist1h, atrFloorDist * 0.88);
+    }
+    const dSl = Math.min(maxSl, Math.max(minSl, chosenDist));
+
+    const rawSl = isLong ? pE * (1 - dSl) : pE * (1 + dSl);
+    pSl = roundToStep(rawSl, tick, isLong ? 'floor' : 'ceil');
+    if (Math.abs(pE - pSl) / pE < minSl) {
+      pSl = roundToStep(isLong ? pE * (1 - minSl) : pE * (1 + minSl), tick, isLong ? 'floor' : 'ceil');
+    }
+  }
+  const actualDSl = pE > 0 ? Math.abs(pE - pSl) / pE : 0;
+
+  // 2. 按 ATR% 或 AI 建议选择逐仓杠杆，并逐档下调直至严格满足 LiqRatio >= minLiqToSlRatio & 交易所杠杆上限
+  const defaultLev =
     atr1hPct <= 2.0
       ? profile.maxLeverage
       : atr1hPct <= 3.0
         ? Math.max(profile.minLeverage, profile.maxLeverage - 1)
         : profile.minLeverage;
+  let lev =
+    typeof overrideLeverage === 'number' && Number.isFinite(overrideLeverage) && overrideLeverage >= 1
+      ? Math.min(profile.maxLeverage, Math.max(1, Math.floor(overrideLeverage)))
+      : defaultLev;
   if (spec.maxLeverage && Number.isFinite(spec.maxLeverage) && spec.maxLeverage >= 1) {
     lev = Math.min(lev, Math.floor(spec.maxLeverage));
   }
@@ -202,10 +242,19 @@ export function computeSniperStructuralLevels(input: {
   }
 
   // 3. 按最坏单位风险（价差 + 0.10% 双边吃单费 + 0.05% 滑点）推算 TP1 (+1.28R) 与 TP2 (+3.18R)
+  const tp1R =
+    typeof overrideTp1R === 'number' && Number.isFinite(overrideTp1R)
+      ? Math.min(1.8, Math.max(1.1, overrideTp1R))
+      : profile.tp1R;
+  const rawTp2R =
+    typeof overrideTp2R === 'number' && Number.isFinite(overrideTp2R)
+      ? Math.min(4.5, Math.max(2.4, overrideTp2R))
+      : profile.tp2R;
+  const tp2R = Math.max(rawTp2R, tp1R + 1.0);
   const riskPerUnit = Math.abs(pE - pSl) + TAKER_FEE * (pE + pSl) + SLIP_BUFFER * pE;
   const minTp1Abs = pE * (profile.minTp1Pct / 100);
-  const tp1Move = Math.max(riskPerUnit * profile.tp1R, minTp1Abs);
-  const tp2Move = Math.max(riskPerUnit * profile.tp2R, tp1Move * 2.2);
+  const tp1Move = Math.max(riskPerUnit * tp1R, minTp1Abs);
+  const tp2Move = Math.max(riskPerUnit * tp2R, tp1Move * 1.9);
 
   const pTp1 = roundToStep(
     isLong ? pE + tp1Move : pE - tp1Move,
@@ -259,11 +308,22 @@ export function auditSniperTicket(input: SniperAuditInput): SniperAuditResult {
     cooldownActive,
     profile,
     spec,
+    overrideSl,
+    overrideLeverage,
+    overrideTp1R,
+    overrideTp2R,
+    overrideMinSlPct,
   } = input;
 
   const riskMode: 'NORMAL_TURBO' | 'COOLDOWN_TURBO' = cooldownActive
     ? 'COOLDOWN_TURBO'
     : 'NORMAL_TURBO';
+
+  const overrideSlWrongSide =
+    typeof overrideSl === 'number' &&
+    Number.isFinite(overrideSl) &&
+    overrideSl > 0 &&
+    (side === 'long' ? overrideSl >= entryPrice : overrideSl <= entryPrice);
 
   const levels = computeSniperStructuralLevels({
     symbol,
@@ -274,6 +334,10 @@ export function auditSniperTicket(input: SniperAuditInput): SniperAuditResult {
     atr1hPct,
     profile,
     spec,
+    overrideSl: overrideSlWrongSide ? null : overrideSl,
+    overrideLeverage,
+    overrideTp1R,
+    overrideTp2R,
   });
 
   const { entry: pE, sl: pSL, bePlusSl, tp1: pTP1, shelf2Trigger, tp2: pTP2, leverage: lev } =
@@ -363,7 +427,19 @@ export function auditSniperTicket(input: SniperAuditInput): SniperAuditResult {
   const estLiqPrice = side === 'long' ? pE * (1 - dLiq) : pE * (1 + dLiq);
   const liqToSlRatio = dSL > 0 ? dLiq / dSL : 0;
 
+  const effectiveMinSlPct =
+    typeof overrideMinSlPct === 'number' && Number.isFinite(overrideMinSlPct) && overrideMinSlPct > 0
+      ? Math.min(profile.minSlPct, Math.max(1.5, overrideMinSlPct))
+      : profile.minSlPct;
+  const maxAllowedSlPct =
+    typeof overrideSl === 'number' && Number.isFinite(overrideSl) && overrideSl > 0
+      ? Math.max(profile.maxSlPct, 4.5)
+      : profile.maxSlPct;
+
   const fails: string[] = [];
+  if (overrideSlWrongSide) {
+    fails.push(`AI 指定的止损价 ${overrideSl} 位于开仓价 ${entryPrice} 的错误一侧`);
+  }
   if (!(equity > 0)) fails.push('账户权益无效');
   if (vol24hM < profile.minVol24hM) fails.push(`24h成交额 $${vol24hM.toFixed(1)}M < $${profile.minVol24hM}M`);
   if (Q < spec.minQty || !(Q > 0)) fails.push(`计算仓位 ${Q} 低于最小交易量 ${spec.minQty}`);
@@ -379,8 +455,11 @@ export function auditSniperTicket(input: SniperAuditInput): SniperAuditResult {
       `剩余可用组合热力不足（已占 ${((openHeatUsd / Math.max(1, equity)) * 100).toFixed(2)}% / 上限 ${(maxHeatPct * 100).toFixed(1)}%）`,
     );
   }
-  if (dSL < profile.minSlPct / 100 - 1e-6) {
-    fails.push(`止损距 ${(dSL * 100).toFixed(2)}% < 防插针地板 ${profile.minSlPct.toFixed(2)}%`);
+  if (dSL < effectiveMinSlPct / 100 - 1e-6) {
+    fails.push(`止损距 ${(dSL * 100).toFixed(2)}% < 防插针地板 ${effectiveMinSlPct.toFixed(2)}%`);
+  }
+  if (dSL > maxAllowedSlPct / 100 + 1e-6) {
+    fails.push(`止损距 ${(dSL * 100).toFixed(2)}% > 最大允许宽度 ${maxAllowedSlPct.toFixed(2)}%`);
   }
   if (dTP1 < profile.minTp1Pct / 100 - 1e-6) {
     fails.push(`TP1 距 ${(dTP1 * 100).toFixed(2)}% < ${profile.minTp1Pct.toFixed(2)}%`);

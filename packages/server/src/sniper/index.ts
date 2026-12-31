@@ -42,6 +42,14 @@ export {
 } from './auditor.js';
 
 export {
+  buildSniperCommanderBriefing,
+  fetchSniperBtcFullTape,
+  type SniperBriefingPacket,
+  type SniperBtcFullTape,
+  type SniperOrderbookWall,
+} from './briefing.js';
+
+export {
   clearSniperState,
   computeSniperPositionActiveHeatUsd,
   createEmptySniperState,
@@ -49,9 +57,17 @@ export {
   reconcileSniperCooldownFromTrades,
   writeSniperState,
   type PersistedSniperBtcSnapshot,
+  type PersistedSniperPendingPlan,
   type PersistedSniperPositionPlan,
   type PersistedSniperState,
   type PersistedSniperStats,
+  type PersistedSniperWatchNote,
 } from './stateStore.js';
 
-export { evaluateSniperAiGate, type SniperAiGateResult } from './aiGate.js';
+export {
+  evaluateSniperAiGate,
+  evaluateSniperCommander,
+  type SniperAiGateResult,
+  type SniperCommanderAction,
+  type SniperCommanderDecision,
+} from './aiGate.js';

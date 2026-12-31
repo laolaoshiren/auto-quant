@@ -444,7 +444,7 @@ export function TraderConfigModal({
                     </Badge>
                   ) : trader.mode === 'momentum_sniper' ? (
                     <Badge tone={sniperAiConfirmEnabled ? 'accent' : 'up'} className="num">
-                      {sniperAiConfirmEnabled ? 'A+ 雷达 + AI 指挥官终审' : '0 Token · 三周期 A+ · TP1落袋转BE+'}
+                      {sniperAiConfirmEnabled ? 'AI 指挥官 · 全周期看盘' : '0 Token · 纯算法对照'}
                     </Badge>
                   ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -524,10 +524,10 @@ export function TraderConfigModal({
                     <label className="flex cursor-pointer items-start justify-between gap-3">
                       <div className="min-w-0">
                         <div className="text-xs font-medium text-ink-hi">
-                          接入 AI 指挥官终审（可选）
+                          启用 AI 指挥官操盘（1:1 复刻原版）
                         </div>
                         <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                          关闭 = 100% 纯算法 0 Token 自动狙击；开启后仅在候选通过三周期雷达、微观盘口与风控审计后调用 AI 做 APPROVE/REJECT 终审，异常自动回落。
+                          开启 = 平时 0-Token 扫雷达，命中 A+ 后唤醒模型看全周期 1D–1m K 线与盘口墙决策（立刻吃单 / 回踩限价 / 观察等待 / 否决 + 指定结构 SL）；关闭 = 0-Token 纯算法对照模式。
                         </div>
                       </div>
                       <input
@@ -540,7 +540,7 @@ export function TraderConfigModal({
                     </label>
                     {trader.isRunning && !sniperWasAiEnabled && (
                       <p className="text-[11px] text-warn">
-                        从纯算法开启 AI 终审需先停止机器人；已开启时可在线关闭。
+                        从纯算法开启 AI 指挥官需先停止机器人；已开启时可在线关闭。
                       </p>
                     )}
                     {sniperAiConfirmEnabled && (
@@ -554,7 +554,7 @@ export function TraderConfigModal({
                           disabled={trader.isRunning}
                           disabledHint="切换绑定的 AI 模型需要先停止该机器人。"
                           onNavigateModels={onClose}
-                          helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                          helperText="支持任意已添加模型同档位赛马；留空跟随全局默认模型。"
                           compact
                         />
                       </div>

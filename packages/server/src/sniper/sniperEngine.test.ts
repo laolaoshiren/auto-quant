@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  applySniperAiConfirmConfig,
   buildMomentumSniperDefaultConfig,
   inferMomentumSniperProfile,
   isMomentumSniper,
@@ -60,7 +61,7 @@ function makeTrendingKlines(opts: {
   return out;
 }
 
-test('momentum_sniper mode contracts: 0-token default, optional AI confirm, profile inference', () => {
+test('momentum_sniper mode contracts: default AI Commander ON, optional 0-token pure algo, profile inference', () => {
   assert.equal(normalizeTraderMode('momentum_sniper'), 'momentum_sniper');
   assert.equal(isMomentumSniper('momentum_sniper'), true);
   assert.equal(traderUsesLlm('momentum_sniper'), false);
@@ -68,7 +69,8 @@ test('momentum_sniper mode contracts: 0-token default, optional AI confirm, prof
 
   const cfg = buildMomentumSniperDefaultConfig('balanced');
   assert.equal(inferMomentumSniperProfile(cfg), 'balanced');
-  assert.equal(isSniperAiConfirmEnabled(cfg), false);
+  assert.equal(isSniperAiConfirmEnabled(cfg), true);
+  assert.equal(isSniperAiConfirmEnabled(applySniperAiConfirmConfig(cfg, { enabled: false })), false);
   assert.equal(cfg.riskControl.marginMode, 'isolated');
   assert.equal(cfg.riskControl.breakevenTriggerPercent, 0);
   assert.equal(cfg.drawdownGuard.enabled, false);

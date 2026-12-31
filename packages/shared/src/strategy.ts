@@ -774,14 +774,16 @@ export const PortfolioAiAssistInputSchema = PortfolioAiAssistConfigSchema.partia
 export type PortfolioAiAssistInput = z.infer<typeof PortfolioAiAssistInputSchema>;
 
 /**
- * 动量狙击（`momentum_sniper` · v2.0）可选 AI 指挥官终审开关：
- * - 默认完全关闭（0 Token 纯算法全自动狙击：两段式 Top-60 A+ 雷达 + 6 点微观盘口过滤 + 确定性结构止损/仓位审计）；
- * - 开启后仅在候选全部通过雷达、微观盘口与风控审计时，才调用绑定模型做单次轻量化 `APPROVE / REJECT` 终审（绝不改价或越权）。
+ * 动量狙击（`momentum_sniper` · v2.0）AI 指挥官操盘配置（1:1 复刻 Solo Commander V2）：
+ * - 默认开启（`enabled: true`）：平时 3m 雷达保持 0 Token 静默扫描，仅当扫出流动性达标的 A+ 标的时唤醒 AI 指挥官，
+ *   喂入完整 1D/4H/1H/15m/1m K 线 + Top-20/50 盘口墙 + BTC 走势 + 资金费/基差，由 AI 亲自决定
+ *   `ENTER_NOW / ENTER_LIMIT / WAIT / REJECT` 并指定结构止损位 SL（再过确定性 `solo_tools` 硬审计与 30s 机械 TP1→BE+→Shelf2 托管）；
+ * - 也可显式关闭（`enabled: false`）切换为 0 Token 纯算法对照模式。
  */
 export const SniperAiConfirmConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  timeoutSeconds: z.number().int().min(5).max(60).default(20),
-  fallbackOnError: z.enum(['approve', 'reject']).default('approve'),
+  enabled: z.boolean().default(true),
+  timeoutSeconds: z.number().int().min(10).max(120).default(45),
+  fallbackOnError: z.enum(['approve', 'reject']).default('reject'),
 });
 /** @public 公共契约：动量狙击可选 AI 指挥官终审完整配置类型（与 `SniperAiConfirmConfigSchema` 成对）。 */
 export type SniperAiConfirmConfig = z.infer<typeof SniperAiConfirmConfigSchema>;
@@ -1748,6 +1750,11 @@ export function buildPortfolioQuantDefaultConfig(
     description:
       `自研四引擎分舱控波量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION}：Carry 3.0 24h分批 + Trend 3.0 + CSMOM 5d + 量价秩序流突破 · Dual-Pod 控波与方向优先回撤制动 · 零 LLM）`,
     tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
+    sniperAiConfirm: {
+      enabled: true,
+      timeoutSeconds: 45,
+      fallbackOnError: 'reject',
+    },
     managedRiskProfile: spec.id,
     coinSource: {
       sourceType: 'coinpool',
@@ -2096,6 +2103,11 @@ export function buildMomentumSniperDefaultConfig(
     description:
       `三周期 A+ 动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}：Top-60 4H=1H=15m 顺势雷达 + 6 点深度/卖墙/BTC 盘口过滤 + 逐仓结构止损 + TP1 45% 落袋转 BE+ / Shelf2 锁 TP1 / TP2 奔跑 · 默认 0 Token）`,
     tradingMode: spec.id === 'conservative' ? 'conservative' : 'aggressive',
+    sniperAiConfirm: {
+      enabled: true,
+      timeoutSeconds: 45,
+      fallbackOnError: 'reject',
+    },
     managedRiskProfile: spec.id,
     coinSource: {
       sourceType: 'coinpool',

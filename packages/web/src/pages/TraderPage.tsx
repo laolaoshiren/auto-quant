@@ -2134,14 +2134,14 @@ export function TraderPage() {
             className="flex min-w-0 items-center gap-1.5"
             title={
               trader.sniperAiConfirmEnabled
-                ? `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）${sniperSummary} + 可选 AI 指挥官终审（模型：${model?.model || '已绑定'}）：仅在入场前做单次 APPROVE/REJECT 复核。`
-                : `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）${sniperSummary}，零 LLM 消耗。`
+                ? `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 原版 Solo Commander V2）${sniperSummary} + AI 指挥官操盘（模型：${model?.model || '已绑定'}）：平时 0-Token 扫雷达，命中后看 1D–1m 全周期 K 线与盘口墙决策。`
+                : `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 纯算法对照）${sniperSummary}，零 LLM 消耗。`
             }
           >
             {trader.sniperAiConfirmEnabled ? (
               <>
                 <span className="shrink-0 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[11px] leading-tight text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800">
-                  AI 终审
+                  AI 指挥官
                 </span>
                 <span className="min-w-0 truncate text-ink-mid">
                   {modelShortName || model?.label || `${MOMENTUM_SNIPER_BRAND_NAME} · ${MOMENTUM_SNIPER_ENGINE_VERSION}`}
@@ -2768,9 +2768,12 @@ export function TraderPage() {
                       value: 'sniper_cockpit',
                       label: '狙击雷达',
                       badge:
-                        (sniperStateQuery.data?.positions.length ?? 0) > 0 ? (
+                        ((sniperStateQuery.data?.positions.length ?? 0) +
+                          (sniperStateQuery.data?.pendingEntriesCount ?? 0)) >
+                        0 ? (
                           <span className="num rounded-full bg-rose-500/18 px-1.5 py-px text-[10px] font-semibold text-rose-300 [[data-skin='light']_&]:text-rose-800">
-                            {sniperStateQuery.data?.positions.length}
+                            {(sniperStateQuery.data?.positions.length ?? 0) +
+                              (sniperStateQuery.data?.pendingEntriesCount ?? 0)}
                           </span>
                         ) : (sniperStateQuery.data?.radarCandidates.length ?? 0) > 0 ? (
                           <span className="num rounded-full bg-base-750 px-1.5 py-px text-[10px] font-semibold text-ink-mid">

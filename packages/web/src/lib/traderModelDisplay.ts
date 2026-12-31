@@ -105,9 +105,9 @@ export function resolveTraderModelDisplay(
         return {
           kind: 'loading',
           name: '—',
-          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审`,
-          title: `正在加载${MOMENTUM_SNIPER_BRAND_NAME} AI 指挥官终审模型信息…`,
-          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} momentum_sniper ai终审`,
+          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 指挥官`,
+          title: `正在加载${MOMENTUM_SNIPER_BRAND_NAME} AI 指挥官操盘模型信息…`,
+          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} momentum_sniper ai指挥官`,
         };
       }
       const matched =
@@ -120,24 +120,24 @@ export function resolveTraderModelDisplay(
         return {
           kind: 'custom',
           name: parts.leaf || matched.label || matched.provider,
-          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审${via ? ` · ${via}` : ''}`,
-          title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）+ AI 指挥官终审：${via ? `${via} · ` : ''}${matched.model}`,
-          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai终审 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
+          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 指挥官${via ? ` · ${via}` : ''}`,
+          title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）AI 指挥官操盘：${via ? `${via} · ` : ''}${matched.model}（平时 0-Token 扫雷达，命中 A+ 后看 1D–1m 全周期 K 线与盘口墙决策）`,
+          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai指挥官 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
         };
       }
-      const def = formatDefaultDisplay(models, defaultAiModelId, `（${MOMENTUM_SNIPER_BRAND_NAME} AI 终审）`);
+      const def = formatDefaultDisplay(models, defaultAiModelId, `（${MOMENTUM_SNIPER_BRAND_NAME} AI 指挥官）`);
       return {
         ...def,
-        sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审 · ${def.sub}`,
-        searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai终审 ${def.searchText}`,
+        sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 指挥官 · ${def.sub}`,
+        searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai指挥官 ${def.searchText}`,
       };
     }
     return {
       kind: 'none',
       name: '0 Token',
       sub: `${MOMENTUM_SNIPER_BRAND_NAME} · ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
-      title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}：Top-60 三周期 A+ 雷达 + 6 点微观盘口过滤 + TP1 落袋转 BE+ / Shelf2 锁 TP1）零 LLM、零 Token 消耗`,
-      searchText: `0 token 动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} sniper momentum_sniper 三周期 狙击`,
+      title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} 纯算法对照：Top-60 三周期 A+ 雷达 + 6 点微观盘口过滤 + TP1 落袋转 BE+ / Shelf2 锁 TP1）零 LLM、零 Token 消耗`,
+      searchText: `0 token 动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} sniper momentum_sniper 三周期 狙击 纯算法`,
     };
   }
 

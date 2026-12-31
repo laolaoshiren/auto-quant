@@ -3225,7 +3225,25 @@ export interface SniperPositionPlanView {
   shelf2TrailedAt: string | null;
 }
 
-/** 动量狙击全市场 Top-60 两段式 A+ 雷达候选及其 6 点微观盘口/风控审核结果。 */
+/** 动量狙击限价挂单（ENTER_LIMIT 回踩平台单）在途计划视图。 */
+export interface SniperPendingEntryView {
+  symbol: string;
+  side: PositionSide;
+  limitPrice: number;
+  markPrice: number;
+  qty: number;
+  leverage: number;
+  initialSl: number;
+  tp1Price: number;
+  tp2Price: number;
+  initialRiskUsd: number;
+  thesis: string;
+  placedAt: string;
+  elapsedMinutes: number;
+  maxWaitMinutes: number;
+}
+
+/** 动量狙击全市场 Top-60 两段式 A+ 雷达候选及其 6 点微观盘口/AI 指挥官/风控审核结果。 */
 export interface SniperRadarCandidateView {
   symbol: string;
   side: PositionSide;
@@ -3245,7 +3263,17 @@ export interface SniperRadarCandidateView {
   top20DepthUsd: number | null;
   top20Imb: number | null;
   spreadBps: number | null;
-  status: 'entered' | 'micro_rejected' | 'audit_rejected' | 'ai_rejected' | 'slot_full' | 'radar_only';
+  status:
+    | 'entered'
+    | 'limit_placed'
+    | 'ai_wait'
+    | 'micro_rejected'
+    | 'audit_rejected'
+    | 'ai_rejected'
+    | 'slot_full'
+    | 'radar_only';
+  aiAction?: 'ENTER_NOW' | 'ENTER_LIMIT' | 'WAIT' | 'REJECT' | null;
+  entryType?: 'market' | 'limit' | null;
   detail: string;
   suggestedSl: number | null;
   suggestedTp1: number | null;
@@ -3272,6 +3300,7 @@ export interface SniperOverview {
   openHeatPct: number;
   maxHeatPct: number;
   openPositionsCount: number;
+  pendingEntriesCount: number;
   freeRolledCount: number;
   maxPositions: number;
   btcContext: {
@@ -3283,6 +3312,7 @@ export interface SniperOverview {
     tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
   } | null;
   positions: SniperPositionPlanView[];
+  pendingEntries: SniperPendingEntryView[];
   radarCandidates: SniperRadarCandidateView[];
   stats: {
     totalScans: number;
@@ -3290,7 +3320,9 @@ export interface SniperOverview {
     microRejects: number;
     auditRejects: number;
     aiRejects: number;
+    aiWaits: number;
     entriesPlaced: number;
+    limitEntriesPlaced: number;
     tp1BankedCount: number;
     shelf2LockedCount: number;
     tp2GrandSlamCount: number;

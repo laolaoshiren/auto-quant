@@ -288,7 +288,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const isPortfolioMode = isPortfolioQuant(parsed.data.mode);
     const isSniperMode = isMomentumSniper(parsed.data.mode);
     const v4WantsAiAssist = isPortfolioMode && parsed.data.portfolioAiAssist?.enabled === true;
-    const sniperWantsAiConfirm = isSniperMode && parsed.data.sniperAiConfirm?.enabled === true;
+    const sniperWantsAiConfirm = isSniperMode && parsed.data.sniperAiConfirm?.enabled !== false;
     if (parsed.data.portfolioAiAssist?.enabled === true && !isPortfolioMode) {
       throw new AppError(
         '「AI 投委协同（portfolioAiAssist）」仅适用于量化组合（portfolio_quant）模式。',

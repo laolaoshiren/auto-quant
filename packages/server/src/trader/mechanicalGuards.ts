@@ -67,7 +67,10 @@ export async function runMechanicalGuardTick(input: {
   if (input.settleDryRunPositions && positionStore.open(input.traderId).length > 0) {
     await input.settleDryRunPositions().catch(() => undefined);
   }
-  if (input.applySniperGuard && positionStore.open(input.traderId).length > 0) {
+  if (
+    input.applySniperGuard &&
+    (positionStore.open(input.traderId).length > 0 || positionStore.pending(input.traderId).length > 0)
+  ) {
     await input.applySniperGuard().catch(() => undefined);
   }
   await input.applyBreakevenGuard().catch(() => undefined);

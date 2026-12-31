@@ -1536,6 +1536,7 @@ export class AutoTrader {
                   registry: this.deps.registry,
                   emit: (level, message) => this.emit(level, message),
                   executeReduce: (dec) => this.executeReduce(dec),
+                  executeCancelPending: (dec) => this.executeCancelPending(dec),
                   replaceProtection: (input) => this.replaceProtection(input),
                 })
             : undefined,
@@ -3400,6 +3401,7 @@ export class AutoTrader {
           recordEquity: (acc, pos) => this.recordEquity(acc, pos),
           executeClose: (dec, rsn) => this.executeClose(dec, rsn),
           executeReduce: (dec) => this.executeReduce(dec),
+          executeCancelPending: (dec) => this.executeCancelPending(dec),
           executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
           replaceProtection: (input) => this.replaceProtection(input),
           isStopping: () => this.stopRequested,

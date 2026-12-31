@@ -502,8 +502,8 @@ const MODE_OPTIONS: ReadonlyArray<{
   {
     id: 'momentum_sniper',
     label: MODE_LABEL.momentum_sniper,
-    desc: 'Top-60 三周期 A+ 雷达 · 6点盘口过滤 · TP1 45%落袋转BE+奔跑',
-    badge: `V2 移植 · ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
+    desc: 'Solo Commander V2 · 0-Token 雷达唤醒 AI 看全周期 1D–1m K线与盘口墙操盘',
+    badge: `AI 指挥官 · ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
     badgeTone: 'warn',
     icon: Crosshair,
   },
@@ -566,7 +566,7 @@ export function NewTraderModal({
   );
   const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
   const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
-  const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(false);
+  const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(true);
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
   const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -624,7 +624,7 @@ export function NewTraderModal({
     }
     if (isMomentumSniper(nextMode)) {
       setCycleIntervalMinutes(MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES);
-      setSniperAiConfirmEnabled(false);
+      setSniperAiConfirmEnabled(true);
       setV4AiAssistEnabled(false);
       setAiModelId('');
       return;
@@ -666,7 +666,7 @@ export function NewTraderModal({
     setManagedRiskProfile(DEFAULT_PORTFOLIO_QUANT_PROFILE);
     setV4AiAssistEnabled(false);
     setV4EventDefenseEnabled(true);
-    setSniperAiConfirmEnabled(false);
+    setSniperAiConfirmEnabled(true);
     setPaperBalance('1000');
     setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
     setExperimentalLiveAck(false);
@@ -764,10 +764,10 @@ export function NewTraderModal({
               },
             }
           : {}),
-        ...(sniperUsesAi
+        ...(isMomentumSniper(mode)
           ? {
               sniperAiConfirm: {
-                enabled: true,
+                enabled: sniperAiConfirmEnabled,
               },
             }
           : {}),
@@ -1028,7 +1028,7 @@ export function NewTraderModal({
                     {mode === 'portfolio_quant'
                       ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位（${PORTFOLIO_QUANT_ENGINE_VERSION} · 零 LLM · 双池控波 · 运行中可热切换）`
                       : mode === 'momentum_sniper'
-                        ? `${MOMENTUM_SNIPER_BRAND_NAME}风控档位（${MOMENTUM_SNIPER_ENGINE_VERSION} · 零 LLM · 三周期 A+ 雷达 · 运行中可热切换）`
+                        ? `${MOMENTUM_SNIPER_BRAND_NAME}风控档位（${MOMENTUM_SNIPER_ENGINE_VERSION} · 原版 Solo Commander V2 · 运行中可热切换）`
                         : mode === 'quant'
                           ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
                           : '智能托管护栏档位对比（运行中可随时热切换）'}
@@ -1039,7 +1039,7 @@ export function NewTraderModal({
                     </Badge>
                   ) : mode === 'momentum_sniper' ? (
                     <Badge tone={sniperAiConfirmEnabled ? 'accent' : 'up'} className="num">
-                      {sniperAiConfirmEnabled ? 'A+ 雷达 + AI 指挥官终审' : '0 Token · 三周期 A+ · TP1落袋转BE+'}
+                      {sniperAiConfirmEnabled ? 'AI 指挥官 · 全周期看盘' : '0 Token · 纯算法对照'}
                     </Badge>
                   ) : mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -1117,16 +1117,16 @@ export function NewTraderModal({
                   return (
                     <>
                       <p className="text-[11px] leading-relaxed text-ink-lo">
-                        每 {MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES}m 扫描全市场 Top-60 流动性合约：4H=1H=15m 三周期 A+ 动量筛选 + 6 点深度/卖墙/BTC/资金费盘口过滤 + 防插针结构止损（{sniperSpec.minSlPct}%–{sniperSpec.maxSlPct}% · 强平 ≥{sniperSpec.minLiqToSlRatio}×SL）+ 30s 机械 TP1(+{sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+{sniperSpec.tp2R}R)。
+                        每 {MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES}m 以 0-Token 扫描全市场 Top-60（4H=1H=15m 三周期 A+ 共振）；命中后唤醒 AI 指挥官看完整 1D–1m K 线、波段拐点、Top-50 盘口墙与 BTC 走势，由 AI 亲自决定立刻吃单 / 回踩平台限价单 / 观察等待 / 否决并指定结构止损位 SL，再过 solo_tools 硬审计（强平 ≥{sniperSpec.minLiqToSlRatio}×SL）与 30s 机械 TP1(+{sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+{sniperSpec.tp2R}R)。
                       </p>
                       <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
                         <label className="flex cursor-pointer items-start justify-between gap-3">
                           <div className="min-w-0">
                             <div className="text-xs font-medium text-ink-hi">
-                              接入 AI 指挥官终审（可选）
+                              启用 AI 指挥官操盘（1:1 复刻原版 · 推荐）
                             </div>
                             <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                              默认关闭 = 100% 纯算法 0 Token 自动狙击；开启后仅在候选通过雷达、微观盘口与风控审计时，请 AI 做单次 APPROVE/REJECT 终审（绝不改价或改仓位）。
+                              默认开启：平时 0-Token 静默扫雷达，仅扫出 A+ 信号时才调用下方模型深度看盘（可自由切换不同模型同场赛马）；取消勾选则切为 0-Token 纯算法对照模式。
                             </div>
                           </div>
                           <input
@@ -1145,7 +1145,7 @@ export function NewTraderModal({
                               defaultAiModelId={catalog?.defaultAiModelId ?? null}
                               allowDefault
                               onNavigateModels={onClose}
-                              helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                              helperText="可任选已添加的强推理模型（如 Gemini、DeepSeek、MiniMax、Claude 等）同档位赛马测试；留空则跟随全局默认模型。"
                               compact
                             />
                           </div>

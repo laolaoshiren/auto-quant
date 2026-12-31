@@ -59,7 +59,7 @@ export const MODE_HINT: Record<TraderMode, string> = {
   portfolio_quant:
     `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} · 0 Token · 旗舰智能动态档）：资金费套利 3.0（24h 分批）+ 宏观趋势 3.0（24h）+ 5日横截面动量（24h）+ 资金流突破（24h），Dual-Pod 分舱控波、方向优先回撤制动、危机贝塔护盾、16%–24% 波动自适应止损与智能挂单省费`,
   momentum_sniper:
-    `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 默认 0 Token · 可选 AI 终审）：移植自实盘验证的 Solo Commander V2，Top-60 三周期（4H=1H=15m）A+ 雷达 + 6 点深度/卖墙/BTC 盘口过滤 + 逐仓防插针结构止损 + TP1 落袋 45% 转 BE+ / Shelf2 锁 TP1 / TP2 奔跑 + 连亏 2 笔自动降档冷却`,
+    `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 原版 Solo Commander V2）：平时 0-Token Top-60 三周期（4H=1H=15m）A+ 雷达静默扫描，命中后唤醒所选 AI 指挥官审阅 1D–1m 全周期 K 线、盘口墙与 BTC 走势亲自决定吃单/回踩限价/等待并定结构止损（可关闭切为 0-Token 纯算法对照），开仓后 30s 机械 TP1 落袋 45% 转 BE+ → Shelf2 锁 TP1 → TP2 奔跑`,
 };
 
 /** 页面名登记（导航、标题、返回链接、FAQ 全部取这里）。 */
