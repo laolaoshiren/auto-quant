@@ -3,9 +3,14 @@ import { Link } from 'react-router-dom';
 import {
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
+  DEFAULT_MOMENTUM_SNIPER_PROFILE,
   DEFAULT_PORTFOLIO_QUANT_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
+  MOMENTUM_SNIPER_PROFILES,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES,
   PORTFOLIO_QUANT_ENGINE_VERSION,
@@ -14,8 +19,10 @@ import {
   isAiDriven,
   isAiNative,
   isManagedRiskProfileId,
+  isMomentumSniper,
   isPortfolioQuant,
   isPortfolioQuantProfileId,
+  momentumSniperProfileFor,
   portfolioQuantProfileFor,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
@@ -24,7 +31,7 @@ import {
   type TraderMode,
   type TraderRiskProfileId,
 } from '@aq/shared';
-import { Activity, Bot, Check, Cpu, Flame, FlaskConical, Layers, Lock, Scale, Shield, Sparkles, TriangleAlert } from 'lucide-react';
+import { Activity, Bot, Check, Cpu, Crosshair, Flame, FlaskConical, Layers, Lock, Scale, Shield, Sparkles, TriangleAlert } from 'lucide-react';
 import {
   api,
   type AiModelRow,
@@ -308,6 +315,96 @@ export function RiskProfileComparisonCards({
     );
   }
 
+  if (mode !== undefined && isMomentumSniper(mode)) {
+    const safeSniperValue: ManagedRiskProfileId = isManagedRiskProfileId(value)
+      ? value
+      : DEFAULT_MOMENTUM_SNIPER_PROFILE;
+    return (
+      <div
+        role="radiogroup"
+        aria-label={`${MOMENTUM_SNIPER_BRAND_NAME}风控档位`}
+        className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+      >
+        {MANAGED_RISK_PROFILE_IDS.map((id) => {
+          const spec = MOMENTUM_SNIPER_PROFILES[id];
+          const Icon = PROFILE_ICON[id];
+          const active = safeSniperValue === id;
+          const isV2Original = id === DEFAULT_MOMENTUM_SNIPER_PROFILE;
+          return (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={disabled}
+              title={managedRiskProfileTitle(id, mode)}
+              onClick={() => onChange(id)}
+              className={cn(
+                'flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition',
+                active
+                  ? "border-rose-400 bg-rose-500/12 shadow-sm [[data-skin='light']_&]:border-rose-600 [[data-skin='light']_&]:bg-rose-500/10"
+                  : 'border-base-700 bg-base-850/70 hover:border-base-600 hover:bg-base-850',
+                disabled && 'cursor-not-allowed opacity-55',
+              )}
+            >
+              <div className="flex w-full items-center justify-between gap-1.5">
+                <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-semibold text-ink-strong">
+                  <Icon
+                    aria-hidden
+                    className={cn(
+                      'h-3.5 w-3.5 shrink-0',
+                      active
+                        ? "text-rose-300 [[data-skin='light']_&]:text-rose-700"
+                        : 'text-ink-lo',
+                    )}
+                  />
+                  <span className="truncate">{spec.shortLabel}</span>
+                  {isV2Original && (
+                    <span className="shrink-0 rounded border border-rose-400/45 bg-rose-500/16 px-1 py-0 text-[10px] font-medium leading-tight text-rose-300 [[data-skin='light']_&]:border-rose-700/35 [[data-skin='light']_&]:bg-rose-500/12 [[data-skin='light']_&]:text-rose-800">
+                      V2原版
+                    </span>
+                  )}
+                </span>
+                <span
+                  aria-hidden
+                  className={cn(
+                    'flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
+                    active
+                      ? "border-rose-400 bg-rose-500 text-white [[data-skin='light']_&]:border-rose-700 [[data-skin='light']_&]:bg-rose-700"
+                      : 'border-base-600 bg-base-900',
+                  )}
+                >
+                  {active && <Check className="h-2.5 w-2.5" />}
+                </span>
+              </div>
+
+              <div className="w-full space-y-0.5 border-t border-base-750/80 pt-1.5 text-[11px]">
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>单笔风险</span>
+                  <span className="num font-semibold text-ink-hi">
+                    {spec.targetRiskPct}%（冷却 {spec.cooldownRiskPct}%）
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-ink-mid">
+                  <span>热力 · 槽位</span>
+                  <span className="num font-semibold text-ink-hi">
+                    ≤{spec.maxHeatPct}% · {spec.maxPositions}仓
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-ink-lo">
+                  <span>逐仓 · 强平垫</span>
+                  <span className="num">
+                    {spec.minLeverage}–{spec.maxLeverage}× · ≥{spec.minLiqToSlRatio}×SL
+                  </span>
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    );
+  }
+
   const safeManagedValue: ManagedRiskProfileId = isManagedRiskProfileId(value)
     ? value
     : DEFAULT_MANAGED_RISK_PROFILE;
@@ -403,6 +500,14 @@ const MODE_OPTIONS: ReadonlyArray<{
     icon: Layers,
   },
   {
+    id: 'momentum_sniper',
+    label: MODE_LABEL.momentum_sniper,
+    desc: 'Top-60 三周期 A+ 雷达 · 6点盘口过滤 · TP1 45%落袋转BE+奔跑',
+    badge: `V2 移植 · ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
+    badgeTone: 'warn',
+    icon: Crosshair,
+  },
+  {
     id: 'ai_managed',
     label: MODE_LABEL.ai_managed,
     desc: 'AI 自主选币与调参（旧 15m 路线）',
@@ -461,6 +566,7 @@ export function NewTraderModal({
   );
   const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
   const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
+  const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(false);
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
   const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -512,6 +618,14 @@ export function NewTraderModal({
       setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
       setV4AiAssistEnabled(false);
       setV4EventDefenseEnabled(true);
+      setSniperAiConfirmEnabled(false);
+      setAiModelId('');
+      return;
+    }
+    if (isMomentumSniper(nextMode)) {
+      setCycleIntervalMinutes(MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES);
+      setSniperAiConfirmEnabled(false);
+      setV4AiAssistEnabled(false);
       setAiModelId('');
       return;
     }
@@ -524,7 +638,10 @@ export function NewTraderModal({
       setAiModelId('');
       return;
     }
-    if (isPortfolioQuant(mode) && cycleIntervalMinutes === PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES) {
+    if (
+      (isPortfolioQuant(mode) && cycleIntervalMinutes === PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES) ||
+      (isMomentumSniper(mode) && cycleIntervalMinutes === MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES)
+    ) {
       setCycleIntervalMinutes(15);
     }
     if (isAiNative(mode) && paperBalance === String(AI_NATIVE_DEFAULT_PAPER_BALANCE)) {
@@ -549,6 +666,7 @@ export function NewTraderModal({
     setManagedRiskProfile(DEFAULT_PORTFOLIO_QUANT_PROFILE);
     setV4AiAssistEnabled(false);
     setV4EventDefenseEnabled(true);
+    setSniperAiConfirmEnabled(false);
     setPaperBalance('1000');
     setCycleIntervalMinutes(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
     setExperimentalLiveAck(false);
@@ -625,8 +743,9 @@ export function NewTraderModal({
     setBusy(true);
     try {
       const v4UsesAi = isPortfolioQuant(mode) && v4AiAssistEnabled;
+      const sniperUsesAi = isMomentumSniper(mode) && sniperAiConfirmEnabled;
       const resolvedModelId =
-        (usesModelPicker || v4UsesAi) && aiModelId !== '' ? Number(aiModelId) : undefined;
+        (usesModelPicker || v4UsesAi || sniperUsesAi) && aiModelId !== '' ? Number(aiModelId) : undefined;
 
       const safeRiskProfile = normalizeRiskProfileForMode(managedRiskProfile, mode);
       const manualEquity = equityPayload(equity);
@@ -642,6 +761,13 @@ export function NewTraderModal({
               portfolioAiAssist: {
                 enabled: true,
                 eventDefenseEnabled: v4EventDefenseEnabled,
+              },
+            }
+          : {}),
+        ...(sniperUsesAi
+          ? {
+              sniperAiConfirm: {
+                enabled: true,
               },
             }
           : {}),
@@ -743,7 +869,9 @@ export function NewTraderModal({
                         active
                           ? option.id === 'ai_native'
                             ? "border-violet-400 bg-violet-500/12 shadow-sm [[data-skin='light']_&]:border-violet-600 [[data-skin='light']_&]:bg-violet-500/10"
-                            : 'border-accent bg-accent/10 shadow-sm'
+                            : option.id === 'momentum_sniper'
+                              ? "border-rose-400 bg-rose-500/12 shadow-sm [[data-skin='light']_&]:border-rose-600 [[data-skin='light']_&]:bg-rose-500/10"
+                              : 'border-accent bg-accent/10 shadow-sm'
                           : 'border-base-700 bg-base-850/60 hover:border-base-600 hover:bg-base-850',
                       )}
                     >
@@ -756,7 +884,9 @@ export function NewTraderModal({
                               active
                                 ? option.id === 'ai_native'
                                   ? "text-violet-300 [[data-skin='light']_&]:text-violet-700"
-                                  : 'text-accent'
+                                  : option.id === 'momentum_sniper'
+                                    ? "text-rose-300 [[data-skin='light']_&]:text-rose-700"
+                                    : 'text-accent'
                                 : 'text-ink-lo',
                             )}
                           />
@@ -897,13 +1027,19 @@ export function NewTraderModal({
                   <span className="font-medium text-ink-hi">
                     {mode === 'portfolio_quant'
                       ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位（${PORTFOLIO_QUANT_ENGINE_VERSION} · 零 LLM · 双池控波 · 运行中可热切换）`
-                      : mode === 'quant'
-                        ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
-                        : '智能托管护栏档位对比（运行中可随时热切换）'}
+                      : mode === 'momentum_sniper'
+                        ? `${MOMENTUM_SNIPER_BRAND_NAME}风控档位（${MOMENTUM_SNIPER_ENGINE_VERSION} · 零 LLM · 三周期 A+ 雷达 · 运行中可热切换）`
+                        : mode === 'quant'
+                          ? '纯量化风控护栏档位（零 LLM · 运行中可随时热切换）'
+                          : '智能托管护栏档位对比（运行中可随时热切换）'}
                   </span>
                   {mode === 'portfolio_quant' ? (
                     <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
                       {v4AiAssistEnabled ? '四引擎 + AI 投委协同' : '零 LLM · 四引擎 · 双池控波 · 智能挂单 2.0'}
+                    </Badge>
+                  ) : mode === 'momentum_sniper' ? (
+                    <Badge tone={sniperAiConfirmEnabled ? 'accent' : 'up'} className="num">
+                      {sniperAiConfirmEnabled ? 'A+ 雷达 + AI 指挥官终审' : '0 Token · 三周期 A+ · TP1落袋转BE+'}
                     </Badge>
                   ) : mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -960,6 +1096,48 @@ export function NewTraderModal({
                                 className="h-3.5 w-3.5 shrink-0 accent-accent"
                               />
                             </label>
+                            <ModelCascadePicker
+                              value={aiModelId}
+                              onChange={setAiModelId}
+                              providers={providerRows}
+                              defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                              allowDefault
+                              onNavigateModels={onClose}
+                              helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                              compact
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
+                {mode === 'momentum_sniper' && (() => {
+                  const sniperSpec = momentumSniperProfileFor(managedRiskProfile);
+                  return (
+                    <>
+                      <p className="text-[11px] leading-relaxed text-ink-lo">
+                        每 {MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES}m 扫描全市场 Top-60 流动性合约：4H=1H=15m 三周期 A+ 动量筛选 + 6 点深度/卖墙/BTC/资金费盘口过滤 + 防插针结构止损（{sniperSpec.minSlPct}%–{sniperSpec.maxSlPct}% · 强平 ≥{sniperSpec.minLiqToSlRatio}×SL）+ 30s 机械 TP1(+{sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+{sniperSpec.tp2R}R)。
+                      </p>
+                      <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
+                        <label className="flex cursor-pointer items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-ink-hi">
+                              接入 AI 指挥官终审（可选）
+                            </div>
+                            <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
+                              默认关闭 = 100% 纯算法 0 Token 自动狙击；开启后仅在候选通过雷达、微观盘口与风控审计时，请 AI 做单次 APPROVE/REJECT 终审（绝不改价或改仓位）。
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={sniperAiConfirmEnabled}
+                            onChange={(e) => setSniperAiConfirmEnabled(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                          />
+                        </label>
+                        {sniperAiConfirmEnabled && (
+                          <div className="rounded-md border border-rose-500/30 bg-base-900/55 p-2.5">
                             <ModelCascadePicker
                               value={aiModelId}
                               onChange={setAiModelId}

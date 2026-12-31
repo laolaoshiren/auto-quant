@@ -1,16 +1,21 @@
 import {
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   StrategyConfigSchema,
   buildAiNativeDefaultConfig,
+  buildMomentumSniperDefaultConfig,
   buildPortfolioQuantDefaultConfig,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  clampMomentumSniperConfig,
   clampPortfolioQuantConfig,
   defaultStrategyConfig,
   isAiDriven,
   isAiNative,
+  isMomentumSniper,
   isPortfolioAiAssistEnabled,
   isPortfolioQuant,
+  isSniperAiConfirmEnabled,
   normalizeLlmProtocol,
   resolveFallbackTokenPricing,
   usesManagedRadar,
@@ -2046,9 +2051,11 @@ export class TraderManager {
       }
       const config: StrategyConfig = isPortfolioQuant(trader.mode)
         ? buildPortfolioQuantDefaultConfig()
-        : isAiNative(trader.mode)
-          ? buildAiNativeDefaultConfig()
-          : this.configOf(strategyRecord);
+        : isMomentumSniper(trader.mode)
+          ? buildMomentumSniperDefaultConfig()
+          : isAiNative(trader.mode)
+            ? buildAiNativeDefaultConfig()
+            : this.configOf(strategyRecord);
 
       /* --- Model -------------------------------------------------------- */
       /*
@@ -2063,7 +2070,9 @@ export class TraderManager {
       let client: LlmClient;
       let modelConfig: ReturnType<typeof aiModels.get>;
       const v4ParsedAgentCfg = (() => {
-        if (!isPortfolioQuant(trader.mode) || !trader.agentConfigJson) return null;
+        if ((!isPortfolioQuant(trader.mode) && !isMomentumSniper(trader.mode)) || !trader.agentConfigJson) {
+          return null;
+        }
         try {
           const parsed = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
           return parsed.success ? parsed.data : null;
@@ -2073,14 +2082,23 @@ export class TraderManager {
       })();
       const v4UsesAiAssist =
         trader.mode === 'portfolio_quant' && isPortfolioAiAssistEnabled(v4ParsedAgentCfg);
+      const sniperUsesAiConfirm =
+        trader.mode === 'momentum_sniper' && isSniperAiConfirmEnabled(v4ParsedAgentCfg);
 
-      if (trader.mode === 'quant' || (trader.mode === 'portfolio_quant' && !v4UsesAiAssist)) {
+      if (
+        trader.mode === 'quant' ||
+        (trader.mode === 'portfolio_quant' && !v4UsesAiAssist) ||
+        (trader.mode === 'momentum_sniper' && !sniperUsesAiConfirm)
+      ) {
         const isV4 = trader.mode === 'portfolio_quant';
+        const isSniper = trader.mode === 'momentum_sniper';
         const quantNoopError = (): never => {
           throw new Error(
             isV4
               ? '量化组合模式（portfolio_quant）禁止调用 LLM 客户端'
-              : '纯量化模式（quant）禁止调用 LLM 客户端',
+              : isSniper
+                ? '动量狙击模式（momentum_sniper）未开启 AI 终审，禁止调用 LLM 客户端'
+                : '纯量化模式（quant）禁止调用 LLM 客户端',
           );
         };
         client = {
@@ -2088,20 +2106,27 @@ export class TraderManager {
           chat: async () => quantNoopError(),
           testConnection: async () => ({
             ok: true,
-            message: isV4 ? `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION} · 零 LLM）` : '纯量化确定性引擎（零 LLM）',
+            message: isV4
+              ? `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION} · 零 LLM）`
+              : isSniper
+                ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION} · 零 LLM）`
+                : '纯量化确定性引擎（零 LLM）',
             latencyMs: 0,
           }),
         } as unknown as LlmClient;
         checks.push({
-          name: '量化引擎',
+          name: isSniper ? '动量狙击引擎' : '量化引擎',
           severity: 'ok',
           ok: true,
           detail: isV4
             ? `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）全天候分舱控波已就绪（资金费套利 3.0 + 宏观趋势 3.0 + 5日横截面动量 + 资金流突破 · 零 LLM · 零 Token 消耗）。`
-            : '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
+            : isSniper
+              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已就绪：Top-60 三周期 A+ 雷达 + 6 点盘口过滤 + 逐仓结构止损 + TP1 45% 落袋转 BE+ / Shelf2 锁 TP1（零 LLM · 零 Token 消耗）。`
+              : '纯量化确定性引擎已就绪（复用 AI500 v3 雷达与 4 切分 WFO 护栏 · 零 LLM · 零 Token 消耗）。',
           blocking: false,
         });
-      } else if (v4UsesAiAssist) {
+      } else if (v4UsesAiAssist || sniperUsesAiConfirm) {
+        const modeTitle = sniperUsesAiConfirm ? '动量狙击 AI 指挥官终审' : '量化组合 AI 投委协同';
         const targetModelId =
           aiModels.get(trader.aiModelId)?.id ?? resolveExplicitDefaultAiModel()?.id ?? null;
         if (targetModelId !== null) {
@@ -2109,17 +2134,20 @@ export class TraderManager {
           client = built.client;
           modelConfig = built.config;
           checks.push({
-            name: '量化组合 AI 投委协同',
+            name: modeTitle,
             severity: 'ok',
             ok: true,
-            detail: `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
+            detail: sniperUsesAiConfirm
+              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已启用可选 AI 指挥官终审（模型 ${built.config?.model ?? 'AI'} · 仅对过关 A+ 信号单次把关）。`
+              : `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
             blocking: false,
           });
         } else {
-          const detail =
-            '量化组合 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学四引擎运行。';
+          const detail = sniperUsesAiConfirm
+            ? '动量狙击 AI 指挥官终审未找到有效 AI 模型，将按纯算法审计策略降级处理。'
+            : '量化组合 AI 投委协同未找到有效 AI 模型，将自动 Fail-Open 回退为纯数学四引擎运行。';
           checks.push({
-            name: '量化组合 AI 投委协同',
+            name: modeTitle,
             severity: 'warn',
             ok: true,
             detail,
@@ -2315,9 +2343,11 @@ export class TraderManager {
                 ? clampAiManagedHardLimits(parsedAi.data)
                 : isPortfolioQuant(trader.mode)
                   ? clampPortfolioQuantConfig(parsedAi.data)
-                  : isAiNative(trader.mode)
-                    ? clampAiNativeConfig(parsedAi.data)
-                    : parsedAi.data;
+                  : isMomentumSniper(trader.mode)
+                    ? clampMomentumSniperConfig(parsedAi.data)
+                    : isAiNative(trader.mode)
+                      ? clampAiNativeConfig(parsedAi.data)
+                      : parsedAi.data;
             }
           } catch {
             // 坏 JSON 与 schema 不通过走同一条回落路径。
@@ -3333,9 +3363,11 @@ export class TraderManager {
       record?.config ??
       (isPortfolioQuant(trader.mode)
         ? buildPortfolioQuantDefaultConfig()
-        : isAiNative(trader.mode)
-          ? buildAiNativeDefaultConfig()
-          : StrategyConfigSchema.parse({}));
+        : isMomentumSniper(trader.mode)
+          ? buildMomentumSniperDefaultConfig()
+          : isAiNative(trader.mode)
+            ? buildAiNativeDefaultConfig()
+            : StrategyConfigSchema.parse({}));
     const raw = trader.agentConfigJson;
     if (isAiDriven(trader.mode) && typeof raw === 'string' && raw.length > 0) {
       try {
@@ -3345,9 +3377,11 @@ export class TraderManager {
             ? clampAiManagedHardLimits(parsed.data)
             : isPortfolioQuant(trader.mode)
               ? clampPortfolioQuantConfig(parsed.data)
-              : isAiNative(trader.mode)
-                ? clampAiNativeConfig(parsed.data)
-                : parsed.data;
+              : isMomentumSniper(trader.mode)
+                ? clampMomentumSniperConfig(parsed.data)
+                : isAiNative(trader.mode)
+                  ? clampAiNativeConfig(parsed.data)
+                  : parsed.data;
         }
       } catch {
         // 坏 JSON 与 schema 不通过都回落到策略配置 —— 与可达性检查保持一致。
@@ -3637,9 +3671,11 @@ export class TraderManager {
             trader.strategyId === null ? undefined : strategies.get(trader.strategyId);
           const config: StrategyConfig = isPortfolioQuant(trader.mode)
             ? buildPortfolioQuantDefaultConfig()
-            : isAiNative(trader.mode)
-              ? buildAiNativeDefaultConfig()
-              : this.configOf(strategyRecord);
+            : isMomentumSniper(trader.mode)
+              ? buildMomentumSniperDefaultConfig()
+              : isAiNative(trader.mode)
+                ? buildAiNativeDefaultConfig()
+                : this.configOf(strategyRecord);
           const autoTrader = new AutoTrader({
             trader,
             config,

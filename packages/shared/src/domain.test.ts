@@ -807,12 +807,13 @@ test('出厂默认值本身不变 —— 传统策略模式仍然有它自己的
 });
 
 test('★★★ normalizeTraderMode 安全兼容历史已退役的 jev / ai_team 与未知模式码', () => {
-  assert.deepEqual(TRADER_MODES, ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant']);
+  assert.deepEqual(TRADER_MODES, ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant', 'momentum_sniper']);
   assert.equal(normalizeTraderMode('strategy'), 'strategy');
   assert.equal(normalizeTraderMode('ai_managed'), 'ai_managed');
   assert.equal(normalizeTraderMode('quant'), 'quant');
   assert.equal(normalizeTraderMode('ai_native'), 'ai_native');
   assert.equal(normalizeTraderMode('portfolio_quant'), 'portfolio_quant');
+  assert.equal(normalizeTraderMode('momentum_sniper'), 'momentum_sniper');
   assert.equal(normalizeTraderMode('ai_team'), 'strategy');
   assert.equal(normalizeTraderMode('jev'), 'strategy');
   assert.equal(normalizeTraderMode(''), 'strategy');

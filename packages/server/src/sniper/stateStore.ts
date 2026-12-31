@@ -1,0 +1,265 @@
+/**
+ * 动量狙击（v2.0）持久化状态仓储 + 连亏自动冷却状态机 + 实时组合热力计算（`packages/server/src/sniper/stateStore.ts`）
+ *
+ * 复用 `settings` KV 表按 `sniper_state:<traderId>` 隔离持久化（零 SQLite 迁移风险，删机自动清理）：
+ *   - 追踪每笔在途持仓的 3 段式计划（`INITIAL` → `TP1_BANKED_BE` → `SHELF2_LOCKED_TP1`）；
+ *   - 从历史已平仓 `trades` 确定性重建连亏计数与冷却态（连亏 ≥2 笔全损 → 自动降为 2% 冷却档，1 笔 ≥+0.5R 盈利立即恢复标准档）；
+ *   - 已进入 `TP1_BANKED_BE` / `SHELF2_LOCKED_TP1` 或止损已保护至开仓价以上的仓位热力计为 $0，自然释放组合热力槽位。
+ */
+
+import {
+  isPositionStopAtBreakeven,
+  normalizeSymbol,
+  type PositionSide,
+  type SniperPositionStage,
+  type SniperRadarCandidateView,
+  type TradeRecord,
+} from '@aq/shared';
+import { settings } from '../store/repositories.js';
+
+const SNIPER_STATE_PREFIX = 'sniper_state:';
+
+export interface PersistedSniperPositionPlan {
+  symbol: string;
+  side: PositionSide;
+  stage: SniperPositionStage;
+  entryPrice: number;
+  initialQty: number;
+  tp1Qty: number;
+  leverage: number;
+  initialSl: number;
+  bePlusSl: number;
+  tp1Price: number;
+  shelf2Trigger: number;
+  tp2Price: number;
+  initialRiskUsd: number;
+  radarScore: number;
+  atr1hPct: number;
+  basisPct: number | null;
+  top20Imb: number | null;
+  openedAtMs: number;
+  lastGuardAtMs: number;
+  tp1FilledAtMs: number | null;
+  shelf2TrailedAtMs: number | null;
+}
+
+export interface PersistedSniperBtcSnapshot {
+  price: number;
+  chg15mPct: number;
+  chg1hPct: number;
+  bias1h: 'B' | 'S' | 'M';
+  bias15m: 'B' | 'S' | 'M';
+  tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
+}
+
+export interface PersistedSniperStats {
+  totalScans: number;
+  radarHits: number;
+  microRejects: number;
+  auditRejects: number;
+  aiRejects: number;
+  entriesPlaced: number;
+  tp1BankedCount: number;
+  shelf2LockedCount: number;
+  tp2GrandSlamCount: number;
+}
+
+export interface PersistedSniperState {
+  version: 1;
+  cooldownActive: boolean;
+  consecutiveLosses: number;
+  positions: Record<string, PersistedSniperPositionPlan>;
+  lastRadarScanAtMs: number;
+  lastBtcContext: PersistedSniperBtcSnapshot | null;
+  lastRadarCandidates: SniperRadarCandidateView[];
+  stats: PersistedSniperStats;
+  updatedAtMs: number;
+}
+
+export function createEmptySniperState(nowMs = Date.now()): PersistedSniperState {
+  return {
+    version: 1,
+    cooldownActive: false,
+    consecutiveLosses: 0,
+    positions: {},
+    lastRadarScanAtMs: 0,
+    lastBtcContext: null,
+    lastRadarCandidates: [],
+    stats: {
+      totalScans: 0,
+      radarHits: 0,
+      microRejects: 0,
+      auditRejects: 0,
+      aiRejects: 0,
+      entriesPlaced: 0,
+      tp1BankedCount: 0,
+      shelf2LockedCount: 0,
+      tp2GrandSlamCount: 0,
+    },
+    updatedAtMs: nowMs,
+  };
+}
+
+export function readSniperState(traderId: number): PersistedSniperState {
+  try {
+    const raw = settings.get(`${SNIPER_STATE_PREFIX}${traderId}`);
+    if (!raw) return createEmptySniperState();
+    const parsed = JSON.parse(raw) as Partial<PersistedSniperState>;
+    const empty = createEmptySniperState();
+    return {
+      version: 1,
+      cooldownActive: parsed.cooldownActive === true,
+      consecutiveLosses:
+        typeof parsed.consecutiveLosses === 'number' && Number.isFinite(parsed.consecutiveLosses)
+          ? Math.max(0, Math.trunc(parsed.consecutiveLosses))
+          : 0,
+      positions:
+        parsed.positions && typeof parsed.positions === 'object' ? { ...parsed.positions } : {},
+      lastRadarScanAtMs:
+        typeof parsed.lastRadarScanAtMs === 'number' && Number.isFinite(parsed.lastRadarScanAtMs)
+          ? parsed.lastRadarScanAtMs
+          : 0,
+      lastBtcContext: parsed.lastBtcContext ?? null,
+      lastRadarCandidates: Array.isArray(parsed.lastRadarCandidates)
+        ? parsed.lastRadarCandidates.slice(0, 12)
+        : [],
+      stats: {
+        ...empty.stats,
+        ...(parsed.stats && typeof parsed.stats === 'object' ? parsed.stats : {}),
+      },
+      updatedAtMs:
+        typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
+          ? parsed.updatedAtMs
+          : Date.now(),
+    };
+  } catch {
+    return createEmptySniperState();
+  }
+}
+
+export function writeSniperState(traderId: number, state: PersistedSniperState): void {
+  settings.set(`${SNIPER_STATE_PREFIX}${traderId}`, JSON.stringify(state));
+}
+
+export function clearSniperState(traderId: number): void {
+  try {
+    settings.set(`${SNIPER_STATE_PREFIX}${traderId}`, '');
+  } catch {
+    /* 忽略不存在或已关闭库 */
+  }
+}
+
+/**
+ * 根据已平仓成交账本确定性重建连亏计数与冷却状态（跨重启完全自愈）：
+ * - 按 `symbol + openedAt` 归并同一持仓的 TP1 部分落袋与最终平仓净盈亏（避免将 TP1+BE 误判为独立小亏）；
+ * - 任意完整回合净亏 < 0 → `consecutiveLosses += 1`，达到 ≥ 2 激活 `COOLDOWN_TURBO`（2.0% 风险）；
+ * - 冷却期内只要出现 1 笔净盈且 ≥ 0.5R（估算基准 = 2% 权益或盈利 ≥ 1% 初始名义）立即毕业恢复 `NORMAL_TURBO`；
+ * - 正常期内任意净盈回合清零 `consecutiveLosses`。
+ */
+export function reconcileSniperCooldownFromTrades(
+  recentTrades: readonly Pick<
+    TradeRecord,
+    'symbol' | 'openedAt' | 'closedAt' | 'netPnl' | 'closeReason' | 'entryPrice' | 'quantity'
+  >[],
+  referenceEquityUsd: number,
+  normalRiskPct = 4.5,
+  cooldownRiskPct = 2.0,
+): { consecutiveLosses: number; cooldownActive: boolean } {
+  if (recentTrades.length === 0) {
+    return { consecutiveLosses: 0, cooldownActive: false };
+  }
+
+  // 按 symbol + openedAt 聚合整轮持仓（partial + final）
+  interface RoundTripAgg {
+    key: string;
+    lastClosedMs: number;
+    hasFinalClose: boolean;
+    totalNetPnl: number;
+    totalNotional: number;
+  }
+  const byRoundTrip = new Map<string, RoundTripAgg>();
+  for (const t of recentTrades) {
+    const key = `${normalizeSymbol(t.symbol)}:${t.openedAt}`;
+    const closedMs = Date.parse(t.closedAt) || 0;
+    const isPartial = t.closeReason === 'manual_partial';
+    const prev = byRoundTrip.get(key);
+    const notional = Math.abs(t.entryPrice * t.quantity);
+    if (prev) {
+      prev.totalNetPnl += t.netPnl;
+      prev.totalNotional += notional;
+      if (closedMs > prev.lastClosedMs) prev.lastClosedMs = closedMs;
+      if (!isPartial) prev.hasFinalClose = true;
+    } else {
+      byRoundTrip.set(key, {
+        key,
+        lastClosedMs: closedMs,
+        hasFinalClose: !isPartial,
+        totalNetPnl: t.netPnl,
+        totalNotional: notional,
+      });
+    }
+  }
+
+  const completed = [...byRoundTrip.values()]
+    .filter((r) => r.hasFinalClose)
+    .sort((a, b) => a.lastClosedMs - b.lastClosedMs);
+
+  let consecutiveLosses = 0;
+  let cooldownActive = false;
+
+  const safeEq = Math.max(20, Number.isFinite(referenceEquityUsd) ? referenceEquityUsd : 100);
+
+  for (const trip of completed) {
+    if (trip.totalNetPnl < -1e-6) {
+      consecutiveLosses += 1;
+      if (consecutiveLosses >= 2) {
+        cooldownActive = true;
+      }
+    } else if (trip.totalNetPnl > 1e-6) {
+      const estRiskUsd = safeEq * ((cooldownActive ? cooldownRiskPct : normalRiskPct) / 100);
+      const halfRFloor = Math.min(estRiskUsd * 0.5, Math.max(0.25, trip.totalNotional * 0.005));
+      if (cooldownActive) {
+        if (trip.totalNetPnl >= halfRFloor) {
+          cooldownActive = false;
+          consecutiveLosses = 0;
+        }
+      } else {
+        consecutiveLosses = 0;
+      }
+    }
+  }
+
+  return { consecutiveLosses, cooldownActive };
+}
+
+/**
+ * 计算单仓当前仍暴露在外的有效热力（USDT）：
+ * - 已进入 `TP1_BANKED_BE` / `SHELF2_LOCKED_TP1` 或当前止损已在开仓价以上 → 热力为 `0`（免费奔跑槽位）；
+ * - 仍在 `INITIAL` 阶段 → 返回估算最坏止损风险（含 0.10% 费 + 0.05% 滑点）。
+ */
+export function computeSniperPositionActiveHeatUsd(input: {
+  side: PositionSide;
+  entryPrice: number;
+  quantity: number;
+  stopLoss: number | null | undefined;
+  plan?: PersistedSniperPositionPlan | null;
+}): number {
+  const { side, entryPrice, quantity, stopLoss, plan } = input;
+  if (plan && (plan.stage === 'TP1_BANKED_BE' || plan.stage === 'SHELF2_LOCKED_TP1')) {
+    return 0;
+  }
+  if (isPositionStopAtBreakeven({ side, entryPrice, stopLoss })) {
+    return 0;
+  }
+  if (plan && Number.isFinite(plan.initialRiskUsd) && plan.initialRiskUsd > 0) {
+    const qtyScale =
+      plan.initialQty > 0 && quantity > 0 ? Math.min(1, quantity / plan.initialQty) : 1;
+    return Number((plan.initialRiskUsd * qtyScale).toFixed(4));
+  }
+  if (stopLoss && stopLoss > 0 && entryPrice > 0 && quantity > 0) {
+    const slDist = Math.abs(entryPrice - stopLoss);
+    const riskPerUnit = slDist + 0.0005 * (entryPrice + stopLoss) + 0.0005 * entryPrice;
+    return Number((quantity * riskPerUnit).toFixed(4));
+  }
+  return 0;
+}

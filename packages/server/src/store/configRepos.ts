@@ -18,6 +18,7 @@ import {
   LLM_PROVIDERS,
   StrategyConfigSchema,
   isPortfolioAiAssistEnabled,
+  isSniperAiConfirmEnabled,
   normalizeLlmProtocol,
   normalizeTraderMode,
   providerDefaults,
@@ -415,6 +416,16 @@ function hasPortfolioAiAssistRaw(agentConfigJson: string | null | undefined): bo
   }
 }
 
+function hasSniperAiConfirmRaw(agentConfigJson: string | null | undefined): boolean {
+  if (!agentConfigJson) return false;
+  try {
+    const parsed = StrategyConfigSchema.safeParse(JSON.parse(agentConfigJson));
+    return parsed.success && isSniperAiConfirmEnabled(parsed.data);
+  } catch {
+    return false;
+  }
+}
+
 function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProviderModelUsage[]> {
   const map = new Map<number, AiProviderModelUsage[]>();
   const defaultId = defaultModelSettingId();
@@ -445,8 +456,10 @@ function buildUsageMap(runningIds?: ReadonlySet<number>): Map<number, AiProvider
     const mode = normalizeTraderMode(row.mode);
     const portfolioAiAssistEnabled =
       mode === 'portfolio_quant' ? hasPortfolioAiAssistRaw(row.agent_config_json) : false;
-    // 零 LLM 模式（`quant` 与未开启 AI 协同的 `portfolio_quant`）数据库列仅为外键占位，不算真正占用。
-    if (!traderUsesLlm(mode, { portfolioAiAssistEnabled })) continue;
+    const sniperAiConfirmEnabled =
+      mode === 'momentum_sniper' ? hasSniperAiConfirmRaw(row.agent_config_json) : false;
+    // 零 LLM 模式（`quant`、未开 AI 的 `portfolio_quant` / `momentum_sniper`）数据库列仅为外键占位，不算真正占用。
+    if (!traderUsesLlm(mode, { portfolioAiAssistEnabled, sniperAiConfirmEnabled })) continue;
     const usage: AiProviderModelUsage = {
       id: row.id,
       name: row.name,
@@ -486,6 +499,19 @@ function reassignQuantPlaceholdersFor(removedModelIds: readonly number[], fallba
     );
     for (const r of v4Rows) {
       if (hasPortfolioAiAssistRaw(r.agent_config_json)) continue;
+      getDb().run(
+        'UPDATE traders SET ai_model_id = ?, updated_at = ? WHERE id = ?',
+        fallbackModelId,
+        ts,
+        r.id,
+      );
+    }
+    const sniperRows = getDb().all<{ id: number; agent_config_json: string | null }>(
+      "SELECT id, agent_config_json FROM traders WHERE ai_model_id = ? AND mode = 'momentum_sniper'",
+      oldId,
+    );
+    for (const r of sniperRows) {
+      if (hasSniperAiConfirmRaw(r.agent_config_json)) continue;
       getDb().run(
         'UPDATE traders SET ai_model_id = ?, updated_at = ? WHERE id = ?',
         fallbackModelId,

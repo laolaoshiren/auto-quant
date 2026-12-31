@@ -772,6 +772,21 @@ export const PortfolioAiAssistConfigSchema = z.object({
 export type PortfolioAiAssistConfig = z.infer<typeof PortfolioAiAssistConfigSchema>;
 export const PortfolioAiAssistInputSchema = PortfolioAiAssistConfigSchema.partial();
 export type PortfolioAiAssistInput = z.infer<typeof PortfolioAiAssistInputSchema>;
+
+/**
+ * 动量狙击（`momentum_sniper` · v2.0）可选 AI 指挥官终审开关：
+ * - 默认完全关闭（0 Token 纯算法全自动狙击：两段式 Top-60 A+ 雷达 + 6 点微观盘口过滤 + 确定性结构止损/仓位审计）；
+ * - 开启后仅在候选全部通过雷达、微观盘口与风控审计时，才调用绑定模型做单次轻量化 `APPROVE / REJECT` 终审（绝不改价或越权）。
+ */
+export const SniperAiConfirmConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  timeoutSeconds: z.number().int().min(5).max(60).default(20),
+  fallbackOnError: z.enum(['approve', 'reject']).default('approve'),
+});
+/** @public 公共契约：动量狙击可选 AI 指挥官终审完整配置类型（与 `SniperAiConfirmConfigSchema` 成对）。 */
+export type SniperAiConfirmConfig = z.infer<typeof SniperAiConfirmConfigSchema>;
+export const SniperAiConfirmInputSchema = SniperAiConfirmConfigSchema.partial();
+export type SniperAiConfirmInput = z.infer<typeof SniperAiConfirmInputSchema>;
 /**
  * ⚠️ **当前仓库内无人引用** —— 刻意保留，理由同 `RiskControlConfig` 上面那段
  *（成对的 schema 契约 / `z.infer` 不可能腐化 / 删除是不可逆的信息损失）。
@@ -792,6 +807,8 @@ export const StrategyConfigSchema = z.object({
   managedRiskProfile: TraderRiskProfileSchema.optional(),
   /** V4.5 组合量化可选 AI 投委协同开关（缺省/false 表示纯数学零 Token 运行）。 */
   portfolioAiAssist: PortfolioAiAssistConfigSchema.optional(),
+  /** 动量狙击（v2.0）可选 AI 指挥官终审开关（缺省/false 表示 0 Token 纯算法全自动运行）。 */
+  sniperAiConfirm: SniperAiConfirmConfigSchema.optional(),
 
   coinSource: CoinSourceConfigSchema.prefault({}),
   indicators: IndicatorConfigSchema.prefault({}),
@@ -1846,6 +1863,348 @@ export function applyPortfolioQuantRiskProfile(
 export function clampPortfolioQuantConfig(config: StrategyConfig): StrategyConfig {
   const resolvedProfile = inferPortfolioQuantProfile(config);
   return applyPortfolioQuantRiskProfile(config, resolvedProfile);
+}
+
+/* -------------------------------------------------------------------------- */
+/*  动量狙击（momentum_sniper · v2.0）— 移植自实盘验证的 Solo Commander V2      */
+/* -------------------------------------------------------------------------- */
+
+/** 「动量狙击」模式统一对外产品名称与当前引擎版本号备注。 */
+export const MOMENTUM_SNIPER_BRAND_NAME = '动量狙击' as const;
+export const MOMENTUM_SNIPER_ENGINE_VERSION = 'v2.0' as const;
+export const MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES = 3;
+export const DEFAULT_MOMENTUM_SNIPER_PROFILE: ManagedRiskProfileId = 'balanced';
+
+export interface MomentumSniperProfileSpec {
+  id: ManagedRiskProfileId;
+  label: string;
+  shortLabel: string;
+  tagline: string;
+  description: string;
+  /** 正常态单笔目标止损风险（% 权益，V2 标准为 4.5%）。 */
+  targetRiskPct: number;
+  /** 正常态单笔止损风险硬上限（% 权益，V2 标准为 5.5%）。 */
+  maxRiskPct: number;
+  /** 正常态组合同时在途总热力上限（% 权益，V2 标准为 12.0%；已转 BE+ 仓位计 0）。 */
+  maxHeatPct: number;
+  /** 正常态最大并发持仓槽位（V2 标准为 3）。 */
+  maxPositions: number;
+  /** 连亏 ≥2 笔自动冷却期单笔目标风险（% 权益，V2 标准为 2.0%）。 */
+  cooldownRiskPct: number;
+  /** 冷却期单笔风险硬上限（% 权益，V2 标准为 2.2%）。 */
+  cooldownMaxRiskPct: number;
+  /** 冷却期组合热力硬上限（% 权益，V2 标准为 4.4%）。 */
+  cooldownHeatPct: number;
+  /** 冷却期最大并发持仓槽位（V2 标准为 2）。 */
+  cooldownMaxPositions: number;
+  /** 逐仓自适应杠杆下限/上限（高 ATR 自动降档，并受 LiqRatio 硬钳制）。 */
+  minLeverage: number;
+  maxLeverage: number;
+  /** 单仓最大名义倍数（× 权益，V2 标准 4.0× / 冷却 2.5×）。 */
+  maxPositionNotionalMult: number;
+  cooldownPositionNotionalMult: number;
+  /** 组合总名义倍数（× 权益，V2 标准 8.0× / 冷却 4.0×）。 */
+  maxPortfolioNotionalMult: number;
+  cooldownPortfolioNotionalMult: number;
+  /** 最大总保证金占用比例（% 权益，V2 标准 75%）。 */
+  maxMarginUsagePct: number;
+  /** 防插针结构止损距下限与上限（% 价格，V2 铁律 >= 1.50%）。 */
+  minSlPct: number;
+  maxSlPct: number;
+  /** TP1 最小距离下限（% 价格，V2 铁律 >= 1.50%）。 */
+  minTp1Pct: number;
+  /** 逐仓保守强平距 / 止损距最低倍数（V2 铁律 >= 3.5×）。 */
+  minLiqToSlRatio: number;
+  /** 综合双边 Taker + 滑点最坏净盈亏比下限（V2 标准 >= 2.1:1，冷却 >= 2.0:1）。 */
+  minNetRr: number;
+  cooldownMinNetRr: number;
+  /** TP1 落袋目标 R 倍数与落袋仓位比例（V2 铁律 +1.28R 落袋 45%，绝不提前移保本）。 */
+  tp1R: number;
+  tp1Weight: number;
+  /** TP2 奔跑目标 R 倍数（V2 铁律 +3.18R，剩余 55%）。 */
+  tp2R: number;
+  /** TP1 落袋后保本止损净缓冲（% 价格，V2 铁律 +0.15% 覆盖往返费）。 */
+  bePlusBufferPct: number;
+  /** 雷达准入最低 24h 成交额（百万 USDT，V2 铁律 $80M）。 */
+  minVol24hM: number;
+  /** 雷达 1H 12 根 K 线方向效率下限（V2 铁律 0.48）。 */
+  minEff1h: number;
+  /** 雷达 1H ATR% 区间（V2 铁律 1.25%–4.80%）。 */
+  minAtr1hPct: number;
+  maxAtr1hPct: number;
+  /** 雷达 15m 相对 EMA9 最大追高偏离（% 价格，V2 铁律 <= 1.0%）。 */
+  maxDistEma9Pct: number;
+  /** 日亏熔断线 / 总回撤熔断线（% 权益）。 */
+  maxDailyLossPercent: number;
+  maxTotalDrawdownPercent: number;
+}
+
+export const MOMENTUM_SNIPER_PROFILES: Readonly<
+  Record<ManagedRiskProfileId, MomentumSniperProfileSpec>
+> = {
+  conservative: {
+    id: 'conservative',
+    label: '稳健狙击 · 2%风控',
+    shortLabel: '稳健',
+    tagline: '单笔2.0%风险 · 热力≤6% · 最多2仓 · 4×–6×逐仓(强平≥4.0×SL) · TP1落袋转BE+',
+    description:
+      '动量狙击稳健档（v2.0）：沿用 V2 严格三周期 A+ 雷达与 6 点微观盘口过滤，单笔止损风险控制在 2.0%，最高 2 仓并保持 ≥4.0× 强平安全垫，适合低回撤平滑复利。',
+    targetRiskPct: 2.0,
+    maxRiskPct: 2.2,
+    maxHeatPct: 6.0,
+    maxPositions: 2,
+    cooldownRiskPct: 1.5,
+    cooldownMaxRiskPct: 1.8,
+    cooldownHeatPct: 3.6,
+    cooldownMaxPositions: 1,
+    minLeverage: 4,
+    maxLeverage: 6,
+    maxPositionNotionalMult: 2.5,
+    cooldownPositionNotionalMult: 2.0,
+    maxPortfolioNotionalMult: 4.5,
+    cooldownPortfolioNotionalMult: 3.0,
+    maxMarginUsagePct: 65,
+    minSlPct: 2.0,
+    maxSlPct: 3.5,
+    minTp1Pct: 1.5,
+    minLiqToSlRatio: 4.0,
+    minNetRr: 2.2,
+    cooldownMinNetRr: 2.1,
+    tp1R: 1.28,
+    tp1Weight: 0.45,
+    tp2R: 3.18,
+    bePlusBufferPct: 0.15,
+    minVol24hM: 80,
+    minEff1h: 0.48,
+    minAtr1hPct: 1.25,
+    maxAtr1hPct: 4.8,
+    maxDistEma9Pct: 1.0,
+    maxDailyLossPercent: 8,
+    maxTotalDrawdownPercent: 18,
+  },
+  balanced: {
+    id: 'balanced',
+    label: '标准狙击 · V2原版',
+    shortLabel: '平衡',
+    tagline: '单笔4.5%风险 · 热力≤12% · 最多3仓 · 6×–8×逐仓 · 连亏2笔自动降2%冷却 · TP1落袋转BE+',
+    description:
+      '动量狙击标准档（V2 实盘原版参数）：Top-60 三周期 4H=1H=15m A+ 雷达 + 6 点深度/卖墙/BTC 盘口过滤 + 结构防插针止损（≥1.5% / 强平≥3.5×SL）+ TP1(+1.28R) 落袋 45% 转 BE+ → Shelf2 锁 TP1 → TP2(+3.18R) 奔跑。',
+    targetRiskPct: 4.5,
+    maxRiskPct: 5.5,
+    maxHeatPct: 12.0,
+    maxPositions: 3,
+    cooldownRiskPct: 2.0,
+    cooldownMaxRiskPct: 2.2,
+    cooldownHeatPct: 4.4,
+    cooldownMaxPositions: 2,
+    minLeverage: 6,
+    maxLeverage: 8,
+    maxPositionNotionalMult: 4.0,
+    cooldownPositionNotionalMult: 2.5,
+    maxPortfolioNotionalMult: 8.0,
+    cooldownPortfolioNotionalMult: 4.0,
+    maxMarginUsagePct: 75,
+    minSlPct: 2.0,
+    maxSlPct: 3.5,
+    minTp1Pct: 1.5,
+    minLiqToSlRatio: 3.5,
+    minNetRr: 2.1,
+    cooldownMinNetRr: 2.0,
+    tp1R: 1.28,
+    tp1Weight: 0.45,
+    tp2R: 3.18,
+    bePlusBufferPct: 0.15,
+    minVol24hM: 80,
+    minEff1h: 0.48,
+    minAtr1hPct: 1.25,
+    maxAtr1hPct: 4.8,
+    maxDistEma9Pct: 1.0,
+    maxDailyLossPercent: 12,
+    maxTotalDrawdownPercent: 25,
+  },
+  aggressive: {
+    id: 'aggressive',
+    label: '疾速狙击 · 5.5%风控',
+    shortLabel: '进取',
+    tagline: '单笔5.5%风险 · 热力≤15% · 最多3仓 · 6×–10×逐仓(强平≥3.0×SL) · 连亏2笔降2%冷却',
+    description:
+      '动量狙击疾速档（v2.0）：在严格保留 V2 A+ 选币、6 点盘口过滤、防插针止损与连亏 2 笔强制降档冷却的前提下，将单笔目标风险提至 5.5%（热力上限 15%），加速小资金复利爆发。',
+    targetRiskPct: 5.5,
+    maxRiskPct: 6.5,
+    maxHeatPct: 15.0,
+    maxPositions: 3,
+    cooldownRiskPct: 2.0,
+    cooldownMaxRiskPct: 2.2,
+    cooldownHeatPct: 4.4,
+    cooldownMaxPositions: 2,
+    minLeverage: 6,
+    maxLeverage: 10,
+    maxPositionNotionalMult: 4.5,
+    cooldownPositionNotionalMult: 2.5,
+    maxPortfolioNotionalMult: 9.5,
+    cooldownPortfolioNotionalMult: 4.0,
+    maxMarginUsagePct: 80,
+    minSlPct: 2.0,
+    maxSlPct: 3.5,
+    minTp1Pct: 1.5,
+    minLiqToSlRatio: 3.0,
+    minNetRr: 2.1,
+    cooldownMinNetRr: 2.0,
+    tp1R: 1.28,
+    tp1Weight: 0.45,
+    tp2R: 3.18,
+    bePlusBufferPct: 0.15,
+    minVol24hM: 80,
+    minEff1h: 0.48,
+    minAtr1hPct: 1.25,
+    maxAtr1hPct: 4.8,
+    maxDistEma9Pct: 1.0,
+    maxDailyLossPercent: 15,
+    maxTotalDrawdownPercent: 30,
+  },
+};
+
+export function momentumSniperProfileFor(
+  profile?: TraderRiskProfileId | string | null,
+): MomentumSniperProfileSpec {
+  if (isManagedRiskProfileId(profile)) {
+    return MOMENTUM_SNIPER_PROFILES[profile];
+  }
+  return MOMENTUM_SNIPER_PROFILES[DEFAULT_MOMENTUM_SNIPER_PROFILE];
+}
+
+export function inferMomentumSniperProfile(
+  config?: StrategyConfig | null,
+): ManagedRiskProfileId {
+  if (config && isManagedRiskProfileId(config.managedRiskProfile)) {
+    return config.managedRiskProfile;
+  }
+  const r = config?.riskControl?.riskPerTradePercent;
+  if (typeof r === 'number' && Number.isFinite(r)) {
+    if (r <= 2.6) return 'conservative';
+    if (r >= 6.0) return 'aggressive';
+  }
+  return DEFAULT_MOMENTUM_SNIPER_PROFILE;
+}
+
+export function buildMomentumSniperDefaultConfig(
+  profile: ManagedRiskProfileId = DEFAULT_MOMENTUM_SNIPER_PROFILE,
+): StrategyConfig {
+  const spec = momentumSniperProfileFor(profile);
+  return StrategyConfigSchema.parse({
+    name: `${MOMENTUM_SNIPER_BRAND_NAME}（${spec.label}）· ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
+    description:
+      `三周期 A+ 动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}：Top-60 4H=1H=15m 顺势雷达 + 6 点深度/卖墙/BTC 盘口过滤 + 逐仓结构止损 + TP1 45% 落袋转 BE+ / Shelf2 锁 TP1 / TP2 奔跑 · 默认 0 Token）`,
+    tradingMode: spec.id === 'conservative' ? 'conservative' : 'aggressive',
+    managedRiskProfile: spec.id,
+    coinSource: {
+      sourceType: 'coinpool',
+      staticCoins: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+      useCoinPool: true,
+      useOITop: false,
+      coinPoolLimit: 60,
+      coinPoolRank: 'quote_volume',
+      minQuoteVolume24h: spec.minVol24hM * 1_000_000,
+      excludeStablecoins: true,
+      minOpenInterestUsd: 0,
+      oiTopLimit: 10,
+      oiTopWindowHours: 4,
+      minScore: 0,
+    },
+    riskControl: {
+      maxPositions: spec.maxPositions,
+      btcEthMaxLeverage: spec.maxLeverage,
+      altcoinMaxLeverage: spec.maxLeverage,
+      defaultLeverage: spec.minLeverage,
+      btcEthMaxPositionValueRatio: spec.maxPositionNotionalMult,
+      altcoinMaxPositionValueRatio: spec.maxPositionNotionalMult,
+      maxMarginUsage: spec.maxMarginUsagePct,
+      minPositionSize: 5,
+      // 动量狙击自身 auditor 已按最坏双边 Taker + 滑点硬验 >=2.1:1 净 R:R，RiskEngine 留 1.5 兜底防取整尾差误拒
+      minRiskRewardRatio: 1.5,
+      minConfidence: 0,
+      riskPerTradePercent: spec.maxRiskPct,
+      marginBasedLimit: false,
+      requireStopLoss: true,
+      requireTakeProfit: true,
+      marginMode: 'isolated',
+      priceProtectOnStop: false,
+      fallbackStopLossPercent: 2.2,
+      fallbackTakeProfitPercent: 7.0,
+      minStopLossFeeMultiple: 3,
+      // 严格关闭通用保本与通用回撤守卫，防止在 TP1 落袋前过早挪保本破坏 V2 的 TP1-First + Shelf2 节奏
+      breakevenTriggerPercent: 0,
+      trailingStopPercent: 0,
+      pendingEntryTimeoutMinutes: 30,
+      fallbackRoundTripFeeRate: 0.001,
+    },
+    drawdownGuard: {
+      enabled: false,
+    },
+    throttle: {
+      minHoldMinutes: 0,
+      reentryCooldownMinutes: 45,
+      maxEntriesPerCycle: 2,
+      maxEntriesPerHour: 6,
+    },
+    circuitBreaker: {
+      maxDailyLossPercent: spec.maxDailyLossPercent,
+      maxTotalDrawdownPercent: spec.maxTotalDrawdownPercent,
+      safeModeAfterFailures: 3,
+    },
+  });
+}
+
+/** 读取动量狙击是否启用可选 AI 指挥官终审（缺省恒为 false，确保默认 0 Token 纯算法狙击）。 */
+export function isSniperAiConfirmEnabled(
+  config?: Pick<StrategyConfig, 'sniperAiConfirm'> | null,
+): boolean {
+  return config?.sniperAiConfirm?.enabled === true;
+}
+
+/** 将可选 AI 指挥官终审开关合并写入动量狙击配置（纯函数）。 */
+export function applySniperAiConfirmConfig(
+  config: StrategyConfig,
+  patch: SniperAiConfirmInput,
+): StrategyConfig {
+  const prev: SniperAiConfirmConfig = config.sniperAiConfirm ?? {
+    enabled: false,
+    timeoutSeconds: 20,
+    fallbackOnError: 'approve',
+  };
+  const next: SniperAiConfirmConfig = SniperAiConfirmConfigSchema.parse({
+    enabled: patch.enabled ?? prev.enabled,
+    timeoutSeconds: patch.timeoutSeconds ?? prev.timeoutSeconds,
+    fallbackOnError: patch.fallbackOnError ?? prev.fallbackOnError,
+  });
+  return {
+    ...config,
+    sniperAiConfirm: next,
+  };
+}
+
+/** 将指定风险档位应用到动量狙击配置（保留熔断高水位重置点与可选 AI 指挥官终审开关）。 */
+export function applyMomentumSniperRiskProfile(
+  config: StrategyConfig,
+  profile: ManagedRiskProfileId,
+): StrategyConfig {
+  const base = buildMomentumSniperDefaultConfig(profile);
+  return {
+    ...base,
+    ...(config.sniperAiConfirm !== undefined ? { sniperAiConfirm: config.sniperAiConfirm } : {}),
+    circuitBreaker: {
+      ...base.circuitBreaker,
+      ...(config.circuitBreaker.watermarkResetAt !== undefined
+        ? { watermarkResetAt: config.circuitBreaker.watermarkResetAt }
+        : {}),
+    },
+  };
+}
+
+/** 将任意已落库的动量狙击配置钳制到所属档位安全边界之内。 */
+export function clampMomentumSniperConfig(config: StrategyConfig): StrategyConfig {
+  const resolvedProfile = inferMomentumSniperProfile(config);
+  return applyMomentumSniperRiskProfile(config, resolvedProfile);
 }
 
 /**

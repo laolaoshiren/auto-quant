@@ -57,6 +57,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
     '`effectiveConfig()` 自身实现：V4 组合量化模式强制钳制在低杠杆灾难止损安全边界内。',
   ],
   [
+    'if (isMomentumSniper(this.deps.trader.mode)) return clampMomentumSniperConfig(this.activeConfig);',
+    '`effectiveConfig()` 自身实现：动量狙击模式强制钳制在 V2 逐仓防插针安全边界内。',
+  ],
+  [
     'return this.activeConfig;',
     '`effectiveConfig()` 自身实现：非智能托管模式直接返回原始配置。',
   ],
@@ -77,6 +81,10 @@ const ALLOWED_LINES: ReadonlyMap<string, string> = new Map([
   [
     'this.activeConfig = clampPortfolioQuantConfig(parsed.data);',
     '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `portfolio_quant` 数据库配置并钳制 V4 安全边界。',
+  ],
+  [
+    'this.activeConfig = clampMomentumSniperConfig(parsed.data);',
+    '`syncManagedConfigFromDb()`：装配期/周期前独立同步 `momentum_sniper` 数据库配置并钳制 V2 安全边界。',
   ],
 ]);
 

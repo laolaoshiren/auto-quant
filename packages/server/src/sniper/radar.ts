@@ -1,0 +1,553 @@
+/**
+ * 动量狙击（v2.0）全市场 Top-60 两段式三周期 A+ 雷达（`packages/server/src/sniper/radar.ts`）
+ *
+ * 忠实移植自实盘验证的 V2 双段式低权重雷达逻辑：
+ *   - 仅扫描 USDT 永续合约中 24h 成交额 ≥ $80M 的前 60 大流动性标的，永久排除纸薄操纵币与稳定币/非加密资产；
+ *   - Stage 1（1H 初筛，6 标的/批 + 150ms 温柔节流，零突发权重）：
+ *     1H EMA9/EMA21 顺势排列 + 12 根 K 线方向效率 ≥ 0.48 + 1H ATR% ∈ [1.25%, 4.80%]
+ *     + 1H RSI 未极端过热（多 ≤ 72 / 空 ≥ 28）+ 非拥挤资金费（空 ≥ -0.05% / 多 ≤ +0.08%）；
+ *   - Stage 2（仅对 Stage 1 存活者拉 4H + 15m）：
+ *     严格 4H = 1H = 15m 三周期同向 + 15m 效率 ≥ 0 + 当根 15m K 线朝趋势方向转绿/转红
+ *     + 距 15m EMA9 ≤ 1.0%（绝不追高）+ 15m RSI ≤ 74 / ≥ 26；
+ *   - 进程级按交易所共享 150 秒缓存 + 单飞去重：同机多台动量狙击机器人共享同一份雷达结果，零额外限流风险。
+ */
+
+import {
+  isNonCryptoAsset,
+  isStableBaseAsset,
+  normalizeSymbol,
+  type Kline,
+  type MomentumSniperProfileSpec,
+  type PositionSide,
+} from '@aq/shared';
+import type { BinancePremiumIndex, BinanceTicker24h } from '../binance/types.js';
+import type { MarketPort } from '../market/port.js';
+
+/** V2 实盘教训沉淀的永久纸薄/异常操纵黑名单。 */
+export const SNIPER_EXCLUDED_SYMBOLS: ReadonlySet<string> = new Set([
+  'RIVERUSDT',
+  'VVVUSDT',
+  'INITUSDT',
+  'BTWUSDT',
+]);
+
+export type SniperBias = 'B' | 'S' | 'M';
+
+export interface SniperStage1Hit {
+  symbol: string;
+  bias1h: 'B' | 'S';
+  dirSign: 1 | -1;
+  eff1h: number;
+  atr1hPct: number;
+  rsi1h: number;
+  fundingPct: number;
+  markPrice: number;
+  indexPrice: number;
+  basisPct: number | null;
+  vol24hM: number;
+  chg24hPct: number;
+  k1h: Kline[];
+}
+
+export interface SniperRadarHit {
+  symbol: string;
+  side: PositionSide;
+  dir: 'BBB' | 'SSS';
+  chg24hPct: number;
+  vol24hM: number;
+  lastPrice: number;
+  markPrice: number;
+  indexPrice: number;
+  basisPct: number | null;
+  eff1h: number;
+  eff15m: number;
+  atr1hPct: number;
+  rsi1h: number;
+  rsi15m: number;
+  distEma9Pct: number;
+  fundingPct: number;
+  score: number;
+  k4h: Kline[];
+  k1h: Kline[];
+  k15m: Kline[];
+}
+
+export interface SniperBtcContext {
+  price: number;
+  chg15mPct: number;
+  chg1hPct: number;
+  bias4h: SniperBias;
+  bias1h: SniperBias;
+  bias15m: SniperBias;
+  btc15mGreen: boolean;
+  btc1hGreen: boolean;
+  tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
+}
+
+export interface SniperRadarScanResult {
+  scannedAtMs: number;
+  universeCount: number;
+  stage1Count: number;
+  hits: SniperRadarHit[];
+  btcContext: SniperBtcContext | null;
+  fromCache: boolean;
+}
+
+export interface SniperRadarThresholds {
+  minVol24hM: number;
+  minEff1h: number;
+  minAtr1hPct: number;
+  maxAtr1hPct: number;
+  maxDistEma9Pct: number;
+}
+
+export function radarThresholdsFromProfile(
+  profile: Pick<
+    MomentumSniperProfileSpec,
+    'minVol24hM' | 'minEff1h' | 'minAtr1hPct' | 'maxAtr1hPct' | 'maxDistEma9Pct'
+  >,
+): SniperRadarThresholds {
+  return {
+    minVol24hM: profile.minVol24hM,
+    minEff1h: profile.minEff1h,
+    minAtr1hPct: profile.minAtr1hPct,
+    maxAtr1hPct: profile.maxAtr1hPct,
+    maxDistEma9Pct: profile.maxDistEma9Pct,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Pure Indicator Math (1:1 Parity with V2 Radar)                             */
+/* -------------------------------------------------------------------------- */
+
+export function sniperEma(values: readonly number[], period: number): number {
+  if (values.length === 0) return 0;
+  const k = 2 / (period + 1);
+  let e = values[0]!;
+  for (let i = 1; i < values.length; i += 1) {
+    e = values[i]! * k + e * (1 - k);
+  }
+  return e;
+}
+
+export function sniperAtrPct(klines: readonly Kline[], period = 14): number {
+  if (klines.length <= period) return 0;
+  let sum = 0;
+  for (let i = klines.length - period; i < klines.length; i += 1) {
+    const cur = klines[i]!;
+    const prevClose = klines[i - 1]!.close;
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prevClose),
+      Math.abs(cur.low - prevClose),
+    );
+    sum += tr;
+  }
+  const lastClose = klines[klines.length - 1]!.close;
+  if (!(lastClose > 0)) return 0;
+  return (sum / period / lastClose) * 100;
+}
+
+export function sniperEfficiency(klines: readonly Kline[], lookback = 12): number {
+  if (klines.length < 2) return 0;
+  const slice = klines.slice(-Math.min(lookback, klines.length));
+  const net = slice[slice.length - 1]!.close - slice[0]!.open;
+  let path = 0;
+  for (const bar of slice) {
+    path += Math.abs(bar.close - bar.open);
+  }
+  return path > 0 ? net / path : 0;
+}
+
+export function sniperRsi(closes: readonly number[], period = 14): number {
+  if (closes.length <= period) return 50;
+  let gains = 0;
+  let losses = 0;
+  for (let i = closes.length - period; i < closes.length; i += 1) {
+    const d = closes[i]! - closes[i - 1]!;
+    if (d > 0) gains += d;
+    else losses -= d;
+  }
+  if (losses === 0) return 100;
+  return 100 - 100 / (1 + gains / losses);
+}
+
+export function sniperBias(klines: readonly Kline[]): SniperBias {
+  if (klines.length < 22) return 'M';
+  const closes = klines.map((k) => k.close);
+  const e9 = sniperEma(closes.slice(-40), 9);
+  const e21 = sniperEma(closes.slice(-60), 21);
+  const last = closes[closes.length - 1]!;
+  if (last > e9 && e9 > e21) return 'B';
+  if (last < e9 && e9 < e21) return 'S';
+  return 'M';
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Pure Stage 1 & Stage 2 Evaluators (Shared by Live Radar & Offline Backtest)*/
+/* -------------------------------------------------------------------------- */
+
+export function evaluateSniperStage1(input: {
+  symbol: string;
+  k1h: Kline[];
+  fundingRateDecimal: number;
+  markPrice: number;
+  indexPrice: number;
+  vol24hM: number;
+  chg24hPct: number;
+  thresholds: SniperRadarThresholds;
+}): SniperStage1Hit | null {
+  const { symbol, k1h, fundingRateDecimal, markPrice, indexPrice, vol24hM, chg24hPct, thresholds } =
+    input;
+  if (k1h.length < 25) return null;
+  if (vol24hM < thresholds.minVol24hM) return null;
+
+  const b1 = sniperBias(k1h);
+  if (b1 === 'M') return null;
+
+  const dirSign: 1 | -1 = b1 === 'B' ? 1 : -1;
+  const eff1h = sniperEfficiency(k1h, 12);
+  const atr1hPct = sniperAtrPct(k1h, 14);
+  if (dirSign * eff1h < thresholds.minEff1h) return null;
+  if (atr1hPct < thresholds.minAtr1hPct || atr1hPct > thresholds.maxAtr1hPct) return null;
+
+  const closes1h = k1h.map((k) => k.close);
+  const rsi1h = sniperRsi(closes1h, 14);
+  if (b1 === 'B' && rsi1h > 72) return null;
+  if (b1 === 'S' && rsi1h < 28) return null;
+
+  const fundingPct = Number.isFinite(fundingRateDecimal) ? fundingRateDecimal * 100 : 0;
+  if (b1 === 'S' && fundingPct < -0.05) return null;
+  if (b1 === 'B' && fundingPct > 0.08) return null;
+
+  const basisPct =
+    Number.isFinite(markPrice) &&
+    Number.isFinite(indexPrice) &&
+    markPrice > 0 &&
+    indexPrice > 0
+      ? ((markPrice - indexPrice) / indexPrice) * 100
+      : null;
+
+  return {
+    symbol,
+    bias1h: b1,
+    dirSign,
+    eff1h,
+    atr1hPct,
+    rsi1h,
+    fundingPct,
+    markPrice,
+    indexPrice,
+    basisPct,
+    vol24hM,
+    chg24hPct,
+    k1h,
+  };
+}
+
+export function evaluateSniperStage2(input: {
+  stage1: SniperStage1Hit;
+  k4h: Kline[];
+  k15m: Kline[];
+  thresholds: SniperRadarThresholds;
+}): SniperRadarHit | null {
+  const { stage1, k4h, k15m, thresholds } = input;
+  if (k4h.length < 25 || k15m.length < 25) return null;
+
+  const b4 = sniperBias(k4h);
+  const b15 = sniperBias(k15m);
+  if (!(b4 === stage1.bias1h && stage1.bias1h === b15)) return null;
+
+  const { dirSign } = stage1;
+  const eff15m = sniperEfficiency(k15m, 12);
+  if (dirSign * eff15m < 0) return null;
+
+  const closes15 = k15m.map((k) => k.close);
+  const rsi15m = sniperRsi(closes15, 14);
+  const e9_15 = sniperEma(closes15.slice(-40), 9);
+  const cur15 = k15m[k15m.length - 1]!;
+  const prev15 = k15m[k15m.length - 2]!;
+  const lastPrice = cur15.close;
+  if (!(lastPrice > 0) || !(e9_15 > 0)) return null;
+
+  // 当根 15m 必须朝顺势方向转色且站上/跌破前一根收盘，绝不接飞刀
+  if (dirSign * (lastPrice - cur15.open) <= 0 || dirSign * (lastPrice - prev15.close) <= 0) {
+    return null;
+  }
+
+  const distEma9Pct = ((lastPrice - e9_15) / e9_15) * 100;
+  if (Math.abs(distEma9Pct) > thresholds.maxDistEma9Pct) return null;
+  if (b4 === 'B' && rsi15m > 74) return null;
+  if (b4 === 'S' && rsi15m < 26) return null;
+
+  const score =
+    dirSign * stage1.eff1h * 30 +
+    dirSign * eff15m * 12 +
+    Math.min(stage1.atr1hPct, 3.5) * 6 +
+    (b4 === 'B' && stage1.fundingPct < 0 ? Math.min(Math.abs(stage1.fundingPct) * 400, 15) : 0) +
+    (b4 === 'S' && stage1.fundingPct > 0 ? Math.min(stage1.fundingPct * 400, 10) : 0);
+
+  return {
+    symbol: stage1.symbol,
+    side: b4 === 'B' ? 'long' : 'short',
+    dir: b4 === 'B' ? 'BBB' : 'SSS',
+    chg24hPct: Number(stage1.chg24hPct.toFixed(1)),
+    vol24hM: Math.round(stage1.vol24hM),
+    lastPrice,
+    markPrice: stage1.markPrice > 0 ? stage1.markPrice : lastPrice,
+    indexPrice: stage1.indexPrice > 0 ? stage1.indexPrice : lastPrice,
+    basisPct: stage1.basisPct !== null ? Number(stage1.basisPct.toFixed(4)) : null,
+    eff1h: Number(stage1.eff1h.toFixed(2)),
+    eff15m: Number(eff15m.toFixed(2)),
+    atr1hPct: Number(stage1.atr1hPct.toFixed(2)),
+    rsi1h: Math.round(stage1.rsi1h),
+    rsi15m: Math.round(rsi15m),
+    distEma9Pct: Number(distEma9Pct.toFixed(2)),
+    fundingPct: Number(stage1.fundingPct.toFixed(4)),
+    score: Number(score.toFixed(1)),
+    k4h,
+    k1h: stage1.k1h,
+    k15m,
+  };
+}
+
+export function buildSniperBtcContext(
+  k1h: readonly Kline[],
+  k15m: readonly Kline[],
+  k4h?: readonly Kline[],
+): SniperBtcContext | null {
+  if (k1h.length < 22 || k15m.length < 22) return null;
+  const cur15 = k15m[k15m.length - 1]!;
+  const cur1h = k1h[k1h.length - 1]!;
+  if (!(cur15.open > 0) || !(cur1h.open > 0) || !(cur15.close > 0)) return null;
+
+  const chg15mPct = ((cur15.close - cur15.open) / cur15.open) * 100;
+  const chg1hPct = ((cur1h.close - cur1h.open) / cur1h.open) * 100;
+  const btc15mGreen = cur15.close >= cur15.open;
+  const btc1hGreen = cur1h.close >= cur1h.open;
+
+  let tapeAlert: SniperBtcContext['tapeAlert'] = 'none';
+  if (chg15mPct <= -0.35 || (!btc15mGreen && !btc1hGreen && chg15mPct <= -0.20)) {
+    tapeAlert = 'dump_guard';
+  } else if (chg15mPct >= 0.35 || (btc15mGreen && btc1hGreen && chg15mPct >= 0.20)) {
+    tapeAlert = 'squeeze_guard';
+  }
+
+  return {
+    price: cur15.close,
+    chg15mPct: Number(chg15mPct.toFixed(3)),
+    chg1hPct: Number(chg1hPct.toFixed(3)),
+    bias4h: k4h && k4h.length >= 22 ? sniperBias(k4h) : 'M',
+    bias1h: sniperBias(k1h),
+    bias15m: sniperBias(k15m),
+    btc15mGreen,
+    btc1hGreen,
+    tapeAlert,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Process-Shared Cross-Trader Radar Cache (Zero Extra REST Burst)            */
+/* -------------------------------------------------------------------------- */
+
+const SHARED_RADAR_TTL_MS = 150_000;
+const BATCH_SIZE = 6;
+const BATCH_PAUSE_MS = 150;
+
+interface CachedRadarEntry {
+  result: SniperRadarScanResult;
+  expiresAtMs: number;
+}
+
+const sharedRadarCache = new Map<string, CachedRadarEntry>();
+const sharedRadarInFlight = new Map<string, Promise<SniperRadarScanResult>>();
+
+export function clearSniperRadarCacheForTest(): void {
+  sharedRadarCache.clear();
+  sharedRadarInFlight.clear();
+}
+
+function isEligibleSniperSymbol(
+  symbol: string,
+  allowedSymbols?: ReadonlySet<string>,
+): boolean {
+  const norm = normalizeSymbol(symbol);
+  if (!norm || !norm.endsWith('USDT')) return false;
+  if (SNIPER_EXCLUDED_SYMBOLS.has(norm)) return false;
+  if (isStableBaseAsset(norm) || isNonCryptoAsset(norm)) return false;
+  if (allowedSymbols && allowedSymbols.size > 0 && !allowedSymbols.has(norm)) return false;
+  return true;
+}
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(418|429|-1003)\b/.test(msg);
+}
+
+/**
+ * 执行一次全市场 Top-60 两段式 A+ 雷达扫描（带 150s 进程共享缓存与单飞去重）。
+ * 调用方传入自身的 `excludeSymbols`（如当前持仓/冷却币）在共享结果上做过滤，
+ * 确保多台动量狙击机器人共用同一轮扫描结果且互不干扰。
+ */
+export async function scanSniperRadarShared(input: {
+  exchangeKey: string;
+  market: MarketPort;
+  thresholds: SniperRadarThresholds;
+  allowedPerpetualSymbols?: ReadonlySet<string>;
+  excludeSymbols?: ReadonlySet<string>;
+  nowMs?: number;
+  bypassCache?: boolean;
+}): Promise<SniperRadarScanResult> {
+  const nowMs = input.nowMs ?? Date.now();
+  const useCache = !input.bypassCache && !process.env.NODE_TEST_CONTEXT;
+  const cacheKey = [
+    input.exchangeKey || 'binance',
+    input.thresholds.minVol24hM,
+    input.thresholds.minEff1h,
+    input.thresholds.minAtr1hPct,
+    input.thresholds.maxAtr1hPct,
+    input.thresholds.maxDistEma9Pct,
+  ].join(':');
+
+  const filterForCaller = (base: SniperRadarScanResult, fromCache: boolean): SniperRadarScanResult => {
+    const excl = input.excludeSymbols;
+    const hits =
+      excl && excl.size > 0 ? base.hits.filter((h) => !excl.has(h.symbol)) : [...base.hits];
+    return {
+      ...base,
+      hits,
+      fromCache,
+    };
+  };
+
+  if (useCache) {
+    const cached = sharedRadarCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
+      return filterForCaller(cached.result, true);
+    }
+    const inflight = sharedRadarInFlight.get(cacheKey);
+    if (inflight) {
+      const shared = await inflight;
+      return filterForCaller(shared, true);
+    }
+  }
+
+  const work = (async (): Promise<SniperRadarScanResult> => {
+    const [tickers, prems, btc4h, btc1h, btc15m] = await Promise.all([
+      input.market.ticker24h(),
+      input.market.premiumIndex(),
+      input.market.klines('BTCUSDT', '4h', 65).catch(() => [] as Kline[]),
+      input.market.klines('BTCUSDT', '1h', 65).catch(() => [] as Kline[]),
+      input.market.klines('BTCUSDT', '15m', 65).catch(() => [] as Kline[]),
+    ]);
+
+    const premMap = new Map<string, BinancePremiumIndex>();
+    for (const p of prems) {
+      const sym = normalizeSymbol(p.symbol);
+      if (sym) premMap.set(sym, p);
+    }
+
+    const candidates: BinanceTicker24h[] = tickers
+      .filter((t) => {
+        const sym = normalizeSymbol(t.symbol);
+        if (!isEligibleSniperSymbol(sym, input.allowedPerpetualSymbols)) return false;
+        const volM = Number(t.quoteVolume) / 1_000_000;
+        return Number.isFinite(volM) && volM >= input.thresholds.minVol24hM;
+      })
+      .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+      .slice(0, 60);
+
+    // Stage 1: 1H 初筛（6 标的/批 + 150ms 间隔，避免瞬时权重突发）
+    const stage1: SniperStage1Hit[] = [];
+    for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
+      const slice = candidates.slice(i, i + BATCH_SIZE);
+      const batch = await Promise.all(
+        slice.map(async (ticker) => {
+          const sym = normalizeSymbol(ticker.symbol);
+          try {
+            const k1h = await input.market.klines(sym, '1h', 65);
+            const prem = premMap.get(sym);
+            return evaluateSniperStage1({
+              symbol: sym,
+              k1h,
+              fundingRateDecimal: prem ? Number(prem.lastFundingRate) : 0,
+              markPrice: prem ? Number(prem.markPrice) : Number(ticker.lastPrice),
+              indexPrice: prem ? Number(prem.indexPrice) : Number(ticker.lastPrice),
+              vol24hM: Number(ticker.quoteVolume) / 1_000_000,
+              chg24hPct: Number(ticker.priceChangePercent),
+              thresholds: input.thresholds,
+            });
+          } catch (err) {
+            if (isRateLimitError(err)) throw err;
+            return null;
+          }
+        }),
+      );
+      for (const hit of batch) {
+        if (hit) stage1.push(hit);
+      }
+      if (i + BATCH_SIZE < candidates.length && !process.env.NODE_TEST_CONTEXT) {
+        await new Promise((r) => setTimeout(r, BATCH_PAUSE_MS));
+      }
+    }
+
+    // Stage 2: 仅对 Stage 1 存活者拉取 4H & 15m 校验三周期严格同向
+    const hits: SniperRadarHit[] = [];
+    for (let i = 0; i < stage1.length; i += BATCH_SIZE) {
+      const slice = stage1.slice(i, i + BATCH_SIZE);
+      const batch = await Promise.all(
+        slice.map(async (s1) => {
+          try {
+            const [k4h, k15m] = await Promise.all([
+              input.market.klines(s1.symbol, '4h', 65),
+              input.market.klines(s1.symbol, '15m', 65),
+            ]);
+            return evaluateSniperStage2({
+              stage1: s1,
+              k4h,
+              k15m,
+              thresholds: input.thresholds,
+            });
+          } catch (err) {
+            if (isRateLimitError(err)) throw err;
+            return null;
+          }
+        }),
+      );
+      for (const hit of batch) {
+        if (hit) hits.push(hit);
+      }
+    }
+
+    hits.sort((a, b) => b.score - a.score);
+
+    const result: SniperRadarScanResult = {
+      scannedAtMs: nowMs,
+      universeCount: candidates.length,
+      stage1Count: stage1.length,
+      hits,
+      btcContext: buildSniperBtcContext(btc1h, btc15m, btc4h),
+      fromCache: false,
+    };
+
+    if (useCache) {
+      sharedRadarCache.set(cacheKey, {
+        result,
+        expiresAtMs: nowMs + SHARED_RADAR_TTL_MS,
+      });
+    }
+    return result;
+  })();
+
+  if (useCache) {
+    sharedRadarInFlight.set(cacheKey, work);
+  }
+  try {
+    const res = await work;
+    return filterForCaller(res, false);
+  } finally {
+    if (useCache) {
+      sharedRadarInFlight.delete(cacheKey);
+    }
+  }
+}

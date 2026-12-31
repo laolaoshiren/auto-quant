@@ -44,6 +44,8 @@ export async function runMechanicalGuardTick(input: {
   settlePendingEntries: () => Promise<void>;
   /** 模拟盘（dry-run）实时结算止损/止盈触发：与实盘交易所条件单看齐（≤30s），避免等待下个完整周期。 */
   settleDryRunPositions?: () => Promise<void>;
+  /** 动量狙击（v2.0）30s 三段式推进守卫：TP1 落袋 45% 转 BE+ → Shelf2 锁死 TP1。 */
+  applySniperGuard?: () => Promise<number>;
   applyDrawdownGuard: () => Promise<number>;
   applyThesisHardGuard: () => Promise<number>;
   applyBreakevenGuard: () => Promise<number>;
@@ -64,6 +66,9 @@ export async function runMechanicalGuardTick(input: {
   }
   if (input.settleDryRunPositions && positionStore.open(input.traderId).length > 0) {
     await input.settleDryRunPositions().catch(() => undefined);
+  }
+  if (input.applySniperGuard && positionStore.open(input.traderId).length > 0) {
+    await input.applySniperGuard().catch(() => undefined);
   }
   await input.applyBreakevenGuard().catch(() => undefined);
 }

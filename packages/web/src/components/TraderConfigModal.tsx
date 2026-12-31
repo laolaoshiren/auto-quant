@@ -2,13 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AI_NATIVE_SAFETY_BOUNDS,
   DEFAULT_MANAGED_RISK_PROFILE,
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   inferPortfolioQuantProfile,
   isAiDriven,
   isAiNative,
   isManagedRiskProfileId,
+  isMomentumSniper,
   isPortfolioQuant,
+  momentumSniperProfileFor,
   portfolioQuantProfileFor,
   usesManagedRiskProfile,
   usesModelPicker as modeUsesModelPicker,
@@ -86,6 +90,7 @@ export function TraderConfigModal({
   );
   const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
   const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
+  const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(false);
   const [aiNativeBounds, setAiNativeBounds] = useState<AiNativeEditableBounds>(() =>
     parseAiNativeEditableBounds(null),
   );
@@ -130,7 +135,11 @@ export function TraderConfigModal({
         ? trader.portfolioAiAssistEnabled && trader.aiModelId > 0
           ? trader.aiModelId
           : ''
-        : initialAiNativeModelSelection(trader),
+        : isMomentumSniper(trader.mode)
+          ? trader.sniperAiConfirmEnabled && trader.aiModelId > 0
+            ? trader.aiModelId
+            : ''
+          : initialAiNativeModelSelection(trader),
     );
     setStrategyId(trader.strategyId);
     setManagedRiskProfile(
@@ -144,6 +153,7 @@ export function TraderConfigModal({
     setV4EventDefenseEnabled(
       isPortfolioQuant(trader.mode) ? trader.portfolioAiEventDefenseEnabled !== false : true,
     );
+    setSniperAiConfirmEnabled(isMomentumSniper(trader.mode) && trader.sniperAiConfirmEnabled === true);
     setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
     setNextDryRun(trader.dryRun !== false);
     setNextExchangeAccountId(trader.exchangeAccountId ?? '');
@@ -176,7 +186,9 @@ export function TraderConfigModal({
   const isNativeMode = isAiNative(trader.mode);
   const isManagedMode = trader.mode === 'ai_managed';
   const isPortfolioMode = isPortfolioQuant(trader.mode);
+  const isSniperMode = isMomentumSniper(trader.mode);
   const v4WasAiEnabled = isPortfolioMode && trader.portfolioAiAssistEnabled === true;
+  const sniperWasAiEnabled = isSniperMode && trader.sniperAiConfirmEnabled === true;
   const canSwitchPaperToLive = isNativeMode && !trader.isRunning && trader.dryRun !== false;
   const resolvedNextAccountId = canSwitchPaperToLive
     ? nextExchangeAccountId === ''
@@ -247,7 +259,11 @@ export function TraderConfigModal({
           ? v4AiAssistEnabled && !trader.isRunning && aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
             ? { aiModelId: Number(aiModelId) }
             : {}
-          : usesModelPicker && !trader.isRunning
+          : isSniperMode
+            ? sniperAiConfirmEnabled && !trader.isRunning && aiModelId !== '' && Number(aiModelId) !== trader.aiModelId
+              ? { aiModelId: Number(aiModelId) }
+              : {}
+            : usesModelPicker && !trader.isRunning
             ? isNativeMode || isManagedMode
               ? resolveAiNativeModelPatch({
                   wasPreset: wasOptionalPreset,
@@ -269,6 +285,13 @@ export function TraderConfigModal({
               portfolioAiAssist: {
                 enabled: v4AiAssistEnabled,
                 eventDefenseEnabled: v4EventDefenseEnabled,
+              },
+            }
+          : {}),
+        ...(isSniperMode
+          ? {
+              sniperAiConfirm: {
+                enabled: sniperAiConfirmEnabled,
               },
             }
           : {}),
@@ -409,13 +432,19 @@ export function TraderConfigModal({
                   <span className="font-medium text-ink-hi">
                     {trader.mode === 'portfolio_quant'
                       ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位（${PORTFOLIO_QUANT_ENGINE_VERSION} · 保存后下一轮立即生效）`
-                      : trader.mode === 'quant'
-                        ? '纯量化护栏档位对比（保存后下一轮立即生效）'
-                        : '智能托管护栏档位对比（保存后下一轮立即生效）'}
+                      : trader.mode === 'momentum_sniper'
+                        ? `${MOMENTUM_SNIPER_BRAND_NAME}风控档位（${MOMENTUM_SNIPER_ENGINE_VERSION} · 保存后下一轮立即生效）`
+                        : trader.mode === 'quant'
+                          ? '纯量化护栏档位对比（保存后下一轮立即生效）'
+                          : '智能托管护栏档位对比（保存后下一轮立即生效）'}
                   </span>
                   {trader.mode === 'portfolio_quant' ? (
                     <Badge tone={v4AiAssistEnabled ? 'accent' : 'up'} className="num">
                       {v4AiAssistEnabled ? '四引擎 + AI 投委协同' : '零 LLM · 四引擎 · 双池控波 · 智能挂单 2.0'}
+                    </Badge>
+                  ) : trader.mode === 'momentum_sniper' ? (
+                    <Badge tone={sniperAiConfirmEnabled ? 'accent' : 'up'} className="num">
+                      {sniperAiConfirmEnabled ? 'A+ 雷达 + AI 指挥官终审' : '0 Token · 三周期 A+ · TP1落袋转BE+'}
                     </Badge>
                   ) : trader.mode === 'quant' ? (
                     <Badge tone="up" className="num">
@@ -490,6 +519,48 @@ export function TraderConfigModal({
                     )}
                   </div>
                 )}
+                {isSniperMode && (
+                  <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
+                    <label className="flex cursor-pointer items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-ink-hi">
+                          接入 AI 指挥官终审（可选）
+                        </div>
+                        <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
+                          关闭 = 100% 纯算法 0 Token 自动狙击；开启后仅在候选通过三周期雷达、微观盘口与风控审计后调用 AI 做 APPROVE/REJECT 终审，异常自动回落。
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={sniperAiConfirmEnabled}
+                        disabled={trader.isRunning && !sniperWasAiEnabled}
+                        onChange={(e) => setSniperAiConfirmEnabled(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                      />
+                    </label>
+                    {trader.isRunning && !sniperWasAiEnabled && (
+                      <p className="text-[11px] text-warn">
+                        从纯算法开启 AI 终审需先停止机器人；已开启时可在线关闭。
+                      </p>
+                    )}
+                    {sniperAiConfirmEnabled && (
+                      <div className="rounded-md border border-rose-500/30 bg-base-900/55 p-2.5">
+                        <ModelCascadePicker
+                          value={models.some((m) => m.id === aiModelId) ? aiModelId : ''}
+                          onChange={setAiModelId}
+                          providers={providers}
+                          defaultAiModelId={catalog?.defaultAiModelId ?? null}
+                          allowDefault
+                          disabled={trader.isRunning}
+                          disabledHint="切换绑定的 AI 模型需要先停止该机器人。"
+                          onNavigateModels={onClose}
+                          helperText="推荐轻量推理模型（如 deepseek-v4.1-flash）；留空跟随全局默认模型。"
+                          compact
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
                 {isManagedMode && (
                   <div className="space-y-1.5 border-t border-base-750/80 pt-2.5">
                     <div className="text-xs font-medium text-ink-hi">
@@ -514,7 +585,12 @@ export function TraderConfigModal({
                         const v4Spec = portfolioQuantProfileFor(managedRiskProfile);
                         return `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎：${v4Spec.carryRebalanceHours}h 资金费分批 3.0 + 宏观趋势 3.0 + 5日动量 + 资金流突破）· 双池控波 · 方向优先回撤制动 · 安全 ${v4Spec.maxLeverage}× · ${v4Spec.catastropheStopMinPct}%–${v4Spec.catastropheStopMaxPct}% 波动自适应灾难硬止损 · 智能挂单 2.0。`;
                       })()
-                    : trader.mode === 'quant'
+                    : trader.mode === 'momentum_sniper'
+                      ? (() => {
+                          const sniperSpec = momentumSniperProfileFor(managedRiskProfile);
+                          return `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）：单笔风险 ${sniperSpec.targetRiskPct}%（连亏 2 笔冷却 ${sniperSpec.cooldownRiskPct}%）· 组合热力 ≤${sniperSpec.maxHeatPct}% · 逐仓 ${sniperSpec.minLeverage}×–${sniperSpec.maxLeverage}×（强平 ≥${sniperSpec.minLiqToSlRatio}×SL）· 防插针结构止损 ${sniperSpec.minSlPct}%–${sniperSpec.maxSlPct}% · 30s 机械 TP1(+${sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+${sniperSpec.tp2R}R)。`;
+                        })()
+                      : trader.mode === 'quant'
                       ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
                       : '每单杠杆由模型在护栏与交易所账号上限内自主决策，实际杠杆取两者较小值。'}
                 </p>

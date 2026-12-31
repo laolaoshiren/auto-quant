@@ -3,11 +3,13 @@ import {
   AI_NATIVE_SAFETY_BOUNDS,
   clampAiManagedHardLimits,
   clampAiNativeConfig,
+  clampMomentumSniperConfig,
   clampPortfolioQuantConfig,
   closeReasonLabel,
   CORE_MAJOR_SYMBOL_SET,
   inferManagedRiskProfile,
   isAiNative,
+  isMomentumSniper,
   isPortfolioQuant,
   isNonCryptoAsset,
   isStableBaseAsset,
@@ -59,6 +61,10 @@ import {
   runAiNativeCycleForTrader,
 } from './aiNativeCycle.js';
 import { runPortfolioQuantCycleForTrader } from './portfolioQuantCycle.js';
+import {
+  applySniperPositionGuardForTrader,
+  runMomentumSniperCycleForTrader,
+} from './sniperCycle.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
 import {
@@ -804,7 +810,14 @@ export class AutoTrader {
    */
   private syncManagedConfigFromDb(): void {
     const mode = this.deps.trader.mode;
-    if (!usesManagedRadar(mode) && !isAiNative(mode) && !isPortfolioQuant(mode)) return;
+    if (
+      !usesManagedRadar(mode) &&
+      !isAiNative(mode) &&
+      !isPortfolioQuant(mode) &&
+      !isMomentumSniper(mode)
+    ) {
+      return;
+    }
     try {
       const raw = traderStore.get(this.deps.trader.id)?.agentConfigJson;
       if (typeof raw === 'string' && raw.length > 0) {
@@ -812,6 +825,8 @@ export class AutoTrader {
         if (parsed.success) {
           if (isPortfolioQuant(mode)) {
             this.activeConfig = clampPortfolioQuantConfig(parsed.data);
+          } else if (isMomentumSniper(mode)) {
+            this.activeConfig = clampMomentumSniperConfig(parsed.data);
           } else if (isAiNative(mode)) {
             this.activeConfig = clampAiNativeConfig(parsed.data);
           } else {
@@ -828,7 +843,8 @@ export class AutoTrader {
     if (
       usesManagedRadar(this.deps.trader.mode) ||
       isAiNative(this.deps.trader.mode) ||
-      isPortfolioQuant(this.deps.trader.mode)
+      isPortfolioQuant(this.deps.trader.mode) ||
+      isMomentumSniper(this.deps.trader.mode)
     ) {
       this.syncManagedConfigFromDb();
       return;
@@ -1510,6 +1526,19 @@ export class AutoTrader {
           mode: this.deps.trader.mode,
           settlePendingEntries: () => this.settlePendingEntries(),
           settleDryRunPositions: this.isDryRun ? () => this.settleDryRunPositions() : undefined,
+          applySniperGuard: isMomentumSniper(this.deps.trader.mode)
+            ? () =>
+                applySniperPositionGuardForTrader({
+                  traderId: this.deps.trader.id,
+                  isDryRun: this.isDryRun,
+                  isBinanceExchange: this.isBinanceExchange(),
+                  broker: this.deps.broker,
+                  registry: this.deps.registry,
+                  emit: (level, message) => this.emit(level, message),
+                  executeReduce: (dec) => this.executeReduce(dec),
+                  replaceProtection: (input) => this.replaceProtection(input),
+                })
+            : undefined,
           applyDrawdownGuard: () => this.applyDrawdownGuard(),
           applyThesisHardGuard: () => this.applyThesisHardGuard(),
           applyBreakevenGuard: () => this.applyBreakevenGuard(),
@@ -2275,6 +2304,7 @@ export class AutoTrader {
     if (usesManagedRadar(this.deps.trader.mode)) return clampAiManagedHardLimits(this.activeConfig);
     if (isAiNative(this.deps.trader.mode)) return clampAiNativeConfig(this.activeConfig);
     if (isPortfolioQuant(this.deps.trader.mode)) return clampPortfolioQuantConfig(this.activeConfig);
+    if (isMomentumSniper(this.deps.trader.mode)) return clampMomentumSniperConfig(this.activeConfig);
     return this.activeConfig;
   }
 
@@ -2338,7 +2368,11 @@ export class AutoTrader {
    * "请求已经发出、去哪里看结果"，**不能说"它正在审视"** —— 那是编造。
    */
   requestAgentReview(): { accepted: boolean; note: string } {
-    if (this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant') {
+    if (
+      this.deps.trader.mode === 'quant' ||
+      this.deps.trader.mode === 'portfolio_quant' ||
+      this.deps.trader.mode === 'momentum_sniper'
+    ) {
       return {
         accepted: false,
         note: '量化引擎由确定性数学规则执行，零 LLM 调用，无需触发 AI 策略审视。',
@@ -3329,6 +3363,59 @@ export class AutoTrader {
           entriesLastHour,
           progress,
           state,
+        },
+      );
+    }
+
+    /* --- 5.45 动量狙击（v2.0 · 移植自 Solo Commander V2）独立执行分支（默认 0 Token，可选 AI 终审） --- */
+    if (this.deps.trader.mode === 'momentum_sniper') {
+      const boundModelRow =
+        typeof this.deps.trader.aiModelId === 'number' && this.deps.trader.aiModelId > 0
+          ? aiModels.get(this.deps.trader.aiModelId)
+          : undefined;
+      return runMomentumSniperCycleForTrader(
+        {
+          trader: this.deps.trader,
+          isDryRun: this.isDryRun,
+          isBinanceExchange: this.isBinanceExchange(),
+          status: this.status,
+          model: this.deps.model,
+          modelLabel: boundModelRow?.model || boundModelRow?.label || undefined,
+          market: this.deps.market,
+          broker: this.deps.broker,
+          registry: this.deps.registry,
+          risk: this.risk,
+          positionModeBlocked: this.positionModeBlocked,
+          setPositionModeBlocked: (reason) => {
+            this.positionModeBlocked = reason;
+          },
+          emit: (level, message) => this.emit(level, message),
+          withExchangeWriteLock: (work) => this.withExchangeWriteLock(work),
+          effectivePositions: (sym) => this.effectivePositions(sym),
+          toPositionView: (row, snaps) => this.toPositionView(row, snaps),
+          resolveCircuitBreakerHighWater: (cfg, acc) => this.resolveCircuitBreakerHighWater(cfg, acc),
+          isInCooldown: (sym) => this.isInCooldown(sym),
+          exchangeMaxLeverageOf: (sym) => this.leverageCapCache.get(sym) ?? null,
+          reconcilePositions: (pos) => this.reconcilePositions(pos),
+          recordEquity: (acc, pos) => this.recordEquity(acc, pos),
+          executeClose: (dec, rsn) => this.executeClose(dec, rsn),
+          executeReduce: (dec) => this.executeReduce(dec),
+          executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+          replaceProtection: (input) => this.replaceProtection(input),
+          isStopping: () => this.stopRequested,
+        },
+        {
+          cycleNumber,
+          config,
+          account,
+          highWater,
+          dailyRealizedPnl,
+          livePositions,
+          localPositions,
+          entriesLastHour,
+          progress,
+          state,
+          signal,
         },
       );
     }
@@ -7765,7 +7852,13 @@ export class AutoTrader {
      * 当智能托管当前既无任何持仓也无任何挂单时（例如空仓新开仓被止血 B 或 Switch B 风控拒单），
      * 模型在这一轮物理上什么都做不了，直接跳过避免白耗 30–120s 延迟与全价输入 Token。
      */
-    if (this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant') return [];
+    if (
+      this.deps.trader.mode === 'quant' ||
+      this.deps.trader.mode === 'portfolio_quant' ||
+      this.deps.trader.mode === 'momentum_sniper'
+    ) {
+      return [];
+    }
     if (this.deps.trader.mode === 'ai_managed') {
       const openNow = positionStore.open(traderId);
       const pendingNow = positionStore.pending(traderId);

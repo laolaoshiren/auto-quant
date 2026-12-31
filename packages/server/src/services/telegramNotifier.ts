@@ -323,6 +323,7 @@ export const TG_MODE_LABELS: Record<TraderMode, string> = {
   strategy: '固定策略',
   ai_native: '🧪 AI 原生',
   portfolio_quant: '🏛️ 量化组合',
+  momentum_sniper: '🎯 动量狙击',
 };
 
 export function tgModeLabel(mode: TraderMode): string {

@@ -11,7 +11,9 @@
 
 import {
   isAiNative,
+  isManagedRiskProfileId,
   isPortfolioQuantProfileId,
+  MOMENTUM_SNIPER_PROFILES,
   PORTFOLIO_QUANT_PROFILES,
   portfolioQuantProfileFor,
   type PortfolioQuantProfileId,
@@ -567,7 +569,32 @@ export function tgCompactModelTag(params: {
   aiManagedUsePresetModel?: boolean;
   managedRiskProfile?: TraderRiskProfileId | string | null;
   portfolioAiAssistEnabled?: boolean;
+  sniperAiConfirmEnabled?: boolean;
 }): { label: string; tiny: string; isFree: boolean } {
+  if (params.mode === 'momentum_sniper') {
+    if (params.sniperAiConfirmEnabled === true) {
+      const m =
+        params.modelId && params.modelId.trim().length > 0
+          ? prettifyModelLeaf(params.modelId)
+          : params.defaultModelId && params.defaultModelId.trim().length > 0
+            ? prettifyModelLeaf(params.defaultModelId)
+            : { label: 'AI 终审', tiny: '狙击+AI', isFree: false };
+      return {
+        label: `动量狙击+AI · ${m.label}`,
+        tiny: `狙击·${m.tiny}`,
+        isFree: m.isFree,
+      };
+    }
+    if (isManagedRiskProfileId(params.managedRiskProfile)) {
+      const spec = MOMENTUM_SNIPER_PROFILES[params.managedRiskProfile];
+      return {
+        label: `0 Token · 动量狙击 · ${spec.shortLabel}`,
+        tiny: `狙击·${spec.shortLabel}`,
+        isFree: true,
+      };
+    }
+    return { label: '0 Token · 动量狙击', tiny: '动量狙击', isFree: true };
+  }
   if (params.mode === 'portfolio_quant') {
     if (params.portfolioAiAssistEnabled === true) {
       const m =

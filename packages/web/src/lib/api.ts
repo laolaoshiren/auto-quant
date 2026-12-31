@@ -36,6 +36,8 @@ import type {
   PortfolioAiAssistInput,
   PositionView,
   CircuitBreakerReading,
+  SniperAiConfirmInput,
+  SniperOverview,
   StrategyConfig,
   StrategyPreset,
   StrategyRecord,
@@ -1102,6 +1104,8 @@ export interface TraderInput {
   aiNativeConfig?: AiNativeBoundsInput;
   /** V4 组合量化（`portfolio_quant`）可选 AI 投委协同开关（默认关闭 = 0 Token 纯数学三引擎）。 */
   portfolioAiAssist?: PortfolioAiAssistInput;
+  /** 动量狙击（`momentum_sniper` · v2.0）可选 AI 指挥官终审开关（默认关闭 = 0 Token 纯算法狙击）。 */
+  sniperAiConfirm?: SniperAiConfirmInput;
 }
 
 export interface AiNativeBoundsInput {
@@ -1643,6 +1647,8 @@ export const api = {
     request<ManagedIntelView>(`/traders/${id}/managed-intel`, { signal }),
   traderV4State: (id: number, signal?: AbortSignal) =>
     request<V4PortfolioOverview>(`/traders/${id}/v4-state`, { signal }),
+  traderSniperState: (id: number, signal?: AbortSignal) =>
+    request<SniperOverview>(`/traders/${id}/sniper-state`, { signal }),
   traderTradeQuality: (
     id: number,
     options?: { days?: number | null; refresh?: boolean; signal?: AbortSignal },

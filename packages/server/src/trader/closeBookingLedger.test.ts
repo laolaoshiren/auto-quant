@@ -47,6 +47,7 @@ const CLOSE_BOOKING_RAW = readFileSync(new URL('./closeBooking.ts', import.meta.
 const TRADE_HISTORY_RAW = readFileSync(new URL('./tradeHistoryReconcile.ts', import.meta.url), 'utf8');
 const AI_NATIVE_CYCLE_RAW = readFileSync(new URL('./aiNativeCycle.ts', import.meta.url), 'utf8');
 const PORTFOLIO_QUANT_CYCLE_RAW = readFileSync(new URL('./portfolioQuantCycle.ts', import.meta.url), 'utf8');
+const SNIPER_CYCLE_RAW = readFileSync(new URL('./sniperCycle.ts', import.meta.url), 'utf8');
 const SMART_EXECUTION_RAW = readFileSync(new URL('./smartExecution.ts', import.meta.url), 'utf8');
 
 /** 剥注释但**保留行号**（报错里的行号就是文件行号）。 */
@@ -299,6 +300,13 @@ function ledgerProblems(code: string): string[] {
   }
   if (/positionStore\.close\(/.test(portfolioQuantCycleCode)) {
     problems.push('portfolioQuantCycle.ts 禁止直接调用 positionStore.close(，必须经由 AutoTrader 统一关仓口');
+  }
+  const sniperCycleCode = stripCommentsKeepLines(SNIPER_CYCLE_RAW);
+  if (/tradeStore\.insert\(/.test(sniperCycleCode)) {
+    problems.push('sniperCycle.ts 禁止直接调用 tradeStore.insert(，必须经由 AutoTrader 统一入账口');
+  }
+  if (/positionStore\.close\(/.test(sniperCycleCode)) {
+    problems.push('sniperCycle.ts 禁止直接调用 positionStore.close(，必须经由 AutoTrader 统一关仓口');
   }
   const smartExecutionCode = stripCommentsKeepLines(SMART_EXECUTION_RAW);
   if (/tradeStore\.insert\(/.test(smartExecutionCode)) {

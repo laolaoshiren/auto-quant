@@ -19,13 +19,17 @@ import {
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   beijingDayStartMs,
   inferPortfolioQuantProfile,
   isAiNative,
   isManagedRiskProfileId,
+  isMomentumSniper,
   isPortfolioQuant,
+  momentumSniperProfileFor,
   portfolioQuantProfileFor,
   usesManagedRadar,
   usesManagedRiskProfile,
@@ -53,6 +57,7 @@ import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChi
 import { DecisionFeed } from '../components/DecisionFeed';
 import { AiNativeExportMenu, AiNativePlaybookPanel } from '../components/AiNativePanels';
 import { ManagedIntelPanel } from '../components/ManagedIntelPanel';
+import { SniperBtcBadge, SniperPanel } from '../components/SniperPanel';
 import { V4PortfolioPanel, V4RegimeBadge } from '../components/V4PortfolioPanel';
 import { ManagedRiskConfirmModal, ManagedRiskInlineSwitcher } from '../components/ManagedRiskProfileControl';
 import { isOpenOrder, TraderTables, type TraderTabId } from '../components/TraderTables';
@@ -110,6 +115,7 @@ import { buildKpiPnlSeries, type SparklineTone } from '../lib/sparkline';
 
 type RightRailTab = 'feed' | 'radar_notes' | 'theses' | 'playbook';
 type V4RightTab = 'v4_portfolio' | 'feed';
+type SniperRightTab = 'sniper_cockpit' | 'feed';
 
 export function TraderPage() {
   /*
@@ -120,6 +126,7 @@ export function TraderPage() {
   const [dismissedError, setDismissedError] = useState(dismissedFingerprint);
   const [rightTab, setRightTab] = useState<RightRailTab>('feed');
   const [v4RightTab, setV4RightTab] = useState<V4RightTab>('v4_portfolio');
+  const [sniperRightTab, setSniperRightTab] = useState<SniperRightTab>('sniper_cockpit');
   const params = useParams();
   const traderId = Number(params.id);
   const navigate = useNavigate();
@@ -322,9 +329,16 @@ export function TraderPage() {
     paused: !tabVisible,
     deps: [traderId, trader?.mode],
   });
+  const sniperStateQuery = usePolled((signal) => api.traderSniperState(traderId, signal), {
+    intervalMs: 15_000,
+    enabled: Number.isFinite(traderId) && Boolean(trader && isMomentumSniper(trader.mode)),
+    paused: !tabVisible,
+    deps: [traderId, trader?.mode],
+  });
   useEffect(() => {
     setRightTab('feed');
     setV4RightTab('v4_portfolio');
+    setSniperRightTab('sniper_cockpit');
     setActionError(null);
     setConfigOpen(false);
     setStopConfirmOpen(false);
@@ -1056,11 +1070,16 @@ export function TraderPage() {
       if (isPortfolioQuant(trader.mode)) {
         void v4StateQuery.reload();
       }
+      if (isMomentumSniper(trader.mode)) {
+        void sniperStateQuery.reload();
+      }
       const label = isPortfolioQuant(trader.mode)
         ? portfolioQuantProfileFor(nextProfile).label
-        : MANAGED_RISK_PROFILES[
-            isManagedRiskProfileId(nextProfile) ? nextProfile : DEFAULT_MANAGED_RISK_PROFILE
-          ].label;
+        : isMomentumSniper(trader.mode)
+          ? momentumSniperProfileFor(nextProfile).label
+          : MANAGED_RISK_PROFILES[
+              isManagedRiskProfileId(nextProfile) ? nextProfile : DEFAULT_MANAGED_RISK_PROFILE
+            ].label;
       setRiskProfileFeedback(running ? `已切至「${label}」· 下一轮立即生效` : `已切至「${label}」`);
       if (riskFeedbackTimerRef.current !== null) {
         window.clearTimeout(riskFeedbackTimerRef.current);
@@ -2107,6 +2126,38 @@ export function TraderPage() {
             )}
           </span>
         );
+      })() : trader.mode === 'momentum_sniper' ? (() => {
+        const sniperSpec = momentumSniperProfileFor(trader.managedRiskProfile);
+        const sniperSummary = `Top-60 三周期 A+ 雷达 · 6点盘口过滤 · 单笔 ${sniperSpec.targetRiskPct}%（冷却 ${sniperSpec.cooldownRiskPct}%）· TP1 45%落袋转BE+`;
+        return (
+          <span
+            className="flex min-w-0 items-center gap-1.5"
+            title={
+              trader.sniperAiConfirmEnabled
+                ? `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）${sniperSummary} + 可选 AI 指挥官终审（模型：${model?.model || '已绑定'}）：仅在入场前做单次 APPROVE/REJECT 复核。`
+                : `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）${sniperSummary}，零 LLM 消耗。`
+            }
+          >
+            {trader.sniperAiConfirmEnabled ? (
+              <>
+                <span className="shrink-0 rounded border border-indigo-400/45 bg-indigo-500/14 px-1.5 py-px text-[11px] leading-tight text-indigo-300 [[data-skin='light']_&]:border-indigo-700/35 [[data-skin='light']_&]:text-indigo-800">
+                  AI 终审
+                </span>
+                <span className="min-w-0 truncate text-ink-mid">
+                  {modelShortName || model?.label || `${MOMENTUM_SNIPER_BRAND_NAME} · ${MOMENTUM_SNIPER_ENGINE_VERSION}`}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="shrink-0 rounded border border-rose-400/40 bg-rose-500/12 px-1.5 py-px text-[11px] leading-tight text-rose-300 [[data-skin='light']_&]:border-rose-700/35 [[data-skin='light']_&]:text-rose-800">
+                  0 Token
+                </span>
+                <span className="min-w-0 truncate text-ink-mid">{`${MOMENTUM_SNIPER_BRAND_NAME} · ${MOMENTUM_SNIPER_ENGINE_VERSION}`}</span>
+              </>
+            )}
+            <SniperBtcBadge btc={sniperStateQuery.data?.btcContext ?? null} compact />
+          </span>
+        );
       })() : trader.mode === 'quant' ? (
         <span
           className="flex min-w-0 items-center gap-1"
@@ -2584,6 +2635,7 @@ export function TraderPage() {
                   void accountQuery.reload();
                   void fetchStats(traderId);
                   if (isPortfolioQuant(trader.mode)) void v4StateQuery.reload();
+                  if (isMomentumSniper(trader.mode)) void sniperStateQuery.reload();
                   setPickedSymbol(undefined);
                 }}
               />
@@ -2704,11 +2756,50 @@ export function TraderPage() {
               </div>
             )}
 
+            {isMomentumSniper(trader.mode) && (
+              <div className="aq-detail-panel flex shrink-0 items-center rounded-xl border border-base-700 bg-base-900 p-1">
+                <SegmentedControl
+                  size="xs"
+                  value={sniperRightTab}
+                  onChange={setSniperRightTab}
+                  className="w-full border-0 bg-transparent p-0 [&>button]:h-8 [&>button]:flex-1 [&>button]:justify-center [&>button]:px-1.5 sm:[&>button]:h-6"
+                  options={[
+                    {
+                      value: 'sniper_cockpit',
+                      label: '狙击雷达',
+                      badge:
+                        (sniperStateQuery.data?.positions.length ?? 0) > 0 ? (
+                          <span className="num rounded-full bg-rose-500/18 px-1.5 py-px text-[10px] font-semibold text-rose-300 [[data-skin='light']_&]:text-rose-800">
+                            {sniperStateQuery.data?.positions.length}
+                          </span>
+                        ) : (sniperStateQuery.data?.radarCandidates.length ?? 0) > 0 ? (
+                          <span className="num rounded-full bg-base-750 px-1.5 py-px text-[10px] font-semibold text-ink-mid">
+                            {sniperStateQuery.data?.radarCandidates.length}
+                          </span>
+                        ) : undefined,
+                    },
+                    {
+                      value: 'feed',
+                      label: '狙击日志',
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
             <div className="aq-detail-rail-body flex min-h-0 flex-1 flex-col">
               {isPortfolioQuant(trader.mode) && v4RightTab === 'v4_portfolio' ? (
                 <V4PortfolioPanel
                   overview={v4StateQuery.data}
                   loading={v4StateQuery.loading}
+                  onSelectSymbol={selectChartSymbol}
+                  actions={runNowAction}
+                  fillHeight
+                />
+              ) : isMomentumSniper(trader.mode) && sniperRightTab === 'sniper_cockpit' ? (
+                <SniperPanel
+                  overview={sniperStateQuery.data}
+                  loading={sniperStateQuery.loading}
                   onSelectSymbol={selectChartSymbol}
                   actions={runNowAction}
                   fillHeight

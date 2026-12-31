@@ -1,13 +1,17 @@
 import {
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   StrategyConfigSchema,
   beijingDayStartIso,
   calculateTokenCost,
   extractPromptPositionContext,
+  inferMomentumSniperProfile,
   isAiNative,
   isOrderActionFilter,
   isPortfolioAiAssistEnabled,
   isPortfolioEventDefenseEnabled,
   isPortfolioQuantProfileId,
+  isSniperAiConfirmEnabled,
+  momentumSniperProfileFor,
   normalizeSymbol,
   portfolioQuantProfileFor,
   type AiTrajectoryView,
@@ -20,6 +24,8 @@ import {
   type IntelHubSourceHealth,
   type PortfolioQuantProfileId,
   type PositionView,
+  type SniperOverview,
+  type SniperPositionPlanView,
   type Trader,
   type TraderTokenBillingSummary,
   type V4AiOverlayAdjustment,
@@ -100,6 +106,11 @@ import {
   warmOpenFundingHistory,
 } from '../../v4/index.js';
 import {
+  computeSniperPositionActiveHeatUsd,
+  readSniperState,
+  reconcileSniperCooldownFromTrades,
+} from '../../sniper/index.js';
+import {
   backfillSkippedOutcomes,
   backfillTradeCounterfactuals,
   buildTradeQualityReport,
@@ -128,6 +139,20 @@ const log = createLogger('api');
  */
 export function resolveBillingModelName(trader: Trader): string {
   if (trader.mode === 'quant') return '';
+  if (trader.mode === 'momentum_sniper') {
+    let aiEnabled = trader.sniperAiConfirmEnabled === true;
+    if (!aiEnabled && trader.agentConfigJson) {
+      try {
+        const parsed = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+        if (parsed.success) aiEnabled = isSniperAiConfirmEnabled(parsed.data);
+      } catch {
+        /* 忽略无效 JSON */
+      }
+    }
+    if (!aiEnabled) return '';
+    const modelRow = trader.aiModelId !== null ? aiModels.get(trader.aiModelId) : undefined;
+    return modelRow?.model ?? '';
+  }
   if (trader.mode === 'portfolio_quant') {
     let aiEnabled = trader.portfolioAiAssistEnabled === true;
     if (!aiEnabled && trader.agentConfigJson) {
@@ -1119,6 +1144,169 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       readiness: evaluateTraderManagedReadiness(trader.id),
       externalEvents: ctx.eventRadar.getActiveEvents(),
     };
+  });
+
+  /**
+   * 动量狙击（`momentum_sniper` · v2.0）只读态势视图：
+   * 0 REST 权重，纯本地 SQLite + 共享内存实时价拼装，返回连亏冷却状态、实时热力、
+   * 单仓三段式 TP1/Shelf2/TP2 进度与最近一轮全市场 Top-60 A+ 雷达命中明细。
+   */
+  app.get('/api/traders/:id/sniper-state', authed, (request, reply) => {
+    const trader = traders.get(idOf(request));
+    if (!trader) return reply.code(404).send({ error: '找不到该机器人' });
+
+    let parsedAgentCfg: ReturnType<typeof StrategyConfigSchema.safeParse>['data'] | null = null;
+    if (trader.agentConfigJson) {
+      try {
+        const parsed = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+        if (parsed.success) parsedAgentCfg = parsed.data;
+      } catch {
+        /* 忽略损坏 JSON */
+      }
+    }
+
+    const profileId = inferMomentumSniperProfile(parsedAgentCfg);
+    const spec = momentumSniperProfileFor(profileId);
+    const aiConfirmEnabled = isSniperAiConfirmEnabled(parsedAgentCfg);
+    const boundModel = aiConfirmEnabled && trader.aiModelId ? aiModels.get(trader.aiModelId) : undefined;
+    const sniperState = readSniperState(trader.id);
+    const localPositions = positionStore.open(trader.id);
+    const pulse = getSharedMarketPulse();
+    const paper = isPaperTrader(trader.id);
+    const stats = computeTraderStats(trader.id);
+    const own = ownUnrealizedPnlOf(
+      localPositions,
+      (symbol) => pulse.getFreshPrice(symbol, 300_000) ?? undefined,
+    );
+    const liveUnrealized =
+      localPositions.length > 0 && own.missingMarkPrice.length === 0
+        ? own.unrealizedPnl
+        : stats.unrealizedPnl;
+    const equityUsd = Math.max(
+      1,
+      attributedEquity(stats.initialEquity, stats.realizedPnl, liveUnrealized, paper ? 0 : 0) ||
+        trader.initialEquity ||
+        100,
+    );
+
+    const recentTrades = tradeStore.list(trader.id, 40);
+    const recon = reconcileSniperCooldownFromTrades(
+      recentTrades,
+      equityUsd,
+      spec.targetRiskPct,
+      spec.cooldownRiskPct,
+    );
+    const cooldownActive = recon.cooldownActive;
+    const consecutiveLosses = recon.consecutiveLosses;
+
+    let openHeatUsd = 0;
+    let freeRolledCount = 0;
+    const positionViews: SniperPositionPlanView[] = [];
+
+    for (const row of localPositions) {
+      const sym = normalizeSymbol(row.symbol);
+      const side = row.side === 'short' ? 'short' : 'long';
+      const isLong = side === 'long';
+      const plan = sniperState.positions[sym] ?? null;
+      const markPrice = pulse.getFreshPrice(sym, 300_000) ?? row.entry_price;
+      const activeHeatUsd = computeSniperPositionActiveHeatUsd({
+        side,
+        entryPrice: row.entry_price,
+        quantity: row.quantity,
+        stopLoss: row.stop_loss,
+        plan,
+      });
+      if (activeHeatUsd <= 1e-6) freeRolledCount += 1;
+      openHeatUsd += activeHeatUsd;
+
+      const uPnl = (isLong ? markPrice - row.entry_price : row.entry_price - markPrice) * row.quantity;
+      const tp1Price = plan?.tp1Price ?? (row.take_profit ?? row.entry_price * (isLong ? 1.025 : 0.975));
+      const tp2Price = plan?.tp2Price ?? (row.take_profit ?? row.entry_price * (isLong ? 1.06 : 0.94));
+      const shelf2Trigger = plan?.shelf2Trigger ?? (tp1Price + tp2Price) / 2;
+      const bePlusSl = plan?.bePlusSl ?? (row.entry_price * (isLong ? 1.0015 : 0.9985));
+
+      const tp1Span = Math.abs(tp1Price - row.entry_price);
+      const tp2Span = Math.abs(tp2Price - row.entry_price);
+      const favMove = isLong ? markPrice - row.entry_price : row.entry_price - markPrice;
+      const progressToTp1Pct =
+        plan?.stage === 'TP1_BANKED_BE' || plan?.stage === 'SHELF2_LOCKED_TP1'
+          ? 100
+          : tp1Span > 0
+            ? Math.max(0, Math.min(100, Math.round((favMove / tp1Span) * 100)))
+            : 0;
+      const progressToTp2Pct =
+        tp2Span > 0 ? Math.max(0, Math.min(100, Math.round((favMove / tp2Span) * 100))) : 0;
+
+      positionViews.push({
+        symbol: sym,
+        side,
+        stage: plan?.stage ?? 'INITIAL',
+        entryPrice: row.entry_price,
+        markPrice,
+        initialQty: plan?.initialQty ?? row.quantity,
+        currentQty: row.quantity,
+        tp1Qty: plan?.tp1Qty ?? 0,
+        leverage: row.leverage,
+        initialSl: plan?.initialSl ?? (row.stop_loss ?? 0),
+        currentSl: row.stop_loss,
+        bePlusSl,
+        tp1Price,
+        shelf2Trigger,
+        tp2Price,
+        initialRiskUsd: plan?.initialRiskUsd ?? activeHeatUsd,
+        activeHeatUsd,
+        unrealizedPnlUsd: Number(uPnl.toFixed(4)),
+        progressToTp1Pct,
+        progressToTp2Pct,
+        radarScore: plan?.radarScore ?? 0,
+        atr1hPct: plan?.atr1hPct ?? 0,
+        basisPct: plan?.basisPct ?? null,
+        top20Imb: plan?.top20Imb ?? null,
+        openedAt: row.opened_at,
+        tp1FilledAt: plan?.tp1FilledAtMs ? new Date(plan.tp1FilledAtMs).toISOString() : null,
+        shelf2TrailedAt: plan?.shelf2TrailedAtMs
+          ? new Date(plan.shelf2TrailedAtMs).toISOString()
+          : null,
+      });
+    }
+
+    const maxPositions = cooldownActive ? spec.cooldownMaxPositions : spec.maxPositions;
+    const targetRiskPct = cooldownActive ? spec.cooldownRiskPct : spec.targetRiskPct;
+    const maxRiskPct = cooldownActive ? spec.cooldownMaxRiskPct : spec.maxRiskPct;
+    const maxHeatPct = cooldownActive ? spec.cooldownHeatPct : spec.maxHeatPct;
+    const openHeatPct = equityUsd > 0 ? Number(((openHeatUsd / equityUsd) * 100).toFixed(2)) : 0;
+
+    const overview: SniperOverview = {
+      traderId: trader.id,
+      engineVersion: MOMENTUM_SNIPER_ENGINE_VERSION,
+      profileId,
+      profileLabel: spec.label,
+      aiConfirmEnabled,
+      aiModelLabel: aiConfirmEnabled ? (boundModel?.model || boundModel?.label || '默认模型') : null,
+      riskMode: cooldownActive ? 'COOLDOWN_TURBO' : 'NORMAL_TURBO',
+      cooldownActive,
+      consecutiveLosses,
+      equityUsd: Number(equityUsd.toFixed(2)),
+      targetRiskPct,
+      maxRiskPct,
+      openHeatUsd: Number(openHeatUsd.toFixed(2)),
+      openHeatPct,
+      maxHeatPct,
+      openPositionsCount: localPositions.length,
+      freeRolledCount,
+      maxPositions,
+      btcContext: sniperState.lastBtcContext,
+      positions: positionViews,
+      radarCandidates: sniperState.lastRadarCandidates,
+      stats: sniperState.stats,
+      lastScanAt: sniperState.lastRadarScanAtMs
+        ? new Date(sniperState.lastRadarScanAtMs).toISOString()
+        : null,
+      lastUpdatedAt: sniperState.updatedAtMs
+        ? new Date(sniperState.updatedAtMs).toISOString()
+        : null,
+    };
+    return overview;
   });
 
   /**

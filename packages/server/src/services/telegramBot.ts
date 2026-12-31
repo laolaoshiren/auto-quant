@@ -16,9 +16,12 @@ import { randomBytes } from 'node:crypto';
 import {
   StrategyConfigSchema,
   beijingDayStartIso,
+  inferMomentumSniperProfile,
   isAiNative,
+  isMomentumSniper,
   isPortfolioAiAssistEnabled,
   isPortfolioQuant,
+  isSniperAiConfirmEnabled,
   traderStatusLabel,
   type AiModelConfig,
   type Trader,
@@ -339,7 +342,17 @@ function resolveTraderModelTag(
   }
   const managedRiskProfile = isPortfolioQuant(trader.mode)
     ? readV4TelegramSnapshot(trader).profileId
-    : trader.managedRiskProfile;
+    : isMomentumSniper(trader.mode)
+      ? (() => {
+          if (!trader.agentConfigJson) return inferMomentumSniperProfile(null);
+          try {
+            const p = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+            return inferMomentumSniperProfile(p.success ? p.data : null);
+          } catch {
+            return inferMomentumSniperProfile(null);
+          }
+        })()
+      : trader.managedRiskProfile;
   const portfolioAiAssistEnabled = (() => {
     if (!isPortfolioQuant(trader.mode)) return false;
     if (trader.portfolioAiAssistEnabled === true) return true;
@@ -351,12 +364,24 @@ function resolveTraderModelTag(
       return false;
     }
   })();
+  const sniperAiConfirmEnabled = (() => {
+    if (!isMomentumSniper(trader.mode)) return false;
+    if (trader.sniperAiConfirmEnabled === true) return true;
+    if (!trader.agentConfigJson) return false;
+    try {
+      const p = StrategyConfigSchema.safeParse(JSON.parse(trader.agentConfigJson));
+      return p.success && isSniperAiConfirmEnabled(p.data);
+    } catch {
+      return false;
+    }
+  })();
   return tgCompactModelTag({
     mode: trader.mode,
     modelId: matched?.model ?? null,
     defaultModelId,
     managedRiskProfile,
     portfolioAiAssistEnabled,
+    sniperAiConfirmEnabled,
     aiNativeUsePresetModel: isAiNative(trader.mode) ? isAiNativeUsingPresetModel(trader.id) : false,
     ...(trader.mode === 'ai_managed'
       ? { aiManagedUsePresetModel: isAiManagedUsingPresetModel(trader.id) }

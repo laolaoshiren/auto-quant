@@ -42,12 +42,13 @@ const protectionFlowSrc = readFileSync(join(here, 'protectionFlow.ts'), 'utf8');
 const pendingEntriesSrc = readFileSync(join(here, 'pendingEntries.ts'), 'utf8');
 const aiNativeCycleSrc = readFileSync(join(here, 'aiNativeCycle.ts'), 'utf8');
 const portfolioQuantCycleSrc = readFileSync(join(here, 'portfolioQuantCycle.ts'), 'utf8');
+const sniperCycleSrc = readFileSync(join(here, 'sniperCycle.ts'), 'utf8');
 const smartExecutionSrc = readFileSync(join(here, 'smartExecution.ts'), 'utf8');
 const sharedMarketStreamsSrc = readFileSync(join(here, '..', 'radar', 'sharedMarketStreams.ts'), 'utf8');
 const incomeSrc = readFileSync(join(here, '..', 'binance', 'income.ts'), 'utf8');
 const autoTraderCode = codeOnly(autoTraderSrc);
 const sharedMarketStreamsCode = codeOnly(sharedMarketStreamsSrc);
-const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}\n${codeOnly(aiNativeCycleSrc)}\n${codeOnly(portfolioQuantCycleSrc)}\n${codeOnly(smartExecutionSrc)}\n${sharedMarketStreamsCode}`;
+const extractedCode = `${codeOnly(protectionFlowSrc)}\n${codeOnly(pendingEntriesSrc)}\n${codeOnly(aiNativeCycleSrc)}\n${codeOnly(portfolioQuantCycleSrc)}\n${codeOnly(sniperCycleSrc)}\n${codeOnly(smartExecutionSrc)}\n${sharedMarketStreamsCode}`;
 const incomeCode = codeOnly(incomeSrc);
 
 test('★ autoTrader 里不能再有裸的手续费累加（§2.5 的六份副本）', () => {

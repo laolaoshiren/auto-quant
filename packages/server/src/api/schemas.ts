@@ -2,6 +2,7 @@ import {
   ExchangeIdSchema,
   LlmProtocolSchema,
   PortfolioAiAssistInputSchema,
+  SniperAiConfirmInputSchema,
   StrategyConfigSchema,
   TimeframeSchema,
   TraderRiskProfileSchema,
@@ -300,10 +301,12 @@ export const TraderInputSchema = z.object({
    * - `'ai_native'`：AI 原生（实验，全权工具化 + 物理安全带）；
    * - `'portfolio_quant'`：V4.5 自研三引擎全天候机构组合量化（资金费套利 2.0 + 宏观趋势 2.0 + 5d 跨截面动量 · 零 LLM）。
    */
-  mode: z.enum(['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant']).default('strategy'),
+  mode: z
+    .enum(['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant', 'momentum_sniper'])
+    .default('strategy'),
   /**
    * 风险护栏档位：
-   * - `ai_managed` / `quant`：`conservative` / `balanced` / `aggressive`（默认 `'balanced'`）；
+   * - `ai_managed` / `quant` / `momentum_sniper`：`conservative` / `balanced` / `aggressive`（默认 `'balanced'`）；
    * - `portfolio_quant`：`adaptive`（智能动态 · 旗舰，新建默认）/ `conservative` / `balanced` / `aggressive`；
    * - 非 `portfolio_quant` 模式提交 `'adaptive'` 将在路由层返回 HTTP 400。
    */
@@ -319,6 +322,11 @@ export const TraderInputSchema = z.object({
    * 默认省略/关闭 = 0 Token 纯数学三引擎；开启后由绑定模型提供有界风险乘数与高危事件防御叠加。
    */
   portfolioAiAssist: PortfolioAiAssistInputSchema.optional(),
+  /**
+   * 仅适用于 `mode === 'momentum_sniper'`（动量狙击 v2.0）的可选 AI 指挥官终审开关。
+   * 默认省略/关闭 = 0 Token 纯算法全自动狙击；开启后仅对通过雷达/盘口/审计的候选发起单次轻量化终审。
+   */
+  sniperAiConfirm: SniperAiConfirmInputSchema.optional(),
 });
 
 /*

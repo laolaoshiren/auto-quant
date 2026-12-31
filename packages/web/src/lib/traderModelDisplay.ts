@@ -1,4 +1,6 @@
 import {
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   isAiNative,
@@ -11,6 +13,7 @@ export interface TraderModelRef {
   aiNativeUsePresetModel?: boolean;
   aiManagedUsePresetModel?: boolean;
   portfolioAiAssistEnabled?: boolean;
+  sniperAiConfirmEnabled?: boolean;
 }
 
 export interface AiModelSummaryRef {
@@ -96,6 +99,48 @@ export function resolveTraderModelDisplay(
   models: ReadonlyArray<AiModelSummaryRef> | null | undefined,
   defaultAiModelId?: number | null,
 ): TraderModelDisplay {
+  if (trader.mode === 'momentum_sniper') {
+    if (trader.sniperAiConfirmEnabled === true) {
+      if (models == null) {
+        return {
+          kind: 'loading',
+          name: '—',
+          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审`,
+          title: `正在加载${MOMENTUM_SNIPER_BRAND_NAME} AI 指挥官终审模型信息…`,
+          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} momentum_sniper ai终审`,
+        };
+      }
+      const matched =
+        typeof trader.aiModelId === 'number' && Number.isFinite(trader.aiModelId)
+          ? models.find((m) => m.id === trader.aiModelId)
+          : undefined;
+      if (matched) {
+        const parts = splitModelId(matched.model);
+        const via = matched.providerName?.trim() || parts.channel || matched.provider;
+        return {
+          kind: 'custom',
+          name: parts.leaf || matched.label || matched.provider,
+          sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审${via ? ` · ${via}` : ''}`,
+          title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）+ AI 指挥官终审：${via ? `${via} · ` : ''}${matched.model}`,
+          searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai终审 ${matched.model} ${parts.leaf} ${via}`.toLowerCase(),
+        };
+      }
+      const def = formatDefaultDisplay(models, defaultAiModelId, `（${MOMENTUM_SNIPER_BRAND_NAME} AI 终审）`);
+      return {
+        ...def,
+        sub: `${MOMENTUM_SNIPER_BRAND_NAME} · AI 终审 · ${def.sub}`,
+        searchText: `动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} ai终审 ${def.searchText}`,
+      };
+    }
+    return {
+      kind: 'none',
+      name: '0 Token',
+      sub: `${MOMENTUM_SNIPER_BRAND_NAME} · ${MOMENTUM_SNIPER_ENGINE_VERSION}`,
+      title: `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}：Top-60 三周期 A+ 雷达 + 6 点微观盘口过滤 + TP1 落袋转 BE+ / Shelf2 锁 TP1）零 LLM、零 Token 消耗`,
+      searchText: `0 token 动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} sniper momentum_sniper 三周期 狙击`,
+    };
+  }
+
   if (trader.mode === 'portfolio_quant') {
     if (trader.portfolioAiAssistEnabled === true) {
       if (models == null) {

@@ -1,24 +1,32 @@
 import {
   DEFAULT_MANAGED_RISK_PROFILE,
+  DEFAULT_MOMENTUM_SNIPER_PROFILE,
   DEFAULT_PORTFOLIO_QUANT_PROFILE,
   MANAGED_RISK_PROFILES,
+  MOMENTUM_SNIPER_PROFILES,
   PORTFOLIO_QUANT_PROFILES,
   StrategyConfigSchema,
   applyManagedRiskProfile,
+  applyMomentumSniperRiskProfile,
   applyPortfolioAiAssistConfig,
   applyPortfolioQuantRiskProfile,
+  applySniperAiConfirmConfig,
   buildAiNativeDefaultConfig,
+  buildMomentumSniperDefaultConfig,
   buildPortfolioQuantDefaultConfig,
   clampAiNativeConfig,
   inferManagedRiskProfile,
+  inferMomentumSniperProfile,
   inferPortfolioQuantProfile,
   isAiDriven,
   isAiNative,
   isManagedRiskProfileId,
+  isMomentumSniper,
   isPortfolioAiAssistEnabled,
   isPortfolioEventDefenseEnabled,
   isPortfolioQuant,
   isPortfolioQuantProfileId,
+  isSniperAiConfirmEnabled,
   unboundedAiManagedConfig,
   usesManagedRiskProfile,
   usesModelPicker,
@@ -48,6 +56,7 @@ import {
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
 import { clearV4PortfolioState } from '../../v4/index.js';
+import { clearSniperState } from '../../sniper/index.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import {
   TRADER_LIST_ORDER_SETTING_KEY,
@@ -172,6 +181,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     if (isPortfolioQuant(trader.mode)) {
       return inferPortfolioQuantProfile(parseAgentConfig(trader.agentConfigJson));
     }
+    if (isMomentumSniper(trader.mode)) {
+      return inferMomentumSniperProfile(parseAgentConfig(trader.agentConfigJson));
+    }
     if (!usesManagedRiskProfile(trader.mode)) return null;
     return inferManagedRiskProfile(parseAgentConfig(trader.agentConfigJson));
   }
@@ -179,7 +191,14 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
   function portfolioAiAssistFieldsOf(trader: Pick<Trader, 'mode' | 'agentConfigJson'>): {
     portfolioAiAssistEnabled?: boolean;
     portfolioAiEventDefenseEnabled?: boolean;
+    sniperAiConfirmEnabled?: boolean;
   } {
+    if (isMomentumSniper(trader.mode)) {
+      const cfg = parseAgentConfig(trader.agentConfigJson);
+      return {
+        sniperAiConfirmEnabled: isSniperAiConfirmEnabled(cfg),
+      };
+    }
     if (!isPortfolioQuant(trader.mode)) return {};
     const cfg = parseAgentConfig(trader.agentConfigJson);
     return {
@@ -267,10 +286,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     const isNativeMode = isAiNative(parsed.data.mode);
     const isManagedMode = parsed.data.mode === 'ai_managed';
     const isPortfolioMode = isPortfolioQuant(parsed.data.mode);
+    const isSniperMode = isMomentumSniper(parsed.data.mode);
     const v4WantsAiAssist = isPortfolioMode && parsed.data.portfolioAiAssist?.enabled === true;
+    const sniperWantsAiConfirm = isSniperMode && parsed.data.sniperAiConfirm?.enabled === true;
     if (parsed.data.portfolioAiAssist?.enabled === true && !isPortfolioMode) {
       throw new AppError(
         '「AI 投委协同（portfolioAiAssist）」仅适用于量化组合（portfolio_quant）模式。',
+        400,
+      );
+    }
+    if (parsed.data.sniperAiConfirm?.enabled === true && !isSniperMode) {
+      throw new AppError(
+        '「AI 指挥官终审（sniperAiConfirm）」仅适用于动量狙击（momentum_sniper）模式。',
         400,
       );
     }
@@ -283,7 +310,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
     } else if ((isNativeMode || isManagedMode) && hasExplicitAiModelId) {
       if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
-    } else if (v4WantsAiAssist) {
+    } else if (v4WantsAiAssist || sniperWantsAiConfirm) {
       if (hasExplicitAiModelId) {
         if (!aiModels.get(parsed.data.aiModelId!)) throw new AppError('未知的 AI 模型', 400);
         resolvedV4AiModelId = parsed.data.aiModelId!;
@@ -291,7 +318,9 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         const defModel = resolveExplicitDefaultAiModel();
         if (!defModel) {
           throw new AppError(
-            '开启量化组合 AI 投委协同需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。',
+            sniperWantsAiConfirm
+              ? '开启动量狙击 AI 指挥官终审需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。'
+              : '开启量化组合 AI 投委协同需要先选择一个 AI 模型（或先在「AI 模型」中设置全局默认模型）。',
             400,
           );
         }
@@ -539,6 +568,18 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         ? applyPortfolioAiAssistConfig(baseV4Cfg, parsed.data.portfolioAiAssist)
         : baseV4Cfg;
       traders.setAgentConfig(trader.id, JSON.stringify(finalV4Cfg));
+    } else if (isMomentumSniper(parsed.data.mode)) {
+      const sniperProfile: ManagedRiskProfileId = isManagedRiskProfileId(
+        parsed.data.managedRiskProfile,
+      )
+        ? parsed.data.managedRiskProfile
+        : DEFAULT_MOMENTUM_SNIPER_PROFILE;
+      initialManagedProfile = sniperProfile;
+      const baseSniperCfg = buildMomentumSniperDefaultConfig(sniperProfile);
+      const finalSniperCfg = parsed.data.sniperAiConfirm
+        ? applySniperAiConfirmConfig(baseSniperCfg, parsed.data.sniperAiConfirm)
+        : baseSniperCfg;
+      traders.setAgentConfig(trader.id, JSON.stringify(finalSniperCfg));
     } else if (usesManagedRiskProfile(parsed.data.mode)) {
       const managedProfile: ManagedRiskProfileId = isManagedRiskProfileId(
         parsed.data.managedRiskProfile,
@@ -619,12 +660,12 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     if (parsed.data.managedRiskProfile !== undefined && !usesManagedRiskProfile(current.mode)) {
       return reply.code(400).send({
-        error: '只有智能托管（ai_managed）、纯量化（quant）与量化组合（portfolio_quant）模式支持风险护栏档位。',
+        error: '只有智能托管（ai_managed）、纯量化（quant）、量化组合（portfolio_quant）与动量狙击（momentum_sniper）模式支持风险护栏档位。',
       });
     }
     if (parsed.data.managedRiskProfile === 'adaptive' && !isPortfolioQuant(current.mode)) {
       return reply.code(400).send({
-        error: '「智能动态（adaptive）」风险档位仅适用于量化组合（portfolio_quant）模式；智能托管与纯量化请使用稳健 / 平衡 / 进取三档。',
+        error: '「智能动态（adaptive）」风险档位仅适用于量化组合（portfolio_quant）模式；智能托管、纯量化与动量狙击请使用稳健 / 平衡 / 进取三档。',
       });
     }
     if (parsed.data.aiNativeConfig !== undefined && !isNativeCurrent) {
@@ -633,15 +674,25 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       });
     }
     const isPortfolioCurrent = isPortfolioQuant(current.mode);
+    const isSniperCurrent = isMomentumSniper(current.mode);
     if (parsed.data.portfolioAiAssist !== undefined && !isPortfolioCurrent) {
       return reply.code(400).send({
         error: '只有量化组合（portfolio_quant）模式支持 AI 投委协同（portfolioAiAssist）配置。',
+      });
+    }
+    if (parsed.data.sniperAiConfirm !== undefined && !isSniperCurrent) {
+      return reply.code(400).send({
+        error: '只有动量狙击（momentum_sniper）模式支持 AI 指挥官终审（sniperAiConfirm）配置。',
       });
     }
     const currentAgentCfg = parseAgentConfig(current.agentConfigJson);
     const v4WasAiEnabled = isPortfolioCurrent && isPortfolioAiAssistEnabled(currentAgentCfg);
     const v4NextAiEnabled = isPortfolioCurrent
       ? (parsed.data.portfolioAiAssist?.enabled ?? v4WasAiEnabled)
+      : false;
+    const sniperWasAiEnabled = isSniperCurrent && isSniperAiConfirmEnabled(currentAgentCfg);
+    const sniperNextAiEnabled = isSniperCurrent
+      ? (parsed.data.sniperAiConfirm?.enabled ?? sniperWasAiEnabled)
       : false;
 
     /* 只校验"换成的新值"：原样带回当前值（含网关模式的占位 id）不受影响；ai_managed/ai_native 从预设切到显式模型时即使 ID 等于占位值也算变更。 */
@@ -660,13 +711,16 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         : parsed.data.aiModelId !== undefined &&
           parsed.data.aiModelId !== null &&
           (parsed.data.aiModelId !== current.aiModelId || wasPreset);
-    if (isPortfolioCurrent) {
-      if (v4NextAiEnabled) {
+    if (isPortfolioCurrent || isSniperCurrent) {
+      const optionalAiEnabled = isSniperCurrent ? sniperNextAiEnabled : v4NextAiEnabled;
+      const optionalAiWasEnabled = isSniperCurrent ? sniperWasAiEnabled : v4WasAiEnabled;
+      const aiFeatureLabel = isSniperCurrent ? '动量狙击 AI 指挥官终审' : '量化组合 AI 投委协同';
+      if (optionalAiEnabled) {
         if (parsed.data.aiModelId === null) {
           const defModel = resolveExplicitDefaultAiModel();
           if (!defModel) {
             throw new AppError(
-              '开启量化组合 AI 投委协同需要先选择一个 AI 模型（或设置全局默认模型）。',
+              `开启${aiFeatureLabel}需要先选择一个 AI 模型（或设置全局默认模型）。`,
               400,
             );
           }
@@ -678,7 +732,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
           const defModel = resolveExplicitDefaultAiModel();
           if (!defModel) {
             throw new AppError(
-              '开启量化组合 AI 投委协同需要先选择一个有效的 AI 模型。',
+              `开启${aiFeatureLabel}需要先选择一个有效的 AI 模型。`,
               400,
             );
           }
@@ -686,15 +740,14 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         }
         const effectiveModelChanged =
           resolvedPatchAiModelId !== undefined && resolvedPatchAiModelId !== current.aiModelId;
-        if (isCurrentlyRunning && (!v4WasAiEnabled || effectiveModelChanged)) {
+        if (isCurrentlyRunning && (!optionalAiWasEnabled || effectiveModelChanged)) {
           return reply.code(409).send({
-            error:
-              '开启量化组合 AI 投委协同或切换绑定的 AI 模型需要先停止该机器人；关闭 AI 协同与切换风险档位可直接在线生效。',
+            error: `开启${aiFeatureLabel}或切换绑定的 AI 模型需要先停止该机器人；关闭 AI 终审/协同与切换风险档位可直接在线生效。`,
           });
         }
       } else if (modelChanged || parsed.data.aiModelId === null) {
         throw new AppError(
-          '当前未开启量化组合 AI 投委协同（纯数学 0 Token 模式），不支持单独修改 AI 模型；请先开启 AI 投委协同后再选模型。',
+          `当前未开启${aiFeatureLabel}（0 Token 纯算法模式），不支持单独修改 AI 模型；请先开启后再选模型。`,
           400,
         );
       }
@@ -779,6 +832,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       managedRiskProfile,
       aiNativeConfig,
       portfolioAiAssist,
+      sniperAiConfirm,
       experimentalLiveAck,
       dryRun: _ignoredDryRun,
       exchangeAccountId: _ignoredAccountId,
@@ -836,7 +890,32 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     let nextLiveConfig: StrategyConfig | undefined;
     const notes: string[] = [];
 
-    if ((managedRiskProfile !== undefined || portfolioAiAssist !== undefined) && isPortfolioQuant(current.mode)) {
+    if ((managedRiskProfile !== undefined || sniperAiConfirm !== undefined) && isSniperCurrent) {
+      const currentProfile = inferMomentumSniperProfile(currentAgentCfg);
+      const targetProfile: ManagedRiskProfileId =
+        managedRiskProfile !== undefined && isManagedRiskProfileId(managedRiskProfile)
+          ? managedRiskProfile
+          : currentProfile;
+      let updatedCfg = currentAgentCfg ?? buildMomentumSniperDefaultConfig(targetProfile);
+      if (managedRiskProfile !== undefined && isManagedRiskProfileId(managedRiskProfile)) {
+        updatedCfg = applyMomentumSniperRiskProfile(updatedCfg, managedRiskProfile);
+        const spec = MOMENTUM_SNIPER_PROFILES[managedRiskProfile];
+        notes.push(
+          `动量狙击（v2.0）档位已切换为「${spec.label}」（单笔风险 ${spec.targetRiskPct}% · 热力 ≤ ${spec.maxHeatPct}% · 最多 ${spec.maxPositions} 仓 · ${spec.minLeverage}×–${spec.maxLeverage}×逐仓）`,
+        );
+      }
+      if (sniperAiConfirm !== undefined) {
+        updatedCfg = applySniperAiConfirmConfig(updatedCfg, sniperAiConfirm);
+        const aiOn = isSniperAiConfirmEnabled(updatedCfg);
+        notes.push(
+          aiOn
+            ? '动量狙击 AI 指挥官终审已开启（仅对全部过关的 A+ 雷达候选单次复核）'
+            : '动量狙击 AI 指挥官终审已关闭（恢复 0 Token 纯算法全自动狙击）',
+        );
+      }
+      traders.setAgentConfig(id, JSON.stringify(updatedCfg));
+      nextLiveConfig = updatedCfg;
+    } else if ((managedRiskProfile !== undefined || portfolioAiAssist !== undefined) && isPortfolioQuant(current.mode)) {
       const currentProfile = inferPortfolioQuantProfile(currentAgentCfg);
       const targetProfile: PortfolioQuantProfileId =
         managedRiskProfile !== undefined && isPortfolioQuantProfileId(managedRiskProfile)
@@ -954,6 +1033,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     }
     traders.remove(id);
     clearV4PortfolioState(id);
+    clearSniperState(id);
     return { ok: true };
   }));
 

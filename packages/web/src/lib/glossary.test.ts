@@ -120,7 +120,7 @@ test('★ 所有模式的用户可见名称必须唯一且齐全', () => {
      * ⚠️ **期望值写死在这里是刻意的**（见文件头第 1 条判据）：
      * 从 `MODE_LABEL` 自身派生会让"改了名字测试跟着改"，等于没测。
      */
-    ['ai_managed', 'ai_native', 'portfolio_quant', 'quant', 'strategy'],
+    ['ai_managed', 'ai_native', 'momentum_sniper', 'portfolio_quant', 'quant', 'strategy'],
     '★ `MODE_LABEL` 必须覆盖全部 TraderMode（VALUE 顺序无关，键必须齐全）',
   );
   assert.equal(MODE_LABEL.strategy, '固定策略', 'strategy 的名字由本用例钉住（改名字要改这里）');
@@ -128,8 +128,9 @@ test('★ 所有模式的用户可见名称必须唯一且齐全', () => {
   assert.equal(MODE_LABEL.quant, '纯量化');
   assert.equal(MODE_LABEL.ai_native, 'AI 原生');
   assert.equal(MODE_LABEL.portfolio_quant, '量化组合');
+  assert.equal(MODE_LABEL.momentum_sniper, '动量狙击');
   /* 每种模式都要有一句"代价"说明 —— 用户靠它决定要不要一直开着。 */
-  for (const mode of ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant'] as const) {
+  for (const mode of ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant', 'momentum_sniper'] as const) {
     assert.ok(MODE_HINT[mode].length > 6, `★ ${mode} 的 hint 不能是空话`);
   }
   /* V5 组合量化说明必须反映四引擎机构架构与旗舰智能动态档，不得退回旧版双引擎/三引擎/72h 措辞。 */

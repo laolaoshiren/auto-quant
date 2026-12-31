@@ -220,11 +220,19 @@ export interface DiscoveredModel {
  * | `ai_managed` | **智能托管**：AI500 雷达 + 三段式原生工具循环 + 不可绕过硬风控 |
  * | `quant` | **纯量化**：零 LLM 确定性代码引擎（AI500 v3 雷达 + WFO 4 切分验证护栏 + 30s 机械守卫） |
  * | `ai_native` | **AI 原生（实验）**：全权工具化自由交易循环 + 旁路情报中枢 + 仅保留防爆仓物理安全带 |
- * | `portfolio_quant` | **V4 组合量化**：自研双引擎（7d 资金费拥挤度套利 + Top12 多周期宏观趋势）· 净额死区调仓 · 零 LLM |
+ * | `portfolio_quant` | **量化组合**：自研四引擎分舱控波（资金费套利 3.0 + 宏观趋势 3.0 + 5日横截面动量 + 资金流突破）· 零 LLM |
+ * | `momentum_sniper` | **动量狙击**：移植自实盘验证的 Solo Commander V2（4H=1H=15m 三周期 A+ 雷达 + 6 点微观盘口过滤 + 逐仓结构止损 + TP1 45% 落袋转 BE+ / Shelf2 锁 TP1 / TP2 奔跑 + 连亏冷却），默认零 LLM（可选 AI 终审） |
  *
  * ⚠️ **隔离纪律**：每个模式必须走**独立代码路径**。
  */
-export const TRADER_MODES = ['strategy', 'ai_managed', 'quant', 'ai_native', 'portfolio_quant'] as const;
+export const TRADER_MODES = [
+  'strategy',
+  'ai_managed',
+  'quant',
+  'ai_native',
+  'portfolio_quant',
+  'momentum_sniper',
+] as const;
 export type TraderMode = (typeof TRADER_MODES)[number];
 
 /**
@@ -239,7 +247,8 @@ export function normalizeTraderMode(raw: string | null | undefined): TraderMode 
     raw === 'strategy' ||
     raw === 'quant' ||
     raw === 'ai_native' ||
-    raw === 'portfolio_quant'
+    raw === 'portfolio_quant' ||
+    raw === 'momentum_sniper'
   ) {
     return raw;
   }
@@ -254,6 +263,7 @@ export const AI_DRIVEN_MODES: readonly TraderMode[] = [
   'quant',
   'ai_native',
   'portfolio_quant',
+  'momentum_sniper',
 ];
 
 /** 这个模式是不是独立运行（不引用用户策略表）。 */
@@ -271,31 +281,46 @@ export function isPortfolioQuant(mode: TraderMode): boolean {
   return mode === 'portfolio_quant';
 }
 
+/** 是否为「动量狙击（V2）」高胜率三周期 A+ 动量狙击模式（默认零 LLM，可选 AI 终审）。 */
+export function isMomentumSniper(mode: TraderMode): boolean {
+  return mode === 'momentum_sniper';
+}
+
 /** 是否复用 AI500 v3 全市场雷达、CPPI 回撤降档、30s 机械保护与论点/归因闭环。 */
 export function usesManagedRadar(mode: TraderMode): boolean {
   return mode === 'ai_managed' || mode === 'quant';
 }
 
-/** 是否使用稳健 / 平衡 / 进取三档风险护栏配置。 */
+/** 是否使用稳健 / 平衡 / 进取三档风险护栏配置（`portfolio_quant` 额外含 `adaptive`）。 */
 export function usesManagedRiskProfile(mode: TraderMode): boolean {
-  return mode === 'ai_managed' || mode === 'quant' || mode === 'portfolio_quant';
+  return (
+    mode === 'ai_managed' ||
+    mode === 'quant' ||
+    mode === 'portfolio_quant' ||
+    mode === 'momentum_sniper'
+  );
 }
 
-/** 是否依赖 LLM 推理（`quant` 与默认纯数学 `portfolio_quant` 零 LLM、零 Token 消耗）。 */
+/** 是否依赖 LLM 推理（`quant`、默认纯数学 `portfolio_quant` 与默认 `momentum_sniper` 零 LLM、零 Token 消耗）。 */
 export function usesLlm(mode: TraderMode): boolean {
-  return mode !== 'quant' && mode !== 'portfolio_quant';
+  return mode !== 'quant' && mode !== 'portfolio_quant' && mode !== 'momentum_sniper';
 }
 
 /**
  * 实例级 LLM 依赖判定：
  * - `portfolio_quant` 默认纯数学 0 Token，仅当显式开启 `portfolioAiAssistEnabled` 时调用绑定模型；
+ * - `momentum_sniper` 默认纯算法 0 Token，仅当显式开启 `sniperAiConfirmEnabled` 时调用绑定模型终审；
  * - 其余模式与 `usesLlm(mode)` 完全一致。
  */
 export function traderUsesLlm(
   mode: TraderMode,
-  options?: { portfolioAiAssistEnabled?: boolean | null },
+  options?: {
+    portfolioAiAssistEnabled?: boolean | null;
+    sniperAiConfirmEnabled?: boolean | null;
+  },
 ): boolean {
   if (mode === 'portfolio_quant') return options?.portfolioAiAssistEnabled === true;
+  if (mode === 'momentum_sniper') return options?.sniperAiConfirmEnabled === true;
   return usesLlm(mode);
 }
 
@@ -407,6 +432,10 @@ export interface Trader {
    * V4 组合量化开启 AI 协同后，是否在 4h 巡检期检测到高危外部事件时唤醒紧急防御复核（默认 `true`）。
    */
   portfolioAiEventDefenseEnabled?: boolean;
+  /**
+   * 动量狙击（`momentum_sniper`）是否开启可选「AI 指挥官终审」（默认 `false` = 0 Token 纯算法全自动狙击）。
+   */
+  sniperAiConfirmEnabled?: boolean;
   /**
    * 运行模式。
    *
@@ -3154,5 +3183,118 @@ export interface V4PortfolioOverview {
     targetCount: number;
   };
   allocations: V4AllocationOverviewItem[];
+  lastUpdatedAt: string | null;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  动量狙击（momentum_sniper · v2.0）只读态势视图                              */
+/* -------------------------------------------------------------------------- */
+
+/** 动量狙击单仓三段式止盈锁盈推进阶段（严守 TP1-First + Shelf2，绝不在 TP1 前提前移保本）。 */
+export type SniperPositionStage = 'INITIAL' | 'TP1_BANKED_BE' | 'SHELF2_LOCKED_TP1';
+
+/** 动量狙击单仓在途计划与实时推进视图。 */
+export interface SniperPositionPlanView {
+  symbol: string;
+  side: PositionSide;
+  stage: SniperPositionStage;
+  entryPrice: number;
+  markPrice: number;
+  initialQty: number;
+  currentQty: number;
+  tp1Qty: number;
+  leverage: number;
+  initialSl: number;
+  currentSl: number | null;
+  bePlusSl: number;
+  tp1Price: number;
+  shelf2Trigger: number;
+  tp2Price: number;
+  initialRiskUsd: number;
+  /** 尚处于 INITIAL 阶段时计入组合热力，进入 BE+ / Shelf2 后为 0（免费奔跑槽位）。 */
+  activeHeatUsd: number;
+  unrealizedPnlUsd: number;
+  progressToTp1Pct: number;
+  progressToTp2Pct: number;
+  radarScore: number;
+  atr1hPct: number;
+  basisPct: number | null;
+  top20Imb: number | null;
+  openedAt: string;
+  tp1FilledAt: string | null;
+  shelf2TrailedAt: string | null;
+}
+
+/** 动量狙击全市场 Top-60 两段式 A+ 雷达候选及其 6 点微观盘口/风控审核结果。 */
+export interface SniperRadarCandidateView {
+  symbol: string;
+  side: PositionSide;
+  dir: string;
+  score: number;
+  lastPrice: number;
+  chg24hPct: number;
+  vol24hM: number;
+  eff1h: number;
+  eff15m: number;
+  atr1hPct: number;
+  rsi1h: number;
+  rsi15m: number;
+  distEma9Pct: number;
+  fundingPct: number;
+  basisPct: number | null;
+  top20DepthUsd: number | null;
+  top20Imb: number | null;
+  spreadBps: number | null;
+  status: 'entered' | 'micro_rejected' | 'audit_rejected' | 'ai_rejected' | 'slot_full' | 'radar_only';
+  detail: string;
+  suggestedSl: number | null;
+  suggestedTp1: number | null;
+  suggestedTp2: number | null;
+  netRrTaker: number | null;
+}
+
+/** 动量狙击（`momentum_sniper`）驾驶舱只读态势视图（`GET /api/traders/:id/sniper-state`）。 */
+export interface SniperOverview {
+  traderId: number;
+  engineVersion: string;
+  profileId: ManagedRiskProfileId;
+  profileLabel: string;
+  aiConfirmEnabled: boolean;
+  aiModelLabel: string | null;
+  /** 风险引擎实时运行档位：连续 ≥2 笔全损自动进入 `COOLDOWN_TURBO`（2.0%），1 笔 ≥+0.5R 盈利立即恢复 `NORMAL_TURBO`。 */
+  riskMode: 'NORMAL_TURBO' | 'COOLDOWN_TURBO';
+  cooldownActive: boolean;
+  consecutiveLosses: number;
+  equityUsd: number;
+  targetRiskPct: number;
+  maxRiskPct: number;
+  openHeatUsd: number;
+  openHeatPct: number;
+  maxHeatPct: number;
+  openPositionsCount: number;
+  freeRolledCount: number;
+  maxPositions: number;
+  btcContext: {
+    price: number;
+    chg15mPct: number;
+    chg1hPct: number;
+    bias1h: 'B' | 'S' | 'M';
+    bias15m: 'B' | 'S' | 'M';
+    tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
+  } | null;
+  positions: SniperPositionPlanView[];
+  radarCandidates: SniperRadarCandidateView[];
+  stats: {
+    totalScans: number;
+    radarHits: number;
+    microRejects: number;
+    auditRejects: number;
+    aiRejects: number;
+    entriesPlaced: number;
+    tp1BankedCount: number;
+    shelf2LockedCount: number;
+    tp2GrandSlamCount: number;
+  };
+  lastScanAt: string | null;
   lastUpdatedAt: string | null;
 }

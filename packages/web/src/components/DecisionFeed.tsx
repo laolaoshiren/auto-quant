@@ -824,7 +824,11 @@ export function DecisionFeed({
   const headerTitle = (
     <span className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1">
       <span className="shrink-0 whitespace-nowrap">
-        {traderMode === 'portfolio_quant' ? '调仓日志' : '最近决策'}
+        {traderMode === 'portfolio_quant'
+          ? '调仓日志'
+          : traderMode === 'momentum_sniper'
+            ? '狙击日志'
+            : '最近决策'}
       </span>
       <CycleCountdown nextCycleAt={nextCycleAt} />
       {billing && billing.meteredCycles > 0 && (

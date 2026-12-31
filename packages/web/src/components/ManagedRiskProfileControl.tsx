@@ -2,11 +2,15 @@ import {
   DEFAULT_MANAGED_RISK_PROFILE,
   MANAGED_RISK_PROFILES,
   MANAGED_RISK_PROFILE_IDS,
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
+  MOMENTUM_SNIPER_PROFILES,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   PORTFOLIO_QUANT_PROFILES,
   PORTFOLIO_QUANT_PROFILE_IDS,
   isManagedRiskProfileId,
+  isMomentumSniper,
   isPortfolioQuant,
   isPortfolioQuantProfileId,
   type ManagedRiskProfileId,
@@ -88,6 +92,19 @@ export function managedRiskProfileTitle(
       `保证金 ≤ ${v4.maxMarginUsage}% · 日亏熔断 ${v4.maxDailyLossPercent}% / 总回撤 ${v4.maxTotalDrawdownPercent}%。`
     );
   }
+  if (mode && isMomentumSniper(mode)) {
+    const id: ManagedRiskProfileId = isManagedRiskProfileId(profile)
+      ? profile
+      : DEFAULT_MANAGED_RISK_PROFILE;
+    const sniper = MOMENTUM_SNIPER_PROFILES[id];
+    return (
+      `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 三周期 A+ 雷达 + 6点盘口过滤）· ${sniper.label}：` +
+      `单笔目标风险 ${sniper.targetRiskPct}%（上限 ${sniper.maxRiskPct}%）· 组合热力 ≤ ${sniper.maxHeatPct}% · 最多 ${sniper.maxPositions} 仓（同向 ≤ 2）· ` +
+      `逐仓 ${sniper.minLeverage}×–${sniper.maxLeverage}×（强平 ≥ ${sniper.minLiqToSlRatio}×SL）· 连亏 2 笔冷却降至 ${sniper.cooldownRiskPct}% · ` +
+      `TP1(+${sniper.tp1R}R) 落袋 ${Math.round(sniper.tp1Weight * 100)}% 转 BE+ → Shelf2 锁 TP1 → TP2(+${sniper.tp2R}R) · ` +
+      `日亏熔断 ${sniper.maxDailyLossPercent}% / 总回撤 ${sniper.maxTotalDrawdownPercent}%。`
+    );
+  }
   const id: ManagedRiskProfileId = isManagedRiskProfileId(profile)
     ? profile
     : DEFAULT_MANAGED_RISK_PROFILE;
@@ -113,14 +130,22 @@ export function ManagedRiskBadge({
   className?: string;
 }) {
   const isV4 = Boolean(mode && isPortfolioQuant(mode));
+  const isSniper = Boolean(mode && isMomentumSniper(mode));
   const id = resolveEffectiveRiskProfile(profile, mode);
   const v4Spec = isV4 ? PORTFOLIO_QUANT_PROFILES[id] : null;
-  const managedSpec = !isV4 ? MANAGED_RISK_PROFILES[id as ManagedRiskProfileId] : null;
+  const sniperSpec = isSniper ? MOMENTUM_SNIPER_PROFILES[id as ManagedRiskProfileId] : null;
+  const managedSpec = !isV4 && !isSniper ? MANAGED_RISK_PROFILES[id as ManagedRiskProfileId] : null;
   const Icon = PROFILE_ICON[id];
-  const shortLabel = v4Spec ? v4Spec.shortLabel : managedSpec!.shortLabel;
+  const shortLabel = v4Spec
+    ? v4Spec.shortLabel
+    : sniperSpec
+      ? sniperSpec.shortLabel
+      : managedSpec!.shortLabel;
   const levText = v4Spec
     ? `≤${v4Spec.maxGrossLeverage}x`
-    : `${managedSpec!.btcEthMaxLeverage}/${managedSpec!.altcoinMaxLeverage}x`;
+    : sniperSpec
+      ? `${sniperSpec.targetRiskPct}%·${sniperSpec.maxLeverage}x`
+      : `${managedSpec!.btcEthMaxLeverage}/${managedSpec!.altcoinMaxLeverage}x`;
 
   if (variant === 'inline') {
     return (
@@ -177,9 +202,11 @@ export function ManagedRiskInlineSwitcher({
   onChange: (next: TraderRiskProfileId) => void;
 }) {
   const isV4 = Boolean(mode && isPortfolioQuant(mode));
+  const isSniper = Boolean(mode && isMomentumSniper(mode));
   const current = resolveEffectiveRiskProfile(value, mode);
   const v4Spec = isV4 ? PORTFOLIO_QUANT_PROFILES[current] : null;
-  const managedSpec = !isV4 ? MANAGED_RISK_PROFILES[current as ManagedRiskProfileId] : null;
+  const sniperSpec = isSniper ? MOMENTUM_SNIPER_PROFILES[current as ManagedRiskProfileId] : null;
+  const managedSpec = !isV4 && !isSniper ? MANAGED_RISK_PROFILES[current as ManagedRiskProfileId] : null;
   const profileIds: ReadonlyArray<TraderRiskProfileId> = isV4
     ? PORTFOLIO_QUANT_PROFILE_IDS
     : MANAGED_RISK_PROFILE_IDS;
@@ -187,13 +214,21 @@ export function ManagedRiskInlineSwitcher({
   const segmentGroup = (
     <div
       role="group"
-      aria-label={v4Spec ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位` : '智能托管风险护栏档位'}
+      aria-label={
+        v4Spec
+          ? `${PORTFOLIO_QUANT_BRAND_NAME}风控档位`
+          : sniperSpec
+            ? `${MOMENTUM_SNIPER_BRAND_NAME}风控档位`
+            : '智能托管风险护栏档位'
+      }
       className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-base-750 bg-base-950/70 p-0.5"
     >
       {profileIds.map((id) => {
         const label = isV4
           ? PORTFOLIO_QUANT_PROFILES[id].shortLabel
-          : MANAGED_RISK_PROFILES[id as ManagedRiskProfileId].label;
+          : isSniper
+            ? MOMENTUM_SNIPER_PROFILES[id as ManagedRiskProfileId].shortLabel
+            : MANAGED_RISK_PROFILES[id as ManagedRiskProfileId].label;
         const Icon = PROFILE_ICON[id];
         const active = current === id;
         return (
@@ -240,6 +275,14 @@ export function ManagedRiskInlineSwitcher({
                 {v4Spec.ddBrakeStartPct}%→{v4Spec.ddBrakeEndPct}%
               </strong>
             </>
+          ) : sniperSpec ? (
+            <>
+              单笔 <strong className="font-semibold text-ink-hi">{sniperSpec.targetRiskPct}%</strong> · 热力{' '}
+              <strong className="font-semibold text-ink-hi">≤{sniperSpec.maxHeatPct}%</strong> · 逐仓{' '}
+              <strong className="font-semibold text-ink-hi">
+                {sniperSpec.minLeverage}–{sniperSpec.maxLeverage}x
+              </strong>
+            </>
           ) : (
             <>
               单笔 <strong className="font-semibold text-ink-hi">{managedSpec!.riskPerTradePercent}%</strong> ·{' '}
@@ -261,7 +304,9 @@ export function ManagedRiskInlineSwitcher({
 
   return (
     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-lg border border-base-750 bg-base-900/60 px-2.5 py-1.5">
-      <span className="text-xs font-medium text-ink-lo">{v4Spec ? '风控档位' : '风险护栏'}</span>
+      <span className="text-xs font-medium text-ink-lo">
+        {v4Spec || sniperSpec ? '风控档位' : '风险护栏'}
+      </span>
       {segmentGroup}
       <span className="num text-xs text-ink-lo" title={managedRiskProfileTitle(current, mode)}>
         {v4Spec ? (
@@ -277,6 +322,17 @@ export function ManagedRiskInlineSwitcher({
               {v4Spec.catastropheStopMinPct}%–{v4Spec.catastropheStopMaxPct}%
             </strong>{' '}
             · 日亏熔断 <strong className="font-semibold text-ink-hi">{v4Spec.maxDailyLossPercent}%</strong>
+          </>
+        ) : sniperSpec ? (
+          <>
+            单笔风险 <strong className="font-semibold text-ink-hi">{sniperSpec.targetRiskPct}%</strong> · 热力 ≤{' '}
+            <strong className="font-semibold text-ink-hi">{sniperSpec.maxHeatPct}%</strong> · 最多{' '}
+            <strong className="font-semibold text-ink-hi">{sniperSpec.maxPositions} 仓</strong> · 逐仓{' '}
+            <strong className="font-semibold text-ink-hi">
+              {sniperSpec.minLeverage}×–{sniperSpec.maxLeverage}×
+            </strong>{' '}
+            · 强平 ≥ <strong className="font-semibold text-ink-hi">{sniperSpec.minLiqToSlRatio}×SL</strong> · 冷却{' '}
+            <strong className="font-semibold text-ink-hi">{sniperSpec.cooldownRiskPct}%</strong>
           </>
         ) : (
           <>
@@ -365,6 +421,54 @@ export function buildRiskConfirmComparisonRows(
     ];
   }
 
+  if (mode && isMomentumSniper(mode)) {
+    const before =
+      MOMENTUM_SNIPER_PROFILES[isManagedRiskProfileId(current) ? current : DEFAULT_MANAGED_RISK_PROFILE];
+    const after =
+      MOMENTUM_SNIPER_PROFILES[isManagedRiskProfileId(target) ? target : DEFAULT_MANAGED_RISK_PROFILE];
+    return [
+      {
+        label: '单笔目标风险（正常 / 冷却）',
+        prev: `${before.targetRiskPct}% / ${before.cooldownRiskPct}%`,
+        next: `${after.targetRiskPct}% / ${after.cooldownRiskPct}%`,
+        increased: after.targetRiskPct > before.targetRiskPct,
+      },
+      {
+        label: '组合热力上限（正常 / 冷却）',
+        prev: `${before.maxHeatPct}% / ${before.cooldownHeatPct}%`,
+        next: `${after.maxHeatPct}% / ${after.cooldownHeatPct}%`,
+        increased: after.maxHeatPct > before.maxHeatPct,
+      },
+      {
+        label: '最大并发槽位（同向 ≤2）',
+        prev: `${before.maxPositions} 仓`,
+        next: `${after.maxPositions} 仓`,
+        increased: after.maxPositions > before.maxPositions,
+      },
+      {
+        label: '逐仓杠杆 / 强平安全垫',
+        prev: `${before.minLeverage}–${before.maxLeverage}× · ≥${before.minLiqToSlRatio}×SL`,
+        next: `${after.minLeverage}–${after.maxLeverage}× · ≥${after.minLiqToSlRatio}×SL`,
+        increased:
+          after.maxLeverage > before.maxLeverage || after.minLiqToSlRatio < before.minLiqToSlRatio,
+      },
+      {
+        label: '单仓 / 组合名义上限',
+        prev: `${before.maxPositionNotionalMult}× / ${before.maxPortfolioNotionalMult}×`,
+        next: `${after.maxPositionNotionalMult}× / ${after.maxPortfolioNotionalMult}×`,
+        increased: after.maxPortfolioNotionalMult > before.maxPortfolioNotionalMult,
+      },
+      {
+        label: '日亏熔断 / 总回撤上限',
+        prev: `${before.maxDailyLossPercent}% / ${before.maxTotalDrawdownPercent}%`,
+        next: `${after.maxDailyLossPercent}% / ${after.maxTotalDrawdownPercent}%`,
+        increased:
+          after.maxDailyLossPercent > before.maxDailyLossPercent ||
+          after.maxTotalDrawdownPercent > before.maxTotalDrawdownPercent,
+      },
+    ];
+  }
+
   const before =
     MANAGED_RISK_PROFILES[isManagedRiskProfileId(current) ? current : DEFAULT_MANAGED_RISK_PROFILE];
   const after =
@@ -433,14 +537,19 @@ export function ManagedRiskConfirmModal({
 }) {
   if (!target) return null;
   const v4Mode = Boolean(mode && isPortfolioQuant(mode));
+  const sniperMode = Boolean(mode && isMomentumSniper(mode));
   const resolvedCurrent = resolveEffectiveRiskProfile(current, mode);
   const resolvedTarget = resolveEffectiveRiskProfile(target, mode);
   const beforeLabel = v4Mode
     ? PORTFOLIO_QUANT_PROFILES[resolvedCurrent].label
-    : MANAGED_RISK_PROFILES[resolvedCurrent as ManagedRiskProfileId].label;
+    : sniperMode
+      ? MOMENTUM_SNIPER_PROFILES[resolvedCurrent as ManagedRiskProfileId].label
+      : MANAGED_RISK_PROFILES[resolvedCurrent as ManagedRiskProfileId].label;
   const afterLabel = v4Mode
     ? PORTFOLIO_QUANT_PROFILES[resolvedTarget].label
-    : MANAGED_RISK_PROFILES[resolvedTarget as ManagedRiskProfileId].label;
+    : sniperMode
+      ? MOMENTUM_SNIPER_PROFILES[resolvedTarget as ManagedRiskProfileId].label
+      : MANAGED_RISK_PROFILES[resolvedTarget as ManagedRiskProfileId].label;
   const raisingRisk = PROFILE_RISK_RANK[resolvedTarget] > PROFILE_RISK_RANK[resolvedCurrent];
   const rows = buildRiskConfirmComparisonRows(resolvedCurrent, resolvedTarget, mode);
 

@@ -26,6 +26,8 @@
  */
 
 import {
+  MOMENTUM_SNIPER_BRAND_NAME,
+  MOMENTUM_SNIPER_ENGINE_VERSION,
   PORTFOLIO_QUANT_BRAND_NAME,
   PORTFOLIO_QUANT_ENGINE_VERSION,
   STRATEGY_PRESETS,
@@ -45,6 +47,7 @@ export const MODE_LABEL: Record<TraderMode, string> = {
   quant: '纯量化',
   ai_native: 'AI 原生',
   portfolio_quant: PORTFOLIO_QUANT_BRAND_NAME,
+  momentum_sniper: MOMENTUM_SNIPER_BRAND_NAME,
 };
 
 /** 一句话说明每种模式的**代价**（用户靠它决定"这台要不要一直开着"）。 */
@@ -55,6 +58,8 @@ export const MODE_HINT: Record<TraderMode, string> = {
   ai_native: '实验模式：15 工具全权自由交易 + 旁路情报中枢 + 自进化策略手册，强制保留硬止损/防爆仓物理安全带，默认模拟盘运行',
   portfolio_quant:
     `${PORTFOLIO_QUANT_BRAND_NAME}（${PORTFOLIO_QUANT_ENGINE_VERSION} · 0 Token · 旗舰智能动态档）：资金费套利 3.0（24h 分批）+ 宏观趋势 3.0（24h）+ 5日横截面动量（24h）+ 资金流突破（24h），Dual-Pod 分舱控波、方向优先回撤制动、危机贝塔护盾、16%–24% 波动自适应止损与智能挂单省费`,
+  momentum_sniper:
+    `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 默认 0 Token · 可选 AI 终审）：移植自实盘验证的 Solo Commander V2，Top-60 三周期（4H=1H=15m）A+ 雷达 + 6 点深度/卖墙/BTC 盘口过滤 + 逐仓防插针结构止损 + TP1 落袋 45% 转 BE+ / Shelf2 锁 TP1 / TP2 奔跑 + 连亏 2 笔自动降档冷却`,
 };
 
 /** 页面名登记（导航、标题、返回链接、FAQ 全部取这里）。 */

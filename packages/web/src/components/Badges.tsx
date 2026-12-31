@@ -81,6 +81,11 @@ export function SideBadge({ side }: { side: string }) {
 
 /** 每种运行模式对应的标签文案与徽章样式（`Record<TraderMode, ...>` 保证编译期穷尽）。 */
 export const MODE_BADGE: Record<TraderMode, { text: string; className: string; experimental?: boolean }> = {
+  momentum_sniper: {
+    text: MODE_LABEL.momentum_sniper,
+    className:
+      "border border-rose-400/40 bg-rose-500/14 text-rose-300 [[data-skin='light']_&]:border-rose-700/35 [[data-skin='light']_&]:bg-rose-500/12 [[data-skin='light']_&]:text-rose-800",
+  },
   portfolio_quant: {
     text: MODE_LABEL.portfolio_quant,
     className:
@@ -98,6 +103,7 @@ export const MODE_BADGE: Record<TraderMode, { text: string; className: string; e
 };
 
 const MODE_INLINE_CLASS: Record<TraderMode, string> = {
+  momentum_sniper: "text-rose-300 [[data-skin='light']_&]:text-rose-700",
   portfolio_quant: "text-emerald-300 [[data-skin='light']_&]:text-emerald-700",
   ai_managed: 'text-up',
   quant: 'text-accent',

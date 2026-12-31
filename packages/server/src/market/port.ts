@@ -37,6 +37,8 @@ export type MarketPort = Pick<
 > & {
   /** 可选轻量一档 BBO 接口（币安 `/fapi/v1/ticker/bookTicker` · Gate `/futures/usdt/order_book?limit=1`）。 */
   bookTicker?: BinanceMarketData['bookTicker'];
+  /** 可选 L2 盘口深度接口（币安 `/fapi/v1/depth`），供动量狙击 6 点微观盘口过滤复用。 */
+  orderBookDepth?: BinanceMarketData['orderBookDepth'];
 };
 
 /**
