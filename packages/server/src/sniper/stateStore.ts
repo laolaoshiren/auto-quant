@@ -82,6 +82,21 @@ export interface PersistedSniperWatchNote {
   atMs: number;
 }
 
+export interface PersistedSniperJournalEntry {
+  atMs: number;
+  kind: 'entry' | 'limit' | 'wait' | 'reject' | 'tp1' | 'shelf2' | 'close' | 'heartbeat' | 'note';
+  symbol: string | null;
+  summary: string;
+}
+
+export interface PersistedSniperPendingEvent {
+  id: string;
+  atMs: number;
+  kind: 'tp1_filled' | 'shelf2_locked' | 'limit_filled' | 'limit_cancelled' | 'position_closed';
+  symbol: string;
+  detail: string;
+}
+
 export interface PersistedSniperStats {
   totalScans: number;
   radarHits: number;
@@ -103,6 +118,11 @@ export interface PersistedSniperState {
   positions: Record<string, PersistedSniperPositionPlan>;
   pendingPlans: Record<string, PersistedSniperPendingPlan>;
   watchNotes: Record<string, PersistedSniperWatchNote>;
+  journal: PersistedSniperJournalEntry[];
+  pendingEvents: PersistedSniperPendingEvent[];
+  lastNotifiedTradeId: number;
+  lastWakeTrigger: string | null;
+  lastWakeAtMs: number;
   lastRadarScanAtMs: number;
   lastBtcContext: PersistedSniperBtcSnapshot | null;
   lastRadarCandidates: SniperRadarCandidateView[];
@@ -118,6 +138,11 @@ export function createEmptySniperState(nowMs = Date.now()): PersistedSniperState
     positions: {},
     pendingPlans: {},
     watchNotes: {},
+    journal: [],
+    pendingEvents: [],
+    lastNotifiedTradeId: 0,
+    lastWakeTrigger: null,
+    lastWakeAtMs: 0,
     lastRadarScanAtMs: 0,
     lastBtcContext: null,
     lastRadarCandidates: [],
@@ -159,6 +184,17 @@ export function readSniperState(traderId: number): PersistedSniperState {
           : {},
       watchNotes:
         parsed.watchNotes && typeof parsed.watchNotes === 'object' ? { ...parsed.watchNotes } : {},
+      journal: Array.isArray(parsed.journal) ? parsed.journal.slice(-40) : [],
+      pendingEvents: Array.isArray(parsed.pendingEvents) ? parsed.pendingEvents.slice(-12) : [],
+      lastNotifiedTradeId:
+        typeof parsed.lastNotifiedTradeId === 'number' && Number.isFinite(parsed.lastNotifiedTradeId)
+          ? Math.max(0, Math.trunc(parsed.lastNotifiedTradeId))
+          : 0,
+      lastWakeTrigger: typeof parsed.lastWakeTrigger === 'string' ? parsed.lastWakeTrigger : null,
+      lastWakeAtMs:
+        typeof parsed.lastWakeAtMs === 'number' && Number.isFinite(parsed.lastWakeAtMs)
+          ? parsed.lastWakeAtMs
+          : 0,
       lastRadarScanAtMs:
         typeof parsed.lastRadarScanAtMs === 'number' && Number.isFinite(parsed.lastRadarScanAtMs)
           ? parsed.lastRadarScanAtMs
@@ -183,6 +219,22 @@ export function readSniperState(traderId: number): PersistedSniperState {
 
 export function writeSniperState(traderId: number, state: PersistedSniperState): void {
   settings.set(`${SNIPER_STATE_PREFIX}${traderId}`, JSON.stringify(state));
+}
+
+export function appendSniperJournal(
+  state: PersistedSniperState,
+  entry: Omit<PersistedSniperJournalEntry, 'atMs'> & { atMs?: number },
+): void {
+  const item: PersistedSniperJournalEntry = {
+    atMs: entry.atMs ?? Date.now(),
+    kind: entry.kind,
+    symbol: entry.symbol ? normalizeSymbol(entry.symbol) : null,
+    summary: entry.summary.trim().slice(0, 320),
+  };
+  state.journal.push(item);
+  if (state.journal.length > 40) {
+    state.journal = state.journal.slice(-40);
+  }
 }
 
 export function clearSniperState(traderId: number): void {

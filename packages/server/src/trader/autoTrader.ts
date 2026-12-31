@@ -11,6 +11,8 @@ import {
   isAiNative,
   isMomentumSniper,
   isPortfolioQuant,
+  isSniperAiConfirmEnabled,
+  MOMENTUM_SNIPER_RADAR_INTERVAL_SECONDS,
   isNonCryptoAsset,
   isStableBaseAsset,
   isCloseAction,
@@ -64,6 +66,8 @@ import { runPortfolioQuantCycleForTrader } from './portfolioQuantCycle.js';
 import {
   applySniperPositionGuardForTrader,
   runMomentumSniperCycleForTrader,
+  runSniperBackgroundRadarTick,
+  type SniperWakeEvent,
 } from './sniperCycle.js';
 import { LlmError } from '../llm/errors.js';
 import type { MarketDataService } from '../market/service.js';
@@ -531,6 +535,10 @@ export class AutoTrader {
   private lastAiNativeIntelWakeAtMs = 0;
   /** `ai_native` 待消费唤醒原因（`ai_scheduled` / `intel_critical` 等）。 */
   private pendingAiNativeWakeReason: { reason: string; detail?: string } | null = null;
+  /** `momentum_sniper` 后台 0-Token 3 分钟全市场雷达定时器（独立于每小时整点播报，命中即瞬间事件唤醒 AI 指挥官）。 */
+  private sniperRadarWatchTimer: NodeJS.Timeout | null = null;
+  private sniperRadarScanInFlight = false;
+  private pendingSniperWake: SniperWakeEvent | null = null;
   private running = false;
   /**
    * 模型这一轮要求的"下次什么时候再看盘"（分钟）。
@@ -957,6 +965,8 @@ export class AutoTrader {
     this.startAnomalyWatch();
     /* AI 原生（实验）Tier-1 突发情报事件唤醒订阅（≥ 5 分钟防抖，stop() 自动退订）。 */
     this.startAiNativeIntelSubscription();
+    /* 动量狙击（v2.0）后台 0-Token 3m A+ 雷达守护（命中或持仓事件即瞬间唤醒 AI 指挥官）。 */
+    this.startSniperRadarWatch();
 
     if (elapsedMs >= cycleMs) {
       /* 从没跑过，或者停机超过一个周期 —— 立刻跑（操作员在等 / 行情已变）。 */
@@ -1188,6 +1198,74 @@ export class AutoTrader {
     timer.unref();
     this.guardWatchTimer = timer;
     this.emit('info', `回撤守卫实时监控已启动（每 ${seconds} 秒检查一次）。`);
+  }
+
+  /** 启动动量狙击后台 0-Token 雷达监控（每 180 秒静默扫描，命中 A+ 或持仓事件才瞬间唤醒 AI）。 */
+  private startSniperRadarWatch(): void {
+    if (this.sniperRadarWatchTimer !== null) return;
+    if (this.deps.trader.mode !== 'momentum_sniper') return;
+    const raw = Number(process.env.AQ_SNIPER_RADAR_SECONDS ?? '');
+    const seconds =
+      Number.isFinite(raw) && raw >= 15
+        ? Math.min(raw, 900)
+        : MOMENTUM_SNIPER_RADAR_INTERVAL_SECONDS;
+    const timer = setInterval(() => {
+      void this.runSniperRadarWatchTick();
+    }, seconds * 1000);
+    timer.unref();
+    this.sniperRadarWatchTimer = timer;
+    this.emit(
+      'info',
+      `动量狙击后台 0-Token 雷达守护已启动（每 ${seconds} 秒扫描 Top-60，命中 A+ 信号或持仓事件即刻唤醒；无事件按 ${this.deps.trader.cycleIntervalMinutes}m 整点播报）。`,
+    );
+  }
+
+  private stopSniperRadarWatch(): void {
+    if (this.sniperRadarWatchTimer !== null) {
+      clearInterval(this.sniperRadarWatchTimer);
+      this.sniperRadarWatchTimer = null;
+    }
+    this.pendingSniperWake = null;
+  }
+
+  private scheduleSniperWake(wake: SniperWakeEvent): void {
+    if (!this.running) return;
+    this.pendingSniperWake = wake;
+    if (this.cycleInFlight) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const delayMs = 1500;
+    this.emit('info', `[动量狙击事件唤醒] ${wake.detail ?? wake.kind} —— 立即激活 AI 指挥官处理。`);
+    this.nextCycleAt = Date.now() + delayMs;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.nextCycleAt = null;
+      void this.tick();
+    }, delayMs);
+  }
+
+  private async runSniperRadarWatchTick(): Promise<void> {
+    if (!this.running || this.cycleInFlight || this.sniperRadarScanInFlight) return;
+    if (this.deps.trader.mode !== 'momentum_sniper') return;
+    this.sniperRadarScanInFlight = true;
+    try {
+      const wake = await runSniperBackgroundRadarTick({
+        trader: this.deps.trader,
+        config: this.effectiveConfig(),
+        market: this.deps.market,
+        registry: this.deps.registry,
+        isInCooldown: (sym) => this.isInCooldown(sym),
+      });
+      if (wake && this.running && !this.cycleInFlight) {
+        this.scheduleSniperWake(wake);
+      }
+    } catch (err) {
+      log.debug(`[${this.deps.trader.name}] 动量狙击后台雷达扫描跳过：${(err as Error).message}`);
+    } finally {
+      this.sniperRadarScanInFlight = false;
+    }
   }
 
   /** 停止实时回撤/保本守卫（`stop()` 时调用）。 */
@@ -1527,8 +1605,8 @@ export class AutoTrader {
           settlePendingEntries: () => this.settlePendingEntries(),
           settleDryRunPositions: this.isDryRun ? () => this.settleDryRunPositions() : undefined,
           applySniperGuard: isMomentumSniper(this.deps.trader.mode)
-            ? () =>
-                applySniperPositionGuardForTrader({
+            ? async () => {
+                const n = await applySniperPositionGuardForTrader({
                   traderId: this.deps.trader.id,
                   isDryRun: this.isDryRun,
                   isBinanceExchange: this.isBinanceExchange(),
@@ -1538,7 +1616,15 @@ export class AutoTrader {
                   executeReduce: (dec) => this.executeReduce(dec),
                   executeCancelPending: (dec) => this.executeCancelPending(dec),
                   replaceProtection: (input) => this.replaceProtection(input),
-                })
+                });
+                if (n > 0 && isSniperAiConfirmEnabled(this.effectiveConfig())) {
+                  this.scheduleSniperWake({
+                    kind: 'position_event',
+                    detail: `30s 机械守护触发 ${n} 项持仓/限价里程碑事件`,
+                  });
+                }
+                return n;
+              }
             : undefined,
           applyDrawdownGuard: () => this.applyDrawdownGuard(),
           applyThesisHardGuard: () => this.applyThesisHardGuard(),
@@ -1588,6 +1674,7 @@ export class AutoTrader {
     this.timer = null;
     this.stopGuardWatch();
     this.stopAnomalyWatch();
+    this.stopSniperRadarWatch();
     this.clearAiNativeScheduledCheck();
     this.stopAiNativeIntelSubscription();
     /*
@@ -2410,6 +2497,9 @@ export class AutoTrader {
    */
   async runOnce(): Promise<string> {
     if (this.cycleInFlight) throw new Error('上一轮决策尚未结束，请稍后再试。');
+    if (this.deps.trader.mode === 'momentum_sniper' && !this.pendingSniperWake) {
+      this.pendingSniperWake = { kind: 'manual_trigger', detail: '操作员手动触发即时巡检' };
+    }
     return this.inCycle(async (signal) => {
       this.cycleNumber += 1;
       const summary = await this.runCycle(this.cycleNumber, signal);
@@ -3368,8 +3458,10 @@ export class AutoTrader {
       );
     }
 
-    /* --- 5.45 动量狙击（v2.0 · 移植自 Solo Commander V2）独立执行分支（默认 0 Token，可选 AI 终审） --- */
+    /* --- 5.45 动量狙击（v2.0 · Solo Commander V2 事件驱动多工具代理）独立执行分支 --- */
     if (this.deps.trader.mode === 'momentum_sniper') {
+      const consumedWake = this.pendingSniperWake;
+      this.pendingSniperWake = null;
       const boundModelRow =
         typeof this.deps.trader.aiModelId === 'number' && this.deps.trader.aiModelId > 0
           ? aiModels.get(this.deps.trader.aiModelId)
@@ -3417,6 +3509,7 @@ export class AutoTrader {
           entriesLastHour,
           progress,
           state,
+          wakeEvent: consumedWake,
           signal,
         },
       );

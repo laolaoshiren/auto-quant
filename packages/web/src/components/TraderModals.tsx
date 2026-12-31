@@ -796,7 +796,10 @@ export function NewTraderModal({
   };
 
   const defaultPaperPlaceholder = isNativeMode ? String(AI_NATIVE_DEFAULT_PAPER_BALANCE) : '1000';
-  const section3Summary = `每 ${cycleIntervalMinutes}m · ${
+  const cyclePrefix = isMomentumSniper(mode)
+    ? `事件唤醒 · 每 ${cycleIntervalMinutes}m 播报`
+    : `每 ${cycleIntervalMinutes}m`;
+  const section3Summary = `${cyclePrefix} · ${
     exchangeAccountId === ''
       ? `模拟本金 ${paperBalance.trim() || defaultPaperPlaceholder} USDT`
       : equity.manual
@@ -1117,7 +1120,7 @@ export function NewTraderModal({
                   return (
                     <>
                       <p className="text-[11px] leading-relaxed text-ink-lo">
-                        每 {MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES}m 以 0-Token 扫描全市场 Top-60（4H=1H=15m 三周期 A+ 共振）；命中后唤醒 AI 指挥官看完整 1D–1m K 线、波段拐点、Top-50 盘口墙与 BTC 走势，由 AI 亲自决定立刻吃单 / 回踩平台限价单 / 观察等待 / 否决并指定结构止损位 SL，再过 solo_tools 硬审计（强平 ≥{sniperSpec.minLiqToSlRatio}×SL）与 30s 机械 TP1(+{sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+{sniperSpec.tp2R}R)。
+                        事件驱动架构（1:1 复刻原版 Solo Commander V2）：后台 0-Token 雷达每 3m 自动扫描 Top-60，仅在命中三周期 A+ 信号或持仓触发 TP1/Shelf2/平仓时立刻唤醒 AI 指挥官（保留跨唤醒连续对话上下文 + 自动压缩 + 交易日记），AI 通过 9 个内置工具自主看 1D–1m K 线、L2 盘口墙、BTC 实时盘面与 solo_tools 精算，再决定市价吃单 / 回踩平台限价单 / 暂缓观察；无事件时按整点播报（默认每 60m）。
                       </p>
                       <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
                         <label className="flex cursor-pointer items-start justify-between gap-3">
@@ -1322,9 +1325,24 @@ export function NewTraderModal({
           <section className="space-y-3 border-t border-base-750 pt-4">
             <DrawerSectionHeader step={3} title="资金与高级启动参数" />
 
-            <Collapsible title="展开修改起始资金与决策周期" meta={section3Summary} defaultOpen={false}>
+            <Collapsible
+              title={
+                isMomentumSniper(mode)
+                  ? '展开修改起始资金与整点播报间隔'
+                  : '展开修改起始资金与决策周期'
+              }
+              meta={section3Summary}
+              defaultOpen={false}
+            >
               <div className="space-y-3">
-                <Field label="决策周期（分钟）" hint="每轮向模型或策略请求决策的时间间隔。">
+                <Field
+                  label={isMomentumSniper(mode) ? '整点状态播报间隔（分钟，默认 60）' : '决策周期（分钟）'}
+                  hint={
+                    isMomentumSniper(mode)
+                      ? '事件驱动：后台 0-Token 雷达每 3m 扫全市场，有信号或持仓事件会立刻唤醒 AI 处理；风平浪静时按此间隔做一次整点汇报，绝不每 3 分钟空耗模型。'
+                      : '每轮向模型或策略请求决策的时间间隔。'
+                  }
+                >
                   <NumberInput value={cycleIntervalMinutes} onValueChange={setCycleIntervalMinutes} step={1} />
                 </Field>
 

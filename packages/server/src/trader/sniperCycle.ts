@@ -1,17 +1,21 @@
 /**
- * 动量狙击（`momentum_sniper` · v2.0）独立执行周期与 30s 三段式止盈/限价单守卫
+ * 动量狙击（`momentum_sniper` · v2.0）事件驱动后台雷达、30s 三段式/限价单守护与多工具 AI 指挥官主循环
  * (`packages/server/src/trader/sniperCycle.ts`)
  *
- * 1:1 复刻实盘验证的 Solo Commander V2 完整架构，同时保持与 `auto-quant` 记账/风控/限流完全同源：
- *   - 绝不直接调用 `broker.placeOrder`、`positionStore.close`、`tradeStore.insert` 或裸 `fetch`；
- *   - 所有市价开仓、回踩平台限价挂单、撤单、TP1 45% 减仓落袋、BE+/Shelf2 保护单收紧 100% 委托 `AutoTrader` 统一落库与入账口；
- *   - **默认模式（Solo Commander V2 AI 指挥官操盘 · `sniperAiConfirm.enabled === true`）**：
- *     平时 3m 全市场 Top-60 雷达 0-Token 静默扫描；仅在扫出流动性达标的 A+ 三周期共振标的时才唤醒绑定 AI 模型，
- *     喂入完整 `1D/4H/1H/15m/1m` K 线、Swing Pivots、Top-5/20/50 盘口墙、BTC 四周期节拍、衍生品 OI/主动买卖比、
- *     当前在途热力与上轮 WAIT 观察备忘，由 AI 亲自裁决 `ENTER_NOW / ENTER_LIMIT / WAIT / REJECT` 并指定结构止损位 SL，
- *     再由确定性 `solo_tools` 硬审计锁死风险与强平距，开仓后 100% 交由 30s 机械 TP1→BE+→Shelf2 托管；
- *   - **可选 0-Token 纯算法对照模式（`sniperAiConfirm.enabled === false`）**：
- *     跳过 LLM，全部由 6 点微观盘口规则 + 确定性结构止损审计全自动执行。
+ * 1:1 复刻原版 Antigravity Solo Commander V2 的真实运行范式：
+ *   1. **0-Token 后台 3m 雷达守护（`runSniperBackgroundRadarTick`）**：
+ *      - 每 180 秒静默扫描全市场 Top-60（跨机 150s 缓存），平时风平浪静 0 Token、不刷空周期；
+ *      - 仅当发现流动性达标的 A+ 三周期共振信号，或检测到新成交平仓/待处理持仓事件时，立刻事件唤醒 AI 指挥官！
+ *   2. **30s 机械持仓与回踩限价单守护（`applySniperPositionGuardForTrader`）**：
+ *      - 限价回踩单成交 → 30s 内升格接管三段式守护并推送 `limit_filled` 事件；
+ *      - 限价回踩单未成先触 TP1 踏空 / 破 SL 失效 / 超 120m → 自动撤单并推送 `limit_cancelled` 事件；
+ *      - 实仓严格 TP1-First（TP1 前绝不提前移保本）→ 达 TP1 落袋 45% 转 BE+（推送 `tp1_filled`）→
+ *        达 Shelf2 中点锁 SL 至 TP1（推送 `shelf2_locked`）→ 奔跑 TP2！
+ *   3. **事件驱动 + 每小时整点播报主循环（`runMomentumSniperCycleForTrader`）**：
+ *      - **AI 指挥官模式（默认）**：挂载 `contextStore.ts` 持久化连续多轮上下文（自动滚动压缩 + 高命中前缀缓存）
+ *        与 `commanderAgent.ts` 9 个原生 Function-Calling 工具，自主看 1D–1m K 线、L2 盘口墙、BTC 实时盘面、
+ *        调 `audit_trade_ticket` 试算、调 `place_sniper_order`（吃单或限价回踩）并写交易日记；
+ *      - **0-Token 纯算法对照模式（可选关闭 AI）**：跳过 LLM，按 6 点微观门禁 + 确定性结构止损全自动执行。
  */
 
 import {
@@ -41,21 +45,20 @@ import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
 import { checkCircuitBreakers, type RiskEngine } from '../risk/engine.js';
 import {
+  appendSniperJournal,
   auditSniperTicket,
-  buildSniperCommanderBriefing,
   computeSniperPositionActiveHeatUsd,
-  evaluateSniperCommander,
   evaluateSniperMicrostructure,
-  fetchSniperBtcFullTape,
   radarThresholdsFromProfile,
   readSniperState,
   reconcileSniperCooldownFromTrades,
   roundToStep,
+  runSniperCommanderAgent,
   scanSniperRadarShared,
   writeSniperState,
-  type PersistedSniperPendingPlan,
   type PersistedSniperPositionPlan,
-  type SniperBtcFullTape,
+  type SniperRadarHit,
+  type SniperWakeTriggerKind,
 } from '../sniper/index.js';
 import {
   exchanges,
@@ -82,6 +85,12 @@ interface CycleProgress {
   cachedTokens?: number | null;
   reasoningTokens?: number | null;
   error: string | null;
+}
+
+export interface SniperWakeEvent {
+  kind: SniperWakeTriggerKind;
+  hits?: SniperRadarHit[];
+  detail?: string;
 }
 
 export interface SniperGuardContext {
@@ -146,9 +155,8 @@ export interface MomentumSniperCycleContext {
 }
 
 const SNIPER_WATCH_NOTE_TTL_MS = 45 * 60_000;
-const SNIPER_LIMIT_MAX_WAIT_MINUTES = 120;
 
-function resolveExchangeKey(ctx: MomentumSniperCycleContext): string {
+function resolveExchangeKey(ctx: Pick<MomentumSniperCycleContext, 'exchangeKey' | 'trader'>): string {
   if (ctx.exchangeKey) return ctx.exchangeKey;
   if (ctx.trader.exchangeAccountId !== null && ctx.trader.exchangeAccountId !== undefined) {
     try {
@@ -240,14 +248,183 @@ async function resolveGuardMarkExtremes(input: {
 }
 
 /**
+ * 后台 0-Token 每 3 分钟静默雷达守护（对齐原版 `radar_watch.mjs --interval 180`）：
+ * - 0 LLM 调用、0 空决策日志；
+ * - 仅在检测到新持仓/平仓事件，或发现流动性达标的 A+ 雷达信号且尚有槽位与热力时，返回 `SniperWakeEvent` 通知 `AutoTrader` 立刻唤醒！
+ */
+export async function runSniperBackgroundRadarTick(input: {
+  trader: Trader;
+  config: StrategyConfig;
+  market: MarketPort;
+  registry: SymbolRegistry;
+  isInCooldown: (symbol: string) => boolean;
+  exchangeKey?: string;
+  nowMs?: number;
+}): Promise<SniperWakeEvent | null> {
+  const { trader, config, market, registry, isInCooldown, nowMs = Date.now() } = input;
+  const traderId = trader.id;
+  const profile = momentumSniperProfileFor(inferMomentumSniperProfile(config));
+  const aiEnabled = isSniperAiConfirmEnabled(config);
+  const sniperState = readSniperState(traderId);
+
+  // 1. 先检查是否有待处理的持仓事件或新近结算的平仓成交
+  const recentTrades = tradeStore.list(traderId, 15);
+  const maxTradeId = recentTrades.reduce((mx, t) => Math.max(mx, t.id), 0);
+  if (sniperState.lastNotifiedTradeId === 0 && maxTradeId > 0) {
+    sniperState.lastNotifiedTradeId = maxTradeId;
+  } else if (maxTradeId > sniperState.lastNotifiedTradeId) {
+    const freshClosed = recentTrades
+      .filter((t) => t.id > sniperState.lastNotifiedTradeId)
+      .sort((a, b) => a.id - b.id);
+    for (const t of freshClosed) {
+      const net = Number(t.netPnl.toFixed(2));
+      const detail = `${t.side.toUpperCase()} 平仓（原因=${t.closeReason}），净盈亏 ${net >= 0 ? '+' : ''}${net} U（开 ${t.entryPrice} → 平 ${t.exitPrice}）`;
+      sniperState.pendingEvents.push({
+        id: `trade-${t.id}`,
+        atMs: nowMs,
+        kind: 'position_closed',
+        symbol: normalizeSymbol(t.symbol),
+        detail,
+      });
+      appendSniperJournal(sniperState, {
+        kind: 'close',
+        symbol: t.symbol,
+        summary: detail,
+        atMs: nowMs,
+      });
+    }
+    sniperState.lastNotifiedTradeId = maxTradeId;
+    sniperState.pendingEvents = sniperState.pendingEvents.slice(-12);
+    sniperState.updatedAtMs = nowMs;
+    writeSniperState(traderId, sniperState);
+    if (aiEnabled) {
+      return { kind: 'position_event', detail: `检测到 ${freshClosed.length} 笔新平仓成交` };
+    }
+  }
+  if (aiEnabled && sniperState.pendingEvents.length > 0) {
+    return {
+      kind: 'position_event',
+      detail: `待复盘持仓事件 ${sniperState.pendingEvents.length} 条`,
+    };
+  }
+
+  // 2. 静默运行 0-Token Top-60 两段式雷达（跨机共享 150s 缓存）
+  const openLocals = positionStore.open(traderId);
+  const pendingLocals = positionStore.pending(traderId);
+  const excludeSymbols = new Set<string>([
+    ...openLocals.map((p) => normalizeSymbol(p.symbol)),
+    ...pendingLocals.map((p) => normalizeSymbol(p.symbol)),
+  ]);
+  const allowedPerps = new Set(registry.all().map((s) => normalizeSymbol(s.symbol)));
+  const scan = await scanSniperRadarShared({
+    exchangeKey: resolveExchangeKey({ trader, exchangeKey: input.exchangeKey }),
+    market,
+    thresholds: radarThresholdsFromProfile(profile),
+    allowedPerpetualSymbols: allowedPerps.size > 0 ? allowedPerps : undefined,
+    excludeSymbols,
+    nowMs,
+  });
+
+  sniperState.stats.totalScans += 1;
+  sniperState.stats.radarHits += scan.hits.length;
+  sniperState.lastRadarScanAtMs = nowMs;
+  if (scan.btcContext) {
+    sniperState.lastBtcContext = {
+      price: scan.btcContext.price,
+      chg15mPct: scan.btcContext.chg15mPct,
+      chg1hPct: scan.btcContext.chg1hPct,
+      bias1h: scan.btcContext.bias1h,
+      bias15m: scan.btcContext.bias15m,
+      tapeAlert: scan.btcContext.tapeAlert,
+    };
+  }
+
+  const eligibleHits = scan.hits.filter((h) => !isInCooldown(h.symbol));
+  if (eligibleHits.length === 0) {
+    sniperState.lastRadarCandidates = [];
+    sniperState.updatedAtMs = nowMs;
+    writeSniperState(traderId, sniperState);
+    return null;
+  }
+
+  // 3. 核查槽位是否允许新开仓（免费奔跑 BE+ 仓位不占风险槽位）
+  let freeRolled = 0;
+  for (const row of openLocals) {
+    const sym = normalizeSymbol(row.symbol);
+    const heat = computeSniperPositionActiveHeatUsd({
+      side: row.side === 'short' ? 'short' : 'long',
+      entryPrice: row.entry_price,
+      quantity: row.quantity,
+      stopLoss: row.stop_loss,
+      plan: sniperState.positions[sym],
+    });
+    if (heat <= 1e-6) freeRolled += 1;
+  }
+  const maxSlots = sniperState.cooldownActive ? profile.cooldownMaxPositions : profile.maxPositions;
+  const activeRiskSlots = Math.max(0, openLocals.length - freeRolled) + pendingLocals.length;
+  if (activeRiskSlots >= maxSlots || openLocals.length + pendingLocals.length >= maxSlots + 1) {
+    sniperState.lastRadarCandidates = eligibleHits.slice(0, 6).map((h) => ({
+      symbol: h.symbol,
+      side: h.side,
+      dir: h.dir,
+      score: h.score,
+      lastPrice: h.lastPrice,
+      chg24hPct: h.chg24hPct,
+      vol24hM: h.vol24hM,
+      eff1h: h.eff1h,
+      eff15m: h.eff15m,
+      atr1hPct: h.atr1hPct,
+      rsi1h: h.rsi1h,
+      rsi15m: h.rsi15m,
+      distEma9Pct: h.distEma9Pct,
+      fundingPct: h.fundingPct,
+      basisPct: h.basisPct,
+      top20DepthUsd: null,
+      top20Imb: null,
+      spreadBps: null,
+      status: 'slot_full',
+      aiAction: null,
+      entryType: null,
+      detail: '仓位/热力槽位已满（后台 0-Token 静默观察）',
+      suggestedSl: null,
+      suggestedTp1: null,
+      suggestedTp2: null,
+      netRrTaker: null,
+    }));
+    sniperState.updatedAtMs = nowMs;
+    writeSniperState(traderId, sniperState);
+    return null;
+  }
+
+  // 4. 在唤醒 AI 前用 0-Token 流动性地板过滤纸薄垃圾币（省掉无效唤醒）
+  const liquidHits: SniperRadarHit[] = [];
+  for (const hit of eligibleHits.slice(0, 5)) {
+    const micro = await evaluateSniperMicrostructure({
+      market,
+      hit,
+      btcContext: scan.btcContext,
+    });
+    const okToWake = aiEnabled ? micro.liquiditySafe : micro.approved;
+    if (okToWake) {
+      liquidHits.push(hit);
+    } else {
+      sniperState.stats.microRejects += 1;
+    }
+  }
+
+  sniperState.updatedAtMs = nowMs;
+  writeSniperState(traderId, sniperState);
+
+  if (liquidHits.length === 0) return null;
+  return {
+    kind: 'radar_hit',
+    hits: liquidHits,
+    detail: `雷达命中 ${liquidHits.map((h) => `${h.symbol}(${h.side.toUpperCase()} 分${h.score})`).join('、')}`,
+  };
+}
+
+/**
  * 30 秒动量狙击三段式推进 + 回踩限价单守卫（严格遵守 V2 `TP1-First + Shelf2` 与 `resting_api_bracket.mjs` 铁律）：
- *   1. 若回踩限价单（`pendingPlans`）刚在交易所成交转正为实仓，立刻将计划升格至 `positions` 接管三段式守护；
- *   2. 对尚未成交的回踩限价单执行 `resting_api_bracket.mjs` 自动撤单门禁：
- *      - 成交前已先触达 TP1（踏空）→ 自动撤单释放热力；
- *      - 成交前已跌破/涨破初始 SL（结构失效）→ 自动撤单释放热力；
- *      - 超过等待时限（默认 120m）→ 自动撤单释放槽位；
- *   3. `INITIAL` 阶段严禁提前挪保本；触达 `tp1Price` 立刻减仓 45% 落袋并抬升止损至 `BE+`（+0.15%），热力归零；
- *   4. `TP1_BANKED_BE` 阶段触达 `shelf2Trigger`（TP1 与 TP2 中点）立刻将硬止损锁死在 `TP1` 价位。
  */
 export async function applySniperPositionGuardForTrader(
   ctx: SniperGuardContext,
@@ -304,11 +481,18 @@ export async function applySniperPositionGuardForTrader(
         shelf2TrailedAtMs: null,
       };
       delete state.pendingPlans[sym];
+      const msg = `回踩限价单已按 ${local.entry_price} 成交，三段式 TP1(${pPlan.tp1Price})→BE+→Shelf2(${pPlan.shelf2Trigger})→TP2(${pPlan.tp2Price}) 守护已接管`;
+      state.pendingEvents.push({
+        id: `limit-filled-${sym}-${nowMs}`,
+        atMs: nowMs,
+        kind: 'limit_filled',
+        symbol: sym,
+        detail: msg,
+      });
+      appendSniperJournal(state, { kind: 'entry', symbol: sym, summary: msg, atMs: nowMs });
       dirty = true;
-      ctx.emit(
-        'info',
-        `[动量狙击 · 限价成交] ${sym} 回踩限价单已按 ${local.entry_price} 成交，三段式 TP1(${pPlan.tp1Price})→BE+→Shelf2(${pPlan.shelf2Trigger})→TP2(${pPlan.tp2Price}) 守护已接管。`,
-      );
+      actions += 1;
+      ctx.emit('info', `[动量狙击 · 限价成交] ${sym} ${msg}`);
     }
   }
 
@@ -342,12 +526,8 @@ export async function applySniperPositionGuardForTrader(
       });
       if (!extremes) continue;
 
-      const tp1Missed = isLong
-        ? extremes.high >= pPlan.tp1Price
-        : extremes.low <= pPlan.tp1Price;
-      const slInvalid = isLong
-        ? extremes.low <= pPlan.initialSl
-        : extremes.high >= pPlan.initialSl;
+      const tp1Missed = isLong ? extremes.high >= pPlan.tp1Price : extremes.low <= pPlan.tp1Price;
+      const slInvalid = isLong ? extremes.low <= pPlan.initialSl : extremes.high >= pPlan.initialSl;
       const timedOut = nowMs - pPlan.placedAtMs >= pPlan.maxWaitMinutes * 60_000;
 
       if (tp1Missed || slInvalid || timedOut) {
@@ -375,6 +555,14 @@ export async function applySniperPositionGuardForTrader(
         const res = await ctx.executeCancelPending(cancelDec);
         if (res.status === 'ok' || res.status === 'skipped') {
           delete state.pendingPlans[sym];
+          state.pendingEvents.push({
+            id: `limit-cancel-${sym}-${nowMs}`,
+            atMs: nowMs,
+            kind: 'limit_cancelled',
+            symbol: sym,
+            detail: cancelReason,
+          });
+          appendSniperJournal(state, { kind: 'note', symbol: sym, summary: cancelReason, atMs: nowMs });
           dirty = true;
           actions += 1;
           ctx.emit('info', `[动量狙击 · 限价门禁撤单] ${sym}：${cancelReason}`);
@@ -385,6 +573,7 @@ export async function applySniperPositionGuardForTrader(
 
   if (openLocals.length === 0) {
     if (dirty) {
+      state.pendingEvents = state.pendingEvents.slice(-12);
       state.updatedAtMs = nowMs;
       writeSniperState(ctx.traderId, state);
     }
@@ -445,10 +634,16 @@ export async function applySniperPositionGuardForTrader(
             plan.tp1FilledAtMs = nowMs;
             state.stats.tp1BankedCount += 1;
             actions += 1;
-            ctx.emit(
-              'info',
-              `[动量狙击 · TP1落袋] ${sym} 触达 TP1=${plan.tp1Price}，已减仓 ${plan.tp1Qty} 落袋现金并把止损抬至 BE+=${plan.bePlusSl}（剩余奔跑 TP2=${plan.tp2Price}，组合热力归零）。`,
-            );
+            const detail = `触达 TP1=${plan.tp1Price}，已减仓 45%(${plan.tp1Qty}) 落袋并将 SL 抬至 BE+=${plan.bePlusSl}，组合热力归零`;
+            state.pendingEvents.push({
+              id: `tp1-${sym}-${nowMs}`,
+              atMs: nowMs,
+              kind: 'tp1_filled',
+              symbol: sym,
+              detail,
+            });
+            appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs });
+            ctx.emit('info', `[动量狙击 · TP1落袋] ${sym} ${detail}`);
           }
         } else {
           const shouldTighten =
@@ -468,16 +663,23 @@ export async function applySniperPositionGuardForTrader(
               plan.tp1FilledAtMs = nowMs;
               state.stats.tp1BankedCount += 1;
               actions += 1;
-              ctx.emit(
-                'info',
-                `[动量狙击 · TP1转BE+] ${sym} 触达 TP1=${plan.tp1Price}，已将止损抬升至 BE+=${plan.bePlusSl}（小仓全量奔跑 TP2=${plan.tp2Price}）。`,
-              );
+              const detail = `触达 TP1=${plan.tp1Price}，已将止损抬升至 BE+=${plan.bePlusSl}（小仓全量奔跑 TP2=${plan.tp2Price}）`;
+              state.pendingEvents.push({
+                id: `tp1-${sym}-${nowMs}`,
+                atMs: nowMs,
+                kind: 'tp1_filled',
+                symbol: sym,
+                detail,
+              });
+              appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs });
+              ctx.emit('info', `[动量狙击 · TP1转BE+] ${sym} ${detail}`);
             }
           } else {
             plan.stage = 'TP1_BANKED_BE';
             plan.tp1FilledAtMs = nowMs;
           }
         }
+        state.pendingEvents = state.pendingEvents.slice(-12);
         state.updatedAtMs = nowMs;
         writeSniperState(ctx.traderId, state);
         continue;
@@ -509,15 +711,22 @@ export async function applySniperPositionGuardForTrader(
             plan.shelf2TrailedAtMs = nowMs;
             state.stats.shelf2LockedCount += 1;
             actions += 1;
-            ctx.emit(
-              'info',
-              `[动量狙击 · Shelf2锁盈] ${sym} 突破中继位 ${plan.shelf2Trigger}，硬止损已锁定至 TP1=${plan.tp1Price}（全速冲刺 TP2=${plan.tp2Price}）。`,
-            );
+            const detail = `突破中继位 Shelf2=${plan.shelf2Trigger}，硬止损已锁定至 TP1=${plan.tp1Price}（冲刺 TP2=${plan.tp2Price}）`;
+            state.pendingEvents.push({
+              id: `shelf2-${sym}-${nowMs}`,
+              atMs: nowMs,
+              kind: 'shelf2_locked',
+              symbol: sym,
+              detail,
+            });
+            appendSniperJournal(state, { kind: 'shelf2', symbol: sym, summary: detail, atMs: nowMs });
+            ctx.emit('info', `[动量狙击 · Shelf2锁盈] ${sym} ${detail}`);
           }
         } else {
           plan.stage = 'SHELF2_LOCKED_TP1';
           plan.shelf2TrailedAtMs = nowMs;
         }
+        state.pendingEvents = state.pendingEvents.slice(-12);
         state.updatedAtMs = nowMs;
         writeSniperState(ctx.traderId, state);
       }
@@ -525,6 +734,7 @@ export async function applySniperPositionGuardForTrader(
   }
 
   if (dirty) {
+    state.pendingEvents = state.pendingEvents.slice(-12);
     state.updatedAtMs = nowMs;
     writeSniperState(ctx.traderId, state);
   }
@@ -532,13 +742,7 @@ export async function applySniperPositionGuardForTrader(
 }
 
 /**
- * 动量狙击（`momentum_sniper` · v2.0）主循环（默认每 3 分钟一次）：
- * 1. 先跑三段式 TP1/Shelf2 推进与回踩限价单转正/撤单守卫，确保最新热力与槽位准确；
- * 2. 0-Token 扫描全市场 Top-60 两段式 4H=1H=15m A+ 雷达（进程共享 150s 缓存）；
- * 3. 若命中 A+ 标的：
- *    - **AI 指挥官模式（默认）**：过滤纸薄垃圾币后拉取完整 1D–1m K 线 + 盘口墙 + BTC 节拍，
- *      唤醒绑定模型裁决 `ENTER_NOW / ENTER_LIMIT / WAIT / REJECT` 并指定结构 SL，再过 `solo_tools` 硬审计执行；
- *    - **0-Token 纯算法对照模式**：全自动 6 点微观门禁 + 确定性结构止损审计 + 市价开仓。
+ * 动量狙击（`momentum_sniper` · v2.0）主执行入口（由事件唤醒或整点定时播报触发）。
  */
 export async function runMomentumSniperCycleForTrader(
   ctx: MomentumSniperCycleContext,
@@ -553,6 +757,7 @@ export async function runMomentumSniperCycleForTrader(
     entriesLastHour: number;
     progress: CycleProgress;
     state: { phase: CycleFailurePhase };
+    wakeEvent?: SniperWakeEvent | null;
     signal?: AbortSignal;
   },
 ): Promise<string> {
@@ -566,6 +771,7 @@ export async function runMomentumSniperCycleForTrader(
     entriesLastHour,
     progress,
     state: cycleState,
+    wakeEvent,
     signal,
   } = args;
 
@@ -576,10 +782,7 @@ export async function runMomentumSniperCycleForTrader(
   const aiCommanderEnabled = isSniperAiConfirmEnabled(config);
   const exchangeKey = resolveExchangeKey(ctx);
 
-  progress.systemPrompt = `${MOMENTUM_SNIPER_BRAND_NAME} ${MOMENTUM_SNIPER_ENGINE_VERSION}（${profile.label}${aiCommanderEnabled ? ` · AI 指挥官${ctx.modelLabel ? `(${ctx.modelLabel})` : ''}` : ' · 0 Token 纯算法对照'}）`;
-  progress.userPrompt = `周期 #${cycleNumber} · 权益 ${account.equity.toFixed(2)} U · 档位 ${profile.shortLabel}`;
-
-  // 1. 先执行三段式 TP1/Shelf2 推进与回踩限价单守卫，确保最新阶段与热力释放立刻生效
+  // 1. 先执行三段式 TP1/Shelf2 推进与回踩限价单守卫
   await ctx.withExchangeWriteLock(() =>
     applySniperPositionGuardForTrader(
       {
@@ -597,7 +800,7 @@ export async function runMomentumSniperCycleForTrader(
     ),
   );
 
-  // 2. 重载最新持仓、待成交限价单、账本冷却状态与组合热力
+  // 2. 重载持仓、限价单、账本冷却状态与新近结算成交事件
   const freshLocals = positionStore.open(traderId);
   const freshPendings = positionStore.pending(traderId);
   const sniperState = readSniperState(traderId);
@@ -611,7 +814,35 @@ export async function runMomentumSniperCycleForTrader(
   sniperState.cooldownActive = cooldownRecon.cooldownActive;
   sniperState.consecutiveLosses = cooldownRecon.consecutiveLosses;
 
-  // 清理已过期观察备忘（> 45m）与已平仓计划
+  // 捕捉任何新近平仓成交写入事件队列与日记
+  const maxTradeId = recentTrades.reduce((mx, t) => Math.max(mx, t.id), 0);
+  if (sniperState.lastNotifiedTradeId === 0 && maxTradeId > 0) {
+    sniperState.lastNotifiedTradeId = maxTradeId;
+  } else if (maxTradeId > sniperState.lastNotifiedTradeId) {
+    const freshClosed = recentTrades
+      .filter((t) => t.id > sniperState.lastNotifiedTradeId)
+      .sort((a, b) => a.id - b.id);
+    for (const t of freshClosed) {
+      const net = Number(t.netPnl.toFixed(2));
+      const detail = `${t.side.toUpperCase()} 平仓（原因=${t.closeReason}），净盈亏 ${net >= 0 ? '+' : ''}${net} U（开 ${t.entryPrice} → 平 ${t.exitPrice}）`;
+      sniperState.pendingEvents.push({
+        id: `trade-${t.id}`,
+        atMs: nowMs,
+        kind: 'position_closed',
+        symbol: normalizeSymbol(t.symbol),
+        detail,
+      });
+      appendSniperJournal(sniperState, {
+        kind: 'close',
+        symbol: t.symbol,
+        summary: detail,
+        atMs: nowMs,
+      });
+    }
+    sniperState.lastNotifiedTradeId = maxTradeId;
+  }
+
+  // 清理过期观察备忘与已消失计划
   for (const [sym, note] of Object.entries(sniperState.watchNotes)) {
     if (!note || nowMs - note.atMs > SNIPER_WATCH_NOTE_TTL_MS) {
       delete sniperState.watchNotes[sym];
@@ -659,7 +890,6 @@ export async function runMomentumSniperCycleForTrader(
     openNotionalUsd += notional;
     openMarginUsd += row.margin_used > 0 ? row.margin_used : notional / Math.max(1, row.leverage);
   }
-  // 将在途待成交限价回踩挂单也计入热力与槽位预算，防重复超额开仓
   for (const pend of freshPendings) {
     const sym = normalizeSymbol(pend.symbol);
     const pPlan = sniperState.pendingPlans[sym];
@@ -681,15 +911,209 @@ export async function runMomentumSniperCycleForTrader(
   const maxHeatPct = sniperState.cooldownActive ? profile.cooldownHeatPct : profile.maxHeatPct;
   const maxHeatUsd = account.equity * (maxHeatPct / 100);
   const openHeatPct = account.equity > 0 ? (openHeatUsd / account.equity) * 100 : 0;
-  const riskModeLabel = sniperState.cooldownActive
-    ? `冷却降档(${profile.cooldownRiskPct}%风险)`
-    : `标准狙击(${profile.targetRiskPct}%风险)`;
 
-  // 3. 熔断与槽位检查
   const breaker = checkCircuitBreakers(config, account.equity, {
     highWaterEquity: highWater,
     dailyRealizedPnl,
   });
+
+  // 3. 确定本轮唤醒原因（事件驱动 vs 启动自检 vs 每小时整点播报）
+  const resolvedTrigger: SniperWakeTriggerKind =
+    wakeEvent?.kind ??
+    (sniperState.pendingEvents.length > 0
+      ? 'position_event'
+      : cycleNumber === 1
+        ? 'startup_check'
+        : 'hourly_heartbeat');
+
+  // 4. 按唤醒类型决定是否复用或即时刷新 0-Token Top-60 雷达
+  cycleState.phase = 'market';
+  let eligibleHits: SniperRadarHit[] = [];
+  let btcContext = sniperState.lastBtcContext
+    ? {
+        price: sniperState.lastBtcContext.price,
+        chg15mPct: sniperState.lastBtcContext.chg15mPct,
+        chg1hPct: sniperState.lastBtcContext.chg1hPct,
+        bias4h: sniperState.lastBtcContext.bias1h,
+        bias1h: sniperState.lastBtcContext.bias1h,
+        bias15m: sniperState.lastBtcContext.bias15m,
+        btc15mGreen: sniperState.lastBtcContext.chg15mPct >= 0,
+        btc1hGreen: sniperState.lastBtcContext.chg1hPct >= 0,
+        tapeAlert: sniperState.lastBtcContext.tapeAlert,
+      }
+    : null;
+
+  if (wakeEvent?.kind === 'radar_hit' && wakeEvent.hits && wakeEvent.hits.length > 0) {
+    eligibleHits = wakeEvent.hits.filter(
+      (h) => !openSymbolSet.has(h.symbol) && !pendingSymbolSet.has(h.symbol) && !ctx.isInCooldown(h.symbol),
+    );
+  } else if (
+    !aiCommanderEnabled ||
+    resolvedTrigger === 'startup_check' ||
+    resolvedTrigger === 'manual_trigger'
+  ) {
+    const excludeSymbols = new Set<string>([...openSymbolSet, ...pendingSymbolSet]);
+    for (const row of localPositions) excludeSymbols.add(normalizeSymbol(row.symbol));
+    const allowedPerps = new Set(ctx.registry.all().map((s) => normalizeSymbol(s.symbol)));
+    const scan = await scanSniperRadarShared({
+      exchangeKey,
+      market: ctx.market,
+      thresholds: radarThresholdsFromProfile(profile),
+      allowedPerpetualSymbols: allowedPerps.size > 0 ? allowedPerps : undefined,
+      excludeSymbols,
+      nowMs,
+    });
+    sniperState.stats.totalScans += 1;
+    sniperState.stats.radarHits += scan.hits.length;
+    sniperState.lastRadarScanAtMs = nowMs;
+    if (scan.btcContext) {
+      btcContext = scan.btcContext;
+      sniperState.lastBtcContext = {
+        price: scan.btcContext.price,
+        chg15mPct: scan.btcContext.chg15mPct,
+        chg1hPct: scan.btcContext.chg1hPct,
+        bias1h: scan.btcContext.bias1h,
+        bias15m: scan.btcContext.bias15m,
+        tapeAlert: scan.btcContext.tapeAlert,
+      };
+    }
+    eligibleHits = scan.hits.filter((h) => !ctx.isInCooldown(h.symbol));
+  }
+
+  progress.candidateSymbols = eligibleHits.slice(0, 8).map((h) => h.symbol);
+  sniperState.lastWakeTrigger = resolvedTrigger;
+  sniperState.lastWakeAtMs = nowMs;
+
+  /* ---------------------------------------------------------------------- */
+  /*  分支 A：Solo Commander V2 完整多工具持久化上下文 AI 指挥官（默认模式）    */
+  /* ---------------------------------------------------------------------- */
+  if (aiCommanderEnabled && ctx.model) {
+    cycleState.phase = 'model';
+    const pendingSnapshot = [...sniperState.pendingEvents];
+    sniperState.pendingEvents = [];
+
+    const agentRes = await runSniperCommanderAgent({
+      traderId,
+      traderName: ctx.trader.name,
+      trigger: resolvedTrigger,
+      model: ctx.model,
+      market: ctx.market,
+      registry: ctx.registry,
+      profile,
+      sniperState,
+      equity: account.equity,
+      availableBalance: account.availableBalance,
+      maxPositions,
+      maxHeatPct,
+      maxEntriesThisCycle: Math.max(1, config.throttle.maxEntriesPerCycle || 2),
+      breakerBlocked: breaker.blocked,
+      breakerReason: breaker.blocked ? (breaker.reason ?? '风控熔断生效') : null,
+      positionModeBlocked: ctx.positionModeBlocked,
+      radarHits: eligibleHits,
+      btcContext,
+      recentTrades,
+      pendingEvents: pendingSnapshot,
+      exchangeMaxLeverageOf: ctx.exchangeMaxLeverageOf,
+      isInCooldown: ctx.isInCooldown,
+      executeOpen: (dec, snap, avail) =>
+        ctx.withExchangeWriteLock(() => ctx.executeOpen(dec, snap, avail)),
+      executeCancelPending: ctx.executeCancelPending
+        ? (dec) => ctx.withExchangeWriteLock(() => ctx.executeCancelPending!(dec))
+        : undefined,
+      timeoutSeconds: config.sniperAiConfirm?.timeoutSeconds ?? 90,
+      signal,
+      nowMs,
+    });
+
+    // 合并雷达候选更新供驾驶舱展示
+    if (eligibleHits.length > 0) {
+      sniperState.lastRadarCandidates = eligibleHits.slice(0, 10).map((hit) => {
+        const upd = agentRes.candidateUpdates.get(hit.symbol);
+        return {
+          symbol: hit.symbol,
+          side: hit.side,
+          dir: hit.dir,
+          score: hit.score,
+          lastPrice: hit.lastPrice,
+          chg24hPct: hit.chg24hPct,
+          vol24hM: hit.vol24hM,
+          eff1h: hit.eff1h,
+          eff15m: hit.eff15m,
+          atr1hPct: hit.atr1hPct,
+          rsi1h: hit.rsi1h,
+          rsi15m: hit.rsi15m,
+          distEma9Pct: hit.distEma9Pct,
+          fundingPct: hit.fundingPct,
+          basisPct: hit.basisPct,
+          top20DepthUsd: upd?.top20DepthUsd ?? null,
+          top20Imb: upd?.top20Imb ?? null,
+          spreadBps: upd?.spreadBps ?? null,
+          status: upd?.status ?? 'radar_only',
+          aiAction: upd?.aiAction ?? null,
+          entryType: upd?.entryType ?? null,
+          detail: upd?.detail ?? 'AI 指挥官已核验',
+          suggestedSl: upd?.suggestedSl ?? null,
+          suggestedTp1: upd?.suggestedTp1 ?? null,
+          suggestedTp2: upd?.suggestedTp2 ?? null,
+          netRrTaker: upd?.netRrTaker ?? null,
+        };
+      });
+    }
+
+    sniperState.updatedAtMs = Date.now();
+    writeSniperState(traderId, sniperState);
+
+    const triggerZhMap: Record<SniperWakeTriggerKind, string> = {
+      radar_hit: '雷达命中唤醒',
+      position_event: '持仓事件唤醒',
+      hourly_heartbeat: '整点状态播报',
+      startup_check: '启动自检',
+      manual_trigger: '人工即时巡检',
+    };
+
+    const cotParts: string[] = [
+      `[Solo Commander V2 · ${triggerZhMap[resolvedTrigger]}] 模型=${ctx.modelLabel ?? '默认'} | 档位=${profile.shortLabel} | 权益=${account.equity.toFixed(2)}U | 冷却=${sniperState.cooldownActive ? '是' : '否'} | 工具调用=${agentRes.toolTrace.length}次`,
+    ];
+    if (agentRes.toolTrace.length > 0) {
+      cotParts.push(
+        '--- 自主工具调用轨迹 ---\n' +
+          agentRes.toolTrace
+            .map((t, idx) => `  #${idx + 1} [R${t.round}] ${t.tool} (${t.durationMs}ms) → ${t.resultSummary}`)
+            .join('\n'),
+      );
+    }
+    if (agentRes.thinkingBlocks.length > 0) {
+      cotParts.push(
+        '--- AI 思考链路 ---\n' +
+          agentRes.thinkingBlocks.map((b) => b.slice(0, 1200)).join('\n---\n'),
+      );
+    }
+    cotParts.push('--- 指挥官播报 ---\n' + agentRes.finalReport);
+
+    progress.systemPrompt = agentRes.systemPrompt;
+    progress.userPrompt = agentRes.userEventText;
+    progress.cotTrace = cotParts.join('\n\n');
+    progress.rawResponse = agentRes.finalReport;
+    progress.decisions = agentRes.decisions;
+    progress.executionLog = agentRes.executionLog;
+    progress.aiLatencyMs = agentRes.latencyMs;
+    progress.promptTokens = agentRes.promptTokens;
+    progress.completionTokens = agentRes.completionTokens;
+    progress.cachedTokens = agentRes.cachedTokens;
+    progress.reasoningTokens = agentRes.reasoningTokens;
+
+    const firstLine = agentRes.finalReport
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0);
+    return (firstLine || `[${triggerZhMap[resolvedTrigger]}] 巡检完毕`).slice(0, 160);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /*  分支 B：0-Token 纯算法对照模式（`sniperAiConfirm.enabled === false`）     */
+  /* ---------------------------------------------------------------------- */
+  progress.systemPrompt = `${MOMENTUM_SNIPER_BRAND_NAME} ${MOMENTUM_SNIPER_ENGINE_VERSION}（${profile.label} · 0 Token 纯算法对照）`;
+  progress.userPrompt = `周期 #${cycleNumber} · 触发=${resolvedTrigger} · 权益 ${account.equity.toFixed(2)} U`;
 
   const activeRiskPositions = Math.max(0, freshLocals.length - freeRolledCount) + freshPendings.length;
   const remainingSlots = Math.max(0, maxPositions - activeRiskPositions);
@@ -703,72 +1127,12 @@ export async function runMomentumSniperCycleForTrader(
     remainingHeatUsd >= account.equity * 0.01 &&
     entriesLastHour < config.throttle.maxEntriesPerHour;
 
-  // 4. 运行共享全市场 Top-60 两段式 A+ 雷达（0 Token）
-  cycleState.phase = 'market';
-  const excludeSymbols = new Set<string>([...openSymbolSet, ...pendingSymbolSet]);
-  for (const row of localPositions) {
-    excludeSymbols.add(normalizeSymbol(row.symbol));
-  }
-
-  const allowedPerps = new Set(ctx.registry.all().map((s) => normalizeSymbol(s.symbol)));
-  const scan = await scanSniperRadarShared({
-    exchangeKey,
-    market: ctx.market,
-    thresholds: radarThresholdsFromProfile(profile),
-    allowedPerpetualSymbols: allowedPerps.size > 0 ? allowedPerps : undefined,
-    excludeSymbols,
-    nowMs,
-  });
-
-  sniperState.stats.totalScans += 1;
-  sniperState.stats.radarHits += scan.hits.length;
-  sniperState.lastRadarScanAtMs = nowMs;
-  if (scan.btcContext) {
-    sniperState.lastBtcContext = {
-      price: scan.btcContext.price,
-      chg15mPct: scan.btcContext.chg15mPct,
-      chg1hPct: scan.btcContext.chg1hPct,
-      bias1h: scan.btcContext.bias1h,
-      bias15m: scan.btcContext.bias15m,
-      tapeAlert: scan.btcContext.tapeAlert,
-    };
-  }
-
   const traceLines: string[] = [
-    `[动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION}] ${profile.label} | ${aiCommanderEnabled ? 'Solo Commander V2 AI 操盘' : '0 Token 纯算法对照'} | ${riskModeLabel} | 连亏 ${sniperState.consecutiveLosses} | 持仓 ${freshLocals.length}（免费奔跑 ${freeRolledCount}）+ 挂单 ${freshPendings.length} | 热力 ${openHeatPct.toFixed(1)}% / ${maxHeatPct.toFixed(1)}%`,
-    `[全市场雷达 0-Token] 扫描 ${scan.universeCount} 币 → Stage1(1H) ${scan.stage1Count} 币 → Stage2(4H=1H=15m) 命中 ${scan.hits.length} 币${scan.fromCache ? '（共享缓存）' : ''}`,
+    `[动量狙击 ${MOMENTUM_SNIPER_ENGINE_VERSION} · 0 Token 纯算法对照] ${profile.label} | 触发=${resolvedTrigger} | 持仓 ${freshLocals.length}（免费奔跑 ${freeRolledCount}）| 热力 ${openHeatPct.toFixed(1)}% / ${maxHeatPct.toFixed(1)}%`,
   ];
-  if (scan.btcContext) {
-    traceLines.push(
-      `[BTC节拍] ${scan.btcContext.price.toFixed(1)} | 4H=${scan.btcContext.bias4h} 1H=${scan.btcContext.bias1h}(${scan.btcContext.chg1hPct >= 0 ? '+' : ''}${scan.btcContext.chg1hPct.toFixed(2)}%) 15m=${scan.btcContext.bias15m}(${scan.btcContext.chg15mPct >= 0 ? '+' : ''}${scan.btcContext.chg15mPct.toFixed(2)}%) | 警报=${scan.btcContext.tapeAlert}`,
-    );
-  }
 
   const candidateViews: SniperRadarCandidateView[] = [];
-  const eligibleHits = scan.hits.filter((h) => !ctx.isInCooldown(h.symbol));
-  progress.candidateSymbols = eligibleHits.slice(0, 8).map((h) => h.symbol);
-
-  if (eligibleHits.length === 0) {
-    sniperState.lastRadarCandidates = [];
-    sniperState.updatedAtMs = nowMs;
-    writeSniperState(traderId, sniperState);
-    progress.cotTrace =
-      traceLines.join('\n') +
-      '\n[结论] 当前全市场无符合 V2 三周期 A+ 标准的标的，0 Token 静默等待下一轮扫描。';
-    progress.rawResponse = JSON.stringify({
-      mode: 'momentum_sniper',
-      aiCommander: aiCommanderEnabled,
-      hits: 0,
-      cooldown: sniperState.cooldownActive,
-      openHeatPct: Number(openHeatPct.toFixed(2)),
-    });
-    return `雷达静默（0 A+ 信号 · 0 Token，热力 ${openHeatPct.toFixed(1)}%/${maxHeatPct}%）`;
-  }
-
-  // 5. 逐个核验前排 A+ 雷达命中
   let entriesThisCycle = 0;
-  let limitsThisCycle = 0;
-  let aiCallsThisCycle = 0;
   let rollingHeatUsd = openHeatUsd;
   let rollingNotionalUsd = openNotionalUsd;
   let rollingMarginUsd = openMarginUsd;
@@ -776,78 +1140,30 @@ export async function runMomentumSniperCycleForTrader(
   let rollingActiveSlots = activeRiskPositions;
   let rollingLongRisk = activeLongRiskCount;
   let rollingShortRisk = activeShortRiskCount;
-  const maxSameDirActive = 2;
   const maxEntriesThisCycle = Math.max(1, config.throttle.maxEntriesPerCycle || 2);
-  const maxAiCallsPerCycle = 3;
-
-  let btcFullTape: SniperBtcFullTape | null = null;
-  const aiBriefingLogs: string[] = [];
-  const aiRawLogs: string[] = [];
-  let aiSystemPromptCaptured: string | null = null;
 
   for (const hit of eligibleHits.slice(0, 6)) {
     if (ctx.isStopping?.()) break;
-
     const sameDirFull =
-      (hit.side === 'long' && rollingLongRisk >= maxSameDirActive) ||
-      (hit.side === 'short' && rollingShortRisk >= maxSameDirActive);
-
+      (hit.side === 'long' && rollingLongRisk >= 2) ||
+      (hit.side === 'short' && rollingShortRisk >= 2);
     const slotAvailable =
       canOpenNew &&
       !sameDirFull &&
-      entriesThisCycle + limitsThisCycle < maxEntriesThisCycle &&
+      entriesThisCycle < maxEntriesThisCycle &&
       rollingActiveSlots < maxPositions &&
       rollingHeatUsd < maxHeatUsd - account.equity * 0.01;
+    if (!slotAvailable) continue;
 
-    if (!slotAvailable) {
-      candidateViews.push({
-        symbol: hit.symbol,
-        side: hit.side,
-        dir: hit.dir,
-        score: hit.score,
-        lastPrice: hit.lastPrice,
-        chg24hPct: hit.chg24hPct,
-        vol24hM: hit.vol24hM,
-        eff1h: hit.eff1h,
-        eff15m: hit.eff15m,
-        atr1hPct: hit.atr1hPct,
-        rsi1h: hit.rsi1h,
-        rsi15m: hit.rsi15m,
-        distEma9Pct: hit.distEma9Pct,
-        fundingPct: hit.fundingPct,
-        basisPct: hit.basisPct,
-        top20DepthUsd: null,
-        top20Imb: null,
-        spreadBps: null,
-        status: 'slot_full',
-        aiAction: null,
-        entryType: null,
-        detail: breaker.blocked
-          ? '风控熔断生效'
-          : sameDirFull
-            ? `同向风险仓已满（≤${maxSameDirActive} 仓防同向共振回撤）`
-            : '仓位/热力槽位已满',
-        suggestedSl: null,
-        suggestedTp1: null,
-        suggestedTp2: null,
-        netRrTaker: null,
-      });
-      continue;
-    }
-
-    // 5a. 拉取 L2 Top-50 深度并计算 6 点微观特征
     const micro = await evaluateSniperMicrostructure({
       market: ctx.market,
       hit,
-      btcContext: scan.btcContext,
+      btcContext,
     });
-
-    // AI 指挥官模式下仅用「纸薄盘口/极端点差」物理硬地板 0-Token 过滤垃圾币；纯算法模式执行全部 6 点硬门禁
-    const preBlocked = aiCommanderEnabled ? !micro.liquiditySafe : !micro.approved;
-    if (preBlocked) {
+    if (!micro.approved) {
       sniperState.stats.microRejects += 1;
-      const reason = (aiCommanderEnabled ? micro.liquidityRejectReasons : micro.rejectReasons).join('；');
-      traceLines.push(`[微观拦截] ${hit.symbol} ${hit.side.toUpperCase()} (分 ${hit.score})：${reason}`);
+      const reason = micro.rejectReasons.join('；');
+      traceLines.push(`[微观拦截] ${hit.symbol} ${hit.side.toUpperCase()}：${reason}`);
       candidateViews.push({
         symbol: hit.symbol,
         side: hit.side,
@@ -880,24 +1196,12 @@ export async function runMomentumSniperCycleForTrader(
     }
 
     const symInfo = ctx.registry.get(hit.symbol);
-    const marketRefPrice =
-      hit.side === 'long'
-        ? (micro.bestAsk ?? hit.lastPrice)
-        : (micro.bestBid ?? hit.lastPrice);
-    const symSpec = {
-      symbol: hit.symbol,
-      tickSize: symInfo?.tickSize ?? marketRefPrice * 1e-4,
-      stepSize: symInfo?.stepSize ?? 0.001,
-      minQty: symInfo?.minQty ?? 0.001,
-      minNotional: symInfo?.minNotional ?? 5,
-      maxLeverage: ctx.exchangeMaxLeverageOf(hit.symbol),
-    };
-
-    // 5b. 构造确定性 solo_tools 参考底单
-    const refAudit = auditSniperTicket({
+    const entryPrice =
+      hit.side === 'long' ? (micro.bestAsk ?? hit.lastPrice) : (micro.bestBid ?? hit.lastPrice);
+    const audit = auditSniperTicket({
       symbol: hit.symbol,
       side: hit.side,
-      entryPrice: marketRefPrice,
+      entryPrice,
       k1h: hit.k1h,
       k15m: hit.k15m,
       atr1hPct: hit.atr1hPct,
@@ -909,276 +1213,17 @@ export async function runMomentumSniperCycleForTrader(
       openMarginUsd: rollingMarginUsd,
       cooldownActive: sniperState.cooldownActive,
       profile,
-      spec: symSpec,
-    });
-
-    let finalAudit = refAudit;
-    let useLimitEntry = false;
-    let commanderAction: 'ENTER_NOW' | 'ENTER_LIMIT' | 'WAIT' | 'REJECT' | null = null;
-    let commanderConfidence = Math.min(99, Math.max(75, Math.round(micro.adjustedScore)));
-    let commanderThesis = '';
-
-    // 5c. 完整 Solo Commander V2 AI 指挥官深度看盘与裁决（默认开启；每轮最多研判 3 枚）
-    if (aiCommanderEnabled) {
-      if (aiCallsThisCycle >= maxAiCallsPerCycle) {
-        candidateViews.push({
-          symbol: hit.symbol,
-          side: hit.side,
-          dir: hit.dir,
-          score: micro.adjustedScore,
-          lastPrice: hit.lastPrice,
-          chg24hPct: hit.chg24hPct,
-          vol24hM: hit.vol24hM,
-          eff1h: hit.eff1h,
-          eff15m: hit.eff15m,
-          atr1hPct: hit.atr1hPct,
-          rsi1h: hit.rsi1h,
-          rsi15m: hit.rsi15m,
-          distEma9Pct: hit.distEma9Pct,
-          fundingPct: hit.fundingPct,
-          basisPct: hit.basisPct,
-          top20DepthUsd: micro.top20DepthUsd,
-          top20Imb: micro.top20Imb,
-          spreadBps: micro.spreadBps,
-          status: 'radar_only',
-          aiAction: null,
-          entryType: null,
-          detail: '本轮 AI 指挥官已研判前 3 枚高分候选，顺延观察',
-          suggestedSl: refAudit.sl,
-          suggestedTp1: refAudit.tp1,
-          suggestedTp2: refAudit.tp2,
-          netRrTaker: refAudit.netRrTaker,
-        });
-        continue;
-      }
-
-      if (!btcFullTape) {
-        btcFullTape = await fetchSniperBtcFullTape(ctx.market, scan.btcContext);
-      }
-
-      const briefing = await buildSniperCommanderBriefing({
-        market: ctx.market,
-        hit,
-        micro,
-        depth: micro.depth,
-        refAudit,
-        btcTape: btcFullTape,
-        profile,
-        account: {
-          equity: account.equity,
-          availableBalance: rollingAvailUsd,
-          cooldownActive: sniperState.cooldownActive,
-          consecutiveLosses: sniperState.consecutiveLosses,
-          openHeatUsd: rollingHeatUsd,
-          maxHeatPct,
-          activeRiskSlots: rollingActiveSlots,
-          maxPositions,
-          freeRolledCount,
-          openPositions: Object.values(sniperState.positions),
-          pendingPlans: Object.values(sniperState.pendingPlans),
-        },
-        previousWatchNote: sniperState.watchNotes[hit.symbol] ?? null,
-        nowMs,
-      });
-
-      cycleState.phase = 'model';
-      aiCallsThisCycle += 1;
-      const aiRes = await evaluateSniperCommander({
-        model: ctx.model,
-        briefing,
-        timeoutSeconds: config.sniperAiConfirm?.timeoutSeconds ?? 45,
-        fallbackOnError: config.sniperAiConfirm?.fallbackOnError ?? 'reject',
-        signal,
-      });
-
-      aiSystemPromptCaptured = aiRes.systemPrompt;
-      aiBriefingLogs.push(briefing.promptText);
-      aiRawLogs.push(`[${hit.symbol}] ${aiRes.rawResponse || aiRes.thesis}`);
-
-      progress.aiLatencyMs += aiRes.latencyMs;
-      if (aiRes.promptTokens !== null) {
-        progress.promptTokens = (progress.promptTokens ?? 0) + aiRes.promptTokens;
-      }
-      if (aiRes.completionTokens !== null) {
-        progress.completionTokens = (progress.completionTokens ?? 0) + aiRes.completionTokens;
-      }
-      if (aiRes.cachedTokens !== null) {
-        progress.cachedTokens = (progress.cachedTokens ?? 0) + aiRes.cachedTokens;
-      }
-      if (aiRes.reasoningTokens !== null) {
-        progress.reasoningTokens = (progress.reasoningTokens ?? 0) + aiRes.reasoningTokens;
-      }
-
-      commanderAction = aiRes.action;
-      commanderConfidence = aiRes.confidence;
-      commanderThesis = aiRes.thesis;
-
-      if (aiRes.thinking) {
-        traceLines.push(`[AI 指挥官思考 · ${hit.symbol}]\n${aiRes.thinking.slice(0, 1200)}`);
-      }
-
-      if (aiRes.action === 'WAIT') {
-        sniperState.stats.aiWaits += 1;
-        sniperState.watchNotes[hit.symbol] = {
-          symbol: hit.symbol,
-          side: hit.side,
-          note: aiRes.watchNote ?? aiRes.thesis,
-          price: hit.lastPrice,
-          atMs: nowMs,
-        };
-        traceLines.push(
-          `[AI 观察等待] ${hit.symbol} ${hit.side.toUpperCase()}（置信 ${aiRes.confidence}%）：${aiRes.thesis}${aiRes.watchNote ? ` | 备忘：${aiRes.watchNote}` : ''}`,
-        );
-        candidateViews.push({
-          symbol: hit.symbol,
-          side: hit.side,
-          dir: hit.dir,
-          score: micro.adjustedScore,
-          lastPrice: hit.lastPrice,
-          chg24hPct: hit.chg24hPct,
-          vol24hM: hit.vol24hM,
-          eff1h: hit.eff1h,
-          eff15m: hit.eff15m,
-          atr1hPct: hit.atr1hPct,
-          rsi1h: hit.rsi1h,
-          rsi15m: hit.rsi15m,
-          distEma9Pct: hit.distEma9Pct,
-          fundingPct: hit.fundingPct,
-          basisPct: hit.basisPct,
-          top20DepthUsd: micro.top20DepthUsd,
-          top20Imb: micro.top20Imb,
-          spreadBps: micro.spreadBps,
-          status: 'ai_wait',
-          aiAction: 'WAIT',
-          entryType: null,
-          detail: aiRes.watchNote ?? aiRes.thesis,
-          suggestedSl: aiRes.stopLoss ?? refAudit.sl,
-          suggestedTp1: refAudit.tp1,
-          suggestedTp2: refAudit.tp2,
-          netRrTaker: refAudit.netRrTaker,
-        });
-        continue;
-      }
-
-      if (aiRes.action === 'REJECT') {
-        sniperState.stats.aiRejects += 1;
-        delete sniperState.watchNotes[hit.symbol];
-        traceLines.push(
-          `[AI 指挥官否决] ${hit.symbol} ${hit.side.toUpperCase()}（置信 ${aiRes.confidence}%）：${aiRes.thesis}`,
-        );
-        candidateViews.push({
-          symbol: hit.symbol,
-          side: hit.side,
-          dir: hit.dir,
-          score: micro.adjustedScore,
-          lastPrice: hit.lastPrice,
-          chg24hPct: hit.chg24hPct,
-          vol24hM: hit.vol24hM,
-          eff1h: hit.eff1h,
-          eff15m: hit.eff15m,
-          atr1hPct: hit.atr1hPct,
-          rsi1h: hit.rsi1h,
-          rsi15m: hit.rsi15m,
-          distEma9Pct: hit.distEma9Pct,
-          fundingPct: hit.fundingPct,
-          basisPct: hit.basisPct,
-          top20DepthUsd: micro.top20DepthUsd,
-          top20Imb: micro.top20Imb,
-          spreadBps: micro.spreadBps,
-          status: 'ai_rejected',
-          aiAction: 'REJECT',
-          entryType: null,
-          detail: aiRes.thesis,
-          suggestedSl: aiRes.stopLoss ?? refAudit.sl,
-          suggestedTp1: refAudit.tp1,
-          suggestedTp2: refAudit.tp2,
-          netRrTaker: refAudit.netRrTaker,
-        });
-        continue;
-      }
-
-      // AI 决定 ENTER_NOW 或 ENTER_LIMIT → 用 AI 亲自指定的 entryPrice / stopLoss / leverage 重新过确定性 solo_tools 硬审计
-      delete sniperState.watchNotes[hit.symbol];
-      let chosenEntry = marketRefPrice;
-      if (aiRes.action === 'ENTER_LIMIT' && aiRes.entryPrice !== null) {
-        const isLong = hit.side === 'long';
-        const isStrictlyPassive = isLong
-          ? aiRes.entryPrice < marketRefPrice * 0.9997
-          : aiRes.entryPrice > marketRefPrice * 1.0003;
-        const limitDistPct = Math.abs(aiRes.entryPrice - marketRefPrice) / marketRefPrice;
-        if (isStrictlyPassive && limitDistPct <= 0.03) {
-          useLimitEntry = true;
-          chosenEntry = roundToStep(aiRes.entryPrice, symSpec.tickSize, isLong ? 'floor' : 'ceil');
-        } else if (!isStrictlyPassive && limitDistPct <= 0.005) {
-          // AI 限价贴近现价或略穿盘口：按 ENTER_NOW 吃单避免错过行情
-          useLimitEntry = false;
-          chosenEntry = marketRefPrice;
-        } else {
-          sniperState.stats.auditRejects += 1;
-          const badLimitMsg = `AI 指定限价 ${aiRes.entryPrice} 相对现价 ${marketRefPrice} 偏离异常（${(limitDistPct * 100).toFixed(2)}%），拦截挂单`;
-          traceLines.push(`[风控审计拦截] ${hit.symbol}：${badLimitMsg}`);
-          candidateViews.push({
-            symbol: hit.symbol,
-            side: hit.side,
-            dir: hit.dir,
-            score: micro.adjustedScore,
-            lastPrice: hit.lastPrice,
-            chg24hPct: hit.chg24hPct,
-            vol24hM: hit.vol24hM,
-            eff1h: hit.eff1h,
-            eff15m: hit.eff15m,
-            atr1hPct: hit.atr1hPct,
-            rsi1h: hit.rsi1h,
-            rsi15m: hit.rsi15m,
-            distEma9Pct: hit.distEma9Pct,
-            fundingPct: hit.fundingPct,
-            basisPct: hit.basisPct,
-            top20DepthUsd: micro.top20DepthUsd,
-            top20Imb: micro.top20Imb,
-            spreadBps: micro.spreadBps,
-            status: 'audit_rejected',
-            aiAction: aiRes.action,
-            entryType: 'limit',
-            detail: badLimitMsg,
-            suggestedSl: aiRes.stopLoss ?? refAudit.sl,
-            suggestedTp1: refAudit.tp1,
-            suggestedTp2: refAudit.tp2,
-            netRrTaker: refAudit.netRrTaker,
-          });
-          continue;
-        }
-      }
-
-      finalAudit = auditSniperTicket({
+      spec: {
         symbol: hit.symbol,
-        side: hit.side,
-        entryPrice: chosenEntry,
-        k1h: hit.k1h,
-        k15m: hit.k15m,
-        atr1hPct: hit.atr1hPct,
-        vol24hM: hit.vol24hM,
-        equity: account.equity,
-        availableBalance: rollingAvailUsd,
-        openHeatUsd: rollingHeatUsd,
-        openNotionalUsd: rollingNotionalUsd,
-        openMarginUsd: rollingMarginUsd,
-        cooldownActive: sniperState.cooldownActive,
-        profile,
-        spec: symSpec,
-        overrideSl: aiRes.stopLoss,
-        overrideLeverage: aiRes.leverage,
-        overrideTp1R: aiRes.tp1R,
-        overrideTp2R: aiRes.tp2R,
-        overrideMinSlPct: 1.5, // 对齐 Playbook V2 §3.3：AI 精选结构止损硬地板 1.50%
-      });
-    }
-
-    if (!finalAudit.approved) {
+        tickSize: symInfo?.tickSize ?? entryPrice * 1e-4,
+        stepSize: symInfo?.stepSize ?? 0.001,
+        minQty: symInfo?.minQty ?? 0.001,
+        minNotional: symInfo?.minNotional ?? 5,
+        maxLeverage: ctx.exchangeMaxLeverageOf(hit.symbol),
+      },
+    });
+    if (!audit.approved) {
       sniperState.stats.auditRejects += 1;
-      const reason = finalAudit.fails.join('；');
-      traceLines.push(
-        `[风控审计拦截] ${hit.symbol} ${hit.side.toUpperCase()}（${aiCommanderEnabled ? 'AI 提案未过 solo_tools 审计' : '纯算法底单'}）：${reason}`,
-      );
       candidateViews.push({
         symbol: hit.symbol,
         side: hit.side,
@@ -1199,207 +1244,102 @@ export async function runMomentumSniperCycleForTrader(
         top20Imb: micro.top20Imb,
         spreadBps: micro.spreadBps,
         status: 'audit_rejected',
-        aiAction: commanderAction,
-        entryType: useLimitEntry ? 'limit' : 'market',
-        detail: reason,
-        suggestedSl: finalAudit.sl,
-        suggestedTp1: finalAudit.tp1,
-        suggestedTp2: finalAudit.tp2,
-        netRrTaker: finalAudit.netRrTaker,
+        aiAction: null,
+        entryType: 'market',
+        detail: audit.fails.join('；'),
+        suggestedSl: audit.sl,
+        suggestedTp1: audit.tp1,
+        suggestedTp2: audit.tp2,
+        netRrTaker: audit.netRrTaker,
       });
       continue;
     }
 
-    // 5d. 通过全部门禁与 solo_tools 硬审计 → 委托 AutoTrader 统一写锁开仓（市价或回踩平台限价）
     cycleState.phase = 'execute';
     const decision: Decision = {
       symbol: hit.symbol,
       action: hit.side === 'long' ? 'open_long' : 'open_short',
-      entryType: useLimitEntry ? 'limit' : 'market',
-      limitPrice: useLimitEntry ? finalAudit.entry : null,
-      leverage: finalAudit.leverage,
-      positionSizeUsd: finalAudit.notionalUsd,
-      quantity: finalAudit.qty,
-      stopLoss: finalAudit.sl,
-      takeProfit: finalAudit.tp2,
-      confidence: commanderConfidence,
-      riskUsd: finalAudit.worstRiskUsd,
-      reasoning:
-        `${aiCommanderEnabled ? `[AI指挥官 ${useLimitEntry ? '限价回踩' : '立刻狙击'}] ${commanderThesis} | ` : ''}` +
-        `动量狙击 V2 A+ (${hit.dir} 分=${micro.adjustedScore}, eff1H=${hit.eff1h}, ATR=${hit.atr1hPct}%, ` +
-        `dSL=${finalAudit.dSlPct}%, LiqRatio=${finalAudit.liqToSlRatio}x, NetRR=${finalAudit.netRrTaker}:1, ` +
-        `TP1=${finalAudit.tp1}[45%→BE+] / Shelf2=${finalAudit.shelf2Trigger}[→TP1] / TP2=${finalAudit.tp2})`,
+      leverage: audit.leverage,
+      positionSizeUsd: audit.notionalUsd,
+      quantity: audit.qty,
+      stopLoss: audit.sl,
+      takeProfit: audit.tp2,
+      confidence: Math.min(99, Math.max(75, Math.round(micro.adjustedScore))),
+      riskUsd: audit.worstRiskUsd,
+      reasoning: `动量狙击 V2 纯算法 (${hit.dir} 分=${micro.adjustedScore}, SL=${audit.sl}, TP1=${audit.tp1}, TP2=${audit.tp2}, NetRR=${audit.netRrTaker}:1)`,
       reducePercent: null,
       reduceQuantity: null,
       setupScore: Math.min(100, Math.round(micro.adjustedScore)),
-      setupScoreBasis: `${hit.dir} eff1=${hit.eff1h} eff15=${hit.eff15m} ATR=${hit.atr1hPct}%`,
+      setupScoreBasis: `${hit.dir} eff1=${hit.eff1h} ATR=${hit.atr1hPct}%`,
       adjustments: [],
     };
     progress.decisions.push(decision);
-
     const snap = buildMinimalSnapshot({
       symbol: hit.symbol,
-      price: marketRefPrice,
+      price: entryPrice,
       markPrice: hit.markPrice,
       fundingRate: hit.fundingPct / 100,
       vol24hUsd: hit.vol24hM * 1_000_000,
       chg24hPct: hit.chg24hPct,
       atr1hPct: hit.atr1hPct,
     });
-
     const outcome = await ctx.withExchangeWriteLock(() =>
       ctx.executeOpen(decision, snap, rollingAvailUsd),
     );
     progress.executionLog.push(outcome);
-
     if (outcome.status === 'ok') {
-      rollingHeatUsd += finalAudit.worstRiskUsd;
-      rollingNotionalUsd += finalAudit.notionalUsd;
-      rollingMarginUsd += finalAudit.initialMarginUsd;
-      rollingAvailUsd = Math.max(0, rollingAvailUsd - finalAudit.initialMarginUsd);
+      entriesThisCycle += 1;
+      sniperState.stats.entriesPlaced += 1;
+      rollingHeatUsd += audit.worstRiskUsd;
+      rollingNotionalUsd += audit.notionalUsd;
+      rollingMarginUsd += audit.initialMarginUsd;
+      rollingAvailUsd = Math.max(0, rollingAvailUsd - audit.initialMarginUsd);
       rollingActiveSlots += 1;
       if (hit.side === 'long') rollingLongRisk += 1;
       else rollingShortRisk += 1;
 
       const openedRow = positionStore.getOpenBySymbol(traderId, hit.symbol);
-      const pendingRow = !openedRow
-        ? positionStore.pending(traderId).find((p) => normalizeSymbol(p.symbol) === hit.symbol)
-        : undefined;
-
-      if (openedRow) {
-        entriesThisCycle += 1;
-        sniperState.stats.entriesPlaced += 1;
-        const actualEntry = openedRow.entry_price;
-        const actualQty = openedRow.quantity;
-        const tick = symSpec.tickSize;
-        const step = symSpec.stepSize;
-        const beBuf = profile.bePlusBufferPct / 100;
-        const actualBePlus = roundToStep(
+      const actualEntry = openedRow?.entry_price ?? audit.entry;
+      const actualQty = openedRow?.quantity ?? audit.qty;
+      const tick = symInfo?.tickSize ?? actualEntry * 1e-4;
+      const step = symInfo?.stepSize ?? 0.001;
+      const beBuf = profile.bePlusBufferPct / 100;
+      const plan: PersistedSniperPositionPlan = {
+        symbol: hit.symbol,
+        side: hit.side,
+        stage: 'INITIAL',
+        entryPrice: actualEntry,
+        initialQty: actualQty,
+        tp1Qty:
+          audit.tp1Qty > 0
+            ? Math.min(actualQty, roundToStep(actualQty * profile.tp1Weight, step, 'floor'))
+            : 0,
+        leverage: openedRow?.leverage ?? audit.leverage,
+        initialSl: openedRow?.stop_loss ?? audit.sl,
+        bePlusSl: roundToStep(
           hit.side === 'long' ? actualEntry * (1 + beBuf) : actualEntry * (1 - beBuf),
           tick,
           hit.side === 'long' ? 'ceil' : 'floor',
-        );
-        const actualTp1Qty =
-          finalAudit.tp1Qty > 0
-            ? Math.min(actualQty, roundToStep(actualQty * profile.tp1Weight, step, 'floor'))
-            : 0;
-
-        const plan: PersistedSniperPositionPlan = {
-          symbol: hit.symbol,
-          side: hit.side,
-          stage: 'INITIAL',
-          entryPrice: actualEntry,
-          initialQty: actualQty,
-          tp1Qty: actualTp1Qty,
-          leverage: openedRow.leverage,
-          initialSl: openedRow.stop_loss ?? finalAudit.sl,
-          bePlusSl: actualBePlus,
-          tp1Price: finalAudit.tp1,
-          shelf2Trigger: finalAudit.shelf2Trigger,
-          tp2Price: openedRow.take_profit ?? finalAudit.tp2,
-          initialRiskUsd: finalAudit.worstRiskUsd,
-          radarScore: micro.adjustedScore,
-          atr1hPct: hit.atr1hPct,
-          basisPct: hit.basisPct,
-          top20Imb: micro.top20Imb,
-          openedAtMs: nowMs,
-          lastGuardAtMs: nowMs,
-          tp1FilledAtMs: null,
-          shelf2TrailedAtMs: null,
-        };
-        sniperState.positions[hit.symbol] = plan;
-
-        traceLines.push(
-          `[狙击开仓] ${hit.symbol} ${hit.side.toUpperCase()} @ ${actualEntry} | ${plan.leverage}x逐仓 数量=${actualQty} | SL=${plan.initialSl} TP1=${plan.tp1Price}(45%→BE+${plan.bePlusSl}) Shelf2=${plan.shelf2Trigger} TP2=${plan.tp2Price} | NetRR=${finalAudit.netRrTaker}:1`,
-        );
-        candidateViews.push({
-          symbol: hit.symbol,
-          side: hit.side,
-          dir: hit.dir,
-          score: micro.adjustedScore,
-          lastPrice: hit.lastPrice,
-          chg24hPct: hit.chg24hPct,
-          vol24hM: hit.vol24hM,
-          eff1h: hit.eff1h,
-          eff15m: hit.eff15m,
-          atr1hPct: hit.atr1hPct,
-          rsi1h: hit.rsi1h,
-          rsi15m: hit.rsi15m,
-          distEma9Pct: hit.distEma9Pct,
-          fundingPct: hit.fundingPct,
-          basisPct: hit.basisPct,
-          top20DepthUsd: micro.top20DepthUsd,
-          top20Imb: micro.top20Imb,
-          spreadBps: micro.spreadBps,
-          status: 'entered',
-          aiAction: commanderAction,
-          entryType: 'market',
-          detail: `已开仓 @ ${actualEntry}（${plan.leverage}x 逐仓，NetRR ${finalAudit.netRrTaker}:1）`,
-          suggestedSl: plan.initialSl,
-          suggestedTp1: plan.tp1Price,
-          suggestedTp2: plan.tp2Price,
-          netRrTaker: finalAudit.netRrTaker,
-        });
-      } else if (pendingRow || useLimitEntry) {
-        limitsThisCycle += 1;
-        sniperState.stats.limitEntriesPlaced += 1;
-        const pendPlan: PersistedSniperPendingPlan = {
-          symbol: hit.symbol,
-          side: hit.side,
-          limitPrice: pendingRow?.entry_price ?? finalAudit.entry,
-          qty: pendingRow?.quantity ?? finalAudit.qty,
-          tp1Qty: finalAudit.tp1Qty,
-          leverage: pendingRow?.leverage ?? finalAudit.leverage,
-          initialSl: finalAudit.sl,
-          bePlusSl: finalAudit.bePlusSl,
-          tp1Price: finalAudit.tp1,
-          shelf2Trigger: finalAudit.shelf2Trigger,
-          tp2Price: finalAudit.tp2,
-          initialRiskUsd: finalAudit.worstRiskUsd,
-          radarScore: micro.adjustedScore,
-          atr1hPct: hit.atr1hPct,
-          basisPct: hit.basisPct,
-          top20Imb: micro.top20Imb,
-          thesis: commanderThesis || '回踩突破平台被动限价接货',
-          placedAtMs: nowMs,
-          maxWaitMinutes: SNIPER_LIMIT_MAX_WAIT_MINUTES,
-        };
-        sniperState.pendingPlans[hit.symbol] = pendPlan;
-
-        traceLines.push(
-          `[限价挂单] ${hit.symbol} ${hit.side.toUpperCase()} 挂单 @ ${pendPlan.limitPrice} | ${pendPlan.leverage}x逐仓 数量=${pendPlan.qty} | SL=${pendPlan.initialSl} TP1=${pendPlan.tp1Price} TP2=${pendPlan.tp2Price}（30s 自动监控成交与踏空撤单）`,
-        );
-        candidateViews.push({
-          symbol: hit.symbol,
-          side: hit.side,
-          dir: hit.dir,
-          score: micro.adjustedScore,
-          lastPrice: hit.lastPrice,
-          chg24hPct: hit.chg24hPct,
-          vol24hM: hit.vol24hM,
-          eff1h: hit.eff1h,
-          eff15m: hit.eff15m,
-          atr1hPct: hit.atr1hPct,
-          rsi1h: hit.rsi1h,
-          rsi15m: hit.rsi15m,
-          distEma9Pct: hit.distEma9Pct,
-          fundingPct: hit.fundingPct,
-          basisPct: hit.basisPct,
-          top20DepthUsd: micro.top20DepthUsd,
-          top20Imb: micro.top20Imb,
-          spreadBps: micro.spreadBps,
-          status: 'limit_placed',
-          aiAction: commanderAction,
-          entryType: 'limit',
-          detail: `回踩限价挂单 @ ${pendPlan.limitPrice}（SL ${pendPlan.initialSl} / TP1 ${pendPlan.tp1Price}）`,
-          suggestedSl: pendPlan.initialSl,
-          suggestedTp1: pendPlan.tp1Price,
-          suggestedTp2: pendPlan.tp2Price,
-          netRrTaker: finalAudit.netRrTaker,
-        });
-      }
-    } else {
-      traceLines.push(`[开仓未成] ${hit.symbol} ${hit.side.toUpperCase()}：${outcome.detail}`);
+        ),
+        tp1Price: audit.tp1,
+        shelf2Trigger: audit.shelf2Trigger,
+        tp2Price: openedRow?.take_profit ?? audit.tp2,
+        initialRiskUsd: audit.worstRiskUsd,
+        radarScore: micro.adjustedScore,
+        atr1hPct: hit.atr1hPct,
+        basisPct: hit.basisPct,
+        top20Imb: micro.top20Imb,
+        openedAtMs: nowMs,
+        lastGuardAtMs: nowMs,
+        tp1FilledAtMs: null,
+        shelf2TrailedAtMs: null,
+      };
+      sniperState.positions[hit.symbol] = plan;
+      appendSniperJournal(sniperState, {
+        kind: 'entry',
+        symbol: hit.symbol,
+        summary: `纯算法开仓 ${hit.side.toUpperCase()} @ ${actualEntry} (${plan.leverage}x, SL=${plan.initialSl}, TP1=${plan.tp1Price})`,
+      });
       candidateViews.push({
         symbol: hit.symbol,
         side: hit.side,
@@ -1419,49 +1359,33 @@ export async function runMomentumSniperCycleForTrader(
         top20DepthUsd: micro.top20DepthUsd,
         top20Imb: micro.top20Imb,
         spreadBps: micro.spreadBps,
-        status: 'audit_rejected',
-        aiAction: commanderAction,
-        entryType: useLimitEntry ? 'limit' : 'market',
-        detail: outcome.detail,
-        suggestedSl: finalAudit.sl,
-        suggestedTp1: finalAudit.tp1,
-        suggestedTp2: finalAudit.tp2,
-        netRrTaker: finalAudit.netRrTaker,
+        status: 'entered',
+        aiAction: null,
+        entryType: 'market',
+        detail: `已开仓 @ ${actualEntry}（${plan.leverage}x 逐仓，NetRR ${audit.netRrTaker}:1）`,
+        suggestedSl: plan.initialSl,
+        suggestedTp1: plan.tp1Price,
+        suggestedTp2: plan.tp2Price,
+        netRrTaker: audit.netRrTaker,
       });
     }
   }
 
-  sniperState.lastRadarCandidates = candidateViews.slice(0, 10);
-  sniperState.updatedAtMs = nowMs;
+  sniperState.pendingEvents = [];
+  if (candidateViews.length > 0) sniperState.lastRadarCandidates = candidateViews.slice(0, 10);
+  sniperState.updatedAtMs = Date.now();
   writeSniperState(traderId, sniperState);
 
-  if (aiSystemPromptCaptured) {
-    progress.systemPrompt = aiSystemPromptCaptured;
-  }
-  if (aiBriefingLogs.length > 0) {
-    progress.userPrompt = aiBriefingLogs.join('\n\n========================================\n\n');
-  }
   progress.cotTrace = traceLines.join('\n');
-  progress.rawResponse =
-    aiRawLogs.length > 0
-      ? aiRawLogs.join('\n---\n')
-      : JSON.stringify({
-          mode: 'momentum_sniper',
-          aiCommander: aiCommanderEnabled,
-          profile: profileId,
-          riskMode: sniperState.cooldownActive ? 'COOLDOWN_TURBO' : 'NORMAL_TURBO',
-          hits: scan.hits.length,
-          entriesThisCycle,
-          limitsThisCycle,
-          openHeatPct: Number(((rollingHeatUsd / Math.max(1, account.equity)) * 100).toFixed(2)),
-        });
+  progress.rawResponse = JSON.stringify({
+    mode: 'momentum_sniper',
+    aiCommander: false,
+    trigger: resolvedTrigger,
+    entriesThisCycle,
+  });
 
-  const finalHeatPct = ((rollingHeatUsd / Math.max(1, account.equity)) * 100).toFixed(1);
-  if (entriesThisCycle > 0 || limitsThisCycle > 0) {
-    const parts: string[] = [];
-    if (entriesThisCycle > 0) parts.push(`成交 ${entriesThisCycle} 笔`);
-    if (limitsThisCycle > 0) parts.push(`挂回踩限价单 ${limitsThisCycle} 笔`);
-    return `动量狙击${parts.join(' + ')}（热力 ${finalHeatPct}%/${maxHeatPct}%）`;
+  if (entriesThisCycle > 0) {
+    return `动量狙击（0-Token）成交 ${entriesThisCycle} 笔（热力 ${((rollingHeatUsd / Math.max(1, account.equity)) * 100).toFixed(1)}%/${maxHeatPct}%）`;
   }
-  return `雷达命中 ${scan.hits.length} 币，经${aiCommanderEnabled ? ' AI 指挥官研判' : '微观/风控筛选'}后本轮等待（热力 ${openHeatPct.toFixed(1)}%/${maxHeatPct}%）`;
+  return `整点巡检完毕（0-Token · 持仓 ${freshLocals.length}，热力 ${openHeatPct.toFixed(1)}%/${maxHeatPct}%）`;
 }

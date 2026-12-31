@@ -2067,15 +2067,27 @@ export function TraderPage() {
       <span
         className="flex shrink-0 items-center gap-0.5 whitespace-nowrap"
         title={
-          trader.mode === 'ai_managed'
-            ? '决策间隔由 AI 自己决定（1–1440 分钟），改完下一轮即生效。'
-            : isAiNative(trader.mode)
-              ? '常规巡航间隔（1–1440 分钟）；AI 可调用预约复查或突发情报提前唤醒。'
-              : '该机器人每多久跑一次决策周期。'
+          isMomentumSniper(trader.mode)
+            ? `事件驱动架构：后台 0-Token 雷达每 3m 扫描 Top-60，命中 A+ 信号或 30s 持仓事件即时唤醒 AI 指挥官；无事件时每 ${trader.cycleIntervalMinutes}m 做一次整点状态播报。`
+            : trader.mode === 'ai_managed'
+              ? '决策间隔由 AI 自己决定（1–1440 分钟），改完下一轮即生效。'
+              : isAiNative(trader.mode)
+                ? '常规巡航间隔（1–1440 分钟）；AI 可调用预约复查或突发情报提前唤醒。'
+                : '该机器人每多久跑一次决策周期。'
         }
       >
-        <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
-        <span className="text-ink-faint">/轮</span>
+        {isMomentumSniper(trader.mode) ? (
+          <>
+            <span className="text-ink-faint">事件唤醒 · </span>
+            <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
+            <span className="text-ink-faint">播报</span>
+          </>
+        ) : (
+          <>
+            <span className="num text-ink-mid">{trader.cycleIntervalMinutes}m</span>
+            <span className="text-ink-faint">/轮</span>
+          </>
+        )}
       </span>
       <span aria-hidden className="hidden shrink-0 text-base-700 sm:inline">
         |

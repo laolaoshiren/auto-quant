@@ -782,7 +782,7 @@ export type PortfolioAiAssistInput = z.infer<typeof PortfolioAiAssistInputSchema
  */
 export const SniperAiConfirmConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  timeoutSeconds: z.number().int().min(10).max(120).default(45),
+  timeoutSeconds: z.number().int().min(10).max(180).default(90),
   fallbackOnError: z.enum(['approve', 'reject']).default('reject'),
 });
 /** @public 公共契约：动量狙击可选 AI 指挥官终审完整配置类型（与 `SniperAiConfirmConfigSchema` 成对）。 */
@@ -1752,7 +1752,7 @@ export function buildPortfolioQuantDefaultConfig(
     tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
     sniperAiConfirm: {
       enabled: true,
-      timeoutSeconds: 45,
+      timeoutSeconds: 90,
       fallbackOnError: 'reject',
     },
     managedRiskProfile: spec.id,
@@ -1879,7 +1879,10 @@ export function clampPortfolioQuantConfig(config: StrategyConfig): StrategyConfi
 /** 「动量狙击」模式统一对外产品名称与当前引擎版本号备注。 */
 export const MOMENTUM_SNIPER_BRAND_NAME = '动量狙击' as const;
 export const MOMENTUM_SNIPER_ENGINE_VERSION = 'v2.0' as const;
-export const MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES = 3;
+/** 事件驱动架构下的默认整点播报间隔（分钟，默认 60m）；后台 0-Token 雷达独立每 3 分钟（180s）静默巡检并事件唤醒 AI。 */
+export const MOMENTUM_SNIPER_DEFAULT_CYCLE_MINUTES = 60;
+/** 后台 0-Token 雷达固定扫描频率（秒，对齐原版 `radar_watch.mjs --interval 180`）。 */
+export const MOMENTUM_SNIPER_RADAR_INTERVAL_SECONDS = 180;
 export const DEFAULT_MOMENTUM_SNIPER_PROFILE: ManagedRiskProfileId = 'balanced';
 
 export interface MomentumSniperProfileSpec {
@@ -2105,7 +2108,7 @@ export function buildMomentumSniperDefaultConfig(
     tradingMode: spec.id === 'conservative' ? 'conservative' : 'aggressive',
     sniperAiConfirm: {
       enabled: true,
-      timeoutSeconds: 45,
+      timeoutSeconds: 90,
       fallbackOnError: 'reject',
     },
     managedRiskProfile: spec.id,

@@ -3281,6 +3281,14 @@ export interface SniperRadarCandidateView {
   netRrTaker: number | null;
 }
 
+/** 动量狙击持久化交易日记条（跨压缩保留，类似原版 journal.md）。 */
+export interface SniperJournalEntryView {
+  at: string;
+  kind: 'entry' | 'limit' | 'wait' | 'reject' | 'tp1' | 'shelf2' | 'close' | 'heartbeat' | 'note';
+  symbol: string | null;
+  summary: string;
+}
+
 /** 动量狙击（`momentum_sniper`）驾驶舱只读态势视图（`GET /api/traders/:id/sniper-state`）。 */
 export interface SniperOverview {
   traderId: number;
@@ -3289,6 +3297,18 @@ export interface SniperOverview {
   profileLabel: string;
   aiConfirmEnabled: boolean;
   aiModelLabel: string | null;
+  /** 事件驱动架构参数：后台 0-Token 雷达扫描间隔（秒，固定 180s）与整点播报间隔（分钟，默认 60m）。 */
+  radarIntervalSeconds?: number;
+  reportIntervalMinutes?: number;
+  /** 持久化多轮上下文记忆状态（连续对话轮数、历史压缩次数、是否含长期压缩摘要）。 */
+  contextMemory?: {
+    turnCount: number;
+    compactedTurnCount: number;
+    hasCompactedSummary: boolean;
+    totalWakeups: number;
+    lastWakeTrigger: string | null;
+    lastWakeAt: string | null;
+  };
   /** 风险引擎实时运行档位：连续 ≥2 笔全损自动进入 `COOLDOWN_TURBO`（2.0%），1 笔 ≥+0.5R 盈利立即恢复 `NORMAL_TURBO`。 */
   riskMode: 'NORMAL_TURBO' | 'COOLDOWN_TURBO';
   cooldownActive: boolean;
@@ -3314,6 +3334,8 @@ export interface SniperOverview {
   positions: SniperPositionPlanView[];
   pendingEntries: SniperPendingEntryView[];
   radarCandidates: SniperRadarCandidateView[];
+  /** 近期持久化交易日记与整点播报（跨压缩保留）。 */
+  journal?: SniperJournalEntryView[];
   stats: {
     totalScans: number;
     radarHits: number;

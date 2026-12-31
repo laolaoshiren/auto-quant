@@ -95,6 +95,35 @@ const CANDIDATE_STATUS_META: Record<
   },
 };
 
+function wakeTriggerZh(trigger: string | null | undefined): string {
+  switch (trigger) {
+    case 'radar_hit':
+      return '雷达命中';
+    case 'position_event':
+      return '持仓事件';
+    case 'hourly_heartbeat':
+      return '整点播报';
+    case 'startup_check':
+      return '启动自检';
+    case 'manual_trigger':
+      return '人工巡检';
+    default:
+      return '待命';
+  }
+}
+
+const JOURNAL_KIND_META: Record<string, { label: string; className: string }> = {
+  entry: { label: '开仓', className: 'bg-up/15 text-up' },
+  limit: { label: '限价', className: 'bg-sky-500/15 text-sky-300 [[data-skin="light"]_&]:text-sky-800' },
+  wait: { label: '暂缓', className: 'bg-violet-500/15 text-violet-300 [[data-skin="light"]_&]:text-violet-800' },
+  reject: { label: '否决', className: 'bg-down/15 text-down' },
+  tp1: { label: 'TP1落袋', className: 'bg-emerald-500/15 text-emerald-300 [[data-skin="light"]_&]:text-emerald-800' },
+  shelf2: { label: '锁TP1', className: 'bg-amber-500/15 text-amber-300 [[data-skin="light"]_&]:text-amber-800' },
+  close: { label: '平仓', className: 'bg-base-750 text-ink-hi' },
+  heartbeat: { label: '整点', className: 'bg-base-800 text-ink-lo' },
+  note: { label: '日记', className: 'bg-base-800 text-ink-mid' },
+};
+
 function biasZh(bias: 'B' | 'S' | 'M'): string {
   if (bias === 'B') return '多';
   if (bias === 'S') return '空';
@@ -377,6 +406,26 @@ export function SniperPanel({
               </span>
 
               <SniperBtcBadge btc={overview.btcContext} />
+            </div>
+
+            {/* 事件驱动与连续上下文记忆条 */}
+            <div className="num flex flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-md border border-base-800 bg-base-900/55 px-2 py-1 text-[10.5px] text-ink-lo">
+              <span>
+                雷达 {Math.round((overview.radarIntervalSeconds ?? 180) / 60)}m 0-Token · 整点{' '}
+                {overview.reportIntervalMinutes ?? 60}m 播报
+              </span>
+              {overview.contextMemory && (
+                <span
+                  title={`持久化多轮对话记忆：当前保留 ${overview.contextMemory.turnCount} 轮原文${overview.contextMemory.hasCompactedSummary ? ` + 已自动压缩 ${overview.contextMemory.compactedTurnCount} 轮历史摘要` : ''} · 累计唤醒 ${overview.contextMemory.totalWakeups} 次`}
+                  className="text-ink-mid"
+                >
+                  记忆 {overview.contextMemory.turnCount}轮
+                  {overview.contextMemory.hasCompactedSummary
+                    ? `+压${overview.contextMemory.compactedTurnCount}`
+                    : ''}{' '}
+                  · {wakeTriggerZh(overview.contextMemory.lastWakeTrigger)}
+                </span>
+              )}
             </div>
 
             <div className="grid grid-cols-3 gap-1.5">
@@ -662,6 +711,52 @@ export function SniperPanel({
                 </div>
               )}
             </div>
+
+            {/* 跨压缩持久化交易日记与整点播报 */}
+            {(overview.journal?.length ?? 0) > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-ink-hi">
+                    指挥官日记 &amp; 播报 ({overview.journal!.length})
+                  </span>
+                  <span className="text-[10.5px] text-ink-faint">跨压缩持久记忆</span>
+                </div>
+                <div className="space-y-1">
+                  {overview.journal!.slice(0, 8).map((entry, idx) => {
+                    const km = JOURNAL_KIND_META[entry.kind] ?? JOURNAL_KIND_META.note!;
+                    return (
+                      <div
+                        key={`${entry.at}-${idx}`}
+                        className="rounded-md border border-base-800/90 bg-base-950/35 px-2 py-1.5 text-[11px] leading-snug"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span className={cn('shrink-0 rounded px-1 py-px text-[9.5px] font-medium', km.className)}>
+                              {km.label}
+                            </span>
+                            {entry.symbol && (
+                              <button
+                                type="button"
+                                onClick={() => onSelectSymbol?.(entry.symbol!)}
+                                className="font-semibold text-ink-strong hover:text-accent"
+                              >
+                                {stripUsdt(entry.symbol)}
+                              </button>
+                            )}
+                          </div>
+                          <span className="num shrink-0 text-[10px] text-ink-faint">
+                            {timeAgo(entry.at)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 line-clamp-2 text-[10.5px] text-ink-mid">
+                          {entry.summary}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* 底部累计统计条 */}

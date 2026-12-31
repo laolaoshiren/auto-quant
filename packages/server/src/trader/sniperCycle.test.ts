@@ -8,14 +8,20 @@ import {
 } from '../store/repositories.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import {
+  appendAndCompactSniperContext,
   auditSniperTicket,
   evaluateSniperCommander,
+  readSniperContext,
   readSniperState,
+  runSniperCommanderAgent,
   writeSniperState,
   createEmptySniperState,
+  type SniperRadarHit,
 } from '../sniper/index.js';
 import { applySniperPositionGuardForTrader } from './sniperCycle.js';
 import type { BrokerPort } from './brokerPort.js';
+import type { MarketPort } from '../market/port.js';
+import type { ChatMessage } from '../llm/types.js';
 import type { DecisionModel } from './traderHelpers.js';
 import { MOMENTUM_SNIPER_PROFILES, type Decision, type Kline } from '@aq/shared';
 
@@ -349,7 +355,7 @@ test('sniper 30s guard promotes filled pending limit plan and auto-cancels TP1-m
       2_060_000,
     );
 
-    assert.equal(actions, 1);
+    assert.equal(actions, 2); // 1=ZEC limit fill promoted + 1=STRK TP1-missed cancelled
     assert.deepEqual(cancelled, ['STRKUSDT']);
     const after = readSniperState(trader.id);
     assert.equal(after.pendingPlans.STRKUSDT, undefined);
@@ -502,4 +508,330 @@ test('sniper AI Commander parses ENTER_LIMIT + structural SL and solo_tools audi
   });
   assert.equal(tooTight.approved, false);
   assert.ok(tooTight.fails.some((f) => f.includes('防插针地板')));
+});
+
+test('Solo Commander V2 multi-tool agent persists continuous context across wakeups, executes audited orders, and compacts history', async () => {
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'commander',
+      model: 'gemini-neon',
+      baseUrl: 'https://example.com',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 1,
+    });
+    const trader = traderStore.create({
+      name: 'Solo Commander V2 连续上下文单测',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 150,
+      paperStartingBalance: 150,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'ZECUSDT',
+        status: 'TRADING',
+        baseAsset: 'ZEC',
+        quoteAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 3,
+        tickSize: 0.01,
+        stepSize: 0.001,
+        minQty: 0.001,
+        maxQty: 10000,
+        minNotional: 5,
+        contractSize: 1,
+      },
+    ]);
+
+    const mkBars = (n: number, base: number): Kline[] =>
+      Array.from({ length: n }, (_, i) => ({
+        openTime: 1_700_000_000_000 + i * 60_000,
+        closeTime: 1_700_000_000_000 + (i + 1) * 60_000 - 1,
+        open: base + i * 0.1,
+        high: base + i * 0.1 + 1.2,
+        low: base + i * 0.1 - 0.8,
+        close: base + i * 0.1 + 0.3,
+        volume: 500,
+        quoteVolume: 500_000,
+        trades: 80,
+        takerBuyBase: 280,
+        takerBuyQuote: 280_000,
+      }));
+
+    const zecHit: SniperRadarHit = {
+      symbol: 'ZECUSDT',
+      side: 'long',
+      dir: 'BBB',
+      score: 46,
+      lastPrice: 993.5,
+      markPrice: 993.5,
+      indexPrice: 993.7,
+      chg24hPct: 12.5,
+      vol24hM: 2100,
+      eff1h: 0.56,
+      eff15m: 0.28,
+      atr1hPct: 2.5,
+      rsi1h: 66,
+      rsi15m: 58,
+      distEma9Pct: 0.15,
+      fundingPct: 0.01,
+      basisPct: -0.02,
+      k4h: mkBars(30, 960),
+      k1h: mkBars(30, 980),
+      k15m: mkBars(30, 990),
+    };
+
+    const stubMarket = {
+      klines: async (_sym: string, _tf: string, limit = 30) => mkBars(limit, 992),
+      ticker24h: async () => [{ lastPrice: '993.5', priceChangePercent: '12.5', quoteVolume: '2100000000' }],
+      premiumIndex: async () => [{ markPrice: '993.5', indexPrice: '993.7', lastFundingRate: '0.0001' }],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+      orderBookDepth: async () => ({
+        bestBid: 993.49,
+        bestAsk: 993.5,
+        spreadBps: 0.1,
+        bids: Array.from({ length: 20 }, (_, i) => [993.49 - i * 0.01, 20] as [number, number]),
+        asks: Array.from({ length: 20 }, (_, i) => [993.5 + i * 0.01, 15] as [number, number]),
+      }),
+    } as unknown as MarketPort;
+
+    // Wakeup #1 (11:02): AI calls get_live_tape -> sees BTC red -> calls record_journal_note(wait) -> broadcasts WAIT
+    let callIdx = 0;
+    const seenMessagesOnWake2: ChatMessage[][] = [];
+    const wake1Model = {
+      chat: async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              { id: 'c1', name: 'get_live_tape', arguments: JSON.stringify({ symbols: ['ZECUSDT', 'BTCUSDT'] }) },
+            ],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 500, completionTokens: 60, totalTokens: 560, cachedTokens: 0, reasoningTokens: 20 },
+            model: 'gemini-neon',
+            latencyMs: 50,
+            raw: {},
+          };
+        }
+        if (callIdx === 2) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'c2',
+                name: 'record_journal_note',
+                arguments: JSON.stringify({
+                  kind: 'wait',
+                  symbol: 'ZECUSDT',
+                  summary: '11:02 BTC 急砸不接飞刀',
+                  watchCondition: '等 BTC 企稳且 ZEC 守住 992.5 转阳',
+                }),
+              },
+            ],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 700, completionTokens: 70, totalTokens: 770, cachedTokens: 450, reasoningTokens: 15 },
+            model: 'gemini-neon',
+            latencyMs: 40,
+            raw: {},
+          };
+        }
+        return {
+          text: '11:04 暂缓 ZECUSDT 多单：BTC 正在急砸，待企稳双底后再上车。',
+          finishReason: 'stop' as const,
+          usage: { promptTokens: 800, completionTokens: 50, totalTokens: 850, cachedTokens: 650, reasoningTokens: 10 },
+          model: 'gemini-neon',
+          latencyMs: 30,
+          raw: {},
+        };
+      },
+    } as unknown as DecisionModel;
+
+    const state = createEmptySniperState(3_000_000);
+    const res1 = await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'radar_hit',
+      model: wake1Model,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 150,
+      availableBalance: 150,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [zecHit],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async () => ({ action: 'open_long', symbol: 'ZECUSDT', status: 'ok', detail: 'ok' }),
+      timeoutSeconds: 30,
+      nowMs: 3_000_000,
+    });
+
+    assert.equal(res1.entriesPlaced, 0);
+    assert.equal(res1.toolTrace.length, 2);
+    assert.ok(state.watchNotes.ZECUSDT?.note.includes('992.5'));
+    assert.equal(readSniperContext(trader.id).messages.length, 2);
+
+    // Wakeup #2 (11:07): MUST receive Wakeup #1 verbatim in messages -> audits -> places order!
+    let wake2Call = 0;
+    const placedDecisions: Decision[] = [];
+    const wake2Model = {
+      chat: async (msgs: ChatMessage[]) => {
+        seenMessagesOnWake2.push(msgs);
+        wake2Call += 1;
+        if (wake2Call === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'w2-1',
+                name: 'audit_trade_ticket',
+                arguments: JSON.stringify({
+                  symbol: 'ZECUSDT',
+                  side: 'long',
+                  entryPrice: 993.5,
+                  stopLoss: 964.0,
+                  leverage: 7,
+                }),
+              },
+            ],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 900, completionTokens: 60, totalTokens: 960, cachedTokens: 750, reasoningTokens: 10 },
+            model: 'gemini-neon',
+            latencyMs: 35,
+            raw: {},
+          };
+        }
+        if (wake2Call === 2) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'w2-2',
+                name: 'place_sniper_order',
+                arguments: JSON.stringify({
+                  symbol: 'ZECUSDT',
+                  side: 'long',
+                  entryType: 'market',
+                  stopLoss: 964.0,
+                  leverage: 7,
+                  confidence: 88,
+                  thesis: 'BTC 止跌且 ZEC 双底企稳，执行多单',
+                }),
+              },
+            ],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 1100, completionTokens: 80, totalTokens: 1180, cachedTokens: 880, reasoningTokens: 20 },
+            model: 'gemini-neon',
+            latencyMs: 40,
+            raw: {},
+          };
+        }
+        return {
+          text: '11:08 ZECUSDT 多单已成交 @ 993.5，SL=964，TP1=1034.7。',
+          finishReason: 'stop' as const,
+          usage: { promptTokens: 1200, completionTokens: 45, totalTokens: 1245, cachedTokens: 1050, reasoningTokens: 10 },
+          model: 'gemini-neon',
+          latencyMs: 25,
+          raw: {},
+        };
+      },
+    } as unknown as DecisionModel;
+
+    const res2 = await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'radar_hit',
+      model: wake2Model,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 150,
+      availableBalance: 150,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [zecHit],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async (dec: Decision) => {
+        placedDecisions.push(dec);
+        positionStore.insert({
+          traderId: trader.id,
+          symbol: dec.symbol,
+          side: 'long',
+          quantity: dec.quantity ?? 0.2,
+          entryPrice: 993.5,
+          leverage: dec.leverage,
+          liquidationPrice: 860,
+          marginUsed: 28.4,
+          stopLoss: dec.stopLoss ?? 964.0,
+          takeProfit: dec.takeProfit ?? 1093.6,
+          stopOrderId: null,
+          tpOrderId: null,
+          entryOrderId: 'zec-open-1',
+          openReasoning: dec.reasoning,
+        });
+        return { action: dec.action, symbol: dec.symbol, status: 'ok', detail: 'ok' };
+      },
+      timeoutSeconds: 30,
+      nowMs: 3_300_000,
+    });
+
+    // Verify Wakeup #2 genuinely saw Wakeup #1's WAIT report in its continuous conversation context!
+    assert.ok(
+      seenMessagesOnWake2[0]!.some(
+        (m) => m.role === 'assistant' && m.content.includes('11:04 暂缓 ZECUSDT 多单'),
+      ),
+    );
+    assert.equal(res2.entriesPlaced, 1);
+    assert.equal(placedDecisions.length, 1);
+    assert.equal(placedDecisions[0]!.stopLoss, 964.0);
+    assert.equal(state.positions.ZECUSDT?.stage, 'INITIAL');
+    assert.equal(readSniperContext(trader.id).messages.length, 4);
+
+    // Verify rolling automatic compaction cleanly folds old turns when context grows past threshold
+    let ctx = readSniperContext(trader.id);
+    for (let i = 0; i < 18; i += 1) {
+      ctx = await appendAndCompactSniperContext({
+        traderId: trader.id,
+        persisted: ctx,
+        userEventText: `[整点播报 #${i}] 权益 150U`,
+        assistantTurnText: `第 ${i} 次整点播报：系统健康，空仓待命。`,
+        nowMs: 3_400_000 + i * 3_600_000,
+      });
+    }
+    assert.ok(ctx.compactedTurnCount > 0, 'Expected automatic rolling compaction to trigger');
+    assert.ok(ctx.compactedSummary.length > 0);
+    assert.ok(ctx.messages.length <= 20);
+  } finally {
+    closeDb();
+  }
 });

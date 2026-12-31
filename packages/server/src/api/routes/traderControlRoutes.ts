@@ -56,7 +56,7 @@ import {
   setAiNativeUsingPresetModel,
 } from '../../trader/aiNativeCycle.js';
 import { clearV4PortfolioState } from '../../v4/index.js';
-import { clearSniperState } from '../../sniper/index.js';
+import { clearSniperContext, clearSniperState } from '../../sniper/index.js';
 import { requireAnyModelIdForGateway } from '../health.js';
 import {
   TRADER_LIST_ORDER_SETTING_KEY,
@@ -1034,6 +1034,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
     traders.remove(id);
     clearV4PortfolioState(id);
     clearSniperState(id);
+    clearSniperContext(id);
     return { ok: true };
   }));
 

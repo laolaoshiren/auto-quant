@@ -50,6 +50,7 @@ export {
 } from './briefing.js';
 
 export {
+  appendSniperJournal,
   clearSniperState,
   computeSniperPositionActiveHeatUsd,
   createEmptySniperState,
@@ -57,12 +58,33 @@ export {
   reconcileSniperCooldownFromTrades,
   writeSniperState,
   type PersistedSniperBtcSnapshot,
+  type PersistedSniperJournalEntry,
+  type PersistedSniperPendingEvent,
   type PersistedSniperPendingPlan,
   type PersistedSniperPositionPlan,
   type PersistedSniperState,
   type PersistedSniperStats,
   type PersistedSniperWatchNote,
 } from './stateStore.js';
+
+export {
+  appendAndCompactSniperContext,
+  buildSniperConversationPrefix,
+  clearSniperContext,
+  createEmptySniperContext,
+  readSniperContext,
+  writeSniperContext,
+  type PersistedSniperContext,
+} from './contextStore.js';
+
+export {
+  SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT,
+  runSniperCommanderAgent,
+  type SniperAgentToolTraceItem,
+  type SniperCommanderAgentInput,
+  type SniperCommanderAgentResult,
+  type SniperWakeTriggerKind,
+} from './commanderAgent.js';
 
 export {
   evaluateSniperAiGate,

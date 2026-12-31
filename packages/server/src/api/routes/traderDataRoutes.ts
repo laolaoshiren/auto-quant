@@ -1,5 +1,6 @@
 import {
   MOMENTUM_SNIPER_ENGINE_VERSION,
+  MOMENTUM_SNIPER_RADAR_INTERVAL_SECONDS,
   StrategyConfigSchema,
   beijingDayStartIso,
   calculateTokenCost,
@@ -107,6 +108,7 @@ import {
 } from '../../v4/index.js';
 import {
   computeSniperPositionActiveHeatUsd,
+  readSniperContext,
   readSniperState,
   reconcileSniperCooldownFromTrades,
 } from '../../sniper/index.js';
@@ -1306,6 +1308,8 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
     const maxHeatPct = cooldownActive ? spec.cooldownHeatPct : spec.maxHeatPct;
     const openHeatPct = equityUsd > 0 ? Number(((openHeatUsd / equityUsd) * 100).toFixed(2)) : 0;
 
+    const sniperContext = readSniperContext(trader.id);
+
     const overview: SniperOverview = {
       traderId: trader.id,
       engineVersion: MOMENTUM_SNIPER_ENGINE_VERSION,
@@ -1313,6 +1317,18 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       profileLabel: spec.label,
       aiConfirmEnabled,
       aiModelLabel: aiConfirmEnabled ? (boundModel?.model || boundModel?.label || '默认模型') : null,
+      radarIntervalSeconds: MOMENTUM_SNIPER_RADAR_INTERVAL_SECONDS,
+      reportIntervalMinutes: trader.cycleIntervalMinutes,
+      contextMemory: {
+        turnCount: Math.floor(sniperContext.messages.length / 2),
+        compactedTurnCount: sniperContext.compactedTurnCount,
+        hasCompactedSummary: sniperContext.compactedSummary.trim().length > 0,
+        totalWakeups: sniperContext.totalWakeups,
+        lastWakeTrigger: sniperState.lastWakeTrigger,
+        lastWakeAt: sniperState.lastWakeAtMs
+          ? new Date(sniperState.lastWakeAtMs).toISOString()
+          : null,
+      },
       riskMode: cooldownActive ? 'COOLDOWN_TURBO' : 'NORMAL_TURBO',
       cooldownActive,
       consecutiveLosses,
@@ -1330,6 +1346,12 @@ export function registerTraderDataRoutes(ctx: RouteContext): void {
       positions: positionViews,
       pendingEntries,
       radarCandidates: sniperState.lastRadarCandidates,
+      journal: sniperState.journal.slice(-15).reverse().map((j) => ({
+        at: new Date(j.atMs).toISOString(),
+        kind: j.kind,
+        symbol: j.symbol,
+        summary: j.summary,
+      })),
       stats: sniperState.stats,
       lastScanAt: sniperState.lastRadarScanAtMs
         ? new Date(sniperState.lastRadarScanAtMs).toISOString()

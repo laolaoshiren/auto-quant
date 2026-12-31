@@ -325,7 +325,10 @@ export function TraderConfigModal({
   const ready = accounts && models && strategies;
   const capitalLabel =
     trader.dryRun === false ? '实盘' : trader.dryRun === true ? '模拟盘' : '模式未定';
-  const section3Summary = `每 ${cycleIntervalMinutes}m · ${
+  const cyclePrefix = isSniperMode
+    ? `事件唤醒 · 每 ${cycleIntervalMinutes}m 播报`
+    : `每 ${cycleIntervalMinutes}m`;
+  const section3Summary = `${cyclePrefix} · ${
     trader.exchangeAccountId === null
       ? `模拟本金 ${paperStartingBalance === null ? '—' : fmtNum(paperStartingBalance, 2)} USDT`
       : equity.manual
@@ -840,9 +843,24 @@ export function TraderConfigModal({
           <section className="space-y-3 border-t border-base-750 pt-4">
             <DrawerSectionHeader step={3} title="资金与高级启动参数" />
 
-            <Collapsible title="展开修改周期间隔与起始权益" meta={section3Summary} defaultOpen={false}>
+            <Collapsible
+              title={
+                isSniperMode
+                  ? '展开修改整点播报间隔与起始权益'
+                  : '展开修改周期间隔与起始权益'
+              }
+              meta={section3Summary}
+              defaultOpen={false}
+            >
               <div className="space-y-3">
-                <Field label="周期间隔（分钟）">
+                <Field
+                  label={isSniperMode ? '整点状态播报间隔（分钟，默认 60）' : '周期间隔（分钟）'}
+                  hint={
+                    isSniperMode
+                      ? '后台 0-Token 雷达每 3m 静默扫描并按事件即时唤醒 AI；无事件时按本间隔做整点播报。'
+                      : undefined
+                  }
+                >
                   <NumberInput value={cycleIntervalMinutes} onValueChange={setCycleIntervalMinutes} step={1} />
                 </Field>
 

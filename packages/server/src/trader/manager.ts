@@ -2138,7 +2138,7 @@ export class TraderManager {
             severity: 'ok',
             ok: true,
             detail: sniperUsesAiConfirm
-              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已启用原版 AI 指挥官操盘（模型 ${built.config?.model ?? 'AI'} · 平时 0-Token 扫雷达，命中 A+ 后看 1D–1m 全周期 K 线与盘口墙决策）。`
+              ? `动量狙击（${MOMENTUM_SNIPER_ENGINE_VERSION}）已启用事件驱动 AI 指挥官（模型 ${built.config?.model ?? 'AI'} · 后台 3m 0-Token 雷达命中或持仓事件即时唤醒 + 每 ${trader.cycleIntervalMinutes}m 整点播报 + 持久化连续上下文 + 9 工具自主研判）。`
               : `量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）已启用可选 AI 投委协同（模型 ${built.config?.model ?? 'AI'} · 仅换仓与高危事件复核，异常自动 Fail-Open 回退纯量化）。`,
             blocking: false,
           });
