@@ -178,7 +178,7 @@ export function nextCycleDelayMs(input: {
   const requested = clampNextCheckMinutes(input.requestedMinutes, nextCheckBoundsForMode(input.mode));
   const targetMinutes = requested ?? configuredMinutes;
   const normalMs =
-    input.mode === 'quant' || input.mode === 'portfolio_quant'
+    input.mode === 'quant' || input.mode === 'portfolio_quant' || input.mode === 'momentum_sniper'
       ? alignDelayToBarCloseMs(
           input.nowMs ?? Date.now(),
           targetMinutes,

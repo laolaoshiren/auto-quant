@@ -981,9 +981,11 @@ export class AutoTrader {
        */
       const isQuant =
         this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant';
+      const isSniper = this.deps.trader.mode === 'momentum_sniper';
+      const isClockAligned = isQuant || isSniper;
       const localNowMs = Date.now();
-      const alignNowMs = isQuant ? this.marketNowMs() : localNowMs;
-      const waitMs = isQuant
+      const alignNowMs = isClockAligned ? this.marketNowMs() : localNowMs;
+      const waitMs = isClockAligned
         ? alignDelayToBarCloseMs(
             alignNowMs,
             this.deps.trader.cycleIntervalMinutes,
@@ -994,10 +996,12 @@ export class AutoTrader {
       const targetIso = new Date(localNowMs + waitMs).toISOString().slice(11, 19);
       this.emit(
         'info',
-        isQuant
-          ? `纯量化按 ${this.deps.trader.cycleIntervalMinutes}m K 线收盘对齐（+3s）—— 距上次决策 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟，约 ${Math.ceil(waitMs / 60_000)} 分钟后（UTC ${targetIso}）执行下一轮。`
-          : `距上次决策仅 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟（周期 ${this.deps.trader.cycleIntervalMinutes} 分钟）` +
-              ` —— 不重复分析，约 ${Math.ceil(waitMs / 60_000)} 分钟后进行下一轮。`,
+        isSniper
+          ? `动量狙击按整点播报对齐（+${this.deps.trader.cycleIntervalMinutes}m 周期）—— 距上次唤醒 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟，约 ${Math.ceil(waitMs / 60_000)} 分钟后（UTC ${targetIso}）整点播报（期间 3m 后台雷达命中即唤醒）。`
+          : isQuant
+            ? `纯量化按 ${this.deps.trader.cycleIntervalMinutes}m K 线收盘对齐（+3s）—— 距上次决策 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟，约 ${Math.ceil(waitMs / 60_000)} 分钟后（UTC ${targetIso}）执行下一轮。`
+            : `距上次决策仅 ${Math.max(0, Math.floor(elapsedMs / 60_000))} 分钟（周期 ${this.deps.trader.cycleIntervalMinutes} 分钟）` +
+                ` —— 不重复分析，约 ${Math.ceil(waitMs / 60_000)} 分钟后进行下一轮。`,
       );
       this.nextCycleAt = localNowMs + waitMs;
       this.timer = setTimeout(() => {
@@ -1112,7 +1116,7 @@ export class AutoTrader {
       failed: retrySoon,
       cycleIntervalMinutes: minutes,
       mode,
-      ...(mode === 'quant' || mode === 'portfolio_quant'
+      ...(mode === 'quant' || mode === 'portfolio_quant' || mode === 'momentum_sniper'
         ? {
             nowMs: this.marketNowMs(),
             lastCycleAtMs: this.lastCycleFinishedServerMs,
@@ -1260,6 +1264,17 @@ export class AutoTrader {
       });
       if (wake && this.running && !this.cycleInFlight) {
         this.scheduleSniperWake(wake);
+      } else if (this.running && !this.cycleInFlight) {
+        // 每 3 分钟后台雷达静默巡航时顺手刷新权益快照（内置 30m 空仓去重；有持仓时实时绘制浮盈曲线）
+        try {
+          const [acc, pos] = await Promise.all([
+            this.deps.broker.getAccountState(),
+            this.effectivePositions(),
+          ]);
+          await this.recordEquity(acc, pos);
+        } catch {
+          /* 静默跳过 */
+        }
       }
     } catch (err) {
       log.debug(`[${this.deps.trader.name}] 动量狙击后台雷达扫描跳过：${(err as Error).message}`);

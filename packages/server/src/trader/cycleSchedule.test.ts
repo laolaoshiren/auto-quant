@@ -275,3 +275,15 @@ test('★★★ P0：quant 重启落在收盘前 <10s（如 12:14:55）或上一
     expected123003,
   );
 });
+
+test('动量狙击（momentum_sniper）60m 整点播报严格对齐整点时钟（:00:03）', () => {
+  const at0828 = Date.parse('2027-01-01T00:28:13.000Z');
+  const delay = nextCycleDelayMs({
+    failed: false,
+    cycleIntervalMinutes: 60,
+    mode: 'momentum_sniper',
+    nowMs: at0828,
+    lastCycleAtMs: at0828,
+  });
+  assert.equal(at0828 + delay, Date.parse('2027-01-01T01:00:03.000Z'));
+});

@@ -1223,6 +1223,14 @@ export async function runMomentumSniperCycleForTrader(
     sniperState.updatedAtMs = Date.now();
     writeSniperState(traderId, sniperState);
 
+    try {
+      const endAccount = await ctx.broker.getAccountState().catch(() => account);
+      const endPositions = await ctx.effectivePositions().catch(() => args.livePositions);
+      await ctx.recordEquity(endAccount, endPositions);
+    } catch {
+      /* 权益快照失败不阻断决策闭环 */
+    }
+
     const triggerZhMap: Record<SniperWakeTriggerKind, string> = {
       radar_hit: '雷达命中唤醒',
       position_event: '持仓事件唤醒',
@@ -1539,6 +1547,14 @@ export async function runMomentumSniperCycleForTrader(
   if (candidateViews.length > 0) sniperState.lastRadarCandidates = candidateViews.slice(0, 10);
   sniperState.updatedAtMs = Date.now();
   writeSniperState(traderId, sniperState);
+
+  try {
+    const endAccount = await ctx.broker.getAccountState().catch(() => account);
+    const endPositions = await ctx.effectivePositions().catch(() => args.livePositions);
+    await ctx.recordEquity(endAccount, endPositions);
+  } catch {
+    /* 权益快照失败不阻断决策闭环 */
+  }
 
   progress.cotTrace = traceLines.join('\n');
   progress.rawResponse = JSON.stringify({
