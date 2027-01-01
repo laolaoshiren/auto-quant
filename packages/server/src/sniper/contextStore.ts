@@ -54,12 +54,18 @@ export function createEmptySniperContext(nowMs = Date.now()): PersistedSniperCon
   };
 }
 
+/** 剥离历史遗留的 `[已调用工具(N): ...]` 合成轨迹头，防止大模型通过上下文少样本模仿伪造工具输出。 */
+export function stripSyntheticToolTraceHeader(text: string): string {
+  return text.replace(/^(?:\[已调用工具\(\d+\):[^\r\n]*\]\s*\r?\n?)+/g, '').trim();
+}
+
 /**
  * 严格归一化持久化对话历史：
  *   1. 仅保留纯文本 `user` / `assistant` 角色（剥离任何跨轮遗留的 `tool` / `toolCalls` / `reasoningContent` 防 400）；
- *   2. 丢弃开头孤立的 `assistant`；
- *   3. 合并连续同角色消息，保证严格 `user → assistant → user → assistant` 交替；
- *   4. 若末尾留下未配对的 `user`（如异常崩溃），自动剔除末尾孤立 `user`，保证下次追加新事件时永不连续双 `user`。
+ *   2. 剥离旧版合成 `[已调用工具(N): ...]` 前缀行，杜绝模型零工具调用时模仿伪造行情与工具轨迹；
+ *   3. 丢弃开头孤立的 `assistant`；
+ *   4. 合并连续同角色消息，保证严格 `user → assistant → user → assistant` 交替；
+ *   5. 若末尾留下未配对的 `user`（如异常崩溃），自动剔除末尾孤立 `user`，保证下次追加新事件时永不连续双 `user`。
  */
 export function normalizeAlternatingTurns(raw: unknown): ChatMessage[] {
   if (!Array.isArray(raw)) return [];
@@ -69,7 +75,8 @@ export function normalizeAlternatingTurns(raw: unknown): ChatMessage[] {
     const rec = item as Record<string, unknown>;
     const role = rec.role;
     if (role !== 'user' && role !== 'assistant') continue;
-    const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+    const rawContent = typeof rec.content === 'string' ? rec.content.trim() : '';
+    const content = role === 'assistant' ? stripSyntheticToolTraceHeader(rawContent) : rawContent;
     if (!content) continue;
     const capped = content.slice(0, 8_000);
     const prev = cleaned[cleaned.length - 1];

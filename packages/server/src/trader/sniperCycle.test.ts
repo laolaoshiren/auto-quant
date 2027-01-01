@@ -1569,3 +1569,141 @@ test('Solo Commander V2 regression: preserves real BTC bias4h (no fake 4H=S from
     closeDb();
   }
 });
+
+test('Solo Commander V2 regression: strips synthetic tool headers and forces real tool call when model hallucinates 0-tool trace', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-halluc-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    // 1. Legacy persisted synthetic `[已调用工具(...)]` prefix is stripped cleanly on normalization
+    const cleaned = normalizeAlternatingTurns([
+      { role: 'user', content: '[02:00 整点播报]' },
+      {
+        role: 'assistant',
+        content:
+          '[已调用工具(2): get_account_status(权益 285.99U) → get_live_tape(BTC@49100)]\n**02:00 整点播报｜空仓待命**',
+      },
+    ]);
+    assert.equal(cleaned.length, 2);
+    assert.equal(cleaned[1]!.content.includes('[已调用工具('), false);
+    assert.equal(cleaned[1]!.content, '**02:00 整点播报｜空仓待命**');
+
+    // 2. Model attempts 0-tool hallucinated trace on Round 1 -> intercepted and forced to invoke real tool on Round 2
+    const m = aiModels.create({
+      provider: 'custom',
+      label: 'ds41f',
+      model: 'workbuddy/deepseek-v4.1-flash',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '零工具幻觉拦截单测',
+      exchangeAccountId: null,
+      aiModelId: m.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const registry = new SymbolRegistry([]);
+    const stubMarket = {
+      klines: async () => [],
+      ticker24h: async () => [],
+      premiumIndex: async () => [],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+      orderBookDepth: async () => null,
+    } as unknown as MarketPort;
+
+    let callStep = 0;
+    const seenPrompts: string[] = [];
+    const hallucinatingThenRealModel = {
+      chat: async (msgs: ChatMessage[]) => {
+        callStep += 1;
+        seenPrompts.push(msgs[msgs.length - 1]?.content ?? '');
+        if (callStep === 1) {
+          // Simulates exact 03:00 production hallucination: 0 toolCalls, fake `[已调用工具(2): ...]` text
+          return {
+            text: '[已调用工具(2): get_account_status(权益 285.99U) → get_live_tape(BTCUSDT@49135.3)]\n**03:00 假播报**',
+            toolCalls: [],
+            finishReason: 'stop' as const,
+            usage: { promptTokens: 400, completionTokens: 80, cachedTokens: 300 },
+            model: 'workbuddy/deepseek-v4.1-flash',
+            latencyMs: 30,
+            raw: {},
+          };
+        }
+        if (callStep === 2) {
+          return {
+            text: '',
+            toolCalls: [{ id: 'real-1', name: 'get_account_status', arguments: '{}' }],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 500, completionTokens: 40, cachedTokens: 300 },
+            model: 'workbuddy/deepseek-v4.1-flash',
+            latencyMs: 25,
+            raw: {},
+          };
+        }
+        return {
+          text: '**03:00 真实核验播报｜权益 285.99U，空仓待命**',
+          toolCalls: [],
+          finishReason: 'stop' as const,
+          usage: { promptTokens: 600, completionTokens: 50, cachedTokens: 450 },
+          model: 'workbuddy/deepseek-v4.1-flash',
+          latencyMs: 25,
+          raw: {},
+        };
+      },
+    } as unknown as DecisionModel;
+
+    const state = readSniperState(trader.id);
+    const res = await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'hourly_heartbeat',
+      model: hallucinatingThenRealModel,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 285.99,
+      availableBalance: 285.99,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async () => ({ action: 'hold', symbol: '', status: 'skipped', detail: '' }),
+      timeoutSeconds: 30,
+      nowMs: 6_000_000,
+    });
+
+    assert.equal(callStep, 3, 'Must intercept 0-tool hallucination and force real tool call');
+    assert.ok(seenPrompts[1]!.includes('系统硬拦截'), 'Steer prompt must warn against 0-tool fabrication');
+    assert.equal(res.toolTrace.length, 1);
+    assert.equal(res.toolTrace[0]!.tool, 'get_account_status');
+    assert.equal(res.finalReport.includes('[已调用工具('), false);
+    const savedCtx = readSniperContext(trader.id);
+    assert.equal(savedCtx.messages.length, 2);
+    assert.equal(savedCtx.messages[1]!.content.includes('[已调用工具('), false, 'Persisted context must NEVER carry synthetic tool headers');
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});

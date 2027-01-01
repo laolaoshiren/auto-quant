@@ -43,6 +43,7 @@ import {
   appendAndCompactSniperContext,
   buildSniperConversationPrefix,
   readSniperContext,
+  stripSyntheticToolTraceHeader,
 } from './contextStore.js';
 import {
   SNIPER_MAX_SPREAD_BPS,
@@ -1438,6 +1439,8 @@ export async function runSniperCommanderAgent(
   const maxRounds = trigger === 'hourly_heartbeat' ? 4 : 8;
   const maxToolCalls = trigger === 'hourly_heartbeat' ? 6 : 16;
   let toolCallsUsed = 0;
+  let zeroToolRetried = false;
+  let detectedHallucinatedTrace = false;
 
   try {
     if (typeof model.chat !== 'function') {
@@ -1469,7 +1472,33 @@ export async function runSniperCommanderAgent(
 
         const calls = Array.isArray(res.toolCalls) ? res.toolCalls : [];
         if (calls.length === 0 || forceFinalText) {
-          finalReport = res.text.trim();
+          const draftText = res.text.trim();
+          const mimickedToolTrace = /^\[已调用工具\(\d+\):/m.test(draftText);
+          if (mimickedToolTrace && toolCallsUsed === 0) {
+            detectedHallucinatedTrace = true;
+          }
+          const needsRealToolCall =
+            toolCallsUsed === 0 &&
+            !forceFinalText &&
+            !zeroToolRetried &&
+            (mimickedToolTrace ||
+              trigger === 'hourly_heartbeat' ||
+              trigger === 'radar_hit' ||
+              trigger === 'position_event');
+          if (needsRealToolCall) {
+            zeroToolRetried = true;
+            messages.push({
+              role: 'assistant',
+              content: draftText || '（本轮未发起工具调用）',
+            });
+            messages.push({
+              role: 'user',
+              content:
+                '⚠️ 系统硬拦截：你本轮尚未发起任何真实 Function Call（工具调用=0），严禁在正文手写 `[已调用工具(...)]` 或凭记忆编造实时价格与账户数据！请立即通过原生工具调用 `get_account_status` 与 `get_live_tape`（雷达命中时再调 K 线与盘口工具）核验真实数据后再输出播报。',
+            });
+            continue;
+          }
+          finalReport = stripSyntheticToolTraceHeader(draftText);
           break;
         }
 
@@ -1564,22 +1593,19 @@ export async function runSniperCommanderAgent(
     );
   }
 
-  // 持久化本轮上下文（保留关键工具数字轨迹 + AI 结论，超预算先归档磁盘再自动滚动压缩）；
-  // 若本轮因瞬态网关故障中途报错且未下任何单，则不往连续记忆里注入报错噪音，保持前缀干净供下轮无损重试！
-  const shouldPersistTurn = !agentErrorMsg || entriesPlaced > 0 || limitsPlaced > 0;
+  // 持久化本轮上下文（只存纯净 AI 结论，严禁往 assistant 消息前注入合成 `[已调用工具(...)]` 轨迹头，
+  // 防止长程运行后模型在上下文少样本模仿中跳过真实 Function Call 伪造工具输出；
+  // 完整工具调用明细已独立保存在 `decision_records.cot_trace` 中）。
+  // 若本轮因瞬态网关故障或零工具伪造轨迹未获真实核验且未下任何单，则隔离不污染连续记忆！
+  const unverifiedHallucination = toolCallsUsed === 0 && detectedHallucinatedTrace;
+  const shouldPersistTurn =
+    (!agentErrorMsg && !unverifiedHallucination) || entriesPlaced > 0 || limitsPlaced > 0;
   if (shouldPersistTurn) {
-    const compactToolHeader =
-      toolTrace.length > 0
-        ? `[已调用工具(${toolTrace.length}): ${toolTrace
-            .slice(0, 12)
-            .map((t) => `${t.tool}(${t.resultSummary.slice(0, 110)})`)
-            .join(' → ')}]\n`
-        : '';
     await appendAndCompactSniperContext({
       traderId,
       persisted: persistedCtx,
       userEventText,
-      assistantTurnText: `${compactToolHeader}${finalReport}`,
+      assistantTurnText: finalReport,
       model,
       signal,
       nowMs,
@@ -1590,7 +1616,9 @@ export async function runSniperCommanderAgent(
       {
         kind: 'note',
         symbol: null,
-        summary: `本轮 AI 调用瞬态异常（已隔离未污染上下文）：${(agentErrorMsg ?? '未知异常').slice(0, 160)}`,
+        summary: unverifiedHallucination
+          ? '本轮 AI 零工具调用且疑似伪造工具轨迹（已硬拦截并隔离未污染上下文）'
+          : `本轮 AI 调用瞬态异常（已隔离未污染上下文）：${(agentErrorMsg ?? '未知异常').slice(0, 160)}`,
       },
       traderId,
     );
