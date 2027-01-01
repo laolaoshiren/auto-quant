@@ -25,6 +25,12 @@ const MAX_MESSAGES_BEFORE_COMPACT = 32;
 const MAX_CHARS_BEFORE_COMPACT = 48_000;
 const KEEP_RECENT_MESSAGES = 14;
 const MAX_SUMMARY_CHARS = 6_000;
+/**
+ * 压缩调用需要给思考/推理型模型（DeepSeek / MiniMax / Gemini Thinking 等）预留充足的
+ * reasoning_content + 最终中文 4 段式摘要预算，避免 1500 tokens 被思考链耗尽触发 finish_reason=length 空回包。
+ */
+const COMPACT_LLM_MAX_TOKENS = 6_000;
+const COMPACT_LLM_TIMEOUT_MS = 45_000;
 
 export interface PersistedSniperContext {
   version: 1;
@@ -198,13 +204,14 @@ function deterministicFallbackSummary(
   lines.push('--- 近期折叠要点（自动确定性摘要） ---');
   for (const m of dropped) {
     if (m.role !== 'assistant') continue;
-    const meaningful = m.content
+    const rawLines = m.content
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l.length > 0)
-      .slice(0, 2)
-      .join(' | ');
-    if (meaningful) lines.push(`- ${meaningful.slice(0, 220)}`);
+      .filter((l) => l.length > 0);
+    // 跳过前置 `[已调用工具(N): ...]` 轨迹行，优先保留实质播报标题与交易结论
+    const substantive = rawLines.filter((l) => !/^\[已调用工具\(\d+\):/.test(l));
+    const chosen = (substantive.length > 0 ? substantive : rawLines).slice(0, 2).join(' | ');
+    if (chosen) lines.push(`- ${chosen.slice(0, 240)}`);
   }
   return lines.join('\n').slice(-MAX_SUMMARY_CHARS);
 }
@@ -272,7 +279,7 @@ export async function appendAndCompactSniperContext(input: {
         ].join('\n');
 
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 30_000);
+        const timer = setTimeout(() => ac.abort(), COMPACT_LLM_TIMEOUT_MS);
         const onAbort = () => ac.abort(signal?.reason);
         if (signal) signal.addEventListener('abort', onAbort, { once: true });
         try {
@@ -280,11 +287,12 @@ export async function appendAndCompactSniperContext(input: {
             [
               {
                 role: 'system',
-                content: '你是量化交易系统的上下文压缩器，负责无损保留关键交易数字、持仓教训与市场观察记忆。',
+                content:
+                  '你是量化交易系统的上下文压缩器，负责无损保留关键交易数字、持仓教训与市场观察记忆；请精炼思考并直接输出结构化中文摘要。',
               },
               { role: 'user', content: compactPrompt },
             ],
-            { signal: ac.signal, maxTokens: 1500 },
+            { signal: ac.signal, maxTokens: COMPACT_LLM_MAX_TOKENS },
           );
           if (res.text.trim().length >= 40) {
             compacted = res.text.trim().slice(0, MAX_SUMMARY_CHARS);

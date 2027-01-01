@@ -1025,19 +1025,43 @@ test('Solo Commander V2 7x24 disk workspace persistence, lessons self-sync, turn
       'Transient gateway failure with 0 orders must not pollute persistent context history',
     );
 
-    // 4. Rolling compaction writes lossless context-archive.jsonl to disk
+    // 4. Rolling compaction writes lossless context-archive.jsonl to disk, uses reasoning-safe maxTokens (>= 4000),
+    //    and strips `[已调用工具(...)]` prefix lines when falling back to deterministic summary
+    const seenCompactMaxTokens: number[] = [];
+    const emptyLengthModel = {
+      chat: async (_msgs: unknown, opts?: { maxTokens?: number }) => {
+        if (opts?.maxTokens !== undefined) seenCompactMaxTokens.push(opts.maxTokens);
+        return {
+          text: '',
+          finishReason: 'length' as const,
+          usage: { promptTokens: 1000, completionTokens: 1500, cachedTokens: 0 },
+          model: 'deepseek-v4.1-flash',
+          latencyMs: 50,
+          raw: {},
+        };
+      },
+    } as unknown as DecisionModel;
+
     let ctx = readSniperContext(trader.id);
     for (let i = 0; i < 18; i += 1) {
       ctx = await appendAndCompactSniperContext({
         traderId: trader.id,
         persisted: ctx,
         userEventText: `[整点 #${i}] 权益 300U`,
-        assistantTurnText: `播报 #${i}：健康待命`,
+        assistantTurnText: `[已调用工具(4): get_account_status(权益 300U) → get_live_tape(BTC@49500)]\n\n**播报 #${i}｜空仓待命，关键支撑 48,743**`,
+        model: emptyLengthModel,
         nowMs: 4_200_000 + i * 3_600_000,
       });
     }
     assert.ok(existsSync(path.join(traderDir, 'context-archive.jsonl')), 'Compacted turns must be archived to disk');
-    assert.ok(readFileSync(path.join(traderDir, 'context-summary.md'), 'utf8').includes('近期折叠要点'));
+    assert.ok(
+      seenCompactMaxTokens.length > 0 && seenCompactMaxTokens.every((n) => n >= 4000),
+      `Compaction LLM call must budget >= 4000 tokens for reasoning models (got ${seenCompactMaxTokens.join(',')})`,
+    );
+    const summaryDisk = readFileSync(path.join(traderDir, 'context-summary.md'), 'utf8');
+    assert.ok(summaryDisk.includes('近期折叠要点'));
+    assert.ok(summaryDisk.includes('空仓待命，关键支撑 48,743'), 'Fallback summary must retain substantive report text');
+    assert.equal(summaryDisk.includes('[已调用工具('), false, 'Fallback summary must strip raw tool-trace prefix');
 
     // 5. Deleting trader state cleans up disk workspace directory cleanly
     clearSniperState(trader.id);
