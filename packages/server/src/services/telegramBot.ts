@@ -22,6 +22,8 @@ import {
   isPortfolioAiAssistEnabled,
   isPortfolioQuant,
   isSniperAiConfirmEnabled,
+  momentumSniperProfileFor,
+  normalizeSymbol,
   traderStatusLabel,
   type AiModelConfig,
   type Trader,
@@ -30,6 +32,11 @@ import {
 import type { ExchangeConnection } from '../binance/bootstrap.js';
 import { createLogger } from '../logger.js';
 import { getSharedEventRadar } from '../radar/eventRadar.js';
+import {
+  computeSniperPositionActiveHeatUsd,
+  readSniperContext,
+  readSniperState,
+} from '../sniper/index.js';
 import { aiSkippedOutcomes, aiTrajectories } from '../store/aiNativeStore.js';
 import {
   aiModels,
@@ -135,9 +142,9 @@ const BOT_COMMANDS = [
   { command: 'race', description: '多机赛马、持仓对比与模型横评' },
   { command: 'trades', description: '最近成交账本' },
   { command: 'diagnostics', description: '交易质量与反事实诊断' },
-  { command: 'traders', description: '全部机器人与安全启停' },
+  { command: 'traders', description: '已开启 TG 的机器人与启停' },
   { command: 'report', description: '今日实时简报' },
-  { command: 'notify', description: '切换仅推实盘或全部主动通知' },
+  { command: 'notify', description: '按机器人管理 TG 通知开关' },
 ] as const;
 
 export interface TelegramUpdate {
@@ -184,6 +191,39 @@ type InlineView = {
 
 function inlineMarkup(rows: TelegramInlineButton[][]): { inline_keyboard: TelegramInlineButton[][] } {
   return { inline_keyboard: rows };
+}
+
+/** 仅读取已打开机器人级 Telegram 开关的机器人列表（未开启开关的机器人 TG 侧完全静默且不可见）。 */
+function listTelegramEnabledTraders(): Trader[] {
+  return traderStore.listTelegramEnabled();
+}
+
+function renderNoTelegramEnabledView(
+  heading: string,
+  timeText: string,
+  extraButtons?: TelegramInlineButton[][],
+): InlineView {
+  const totalCount = traderStore.list().length;
+  const msg =
+    totalCount > 0
+      ? `🔕 当前共 ${totalCount} 台机器人，均未开启 Telegram 开关。\n请在网页端「机器人列表」或「机器人详情页」打开对应机器人的 TG 开关，或点下方「🔔 订阅管理」按需开启。`
+      : '☕ 暂无机器人，请先在控制台创建并开启其 TG 开关。';
+  const rows: TelegramInlineButton[][] = [
+    ...(extraButtons ?? []),
+    [
+      ...(totalCount > 0 ? [{ text: '🔔 订阅管理', callback_data: 'notify:manage', style: 'primary' as const }] : []),
+      { text: '🔄 刷新', callback_data: 'ov:refresh' },
+    ],
+  ];
+  return {
+    text: [`<b>${escapeTelegramHtml(heading)}</b> · ${escapeTelegramHtml(timeText)}`, tgCard([escapeTelegramHtml(msg)])].join('\n'),
+    richMessage: buildRichMessage([
+      richHeading(heading),
+      richParagraph(msg),
+      richFooter(`更新 ${timeText} · 按机器人开关按需响应`),
+    ]),
+    replyMarkup: inlineMarkup(rows),
+  };
 }
 
 /** 统一机器人排序：实盘优先，再按 ID 升序。 */
@@ -625,78 +665,89 @@ function renderThemePicker(): InlineView {
   };
 }
 
-/** 主动推送范围选择器（仅推送实盘 vs 全部机器人；手动查 /race /traders 不受影响）。 */
-export function renderNotifyScopePicker(liveOnly: boolean): InlineView {
+/** 机器人级 TG 通知按需订阅管理面板（仅开启开关的机器人才推送通知并在 TG 中响应）。 */
+export function renderNotifyScopePicker(): InlineView {
   const theme = getTelegramRichTheme();
-  const modeLabel = liveOnly ? '⚡ 仅推送实盘（已静默模拟盘）' : '🌐 全部机器人（实盘 + 模拟）';
-  const text = [
-    `<b>🔔 主动推送范围</b> · 当前 <b>${liveOnly ? '仅实盘' : '全部'}</b>`,
-    `仅过滤主动推送（开平仓/熔断/划转/早报）；手动查 /race 仍可看全部`,
-    tgCard([
-      `${liveOnly ? '✅' : '▫️'} <b>⚡ 仅推送实盘</b>  只推真金白银账号，屏蔽模拟盘刷屏`,
-      `${!liveOnly ? '✅' : '▫️'} <b>🌐 全部机器人</b>  实盘与模拟盘一并推送`,
-    ]),
-  ].join('\n');
+  const all = sortTradersForDisplay(traderStore.list());
+  const enabledList = all.filter((t) => t.telegramEnabled === true);
+  const nameMap = tgDisambiguatedBotNames(
+    all.map((t) => ({ id: t.id, name: t.name })),
+    12,
+  );
+  const timeText = fmtTgShortTime();
+
+  const textLines = [
+    `<b>🔔 机器人 TG 按需订阅</b> · 已开 <b>${enabledList.length}/${all.length}</b> 台`,
+    `只有打开 TG 开关的机器人才推送通知并在 Telegram 内响应（与网页端列表/详情页实时同步）`,
+    tgCard(
+      all.length > 0
+        ? all.slice(0, 12).map((t) => {
+            const on = t.telegramEnabled === true;
+            return `${on ? '🔔' : '🔕'} <b>${escapeTelegramHtml(t.name)}</b> · ${tgAccountTag(t.dryRun)} · ${on ? '已开启' : '已静默'}`;
+          })
+        : ['☕ 暂无机器人'],
+    ),
+  ];
 
   const richMessage = buildRichMessage([
-    richHeading(`🔔 主动推送范围 · ${liveOnly ? '仅实盘' : '全部'}`),
-    richParagraph(`当前：${modeLabel} · 手动查 /race /traders 不受影响`),
+    richHeading(`🔔 机器人 TG 按需订阅 · ${enabledList.length}/${all.length} 已开`),
+    richParagraph('只有开启 TG 开关的机器人会推送通知与响应指令；其余静默防刷屏。'),
     theme === 'bar'
       ? richButtonRow([
           {
-            text: liveOnly ? '⚡ 仅推实盘' : '🌐 推送全部',
-            style: liveOnly ? 'success' : 'primary',
+            text: `🔔 已开 ${enabledList.length}/${all.length}`,
+            style: enabledList.length > 0 ? 'success' : 'primary',
             callback_data: TELEGRAM_NOOP_CALLBACK,
           },
-          {
-            text: '手动查询全可见',
-            callback_data: TELEGRAM_NOOP_CALLBACK,
-          },
+          { text: '与网页端实时同步', callback_data: TELEGRAM_NOOP_CALLBACK },
         ])
       : null,
-    richKvTable([
-      [
-        '⚡ 仅推送实盘',
-        liveOnly
-          ? theme === 'pills'
-            ? rtPill('当前启用', 'success')
-            : rtBold('✦ 当前启用')
-          : '屏蔽模拟盘开平仓/告警/早报',
-      ],
-      [
-        '🌐 全部机器人',
-        !liveOnly
-          ? theme === 'pills'
-            ? rtPill('当前启用', 'primary')
-            : rtBold('✦ 当前启用')
-          : '实盘与模拟盘一并推送',
-      ],
-      ['事件雷达', '全局市场/下架风险预警不受影响'],
-    ]),
-    richFooter('发 /notify 或在「列表 → 启停控制」及网页设置随时热切'),
+    all.length > 0
+      ? richDataTable(
+          [
+            { text: '机器人', align: 'left' },
+            { text: '类型', align: 'left' },
+            { text: 'TG 状态', align: 'right' },
+          ],
+          all.slice(0, 12).map((t) => {
+            const on = t.telegramEnabled === true;
+            return [
+              nameMap.get(t.id) ?? tgShortBotName(t.name, 10),
+              tgAccountTag(t.dryRun),
+              on
+                ? theme === 'pills'
+                  ? rtPill('🔔 已开启', 'success')
+                  : rtBold('🔔 已开启')
+                : '🔕 已静默',
+            ];
+          }),
+        )
+      : richParagraph('☕ 暂无机器人，请先在控制台创建。'),
+    richFooter(`更新 ${timeText} · 点下方按钮即可开关，网页端列表/详情页同步生效`),
+  ]);
+
+  const rows: TelegramInlineButton[][] = [];
+  const toggleBtns: TelegramInlineButton[] = all.slice(0, 12).map((t) => {
+    const on = t.telegramEnabled === true;
+    const short = nameMap.get(t.id) ?? tgShortBotName(t.name, 10);
+    return {
+      text: `${on ? '🔔' : '🔕'} ${short}`,
+      callback_data: `notify:bot:${t.id}`,
+      ...(on ? { style: 'success' as const } : {}),
+    };
+  });
+  for (let i = 0; i < toggleBtns.length; i += 2) {
+    rows.push(toggleBtns.slice(i, i + 2));
+  }
+  rows.push([
+    { text: '📊 看总览', callback_data: 'tab:overview' },
+    { text: '🤖 列表', callback_data: 'traders:refresh' },
   ]);
 
   return {
-    text,
+    text: textLines.join('\n'),
     richMessage,
-    replyMarkup: inlineMarkup([
-      [
-        {
-          text: liveOnly ? '✦ ⚡ 仅推实盘' : '⚡ 仅推实盘',
-          callback_data: 'notify:set:live',
-          ...(liveOnly ? { style: 'success' as const } : {}),
-        },
-        {
-          text: !liveOnly ? '✦ 🌐 推全部' : '🌐 推全部',
-          callback_data: 'notify:set:all',
-          ...(!liveOnly ? { style: 'primary' as const } : {}),
-        },
-      ],
-      [
-        { text: '📊 看总览', callback_data: 'tab:overview' },
-        { text: '🏁 看赛马', callback_data: 'tab:race' },
-      ],
-    ]),
+    replyMarkup: inlineMarkup(rows),
   };
 }
 
@@ -711,9 +762,9 @@ function renderWelcome(): RenderedView {
       `🏁 赛马  多机收益、持仓对比与模型横评`,
       `📋 成交  最近 8 笔平仓账本`,
       `🩺 诊断  盈亏比、费率损耗与反事实复盘`,
-      `🤖 列表  全部机器人与安全启停`,
+      `🤖 列表  已开启 TG 的机器人与安全启停`,
       `☀️ 简报  今日实时战报与走势图`,
-      `🔔 推送  发 /notify 切换仅推实盘 / 全部`,
+      `🔔 订阅  发 /notify 按机器人开关 TG 通知`,
       `🎨 样式  发 /theme 切换 A 鲜亮胶囊 / D 顶部色条`,
     ]),
   ].join('\n');
@@ -768,21 +819,13 @@ function resolveV4CardMeta(v4: V4TelegramSnapshot | null): {
 
 /** 1. 账户总览（单机器人聚焦，原生紧凑 KPI 表 + 持仓速览 + 折叠限价挂单） */
 async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
 
   const focused = resolveFocusedTrader(deps, list, explicitId);
   if (!focused) {
-    return {
-      text: [`<b>📊 账户总览</b> · ${timeTag}`, tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('📊 账户总览'),
-        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '🔄 刷新', callback_data: 'ov:refresh' }]]),
-    };
+    return renderNoTelegramEnabledView('📊 账户总览', timeText);
   }
 
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
@@ -803,6 +846,50 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
   const stateSuffix = m.running && m.st === 'running' ? '' : ` · ${traderStatusLabel(m.st)}`;
   const isV4 = isPortfolioQuant(m.trader.mode);
   const v4 = isV4 ? readV4TelegramSnapshot(m.trader) : null;
+  const isSniper = isMomentumSniper(m.trader.mode);
+  const sniperMeta = (() => {
+    if (!isSniper) return null;
+    const st = readSniperState(m.trader.id);
+    const ctxMem = readSniperContext(m.trader.id);
+    let profId = inferMomentumSniperProfile(null);
+    if (m.trader.agentConfigJson) {
+      try {
+        const parsed = StrategyConfigSchema.safeParse(JSON.parse(m.trader.agentConfigJson));
+        if (parsed.success) profId = inferMomentumSniperProfile(parsed.data);
+      } catch {
+        /* 容错 */
+      }
+    }
+    const spec = momentumSniperProfileFor(profId);
+    let heatUsd = 0;
+    for (const p of m.openPositions) {
+      const sym = normalizeSymbol(p.symbol);
+      heatUsd += computeSniperPositionActiveHeatUsd({
+        side: p.side === 'short' ? 'short' : 'long',
+        entryPrice: p.entry_price,
+        quantity: p.quantity,
+        stopLoss: p.stop_loss,
+        plan: st.positions[sym],
+      });
+    }
+    for (const pend of m.pendingPositions) {
+      const sym = normalizeSymbol(pend.symbol);
+      heatUsd += st.pendingPlans[sym]?.initialRiskUsd ?? 0;
+    }
+    const maxHeatPct = st.cooldownActive ? spec.cooldownHeatPct : spec.maxHeatPct;
+    const heatPct = m.equity > 0 ? (heatUsd / m.equity) * 100 : 0;
+    return {
+      profileLabel: spec.shortLabel,
+      cooldownActive: st.cooldownActive,
+      consecutiveLosses: st.consecutiveLosses,
+      heatPct,
+      maxHeatPct,
+      totalScans: st.stats.totalScans,
+      totalWakeups: ctxMem.totalWakeups,
+      compactedTurnCount: ctxMem.compactedTurnCount,
+      lessonsCount: st.lessons.length,
+    };
+  })();
   const v4Meta = resolveV4CardMeta(v4);
   const v4BrakeText = v4 ? formatV4BrakeText(v4.brakeLabel, v4.brakeScale) : null;
   const v4RegimeEmoji = v4Meta.regimeEmoji;
@@ -885,6 +972,14 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
     if (v4.openAccruedFundingUsd !== null) {
       card2Lines.push(`🏦 未结资金费  <b>${fmtTgSignedUsd(v4.openAccruedFundingUsd)}</b>`);
     }
+  }
+  if (sniperMeta) {
+    card2Lines.push(
+      `🎯 狙击  <b>${escapeTelegramHtml(sniperMeta.profileLabel)}</b>${sniperMeta.cooldownActive ? ' · ❄️冷却档' : ''} · 热力 ${sniperMeta.heatPct.toFixed(1)}%/${sniperMeta.maxHeatPct}%`,
+    );
+    card2Lines.push(
+      `🧠 记忆  唤醒 ${sniperMeta.totalWakeups}次 · 压缩 ${sniperMeta.compactedTurnCount}轮 · 雷达 ${sniperMeta.totalScans}扫${sniperMeta.lessonsCount > 0 ? ` · 守则 ${sniperMeta.lessonsCount}` : ''}`,
+    );
   }
   if (m.stats.totalTrades > 0) {
     card2Lines.push(
@@ -1060,6 +1155,18 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
             }),
           ]
         : null,
+      sniperMeta
+        ? [
+            '狙击档位 / 热力',
+            `${sniperMeta.profileLabel}${sniperMeta.cooldownActive ? ' (冷却)' : ''} · 热力 ${sniperMeta.heatPct.toFixed(1)}%/${sniperMeta.maxHeatPct}%`,
+          ]
+        : null,
+      sniperMeta
+        ? [
+            '上下文记忆',
+            `唤醒 ${sniperMeta.totalWakeups} 次 · 压缩 ${sniperMeta.compactedTurnCount} 轮 · 雷达 ${sniperMeta.totalScans} 扫`,
+          ]
+        : null,
       [
         '历史胜率',
         m.stats.totalTrades > 0
@@ -1107,21 +1214,13 @@ async function renderOverview(deps: TelegramBotDeps, explicitId?: number): Promi
 
 /** 2. 当前持仓（单机器人聚焦，4 列紧凑总表 + 逐仓可展开止盈止损 + 限价挂单） */
 async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
   const focused = resolveFocusedTrader(deps, list, explicitId);
 
   if (!focused) {
-    return {
-      text: [`<b>📈 当前持仓</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('📈 当前持仓'),
-        richParagraph('☕ 暂无机器人'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
-    };
+    return renderNoTelegramEnabledView('📈 当前持仓', timeText);
   }
 
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
@@ -1357,7 +1456,7 @@ async function renderPositions(deps: TelegramBotDeps, explicitId?: number): Prom
 
 /** 2.5 多机赛马对比（3 个原生原地切换 Tab：收益榜 / 持仓对比 / 模型表现） */
 async function renderRace(deps: TelegramBotDeps, tab: RaceTabKey = 'pnl'): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
 
@@ -1374,15 +1473,7 @@ async function renderRace(deps: TelegramBotDeps, tab: RaceTabKey = 'pnl'): Promi
   const markup = inlineMarkup([tabRow, navRow]);
 
   if (list.length === 0) {
-    return {
-      text: [`<b>🏁 多机赛马</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('🏁 多机赛马'),
-        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: markup,
-    };
+    return renderNoTelegramEnabledView('🏁 多机赛马', timeText, [tabRow]);
   }
 
   const theme = getTelegramRichTheme();
@@ -1701,21 +1792,13 @@ async function renderRace(deps: TelegramBotDeps, tab: RaceTabKey = 'pnl'): Promi
 
 /** 3. 交易诊断（单机器人聚焦，KPI 表 + 洞察引用 + 折叠归因/剧本/反事实） */
 async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
   const focused = resolveFocusedTrader(deps, list, explicitId);
 
   if (!focused) {
-    return {
-      text: [`<b>🩺 交易诊断</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('🩺 交易诊断'),
-        richParagraph('☕ 暂无机器人'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
-    };
+    return renderNoTelegramEnabledView('🩺 交易诊断', timeText);
   }
 
   const running = deps.manager.isRunning(focused.id);
@@ -1923,21 +2006,13 @@ async function renderDiagnostics(deps: TelegramBotDeps, explicitId?: number): Pr
 
 /** 4. 最近成交（单机器人聚焦，最新 8 笔原生 4 列账本表 + 折叠手续费与剧本明细） */
 async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
   const focused = resolveFocusedTrader(deps, list, explicitId);
 
   if (!focused) {
-    return {
-      text: [`<b>📋 最近成交</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('📋 最近成交'),
-        richParagraph('☕ 暂无机器人'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
-    };
+    return renderNoTelegramEnabledView('📋 最近成交', timeText);
   }
 
   const running = deps.manager.isRunning(focused.id);
@@ -2061,21 +2136,13 @@ async function renderRecentTrades(deps: TelegramBotDeps, explicitId?: number): P
 
 /** 5. 今日简报（单机器人聚焦，原生 KPI 表 + 按需深色简报图按钮） */
 async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Promise<InlineView> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
   const focused = resolveFocusedTrader(deps, list, explicitId);
 
   if (!focused) {
-    return {
-      text: [`<b>☀️ 今日简报</b> · ${timeTag}`, tgCard(['☕ 暂无机器人'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('☀️ 今日简报'),
-        richParagraph('☕ 暂无机器人'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
-    };
+    return renderNoTelegramEnabledView('☀️ 今日简报', timeText);
   }
 
   const [m] = await collectLiveTraderMetrics(deps, [focused]);
@@ -2266,24 +2333,16 @@ async function renderTodayReport(deps: TelegramBotDeps, explicitId?: number): Pr
  */
 async function renderTradersControl(
   deps: TelegramBotDeps,
-  options?: { manageMode?: boolean; liveOnly?: boolean },
+  options?: { manageMode?: boolean },
 ): Promise<InlineView> {
   const manageMode = options?.manageMode === true;
-  const liveOnly = options?.liveOnly === true;
-  const list = traderStore.list();
+  const allTotal = traderStore.list().length;
+  const list = listTelegramEnabledTraders();
   const timeText = fmtTgShortTime();
   const timeTag = escapeTelegramHtml(timeText);
 
   if (list.length === 0) {
-    return {
-      text: [`<b>🤖 机器人列表</b> · ${timeTag}`, tgCard(['☕ 暂无机器人，请先在控制台创建'])].join('\n'),
-      richMessage: buildRichMessage([
-        richHeading('🤖 机器人列表'),
-        richParagraph('☕ 暂无机器人，请先在控制台创建。'),
-        richFooter(`更新 ${timeText}`),
-      ]),
-      replyMarkup: inlineMarkup([[{ text: '📊 总览', callback_data: 'tab:overview' }]]),
-    };
+    return renderNoTelegramEnabledView('🤖 机器人列表', timeText);
   }
 
   const focused = resolveFocusedTrader(deps, list);
@@ -2338,15 +2397,14 @@ async function renderTradersControl(
   }
 
   const nextThemeBtnLabel = theme === 'pills' ? '🎨 切D色条' : '🎨 切A胶囊';
-  const notifyBtnLabel = liveOnly ? '⚡ 仅推实盘' : '🌐 推送全部';
   const keyboard: TelegramInlineButton[][] = [];
   if (manageMode) {
     keyboard.push(...manageButtons);
     keyboard.push([
       {
-        text: notifyBtnLabel,
-        callback_data: 'notify:toggle:manage',
-        ...(liveOnly ? { style: 'success' as const } : {}),
+        text: `🔔 订阅管理 (${rows.length}/${allTotal})`,
+        callback_data: 'notify:manage',
+        style: 'primary',
       },
       { text: nextThemeBtnLabel, callback_data: 'theme:toggle:manage' },
     ]);
@@ -2449,7 +2507,7 @@ async function renderTradersControl(
     fleetTable,
     metaDetails,
     richFooter(
-      `更新 ${timeText} · ${liveOnly ? '⚡ 仅推实盘' : '🌐 推送全部'} · ${telegramRichThemeLabel(theme)}`,
+      `更新 ${timeText} · 已接入 TG ${rows.length}/${allTotal} 台 · ${telegramRichThemeLabel(theme)}`,
     ),
   ]);
 
@@ -2470,7 +2528,8 @@ async function renderOnDemandOverviewChart(
   fallbackRich?: TelegramInputRichMessage;
   replyMarkup: { inline_keyboard: TelegramInlineButton[][] };
 } | null> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
+  if (!list.some((t) => t.id === traderId)) return null;
   const focused = resolveFocusedTrader(deps, list, traderId);
   if (!focused) return null;
 
@@ -2530,7 +2589,8 @@ async function renderOnDemandReportChart(
   fallbackRich?: TelegramInputRichMessage;
   replyMarkup: { inline_keyboard: TelegramInlineButton[][] };
 } | null> {
-  const list = traderStore.list();
+  const list = listTelegramEnabledTraders();
+  if (!list.some((t) => t.id === traderId)) return null;
   const focused = resolveFocusedTrader(deps, list, traderId);
   if (!focused) return null;
 
@@ -2864,7 +2924,7 @@ export class TelegramBotController {
         return;
       }
       if (cmd === '/traders' || rawText === '🤖 列表' || rawText === '🤖 机器人列表') {
-        const view = await renderTradersControl(this.deps, { liveOnly: this.notifier.isLiveOnly() });
+        const view = await renderTradersControl(this.deps);
         await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
@@ -2874,7 +2934,7 @@ export class TelegramBotController {
         return;
       }
       if (cmd === '/notify' || cmd === '/liveonly' || cmd === '/mute' || rawText === '🔔 推送范围') {
-        const view = renderNotifyScopePicker(this.notifier.isLiveOnly());
+        const view = renderNotifyScopePicker();
         await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         return;
       }
@@ -2964,20 +3024,26 @@ export class TelegramBotController {
     const isChartCallback = data.startsWith('chart:');
 
     await this.withChatAction(token, chatId, isChartCallback ? 'upload_photo' : 'typing', async () => {
-      // 0. 主动推送范围切换（仅实盘 ↔ 全部机器人，持久化并即时生效）
-      const notifySetMatch = /^notify:set:(live|all)$/.exec(data);
-      if (notifySetMatch) {
-        const next = this.notifier.setLiveOnly(notifySetMatch[1] === 'live');
-        const view = renderNotifyScopePicker(next);
+      // 0. 机器人级 TG 按需订阅管理（原地切换单台机器人开关，实时与网页端同步）
+      if (data === 'notify:manage' || data === 'notify:toggle:manage' || /^notify:set:(live|all)$/.test(data)) {
+        const view = renderNotifyScopePicker();
         await this.updateInPlaceOrSend(token, chatId, messageId, view);
-        await answer(next ? '已切换：仅推送实盘 ⚡' : '已切换：推送全部机器人 🌐');
+        await answer('已打开机器人 TG 订阅管理 🔔');
         return;
       }
-      if (data === 'notify:toggle:manage') {
-        const next = this.notifier.setLiveOnly(!this.notifier.isLiveOnly());
-        const view = await renderTradersControl(this.deps, { manageMode: true, liveOnly: next });
+      const notifyBotMatch = /^notify:bot:(\d+)$/.exec(data);
+      if (notifyBotMatch) {
+        const id = Number(notifyBotMatch[1]);
+        const target = traderStore.get(id);
+        if (!target) {
+          await answer('找不到该机器人');
+          return;
+        }
+        const nextEnabled = target.telegramEnabled !== true;
+        traderStore.setTelegramEnabled(id, nextEnabled);
+        const view = renderNotifyScopePicker();
         await this.updateInPlaceOrSend(token, chatId, messageId, view);
-        await answer(next ? '已切换：仅推送实盘 ⚡' : '已切换：推送全部机器人 🌐');
+        await answer(`${target.name}：${nextEnabled ? '已开启 TG 通知 🔔' : '已关闭 TG 通知 🔕'}`);
         return;
       }
       // 0.5 卡片配色样式切换（A 鲜亮胶囊 ↔ D 顶部色条，持久化并对后续推送即时生效）
@@ -2994,12 +3060,11 @@ export class TelegramBotController {
         const next: TelegramRichCardTheme = getTelegramRichTheme() === 'pills' ? 'bar' : 'pills';
         setTelegramRichTheme(next);
         const src = themeToggleMatch[1];
-        const liveOnly = this.notifier.isLiveOnly();
         const view =
           src === 'manage'
-            ? await renderTradersControl(this.deps, { manageMode: true, liveOnly })
+            ? await renderTradersControl(this.deps, { manageMode: true })
             : src === 'traders'
-              ? await renderTradersControl(this.deps, { manageMode: false, liveOnly })
+              ? await renderTradersControl(this.deps, { manageMode: false })
               : src === 'race'
                 ? await renderRace(this.deps, 'pnl')
                 : await renderOverview(this.deps);
@@ -3039,10 +3104,14 @@ export class TelegramBotController {
         const viewKey = swMatch[1] as SingleViewKey;
         const id = Number(swMatch[2]);
         const target = traderStore.get(id);
+        if (!target || target.telegramEnabled !== true) {
+          await answer('该机器人未开启 TG 通知');
+          return;
+        }
         const view = await this.renderSingleView(viewKey, id);
         const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
-        const allNames = tgDisambiguatedBotNames(traderStore.list(), 10);
-        const label = target ? (allNames.get(target.id) ?? tgShortBotName(target.name)) : '目标机器人';
+        const allNames = tgDisambiguatedBotNames(listTelegramEnabledTraders(), 10);
+        const label = allNames.get(target.id) ?? tgShortBotName(target.name);
         await answer(res.notModified ? `当前已是 ${label}` : `已切换至 ${label} ✓`);
         return;
       }
@@ -3052,6 +3121,11 @@ export class TelegramBotController {
       if (focusMatch) {
         const viewKey = focusMatch[1] as SingleViewKey;
         const id = Number(focusMatch[2]);
+        const target = traderStore.get(id);
+        if (!target || target.telegramEnabled !== true) {
+          await answer('该机器人已关闭 TG 通知');
+          return;
+        }
         const view = await this.renderSingleView(viewKey, id);
         await this.notifier.sendInteractiveMessage(token, chatId, view.text, view.replyMarkup, view.richMessage);
         await answer('已打开 ✓');
@@ -3103,20 +3177,14 @@ export class TelegramBotController {
       }
 
       if (data === 'traders:refresh') {
-        const view = await renderTradersControl(this.deps, {
-          manageMode: false,
-          liveOnly: this.notifier.isLiveOnly(),
-        });
+        const view = await renderTradersControl(this.deps, { manageMode: false });
         const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
         await answer(res.notModified ? '已是最新状态 ✓' : '已刷新列表 ✓');
         return;
       }
 
       if (data === 'traders:manage') {
-        const view = await renderTradersControl(this.deps, {
-          manageMode: true,
-          liveOnly: this.notifier.isLiveOnly(),
-        });
+        const view = await renderTradersControl(this.deps, { manageMode: true });
         const res = await this.updateInPlaceOrSend(token, chatId, messageId, view);
         await answer(res.notModified ? '已在启停控制模式' : '已展开启停控制（需二次确认）');
         return;
@@ -3197,6 +3265,10 @@ export class TelegramBotController {
         const trader = traderStore.get(id);
         if (!trader) {
           await answer('找不到该机器人');
+          return;
+        }
+        if (trader.telegramEnabled !== true) {
+          await answer('该机器人已关闭 TG 通知，请先开启后再操作');
           return;
         }
         const isCurrentlyRunning = this.deps.manager.isRunning(id);
@@ -3322,6 +3394,16 @@ export class TelegramBotController {
         const trader = traderStore.get(id);
         if (!trader) {
           await answer('找不到该机器人');
+          return;
+        }
+        if (trader.telegramEnabled !== true) {
+          await this.editStatusOrSend(
+            token,
+            chatId,
+            messageId,
+            `🔕 <b>${escapeTelegramHtml(trader.name)} 已关闭 TG 通知</b>，未执行启停操作。`,
+          );
+          await answer('该机器人已关闭 TG 通知');
           return;
         }
         if (action === 'stop') {

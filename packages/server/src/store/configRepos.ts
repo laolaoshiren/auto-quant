@@ -1397,6 +1397,8 @@ interface TraderRow {
   dry_run: number | null;
   /** 模拟盘起始余额。`0` = 没填（回落到 `initial_equity`）。见 M19。 */
   paper_starting_balance: number;
+  /** 机器人级 Telegram 通知与交互按需开关（`1`=开启，`0`=静默，见 M30）。 */
+  telegram_enabled?: number;
   created_at: string;
   updated_at: string;
 }
@@ -1424,6 +1426,7 @@ function toTrader(row: TraderRow): Trader {
      */
     dryRun: row.dry_run === null ? undefined : row.dry_run !== 0,
     paperStartingBalance: row.paper_starting_balance ?? 0,
+    telegramEnabled: row.telegram_enabled === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1432,6 +1435,13 @@ function toTrader(row: TraderRow): Trader {
 export const traders = {
   list(): Trader[] {
     return getDb().all<TraderRow>('SELECT * FROM traders ORDER BY id').map(toTrader);
+  },
+
+  /** 仅返回开启了 Telegram 通知与交互开关的机器人（按 ID 升序）。 */
+  listTelegramEnabled(): Trader[] {
+    return getDb()
+      .all<TraderRow>('SELECT * FROM traders WHERE telegram_enabled = 1 ORDER BY id')
+      .map(toTrader);
   },
 
   get(id: number): Trader | undefined {
@@ -1481,11 +1491,13 @@ export const traders = {
      * 新代码路径由 API 层传 `true`/`false`，**创建之后不再由启动参数决定**。
      */
     dryRun?: boolean | null;
+    /** 是否开启本机器人的 Telegram 通知与交互响应（默认 `false`）。 */
+    telegramEnabled?: boolean;
   }): Trader {
     const ts = now();
     const { lastInsertRowid } = getDb().run(
-      `INSERT INTO traders (name, exchange_account_id, ai_model_id, strategy_id, cycle_interval_minutes, mode, initial_equity, paper_starting_balance, dry_run, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?)`,
+      `INSERT INTO traders (name, exchange_account_id, ai_model_id, strategy_id, cycle_interval_minutes, mode, initial_equity, paper_starting_balance, dry_run, telegram_enabled, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?)`,
       input.name,
       input.exchangeAccountId,
       input.aiModelId,
@@ -1495,6 +1507,7 @@ export const traders = {
       input.initialEquity,
       input.paperStartingBalance ?? 0,
       input.dryRun === undefined || input.dryRun === null ? null : input.dryRun ? 1 : 0,
+      input.telegramEnabled === true ? 1 : 0,
       ts,
       ts,
     );
@@ -1510,12 +1523,13 @@ export const traders = {
       cycleIntervalMinutes: number;
       initialEquity: number;
       paperStartingBalance: number;
+      telegramEnabled: boolean;
     }>,
   ): void {
     const current = this.get(id);
     if (!current) return;
     getDb().run(
-      `UPDATE traders SET name = ?, ai_model_id = ?, strategy_id = ?, cycle_interval_minutes = ?, initial_equity = ?, paper_starting_balance = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE traders SET name = ?, ai_model_id = ?, strategy_id = ?, cycle_interval_minutes = ?, initial_equity = ?, paper_starting_balance = ?, telegram_enabled = ?, updated_at = ? WHERE id = ?`,
       input.name ?? current.name,
       input.aiModelId ?? current.aiModelId,
       /*
@@ -1530,6 +1544,17 @@ export const traders = {
       input.cycleIntervalMinutes ?? current.cycleIntervalMinutes,
       input.initialEquity ?? current.initialEquity,
       input.paperStartingBalance ?? current.paperStartingBalance,
+      (input.telegramEnabled ?? current.telegramEnabled ?? false) ? 1 : 0,
+      now(),
+      id,
+    );
+  },
+
+  /** 在线热切换单台机器人的 Telegram 通知与交互开关（无需停机）。 */
+  setTelegramEnabled(id: number, enabled: boolean): void {
+    getDb().run(
+      'UPDATE traders SET telegram_enabled = ?, updated_at = ? WHERE id = ?',
+      enabled ? 1 : 0,
       now(),
       id,
     );

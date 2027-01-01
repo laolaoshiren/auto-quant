@@ -72,6 +72,7 @@ import {
 import { buildSymbolChartPriceLines } from '../components/chartPriceLines';
 import { ConfirmStopTrader } from '../components/ConfirmStopTrader';
 import { StartConflictModal } from '../components/StartConflictModal';
+import { TelegramSwitch } from '../components/TelegramSwitch';
 import { TraderConfigModal } from '../components/TraderConfigModal';
 import { MoneyBadge } from './overviewParts';
 import {
@@ -161,6 +162,8 @@ export function TraderPage() {
   const [conflictBusy, setConflictBusy] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [tgBusy, setTgBusy] = useState(false);
+  const [tgOptimistic, setTgOptimistic] = useState<boolean | null>(null);
   const [riskProfileBusy, setRiskProfileBusy] = useState(false);
   const [riskProfileFeedback, setRiskProfileFeedback] = useState<string | null>(null);
   const [pendingRiskProfile, setPendingRiskProfile] = useState<TraderRiskProfileId | null>(null);
@@ -1192,6 +1195,23 @@ export function TraderPage() {
       }
     } finally {
       setConflictBusy(false);
+    }
+  };
+
+  const toggleTelegram = async (nextEnabled: boolean) => {
+    if (!trader || tgBusy) return;
+    setTgBusy(true);
+    setTgOptimistic(nextEnabled);
+    setActionError(null);
+    try {
+      await api.updateTrader(trader.id, { telegramEnabled: nextEnabled });
+      tradersQuery.reload();
+    } catch (err) {
+      setTgOptimistic(null);
+      setActionError(`切换 Telegram 通知开关失败：${(err as Error).message}`);
+    } finally {
+      setTgBusy(false);
+      setTgOptimistic(null);
     }
   };
 
@@ -2354,6 +2374,13 @@ export function TraderPage() {
               )}
 
               <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 whitespace-nowrap">
+                <TelegramSwitch
+                  variant="pill"
+                  checked={tgOptimistic ?? trader.telegramEnabled === true}
+                  busy={tgBusy}
+                  traderName={trader.name}
+                  onChange={(next) => void toggleTelegram(next)}
+                />
                 {status === 'running' || status === 'safe_mode' ? (
                   <Button variant="danger" busy={busy} onClick={() => setStopConfirmOpen(true)}>
                     <CircleStop aria-hidden className="h-3.5 w-3.5" />

@@ -61,6 +61,7 @@ import {
   SideDrawer,
   Spinner3,
   TextInput,
+  Toggle,
   cn,
 } from './ui';
 import { EquitySourceField, equityPayload, useExchangeEquity } from './EquitySourceField';
@@ -567,6 +568,7 @@ export function NewTraderModal({
   const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
   const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
   const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(true);
+  const [telegramEnabled, setTelegramEnabled] = useState(false);
   const [cycleIntervalMinutes, setCycleIntervalMinutes] = useState(PORTFOLIO_QUANT_DEFAULT_CYCLE_MINUTES);
   const [experimentalLiveAck, setExperimentalLiveAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -778,6 +780,7 @@ export function NewTraderModal({
           : {}),
         ...liveAckGate.payloadField,
         dryRun,
+        telegramEnabled,
       });
 
       if (trader.equitySource === 'unavailable') {
@@ -1358,6 +1361,15 @@ export function NewTraderModal({
                 ) : (
                   <EquitySourceField state={equity} />
                 )}
+
+                <div className="border-t border-base-750/80 pt-3">
+                  <Toggle
+                    checked={telegramEnabled}
+                    onChange={setTelegramEnabled}
+                    label="开启本机 Telegram 通知与交互响应"
+                    hint="默认关闭防多机刷屏；开启后该机器人的开平仓、整点播报、风控告警才推送至 Telegram，并在 Telegram 菜单中响应（创建后随时可在机器人列表或详情页一键开关）。"
+                  />
+                </div>
               </div>
             </Collapsible>
           </section>

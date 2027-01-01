@@ -65,6 +65,7 @@ import {
   positions as positionStore,
   trades as tradeStore,
 } from '../store/repositories.js';
+import { getTelegramNotifier } from '../services/telegramNotifier.js';
 import type { BrokerPort } from './brokerPort.js';
 import type { CycleFailurePhase } from './cycleFailures.js';
 import type { DecisionModel } from './traderHelpers.js';
@@ -286,12 +287,16 @@ export async function runSniperBackgroundRadarTick(input: {
         symbol: normalizeSymbol(t.symbol),
         detail,
       });
-      appendSniperJournal(sniperState, {
-        kind: 'close',
-        symbol: t.symbol,
-        summary: detail,
-        atMs: nowMs,
-      });
+      appendSniperJournal(
+        sniperState,
+        {
+          kind: 'close',
+          symbol: t.symbol,
+          summary: detail,
+          atMs: nowMs,
+        },
+        traderId,
+      );
     }
     sniperState.lastNotifiedTradeId = maxTradeId;
     sniperState.pendingEvents = sniperState.pendingEvents.slice(-12);
@@ -308,12 +313,13 @@ export async function runSniperBackgroundRadarTick(input: {
     };
   }
 
-  // 2. 静默运行 0-Token Top-60 两段式雷达（跨机共享 150s 缓存）
+  // 2. 静默运行 0-Token Top-60 两段式雷达（跨机共享 150s 缓存，合并 AI 自进化黑名单）
   const openLocals = positionStore.open(traderId);
   const pendingLocals = positionStore.pending(traderId);
   const excludeSymbols = new Set<string>([
     ...openLocals.map((p) => normalizeSymbol(p.symbol)),
     ...pendingLocals.map((p) => normalizeSymbol(p.symbol)),
+    ...(sniperState.excludedSymbols ?? []).map((s) => normalizeSymbol(s)),
   ]);
   const allowedPerps = new Set(registry.all().map((s) => normalizeSymbol(s.symbol)));
   const scan = await scanSniperRadarShared({
@@ -489,7 +495,7 @@ export async function applySniperPositionGuardForTrader(
         symbol: sym,
         detail: msg,
       });
-      appendSniperJournal(state, { kind: 'entry', symbol: sym, summary: msg, atMs: nowMs });
+      appendSniperJournal(state, { kind: 'entry', symbol: sym, summary: msg, atMs: nowMs }, ctx.traderId);
       dirty = true;
       actions += 1;
       ctx.emit('info', `[动量狙击 · 限价成交] ${sym} ${msg}`);
@@ -562,7 +568,7 @@ export async function applySniperPositionGuardForTrader(
             symbol: sym,
             detail: cancelReason,
           });
-          appendSniperJournal(state, { kind: 'note', symbol: sym, summary: cancelReason, atMs: nowMs });
+          appendSniperJournal(state, { kind: 'note', symbol: sym, summary: cancelReason, atMs: nowMs }, ctx.traderId);
           dirty = true;
           actions += 1;
           ctx.emit('info', `[动量狙击 · 限价门禁撤单] ${sym}：${cancelReason}`);
@@ -642,7 +648,7 @@ export async function applySniperPositionGuardForTrader(
               symbol: sym,
               detail,
             });
-            appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs });
+            appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs }, ctx.traderId);
             ctx.emit('info', `[动量狙击 · TP1落袋] ${sym} ${detail}`);
           }
         } else {
@@ -671,7 +677,7 @@ export async function applySniperPositionGuardForTrader(
                 symbol: sym,
                 detail,
               });
-              appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs });
+              appendSniperJournal(state, { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs }, ctx.traderId);
               ctx.emit('info', `[动量狙击 · TP1转BE+] ${sym} ${detail}`);
             }
           } else {
@@ -719,7 +725,7 @@ export async function applySniperPositionGuardForTrader(
               symbol: sym,
               detail,
             });
-            appendSniperJournal(state, { kind: 'shelf2', symbol: sym, summary: detail, atMs: nowMs });
+            appendSniperJournal(state, { kind: 'shelf2', symbol: sym, summary: detail, atMs: nowMs }, ctx.traderId);
             ctx.emit('info', `[动量狙击 · Shelf2锁盈] ${sym} ${detail}`);
           }
         } else {
@@ -832,12 +838,16 @@ export async function runMomentumSniperCycleForTrader(
         symbol: normalizeSymbol(t.symbol),
         detail,
       });
-      appendSniperJournal(sniperState, {
-        kind: 'close',
-        symbol: t.symbol,
-        summary: detail,
-        atMs: nowMs,
-      });
+      appendSniperJournal(
+        sniperState,
+        {
+          kind: 'close',
+          symbol: t.symbol,
+          summary: detail,
+          atMs: nowMs,
+        },
+        traderId,
+      );
     }
     sniperState.lastNotifiedTradeId = maxTradeId;
   }
@@ -952,7 +962,11 @@ export async function runMomentumSniperCycleForTrader(
     resolvedTrigger === 'startup_check' ||
     resolvedTrigger === 'manual_trigger'
   ) {
-    const excludeSymbols = new Set<string>([...openSymbolSet, ...pendingSymbolSet]);
+    const excludeSymbols = new Set<string>([
+      ...openSymbolSet,
+      ...pendingSymbolSet,
+      ...(sniperState.excludedSymbols ?? []).map((s) => normalizeSymbol(s)),
+    ]);
     for (const row of localPositions) excludeSymbols.add(normalizeSymbol(row.symbol));
     const allowedPerps = new Set(ctx.registry.all().map((s) => normalizeSymbol(s.symbol)));
     const scan = await scanSniperRadarShared({
@@ -1020,10 +1034,37 @@ export async function runMomentumSniperCycleForTrader(
       executeCancelPending: ctx.executeCancelPending
         ? (dec) => ctx.withExchangeWriteLock(() => ctx.executeCancelPending!(dec))
         : undefined,
-      timeoutSeconds: config.sniperAiConfirm?.timeoutSeconds ?? 90,
+      timeoutSeconds: config.sniperAiConfirm?.timeoutSeconds ?? 240,
       signal,
       nowMs,
     });
+
+    // 若本机已开启 TG 开关，推送整点播报 / 持仓里程碑 / 限价单动态（常规市价开平仓由通用成交通知推送，绝不重复）
+    const shouldPushSniperTg =
+      resolvedTrigger === 'hourly_heartbeat' ||
+      resolvedTrigger === 'position_event' ||
+      resolvedTrigger === 'startup_check' ||
+      agentRes.limitsPlaced > 0;
+    if (shouldPushSniperTg) {
+      const latestOpen = positionStore.open(traderId);
+      const latestPending = positionStore.pending(traderId);
+      getTelegramNotifier()?.notifySniperUpdate({
+        traderId,
+        traderName: ctx.trader.name,
+        dryRun: ctx.isDryRun,
+        trigger: resolvedTrigger,
+        profileLabel: profile.shortLabel,
+        cooldownActive: sniperState.cooldownActive,
+        equityUsd: account.equity,
+        openCount: latestOpen.length,
+        pendingCount: latestPending.length,
+        heatPct: openHeatPct,
+        maxHeatPct,
+        btcPrice: btcContext?.price ?? null,
+        btcChg1hPct: btcContext?.chg1hPct ?? null,
+        reportText: agentRes.finalReport,
+      });
+    }
 
     // 合并雷达候选更新供驾驶舱展示
     if (eligibleHits.length > 0) {
@@ -1335,11 +1376,15 @@ export async function runMomentumSniperCycleForTrader(
         shelf2TrailedAtMs: null,
       };
       sniperState.positions[hit.symbol] = plan;
-      appendSniperJournal(sniperState, {
-        kind: 'entry',
-        symbol: hit.symbol,
-        summary: `纯算法开仓 ${hit.side.toUpperCase()} @ ${actualEntry} (${plan.leverage}x, SL=${plan.initialSl}, TP1=${plan.tp1Price})`,
-      });
+      appendSniperJournal(
+        sniperState,
+        {
+          kind: 'entry',
+          symbol: hit.symbol,
+          summary: `纯算法开仓 ${hit.side.toUpperCase()} @ ${actualEntry} (${plan.leverage}x, SL=${plan.initialSl}, TP1=${plan.tp1Price})`,
+        },
+        traderId,
+      );
       candidateViews.push({
         symbol: hit.symbol,
         side: hit.side,

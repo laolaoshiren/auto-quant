@@ -327,6 +327,10 @@ export const TraderInputSchema = z.object({
    * 默认省略/关闭 = 0 Token 纯算法全自动狙击；开启后仅对通过雷达/盘口/审计的候选发起单次轻量化终审。
    */
   sniperAiConfirm: SniperAiConfirmInputSchema.optional(),
+  /**
+   * 是否开启该机器人的 Telegram 通知与交互响应（默认 `false`，按需开启）。
+   */
+  telegramEnabled: z.boolean().optional(),
 });
 
 /*

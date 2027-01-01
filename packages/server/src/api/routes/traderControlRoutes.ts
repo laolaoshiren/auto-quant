@@ -506,6 +506,7 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
       mode: parsed.data.mode,
       /* **运行模式在创建时固定** —— 之后启动不再选择（见上面的说明）。 */
       dryRun: fixedDryRun,
+      telegramEnabled: parsed.data.telegramEnabled === true,
     });
 
     /*
@@ -615,6 +616,27 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
 
   app.patch('/api/traders/:id', authed, guard(async (body: unknown, request, reply) => {
     const id = idOf(request);
+    const parsed = TraderPatchSchema.safeParse(body);
+    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid trader', 400);
+    const current = traders.get(id);
+    if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}` });
+
+    // 快捷热切：仅切换 Telegram 开关时允许在任意运行状态（含启动中）即时落库生效，零阻塞
+    const patchKeys = Object.keys(parsed.data).filter(
+      (k) => parsed.data[k as keyof typeof parsed.data] !== undefined,
+    );
+    if (patchKeys.length === 1 && patchKeys[0] === 'telegramEnabled') {
+      const nextTg = Boolean(parsed.data.telegramEnabled);
+      traders.setTelegramEnabled(id, nextTg);
+      const updated = traders.get(id) ?? current;
+      return {
+        ...updated,
+        managedRiskProfile: managedRiskProfileOf(updated),
+        ...portfolioAiAssistFieldsOf(updated),
+        ...aiNativePresetModelField(updated),
+      };
+    }
+
     /*
      * ⚠️ "启动中"仍必须拦（2026-11-11 审查）：启动要十几秒，这期间 `isRunning`
      * 还是 false，改动会写进库，而正在启动的实例用的是启动那一刻读到的旧值。
@@ -626,10 +648,6 @@ export function registerTraderControlRoutes(ctx: RouteContext): void {
         .send({ error: '这台机器人正在启动（或正在取消启动），请稍等几秒再修改它的配置。' });
     }
     const isCurrentlyRunning = deps.manager.isRunning(id);
-    const parsed = TraderPatchSchema.safeParse(body);
-    if (!parsed.success) throw new AppError(parsed.error.issues[0]?.message ?? 'Invalid trader', 400);
-    const current = traders.get(id);
-    if (!current) return reply.code(404).send({ error: `找不到机器人 ${id}` });
 
     const isNativeCurrent = isAiNative(current.mode);
     const currentDryRun = current.dryRun ?? true;

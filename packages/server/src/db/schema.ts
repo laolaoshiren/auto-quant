@@ -1331,6 +1331,16 @@ UPDATE ai_models
 CREATE INDEX IF NOT EXISTS idx_ai_models_provider_id ON ai_models(provider_id);
 `;
 
+/**
+ * Migration 30: 机器人级 Telegram 通知与交互按需开关（`traders.telegram_enabled`）。
+ *
+ * - 零重建表，增量 `ALTER TABLE` 幂等落库，所有存量机器人默认 `0`（静默不打扰）；
+ * - 仅打开该开关的机器人才会推送 Telegram 通知并在 Telegram 机器人指令/列表/赛马中响应。
+ */
+const M30_TRADER_TELEGRAM_ENABLED = /* sql */ `
+ALTER TABLE traders ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 0;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1373,4 +1383,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 27, name: 'trade-counterfactuals', sql: M27_TRADE_COUNTERFACTUALS },
   { version: 28, name: 'ai-native-evolution', sql: M28_AI_NATIVE_EVOLUTION },
   { version: 29, name: 'ai-providers', sql: M29_AI_PROVIDERS },
+  { version: 30, name: 'trader-telegram-enabled', sql: M30_TRADER_TELEGRAM_ENABLED },
 ];

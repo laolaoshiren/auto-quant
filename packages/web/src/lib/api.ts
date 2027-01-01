@@ -1106,6 +1106,8 @@ export interface TraderInput {
   portfolioAiAssist?: PortfolioAiAssistInput;
   /** 动量狙击（`momentum_sniper` · v2.0）可选 AI 指挥官终审开关（默认关闭 = 0 Token 纯算法狙击）。 */
   sniperAiConfirm?: SniperAiConfirmInput;
+  /** 是否开启该机器人的 Telegram 通知与交互响应（默认 false，按需开启）。 */
+  telegramEnabled?: boolean;
 }
 
 export interface AiNativeBoundsInput {

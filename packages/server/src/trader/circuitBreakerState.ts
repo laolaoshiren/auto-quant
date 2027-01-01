@@ -104,7 +104,7 @@ function syncInitialEquityOnTransfer(
 }
 
 function emitTransferHighWaterNotice(
-  ctx: Pick<CircuitBreakerStateContext, 'traderName' | 'emit' | 'isDryRun'>,
+  ctx: Pick<CircuitBreakerStateContext, 'traderId' | 'traderName' | 'emit' | 'isDryRun'>,
   appliedCount: number,
   deltaUsd: number,
   previousHwm: number,
@@ -124,6 +124,7 @@ function emitTransferHighWaterNotice(
     );
   }
   getTelegramNotifier()?.notifyFundTransfer({
+    traderId: ctx.traderId,
     traderName: ctx.traderName,
     dryRun: ctx.isDryRun,
     netTransfer: deltaUsd,

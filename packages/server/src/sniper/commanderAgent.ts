@@ -65,6 +65,7 @@ import {
   type PersistedSniperPositionPlan,
   type PersistedSniperState,
 } from './stateStore.js';
+import { readSniperJournalFileTail } from './workspaceFiles.js';
 
 export type SniperWakeTriggerKind =
   | 'radar_hit'
@@ -145,7 +146,7 @@ export const SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT = [
   '  2. `POSITION_EVENT`：30s 机械守卫触发了 TP1 落袋转 BE+、Shelf2 锁 TP1、限价成交/踏空撤单或止损/止盈平仓，唤醒你复盘记录；',
   '  3. `HOURLY_HEARTBEAT`：整点定时汇报（每小时一次），快速巡检账户与 BTC/ETH/SOL 大盘，输出简洁 2–4 行中文播报；',
   '  4. `STARTUP_CHECK / MANUAL_TRIGGER`：启动或人工巡检。',
-  '- 你拥有**连续持久化多轮上下文**（记得前几分钟的暂缓理由、刚平仓的盈亏教训与整点观察），同时配有跨压缩保留的交易日记工具（`get_recent_journal` / `record_journal_note`）。',
+  '- 你拥有**连续持久化多轮上下文**（自动滚动压缩 + 磁盘归档，完整记得前几分钟的暂缓理由、刚平仓的盈亏教训与整点观察），同时配有跨压缩保留的持久化日记与自进化守则工具（`get_recent_journal` / `record_journal_note` / `update_sniper_lessons`），并自动同步写入项目目录的 `journal.md` / `lessons.md` / `context-summary.md`。',
   '',
   '## V2 铁律与自主工具工作流（必须严格执行）',
   '### 情况 A：收到 `RADAR_HIT`（雷达命中 A+ 标的）',
@@ -170,7 +171,7 @@ export const SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT = [
   '- 调 `get_account_status` + `get_live_tape(["BTCUSDT", "ETHUSDT", "SOLUSDT"])`（若有在途持仓或限价挂单顺便核查其最新盘面），然后输出简洁 2–4 行中文整点播报（系统健康、权益/连亏/热力、大盘脉动、持仓浮盈或空仓待命），切勿无事生非乱下单！',
   '',
   '### 情况 C：收到 `POSITION_EVENT`（TP1/Shelf2/平仓/限价成交或撤单）',
-  '- 调 `get_account_status` 核对最新权益与冷却状态，调 `record_journal_note(kind="post_mortem")` 记录简明复盘教训（平仓盈亏、是否连亏降档冷却、热力释放情况），再向用户输出简洁中文事件播报。',
+  '- 调 `get_account_status` 核对最新权益与冷却状态，调 `record_journal_note(kind="post_mortem")` 记录简明复盘教训（平仓盈亏、是否连亏降档冷却、热力释放情况）；若发现新的纸薄操纵币或可复用实盘规律，调 `update_sniper_lessons` 永久沉淀到 `lessons.md` / 雷达排雷黑名单，再向用户输出简洁中文事件播报。',
   '',
   '## 汇报风格',
   '最终回复用**简洁、诚实、高信息密度的中文**（2–6 行，直接报结论与关键价格/数据，禁止废话与说教）。',
@@ -314,13 +315,31 @@ const SNIPER_AGENT_TOOL_SPECS: readonly ToolSpec[] = [
   },
   {
     name: 'get_recent_journal',
-    description: '读取最近写入的持久化交易日记与当前活跃的 WAIT 观察备忘录。',
+    description: '读取最近写入的持久化交易日记（含磁盘 journal.md 归档）、当前活跃的 WAIT 观察备忘录，以及自进化守则与排雷黑名单（lessons.md）。',
     parameters: {
       type: 'object',
       properties: {
         limit: { type: 'integer', description: '返回最近条数（默认 12，最多 30）' },
       },
       required: [],
+    },
+  },
+  {
+    name: 'update_sniper_lessons',
+    description:
+      '复刻原版 Periodic Self-Sync：将实盘验证过的新教训写入持久化 lessons.md（跨上下文压缩与重启永不丢），或将纸薄/异常操纵币加入/移出 0-Token 雷达永久排雷黑名单。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['add_lesson', 'remove_lesson', 'exclude_symbol', 'unexclude_symbol'],
+          description: '更新类型',
+        },
+        lesson: { type: 'string', description: 'action=add_lesson/remove_lesson 时的简洁守则文本（≤180字）' },
+        symbol: { type: 'string', description: 'action=exclude_symbol/unexclude_symbol 时的合约标的，如 XYZUSDT' },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -1094,11 +1113,15 @@ export async function runSniperCommanderAgent(
                 shelf2TrailedAtMs: null,
               };
               sniperState.positions[sym] = plan;
-              appendSniperJournal(sniperState, {
-                kind: 'entry',
-                symbol: sym,
-                summary: `${side.toUpperCase()} @ ${actualEntry} (${plan.leverage}x, SL=${plan.initialSl}, TP1=${plan.tp1Price}, TP2=${plan.tp2Price}) — ${thesis}`,
-              });
+              appendSniperJournal(
+                sniperState,
+                {
+                  kind: 'entry',
+                  symbol: sym,
+                  summary: `${side.toUpperCase()} @ ${actualEntry} (${plan.leverage}x, SL=${plan.initialSl}, TP1=${plan.tp1Price}, TP2=${plan.tp2Price}) — ${thesis}`,
+                },
+                traderId,
+              );
               candidateUpdates.set(sym, {
                 status: 'entered',
                 aiAction: 'ENTER_NOW',
@@ -1151,11 +1174,15 @@ export async function runSniperCommanderAgent(
                 maxWaitMinutes: 120,
               };
               sniperState.pendingPlans[sym] = pendPlan;
-              appendSniperJournal(sniperState, {
-                kind: 'limit',
-                symbol: sym,
-                summary: `挂回踩限价 ${side.toUpperCase()} @ ${pendPlan.limitPrice} (${pendPlan.leverage}x, SL=${pendPlan.initialSl}, TP1=${pendPlan.tp1Price}) — ${thesis}`,
-              });
+              appendSniperJournal(
+                sniperState,
+                {
+                  kind: 'limit',
+                  symbol: sym,
+                  summary: `挂回踩限价 ${side.toUpperCase()} @ ${pendPlan.limitPrice} (${pendPlan.leverage}x, SL=${pendPlan.initialSl}, TP1=${pendPlan.tp1Price}) — ${thesis}`,
+                },
+                traderId,
+              );
               candidateUpdates.set(sym, {
                 status: 'limit_placed',
                 aiAction: 'ENTER_LIMIT',
@@ -1213,7 +1240,7 @@ export async function runSniperCommanderAgent(
         executionLog.push(res);
         if (res.status === 'ok' || res.status === 'skipped') {
           delete sniperState.pendingPlans[sym];
-          appendSniperJournal(sniperState, { kind: 'note', symbol: sym, summary: `撤限价单：${reason}` });
+          appendSniperJournal(sniperState, { kind: 'note', symbol: sym, summary: `撤限价单：${reason}` }, traderId);
         }
         resultObj = { ok: res.status === 'ok', detail: res.detail };
         summary = `撤单 ${sym}: ${res.status}`;
@@ -1228,11 +1255,15 @@ export async function runSniperCommanderAgent(
             : rawKind === 'reject'
               ? 'reject'
               : 'note';
-        appendSniperJournal(sniperState, {
-          kind: journalKind,
-          symbol: sym,
-          summary: watchCond ? `${noteSummary}（观察条件：${watchCond}）` : noteSummary,
-        });
+        appendSniperJournal(
+          sniperState,
+          {
+            kind: journalKind,
+            symbol: sym,
+            summary: watchCond ? `${noteSummary}（观察条件：${watchCond}）` : noteSummary,
+          },
+          traderId,
+        );
         if (sym && rawKind === 'wait') {
           sniperState.stats.aiWaits += 1;
           const hit = hitMap.get(sym);
@@ -1261,6 +1292,7 @@ export async function runSniperCommanderAgent(
         summary = `记日记[${rawKind}] ${sym ?? ''} ${noteSummary.slice(0, 48)}`;
       } else if (name === 'get_recent_journal') {
         const limit = Math.max(1, Math.min(30, Number(parsed.limit ?? 12) || 12));
+        const diskTail = readSniperJournalFileTail(traderId, limit);
         resultObj = {
           ok: true,
           journal: sniperState.journal.slice(-limit).map((j) => ({
@@ -1269,6 +1301,7 @@ export async function runSniperCommanderAgent(
             symbol: j.symbol,
             summary: j.summary,
           })),
+          diskJournalLines: diskTail.length > sniperState.journal.length ? diskTail : undefined,
           activeWatchNotes: Object.values(sniperState.watchNotes).map((w) => ({
             symbol: w.symbol,
             side: w.side,
@@ -1276,8 +1309,44 @@ export async function runSniperCommanderAgent(
             note: w.note,
             ageMin: Math.max(0, Math.round((nowMs - w.atMs) / 60_000)),
           })),
+          lessons: sniperState.lessons,
+          excludedSymbols: sniperState.excludedSymbols,
         };
-        summary = `读取日记 ${Math.min(limit, sniperState.journal.length)} 条`;
+        summary = `读取日记 ${Math.min(limit, sniperState.journal.length)} 条 · 守则 ${sniperState.lessons.length} 条`;
+      } else if (name === 'update_sniper_lessons') {
+        const action = String(parsed.action ?? '').trim();
+        if (action === 'add_lesson') {
+          const text = String(parsed.lesson ?? '').trim().slice(0, 180);
+          if (!text) throw new Error('lesson 不能为空');
+          if (!sniperState.lessons.includes(text)) {
+            sniperState.lessons = [...sniperState.lessons, text].slice(-25);
+          }
+          appendSniperJournal(sniperState, { kind: 'note', symbol: null, summary: `沉淀守则：${text}` }, traderId);
+          resultObj = { ok: true, lessonsCount: sniperState.lessons.length, lessons: sniperState.lessons };
+          summary = `新增守则(${sniperState.lessons.length}): ${text.slice(0, 48)}`;
+        } else if (action === 'remove_lesson') {
+          const text = String(parsed.lesson ?? '').trim();
+          const before = sniperState.lessons.length;
+          sniperState.lessons = sniperState.lessons.filter((l) => l !== text && !l.includes(text));
+          resultObj = { ok: true, removed: before - sniperState.lessons.length, lessonsCount: sniperState.lessons.length };
+          summary = `移除守则 ${before - sniperState.lessons.length} 条`;
+        } else if (action === 'exclude_symbol') {
+          const sym = normalizeSymbol(String(parsed.symbol ?? ''));
+          if (!sym) throw new Error('symbol 不能为空');
+          if (!sniperState.excludedSymbols.includes(sym)) {
+            sniperState.excludedSymbols = [...sniperState.excludedSymbols, sym].slice(-40);
+          }
+          appendSniperJournal(sniperState, { kind: 'reject', symbol: sym, summary: `加入雷达永久排雷黑名单` }, traderId);
+          resultObj = { ok: true, excludedSymbols: sniperState.excludedSymbols };
+          summary = `永久排雷 ${sym}`;
+        } else if (action === 'unexclude_symbol') {
+          const sym = normalizeSymbol(String(parsed.symbol ?? ''));
+          sniperState.excludedSymbols = sniperState.excludedSymbols.filter((s) => s !== sym);
+          resultObj = { ok: true, excludedSymbols: sniperState.excludedSymbols };
+          summary = `移出排雷 ${sym}`;
+        } else {
+          throw new Error(`未知 action：${action}`);
+        }
       } else {
         resultObj = { ok: false, error: `未知工具：${name}` };
         summary = `未知工具 ${name}`;
@@ -1298,17 +1367,20 @@ export async function runSniperCommanderAgent(
     return JSON.stringify(resultObj);
   };
 
-  // 构建持久化前缀 + 当前事件唤醒消息
+  // 构建持久化前缀（挂载压缩摘要 + 自进化 lessons.md 守则，保持 systemPrompt 100% 静态高缓存命中）+ 当前事件唤醒消息
   const persistedCtx = readSniperContext(traderId);
   const systemPrompt = SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT;
   const userEventText = buildWakeEventMessage(input, nowMs);
   const messages: ChatMessage[] = [
-    ...buildSniperConversationPrefix(systemPrompt, persistedCtx),
+    ...buildSniperConversationPrefix(systemPrompt, persistedCtx, {
+      lessons: sniperState.lessons,
+      excludedSymbols: sniperState.excludedSymbols,
+    }),
     { role: 'user', content: userEventText },
   ];
 
   const ac = new AbortController();
-  const timeoutMs = Math.max(15_000, Math.min(180_000, timeoutSeconds * 1000));
+  const timeoutMs = Math.max(15_000, Math.min(360_000, timeoutSeconds * 1000));
   const timer = setTimeout(() => ac.abort(new Error('Solo Commander V2 多轮工具研判超时')), timeoutMs);
   const onParentAbort = () => ac.abort(signal?.reason);
   if (signal) {
@@ -1322,6 +1394,7 @@ export async function runSniperCommanderAgent(
   let cachedTokens: number | null = null;
   let reasoningTokens: number | null = null;
   let finalReport = '';
+  let agentErrorMsg: string | null = null;
   const maxRounds = trigger === 'hourly_heartbeat' ? 4 : 8;
   const maxToolCalls = trigger === 'hourly_heartbeat' ? 6 : 16;
   let toolCallsUsed = 0;
@@ -1404,6 +1477,7 @@ export async function runSniperCommanderAgent(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    agentErrorMsg = msg;
     finalReport = `AI 指挥官本轮研判中断（${msg.slice(0, 120)}），已有持仓继续由 30s 机械守卫保护，待下轮事件自动恢复。`;
   } finally {
     clearTimeout(timer);
@@ -1419,29 +1493,50 @@ export async function runSniperCommanderAgent(
           : 'Solo Commander V2 巡检完毕，保持待命。';
   }
 
-  // 若整点播报成功输出，记入持久化日记
-  if (trigger === 'hourly_heartbeat') {
-    appendSniperJournal(sniperState, {
-      kind: 'heartbeat',
-      symbol: null,
-      summary: finalReport.replace(/\s+/g, ' ').slice(0, 220),
-    });
+  // 若整点播报成功输出，记入持久化日记与磁盘 journal.md
+  if (trigger === 'hourly_heartbeat' && !agentErrorMsg) {
+    appendSniperJournal(
+      sniperState,
+      {
+        kind: 'heartbeat',
+        symbol: null,
+        summary: finalReport.replace(/\s+/g, ' ').slice(0, 220),
+      },
+      traderId,
+    );
   }
 
-  // 持久化本轮上下文（保存紧凑工具轨迹 + 完整 AI 结论），超预算自动滚动压缩
-  const compactToolHeader =
-    toolTrace.length > 0
-      ? `[已调用工具(${toolTrace.length}): ${toolTrace.map((t) => `${t.tool}(${t.resultSummary.slice(0, 50)})`).join(' → ')}]\n`
-      : '';
-  await appendAndCompactSniperContext({
-    traderId,
-    persisted: persistedCtx,
-    userEventText,
-    assistantTurnText: `${compactToolHeader}${finalReport}`,
-    model,
-    signal,
-    nowMs,
-  });
+  // 持久化本轮上下文（保留关键工具数字轨迹 + AI 结论，超预算先归档磁盘再自动滚动压缩）；
+  // 若本轮因瞬态网关故障中途报错且未下任何单，则不往连续记忆里注入报错噪音，保持前缀干净供下轮无损重试！
+  const shouldPersistTurn = !agentErrorMsg || entriesPlaced > 0 || limitsPlaced > 0;
+  if (shouldPersistTurn) {
+    const compactToolHeader =
+      toolTrace.length > 0
+        ? `[已调用工具(${toolTrace.length}): ${toolTrace
+            .slice(0, 12)
+            .map((t) => `${t.tool}(${t.resultSummary.slice(0, 110)})`)
+            .join(' → ')}]\n`
+        : '';
+    await appendAndCompactSniperContext({
+      traderId,
+      persisted: persistedCtx,
+      userEventText,
+      assistantTurnText: `${compactToolHeader}${finalReport}`,
+      model,
+      signal,
+      nowMs,
+    });
+  } else {
+    appendSniperJournal(
+      sniperState,
+      {
+        kind: 'note',
+        symbol: null,
+        summary: `本轮 AI 调用瞬态异常（已隔离未污染上下文）：${(agentErrorMsg ?? '未知异常').slice(0, 160)}`,
+      },
+      traderId,
+    );
+  }
 
   return {
     finalReport,

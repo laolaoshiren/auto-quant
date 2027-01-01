@@ -303,55 +303,7 @@ test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适�
     quietEndHourBeijing: 8,
   });
 
-  // 1. 开仓通知：走极速 sendMessage 动态文字卡，带精确 focus:pos:21 回调
-  assert.equal(
-    notifier.notifyPositionOpen({
-      traderId: 21,
-      traderName: '印钞机 <A&B>',
-      dryRun: false,
-      symbol: 'SOLUSDT',
-      side: 'short',
-      leverage: 15,
-      entryPrice: 65.96467644846301,
-      notionalUsd: 185.4,
-      stopLoss: 67.2839,
-      takeProfit: 60.0,
-      equity: 42.85,
-    }),
-    true,
-  );
-
-  // 2. 平仓通知：保留单焦点战报海报 + 动态语义标题（🎯 止盈命中）
-  assert.equal(
-    notifier.notifyTradeClosed({
-      traderId: 21,
-      traderName: '印钞机',
-      dryRun: false,
-      symbol: 'BTCUSDT',
-      side: 'short',
-      leverage: 17,
-      netPnl: 5.32,
-      fee: 0.185,
-      closeReason: 'take_profit',
-      holdMinutes: 192,
-      equity: 48.17,
-    }),
-    true,
-  );
-
-  // 3. 入金校准通知
-  assert.equal(
-    notifier.notifyFundTransfer({
-      traderName: '印钞机',
-      netTransfer: 60,
-      previousHwm: 42.85,
-      nextHwm: 102.85,
-      equity: 102.85,
-    }),
-    true,
-  );
-
-  // 4. 每日早报：走极速 sendMessage，聚焦主机器人并附按需简报图按钮
+  // 准备已开启 TG 开关的测试机器人（按需订阅新机制）
   const model = aiModels.create({
     provider: 'openai',
     label: 'm',
@@ -372,6 +324,7 @@ test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适�
     initialEquity: 40,
     dryRun: false,
     mode: 'ai_managed',
+    telegramEnabled: true,
   });
   const paperTrader = traders.create({
     name: '纯量化对照 · 进取',
@@ -382,10 +335,61 @@ test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适�
     initialEquity: 100,
     dryRun: true,
     mode: 'quant',
+    telegramEnabled: true,
   });
   traders.setStatus(liveTrader.id, 'running');
   traders.setStatus(paperTrader.id, 'running');
 
+  // 1. 开仓通知：走极速 sendMessage 动态文字卡，带精确 focus:pos:<id> 回调
+  assert.equal(
+    notifier.notifyPositionOpen({
+      traderId: liveTrader.id,
+      traderName: '印钞机 <A&B>',
+      dryRun: false,
+      symbol: 'SOLUSDT',
+      side: 'short',
+      leverage: 15,
+      entryPrice: 65.96467644846301,
+      notionalUsd: 185.4,
+      stopLoss: 67.2839,
+      takeProfit: 60.0,
+      equity: 42.85,
+    }),
+    true,
+  );
+
+  // 2. 平仓通知：保留单焦点战报海报 + 动态语义标题（🎯 止盈命中）
+  assert.equal(
+    notifier.notifyTradeClosed({
+      traderId: liveTrader.id,
+      traderName: '印钞机',
+      dryRun: false,
+      symbol: 'BTCUSDT',
+      side: 'short',
+      leverage: 17,
+      netPnl: 5.32,
+      fee: 0.185,
+      closeReason: 'take_profit',
+      holdMinutes: 192,
+      equity: 48.17,
+    }),
+    true,
+  );
+
+  // 3. 入金校准通知
+  assert.equal(
+    notifier.notifyFundTransfer({
+      traderId: liveTrader.id,
+      traderName: '印钞机',
+      netTransfer: 60,
+      previousHwm: 42.85,
+      nextHwm: 102.85,
+      equity: 102.85,
+    }),
+    true,
+  );
+
+  // 4. 每日早报：走极速 sendMessage，聚焦主机器人并附按需简报图按钮
   const bj0900 = Date.parse('2026-12-05T01:00:00.000Z');
   assert.equal(await notifier.maybeSendDailyReport(bj0900), true);
   await notifier.flushForTest();
@@ -413,7 +417,7 @@ test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适�
   assert.ok(!sent[0]!.text.includes('$185'), '开仓推送不得直接裸展示名义价值 $185');
   assert.ok(!sent[0]!.text.includes('65.96467644846301'));
   assert.ok(sent[0]!.text.includes('✨ 4.5R'), '高盈亏比应触发 ✨ 动态标注');
-  assert.ok(sent[0]!.markupJson.includes('focus:pos:21'), '开仓按钮应精准跳转该机器人持仓');
+  assert.ok(sent[0]!.markupJson.includes(`focus:pos:${liveTrader.id}`), '开仓按钮应精准跳转该机器人持仓');
   assert.ok(sent[0]!.markupJson.includes('"style":"primary"'), '主跳转按钮应带原生 primary 着色');
 
   // 平仓校验（动态语义结果标题 + 下拉第 2 行含手续费与权益 + 精确跳转回调）
@@ -423,7 +427,7 @@ test('TelegramNotifier 开仓与早报走原生 sendRichMessage 且首两行适�
     sent[1]!.text.includes('费 $0.18') && sent[1]!.text.includes('$48.17'),
     `平仓下拉第 2 行应含手续费与权益，实际：${sent[1]!.text}`,
   );
-  assert.ok(sent[1]!.markupJson.includes('focus:trades:21'));
+  assert.ok(sent[1]!.markupJson.includes(`focus:trades:${liveTrader.id}`));
 
   // 入金校验（原生 sendRichMessage + 下拉第 2 行直显余额与水位）
   assert.equal(sent[2]!.method, 'sendRichMessage');
@@ -566,7 +570,7 @@ test('TelegramNotifier sendRichMessage 返回 400 自动无损降级为经典 HT
   assert.deepEqual(nm, { ok: true, notModified: true });
 });
 
-test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟盘且不污染告警去重与 Token', async () => {
+test('TelegramNotifier 按机器人 telegramEnabled 开关按需推送：关闭静默不污染告警去重，开启立即放行含动量狙击播报', async () => {
   const sent: Array<{ method: string; text: string }> = [];
   const notifier = new TelegramNotifier(vault, {
     fetchImpl: async (url, init) => {
@@ -589,38 +593,62 @@ test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟�
     },
   });
 
-  const saved = notifier.saveSettings({
+  notifier.saveSettings({
     enabled: true,
-    botToken: '123456789:LIVE_ONLY_SECRET_XYZ',
+    botToken: '123456789:OPTIN_SECRET_XYZ',
     chatId: '987654321',
-    liveOnly: true,
+    liveOnly: true, // 即便历史配置残留 liveOnly=true，新架构严格以机器人级 telegramEnabled 为准
     events: { fills: true, alerts: true, transfers: true, dailyReport: true },
     dailyReportHourBeijing: 8,
     quietHoursEnabled: false,
     quietStartHourBeijing: 23,
     quietEndHourBeijing: 8,
   });
-  assert.equal(saved.liveOnly, true);
-  assert.equal(notifier.isLiveOnly(), true);
 
-  // 省略 liveOnly 重新保存时保留原值，且保留加密 Token
-  const preserved = notifier.saveSettings({
-    enabled: true,
-    chatId: '987654321',
-    events: { fills: true, alerts: true, transfers: true, dailyReport: true },
-    dailyReportHourBeijing: 9,
-    quietHoursEnabled: false,
-    quietStartHourBeijing: 23,
-    quietEndHourBeijing: 8,
+  const model = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
   });
-  assert.equal(preserved.liveOnly, true);
-  assert.equal(preserved.hasBotToken, true);
+  const mutedBot = traders.create({
+    name: '静默测试机',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 100,
+    dryRun: true,
+    mode: 'portfolio_quant',
+    telegramEnabled: false,
+  });
+  const sniperBot = traders.create({
+    name: '动量狙击 · DS4.1 Flash',
+    exchangeAccountId: null,
+    aiModelId: model.id,
+    strategyId: null,
+    cycleIntervalMinutes: 60,
+    initialEquity: 300,
+    paperStartingBalance: 300,
+    dryRun: true,
+    mode: 'momentum_sniper',
+    telegramEnabled: true,
+  });
+  traders.setStatus(mutedBot.id, 'running');
+  traders.setStatus(sniperBot.id, 'running');
 
-  // 1) 模拟盘开/平仓、告警、划转全部被静默拦截
+  const now = Date.parse('2026-12-07T02:00:00.000Z'); // 北京时间 10:00
+
+  // 1) 未开启 TG 开关的机器人全部被静默拦截，且不污染告警去重表
   assert.equal(
     notifier.notifyPositionOpen({
-      traderId: 26,
-      traderName: '模拟一号',
+      traderId: mutedBot.id,
+      traderName: mutedBot.name,
       dryRun: true,
       symbol: 'ETHUSDT',
       side: 'long',
@@ -629,14 +657,14 @@ test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟�
       notionalUsd: 30,
       stopLoss: 1450,
       takeProfit: 1600,
-      equity: 50,
+      equity: 100,
     }),
     false,
   );
   assert.equal(
     notifier.notifyTradeClosed({
-      traderId: 26,
-      traderName: '模拟一号',
+      traderId: mutedBot.id,
+      traderName: mutedBot.name,
       dryRun: true,
       symbol: 'ETHUSDT',
       side: 'long',
@@ -645,51 +673,93 @@ test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟�
       fee: 0.02,
       closeReason: 'stop_loss',
       holdMinutes: 30,
-      equity: 49.5,
+      equity: 99.5,
     }),
     false,
   );
-  const now = Date.parse('2026-12-07T02:00:00.000Z'); // 北京时间 10:00
   assert.equal(
-    notifier.notifyCriticalAlert('breaker:shared', '模拟盘熔断', '回撤超限', now, { dryRun: true }),
+    notifier.notifyCriticalAlert('breaker:shared', '静默机熔断', '回撤超限', now, {
+      traderId: mutedBot.id,
+      dryRun: true,
+    }),
     false,
   );
   assert.equal(
     notifier.notifyFundTransfer({
-      traderName: '模拟一号',
+      traderId: mutedBot.id,
+      traderName: mutedBot.name,
       dryRun: true,
       netTransfer: 50,
-      previousHwm: 50,
-      nextHwm: 100,
-      equity: 100,
+      previousHwm: 100,
+      nextHwm: 150,
+      equity: 150,
     }),
     false,
   );
   await notifier.flushForTest();
-  assert.equal(sent.length, 0, '模拟盘主动推送应全部被静默');
+  assert.equal(sent.length, 0, '关闭 TG 开关的机器人主动推送应全部被静默');
 
-  // 2) 同 dedupKey 实盘告警不应被之前被拦截的模拟盘告警污染去重表
+  // 2) 开启 TG 开关的模拟盘机器人（含动量狙击整点播报）全部正常放行，且同 dedupKey 告警不受静默机污染
   assert.equal(
-    notifier.notifyCriticalAlert('breaker:shared', '实盘熔断', '回撤超限', now + 10_000, { dryRun: false }),
+    notifier.notifyCriticalAlert('breaker:shared', '狙击机告警', '测试穿透', now + 10_000, {
+      traderId: sniperBot.id,
+      dryRun: true,
+    }),
     true,
   );
   assert.equal(
     notifier.notifyPositionOpen({
-      traderId: 21,
-      traderName: '印钞机',
-      dryRun: false,
+      traderId: sniperBot.id,
+      traderName: sniperBot.name,
+      dryRun: true,
       symbol: 'BTCUSDT',
       side: 'long',
-      leverage: 10,
-      entryPrice: 47000,
-      notionalUsd: 100,
-      stopLoss: 46000,
-      takeProfit: 49000,
-      equity: 62,
+      leverage: 6,
+      entryPrice: 90000,
+      notionalUsd: 180,
+      stopLoss: 88000,
+      takeProfit: 96000,
+      equity: 300,
     }),
     true,
   );
-  // 全局事件排雷雷达不受 liveOnly 屏蔽
+  assert.equal(
+    notifier.notifySniperUpdate(
+      {
+        traderId: sniperBot.id,
+        traderName: sniperBot.name,
+        dryRun: true,
+        trigger: 'hourly_heartbeat',
+        profileLabel: '平衡 · V2原版',
+        cooldownActive: false,
+        equityUsd: 300,
+        openCount: 0,
+        pendingCount: 0,
+        heatPct: 0,
+        maxHeatPct: 12,
+        btcPrice: 89500,
+        btcChg1hPct: 0.42,
+        reportText: '整点播报：系统健康，权益 300.00 U，BTC 横盘整理，当前空仓等待 A+ 信号。',
+      },
+      now + 20_000,
+    ),
+    true,
+  );
+  await notifier.flushForTest();
+  assert.equal(sent.length, 3);
+  assert.ok(sent[2]!.text.includes('整点播报'));
+  assert.ok(sent[2]!.text.includes('300.00'));
+
+  // 3) 每日早报只包含开启 TG 开关的机器人，彻底屏蔽静默机
+  sent.length = 0;
+  assert.equal(await notifier.maybeSendDailyReport(now), true);
+  await notifier.flushForTest();
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0]!.text.includes('动量狙击 · DS4.1 Flash'));
+  assert.ok(!sent[0]!.text.includes('静默测试机'), '每日早报不得混入未开启 TG 开关的机器人');
+
+  // 4) 全部机器人关闭 TG 开关后，事件雷达与每日早报均保持完全静默
+  traders.setTelegramEnabled(sniperBot.id, false);
   assert.equal(
     notifier.notifyMarketEvent(
       {
@@ -711,77 +781,8 @@ test('TelegramNotifier liveOnly=true 仅推送实盘主动通知、静默模拟�
       },
       now,
     ),
-    true,
+    false,
   );
-  await notifier.flushForTest();
-  assert.equal(sent.length, 3);
-
-  // 3) 每日早报：仅存在模拟盘时不推送且不占当日已发标记
-  const model = aiModels.create({
-    provider: 'openai',
-    label: 'm',
-    model: 'gpt-4o',
-    baseUrl: '',
-    apiKeyEnc: '',
-    temperature: 0.2,
-    maxTokens: 4096,
-    timeoutSeconds: 60,
-    maxRetries: 2,
-  });
-  const paperTrader = traders.create({
-    name: '测试模拟机',
-    exchangeAccountId: null,
-    aiModelId: model.id,
-    strategyId: null,
-    cycleIntervalMinutes: 15,
-    initialEquity: 50,
-    dryRun: true,
-    mode: 'ai_native',
-  });
-  traders.setStatus(paperTrader.id, 'running');
-  settings.set('telegram_active_trader_id', String(paperTrader.id));
-
-  sent.length = 0;
-  assert.equal(await notifier.maybeSendDailyReport(now), false);
-
-  // 新增实盘机器人后，当日早报正常发出且只包含实盘、不含模拟盘
-  const liveTrader = traders.create({
-    name: '印钞机',
-    exchangeAccountId: null,
-    aiModelId: model.id,
-    strategyId: null,
-    cycleIntervalMinutes: 15,
-    initialEquity: 50,
-    dryRun: false,
-    mode: 'ai_managed',
-  });
-  traders.setStatus(liveTrader.id, 'running');
-  assert.equal(await notifier.maybeSendDailyReport(now), true);
-  await notifier.flushForTest();
-  assert.equal(sent.length, 1);
-  assert.ok(sent[0]!.text.includes('印钞机'));
-  assert.ok(!sent[0]!.text.includes('测试模拟机'), 'liveOnly 早报不应混入模拟盘机器人');
-
-  // 4) setLiveOnly 原地切回 false 不丢失 Bot Token，模拟盘恢复可推
-  assert.equal(notifier.setLiveOnly(false), false);
-  assert.equal(notifier.getSettings().hasBotToken, true);
-  assert.equal(
-    notifier.notifyPositionOpen({
-      traderId: paperTrader.id,
-      traderName: '测试模拟机',
-      dryRun: true,
-      symbol: 'ETHUSDT',
-      side: 'long',
-      leverage: 3,
-      entryPrice: 1500,
-      notionalUsd: 30,
-      stopLoss: 1450,
-      takeProfit: 1600,
-      equity: 50,
-    }),
-    true,
-  );
-  await notifier.flushForTest();
 });
 
 test('TelegramNotifier 瞬态网络闪断与 429 自动退避重试补发，4xx 确定性错误不盲目重试', async () => {
@@ -840,9 +841,32 @@ test('TelegramNotifier 瞬态网络闪断与 429 自动退避重试补发，4xx 
     quietEndHourBeijing: 8,
   });
 
+  const retryModel = aiModels.create({
+    provider: 'openai',
+    label: 'm',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+  const retryBot = traders.create({
+    name: '印钞机',
+    exchangeAccountId: null,
+    aiModelId: retryModel.id,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 60,
+    dryRun: false,
+    mode: 'ai_managed',
+    telegramEnabled: true,
+  });
+
   assert.equal(
     notifier.notifyTradeClosed({
-      traderId: 21,
+      traderId: retryBot.id,
       traderName: '印钞机',
       dryRun: false,
       symbol: 'WLFIUSDT',
@@ -1024,21 +1048,46 @@ test('notifyV4RebalanceSummary 输出保证金优先单卡汇总、零 PNG、零
     quietEndHourBeijing: 8,
   });
 
-  // 1) liveOnly=true 拦截模拟盘调仓汇总
-  assert.equal(notifier.notifyV4RebalanceSummary(sampleInput, nowMs), false);
+  const rebalModel = aiModels.create({
+    provider: 'openai',
+    label: 'm-rebal',
+    model: 'gpt-4o',
+    baseUrl: '',
+    apiKeyEnc: '',
+    temperature: 0.2,
+    maxTokens: 4096,
+    timeoutSeconds: 60,
+    maxRetries: 2,
+  });
+  const rebalBot = traders.create({
+    name: 'V4 旗舰组合 <A&B>',
+    exchangeAccountId: null,
+    aiModelId: rebalModel.id,
+    strategyId: null,
+    cycleIntervalMinutes: 240,
+    initialEquity: 1000,
+    dryRun: false,
+    mode: 'portfolio_quant',
+    telegramEnabled: false,
+  });
+  const rebalInput = { ...sampleInput, traderId: rebalBot.id };
+
+  // 1) 未开启机器人级 TG 开关时拦截调仓汇总
+  assert.equal(notifier.notifyV4RebalanceSummary(rebalInput, nowMs), false);
+  traders.setTelegramEnabled(rebalBot.id, true);
   // 2) 免打扰时段（北京时间 00:30）拦截非危急调仓汇总
   const bj0030 = Date.parse('2026-12-28T16:30:00.000Z');
-  assert.equal(notifier.notifyV4RebalanceSummary({ ...sampleInput, dryRun: false }, bj0030), false);
-  // 3) 非免打扰实盘调仓汇总正常发出，走 sendRichMessage（绝不发 sendPhoto），并携带 focus 回调
-  assert.equal(notifier.notifyV4RebalanceSummary({ ...sampleInput, dryRun: false }, nowMs), true);
+  assert.equal(notifier.notifyV4RebalanceSummary({ ...rebalInput, dryRun: false }, bj0030), false);
+  // 3) 非免打扰调仓汇总正常发出，走 sendRichMessage（绝不发 sendPhoto），并携带 focus 回调
+  assert.equal(notifier.notifyV4RebalanceSummary({ ...rebalInput, dryRun: false }, nowMs), true);
   await notifier.flushForTest();
   assert.equal(sent.length, 1);
   assert.equal(sent[0]!.method, 'sendRichMessage', 'V4 调仓汇总必须零 PNG 走文字/富卡片通道');
   assert.ok(
     flattenRichMessageText(sent[0]!.body.rich_message as TelegramInputRichMessage).includes('[实盘]'),
   );
-  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes('focus:pos:42'));
-  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes('focus:ov:42'));
+  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes(`focus:pos:${rebalBot.id}`));
+  assert.ok(JSON.stringify(sent[0]!.body.reply_markup).includes(`focus:ov:${rebalBot.id}`));
 
   // 4) events.fills=false 时不推送
   notifier.saveSettings({
@@ -1051,30 +1100,21 @@ test('notifyV4RebalanceSummary 输出保证金优先单卡汇总、零 PNG、零
     quietStartHourBeijing: 23,
     quietEndHourBeijing: 8,
   });
-  assert.equal(notifier.notifyV4RebalanceSummary(sampleInput, nowMs), false);
+  assert.equal(notifier.notifyV4RebalanceSummary(rebalInput, nowMs), false);
 
   // 5) 每日早报聚焦 V4 组合量化机器人时附带 V4.5 档位、市场姿态、三引擎、回撤制动与未结资金费
-  const model = aiModels.create({
-    provider: 'openai',
-    label: 'm',
-    model: 'gpt-4o',
-    baseUrl: '',
-    apiKeyEnc: '',
-    temperature: 0.2,
-    maxTokens: 4096,
-    timeoutSeconds: 60,
-    maxRetries: 2,
-  });
   const v4Bot = traders.create({
     name: 'V4 早报测试组合',
     exchangeAccountId: null,
-    aiModelId: model.id,
+    aiModelId: rebalModel.id,
     strategyId: null,
     cycleIntervalMinutes: 240,
     initialEquity: 1000,
     dryRun: false,
     mode: 'portfolio_quant',
+    telegramEnabled: true,
   });
+  traders.setTelegramEnabled(rebalBot.id, false);
   traders.setAgentConfig(v4Bot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
   traders.setStatus(v4Bot.id, 'running');
   settings.set(
@@ -1138,6 +1178,7 @@ test('readV4TelegramSnapshot 挂单率与 Web /v4-state 同源、dryRun 回落�
     paperStartingBalance: 1000,
     dryRun: true,
     mode: 'portfolio_quant',
+    telegramEnabled: true,
   });
   settings.set(
     `v4_portfolio_state:${v4Paper.id}`,
@@ -1292,6 +1333,7 @@ test('readV4TelegramSnapshot 挂单率与 Web /v4-state 同源、dryRun 回落�
     initialEquity: 1000,
     dryRun: false,
     mode: 'portfolio_quant',
+    telegramEnabled: true,
   });
   const livePosId = positions.insert({
     traderId: v4Live.id,
@@ -1390,6 +1432,7 @@ test('V5 四引擎 flowAttn 快照、crisisBetaClampActive 护盾与分舱控波
     initialEquity: 1000,
     dryRun: false,
     mode: 'portfolio_quant',
+    telegramEnabled: true,
   });
   traders.setAgentConfig(v5Bot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
   traders.setStatus(v5Bot.id, 'running');

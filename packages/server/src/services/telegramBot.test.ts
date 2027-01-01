@@ -109,6 +109,7 @@ test('TelegramBotController 严格校验 chat_id 白名单、响应 /start 底�
       initialEquity: 100,
       dryRun: true,
       mode: 'quant',
+      telegramEnabled: true,
     });
 
     let stoppedId: number | null = null;
@@ -341,6 +342,7 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
       initialEquity: 40,
       dryRun: false,
       mode: 'ai_managed',
+      telegramEnabled: true,
     });
     const paperTrader = traders.create({
       name: '纯量化对照 · 进取',
@@ -351,6 +353,7 @@ test('TelegramBotController 单机器人默认聚焦、一键持久化切换、�
       initialEquity: 100,
       dryRun: true,
       mode: 'quant',
+      telegramEnabled: true,
     });
 
     // 为实盘插入一笔已保本空单，为模拟盘插入一笔锁盈多单与一笔已平仓记录
@@ -681,6 +684,7 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
       initialEquity: 50,
       dryRun: true,
       mode: 'ai_native',
+      telegramEnabled: true,
     });
     const botB = traders.create({
       name: 'AI 原生 · Hy4 Flash',
@@ -691,6 +695,7 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
       initialEquity: 50,
       dryRun: true,
       mode: 'ai_native',
+      telegramEnabled: true,
     });
 
     // 为 botB 插入一笔 TP=null 的限价挂单（追踪止盈）
@@ -886,8 +891,7 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
     );
     assert.equal(getTelegramRichTheme(), 'pills');
 
-    // /notify 打开推送范围选择器 → 切仅实盘 → 控制抽屉内 notify:toggle:manage 切回全部
-    assert.equal(notifier.isLiveOnly(), false);
+    // /notify 打开按机器人 TG 订阅管理面板 → 点击关闭 botB → 验证落库生效且 /race 不再展示 botB → 再点恢复
     sent.length = 0;
     await controller.handleUpdate(
       { update_id: 310, message: { message_id: 310, date: nowSec, chat: { id: 10001 }, text: '/notify' } },
@@ -895,28 +899,16 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
       '10001',
       nowSec,
     );
-    assert.ok(sent[1]!.text.includes('主动推送范围'));
+    assert.ok(sent[1]!.text.includes('机器人 TG 按需订阅'));
     assert.ok(!JSON.stringify(sent[1]!.body.rich_message).includes('"type":"marked"'));
 
     sent.length = 0;
     await controller.handleUpdate(
       {
         update_id: 311,
-        callback_query: { id: 'cb-live', data: 'notify:set:live', message: { message_id: 310, chat: { id: 10001 } } },
-      },
-      '123:TOKEN',
-      '10001',
-      nowSec,
-    );
-    assert.equal(notifier.isLiveOnly(), true);
-
-    sent.length = 0;
-    await controller.handleUpdate(
-      {
-        update_id: 312,
         callback_query: {
-          id: 'cb-ntog',
-          data: 'notify:toggle:manage',
+          id: 'cb-botb-off',
+          data: `notify:bot:${botB.id}`,
           message: { message_id: 310, chat: { id: 10001 } },
         },
       },
@@ -924,7 +916,44 @@ test('TelegramBotController /race 三 Tab 原地切换、同前缀赛马机消�
       '10001',
       nowSec,
     );
-    assert.equal(notifier.isLiveOnly(), false);
+    assert.equal(traders.get(botB.id)?.telegramEnabled, false);
+
+    // 关闭后，尝试通过历史按钮切到 botB 或启停 botB 必须被拦下
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 312,
+        callback_query: {
+          id: 'cb-sw-disabled',
+          data: `sw:ov:${botB.id}`,
+          message: { message_id: 310, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.ok(
+      sent.some((c) => c.method === 'answerCallbackQuery' && String(c.body.text ?? '').includes('未开启 TG')),
+      '未开启 TG 开关的机器人应被交互拦截',
+    );
+
+    // 再次点击恢复 botB 的 TG 开关
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 313,
+        callback_query: {
+          id: 'cb-botb-on',
+          data: `notify:bot:${botB.id}`,
+          message: { message_id: 310, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.equal(traders.get(botB.id)?.telegramEnabled, true);
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });
@@ -976,6 +1005,7 @@ test('TelegramBotController V4.5 机构组合总览/持仓/简报/赛马展示�
       initialEquity: 1000,
       dryRun: true,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
     traders.setAgentConfig(v4Trader.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
 
@@ -1326,6 +1356,7 @@ test('TelegramBotController 模拟盘净值/累计盈亏与实时未结资金费
       paperStartingBalance: 1000,
       dryRun: true,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
     const liveV4 = traders.create({
       name: 'V4 实盘零双计',
@@ -1336,6 +1367,7 @@ test('TelegramBotController 模拟盘净值/累计盈亏与实时未结资金费
       initialEquity: 1000,
       dryRun: false,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
 
     const nowMs = Date.now();
@@ -1467,6 +1499,7 @@ test('TelegramBotController V5 四引擎文案 + crisisBetaClampActive 护盾与
       initialEquity: 1000,
       dryRun: true,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
     traders.setAgentConfig(v5CrisisBot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
     settings.set(
@@ -1541,6 +1574,7 @@ test('TelegramBotController V5 四引擎文案 + crisisBetaClampActive 护盾与
       initialEquity: 1000,
       dryRun: true,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
     traders.setAgentConfig(v5CalmBot.id, JSON.stringify({ managedRiskProfile: 'adaptive' }));
     settings.set(
@@ -1585,6 +1619,7 @@ test('TelegramBotController V5 四引擎文案 + crisisBetaClampActive 护盾与
       initialEquity: 1000,
       dryRun: true,
       mode: 'portfolio_quant',
+      telegramEnabled: true,
     });
     settings.set(
       `v4_portfolio_state:${legacyV2Bot.id}`,
@@ -1676,6 +1711,122 @@ test('TelegramBotController V5 四引擎文案 + crisisBetaClampActive 护盾与
       assert.equal(htmlOut.includes('四引擎'), false);
       assert.equal(htmlOut.includes('错向贝塔护盾触发'), false);
     }
+  } finally {
+    closeDb();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TelegramBotController 严格按机器人级 telegramEnabled 隔离响应，并支持动量狙击总览遥测', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aq-tgbot-optin-'));
+  try {
+    initDb(join(dir, 'test.sqlite'));
+    const vault = new Vault(randomBytes(32));
+    const sent: Array<ReturnType<typeof parseMockTelegramCall>> = [];
+    const notifier = new TelegramNotifier(vault, {
+      fetchImpl: async (url, init) => {
+        sent.push(parseMockTelegramCall(url, init));
+        return { ok: true, status: 200, text: async () => '{"ok":true,"result":{}}' };
+      },
+    });
+    const model = aiModels.create({
+      provider: 'custom',
+      label: 'magpie',
+      model: 'workbuddy/deepseek-v4.1-flash',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 1,
+    });
+    const mutedA = traders.create({
+      name: '量化组合 · 100U 平衡',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 240,
+      initialEquity: 100,
+      dryRun: true,
+      mode: 'portfolio_quant',
+      telegramEnabled: false,
+    });
+    const sniperBot = traders.create({
+      name: '动量狙击 · DS4.1 Flash',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      dryRun: true,
+      mode: 'momentum_sniper',
+      telegramEnabled: false,
+    });
+
+    const controller = new TelegramBotController(notifier, {
+      manager: {
+        isRunning: () => true,
+        statusOf: () => 'running',
+        stopTrader: async () => undefined,
+        prepareAndStartTraderAsync: async () => ({ ok: true as const, preflight: [] }),
+        startTraderAsync: () => ({ ok: true as const, preflight: [] }),
+      },
+    });
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    // 1. 0 台开启 TG 时，/overview 与 /traders 返回空状态引导，不泄露任何已关机/静默机
+    sent.length = 0;
+    await controller.handleUpdate(
+      { update_id: 1, message: { message_id: 1, date: nowSec, chat: { id: 10001 }, text: '/overview' } },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.ok(sent[1]!.text.includes('均未开启 Telegram 开关'));
+    assert.equal(sent[1]!.text.includes('量化组合'), false);
+
+    // 2. 仅打开 动量狙击 · DS4.1 Flash 的 TG 开关 → /overview、/traders、/race 只出现它，完全隐藏 mutedA
+    traders.setTelegramEnabled(sniperBot.id, true);
+    for (const cmd of ['/overview', '/traders', '/race'] as const) {
+      sent.length = 0;
+      await controller.handleUpdate(
+        { update_id: 10, message: { message_id: 10, date: nowSec, chat: { id: 10001 }, text: cmd } },
+        '123:TOKEN',
+        '10001',
+        nowSec,
+      );
+      const out = sent[1]!.text;
+      if (cmd === '/race') {
+        assert.ok(out.includes('动量狙击'), `${cmd} 应响应已开启 TG 开关的机器人`);
+      } else {
+        assert.ok(out.includes('动量狙击 · DS4.1 Flash'), `${cmd} 应响应已开启 TG 开关的机器人`);
+      }
+      assert.equal(out.includes('量化组合'), false, `${cmd} 绝不能响应或暴露未开启 TG 开关的机器人`);
+      if (cmd === '/overview') {
+        assert.ok(out.includes('狙击档位 / 热力'), '动量狙击总览应展示热力与上下文记忆指标');
+      }
+    }
+
+    // 3. 尝试用旧回调停掉未开启 TG 的 mutedA 必须被拒绝
+    sent.length = 0;
+    await controller.handleUpdate(
+      {
+        update_id: 20,
+        callback_query: {
+          id: 'cb-ask-muted',
+          data: `ask:stop:${mutedA.id}`,
+          message: { message_id: 20, chat: { id: 10001 } },
+        },
+      },
+      '123:TOKEN',
+      '10001',
+      nowSec,
+    );
+    assert.ok(
+      sent.some((c) => c.method === 'answerCallbackQuery' && String(c.body.text ?? '').includes('已关闭 TG 通知')),
+      '已关闭 TG 通知的机器人必须拒绝启停回调',
+    );
   } finally {
     closeDb();
     rmSync(dir, { recursive: true, force: true });

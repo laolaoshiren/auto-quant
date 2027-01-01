@@ -433,9 +433,15 @@ export interface Trader {
    */
   portfolioAiEventDefenseEnabled?: boolean;
   /**
-   * 动量狙击（`momentum_sniper`）是否开启可选「AI 指挥官终审」（默认 `false` = 0 Token 纯算法全自动狙击）。
+   * 动量狙击（`momentum_sniper`）是否开启「AI 指挥官」自主操盘（默认 `true` = 事件驱动多工具自主操盘；关闭可切 0-Token 纯算法对照）。
    */
   sniperAiConfirmEnabled?: boolean;
+  /**
+   * 是否开启该机器人的 Telegram 通知与交互响应（默认 `false`，按需开启）：
+   * - 开启后：本机开平仓/整点播报/风控告警/早报才推送至 Telegram，且 Telegram 机器人菜单/总览/持仓/启停仅展示和响应该开关打开的机器人；
+   * - 关闭后：本机在 Telegram 侧完全静默且不可见，避免多机刷屏。
+   */
+  telegramEnabled?: boolean;
   /**
    * 运行模式。
    *
@@ -2189,7 +2195,7 @@ export interface TelegramNotifySettings {
   hasBotToken: boolean;
   botTokenMasked: string;
   chatId: string;
-  /** 仅推送实盘机器人主动通知（静默模拟盘开平仓/告警/划转与早报；手动查 /race /traders 不受影响）。 */
+  /** 已废弃的旧全局粗过滤开关（现统一由每台机器人独立的 `telegramEnabled` 开关按需控制，保留字段仅兼容历史配置读取）。 */
   liveOnly: boolean;
   events: TelegramNotifyEvents;
   dailyReportHourBeijing: number;

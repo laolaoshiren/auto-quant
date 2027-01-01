@@ -73,6 +73,7 @@ import { TraderAvatar } from '../components/TraderAvatar';
 import { ExchangeAccountChip, accountOf } from '../components/ExchangeAccountChip';
 import { NewTraderModal } from '../components/TraderModals';
 import { TraderConfigModal } from '../components/TraderConfigModal';
+import { TelegramSwitch } from '../components/TelegramSwitch';
 import { NET_PNL_FORMULA, PnlBreakdown, pnlFormulaText, statsCosts, type PnlCosts } from '../components/PnlBreakdown';
 import {
   fmtDrawdownPercent,
@@ -190,6 +191,8 @@ export function TradersPage() {
   const [conflictBusy, setConflictBusy] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [tgBusyIds, setTgBusyIds] = useState<ReadonlySet<number>>(() => new Set());
+  const [tgOptimistic, setTgOptimistic] = useState<ReadonlyMap<number, boolean>>(() => new Map());
   const [optimisticStarting, setOptimisticStarting] = useState<
     ReadonlyMap<number, { startedAt: number; sawStarting: boolean }>
   >(() => new Map());
@@ -280,6 +283,41 @@ export function TradersPage() {
       setBusyId(null);
     }
   };
+
+  const toggleTelegram = useCallback(
+    async (trader: TraderRow, nextEnabled: boolean) => {
+      if (tgBusyIds.has(trader.id)) return;
+      setActionError(null);
+      setTgBusyIds((prev) => new Set(prev).add(trader.id));
+      setTgOptimistic((prev) => new Map(prev).set(trader.id, nextEnabled));
+      try {
+        await api.updateTrader(trader.id, { telegramEnabled: nextEnabled });
+        setTraders(
+          traders.map((row) => (row.id === trader.id ? { ...row, telegramEnabled: nextEnabled } : row)),
+        );
+        void reloadTraders();
+      } catch (err) {
+        setTgOptimistic((prev) => {
+          const copy = new Map(prev);
+          copy.delete(trader.id);
+          return copy;
+        });
+        setActionError(`切换「${trader.name}」Telegram 开关失败：${(err as Error).message}`);
+      } finally {
+        setTgBusyIds((prev) => {
+          const copy = new Set(prev);
+          copy.delete(trader.id);
+          return copy;
+        });
+        setTgOptimistic((prev) => {
+          const copy = new Map(prev);
+          copy.delete(trader.id);
+          return copy;
+        });
+      }
+    },
+    [tgBusyIds, traders, setTraders, reloadTraders],
+  );
 
   /** 点击「启动」立即启动（无确认弹窗），同钱包冲突/旧机遗留仓位自动弹引导窗。 */
   const startNow = async (trader: TraderRow, options?: { handoffPositions?: boolean }) => {
@@ -1164,6 +1202,13 @@ export function TradersPage() {
                     <th scope="col" className="th whitespace-nowrap text-right">浮盈</th>
                     <th scope="col" className="th hidden whitespace-nowrap text-right lg:table-cell">胜率 / PF</th>
                     <th scope="col" className="th hidden whitespace-nowrap text-right xl:table-cell">权益趋势 / 周期</th>
+                    <th
+                      scope="col"
+                      className="th whitespace-nowrap text-center"
+                      data-aq-tip="按需开启 Telegram 推送与交互响应：仅开启开关的机器人才会在 Telegram 播报和响应指令。"
+                    >
+                      TG
+                    </th>
                     <th scope="col" className="th col-action-sticky whitespace-nowrap">操作</th>
                   </tr>
                 </thead>
@@ -1407,6 +1452,18 @@ export function TradersPage() {
                               </div>
                             </div>
                           </div>
+                        </td>
+                        <td
+                          className="td text-center"
+                          data-no-drag
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <TelegramSwitch
+                            checked={tgOptimistic.get(trader.id) ?? trader.telegramEnabled === true}
+                            busy={tgBusyIds.has(trader.id)}
+                            traderName={trader.name}
+                            onChange={(next) => void toggleTelegram(trader, next)}
+                          />
                         </td>
                         <td className="td col-action-sticky" onClick={(e) => e.stopPropagation()}>
                           <TraderRowActions
@@ -1672,6 +1729,14 @@ export function TradersPage() {
                   </div>
 
                   <div className="flex items-center gap-2 border-t border-base-750 px-3.5 py-2.5">
+                    <TelegramSwitch
+                      variant="pill"
+                      checked={tgOptimistic.get(trader.id) ?? trader.telegramEnabled === true}
+                      busy={tgBusyIds.has(trader.id)}
+                      traderName={trader.name}
+                      onChange={(next) => void toggleTelegram(trader, next)}
+                      className="min-h-[36px]"
+                    />
                     <Link to={`/traders/${trader.id}`} className="btn btn-ghost btn-xs min-h-[36px] flex-1">
                       进入面板
                       <ArrowUpRight aria-hidden className="h-3.5 w-3.5" />

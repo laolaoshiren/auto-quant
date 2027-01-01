@@ -342,7 +342,7 @@ test('★★★ 判据必须能真的报出问题 —— 五种人造变异逐�
 
   /* 变异 D：排下一轮脱离 `if (this.running)`（停机后仍会排期）。 */
   const mutatedD = CODE.replace(
-    '      if (this.running) {\n        this.scheduleNextCycle(failed, requested);\n      }',
+    '      if (this.running) {\n        if (this.deps.trader.mode === \'momentum_sniper\' && this.pendingSniperWake !== null) {\n          const queued = this.pendingSniperWake;\n          this.scheduleSniperWake(queued);\n        } else {\n          this.scheduleNextCycle(failed, requested);\n        }\n      }',
     '      this.scheduleNextCycle(failed, requested);',
   );
   assert.notEqual(mutatedD, CODE, '★ 变异 D 没有生效（锚点文本变了？）');

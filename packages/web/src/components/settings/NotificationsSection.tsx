@@ -6,7 +6,9 @@
  * - 独立控制 4 类推送事件与北京时间夜间免打扰（高危风控与资金变动强制穿透）。
  */
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
+  BellRing,
   CheckCircle2,
   Clock,
   KeyRound,
@@ -17,8 +19,10 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import type { TelegramNotifySettings, TelegramTestResult } from '@aq/shared';
-import { api } from '../../lib/api';
+import { api, type TraderRow } from '../../lib/api';
 import { fmtTime } from '../../lib/format';
+import { MODE_LABEL } from '../../lib/glossary';
+import { TelegramSwitch } from '../TelegramSwitch';
 import {
   Badge,
   Button,
@@ -49,13 +53,14 @@ export function NotificationsSection() {
   const [testResult, setTestResult] = useState<TelegramTestResult | null>(null);
 
   const [serverState, setServerState] = useState<TelegramNotifySettings | null>(null);
+  const [traders, setTraders] = useState<TraderRow[]>([]);
+  const [tgBusyIds, setTgBusyIds] = useState<ReadonlySet<number>>(() => new Set());
 
   // 表单状态
   const [enabled, setEnabled] = useState(false);
   const [botToken, setBotToken] = useState('');
   const [clearBotToken, setClearBotToken] = useState(false);
   const [chatId, setChatId] = useState('');
-  const [liveOnly, setLiveOnly] = useState(false);
   const [fills, setFills] = useState(true);
   const [alerts, setAlerts] = useState(true);
   const [transfers, setTransfers] = useState(true);
@@ -71,7 +76,6 @@ export function NotificationsSection() {
     setBotToken('');
     setClearBotToken(false);
     setChatId(data.chatId);
-    setLiveOnly(Boolean(data.liveOnly));
     setFills(data.events.fills);
     setAlerts(data.events.alerts);
     setTransfers(data.events.transfers);
@@ -86,10 +90,13 @@ export function NotificationsSection() {
     const ac = new AbortController();
     setLoading(true);
     setLoadError(null);
-    api
-      .telegramSettings(ac.signal)
-      .then((data) => {
+    Promise.all([
+      api.telegramSettings(ac.signal),
+      api.traders(ac.signal).catch(() => [] as TraderRow[]),
+    ])
+      .then(([data, traderList]) => {
         applyServerState(data);
+        setTraders(traderList);
       })
       .catch((err: Error) => {
         if (ac.signal.aborted) return;
@@ -100,6 +107,29 @@ export function NotificationsSection() {
       });
     return () => ac.abort();
   }, []);
+
+  const toggleTraderTelegram = async (trader: TraderRow, nextEnabled: boolean) => {
+    if (tgBusyIds.has(trader.id)) return;
+    setSaveError(null);
+    setTgBusyIds((prev) => new Set(prev).add(trader.id));
+    setTraders((prev) =>
+      prev.map((row) => (row.id === trader.id ? { ...row, telegramEnabled: nextEnabled } : row)),
+    );
+    try {
+      await api.updateTrader(trader.id, { telegramEnabled: nextEnabled });
+    } catch (err) {
+      setTraders((prev) =>
+        prev.map((row) => (row.id === trader.id ? { ...row, telegramEnabled: !nextEnabled } : row)),
+      );
+      setSaveError(`更新「${trader.name}」Telegram 开关失败：${(err as Error).message}`);
+    } finally {
+      setTgBusyIds((prev) => {
+        const next = new Set(prev);
+        next.delete(trader.id);
+        return next;
+      });
+    }
+  };
 
   const handleSave = async () => {
     if (saving) return;
@@ -112,7 +142,7 @@ export function NotificationsSection() {
         ...(botToken.trim() ? { botToken: botToken.trim() } : {}),
         ...(clearBotToken ? { clearBotToken: true } : {}),
         chatId: chatId.trim(),
-        liveOnly,
+        liveOnly: false,
         events: { fills, alerts, transfers, dailyReport },
         dailyReportHourBeijing,
         quietHoursEnabled,
@@ -159,6 +189,7 @@ export function NotificationsSection() {
   }
 
   const hasSavedToken = Boolean(serverState?.hasBotToken) && !clearBotToken;
+  const enabledTradersCount = traders.filter((t) => t.telegramEnabled === true).length;
 
   return (
     <div className="space-y-4">
@@ -175,8 +206,10 @@ export function NotificationsSection() {
             <Badge tone={serverState?.enabled ? 'up' : 'muted'}>
               {serverState?.enabled ? '已启用' : '未启用'}
             </Badge>
-            {serverState?.enabled && serverState?.liveOnly && (
-              <Badge tone="accent">仅推实盘</Badge>
+            {serverState?.enabled && (
+              <Badge tone={enabledTradersCount > 0 ? 'accent' : 'muted'}>
+                已接入 {enabledTradersCount}/{traders.length} 台
+              </Badge>
             )}
             {serverState?.lastSentAt && (
               <span className="num text-[11px] text-ink-lo">
@@ -254,7 +287,7 @@ export function NotificationsSection() {
               <strong className="font-medium text-ink-hi">30 秒配置指引：</strong>
               1）Telegram 搜索 <code className="text-ink-hi">@BotFather</code> 发 <code className="text-ink-hi">/newbot</code> 拿到 Bot Token；
               2）搜索 <code className="text-ink-hi">@userinfobot</code> 拿到你的 Chat ID；
-              3）点开机器人发一次 <code className="text-ink-hi">/start</code> 并保存启用，即可自动呼出底部 7 枚快捷按钮（随时查总览、持仓、赛马、诊断、成交并带二次确认启停机器人，发 <code className="text-ink-hi">/notify</code> 可切换仅推实盘）。
+              3）点开机器人发一次 <code className="text-ink-hi">/start</code> 并保存启用，然后在下方或「机器人列表 / 详情页」打开想接收通知的机器人 TG 开关（发 <code className="text-ink-hi">/notify</code> 也可在 Telegram 内随时管理订阅）。
             </div>
           </div>
 
@@ -262,6 +295,65 @@ export function NotificationsSection() {
             <div className="flex items-start gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-xs text-warn">
               <TriangleAlert aria-hidden className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>最近一次推送报错：{serverState.lastError}</span>
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      {/* 按机器人按需订阅管理 */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-2">
+            <BellRing aria-hidden className="h-4 w-4 text-accent" />
+            <span>按机器人按需响应（已开启 {enabledTradersCount} / {traders.length} 台）</span>
+          </span>
+        }
+        actions={
+          <Link to="/traders" className="text-xs font-medium text-accent hover:underline">
+            前往机器人列表管理 →
+          </Link>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-xs leading-relaxed text-ink-lo">
+            已升级为<strong className="font-medium text-ink-hi">按需订阅模式</strong>：只有打开 TG 开关的机器人才会推送成交通知、整点播报、风控告警与早报，且 Telegram 菜单内的总览、持仓、赛马与启停只响应已开启开关的机器人；未开启的一律静默防刷屏。列表页与详情页均提供快捷开关，修改立即生效。
+          </p>
+          {traders.length === 0 ? (
+            <div className="rounded-lg border border-base-800 bg-base-850/40 px-3 py-2.5 text-xs text-ink-faint">
+              暂无机器人，请先在「机器人」页面创建。
+            </div>
+          ) : (
+            <div className="divide-y divide-base-800/80 rounded-lg border border-base-800 bg-base-850/35">
+              {traders.map((trader) => {
+                const on = trader.telegramEnabled === true;
+                return (
+                  <div
+                    key={trader.id}
+                    className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Link
+                        to={`/traders/${trader.id}`}
+                        className="truncate font-medium text-ink-hi hover:text-accent"
+                      >
+                        {trader.name}
+                      </Link>
+                      <Badge tone={trader.dryRun === false ? 'warn' : 'muted'}>
+                        {trader.dryRun === false ? '实盘' : '模拟'}
+                      </Badge>
+                      <span className="hidden text-[11px] text-ink-faint sm:inline">
+                        {MODE_LABEL[trader.mode]}
+                      </span>
+                    </div>
+                    <TelegramSwitch
+                      checked={on}
+                      busy={tgBusyIds.has(trader.id)}
+                      traderName={trader.name}
+                      onChange={(next) => void toggleTraderTelegram(trader, next)}
+                    />
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -277,19 +369,11 @@ export function NotificationsSection() {
         }
       >
         <div className="space-y-3.5">
-          <div className="border-b border-base-800 pb-3">
-            <Toggle
-              checked={liveOnly}
-              onChange={setLiveOnly}
-              label="仅推送实盘机器人（静默模拟盘）"
-              hint="开启后仅推送实盘账号的开平仓、风控告警、出入金校准与早报，屏蔽测试模拟盘刷屏；在 Telegram 手动点「赛马 / 列表」仍可查看全部机器人，也可发 /notify 随时热切。"
-            />
-          </div>
           <Toggle
             checked={fills}
             onChange={setFills}
-            label="开仓 / 平仓成交通知"
-            hint="实时推送方向、杠杆、入场价、止损止盈位、平仓净盈亏与手续费。"
+            label="开平仓成交 / 整点播报 / 组合调仓通知"
+            hint="对已开启 TG 开关的机器人推送方向、杠杆、入场价、止损止盈位、平仓净盈亏、动量狙击整点播报与组合调仓汇总。"
           />
           <Toggle
             checked={alerts}

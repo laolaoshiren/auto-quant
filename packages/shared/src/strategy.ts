@@ -782,7 +782,7 @@ export type PortfolioAiAssistInput = z.infer<typeof PortfolioAiAssistInputSchema
  */
 export const SniperAiConfirmConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  timeoutSeconds: z.number().int().min(10).max(180).default(90),
+  timeoutSeconds: z.number().int().min(15).max(360).default(240),
   fallbackOnError: z.enum(['approve', 'reject']).default('reject'),
 });
 /** @public 公共契约：动量狙击可选 AI 指挥官终审完整配置类型（与 `SniperAiConfirmConfigSchema` 成对）。 */
@@ -2183,9 +2183,9 @@ export function applySniperAiConfirmConfig(
   patch: SniperAiConfirmInput,
 ): StrategyConfig {
   const prev: SniperAiConfirmConfig = config.sniperAiConfirm ?? {
-    enabled: false,
-    timeoutSeconds: 20,
-    fallbackOnError: 'approve',
+    enabled: true,
+    timeoutSeconds: 240,
+    fallbackOnError: 'reject',
   };
   const next: SniperAiConfirmConfig = SniperAiConfirmConfigSchema.parse({
     enabled: patch.enabled ?? prev.enabled,

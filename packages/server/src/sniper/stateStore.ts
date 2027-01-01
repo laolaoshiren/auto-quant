@@ -16,6 +16,12 @@ import {
   type TradeRecord,
 } from '@aq/shared';
 import { settings } from '../store/repositories.js';
+import {
+  appendSniperJournalFile,
+  removeSniperTraderWorkspace,
+  syncSniperLessonsFile,
+  syncSniperStateFile,
+} from './workspaceFiles.js';
 
 const SNIPER_STATE_PREFIX = 'sniper_state:';
 
@@ -119,6 +125,10 @@ export interface PersistedSniperState {
   pendingPlans: Record<string, PersistedSniperPendingPlan>;
   watchNotes: Record<string, PersistedSniperWatchNote>;
   journal: PersistedSniperJournalEntry[];
+  /** AI 指挥官自进化沉淀的持久化实盘守则（≤25 条，同步写入磁盘 `lessons.md`，跨压缩/重启永不丢失）。 */
+  lessons: string[];
+  /** AI 指挥官自主标记的垃圾/操纵币黑名单（合并进 0-Token 雷达永久排除列表，同步写入 `lessons.md`）。 */
+  excludedSymbols: string[];
   pendingEvents: PersistedSniperPendingEvent[];
   lastNotifiedTradeId: number;
   lastWakeTrigger: string | null;
@@ -139,6 +149,8 @@ export function createEmptySniperState(nowMs = Date.now()): PersistedSniperState
     pendingPlans: {},
     watchNotes: {},
     journal: [],
+    lessons: [],
+    excludedSymbols: [],
     pendingEvents: [],
     lastNotifiedTradeId: 0,
     lastWakeTrigger: null,
@@ -185,6 +197,22 @@ export function readSniperState(traderId: number): PersistedSniperState {
       watchNotes:
         parsed.watchNotes && typeof parsed.watchNotes === 'object' ? { ...parsed.watchNotes } : {},
       journal: Array.isArray(parsed.journal) ? parsed.journal.slice(-40) : [],
+      lessons: Array.isArray(parsed.lessons)
+        ? parsed.lessons
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim().slice(0, 220))
+            .slice(-25)
+        : [],
+      excludedSymbols: Array.isArray(parsed.excludedSymbols)
+        ? [
+            ...new Set(
+              parsed.excludedSymbols
+                .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x) => normalizeSymbol(x))
+                .filter(Boolean),
+            ),
+          ].slice(0, 40)
+        : [],
       pendingEvents: Array.isArray(parsed.pendingEvents) ? parsed.pendingEvents.slice(-12) : [],
       lastNotifiedTradeId:
         typeof parsed.lastNotifiedTradeId === 'number' && Number.isFinite(parsed.lastNotifiedTradeId)
@@ -219,11 +247,18 @@ export function readSniperState(traderId: number): PersistedSniperState {
 
 export function writeSniperState(traderId: number, state: PersistedSniperState): void {
   settings.set(`${SNIPER_STATE_PREFIX}${traderId}`, JSON.stringify(state));
+  syncSniperStateFile(traderId, state);
+  syncSniperLessonsFile(traderId, {
+    lessons: state.lessons,
+    excludedSymbols: state.excludedSymbols,
+    updatedAtMs: state.updatedAtMs,
+  });
 }
 
 export function appendSniperJournal(
   state: PersistedSniperState,
   entry: Omit<PersistedSniperJournalEntry, 'atMs'> & { atMs?: number },
+  traderId?: number,
 ): void {
   const item: PersistedSniperJournalEntry = {
     atMs: entry.atMs ?? Date.now(),
@@ -235,6 +270,9 @@ export function appendSniperJournal(
   if (state.journal.length > 40) {
     state.journal = state.journal.slice(-40);
   }
+  if (typeof traderId === 'number' && Number.isInteger(traderId) && traderId > 0) {
+    appendSniperJournalFile(traderId, item);
+  }
 }
 
 export function clearSniperState(traderId: number): void {
@@ -243,6 +281,7 @@ export function clearSniperState(traderId: number): void {
   } catch {
     /* 忽略不存在或已关闭库 */
   }
+  removeSniperTraderWorkspace(traderId);
 }
 
 /**

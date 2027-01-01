@@ -72,10 +72,22 @@ export {
   buildSniperConversationPrefix,
   clearSniperContext,
   createEmptySniperContext,
+  normalizeAlternatingTurns,
   readSniperContext,
   writeSniperContext,
   type PersistedSniperContext,
 } from './contextStore.js';
+
+export {
+  appendSniperJournalFile,
+  archiveCompactedSniperTurns,
+  readSniperJournalFileTail,
+  removeSniperTraderWorkspace,
+  resolveSniperTraderDir,
+  syncSniperContextSummaryFile,
+  syncSniperLessonsFile,
+  syncSniperStateFile,
+} from './workspaceFiles.js';
 
 export {
   SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT,

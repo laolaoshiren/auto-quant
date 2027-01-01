@@ -51,6 +51,7 @@ import {
   SideDrawer,
   Spinner3,
   TextInput,
+  Toggle,
   cn,
 } from './ui';
 import { EquitySourceField, equityPayload, useExchangeEquity } from './EquitySourceField';
@@ -91,6 +92,7 @@ export function TraderConfigModal({
   const [v4AiAssistEnabled, setV4AiAssistEnabled] = useState(false);
   const [v4EventDefenseEnabled, setV4EventDefenseEnabled] = useState(true);
   const [sniperAiConfirmEnabled, setSniperAiConfirmEnabled] = useState(false);
+  const [telegramEnabled, setTelegramEnabled] = useState(false);
   const [aiNativeBounds, setAiNativeBounds] = useState<AiNativeEditableBounds>(() =>
     parseAiNativeEditableBounds(null),
   );
@@ -154,6 +156,7 @@ export function TraderConfigModal({
       isPortfolioQuant(trader.mode) ? trader.portfolioAiEventDefenseEnabled !== false : true,
     );
     setSniperAiConfirmEnabled(isMomentumSniper(trader.mode) && trader.sniperAiConfirmEnabled === true);
+    setTelegramEnabled(trader.telegramEnabled === true);
     setAiNativeBounds(parseAiNativeEditableBounds(trader.agentConfigJson));
     setNextDryRun(trader.dryRun !== false);
     setNextExchangeAccountId(trader.exchangeAccountId ?? '');
@@ -302,6 +305,7 @@ export function TraderConfigModal({
           : {}),
         ...liveAckGate.payloadField,
         cycleIntervalMinutes,
+        telegramEnabled,
         ...(nextInitialEquity !== undefined ? { initialEquity: nextInitialEquity } : {}),
       });
 
@@ -876,6 +880,15 @@ export function TraderConfigModal({
                 ) : (
                   <EquitySourceField state={equity} editing />
                 )}
+
+                <div className="border-t border-base-750/80 pt-3">
+                  <Toggle
+                    checked={telegramEnabled}
+                    onChange={setTelegramEnabled}
+                    label="开启本机 Telegram 通知与交互响应"
+                    hint="仅开启此开关的机器人会向 Telegram 推送通知并在 Telegram 指令/列表中显示响应（支持运行中随时在列表或详情页热切）。"
+                  />
+                </div>
               </div>
             </Collapsible>
           </section>

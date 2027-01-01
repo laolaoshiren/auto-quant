@@ -822,8 +822,20 @@ test('Telegram 标签：ai_native 模式徽标、无固定止盈文案与剧本�
     return true;
   };
 
+  const tgTrader = traders.create({
+    name: '原生实验',
+    mode: 'ai_native',
+    dryRun: true,
+    exchangeAccountId: null,
+    aiModelId: modelId1,
+    strategyId: null,
+    cycleIntervalMinutes: 15,
+    initialEquity: 1000,
+    telegramEnabled: true,
+  });
+
   notifier.notifyPositionOpen({
-    traderId: 99,
+    traderId: tgTrader.id,
     traderName: '原生实验',
     dryRun: true,
     symbol: 'BTCUSDT',
@@ -842,7 +854,7 @@ test('Telegram 标签：ai_native 模式徽标、无固定止盈文案与剧本�
   assert.ok(captured[0]!.text.includes('突破启动') || captured[0]!.text.includes('剧本'));
 
   notifier.notifyTradeClosed({
-    traderId: 99,
+    traderId: tgTrader.id,
     traderName: '原生实验',
     dryRun: true,
     symbol: 'BTCUSDT',

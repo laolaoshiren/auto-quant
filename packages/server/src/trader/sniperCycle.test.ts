@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { initDb, closeDb } from '../db/index.js';
@@ -10,9 +13,13 @@ import { SymbolRegistry } from '../binance/symbols.js';
 import {
   appendAndCompactSniperContext,
   auditSniperTicket,
+  buildSniperConversationPrefix,
+  clearSniperState,
   evaluateSniperCommander,
+  normalizeAlternatingTurns,
   readSniperContext,
   readSniperState,
+  resolveSniperTraderDir,
   runSniperCommanderAgent,
   writeSniperState,
   createEmptySniperState,
@@ -833,5 +840,211 @@ test('Solo Commander V2 multi-tool agent persists continuous context across wake
     assert.ok(ctx.messages.length <= 20);
   } finally {
     closeDb();
+  }
+});
+
+test('Solo Commander V2 7x24 disk workspace persistence, lessons self-sync, turn alternation guard, and error isolation', async () => {
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-ws-'));
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    // 1. normalizeAlternatingTurns repairs orphan assistant, consecutive same-role, and trailing unpaired user
+    const repaired = normalizeAlternatingTurns([
+      { role: 'assistant', content: 'orphan leading assistant' },
+      { role: 'user', content: 'u1' },
+      { role: 'user', content: 'u2' },
+      { role: 'tool', content: 'should be stripped' },
+      { role: 'assistant', content: 'a1' },
+      { role: 'assistant', content: 'a2' },
+      { role: 'user', content: 'dangling trailing user' },
+    ]);
+    assert.equal(repaired.length, 2);
+    assert.equal(repaired[0]!.role, 'user');
+    assert.ok(repaired[0]!.content.includes('u1') && repaired[0]!.content.includes('u2'));
+    assert.equal(repaired[1]!.role, 'assistant');
+    assert.ok(repaired[1]!.content.includes('a1') && repaired[1]!.content.includes('a2'));
+
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'ds41f',
+      model: 'deepseek-v4.1-flash',
+      baseUrl: 'https://example.com',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 1,
+    });
+    const trader = traderStore.create({
+      name: '动量狙击 · 7x24 持久化单测',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+
+    const registry = new SymbolRegistry([]);
+    const stubMarket = {
+      klines: async () => [],
+      ticker24h: async () => [],
+      premiumIndex: async () => [],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+      orderBookDepth: async () => null,
+    } as unknown as MarketPort;
+
+    // 2. AI invokes update_sniper_lessons (Periodic Self-Sync) -> writes lessons.md + journal.md + state.json
+    const state = readSniperState(trader.id);
+    let step = 0;
+    const lessonModel = {
+      chat: async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'l1',
+                name: 'update_sniper_lessons',
+                arguments: JSON.stringify({ action: 'add_lesson', lesson: 'BTC 1m 急砸超 0.3% 时绝不接山寨飞刀' }),
+              },
+              {
+                id: 'l2',
+                name: 'update_sniper_lessons',
+                arguments: JSON.stringify({ action: 'exclude_symbol', symbol: 'SCAMUSDT' }),
+              },
+            ],
+            finishReason: 'tool_calls' as const,
+            usage: { promptTokens: 500, completionTokens: 80, cachedTokens: 0 },
+            model: 'deepseek-v4.1-flash',
+            latencyMs: 20,
+            raw: {},
+          };
+        }
+        return {
+          text: '整点播报：已沉淀防飞刀守则并永久排雷 SCAMUSDT。',
+          finishReason: 'stop' as const,
+          usage: { promptTokens: 600, completionTokens: 60, cachedTokens: 400 },
+          model: 'deepseek-v4.1-flash',
+          latencyMs: 20,
+          raw: {},
+        };
+      },
+    } as unknown as DecisionModel;
+
+    await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'hourly_heartbeat',
+      model: lessonModel,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 300,
+      availableBalance: 300,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async () => ({ action: 'hold', symbol: '', status: 'skipped', detail: '' }),
+      timeoutSeconds: 30,
+      nowMs: 4_000_000,
+    });
+    writeSniperState(trader.id, state);
+
+    assert.ok(state.lessons.includes('BTC 1m 急砸超 0.3% 时绝不接山寨飞刀'));
+    assert.ok(state.excludedSymbols.includes('SCAMUSDT'));
+
+    const traderDir = resolveSniperTraderDir(trader.id);
+    assert.ok(existsSync(path.join(traderDir, 'journal.md')), 'journal.md must be written to disk');
+    assert.ok(existsSync(path.join(traderDir, 'lessons.md')), 'lessons.md must be written to disk');
+    assert.ok(existsSync(path.join(traderDir, 'state.json')), 'state.json must be written to disk');
+    assert.ok(existsSync(path.join(traderDir, 'context-summary.md')), 'context-summary.md must be written to disk');
+    assert.ok(readFileSync(path.join(traderDir, 'lessons.md'), 'utf8').includes('SCAMUSDT'));
+
+    // Verify prefix carries lessons.md inside <CONTEXT_SUMMARY> while systemPrompt stays static
+    const prefix = buildSniperConversationPrefix('STATIC_SYS', readSniperContext(trader.id), {
+      lessons: state.lessons,
+      excludedSymbols: state.excludedSymbols,
+    });
+    assert.equal(prefix[0]!.content, 'STATIC_SYS');
+    assert.ok(prefix[1]!.content.includes('SCAMUSDT') && prefix[1]!.content.includes('山寨飞刀'));
+
+    // 3. Transient LLM error when 0 orders placed MUST NOT pollute persisted conversation turns!
+    const beforeMsgs = readSniperContext(trader.id).messages.length;
+    const flakyModel = {
+      chat: async () => {
+        throw new Error('502 Bad Gateway');
+      },
+    } as unknown as DecisionModel;
+    await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'hourly_heartbeat',
+      model: flakyModel,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 300,
+      availableBalance: 300,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async () => ({ action: 'hold', symbol: '', status: 'skipped', detail: '' }),
+      timeoutSeconds: 30,
+      nowMs: 4_100_000,
+    });
+    assert.equal(
+      readSniperContext(trader.id).messages.length,
+      beforeMsgs,
+      'Transient gateway failure with 0 orders must not pollute persistent context history',
+    );
+
+    // 4. Rolling compaction writes lossless context-archive.jsonl to disk
+    let ctx = readSniperContext(trader.id);
+    for (let i = 0; i < 18; i += 1) {
+      ctx = await appendAndCompactSniperContext({
+        traderId: trader.id,
+        persisted: ctx,
+        userEventText: `[整点 #${i}] 权益 300U`,
+        assistantTurnText: `播报 #${i}：健康待命`,
+        nowMs: 4_200_000 + i * 3_600_000,
+      });
+    }
+    assert.ok(existsSync(path.join(traderDir, 'context-archive.jsonl')), 'Compacted turns must be archived to disk');
+    assert.ok(readFileSync(path.join(traderDir, 'context-summary.md'), 'utf8').includes('近期折叠要点'));
+
+    // 5. Deleting trader state cleans up disk workspace directory cleanly
+    clearSniperState(trader.id);
+    assert.equal(existsSync(traderDir), false, 'clearSniperState must remove disk workspace');
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
   }
 });

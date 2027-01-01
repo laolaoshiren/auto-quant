@@ -4343,7 +4343,7 @@ export class TraderManager {
           `实盘机器人疑似停摆（#${notice.traderId}）`,
           notice.message,
           undefined,
-          { dryRun: false },
+          { traderId: notice.traderId, dryRun: false },
         );
       }
     }

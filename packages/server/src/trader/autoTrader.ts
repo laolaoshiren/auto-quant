@@ -2423,7 +2423,9 @@ export class AutoTrader {
           ? clampAiNativeConfig(patch.config)
           : isPortfolioQuant(this.deps.trader.mode)
             ? clampPortfolioQuantConfig(patch.config)
-            : patch.config;
+            : isMomentumSniper(this.deps.trader.mode)
+              ? clampMomentumSniperConfig(patch.config)
+              : patch.config;
       this.activeConfig = next;
     }
     if (patch.note) {
@@ -2874,7 +2876,7 @@ export class AutoTrader {
           `机器人进入安全模式（${this.deps.trader.name}）`,
           `连续失败 ${this.consecutiveFailures} 轮，已暂停开新仓。最近错误：${message.slice(0, 180)}`,
           undefined,
-          { dryRun: this.isDryRun },
+          { traderId, dryRun: this.isDryRun },
         );
       } else {
         this.setStatus('error', message);
@@ -2906,7 +2908,12 @@ export class AutoTrader {
       this.lastCycleFinishedAtMs = Date.now();
       this.lastCycleFinishedServerMs = this.marketNowMs();
       if (this.running) {
-        this.scheduleNextCycle(failed, requested);
+        if (this.deps.trader.mode === 'momentum_sniper' && this.pendingSniperWake !== null) {
+          const queued = this.pendingSniperWake;
+          this.scheduleSniperWake(queued);
+        } else {
+          this.scheduleNextCycle(failed, requested);
+        }
       }
     }
   }
@@ -3246,7 +3253,7 @@ export class AutoTrader {
           `触发风控熔断（${this.deps.trader.name}）`,
           `${breaker.reason}\n当前权益：${account.equity.toFixed(2)} U（高水位 ${highWater.toFixed(2)} U）`,
           undefined,
-          { dryRun: this.isDryRun },
+          { traderId, dryRun: this.isDryRun },
         );
       }
     } else {
