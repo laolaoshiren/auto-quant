@@ -445,7 +445,8 @@ export async function applySniperPositionGuardForTrader(
   let dirty = false;
   let actions = 0;
 
-  // 0a. 刚由限价挂单成交转正为持仓的标的，立刻把 pendingPlan 升格为 active position plan
+  // 0a. 刚由限价挂单成交转正为持仓的标的，立刻把 pendingPlan 升格为 active position plan；
+  //     若发现脱离计划的孤儿持仓/孤儿限价单（例如热修前遗留或重启后恢复），也自动按库内价格结构反推收编，确保 30s 守护零盲区！
   for (const local of openLocals) {
     const sym = normalizeSymbol(local.symbol);
     if (!state.positions[sym] && state.pendingPlans[sym]) {
@@ -499,6 +500,124 @@ export async function applySniperPositionGuardForTrader(
       dirty = true;
       actions += 1;
       ctx.emit('info', `[动量狙击 · 限价成交] ${sym} ${msg}`);
+    } else if (!state.positions[sym] && local.entry_price > 0 && local.stop_loss && local.stop_loss > 0) {
+      const isLong = local.side === 'long';
+      const rDist = Math.abs(local.entry_price - local.stop_loss);
+      if (rDist > 0) {
+        const symInfo = ctx.registry.get(sym);
+        const tick = symInfo?.tickSize ?? local.entry_price * 1e-4;
+        const step = symInfo?.stepSize ?? 0.001;
+        const tp1Price = roundToStep(
+          isLong ? local.entry_price + rDist * 1.28 : local.entry_price - rDist * 1.28,
+          tick,
+          isLong ? 'floor' : 'ceil',
+        );
+        const tp2Price =
+          local.take_profit && local.take_profit > 0
+            ? local.take_profit
+            : roundToStep(
+                isLong ? local.entry_price + rDist * 3.18 : local.entry_price - rDist * 3.18,
+                tick,
+                isLong ? 'floor' : 'ceil',
+              );
+        const shelf2Trigger = roundToStep((tp1Price + tp2Price) / 2, tick, isLong ? 'floor' : 'ceil');
+        const bePlusSl = roundToStep(
+          isLong ? local.entry_price * 1.0015 : local.entry_price * 0.9985,
+          tick,
+          isLong ? 'ceil' : 'floor',
+        );
+        const tp1Qty = Math.min(local.quantity, roundToStep(local.quantity * 0.45, step, 'floor'));
+        const openedMs = Date.parse(local.opened_at) || nowMs;
+        state.positions[sym] = {
+          symbol: sym,
+          side: isLong ? 'long' : 'short',
+          stage: 'INITIAL',
+          entryPrice: local.entry_price,
+          initialQty: local.quantity,
+          tp1Qty,
+          leverage: local.leverage,
+          initialSl: local.stop_loss,
+          bePlusSl,
+          tp1Price,
+          shelf2Trigger,
+          tp2Price,
+          initialRiskUsd: Number((rDist * local.quantity).toFixed(4)),
+          radarScore: 0,
+          atr1hPct: 0,
+          basisPct: null,
+          top20Imb: null,
+          openedAtMs: openedMs,
+          lastGuardAtMs: nowMs,
+          tp1FilledAtMs: null,
+          shelf2TrailedAtMs: null,
+        };
+        dirty = true;
+        ctx.emit(
+          'info',
+          `[动量狙击 · 守护收编] 自动接管在途持仓 ${sym}（TP1 ${tp1Price} → BE+ ${bePlusSl} → Shelf2 ${shelf2Trigger} → TP2 ${tp2Price}）`,
+        );
+      }
+    }
+  }
+
+  // 0a-2. 自动收编脱离 pendingPlans 的在途限价单（确保 TP1 踏空 / SL 失效 / 超时自动撤单零遗漏）
+  for (const pend of pendingLocals) {
+    const sym = normalizeSymbol(pend.symbol);
+    if (!state.pendingPlans[sym] && pend.entry_price > 0 && pend.stop_loss && pend.stop_loss > 0) {
+      const isLong = pend.side === 'long';
+      const rDist = Math.abs(pend.entry_price - pend.stop_loss);
+      if (rDist > 0) {
+        const symInfo = ctx.registry.get(sym);
+        const tick = symInfo?.tickSize ?? pend.entry_price * 1e-4;
+        const step = symInfo?.stepSize ?? 0.001;
+        const tp1Price = roundToStep(
+          isLong ? pend.entry_price + rDist * 1.28 : pend.entry_price - rDist * 1.28,
+          tick,
+          isLong ? 'floor' : 'ceil',
+        );
+        const tp2Price =
+          pend.take_profit && pend.take_profit > 0
+            ? pend.take_profit
+            : roundToStep(
+                isLong ? pend.entry_price + rDist * 3.18 : pend.entry_price - rDist * 3.18,
+                tick,
+                isLong ? 'floor' : 'ceil',
+              );
+        const shelf2Trigger = roundToStep((tp1Price + tp2Price) / 2, tick, isLong ? 'floor' : 'ceil');
+        const bePlusSl = roundToStep(
+          isLong ? pend.entry_price * 1.0015 : pend.entry_price * 0.9985,
+          tick,
+          isLong ? 'ceil' : 'floor',
+        );
+        const tp1Qty = Math.min(pend.quantity, roundToStep(pend.quantity * 0.45, step, 'floor'));
+        const placedMs = Date.parse(pend.opened_at) || nowMs;
+        state.pendingPlans[sym] = {
+          symbol: sym,
+          side: isLong ? 'long' : 'short',
+          limitPrice: pend.entry_price,
+          qty: pend.quantity,
+          tp1Qty,
+          leverage: pend.leverage,
+          initialSl: pend.stop_loss,
+          bePlusSl,
+          tp1Price,
+          shelf2Trigger,
+          tp2Price,
+          initialRiskUsd: Number((rDist * pend.quantity).toFixed(4)),
+          radarScore: 0,
+          atr1hPct: 0,
+          basisPct: null,
+          top20Imb: null,
+          thesis: '30s 守护自动收编在途限价挂单',
+          placedAtMs: placedMs,
+          maxWaitMinutes: 120,
+        };
+        dirty = true;
+        ctx.emit(
+          'info',
+          `[动量狙击 · 限价收编] 自动接管限价挂单 ${sym} @ ${pend.entry_price}（TP1 踏空线 ${tp1Price} / SL 失效线 ${pend.stop_loss}）`,
+        );
+      }
     }
   }
 

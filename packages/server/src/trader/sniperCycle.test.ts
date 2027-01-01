@@ -1048,3 +1048,254 @@ test('Solo Commander V2 7x24 disk workspace persistence, lessons self-sync, turn
     rmSync(sniperTmpDir, { recursive: true, force: true });
   }
 });
+
+test('Solo Commander V2 regression: submitted limit order registers pendingPlan, balanced $127k OB avoids false wall alarm, and 30s guard adopts orphan limits', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-limit-reg-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const model = aiModels.create({
+      provider: 'custom',
+      label: 'ds41f',
+      model: 'workbuddy/deepseek-v4.1-flash',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 1,
+    });
+    const trader = traderStore.create({
+      name: '动量狙击 · 限价回归',
+      exchangeAccountId: null,
+      aiModelId: model.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      dryRun: true,
+      mode: 'momentum_sniper',
+    });
+
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'ENAUSDT',
+        status: 'TRADING',
+        baseAsset: 'ENA',
+        quoteAsset: 'USDT',
+        pricePrecision: 5,
+        quantityPrecision: 0,
+        stepSize: 1,
+        minQty: 1,
+        maxQty: 1_000_000,
+        minNotional: 5,
+        tickSize: 0.0001,
+        contractSize: 1,
+      },
+    ]);
+
+    const buildDownKlines = (count: number, startPx: number, endPx: number, stepMs: number): Kline[] => {
+      const out: Kline[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const frac = i / Math.max(1, count - 1);
+        const c = startPx + (endPx - startPx) * frac;
+        const o = c * 1.001;
+        out.push({
+          openTime: 1_700_000_000_000 + i * stepMs,
+          closeTime: 1_700_000_000_000 + (i + 1) * stepMs - 1,
+          open: o,
+          high: o * 1.005,
+          low: c * 0.995,
+          close: c,
+          volume: 100_000,
+          quoteVolume: 12_000,
+          trades: 500,
+          takerBuyBase: 40_000,
+          takerBuyQuote: 4_800,
+        });
+      }
+      return out;
+    };
+
+    // Balanced ~$300k Top-20 orderbook with one $127k normal level (must NOT be flagged as a scary wall)
+    const balancedBids: Array<[number, number]> = [
+      [0.1220, 120_000],
+      [0.1219, 1_040_000], // ~$126.8k single level
+      ...Array.from({ length: 18 }, (_, i) => [0.1218 - i * 0.0001, 10_000] as [number, number]),
+    ];
+    const balancedAsks: Array<[number, number]> = [
+      [0.1221, 120_000],
+      [0.1222, 1_000_000],
+      ...Array.from({ length: 18 }, (_, i) => [0.1223 + i * 0.0001, 12_000] as [number, number]),
+    ];
+    const k1h = buildDownKlines(60, 0.126, 0.122, 3_600_000);
+    const k15m = buildDownKlines(60, 0.1235, 0.122, 900_000);
+    const stubMarket = {
+      klines: async (_s: string, iv: string) => (iv === '15m' ? k15m : k1h),
+      ticker24h: async () => [{ symbol: 'ENAUSDT', lastPrice: '0.1220', quoteVolume: '150000000', priceChangePercent: '-5.8' }],
+      orderBookDepth: async () => ({
+        bestBid: 0.1220,
+        bestAsk: 0.1221,
+        spreadBps: 0.82,
+        bids: balancedBids,
+        asks: balancedAsks,
+      }),
+      premiumIndex: async () => [{ symbol: 'ENAUSDT', markPrice: '0.1220', indexPrice: '0.12202', lastFundingRate: '0.000014' }],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+    } as unknown as MarketPort;
+
+    const state = createEmptySniperState(5_000_000);
+    let capturedObToolResult = '';
+    let capturedPlaceToolResult = '';
+    let round = 0;
+    const fakeModel = {
+      chat: async (messages: ChatMessage[]) => {
+        round += 1;
+        if (round === 1) {
+          return {
+            text: '',
+            latencyMs: 5,
+            usage: { promptTokens: 100, completionTokens: 20 },
+            toolCalls: [{ id: 'tc-ob', name: 'get_orderbook_microstructure', arguments: JSON.stringify({ symbol: 'ENAUSDT' }) }],
+          };
+        }
+        if (round === 2) {
+          capturedObToolResult = messages[messages.length - 1]!.content;
+          return {
+            text: '',
+            latencyMs: 5,
+            usage: { promptTokens: 120, completionTokens: 30 },
+            toolCalls: [
+              {
+                id: 'tc-place',
+                name: 'place_sniper_order',
+                arguments: JSON.stringify({
+                  symbol: 'ENAUSDT',
+                  side: 'short',
+                  entryType: 'limit',
+                  entryPrice: 0.1238,
+                  stopLoss: 0.1257,
+                  leverage: 7,
+                  confidence: 85,
+                  thesis: '回踩盒顶挂限价空单',
+                }),
+              },
+            ],
+          };
+        }
+        capturedPlaceToolResult = messages[messages.length - 1]!.content;
+        return {
+          text: '已挂限价空单 ENAUSDT @ 0.1238。',
+          latencyMs: 5,
+          usage: { promptTokens: 140, completionTokens: 20 },
+        };
+      },
+    } as unknown as DecisionModel;
+
+    const res = await runSniperCommanderAgent({
+      traderId: trader.id,
+      traderName: trader.name,
+      trigger: 'radar_hit',
+      model: fakeModel,
+      market: stubMarket,
+      registry,
+      profile: MOMENTUM_SNIPER_PROFILES.balanced,
+      sniperState: state,
+      equity: 300,
+      availableBalance: 300,
+      maxPositions: 3,
+      maxHeatPct: 12,
+      maxEntriesThisCycle: 2,
+      breakerBlocked: false,
+      breakerReason: null,
+      positionModeBlocked: null,
+      radarHits: [],
+      btcContext: null,
+      recentTrades: [],
+      pendingEvents: [],
+      exchangeMaxLeverageOf: () => 20,
+      isInCooldown: () => false,
+      executeOpen: async (dec) => {
+        // Real pendingEntries.ts inserts pending row AND returns status: 'submitted'
+        positionStore.insert({
+          traderId: trader.id,
+          symbol: dec.symbol,
+          side: 'short',
+          quantity: dec.quantity ?? 6469,
+          entryPrice: dec.limitPrice ?? 0.1238,
+          leverage: dec.leverage,
+          liquidationPrice: null,
+          marginUsed: 114,
+          stopLoss: dec.stopLoss,
+          takeProfit: dec.takeProfit,
+          stopOrderId: null,
+          tpOrderId: null,
+          status: 'pending',
+          entryOrderId: 'paper-pend-1',
+          openReasoning: '回踩挂单',
+        });
+        return {
+          action: dec.action,
+          symbol: dec.symbol,
+          status: 'submitted',
+          detail: '已挂限价单 @ 0.1238，等待成交',
+        };
+      },
+      timeoutSeconds: 30,
+      nowMs: 5_000_000,
+    });
+    writeSniperState(trader.id, state);
+
+    // 1. Balanced $127k OB must be reported as balanced with zero significant walls
+    const obParsed = JSON.parse(capturedObToolResult) as { orderbook: { bookVerdict: string; significantBidWalls: unknown[] } };
+    assert.ok(obParsed.orderbook.bookVerdict.includes('均衡无异常挂墙'), `Unexpected bookVerdict: ${obParsed.orderbook.bookVerdict}`);
+    assert.equal(obParsed.orderbook.significantBidWalls.length, 0);
+
+    // 2. status: 'submitted' MUST register pendingPlan, increment limitsPlaced, and return ok:true to AI
+    const placeParsed = JSON.parse(capturedPlaceToolResult) as { ok: boolean; restingLimit: boolean };
+    assert.equal(placeParsed.ok, true, 'submitted limit order must return ok:true to commander agent');
+    assert.equal(placeParsed.restingLimit, true);
+    assert.equal(res.limitsPlaced, 1);
+    assert.equal(state.stats.limitEntriesPlaced, 1);
+    assert.ok(state.pendingPlans.ENAUSDT, 'sniperState.pendingPlans.ENAUSDT must be registered');
+
+    // 3. Orphan pending order adoption + immediate TP1-missed auto-cancel in 30s guard
+    delete state.pendingPlans.ENAUSDT;
+    writeSniperState(trader.id, state);
+    const cancelledSymbols: string[] = [];
+    const actions = await applySniperPositionGuardForTrader(
+      {
+        traderId: trader.id,
+        isDryRun: true,
+        isBinanceExchange: false,
+        broker: {
+          // Price dropped below TP1 (~0.12137) without filling limit @ 0.1238 -> must adopt & auto-cancel!
+          getMarkPrice: async () => 0.1205,
+        } as unknown as BrokerPort,
+        registry,
+        emit: () => undefined,
+        executeReduce: async () => ({ action: 'reduce_position', symbol: '', status: 'ok', detail: '' }),
+        executeCancelPending: async (dec: Decision) => {
+          cancelledSymbols.push(dec.symbol);
+          const p = positionStore.pending(trader.id).find((row) => row.symbol === dec.symbol);
+          if (p) positionStore.close(p.id);
+          return { action: 'cancel_pending', symbol: dec.symbol, status: 'ok', detail: dec.reasoning };
+        },
+        replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+      },
+      5_060_000,
+    );
+    assert.equal(actions, 1);
+    assert.deepEqual(cancelledSymbols, ['ENAUSDT']);
+    const afterState = readSniperState(trader.id);
+    assert.equal(afterState.pendingPlans.ENAUSDT, undefined);
+    assert.ok(afterState.pendingEvents.some((e) => e.kind === 'limit_cancelled' && e.symbol === 'ENAUSDT'));
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});

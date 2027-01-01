@@ -89,7 +89,7 @@ export function appendSniperJournalFile(
         'utf8',
       );
     }
-    const cleanSummary = entry.summary.replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim().slice(0, 360);
+    const cleanSummary = entry.summary.replace(/[\r\n]+/g, ' ').replace(/\|/g, '/').trim().slice(0, 640);
     const line = `| ${fmtUtc8Full(entry.atMs)} | ${entry.kind.toUpperCase()} | ${entry.symbol ?? '—'} | ${cleanSummary} |\n`;
     appendFileSync(filePath, line, 'utf8');
   } catch {

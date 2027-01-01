@@ -264,7 +264,7 @@ export function appendSniperJournal(
     atMs: entry.atMs ?? Date.now(),
     kind: entry.kind,
     symbol: entry.symbol ? normalizeSymbol(entry.symbol) : null,
-    summary: entry.summary.trim().slice(0, 320),
+    summary: entry.summary.trim().slice(0, 640),
   };
   state.journal.push(item);
   if (state.journal.length > 40) {

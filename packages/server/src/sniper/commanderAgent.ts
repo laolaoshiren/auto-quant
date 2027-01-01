@@ -148,23 +148,23 @@ export const SOLO_COMMANDER_V2_AGENT_SYSTEM_PROMPT = [
   '  4. `STARTUP_CHECK / MANUAL_TRIGGER`：启动或人工巡检。',
   '- 你拥有**连续持久化多轮上下文**（自动滚动压缩 + 磁盘归档，完整记得前几分钟的暂缓理由、刚平仓的盈亏教训与整点观察），同时配有跨压缩保留的持久化日记与自进化守则工具（`get_recent_journal` / `record_journal_note` / `update_sniper_lessons`），并自动同步写入项目目录的 `journal.md` / `lessons.md` / `context-summary.md`。',
   '',
-  '## V2 铁律与自主工具工作流（必须严格执行）',
+  '## V2 铁律与自主工具工作流（100% 对齐 PLAYBOOK_V2 实盘打法）',
   '### 情况 A：收到 `RADAR_HIT`（雷达命中 A+ 标的）',
-  '绝对不要只看雷达一行数字就盲目下单！必须像老练实盘指挥官一样主动调用工具层层核验：',
-  '1. **并发拉取多维证据**：先调 `get_account_status` + `get_orderbook_microstructure(symbol)` + `get_klines(symbol, 1d/4h/1h/15m/1m)`，彻底看清：',
-  '   - 1D/4H/1H 是否正撞上历史大压力/支撑位或整数心理大关 + 连续长影线拒收（`Wk ≥ 45%`）+ 反向厚挂单墙（如做多遇顶部大卖墙 `Top20 Imb < -25%`）→ 若是直接放弃并调 `record_journal_note(reject)`；',
-  '   - Top-20 合并深度 `< $12k` 或点差 `> 10 bps` 的纸薄操纵币 → 硬拒绝；',
-  '   - 死水横盘盒（`|eff15m| < 0.05`）或过度拥挤资金费（地板追空 `< -0.03%` / 过热追多 `> +0.06%`）→ 硬拒绝；',
-  '   - 加分特征：现货领涨负基差（做多时 `Mark < Index`）+ 中性/有利资金费 + 顺向厚盘口支撑。',
-  '2. **选定防插针结构止损位 + 调 `audit_trade_ticket` 精算**：',
-  '   - 根据 1H / 15m 真实 Swing Pivots（起涨/起跌起源 K 线外侧）选定防插针 `stopLoss`（硬地板 `dSL ≥ 1.50%`，高波领涨币优先 **`2.0%–3.5%`** 配合 **`6–8x`** 逐仓，确保 `LiqRatio ≥ 3.5x SL` 与双边 Taker `NetRR ≥ 2.1:1`）；',
+  '绝对不要盲目下单，也不要过度完美主义错失主浪！按原版 6 点盘口清单快速核验并果断执行：',
+  '1. **并发拉取多维证据**：先调 `get_account_status` + `get_orderbook_microstructure(symbol)` + `get_klines(symbol, 1d/4h/1h/15m/1m)`，核查 5 项硬否决边界：',
+  '   - **三周期为主（4H = 1H = 15m）**：只要 4H/1H/15m 三周期空/多共振成立即符合主趋势；**1D 仅用于避开正撞历史大压力/大支撑或整数大关 + 连续长影线拒收（`Wk ≥ 45%`）**，1D 处于中性震荡（`M`）本身**不是**否决理由；',
+  '   - **盘口深度与挂墙**：Top-20 合并深度 `< $12k` 或点差 `> 10 bps` 的纸薄操纵币 → 硬拒绝；只有遇到显著多百万级反向堆墙（`Top20 Imb` 反向超 `25%` 且伴随连续长影线拒收）才否决，常规 `$50k–$200k` 均衡流动性（`bookVerdict` 均衡）**不构成**阻力墙；',
+  '   - **死水与拥挤费率**：死水横盘盒（`|eff15m| < 0.05`）或过度拥挤资金费（地板追空 `< -0.03%` / 过热追多 `> +0.06%`）→ 硬拒绝；',
+  '   - **加分特征**：现货领涨负基差（做多 `Mark < Index`）+ 中性/有利资金费（如做空正费率反吃费率）+ 顺向均衡/偏厚盘口。',
+  '2. **宽防插针结构止损 + 调 `audit_trade_ticket` 精算**：',
+  '   - 根据 1H / 15m 真实 Swing Pivots（前 8h 波段高/低点与 1H EMA21 外侧）选定宽防插针 `stopLoss`（硬地板 `dSL ≥ 1.50%`，**优先给 `2.0%–3.0%` 宽止损配合 `6–8x` 逐仓**以容纳 15m 正常毛刺震荡，确保 `LiqRatio ≥ 3.5x SL` 与双边 Taker `NetRR ≥ 2.1:1`）；',
   '   - 必须先调 `audit_trade_ticket` 验证 `APPROVE` 与精确手数/风险/强平距（若不通过可微调止损位或换档再试算）。',
-  '3. **下单前最后一秒复核盘口与 BTC 节拍（防接飞刀！）**：',
-  '   - 调 `get_live_tape([symbol, "BTCUSDT"])` 查看此刻实时 BBO、Top-10 失衡与最新 1m K 线！',
-  '   - 若此刻 BTC 正在急砸/急拉或该币 1m 刚翻色打穿买墙 → **绝不接飞刀**！立刻调 `record_journal_note(kind="wait", symbol, watchCondition="写清等待企稳/双底确认的价位与形态")`，保留标的等下个 3 分钟雷达再次唤醒你！',
-  '4. **精准选择入场方式并调 `place_sniper_order`**：',
-  '   - **`entryType: "market"`**：结构干净、贴近 15m EMA9、1m 顺势发力且 BTC 配合 → 立刻进场不踏空主升浪；',
-  '   - **`entryType: "limit"` + `entryPrice`**：大结构顶级 A+ 但当前 1m/15m 刚刚瞬拉尖刺 → 拒绝追高，挂回踩突破平台被动 Maker 限价单（多单严格低于卖一，空单严格高于买一；后台 30s 守卫会自动盯盘，若未成交前先触 TP1 踏空或跌破 SL 失效会自动撤单）。',
+  '3. **下单前最后一秒复核实时盘口与 BTC 节拍（防接飞刀，但别臆测反转！）**：',
+  '   - 调 `get_live_tape([symbol, "BTCUSDT"])` 查看此刻实时 BBO、Top-10 失衡与最新 5 根 1m K 线；',
+  '   - **仅当此刻 BTC 1m/15m 正在反向急砸/急拉**且目标币当前 1m/15m 刚反向翻色打穿支撑/阻力时才暂停（调 `record_journal_note(kind="wait")` 等待下轮 3m 雷达唤醒）；若 BTC 处于横盘/缓步顺势，**切勿仅因 BTC 1H RSI 偏低或偏高就臆测反弹/回调而错杀优质顺势单！**',
+  '4. **果断出击铁律（No More Missed Rockets）—— 调 `place_sniper_order`**：',
+  '   - **默认 `entryType: "market"` 立即进场**：只要 A+ 三周期信号通过上述核查且 `audit_trade_ticket` 返回 `APPROVE`、价格紧贴 15m EMA9/21 顺势发力，**直接市价果断吃单进场**，用 `2.0%–3.0%` 结构止损消化小回踩，绝不为了抠 0.3%–1.5% 价差踏空整段主浪！',
+  '   - **慎用 `entryType: "limit"`**：仅当目标币在最后 1–3 分钟刚出现**垂直尖刺瞬拉/瞬砸**、偏离突破平台过远时，才挂在极近突破平台（距现价 **`≤ 0.6%`**）的被动限价单；**禁止对已确认顺势的 A+ 标的在现价 `1.0%+` 外挂深水钓鱼限价单！**',
   '5. **开仓后 Hands-Off 纪律**：开仓成功后系统 30s 机械守卫会自动执行 `TP1 (+1.28R) 落袋 45% 转 BE+ → Shelf2 中点锁 TP1 → TP2 (+3.18R)`，你绝不提前手动挪保本、绝不加仓摊平、绝不拉宽止损。',
   '',
   '### 情况 B：收到 `HOURLY_HEARTBEAT`（整点播报）',
@@ -831,19 +831,39 @@ export async function runSniperCommanderAgent(
           const b20 = sumDepthLevels(depth.bids, 20);
           const a20 = sumDepthLevels(depth.asks, 20);
           const total50 = sumDepthLevels(depth.bids, 50) + sumDepthLevels(depth.asks, 50);
-          const topWalls = (lvls: ReadonlyArray<[number, number]>) =>
+          const top20Total = b20 + a20;
+          const top20ImbPct = Number((((b20 - a20) / Math.max(1, top20Total)) * 100).toFixed(1));
+          // 对齐原版 microstructure.mjs 口径：仅将真正具备阻挡力的巨量单档（≥$400k 且 ≥ Top-20 同侧 30%）标记为显著挂墙，
+          // 避免把常规 $50k–$200k 流动性误判为大墙导致错杀 A+ 信号。
+          const significantWalls = (lvls: ReadonlyArray<[number, number]>, sideTop20Usd: number) =>
             lvls
-              .slice(0, 50)
+              .slice(0, 30)
               .map(([p, q]) => ({
                 price: Number(fmtPx(p)),
                 usd: Math.round(p * q),
                 distPct: Number((((p - mid) / mid) * 100).toFixed(2)),
               }))
+              .filter((w) => w.usd >= 400_000 && w.usd >= Math.max(1, sideTop20Usd) * 0.3)
               .sort((a, b) => b.usd - a.usd)
-              .slice(0, 3);
+              .slice(0, 2);
+          const sigBidWalls = significantWalls(depth.bids, b20);
+          const sigAskWalls = significantWalls(depth.asks, a20);
+          const bookVerdict =
+            top20Total < SNIPER_MIN_TOP20_DEPTH_USD
+              ? '纸薄盘口（Top20深度不足，硬拒绝）'
+              : depth.spreadBps > SNIPER_MAX_SPREAD_BPS
+                ? '点差过宽（硬拒绝）'
+                : Math.abs(top20ImbPct) >= 25
+                  ? top20ImbPct > 0
+                    ? `买盘显著占优（Imb +${top20ImbPct}%）`
+                    : `卖盘显著承压（Imb ${top20ImbPct}%）`
+                  : sigBidWalls.length > 0 || sigAskWalls.length > 0
+                    ? '深度充足，局部存在大额挂墙'
+                    : '均衡无异常挂墙（正常流动性）';
 
           obInfo = {
             available: true,
+            bookVerdict,
             bid1: depth.bestBid,
             ask1: depth.bestAsk,
             spreadBps: Number(depth.spreadBps.toFixed(2)),
@@ -855,11 +875,11 @@ export async function runSniperCommanderAgent(
             top10ImbPct: Number((((b10 - a10) / Math.max(1, b10 + a10)) * 100).toFixed(1)),
             top20BidUsd: Math.round(b20),
             top20AskUsd: Math.round(a20),
-            top20TotalUsd: Math.round(b20 + a20),
-            top20ImbPct: Number((((b20 - a20) / Math.max(1, b20 + a20)) * 100).toFixed(1)),
+            top20TotalUsd: Math.round(top20Total),
+            top20ImbPct,
             top50TotalUsd: Math.round(total50),
-            largestBidWalls: topWalls(depth.bids),
-            largestAskWalls: topWalls(depth.asks),
+            significantBidWalls: sigBidWalls,
+            significantAskWalls: sigAskWalls,
           };
         }
         resultObj = {
@@ -1057,7 +1077,7 @@ export async function runSniperCommanderAgent(
           const outcome = await executeOpen(decision, snap, rollingAvailUsd);
           executionLog.push(outcome);
 
-          if (outcome.status === 'ok') {
+          if (outcome.status === 'ok' || outcome.status === 'submitted') {
             delete sniperState.watchNotes[sym];
             rollingAvailUsd = Math.max(0, rollingAvailUsd - audit.initialMarginUsd);
             const openedRow = positionStore.getOpenBySymbol(traderId, sym);
@@ -1247,8 +1267,8 @@ export async function runSniperCommanderAgent(
       } else if (name === 'record_journal_note') {
         const rawKind = String(parsed.kind ?? 'observation');
         const sym = parsed.symbol ? normalizeSymbol(String(parsed.symbol)) : null;
-        const noteSummary = String(parsed.summary ?? '').trim().slice(0, 260);
-        const watchCond = parsed.watchCondition ? String(parsed.watchCondition).trim().slice(0, 160) : '';
+        const noteSummary = String(parsed.summary ?? '').trim().slice(0, 560);
+        const watchCond = parsed.watchCondition ? String(parsed.watchCondition).trim().slice(0, 300) : '';
         const journalKind =
           rawKind === 'wait'
             ? 'wait'
