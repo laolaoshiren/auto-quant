@@ -1148,6 +1148,7 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
 
     const state = createEmptySniperState(5_000_000);
     let capturedObToolResult = '';
+    let capturedFarLimitErr = '';
     let capturedPlaceToolResult = '';
     let round = 0;
     const fakeModel = {
@@ -1163,6 +1164,32 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
         }
         if (round === 2) {
           capturedObToolResult = messages[messages.length - 1]!.content;
+          // Attempt a far fishing limit (+1.47% away) -> MUST be rejected by V2 <=0.50% guard
+          return {
+            text: '',
+            latencyMs: 5,
+            usage: { promptTokens: 115, completionTokens: 25 },
+            toolCalls: [
+              {
+                id: 'tc-far',
+                name: 'place_sniper_order',
+                arguments: JSON.stringify({
+                  symbol: 'ENAUSDT',
+                  side: 'short',
+                  entryType: 'limit',
+                  entryPrice: 0.1238,
+                  stopLoss: 0.1257,
+                  leverage: 7,
+                  confidence: 85,
+                  thesis: '远价钓鱼测试',
+                }),
+              },
+            ],
+          };
+        }
+        if (round === 3) {
+          capturedFarLimitErr = messages[messages.length - 1]!.content;
+          // Tighten to valid near-shelf limit (+0.33% away) -> MUST succeed and register pendingPlan
           return {
             text: '',
             latencyMs: 5,
@@ -1175,11 +1202,11 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
                   symbol: 'ENAUSDT',
                   side: 'short',
                   entryType: 'limit',
-                  entryPrice: 0.1238,
-                  stopLoss: 0.1257,
+                  entryPrice: 0.1224,
+                  stopLoss: 0.1246,
                   leverage: 7,
                   confidence: 85,
-                  thesis: '回踩盒顶挂限价空单',
+                  thesis: '近端回踩平台挂限价空单',
                 }),
               },
             ],
@@ -1187,7 +1214,7 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
         }
         capturedPlaceToolResult = messages[messages.length - 1]!.content;
         return {
-          text: '已挂限价空单 ENAUSDT @ 0.1238。',
+          text: '已挂近端限价空单 ENAUSDT @ 0.1224。',
           latencyMs: 5,
           usage: { promptTokens: 140, completionTokens: 20 },
         };
@@ -1223,24 +1250,24 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
           traderId: trader.id,
           symbol: dec.symbol,
           side: 'short',
-          quantity: dec.quantity ?? 6469,
-          entryPrice: dec.limitPrice ?? 0.1238,
+          quantity: dec.quantity ?? 5800,
+          entryPrice: dec.limitPrice ?? 0.1224,
           leverage: dec.leverage,
           liquidationPrice: null,
-          marginUsed: 114,
+          marginUsed: 101,
           stopLoss: dec.stopLoss,
           takeProfit: dec.takeProfit,
           stopOrderId: null,
           tpOrderId: null,
           status: 'pending',
           entryOrderId: 'paper-pend-1',
-          openReasoning: '回踩挂单',
+          openReasoning: '近端回踩挂单',
         });
         return {
           action: dec.action,
           symbol: dec.symbol,
           status: 'submitted',
-          detail: '已挂限价单 @ 0.1238，等待成交',
+          detail: '已挂限价单 @ 0.1224，等待成交',
         };
       },
       timeoutSeconds: 30,
@@ -1252,6 +1279,9 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
     const obParsed = JSON.parse(capturedObToolResult) as { orderbook: { bookVerdict: string; significantBidWalls: unknown[] } };
     assert.ok(obParsed.orderbook.bookVerdict.includes('均衡无异常挂墙'), `Unexpected bookVerdict: ${obParsed.orderbook.bookVerdict}`);
     assert.equal(obParsed.orderbook.significantBidWalls.length, 0);
+
+    // 1b. Far fishing limit (> 0.50% away) MUST be rejected deterministically by place_sniper_order
+    assert.ok(capturedFarLimitErr.includes('远价钓鱼限价单'), `Expected far-limit block, got: ${capturedFarLimitErr}`);
 
     // 2. status: 'submitted' MUST register pendingPlan, increment limitsPlaced, and return ok:true to AI
     const placeParsed = JSON.parse(capturedPlaceToolResult) as { ok: boolean; restingLimit: boolean };
@@ -1271,8 +1301,8 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
         isDryRun: true,
         isBinanceExchange: false,
         broker: {
-          // Price dropped below TP1 (~0.12137) without filling limit @ 0.1238 -> must adopt & auto-cancel!
-          getMarkPrice: async () => 0.1205,
+          // Price dropped below TP1 (~0.11958) without filling limit @ 0.1224 -> must adopt & auto-cancel!
+          getMarkPrice: async () => 0.1190,
         } as unknown as BrokerPort,
         registry,
         emit: () => undefined,

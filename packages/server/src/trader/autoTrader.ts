@@ -1241,7 +1241,10 @@ export class AutoTrader {
       this.timer = null;
     }
     const delayMs = 1500;
-    this.emit('info', `[动量狙击事件唤醒] ${wake.detail ?? wake.kind} —— 立即激活 AI 指挥官处理。`);
+    const wakeActor = isSniperAiConfirmEnabled(this.effectiveConfig())
+      ? '立即激活 AI 指挥官处理'
+      : '立即触发 0-Token 纯算法审计执行';
+    this.emit('info', `[动量狙击事件唤醒] ${wake.detail ?? wake.kind} —— ${wakeActor}。`);
     this.nextCycleAt = Date.now() + delayMs;
     this.timer = setTimeout(() => {
       this.timer = null;

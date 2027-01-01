@@ -1011,11 +1011,15 @@ export async function runSniperCommanderAgent(
           if (!(reqLimit > 0)) throw new Error('entryType=limit 时必须提供正数 entryPrice');
           const passiveOk = side === 'long' ? reqLimit < marketRefPrice * 0.9997 : reqLimit > marketRefPrice * 1.0003;
           const distPct = Math.abs(reqLimit - marketRefPrice) / marketRefPrice;
-          if (passiveOk && distPct <= 0.03) {
+          if (passiveOk && distPct <= 0.005) {
             chosenEntry = roundToStep(reqLimit, tick, side === 'long' ? 'floor' : 'ceil');
           } else if (!passiveOk && distPct <= 0.005) {
             useLimit = false;
             chosenEntry = marketRefPrice;
+          } else if (passiveOk && distPct > 0.005) {
+            throw new Error(
+              `V2 铁律禁止挂偏离现价 ${(distPct * 100).toFixed(2)}%（> 0.50%）的远价钓鱼限价单（原版 PLAYBOOK_V2 要求 A+ 趋势币用 2%–3% 宽结构止损直接市价出击，或仅挂 ≤0.50% 极近突破平台）。请改用 entryType="market" 立即进场，或将限价收紧至现价 0.50% 内重新审计下单。`,
+            );
           } else {
             throw new Error(`限价 ${reqLimit} 相对现价 ${marketRefPrice} 偏离过大或不满足被动挂单侧`);
           }
