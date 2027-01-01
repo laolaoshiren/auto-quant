@@ -1,17 +1,17 @@
 /**
- * **机器人头像（原创 Web3 NFT PFP 系列）**
+ * **机器人头像（原创 Web3 NFT PFP 系列 · 24 款零碰撞）**
  *
- * 12 款高辨识度、零同质化的本地高清 `160×160` WebP 头像（总计 ~70 KB），
- * 涵盖美漫无聊猿、3D 液态镀铬机甲、日系赛博武士、萌系胖企鹅、复古波普潮蛙、
- * 经典加密朋克像素、盲盒手办柴犬、星月夜枭、粉彩涂鸦、钻石金牛、酷猫与极客海盗。
- *
- * - 全部经 Vite 静态导入输出至 `/assets/*-<hash>.webp`（永久强缓存、零外链延迟、零版权风险）；
- * - 0ms 渲染同色系底图 + 内存加载态缓存，跨页切换瞬显无闪烁；
- * - 加载异常时静默保留底色与首字微标，绝不出现破图图标。
+ * 24 款高辨识度、零同质化的本地高清 `160×160` WebP 头像（总计 ~125 KB），
+ * 自动读取全站机器人名单并执行确定性零碰撞分配：只要总机器人 ≤ 24 台，全列表 100% 绝无重复头像，
+ * 且按不可变 ID 稳定分配，拖拽排序或跨页切换均保持一致。
  */
-import { useState, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { cn } from './ui';
-import { resolveTraderAvatarMeta, type TraderAvatarKey } from '../lib/traderAvatar';
+import { useApp } from '../lib/store';
+import {
+  resolveTraderAvatarMetaInRoster,
+  type TraderAvatarKey,
+} from '../lib/traderAvatar';
 
 /**
  * 使用标准 `new URL(..., import.meta.url).href` 声明静态资源：
@@ -31,6 +31,18 @@ const AVATAR_SRC: Record<TraderAvatarKey, string> = {
   ape: new URL('../assets/avatars/09-ape.webp', import.meta.url).href,
   cat: new URL('../assets/avatars/10-cat.webp', import.meta.url).href,
   hacker: new URL('../assets/avatars/11-hacker.webp', import.meta.url).href,
+  fox: new URL('../assets/avatars/12-fox.webp', import.meta.url).href,
+  panda: new URL('../assets/avatars/13-panda.webp', import.meta.url).href,
+  dragon: new URL('../assets/avatars/14-dragon.webp', import.meta.url).href,
+  wolf: new URL('../assets/avatars/15-wolf.webp', import.meta.url).href,
+  bear: new URL('../assets/avatars/16-bear.webp', import.meta.url).href,
+  shark: new URL('../assets/avatars/17-shark.webp', import.meta.url).href,
+  tiger: new URL('../assets/avatars/18-tiger.webp', import.meta.url).href,
+  rabbit: new URL('../assets/avatars/19-rabbit.webp', import.meta.url).href,
+  lion: new URL('../assets/avatars/20-lion.webp', import.meta.url).href,
+  alien: new URL('../assets/avatars/21-alien.webp', import.meta.url).href,
+  eagle: new URL('../assets/avatars/22-eagle.webp', import.meta.url).href,
+  octo: new URL('../assets/avatars/23-octo.webp', import.meta.url).href,
 };
 
 /** 跨页切换缓存：解码完成过的头像 0ms 瞬显，不重复淡入闪烁。 */
@@ -46,7 +58,15 @@ export function TraderAvatar({
   size?: number;
   className?: string;
 }) {
-  const meta = resolveTraderAvatarMeta(id);
+  const traders = useApp((s) => s.traders);
+  const meta = useMemo(
+    () =>
+      resolveTraderAvatarMetaInRoster(
+        id,
+        traders.length > 0 ? traders.map((t) => t.id) : undefined,
+      ),
+    [id, traders],
+  );
   const src = AVATAR_SRC[meta.key];
   const [loadedKey, setLoadedKey] = useState<TraderAvatarKey | null>(() =>
     loadedAvatarKeys.has(meta.key) ? meta.key : null,
