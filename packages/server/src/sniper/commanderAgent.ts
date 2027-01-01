@@ -60,6 +60,7 @@ import {
 import {
   appendSniperJournal,
   computeSniperPositionActiveHeatUsd,
+  writeSniperState,
   type PersistedSniperPendingEvent,
   type PersistedSniperPendingPlan,
   type PersistedSniperPositionPlan,
@@ -1137,6 +1138,7 @@ export async function runSniperCommanderAgent(
                 shelf2TrailedAtMs: null,
               };
               sniperState.positions[sym] = plan;
+              sniperState.updatedAtMs = nowMs;
               appendSniperJournal(
                 sniperState,
                 {
@@ -1146,6 +1148,7 @@ export async function runSniperCommanderAgent(
                 },
                 traderId,
               );
+              writeSniperState(traderId, sniperState);
               candidateUpdates.set(sym, {
                 status: 'entered',
                 aiAction: 'ENTER_NOW',
@@ -1198,6 +1201,7 @@ export async function runSniperCommanderAgent(
                 maxWaitMinutes: 120,
               };
               sniperState.pendingPlans[sym] = pendPlan;
+              sniperState.updatedAtMs = nowMs;
               appendSniperJournal(
                 sniperState,
                 {
@@ -1207,6 +1211,7 @@ export async function runSniperCommanderAgent(
                 },
                 traderId,
               );
+              writeSniperState(traderId, sniperState);
               candidateUpdates.set(sym, {
                 status: 'limit_placed',
                 aiAction: 'ENTER_LIMIT',
@@ -1264,7 +1269,9 @@ export async function runSniperCommanderAgent(
         executionLog.push(res);
         if (res.status === 'ok' || res.status === 'skipped') {
           delete sniperState.pendingPlans[sym];
+          sniperState.updatedAtMs = nowMs;
           appendSniperJournal(sniperState, { kind: 'note', symbol: sym, summary: `撤限价单：${reason}` }, traderId);
+          writeSniperState(traderId, sniperState);
         }
         resultObj = { ok: res.status === 'ok', detail: res.detail };
         summary = `撤单 ${sym}: ${res.status}`;

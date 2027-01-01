@@ -8,6 +8,7 @@ import {
   aiModels,
   positions as positionStore,
   traders as traderStore,
+  trades as tradeStore,
 } from '../store/repositories.js';
 import { SymbolRegistry } from '../binance/symbols.js';
 import {
@@ -1322,6 +1323,68 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
     const afterState = readSniperState(trader.id);
     assert.equal(afterState.pendingPlans.ENAUSDT, undefined);
     assert.ok(afterState.pendingEvents.some((e) => e.kind === 'limit_cancelled' && e.symbol === 'ENAUSDT'));
+
+    // 4. Brand-new bot's VERY FIRST closed trade (lastNotifiedTradeId === 0, lastWakeAtMs > 0) MUST NOT be swallowed!
+    afterState.lastNotifiedTradeId = 0;
+    afterState.lastWakeAtMs = 5_000_000;
+    afterState.pendingEvents = [];
+    writeSniperState(trader.id, afterState);
+
+    tradeStore.insert({
+      traderId: trader.id,
+      symbol: 'STRKUSDT',
+      side: 'long',
+      entryPrice: 0.07868,
+      exitPrice: 0.07671,
+      quantity: 6828,
+      leverage: 7,
+      grossPnl: -13.45,
+      entryFee: 0.26,
+      exitFee: 0.26,
+      closeReason: 'stop_loss',
+      openedAt: new Date(5_000_000).toISOString(),
+      closedAt: new Date(5_120_000).toISOString(),
+      exitOrderId: 'sl-close-1',
+    });
+
+    const closeGuardActions = await applySniperPositionGuardForTrader(
+      {
+        traderId: trader.id,
+        isDryRun: true,
+        isBinanceExchange: false,
+        broker: { getMarkPrice: async () => 0.076 } as unknown as BrokerPort,
+        registry,
+        emit: () => undefined,
+        executeReduce: async () => ({ action: 'reduce_position', symbol: '', status: 'ok', detail: '' }),
+        executeCancelPending: async () => ({ action: 'cancel_pending', symbol: '', status: 'ok', detail: '' }),
+        replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+      },
+      5_125_000,
+    );
+    assert.equal(closeGuardActions, 1, 'First closed trade must trigger immediate 30s guard wakeup');
+    const postCloseState = readSniperState(trader.id);
+    assert.ok(postCloseState.lastNotifiedTradeId > 0);
+    assert.ok(postCloseState.pendingEvents.some((e) => e.kind === 'position_closed' && e.symbol === 'STRKUSDT'));
+    assert.ok(
+      readFileSync(path.join(resolveSniperTraderDir(trader.id), 'journal.md'), 'utf8').includes('| CLOSE | STRKUSDT |'),
+      'First closed trade must be written to journal.md',
+    );
+    // Next guard tick must be idempotent (0 duplicate events)
+    const repeatActions = await applySniperPositionGuardForTrader(
+      {
+        traderId: trader.id,
+        isDryRun: true,
+        isBinanceExchange: false,
+        broker: { getMarkPrice: async () => 0.076 } as unknown as BrokerPort,
+        registry,
+        emit: () => undefined,
+        executeReduce: async () => ({ action: 'reduce_position', symbol: '', status: 'ok', detail: '' }),
+        executeCancelPending: async () => ({ action: 'cancel_pending', symbol: '', status: 'ok', detail: '' }),
+        replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+      },
+      5_155_000,
+    );
+    assert.equal(repeatActions, 0);
   } finally {
     closeDb();
     if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;

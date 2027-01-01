@@ -57,6 +57,7 @@ import {
   scanSniperRadarShared,
   writeSniperState,
   type PersistedSniperPositionPlan,
+  type PersistedSniperState,
   type SniperRadarHit,
   type SniperWakeTriggerKind,
 } from '../sniper/index.js';
@@ -249,6 +250,60 @@ async function resolveGuardMarkExtremes(input: {
 }
 
 /**
+ * 检测新近结算的平仓成交并入队 `position_closed` 事件 + 同步写 `journal.md`：
+ * - 修复首笔平仓被 `lastNotifiedTradeId === 0` 静默吞掉的 BUG：
+ *   仅当机器人完全未初始化过（`lastWakeAtMs === 0 && entriesPlaced === 0 && totalScans === 0`）才把历史老账静音置水位；
+ *   只要已启动运行过，首笔平仓起即刻入队唤醒 AI 复盘与写日记。
+ */
+function syncClosedSniperTrades(
+  traderId: number,
+  sniperState: PersistedSniperState,
+  nowMs: number,
+): number {
+  const recentTrades = tradeStore.list(traderId, 15);
+  const maxTradeId = recentTrades.reduce((mx, t) => Math.max(mx, t.id), 0);
+  if (maxTradeId <= sniperState.lastNotifiedTradeId) return 0;
+
+  const isLegacyUnseeded =
+    sniperState.lastNotifiedTradeId === 0 &&
+    sniperState.lastWakeAtMs === 0 &&
+    sniperState.stats.entriesPlaced === 0 &&
+    sniperState.stats.totalScans === 0;
+  if (isLegacyUnseeded) {
+    sniperState.lastNotifiedTradeId = maxTradeId;
+    return 0;
+  }
+
+  const freshClosed = recentTrades
+    .filter((t) => t.id > sniperState.lastNotifiedTradeId)
+    .sort((a, b) => a.id - b.id);
+  for (const t of freshClosed) {
+    const net = Number(t.netPnl.toFixed(2));
+    const detail = `${t.side.toUpperCase()} 平仓（原因=${t.closeReason}），净盈亏 ${net >= 0 ? '+' : ''}${net} U（开 ${t.entryPrice} → 平 ${t.exitPrice}）`;
+    sniperState.pendingEvents.push({
+      id: `trade-${t.id}`,
+      atMs: nowMs,
+      kind: 'position_closed',
+      symbol: normalizeSymbol(t.symbol),
+      detail,
+    });
+    appendSniperJournal(
+      sniperState,
+      {
+        kind: 'close',
+        symbol: t.symbol,
+        summary: detail,
+        atMs: nowMs,
+      },
+      traderId,
+    );
+  }
+  sniperState.lastNotifiedTradeId = maxTradeId;
+  sniperState.pendingEvents = sniperState.pendingEvents.slice(-12);
+  return freshClosed.length;
+}
+
+/**
  * 后台 0-Token 每 3 分钟静默雷达守护（对齐原版 `radar_watch.mjs --interval 180`）：
  * - 0 LLM 调用、0 空决策日志；
  * - 仅在检测到新持仓/平仓事件，或发现流动性达标的 A+ 雷达信号且尚有槽位与热力时，返回 `SniperWakeEvent` 通知 `AutoTrader` 立刻唤醒！
@@ -269,41 +324,12 @@ export async function runSniperBackgroundRadarTick(input: {
   const sniperState = readSniperState(traderId);
 
   // 1. 先检查是否有待处理的持仓事件或新近结算的平仓成交
-  const recentTrades = tradeStore.list(traderId, 15);
-  const maxTradeId = recentTrades.reduce((mx, t) => Math.max(mx, t.id), 0);
-  if (sniperState.lastNotifiedTradeId === 0 && maxTradeId > 0) {
-    sniperState.lastNotifiedTradeId = maxTradeId;
-  } else if (maxTradeId > sniperState.lastNotifiedTradeId) {
-    const freshClosed = recentTrades
-      .filter((t) => t.id > sniperState.lastNotifiedTradeId)
-      .sort((a, b) => a.id - b.id);
-    for (const t of freshClosed) {
-      const net = Number(t.netPnl.toFixed(2));
-      const detail = `${t.side.toUpperCase()} 平仓（原因=${t.closeReason}），净盈亏 ${net >= 0 ? '+' : ''}${net} U（开 ${t.entryPrice} → 平 ${t.exitPrice}）`;
-      sniperState.pendingEvents.push({
-        id: `trade-${t.id}`,
-        atMs: nowMs,
-        kind: 'position_closed',
-        symbol: normalizeSymbol(t.symbol),
-        detail,
-      });
-      appendSniperJournal(
-        sniperState,
-        {
-          kind: 'close',
-          symbol: t.symbol,
-          summary: detail,
-          atMs: nowMs,
-        },
-        traderId,
-      );
-    }
-    sniperState.lastNotifiedTradeId = maxTradeId;
-    sniperState.pendingEvents = sniperState.pendingEvents.slice(-12);
+  const closedCount = syncClosedSniperTrades(traderId, sniperState, nowMs);
+  if (closedCount > 0) {
     sniperState.updatedAtMs = nowMs;
     writeSniperState(traderId, sniperState);
     if (aiEnabled) {
-      return { kind: 'position_event', detail: `检测到 ${freshClosed.length} 笔新平仓成交` };
+      return { kind: 'position_event', detail: `检测到 ${closedCount} 笔新平仓成交` };
     }
   }
   if (aiEnabled && sniperState.pendingEvents.length > 0) {
@@ -444,6 +470,13 @@ export async function applySniperPositionGuardForTrader(
 
   let dirty = false;
   let actions = 0;
+
+  // 0. 立即检测刚由 30s 止损/止盈结算产生的新平仓成交，秒级入队并唤醒 AI 复盘（不等 3m 雷达或整点）
+  const freshClosedCount = syncClosedSniperTrades(ctx.traderId, state, nowMs);
+  if (freshClosedCount > 0) {
+    dirty = true;
+    actions += freshClosedCount;
+  }
 
   // 0a. 刚由限价挂单成交转正为持仓的标的，立刻把 pendingPlan 升格为 active position plan；
   //     若发现脱离计划的孤儿持仓/孤儿限价单（例如热修前遗留或重启后恢复），也自动按库内价格结构反推收编，确保 30s 守护零盲区！

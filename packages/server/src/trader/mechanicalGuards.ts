@@ -64,12 +64,15 @@ export async function runMechanicalGuardTick(input: {
     const thesisClosed = await input.applyThesisHardGuard();
     if (thesisClosed > 0) input.emit('info', `持仓论点硬检查（实时守卫）平仓 ${thesisClosed} 笔`);
   }
-  if (input.settleDryRunPositions && positionStore.open(input.traderId).length > 0) {
+  const hadOpenBeforeSettle = positionStore.open(input.traderId).length > 0;
+  if (input.settleDryRunPositions && hadOpenBeforeSettle) {
     await input.settleDryRunPositions().catch(() => undefined);
   }
   if (
     input.applySniperGuard &&
-    (positionStore.open(input.traderId).length > 0 || positionStore.pending(input.traderId).length > 0)
+    (hadOpenBeforeSettle ||
+      positionStore.open(input.traderId).length > 0 ||
+      positionStore.pending(input.traderId).length > 0)
   ) {
     await input.applySniperGuard().catch(() => undefined);
   }
