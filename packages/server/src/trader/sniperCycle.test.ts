@@ -17,6 +17,7 @@ import {
   buildSniperConversationPrefix,
   clearSniperState,
   evaluateSniperCommander,
+  evaluateSniperMicrostructurePure,
   normalizeAlternatingTurns,
   readSniperContext,
   readSniperState,
@@ -26,7 +27,7 @@ import {
   createEmptySniperState,
   type SniperRadarHit,
 } from '../sniper/index.js';
-import { applySniperPositionGuardForTrader } from './sniperCycle.js';
+import { applySniperPositionGuardForTrader, isSniperHitSuppressedByWatchNote } from './sniperCycle.js';
 import type { BrokerPort } from './brokerPort.js';
 import type { MarketPort } from '../market/port.js';
 import type { ChatMessage } from '../llm/types.js';
@@ -1414,5 +1415,157 @@ test('Solo Commander V2 regression: submitted limit order registers pendingPlan,
     if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
     else process.env.AQ_SNIPER_DIR = prevEnvDir;
     rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Solo Commander V2 regression: preserves real BTC bias4h (no fake 4H=S from 1H=S) and suppresses 3m WAIT re-wake spam', () => {
+  // 1. Real BTC 4H=M + 1H=S must NOT trigger BTC 4H+1H macro bear headwind rejection on alt LONG
+  const kFlat: Kline[] = Array.from({ length: 20 }, (_, i) => ({
+    openTime: i * 3_600_000,
+    open: 0.128,
+    high: 0.1292,
+    low: 0.1275,
+    close: 0.1288,
+    volume: 1000,
+    closeTime: (i + 1) * 3_600_000,
+    quoteVolume: 128.8,
+    trades: 100,
+    takerBuyBase: 550,
+    takerBuyQuote: 70.8,
+  }));
+  const enaHit: SniperRadarHit = {
+    symbol: 'ENAUSDT',
+    side: 'long',
+    dir: 'BBB',
+    chg24hPct: 5.5,
+    vol24hM: 110,
+    lastPrice: 0.1288,
+    markPrice: 0.1288,
+    indexPrice: 0.1289,
+    basisPct: -0.04,
+    eff1h: 0.61,
+    eff15m: 0.08,
+    atr1hPct: 1.67,
+    rsi1h: 69,
+    rsi15m: 50,
+    distEma9Pct: 0.6,
+    fundingPct: 0.005,
+    score: 26.3,
+    k4h: kFlat,
+    k1h: kFlat,
+    k15m: kFlat,
+  };
+  const neutral4hVerdict = evaluateSniperMicrostructurePure({
+    hit: enaHit,
+    btcContext: {
+      price: 49_146,
+      chg15mPct: 0.05,
+      chg1hPct: 0.2,
+      bias4h: 'M',
+      bias1h: 'S',
+      bias15m: 'M',
+      btc15mGreen: true,
+      btc1hGreen: true,
+      tapeAlert: 'none',
+    },
+    depth: null,
+  });
+  assert.equal(neutral4hVerdict.approved, true, 'BTC 4H=M + 1H=S must NOT be falsely rejected as 4H+1H bear headwind');
+
+  const realBear4hVerdict = evaluateSniperMicrostructurePure({
+    hit: enaHit,
+    btcContext: {
+      price: 49_146,
+      chg15mPct: -0.1,
+      chg1hPct: -0.3,
+      bias4h: 'S',
+      bias1h: 'S',
+      bias15m: 'S',
+      btc15mGreen: false,
+      btc1hGreen: false,
+      tapeAlert: 'none',
+    },
+    depth: null,
+  });
+  assert.equal(realBear4hVerdict.approved, false, 'Genuine BTC 4H=S + 1H=S must still block counter-trend alt LONG');
+
+  // 2. Per-symbol WAIT/REJECT anti-spam cooldown in 3m background radar
+  const t0 = 10_000_000;
+  const watchNotes = {
+    ENAUSDT: {
+      symbol: 'ENAUSDT',
+      side: 'long' as const,
+      note: '等待突破 0.13116 或回踩 0.1270',
+      price: 0.1288,
+      atMs: t0,
+      action: 'wait' as const,
+    },
+  };
+  // 3m later, only +0.18% drift -> suppressed!
+  assert.equal(
+    isSniperHitSuppressedByWatchNote({ symbol: 'ENAUSDT', side: 'long', lastPrice: 0.12903 }, watchNotes, t0 + 180_000),
+    true,
+    'Sideways <1% drift within 30m must be suppressed to avoid burning tokens',
+  );
+  // 6m later, genuine +1.5% breakout -> immediately penetrates cooldown!
+  assert.equal(
+    isSniperHitSuppressedByWatchNote({ symbol: 'ENAUSDT', side: 'long', lastPrice: 0.1308 }, watchNotes, t0 + 360_000),
+    false,
+    'Genuine >=1% breakout/pullback must immediately bypass WAIT cooldown',
+  );
+  // 6m later, direction flips to SHORT -> immediately penetrates cooldown!
+  assert.equal(
+    isSniperHitSuppressedByWatchNote({ symbol: 'ENAUSDT', side: 'short', lastPrice: 0.1288 }, watchNotes, t0 + 360_000),
+    false,
+    'Opposite direction signal must bypass WAIT cooldown',
+  );
+  // 31m later -> cooldown expired!
+  assert.equal(
+    isSniperHitSuppressedByWatchNote({ symbol: 'ENAUSDT', side: 'long', lastPrice: 0.1289 }, watchNotes, t0 + 31 * 60_000),
+    false,
+    'Cooldown must expire after 30 minutes',
+  );
+
+  // 3. Persisted lastBtcContext round-trip preserves real bias4h
+  initDb(':memory:');
+  try {
+    const m = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'stub',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const tr = traderStore.create({
+      name: 'BTC4H持久化测试',
+      exchangeAccountId: null,
+      aiModelId: m.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const s = createEmptySniperState(t0);
+    s.lastBtcContext = {
+      price: 49_200,
+      chg15mPct: 0.1,
+      chg1hPct: 0.2,
+      bias4h: 'M',
+      bias1h: 'S',
+      bias15m: 'B',
+      tapeAlert: 'none',
+    };
+    writeSniperState(tr.id, s);
+    const loaded = readSniperState(tr.id);
+    assert.equal(loaded.lastBtcContext?.bias4h, 'M');
+    assert.equal(loaded.lastBtcContext?.bias1h, 'S');
+  } finally {
+    closeDb();
   }
 });

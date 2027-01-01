@@ -58,6 +58,8 @@ import {
   writeSniperState,
   type PersistedSniperPositionPlan,
   type PersistedSniperState,
+  type PersistedSniperWatchNote,
+  type SniperBtcContext,
   type SniperRadarHit,
   type SniperWakeTriggerKind,
 } from '../sniper/index.js';
@@ -92,6 +94,7 @@ interface CycleProgress {
 export interface SniperWakeEvent {
   kind: SniperWakeTriggerKind;
   hits?: SniperRadarHit[];
+  btcContext?: SniperBtcContext | null;
   detail?: string;
 }
 
@@ -157,6 +160,31 @@ export interface MomentumSniperCycleContext {
 }
 
 const SNIPER_WATCH_NOTE_TTL_MS = 45 * 60_000;
+/**
+ * 同一标的同方向刚被 AI 审单 `WAIT` / `REJECT` 后，在后台 3 分钟雷达中静默去重 30 分钟
+ * （对齐原版手动盘拒绝后 `--exclude` 暂避纪律，杜绝 3 分钟原地连环唤醒烧 Token）；
+ * 若价格较上次审单价位移 ≥ 1.0%（真突破或真回踩触发区）或方向反转，立即穿透冷却唤醒。
+ */
+const SNIPER_WAIT_REWAKE_COOLDOWN_MS = 30 * 60_000;
+const SNIPER_WAIT_REWAKE_MOVE_PCT = 1.0;
+
+export function isSniperHitSuppressedByWatchNote(
+  hit: Pick<SniperRadarHit, 'symbol' | 'side' | 'lastPrice'>,
+  watchNotes: Readonly<Record<string, PersistedSniperWatchNote>>,
+  nowMs: number,
+): boolean {
+  const sym = normalizeSymbol(hit.symbol);
+  const note = watchNotes[sym];
+  if (!note) return false;
+  if (note.side !== hit.side) return false;
+  const ageMs = nowMs - note.atMs;
+  if (ageMs < 0 || ageMs >= SNIPER_WAIT_REWAKE_COOLDOWN_MS) return false;
+  if (note.price > 0 && hit.lastPrice > 0) {
+    const movePct = (Math.abs(hit.lastPrice - note.price) / note.price) * 100;
+    if (movePct >= SNIPER_WAIT_REWAKE_MOVE_PCT) return false;
+  }
+  return true;
+}
 
 function resolveExchangeKey(ctx: Pick<MomentumSniperCycleContext, 'exchangeKey' | 'trader'>): string {
   if (ctx.exchangeKey) return ctx.exchangeKey;
@@ -365,13 +393,18 @@ export async function runSniperBackgroundRadarTick(input: {
       price: scan.btcContext.price,
       chg15mPct: scan.btcContext.chg15mPct,
       chg1hPct: scan.btcContext.chg1hPct,
+      bias4h: scan.btcContext.bias4h,
       bias1h: scan.btcContext.bias1h,
       bias15m: scan.btcContext.bias15m,
       tapeAlert: scan.btcContext.tapeAlert,
     };
   }
 
-  const eligibleHits = scan.hits.filter((h) => !isInCooldown(h.symbol));
+  const eligibleHits = scan.hits.filter(
+    (h) =>
+      !isInCooldown(h.symbol) &&
+      (!aiEnabled || !isSniperHitSuppressedByWatchNote(h, sniperState.watchNotes, nowMs)),
+  );
   if (eligibleHits.length === 0) {
     sniperState.lastRadarCandidates = [];
     sniperState.updatedAtMs = nowMs;
@@ -451,6 +484,7 @@ export async function runSniperBackgroundRadarTick(input: {
   return {
     kind: 'radar_hit',
     hits: liquidHits,
+    btcContext: scan.btcContext,
     detail: `雷达命中 ${liquidHits.map((h) => `${h.symbol}(${h.side.toUpperCase()} 分${h.score})`).join('、')}`,
   };
 }
@@ -1091,19 +1125,22 @@ export async function runMomentumSniperCycleForTrader(
   // 4. 按唤醒类型决定是否复用或即时刷新 0-Token Top-60 雷达
   cycleState.phase = 'market';
   let eligibleHits: SniperRadarHit[] = [];
-  let btcContext = sniperState.lastBtcContext
-    ? {
-        price: sniperState.lastBtcContext.price,
-        chg15mPct: sniperState.lastBtcContext.chg15mPct,
-        chg1hPct: sniperState.lastBtcContext.chg1hPct,
-        bias4h: sniperState.lastBtcContext.bias1h,
-        bias1h: sniperState.lastBtcContext.bias1h,
-        bias15m: sniperState.lastBtcContext.bias15m,
-        btc15mGreen: sniperState.lastBtcContext.chg15mPct >= 0,
-        btc1hGreen: sniperState.lastBtcContext.chg1hPct >= 0,
-        tapeAlert: sniperState.lastBtcContext.tapeAlert,
-      }
-    : null;
+  let btcContext: SniperBtcContext | null =
+    wakeEvent?.btcContext ??
+    (sniperState.lastBtcContext
+      ? {
+          price: sniperState.lastBtcContext.price,
+          chg15mPct: sniperState.lastBtcContext.chg15mPct,
+          chg1hPct: sniperState.lastBtcContext.chg1hPct,
+          // 必须保留真实 4H 偏置（老快照缺字段时保守降级为中性 'M'，严禁用 bias1h 冒充 bias4h 误杀顺势信号）
+          bias4h: sniperState.lastBtcContext.bias4h ?? 'M',
+          bias1h: sniperState.lastBtcContext.bias1h,
+          bias15m: sniperState.lastBtcContext.bias15m,
+          btc15mGreen: sniperState.lastBtcContext.chg15mPct >= 0,
+          btc1hGreen: sniperState.lastBtcContext.chg1hPct >= 0,
+          tapeAlert: sniperState.lastBtcContext.tapeAlert,
+        }
+      : null);
 
   if (wakeEvent?.kind === 'radar_hit' && wakeEvent.hits && wakeEvent.hits.length > 0) {
     eligibleHits = wakeEvent.hits.filter(
@@ -1138,6 +1175,7 @@ export async function runMomentumSniperCycleForTrader(
         price: scan.btcContext.price,
         chg15mPct: scan.btcContext.chg15mPct,
         chg1hPct: scan.btcContext.chg1hPct,
+        bias4h: scan.btcContext.bias4h,
         bias1h: scan.btcContext.bias1h,
         bias15m: scan.btcContext.bias15m,
         tapeAlert: scan.btcContext.tapeAlert,

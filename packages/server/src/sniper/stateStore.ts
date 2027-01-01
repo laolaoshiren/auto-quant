@@ -53,6 +53,7 @@ export interface PersistedSniperBtcSnapshot {
   price: number;
   chg15mPct: number;
   chg1hPct: number;
+  bias4h?: 'B' | 'S' | 'M';
   bias1h: 'B' | 'S' | 'M';
   bias15m: 'B' | 'S' | 'M';
   tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
@@ -86,6 +87,7 @@ export interface PersistedSniperWatchNote {
   note: string;
   price: number;
   atMs: number;
+  action?: 'wait' | 'reject';
 }
 
 export interface PersistedSniperJournalEntry {

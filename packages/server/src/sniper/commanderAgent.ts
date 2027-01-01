@@ -1304,6 +1304,7 @@ export async function runSniperCommanderAgent(
             note: watchCond || noteSummary,
             price: hit?.lastPrice ?? 0,
             atMs: nowMs,
+            action: 'wait',
           };
           candidateUpdates.set(sym, {
             status: 'ai_wait',
@@ -1312,7 +1313,15 @@ export async function runSniperCommanderAgent(
           });
         } else if (sym && rawKind === 'reject') {
           sniperState.stats.aiRejects += 1;
-          delete sniperState.watchNotes[sym];
+          const hit = hitMap.get(sym);
+          sniperState.watchNotes[sym] = {
+            symbol: sym,
+            side: hit?.side ?? 'long',
+            note: noteSummary || 'AI 审单否决跳过',
+            price: hit?.lastPrice ?? 0,
+            atMs: nowMs,
+            action: 'reject',
+          };
           candidateUpdates.set(sym, {
             status: 'ai_rejected',
             aiAction: 'REJECT',
@@ -1522,6 +1531,24 @@ export async function runSniperCommanderAgent(
         : toolTrace.length > 0
           ? `Solo Commander V2 完成 ${toolTrace.length} 步核验，本轮观望待命。`
           : 'Solo Commander V2 巡检完毕，保持待命。';
+  }
+
+  // 若本轮雷达命中后 AI 未开仓也未挂限价单，且未显式调用 record_journal_note，
+  // 补写一条轻量冷却备忘，防止 3 分钟后后台雷达在同一原地价位重复唤醒烧 Token
+  if (!agentErrorMsg && trigger === 'radar_hit' && radarHits.length > 0) {
+    for (const hit of radarHits) {
+      const sym = normalizeSymbol(hit.symbol);
+      if (sniperState.positions[sym] || sniperState.pendingPlans[sym]) continue;
+      if (sniperState.watchNotes[sym]?.atMs === nowMs) continue;
+      sniperState.watchNotes[sym] = {
+        symbol: sym,
+        side: hit.side,
+        note: 'AI 本轮已审未出击（自动 30m 原地去重，位移 ≥1% 立即重唤）',
+        price: hit.lastPrice,
+        atMs: nowMs,
+        action: 'wait',
+      };
+    }
   }
 
   // 若整点播报成功输出，记入持久化日记与磁盘 journal.md
