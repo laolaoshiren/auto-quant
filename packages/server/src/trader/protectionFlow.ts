@@ -16,7 +16,9 @@
  */
 
 import {
+  exchangeErrorCode,
   isAiNative,
+  isMomentumSniper,
   normalizeSymbol,
   usesManagedRadar,
   type CloseReason,
@@ -34,7 +36,11 @@ import type { BinanceAlgoOrderResponse, BinanceOrderResponse, BinanceUserTrade }
 import { managedThesisStore } from '../managed/thesis.js';
 import { resolveManagedBreakevenParams } from '../risk/breakeven.js';
 import { isApprovedAdjust, type ManagedWideTrailFloor } from '../risk/engine.js';
-import { orders as orderStore, positions as positionStore } from '../store/repositories.js';
+import {
+  orders as orderStore,
+  positions as positionStore,
+  TERMINAL_ORDER_STATUSES,
+} from '../store/repositories.js';
 import type { BrokerPort } from './brokerPort.js';
 import { fallbackStopPrice, isProtectiveOrder } from './positionReconcile.js';
 import {
@@ -252,15 +258,26 @@ export async function cancelAllProtectionForTrader(
   return cancelled;
 }
 
+export interface PlaceProtectionOptions extends PlaceProtectionInput {
+  /** 显式强制走 `LIMIT GTX`（被动 Maker，遇 `-5022` 回退 `GTC`），供 `momentum_sniper` 原生 45% Maker TP1 使用。 */
+  forceMakerLimit?: boolean;
+  /** 先挂新止损遇 `-4130` 触发预期回退时静默降级为 info，避免误报 error 告警。 */
+  quietOnDuplicateStop?: boolean;
+}
+
+function isDuplicateConditionalStopError(message: string): boolean {
+  return exchangeErrorCode(message) === '-4130' || /-4130\b/.test(message);
+}
+
 export async function placeProtectionForTrader(
   ctx: ProtectionFlowContext,
-  input: PlaceProtectionInput,
+  input: PlaceProtectionOptions,
 ): Promise<PlaceProtectionResult | null> {
   const isStop = input.purpose === 'stop_loss';
 
   const useMakerTp =
     !isStop &&
-    usesManagedRadar(ctx.traderMode) &&
+    (usesManagedRadar(ctx.traderMode) || input.forceMakerLimit === true) &&
     input.quantity > 0;
   const roundMakerPrice = (raw: number): number => {
     if (typeof ctx.registry?.roundLimitPrice === 'function') {
@@ -413,10 +430,14 @@ export async function placeProtectionForTrader(
   } catch (error) {
     const reason = (error as Error).message;
     const isNoPosition = isNoPositionError(reason);
-    ctx.emit(
-      isNoPosition ? 'warn' : 'error',
-      `为 ${input.symbol} 挂 ${input.purpose === 'stop_loss' ? '止损' : '止盈'}（${lastAttemptType === 'LIMIT' ? `限价 ${makerLimitPrice}` : `触发价 ${input.triggerPrice}`}）失败：${reason}${isNoPosition ? '（交易所仓位可能已触发止盈/止损平仓）' : ''}`,
-    );
+    const isQuietDupStop =
+      input.quietOnDuplicateStop === true && isStop && isDuplicateConditionalStopError(reason);
+    if (!isQuietDupStop) {
+      ctx.emit(
+        isNoPosition ? 'warn' : 'error',
+        `为 ${input.symbol} 挂 ${input.purpose === 'stop_loss' ? '止损' : '止盈'}（${lastAttemptType === 'LIMIT' ? `限价 ${makerLimitPrice}` : `触发价 ${input.triggerPrice}`}）失败：${reason}${isNoPosition ? '（交易所仓位可能已触发止盈/止损平仓）' : ''}`,
+      );
+    }
     input.onFailure?.(reason);
     ctx.recordOrder({
       traderId: input.traderId,
@@ -485,6 +506,39 @@ export async function trySettleImmediateMakerTpForTrader(
   return { settled: true, fillPrice: tpFillPrice, filledQty: filledTpQty };
 }
 
+/**
+ * 为 `momentum_sniper` 实盘挂出原生 45% `LIMIT GTX` `reduceOnly` Maker TP1 保护单（0ms 抓插针，费率 5bp → 2bp）：
+ * - 严格 `skipPreCancel: true`，与既有的 `STOP_MARKET` SL 及 TP2 组成原生 3-Bracket，不误撤 SL / TP2；
+ * - 模拟盘返回 `null`（由 `paperPositions.ts` 按 1s WS High/Low 区间与 2bp Maker 费率 1:1 精确结算，防 `staleOrders` 清理孤单）。
+ */
+export async function placeSniperMakerTp1ForTrader(
+  ctx: ProtectionFlowContext,
+  input: {
+    symbol: string;
+    side: 'long' | 'short';
+    tp1Price: number;
+    tp1Qty: number;
+    traderId: number;
+    onFailure?: (reason: string) => void;
+  },
+): Promise<PlaceProtectionResult | null> {
+  if (ctx.isDryRun) return null;
+  if (!(input.tp1Price > 0) || !(input.tp1Qty > 0)) return null;
+  const exitSide: 'BUY' | 'SELL' = input.side === 'long' ? 'SELL' : 'BUY';
+  return placeProtectionForTrader(ctx, {
+    symbol: input.symbol,
+    side: exitSide,
+    type: 'TAKE_PROFIT_MARKET',
+    triggerPrice: input.tp1Price,
+    purpose: 'take_profit',
+    traderId: input.traderId,
+    quantity: input.tp1Qty,
+    skipPreCancel: true,
+    forceMakerLimit: true,
+    onFailure: input.onFailure,
+  });
+}
+
 export async function replaceProtectionForTrader(
   ctx: ProtectionFlowContext,
   input: {
@@ -496,6 +550,8 @@ export async function replaceProtectionForTrader(
     traderId: number;
     preserveStop?: { stop: number | null; stopOrderId: string | null };
     preserveTarget?: { target: number | null; tpOrderId: string | null };
+    /** 优先先挂新 `STOP_MARKET` 再撤旧单（零裸窗，撞 `-4130` 优雅回退先撤后挂）；`momentum_sniper` 默认开启。 */
+    preferPlaceBeforeCancel?: boolean;
   },
 ): Promise<{
   stopPlaced: boolean;
@@ -508,28 +564,129 @@ export async function replaceProtectionForTrader(
   let tpOrderId: string | null = input.preserveTarget?.tpOrderId ?? null;
   let placedStopPrice: number | null = null;
   let placedTargetPrice: number | null = null;
+  let keptUntouchedOldStop: { stop: number | null; stopOrderId: string | null } | null = null;
   const failures: string[] = [];
 
   const hasValidStop = input.stop !== null && Number.isFinite(input.stop) && input.stop > 0;
   const hasValidTarget = input.target !== null && Number.isFinite(input.target) && input.target > 0;
+  const usePlaceBeforeCancel =
+    !ctx.isDryRun && (input.preferPlaceBeforeCancel ?? isMomentumSniper(ctx.traderMode));
 
   if (hasValidStop) {
     const stopPrice = input.stop as number;
-    const stopRes = await placeProtectionForTrader(ctx, {
-      symbol: input.symbol,
-      side: exitSide,
-      type: 'STOP_MARKET',
-      triggerPrice: stopPrice,
-      purpose: 'stop_loss',
-      traderId: input.traderId,
-      quantity: input.quantity,
-      onFailure: (reason) => failures.push(`止损：${reason}`),
-    }).catch((error) => {
-      failures.push(`止损：${(error as Error).message}`);
-      return null;
-    });
-    stopOrderId = stopRes?.id ?? null;
-    placedStopPrice = stopRes?.triggerPrice ?? null;
+    if (usePlaceBeforeCancel) {
+      const localBefore = positionStore.getOpenBySymbol(input.traderId, input.symbol);
+      const accepts = protectionOrderFilter(ctx, input.symbol);
+      const oldStops: Array<{ id: string; endpoint: 'algo' | 'order' }> = [];
+      const seenOldIds = new Set<string>();
+      try {
+        const [openReg, openAlgo] = await Promise.all([
+          ctx.broker.getOpenOrders(input.symbol).catch(() => []),
+          ctx.broker.getOpenAlgoOrders(input.symbol).catch(() => []),
+        ]);
+        for (const order of openAlgo) {
+          const kind = String((order as { orderType?: string }).orderType ?? '');
+          const id = String((order as { algoId?: string | number }).algoId ?? '');
+          if (id && kind.includes('STOP') && accepts(order) && !seenOldIds.has(id)) {
+            seenOldIds.add(id);
+            oldStops.push({ id, endpoint: 'algo' });
+          }
+        }
+        for (const order of openReg) {
+          const kind = String((order as { type?: string }).type ?? '');
+          const id = String((order as { orderId?: string | number }).orderId ?? '');
+          if (id && kind.includes('STOP') && accepts(order) && !seenOldIds.has(id)) {
+            seenOldIds.add(id);
+            oldStops.push({ id, endpoint: 'order' });
+          }
+        }
+      } catch {
+        /* 快照失败仍可尝试先挂新止损 */
+      }
+
+      const firstAttemptErrors: string[] = [];
+      const firstRes = await placeProtectionForTrader(ctx, {
+        symbol: input.symbol,
+        side: exitSide,
+        type: 'STOP_MARKET',
+        triggerPrice: stopPrice,
+        purpose: 'stop_loss',
+        traderId: input.traderId,
+        quantity: input.quantity,
+        skipPreCancel: true,
+        quietOnDuplicateStop: true,
+        onFailure: (reason) => firstAttemptErrors.push(reason),
+      }).catch((error) => {
+        firstAttemptErrors.push((error as Error).message);
+        return null;
+      });
+
+      if (firstRes?.id) {
+        stopOrderId = firstRes.id;
+        placedStopPrice = firstRes.triggerPrice ?? null;
+        // 零裸窗：新止损已挂牢后再精准撤除旧止损单，绝不误伤刚挂好的新单
+        for (const old of oldStops) {
+          if (old.id === firstRes.id) continue;
+          const cancelled = await ctx.broker
+            .cancelOrder(input.symbol, old.id, old.endpoint)
+            .catch(() => false);
+          if (cancelled) {
+            const oldRow = orderStore.findByExchangeOrderId(input.traderId, old.id);
+            if (oldRow && !TERMINAL_ORDER_STATUSES.includes(oldRow.status)) {
+              orderStore.update(oldRow.id, { status: 'CANCELED', cancelSource: 'system_guard' });
+            }
+          }
+        }
+      } else if (firstAttemptErrors.some((msg) => isDuplicateConditionalStopError(msg))) {
+        ctx.emit(
+          'info',
+          `${input.symbol} 先挂新止损触及交易所 -4130 单止损槽位限制，优雅回退至先撤旧再挂新。`,
+        );
+        const fallbackRes = await placeProtectionForTrader(ctx, {
+          symbol: input.symbol,
+          side: exitSide,
+          type: 'STOP_MARKET',
+          triggerPrice: stopPrice,
+          purpose: 'stop_loss',
+          traderId: input.traderId,
+          quantity: input.quantity,
+          skipPreCancel: false,
+          onFailure: (reason) => failures.push(`止损：${reason}`),
+        }).catch((error) => {
+          failures.push(`止损：${(error as Error).message}`);
+          return null;
+        });
+        stopOrderId = fallbackRes?.id ?? null;
+        placedStopPrice = fallbackRes?.triggerPrice ?? null;
+      } else {
+        for (const reason of firstAttemptErrors) failures.push(`止损：${reason}`);
+        stopOrderId = null;
+        placedStopPrice = null;
+        if (oldStops.length > 0 && localBefore?.stop_order_id) {
+          // 旧止损从未被撤销，保留本地原有保护记录防失真
+          keptUntouchedOldStop = {
+            stop: localBefore.stop_loss,
+            stopOrderId: localBefore.stop_order_id,
+          };
+        }
+      }
+    } else {
+      const stopRes = await placeProtectionForTrader(ctx, {
+        symbol: input.symbol,
+        side: exitSide,
+        type: 'STOP_MARKET',
+        triggerPrice: stopPrice,
+        purpose: 'stop_loss',
+        traderId: input.traderId,
+        quantity: input.quantity,
+        onFailure: (reason) => failures.push(`止损：${reason}`),
+      }).catch((error) => {
+        failures.push(`止损：${(error as Error).message}`);
+        return null;
+      });
+      stopOrderId = stopRes?.id ?? null;
+      placedStopPrice = stopRes?.triggerPrice ?? null;
+    }
   }
   if (hasValidTarget) {
     const targetPrice = input.target as number;
@@ -548,14 +705,14 @@ export async function replaceProtectionForTrader(
     });
     if (tpRes?.filledImmediately) {
       const storedStopForSettle = hasValidStop
-        ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
+        ? (stopOrderId ? (placedStopPrice ?? input.stop) : (keptUntouchedOldStop?.stop ?? null))
         : (input.preserveStop?.stop ?? null);
       const immediate = await trySettleImmediateMakerTpForTrader(ctx, {
         symbol: input.symbol,
         tpRes,
         expectedQty: input.quantity,
         storedStop: storedStopForSettle,
-        cancelStopFirst: Boolean(stopOrderId),
+        cancelStopFirst: Boolean(stopOrderId || keptUntouchedOldStop?.stopOrderId),
         fallbackPrice: targetPrice,
       });
       if (immediate.settled) {
@@ -575,8 +732,11 @@ export async function replaceProtectionForTrader(
   }
 
   const storedStop = hasValidStop
-    ? (stopOrderId ? (placedStopPrice ?? input.stop) : null)
+    ? (stopOrderId ? (placedStopPrice ?? input.stop) : (keptUntouchedOldStop?.stop ?? null))
     : (input.preserveStop?.stop ?? null);
+  const storedStopOrderId = hasValidStop
+    ? (stopOrderId ?? keptUntouchedOldStop?.stopOrderId ?? null)
+    : (input.preserveStop?.stopOrderId ?? null);
   const storedTarget = hasValidTarget
     ? (tpOrderId ? (placedTargetPrice ?? input.target) : null)
     : (input.preserveTarget?.target ?? null);
@@ -586,7 +746,7 @@ export async function replaceProtectionForTrader(
     input.symbol,
     storedStop,
     storedTarget,
-    stopOrderId,
+    storedStopOrderId,
     tpOrderId,
   );
 

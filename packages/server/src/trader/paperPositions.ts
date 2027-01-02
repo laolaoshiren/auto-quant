@@ -1,22 +1,35 @@
 /**
  * 模拟盘（dry-run / paper）持仓折算与止损止盈触发结算（从 `autoTrader.ts` 阶段 1 纯搬抽出，行为一致）。
  */
-import { normalizeSymbol, type CloseReason, type PositionSide } from '@aq/shared';
+import { normalizeSymbol, type CloseReason, type PositionSide, type Trader } from '@aq/shared';
 
 import {
   applyPaperSlippage,
   paperStopSlippageRate,
   type ExchangePosition,
 } from '../binance/broker.js';
+import { netPnlOf } from '../binance/income.js';
+import type { SymbolRegistry } from '../binance/symbols.js';
 import {
   normalizeMarginMode,
   orders as orderStore,
   positions as positionStore,
+  runInTransaction,
   TERMINAL_ORDER_STATUSES,
+  trades as tradeStore,
 } from '../store/repositories.js';
 import { getSharedMarketPulse } from '../radar/marketPulse.js';
 import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
+import {
+  appendSniperJournal,
+  readSniperState,
+  writeSniperState,
+  type PersistedSniperState,
+} from '../sniper/index.js';
 import type { BrokerPort } from './brokerPort.js';
+
+/** 动量狙击（`momentum_sniper`）模拟盘 Maker TP1/TP2 统一费率（2bp，1:1 对齐实盘原生 `LIMIT GTX` 省费 60%）。 */
+export const SNIPER_MAKER_TP_FEE_RATE = 0.0002;
 
 type PositionRow = ReturnType<typeof positionStore.open>[number];
 
@@ -201,6 +214,18 @@ export async function settleDryRunPositionsForTrader(input: {
   stopWatermarkAnchorBySymbol?: Map<string, DryRunStopWatermarkAnchor>;
   /** 可选窗口极值提供器（供离线单测注入，未传时币安路径直读 `SharedMarketStreams.getLiveMarkRangeSince`）。 */
   markRangeProvider?: (symbol: string, sinceMs: number, nowMs: number) => DryRunMarkRange | null;
+  /** 可选机器人模式：为 `momentum_sniper` 时激活 45% Maker TP1（2bp）+ 自动推进 `TP1_BANKED_BE` 与移止损至 `bePlusSl`。 */
+  traderMode?: Trader['mode'];
+  /** 可选合约精度表：用于校验 `momentum_sniper` 45% TP1 拆分后余仓满足 `minQty`。 */
+  registry?: SymbolRegistry;
+  /** 可选回调：模拟盘 `momentum_sniper` 触发 45% Maker TP1 结算后通知外层唤醒 AI 指挥官。 */
+  onSniperTp1Settled?: (event: {
+    symbol: string;
+    tp1Price: number;
+    filledQty: number;
+    remainingQty: number;
+    bePlusSl: number;
+  }) => void;
   nowMs?: number;
 }): Promise<Array<{ symbol: string; markPrice: number }>> {
   const open = positionStore.open(input.traderId);
@@ -211,6 +236,9 @@ export async function settleDryRunPositionsForTrader(input: {
 
   const nowMs = input.nowMs ?? Date.now();
   const useSharedBinance = input.useSharedBinanceStreams === true;
+  const isSniper = input.traderMode === 'momentum_sniper';
+  let sniperState: PersistedSniperState | null = isSniper ? readSniperState(input.traderId) : null;
+  let sniperStateDirty = false;
   const openSymbols = new Set(open.map((p) => p.symbol));
   if (input.stopWatermarkAnchorBySymbol) {
     for (const sym of input.stopWatermarkAnchorBySymbol.keys()) {
@@ -232,12 +260,13 @@ export async function settleDryRunPositionsForTrader(input: {
     }
     if (!(mark > 0)) continue;
 
-    const isLong = local.side === 'long';
-    const stop = local.stop_loss;
-    const target = local.take_profit;
+    let workingLocal: PositionRow = local;
+    const isLong = workingLocal.side === 'long';
+    const stop = workingLocal.stop_loss;
+    const target = workingLocal.take_profit;
 
     const { stopCheckMark, targetCheckMark } = resolveDryRunWatermarkMarks({
-      local,
+      local: workingLocal,
       mark,
       nowMs,
       useSharedBinance,
@@ -253,9 +282,213 @@ export async function settleDryRunPositionsForTrader(input: {
       target > 0 &&
       (isLong ? targetCheckMark >= target : targetCheckMark <= target);
 
+    // 动量狙击（1:1 对齐实盘原生 `LIMIT GTX` 45% Maker TP1）：
+    // 若未先触发止损，检查标记价 High/Low 区间是否触达 TP1，触达即按 TP1 挂单价精确结算 45%（记 2bp Maker 费率）
+    // 并立即推进状态至 `TP1_BANKED_BE`、止损抬升至 `bePlusSl`（重锚防历史低点误杀新保本止损）。
+    if (!hitStop && isSniper && sniperState) {
+      const sym = normalizeSymbol(workingLocal.symbol);
+      const plan = sniperState.positions[sym];
+      if (plan && plan.stage === 'INITIAL' && plan.tp1Price > 0) {
+        const hitTp1 = isLong ? targetCheckMark >= plan.tp1Price : targetCheckMark <= plan.tp1Price;
+        if (hitTp1) {
+          const minQty = input.registry?.get(sym)?.minQty ?? 0;
+          const canSplitTp1 =
+            plan.tp1Qty > 0 &&
+            workingLocal.quantity > plan.tp1Qty + Math.max(minQty, 1e-12) &&
+            workingLocal.quantity - plan.tp1Qty >= minQty;
+          const nextStop =
+            plan.bePlusSl > 0 &&
+            (workingLocal.stop_loss === null ||
+              (isLong ? plan.bePlusSl > workingLocal.stop_loss : plan.bePlusSl < workingLocal.stop_loss))
+              ? plan.bePlusSl
+              : workingLocal.stop_loss;
+          const tp1FillPrice = plan.tp1Price;
+          const rDist = Math.abs(plan.entryPrice - plan.initialSl);
+          if (rDist > 0) {
+            const tp1R = (isLong ? targetCheckMark - plan.entryPrice : plan.entryPrice - targetCheckMark) / rDist;
+            plan.peakMfeR = Number(Math.max(plan.peakMfeR ?? 0, Math.max(0, tp1R)).toFixed(3));
+          }
+          plan.minDistToTp1Pct = 0;
+
+          if (canSplitTp1) {
+            const tp1Qty = plan.tp1Qty;
+            const remaining = workingLocal.quantity - tp1Qty;
+            const makerExitFee = tp1FillPrice * tp1Qty * SNIPER_MAKER_TP_FEE_RATE;
+            let allocatedEntryFee = input.dryRunRoundTripFee(tp1FillPrice, tp1Qty).entryFee;
+            let shouldBookPartialEntryFee = false;
+            if (workingLocal.entry_order_id) {
+              const primaryEntryOrder = orderStore.findByExchangeOrderId(
+                input.traderId,
+                String(workingLocal.entry_order_id),
+              );
+              if (primaryEntryOrder && Number(primaryEntryOrder.fee) > 0) {
+                const totalEntryFee = positionStore.sumEntryFeesForPosition(
+                  input.traderId,
+                  workingLocal.symbol,
+                  workingLocal.opened_at,
+                  workingLocal.entry_order_id,
+                );
+                const alreadyBooked = workingLocal.booked_partial_entry_fee ?? 0;
+                const remainingEntryFee = Math.max(0, totalEntryFee - alreadyBooked);
+                if (remainingEntryFee > 0 && workingLocal.quantity > 0) {
+                  allocatedEntryFee = remainingEntryFee * Math.min(1, tp1Qty / workingLocal.quantity);
+                  shouldBookPartialEntryFee = true;
+                }
+              }
+            }
+            const grossPnl =
+              (isLong
+                ? tp1FillPrice - workingLocal.entry_price
+                : workingLocal.entry_price - tp1FillPrice) * tp1Qty;
+            const netPnl = netPnlOf({
+              grossPnl,
+              fee: makerExitFee + allocatedEntryFee,
+              fundingFee: 0,
+            });
+            const nextMargin =
+              (remaining * workingLocal.entry_price) / Math.max(workingLocal.leverage, 1);
+
+            runInTransaction(() => {
+              tradeStore.insert({
+                traderId: input.traderId,
+                symbol: workingLocal.symbol,
+                side: isLong ? 'long' : 'short',
+                quantity: tp1Qty,
+                entryPrice: workingLocal.entry_price,
+                exitPrice: tp1FillPrice,
+                leverage: workingLocal.leverage,
+                grossPnl,
+                entryFee: allocatedEntryFee,
+                exitFee: makerExitFee,
+                fundingFee: 0,
+                closeReason: 'manual_partial',
+                openedAt: workingLocal.opened_at,
+                closedAt: new Date(nowMs).toISOString(),
+                source: 'bot',
+                entryOrderId: null,
+                exitOrderId: `paper-tp1-${workingLocal.id}-${nowMs}`,
+                idempotent: false,
+              });
+              positionStore.resize(input.traderId, workingLocal.symbol, {
+                quantity: remaining,
+                entryPrice: workingLocal.entry_price,
+                marginUsed: nextMargin,
+                addRealizedPartialPnl: grossPnl,
+                addBookedPartialQty: tp1Qty,
+                ...(shouldBookPartialEntryFee && allocatedEntryFee !== 0
+                  ? { addBookedPartialEntryFee: allocatedEntryFee }
+                  : {}),
+              });
+              positionStore.setProtection(
+                input.traderId,
+                workingLocal.symbol,
+                nextStop,
+                workingLocal.take_profit,
+                workingLocal.stop_order_id,
+                workingLocal.tp_order_id,
+              );
+            });
+
+            workingLocal = {
+              ...workingLocal,
+              quantity: remaining,
+              margin_used: nextMargin,
+              stop_loss: nextStop,
+            };
+            if (input.stopWatermarkAnchorBySymbol) {
+              input.stopWatermarkAnchorBySymbol.set(workingLocal.symbol, {
+                stopKey: `${workingLocal.id}:${nextStop ?? ''}:${workingLocal.take_profit ?? ''}`,
+                anchoredAtMs: nowMs,
+              });
+            }
+
+            plan.stage = 'TP1_BANKED_BE';
+            plan.tp1FilledAtMs = nowMs;
+            plan.lastGuardAtMs = nowMs;
+            sniperState.stats.tp1BankedCount += 1;
+            const detail = `模拟盘原生 Maker TP1(${tp1FillPrice}) 成交 45%(${tp1Qty})，记 2bp Maker 费 ${makerExitFee.toFixed(4)}U，本腿净 ${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(2)}U，止损已抬至 BE+=${nextStop}`;
+            sniperState.pendingEvents.push({
+              id: `tp1-${sym}-${nowMs}`,
+              atMs: nowMs,
+              kind: 'tp1_filled',
+              symbol: sym,
+              detail,
+              peakMfeR: plan.peakMfeR ?? null,
+              worstMaeR: plan.worstMaeR ?? null,
+              minDistToTp1Pct: 0,
+              netPnlUsd: Number(netPnl.toFixed(2)),
+            });
+            appendSniperJournal(
+              sniperState,
+              { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs },
+              input.traderId,
+            );
+            sniperStateDirty = true;
+            input.onInfo(`[模拟盘 · Maker TP1 45%] ${sym} ${detail}`);
+            input.onSniperTp1Settled?.({
+              symbol: sym,
+              tp1Price: tp1FillPrice,
+              filledQty: tp1Qty,
+              remainingQty: remaining,
+              bePlusSl: nextStop ?? plan.bePlusSl,
+            });
+          } else {
+            positionStore.setProtection(
+              input.traderId,
+              workingLocal.symbol,
+              nextStop,
+              workingLocal.take_profit,
+              workingLocal.stop_order_id,
+              workingLocal.tp_order_id,
+            );
+            workingLocal = { ...workingLocal, stop_loss: nextStop };
+            if (input.stopWatermarkAnchorBySymbol) {
+              input.stopWatermarkAnchorBySymbol.set(workingLocal.symbol, {
+                stopKey: `${workingLocal.id}:${nextStop ?? ''}:${workingLocal.take_profit ?? ''}`,
+                anchoredAtMs: nowMs,
+              });
+            }
+            plan.stage = 'TP1_BANKED_BE';
+            plan.tp1FilledAtMs = nowMs;
+            plan.lastGuardAtMs = nowMs;
+            sniperState.stats.tp1BankedCount += 1;
+            const detail = `模拟盘触达 TP1(${tp1FillPrice})，小仓全量推进至 TP1_BANKED_BE，止损抬升至 BE+=${nextStop}`;
+            sniperState.pendingEvents.push({
+              id: `tp1-${sym}-${nowMs}`,
+              atMs: nowMs,
+              kind: 'tp1_filled',
+              symbol: sym,
+              detail,
+              peakMfeR: plan.peakMfeR ?? null,
+              worstMaeR: plan.worstMaeR ?? null,
+              minDistToTp1Pct: 0,
+            });
+            appendSniperJournal(
+              sniperState,
+              { kind: 'tp1', symbol: sym, summary: detail, atMs: nowMs },
+              input.traderId,
+            );
+            sniperStateDirty = true;
+            input.onInfo(`[模拟盘 · TP1转BE+] ${sym} ${detail}`);
+            input.onSniperTp1Settled?.({
+              symbol: sym,
+              tp1Price: tp1FillPrice,
+              filledQty: 0,
+              remainingQty: workingLocal.quantity,
+              bePlusSl: nextStop ?? plan.bePlusSl,
+            });
+          }
+        }
+      }
+    }
+
     if (!hitStop && !hitTarget) {
-      marks.push({ symbol: local.symbol, markPrice: mark });
-      positionStore.updatePeak(input.traderId, local.symbol, dryRunUnrealizedPercent(local, mark));
+      marks.push({ symbol: workingLocal.symbol, markPrice: mark });
+      positionStore.updatePeak(
+        input.traderId,
+        workingLocal.symbol,
+        dryRunUnrealizedPercent(workingLocal, mark),
+      );
       continue;
     }
 
@@ -263,25 +496,31 @@ export async function settleDryRunPositionsForTrader(input: {
     const triggerMark = hitStop ? stopCheckMark : targetCheckMark;
     const wickNote =
       triggerMark !== mark ? `（WS 窗口极值 ${triggerMark}，现价 ${mark}）` : `${mark}`;
-    const stopSlipRate = hitStop ? paperStopSlippageRate(local.symbol) : 0;
+    const stopSlipRate = hitStop ? paperStopSlippageRate(workingLocal.symbol) : 0;
     const exitPrice = hitStop
       ? applyPaperSlippage(stop as number, isLong ? 'SELL' : 'BUY', stopSlipRate)
       : (target as number);
-    const triggeredOrderId = hitStop ? local.stop_order_id : local.tp_order_id;
+    const triggeredOrderId = hitStop ? workingLocal.stop_order_id : workingLocal.tp_order_id;
 
     input.onInfo(
-      `[模拟盘] ${local.symbol} ${isLong ? '多头' : '空头'} 的` +
+      `[模拟盘] ${workingLocal.symbol} ${isLong ? '多头' : '空头'} 的` +
         `${hitStop ? '止损' : '止盈'} ${hitStop ? stop : target} 已被标记价 ${wickNote} 触发，` +
         (hitStop && stopSlipRate > 0
           ? `按含 ${(stopSlipRate * 100).toFixed(2)}% 模拟止损滑点成交价 ${exitPrice} 结算。`
           : `按触发价 ${exitPrice} 结算。`),
     );
 
-    input.stopWatermarkAnchorBySymbol?.delete(local.symbol);
+    input.stopWatermarkAnchorBySymbol?.delete(workingLocal.symbol);
 
-    const { entryFee, exitFee } = input.dryRunRoundTripFee(exitPrice, local.quantity);
+    const roundTripEstimate = input.dryRunRoundTripFee(exitPrice, workingLocal.quantity);
+    const entryFee = roundTripEstimate.entryFee;
+    // 动量狙击 TP2 走 2bp Maker 止盈费率，止损走正常往返估算 Taker 费率
+    const exitFee =
+      !hitStop && isSniper
+        ? exitPrice * workingLocal.quantity * SNIPER_MAKER_TP_FEE_RATE
+        : roundTripEstimate.exitFee;
     await input.bookClosedPosition(
-      local,
+      workingLocal,
       reason,
       exitPrice,
       exitFee,
@@ -306,20 +545,26 @@ export async function settleDryRunPositionsForTrader(input: {
           orderStore.update(triggeredRow.id, {
             status: 'FILLED',
             avgPrice: exitPrice,
-            filledQty: local.quantity,
+            filledQty: workingLocal.quantity,
             fee: exitFee,
           });
         }
       }
       orderStore.cancelOpenProtectionBySymbol(
         input.traderId,
-        local.symbol,
+        workingLocal.symbol,
         { stop: true, target: true },
         'system_reconcile',
       );
     } catch {
       /* 本地保护单展示态回写失败不阻断已入账的平仓主流程 */
     }
+  }
+
+  if (sniperState && sniperStateDirty) {
+    sniperState.pendingEvents = sniperState.pendingEvents.slice(-12);
+    sniperState.updatedAtMs = nowMs;
+    writeSniperState(input.traderId, sniperState);
   }
 
   return marks;
