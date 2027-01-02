@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { initDb, closeDb } from '../db/index.js';
+import { initDb, closeDb, getDb } from '../db/index.js';
 import {
   aiModels,
   positions as positionStore,
@@ -11,6 +11,32 @@ import {
   trades as tradeStore,
 } from '../store/repositories.js';
 import { SymbolRegistry } from '../binance/symbols.js';
+import {
+  applySniperPositionGuardForTrader,
+  isSniperHitSuppressedByWatchNote,
+  runMomentumSniperCycleForTrader,
+  runSniperBackgroundRadarTick,
+  SNIPER_EMPTY_HEARTBEAT_AI_INTERVAL_MS,
+  syncClosedSniperTrades,
+} from './sniperCycle.js';
+import {
+  placeSniperMakerTp1ForTrader,
+  replaceProtectionForTrader,
+  type ProtectionFlowContext,
+} from './protectionFlow.js';
+import { AutoTrader } from './autoTrader.js';
+import { RiskEngine } from '../risk/engine.js';
+import { MarketDataService } from '../market/service.js';
+import type { BrokerPort } from './brokerPort.js';
+import type { MarketPort } from '../market/port.js';
+import type { ChatMessage } from '../llm/types.js';
+import type { DecisionModel } from './traderHelpers.js';
+import {
+  buildMomentumSniperDefaultConfig,
+  MOMENTUM_SNIPER_PROFILES,
+  type Decision,
+  type Kline,
+} from '@aq/shared';
 import {
   appendAndCompactSniperContext,
   auditSniperTicket,
@@ -26,16 +52,14 @@ import {
   scanSniperRadarShared,
   syncSniperContextSummaryFile,
   syncSniperLessonsFile,
+  writeSniperContext,
   writeSniperState,
+  createEmptySniperContext,
   createEmptySniperState,
   type SniperRadarHit,
 } from '../sniper/index.js';
-import { applySniperPositionGuardForTrader, isSniperHitSuppressedByWatchNote } from './sniperCycle.js';
-import type { BrokerPort } from './brokerPort.js';
-import type { MarketPort } from '../market/port.js';
-import type { ChatMessage } from '../llm/types.js';
-import type { DecisionModel } from './traderHelpers.js';
-import { MOMENTUM_SNIPER_PROFILES, type Decision, type Kline } from '@aq/shared';
+import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
+import { orders as orderStore } from '../store/repositories.js';
 
 test('sniper 30s guard enforces TP1-First (no early BE+) -> 45% reduce + BE+ -> Shelf2 lock at TP1', async () => {
   initDb(':memory:');
@@ -1805,5 +1829,1256 @@ test('★★★ 动量狙击无锁并发池遇 429 瞬时全池熔断 + 工作�
     if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
     else process.env.AQ_SNIPER_DIR = prevEnvDir;
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ Stage 2B #314 P0-1: atomic tp2GrandSlamCount, 0-Token L2 dedup, ai_ttft_ms propagation, and sniper pending timeout guard', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-p01-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'deepseek-v4.1-flash',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '阶段2B-P01回归',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+
+    // 1. tp2GrandSlamCount increments atomically inside syncClosedSniperTrades + skips manual_partial duplicate + attaches counterfactuals
+    const state = createEmptySniperState(10_000_000);
+    state.lastWakeAtMs = 10_000_000;
+    state.positions.SOLUSDT = {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      stage: 'SHELF2_LOCKED_TP1',
+      entryPrice: 100,
+      initialQty: 3,
+      tp1Qty: 1.35,
+      leverage: 7,
+      initialSl: 97.5,
+      bePlusSl: 100.15,
+      tp1Price: 103.2,
+      shelf2Trigger: 105.6,
+      tp2Price: 108.0,
+      initialRiskUsd: 7.5,
+      radarScore: 44,
+      atr1hPct: 2.2,
+      basisPct: -0.02,
+      top20Imb: 0.14,
+      openedAtMs: 10_000_000,
+      lastGuardAtMs: 13_600_000,
+      tp1FilledAtMs: 11_800_000,
+      shelf2TrailedAtMs: 12_900_000,
+      peakMfeR: 3.24,
+      worstMaeR: 0.21,
+      minDistToTp1Pct: 0,
+    };
+    writeSniperState(trader.id, state);
+
+    tradeStore.insert({
+      traderId: trader.id,
+      symbol: 'SOLUSDT',
+      side: 'long',
+      entryPrice: 100,
+      exitPrice: 103.2,
+      quantity: 1.35,
+      leverage: 7,
+      grossPnl: 4.32,
+      entryFee: 0.06,
+      exitFee: 0.03,
+      closeReason: 'manual_partial',
+      openedAt: new Date(10_000_000).toISOString(),
+      closedAt: new Date(11_800_000).toISOString(),
+      exitOrderId: 'tp1-partial-1',
+    });
+    tradeStore.insert({
+      traderId: trader.id,
+      symbol: 'SOLUSDT',
+      side: 'long',
+      entryPrice: 100,
+      exitPrice: 108.0,
+      quantity: 1.65,
+      leverage: 7,
+      grossPnl: 13.2,
+      entryFee: 0.08,
+      exitFee: 0.04,
+      closeReason: 'take_profit',
+      openedAt: new Date(10_000_000).toISOString(),
+      closedAt: new Date(13_600_000).toISOString(),
+      exitOrderId: 'tp2-close-1',
+    });
+
+    const syncedCount = syncClosedSniperTrades(trader.id, state, 13_605_000);
+    assert.equal(syncedCount, 1, 'manual_partial 必须跳过，仅 take_profit 产出 position_closed 事件');
+    assert.equal(state.stats.tp2GrandSlamCount, 1, 'take_profit 必须原子递增 tp2GrandSlamCount');
+    const closeEv = state.pendingEvents.find((e) => e.kind === 'position_closed' && e.symbol === 'SOLUSDT');
+    assert.ok(closeEv, '必须生成 position_closed 待复盘事件');
+    assert.equal(closeEv.peakMfeR, 3.24);
+    assert.equal(closeEv.worstMaeR, 0.21);
+    assert.equal(closeEv.minDistToTp1Pct, 0);
+    assert.equal(closeEv.holdHours, 1);
+    assert.equal(closeEv.closeReason, 'take_profit');
+    // 幂等重跑不得重复计数
+    assert.equal(syncClosedSniperTrades(trader.id, state, 13_610_000), 0);
+    assert.equal(state.stats.tp2GrandSlamCount, 1);
+
+    // 2. 0-Token path reuses wakeEvent.microVerdicts (orderBookDepth called ONCE, never twice)
+    let depthCalls = 0;
+    const mkTrendBars = (n: number, start: number, step: number, ms: number): Kline[] =>
+      Array.from({ length: n }, (_, i) => {
+        const o = start + i * step;
+        const c = o + step * 0.85;
+        return {
+          openTime: 1_700_000_000_000 + i * ms,
+          closeTime: 1_700_000_000_000 + (i + 1) * ms - 1,
+          open: o,
+          high: c + step * 0.15,
+          low: o - step * 0.1,
+          close: c,
+          volume: 1000,
+          quoteVolume: 1_000_000,
+          trades: 100,
+          takerBuyBase: 600,
+          takerBuyQuote: 600_000,
+        };
+      });
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'AVAXUSDT',
+        status: 'TRADING',
+        baseAsset: 'AVAX',
+        quoteAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 1,
+        tickSize: 0.01,
+        stepSize: 0.1,
+        minQty: 0.1,
+        maxQty: 100_000,
+        minNotional: 5,
+        contractSize: 1,
+      },
+    ]);
+    const hit: SniperRadarHit = {
+      symbol: 'AVAXUSDT',
+      side: 'long',
+      dir: 'BBB',
+      score: 48,
+      lastPrice: 40.0,
+      markPrice: 40.0,
+      indexPrice: 40.02,
+      chg24hPct: 9.5,
+      vol24hM: 450,
+      eff1h: 0.62,
+      eff15m: 0.25,
+      atr1hPct: 2.3,
+      rsi1h: 64,
+      rsi15m: 58,
+      distEma9Pct: 0.2,
+      fundingPct: 0.008,
+      basisPct: -0.05,
+      k4h: mkTrendBars(30, 34, 0.2, 4 * 3_600_000),
+      k1h: mkTrendBars(30, 37, 0.1, 3_600_000),
+      k15m: mkTrendBars(30, 39, 0.03, 900_000),
+    };
+    const stubMarket = {
+      klines: async () => hit.k1h,
+      ticker24h: async () => [{ symbol: 'AVAXUSDT', lastPrice: '40.0', quoteVolume: '450000000', priceChangePercent: '9.5' }],
+      premiumIndex: async () => [{ symbol: 'AVAXUSDT', markPrice: '40.0', indexPrice: '40.02', lastFundingRate: '0.00008' }],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+      orderBookDepth: async () => {
+        depthCalls += 1;
+        return {
+          bestBid: 39.99,
+          bestAsk: 40.0,
+          spreadBps: 2.5,
+          bids: Array.from({ length: 20 }, (_, i) => [39.99 - i * 0.01, 500] as [number, number]),
+          asks: Array.from({ length: 20 }, (_, i) => [40.0 + i * 0.01, 450] as [number, number]),
+        };
+      },
+    } as unknown as MarketPort;
+
+    const precomputedMicro = evaluateSniperMicrostructurePure({
+      hit,
+      btcContext: null,
+      depth: {
+        symbol: 'AVAXUSDT',
+        bestBid: 39.99,
+        bestAsk: 40.0,
+        midPrice: 39.995,
+        spreadBps: 2.5,
+        bidNotional05Pct: 400_000,
+        askNotional05Pct: 360_000,
+        imbalance05Pct: 0.05,
+        bidNotional1Pct: 400_000,
+        askNotional1Pct: 360_000,
+        fetchedAtMs: 14_000_000,
+        bids: Array.from({ length: 20 }, (_, i) => [39.99 - i * 0.01, 500] as [number, number]),
+        asks: Array.from({ length: 20 }, (_, i) => [40.0 + i * 0.01, 450] as [number, number]),
+      },
+    });
+    const zeroTokenCfg = {
+      ...buildMomentumSniperDefaultConfig('balanced'),
+      sniperAiConfirm: { enabled: false, timeoutSeconds: 240, fallbackOnError: 'reject' as const },
+    };
+    const progress0 = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [],
+      aiLatencyMs: 0,
+      aiTtftMs: null as number | null,
+      error: null,
+    };
+    await runMomentumSniperCycleForTrader(
+      {
+        trader,
+        isDryRun: true,
+        isBinanceExchange: false,
+        status: 'running',
+        market: stubMarket,
+        broker: {
+          getMarkPrice: async () => 40.0,
+          getAccountState: async () => ({ equity: 300, availableBalance: 300, walletBalance: 300, unrealizedPnl: 0, marginUsed: 0, openOrderMargin: 0 }),
+        } as unknown as BrokerPort,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => undefined,
+        emit: () => undefined,
+        withExchangeWriteLock: (fn) => fn(),
+        effectivePositions: async () => [],
+        toPositionView: () => ({} as never),
+        resolveCircuitBreakerHighWater: async () => 300,
+        isInCooldown: () => false,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => undefined,
+        recordEquity: async () => undefined,
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+      },
+      {
+        cycleNumber: 2,
+        config: zeroTokenCfg,
+        account: { equity: 300, availableBalance: 300, walletBalance: 300, unrealizedPnl: 0, marginUsed: 0, openOrderMargin: 0 },
+        highWater: 300,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: progress0,
+        state: { phase: 'market' },
+        wakeEvent: {
+          kind: 'radar_hit',
+          hits: [hit],
+          btcContext: null,
+          microVerdicts: { AVAXUSDT: precomputedMicro },
+        },
+        nowMs: 14_000_000,
+      },
+    );
+    assert.equal(depthCalls, 0, '0-Token 主循环复用 wakeEvent.microVerdicts 时严禁重复拉 L2 盘口');
+
+    // 3. ai_ttft_ms propagation in AI Commander branch
+    const aiCfg = buildMomentumSniperDefaultConfig('balanced');
+    const ttftModel = {
+      chat: async () => ({
+        text: '启动自检完毕，空仓待命。',
+        toolCalls: [],
+        latencyMs: 420,
+        ttftMs: 185,
+        usage: { promptTokens: 300, completionTokens: 40, cachedTokens: 200 },
+      }),
+    } as unknown as DecisionModel;
+    const progressAi = {
+      systemPrompt: '',
+      userPrompt: '',
+      cotTrace: '',
+      rawResponse: '',
+      decisions: [] as Decision[],
+      candidateSymbols: [] as string[],
+      executionLog: [],
+      aiLatencyMs: 0,
+      aiTtftMs: null as number | null,
+      error: null,
+    };
+    await runMomentumSniperCycleForTrader(
+      {
+        trader,
+        isDryRun: true,
+        isBinanceExchange: false,
+        status: 'running',
+        model: ttftModel,
+        market: stubMarket,
+        broker: {
+          getMarkPrice: async () => 40.0,
+          getAccountState: async () => ({ equity: 300, availableBalance: 300, walletBalance: 300, unrealizedPnl: 0, marginUsed: 0, openOrderMargin: 0 }),
+        } as unknown as BrokerPort,
+        registry,
+        risk: new RiskEngine(),
+        positionModeBlocked: null,
+        setPositionModeBlocked: () => undefined,
+        emit: () => undefined,
+        withExchangeWriteLock: (fn) => fn(),
+        effectivePositions: async () => [],
+        toPositionView: () => ({} as never),
+        resolveCircuitBreakerHighWater: async () => 300,
+        isInCooldown: () => false,
+        exchangeMaxLeverageOf: () => 20,
+        reconcilePositions: async () => undefined,
+        recordEquity: async () => undefined,
+        executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        executeOpen: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+        replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+      },
+      {
+        cycleNumber: 1,
+        config: aiCfg,
+        account: { equity: 300, availableBalance: 300, walletBalance: 300, unrealizedPnl: 0, marginUsed: 0, openOrderMargin: 0 },
+        highWater: 300,
+        dailyRealizedPnl: 0,
+        livePositions: [],
+        localPositions: [],
+        entriesLastHour: 0,
+        progress: progressAi,
+        state: { phase: 'market' },
+        wakeEvent: { kind: 'startup_check' },
+        nowMs: 14_100_000,
+      },
+    );
+    assert.equal(progressAi.aiTtftMs, 185, 'agentRes.ttftMs 必须透传至 progress.aiTtftMs 闭合 #318 实盘 null 缺口');
+
+    // 4. Generic expireStalePendingEntries MUST skip 35m pending limit orders in momentum_sniper mode!
+    const oldOpenedAt = new Date(Date.now() - 35 * 60_000).toISOString();
+    const pendId = positionStore.insert({
+      traderId: trader.id,
+      symbol: 'AVAXUSDT',
+      side: 'long',
+      quantity: 5,
+      entryPrice: 39.8,
+      leverage: 7,
+      liquidationPrice: null,
+      marginUsed: 28.4,
+      stopLoss: 38.8,
+      takeProfit: 43.0,
+      stopOrderId: null,
+      tpOrderId: null,
+      status: 'pending',
+      entryOrderId: 'pend-35m-1',
+      openReasoning: '狙击 120m 回踩挂单',
+    });
+    getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', oldOpenedAt, pendId);
+    let cancelCalls = 0;
+    const sniperAuto = new AutoTrader({
+      trader,
+      config: {
+        ...aiCfg,
+        riskControl: { ...aiCfg.riskControl, pendingEntryTimeoutMinutes: 30 },
+      },
+      registry,
+      market: stubMarket,
+      marketData: new MarketDataService(stubMarket, registry),
+      broker: {
+        cancelOrder: async () => {
+          cancelCalls += 1;
+          return true;
+        },
+      } as unknown as BrokerPort,
+      model: ttftModel,
+    });
+    const expired = await (sniperAuto as unknown as { expireStalePendingEntries: () => Promise<number> }).expireStalePendingEntries();
+    assert.equal(expired, 0, '狙击模式下通用挂单超时必须跳过，不得在 30m 暗杀 120m 限价单');
+    assert.equal(cancelCalls, 0);
+    assert.equal(positionStore.pending(trader.id).length, 1);
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ Stage 2B #314 P0-2: native LIMIT GTX 45% Maker TP1, place-new-before-cancel-old SL (-4130 fallback), and Crossing Limit / Modify Pending', async () => {
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'stub',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '阶段2B-P02原生3Bracket',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 500,
+      paperStartingBalance: 500,
+      mode: 'momentum_sniper',
+      dryRun: false,
+    });
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'SOLUSDT',
+        status: 'TRADING',
+        baseAsset: 'SOL',
+        quoteAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 2,
+        tickSize: 0.01,
+        stepSize: 0.01,
+        minQty: 0.01,
+        maxQty: 10000,
+        minNotional: 5,
+        contractSize: 1,
+      },
+    ]);
+    positionStore.insert({
+      traderId: trader.id,
+      symbol: 'SOLUSDT',
+      side: 'long',
+      quantity: 3.0,
+      entryPrice: 100,
+      leverage: 7,
+      liquidationPrice: null,
+      marginUsed: 42.85,
+      stopLoss: 97.5,
+      takeProfit: 108.5,
+      stopOrderId: 'old-sl-1',
+      tpOrderId: 'tp2-1',
+      entryOrderId: 'ent-1',
+      openReasoning: 'test',
+    });
+
+    const opLog: string[] = [];
+    const recordedOrders: Array<{ type: string; status: string; price: number | null; quantity: number }> = [];
+    let simulate4130Once = false;
+    let nextId = 100;
+
+    const makeProtCtx = (): ProtectionFlowContext => ({
+      traderId: trader.id,
+      traderMode: 'momentum_sniper',
+      isDryRun: false,
+      broker: {
+        getOpenOrders: async () => [],
+        getOpenAlgoOrders: async () => [
+          {
+            algoId: 'old-sl-1',
+            symbol: 'SOLUSDT',
+            side: 'SELL',
+            orderType: 'STOP_MARKET',
+            algoStatus: 'NEW',
+            triggerPrice: '97.5',
+            closePosition: true,
+          },
+        ],
+        cancelOrder: async (_sym: string, id: string) => {
+          opLog.push(`cancel:${id}`);
+          return true;
+        },
+        placeOrder: async (req: {
+          type: string;
+          timeInForce?: string;
+          quantity?: number;
+          price?: number;
+          triggerPrice?: number;
+          reduceOnly?: boolean;
+        }) => {
+          if (req.type === 'STOP_MARKET' && simulate4130Once) {
+            simulate4130Once = false;
+            opLog.push(`place_fail_4130:${req.triggerPrice}`);
+            throw new Error('Binance API -4130: An open stop or take profit order with closePosition=true already exists');
+          }
+          nextId += 1;
+          const id = `ord-${nextId}`;
+          opLog.push(
+            req.type === 'LIMIT'
+              ? `place:LIMIT:${req.timeInForce}:${req.quantity}@${req.price}:reduceOnly=${String(req.reduceOnly)}`
+              : `place:${req.type}@${req.triggerPrice}`,
+          );
+          return {
+            id,
+            status: 'NEW',
+            terminal: false,
+            executedQty: 0,
+            avgPrice: 0,
+            price: req.price,
+            triggerPrice: req.triggerPrice,
+            raw: {},
+          };
+        },
+      } as unknown as BrokerPort,
+      registry,
+      lastManagedRadarBySymbol: new Map(),
+      lastAtr15mBySymbol: new Map(),
+      effectiveConfig: () => buildMomentumSniperDefaultConfig('balanced'),
+      emit: () => undefined,
+      emitOnChange: () => undefined,
+      recordOrder: (inp) => {
+        recordedOrders.push({ type: inp.type, status: inp.status, price: inp.price, quantity: inp.quantity });
+        orderStore.insert({
+          traderId: inp.traderId,
+          exchangeOrderId: inp.exchangeOrderId,
+          clientOrderId: inp.clientOrderId,
+          symbol: inp.symbol,
+          side: inp.side,
+          type: inp.type,
+          purpose: inp.purpose,
+          quantity: inp.quantity,
+          price: inp.price,
+          stopPrice: inp.triggerPrice,
+          status: inp.status,
+          avgPrice: inp.avgPrice,
+          filledQty: inp.filledQty,
+          fee: inp.fee ?? 0,
+          error: inp.error ?? null,
+          rawResponse: inp.raw ?? null,
+        });
+      },
+      otherTraderOpenSymbolsOnAccount: () => new Set(),
+      effectivePositions: async () => [],
+      feeForOrder: async () => 0,
+      settlementFeeOf: () => 0,
+      dryRunRoundTripFee: () => ({ entryFee: 0, exitFee: 0 }),
+      entryFeeExtra: () => undefined,
+      bookClosedPosition: async () => ({ netPnl: 0, grossPnl: 0, exitPrice: 0, quantity: 0 }),
+      bookVanishedPosition: async () => undefined,
+      settleStaleOrders: async () => 0,
+      lastFillFor: async () => ({ price: 100, fee: 0 }),
+      toPositionView: () => ({} as never),
+    });
+
+    // 1. Native LIMIT GTX 45% reduceOnly Maker TP1 (must NOT cancel existing SL/TP2!)
+    const protCtx = makeProtCtx();
+    const tp1Res = await placeSniperMakerTp1ForTrader(protCtx, {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      tp1Price: 103.5,
+      tp1Qty: 1.35,
+      traderId: trader.id,
+    });
+    assert.ok(tp1Res?.id, '实盘必须成功挂出原生 LIMIT GTX 45% Maker TP1');
+    assert.deepEqual(opLog, ['place:LIMIT:GTX:1.35@103.5:reduceOnly=true']);
+
+    // 2. Move SL with zero-naked-window (place NEW STOP_MARKET BEFORE canceling OLD STOP_MARKET)
+    opLog.length = 0;
+    const rep1 = await replaceProtectionForTrader(protCtx, {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      quantity: 1.65,
+      stop: 100.15,
+      target: null,
+      traderId: trader.id,
+      preserveTarget: { target: 108.5, tpOrderId: 'tp2-1' },
+    });
+    assert.equal(rep1.stopPlaced, true);
+    assert.deepEqual(opLog, ['place:STOP_MARKET@100.15', 'cancel:old-sl-1'], '挪止损必须先挂新再撤旧（零裸窗）');
+
+    // 3. Binance -4130 graceful fallback: attempt place -> -4130 -> cancel old -> place new!
+    opLog.length = 0;
+    simulate4130Once = true;
+    const rep2 = await replaceProtectionForTrader(protCtx, {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      quantity: 1.65,
+      stop: 103.5,
+      target: null,
+      traderId: trader.id,
+      preserveTarget: { target: 108.5, tpOrderId: 'tp2-1' },
+    });
+    assert.equal(rep2.stopPlaced, true);
+    assert.deepEqual(rep2.failures, [], '撞 -4130 优雅回退成功后不应残留误报 failures');
+    assert.deepEqual(
+      opLog,
+      ['place_fail_4130:103.5', 'cancel:old-sl-1', 'place:STOP_MARKET@103.5'],
+      '撞 -4130 必须自动回退为先撤旧单再挂新单',
+    );
+
+    // 4. Crossing Limit on spike -> refuses to chase, rests as pending limit (status: 'submitted')
+    const dryTrader = traderStore.create({
+      name: '跨盘口限价测试',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 500,
+      paperStartingBalance: 500,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const spikeAuto = new AutoTrader({
+      trader: dryTrader,
+      config: buildMomentumSniperDefaultConfig('balanced'),
+      registry,
+      market: {
+        klines: async () => [],
+        ticker24h: async () => [],
+        premiumIndex: async () => [],
+      } as unknown as MarketPort,
+      marketData: new MarketDataService({} as MarketPort, registry),
+      broker: {
+        setMarginType: async () => true,
+        setLeverage: async (_s: string, l: number) => ({ ok: true, leverage: l }),
+        getMarkPrice: async () => 100.8, // Spiked past cap 100.15!
+        placeOrder: async (req: { price?: number }) => ({
+          id: 'cross-rest-1',
+          status: 'NEW',
+          terminal: false,
+          executedQty: 0,
+          avgPrice: 0,
+          price: req.price,
+          raw: {},
+        }),
+      } as unknown as BrokerPort,
+      model: { complete: async () => ({ text: '', latencyMs: 1, usage: { promptTokens: 0, completionTokens: 0 } }) },
+    });
+    const crossOutcome = await (
+      spikeAuto as unknown as {
+        executeCrossingLimit: (
+          d: Decision,
+          s: unknown,
+          m: number,
+          meta: { maxSlipTicks: number; maxSlipBps: number; limitCapPrice: number },
+        ) => Promise<{ status: string; detail: string }>;
+      }
+    ).executeCrossingLimit(
+      {
+        symbol: 'SOLUSDT',
+        action: 'open_long',
+        entryType: 'limit',
+        limitPrice: 100.15,
+        leverage: 7,
+        positionSizeUsd: 200,
+        quantity: 2,
+        stopLoss: 97.5,
+        takeProfit: 108.5,
+        confidence: 88,
+        riskUsd: 5.3,
+        reasoning: 'crossing limit test',
+        reducePercent: null,
+        reduceQuantity: null,
+        setupScore: 88,
+        setupScoreBasis: 'test',
+        adjustments: [],
+      },
+      { symbol: 'SOLUSDT', price: 100.0 },
+      500,
+      { maxSlipTicks: 3, maxSlipBps: 15, limitCapPrice: 100.15 },
+    );
+    assert.equal(crossOutcome.status, 'submitted', '突发尖刺越过 limitCapPrice 必须拒绝追单并自动转回踩挂单');
+    assert.equal(positionStore.pending(dryTrader.id).length, 1);
+    assert.equal(positionStore.open(dryTrader.id).length, 0);
+  } finally {
+    closeDb();
+  }
+});
+
+test('★★★ Stage 2B #314 P0-3: empty-position 0-Token deterministic hourly heartbeat (<6h skips LLM, >=6h wakes AI)', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-p03-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'deepseek-v4.1-flash',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 4096,
+      timeoutSeconds: 60,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '空仓0Token模板测试',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const baseMs = 20_000_000;
+    const seededCtx = createEmptySniperContext(baseMs);
+    seededCtx.totalWakeups = 1;
+    seededCtx.updatedAtMs = baseMs;
+    seededCtx.messages = [
+      { role: 'user', content: '[启动自检]' },
+      { role: 'assistant', content: '启动自检完成，空仓待命。' },
+    ];
+    writeSniperContext(trader.id, seededCtx);
+
+    let llmCalls = 0;
+    const spyModel = {
+      chat: async () => {
+        llmCalls += 1;
+        return {
+          text: '6小时宏观巡检完成，维持空仓观察。',
+          toolCalls: [],
+          latencyMs: 120,
+          ttftMs: 45,
+          usage: { promptTokens: 500, completionTokens: 40, cachedTokens: 350 },
+        };
+      },
+    } as unknown as DecisionModel;
+    const stubMarket = {
+      klines: async () => [],
+      ticker24h: async () => [],
+      premiumIndex: async () => [],
+      openInterestHist: async () => [],
+      takerBuySellVolume: async () => [],
+      orderBookDepth: async () => null,
+    } as unknown as MarketPort;
+    const registry = new SymbolRegistry([]);
+    const cfg = buildMomentumSniperDefaultConfig('balanced');
+
+    const runHeartbeat = async (nowMs: number) => {
+      const progress = {
+        systemPrompt: '',
+        userPrompt: '',
+        cotTrace: '',
+        rawResponse: '',
+        decisions: [] as Decision[],
+        candidateSymbols: [] as string[],
+        executionLog: [],
+        aiLatencyMs: 0,
+        aiTtftMs: null as number | null,
+        promptTokens: null as number | null,
+        completionTokens: null as number | null,
+        cachedTokens: null as number | null,
+        reasoningTokens: null as number | null,
+        error: null,
+      };
+      await runMomentumSniperCycleForTrader(
+        {
+          trader,
+          isDryRun: true,
+          isBinanceExchange: false,
+          status: 'running',
+          model: spyModel,
+          market: stubMarket,
+          broker: {
+            getMarkPrice: async () => 0,
+            getAccountState: async () => ({
+              equity: 300,
+              availableBalance: 300,
+              walletBalance: 300,
+              unrealizedPnl: 0,
+              marginUsed: 0,
+              openOrderMargin: 0,
+            }),
+          } as unknown as BrokerPort,
+          registry,
+          risk: new RiskEngine(),
+          positionModeBlocked: null,
+          setPositionModeBlocked: () => undefined,
+          emit: () => undefined,
+          withExchangeWriteLock: (fn) => fn(),
+          effectivePositions: async () => [],
+          toPositionView: () => ({} as never),
+          resolveCircuitBreakerHighWater: async () => 300,
+          isInCooldown: () => false,
+          exchangeMaxLeverageOf: () => 20,
+          reconcilePositions: async () => undefined,
+          recordEquity: async () => undefined,
+          executeClose: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+          executeReduce: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+          executeOpen: async (d) => ({ action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' }),
+          replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+        },
+        {
+          cycleNumber: 2,
+          config: cfg,
+          account: { equity: 300, availableBalance: 300, walletBalance: 300, unrealizedPnl: 0, marginUsed: 0, openOrderMargin: 0 },
+          highWater: 300,
+          dailyRealizedPnl: 0,
+          livePositions: [],
+          localPositions: [],
+          entriesLastHour: 0,
+          progress,
+          state: { phase: 'market' },
+          wakeEvent: null,
+          nowMs,
+        },
+      );
+      return progress;
+    };
+
+    // 1. At +2h (<6h), 0 positions, 0 pending, 0 events -> MUST run 0-Token deterministic template!
+    const p2h = await runHeartbeat(baseMs + 2 * 3_600_000);
+    assert.equal(llmCalls, 0, '空仓且距上次 AI 巡检 <6h 的整点播报绝不得调用 LLM');
+    assert.equal(p2h.promptTokens, 0);
+    assert.equal(p2h.aiLatencyMs, 0);
+    assert.equal(readSniperContext(trader.id).messages.length, 2, '0-Token 整点模板不得写入对话上下文窗');
+    assert.ok(
+      readFileSync(path.join(resolveSniperTraderDir(trader.id), 'journal.md'), 'utf8').includes('0-Token 空仓模板'),
+      '0-Token 整点模板必须写入 journal.md',
+    );
+
+    // 2. At +6h (>=6h) -> MUST wake AI Commander for 6h macro patrol!
+    const p6h = await runHeartbeat(baseMs + SNIPER_EMPTY_HEARTBEAT_AI_INTERVAL_MS);
+    assert.ok(llmCalls >= 1, '满 6h 宏观巡检必须照常唤醒 AI 指挥官');
+    assert.equal(p6h.aiTtftMs, 45);
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ Stage 2B #322 WFO winner: 6h stale position time-stop & counterfactual MFE/MAE/distToTp1 tracking', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-timestop-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'stub',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '6h时间止损测试',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'ENAUSDT',
+        status: 'TRADING',
+        baseAsset: 'ENA',
+        quoteAsset: 'USDT',
+        pricePrecision: 4,
+        quantityPrecision: 0,
+        tickSize: 0.0001,
+        stepSize: 1,
+        minQty: 1,
+        maxQty: 1_000_000,
+        minNotional: 5,
+        contractSize: 1,
+      },
+    ]);
+    const openedMs = 30_000_000;
+    const posId = positionStore.insert({
+      traderId: trader.id,
+      symbol: 'ENAUSDT',
+      side: 'long',
+      quantity: 1000,
+      entryPrice: 1.0,
+      leverage: 7,
+      liquidationPrice: 0.85,
+      marginUsed: 142.8,
+      stopLoss: 0.975,
+      takeProfit: 1.08,
+      stopOrderId: null,
+      tpOrderId: null,
+      entryOrderId: 'ent-ena-1',
+      openReasoning: 'test',
+    });
+    getDb().run('UPDATE positions SET opened_at = ? WHERE id = ?', new Date(openedMs).toISOString(), posId);
+    const state = createEmptySniperState(openedMs);
+    state.lastWakeAtMs = openedMs;
+    state.positions.ENAUSDT = {
+      symbol: 'ENAUSDT',
+      side: 'long',
+      stage: 'INITIAL',
+      entryPrice: 1.0,
+      initialQty: 1000,
+      tp1Qty: 450,
+      leverage: 7,
+      initialSl: 0.975, // 1R = 0.025
+      bePlusSl: 1.0015,
+      tp1Price: 1.032, // +1.28R
+      shelf2Trigger: 1.056,
+      tp2Price: 1.08,
+      initialRiskUsd: 25,
+      radarScore: 40,
+      atr1hPct: 2.0,
+      basisPct: 0,
+      top20Imb: 0.1,
+      openedAtMs: openedMs,
+      lastGuardAtMs: openedMs,
+      tp1FilledAtMs: null,
+      shelf2TrailedAtMs: null,
+    };
+    writeSniperState(trader.id, state);
+
+    let mark = 1.01; // +0.4R (< 0.8R)
+    const closeCalls: Array<{ symbol: string; reason: string }> = [];
+    const guardCtx = {
+      traderId: trader.id,
+      isDryRun: true,
+      isBinanceExchange: false,
+      broker: { getMarkPrice: async () => mark } as unknown as BrokerPort,
+      registry,
+      emit: () => undefined,
+      executeReduce: async (d: Decision) => ({ action: d.action, symbol: d.symbol, status: 'ok' as const, detail: 'ok' }),
+      executeClose: async (d: Decision, reason: string) => {
+        closeCalls.push({ symbol: d.symbol, reason });
+        positionStore.close(posId);
+        tradeStore.insert({
+          traderId: trader.id,
+          symbol: d.symbol,
+          side: 'long',
+          entryPrice: 1.0,
+          exitPrice: mark,
+          quantity: 1000,
+          leverage: 7,
+          grossPnl: (mark - 1.0) * 1000,
+          entryFee: 0.5,
+          exitFee: 0.5,
+          closeReason: reason as 'thesis_time_stop',
+          openedAt: new Date(openedMs).toISOString(),
+          closedAt: new Date(openedMs + 6.1 * 3_600_000).toISOString(),
+          exitOrderId: 'time-stop-close-1',
+        });
+        return { action: d.action, symbol: d.symbol, status: 'ok' as const, detail: 'closed by time_stop' };
+      },
+      replaceProtection: async () => ({ stopPlaced: true, targetPlaced: true, failures: [] }),
+    };
+
+    // 1. At 5.5h: MFE = 0.4R, MAE = 0, distToTp1 = 2.2% -> NOT time-stopped yet!
+    const a1 = await applySniperPositionGuardForTrader(guardCtx, openedMs + 5.5 * 3_600_000);
+    assert.equal(a1, 0);
+    assert.equal(closeCalls.length, 0);
+    const midState = readSniperState(trader.id);
+    assert.equal(midState.positions.ENAUSDT?.peakMfeR, 0.4);
+    assert.equal(midState.positions.ENAUSDT?.minDistToTp1Pct, 2.2);
+
+    // 2. Dip to 0.99 (-0.4R MAE), then at 6.1h still INITIAL with peakMfeR 0.4R < 0.8R -> triggers 6h time_stop!
+    mark = 0.99;
+    const a2 = await applySniperPositionGuardForTrader(guardCtx, openedMs + 6.1 * 3_600_000);
+    assert.equal(a2, 1);
+    assert.equal(closeCalls.length, 1);
+    assert.equal(closeCalls[0]!.reason, 'thesis_time_stop');
+    const afterState = readSniperState(trader.id);
+    assert.equal(afterState.positions.ENAUSDT, undefined);
+    const ev = afterState.pendingEvents.find((e) => e.kind === 'position_closed' && e.symbol === 'ENAUSDT');
+    assert.ok(ev, '必须生成带 time_stop 原因的 position_closed 唤醒事件');
+    assert.equal(ev.closeReason, 'time_stop');
+    assert.equal(ev.peakMfeR, 0.4);
+    assert.equal(ev.worstMaeR, 0.4);
+    assert.ok((ev.holdHours ?? 0) >= 6);
+    assert.ok(
+      readFileSync(path.join(resolveSniperTraderDir(trader.id), 'journal.md'), 'utf8').includes('[time_stop]'),
+      '6h 时间止损必须写入 journal.md',
+    );
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ Stage 2B #314 P1-3: 1s WS structured WAIT condition wakes <1ms on triggerPrice and auto-clears on invalidatePrice', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-wait-ws-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'stub',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '1s-WS-WAIT触发器测试',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 300,
+      paperStartingBalance: 300,
+      mode: 'momentum_sniper',
+      dryRun: true,
+    });
+    const nowMs = Date.now();
+    const state = createEmptySniperState(nowMs);
+    state.watchNotes.ZECUSDT = {
+      symbol: 'ZECUSDT',
+      side: 'long',
+      note: '突破 102.0 做多',
+      price: 100.0,
+      atMs: nowMs,
+      action: 'wait',
+      triggerPrice: 102.0,
+      triggerSide: 'above',
+      invalidatePrice: 97.5,
+    };
+    state.watchNotes.SUIUSDT = {
+      symbol: 'SUIUSDT',
+      side: 'long',
+      note: '突破 2.10 做多，跌破 1.95 作废',
+      price: 2.0,
+      atMs: nowMs,
+      action: 'wait',
+      triggerPrice: 2.1,
+      triggerSide: 'above',
+      invalidatePrice: 1.95,
+    };
+    writeSniperState(trader.id, state);
+
+    const auto = new AutoTrader({
+      trader,
+      config: buildMomentumSniperDefaultConfig('balanced'),
+      registry: new SymbolRegistry([]),
+      market: {} as MarketPort,
+      marketData: new MarketDataService({} as MarketPort, new SymbolRegistry([])),
+      broker: {} as BrokerPort,
+      model: { complete: async () => ({ text: '', latencyMs: 1, usage: { promptTokens: 0, completionTokens: 0 } }) },
+      exchangeKey: 'binance',
+    });
+
+    const wakes: Array<{ kind: string; detail?: string }> = [];
+    const internal = auto as unknown as {
+      running: boolean;
+      syncMarkGuardSubscriptions: () => void;
+      clearMarkGuardSubscriptions: () => void;
+      onWatchedMarkTick: (sym: string, px: number) => void;
+      scheduleSniperWake: (wake: { kind: string; detail?: string }) => void;
+      markGuardTargets: Map<string, unknown>;
+    };
+    internal.running = true;
+    internal.scheduleSniperWake = (w) => {
+      wakes.push(w);
+    };
+
+    try {
+      // Even with 0 open & 0 pending positions, both structured WAIT notes MUST be registered!
+      internal.syncMarkGuardSubscriptions();
+      assert.ok(internal.markGuardTargets.has('ZECUSDT'), '空仓时仍必须注册带 triggerPrice 的 WAIT 观察标的');
+      assert.ok(internal.markGuardTargets.has('SUIUSDT'));
+
+      // 1. Sub-threshold price (101.0) -> no wake
+      internal.onWatchedMarkTick('ZECUSDT', 101.0);
+      assert.equal(wakes.length, 0);
+
+      // 2. Price crosses triggerPrice (102.2 >= 102.0) -> <1ms immediate wake!
+      internal.onWatchedMarkTick('ZECUSDT', 102.2);
+      assert.equal(wakes.length, 1);
+      assert.equal(wakes[0]!.kind, 'radar_hit');
+      assert.ok(wakes[0]!.detail?.includes('WAIT条件触发'));
+      assert.ok(wakes[0]!.detail?.includes('ZECUSDT'));
+
+      // 3. Immediate duplicate tick -> debounced / one-shot cleared!
+      internal.onWatchedMarkTick('ZECUSDT', 102.5);
+      assert.equal(wakes.length, 1, '重复 1s tick 不得重复唤醒');
+
+      // 4. SUIUSDT hits invalidatePrice (1.94 <= 1.95) -> auto-clears watchNote & unsubscribes!
+      internal.onWatchedMarkTick('SUIUSDT', 1.94);
+      assert.equal(wakes.length, 1, '触及失效价不得误唤醒');
+      assert.equal(readSniperState(trader.id).watchNotes.SUIUSDT, undefined, '失效观察笔记必须自动清除');
+      assert.equal(internal.markGuardTargets.has('SUIUSDT'), false, '失效后空仓标的必须自动退订');
+    } finally {
+      internal.running = false;
+      internal.clearMarkGuardSubscriptions();
+      void getSharedMarketStreams();
+    }
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ Stage 2B live native Maker TP1 fill sync (zero double-reduce) & executeModifyPending atomic race guard', async () => {
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  const sniperTmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-native-tp1-'));
+  process.env.AQ_SNIPER_DIR = sniperTmpDir;
+  initDb(':memory:');
+  try {
+    const modelRow = aiModels.create({
+      provider: 'custom',
+      label: 'stub',
+      model: 'stub',
+      baseUrl: '',
+      apiKeyEnc: '',
+      temperature: 0.2,
+      maxTokens: 2048,
+      timeoutSeconds: 30,
+      maxRetries: 0,
+    });
+    const trader = traderStore.create({
+      name: '实盘原生Maker-TP1同步测试',
+      exchangeAccountId: null,
+      aiModelId: modelRow.id,
+      strategyId: null,
+      cycleIntervalMinutes: 60,
+      initialEquity: 500,
+      paperStartingBalance: 500,
+      mode: 'momentum_sniper',
+      dryRun: false,
+    });
+    const registry = new SymbolRegistry([
+      {
+        symbol: 'SOLUSDT',
+        status: 'TRADING',
+        baseAsset: 'SOL',
+        quoteAsset: 'USDT',
+        pricePrecision: 2,
+        quantityPrecision: 2,
+        tickSize: 0.01,
+        stepSize: 0.01,
+        minQty: 0.01,
+        maxQty: 10000,
+        minNotional: 5,
+        contractSize: 1,
+      },
+    ]);
+    positionStore.insert({
+      traderId: trader.id,
+      symbol: 'SOLUSDT',
+      side: 'long',
+      quantity: 3.0,
+      entryPrice: 100,
+      leverage: 7,
+      liquidationPrice: null,
+      marginUsed: 42.85,
+      stopLoss: 97.5,
+      takeProfit: 108.5,
+      stopOrderId: 'sl-live-1',
+      tpOrderId: 'tp2-live-1',
+      entryOrderId: 'ent-live-1',
+      openReasoning: 'live native tp1 test',
+    });
+    const st = createEmptySniperState(60_000_000);
+    st.positions.SOLUSDT = {
+      symbol: 'SOLUSDT',
+      side: 'long',
+      stage: 'INITIAL',
+      entryPrice: 100,
+      initialQty: 3.0,
+      tp1Qty: 1.35,
+      leverage: 7,
+      initialSl: 97.5,
+      bePlusSl: 100.15,
+      tp1Price: 103.5,
+      shelf2Trigger: 106.0,
+      tp2Price: 108.5,
+      initialRiskUsd: 7.5,
+      radarScore: 44,
+      atr1hPct: 2.2,
+      basisPct: 0,
+      top20Imb: 0.1,
+      openedAtMs: 60_000_000,
+      lastGuardAtMs: 60_000_000,
+      tp1FilledAtMs: null,
+      shelf2TrailedAtMs: null,
+      tp1OrderId: 'native-gtx-tp1-777',
+    };
+    writeSniperState(trader.id, st);
+
+    let reduceCalls = 0;
+    let syncedNativeFills = 0;
+    const replacedStops: number[] = [];
+
+    const actions = await applySniperPositionGuardForTrader(
+      {
+        traderId: trader.id,
+        isDryRun: false,
+        isBinanceExchange: false,
+        broker: {
+          getMarkPrice: async () => 103.8,
+          getOrder: async (_sym: string, id: string) =>
+            id === 'native-gtx-tp1-777'
+              ? {
+                  id,
+                  status: 'FILLED',
+                  terminal: true,
+                  executedQty: 1.35,
+                  avgPrice: 103.5,
+                  raw: {},
+                }
+              : null,
+        } as unknown as BrokerPort,
+        registry,
+        emit: () => undefined,
+        executeReduce: async (d) => {
+          reduceCalls += 1;
+          return { action: d.action, symbol: d.symbol, status: 'ok', detail: 'ok' };
+        },
+        onNativeMakerTp1Filled: async () => {
+          syncedNativeFills += 1;
+          positionStore.resize(trader.id, 'SOLUSDT', {
+            quantity: 1.65,
+            entryPrice: 100,
+            marginUsed: 23.57,
+          });
+        },
+        replaceProtection: async (inp) => {
+          if (inp.stop !== null) replacedStops.push(inp.stop);
+          positionStore.setProtection(trader.id, 'SOLUSDT', inp.stop, inp.target);
+          return { stopPlaced: true, targetPlaced: true, failures: [] };
+        },
+      },
+      60_060_000,
+    );
+
+    assert.equal(actions, 1);
+    assert.equal(reduceCalls, 0, '原生 LIMIT GTX Maker TP1 已成交时绝不得重复触发市价 executeReduce');
+    assert.equal(syncedNativeFills, 1, '必须同步原生 Maker TP1 成交账本');
+    assert.deepEqual(replacedStops, [100.15], '原生 Maker TP1 成交后必须立即抬升 SL 至 bePlusSl');
+    const after = readSniperState(trader.id);
+    assert.equal(after.positions.SOLUSDT?.stage, 'TP1_BANKED_BE');
+    assert.equal(after.positions.SOLUSDT?.tp1OrderId, null);
+    assert.equal(after.stats.tp1BankedCount, 1);
+  } finally {
+    closeDb();
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(sniperTmpDir, { recursive: true, force: true });
   }
 });

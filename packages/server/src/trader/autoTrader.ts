@@ -67,6 +67,8 @@ import {
   applySniperPositionGuardForTrader,
   runMomentumSniperCycleForTrader,
   runSniperBackgroundRadarTick,
+  SNIPER_WATCH_NOTE_TTL_MS,
+  syncClosedSniperTradesForTrader,
   type SniperWakeEvent,
 } from './sniperCycle.js';
 import { LlmError } from '../llm/errors.js';
@@ -171,6 +173,7 @@ import {
   flattenAndBookForTrader,
   hasLiveStopForTrader,
   placeProtectionForTrader,
+  placeSniperMakerTp1ForTrader,
   protectionOrderFilter,
   recoverStopAfterCancelFailure,
   replaceProtectionForTrader,
@@ -180,6 +183,7 @@ import {
 } from './protectionFlow.js';
 import {
   alignDelayToBarCloseMs,
+  alignPortfolioQuantDelayToBarCloseMs,
   clampNextCheckMinutes,
   nextCheckBoundsForMode,
   nextCycleDelayMs,
@@ -251,7 +255,11 @@ import {
   type SmartExecutionTelemetryEvent,
 } from './smartExecution.js';
 import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
-import { readSniperState } from '../sniper/index.js';
+import {
+  appendSniperJournal,
+  readSniperState,
+  writeSniperState,
+} from '../sniper/index.js';
 import {
   reconcileTradeHistoryForTrader,
   type ReconcileSymbolFillCacheEntry,
@@ -503,7 +511,7 @@ export class AutoTrader {
   private guardWatchTimer: NodeJS.Timeout | null = null;
   private guardInFlight = false;
   private guardPromise: Promise<void> | null = null;
-  /** 事件驱动 1s 标记价推送守卫：活跃持仓/限价单穿价即刻触发 `runGuardTick()`（<5ms），30s 定时仅作兜底。 */
+  /** 事件驱动 1s 标记价推送守卫：活跃持仓/限价单/狙击 WAIT 条件穿价即刻触发（<5ms），30s 定时仅作兜底。 */
   private markGuardTargets = new Map<
     string,
     {
@@ -517,10 +525,18 @@ export class AutoTrader {
       pendingEntryPrice: number;
       pendingStopLoss: number | null;
       sniperPendingTp1MissPrice: number | null;
+      sniperWatchTriggerPrice: number | null;
+      sniperWatchTriggerSide: 'above' | 'below' | null;
+      sniperWatchInvalidatePrice: number | null;
+      sniperWatchSide: 'long' | 'short';
+      sniperWatchNoteAtMs: number;
+      sniperWatchNoteText: string;
     }
   >();
   private markGuardUnsubs = new Map<string, () => void>();
   private lastPushGuardTriggerMs = 0;
+  /** `momentum_sniper` 1s WS 结构化 `WAIT` 条件触发按标的防抖时间戳表（60s 防重复唤醒）。 */
+  private sniperWatchWakeCooldownBySymbol = new Map<string, number>();
   /**
    * 交易所侧写操作与状态对账的 FIFO 异步互斥队列（P0-1）。
    * 串行化所有交易所写动作及关联账本状态变更，同时把 40–119s 的 LLM 推理彻底留在锁外。
@@ -998,20 +1014,29 @@ export class AutoTrader {
        * 日志要说清"为什么没有立刻跑"，否则操作员会以为启动卡住了
        *（这正是原来那句注释想避免的体验问题）。
        */
-      const isQuant =
-        this.deps.trader.mode === 'quant' || this.deps.trader.mode === 'portfolio_quant';
+      const isPortfolio = this.deps.trader.mode === 'portfolio_quant';
+      const isQuant = this.deps.trader.mode === 'quant' || isPortfolio;
       const isSniper = this.deps.trader.mode === 'momentum_sniper';
       const isClockAligned = isQuant || isSniper;
       const localNowMs = Date.now();
       const alignNowMs = isClockAligned ? this.marketNowMs() : localNowMs;
-      const waitMs = isClockAligned
-        ? alignDelayToBarCloseMs(
+      const waitMs = isPortfolio
+        ? alignPortfolioQuantDelayToBarCloseMs(
             alignNowMs,
             this.deps.trader.cycleIntervalMinutes,
-            undefined,
-            lastCycleAtMs,
+            {
+              traderId: this.deps.trader.id,
+              lastCycleAtMs,
+            },
           )
-        : cycleMs - elapsedMs;
+        : isClockAligned
+          ? alignDelayToBarCloseMs(
+              alignNowMs,
+              this.deps.trader.cycleIntervalMinutes,
+              undefined,
+              lastCycleAtMs,
+            )
+          : cycleMs - elapsedMs;
       const targetIso = new Date(localNowMs + waitMs).toISOString().slice(11, 19);
       this.emit(
         'info',
@@ -1135,6 +1160,7 @@ export class AutoTrader {
       failed: retrySoon,
       cycleIntervalMinutes: minutes,
       mode,
+      traderId: this.deps.trader.id,
       ...(mode === 'quant' || mode === 'portfolio_quant' || mode === 'momentum_sniper'
         ? {
             nowMs: this.marketNowMs(),
@@ -1225,8 +1251,8 @@ export class AutoTrader {
   }
 
   /**
-   * 将当前在途持仓与待成交限价单的价格触发阈值同步到进程级 `!markPrice@arr@1s` 推送总线。
-   * 仅对实际持有/挂单的 0–16 个标的注册回调，空仓时零订阅、零 CPU 占用。
+   * 将当前在途持仓、待成交限价单以及 `momentum_sniper` 结构化 `WAIT` 观察条件同步到进程级 `!markPrice@arr@1s` 推送总线。
+   * 仅对实际持有/挂单/活跃观察的少数标的注册回调，空仓无观察时零订阅、零 CPU 占用。
    */
   private syncMarkGuardSubscriptions(): void {
     if (!this.running || !this.isBinanceExchange()) {
@@ -1236,14 +1262,58 @@ export class AutoTrader {
     try {
       const openLocals = positionStore.open(this.deps.trader.id);
       const pendingLocals = positionStore.pending(this.deps.trader.id);
-      if (openLocals.length === 0 && pendingLocals.length === 0) {
+      const isSniper = isMomentumSniper(this.deps.trader.mode);
+      const sniperState = isSniper ? readSniperState(this.deps.trader.id) : null;
+      const nowMs = Date.now();
+      const activeWatchNotes: Array<{
+        symbol: string;
+        side: 'long' | 'short';
+        triggerPrice: number | null;
+        triggerSide: 'above' | 'below' | null;
+        invalidatePrice: number | null;
+        atMs: number;
+        note: string;
+      }> = [];
+      if (sniperState) {
+        for (const [rawSym, note] of Object.entries(sniperState.watchNotes)) {
+          if (!note || note.action === 'reject') continue;
+          const ageMs = nowMs - note.atMs;
+          if (ageMs < 0 || ageMs >= SNIPER_WATCH_NOTE_TTL_MS) continue;
+          const sym = normalizeSymbol(note.symbol || rawSym);
+          if (!sym) continue;
+          const trigPx =
+            typeof note.triggerPrice === 'number' && Number.isFinite(note.triggerPrice) && note.triggerPrice > 0
+              ? note.triggerPrice
+              : null;
+          const trigSide =
+            trigPx !== null && (note.triggerSide === 'above' || note.triggerSide === 'below')
+              ? note.triggerSide
+              : null;
+          const invPx =
+            typeof note.invalidatePrice === 'number' &&
+            Number.isFinite(note.invalidatePrice) &&
+            note.invalidatePrice > 0
+              ? note.invalidatePrice
+              : null;
+          if ((trigPx !== null && trigSide !== null) || invPx !== null) {
+            activeWatchNotes.push({
+              symbol: sym,
+              side: note.side === 'short' ? 'short' : 'long',
+              triggerPrice: trigSide !== null ? trigPx : null,
+              triggerSide: trigSide,
+              invalidatePrice: invPx,
+              atMs: note.atMs,
+              note: note.note,
+            });
+          }
+        }
+      }
+
+      if (openLocals.length === 0 && pendingLocals.length === 0 && activeWatchNotes.length === 0) {
         this.clearMarkGuardSubscriptions();
         return;
       }
 
-      const sniperState = isMomentumSniper(this.deps.trader.mode)
-        ? readSniperState(this.deps.trader.id)
-        : null;
       const nextTargets = new Map<
         string,
         {
@@ -1257,6 +1327,12 @@ export class AutoTrader {
           pendingEntryPrice: number;
           pendingStopLoss: number | null;
           sniperPendingTp1MissPrice: number | null;
+          sniperWatchTriggerPrice: number | null;
+          sniperWatchTriggerSide: 'above' | 'below' | null;
+          sniperWatchInvalidatePrice: number | null;
+          sniperWatchSide: 'long' | 'short';
+          sniperWatchNoteAtMs: number;
+          sniperWatchNoteText: string;
         }
       >();
 
@@ -1289,6 +1365,12 @@ export class AutoTrader {
           pendingEntryPrice: 0,
           pendingStopLoss: null,
           sniperPendingTp1MissPrice: null,
+          sniperWatchTriggerPrice: null,
+          sniperWatchTriggerSide: null,
+          sniperWatchInvalidatePrice: null,
+          sniperWatchSide: 'long',
+          sniperWatchNoteAtMs: 0,
+          sniperWatchNoteText: '',
         });
       }
 
@@ -1322,6 +1404,43 @@ export class AutoTrader {
             pendingEntryPrice: pend.entry_price > 0 ? pend.entry_price : 0,
             pendingStopLoss: pSl,
             sniperPendingTp1MissPrice: tp1Miss,
+            sniperWatchTriggerPrice: null,
+            sniperWatchTriggerSide: null,
+            sniperWatchInvalidatePrice: null,
+            sniperWatchSide: 'long',
+            sniperWatchNoteAtMs: 0,
+            sniperWatchNoteText: '',
+          });
+        }
+      }
+
+      for (const watch of activeWatchNotes) {
+        const existing = nextTargets.get(watch.symbol);
+        if (existing) {
+          existing.sniperWatchTriggerPrice = watch.triggerPrice;
+          existing.sniperWatchTriggerSide = watch.triggerSide;
+          existing.sniperWatchInvalidatePrice = watch.invalidatePrice;
+          existing.sniperWatchSide = watch.side;
+          existing.sniperWatchNoteAtMs = watch.atMs;
+          existing.sniperWatchNoteText = watch.note;
+        } else {
+          nextTargets.set(watch.symbol, {
+            hasOpen: false,
+            openSide: 'long',
+            openStopLoss: null,
+            openTakeProfit: null,
+            sniperTriggerPrice: null,
+            hasPending: false,
+            pendingSide: 'long',
+            pendingEntryPrice: 0,
+            pendingStopLoss: null,
+            sniperPendingTp1MissPrice: null,
+            sniperWatchTriggerPrice: watch.triggerPrice,
+            sniperWatchTriggerSide: watch.triggerSide,
+            sniperWatchInvalidatePrice: watch.invalidatePrice,
+            sniperWatchSide: watch.side,
+            sniperWatchNoteAtMs: watch.atMs,
+            sniperWatchNoteText: watch.note,
           });
         }
       }
@@ -1357,12 +1476,102 @@ export class AutoTrader {
 
   /**
    * 1s 标记价热路径回调（纯浮点比较 ~30ns，0 DB/REST/堆分配）：
-   * 仅在实盘/模拟盘触及 SL / TP / 狙击 TP1 / Shelf2 / 限价单成交或失效线时瞬间拉起守卫。
+   * 1) `momentum_sniper` 结构化 `WAIT` 条件：触及 `invalidatePrice` 自动清除；突破 `triggerPrice` <1ms 立即唤醒；
+   * 2) 实盘/模拟盘触及 SL / TP / 狙击 TP1 / Shelf2 / 限价单成交或失效线时瞬间拉起守卫。
    */
   private onWatchedMarkTick(symbol: string, markPrice: number): void {
-    if (!this.running || this.guardInFlight || !(markPrice > 0)) return;
+    if (!this.running || !(markPrice > 0)) return;
     const target = this.markGuardTargets.get(symbol);
     if (!target) return;
+
+    // 1. 动量狙击 1s WS 结构化 WAIT 价格条件检查（零分配热路径）
+    const watchInv = target.sniperWatchInvalidatePrice;
+    const watchTrig = target.sniperWatchTriggerPrice;
+    const watchTrigSide = target.sniperWatchTriggerSide;
+    let watchInvalidated = false;
+    if (watchInv !== null) {
+      const invalidated =
+        watchTrig !== null
+          ? watchInv < watchTrig
+            ? markPrice <= watchInv
+            : markPrice >= watchInv
+          : target.sniperWatchSide === 'long'
+            ? markPrice <= watchInv
+            : markPrice >= watchInv;
+      if (invalidated) {
+        watchInvalidated = true;
+        target.sniperWatchInvalidatePrice = null;
+        target.sniperWatchTriggerPrice = null;
+        target.sniperWatchTriggerSide = null;
+        try {
+          const st = readSniperState(this.deps.trader.id);
+          if (st.watchNotes[symbol]) {
+            delete st.watchNotes[symbol];
+            appendSniperJournal(
+              st,
+              {
+                kind: 'note',
+                symbol,
+                summary: `1s WS 观察条件失效：标记价 ${markPrice} 触及失效价 ${watchInv}，已自动清除 WAIT 笔记`,
+              },
+              this.deps.trader.id,
+            );
+            st.updatedAtMs = Date.now();
+            writeSniperState(this.deps.trader.id, st);
+          }
+        } catch {
+          /* 状态清理失败不影响热路径 */
+        }
+        this.emit(
+          'info',
+          `[动量狙击 · WAIT失效清除] ${symbol} 标记价 ${markPrice} 触及失效价 ${watchInv}，已自动移除观察条件。`,
+        );
+        this.syncMarkGuardSubscriptions();
+      }
+    }
+    if (!watchInvalidated && watchTrig !== null && watchTrigSide !== null) {
+      const watchCrossed =
+        watchTrigSide === 'above' ? markPrice >= watchTrig : markPrice <= watchTrig;
+      if (watchCrossed) {
+        const nowMs = Date.now();
+        const prevWakeMs = this.sniperWatchWakeCooldownBySymbol.get(symbol) ?? 0;
+        const watchSide = target.sniperWatchSide;
+        const watchText = target.sniperWatchNoteText;
+        target.sniperWatchTriggerPrice = null;
+        target.sniperWatchTriggerSide = null;
+        target.sniperWatchInvalidatePrice = null;
+        try {
+          const st = readSniperState(this.deps.trader.id);
+          const curNote = st.watchNotes[symbol];
+          if (curNote) {
+            delete curNote.triggerPrice;
+            delete curNote.triggerSide;
+            delete curNote.invalidatePrice;
+            st.updatedAtMs = nowMs;
+            writeSniperState(this.deps.trader.id, st);
+          }
+        } catch {
+          /* 状态更新失败不阻断即时唤醒 */
+        }
+        if (nowMs - prevWakeMs >= 60_000) {
+          this.sniperWatchWakeCooldownBySymbol.set(symbol, nowMs);
+          this.scheduleSniperWake({
+            kind: 'radar_hit',
+            watchTrigger: {
+              symbol,
+              side: watchSide,
+              markPrice,
+              triggerPrice: watchTrig,
+              triggerSide: watchTrigSide,
+              note: watchText,
+            },
+            detail: `WAIT条件触发 ${symbol} 标记价 ${markPrice} ${watchTrigSide === 'above' ? '突破' : '跌破'} ${watchTrig}${watchText ? `（${watchText.slice(0, 60)}）` : ''}`,
+          });
+        }
+      }
+    }
+
+    if (this.guardInFlight) return;
 
     let crossed = false;
     if (target.hasPending) {
@@ -1842,9 +2051,12 @@ export class AutoTrader {
                   broker: this.deps.broker,
                   registry: this.deps.registry,
                   emit: (level, message) => this.emit(level, message),
+                  executeClose: (dec, rsn) => this.executeClose(dec, rsn),
                   executeReduce: (dec) => this.executeReduce(dec),
                   executeCancelPending: (dec) => this.executeCancelPending(dec),
                   replaceProtection: (input) => this.replaceProtection(input),
+                  placeSniperMakerTp1: (input) => this.placeSniperMakerTp1(input),
+                  onNativeMakerTp1Filled: (input) => this.syncSniperNativeTp1Fill(input),
                 });
                 if (n > 0 && isSniperAiConfirmEnabled(this.effectiveConfig())) {
                   this.scheduleSniperWake({
@@ -3138,6 +3350,9 @@ export class AutoTrader {
       this.requestedNextCheckMinutes = undefined;
       this.lastCycleFinishedAtMs = Date.now();
       this.lastCycleFinishedServerMs = this.marketNowMs();
+      if (this.running && isMomentumSniper(this.deps.trader.mode)) {
+        this.syncMarkGuardSubscriptions();
+      }
       if (this.running) {
         if (this.deps.trader.mode === 'momentum_sniper' && this.pendingSniperWake !== null) {
           const queued = this.pendingSniperWake;
@@ -3644,7 +3859,7 @@ export class AutoTrader {
       return breaker.blocked ? '熔断生效且空仓，本轮跳过模型请求。' : '本小时额度已满且空仓，本轮跳过模型请求。';
     }
 
-    /* --- 5.4 AutoQuant V4.5 三引擎全天候机构组合量化独立执行分支（默认零 LLM，可选 AI 投委协同） --- */
+    /* --- 5.4 量化组合（portfolio_quant · 四引擎 Dual-Pod 控波，默认零 LLM，可选 AI 投委协同） --- */
     if (this.deps.trader.mode === 'portfolio_quant') {
       const boundModelRow =
         typeof this.deps.trader.aiModelId === 'number' && this.deps.trader.aiModelId > 0
@@ -3733,7 +3948,11 @@ export class AutoTrader {
           executeReduce: (dec) => this.executeReduce(dec),
           executeCancelPending: (dec) => this.executeCancelPending(dec),
           executeOpen: (dec, snap, avail) => this.executeOpen(dec, snap, avail),
+          executeCrossingLimit: (dec, snap, avail, meta) =>
+            this.executeCrossingLimit(dec, snap, avail, meta),
           replaceProtection: (input) => this.replaceProtection(input),
+          placeSniperMakerTp1: (input) => this.placeSniperMakerTp1(input),
+          onNativeMakerTp1Filled: (input) => this.syncSniperNativeTp1Fill(input),
           isStopping: () => this.stopRequested,
         },
         {
@@ -6502,8 +6721,10 @@ export class AutoTrader {
     return promotePendingEntryForTrader(this.pendingEntryCtx(), row, executedQty, avgPrice);
   }
 
-  /** 基于 ATR 自适应时限撤销超时未成交限价挂单（委托 `pendingEntries.ts`）。 */
+  /** 基于 ATR 自适应时限撤销超时未成交限价挂单（委托 `pendingEntries.ts`；狙击模式或超时≤0跳过，交由狙击守卫 120m+TP1踏空/SL失效单口管辖）。 */
   private async expireStalePendingEntries(): Promise<number> {
+    const timeoutMinutes = this.effectiveConfig().riskControl.pendingEntryTimeoutMinutes;
+    if (!(timeoutMinutes > 0) || isMomentumSniper(this.deps.trader.mode)) return 0;
     return expireStalePendingEntriesForTrader(this.pendingEntryCtx());
   }
 
@@ -6580,11 +6801,13 @@ export class AutoTrader {
   private lastDryRunSettleAtMs: number | null = null;
   private readonly dryRunStopWatermarkAnchors = new Map<string, DryRunStopWatermarkAnchor>();
 
-  /** 模拟盘持仓结算（委托 `paperPositions.ts`，币安自动接入共享 1s WS 标记价高低水位）。 */
+  /** 模拟盘持仓结算（委托 `paperPositions.ts`，币安自动接入共享 1s WS 标记价高低水位；狙击模式 1:1 结算 45% Maker TP1）。 */
   private async settleDryRunPositions(): Promise<void> {
     const settleNowMs = Date.now();
     const marks = await settleDryRunPositionsForTrader({
       traderId: this.deps.trader.id,
+      traderMode: this.deps.trader.mode,
+      registry: this.deps.registry,
       broker: this.deps.broker,
       useSharedBinanceStreams: this.isBinanceExchange(),
       lastSettledAtMs: this.lastDryRunSettleAtMs,
@@ -6597,6 +6820,14 @@ export class AutoTrader {
           entryFeeFallback,
           ...(exitOrderId ? { exitOrderId } : {}),
         });
+      },
+      onSniperTp1Settled: (ev) => {
+        if (isSniperAiConfirmEnabled(this.effectiveConfig())) {
+          this.scheduleSniperWake({
+            kind: 'position_event',
+            detail: `${ev.symbol} 模拟盘原生 Maker TP1(${ev.tp1Price}) 已成交并移止损至 BE+(${ev.bePlusSl})`,
+          });
+        }
       },
       onInfo: (msg) => this.emit('info', msg),
       onWarn: (msg) => this.emit('warn', msg),
@@ -6899,7 +7130,7 @@ export class AutoTrader {
     closedAtInput?: string,
     extra?: { entryFeeFallback?: number; exitOrderId?: string | null },
   ): Promise<{ netPnl: number; grossPnl: number; exitPrice: number; quantity: number }> {
-    return bookClosedPositionForTrader(
+    const booked = await bookClosedPositionForTrader(
       this.closeBookingCtx(),
       local,
       reason,
@@ -6908,6 +7139,14 @@ export class AutoTrader {
       closedAtInput,
       extra,
     );
+    if (isMomentumSniper(this.deps.trader.mode)) {
+      try {
+        syncClosedSniperTradesForTrader(this.deps.trader.id);
+      } catch {
+        /* 狙击日记秒级同步失败不阻断已入账的平仓主流程 */
+      }
+    }
+    return booked;
   }
 
   private async fundingFor(
@@ -9363,6 +9602,522 @@ export class AutoTrader {
     return placeProtectionForTrader(this.protectionFlowCtx(), input);
   }
 
+  /** 为 `momentum_sniper` 实盘挂出原生 `LIMIT GTX` 45% reduceOnly Maker TP1（委托 `protectionFlow.ts`）。 */
+  private async placeSniperMakerTp1(input: {
+    symbol: string;
+    side: 'long' | 'short';
+    tp1Price: number;
+    tp1Qty: number;
+    traderId: number;
+    onFailure?: (reason: string) => void;
+  }): Promise<PlaceProtectionResult | null> {
+    return placeSniperMakerTp1ForTrader(this.protectionFlowCtx(), input);
+  }
+
+  /**
+   * 实盘原生 `LIMIT GTX` 45% Maker TP1 成交后的幂等账本同步：
+   * - 更新 `orders` 为 FILLED（回填交易所 2bp Maker 费）；
+   * - 委托 `executeReduce(..., preExecuted)` 单一写账入口记入 `manual_partial` 成交并原子更新剩余仓位与 BE+ 保护（严守 `closeBookingLedger`）。
+   */
+  private async syncSniperNativeTp1Fill(input: {
+    symbol: string;
+    orderId: string;
+    filledQty: number;
+    avgPrice: number;
+    preFillQty: number;
+    bePlusSl: number;
+    tp2Price: number;
+  }): Promise<void> {
+    const traderId = this.deps.trader.id;
+    const sym = normalizeSymbol(input.symbol);
+    const local = positionStore.getOpenBySymbol(traderId, sym);
+    if (!local || !(input.filledQty > 0)) return;
+
+    let alreadyBooked = false;
+    try {
+      alreadyBooked =
+        getDb().get<{ id: number }>(
+          'SELECT id FROM trades WHERE trader_id = ? AND exit_order_id = ? LIMIT 1',
+          traderId,
+          input.orderId,
+        ) !== undefined;
+    } catch {
+      alreadyBooked = false;
+    }
+
+    const exitFee = !this.isDryRun ? await this.feeForOrder(sym, input.orderId) : 0;
+    const tp1OrderRow = orderStore.findByExchangeOrderId(traderId, input.orderId);
+    if (tp1OrderRow && !TERMINAL_ORDER_STATUSES.includes(tp1OrderRow.status)) {
+      orderStore.update(tp1OrderRow.id, {
+        status: 'FILLED',
+        avgPrice: input.avgPrice,
+        filledQty: input.filledQty,
+        ...(exitFee !== 0 ? { fee: exitFee } : {}),
+      });
+    }
+    if (alreadyBooked) return;
+
+    // 若对账先一步将 local.quantity 缩减到余仓量，先复原到成交前数量再由 executeReduce 统一扣减并入账
+    if (input.preFillQty > local.quantity + input.filledQty * 0.5) {
+      positionStore.resize(traderId, sym, {
+        quantity: input.preFillQty,
+        entryPrice: local.entry_price,
+        marginUsed: (input.preFillQty * local.entry_price) / Math.max(local.leverage, 1),
+      });
+    }
+
+    const makerNotional = input.filledQty * input.avgPrice;
+    const syntheticSmart: SmartExecutionResult = {
+      orderId: input.orderId,
+      firstFilledOrderId: input.orderId,
+      filledOrderIds: [input.orderId],
+      filledQty: input.filledQty,
+      avgPrice: input.avgPrice,
+      makerQty: input.filledQty,
+      takerQty: 0,
+      makerNotionalUsd: makerNotional,
+      takerNotionalUsd: 0,
+      urgentMarketNotionalUsd: 0,
+      totalFee: exitFee,
+      estimatedFeeSavedUsd: makerNotional * 0.0003,
+      status: 'FILLED',
+      outcome: 'maker_full',
+      driftCapped: false,
+      ambiguous: false,
+    };
+
+    await this.executeReduce(
+      {
+        symbol: sym,
+        action: 'reduce_position',
+        leverage: local.leverage,
+        positionSizeUsd: Number(makerNotional.toFixed(2)),
+        quantity: input.filledQty,
+        stopLoss: input.bePlusSl > 0 ? input.bePlusSl : local.stop_loss,
+        takeProfit: input.tp2Price > 0 ? input.tp2Price : local.take_profit,
+        confidence: 100,
+        riskUsd: 0,
+        reasoning: `原生 LIMIT GTX Maker TP1(${input.avgPrice}) 45% 成交同步`,
+        reducePercent: 45,
+        reduceQuantity: input.filledQty,
+        setupScore: null,
+        setupScoreBasis: '',
+        adjustments: [],
+      },
+      {
+        smartResult: syntheticSmart,
+        expectedQty: input.filledQty,
+        refPrice: input.avgPrice,
+      },
+    );
+  }
+
+  /**
+   * 动量狙击（#314 P0-2）跨盘口限价入场（`crossing_limit`）：
+   * - 以 `meta.limitCapPrice`（封顶 `maxSlipTicks` / `≤maxSlipBps` 滑点）提交 `LIMIT GTC` 订单；
+   * - 正常盘口立即吃单成交（滑点硬封顶）并即刻挂出止损 + 止盈保护单（零裸仓）；
+   * - 遭遇突发垂直尖刺导致现价已跑过 `limitCapPrice` 时**不追单**，自动静默保留为回踩限价挂单（返回 `submitted` 写入 `pending`），
+   *   交由狙击 30s 守卫按 TP1 踏空 / SL 失效 / 120m 超时闭环托管。
+   */
+  private async executeCrossingLimit(
+    decision: Decision,
+    snapshot: MarketSnapshot | undefined,
+    maxMarginUsd: number | undefined,
+    meta: { maxSlipTicks: number; maxSlipBps: number; limitCapPrice: number },
+  ): Promise<ExecutionLogEntry> {
+    const traderId = this.deps.trader.id;
+    const symbol = normalizeSymbol(decision.symbol);
+    const isLong = decision.action === 'open_long';
+    const side: 'BUY' | 'SELL' = isLong ? 'BUY' : 'SELL';
+    const exitSide: 'BUY' | 'SELL' = isLong ? 'SELL' : 'BUY';
+
+    if (!snapshot) {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'skipped',
+        detail: '该标的没有可用的行情快照。',
+      };
+    }
+    if (this.otherTraderOpenSymbolsOnAccount().has(symbol)) {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'rejected',
+        detail: `同账户其它机器人已持有或挂单 ${symbol}，单向持仓模式下禁止共享同一标的开仓。`,
+      };
+    }
+
+    const wantedMode = decision.marginMode ?? this.effectiveConfig().riskControl.marginMode;
+    if (this.verifiedExchangeMarginMode.get(symbol) !== wantedMode) {
+      const ok = await this.deps.broker.setMarginType(
+        symbol,
+        wantedMode === 'isolated' ? 'ISOLATED' : 'CROSSED',
+      );
+      if (ok) {
+        this.verifiedExchangeMarginMode.set(symbol, wantedMode);
+        this.marginSet.set(symbol, wantedMode);
+      }
+    }
+
+    const leverageResult = await this.deps.broker.setLeverage(symbol, decision.leverage);
+    if (leverageResult.note) this.emit('warn', leverageResult.note);
+    if (!leverageResult.ok) {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'skipped',
+        detail: `${symbol} 的杠杆未能设为风控批准的 ${decision.leverage}x，本笔跨盘口限价不开。`,
+      };
+    }
+    const actualLeverage = Number(leverageResult.leverage);
+    if (Number.isFinite(actualLeverage) && actualLeverage > 0 && actualLeverage < decision.leverage) {
+      const ratio = actualLeverage / decision.leverage;
+      const scaledUsd = decision.positionSizeUsd * ratio;
+      const cached = this.leverageCapCache.get(symbol);
+      if (cached === undefined || actualLeverage < cached) {
+        this.leverageCapCache.set(symbol, actualLeverage);
+      }
+      const scaled: Decision = { ...decision, leverage: actualLeverage, positionSizeUsd: scaledUsd };
+      delete scaled.quantity;
+      decision = scaled;
+    }
+
+    const markBefore = await this.deps.broker.getMarkPrice(symbol).catch(() => snapshot.price);
+    const refPrice = markBefore > 0 ? markBefore : snapshot.price;
+    if (!(refPrice > 0)) {
+      return { action: decision.action, symbol, status: 'skipped', detail: '没有可用价格。' };
+    }
+
+    const rawCap = meta.limitCapPrice > 0 ? meta.limitCapPrice : (decision.limitPrice ?? refPrice);
+    const capPrice =
+      typeof this.deps.registry.roundLimitPrice === 'function'
+        ? this.deps.registry.roundLimitPrice(symbol, rawCap, isLong ? 'down' : 'up') || rawCap
+        : rawCap;
+
+    let quantity =
+      decision.quantity && decision.quantity > 0
+        ? decision.quantity
+        : this.deps.registry.notionalToQuantity(symbol, decision.positionSizeUsd, capPrice);
+    const minNotional = this.deps.registry.minNotional(symbol);
+    if (minNotional > 0 && quantity > 0 && quantity * capPrice < minNotional) {
+      const bumped = this.deps.registry.roundQuantityUp(symbol, quantity);
+      const bumpedMargin = (bumped * capPrice) / Math.max(1, decision.leverage);
+      const withinBudget =
+        maxMarginUsd === undefined || !Number.isFinite(maxMarginUsd) || bumpedMargin <= maxMarginUsd;
+      if (bumped > quantity && bumped * capPrice >= minNotional && withinBudget) {
+        quantity = bumped;
+      }
+    }
+    if (quantity <= 0) {
+      return {
+        action: decision.action,
+        symbol,
+        status: 'rejected',
+        detail: `跨盘口限价名义 ${decision.positionSizeUsd.toFixed(2)} 在价格 ${capPrice} 下取整后为 0 张。`,
+      };
+    }
+
+    const clientOrderId = makeClientId('entry', symbol);
+    if (
+      decision.stopLoss &&
+      decision.stopLoss > 0 &&
+      markBefore > 0 &&
+      !this.deps.registry.isValidTrigger(decision.stopLoss, 'STOP_MARKET', exitSide, markBefore)
+    ) {
+      const detail = `跨盘口限价开仓前止损已失效：止损 ${decision.stopLoss} 已位于标记价 ${markBefore} 的错误一侧，本次不开仓。`;
+      this.emit('warn', `${symbol} ${detail}`);
+      this.recordOrder({
+        traderId,
+        exchangeOrderId: null,
+        clientOrderId,
+        symbol,
+        side,
+        type: 'LIMIT',
+        purpose: 'entry',
+        quantity,
+        price: capPrice,
+        triggerPrice: null,
+        status: 'REJECTED',
+        avgPrice: null,
+        filledQty: 0,
+        error: detail,
+      });
+      return { action: decision.action, symbol, status: 'rejected', detail };
+    }
+
+    try {
+      const placed = await this.deps.broker.placeOrder({
+        symbol,
+        side,
+        type: 'LIMIT',
+        quantity,
+        price: capPrice,
+        timeInForce: 'GTC',
+        clientOrderId,
+      });
+      const authoritativeLimitPrice =
+        placed.price !== undefined && Number.isFinite(placed.price) && placed.price > 0
+          ? placed.price
+          : capPrice;
+
+      let filledQty = Number(placed.executedQty) || 0;
+      let fillPrice = placed.avgPrice > 0 ? placed.avgPrice : authoritativeLimitPrice;
+      let finalStatus = placed.status;
+
+      // 若刚下单部分成交（非终态），立刻撤除未成交余单并回读权威最终成交量，保证仓位口径精确
+      if (filledQty > 0 && !placed.terminal) {
+        await this.deps.broker.cancelOrder(symbol, placed.id, 'order').catch(() => false);
+        const finalOrd = await this.deps.broker.getOrder(symbol, placed.id).catch(() => null);
+        if (finalOrd) {
+          filledQty = Number(finalOrd.executedQty) || filledQty;
+          fillPrice = Number(finalOrd.avgPrice) || fillPrice;
+          finalStatus = finalOrd.status || finalStatus;
+        }
+      }
+
+      if (placed.terminal && !(filledQty > 0)) {
+        const detail = `跨盘口限价单被交易所直接终结（${finalStatus}，成交量 0），未建仓。`;
+        this.recordOrder({
+          traderId,
+          exchangeOrderId: placed.id || null,
+          clientOrderId,
+          symbol,
+          side,
+          type: 'LIMIT',
+          purpose: 'entry',
+          quantity,
+          price: authoritativeLimitPrice,
+          triggerPrice: null,
+          status: finalStatus || 'CANCELED',
+          avgPrice: null,
+          filledQty: 0,
+          raw: placed.raw,
+          error: detail,
+        });
+        return { action: decision.action, symbol, status: 'skipped', detail, orderId: placed.id };
+      }
+
+      // 情形 1：价格已出现垂直尖刺越过 limitCapPrice，GTC 未立即吃单 → 自动转为回踩限价挂单（不追单！）
+      if (!(filledQty > 0)) {
+        const pendMargin = marginOf(authoritativeLimitPrice, quantity, decision.leverage);
+        this.recordOrder({
+          traderId,
+          exchangeOrderId: placed.id,
+          clientOrderId,
+          symbol,
+          side,
+          type: 'LIMIT',
+          purpose: 'entry',
+          quantity,
+          price: authoritativeLimitPrice,
+          triggerPrice: null,
+          status: 'NEW',
+          avgPrice: 0,
+          filledQty: 0,
+          fee: 0,
+          marginUsed: pendMargin,
+          raw: placed.raw,
+        });
+        positionStore.insert({
+          traderId,
+          symbol,
+          side: isLong ? 'long' : 'short',
+          quantity,
+          entryPrice: authoritativeLimitPrice,
+          leverage: decision.leverage,
+          liquidationPrice: null,
+          marginUsed: pendMargin,
+          stopLoss: decision.stopLoss,
+          takeProfit: decision.takeProfit,
+          stopOrderId: null,
+          tpOrderId: null,
+          openReasoning: decision.reasoning,
+          status: 'pending',
+          entryOrderId: placed.id,
+          waitMinutes: decision.waitMinutes ?? null,
+        });
+        this.emit(
+          'info',
+          `[跨盘口限价 → 回踩挂单] ${symbol} 盘口已跑过封顶价 ${authoritativeLimitPrice}（上限 ${meta.maxSlipBps}bps），拒绝追尖刺并自动转为回踩限价挂单等待成交。`,
+        );
+        return {
+          action: decision.action,
+          symbol,
+          status: 'submitted',
+          detail: `跨盘口限价 ${authoritativeLimitPrice} 未追尖刺，已自动转为回踩限价挂单等待成交。`,
+          orderId: placed.id,
+          notionalUsd: quantity * authoritativeLimitPrice,
+          marginUsed: pendMargin,
+        };
+      }
+
+      // 情形 2：正常盘口内立即跨盘口成交（滑点硬封顶 ≤ limitCapPrice）→ 立刻建仓并挂出 SL + TP2！
+      const entryFee = await this.entryFeeFor(symbol, placed.id);
+      const notional = filledQty * fillPrice;
+      const margin = marginOf(fillPrice, filledQty, decision.leverage);
+      this.recordOrder({
+        traderId,
+        exchangeOrderId: placed.id,
+        clientOrderId,
+        symbol,
+        side,
+        type: 'LIMIT',
+        purpose: 'entry',
+        quantity,
+        price: authoritativeLimitPrice,
+        triggerPrice: null,
+        status: finalStatus === 'NEW' ? 'FILLED' : finalStatus,
+        avgPrice: fillPrice,
+        filledQty,
+        fee: entryFee,
+        marginUsed: margin,
+        raw: placed.raw,
+      });
+
+      positionStore.insert({
+        traderId,
+        symbol,
+        side: isLong ? 'long' : 'short',
+        quantity: filledQty,
+        entryPrice: fillPrice,
+        leverage: decision.leverage,
+        liquidationPrice: null,
+        marginUsed: margin,
+        stopLoss: null,
+        takeProfit: null,
+        stopOrderId: null,
+        tpOrderId: null,
+        openReasoning: decision.reasoning,
+        entryOrderId: placed.id || null,
+      });
+
+      await this.cancelSymbolOrdersRespectingPeers(symbol, 'model_adjust', (otherOwned, msg) => {
+        this.emit(
+          'warn',
+          otherOwned
+            ? `${symbol} 跨盘口限价挂保护单前撤本机旧单失败（不影响后续尝试）：${msg}`
+            : `${symbol} 跨盘口限价挂保护单前撤旧单失败（不影响后续尝试）：${msg}`,
+        );
+      });
+
+      let stopOrderId: string | null = null;
+      let storedStop: number | null = decision.stopLoss && decision.stopLoss > 0 ? decision.stopLoss : null;
+      if (decision.stopLoss && decision.stopLoss > 0) {
+        const markNow = await this.deps.broker.getMarkPrice(symbol).catch(() => 0);
+        if (
+          markNow > 0 &&
+          !this.deps.registry.isValidTrigger(decision.stopLoss, 'STOP_MARKET', exitSide, markNow)
+        ) {
+          this.emit(
+            'error',
+            `${symbol} 跨盘口限价成交后标记价 ${markNow} 已穿越止损 ${decision.stopLoss}，立即平仓防裸仓。`,
+          );
+        } else {
+          const stopRes = await this.placeProtection({
+            symbol,
+            side: exitSide,
+            type: 'STOP_MARKET',
+            triggerPrice: decision.stopLoss,
+            purpose: 'stop_loss',
+            traderId,
+            quantity: filledQty,
+          });
+          if (stopRes) {
+            stopOrderId = stopRes.id;
+            storedStop = stopRes.triggerPrice ?? decision.stopLoss;
+          }
+        }
+      }
+
+      if (!stopOrderId && this.effectiveConfig().riskControl.requireStopLoss) {
+        await this.flattenAndBook(symbol, filledQty, isLong ? 'long' : 'short', traderId, fillPrice);
+        return {
+          action: decision.action,
+          symbol,
+          status: 'failed',
+          detail: '跨盘口限价成交后未能挂上止损保护单，已按 §2.6 立即平仓。',
+          orderId: placed.id,
+        };
+      }
+
+      let tpOrderId: string | null = null;
+      let storedTarget: number | null = null;
+      if (decision.takeProfit && decision.takeProfit > 0) {
+        const tpRes = await this.placeProtection({
+          symbol,
+          side: exitSide,
+          type: 'TAKE_PROFIT_MARKET',
+          triggerPrice: decision.takeProfit,
+          purpose: 'take_profit',
+          traderId,
+          quantity: filledQty,
+        });
+        if (tpRes && !tpRes.filledImmediately) {
+          tpOrderId = tpRes.id;
+          storedTarget = tpRes.price ?? tpRes.triggerPrice ?? decision.takeProfit;
+        }
+      }
+
+      positionStore.setProtection(
+        traderId,
+        symbol,
+        storedStop,
+        tpOrderId ? storedTarget : null,
+        stopOrderId,
+        tpOrderId,
+      );
+      tradeEvents.record(traderId, symbol, 'entry');
+
+      getTelegramNotifier()?.notifyPositionOpen({
+        traderId,
+        traderName: this.deps.trader.name,
+        dryRun: this.isDryRun,
+        symbol,
+        side: isLong ? 'long' : 'short',
+        leverage: decision.leverage,
+        entryPrice: fillPrice,
+        notionalUsd: notional,
+        marginUsed: margin,
+        stopLoss: storedStop ?? null,
+        takeProfit: tpOrderId ? (storedTarget ?? null) : null,
+        equity: equityStore.latest(traderId)?.equity ?? this.deps.trader.initialEquity,
+      });
+
+      this.emit(
+        'info',
+        `[跨盘口限价成交] ${symbol} ${isLong ? '多头' : '空头'} ${filledQty} @ ${fillPrice}（封顶 ${authoritativeLimitPrice}，${decision.leverage}x，SL ${storedStop ?? '无'}，TP2 ${storedTarget ?? '无'}）`,
+      );
+      return {
+        action: decision.action,
+        symbol,
+        status: 'ok',
+        detail: `跨盘口限价立即成交 ${filledQty} @ ${fillPrice}（封顶 ${authoritativeLimitPrice}）。`,
+        orderId: placed.id,
+        notionalUsd: notional,
+        marginUsed: margin,
+      };
+    } catch (error) {
+      this.recordOrder({
+        traderId,
+        exchangeOrderId: null,
+        clientOrderId,
+        symbol,
+        side,
+        type: 'LIMIT',
+        purpose: 'entry',
+        quantity,
+        price: capPrice,
+        triggerPrice: null,
+        status: 'REJECTED',
+        avgPrice: null,
+        filledQty: 0,
+        error: (error as Error).message,
+      });
+      throw error;
+    }
+  }
+
   /**
    * Last-resort market exit used when protection could not be established.
    *
@@ -10570,6 +11325,21 @@ export class AutoTrader {
       preparedDecision.quantity && preparedDecision.quantity > 0
         ? preparedDecision.quantity
         : this.deps.registry.notionalToQuantity(symbol, preparedDecision.positionSizeUsd, price);
+    if (
+      quantity > 0 &&
+      maxMarginUsd !== undefined &&
+      Number.isFinite(maxMarginUsd) &&
+      maxMarginUsd > 0
+    ) {
+      const estMargin = (quantity * price) / Math.max(1, preparedDecision.leverage);
+      if (estMargin > maxMarginUsd * 1.001) {
+        quantity = this.deps.registry.notionalToQuantity(
+          symbol,
+          maxMarginUsd * Math.max(1, preparedDecision.leverage),
+          price,
+        );
+      }
+    }
     const minNotional = this.deps.registry.minNotional(symbol);
     if (minNotional > 0 && quantity > 0 && quantity * price < minNotional) {
       const bumped = this.deps.registry.roundQuantityUp(symbol, quantity);
@@ -10978,10 +11748,12 @@ export class AutoTrader {
           ? { availableMarginUsd: input.availableMarginUsd }
           : {}),
         ...(isBinance ? { bookTickerOwnerId: `v5-${input.phase}-${traderId}` } : {}),
-        onBeforeLeg: async (leg) => {
+        onBeforeLeg: async (leg, beforeCtx) => {
           const meta = leg.meta!;
           const dec = meta.decision;
           const normSym = normalizeSymbol(dec.symbol) || dec.symbol;
+          const legMaxMarginUsd =
+            beforeCtx?.maxLegMarginUsd ?? beforeCtx?.reservedMarginUsd ?? input.availableMarginUsd;
           return this.withExchangeWriteLock(async () => {
             if (this.stopRequested) {
               meta.preSettledOutcome = {
@@ -11150,7 +11922,7 @@ export class AutoTrader {
             const prep = await this.prepareOpenForMaker(
               dec,
               input.snapshots.get(normSym),
-              input.availableMarginUsd,
+              legMaxMarginUsd,
             );
             if (!prep.ok) {
               meta.preSettledOutcome = prep.outcome;
