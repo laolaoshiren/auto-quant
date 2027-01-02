@@ -6,9 +6,12 @@ import {
   isPortfolioQuantProfileId,
   type V4AllocationOverviewItem,
   type V4DrawdownBrakeState,
+  type V4ExecutionBreakdown,
   type V4PortfolioOverview,
+  type V4PositionDeviationItem,
   type V4RegimeId,
   type V4RegimeOverview,
+  type V4SleeveAttributionItem,
   type V4SleeveId,
   type V4SleeveOverviewItem,
   type V4SleeveSource,
@@ -16,6 +19,7 @@ import {
 import {
   Activity,
   Brain,
+  ChevronRight,
   Clock,
   Coins,
   Flame,
@@ -27,7 +31,7 @@ import {
   TrendingUp,
   Zap,
 } from 'lucide-react';
-import { fmtPercent, fmtUsd, fmtUsdSigned, pnlColor } from '../lib/format';
+import { fmtPercent, fmtUsd, fmtUsdSigned, pnlColor, timeAgo } from '../lib/format';
 import { cn } from './ui';
 
 export type AllocationFilter =
@@ -264,28 +268,107 @@ function stripUsdt(symbol: string): string {
   return symbol.endsWith('USDT') ? symbol.slice(0, -4) : symbol;
 }
 
+const DEFAULT_MIN_NOTIONAL_EQUITY_RATIO = 0.25;
+
+/** 交易所主流永续合约已知最小名义下单额（USDT），用于按实际跳过币种动态提示最低解锁门槛。 */
+const KNOWN_SYMBOL_MIN_NOTIONAL_USD: Readonly<Record<string, number>> = {
+  BTCUSDT: 100,
+  ETHUSDT: 20,
+  BCHUSDT: 20,
+  PAXGUSDT: 20,
+  BNBUSDT: 10,
+  SOLUSDT: 10,
+  LTCUSDT: 10,
+  AAVEUSDT: 10,
+  TAOUSDT: 10,
+  AVAXUSDT: 10,
+};
+
 /**
- * 动态计算小资金跳过（minNotional）的解锁净值门槛：
- * 依据当前 `capitalTier.minNotionalCapUsd` 与组合净值反推单腿最小名义占比（回落 0.45），
- * 动态计算主流合约（100 USDT 门槛）自动解锁所需净值（如 `Math.ceil(100 / 0.45) = 223 U`），
- * 替代旧版固定解锁净值文案。
+ * 动态计算小资金跳过（minNotional）的最低解锁净值门槛：
+ * - 缺省回落对齐 v5.1 `V4_MAX_MIN_NOTIONAL_EQUITY_RATIO = 0.25`（修正旧版 `0.45`）；
+ * - 当提供 `skippedByMinNotional` 时按实际被跳过币种的已知最小名义额动态计算最低解锁门槛
+ *   （如仅跳过 ETHUSDT=$20 时为 `ceil(20 / ratio)` 而非硬编码 `$100`）；未知 1 手步长币种如实返回 `null`。
  */
 export function computeMinNotionalUnlockInfo(
-  overview: Pick<V4PortfolioOverview, 'capitalTier' | 'metrics'>,
-): { capUsd: number; capRatioPct: number; unlockEquityUsd: number } {
+  overview: Pick<V4PortfolioOverview, 'capitalTier' | 'metrics'> & {
+    skippedByMinNotional?: readonly string[];
+  },
+): {
+  capUsd: number;
+  capRatioPct: number;
+  minThresholdUsd: number | null;
+  nextUnlockSymbol: string | null;
+  unlockEquityUsd: number | null;
+} {
   const capUsd =
     Number.isFinite(overview.capitalTier.minNotionalCapUsd) && overview.capitalTier.minNotionalCapUsd > 0
       ? overview.capitalTier.minNotionalCapUsd
-      : Math.max(0, overview.metrics.equityUsd * 0.45);
+      : Math.max(0, overview.metrics.equityUsd * DEFAULT_MIN_NOTIONAL_EQUITY_RATIO);
   const ratio =
     overview.metrics.equityUsd > 0 && capUsd > 0
       ? Math.min(0.95, Math.max(0.05, capUsd / overview.metrics.equityUsd))
-      : 0.45;
-  const unlockEquityUsd = Math.ceil(100 / ratio);
+      : DEFAULT_MIN_NOTIONAL_EQUITY_RATIO;
+
+  const skipped = overview.skippedByMinNotional;
+  if (!skipped) {
+    return {
+      capUsd,
+      capRatioPct: Math.round(ratio * 100),
+      minThresholdUsd: 100,
+      nextUnlockSymbol: null,
+      unlockEquityUsd: Math.ceil(100 / ratio),
+    };
+  }
+
+  let bestThreshold: number | null = null;
+  let bestSymbol: string | null = null;
+  for (const rawSym of skipped) {
+    const sym = rawSym.trim().toUpperCase();
+    const known = KNOWN_SYMBOL_MIN_NOTIONAL_USD[sym];
+    if (known !== undefined && known > capUsd + 1e-6) {
+      if (bestThreshold === null || known < bestThreshold) {
+        bestThreshold = known;
+        bestSymbol = sym;
+      }
+    }
+  }
+
   return {
     capUsd,
     capRatioPct: Math.round(ratio * 100),
-    unlockEquityUsd,
+    minThresholdUsd: bestThreshold,
+    nextUnlockSymbol: bestSymbol ?? skipped[0] ?? null,
+    unlockEquityUsd: bestThreshold !== null ? Math.ceil(bestThreshold / ratio) : null,
+  };
+}
+
+/** 计算中性舱三引擎（资金费 / 动量 / 资金流）内部有效风险预算占比（如 `56/22/22%`）。 */
+export function resolveNeutralRiskBudgetSplit(
+  overview: Pick<V4PortfolioOverview, 'effectiveBudgetShares' | 'profileId'>,
+): { carryPct: number; csmomPct: number; flowPct: number; source: 'effective' | 'target' } {
+  const eff = overview.effectiveBudgetShares;
+  if (eff) {
+    const c = Math.max(0, eff.carry ?? 0);
+    const m = Math.max(0, eff.csmom ?? 0);
+    const f = Math.max(0, eff.flow_attn ?? 0);
+    const sum = c + m + f;
+    if (sum > 1e-6) {
+      const carryPct = Math.round((c / sum) * 100);
+      const csmomPct = Math.round((m / sum) * 100);
+      const flowPct = Math.max(0, 100 - carryPct - csmomPct);
+      return { carryPct, csmomPct, flowPct, source: 'effective' };
+    }
+  }
+  const spec = isPortfolioQuantProfileId(overview.profileId)
+    ? PORTFOLIO_QUANT_PROFILES[overview.profileId]
+    : PORTFOLIO_QUANT_PROFILES.adaptive;
+  const nb = spec.neutBudgetShares;
+  return {
+    carryPct: Math.round(nb.carry * 100),
+    csmomPct: Math.round(nb.csmom * 100),
+    flowPct: Math.round(nb.flowAttn * 100),
+    source: 'target',
   };
 }
 
@@ -455,6 +538,11 @@ export function buildAllocationTooltip(
   }
   parts.push(`引擎拆解：${breakdown.join(' / ')}`);
   parts.push(`目标名义 ${fmtUsdSigned(row.targetNotionalUsd, 2)}`);
+  const devUsd = row.currentNotionalUsd - row.targetNotionalUsd;
+  const devPct = row.driftRatio * 100;
+  parts.push(
+    `现持 ${fmtUsdSigned(row.currentNotionalUsd, 2)}（偏离 ${fmtUsdSigned(devUsd, 2)} / ${devPct.toFixed(1)}%）`,
+  );
   if (row.stopLossPct != null && Number.isFinite(row.stopLossPct) && row.stopLossPct > 0) {
     parts.push(`波动自适应止损 -${row.stopLossPct.toFixed(1)}%`);
   }
@@ -583,6 +671,63 @@ export function V4PortfolioPanel({
   const isFourSleeves = sleeves.length >= 4;
   const isV5Payload = (overview?.engineVersion ?? 2) >= 3;
   const payloadVersionTag = isV5Payload ? PORTFOLIO_QUANT_ENGINE_VERSION : 'v4.5';
+  const neutralSplit = overview ? resolveNeutralRiskBudgetSplit(overview) : null;
+  const execBreakdown = overview?.executionBreakdown as
+    | (V4ExecutionBreakdown & { skippedOpenCount?: number })
+    | undefined;
+  const hasExecutionBreakdownActivity = Boolean(
+    execBreakdown &&
+      ((overview?.execution?.totalOrders ?? 0) > 0 ||
+        execBreakdown.urgentMarketOrders > 0 ||
+        execBreakdown.driftCappedCount > 0 ||
+        execBreakdown.partialFillCount > 0 ||
+        (execBreakdown.skippedOpenCount ?? 0) > 0),
+  );
+  const deviationBySym = useMemo(() => {
+    const map = new Map<string, V4PositionDeviationItem>();
+    for (const item of overview?.positionDeviations ?? []) {
+      map.set(item.symbol, item);
+    }
+    return map;
+  }, [overview?.positionDeviations]);
+  const attributionSummary = useMemo(() => {
+    const rows: V4SleeveAttributionItem[] = overview?.sleeveAttribution ?? [];
+    if (rows.length === 0) return null;
+    let totalNet = 0;
+    let totalGross = 0;
+    let totalFunding = 0;
+    let totalFee = 0;
+    let totalTurnover = 0;
+    let totalTrades = 0;
+    let windowDays = 30;
+    for (const r of rows) {
+      totalNet += r.realizedNetPnlUsd;
+      totalGross += r.realizedGrossPnlUsd;
+      totalFunding += r.fundingPnlUsd;
+      totalFee += r.feeUsd;
+      totalTurnover += r.turnoverUsd;
+      totalTrades += r.tradeCount;
+      if (r.windowDays && r.windowDays > 0) windowDays = r.windowDays;
+    }
+    const hasActivity =
+      totalTrades > 0 ||
+      Math.abs(totalNet) > 1e-4 ||
+      Math.abs(totalFunding) > 1e-4 ||
+      totalFee > 1e-4 ||
+      totalTurnover > 1e-4;
+    return {
+      rows,
+      windowDays,
+      totalNet,
+      totalGross,
+      totalFunding,
+      totalFee,
+      totalTurnover,
+      totalTrades,
+      hasActivity,
+    };
+  }, [overview?.sleeveAttribution]);
+  const aiHistoryList = overview?.aiHistory ?? [];
   const volControlTip = overview?.regime
     ? buildVolControlTooltip(overview.regime)
     : `待首轮重算采样（${payloadVersionTag}）后展示组合年化波动率与控波缩放系数`;
@@ -767,7 +912,13 @@ export function V4PortfolioPanel({
                   title={
                     overview.execution
                       ? overview.execution.totalOrders > 0
-                        ? `Post-Only 智能挂单 2.0：Maker 成交 ${overview.execution.makerFills} 笔 / Taker 回退 ${overview.execution.takerFallbacks} 笔（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
+                        ? `Post-Only 智能挂单 2.0：Maker 成交 ${overview.execution.makerFills} 笔${
+                            execBreakdown ? `（全成 ${execBreakdown.makerFullCount ?? 0} / 部分 ${execBreakdown.partialFillCount}）` : ''
+                          } / Taker 回退 ${overview.execution.takerFallbacks} 笔${
+                            execBreakdown
+                              ? ` / 紧急市价 ${execBreakdown.urgentMarketOrders} 笔 (${fmtUsd(execBreakdown.urgentMarketNotionalUsd, 0)}) / 滑点拦截 ${execBreakdown.driftCappedCount} / 预检跳过 ${execBreakdown.skippedOpenCount ?? 0}`
+                              : ''
+                          }（共 ${overview.execution.totalOrders} 笔）· 相对全吃单累计估算省费 ${fmtUsd(overview.execution.estimatedFeeSavedUsd, 2)}`
                         : 'Post-Only 智能挂单 2.0 已就绪，首轮换仓成交后开始统计 Maker 成交率与累计省费。'
                       : '智能挂单统计'
                   }
@@ -803,91 +954,239 @@ export function V4PortfolioPanel({
                   </div>
                 </div>
               </div>
+
+              {/* 执行滑点拆解条（Maker / 部分成交 / 紧急市价 / 滑点拦截 / 预检跳过） */}
+              {hasExecutionBreakdownActivity && execBreakdown && (
+                <div
+                  className="num flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-base-800/90 bg-base-900/55 px-2 py-1 text-[10px] text-ink-lo"
+                  title={`智能执行明细：Maker 全成 ${execBreakdown.makerFullCount ?? 0} · 部分成交 ${execBreakdown.partialFillCount} · Taker 回退 ${execBreakdown.takerFallbackCount ?? 0} · 紧急市价 ${execBreakdown.urgentMarketOrders}（${fmtUsd(execBreakdown.urgentMarketNotionalUsd, 2)}）· 滑点拦截 ${execBreakdown.driftCappedCount} · 预检跳过 ${execBreakdown.skippedOpenCount ?? 0}`}
+                >
+                  <span className="font-medium text-ink-mid">执行拆解</span>
+                  <span>
+                    Maker{' '}
+                    <strong className="font-semibold text-ink-hi">
+                      {execBreakdown.makerFullCount ?? overview.execution?.makerFills ?? 0}
+                    </strong>
+                  </span>
+                  <span>
+                    部分{' '}
+                    <strong className="font-semibold text-ink-hi">
+                      {execBreakdown.partialFillCount}
+                    </strong>
+                  </span>
+                  <span className={execBreakdown.urgentMarketOrders > 0 ? 'text-warn' : ''}>
+                    急市价{' '}
+                    <strong className="font-semibold">
+                      {execBreakdown.urgentMarketOrders}
+                    </strong>
+                    {execBreakdown.urgentMarketNotionalUsd > 0
+                      ? `(${fmtUsd(execBreakdown.urgentMarketNotionalUsd, 0)})`
+                      : ''}
+                  </span>
+                  <span className={execBreakdown.driftCappedCount > 0 ? 'text-warn' : ''}>
+                    滑点拦截{' '}
+                    <strong className="font-semibold">{execBreakdown.driftCappedCount}</strong>
+                  </span>
+                  {(execBreakdown.skippedOpenCount ?? 0) > 0 && (
+                    <span className="text-down">
+                      预检跳过{' '}
+                      <strong className="font-semibold">{execBreakdown.skippedOpenCount}</strong>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
-          {/* 块 1.5 · 可选 AI 投委协同叠加层（仅在开启 portfolioAiAssist 时渲染，未开启零占空间） */}
-          {overview.aiOverlay?.enabled && (
+          {/* 块 1.5 · 可选 AI 投委协同叠加层（仅在开启 portfolioAiAssist 或含历史记录时渲染，未开启零占空间） */}
+          {(overview.aiOverlay?.enabled || aiHistoryList.length > 0) && (
             <div className="shrink-0 space-y-1.5 border-b border-base-800/80 bg-indigo-500/[0.04] px-3 py-2 [[data-skin='light']_&]:bg-indigo-500/[0.05]">
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-indigo-300 [[data-skin='light']_&]:text-indigo-800">
-                  <Brain aria-hidden className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">AI 投委协同</span>
-                  <span
-                    className={cn(
-                      'shrink-0 rounded border px-1 py-px text-[10px] font-medium leading-tight',
-                      overview.aiOverlay.status === 'fallback'
-                        ? "border-warn/45 bg-warn/12 text-warn"
-                        : overview.aiOverlay.status === 'event_defense'
-                          ? "border-down/45 bg-down/12 text-down"
-                          : overview.aiOverlay.status === 'applied'
-                            ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800"
-                            : "border-base-700 bg-base-850 text-ink-lo",
-                    )}
+              {overview.aiOverlay?.enabled && (
+                <>
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-indigo-300 [[data-skin='light']_&]:text-indigo-800">
+                      <Brain aria-hidden className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">AI 投委协同</span>
+                      <span
+                        className={cn(
+                          'shrink-0 rounded border px-1 py-px text-[10px] font-medium leading-tight',
+                          overview.aiOverlay.status === 'fallback'
+                            ? 'border-warn/45 bg-warn/12 text-warn'
+                            : overview.aiOverlay.status === 'event_defense'
+                              ? 'border-down/45 bg-down/12 text-down'
+                              : overview.aiOverlay.status === 'applied'
+                                ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin='light']_&]:border-emerald-700/35 [[data-skin='light']_&]:text-emerald-800"
+                                : 'border-base-700 bg-base-850 text-ink-lo',
+                        )}
+                      >
+                        {overview.aiOverlay.status === 'applied'
+                          ? '已复核'
+                          : overview.aiOverlay.status === 'event_defense'
+                            ? '事件避险'
+                            : overview.aiOverlay.status === 'fallback'
+                              ? '降级纯量化'
+                              : '待首轮复核'}
+                      </span>
+                    </span>
+                    <span
+                      className={cn(
+                        'num shrink-0 rounded border px-1.5 py-px text-[10.5px] font-semibold',
+                        overview.aiOverlay.portfolioRiskMultiplier < 0.99
+                          ? 'border-amber-500/40 bg-amber-500/12 text-amber-300 [[data-skin="light"]_&]:text-amber-800'
+                          : overview.aiOverlay.portfolioRiskMultiplier > 1.01
+                            ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin="light"]_&]:text-emerald-800'
+                            : 'border-base-700 bg-base-850 text-ink-hi',
+                      )}
+                      title={`全局风险乘数 ×${overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}（防御夹紧区间 0.50–1.00，只防不放大）· 模型 ${overview.aiOverlay.modelLabel}`}
+                    >
+                      风险 ×{overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}
+                    </span>
+                  </div>
+
+                  <p
+                    title={overview.aiOverlay.summary}
+                    className="text-[11px] leading-snug text-ink-mid line-clamp-2"
                   >
-                    {overview.aiOverlay.status === 'applied'
-                      ? '已复核'
-                      : overview.aiOverlay.status === 'event_defense'
-                        ? '事件避险'
-                        : overview.aiOverlay.status === 'fallback'
-                          ? '降级纯量化'
-                          : '待首轮复核'}
-                  </span>
-                </span>
-                <span
-                  className={cn(
-                    'num shrink-0 rounded border px-1.5 py-px text-[10.5px] font-semibold',
-                    overview.aiOverlay.portfolioRiskMultiplier < 0.99
-                      ? 'border-amber-500/40 bg-amber-500/12 text-amber-300 [[data-skin="light"]_&]:text-amber-800'
-                      : overview.aiOverlay.portfolioRiskMultiplier > 1.01
-                        ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300 [[data-skin="light"]_&]:text-emerald-800'
-                        : 'border-base-700 bg-base-850 text-ink-hi',
-                  )}
-                  title={`全局风险乘数 ×${overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}（合法区间 0.50–1.25）· 模型 ${overview.aiOverlay.modelLabel}`}
-                >
-                  风险 ×{overview.aiOverlay.portfolioRiskMultiplier.toFixed(2)}
-                </span>
-              </div>
+                    <strong className="font-semibold text-ink-hi">
+                      {overview.aiOverlay.marketRegimeVerdict}
+                    </strong>
+                    {overview.aiOverlay.summary ? ` · ${overview.aiOverlay.summary}` : ''}
+                  </p>
 
-              <p
-                title={overview.aiOverlay.summary}
-                className="text-[11px] leading-snug text-ink-mid line-clamp-2"
-              >
-                <strong className="font-semibold text-ink-hi">
-                  {overview.aiOverlay.marketRegimeVerdict}
-                </strong>
-                {overview.aiOverlay.summary ? ` · ${overview.aiOverlay.summary}` : ''}
-              </p>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-ink-faint">
+                    <span className="num truncate" title={`绑定模型：${overview.aiOverlay.modelLabel}`}>
+                      {overview.aiOverlay.modelLabel.includes('/')
+                        ? overview.aiOverlay.modelLabel.slice(overview.aiOverlay.modelLabel.lastIndexOf('/') + 1)
+                        : overview.aiOverlay.modelLabel}
+                      {overview.aiOverlay.latencyMs > 0
+                        ? ` · ${(overview.aiOverlay.latencyMs / 1000).toFixed(1)}s`
+                        : ''}
+                      {overview.aiOverlay.promptTokens != null && overview.aiOverlay.completionTokens != null
+                        ? ` · ${overview.aiOverlay.promptTokens + overview.aiOverlay.completionTokens} tok`
+                        : ''}
+                    </span>
+                    <span className="num shrink-0">
+                      否决 {overview.aiOverlay.vetoCount} · 减半 {overview.aiOverlay.cutCount}
+                      {overview.aiOverlay.boostCount > 0 ? ` · 增权 ${overview.aiOverlay.boostCount}` : ''}
+                    </span>
+                  </div>
+                </>
+              )}
 
-              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-ink-faint">
-                <span className="num truncate" title={`绑定模型：${overview.aiOverlay.modelLabel}`}>
-                  {overview.aiOverlay.modelLabel.includes('/')
-                    ? overview.aiOverlay.modelLabel.slice(overview.aiOverlay.modelLabel.lastIndexOf('/') + 1)
-                    : overview.aiOverlay.modelLabel}
-                  {overview.aiOverlay.latencyMs > 0
-                    ? ` · ${(overview.aiOverlay.latencyMs / 1000).toFixed(1)}s`
-                    : ''}
-                  {overview.aiOverlay.promptTokens != null && overview.aiOverlay.completionTokens != null
-                    ? ` · ${overview.aiOverlay.promptTokens + overview.aiOverlay.completionTokens} tok`
-                    : ''}
-                </span>
-                <span className="num shrink-0">
-                  否决 {overview.aiOverlay.vetoCount} · 减半 {overview.aiOverlay.cutCount} · 增权{' '}
-                  {overview.aiOverlay.boostCount}
-                </span>
-              </div>
+              {aiHistoryList.length > 0 && (
+                <details className="group rounded-md border border-indigo-500/25 bg-base-950/45 [[data-skin='light']_&]:border-indigo-700/25">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2 py-1 text-[10.5px] font-medium text-ink-mid hover:text-ink-strong [&::-webkit-details-marker]:hidden">
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      <ChevronRight
+                        aria-hidden
+                        className="h-3 w-3 shrink-0 transition-transform group-open:rotate-90 motion-reduce:transition-none"
+                      />
+                      <span className="truncate">AI 干预历史（近 {aiHistoryList.length} 条）</span>
+                    </span>
+                    <span className="num shrink-0 text-[10px] text-ink-faint">
+                      否决 {aiHistoryList.reduce((s, h) => s + h.vetoCount, 0)} · 减半{' '}
+                      {aiHistoryList.reduce((s, h) => s + h.cutCount, 0)}
+                    </span>
+                  </summary>
+                  <div className="max-h-44 space-y-1.5 overflow-y-auto border-t border-base-800/80 px-2 py-1.5">
+                    {aiHistoryList.slice(0, 30).map((entry, idx) => (
+                      <div
+                        key={`${entry.evaluatedAtMs}-${idx}`}
+                        className="space-y-0.5 rounded border border-base-800/80 bg-base-900/60 px-2 py-1 text-[10px]"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span
+                              className={cn(
+                                'shrink-0 rounded px-1 py-px text-[9.5px] font-medium',
+                                entry.eventTriggered
+                                  ? 'bg-down/15 text-down'
+                                  : 'bg-indigo-500/15 text-indigo-300 [[data-skin="light"]_&]:text-indigo-800',
+                              )}
+                            >
+                              {entry.eventTriggered ? '事件避险' : '换仓复核'}
+                            </span>
+                            <span className="num font-semibold text-ink-hi">
+                              ×{entry.portfolioRiskMultiplier.toFixed(2)}
+                            </span>
+                            {entry.marketRegimeVerdict && (
+                              <span className="truncate text-ink-mid">{entry.marketRegimeVerdict}</span>
+                            )}
+                          </div>
+                          <span className="num shrink-0 text-ink-faint">
+                            {entry.evaluatedAt ? timeAgo(entry.evaluatedAt) : '—'}
+                          </span>
+                        </div>
+                        {entry.summary && (
+                          <p className="line-clamp-2 leading-snug text-ink-lo">{entry.summary}</p>
+                        )}
+                        {(entry.adjustments.length > 0 || entry.counterfactualDeltaUsd != null) && (
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            {entry.adjustments.slice(0, 4).map((adj, aIdx) => (
+                              <span
+                                key={`${adj.symbol}-${aIdx}`}
+                                title={adj.reason}
+                                className={cn(
+                                  'rounded border px-1 py-px text-[9.5px]',
+                                  adj.action === 'veto'
+                                    ? 'border-down/40 bg-down/10 text-down'
+                                    : adj.action === 'cut_half'
+                                      ? 'border-warn/40 bg-warn/10 text-warn'
+                                      : 'border-base-700 bg-base-850 text-ink-mid',
+                                )}
+                              >
+                                {stripUsdt(adj.symbol)}{' '}
+                                {adj.action === 'veto' ? '否决' : adj.action === 'cut_half' ? '减半' : adj.action}
+                              </span>
+                            ))}
+                            {entry.counterfactualDeltaUsd != null && (
+                              <span
+                                className={cn('num ml-auto font-medium', pnlColor(entry.counterfactualDeltaUsd))}
+                              >
+                                反事实 {fmtUsdSigned(entry.counterfactualDeltaUsd, 2)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
             </div>
           )}
 
           {/* 块 2 · 多引擎配比与换仓进度（3/4 引擎使用高密度进度列表防 400px 挤压；2 引擎维持 2 列卡） */}
           <div className="shrink-0 border-b border-base-800/80 p-2.5">
+            {isV5Payload && isFourSleeves && neutralSplit && (
+              <div
+                className="num mb-1.5 flex items-center justify-between gap-2 rounded-md border border-base-800/90 bg-base-950/45 px-2 py-1 text-[10px] text-ink-lo"
+                title={`Dual-Pod 有效风险预算占比（同源透出）：中性舱三引擎（资金费/动量/资金流）${
+                  neutralSplit.source === 'effective' ? '实生效' : '目标'
+                } ${neutralSplit.carryPct}/${neutralSplit.csmomPct}/${neutralSplit.flowPct}%（基准配置 56/22/22%）`}
+              >
+                <span className="truncate font-medium text-ink-mid">有效风险预算</span>
+                <span className="shrink-0">
+                  中性舱{' '}
+                  <strong className="font-semibold text-ink-hi">
+                    {neutralSplit.carryPct}/{neutralSplit.csmomPct}/{neutralSplit.flowPct}%
+                  </strong>
+                  {overview.effectiveBudgetShares && (
+                    <span className="ml-1 text-ink-faint">
+                      · 趋势 {Math.round(overview.effectiveBudgetShares.trend * 100)}%
+                    </span>
+                  )}
+                </span>
+              </div>
+            )}
             {useDenseSleeveRows ? (
               <div className={cn(isFourSleeves ? 'space-y-1' : 'space-y-1.5')}>
                 {sleeves.map((sleeve) => {
                   const style = SLEEVE_STYLE[sleeve.id] ?? SLEEVE_STYLE.carry;
                   const Icon = style.Icon;
                   const pct = cycleProgressPct(sleeve.lastRebalanceMs, sleeve.rebalanceHours, nowMs);
-                  const budgetPct = Math.round(sleeve.budgetShare * 100);
+                  const effShare = overview.effectiveBudgetShares?.[sleeve.id] ?? sleeve.budgetShare;
+                  const budgetPct = Math.round(effShare * 100);
                   return (
                     <div
                       key={sleeve.id}
@@ -912,7 +1211,7 @@ export function V4PortfolioPanel({
                               'num shrink-0 rounded border px-1 py-px text-[10px] font-medium leading-tight',
                               style.pillClass,
                             )}
-                            title={`预算占比 ${budgetPct}% · 生效缩放 ${sleeve.effectiveScale.toFixed(2)}x · 总权重 ${(sleeve.grossWeight * 100).toFixed(0)}%`}
+                            title={`有效风险预算占比 ${budgetPct}% · 生效缩放 ×${sleeve.effectiveScale.toFixed(2)} · 组合总权 ${(sleeve.grossWeight * 100).toFixed(0)}%`}
                           >
                             {budgetPct}%
                           </span>
@@ -1057,8 +1356,21 @@ export function V4PortfolioPanel({
                   </strong>
                   （单腿最小下单额超当前上限{' '}
                   <span className="num font-medium text-ink-hi">{fmtUsd(unlockInfo.capUsd, 2)}</span> /{' '}
-                  {unlockInfo.capRatioPct}% 权益，净值满{' '}
-                  <span className="num font-medium text-ink-hi">{unlockInfo.unlockEquityUsd} U</span> 自动解锁）
+                  {unlockInfo.capRatioPct}% 权益
+                  {unlockInfo.unlockEquityUsd !== null ? (
+                    <>
+                      ，净值满{' '}
+                      <span className="num font-medium text-ink-hi">
+                        {unlockInfo.unlockEquityUsd} U
+                      </span>{' '}
+                      {overview.skippedByMinNotional.length > 1 && unlockInfo.nextUnlockSymbol
+                        ? `起解锁 ${stripUsdt(unlockInfo.nextUnlockSymbol)}`
+                        : '自动解锁'}
+                    </>
+                  ) : (
+                    '，随净值提升自动解锁'
+                  )}
+                  ）
                 </div>
               )}
             </div>
@@ -1135,6 +1447,120 @@ export function V4PortfolioPanel({
             </div>
           )}
 
+          {/* 块 3.5 · 30d 四引擎已实现盈亏 / 资金费 / 费损 / 周转归因（默认紧凑 1 行，展开查明细） */}
+          {attributionSummary && (
+            <details className="group shrink-0 border-b border-base-800/80 bg-base-950/25">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-1.5 text-[11px] hover:bg-base-850/40 [&::-webkit-details-marker]:hidden">
+                <span className="inline-flex min-w-0 items-center gap-1 font-medium text-ink-hi">
+                  <ChevronRight
+                    aria-hidden
+                    className="h-3.5 w-3.5 shrink-0 text-ink-lo transition-transform group-open:rotate-90 motion-reduce:transition-none"
+                  />
+                  <span className="truncate">{attributionSummary.windowDays}d 引擎归因</span>
+                </span>
+                <span className="num flex shrink-0 items-center gap-2 text-[10.5px]">
+                  {attributionSummary.hasActivity ? (
+                    <>
+                      <span className={cn('font-semibold', pnlColor(attributionSummary.totalNet))}>
+                        净 {fmtUsdSigned(attributionSummary.totalNet, 2)}
+                      </span>
+                      <span className={cn(pnlColor(attributionSummary.totalFunding))}>
+                        资 {fmtUsdSigned(attributionSummary.totalFunding, 2)}
+                      </span>
+                      <span className="text-ink-lo">费 {fmtUsd(attributionSummary.totalFee, 2)}</span>
+                    </>
+                  ) : (
+                    <span className="text-ink-faint">待平仓累计</span>
+                  )}
+                </span>
+              </summary>
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label={`${attributionSummary.windowDays}日四引擎收益与费损归因`}
+                className="max-h-48 overflow-auto border-t border-base-800/80 px-2.5 py-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                <table className="w-full min-w-[310px] border-collapse text-left text-[10.5px]">
+                  <thead>
+                    <tr className="border-b border-base-800 text-[9.5px] font-medium text-ink-faint">
+                      <th scope="col" className="pb-1 pr-1.5">
+                        引擎
+                      </th>
+                      <th scope="col" className="px-1.5 pb-1 text-right">
+                        净额/价差
+                      </th>
+                      <th scope="col" className="px-1.5 pb-1 text-right">
+                        资金费
+                      </th>
+                      <th scope="col" className="pb-1 pl-1.5 text-right">
+                        费损/周转
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-base-800/70">
+                    {attributionSummary.rows.map((item) => {
+                      const style = SLEEVE_STYLE[item.sleeveId] ?? SLEEVE_STYLE.carry;
+                      const shortName =
+                        item.sleeveId === 'carry'
+                          ? '资金费'
+                          : item.sleeveId === 'trend'
+                            ? '趋势'
+                            : item.sleeveId === 'csmom'
+                              ? '动量'
+                              : '资金流';
+                      return (
+                        <tr key={item.sleeveId} className="align-top">
+                          <td className="py-1 pr-1.5">
+                            <span
+                              className={cn(
+                                'inline-flex items-center rounded border px-1 py-px text-[10px] font-medium',
+                                style.pillClass,
+                              )}
+                            >
+                              {shortName}
+                            </span>
+                            <div className="num mt-0.5 text-[9.5px] text-ink-faint">
+                              {item.tradeCount} 笔
+                            </div>
+                          </td>
+                          <td className="num px-1.5 py-1 text-right">
+                            <div className={cn('font-semibold', pnlColor(item.realizedNetPnlUsd))}>
+                              {fmtUsdSigned(item.realizedNetPnlUsd, 2)}
+                            </div>
+                            <div className="text-[9.5px] text-ink-faint">
+                              价差 {fmtUsdSigned(item.realizedGrossPnlUsd, 2)}
+                            </div>
+                          </td>
+                          <td className="num px-1.5 py-1 text-right">
+                            <div className={cn('font-medium', pnlColor(item.fundingPnlUsd))}>
+                              {fmtUsdSigned(item.fundingPnlUsd, 2)}
+                            </div>
+                          </td>
+                          <td className="num py-1 pl-1.5 text-right">
+                            <div className="text-ink-mid">
+                              {fmtUsd(item.feeUsd, 2)}
+                              {item.feeToGrossPct != null ? (
+                                <span className="ml-0.5 text-[9.5px] text-ink-faint">
+                                  ({item.feeToGrossPct.toFixed(1)}%)
+                                </span>
+                              ) : null}
+                            </div>
+                            <div className="text-[9.5px] text-ink-faint">
+                              周转 {fmtUsd(item.turnoverUsd, 0)}
+                              {item.dailyTurnoverRatio != null && item.dailyTurnoverRatio > 0
+                                ? ` · ${item.dailyTurnoverRatio.toFixed(2)}×/d`
+                                : ''}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
+
           {/* 块 4 · 动态归因筛选条与居中对称多空权重矩阵 */}
           <div
             role="group"
@@ -1167,6 +1593,12 @@ export function V4PortfolioPanel({
             })}
           </div>
 
+          <div className="grid shrink-0 grid-cols-[minmax(0,1.15fr)_minmax(92px,1fr)_auto] items-center gap-2 border-b border-base-800/70 bg-base-950/30 px-3 py-1 text-[10px] font-medium text-ink-faint">
+            <span>标的 / 归因</span>
+            <span>目标权重 · 现持偏离</span>
+            <span className="text-right">保证金 / 浮盈</span>
+          </div>
+
           <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden divide-y divide-base-800/70">
             {visibleRows.length === 0 ? (
               <div className="px-4 py-8 text-center text-xs text-ink-faint">当前筛选下暂无标的</div>
@@ -1178,6 +1610,15 @@ export function V4PortfolioPanel({
                 const badgeIsLong = hasTargetWeight ? targetIsLong : row.currentNotionalUsd >= 0;
                 const barWidthPct = Math.min(100, (Math.abs(signedWeight) / maxAbsWeight) * 100);
                 const hasPosition = Math.abs(row.currentNotionalUsd) > 0;
+                const dev = deviationBySym.get(row.symbol);
+                const deviationUsd = dev?.deviationUsd ?? row.currentNotionalUsd - row.targetNotionalUsd;
+                const deviationPct = dev?.deviationPct ?? row.driftRatio * 100;
+                const devTone =
+                  row.inDeadband || deviationPct <= 3
+                    ? 'text-ink-faint'
+                    : dev?.status === 'extra' || dev?.status === 'missing' || deviationPct >= 50
+                      ? 'text-down'
+                      : 'text-warn';
                 const rowTip = buildAllocationTooltip(row, csmomActive);
 
                 return (
@@ -1185,7 +1626,7 @@ export function V4PortfolioPanel({
                     key={row.symbol}
                     title={rowTip}
                     data-aq-tip={rowTip}
-                    className="grid grid-cols-[minmax(0,1.2fr)_minmax(72px,0.9fr)_auto] items-center gap-2 px-3 py-2 text-xs transition hover:bg-base-850/55"
+                    className="grid grid-cols-[minmax(0,1.15fr)_minmax(92px,1fr)_auto] items-center gap-2 px-3 py-2 text-xs transition hover:bg-base-850/55"
                   >
                     {/* 币种 + 方向 + 引擎归因 */}
                     <div className="flex min-w-0 items-center gap-1">
@@ -1229,7 +1670,7 @@ export function V4PortfolioPanel({
                       )}
                     </div>
 
-                    {/* 居中对称多空目标权重条（左红空 · 中轴 · 右绿多；待清仓 0% 不绘色条） */}
+                    {/* 居中对称多空目标权重条 + 现持 vs 目标偏离金额/百分比 */}
                     <div className="flex min-w-0 flex-col gap-0.5">
                       <div className="relative grid h-2 w-full grid-cols-2 items-center overflow-hidden rounded-full bg-base-850">
                         <div className="flex h-full justify-end pr-px">
@@ -1259,6 +1700,13 @@ export function V4PortfolioPanel({
                           {(signedWeight * 100).toFixed(1)}%
                         </span>
                         <span>{row.inDeadband ? '死区静默' : hasPosition ? '已持仓' : '未建仓'}</span>
+                      </div>
+                      <div
+                        className={cn('num flex items-center justify-between text-[9.5px]', devTone)}
+                        title={`现持 ${fmtUsdSigned(row.currentNotionalUsd, 2)} vs 目标 ${fmtUsdSigned(row.targetNotionalUsd, 2)} · 偏离 ${fmtUsdSigned(deviationUsd, 2)} (${deviationPct.toFixed(1)}%)`}
+                      >
+                        <span>偏离 {fmtUsdSigned(deviationUsd, 2)}</span>
+                        <span>{deviationPct.toFixed(1)}%</span>
                       </div>
                     </div>
 

@@ -1081,7 +1081,7 @@ export function NewTraderModal({
                               接入 AI 投委协同（可选）
                             </div>
                             <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                              默认关闭 = 100% 纯数学 0 Token；开启后仅在 24h 换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动 Fail-Open 降级纯量化。
+                              默认关闭 = 100% 纯数学 0 Token；开启后仅在 24h 换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格防御夹紧（0.50×–1.00×，只防不放大），异常自动 Fail-Open 降级纯量化。
                             </div>
                           </div>
                           <input
@@ -1123,7 +1123,7 @@ export function NewTraderModal({
                   return (
                     <>
                       <p className="text-[11px] leading-relaxed text-ink-lo">
-                        事件驱动架构（1:1 复刻原版 Solo Commander V2）：后台 0-Token 雷达每 3m 自动扫描 Top-60，仅在命中三周期 A+ 信号或持仓触发 TP1/Shelf2/平仓时立刻唤醒 AI 指挥官（保留跨唤醒连续对话上下文 + 自动压缩 + 交易日记），AI 通过 9 个内置工具自主看 1D–1m K 线、L2 盘口墙、BTC 实时盘面与 solo_tools 精算，再决定市价吃单 / 回踩平台限价单 / 暂缓观察；无事件时按整点播报（默认每 60m）。
+                        事件驱动架构（1:1 复刻原版 Solo Commander V2）：后台 0-Token 雷达每 3m 自动扫描 Top-60，仅在命中三周期 A+ 信号、触发 WAIT 1s 穿价条件或持仓触发 TP1/Shelf2/平仓时立刻唤醒 AI 指挥官（保留跨唤醒连续对话上下文 + 缓存稳态前缀 + 自动压缩 + 交易日记，单轮决策超时 240s），AI 通过 12 个原生工具自主看 1D–1m K 线、L2 微结构深度/冲击滑点、大盘宽度相关性与 solo_tools 精算，再决定跨盘口限价 / 回踩平台限价单（关闭通用 30m 静默撤单 pendingEntryTimeoutMinutes=0，统一由狙击守卫按 120m + 触 TP1 踏空/破 SL 失效管辖）/ 暂缓观察；空仓无事件时按整点 0-Token 模板播报（默认每 60m）。
                       </p>
                       <div className="space-y-2.5 border-t border-base-750/80 pt-2.5">
                         <label className="flex cursor-pointer items-start justify-between gap-3">

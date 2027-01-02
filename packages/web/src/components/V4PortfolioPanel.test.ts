@@ -910,4 +910,162 @@ describe('V4.5 mobile parity, accrued funding, and static guards', () => {
     assert.ok(withAiHtml.includes('宏观前适度控险'));
     assert.ok(withAiHtml.includes('AI增权'));
   });
+
+  it('Stage 2B: defaults minNotional ratio fallback to 0.25, resolves dynamic skipped-symbol unlock threshold, and renders deviations, 30d attribution, execution breakdown & AI history', () => {
+    // 1) 缺省回落 0.25（修正旧版 0.45）
+    const fallbackRatio = computeMinNotionalUnlockInfo({
+      capitalTier: { tierLabel: '微型', carryK: 3, carryHoldRank: 6, maxPositions: 8, minNotionalCapUsd: 0 },
+      metrics: {
+        equityUsd: 100,
+        longNotionalUsd: 0,
+        shortNotionalUsd: 0,
+        grossLeverage: 0,
+        netExposureRatio: 0,
+        trendNetWeight: 0,
+        trendGrossWeight: 0,
+        carryNetWeight: 0,
+        carryGrossWeight: 0,
+        openCount: 0,
+        targetCount: 0,
+      },
+      skippedByMinNotional: ['BTCUSDT'],
+    });
+    assert.equal(fallbackRatio.capRatioPct, 25, '缺省 minNotionalCapUsd 回落比例必须为 25%');
+    assert.equal(fallbackRatio.capUsd, 25);
+    assert.equal(fallbackRatio.unlockEquityUsd, 400);
+
+    // 2) 动态跳过币种门槛：仅跳过 ETHUSDT ($20) 时解锁门槛为 80 U，而非硬编码 $100 -> 400 U
+    const ethOnly = computeMinNotionalUnlockInfo({
+      capitalTier: { tierLabel: '微型', carryK: 3, carryHoldRank: 6, maxPositions: 8, minNotionalCapUsd: 15 },
+      metrics: {
+        equityUsd: 60,
+        longNotionalUsd: 0,
+        shortNotionalUsd: 0,
+        grossLeverage: 0,
+        netExposureRatio: 0,
+        trendNetWeight: 0,
+        trendGrossWeight: 0,
+        carryNetWeight: 0,
+        carryGrossWeight: 0,
+        openCount: 0,
+        targetCount: 0,
+      },
+      skippedByMinNotional: ['ETHUSDT'],
+    });
+    assert.equal(ethOnly.minThresholdUsd, 20);
+    assert.equal(ethOnly.nextUnlockSymbol, 'ETHUSDT');
+    assert.equal(ethOnly.unlockEquityUsd, 80);
+
+    // 3) 未知 1 手步长币种不编造 $100 解锁门槛
+    const unknownAlt = computeMinNotionalUnlockInfo({
+      capitalTier: { tierLabel: '微型', carryK: 3, carryHoldRank: 6, maxPositions: 8, minNotionalCapUsd: 25 },
+      metrics: {
+        equityUsd: 100,
+        longNotionalUsd: 0,
+        shortNotionalUsd: 0,
+        grossLeverage: 0,
+        netExposureRatio: 0,
+        trendNetWeight: 0,
+        trendGrossWeight: 0,
+        carryNetWeight: 0,
+        carryGrossWeight: 0,
+        openCount: 0,
+        targetCount: 0,
+      },
+      skippedByMinNotional: ['CUSTOMALTUSDT'],
+    });
+    assert.equal(unknownAlt.unlockEquityUsd, null);
+
+    // 4) SSR 全景渲染：有效风险预算 56/22/22%、偏离金额/百分比、30d 归因、执行拆解与 AI 历史
+    const now = Date.now();
+    const richV5 = makeInstitutionalV5Overview({
+      effectiveBudgetShares: { carry: 0.42, trend: 0.25, csmom: 0.165, flow_attn: 0.165 },
+      executionBreakdown: {
+        urgentMarketOrders: 2,
+        urgentMarketNotionalUsd: 320,
+        driftCappedCount: 3,
+        partialFillCount: 4,
+        makerFullCount: 37,
+        takerFallbackCount: 7,
+      },
+      sleeveAttribution: [
+        {
+          sleeveId: 'carry',
+          label: '资金费套利 3.0',
+          realizedGrossPnlUsd: 18.5,
+          realizedNetPnlUsd: 24.2,
+          fundingPnlUsd: 6.9,
+          feeUsd: 1.2,
+          feeToGrossPct: 6.5,
+          turnoverUsd: 4200,
+          dailyTurnoverRatio: 0.42,
+          tradeCount: 12,
+          windowDays: 30,
+        },
+        {
+          sleeveId: 'trend',
+          label: '宏观趋势 3.0',
+          realizedGrossPnlUsd: -4.0,
+          realizedNetPnlUsd: -4.8,
+          fundingPnlUsd: -0.3,
+          feeUsd: 0.5,
+          feeToGrossPct: 12.5,
+          turnoverUsd: 1500,
+          dailyTurnoverRatio: 0.15,
+          tradeCount: 5,
+          windowDays: 30,
+        },
+      ],
+      positionDeviations: [
+        {
+          symbol: 'SOLUSDT',
+          source: 'multi',
+          targetNotionalUsd: 280,
+          currentNotionalUsd: 276,
+          deviationUsd: -4,
+          absDeviationUsd: 4,
+          deviationPct: 1.4,
+          inDeadband: true,
+          status: 'aligned',
+        },
+      ],
+      aiHistory: [
+        {
+          evaluatedAtMs: now - 3_600_000,
+          evaluatedAt: new Date(now - 3_600_000).toISOString(),
+          status: 'event_defense',
+          eventTriggered: true,
+          portfolioRiskMultiplier: 0.75,
+          marketRegimeVerdict: 'CPI 防御',
+          summary: '压降组合杠杆并否决异常波动币',
+          vetoCount: 1,
+          cutCount: 1,
+          boostCount: 0,
+          adjustments: [
+            {
+              symbol: 'DOGEUSDT',
+              action: 'veto',
+              multiplier: 0,
+              evidenceTag: 'macro_event',
+              reason: '高 Beta 回避',
+            },
+          ],
+          counterfactualDeltaUsd: 12.4,
+        },
+      ],
+    });
+    const html = renderToStaticMarkup(createElement(V4PortfolioPanel, { overview: richV5 }));
+    assert.ok(html.includes('有效风险预算'));
+    assert.ok(html.includes('56/22/22%'));
+    assert.ok(html.includes('执行拆解'));
+    assert.ok(html.includes('滑点拦截'));
+    assert.ok(html.includes('急市价'));
+    assert.ok(html.includes('30d 引擎归因'));
+    assert.ok(html.includes('+$24.20'));
+    assert.ok(html.includes('AI 干预历史（近 1 条）'));
+    assert.ok(html.includes('CPI 防御'));
+    assert.ok(html.includes('反事实 +$12.40'));
+    assert.ok(html.includes('偏离 -$4.00'));
+    assert.ok(html.includes('1.4%'));
+  });
 });

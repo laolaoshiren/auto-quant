@@ -483,7 +483,7 @@ export function TraderConfigModal({
                           接入 AI 投委协同（可选）
                         </div>
                         <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                          关闭 = 100% 纯数学 0 Token；开启后仅在换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格有界（0.5×–1.25×），异常自动降级纯量化。
+                          关闭 = 100% 纯数学 0 Token；开启后仅在换仓或 4h 高危事件时由 AI 复核宏观/公告/挤仓，严格防御夹紧（0.50×–1.00×，只防不放大），异常自动降级纯量化。
                         </div>
                       </div>
                       <input
@@ -534,7 +534,7 @@ export function TraderConfigModal({
                           启用 AI 指挥官操盘（1:1 复刻原版）
                         </div>
                         <div className="mt-0.5 text-[11px] leading-relaxed text-ink-lo">
-                          开启 = 平时 0-Token 扫雷达，命中 A+ 后唤醒模型看全周期 1D–1m K 线与盘口墙决策（立刻吃单 / 回踩限价 / 观察等待 / 否决 + 指定结构 SL）；关闭 = 0-Token 纯算法对照模式。
+                          开启 = 平时 0-Token 扫雷达，命中 A+ 或 WAIT 1s 穿价后唤醒模型调用 12 个原生工具看 1D–1m K 线、盘口微结构与大盘相关性决策（跨盘口限价 / 回踩限价 / 观察等待 / 否决，单轮决策超时 240s）；回踩限价单关闭通用 30m 静默撤单（pendingEntryTimeoutMinutes=0），统一归狙击守卫 120m + 触 TP1 踏空/破 SL 失效管辖；关闭 = 0-Token 纯算法对照模式。
                         </div>
                       </div>
                       <input
@@ -595,7 +595,7 @@ export function TraderConfigModal({
                     : trader.mode === 'momentum_sniper'
                       ? (() => {
                           const sniperSpec = momentumSniperProfileFor(managedRiskProfile);
-                          return `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION}）：单笔风险 ${sniperSpec.targetRiskPct}%（连亏 2 笔冷却 ${sniperSpec.cooldownRiskPct}%）· 组合热力 ≤${sniperSpec.maxHeatPct}% · 逐仓 ${sniperSpec.minLeverage}×–${sniperSpec.maxLeverage}×（强平 ≥${sniperSpec.minLiqToSlRatio}×SL）· 防插针结构止损 ${sniperSpec.minSlPct}%–${sniperSpec.maxSlPct}% · 30s 机械 TP1(+${sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+${sniperSpec.tp2R}R)。`;
+                          return `${MOMENTUM_SNIPER_BRAND_NAME}（${MOMENTUM_SNIPER_ENGINE_VERSION} · 12 原生工具 · 单轮超时 240s）：单笔风险 ${sniperSpec.targetRiskPct}%（连亏 2 笔冷却 ${sniperSpec.cooldownRiskPct}%）· 组合热力 ≤${sniperSpec.maxHeatPct}% · 逐仓 ${sniperSpec.minLeverage}×–${sniperSpec.maxLeverage}×（强平 ≥${sniperSpec.minLiqToSlRatio}×SL）· 防插针结构止损 ${sniperSpec.minSlPct}%–${sniperSpec.maxSlPct}% · 原生 GTX Maker TP1(+${sniperSpec.tp1R}R 落袋 45% 转 BE+) → Shelf2 锁 TP1 → TP2(+${sniperSpec.tp2R}R) · 限价单归狙击守卫 120m 管辖（pendingEntryTimeoutMinutes=0）。`;
                         })()
                       : trader.mode === 'quant'
                       ? '每单杠杆按止损宽度与强平安全距离（≥2.5×SL）由代码自动计算，实际杠杆不超过所选档位与交易所账号上限。'
