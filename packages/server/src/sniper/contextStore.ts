@@ -21,8 +21,10 @@ import {
 } from './workspaceFiles.js';
 
 const SNIPER_CONTEXT_PREFIX = 'sniper_context:';
-const MAX_MESSAGES_BEFORE_COMPACT = 32;
-const MAX_CHARS_BEFORE_COMPACT = 48_000;
+export const SNIPER_CONTEXT_MAX_MESSAGES = 32;
+export const SNIPER_CONTEXT_MAX_CHARS = 48_000;
+const MAX_MESSAGES_BEFORE_COMPACT = SNIPER_CONTEXT_MAX_MESSAGES;
+const MAX_CHARS_BEFORE_COMPACT = SNIPER_CONTEXT_MAX_CHARS;
 const KEEP_RECENT_MESSAGES = 14;
 const MAX_SUMMARY_CHARS = 6_000;
 /**
@@ -40,6 +42,10 @@ export interface PersistedSniperContext {
   messages: ChatMessage[];
   totalWakeups: number;
   updatedAtMs: number;
+  /** 最近一次滚动压缩边界固化进前缀的守则快照（运行期新增守则绝不改写此字段，保住 93%+ Prompt 缓存）。 */
+  pinnedLessons?: string[];
+  /** 最近一次滚动压缩边界固化进前缀的排雷黑名单快照。 */
+  pinnedExcludedSymbols?: string[];
 }
 
 export function createEmptySniperContext(nowMs = Date.now()): PersistedSniperContext {
@@ -51,7 +57,16 @@ export function createEmptySniperContext(nowMs = Date.now()): PersistedSniperCon
     messages: [],
     totalWakeups: 0,
     updatedAtMs: nowMs,
+    pinnedLessons: [],
+    pinnedExcludedSymbols: [],
   };
+}
+
+/** 计算当前活跃对话窗口的字符水位（供 `/sniper-state` 与前端观测压缩距离）。 */
+export function measureSniperContextChars(ctx: Pick<PersistedSniperContext, 'messages'>): number {
+  let sum = 0;
+  for (const m of ctx.messages) sum += m.content.length;
+  return sum;
 }
 
 /** 剥离历史遗留的 `[已调用工具(N): ...]` 合成轨迹头，防止大模型通过上下文少样本模仿伪造工具输出。 */
@@ -120,6 +135,18 @@ export function readSniperContext(traderId: number): PersistedSniperContext {
         typeof parsed.updatedAtMs === 'number' && Number.isFinite(parsed.updatedAtMs)
           ? parsed.updatedAtMs
           : Date.now(),
+      pinnedLessons: Array.isArray(parsed.pinnedLessons)
+        ? parsed.pinnedLessons
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim().slice(0, 220))
+            .slice(-25)
+        : [],
+      pinnedExcludedSymbols: Array.isArray(parsed.pinnedExcludedSymbols)
+        ? parsed.pinnedExcludedSymbols
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim().toUpperCase())
+            .slice(0, 40)
+        : [],
     };
   } catch {
     return createEmptySniperContext();
@@ -155,6 +182,13 @@ export function buildSniperConversationPrefix(
   options?: {
     lessons?: readonly string[];
     excludedSymbols?: readonly string[];
+    /**
+     * 启用前缀缓存稳定模式（默认 `commanderAgent` 使用）：
+     * 仅将上次压缩边界已固化的 `persisted.pinnedLessons` / `persisted.pinnedExcludedSymbols`
+     * 放入 `messages[1]`（`<CONTEXT_SUMMARY>`），绝不因运行期 `update_sniper_lessons` 改动前缀
+     * 而整条击穿后续 14–32 条历史 Prompt 缓存；运行期增量由 `buildSniperDynamicLessonsDelta` 附于末条事件。
+     */
+    cacheStable?: boolean;
   },
 ): ChatMessage[] {
   const messages: ChatMessage[] = [{ role: 'system', content: systemPrompt }];
@@ -162,8 +196,13 @@ export function buildSniperConversationPrefix(
   if (persisted.compactedSummary.trim().length > 0) {
     summarySections.push(persisted.compactedSummary.trim());
   }
-  const lessons = (options?.lessons ?? []).filter((s) => s.trim().length > 0);
-  const excluded = (options?.excludedSymbols ?? []).filter((s) => s.trim().length > 0);
+  const usePinnedOnly = options?.cacheStable === true || options === undefined;
+  const rawLessons = usePinnedOnly ? (persisted.pinnedLessons ?? []) : (options?.lessons ?? []);
+  const rawExcluded = usePinnedOnly
+    ? (persisted.pinnedExcludedSymbols ?? [])
+    : (options?.excludedSymbols ?? []);
+  const lessons = rawLessons.filter((s) => s.trim().length > 0);
+  const excluded = rawExcluded.filter((s) => s.trim().length > 0);
   if (lessons.length > 0 || excluded.length > 0) {
     const playbookLines: string[] = ['## 持久化自进化守则与排雷名单（lessons.md）'];
     if (excluded.length > 0) {
@@ -192,6 +231,48 @@ export function buildSniperConversationPrefix(
     messages.push({ role: m.role, content: m.content });
   }
   return messages;
+}
+
+/**
+ * 计算运行期相对上次压缩固化快照的 `lessons` / `excludedSymbols` 增量文本（附于末条唤醒 `user` 消息，
+ * 既保证 AI 100% 实时看到全部最新守则与黑名单，又确保前面 14–32 条历史前缀零字节变动、缓存命中 ≥93%）。
+ */
+export function buildSniperDynamicLessonsDelta(
+  persisted: Pick<PersistedSniperContext, 'pinnedLessons' | 'pinnedExcludedSymbols'>,
+  current: {
+    lessons?: readonly string[];
+    excludedSymbols?: readonly string[];
+  },
+): string | null {
+  const pinnedLessonSet = new Set((persisted.pinnedLessons ?? []).map((s) => s.trim()).filter(Boolean));
+  const pinnedExclSet = new Set(
+    (persisted.pinnedExcludedSymbols ?? []).map((s) => s.trim().toUpperCase()).filter(Boolean),
+  );
+  const curLessons = (current.lessons ?? []).map((s) => s.trim()).filter(Boolean);
+  const curExcl = (current.excludedSymbols ?? []).map((s) => s.trim().toUpperCase()).filter(Boolean);
+  const curLessonSet = new Set(curLessons);
+  const curExclSet = new Set(curExcl);
+
+  const addedLessons = curLessons.filter((l) => !pinnedLessonSet.has(l));
+  const removedLessons = [...pinnedLessonSet].filter((l) => !curLessonSet.has(l));
+  const addedExcl = curExcl.filter((s) => !pinnedExclSet.has(s));
+  const removedExcl = [...pinnedExclSet].filter((s) => !curExclSet.has(s));
+
+  if (
+    addedLessons.length === 0 &&
+    removedLessons.length === 0 &&
+    addedExcl.length === 0 &&
+    removedExcl.length === 0
+  ) {
+    return null;
+  }
+
+  const lines: string[] = ['[自进化守则/排雷黑名单增量（未改前缀以保 Prompt 缓存）]'];
+  if (addedExcl.length > 0) lines.push(`- 新增排雷黑名单：${addedExcl.join(', ')}`);
+  if (removedExcl.length > 0) lines.push(`- 已移出黑名单：${removedExcl.join(', ')}`);
+  for (const l of addedLessons) lines.push(`- 新增守则：${l}`);
+  for (const l of removedLessons) lines.push(`- 已作废守则：${l}`);
+  return lines.join('\n');
 }
 
 function totalMessageChars(messages: readonly ChatMessage[]): number {
@@ -234,9 +315,21 @@ export async function appendAndCompactSniperContext(input: {
   model?: DecisionModel;
   signal?: AbortSignal;
   nowMs?: number;
+  /** 可选：当前持久化守则与排雷黑名单，仅在触发滚动压缩边界时一并固化进前缀快照。 */
+  lessons?: readonly string[];
+  excludedSymbols?: readonly string[];
 }): Promise<PersistedSniperContext> {
-  const { traderId, persisted, userEventText, assistantTurnText, model, signal, nowMs = Date.now() } =
-    input;
+  const {
+    traderId,
+    persisted,
+    userEventText,
+    assistantTurnText,
+    model,
+    signal,
+    nowMs = Date.now(),
+    lessons,
+    excludedSymbols,
+  } = input;
 
   const baseMessages = normalizeAlternatingTurns(persisted.messages);
   const next: PersistedSniperContext = {
@@ -317,6 +410,15 @@ export async function appendAndCompactSniperContext(input: {
     next.compactedTurnCount += Math.floor(toFold.length / 2);
     next.lastCompactedAtMs = nowMs;
     next.messages = toKeep;
+    // 仅在压缩边界固化最新 lessons / excludedSymbols，彻底避免运行期写守则击穿前缀缓存
+    if (lessons !== undefined) {
+      next.pinnedLessons = lessons.map((s) => s.trim()).filter(Boolean).slice(-25);
+    }
+    if (excludedSymbols !== undefined) {
+      next.pinnedExcludedSymbols = [
+        ...new Set(excludedSymbols.map((s) => s.trim().toUpperCase()).filter(Boolean)),
+      ].slice(0, 40);
+    }
   }
 
   writeSniperContext(traderId, next);

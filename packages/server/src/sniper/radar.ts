@@ -82,6 +82,42 @@ export interface SniperBtcContext {
   btc15mGreen: boolean;
   btc1hGreen: boolean;
   tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
+  /** 可选：BTC 4H 12 根 K 线方向效率（`[-1, 1]`），绝对值 `< 0.25` 表示低效震荡死水盘。 */
+  eff4h?: number;
+  /** 可选：BTC 1H ATR%（用于格局识别与极端波动告警）。 */
+  atr1hPct?: number;
+}
+
+export interface SniperRadarFeatureOptions {
+  /** H1 消融开关：效率路径分母使用实体 `|C-O|`（默认）或全振幅 `H-L`（抗上下插针虚高）。 */
+  efficiencyMode?: 'body' | 'full_range';
+  /** H1 消融开关：近 6 根已收盘 1H K 线的平均实体/全振幅占比下限（默认 0 关闭）。 */
+  minBodyToRange1h?: number;
+  /** H1 消融开关：15m 确认要求前 1 根已收盘 K 线同样顺势（防未收盘 15m 开头闪烁，默认 false）。 */
+  require15mClosedConfirm?: boolean;
+  /** H1 消融开关：当根 15m 实体占全振幅比例下限（默认 0 关闭）。 */
+  min15mBarBodyRatio?: number;
+}
+
+export interface SniperMarketRegimeSnapshot {
+  btcPrice: number;
+  btcBias4h: SniperBias;
+  btcBias1h: SniperBias;
+  btcBias15m: SniperBias;
+  btcEff4h: number;
+  btcFullRangeEff4h: number;
+  btcAtr1hPct: number;
+  regime: 'trend' | 'chop' | 'crash_vol';
+  top60Breadth: {
+    sampleCount: number;
+    up24hCount: number;
+    down24hCount: number;
+    pctPositive24h: number;
+    medianChg24hPct: number;
+    aboveEma21Count?: number;
+    aboveEma21Sample?: number;
+    pctAboveEma21?: number | null;
+  };
 }
 
 export interface SniperRadarScanResult {
@@ -161,6 +197,125 @@ export function sniperEfficiency(klines: readonly Kline[], lookback = 12): numbe
   return path > 0 ? net / path : 0;
 }
 
+/** 抗插针全振幅方向效率（`net / sum(high - low)`）：长上下影剧烈拉锯币无法借小实体虚高通过。 */
+export function sniperFullRangeEfficiency(klines: readonly Kline[], lookback = 12): number {
+  const len = klines.length;
+  if (len < 2) return 0;
+  const start = len > lookback ? len - lookback : 0;
+  const net = klines[len - 1]!.close - klines[start]!.open;
+  let path = 0;
+  for (let i = start; i < len; i += 1) {
+    const bar = klines[i]!;
+    path += Math.max(0, bar.high - bar.low);
+  }
+  return path > 0 ? net / path : 0;
+}
+
+/** 计算最近 N 根已收盘 K 线的平均实体/全振幅占比（`[0, 1]`），衡量价格推进的干净程度。 */
+export function sniperBodyToRangeRatio(klines: readonly Kline[], lookbackClosed = 6): number {
+  if (klines.length < 2) return 0;
+  const end = klines.length - 1; // 排除最后一根未收盘 K 线
+  const start = Math.max(0, end - lookbackClosed);
+  let sum = 0;
+  let count = 0;
+  for (let i = start; i < end; i += 1) {
+    const k = klines[i]!;
+    const range = k.high - k.low;
+    if (!(range > 0)) continue;
+    sum += Math.abs(k.close - k.open) / range;
+    count += 1;
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+/** 纯函数计算全市场格局与 Top-60 宽度快照（供 AI `get_market_regime` 工具与离线回测共用）。 */
+export function computeSniperMarketRegime(input: {
+  btc4h: readonly Kline[];
+  btc1h: readonly Kline[];
+  btc15m: readonly Kline[];
+  tickers24h?: readonly Pick<BinanceTicker24h, 'symbol' | 'quoteVolume' | 'priceChangePercent'>[];
+  aboveEma21Stats?: { above: number; total: number } | null;
+}): SniperMarketRegimeSnapshot {
+  const { btc4h, btc1h, btc15m, tickers24h = [], aboveEma21Stats } = input;
+  const btcPrice =
+    btc15m.length > 0
+      ? btc15m[btc15m.length - 1]!.close
+      : btc1h.length > 0
+        ? btc1h[btc1h.length - 1]!.close
+        : 0;
+  const btcBias4h = btc4h.length >= 22 ? sniperBias(btc4h) : 'M';
+  const btcBias1h = btc1h.length >= 22 ? sniperBias(btc1h) : 'M';
+  const btcBias15m = btc15m.length >= 22 ? sniperBias(btc15m) : 'M';
+  const btcEff4h = btc4h.length >= 4 ? Number(sniperEfficiency(btc4h, 12).toFixed(3)) : 0;
+  const btcFullRangeEff4h =
+    btc4h.length >= 4 ? Number(sniperFullRangeEfficiency(btc4h, 12).toFixed(3)) : 0;
+  const btcAtr1hPct = btc1h.length >= 15 ? Number(sniperAtrPct(btc1h, 14).toFixed(2)) : 0;
+
+  let btcChg24hPct = 0;
+  if (btc1h.length >= 25) {
+    const ref = btc1h[btc1h.length - 25]!.close;
+    if (ref > 0 && btcPrice > 0) btcChg24hPct = ((btcPrice - ref) / ref) * 100;
+  }
+
+  let regime: SniperMarketRegimeSnapshot['regime'] = 'chop';
+  if (btcAtr1hPct >= 1.25 || Math.abs(btcChg24hPct) >= 4.0) {
+    regime = 'crash_vol';
+  } else if (btcBias4h !== 'M' && Math.abs(btcEff4h) >= 0.30) {
+    regime = 'trend';
+  }
+
+  const eligibleTickers = [...tickers24h]
+    .filter((t) => {
+      const sym = normalizeSymbol(t.symbol);
+      return Boolean(sym && sym.endsWith('USDT') && !isStableBaseAsset(sym) && !isNonCryptoAsset(sym));
+    })
+    .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
+    .slice(0, 60);
+
+  const chgs: number[] = [];
+  let up24hCount = 0;
+  let down24hCount = 0;
+  for (const t of eligibleTickers) {
+    const c = Number(t.priceChangePercent);
+    if (!Number.isFinite(c)) continue;
+    chgs.push(c);
+    if (c > 0) up24hCount += 1;
+    else if (c < 0) down24hCount += 1;
+  }
+  chgs.sort((a, b) => a - b);
+  const medianChg24hPct =
+    chgs.length === 0
+      ? 0
+      : chgs.length % 2 === 1
+        ? chgs[Math.floor(chgs.length / 2)]!
+        : (chgs[chgs.length / 2 - 1]! + chgs[chgs.length / 2]!) / 2;
+
+  return {
+    btcPrice,
+    btcBias4h,
+    btcBias1h,
+    btcBias15m,
+    btcEff4h,
+    btcFullRangeEff4h,
+    btcAtr1hPct,
+    regime,
+    top60Breadth: {
+      sampleCount: chgs.length,
+      up24hCount,
+      down24hCount,
+      pctPositive24h: chgs.length > 0 ? Number(((up24hCount / chgs.length) * 100).toFixed(1)) : 50,
+      medianChg24hPct: Number(medianChg24hPct.toFixed(2)),
+      ...(aboveEma21Stats && aboveEma21Stats.total > 0
+        ? {
+            aboveEma21Count: aboveEma21Stats.above,
+            aboveEma21Sample: aboveEma21Stats.total,
+            pctAboveEma21: Number(((aboveEma21Stats.above / aboveEma21Stats.total) * 100).toFixed(1)),
+          }
+        : { pctAboveEma21: null }),
+    },
+  };
+}
+
 export function sniperRsi(closes: readonly number[], period = 14): number {
   if (closes.length <= period) return 50;
   let gains = 0;
@@ -226,9 +381,19 @@ export function evaluateSniperStage1(input: {
   vol24hM: number;
   chg24hPct: number;
   thresholds: SniperRadarThresholds;
+  options?: SniperRadarFeatureOptions;
 }): SniperStage1Hit | null {
-  const { symbol, k1h, fundingRateDecimal, markPrice, indexPrice, vol24hM, chg24hPct, thresholds } =
-    input;
+  const {
+    symbol,
+    k1h,
+    fundingRateDecimal,
+    markPrice,
+    indexPrice,
+    vol24hM,
+    chg24hPct,
+    thresholds,
+    options,
+  } = input;
   if (k1h.length < 25) return null;
   if (vol24hM < thresholds.minVol24hM) return null;
 
@@ -236,10 +401,16 @@ export function evaluateSniperStage1(input: {
   if (b1 === 'M') return null;
 
   const dirSign: 1 | -1 = b1 === 'B' ? 1 : -1;
-  const eff1h = sniperEfficiency(k1h, 12);
+  const eff1h =
+    options?.efficiencyMode === 'full_range'
+      ? sniperFullRangeEfficiency(k1h, 12)
+      : sniperEfficiency(k1h, 12);
   const atr1hPct = sniperAtrPct(k1h, 14);
   if (dirSign * eff1h < thresholds.minEff1h) return null;
   if (atr1hPct < thresholds.minAtr1hPct || atr1hPct > thresholds.maxAtr1hPct) return null;
+  if (options?.minBodyToRange1h && options.minBodyToRange1h > 0) {
+    if (sniperBodyToRangeRatio(k1h, 6) < options.minBodyToRange1h) return null;
+  }
 
   const rsi1h = klineCloseRsi(k1h, 14);
   if (b1 === 'B' && rsi1h > 72) return null;
@@ -279,8 +450,9 @@ export function evaluateSniperStage2(input: {
   k4h: Kline[];
   k15m: Kline[];
   thresholds: SniperRadarThresholds;
+  options?: SniperRadarFeatureOptions;
 }): SniperRadarHit | null {
-  const { stage1, k4h, k15m, thresholds } = input;
+  const { stage1, k4h, k15m, thresholds, options } = input;
   if (k4h.length < 25 || k15m.length < 25) return null;
 
   const b4 = sniperBias(k4h);
@@ -296,7 +468,10 @@ export function evaluateSniperStage2(input: {
   if (b15 !== stage1.bias1h) return null;
 
   const { dirSign } = stage1;
-  const eff15m = sniperEfficiency(k15m, 12);
+  const eff15m =
+    options?.efficiencyMode === 'full_range'
+      ? sniperFullRangeEfficiency(k15m, 12)
+      : sniperEfficiency(k15m, 12);
   if (dirSign * eff15m < 0) return null;
 
   if (!(lastPrice > 0) || !(e9_15 > 0)) return null;
@@ -304,6 +479,15 @@ export function evaluateSniperStage2(input: {
   // 当根 15m 必须朝顺势方向转色且站上/跌破前一根收盘，绝不接飞刀
   if (dirSign * (lastPrice - cur15.open) <= 0 || dirSign * (lastPrice - prev15.close) <= 0) {
     return null;
+  }
+  if (options?.require15mClosedConfirm) {
+    if (dirSign * (prev15.close - prev15.open) <= 0) return null;
+  }
+  if (options?.min15mBarBodyRatio && options.min15mBarBodyRatio > 0) {
+    const curRange = cur15.high - cur15.low;
+    if (curRange > 0 && Math.abs(cur15.close - cur15.open) / curRange < options.min15mBarBodyRatio) {
+      return null;
+    }
   }
 
   const distEma9Pct = ((lastPrice - e9_15) / e9_15) * 100;
@@ -366,6 +550,9 @@ export function buildSniperBtcContext(
     tapeAlert = 'squeeze_guard';
   }
 
+  const eff4h = k4h && k4h.length >= 4 ? Number(sniperEfficiency(k4h, 12).toFixed(3)) : undefined;
+  const atr1hPct = k1h.length >= 15 ? Number(sniperAtrPct(k1h, 14).toFixed(2)) : undefined;
+
   return {
     price: cur15.close,
     chg15mPct: Number(chg15mPct.toFixed(3)),
@@ -376,6 +563,8 @@ export function buildSniperBtcContext(
     btc15mGreen,
     btc1hGreen,
     tapeAlert,
+    ...(eff4h !== undefined ? { eff4h } : {}),
+    ...(atr1hPct !== undefined ? { atr1hPct } : {}),
   };
 }
 
