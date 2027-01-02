@@ -248,25 +248,25 @@ export async function settleDryRunPositionsForTrader(input: {
 
   const marks: Array<{ symbol: string; markPrice: number }> = [];
 
-  for (const local of open) {
+  for (const initialLocal of open) {
     let mark = 0;
     try {
-      mark = await resolvePaperMarkPrice(local.symbol, input.broker, useSharedBinance, nowMs);
+      mark = await resolvePaperMarkPrice(initialLocal.symbol, input.broker, useSharedBinance, nowMs);
     } catch (error) {
       input.onWarn(
-        `模拟盘读不到 ${local.symbol} 的标记价（${(error as Error).message}），本轮不结算它。`,
+        `模拟盘读不到 ${initialLocal.symbol} 的标记价（${(error as Error).message}），本轮不结算它。`,
       );
       continue;
     }
     if (!(mark > 0)) continue;
 
-    let workingLocal: PositionRow = local;
-    const isLong = workingLocal.side === 'long';
-    const stop = workingLocal.stop_loss;
-    const target = workingLocal.take_profit;
+    let local: PositionRow = initialLocal;
+    const isLong = local.side === 'long';
+    const stop = local.stop_loss;
+    const target = local.take_profit;
 
     const { stopCheckMark, targetCheckMark } = resolveDryRunWatermarkMarks({
-      local: workingLocal,
+      local,
       mark,
       nowMs,
       useSharedBinance,
@@ -286,7 +286,7 @@ export async function settleDryRunPositionsForTrader(input: {
     // 若未先触发止损，检查标记价 High/Low 区间是否触达 TP1，触达即按 TP1 挂单价精确结算 45%（记 2bp Maker 费率）
     // 并立即推进状态至 `TP1_BANKED_BE`、止损抬升至 `bePlusSl`（重锚防历史低点误杀新保本止损）。
     if (!hitStop && isSniper && sniperState) {
-      const sym = normalizeSymbol(workingLocal.symbol);
+      const sym = normalizeSymbol(local.symbol);
       const plan = sniperState.positions[sym];
       if (plan && plan.stage === 'INITIAL' && plan.tp1Price > 0) {
         const hitTp1 = isLong ? targetCheckMark >= plan.tp1Price : targetCheckMark <= plan.tp1Price;
@@ -294,14 +294,14 @@ export async function settleDryRunPositionsForTrader(input: {
           const minQty = input.registry?.get(sym)?.minQty ?? 0;
           const canSplitTp1 =
             plan.tp1Qty > 0 &&
-            workingLocal.quantity > plan.tp1Qty + Math.max(minQty, 1e-12) &&
-            workingLocal.quantity - plan.tp1Qty >= minQty;
+            local.quantity > plan.tp1Qty + Math.max(minQty, 1e-12) &&
+            local.quantity - plan.tp1Qty >= minQty;
           const nextStop =
             plan.bePlusSl > 0 &&
-            (workingLocal.stop_loss === null ||
-              (isLong ? plan.bePlusSl > workingLocal.stop_loss : plan.bePlusSl < workingLocal.stop_loss))
+            (local.stop_loss === null ||
+              (isLong ? plan.bePlusSl > local.stop_loss : plan.bePlusSl < local.stop_loss))
               ? plan.bePlusSl
-              : workingLocal.stop_loss;
+              : local.stop_loss;
           const tp1FillPrice = plan.tp1Price;
           const rDist = Math.abs(plan.entryPrice - plan.initialSl);
           if (rDist > 0) {
@@ -312,66 +312,66 @@ export async function settleDryRunPositionsForTrader(input: {
 
           if (canSplitTp1) {
             const tp1Qty = plan.tp1Qty;
-            const remaining = workingLocal.quantity - tp1Qty;
+            const remaining = local.quantity - tp1Qty;
             const makerExitFee = tp1FillPrice * tp1Qty * SNIPER_MAKER_TP_FEE_RATE;
             let allocatedEntryFee = input.dryRunRoundTripFee(tp1FillPrice, tp1Qty).entryFee;
             let shouldBookPartialEntryFee = false;
-            if (workingLocal.entry_order_id) {
+            if (local.entry_order_id) {
               const primaryEntryOrder = orderStore.findByExchangeOrderId(
                 input.traderId,
-                String(workingLocal.entry_order_id),
+                String(local.entry_order_id),
               );
               if (primaryEntryOrder && Number(primaryEntryOrder.fee) > 0) {
                 const totalEntryFee = positionStore.sumEntryFeesForPosition(
                   input.traderId,
-                  workingLocal.symbol,
-                  workingLocal.opened_at,
-                  workingLocal.entry_order_id,
+                  local.symbol,
+                  local.opened_at,
+                  local.entry_order_id,
                 );
-                const alreadyBooked = workingLocal.booked_partial_entry_fee ?? 0;
+                const alreadyBooked = local.booked_partial_entry_fee ?? 0;
                 const remainingEntryFee = Math.max(0, totalEntryFee - alreadyBooked);
-                if (remainingEntryFee > 0 && workingLocal.quantity > 0) {
-                  allocatedEntryFee = remainingEntryFee * Math.min(1, tp1Qty / workingLocal.quantity);
+                if (remainingEntryFee > 0 && local.quantity > 0) {
+                  allocatedEntryFee = remainingEntryFee * Math.min(1, tp1Qty / local.quantity);
                   shouldBookPartialEntryFee = true;
                 }
               }
             }
             const grossPnl =
               (isLong
-                ? tp1FillPrice - workingLocal.entry_price
-                : workingLocal.entry_price - tp1FillPrice) * tp1Qty;
+                ? tp1FillPrice - local.entry_price
+                : local.entry_price - tp1FillPrice) * tp1Qty;
             const netPnl = netPnlOf({
               grossPnl,
               fee: makerExitFee + allocatedEntryFee,
               fundingFee: 0,
             });
             const nextMargin =
-              (remaining * workingLocal.entry_price) / Math.max(workingLocal.leverage, 1);
+              (remaining * local.entry_price) / Math.max(local.leverage, 1);
 
             runInTransaction(() => {
               tradeStore.insert({
                 traderId: input.traderId,
-                symbol: workingLocal.symbol,
+                symbol: local.symbol,
                 side: isLong ? 'long' : 'short',
                 quantity: tp1Qty,
-                entryPrice: workingLocal.entry_price,
+                entryPrice: local.entry_price,
                 exitPrice: tp1FillPrice,
-                leverage: workingLocal.leverage,
+                leverage: local.leverage,
                 grossPnl,
                 entryFee: allocatedEntryFee,
                 exitFee: makerExitFee,
                 fundingFee: 0,
                 closeReason: 'manual_partial',
-                openedAt: workingLocal.opened_at,
+                openedAt: local.opened_at,
                 closedAt: new Date(nowMs).toISOString(),
                 source: 'bot',
                 entryOrderId: null,
-                exitOrderId: `paper-tp1-${workingLocal.id}-${nowMs}`,
+                exitOrderId: `paper-tp1-${local.id}-${nowMs}`,
                 idempotent: false,
               });
-              positionStore.resize(input.traderId, workingLocal.symbol, {
+              positionStore.resize(input.traderId, local.symbol, {
                 quantity: remaining,
-                entryPrice: workingLocal.entry_price,
+                entryPrice: local.entry_price,
                 marginUsed: nextMargin,
                 addRealizedPartialPnl: grossPnl,
                 addBookedPartialQty: tp1Qty,
@@ -381,23 +381,23 @@ export async function settleDryRunPositionsForTrader(input: {
               });
               positionStore.setProtection(
                 input.traderId,
-                workingLocal.symbol,
+                local.symbol,
                 nextStop,
-                workingLocal.take_profit,
-                workingLocal.stop_order_id,
-                workingLocal.tp_order_id,
+                local.take_profit,
+                local.stop_order_id,
+                local.tp_order_id,
               );
             });
 
-            workingLocal = {
-              ...workingLocal,
+            local = {
+              ...local,
               quantity: remaining,
               margin_used: nextMargin,
               stop_loss: nextStop,
             };
             if (input.stopWatermarkAnchorBySymbol) {
-              input.stopWatermarkAnchorBySymbol.set(workingLocal.symbol, {
-                stopKey: `${workingLocal.id}:${nextStop ?? ''}:${workingLocal.take_profit ?? ''}`,
+              input.stopWatermarkAnchorBySymbol.set(local.symbol, {
+                stopKey: `${local.id}:${nextStop ?? ''}:${local.take_profit ?? ''}`,
                 anchoredAtMs: nowMs,
               });
             }
@@ -435,16 +435,16 @@ export async function settleDryRunPositionsForTrader(input: {
           } else {
             positionStore.setProtection(
               input.traderId,
-              workingLocal.symbol,
+              local.symbol,
               nextStop,
-              workingLocal.take_profit,
-              workingLocal.stop_order_id,
-              workingLocal.tp_order_id,
+              local.take_profit,
+              local.stop_order_id,
+              local.tp_order_id,
             );
-            workingLocal = { ...workingLocal, stop_loss: nextStop };
+            local = { ...local, stop_loss: nextStop };
             if (input.stopWatermarkAnchorBySymbol) {
-              input.stopWatermarkAnchorBySymbol.set(workingLocal.symbol, {
-                stopKey: `${workingLocal.id}:${nextStop ?? ''}:${workingLocal.take_profit ?? ''}`,
+              input.stopWatermarkAnchorBySymbol.set(local.symbol, {
+                stopKey: `${local.id}:${nextStop ?? ''}:${local.take_profit ?? ''}`,
                 anchoredAtMs: nowMs,
               });
             }
@@ -474,7 +474,7 @@ export async function settleDryRunPositionsForTrader(input: {
               symbol: sym,
               tp1Price: tp1FillPrice,
               filledQty: 0,
-              remainingQty: workingLocal.quantity,
+              remainingQty: local.quantity,
               bePlusSl: nextStop ?? plan.bePlusSl,
             });
           }
@@ -483,11 +483,11 @@ export async function settleDryRunPositionsForTrader(input: {
     }
 
     if (!hitStop && !hitTarget) {
-      marks.push({ symbol: workingLocal.symbol, markPrice: mark });
+      marks.push({ symbol: local.symbol, markPrice: mark });
       positionStore.updatePeak(
         input.traderId,
-        workingLocal.symbol,
-        dryRunUnrealizedPercent(workingLocal, mark),
+        local.symbol,
+        dryRunUnrealizedPercent(local, mark),
       );
       continue;
     }
@@ -496,31 +496,29 @@ export async function settleDryRunPositionsForTrader(input: {
     const triggerMark = hitStop ? stopCheckMark : targetCheckMark;
     const wickNote =
       triggerMark !== mark ? `（WS 窗口极值 ${triggerMark}，现价 ${mark}）` : `${mark}`;
-    const stopSlipRate = hitStop ? paperStopSlippageRate(workingLocal.symbol) : 0;
+    const stopSlipRate = hitStop ? paperStopSlippageRate(local.symbol) : 0;
     const exitPrice = hitStop
       ? applyPaperSlippage(stop as number, isLong ? 'SELL' : 'BUY', stopSlipRate)
       : (target as number);
-    const triggeredOrderId = hitStop ? workingLocal.stop_order_id : workingLocal.tp_order_id;
+    const triggeredOrderId = hitStop ? local.stop_order_id : local.tp_order_id;
 
     input.onInfo(
-      `[模拟盘] ${workingLocal.symbol} ${isLong ? '多头' : '空头'} 的` +
+      `[模拟盘] ${local.symbol} ${isLong ? '多头' : '空头'} 的` +
         `${hitStop ? '止损' : '止盈'} ${hitStop ? stop : target} 已被标记价 ${wickNote} 触发，` +
         (hitStop && stopSlipRate > 0
           ? `按含 ${(stopSlipRate * 100).toFixed(2)}% 模拟止损滑点成交价 ${exitPrice} 结算。`
           : `按触发价 ${exitPrice} 结算。`),
     );
 
-    input.stopWatermarkAnchorBySymbol?.delete(workingLocal.symbol);
+    input.stopWatermarkAnchorBySymbol?.delete(local.symbol);
 
-    const roundTripEstimate = input.dryRunRoundTripFee(exitPrice, workingLocal.quantity);
-    const entryFee = roundTripEstimate.entryFee;
+    let { entryFee, exitFee } = input.dryRunRoundTripFee(exitPrice, local.quantity);
     // 动量狙击 TP2 走 2bp Maker 止盈费率，止损走正常往返估算 Taker 费率
-    const exitFee =
-      !hitStop && isSniper
-        ? exitPrice * workingLocal.quantity * SNIPER_MAKER_TP_FEE_RATE
-        : roundTripEstimate.exitFee;
+    if (!hitStop && isSniper) {
+      exitFee = exitPrice * local.quantity * SNIPER_MAKER_TP_FEE_RATE;
+    }
     await input.bookClosedPosition(
-      workingLocal,
+      local,
       reason,
       exitPrice,
       exitFee,
@@ -545,14 +543,14 @@ export async function settleDryRunPositionsForTrader(input: {
           orderStore.update(triggeredRow.id, {
             status: 'FILLED',
             avgPrice: exitPrice,
-            filledQty: workingLocal.quantity,
+            filledQty: local.quantity,
             fee: exitFee,
           });
         }
       }
       orderStore.cancelOpenProtectionBySymbol(
         input.traderId,
-        workingLocal.symbol,
+        local.symbol,
         { stop: true, target: true },
         'system_reconcile',
       );

@@ -179,7 +179,7 @@ test('★★★ 模拟盘的结算必须记手续费（记 0 会让它比现实�
   const settleAt = PAPER_CODE.indexOf('export async function settleDryRunPositionsForTrader');
   const body = PAPER_CODE.slice(settleAt);
   assert.ok(
-    /const \{ entryFee, exitFee \} = input\.dryRunRoundTripFee\(exitPrice, local\.quantity\)/.test(body),
+    /(?:const|let) \{ entryFee, exitFee \} = input\.dryRunRoundTripFee\(exitPrice, local\.quantity\)/.test(body),
     '★ paperPositions 内部必须调用注入的 dryRunRoundTripFee()',
   );
 
