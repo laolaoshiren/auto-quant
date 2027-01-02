@@ -1750,11 +1750,6 @@ export function buildPortfolioQuantDefaultConfig(
     description:
       `自研四引擎分舱控波量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION}：Carry 3.0 24h分批 + Trend 3.0 + CSMOM 5d + 量价秩序流突破 · Dual-Pod 控波与方向优先回撤制动 · 零 LLM）`,
     tradingMode: spec.id === 'aggressive' ? 'aggressive' : 'conservative',
-    sniperAiConfirm: {
-      enabled: true,
-      timeoutSeconds: 90,
-      fallbackOnError: 'reject',
-    },
     managedRiskProfile: spec.id,
     coinSource: {
       sourceType: 'coinpool',
@@ -2108,7 +2103,7 @@ export function buildMomentumSniperDefaultConfig(
     tradingMode: spec.id === 'conservative' ? 'conservative' : 'aggressive',
     sniperAiConfirm: {
       enabled: true,
-      timeoutSeconds: 90,
+      timeoutSeconds: 240,
       fallbackOnError: 'reject',
     },
     managedRiskProfile: spec.id,
@@ -2147,10 +2142,11 @@ export function buildMomentumSniperDefaultConfig(
       fallbackStopLossPercent: 2.2,
       fallbackTakeProfitPercent: 7.0,
       minStopLossFeeMultiple: 3,
-      // 严格关闭通用保本与通用回撤守卫，防止在 TP1 落袋前过早挪保本破坏 V2 的 TP1-First + Shelf2 节奏
+      // 严格关闭通用保本、通用回撤守卫与通用挂单超时，防止在 TP1 落袋前过早挪保本
+      // 或通用 30m 超时静默暗杀狙击 120m 限价回踩单（统一交由狙击守卫管理 120m+TP1踏空/SL失效）
       breakevenTriggerPercent: 0,
       trailingStopPercent: 0,
-      pendingEntryTimeoutMinutes: 30,
+      pendingEntryTimeoutMinutes: 0,
       fallbackRoundTripFeeRate: 0.001,
     },
     drawdownGuard: {

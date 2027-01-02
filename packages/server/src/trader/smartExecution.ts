@@ -36,7 +36,11 @@ import {
 } from '@aq/shared';
 import type { BookTickerSnapshot } from '../binance/market.js';
 import type { SymbolRegistry } from '../binance/symbols.js';
-import { getSharedMarketPulse } from '../radar/marketPulse.js';
+import {
+  getSharedMarketPulse,
+  type MarketPulseTracker,
+  type SymbolPulseWindowSnapshot,
+} from '../radar/marketPulse.js';
 import {
   getSharedMarketStreams,
   type OrderFillBus,
@@ -180,6 +184,10 @@ export interface SmartExecutionContext {
   getPaperLivePrice?: (symbol: string) => Promise<number | null> | number | null;
   /** 可选模拟盘完整盘口+成交额快照提供者（供 `PaperOrderBookMatcher` 确定性测试队列成交）。 */
   paperBookSource?: PaperBookTickSource;
+  /** 可选内存脉冲追踪器覆盖（缺省在币安流下自动读取 `getSharedMarketPulse()`，用于模拟盘 Rule B2 排队成交与高低水位）。 */
+  marketPulseTracker?: Pick<MarketPulseTracker, 'getFreshPrice' | 'getSymbolPulseWindow'>;
+  /** 可选内存定向 `@bookTicker` 流覆盖（缺省在币安流下自动读取 `getSharedMarketStreams()`）。 */
+  sharedStreams?: SharedMarketStreams;
   /** 兼容旧版轮询时间表覆盖（供既有单测控制超时行为）。 */
   pollScheduleAttempt0Ms?: readonly number[];
   pollScheduleAttempt1Ms?: readonly number[];
@@ -588,6 +596,7 @@ export async function fetchLiveBbo(
     bookTickerSource?: BookTickerSource;
     useSharedBinanceStreams?: boolean;
     exchangeKey?: string;
+    sharedStreams?: SharedMarketStreams;
   },
   symbol: string,
   fallbackPrice: number,
@@ -596,6 +605,7 @@ export async function fetchLiveBbo(
     bookTickerSource?: BookTickerSource;
     useSharedBinanceStreams?: boolean;
     exchangeKey?: string;
+    sharedStreams?: SharedMarketStreams;
   },
 ): Promise<LiveBboQuote | null> {
   const sym = normalizeSymbol(symbol);
@@ -603,6 +613,7 @@ export async function fetchLiveBbo(
   const bypassCache = options?.bypassCache === true;
   const sourceFn = options?.bookTickerSource ?? ctx.bookTickerSource;
   const useSharedBinance = shouldUseSharedBinanceStreams(options, ctx);
+  const sharedStreams = options?.sharedStreams ?? ctx.sharedStreams;
 
   if (typeof sourceFn === 'function') {
     const ticker = await Promise.resolve(sourceFn(sym, { bypassCache })).catch(() => null);
@@ -626,9 +637,12 @@ export async function fetchLiveBbo(
         source: useSharedBinance ? 'wsBookTicker' : 'bookTicker',
       };
     }
-  } else if (useSharedBinance) {
+  } else if (sharedStreams || useSharedBinance) {
     // 0 权重进程共享定向 `@bookTicker` WS（live 时实时推流，绕过缓存时要求 <= 1000ms 超新鲜快照）
-    const wsSnap = getSharedMarketStreams().getLiveBookTicker(sym, bypassCache ? 1_000 : 5_000);
+    const wsSnap = (sharedStreams ?? getSharedMarketStreams()).getLiveBookTicker(
+      sym,
+      bypassCache ? 1_000 : 5_000,
+    );
     if (
       wsSnap &&
       Number.isFinite(wsSnap.bidPrice) &&
@@ -912,6 +926,41 @@ function isPriceFavorableOrUnchanged(
   return side === 'BUY' ? desiredPeg < currentPeg : desiredPeg > currentPeg;
 }
 
+type PaperPulseConsumer = (nowMs: number) => SymbolPulseWindowSnapshot | null;
+
+function createPaperPulseConsumer(
+  ctx: SmartExecutionContext,
+  symbol: string,
+  placedAtMs: number,
+  bookTickerSource: BookTickerSource | undefined,
+  useSharedBinance: boolean,
+): PaperPulseConsumer {
+  const pulseSource =
+    ctx.marketPulseTracker ??
+    (useSharedBinance && typeof bookTickerSource !== 'function' ? getSharedMarketPulse() : null);
+  if (!pulseSource) return () => null;
+
+  // 下单瞬间锚定游标，严格排除下单前的历史成交额与高低水位，避免虚构穿价或重复扣减排队量
+  const initial = pulseSource.getSymbolPulseWindow(symbol, {
+    maxAgeMs: 15_000,
+    nowMs: placedAtMs,
+  });
+  let cursorSeq: number | undefined = initial?.cursorSeq;
+  let cursorAtMs: number = initial ? initial.cursorAtMs : placedAtMs - 1;
+
+  return (nowMs: number): SymbolPulseWindowSnapshot | null => {
+    const snap = pulseSource.getSymbolPulseWindow(symbol, {
+      ...(cursorSeq !== undefined ? { sinceSeq: cursorSeq } : { sinceMs: cursorAtMs }),
+      maxAgeMs: 15_000,
+      nowMs,
+    });
+    if (!snap) return null;
+    cursorSeq = snap.cursorSeq;
+    if (snap.cursorAtMs > cursorAtMs) cursorAtMs = snap.cursorAtMs;
+    return snap;
+  };
+}
+
 async function readPaperTick(
   ctx: SmartExecutionContext,
   symbol: string,
@@ -919,6 +968,7 @@ async function readPaperTick(
   nowMs: number,
   bookTickerSource?: BookTickerSource,
   useSharedBinance = true,
+  consumePulseDelta?: PaperPulseConsumer,
 ): Promise<PaperBookTick> {
   if (typeof ctx.paperBookSource === 'function') {
     const custom = await Promise.resolve(ctx.paperBookSource(symbol)).catch(() => null);
@@ -933,16 +983,24 @@ async function readPaperTick(
     return { nowMs, lastPrice: px };
   }
 
+  const activeSharedStreams =
+    ctx.sharedStreams ?? (useSharedBinance ? getSharedMarketStreams() : null);
   const wsBook =
     typeof bookTickerSource === 'function'
       ? await Promise.resolve(bookTickerSource(symbol, { bypassCache: false })).catch(() => null)
-      : useSharedBinance
-        ? getSharedMarketStreams().getLiveBookTicker(symbol, 5_000)
+      : activeSharedStreams
+        ? activeSharedStreams.getLiveBookTicker(symbol, 5_000)
         : null;
-  const wsPulsePrice =
-    typeof bookTickerSource === 'function' || !useSharedBinance
-      ? null
-      : getSharedMarketPulse().getFreshPrice(symbol, 15_000);
+
+  const pulseWin = consumePulseDelta ? consumePulseDelta(nowMs) : null;
+  const hasNewPulse = pulseWin !== null && pulseWin.frameCount > 0;
+  const pulseTickFields = hasNewPulse
+    ? {
+        minTradePrice: pulseWin.minTradePrice,
+        maxTradePrice: pulseWin.maxTradePrice,
+        deltaQuoteVolUsd: pulseWin.deltaQuoteVolUsd,
+      }
+    : {};
 
   if (wsBook && wsBook.bidPrice > 0 && wsBook.askPrice > 0) {
     return {
@@ -951,12 +1009,13 @@ async function readPaperTick(
       askPrice: wsBook.askPrice,
       bidQty: wsBook.bidQty ?? null,
       askQty: wsBook.askQty ?? null,
-      lastPrice: wsPulsePrice ?? (side === 'BUY' ? wsBook.askPrice : wsBook.bidPrice),
+      lastPrice: hasNewPulse
+        ? pulseWin.lastPrice
+        : side === 'BUY'
+          ? wsBook.askPrice
+          : wsBook.bidPrice,
+      ...pulseTickFields,
     };
-  }
-
-  if (typeof wsPulsePrice === 'number' && Number.isFinite(wsPulsePrice) && wsPulsePrice > 0) {
-    return { nowMs, lastPrice: wsPulsePrice };
   }
 
   if (typeof ctx.market.bookTicker === 'function') {
@@ -968,9 +1027,32 @@ async function readPaperTick(
         askPrice: bbo.askPrice,
         bidQty: bbo.bidQty ?? null,
         askQty: bbo.askQty ?? null,
-        lastPrice: side === 'BUY' ? bbo.askPrice : bbo.bidPrice,
+        lastPrice: hasNewPulse
+          ? pulseWin.lastPrice
+          : side === 'BUY'
+            ? bbo.askPrice
+            : bbo.bidPrice,
+        ...pulseTickFields,
       };
     }
+  }
+
+  if (hasNewPulse) {
+    return {
+      nowMs,
+      lastPrice: pulseWin.lastPrice,
+      ...pulseTickFields,
+    };
+  }
+
+  const fallbackPulseSource =
+    ctx.marketPulseTracker ??
+    (typeof bookTickerSource !== 'function' && useSharedBinance ? getSharedMarketPulse() : null);
+  const wsPulsePrice = fallbackPulseSource
+    ? fallbackPulseSource.getFreshPrice(symbol, 15_000, nowMs)
+    : null;
+  if (typeof wsPulsePrice === 'number' && Number.isFinite(wsPulsePrice) && wsPulsePrice > 0) {
+    return { nowMs, lastPrice: wsPulsePrice };
   }
 
   const mark = await ctx.broker.getMarkPrice(symbol).catch(() => 0);
@@ -1179,6 +1261,7 @@ export async function executeMakerFirstOrder(
         const paperOrderId = String(Date.now() * 1000 + ((paperMakerOrderSeq += 1) % 1000));
         legOrderSeq += 1;
 
+        const placedAtMs = currentNowMs();
         const matcher = new PaperOrderBookMatcher({
           symbol,
           side: input.side,
@@ -1188,26 +1271,46 @@ export async function executeMakerFirstOrder(
           initialAsk: currentBbo?.askPrice ?? currentPeg,
           initialBidQty: currentBbo?.bidQty,
           initialAskQty: currentBbo?.askQty,
-          placedAtMs: currentNowMs(),
+          placedAtMs,
           insideSpreadDwellMs,
         });
+        const consumePulseDelta = createPaperPulseConsumer(
+          ctx,
+          symbol,
+          placedAtMs,
+          bookTickerSource,
+          useSharedBinance,
+        );
 
-        // 实时订阅内存 WS bookTicker（生产零轮询捕获盘中瞬时穿价，避免 250ms 采样盲区）
+        // 实时订阅内存 WS bookTicker（生产零轮询捕获盘中瞬时穿价与脉冲增量清队，避免 250ms 采样盲区）
         let wsWakeResolve: (() => void) | null = null;
         let wsFilledEarly = false;
+        const activeSharedStreams =
+          ctx.sharedStreams ?? (useSharedBinance ? getSharedMarketStreams() : null);
         const unsubWs =
-          useSharedBinance &&
+          activeSharedStreams &&
           typeof bookTickerSource !== 'function' &&
           !useVirtualClock &&
           typeof ctx.getPaperLivePrice !== 'function' &&
           typeof ctx.paperBookSource !== 'function'
-            ? getSharedMarketStreams().onBookTickerUpdate(symbol, (snap: SharedBookTickerSnapshot) => {
+            ? activeSharedStreams.onBookTickerUpdate(symbol, (snap: SharedBookTickerSnapshot) => {
+                const tickNowMs = snap.updatedAtMs || Date.now();
+                const pulseWin = consumePulseDelta(tickNowMs);
+                const hasNewPulse = pulseWin !== null && pulseWin.frameCount > 0;
                 const m = matcher.onTick({
-                  nowMs: snap.updatedAtMs || Date.now(),
+                  nowMs: tickNowMs,
                   bidPrice: snap.bidPrice,
                   askPrice: snap.askPrice,
                   bidQty: snap.bidQty,
                   askQty: snap.askQty,
+                  ...(hasNewPulse
+                    ? {
+                        lastPrice: pulseWin.lastPrice,
+                        minTradePrice: pulseWin.minTradePrice,
+                        maxTradePrice: pulseWin.maxTradePrice,
+                        deltaQuoteVolUsd: pulseWin.deltaQuoteVolUsd,
+                      }
+                    : {}),
                 });
                 if (m.filled) {
                   wsFilledEarly = true;
@@ -1270,6 +1373,7 @@ export async function executeMakerFirstOrder(
               currentNowMs(),
               bookTickerSource,
               useSharedBinance,
+              consumePulseDelta,
             );
             const match = matcher.onTick(tick);
             if (match.filled) {
@@ -2238,6 +2342,15 @@ export interface ConcurrentMakerLegResult<TMeta = unknown> {
   elapsedMs: number;
 }
 
+export interface ConcurrentMakerLegBeforeContext {
+  /** 本腿从批次保证金池中预留的保证金限额（USD）；未启用保证金预留或非增险腿时为 `undefined`。 */
+  reservedMarginUsd?: number;
+  /** 扣减本腿及所有在途腿预留后，当前池中仍剩余的未分配保证金（USD）；未启用保证金预留时为 `undefined`。 */
+  remainingMarginUsd?: number;
+  /** 单腿允许使用的最大保证金上限（USD，可直接透传 `prepareOpenForMaker(..., maxMarginUsd)`，防止并发兄弟腿撞 `-2019`）。 */
+  maxLegMarginUsd?: number;
+}
+
 export interface ConcurrentMakerBatchOptions<TMeta = unknown> {
   /** 最大同时放置并发度（默认 6）；放置后释放槽位，所有活跃腿全并发监控。 */
   placeConcurrency?: number;
@@ -2245,16 +2358,17 @@ export interface ConcurrentMakerBatchOptions<TMeta = unknown> {
   batchPatienceMs?: number;
   /** 批次级 `AbortSignal`（如 `SIGTERM` 或 `stopRequested`，0ms 唤醒并并行撤单复核）。 */
   signal?: AbortSignal;
-  /** 可选：入场批次可用保证金池（USD）；启用后按 `notional / leverage * marginReserveBuffer` 预留，杜绝并发 `-2019`。 */
+  /** 可选：入场批次可用保证金池（USD）；启用后按 `notional / leverage * marginReserveBuffer` 动态预留，并在跳过/失败/部分成交时即时退还给尾腿。 */
   availableMarginUsd?: number;
   /** 保证金预留缓冲倍率（默认 1.02）。 */
   marginReserveBuffer?: number;
   /** 可选：自动托管 `SharedMarketStreams` 定向 `@bookTicker` 引用计数的 ownerId。 */
   bookTickerOwnerId?: string;
   sharedStreams?: SharedMarketStreams;
-  /** 单腿放置前短临界区钩子（例如 Wave 2B 在短 `withExchangeWriteLock` 内设杠杆/核仓位）。 */
+  /** 单腿放置前短临界区钩子（透传本腿保证金限额 `context.maxLegMarginUsd`，供 `prepareOpenForMaker` 逐腿校验）。 */
   onBeforeLeg?: (
     leg: ConcurrentMakerLegSpec<TMeta>,
+    context: ConcurrentMakerLegBeforeContext,
   ) => Promise<
     | { proceed: boolean; skipReason?: string; inputOverride?: Partial<SmartExecutionInput> }
     | void
@@ -2283,6 +2397,8 @@ export interface ConcurrentMakerBatchSummary {
   makerFillRatePct: number | null;
   wallClockMs: number;
   aborted: boolean;
+  /** 批次执行期间因前序腿跳过/失败/部分成交而退还回保证金池的金额（USD，可选）。 */
+  refundedMarginUsd?: number;
 }
 
 export interface ConcurrentMakerBatchResult<TMeta = unknown> {
@@ -2341,6 +2457,20 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
   const useMarginReserve =
     typeof options.availableMarginUsd === 'number' && Number.isFinite(options.availableMarginUsd);
   let remainingMarginUsd = useMarginReserve ? Math.max(0, options.availableMarginUsd!) : Number.POSITIVE_INFINITY;
+  let refundedMarginUsd = 0;
+
+  const estimateLegReserveMarginUsd = (leg: ConcurrentMakerLegSpec<TMeta>): number => {
+    const isRiskIncreasingEntry =
+      (leg.input.isEntry ?? leg.input.purpose === 'entry') && !leg.input.reduceOnly;
+    if (!useMarginReserve || !isRiskIncreasingEntry) return 0;
+    const estNotional =
+      typeof leg.estimatedNotionalUsd === 'number' && leg.estimatedNotionalUsd > 0
+        ? leg.estimatedNotionalUsd
+        : leg.input.quantity * leg.input.fallbackPrice;
+    const lev = Math.max(1, leg.input.leverage ?? 1);
+    const needed = (estNotional / lev) * marginBuffer;
+    return Number.isFinite(needed) && needed > 0 ? needed : 0;
+  };
 
   const uniqueSymbols = [...new Set(legs.map((l) => normalizeSymbol(l.input.symbol) || l.input.symbol))];
   if (ownerId && streams && uniqueSymbols.length > 0) {
@@ -2360,12 +2490,34 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
     leg: ConcurrentMakerLegSpec<TMeta>,
     index: number,
     isUrgent: boolean,
+    reservedMarginUsd: number,
+    remainingMarginAtStartUsd: number | undefined,
+    onMarginRelease?: (refundUsd: number) => void,
   ): Promise<void> => {
     const legStart = Date.now();
     const sym = normalizeSymbol(leg.input.symbol) || leg.input.symbol;
     const legId = leg.id ?? `${sym}-${index}`;
 
+    let marginReleased = false;
+    const releaseMargin = (actualFilledNotionalUsd: number, effectiveLev: number): void => {
+      if (marginReleased) return;
+      marginReleased = true;
+      if (!(reservedMarginUsd > 0)) {
+        onMarginRelease?.(0);
+        return;
+      }
+      const safeNotional =
+        Number.isFinite(actualFilledNotionalUsd) && actualFilledNotionalUsd > 0
+          ? actualFilledNotionalUsd
+          : 0;
+      const safeLev = Number.isFinite(effectiveLev) && effectiveLev > 0 ? effectiveLev : 1;
+      const consumedWithBuffer = (safeNotional / safeLev) * marginBuffer;
+      const refundUsd = Math.max(0, reservedMarginUsd - consumedWithBuffer);
+      onMarginRelease?.(refundUsd);
+    };
+
     if (batchAbort.signal.aborted || leg.signal?.aborted || ctx.shouldAbort?.()) {
+      releaseMargin(0, 1);
       await settleLeg({
         index,
         id: legId,
@@ -2393,16 +2545,25 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
       };
 
       if (options.onBeforeLeg) {
+        const beforeCtx: ConcurrentMakerLegBeforeContext = {
+          ...(reservedMarginUsd > 0
+            ? { reservedMarginUsd, maxLegMarginUsd: reservedMarginUsd }
+            : {}),
+          ...(remainingMarginAtStartUsd !== undefined
+            ? { remainingMarginUsd: remainingMarginAtStartUsd }
+            : {}),
+        };
         const releaseBefore = await placeSem.acquire();
         let beforeDecision:
           | { proceed: boolean; skipReason?: string; inputOverride?: Partial<SmartExecutionInput> }
           | void;
         try {
-          beforeDecision = await options.onBeforeLeg(leg);
+          beforeDecision = await options.onBeforeLeg(leg, beforeCtx);
         } finally {
           releaseBefore();
         }
         if (beforeDecision && beforeDecision.proceed === false) {
+          releaseMargin(0, 1);
           await settleLeg({
             index,
             id: legId,
@@ -2442,6 +2603,13 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
         execResult = await executeSmartOrder(legCtx, effectiveInput);
       }
 
+      const filledNotionalUsd =
+        execResult.makerNotionalUsd +
+        execResult.takerNotionalUsd +
+        execResult.urgentMarketNotionalUsd;
+      const effectiveLev = Math.max(1, effectiveInput.leverage ?? leg.input.leverage ?? 1);
+      releaseMargin(execResult.filledQty > 0 ? filledNotionalUsd : 0, effectiveLev);
+
       const legStatus: ConcurrentMakerLegResult<TMeta>['status'] =
         execResult.filledQty > 0
           ? 'ok'
@@ -2462,6 +2630,7 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
         elapsedMs: Date.now() - legStart,
       });
     } catch (error) {
+      releaseMargin(0, 1);
       await settleLeg({
         index,
         id: legId,
@@ -2472,6 +2641,7 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
         elapsedMs: Date.now() - legStart,
       });
     } finally {
+      releaseMargin(0, 1);
       if (typeof unregisterActive === 'function') {
         try {
           unregisterActive();
@@ -2484,50 +2654,187 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
   };
 
   try {
-    const urgentIndices: number[] = [];
-    const makerIndices: number[] = [];
+    interface QueuedLegItem {
+      index: number;
+      leg: ConcurrentMakerLegSpec<TMeta>;
+      neededMargin: number;
+    }
+    const urgentQueue: QueuedLegItem[] = [];
+    const makerQueue: QueuedLegItem[] = [];
 
     for (let i = 0; i < legs.length; i += 1) {
       const leg = legs[i]!;
-      const isRiskIncreasingEntry =
-        (leg.input.isEntry ?? leg.input.purpose === 'entry') && !leg.input.reduceOnly;
+      const item: QueuedLegItem = {
+        index: i,
+        leg,
+        neededMargin: estimateLegReserveMarginUsd(leg),
+      };
+      if (leg.urgentMarket === true) urgentQueue.push(item);
+      else makerQueue.push(item);
+    }
 
-      // 入场批次并发保证金预留（确定性按列表顺序预分配，防多腿同刻撞 -2019）
-      if (useMarginReserve && isRiskIncreasingEntry) {
-        const estNotional =
-          typeof leg.estimatedNotionalUsd === 'number' && leg.estimatedNotionalUsd > 0
-            ? leg.estimatedNotionalUsd
-            : leg.input.quantity * leg.input.fallbackPrice;
-        const lev = Math.max(1, leg.input.leverage ?? 1);
-        const neededMargin = (estNotional / lev) * marginBuffer;
-        if (neededMargin > remainingMarginUsd + 1e-9) {
-          const sym = normalizeSymbol(leg.input.symbol) || leg.input.symbol;
+    // 1) 紧急市价腿先行（如 V4_FLIP_CLOSE / V4_CLOSE_DUST），若含增险腿同样走动态保证金预留与即时退还
+    if (urgentQueue.length > 0) {
+      const urgentPromises: Array<Promise<void>> = [];
+      for (const item of urgentQueue) {
+        const needed = item.neededMargin;
+        if (needed > 0 && needed > remainingMarginUsd + 1e-9) {
+          const sym = normalizeSymbol(item.leg.input.symbol) || item.leg.input.symbol;
           await settleLeg({
-            index: i,
-            id: leg.id ?? `${sym}-${i}`,
+            index: item.index,
+            id: item.leg.id ?? `${sym}-${item.index}`,
             symbol: sym,
-            ...(leg.meta !== undefined ? { meta: leg.meta } : {}),
+            ...(item.leg.meta !== undefined ? { meta: item.leg.meta } : {}),
             status: 'skipped',
             skipReason: 'insufficient_pre_reserved_margin',
             elapsedMs: 0,
           });
           continue;
         }
-        remainingMarginUsd = Math.max(0, remainingMarginUsd - neededMargin);
+        const reserved = needed > 0 ? needed : 0;
+        if (reserved > 0) {
+          remainingMarginUsd = Math.max(0, remainingMarginUsd - reserved);
+        }
+        const remSnap = useMarginReserve ? remainingMarginUsd : undefined;
+        urgentPromises.push(
+          runSingleLeg(item.leg, item.index, true, reserved, remSnap, (refundUsd) => {
+            if (refundUsd > 0) {
+              remainingMarginUsd += refundUsd;
+              refundedMarginUsd += refundUsd;
+            }
+          }),
+        );
       }
-
-      if (leg.urgentMarket === true) urgentIndices.push(i);
-      else makerIndices.push(i);
+      if (urgentPromises.length > 0) {
+        await Promise.all(urgentPromises);
+      }
     }
 
-    // 1) 紧急市价腿先行（如 V4_FLIP_CLOSE / V4_CLOSE_DUST）
-    if (urgentIndices.length > 0) {
-      await Promise.all(urgentIndices.map((idx) => runSingleLeg(legs[idx]!, idx, true)));
-    }
+    // 2) 所有 Maker 腿动态预留 + 全并发锁外监控：
+    //    前序腿若因 entry_drift_capped / open_prep_skipped / 异常 / 部分成交释放未用保证金，
+    //    立即退还回保证金池并唤醒队中尾腿，杜绝 95% 高利用率档位尾腿饿死。
+    if (makerQueue.length > 0) {
+      let reservedInFlightUsd = 0;
+      const inFlight = new Set<Promise<void>>();
+      let woken = false;
+      let notifySlotFree: (() => void) | null = null;
+      const wakeScheduler = (): void => {
+        woken = true;
+        const fn = notifySlotFree;
+        notifySlotFree = null;
+        fn?.();
+      };
+      batchAbort.signal.addEventListener('abort', wakeScheduler, { once: true });
 
-    // 2) 所有 Maker 腿全并发监控（放置受 placeConcurrency=6 节流，等待零阻塞并发）
-    if (makerIndices.length > 0) {
-      await Promise.all(makerIndices.map((idx) => runSingleLeg(legs[idx]!, idx, false)));
+      const launchReadyLegs = async (): Promise<void> => {
+        let idx = 0;
+        while (idx < makerQueue.length) {
+          const item = makerQueue[idx]!;
+          if (batchAbort.signal.aborted || ctx.shouldAbort?.()) {
+            makerQueue.splice(idx, 1);
+            const sym = normalizeSymbol(item.leg.input.symbol) || item.leg.input.symbol;
+            await settleLeg({
+              index: item.index,
+              id: item.leg.id ?? `${sym}-${item.index}`,
+              symbol: sym,
+              ...(item.leg.meta !== undefined ? { meta: item.leg.meta } : {}),
+              status: 'skipped',
+              skipReason: 'aborted',
+              elapsedMs: 0,
+            });
+            continue;
+          }
+
+          const needed = item.neededMargin;
+          if (needed <= 0 || needed <= remainingMarginUsd + 1e-9) {
+            makerQueue.splice(idx, 1);
+            const reserved = needed > 0 ? needed : 0;
+            if (reserved > 0) {
+              remainingMarginUsd = Math.max(0, remainingMarginUsd - reserved);
+              reservedInFlightUsd += reserved;
+            }
+            const remSnap = useMarginReserve ? remainingMarginUsd : undefined;
+            const p = runSingleLeg(
+              item.leg,
+              item.index,
+              false,
+              reserved,
+              remSnap,
+              (refundUsd) => {
+                if (reserved > 0) {
+                  reservedInFlightUsd = Math.max(0, reservedInFlightUsd - reserved);
+                }
+                if (refundUsd > 0) {
+                  remainingMarginUsd += refundUsd;
+                  refundedMarginUsd += refundUsd;
+                }
+                wakeScheduler();
+              },
+            ).finally(() => {
+              inFlight.delete(p);
+              wakeScheduler();
+            });
+            inFlight.add(p);
+            continue;
+          }
+
+          // 若即使所有在途预留全部 100% 退还仍装不下本腿，立即确定性跳过（不空等兄弟腿）
+          if (needed > remainingMarginUsd + reservedInFlightUsd + 1e-9) {
+            makerQueue.splice(idx, 1);
+            const sym = normalizeSymbol(item.leg.input.symbol) || item.leg.input.symbol;
+            await settleLeg({
+              index: item.index,
+              id: item.leg.id ?? `${sym}-${item.index}`,
+              symbol: sym,
+              ...(item.leg.meta !== undefined ? { meta: item.leg.meta } : {}),
+              status: 'skipped',
+              skipReason: 'insufficient_pre_reserved_margin',
+              elapsedMs: 0,
+            });
+            continue;
+          }
+
+          // 本腿暂留队列，等待前序在途腿退还保证金后立刻补位发射
+          idx += 1;
+        }
+      };
+
+      try {
+        while (makerQueue.length > 0 || inFlight.size > 0) {
+          woken = false;
+          await launchReadyLegs();
+          if (makerQueue.length === 0 && inFlight.size === 0) break;
+          if (woken) continue;
+          if (inFlight.size === 0 && makerQueue.length > 0) {
+            while (makerQueue.length > 0) {
+              const item = makerQueue.shift()!;
+              const sym = normalizeSymbol(item.leg.input.symbol) || item.leg.input.symbol;
+              await settleLeg({
+                index: item.index,
+                id: item.leg.id ?? `${sym}-${item.index}`,
+                symbol: sym,
+                ...(item.leg.meta !== undefined ? { meta: item.leg.meta } : {}),
+                status: 'skipped',
+                skipReason:
+                  batchAbort.signal.aborted || ctx.shouldAbort?.()
+                    ? 'aborted'
+                    : 'insufficient_pre_reserved_margin',
+                elapsedMs: 0,
+              });
+            }
+            break;
+          }
+          await new Promise<void>((resolve) => {
+            if (woken || inFlight.size === 0) {
+              resolve();
+              return;
+            }
+            notifySlotFree = resolve;
+          });
+        }
+      } finally {
+        batchAbort.signal.removeEventListener('abort', wakeScheduler);
+      }
     }
   } finally {
     batchAbort.cleanup();
@@ -2575,6 +2882,7 @@ export async function executeConcurrentMakerBatch<TMeta = unknown>(
       makerFillRatePct,
       wallClockMs: Date.now() - batchStartedAt,
       aborted: Boolean(options.signal?.aborted || ctx.signal?.aborted || ctx.shouldAbort?.()),
+      ...(useMarginReserve ? { refundedMarginUsd: Math.round(refundedMarginUsd * 100) / 100 } : {}),
     },
   };
 }

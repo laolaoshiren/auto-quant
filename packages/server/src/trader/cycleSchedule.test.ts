@@ -2,13 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   alignDelayToBarCloseMs,
+  alignPortfolioQuantDelayToBarCloseMs,
   clampNextCheckMinutes,
+  currentPrimaryRebalanceSlotMs,
+  evaluateFourSleevePhaseLock,
+  evaluatePrimaryRebalanceSlot,
   FAILED_CYCLE_RETRY_MS,
+  FUNDING_BLACKOUT_MAX_DELAY_MS,
+  FUNDING_SETTLEMENT_BAR_EXTRA_OFFSET_MS,
+  fundingSettlementExtraOffsetMs,
+  isFundingSettlementUtcMs,
   MANAGED_MAX_NEXT_CHECK_MINUTES,
   MANAGED_MIN_NEXT_CHECK_MINUTES,
   MAX_NEXT_CHECK_MINUTES,
   MIN_NEXT_CHECK_MINUTES,
   nextCycleDelayMs,
+  nextPrimaryRebalanceSlotMs,
+  PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+  PORTFOLIO_QUANT_STAGGER_SLOTS,
+  PORTFOLIO_QUANT_STAGGER_STEP_MS,
+  portfolioQuantBarCloseOffsetMs,
+  portfolioQuantStaggerOffsetMs,
   QUANT_BAR_CLOSE_OFFSET_MS,
 } from './cycleSchedule.js';
 
@@ -286,4 +300,237 @@ test('动量狙击（momentum_sniper）60m 整点播报严格对齐整点时钟�
     lastCycleAtMs: at0828,
   });
   assert.equal(at0828 + delay, Date.parse('2027-01-01T01:00:03.000Z'));
+});
+
+/* -------------------------------------------------------------------------- */
+/*  P0-1：portfolio_quant 多实例错峰 + 资金费整点 +20s 偏置 + UTC 04:00 主槽    */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ P0-1：portfolioQuantStaggerOffsetMs 确定性按 (traderId % 8) * 2000ms 错峰且安全容错', () => {
+  assert.equal(PORTFOLIO_QUANT_STAGGER_SLOTS, 8);
+  assert.equal(PORTFOLIO_QUANT_STAGGER_STEP_MS, 2_000);
+  assert.equal(FUNDING_BLACKOUT_MAX_DELAY_MS, 35_000);
+
+  for (let id = 0; id < 16; id += 1) {
+    assert.equal(portfolioQuantStaggerOffsetMs(id), (id % 8) * 2_000);
+  }
+  assert.equal(portfolioQuantStaggerOffsetMs(undefined), 0);
+  assert.equal(portfolioQuantStaggerOffsetMs(null), 0);
+  assert.equal(portfolioQuantStaggerOffsetMs(Number.NaN), 0);
+  assert.equal(portfolioQuantStaggerOffsetMs(-1), 14_000, '负数取模仍落在合法非负槽 [0, 14s]');
+});
+
+test('★★★ P0-1：00:00 / 08:00 / 16:00 UTC 资金费整点叠加 +20s 避峰偏置，04/12/20 UTC 不加额外偏置', () => {
+  const fundingHours = ['00', '08', '16'];
+  const quietHours = ['04', '12', '20'];
+
+  for (const h of fundingHours) {
+    const ts = Date.parse(`2027-01-02T${h}:00:00.000Z`);
+    assert.equal(isFundingSettlementUtcMs(ts), true, `${h}:00 UTC 必须是资金费整点`);
+    assert.equal(fundingSettlementExtraOffsetMs(ts), FUNDING_SETTLEMENT_BAR_EXTRA_OFFSET_MS);
+    assert.equal(
+      portfolioQuantBarCloseOffsetMs(ts, 3),
+      QUANT_BAR_CLOSE_OFFSET_MS + 20_000 + 6_000,
+      `traderId=3 在 ${h}:00 UTC 偏置必须为 3s + 20s + 6s = 29s`,
+    );
+  }
+
+  for (const h of quietHours) {
+    const ts = Date.parse(`2027-01-02T${h}:00:00.000Z`);
+    assert.equal(isFundingSettlementUtcMs(ts), false, `${h}:00 UTC 不是资金费整点`);
+    assert.equal(fundingSettlementExtraOffsetMs(ts), 0);
+    assert.equal(
+      portfolioQuantBarCloseOffsetMs(ts, 3),
+      QUANT_BAR_CLOSE_OFFSET_MS + 6_000,
+      `traderId=3 在 ${h}:00 UTC 偏置必须为 3s + 6s = 9s`,
+    );
+  }
+});
+
+test('★★★ P0-1：alignPortfolioQuantDelayToBarCloseMs 与 nextCycleDelayMs 在资金费/非资金费整点跨棒无缝切换', () => {
+  // 1) traderId=3 (stagger=+6s) 在 07:50:00Z 排期 → 下一根 4h 是 08:00 UTC 资金费整点 → 08:00:29Z (+3s+20s+6s)
+  const at0750 = Date.parse('2027-01-02T07:50:00.000Z');
+  const d1 = nextCycleDelayMs({
+    failed: false,
+    cycleIntervalMinutes: 240,
+    mode: 'portfolio_quant',
+    traderId: 3,
+    nowMs: at0750,
+  });
+  assert.equal(at0750 + d1, Date.parse('2027-01-02T08:00:29.000Z'));
+
+  // 2) 刚在 08:00:28.980Z 早触发微抖跑完（距 08:00:29Z < 10s）→ 顺延到 12:00 UTC（非资金费整点！）→ 必须落 12:00:09Z 而非 12:00:29Z
+  const jitter0800 = Date.parse('2027-01-02T08:00:28.980Z');
+  const d2 = alignPortfolioQuantDelayToBarCloseMs(jitter0800, 240, {
+    traderId: 3,
+    lastCycleAtMs: Date.parse('2027-01-02T08:00:28.970Z'),
+  });
+  assert.equal(jitter0800 + d2, Date.parse('2027-01-02T12:00:09.000Z'));
+
+  // 3) 反向跨棒：04:00:08.980Z（非资金费）早触发微抖 → 顺延到 08:00 UTC（资金费整点！）→ 必须落 08:00:29Z
+  const jitter0400 = Date.parse('2027-01-02T04:00:08.980Z');
+  const d3 = alignPortfolioQuantDelayToBarCloseMs(jitter0400, 240, {
+    traderId: 3,
+    lastCycleAtMs: Date.parse('2027-01-02T04:00:08.970Z'),
+  });
+  assert.equal(jitter0400 + d3, Date.parse('2027-01-02T08:00:29.000Z'));
+
+  // 4) 重启落在 08:00:25Z（距 08:00:29Z 仅 4s < 10s），但上一棒是 04:00:09Z（本棒未跑）→ 精准落在 08:00:29Z，不跳过 4h
+  const restart080025 = Date.parse('2027-01-02T08:00:25.000Z');
+  const d4 = alignPortfolioQuantDelayToBarCloseMs(restart080025, 240, {
+    traderId: 3,
+    lastCycleAtMs: Date.parse('2027-01-02T04:00:09.000Z'),
+  });
+  assert.equal(restart080025 + d4, Date.parse('2027-01-02T08:00:29.000Z'));
+
+  // 5) 失败轮次仍保持 min(5m, normalMs) 短重试，不被拉长到 4h
+  assert.equal(
+    nextCycleDelayMs({
+      failed: true,
+      cycleIntervalMinutes: 240,
+      mode: 'portfolio_quant',
+      traderId: 3,
+      nowMs: at0750,
+    }),
+    FAILED_CYCLE_RETRY_MS,
+  );
+  // 若距下根资金费整点比 5m 更近（07:58:00Z → 2m29s），保持更短整点对齐
+  const at0758 = Date.parse('2027-01-02T07:58:00.000Z');
+  assert.equal(
+    nextCycleDelayMs({
+      failed: true,
+      cycleIntervalMinutes: 240,
+      mode: 'portfolio_quant',
+      traderId: 3,
+      nowMs: at0758,
+    }),
+    2 * 60_000 + 29_000,
+  );
+});
+
+test('★★★ P0-1：UTC 04:00 24h 主调仓槽零漂移、无竞态且失败补齐后次日精准归位', () => {
+  assert.equal(PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR, 4);
+
+  const day1Slot = Date.parse('2027-01-01T04:00:00.000Z');
+  const day2Slot = Date.parse('2027-01-02T04:00:00.000Z');
+  const day3Slot = Date.parse('2027-01-03T04:00:00.000Z');
+
+  // 边界前 1ms 仍属前一日 04:00 槽；精确 04:00:00Z 翻入当日 04:00 槽
+  assert.equal(currentPrimaryRebalanceSlotMs(day2Slot - 1), day1Slot);
+  assert.equal(nextPrimaryRebalanceSlotMs(day2Slot - 1), day2Slot);
+  assert.equal(currentPrimaryRebalanceSlotMs(day2Slot), day2Slot);
+  assert.equal(nextPrimaryRebalanceSlotMs(day2Slot), day3Slot);
+  assert.equal(currentPrimaryRebalanceSlotMs(Date.parse('2027-01-02T23:59:59.999Z')), day2Slot);
+  assert.equal(currentPrimaryRebalanceSlotMs(Date.parse('2027-01-03T03:59:59.999Z')), day2Slot);
+
+  // 1) 新机冷启动（lastRebalanceMs = 0）：立即到期
+  const fresh = evaluatePrimaryRebalanceSlot({
+    nowMs: Date.parse('2027-01-02T12:00:05.000Z'),
+    lastRebalanceMs: 0,
+  });
+  assert.equal(fresh.due, true);
+  assert.equal(fresh.reason, 'initial');
+  assert.equal(fresh.currentSlotMs, day2Slot);
+  assert.equal(fresh.nextSlotMs, day3Slot);
+
+  // 2) 存量锁死在 UTC 12:00 的机器人，进入次日 UTC 04:00:05Z 立即归位触发，随后 08/12/16/20/00Z 全静默
+  const legacyAt12 = Date.parse('2027-01-01T12:00:03.000Z');
+  const atDay2_040005 = Date.parse('2027-01-02T04:00:05.000Z');
+  const resync = evaluatePrimaryRebalanceSlot({ nowMs: atDay2_040005, lastRebalanceMs: legacyAt12 });
+  assert.equal(resync.due, true);
+  assert.equal(resync.reason, 'slot_due');
+
+  for (const h of ['08', '12', '16', '20']) {
+    const quiet = evaluatePrimaryRebalanceSlot({
+      nowMs: Date.parse(`2027-01-02T${h}:00:25.000Z`),
+      lastRebalanceMs: atDay2_040005,
+    });
+    assert.equal(quiet.due, false, `完成 day2 04:00 槽后 ${h}:00Z 不得重跑`);
+    assert.equal(quiet.reason, 'already_completed');
+  }
+
+  // 3) 零漂移证明：day2 04:00 故障延至 08:00:25Z 补齐，day3 04:00:05Z 仍精确归位触发（绝不漂成 08:00！）
+  const lateCatchupDay2 = Date.parse('2027-01-02T08:00:25.000Z');
+  const day3OnTime = evaluatePrimaryRebalanceSlot({
+    nowMs: Date.parse('2027-01-03T04:00:05.000Z'),
+    lastRebalanceMs: lateCatchupDay2,
+  });
+  assert.equal(day3OnTime.due, true, '昨日 08:00 补齐后，次日 04:00 槽必须零漂移精准归位');
+  assert.equal(day3OnTime.currentSlotMs, day3Slot);
+
+  // 4) 带 earlyToleranceMs=5s 早触发落盘后，08:00Z 绝不竞态双发
+  const earlyTrigger = day2Slot - 2_000; // 03:59:58Z
+  const earlyEval = evaluatePrimaryRebalanceSlot({
+    nowMs: earlyTrigger,
+    lastRebalanceMs: day1Slot + 5_000,
+    earlyToleranceMs: 5_000,
+  });
+  assert.equal(earlyEval.due, true);
+  assert.equal(earlyEval.currentSlotMs, day2Slot);
+  const laterAt08 = evaluatePrimaryRebalanceSlot({
+    nowMs: Date.parse('2027-01-02T08:00:25.000Z'),
+    lastRebalanceMs: earlyTrigger,
+    earlyToleranceMs: 5_000,
+  });
+  assert.equal(laterAt08.due, false, '容差内早触发落盘后在 08:00Z 绝不可竞态双发');
+});
+
+test('★★★ P0-1：evaluateFourSleevePhaseLock 检测单引擎失步并在同槽补齐后永久锁回 UTC 04:00 同相', () => {
+  const day1_040005 = Date.parse('2027-01-01T04:00:05.000Z');
+  const day2_040005 = Date.parse('2027-01-02T04:00:05.000Z');
+  const day2_040505 = Date.parse('2027-01-02T04:05:05.000Z');
+  const day2_080025 = Date.parse('2027-01-02T08:00:25.000Z');
+  const day3_040005 = Date.parse('2027-01-03T04:00:05.000Z');
+
+  // 场景 A：day2 04:00:05 正常到期，四引擎同相一起触发
+  const syncDue = evaluateFourSleevePhaseLock({
+    nowMs: day2_040005,
+    lastTrendRebalanceMs: day1_040005,
+    lastCarryRebalanceMs: day1_040005,
+    lastCsmomRebalanceMs: day1_040005,
+    lastFlowAttnRebalanceMs: day1_040005,
+  });
+  assert.equal(syncDue.anyDue, true);
+  assert.equal(syncDue.desynced, false);
+  assert.equal(syncDue.needTrend, true);
+  assert.equal(syncDue.needCarry, true);
+  assert.equal(syncDue.needCsmom, true);
+  assert.equal(syncDue.needFlowAttn, true);
+
+  // 场景 B：假设 Carry 在 day2 04:00 异常失败，其余 3 引擎已更新为 day2_040005 → 5m 后重试精准检测失步且仅补 Carry
+  const partialFail = evaluateFourSleevePhaseLock({
+    nowMs: day2_040505,
+    lastTrendRebalanceMs: day2_040005,
+    lastCarryRebalanceMs: day1_040005,
+    lastCsmomRebalanceMs: day2_040005,
+    lastFlowAttnRebalanceMs: day2_040005,
+  });
+  assert.equal(partialFail.anyDue, true);
+  assert.equal(partialFail.desynced, true);
+  assert.equal(partialFail.needTrend, false);
+  assert.equal(partialFail.needCarry, true);
+  assert.equal(partialFail.needCsmom, false);
+  assert.equal(partialFail.needFlowAttn, false);
+
+  // 场景 C：Carry 在 04:05:05 补齐后，08:00 全静默，次日 day3 04:00 四引擎重新完全同相齐发！
+  const quiet08 = evaluateFourSleevePhaseLock({
+    nowMs: day2_080025,
+    lastTrendRebalanceMs: day2_040005,
+    lastCarryRebalanceMs: day2_040505,
+    lastCsmomRebalanceMs: day2_040005,
+    lastFlowAttnRebalanceMs: day2_040005,
+  });
+  assert.equal(quiet08.anyDue, false);
+  assert.equal(quiet08.desynced, false);
+
+  const day3Sync = evaluateFourSleevePhaseLock({
+    nowMs: day3_040005,
+    lastTrendRebalanceMs: day2_040005,
+    lastCarryRebalanceMs: day2_040505,
+    lastCsmomRebalanceMs: day2_040005,
+    lastFlowAttnRebalanceMs: day2_040005,
+  });
+  assert.equal(day3Sync.anyDue, true);
+  assert.equal(day3Sync.desynced, false);
+  assert.equal(day3Sync.needTrend && day3Sync.needCarry && day3Sync.needCsmom && day3Sync.needFlowAttn, true);
 });

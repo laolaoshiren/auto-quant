@@ -66,6 +66,297 @@ export const QUANT_BAR_CLOSE_OFFSET_MS = 3_000;
 /** 纯量化整点对齐的最小间隔下限（10 秒），避免定时器微抖早触发几毫秒导致同一根 K 线连跑两轮。 */
 export const QUANT_MIN_ALIGNED_GAP_MS = 10_000;
 
+/** 量化组合多实例确定性错峰槽数与单槽步长（`(traderId % 8) * 2000ms` → 0..14s）。 */
+export const PORTFOLIO_QUANT_STAGGER_SLOTS = 8;
+export const PORTFOLIO_QUANT_STAGGER_STEP_MS = 2_000;
+
+/** 永续合约 8h 资金费整点结算周期（00:00 / 08:00 / 16:00 UTC）与整点避峰额外偏置（+20s）。 */
+export const FUNDING_SETTLEMENT_INTERVAL_MS = 8 * 3_600_000;
+export const FUNDING_SETTLEMENT_BAR_EXTRA_OFFSET_MS = 20_000;
+
+/** 资金费结算冲击黑窗前后边界（`[T-15s, T+20s]`，全窗最大等待 `PRE + POST = 35s`）。 */
+export const FUNDING_BLACKOUT_PRE_MS = 15_000;
+export const FUNDING_BLACKOUT_POST_MS = 20_000;
+export const FUNDING_BLACKOUT_MAX_DELAY_MS = FUNDING_BLACKOUT_PRE_MS + FUNDING_BLACKOUT_POST_MS;
+
+/** 量化组合（ADR-0012 §2.4/§5）24h 主调仓槽固定 UTC 锚点小时（UTC 04:00）。 */
+export const PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR = 4;
+const MS_PER_HOUR = 3_600_000;
+const MS_PER_DAY = 24 * MS_PER_HOUR;
+
+/**
+ * 计算 `portfolio_quant` 多实例确定性错峰偏移（`(traderId % 8) * 2000ms`，范围 `0..14_000ms`）。
+ * 防止多台组合机器人在同一 4h K 线收盘整点齐射引发 REST/WS 突发尖峰。
+ */
+export function portfolioQuantStaggerOffsetMs(traderId?: number | null): number {
+  if (typeof traderId !== 'number' || !Number.isFinite(traderId)) return 0;
+  const intId = Math.trunc(traderId);
+  const bucket =
+    ((intId % PORTFOLIO_QUANT_STAGGER_SLOTS) + PORTFOLIO_QUANT_STAGGER_SLOTS) %
+    PORTFOLIO_QUANT_STAGGER_SLOTS;
+  return bucket * PORTFOLIO_QUANT_STAGGER_STEP_MS;
+}
+
+/** 判定给定 UTC 整点时间戳是否落在 `00:00 / 08:00 / 16:00 UTC` 资金费结算整点。 */
+export function isFundingSettlementUtcMs(timestampMs: number): boolean {
+  if (!Number.isFinite(timestampMs)) return false;
+  const mod =
+    ((timestampMs % FUNDING_SETTLEMENT_INTERVAL_MS) + FUNDING_SETTLEMENT_INTERVAL_MS) %
+    FUNDING_SETTLEMENT_INTERVAL_MS;
+  return mod === 0;
+}
+
+/** 若 `barCloseMs` 为 `00:00 / 08:00 / 16:00 UTC` 资金费结算整点，返回额外 `+20s` 避峰偏置，否则返回 `0`。 */
+export function fundingSettlementExtraOffsetMs(barCloseMs: number): number {
+  return isFundingSettlementUtcMs(barCloseMs) ? FUNDING_SETTLEMENT_BAR_EXTRA_OFFSET_MS : 0;
+}
+
+/**
+ * 计算 `portfolio_quant` 在指定 K 线收盘整点 `barCloseMs` 的总启动偏移：
+ * `baseOffsetMs (+3s) + 资金费整点偏置 (+20s @ 00/08/16 UTC) + (traderId % 8) * 2000ms`。
+ */
+export function portfolioQuantBarCloseOffsetMs(
+  barCloseMs: number,
+  traderId?: number | null,
+  baseOffsetMs = QUANT_BAR_CLOSE_OFFSET_MS,
+): number {
+  const safeBase =
+    Number.isFinite(baseOffsetMs) && baseOffsetMs >= 0 ? baseOffsetMs : QUANT_BAR_CLOSE_OFFSET_MS;
+  return (
+    safeBase +
+    fundingSettlementExtraOffsetMs(barCloseMs) +
+    portfolioQuantStaggerOffsetMs(traderId)
+  );
+}
+
+/**
+ * 计算 `portfolio_quant` 对齐下一根周期 K 线收盘的等待毫秒数：
+ * - 非资金费整点（如 `04:00 / 12:00 / 20:00 UTC`）：`barClose + 3s + (traderId % 8) * 2s`；
+ * - 资金费整点（`00:00 / 08:00 / 16:00 UTC`）：`barClose + 3s + 20s + (traderId % 8) * 2s`；
+ * - 同棒早触发微抖防双发推进到下一棒时，按下一棒自身是否为资金费整点独立重算偏置，杜绝错把 `+20s` 带入非资金费整点。
+ */
+export function alignPortfolioQuantDelayToBarCloseMs(
+  nowMs: number,
+  intervalMinutes: number,
+  options?: {
+    traderId?: number | null;
+    baseOffsetMs?: number;
+    lastCycleAtMs?: number | null;
+  },
+): number {
+  const safeMinutes =
+    Number.isFinite(intervalMinutes) && intervalMinutes >= 1 ? Math.round(intervalMinutes) : 1;
+  const intervalMs = safeMinutes * 60_000;
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const baseOffsetMs = options?.baseOffsetMs ?? QUANT_BAR_CLOSE_OFFSET_MS;
+  const traderId = options?.traderId;
+  const lastCycleAtMs = options?.lastCycleAtMs;
+
+  const barClose0 = Math.floor(safeNow / intervalMs) * intervalMs;
+  const target0 = barClose0 + portfolioQuantBarCloseOffsetMs(barClose0, traderId, baseOffsetMs);
+
+  let targetBarClose = barClose0;
+  let target = target0;
+  if (target <= safeNow) {
+    targetBarClose = barClose0 + intervalMs;
+    target =
+      targetBarClose + portfolioQuantBarCloseOffsetMs(targetBarClose, traderId, baseOffsetMs);
+  }
+
+  if (target - safeNow < QUANT_MIN_ALIGNED_GAP_MS) {
+    const hasExplicitLast = lastCycleAtMs !== undefined;
+    const isUnrunUpcomingBar = hasExplicitLast
+      ? lastCycleAtMs === null ||
+        (Number.isFinite(lastCycleAtMs) &&
+          lastCycleAtMs < targetBarClose &&
+          target - lastCycleAtMs >= QUANT_MIN_ALIGNED_GAP_MS)
+      : safeNow < targetBarClose && target - safeNow >= 1_000;
+
+    if (!isUnrunUpcomingBar) {
+      targetBarClose += intervalMs;
+      target =
+        targetBarClose + portfolioQuantBarCloseOffsetMs(targetBarClose, traderId, baseOffsetMs);
+    }
+  }
+
+  return Math.max(1, target - safeNow);
+}
+
+function normalizeAnchorUtcHour(anchorUtcHour?: number): number {
+  if (typeof anchorUtcHour !== 'number' || !Number.isFinite(anchorUtcHour)) {
+    return PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR;
+  }
+  const intHour = Math.trunc(anchorUtcHour);
+  return ((intHour % 24) + 24) % 24;
+}
+
+/**
+ * 计算 `nowMs` 所属的 24h 主调仓槽位起始 UTC 时间戳（默认锚定 `UTC 04:00:00.000Z`，零漂移纯函数）。
+ *
+ * 例（`anchorUtcHour = 4`, `earlyToleranceMs = 0`）：
+ * - `2027-01-02T03:59:59Z` → `2027-01-01T04:00:00.000Z`；
+ * - `2027-01-02T04:00:00Z` → `2027-01-02T04:00:00.000Z`；
+ * - `2027-01-02T20:00:05Z` → `2027-01-02T04:00:00.000Z`。
+ */
+export function currentPrimaryRebalanceSlotMs(
+  nowMs: number,
+  anchorUtcHour = PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+  earlyToleranceMs = 0,
+): number {
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const safeTolerance =
+    Number.isFinite(earlyToleranceMs) && earlyToleranceMs > 0
+      ? Math.min(MS_PER_HOUR, earlyToleranceMs)
+      : 0;
+  const anchorOffsetMs = normalizeAnchorUtcHour(anchorUtcHour) * MS_PER_HOUR;
+  const slotIndex = Math.floor((safeNow + safeTolerance - anchorOffsetMs) / MS_PER_DAY);
+  return slotIndex * MS_PER_DAY + anchorOffsetMs;
+}
+
+/**
+ * 计算严格晚于 `nowMs` 的下一个 24h 主调仓槽位 UTC 时间戳（默认 `UTC 04:00:00.000Z`）。
+ */
+export function nextPrimaryRebalanceSlotMs(
+  nowMs: number,
+  anchorUtcHour = PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+  earlyToleranceMs = 0,
+): number {
+  return currentPrimaryRebalanceSlotMs(nowMs, anchorUtcHour, earlyToleranceMs) + MS_PER_DAY;
+}
+
+export interface PrimaryRebalanceSlotEvaluation {
+  /** 当前所处的 24h 主调仓槽位 UTC 时间戳（`YYYY-MM-DDT04:00:00.000Z`）。 */
+  currentSlotMs: number;
+  /** 下一个 24h 主调仓槽位 UTC 时间戳（`currentSlotMs + 24h`）。 */
+  nextSlotMs: number;
+  /** 本槽位是否需要执行主调仓。 */
+  due: boolean;
+  /** 判定原因：`initial`（首次建仓）、`slot_due`（跨过新槽位或本槽失败补齐）、`already_completed`（本槽已完成）。 */
+  reason: 'initial' | 'slot_due' | 'already_completed';
+}
+
+/**
+ * 零漂移、无竞态评估单个 24h 主调仓槽是否到期：
+ * - `lastRebalanceMs <= 0` → `due = true`（`initial`）；
+ * - `lastRebalanceMs < currentSlotMs - safeTolerance` → `due = true`（`slot_due`）：
+ *   即使某日 `04:00` 失败在 `04:05` 或 `08:00` 补齐，次日 `04:00` 仍精确归位，绝不永久漂移；
+ * - 否则 → `due = false`（`already_completed`），且在带 `earlyToleranceMs` 早触发落盘后也不会于 `08:00` 重跑。
+ */
+export function evaluatePrimaryRebalanceSlot(input: {
+  nowMs: number;
+  lastRebalanceMs: number;
+  anchorUtcHour?: number;
+  earlyToleranceMs?: number;
+}): PrimaryRebalanceSlotEvaluation {
+  const safeTolerance =
+    typeof input.earlyToleranceMs === 'number' &&
+    Number.isFinite(input.earlyToleranceMs) &&
+    input.earlyToleranceMs > 0
+      ? Math.min(MS_PER_HOUR, input.earlyToleranceMs)
+      : 0;
+  const currentSlotMs = currentPrimaryRebalanceSlotMs(
+    input.nowMs,
+    input.anchorUtcHour,
+    safeTolerance,
+  );
+  const nextSlotMs = currentSlotMs + MS_PER_DAY;
+  const lastMs =
+    typeof input.lastRebalanceMs === 'number' && Number.isFinite(input.lastRebalanceMs)
+      ? input.lastRebalanceMs
+      : 0;
+
+  if (lastMs <= 0) {
+    return { currentSlotMs, nextSlotMs, due: true, reason: 'initial' };
+  }
+  if (lastMs < currentSlotMs - safeTolerance) {
+    return { currentSlotMs, nextSlotMs, due: true, reason: 'slot_due' };
+  }
+  return { currentSlotMs, nextSlotMs, due: false, reason: 'already_completed' };
+}
+
+export interface FourSleevePhaseLockResult {
+  /** 当前 24h 主调仓槽位 UTC 时间戳（`UTC 04:00`）。 */
+  currentSlotMs: number;
+  /** 下一个 24h 主调仓槽位 UTC 时间戳（`currentSlotMs + 24h`）。 */
+  nextSlotMs: number;
+  needTrend: boolean;
+  needCarry: boolean;
+  needCsmom: boolean;
+  needFlowAttn: boolean;
+  /** 任一已启用引擎在本槽尚未完成调仓。 */
+  anyDue: boolean;
+  /** 部分已启用引擎已完成本槽、另有部分未完成（单引擎异常或存量错相），需在同槽内补齐并恢复四引擎同相。 */
+  desynced: boolean;
+}
+
+/**
+ * 评估量化组合四引擎在 `UTC 04:00` 主调仓槽上的同相锁状态（纯函数）：
+ * - 所有已启用引擎共享同一 `currentSlotMs` / `nextSlotMs`，彻底消除跨引擎永久相位漂移；
+ * - 若单引擎在本槽失败未更新 `last*RebalanceMs`，短退避重试时精准补齐缺失引擎并在次日 `UTC 04:00` 四引擎齐步触发。
+ */
+export function evaluateFourSleevePhaseLock(input: {
+  nowMs: number;
+  lastTrendRebalanceMs: number;
+  lastCarryRebalanceMs: number;
+  lastCsmomRebalanceMs: number;
+  lastFlowAttnRebalanceMs: number;
+  csmomEnabled?: boolean;
+  flowAttnEnabled?: boolean;
+  anchorUtcHour?: number;
+  earlyToleranceMs?: number;
+}): FourSleevePhaseLockResult {
+  const trendEval = evaluatePrimaryRebalanceSlot({
+    nowMs: input.nowMs,
+    lastRebalanceMs: input.lastTrendRebalanceMs,
+    anchorUtcHour: input.anchorUtcHour,
+    earlyToleranceMs: input.earlyToleranceMs,
+  });
+  const carryEval = evaluatePrimaryRebalanceSlot({
+    nowMs: input.nowMs,
+    lastRebalanceMs: input.lastCarryRebalanceMs,
+    anchorUtcHour: input.anchorUtcHour,
+    earlyToleranceMs: input.earlyToleranceMs,
+  });
+  const csmomEnabled = input.csmomEnabled !== false;
+  const flowAttnEnabled = input.flowAttnEnabled !== false;
+  const csmomEval = csmomEnabled
+    ? evaluatePrimaryRebalanceSlot({
+        nowMs: input.nowMs,
+        lastRebalanceMs: input.lastCsmomRebalanceMs,
+        anchorUtcHour: input.anchorUtcHour,
+        earlyToleranceMs: input.earlyToleranceMs,
+      })
+    : null;
+  const flowAttnEval = flowAttnEnabled
+    ? evaluatePrimaryRebalanceSlot({
+        nowMs: input.nowMs,
+        lastRebalanceMs: input.lastFlowAttnRebalanceMs,
+        anchorUtcHour: input.anchorUtcHour,
+        earlyToleranceMs: input.earlyToleranceMs,
+      })
+    : null;
+
+  const enabledDueFlags = [
+    trendEval.due,
+    carryEval.due,
+    ...(csmomEval ? [csmomEval.due] : []),
+    ...(flowAttnEval ? [flowAttnEval.due] : []),
+  ];
+  const anyDue = enabledDueFlags.some(Boolean);
+  const allDue = enabledDueFlags.every(Boolean);
+
+  return {
+    currentSlotMs: trendEval.currentSlotMs,
+    nextSlotMs: trendEval.nextSlotMs,
+    needTrend: trendEval.due,
+    needCarry: carryEval.due,
+    needCsmom: csmomEval ? csmomEval.due : false,
+    needFlowAttn: flowAttnEval ? flowAttnEval.due : false,
+    anyDue,
+    desynced: anyDue && !allDue,
+  };
+}
+
 /**
  * 计算纯量化模式对齐下一根周期 K 线收盘（+offsetMs）所需的等待毫秒数。
  *
@@ -160,6 +451,8 @@ export function nextCycleDelayMs(input: {
   cycleIntervalMinutes: number;
   requestedMinutes?: number;
   mode?: string;
+  /** 可选机器人 ID，用于 `portfolio_quant` 多实例确定性错峰（`(traderId % 8) * 2000ms`）。 */
+  traderId?: number | null;
   /** 可选当前时间戳（毫秒），纯量化对齐 K 线收盘时刻时使用（便于确定性单测注入）。 */
   nowMs?: number;
   /** 可选上一轮执行时间戳（毫秒），用于区分重启未跑新棒与同棒早触发抖动双发。 */
@@ -178,14 +471,19 @@ export function nextCycleDelayMs(input: {
   const requested = clampNextCheckMinutes(input.requestedMinutes, nextCheckBoundsForMode(input.mode));
   const targetMinutes = requested ?? configuredMinutes;
   const normalMs =
-    input.mode === 'quant' || input.mode === 'portfolio_quant' || input.mode === 'momentum_sniper'
-      ? alignDelayToBarCloseMs(
-          input.nowMs ?? Date.now(),
-          targetMinutes,
-          QUANT_BAR_CLOSE_OFFSET_MS,
-          input.lastCycleAtMs,
-        )
-      : targetMinutes * 60_000;
+    input.mode === 'portfolio_quant'
+      ? alignPortfolioQuantDelayToBarCloseMs(input.nowMs ?? Date.now(), targetMinutes, {
+          traderId: input.traderId,
+          lastCycleAtMs: input.lastCycleAtMs,
+        })
+      : input.mode === 'quant' || input.mode === 'momentum_sniper'
+        ? alignDelayToBarCloseMs(
+            input.nowMs ?? Date.now(),
+            targetMinutes,
+            QUANT_BAR_CLOSE_OFFSET_MS,
+            input.lastCycleAtMs,
+          )
+        : targetMinutes * 60_000;
   if (!input.failed) return normalMs;
   return Math.min(FAILED_CYCLE_RETRY_MS, normalMs);
 }

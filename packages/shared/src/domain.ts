@@ -3117,7 +3117,85 @@ export interface V4AllocationOverviewItem {
   unrealizedPnlUsd: number;
 }
 
-/** AutoQuant V4/V4.5 全天候机构组合量化只读状态视图（`GET /api/traders/:id/v4-state`）。 */
+/** AutoQuant V5 四引擎实际生效风险/资金预算占比（同源透出 `/v4-state`，各引擎占比和为 1）。 */
+export type V4EffectiveBudgetShares = Record<V4SleeveId, number>;
+
+/** AutoQuant V5 单引擎滚动盈亏、资金费、费损与周转归因项（供 `/v4-state` 与前端归因面板复用）。 */
+export interface V4SleeveAttributionItem {
+  sleeveId: V4SleeveId;
+  label?: string;
+  /** 该引擎累计已实现毛价差盈亏（不含手续费与资金费，USDT）。 */
+  realizedGrossPnlUsd: number;
+  /** 该引擎累计已实现净盈亏（含资金费、扣手续费，USDT）。 */
+  realizedNetPnlUsd: number;
+  /** 该引擎累计资金费贡献（USDT，收息为正、付息为负）。 */
+  fundingPnlUsd: number;
+  /** 该引擎累计手续费磨损（USDT，非负）。 */
+  feeUsd: number;
+  /** 费损占毛利绝对值比例（0..100%，毛利为 0 时为 `null`）。 */
+  feeToGrossPct: number | null;
+  /** 该引擎统计窗口内累计单边成交名义额（USDT）。 */
+  turnoverUsd: number;
+  /** 该引擎日均换手率（相对权益倍数，可选）。 */
+  dailyTurnoverRatio?: number | null;
+  /** 该引擎归因平仓/调仓笔数。 */
+  tradeCount: number;
+  /** 该引擎胜率（0..100%，无平仓时为 `null`，可选）。 */
+  winRatePct?: number | null;
+  /** 统计滚动窗口天数（如 30）。 */
+  windowDays?: number;
+}
+
+/** AutoQuant V5 AI 投委协同单次历史干预快照（供 `/v4-state` 近 7–14d 干预历史与反事实复盘）。 */
+export interface V4AiHistoryEntry {
+  evaluatedAtMs: number;
+  evaluatedAt?: string;
+  status: V4AiOverlayStatus;
+  eventTriggered: boolean;
+  portfolioRiskMultiplier: number;
+  marketRegimeVerdict: string;
+  summary: string;
+  vetoCount: number;
+  cutCount: number;
+  boostCount: number;
+  adjustments: V4AiOverlayAdjustment[];
+  latencyMs?: number;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  /** 可选：事后反事实校验估算相对纯量化净值差（USDT，正数表示 AI 增厚）。 */
+  counterfactualDeltaUsd?: number | null;
+}
+
+/** AutoQuant V5 智能执行明细拆解（紧急市价 / 逆向漂移封顶 / 部分成交统计）。 */
+export interface V4ExecutionBreakdown {
+  urgentMarketOrders: number;
+  urgentMarketNotionalUsd: number;
+  driftCappedCount: number;
+  partialFillCount: number;
+  makerFullCount?: number;
+  takerFallbackCount?: number;
+  makerNotionalUsd?: number;
+  takerNotionalUsd?: number;
+  avgWaitMs?: number | null;
+}
+
+/** AutoQuant V5 单标的「现持 vs 目标」偏离诊断项。 */
+export interface V4PositionDeviationItem {
+  symbol: string;
+  source: V4SleeveSource;
+  targetNotionalUsd: number;
+  currentNotionalUsd: number;
+  /** 偏离金额：`currentNotionalUsd - targetNotionalUsd`（带符号，USDT）。 */
+  deviationUsd: number;
+  /** 绝对偏离金额：`|currentNotionalUsd - targetNotionalUsd|`（USDT）。 */
+  absDeviationUsd: number;
+  /** 相对目标偏离百分比（`driftRatio * 100`，如 12.5 表示 12.5%）。 */
+  deviationPct: number;
+  inDeadband: boolean;
+  status?: 'aligned' | 'deadband' | 'overweight' | 'underweight' | 'missing' | 'extra';
+}
+
+/** AutoQuant V4/V4.5/V5 全天候机构组合量化只读状态视图（`GET /api/traders/:id/v4-state`）。 */
 export interface V4PortfolioOverview {
   traderId: number;
   profileId: PortfolioQuantProfileId;
@@ -3160,16 +3238,26 @@ export interface V4PortfolioOverview {
   engineVersion?: number;
   /** 市场姿态、事前协方差控波与平滑回撤制动遥测块。 */
   regime?: V4RegimeOverview;
-  /** 多引擎配比与换仓进度列表（2 引擎或 3 引擎动态驱动）。 */
+  /** 多引擎配比与换仓进度列表（2 引擎、3 引擎或 4 引擎动态驱动）。 */
   sleeves?: V4SleeveOverviewItem[];
+  /** 各引擎实际生效风险/资金预算占比（同源透出，替代旧标量近似）。 */
+  effectiveBudgetShares?: V4EffectiveBudgetShares;
+  /** 四引擎已实现盈亏、资金费、费损与周转滚动归因快照。 */
+  sleeveAttribution?: V4SleeveAttributionItem[];
   /** 同币多空内部净额轧差累计省下的换手名义金额（USDT）。 */
   netOffsetTotalUsd?: number;
   /** 资金费收息透明化汇总块（持仓未结 + 已结累计）。 */
   funding?: V4FundingOverview;
   /** 智能挂单（Maker-First）执行质量与省费统计块。 */
   execution?: V4ExecutionOverview;
+  /** 智能执行细分统计（紧急市价 / 逆向漂移封顶 / 部分成交拆解）。 */
+  executionBreakdown?: V4ExecutionBreakdown;
   /** 可选 AI 投委协同（Quantamental IC Co-Pilot）遥测块；未开启时省略。 */
   aiOverlay?: V4AiOverlayOverview;
+  /** 近期 AI 叠加层历史干预记录（7–14d 复盘与反事实校验）。 */
+  aiHistory?: V4AiHistoryEntry[];
+  /** 现持 vs 目标偏离清单（按偏离幅度排序，供驾驶舱直读）。 */
+  positionDeviations?: V4PositionDeviationItem[];
   /** 当前组合实时指标（0 权重同源计算）。 */
   metrics: {
     equityUsd: number;
@@ -3191,6 +3279,9 @@ export interface V4PortfolioOverview {
   allocations: V4AllocationOverviewItem[];
   lastUpdatedAt: string | null;
 }
+
+/** @public 公共契约别名：`/v4-state` 响应视图（与 `V4PortfolioOverview` 完全等价）。 */
+export type PortfolioQuantStateView = V4PortfolioOverview;
 
 /* -------------------------------------------------------------------------- */
 /*  动量狙击（momentum_sniper · v2.0）只读态势视图                              */
@@ -3247,6 +3338,82 @@ export interface SniperPendingEntryView {
   placedAt: string;
   elapsedMinutes: number;
   maxWaitMinutes: number;
+  /** 现价距限价成交位的实时百分比距离（% 价格，非负；越小越接近回踩成交）。 */
+  distToFillPct?: number | null;
+  /** 现价距 TP1 踏空撤销线的实时百分比距离（% 价格，正数表示尚未越过踏空线）。 */
+  distToTp1Pct?: number | null;
+  /** 现价距 SL 失效撤销线的实时百分比距离（% 价格，正数表示仍在安全侧）。 */
+  distToSlPct?: number | null;
+}
+
+/** 动量狙击 BTC 大盘共振快照视图（支持 4H/1H/15m 三周期方向与急砸/逼空告警）。 */
+export interface SniperBtcContextView {
+  price: number;
+  chg15mPct: number;
+  chg1hPct: number;
+  bias4h?: 'B' | 'S' | 'M';
+  bias1h: 'B' | 'S' | 'M';
+  bias15m: 'B' | 'S' | 'M';
+  tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
+}
+
+/** 动量狙击活跃观察/结构化条件唤醒器（WAIT / REJECT）视图。 */
+export interface SniperWatchNoteView {
+  symbol: string;
+  side: PositionSide;
+  note: string;
+  price: number;
+  at: string;
+  atMs?: number;
+  action?: 'wait' | 'reject';
+  /** 结构化 1s WS 条件触发价（穿价即刻唤醒 AI 指挥官）。 */
+  triggerPrice?: number | null;
+  /** 穿价方向：`'above'` 表示涨破 `triggerPrice` 触发，`'below'` 表示跌破 `triggerPrice` 触发。 */
+  triggerSide?: 'above' | 'below' | null;
+  /** 观察失效价（跌破/涨破该价自动撤销等待单观察）。 */
+  invalidatePrice?: number | null;
+  /** 同币剩余唤醒冷却秒数（`0` 表示冷却已过、可随时触发）。 */
+  cooldownRemainingSec?: number | null;
+}
+
+/** 动量狙击持久化多轮上下文记忆水位与压缩状态视图。 */
+export interface SniperContextMemoryView {
+  turnCount: number;
+  compactedTurnCount: number;
+  hasCompactedSummary: boolean;
+  totalWakeups: number;
+  lastWakeTrigger: string | null;
+  lastWakeAt: string | null;
+  /** 当前活跃上下文窗口字符数（对照压缩阈值 `maxChars`）。 */
+  activeChars?: number;
+  /** 触发滚动压缩的字符数预算上限（默认 48,000）。 */
+  maxChars?: number;
+  /** 最近一次滚动压缩时间戳（epoch 毫秒，未压缩过为 `0` 或 `null`）。 */
+  lastCompactedAtMs?: number | null;
+  /** 当前活跃上下文窗口消息条数（对应 `messages.length`）。 */
+  activeMessages?: number;
+  /** 触发滚动压缩的消息条数预算上限（默认 32，可选）。 */
+  maxMessages?: number;
+}
+
+/** 动量狙击单窗口（24h 或累计）Token 用量、缓存命中率与估算成本统计。 */
+export interface SniperTokenUsageWindow {
+  totalCycles?: number;
+  meteredCycles?: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  /** 缓存命中率（0..100%，`promptTokens === 0` 时为 `null`）。 */
+  hitRatePct: number | null;
+  /** 按模型价目估算成本（USD，未定价模型时为 `null`）。 */
+  costUsd: number | null;
+}
+
+/** 动量狙击 24h 与历史累计 Token / 缓存 / 成本统计块（0 REST 权重）。 */
+export interface SniperTokenStatsView {
+  last24h: SniperTokenUsageWindow;
+  total: SniperTokenUsageWindow;
 }
 
 /** 动量狙击全市场 Top-60 两段式 A+ 雷达候选及其 6 点微观盘口/AI 指挥官/风控审核结果。 */
@@ -3306,15 +3473,10 @@ export interface SniperOverview {
   /** 事件驱动架构参数：后台 0-Token 雷达扫描间隔（秒，固定 180s）与整点播报间隔（分钟，默认 60m）。 */
   radarIntervalSeconds?: number;
   reportIntervalMinutes?: number;
-  /** 持久化多轮上下文记忆状态（连续对话轮数、历史压缩次数、是否含长期压缩摘要）。 */
-  contextMemory?: {
-    turnCount: number;
-    compactedTurnCount: number;
-    hasCompactedSummary: boolean;
-    totalWakeups: number;
-    lastWakeTrigger: string | null;
-    lastWakeAt: string | null;
-  };
+  /** 持久化多轮上下文记忆状态（连续对话轮数、字符水位、历史压缩次数与是否含长期压缩摘要）。 */
+  contextMemory?: SniperContextMemoryView;
+  /** 24h 与累计 Token 消耗、缓存命中率与估算成本遥测块（0 REST 权重）。 */
+  tokenStats?: SniperTokenStatsView;
   /** 风险引擎实时运行档位：连续 ≥2 笔全损自动进入 `COOLDOWN_TURBO`（2.0%），1 笔 ≥+0.5R 盈利立即恢复 `NORMAL_TURBO`。 */
   riskMode: 'NORMAL_TURBO' | 'COOLDOWN_TURBO';
   cooldownActive: boolean;
@@ -3329,17 +3491,16 @@ export interface SniperOverview {
   pendingEntriesCount: number;
   freeRolledCount: number;
   maxPositions: number;
-  btcContext: {
-    price: number;
-    chg15mPct: number;
-    chg1hPct: number;
-    bias1h: 'B' | 'S' | 'M';
-    bias15m: 'B' | 'S' | 'M';
-    tapeAlert: 'none' | 'dump_guard' | 'squeeze_guard';
-  } | null;
+  btcContext: SniperBtcContextView | null;
   positions: SniperPositionPlanView[];
   pendingEntries: SniperPendingEntryView[];
   radarCandidates: SniperRadarCandidateView[];
+  /** AI 指挥官自进化沉淀的持久化实盘守则（`lessons.md`）。 */
+  lessons?: string[];
+  /** AI 指挥官自主标记的永久排雷黑名单。 */
+  excludedSymbols?: string[];
+  /** 活跃观察与结构化 1s WS 条件触发器列表（WAIT / REJECT）。 */
+  watchNotes?: SniperWatchNoteView[];
   /** 近期持久化交易日记与整点播报（跨压缩保留）。 */
   journal?: SniperJournalEntryView[];
   stats: {
@@ -3358,3 +3519,6 @@ export interface SniperOverview {
   lastScanAt: string | null;
   lastUpdatedAt: string | null;
 }
+
+/** @public 公共契约别名：`/sniper-state` 响应视图（与 `SniperOverview` 完全等价）。 */
+export type SniperStateView = SniperOverview;

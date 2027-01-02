@@ -4,11 +4,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after, before, beforeEach, describe } from 'node:test';
 import {
+  buildMomentumSniperDefaultConfig,
   buildPortfolioQuantDefaultConfig,
   defaultStrategyConfig,
   type Decision,
   type MarketSnapshot,
+  type PortfolioQuantStateView,
+  type SniperStateView,
 } from '@aq/shared';
+import { MarketPulseTracker } from '../radar/marketPulse.js';
 import { BinanceMarketData, type BookTickerSnapshot } from '../binance/market.js';
 import { BinanceBroker, type ExchangePosition, type PlaceOrderRequest, type PlacedOrder } from '../binance/broker.js';
 import type { BinanceRest } from '../binance/rest.js';
@@ -3565,4 +3569,660 @@ test('★★★ P1 回归：Gate.io 机器人严禁读取或订阅币安 SharedM
     closeDb();
     rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+/* -------------------------------------------------------------------------- */
+/*  8. Stage 2A Regression Tests: Rule B2 Pulse Wiring + Margin Reclamation   */
+/* -------------------------------------------------------------------------- */
+
+test('★★★ P0-2：MarketPulseTracker.getSymbolPulseWindow 精确按游标聚合滚动成交额增量与高低价（零重复计账、零下单前污染）', () => {
+  const tracker = new MarketPulseTracker();
+  const t0 = Date.UTC(2027, 0, 2, 4, 0, 0);
+
+  // 下单前历史帧（含一次低至 67990 的旧成交）
+  tracker.ingestBatch(
+    [{ s: 'BTCUSDT', c: '67990.0', o: '68000', h: '68100', l: '67900', q: '1000000000', E: t0 }],
+    t0,
+  );
+  tracker.ingestBatch(
+    [{ s: 'BTCUSDT', c: '68000.0', o: '68000', h: '68100', l: '67900', q: '1000040000', E: t0 + 1_000 }],
+    t0 + 1_000,
+  );
+
+  // 滚动窗口读取（默认 5s）
+  const winAll = tracker.getSymbolPulseWindow('btcusdt', { windowMs: 5_000, nowMs: t0 + 1_500 });
+  assert.ok(winAll);
+  assert.equal(winAll.deltaQuoteVolUsd, 40_000);
+  assert.equal(winAll.minTradePrice, 67_990);
+  assert.equal(winAll.maxTradePrice, 68_000);
+  assert.equal(winAll.frameCount, 2);
+
+  // 锚定下单游标（sinceSeq = winAll.cursorSeq）：无新帧时必须返回 0 增量与 null 高低价
+  const emptyAfter = tracker.getSymbolPulseWindow('BTCUSDT', {
+    sinceSeq: winAll.cursorSeq,
+    nowMs: t0 + 2_000,
+  });
+  assert.ok(emptyAfter);
+  assert.equal(emptyAfter.frameCount, 0);
+  assert.equal(emptyAfter.deltaQuoteVolUsd, 0);
+  assert.equal(emptyAfter.minTradePrice, null);
+  assert.equal(emptyAfter.maxTradePrice, null);
+
+  // 下单后新到两帧（同秒内瞬时下探 67999.8 后弹回 68000.1，累计成交额 +$85k）
+  tracker.ingestBatch(
+    [{ s: 'BTCUSDT', c: '67999.8', o: '68000', h: '68100', l: '67900', q: '1000090000', E: t0 + 2_500 }],
+    t0 + 2_500,
+  );
+  tracker.ingestBatch(
+    [{ s: 'BTCUSDT', c: '68000.1', o: '68000', h: '68100', l: '67900', q: '1000125000', E: t0 + 3_000 }],
+    t0 + 3_000,
+  );
+
+  const delta1 = tracker.getSymbolPulseWindow('BTCUSDT', {
+    sinceSeq: emptyAfter.cursorSeq,
+    nowMs: t0 + 3_100,
+  });
+  assert.ok(delta1);
+  assert.equal(delta1.frameCount, 2);
+  assert.equal(delta1.deltaQuoteVolUsd, 85_000);
+  assert.equal(delta1.minTradePrice, 67_999.8, '必须精准保留帧间低点，且绝不混入下单前的 67990');
+  assert.equal(delta1.maxTradePrice, 68_000.1);
+  assert.equal(delta1.lastPrice, 68_000.1);
+
+  // 二次轮询推进游标后绝不重复计账
+  const delta2 = tracker.getSymbolPulseWindow('BTCUSDT', {
+    sinceSeq: delta1.cursorSeq,
+    nowMs: t0 + 3_300,
+  });
+  assert.ok(delta2);
+  assert.equal(delta2.frameCount, 0);
+  assert.equal(delta2.deltaQuoteVolUsd, 0);
+});
+
+test('★★★ P0-2：模拟盘 1-tick 主流币 BTCUSDT 经 readPaperTick + WS onBookTickerUpdate 激活 Rule B2 (queue_cleared) 与帧间高低水位检测', async () => {
+  const cfg = defaultStrategyConfig();
+
+  // Case A：readPaperTick 接通 MarketPulseTracker，1-tick 价差（68000.0 / 68000.1）绝不穿价，靠真实触价成交额清空队头触发 Rule B2
+  // 队头深度：bidQty=0.5 BTC @ 68000 = $34,000；orderNotional = 0.01 * 68000 = $680 → queueAhead = $34,680；
+  // 均衡 OBI=0 → directionalShare = 0.5 → 需累计触价成交额 >= $69,360 才触发 queue_cleared！
+  const pulseA = new MarketPulseTracker();
+  const baseNowA = Date.now();
+  // 下单前先喂一帧含极低旧价 67500 的历史帧，验证绝不会污染下单后的水位！
+  pulseA.ingestBatch(
+    [{ s: 'BTCUSDT', c: '67500.0', o: '68000', h: '68100', l: '67400', q: '500000000', E: baseNowA - 2_000 }],
+    baseNowA - 2_000,
+  );
+  pulseA.ingestBatch(
+    [{ s: 'BTCUSDT', c: '68000.1', o: '68000', h: '68100', l: '67400', q: '500010000', E: baseNowA - 500 }],
+    baseNowA - 500,
+  );
+
+  let sleepStepA = 0;
+  let marketFallbackA = false;
+  const resA = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: true,
+      broker: makeBaseBroker({
+        isDryRun: true,
+        placeOrder: async () => {
+          marketFallbackA = true;
+          throw new Error('Rule B2 应以 Maker 成交，绝不回落 MARKET');
+        },
+      }),
+      market: makeBaseMarket(async () => ({
+        bidPrice: 68_000.0,
+        askPrice: 68_000.1,
+        bidQty: 0.5,
+        askQty: 0.5,
+      })),
+      registry: makeRegistry(),
+      effectiveConfig: () => cfg,
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0,
+      marketPulseTracker: pulseA,
+      paperPollMs: 10,
+      sleep: async () => {
+        sleepStepA += 1;
+        const ts = baseNowA + sleepStepA * 10;
+        if (sleepStepA === 1) {
+          // 首次触价 +$30k（share=0.5 → +$15k < $34,680，尚在排队）
+          pulseA.ingestBatch(
+            [{ s: 'BTCUSDT', c: '68000.0', o: '68000', h: '68100', l: '67400', q: '500040000', E: ts }],
+            ts,
+          );
+        } else if (sleepStepA === 2) {
+          // 第 2 拍无新成交，验证不重复累加之前 $30k
+        } else if (sleepStepA === 3) {
+          // 再来 +$45k 触价（累计有效消耗 $15k + $22.5k = $37.5k >= $34,680 → Rule B2 queue_cleared 确定性成交！）
+          pulseA.ingestBatch(
+            [{ s: 'BTCUSDT', c: '68000.0', o: '68000', h: '68100', l: '67400', q: '500085000', E: ts }],
+            ts,
+          );
+        }
+      },
+    },
+    {
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantity: 0.01,
+      purpose: 'entry',
+      reduceOnly: false,
+      leverage: 2,
+      fallbackPrice: 68_000.0,
+      patienceMs: 200,
+    },
+  );
+  assert.equal(marketFallbackA, false);
+  assert.equal(sleepStepA, 3, '第 1 拍未清队、第 2 拍无新量不重算、第 3 拍清队瞬间必须正好第 3 拍成交');
+  assert.equal(resA.outcome, 'maker_full');
+  assert.equal(resA.avgPrice, 68_000.0);
+  assert.ok(Math.abs(resA.totalFee - 680 * PAPER_MAKER_FEE_RATE) < 1e-9);
+
+  // Case B：WS onBookTickerUpdate 实时回调路径同样接通 MarketPulseTracker，帧间低水位 minTradePrice 瞬间唤醒成交
+  const streamsB = new SharedMarketStreams();
+  const pulseB = new MarketPulseTracker();
+  const nowB = Date.now();
+  streamsB.ingestBookTicker({
+    s: 'BTCUSDT',
+    b: '68000.0',
+    B: '1.0',
+    a: '68000.1',
+    A: '1.0',
+    E: nowB,
+    T: nowB,
+  });
+  pulseB.ingestBatch(
+    [{ s: 'BTCUSDT', c: '68000.1', o: '68000', h: '68100', l: '67900', q: '800000000', E: nowB }],
+    nowB,
+  );
+
+  // 20ms 后推送瞬时下探 67999.9 又迅速弹回 68000.1 的两帧脉冲 + 1 帧 BBO 更新（BBO 仍维持 68000.0/68000.1 未穿价），
+  // 验证 onBookTickerUpdate 消费 minTradePrice=67999.9 < 68000.0 零轮询瞬间唤醒成交！
+  setTimeout(() => {
+    const t = Date.now();
+    pulseB.ingestBatch(
+      [{ s: 'BTCUSDT', c: '67999.9', o: '68000', h: '68100', l: '67900', q: '800005000', E: t }],
+      t,
+    );
+    pulseB.ingestBatch(
+      [{ s: 'BTCUSDT', c: '68000.1', o: '68000', h: '68100', l: '67900', q: '800008000', E: t + 1 }],
+      t + 1,
+    );
+    streamsB.ingestBookTicker({
+      s: 'BTCUSDT',
+      b: '68000.0',
+      B: '1.0',
+      a: '68000.1',
+      A: '1.0',
+      E: t + 2,
+      T: t + 2,
+    });
+  }, 20);
+
+  const tStartB = Date.now();
+  const resB = await executeSmartOrder(
+    {
+      traderId: 1,
+      isDryRun: true,
+      broker: makeBaseBroker({ isDryRun: true, getMarkPrice: async () => 68_000.0 }),
+      market: makeBaseMarket(async () => ({
+        bidPrice: 68_000.0,
+        askPrice: 68_000.1,
+        bidQty: 1.0,
+        askQty: 1.0,
+      })),
+      registry: makeRegistry(),
+      effectiveConfig: () => cfg,
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0,
+      sharedStreams: streamsB,
+      marketPulseTracker: pulseB,
+      paperPollMs: 1_500, // 故意拉长轮询间隔，证明由 WS onBookTickerUpdate + pulse 水位瞬时唤醒！
+    },
+    {
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantity: 0.01,
+      purpose: 'entry',
+      reduceOnly: false,
+      leverage: 2,
+      fallbackPrice: 68_000.0,
+      patienceMs: 3_000,
+    },
+  );
+  const elapsedB = Date.now() - tStartB;
+  assert.equal(resB.outcome, 'maker_full');
+  assert.ok(elapsedB < 500, `WS onBookTickerUpdate 应立即消费帧间 minTradePrice 唤醒（<<1500ms），实耗 ${elapsedB}ms`);
+});
+
+test('★★★ P1-2：executeConcurrentMakerBatch 前序腿因 open_prep_skipped / entry_drift_capped / 异常 / 部分成交退还预扣保证金并透传单腿限额，防止尾腿饿死', async () => {
+  const reg = new SymbolRegistry(
+    ['LEG1USDT', 'LEG2USDT', 'LEG3USDT', 'LEG4USDT', 'LEG5USDT'].map((symbol) => ({
+      symbol,
+      baseAsset: symbol.replace('USDT', ''),
+      quoteAsset: 'USDT',
+      status: 'TRADING',
+      pricePrecision: 2,
+      quantityPrecision: 1,
+      tickSize: 0.01,
+      stepSize: 0.1,
+      minQty: 0.1,
+      maxQty: 10000,
+      minNotional: 5,
+      contractSize: 1,
+    })),
+  );
+
+  // 每腿名义 $100 @ 2x × 1.02 缓冲 = $51 保证金。
+  // 保证金池仅 $105（仅够同时在途 2 腿 = $102）：
+  //   - LEG1：onBeforeLeg 返回 open_prep_skipped → 立即退还 $51；
+  //   - LEG2：盘中逆向飙升 +80bp 触发 entry_drift_capped（0 成交）→ 立即退还 $51；
+  //   - LEG3：正常 Maker 全成（消耗 $51）；
+  //   - LEG4（尾腿 1）：旧逻辑会直接被判 insufficient_pre_reserved_margin 饿死！新逻辑吃到退还保证金成功全成！
+  //   - LEG5（尾腿 2）：LEG3 + LEG4 已耗 $102，余 $3 < $51 → 最终仍精确拦截 insufficient_pre_reserved_margin，严防 -2019！
+  const bus = new OrderFillBus();
+  bus.setUserStreamLive(99, true);
+  const bboReads = new Map<string, number>();
+  const beforeLimits = new Map<string, { reserved?: number; maxLeg?: number; remaining?: number }>();
+
+  const broker = makeBaseBroker({
+    placeOrder: async (req) => {
+      const id = `M-${req.symbol}`;
+      if (req.symbol === 'LEG2USDT') {
+        // LEG2 保持 NEW 直至窗口结束，由 markPrice=100.80 (+80bp > 55bp) 触发 entry_drift_capped
+        return makePlacedOrder({
+          id,
+          clientId: req.clientOrderId ?? id,
+          symbol: req.symbol,
+          side: req.side,
+          type: 'LIMIT',
+          status: 'NEW',
+          price: req.price,
+        });
+      }
+      // LEG3 / LEG4 8ms 后通过 WS 全成
+      setTimeout(() => {
+        bus.publishOrderUpdate(99, {
+          e: 'ORDER_TRADE_UPDATE',
+          E: Date.now(),
+          T: Date.now(),
+          o: {
+            s: req.symbol,
+            c: req.clientOrderId ?? id,
+            S: req.side,
+            o: 'LIMIT',
+            f: 'GTX',
+            q: String(req.quantity),
+            p: String(req.price),
+            ap: String(req.price),
+            sp: '0',
+            x: 'TRADE',
+            X: 'FILLED',
+            i: id,
+            l: String(req.quantity),
+            z: String(req.quantity),
+            L: String(req.price),
+            n: '0.02',
+            N: 'USDT',
+            T: Date.now(),
+            t: `T-${id}`,
+            b: '0',
+            a: '0',
+            m: true,
+            R: false,
+            wt: 'MARK_PRICE',
+            ot: 'LIMIT',
+            ps: 'BOTH',
+            cp: false,
+            AP: '0',
+            cr: '0',
+            rp: '0',
+            pP: false,
+            si: 0,
+            ss: 0,
+            V: 'NONE',
+            pm: 'NONE',
+            gtd: 0,
+          },
+        });
+      }, 8);
+      return makePlacedOrder({
+        id,
+        clientId: req.clientOrderId ?? id,
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    cancelOrder: async () => true,
+    getOrder: async (sym, id) =>
+      makeOrderResponse({
+        orderId: id,
+        symbol: sym,
+        side: 'BUY',
+        status: 'CANCELED',
+        executedQty: '0',
+        origQty: '1',
+        price: '100',
+      }),
+    getMarkPrice: async (sym) => (sym === 'LEG2USDT' ? 100.8 : 100),
+  });
+
+  const market = makeBaseMarket(async (sym) => {
+    const n = (bboReads.get(sym) ?? 0) + 1;
+    bboReads.set(sym, n);
+    if (sym === 'LEG2USDT' && n >= 2) {
+      return { bidPrice: 100.8, askPrice: 100.85, bidQty: 50, askQty: 50 };
+    }
+    return { bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 };
+  });
+
+  const batchRes = await executeConcurrentMakerBatch(
+    {
+      traderId: 99,
+      isDryRun: false,
+      broker,
+      market,
+      registry: reg,
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.02,
+      orderFillBus: bus,
+      repegIntervalMs: 15,
+      userStreamRestFallbackMs: 15,
+    },
+    ['LEG1USDT', 'LEG2USDT', 'LEG3USDT', 'LEG4USDT', 'LEG5USDT'].map((symbol) => ({
+      id: `id-${symbol}`,
+      input: {
+        symbol,
+        side: 'BUY' as const,
+        quantity: 1,
+        purpose: 'entry' as const,
+        reduceOnly: false,
+        leverage: 2,
+        fallbackPrice: 100,
+      },
+    })),
+    {
+      batchPatienceMs: 60,
+      availableMarginUsd: 105,
+      marginReserveBuffer: 1.02,
+      onBeforeLeg: async (leg, beforeCtx) => {
+        beforeLimits.set(leg.input.symbol, {
+          reserved: beforeCtx.reservedMarginUsd,
+          maxLeg: beforeCtx.maxLegMarginUsd,
+          remaining: beforeCtx.remainingMarginUsd,
+        });
+        if (leg.input.symbol === 'LEG1USDT') {
+          return { proceed: false, skipReason: 'open_prep_skipped' };
+        }
+        return { proceed: true };
+      },
+    },
+  );
+
+  const bySym = new Map(batchRes.legs.map((l) => [l.symbol, l]));
+  assert.equal(bySym.get('LEG1USDT')?.status, 'skipped');
+  assert.equal(bySym.get('LEG1USDT')?.skipReason, 'open_prep_skipped');
+  assert.equal(bySym.get('LEG2USDT')?.status, 'skipped');
+  assert.equal(bySym.get('LEG2USDT')?.skipReason, 'entry_drift_capped');
+  assert.equal(bySym.get('LEG3USDT')?.status, 'ok', 'LEG1 退还 $51 后 LEG3 必须立即发射并成交');
+  assert.equal(bySym.get('LEG4USDT')?.status, 'ok', 'LEG2 漂移跳过退还 $51 后尾腿 LEG4 必须被唤醒并成交，绝不饿死');
+  assert.equal(bySym.get('LEG5USDT')?.status, 'skipped');
+  assert.equal(bySym.get('LEG5USDT')?.skipReason, 'insufficient_pre_reserved_margin');
+  assert.equal(batchRes.summary.okLegs, 2);
+  assert.equal(batchRes.summary.refundedMarginUsd, 102, 'LEG1 ($51) + LEG2 ($51) 合计应退还 $102');
+
+  // 验证逐腿限额精确透传给 onBeforeLeg
+  assert.equal(beforeLimits.get('LEG1USDT')?.maxLeg, 51);
+  assert.equal(beforeLimits.get('LEG3USDT')?.maxLeg, 51);
+  assert.equal(beforeLimits.get('LEG4USDT')?.reserved, 51);
+
+  // Case B：前序腿异常抛错 + 部分成交（maker_partial_only）时同样精确退还未用保证金，解救尾腿
+  // 保证金池 $80（buffer=1.02）：
+  //   - ERRLEG（$100 @ 2x → 预扣 $51）：placeOrder 抛错 → 立即 100% 退还 $51；
+  //   - PARTLEG（$100 @ 2x → 预扣 $51，余 $29）：仅成交 0.4（名义 $40 → 实耗 $20.4，退还 $30.6 → 余 $59.6）；
+  //   - TAILLEG（$100 @ 2x → 需 $51 <= $59.6）：原本被堵在队列，拿到 PARTLEG 退还的 $30.6 后立即发射并全成！
+  const reg2 = new SymbolRegistry(
+    ['ERRLEGUSDT', 'PARTLEGUSDT', 'TAILLEGUSDT'].map((symbol) => ({
+      symbol,
+      baseAsset: symbol.replace('USDT', ''),
+      quoteAsset: 'USDT',
+      status: 'TRADING',
+      pricePrecision: 2,
+      quantityPrecision: 1,
+      tickSize: 0.01,
+      stepSize: 0.1,
+      minQty: 0.1,
+      maxQty: 10000,
+      minNotional: 70, // 余量 0.6 * $100 = $60 < $70 → PARTLEG 形成 maker_partial_only 不追市价
+      contractSize: 1,
+    })),
+  );
+  const canceled2 = new Set<string>();
+  const broker2 = makeBaseBroker({
+    placeOrder: async (req) => {
+      if (req.symbol === 'ERRLEGUSDT') {
+        throw new Error('Binance -2019: Margin is insufficient');
+      }
+      if (req.symbol === 'TAILLEGUSDT') {
+        return makePlacedOrder({
+          id: 'T-OK',
+          clientId: req.clientOrderId ?? 't-ok',
+          symbol: req.symbol,
+          side: req.side,
+          type: 'LIMIT',
+          status: 'FILLED',
+          executedQty: req.quantity ?? 0,
+          avgPrice: 100,
+          price: req.price,
+        });
+      }
+      return makePlacedOrder({
+        id: 'P-1',
+        clientId: req.clientOrderId ?? 'p-1',
+        symbol: req.symbol,
+        side: req.side,
+        type: 'LIMIT',
+        status: 'NEW',
+        price: req.price,
+      });
+    },
+    cancelOrder: async (_s, id) => {
+      canceled2.add(String(id));
+      return true;
+    },
+    getOrder: async (sym, id) =>
+      makeOrderResponse({
+        orderId: id,
+        symbol: sym,
+        side: 'BUY',
+        status: canceled2.has(String(id)) ? 'CANCELED' : 'PARTIALLY_FILLED',
+        executedQty: '0.4',
+        avgPrice: '100',
+        origQty: '1',
+        price: '100',
+      }),
+    getMarkPrice: async () => 100,
+  });
+
+  const res2 = await executeConcurrentMakerBatch(
+    {
+      traderId: 100,
+      isDryRun: false,
+      broker: broker2,
+      market: makeBaseMarket(async () => ({ bidPrice: 100.0, askPrice: 100.05, bidQty: 50, askQty: 50 })),
+      registry: reg2,
+      effectiveConfig: () => defaultStrategyConfig(),
+      emit: () => {},
+      recordOrder: () => {},
+      feeForOrder: async () => 0.01,
+      repegIntervalMs: 15,
+      userStreamRestFallbackMs: 10,
+    },
+    ['ERRLEGUSDT', 'PARTLEGUSDT', 'TAILLEGUSDT'].map((symbol) => ({
+      id: `id-${symbol}`,
+      input: {
+        symbol,
+        side: 'BUY' as const,
+        quantity: 1,
+        purpose: 'entry' as const,
+        reduceOnly: false,
+        leverage: 2,
+        fallbackPrice: 100,
+      },
+    })),
+    {
+      batchPatienceMs: 40,
+      availableMarginUsd: 80,
+      marginReserveBuffer: 1.02,
+    },
+  );
+  const bySym2 = new Map(res2.legs.map((l) => [l.symbol, l]));
+  assert.equal(bySym2.get('ERRLEGUSDT')?.status, 'failed');
+  assert.equal(bySym2.get('PARTLEGUSDT')?.status, 'ok');
+  assert.equal(bySym2.get('PARTLEGUSDT')?.result?.outcome, 'maker_partial_only');
+  assert.equal(bySym2.get('TAILLEGUSDT')?.status, 'ok', '前序腿抛错+部分成交退还未用保证金后，尾腿必须成功执行');
+  // ERRLEG 退 $51 + PARTLEG 退 ($51 - $20.4 = $30.6) = $81.6
+  assert.equal(res2.summary.refundedMarginUsd, 81.6);
+});
+
+test('★★★ Stage 2A 共享契约核验：sniper 默认超时对齐 + 清理 v4 残留死字段 + /v4-state 与 /sniper-state 新扩展类型兼容', () => {
+  const sniperCfg = buildMomentumSniperDefaultConfig('balanced');
+  assert.equal(sniperCfg.riskControl.pendingEntryTimeoutMinutes, 0, '狙击模式必须关闭通用 30m 限价超时');
+  assert.equal(sniperCfg.sniperAiConfirm?.timeoutSeconds, 240, '狙击 AI 指挥官超时必须对齐 240s');
+
+  const v4Cfg = buildPortfolioQuantDefaultConfig('adaptive');
+  assert.equal(v4Cfg.sniperAiConfirm, undefined, '组合量化默认配置不得残留死字段 sniperAiConfirm');
+
+  // 编译与运行时形态检查：新可选扩展字段向后兼容
+  const v4Extras: Pick<
+    PortfolioQuantStateView,
+    'effectiveBudgetShares' | 'sleeveAttribution' | 'aiHistory' | 'executionBreakdown' | 'positionDeviations'
+  > = {
+    effectiveBudgetShares: { carry: 0.4, trend: 0.28, csmom: 0.16, flow_attn: 0.16 },
+    sleeveAttribution: [
+      {
+        sleeveId: 'carry',
+        realizedGrossPnlUsd: 12.5,
+        realizedNetPnlUsd: 18.2,
+        fundingPnlUsd: 6.1,
+        feeUsd: 0.4,
+        feeToGrossPct: 3.2,
+        turnoverUsd: 4_200,
+        tradeCount: 14,
+      },
+    ],
+    aiHistory: [
+      {
+        evaluatedAtMs: 1_700_000_000_000,
+        status: 'applied',
+        eventTriggered: false,
+        portfolioRiskMultiplier: 0.85,
+        marketRegimeVerdict: 'defensive',
+        summary: '高波降杠杆',
+        vetoCount: 0,
+        cutCount: 1,
+        boostCount: 0,
+        adjustments: [],
+      },
+    ],
+    executionBreakdown: {
+      urgentMarketOrders: 1,
+      urgentMarketNotionalUsd: 100,
+      driftCappedCount: 2,
+      partialFillCount: 3,
+    },
+    positionDeviations: [
+      {
+        symbol: 'BTCUSDT',
+        source: 'trend',
+        targetNotionalUsd: 300,
+        currentNotionalUsd: 260,
+        deviationUsd: -40,
+        absDeviationUsd: 40,
+        deviationPct: 13.33,
+        inDeadband: true,
+        status: 'deadband',
+      },
+    ],
+  };
+  assert.equal(v4Extras.effectiveBudgetShares?.carry, 0.4);
+  assert.equal(v4Extras.executionBreakdown?.driftCappedCount, 2);
+
+  const sniperExtras: Pick<
+    SniperStateView,
+    'btcContext' | 'lessons' | 'excludedSymbols' | 'watchNotes' | 'contextMemory' | 'tokenStats' | 'pendingEntries'
+  > = {
+    btcContext: {
+      price: 88_000,
+      chg15mPct: 0.25,
+      chg1hPct: 0.8,
+      bias4h: 'B',
+      bias1h: 'B',
+      bias15m: 'B',
+      tapeAlert: 'none',
+    },
+    lessons: ['规避纸薄操纵币'],
+    excludedSymbols: ['RIVERUSDT'],
+    watchNotes: [
+      {
+        symbol: 'SOLUSDT',
+        side: 'long',
+        note: '等待回踩突破位',
+        price: 180,
+        at: '2027-01-02T04:00:00.000Z',
+        action: 'wait',
+        triggerPrice: 181.2,
+        triggerSide: 'above',
+        invalidatePrice: 177.5,
+        cooldownRemainingSec: 0,
+      },
+    ],
+    contextMemory: {
+      turnCount: 8,
+      compactedTurnCount: 12,
+      hasCompactedSummary: true,
+      totalWakeups: 20,
+      lastWakeTrigger: 'radar_hit',
+      lastWakeAt: '2027-01-02T04:00:00.000Z',
+      activeChars: 16_200,
+      maxChars: 48_000,
+      lastCompactedAtMs: 1_700_000_000_000,
+      activeMessages: 16,
+    },
+    tokenStats: {
+      last24h: { promptTokens: 500_000, cachedTokens: 450_000, hitRatePct: 90, costUsd: 0.12 },
+      total: { promptTokens: 1_500_000, cachedTokens: 1_350_000, hitRatePct: 90, costUsd: 0.36 },
+    },
+    pendingEntries: [
+      {
+        symbol: 'ETHUSDT',
+        side: 'long',
+        limitPrice: 3_200,
+        markPrice: 3_216,
+        qty: 0.5,
+        leverage: 6,
+        initialSl: 3_120,
+        tp1Price: 3_302,
+        tp2Price: 3_454,
+        initialRiskUsd: 40,
+        thesis: '回踩 EMA9',
+        placedAt: '2027-01-02T03:45:00.000Z',
+        elapsedMinutes: 15,
+        maxWaitMinutes: 120,
+        distToFillPct: 0.5,
+        distToTp1Pct: 2.67,
+        distToSlPct: 2.99,
+      },
+    ],
+  };
+  assert.equal(sniperExtras.btcContext?.bias4h, 'B');
+  assert.equal(sniperExtras.pendingEntries[0]?.distToFillPct, 0.5);
 });

@@ -54,9 +54,20 @@ interface MinuteBucket {
   deltaQuoteVol: number;
 }
 
+interface RecentPulseFrame {
+  seq: number;
+  atMs: number;
+  price: number;
+  deltaQuoteVolUsd: number;
+}
+
 interface SymbolPulseState {
   symbol: string;
   buckets: MinuteBucket[];
+  /** 最近短窗口（≤65s）逐帧脉冲，用于模拟盘 Maker Rule B2 排队消耗与高低水位精确读取。 */
+  recentFrames: RecentPulseFrame[];
+  frameSeq: number;
+  cumulativeQuoteVolUsd: number;
   lastPrice: number;
   open24h: number;
   high24h: number;
@@ -64,6 +75,39 @@ interface SymbolPulseState {
   quoteVolume24h: number;
   lastQuoteVolume24h: number;
   lastEventAtMs: number;
+}
+
+export interface SymbolPulseWindowQueryOptions {
+  /** 仅聚合严格晚于该时间戳（`atMs > sinceMs`）的脉冲帧（游标模式）。 */
+  sinceMs?: number;
+  /** 仅聚合严格大于该帧序号（`seq > sinceSeq`）的脉冲帧（比 `sinceMs` 更严格，同毫秒零漏算/零重算）。 */
+  sinceSeq?: number;
+  /** 未传 `sinceMs` / `sinceSeq` 时的回看滚动窗口（毫秒，默认 5,000ms）。 */
+  windowMs?: number;
+  /** 标的最新帧允许的最大新鲜度（毫秒，默认 15,000ms）；超时返回 `null`。 */
+  maxAgeMs?: number;
+  /** 当前时间戳（ms，缺省用 `Date.now()`）。 */
+  nowMs?: number;
+}
+
+export interface SymbolPulseWindowSnapshot {
+  symbol: string;
+  lastPrice: number;
+  lastEventAtMs: number;
+  /** 标的自追踪以来累计的正向滚动成交额计数器（USDT，单调不减）。 */
+  cumulativeQuoteVolUsd: number;
+  /** 本次查询窗口内聚合的正向滚动成交额增量（USDT，严格不重算）。 */
+  deltaQuoteVolUsd: number;
+  /** 本次查询窗口内观察到的最低成交价（无新帧时为 `null`）。 */
+  minTradePrice: number | null;
+  /** 本次查询窗口内观察到的最高成交价（无新帧时为 `null`）。 */
+  maxTradePrice: number | null;
+  /** 本次查询窗口内命中的脉冲帧数。 */
+  frameCount: number;
+  /** 本次快照推进到的最新帧时间戳（下一次作 `sinceMs`）。 */
+  cursorAtMs: number;
+  /** 本次快照推进到的最新帧序号（下一次作 `sinceSeq`）。 */
+  cursorSeq: number;
 }
 
 export interface MarketPulseSignal {
@@ -98,6 +142,8 @@ export interface MarketPulseStatus {
 }
 
 const MAX_BUCKETS_PER_SYMBOL = 20;
+const RECENT_PULSE_WINDOW_MS = 65_000;
+const MAX_RECENT_PULSE_FRAMES = 120;
 const STALE_SYMBOL_TTL_MS = 30 * 60_000;
 const FRESH_SIGNAL_MAX_AGE_MS = 3 * 60_000;
 const MIN_WARMUP_BUCKETS = 3;
@@ -169,6 +215,16 @@ export class MarketPulseTracker {
               deltaQuoteVol: 0,
             },
           ],
+          recentFrames: [
+            {
+              seq: 1,
+              atMs: eventMs,
+              price,
+              deltaQuoteVolUsd: 0,
+            },
+          ],
+          frameSeq: 1,
+          cumulativeQuoteVolUsd: 0,
           lastPrice: price,
           open24h: open24h > 0 ? open24h : price,
           high24h: high24h > 0 ? high24h : price,
@@ -197,6 +253,21 @@ export class MarketPulseTracker {
 
       // 24h 滚动成交额增量：新成交远大于 24h 前滚出量时呈明显正值，作为保守的瞬时成交额下界
       const deltaVol = Math.max(0, quoteVolume24h - st.lastQuoteVolume24h);
+      st.frameSeq += 1;
+      st.cumulativeQuoteVolUsd += deltaVol;
+      st.recentFrames.push({
+        seq: st.frameSeq,
+        atMs: eventMs,
+        price,
+        deltaQuoteVolUsd: deltaVol,
+      });
+      const recentCutoff = eventMs - RECENT_PULSE_WINDOW_MS;
+      while (
+        st.recentFrames.length > MAX_RECENT_PULSE_FRAMES ||
+        (st.recentFrames.length > 1 && st.recentFrames[0]!.atMs < recentCutoff)
+      ) {
+        st.recentFrames.shift();
+      }
       st.lastPrice = price;
       if (open24h > 0) st.open24h = open24h;
       if (high24h > 0) st.high24h = high24h;
@@ -371,6 +442,75 @@ export class MarketPulseTracker {
     return st.lastPrice;
   }
 
+  /**
+   * 读取单标的短窗口滚动成交额增量与周期高低价（0 REST 权重，供模拟盘 `PaperOrderBookMatcher` 激活 Rule B2 与高低水位检测）。
+   *
+   * - 传入 `sinceSeq`（或 `sinceMs`）作为游标时，严格仅聚合新增脉冲帧，避免高频轮询 / WS 回调重复计账，
+   *   同时杜绝把下单前的历史高低价误判为下单后的穿价；
+   * - 未传游标时按最近 `windowMs`（默认 5,000ms）滚动聚合；
+   * - 标的未追踪或帧龄超过 `maxAgeMs`（默认 15,000ms）返回 `null`。
+   */
+  getSymbolPulseWindow(
+    symbol: string,
+    options: SymbolPulseWindowQueryOptions = {},
+  ): SymbolPulseWindowSnapshot | null {
+    const key = symbol.trim().toUpperCase();
+    const st = this.states.get(key);
+    if (!st || !(st.lastPrice > 0)) return null;
+    const nowMs =
+      typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+        ? options.nowMs
+        : Date.now();
+    const maxAgeMs =
+      typeof options.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0
+        ? options.maxAgeMs
+        : 15_000;
+    if (nowMs - st.lastEventAtMs > maxAgeMs) return null;
+
+    const hasSinceSeq = typeof options.sinceSeq === 'number' && Number.isFinite(options.sinceSeq);
+    const hasSinceMs = typeof options.sinceMs === 'number' && Number.isFinite(options.sinceMs);
+    const windowMs =
+      typeof options.windowMs === 'number' && Number.isFinite(options.windowMs) && options.windowMs >= 0
+        ? options.windowMs
+        : 5_000;
+    const windowCutoffMs = nowMs - windowMs;
+
+    let deltaQuoteVolUsd = 0;
+    let minTradePrice: number | null = null;
+    let maxTradePrice: number | null = null;
+    let frameCount = 0;
+    let cursorAtMs = hasSinceMs ? options.sinceMs! : st.lastEventAtMs;
+    let cursorSeq = hasSinceSeq ? options.sinceSeq! : st.frameSeq;
+
+    for (const frame of st.recentFrames) {
+      const matched = hasSinceSeq
+        ? frame.seq > options.sinceSeq!
+        : hasSinceMs
+          ? frame.atMs > options.sinceMs!
+          : frame.atMs >= windowCutoffMs;
+      if (!matched) continue;
+      frameCount += 1;
+      deltaQuoteVolUsd += frame.deltaQuoteVolUsd;
+      if (minTradePrice === null || frame.price < minTradePrice) minTradePrice = frame.price;
+      if (maxTradePrice === null || frame.price > maxTradePrice) maxTradePrice = frame.price;
+      if (frame.atMs > cursorAtMs) cursorAtMs = frame.atMs;
+      if (frame.seq > cursorSeq) cursorSeq = frame.seq;
+    }
+
+    return {
+      symbol: st.symbol,
+      lastPrice: st.lastPrice,
+      lastEventAtMs: st.lastEventAtMs,
+      cumulativeQuoteVolUsd: st.cumulativeQuoteVolUsd,
+      deltaQuoteVolUsd,
+      minTradePrice,
+      maxTradePrice,
+      frameCount,
+      cursorAtMs,
+      cursorSeq,
+    };
+  }
+
   getStats(): {
     trackedSymbols: number;
     warmedSymbols: number;
@@ -460,6 +600,18 @@ export class BinanceMarketPulseStream {
   getFreshPrice(symbol: string, maxAgeMs = 15_000, nowMs = Date.now()): number | null {
     if (!this.running || this.stream?.currentState !== 'live') return null;
     return this.tracker.getFreshPrice(symbol, maxAgeMs, nowMs);
+  }
+
+  /**
+   * 从全市场免费 WS 脉冲流读取单标的短窗口滚动成交额增量与周期高低价（0 REST 权重）。
+   * 仅在连接 `live` 且帧龄达标时命中，未就绪或单测环境返回 `null` 无感回退。
+   */
+  getSymbolPulseWindow(
+    symbol: string,
+    options?: SymbolPulseWindowQueryOptions,
+  ): SymbolPulseWindowSnapshot | null {
+    if (!this.running || this.stream?.currentState !== 'live') return null;
+    return this.tracker.getSymbolPulseWindow(symbol, options);
   }
 
   getStatus(): MarketPulseStatus {
