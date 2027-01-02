@@ -54,12 +54,16 @@ import {
   trades as tradeStore,
 } from '../store/repositories.js';
 import {
+  appendV4AiHistory,
   buildV4RebalancePlan,
   clampAndApplyV4AiOverlay,
   computeCarrySleeveWeights,
   computeCsmomSleeveWeights,
   computeDailyVol4h,
   computeDualPodPortfolioRiskScaling,
+  computeEffectiveBudgetSharesFromScaledSleeves,
+  computeEffectiveMinNotionalUsd,
+  computeExAntePortfolioVol,
   computeFlowAttnSleeveWeights,
   computeMedianDailyDollarVol,
   computeOpenAccruedFundingSync,
@@ -74,6 +78,7 @@ import {
   normalizeV4ExchangeKey,
   readV4PortfolioState,
   recordToWeightMap,
+  recordV4SleeveAttributionEvent,
   selectV4Universe,
   summarizeKlineStatsForAi,
   V4_CTA_MAJORS,
@@ -88,14 +93,27 @@ import {
   type PersistedV4ExecutionStats,
   type PersistedV4PortfolioState,
   type PersistedV4RegimeSnapshot,
+  type PersistedV4ScaledSleeves,
+  type PersistedV4SleeveNumericMap,
   type V4AiCandidateBrief,
   type V4AiOverlayOutcome,
+  type V4SleeveId,
   type V4TargetAllocation,
   type V4UniverseCandidate,
 } from '../v4/index.js';
 import type { BrokerPort } from './brokerPort.js';
 import type { CycleFailurePhase } from './cycleFailures.js';
 import {
+  evaluateFourSleevePhaseLock,
+  evaluatePrimaryRebalanceSlot,
+  FUNDING_BLACKOUT_MAX_DELAY_MS,
+  FUNDING_BLACKOUT_POST_MS,
+  FUNDING_BLACKOUT_PRE_MS,
+  FUNDING_SETTLEMENT_INTERVAL_MS,
+  PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+} from './cycleSchedule.js';
+import {
+  PAPER_MAKER_FEE_RATE,
   V5_ENTRY_PATIENCE_MS,
   V5_EXIT_PATIENCE_MS,
   type SmartExecutionTelemetryEvent,
@@ -168,20 +186,35 @@ export interface PortfolioQuantCycleContext {
   isStopping?: () => boolean;
   /** 可选单轮调仓累计 Maker 挂单耐心总预算（默认 90s）；超额后剩余非紧急腿切换市价直达。 */
   makerPatienceBudgetMs?: number;
+  /** 可选预热交易所真实杠杆上限回调（缺省时自动按 `broker.getMaxLeverage` 首轮预热并缓存）。 */
+  prefetchLeverageCaps?: (symbols: readonly string[]) => Promise<void>;
+  /** 可选实时盘口微结构提供器（缺省在币安流下零权重读取共享 `@bookTicker` 缓存）。 */
+  getOrderBookMicrostructure?: (
+    symbol: string,
+  ) => { spreadBps: number | null; topDepthUsd: number | null } | null;
+  /** 可选短退避重试钩子：当本 `UTC 04:00` 槽位仍有引擎未补齐时通知宿主短退避同槽补齐。 */
+  requestShortRetry?: (delayMs: number, reason: string) => void;
 }
 
 /** 单轮 V4 多腿调仓累计 Maker 耐心上限（90s）：串行回退路径防 16–20 腿调仓把停机/守卫拖到 4–5 分钟。 */
 export const V4_CYCLE_MAKER_PATIENCE_BUDGET_MS = 90_000;
 
-/** V5 资金费冲击黑窗参数：8h 整点（00:00/08:00/16:00 UTC）前后 `[T-15s, T+20s]` 且 `|nextFundingRate| >= 5bp`。 */
-const FUNDING_SETTLEMENT_INTERVAL_MS = 8 * 3_600_000;
-const FUNDING_BLACKOUT_PRE_MS = 15_000;
-const FUNDING_BLACKOUT_POST_MS = 20_000;
+/** 异常资金费率门槛（5bp）：命中资金费黑窗与临近结算微排序。 */
 const FUNDING_SHOCK_RATE_THRESHOLD = 0.0005; // 5 bp
+/** 临近 8h 结算资金费平仓微排序观察窗（结算前 10 分钟）。 */
+export const FUNDING_MICRO_ORDER_WINDOW_MS = 10 * 60_000;
+/** 收息 `>= 5bp` 平仓腿允许延后等待至结算后 `T+20s` 的最大结算前剩余时长（90s）。 */
+export const FUNDING_RECEIVER_DEFER_MAX_WAIT_MS = 90_000;
+/** `UTC 04:00` 主调仓槽位定时器早触发容差（60s，防止微抖提前几秒漏判或双发）。 */
+const PRIMARY_SLOT_EARLY_TOLERANCE_MS = 60_000;
+/** 单引擎首轮失败的同轮短退避补齐间隔（生产 2s，测试环境 0ms）。 */
+const SLEEVE_IN_CYCLE_RETRY_DELAY_MS = 2_000;
+/** 启动/首轮预热 `leverageBracket` 的进程内缓存 TTL（6h）。 */
+const LEVERAGE_CAP_CACHE_TTL_MS = 6 * 3_600_000;
 
 /**
  * 纯函数判定是否命中资金费结算冲击黑窗（`[T-15s, T+20s]` around 00:00/08:00/16:00 UTC 且存在 `|nextFundingRate| >= 5bp` 标的）。
- * 返回需要等待的毫秒数（最大 20,000ms）；未命中返回 0。
+ * 返回需要等待的毫秒数（最大 `FUNDING_BLACKOUT_MAX_DELAY_MS = PRE + POST = 35,000ms`，绝不在 `T+8s` 冲击窗内醒来）；未命中返回 0。
  */
 export function computeFundingShockBlackoutDelayMs(
   nowMs: number,
@@ -216,9 +249,153 @@ export function computeFundingShockBlackoutDelayMs(
   }
   if (shockSymbols.length === 0) return { delayMs: 0, shockSymbols: [] };
   return {
-    delayMs: Math.min(FUNDING_BLACKOUT_POST_MS, Math.ceil(rawWaitMs)),
+    delayMs: Math.min(FUNDING_BLACKOUT_MAX_DELAY_MS, Math.ceil(rawWaitMs)),
     shockSymbols,
   };
+}
+
+/**
+ * 纯函数：由一档实时盘口快照计算点差（bps）与顶档双边深度（USDT）；缺失或非法时安全返回 `null`。
+ */
+export function computeOrderBookMicrostructure(
+  bbo: { bidPrice: number; askPrice: number; bidQty?: number; askQty?: number } | null | undefined,
+): { spreadBps: number | null; topDepthUsd: number | null } {
+  if (!bbo || !Number.isFinite(bbo.bidPrice) || !Number.isFinite(bbo.askPrice)) {
+    return { spreadBps: null, topDepthUsd: null };
+  }
+  if (!(bbo.bidPrice > 0) || !(bbo.askPrice >= bbo.bidPrice)) {
+    return { spreadBps: null, topDepthUsd: null };
+  }
+  const mid = (bbo.bidPrice + bbo.askPrice) / 2;
+  const spreadBps =
+    mid > 0 ? Math.round(((bbo.askPrice - bbo.bidPrice) / mid) * 10_000 * 100) / 100 : null;
+  const bidQty =
+    typeof bbo.bidQty === 'number' && Number.isFinite(bbo.bidQty) && bbo.bidQty > 0
+      ? bbo.bidQty
+      : 0;
+  const askQty =
+    typeof bbo.askQty === 'number' && Number.isFinite(bbo.askQty) && bbo.askQty > 0
+      ? bbo.askQty
+      : 0;
+  const topDepthUsd =
+    bidQty > 0 || askQty > 0
+      ? Math.round((bidQty * bbo.bidPrice + askQty * bbo.askPrice) * 100) / 100
+      : null;
+  return { spreadBps, topDepthUsd };
+}
+
+export interface FundingExitPartition {
+  /** 临近结算且付息 `>= 5bp` 的优先平仓/减仓腿（按付息率降序，抢在结算前平仓免付息）。 */
+  payerUrgentExits: Decision[];
+  /** 常规平仓/减仓腿（`|rate| < 5bp` 或非临近结算窗口）。 */
+  normalExits: Decision[];
+  /** 临近结算且收息 `>= 5bp` 的延后平仓/减仓腿（按收息率升序，延后至结算后 `T+20s` 平仓先收息）。 */
+  receiverDeferredExits: Decision[];
+  /** 若需显式等待至结算后 `T+20s` 再平收息仓，返回目标时间戳（ms）；否则返回 `null`。 */
+  deferUntilMs: number | null;
+}
+
+/**
+ * 纯函数（#312 P1-3 H2）：临近 8h 资金费结算（`00:00/08:00/16:00 UTC` 前 `<= windowMs`）时对 `|rate| >= 5bp` 平仓/减仓腿微排序：
+ * - 付息方（多头遇 `rate >= +5bp` 或空头遇 `rate <= -5bp`）归入 `payerUrgentExits` 优先结算前执行；
+ * - 收息方（多头遇 `rate <= -5bp` 或空头遇 `rate >= +5bp`）归入 `receiverDeferredExits`，
+ *   当距结算 `<= maxDeferWaitMs`（默认 90s）时延后至 `T + 20s` 结算后执行以落袋收息。
+ */
+export function partitionAndOrderExitsByFunding(input: {
+  exitDecisions: readonly Decision[];
+  nowMs: number;
+  openSideBySym: ReadonlyMap<string, 'long' | 'short'>;
+  getFundingRate: (symbol: string) => number | null | undefined;
+  windowMs?: number;
+  maxDeferWaitMs?: number;
+}): FundingExitPartition {
+  const { exitDecisions, nowMs, openSideBySym, getFundingRate } = input;
+  if (!Number.isFinite(nowMs) || exitDecisions.length === 0) {
+    return {
+      payerUrgentExits: [],
+      normalExits: [...exitDecisions],
+      receiverDeferredExits: [],
+      deferUntilMs: null,
+    };
+  }
+  const windowMs =
+    typeof input.windowMs === 'number' && Number.isFinite(input.windowMs) && input.windowMs > 0
+      ? input.windowMs
+      : FUNDING_MICRO_ORDER_WINDOW_MS;
+  const maxDeferWaitMs =
+    typeof input.maxDeferWaitMs === 'number' &&
+    Number.isFinite(input.maxDeferWaitMs) &&
+    input.maxDeferWaitMs > 0
+      ? input.maxDeferWaitMs
+      : FUNDING_RECEIVER_DEFER_MAX_WAIT_MS;
+
+  const prevSettlement = Math.floor(nowMs / FUNDING_SETTLEMENT_INTERVAL_MS) * FUNDING_SETTLEMENT_INTERVAL_MS;
+  const nextSettlement = prevSettlement + FUNDING_SETTLEMENT_INTERVAL_MS;
+  const msUntilNext = nextSettlement - nowMs;
+
+  if (!(msUntilNext > 0 && msUntilNext <= windowMs)) {
+    return {
+      payerUrgentExits: [],
+      normalExits: [...exitDecisions],
+      receiverDeferredExits: [],
+      deferUntilMs: null,
+    };
+  }
+
+  const payerScored: Array<{ decision: Decision; payRate: number; idx: number }> = [];
+  const normalExits: Decision[] = [];
+  const receiverScored: Array<{ decision: Decision; payRate: number; idx: number }> = [];
+
+  for (let i = 0; i < exitDecisions.length; i += 1) {
+    const decision = exitDecisions[i]!;
+    const sym = normalizeSymbol(decision.symbol) || decision.symbol;
+    const side: 'long' | 'short' | undefined =
+      decision.action === 'close_long'
+        ? 'long'
+        : decision.action === 'close_short'
+          ? 'short'
+          : openSideBySym.get(sym);
+    const rate = getFundingRate(sym);
+    if (!side || typeof rate !== 'number' || !Number.isFinite(rate)) {
+      normalExits.push(decision);
+      continue;
+    }
+    const signedPayRate = (side === 'long' ? 1 : -1) * rate;
+    if (signedPayRate >= FUNDING_SHOCK_RATE_THRESHOLD) {
+      payerScored.push({ decision, payRate: signedPayRate, idx: i });
+    } else if (signedPayRate <= -FUNDING_SHOCK_RATE_THRESHOLD) {
+      receiverScored.push({ decision, payRate: signedPayRate, idx: i });
+    } else {
+      normalExits.push(decision);
+    }
+  }
+
+  payerScored.sort((a, b) => (b.payRate !== a.payRate ? b.payRate - a.payRate : a.idx - b.idx));
+  receiverScored.sort((a, b) => (b.payRate !== a.payRate ? b.payRate - a.payRate : a.idx - b.idx));
+
+  const receiverDeferredExits = receiverScored.map((x) => x.decision);
+  const deferUntilMs =
+    receiverDeferredExits.length > 0 && msUntilNext <= maxDeferWaitMs
+      ? nextSettlement + FUNDING_BLACKOUT_POST_MS
+      : null;
+
+  return {
+    payerUrgentExits: payerScored.map((x) => x.decision),
+    normalExits,
+    receiverDeferredExits,
+    deferUntilMs,
+  };
+}
+
+/** 按 `traderId` 隔离缓存已预热的交易所杠杆上限（避免首轮 5x 子账号 7x 腿被单腿硬砍）。 */
+const warmedLeverageCapByTrader = new Map<
+  number,
+  Map<string, { cap: number | null; fetchedAtMs: number }>
+>();
+
+/** 单测隔离专用：清空 `portfolioQuantCycle` 进程内预热杠杆档位缓存。 */
+export function clearV4LeverageCapCacheForTest(): void {
+  warmedLeverageCapByTrader.clear();
 }
 
 /** 按交易所隔离缓存最近一次看到的标的最新资金费率（0 REST 权重供 `/v4-state` 估算日收息）。 */
@@ -297,8 +474,11 @@ function accumulateSmartExecutionStats(
   prev: PersistedV4ExecutionStats,
   events: readonly SmartExecutionTelemetryEvent[],
   nowMs: number,
+  extraCounts?: { driftCappedCount?: number; skippedOpenCount?: number },
 ): PersistedV4ExecutionStats {
-  if (events.length === 0) return prev;
+  const extraDrift = Math.max(0, Math.floor(extraCounts?.driftCappedCount ?? 0));
+  const extraSkippedOpen = Math.max(0, Math.floor(extraCounts?.skippedOpenCount ?? 0));
+  if (events.length === 0 && extraDrift === 0 && extraSkippedOpen === 0) return prev;
   let totalOrders = prev.totalOrders;
   let makerFills = prev.makerFills;
   let makerPartialFills = prev.makerPartialFills;
@@ -307,15 +487,17 @@ function accumulateSmartExecutionStats(
   let makerNotionalUsd = prev.makerNotionalUsd;
   let takerNotionalUsd = prev.takerNotionalUsd;
   let urgentMarketNotionalUsd = prev.urgentMarketNotionalUsd ?? 0;
+  let driftCappedCount = prev.driftCappedCount ?? 0;
+  let skippedOpenCount = prev.skippedOpenCount ?? 0;
   let estimatedFeeSavedUsd = prev.estimatedFeeSavedUsd;
 
   let batchMakerNotional = 0;
   let batchTotalNotional = 0;
   let batchMakerOrders = 0;
   let batchMakerEligible = 0;
+  let eventSkippedCount = 0;
 
   for (const ev of events) {
-    totalOrders += 1;
     const mNotional =
       Number.isFinite(ev.makerNotionalUsd) && ev.makerNotionalUsd > 0 ? ev.makerNotionalUsd : 0;
     const tNotional =
@@ -330,6 +512,12 @@ function accumulateSmartExecutionStats(
       estimatedFeeSavedUsd += ev.estimatedFeeSavedUsd;
     }
 
+    if (ev.outcome === 'skipped') {
+      eventSkippedCount += 1;
+      continue;
+    }
+
+    totalOrders += 1;
     if (ev.outcome === 'urgent_market') {
       urgentMarketOrders += 1;
       // 紧急市价单（V4_FLIP_CLOSE / V4_CLOSE_DUST 等）独立记入 urgentMarketNotionalUsd，绝不污染 Maker 成交率分母
@@ -356,6 +544,9 @@ function accumulateSmartExecutionStats(
     }
   }
 
+  driftCappedCount += Math.max(extraDrift, eventSkippedCount);
+  skippedOpenCount += extraSkippedOpen;
+
   const lastRebalanceMakerPct =
     batchTotalNotional > 0
       ? Math.round((batchMakerNotional / batchTotalNotional) * 1000) / 10
@@ -372,10 +563,87 @@ function accumulateSmartExecutionStats(
     makerNotionalUsd: Math.round(makerNotionalUsd * 100) / 100,
     takerNotionalUsd: Math.round(takerNotionalUsd * 100) / 100,
     urgentMarketNotionalUsd: Math.round(urgentMarketNotionalUsd * 100) / 100,
+    driftCappedCount,
+    skippedOpenCount,
     estimatedFeeSavedUsd: Math.round(estimatedFeeSavedUsd * 10_000) / 10_000,
     lastRebalanceMakerPct,
     updatedAtMs: nowMs,
   };
+}
+
+type SleeveWeightSource =
+  | PersistedV4ScaledSleeves
+  | {
+      trend: ReadonlyMap<string, number>;
+      carry: ReadonlyMap<string, number>;
+      csmom: ReadonlyMap<string, number>;
+      flowAttn: ReadonlyMap<string, number>;
+    };
+
+function readSleeveWeight(
+  source: SleeveWeightSource | null | undefined,
+  sleeve: V4SleeveId,
+  symbol: string,
+): number {
+  if (!source) return 0;
+  const bucket = source[sleeve];
+  const raw =
+    bucket instanceof Map ? bucket.get(symbol) : (bucket as Record<string, number>)[symbol];
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+}
+
+function resolveSymbolSleeveShares(
+  symbol: string,
+  side: 'long' | 'short' | undefined,
+  sources: ReadonlyArray<SleeveWeightSource | null | undefined>,
+): Partial<Record<V4SleeveId, number>> {
+  const normSym = normalizeSymbol(symbol) || symbol;
+  const sign = side === 'long' ? 1 : side === 'short' ? -1 : 0;
+  for (const src of sources) {
+    if (!src) continue;
+    const raw: Record<V4SleeveId, number> = {
+      trend: readSleeveWeight(src, 'trend', normSym),
+      carry: readSleeveWeight(src, 'carry', normSym),
+      csmom: readSleeveWeight(src, 'csmom', normSym),
+      flowAttn: readSleeveWeight(src, 'flowAttn', normSym),
+    };
+    if (sign !== 0) {
+      const aligned: Partial<Record<V4SleeveId, number>> = {};
+      let alignedSum = 0;
+      for (const id of ['trend', 'carry', 'csmom', 'flowAttn'] as const) {
+        const w = raw[id];
+        if (w * sign > 1e-8) {
+          aligned[id] = Math.abs(w);
+          alignedSum += Math.abs(w);
+        }
+      }
+      if (alignedSum > 1e-8) return aligned;
+    }
+    const absShares: Partial<Record<V4SleeveId, number>> = {};
+    let absSum = 0;
+    for (const id of ['trend', 'carry', 'csmom', 'flowAttn'] as const) {
+      const a = Math.abs(raw[id]);
+      if (a > 1e-8) {
+        absShares[id] = a;
+        absSum += a;
+      }
+    }
+    if (absSum > 1e-8) return absShares;
+  }
+  return { carry: 1 };
+}
+
+function isDriftCappedLogDetail(detail: string): boolean {
+  return /逆向漂移超上限|entry_drift_capped|drift_capped|driftCapped/i.test(detail);
+}
+
+async function sleepWithAbort(ms: number, isStopping?: () => boolean): Promise<void> {
+  let remaining = Math.max(0, Math.ceil(ms));
+  while (remaining > 0 && !isStopping?.()) {
+    const step = Math.min(200, remaining);
+    await new Promise<void>((resolve) => setTimeout(resolve, step));
+    remaining -= step;
+  }
 }
 
 function resolveMakerFillRatePct(stats: PersistedV4ExecutionStats): number | null {
@@ -531,7 +799,7 @@ function buildMinimalSnapshot(
 }
 
 /**
- * 执行一轮 V4.5 三引擎全天候机构组合量化决策与调仓。
+ * 执行一轮 AutoQuant V5 四引擎分舱控波全天候机构组合量化决策与调仓。
  */
 export async function runPortfolioQuantCycleForTrader(
   ctx: PortfolioQuantCycleContext,
@@ -546,9 +814,12 @@ export async function runPortfolioQuantCycleForTrader(
     entriesLastHour: number;
     progress: CycleProgress;
     state: { phase: CycleFailurePhase };
+    /** 可选确定性当前时间戳（ms，缺省 `Date.now()`；用于精确测试 `UTC 04:00` 相位与资金费微排序）。 */
+    nowMs?: number;
   },
 ): Promise<string> {
   const startedAt = Date.now();
+  const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
   const {
     cycleNumber,
     config,
@@ -561,45 +832,62 @@ export async function runPortfolioQuantCycleForTrader(
     state,
   } = input;
   const traderId = ctx.trader.id;
-  const nowMs = Date.now();
+  const nowMs =
+    typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) && input.nowMs > 0
+      ? input.nowMs
+      : startedAt;
   const exchangeKey = resolveExchangeKey(ctx);
   const profileId = inferPortfolioQuantProfile(config);
   const profileSpec = portfolioQuantProfileFor(profileId);
 
-  /* --- 0. 先判是否处于非换仓 4h 中间周期（零 REST 权重静默巡检） --- */
+  /* --- 0. P0-1：UTC 04:00 主调仓槽锚定 + 四引擎同相锁（非换仓 4h 周期走零 REST 权重静默巡检） --- */
   const persisted = readV4PortfolioState(traderId);
   const heldSet = new Set(localPositions.map((p) => normalizeSymbol(p.symbol) ?? p.symbol));
   const recentTrades = tradeStore.list(traderId, 120);
-  const trendIntervalMs = profileSpec.trendRebalanceHours * 3_600_000;
-  const carryIntervalMs = profileSpec.carryRebalanceHours * 3_600_000;
   const csmomEnabled = profileSpec.csmomScale > 0;
-  const csmomIntervalMs = profileSpec.csmomRebalanceHours * 3_600_000;
   const flowAttnEnabled = profileSpec.flowAttnScale > 0;
-  const flowAttnIntervalMs = profileSpec.flowAttnRebalanceHours * 3_600_000;
-  const jitterMs = 10 * 60_000;
 
-  let needTrendRefresh =
-    persisted.lastTrendRebalanceMs <= 0 ||
-    nowMs - persisted.lastTrendRebalanceMs >= trendIntervalMs - jitterMs;
-  const needCarryRefresh =
-    persisted.lastCarryRebalanceMs <= 0 ||
-    nowMs - persisted.lastCarryRebalanceMs >= carryIntervalMs - jitterMs;
-  const needCsmomRefresh =
-    csmomEnabled &&
-    (persisted.lastCsmomRebalanceMs <= 0 ||
-      nowMs - persisted.lastCsmomRebalanceMs >= csmomIntervalMs - jitterMs);
-  const needFlowAttnRefresh =
-    flowAttnEnabled &&
-    (persisted.lastFlowAttnRebalanceMs <= 0 ||
-      nowMs - persisted.lastFlowAttnRebalanceMs >= flowAttnIntervalMs - jitterMs);
+  const phaseLock = evaluateFourSleevePhaseLock({
+    nowMs,
+    lastTrendRebalanceMs: persisted.lastTrendRebalanceMs,
+    lastCarryRebalanceMs: persisted.lastCarryRebalanceMs,
+    lastCsmomRebalanceMs: persisted.lastCsmomRebalanceMs,
+    lastFlowAttnRebalanceMs: persisted.lastFlowAttnRebalanceMs,
+    csmomEnabled,
+    flowAttnEnabled,
+    anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+    earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+  });
+
+  let needTrendRefresh = phaseLock.needTrend;
+  const needCarryRefresh = phaseLock.needCarry;
+  const needCsmomRefresh = phaseLock.needCsmom;
+  const needFlowAttnRefresh = phaseLock.needFlowAttn;
+  if (phaseLock.desynced) {
+    ctx.emit(
+      'info',
+      `[量化组合] 检测到本槽位（${new Date(phaseLock.currentSlotMs).toISOString().slice(0, 16)}Z）存在未补齐引擎` +
+        `（趋势=${needTrendRefresh ? '待补' : '就绪'} / 资金费=${needCarryRefresh ? '待补' : '就绪'} / ` +
+        `动量=${needCsmomRefresh ? '待补' : '就绪'} / 资金流=${needFlowAttnRefresh ? '待补' : '就绪'}），将同槽补齐并锁回 UTC 04:00 同相`,
+    );
+  }
   // P1 冷升级相位锁（v1/v2 -> v3）：存量机器人首次刷新 CSMOM 或 FlowAttn 时同轮协同重算 Trend
-  // （V4_CTA_MAJORS 已在 preScreenedSet，0 额外 REST 权重），使四引擎永久锁在同一 24h 相位并立得 meanAbsTrendSignal。
+  // （V4_CTA_MAJORS 已在 preScreenedSet，0 额外 REST 权重），使四引擎永久锁在同一 UTC 04:00 相位并立得 meanAbsTrendSignal。
   if (
     (persisted.lastCsmomRebalanceMs === 0 && needCsmomRefresh) ||
     (persisted.lastFlowAttnRebalanceMs === 0 && needFlowAttnRefresh)
   ) {
     needTrendRefresh = true;
   }
+  const nextHoursForSlot = (lastMs: number): number => {
+    const ev = evaluatePrimaryRebalanceSlot({
+      nowMs,
+      lastRebalanceMs: lastMs,
+      anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+    });
+    return ev.due ? 0 : Math.max(0, (ev.nextSlotMs - nowMs) / 3_600_000);
+  };
   const targetVolPctExpected = Math.round(profileSpec.targetPortAnnVol * 100);
   const prevTargetVolPct = persisted.regimeSnapshot?.targetVolPct;
   const profileSpecUpgraded =
@@ -751,19 +1039,11 @@ export async function runPortfolioQuantCycleForTrader(
     // 非阻塞后台预热模拟盘开放持仓资金费历史（空仓 0 请求，单飞 + 15m/整点缓存保护）
     triggerNonBlockingOpenFundingWarm(ctx, exchangeKey, localPositions, nowMs);
 
-    const nextTrendHours = Math.max(
-      0,
-      (persisted.lastTrendRebalanceMs + trendIntervalMs - nowMs) / 3_600_000,
-    );
-    const nextCarryHours = Math.max(
-      0,
-      (persisted.lastCarryRebalanceMs + carryIntervalMs - nowMs) / 3_600_000,
-    );
-    const nextCsmomHours = csmomEnabled
-      ? Math.max(0, (persisted.lastCsmomRebalanceMs + csmomIntervalMs - nowMs) / 3_600_000)
-      : 0;
+    const nextTrendHours = nextHoursForSlot(persisted.lastTrendRebalanceMs);
+    const nextCarryHours = nextHoursForSlot(persisted.lastCarryRebalanceMs);
+    const nextCsmomHours = csmomEnabled ? nextHoursForSlot(persisted.lastCsmomRebalanceMs) : 0;
     const nextFlowAttnHours = flowAttnEnabled
-      ? Math.max(0, (persisted.lastFlowAttnRebalanceMs + flowAttnIntervalMs - nowMs) / 3_600_000)
+      ? nextHoursForSlot(persisted.lastFlowAttnRebalanceMs)
       : 0;
     const holdDecisions: Decision[] = localPositions.map((row) => ({
       symbol: row.symbol,
@@ -780,23 +1060,26 @@ export async function runPortfolioQuantCycleForTrader(
       setupScoreBasis: 'V4_PATROL',
       adjustments: [],
       reasoning:
-        `量化组合静默巡检期（距下次 24h 四引擎调仓约 ${nextTrendHours.toFixed(1)}h / ` +
+        `量化组合静默巡检期（锚定 UTC 04:00 主调仓槽，距下次四引擎同相调仓约 ${nextTrendHours.toFixed(1)}h / ` +
         `资金费 ${nextCarryHours.toFixed(1)}h / 资金流 ${nextFlowAttnHours.toFixed(1)}h），保持当前持仓与交易所硬止损不动。`,
     }));
 
     progress.systemPrompt = `AutoQuant 量化组合（${PORTFOLIO_QUANT_ENGINE_VERSION} 四引擎分舱控波 · ${profileSpec.label} · 零 LLM）`;
     progress.userPrompt =
-      '4h 中间巡检周期：未到 24h 四引擎换仓点，零行情 REST 请求，仅核对净值与交易所保护单。';
+      '4h 中间巡检周期：未到 UTC 04:00 四引擎主调仓槽，零行情 REST 请求，仅核对净值与交易所保护单。';
     progress.cotTrace =
       `【量化组合 #${cycleNumber} · ${PORTFOLIO_QUANT_ENGINE_VERSION} 静默巡检】\n` +
       `档位：${profileSpec.label}（目标控波 ${Math.round(profileSpec.targetPortAnnVol * 100)}% · 总杠杆 ≤${profileSpec.maxGrossLeverage}x） · 当前净值：$${account.equity.toFixed(2)} · 活跃持仓：${localPositions.length} 个\n` +
-      `距下次 24h 四引擎调仓：趋势 ${nextTrendHours.toFixed(1)}h · 资金费 ${nextCarryHours.toFixed(1)}h · 动量 ${nextCsmomHours.toFixed(1)}h · 资金流 ${nextFlowAttnHours.toFixed(1)}h\n` +
+      `距下次 UTC 04:00 四引擎调仓：趋势 ${nextTrendHours.toFixed(1)}h · 资金费 ${nextCarryHours.toFixed(1)}h · 动量 ${nextCsmomHours.toFixed(1)}h · 资金流 ${nextFlowAttnHours.toFixed(1)}h\n` +
       '说明：中间 4h 周期不重新拉取全市场行情、不发调仓单，防止灾难硬止损触发后过早接回下跌标的并节省 REST 权重。';
     progress.rawResponse = JSON.stringify({
       mode: 'portfolio_quant',
       engineVersion: 3,
       profile: profileSpec.id,
       patrolOnly: true,
+      primarySlotUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      currentSlotMs: phaseLock.currentSlotMs,
+      nextSlotMs: phaseLock.nextSlotMs,
       nextTrendHours: Number(nextTrendHours.toFixed(2)),
       nextCsmomHours: Number(nextCsmomHours.toFixed(2)),
       nextCarryHours: Number(nextCarryHours.toFixed(2)),
@@ -848,9 +1131,21 @@ export async function runPortfolioQuantCycleForTrader(
     price: number;
     quoteVol24h: number;
     minNotionalUsd: number;
+    stepSize?: number;
+    minQty?: number;
     status: string;
     onboardDate?: number;
   }
+
+  const lotStepSizeOfSym = (sym: string): number | null => {
+    const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
+    return info && Number.isFinite(info.stepSize) && info.stepSize > 0 ? info.stepSize : null;
+  };
+
+  const minQtyOfSym = (sym: string): number | null => {
+    const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
+    return info && Number.isFinite(info.minQty) && info.minQty > 0 ? info.minQty : null;
+  };
 
   const safeMinNotionalOf = (sym: string): number => {
     const info = typeof ctx.registry.get === 'function' ? ctx.registry.get(sym) : undefined;
@@ -864,6 +1159,7 @@ export async function runPortfolioQuantCycleForTrader(
     // 物理最小可下单名义 = max(MIN_NOTIONAL, max(minQty, stepSize) * markPrice * 1.02)
     // 防止类似 AVAXUSDT（MIN_NOTIONAL=5 但 stepSize=1、单价 ~$9）在小资金账户被取整为 0 张拒单
     const mark = priceBySym.get(sym);
+    const effectiveMin = computeEffectiveMinNotionalUsd(baseMin, mark, info.stepSize, info.minQty);
     const minLot = Math.max(
       Number.isFinite(info.minQty) && info.minQty > 0 ? info.minQty : 0,
       Number.isFinite(info.stepSize) && info.stepSize > 0 ? info.stepSize : 0,
@@ -872,7 +1168,7 @@ export async function runPortfolioQuantCycleForTrader(
       mark !== undefined && Number.isFinite(mark) && mark > 0 && minLot > 0
         ? Math.ceil(minLot * mark * 1.02 * 100) / 100
         : 0;
-    return Math.max(baseMin, lotFloorUsd);
+    return Math.max(effectiveMin, lotFloorUsd);
   };
 
   const stageAMap = new Map<string, StageACandidate>();
@@ -922,6 +1218,8 @@ export async function runPortfolioQuantCycleForTrader(
       price: markPrice,
       quoteVol24h: Number.isFinite(quoteVol) ? quoteVol : 0,
       minNotionalUsd: safeMinNotionalOf(sym),
+      ...(Number.isFinite(info.stepSize) && info.stepSize > 0 ? { stepSize: info.stepSize } : {}),
+      ...(Number.isFinite(info.minQty) && info.minQty > 0 ? { minQty: info.minQty } : {}),
       status: info.status,
       ...(typeof info.onboardDate === 'number' && info.onboardDate > 0
         ? { onboardDate: info.onboardDate }
@@ -993,46 +1291,77 @@ export async function runPortfolioQuantCycleForTrader(
     });
   }
 
-  const universeCandidates: V4UniverseCandidate[] = [];
-  for (const sym of preScreenedSet) {
-    const row = stageAMap.get(sym);
-    if (!row) continue;
-    const isHeld = heldSet.has(sym);
-    const bars = klines4hBySym.get(sym);
-
-    if (bars && bars.length > 0) {
-      const medianDailyVol = computeMedianDailyDollarVol(bars);
-      if (medianDailyVol === null && !isHeld) continue;
-      universeCandidates.push({
-        symbol: sym,
-        price: row.price,
-        avgDailyDollarVolUsd: medianDailyVol ?? row.quoteVol24h,
-        minNotionalUsd: row.minNotionalUsd,
-        status: row.status,
-        bars4hCount: bars.length,
-        ...(row.onboardDate !== undefined ? { onboardDate: row.onboardDate } : {}),
-      });
-    } else if (isHeld) {
-      // 已持仓标的在单币 K 线失败时仍保留估值与退出通道，绝不造孤儿仓
-      universeCandidates.push({
-        symbol: sym,
-        price: row.price,
-        avgDailyDollarVolUsd: Math.max(row.quoteVol24h, profileSpec.minDailyDollarVolUsd),
-        minNotionalUsd: row.minNotionalUsd,
-        status: row.status,
-        ...(row.onboardDate !== undefined ? { onboardDate: row.onboardDate } : {}),
-      });
+  const resolveMicrostructureFor = (
+    sym: string,
+  ): { spreadBps: number | null; topDepthUsd: number | null } | null => {
+    if (typeof ctx.getOrderBookMicrostructure === 'function') {
+      return ctx.getOrderBookMicrostructure(sym);
     }
-    // 新开仓候选若 4h K 线失败或未拉取，绝不用 24h 成交量伪造 7d 中位量
-  }
+    if (exchangeKey === 'binance') {
+      const bbo = getSharedMarketStreams().getBookTicker(sym, 60_000, nowMs);
+      if (bbo) return computeOrderBookMicrostructure(bbo);
+    }
+    return null;
+  };
 
-  const universe = selectV4Universe({
-    candidates: universeCandidates,
-    equityUsd: account.equity,
-    minDailyDollarVolUsd: profileSpec.minDailyDollarVolUsd,
-    heldSymbols: heldSet,
-    nowMs,
-  });
+  const buildUniverseSelection = () => {
+    const candidates: V4UniverseCandidate[] = [];
+    for (const sym of preScreenedSet) {
+      const row = stageAMap.get(sym);
+      if (!row) continue;
+      const isHeld = heldSet.has(sym);
+      const bars = klines4hBySym.get(sym);
+      const micro = resolveMicrostructureFor(sym);
+      const microFields = {
+        ...(micro && micro.spreadBps !== null ? { spreadBps: micro.spreadBps } : {}),
+        ...(micro && micro.topDepthUsd !== null ? { topDepthUsd: micro.topDepthUsd } : {}),
+      };
+      const lotFields = {
+        ...(row.stepSize !== undefined ? { stepSize: row.stepSize } : {}),
+        ...(row.minQty !== undefined ? { minQty: row.minQty } : {}),
+      };
+
+      if (bars && bars.length > 0) {
+        const medianDailyVol = computeMedianDailyDollarVol(bars);
+        if (medianDailyVol === null && !isHeld) continue;
+        candidates.push({
+          symbol: sym,
+          price: row.price,
+          avgDailyDollarVolUsd: medianDailyVol ?? row.quoteVol24h,
+          minNotionalUsd: row.minNotionalUsd,
+          ...lotFields,
+          ...microFields,
+          status: row.status,
+          bars4hCount: bars.length,
+          ...(row.onboardDate !== undefined ? { onboardDate: row.onboardDate } : {}),
+        });
+      } else if (isHeld) {
+        // 已持仓标的在单币 K 线失败时仍保留估值与退出通道，绝不造孤儿仓
+        candidates.push({
+          symbol: sym,
+          price: row.price,
+          avgDailyDollarVolUsd: Math.max(row.quoteVol24h, profileSpec.minDailyDollarVolUsd),
+          minNotionalUsd: row.minNotionalUsd,
+          ...lotFields,
+          ...microFields,
+          status: row.status,
+          ...(row.onboardDate !== undefined ? { onboardDate: row.onboardDate } : {}),
+        });
+      }
+      // 新开仓候选若 4h K 线失败或未拉取，绝不用 24h 成交量伪造 7d 中位量
+    }
+
+    const selection = selectV4Universe({
+      candidates,
+      equityUsd: account.equity,
+      minDailyDollarVolUsd: profileSpec.minDailyDollarVolUsd,
+      heldSymbols: heldSet,
+      nowMs,
+    });
+    return { candidates, selection };
+  };
+
+  let { candidates: universeCandidates, selection: universe } = buildUniverseSelection();
 
   if (needCarryRefresh && universe.carrySymbols.length > 0) {
     await mapWithConcurrency(universe.carrySymbols, 4, async (sym) => {
@@ -1045,7 +1374,7 @@ export async function runPortfolioQuantCycleForTrader(
     });
   }
 
-  /* --- 3. 纯函数计算 V5 四引擎目标权重（Carry 3.0 24h 分批 + Trend 3.0 + CSMOM 5d + FlowAttn） --- */
+  /* --- 3. 纯函数计算 V5 四引擎目标权重（Carry 3.0 24h 分批 + Trend 3.0 + CSMOM 5d + FlowAttn + 同槽短退避补齐） --- */
   let trendWeights = recordToWeightMap(persisted.cachedTrendWeights);
   let carryWeights = recordToWeightMap(persisted.cachedCarryWeights);
   let nextPrevCarryTrancheWeights = recordToWeightMap(persisted.prevCarryTrancheWeights);
@@ -1074,113 +1403,229 @@ export async function runPortfolioQuantCycleForTrader(
   let csmomRefreshed = false;
   let flowAttnRefreshed = false;
 
-  const btcKlines4h = klines4hBySym.get('BTCUSDT') ?? null;
+  const runDueSleeves = () => {
+    const btcKlines4h = klines4hBySym.get('BTCUSDT') ?? null;
 
-  if (needTrendRefresh && universe.trendSymbols.length > 0) {
-    const trendInputs = universe.trendSymbols
-      .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
-      .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
-    if (trendInputs.length > 0) {
-      const res = computeTrendSleeveWeights({
-        items: trendInputs,
-        btcKlines4h,
-      });
-      trendWeights = res.weights;
-      meanAbsTrendSignal = res.meanAbsSignal;
-      nextTrendMs = nowMs;
-      trendRefreshed = true;
+    if (needTrendRefresh && !trendRefreshed && universe.trendSymbols.length > 0) {
+      const trendInputs = universe.trendSymbols
+        .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
+        .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
+      if (trendInputs.length > 0) {
+        const res = computeTrendSleeveWeights({
+          items: trendInputs,
+          btcKlines4h,
+        });
+        trendWeights = res.weights;
+        meanAbsTrendSignal = res.meanAbsSignal;
+        nextTrendMs = nowMs;
+        trendRefreshed = true;
+      }
+    }
+
+    if (needCsmomRefresh && !csmomRefreshed && universe.carrySymbols.length > 0) {
+      const csmomInputs = universe.carrySymbols
+        .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
+        .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
+      if (csmomInputs.length >= 6) {
+        const res = computeCsmomSleeveWeights({
+          items: csmomInputs,
+          k: universe.capitalTier.carryK,
+          prevHeldLongs: persisted.heldCsmomLongs.filter(
+            (s) => !stoppedSinceCsmom.has(normalizeSymbol(s)),
+          ),
+          prevHeldShorts: persisted.heldCsmomShorts.filter(
+            (s) => !stoppedSinceCsmom.has(normalizeSymbol(s)),
+          ),
+        });
+        if (res.weights.size > 0) {
+          csmomWeights = res.weights;
+          nextHeldCsmomLongs = res.heldLongs;
+          nextHeldCsmomShorts = res.heldShorts;
+          nextCsmomMs = nowMs;
+          csmomRefreshed = true;
+        }
+      }
+    }
+
+    if (needCarryRefresh && !carryRefreshed && universe.carrySymbols.length > 0) {
+      const carryInputs = universe.carrySymbols
+        .map((sym) => ({
+          symbol: sym,
+          klines4h: klines4hBySym.get(sym) ?? [],
+          fundingHistory: funding7dBySym.get(sym) ?? [],
+          fallbackFundingRate: fundingFallbackBySym.get(sym) ?? null,
+        }))
+        .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
+      if (carryInputs.length >= 6) {
+        const res = computeCarrySleeveWeights({
+          items: carryInputs,
+          nowMs,
+          k: universe.capitalTier.carryK,
+          holdRank: universe.capitalTier.carryHoldRank,
+          prevHeldLongs: persisted.heldCarryLongs.filter(
+            (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+          ),
+          prevHeldShorts: persisted.heldCarryShorts.filter(
+            (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
+          ),
+          continuous: true,
+          prevTrancheWeights: recordToWeightMap(persisted.prevCarryTrancheWeights),
+          trancheAlpha: profileSpec.carryTrancheAlpha,
+          stoppedSymbols: stoppedSinceCarry,
+        });
+        if (res.weights.size > 0) {
+          carryWeights = res.weights;
+          nextPrevCarryTrancheWeights = new Map(res.weights);
+          nextHeldCarryLongs = res.heldLongs;
+          nextHeldCarryShorts = res.heldShorts;
+          nextCarryMs = nowMs;
+          carryRefreshed = true;
+        }
+      }
+    }
+
+    if (needFlowAttnRefresh && !flowAttnRefreshed && universe.carrySymbols.length > 0) {
+      const flowAttnInputs = universe.carrySymbols
+        .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
+        .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
+      if (flowAttnInputs.length >= 6) {
+        const res = computeFlowAttnSleeveWeights({
+          items: flowAttnInputs,
+          k: universe.capitalTier.carryK,
+          btcKlines4h,
+          prevHeldTbfaLongs: persisted.heldTbfaLongs.filter(
+            (s) => !stoppedSinceFlowAttn.has(normalizeSymbol(s)),
+          ),
+          prevHeldTbfaShorts: persisted.heldTbfaShorts.filter(
+            (s) => !stoppedSinceFlowAttn.has(normalizeSymbol(s)),
+          ),
+          prevEngineEWeights: recordToWeightMap(persisted.prevEngineEWeights),
+          stoppedSymbols: stoppedSinceFlowAttn,
+        });
+        if (res.weights.size > 0) {
+          flowAttnWeights = res.weights;
+          nextPrevEngineEWeights = new Map(res.engineEWeights);
+          nextHeldTbfaLongs = res.heldTbfaLongs;
+          nextHeldTbfaShorts = res.heldTbfaShorts;
+          nextFlowAttnMs = nowMs;
+          flowAttnRefreshed = true;
+        }
+      }
+    }
+  };
+
+  runDueSleeves();
+
+  // P0-1 四引擎同相锁短退避同槽补齐：任一应刷新引擎首轮失败（如瞬间拉数缺失）时先短退避重试 1 次，力争同轮完成四引擎内部轧差
+  const collectMissedDueSleeves = (): string[] => {
+    const missed: string[] = [];
+    if (needTrendRefresh && !trendRefreshed) missed.push('趋势');
+    if (needCarryRefresh && !carryRefreshed) missed.push('资金费');
+    if (needCsmomRefresh && !csmomRefreshed) missed.push('动量');
+    if (needFlowAttnRefresh && !flowAttnRefreshed) missed.push('资金流');
+    return missed;
+  };
+
+  const missedFirstPass = collectMissedDueSleeves();
+  if (missedFirstPass.length > 0 && !ctx.isStopping?.()) {
+    ctx.emit(
+      'warn',
+      `[量化组合] 本槽（${new Date(phaseLock.currentSlotMs).toISOString().slice(0, 16)}Z）部分引擎首轮未完成（${missedFirstPass.join('、')}），短退避同槽补齐重试`,
+    );
+    if (!isTestEnv) {
+      await sleepWithAbort(SLEEVE_IN_CYCLE_RETRY_DELAY_MS, ctx.isStopping);
+    }
+    if (!ctx.isStopping?.()) {
+      const missingKlineSyms = [...symbolsNeedingKlines].filter(
+        (sym) => (klines4hBySym.get(sym)?.length ?? 0) < V4_MIN_LISTING_BARS_4H,
+      );
+      if (missingKlineSyms.length > 0) {
+        await mapWithConcurrency(missingKlineSyms, 4, async (sym) => {
+          try {
+            const bars = await fetch4hKlinesShared(ctx.market, exchangeKey, sym, {
+              nowMs,
+              limit: 390,
+              bypassCache: true,
+            });
+            if (bars.length > 0) klines4hBySym.set(sym, bars);
+          } catch {
+            /* 重试仍失败则保留旧槽位时间戳待下次短退避同槽补齐 */
+          }
+        });
+        const rebuilt = buildUniverseSelection();
+        universeCandidates = rebuilt.candidates;
+        universe = rebuilt.selection;
+      }
+      if (needCarryRefresh && !carryRefreshed && universe.carrySymbols.length > 0) {
+        const missingFundingSyms = universe.carrySymbols.filter(
+          (sym) => (funding7dBySym.get(sym)?.length ?? 0) === 0,
+        );
+        if (missingFundingSyms.length > 0) {
+          await mapWithConcurrency(missingFundingSyms, 4, async (sym) => {
+            try {
+              const rows = await fetch7dFundingShared(ctx.market, exchangeKey, sym, {
+                nowMs,
+                bypassCache: true,
+              });
+              if (rows.length > 0) funding7dBySym.set(sym, rows);
+            } catch {
+              /* 保留旧槽位时间戳待同槽补齐 */
+            }
+          });
+        }
+      }
+      runDueSleeves();
     }
   }
 
-  if (needCsmomRefresh && universe.carrySymbols.length > 0) {
-    const csmomInputs = universe.carrySymbols
-      .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
-      .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
-    if (csmomInputs.length >= 6) {
-      const res = computeCsmomSleeveWeights({
-        items: csmomInputs,
-        k: universe.capitalTier.carryK,
-        prevHeldLongs: persisted.heldCsmomLongs.filter(
-          (s) => !stoppedSinceCsmom.has(normalizeSymbol(s)),
-        ),
-        prevHeldShorts: persisted.heldCsmomShorts.filter(
-          (s) => !stoppedSinceCsmom.has(normalizeSymbol(s)),
-        ),
-      });
-      if (res.weights.size > 0) {
-        csmomWeights = res.weights;
-        nextHeldCsmomLongs = res.heldLongs;
-        nextHeldCsmomShorts = res.heldShorts;
-        nextCsmomMs = nowMs;
-        csmomRefreshed = true;
-      }
-    }
+  // 检查同槽补齐后是否仍有未完成引擎：严格保留旧时间戳绝不强行推进，防止单引擎永久失步
+  const stillPendingSlotSleeves: string[] = [];
+  if (
+    evaluatePrimaryRebalanceSlot({
+      nowMs,
+      lastRebalanceMs: nextTrendMs,
+      anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+    }).due
+  ) {
+    stillPendingSlotSleeves.push('趋势');
   }
-
-  if (needCarryRefresh && universe.carrySymbols.length > 0) {
-    const carryInputs = universe.carrySymbols
-      .map((sym) => ({
-        symbol: sym,
-        klines4h: klines4hBySym.get(sym) ?? [],
-        fundingHistory: funding7dBySym.get(sym) ?? [],
-        fallbackFundingRate: fundingFallbackBySym.get(sym) ?? null,
-      }))
-      .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
-    if (carryInputs.length >= 6) {
-      const res = computeCarrySleeveWeights({
-        items: carryInputs,
-        nowMs,
-        k: universe.capitalTier.carryK,
-        holdRank: universe.capitalTier.carryHoldRank,
-        prevHeldLongs: persisted.heldCarryLongs.filter(
-          (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
-        ),
-        prevHeldShorts: persisted.heldCarryShorts.filter(
-          (s) => !stoppedSinceCarry.has(normalizeSymbol(s)),
-        ),
-        continuous: true,
-        prevTrancheWeights: recordToWeightMap(persisted.prevCarryTrancheWeights),
-        trancheAlpha: profileSpec.carryTrancheAlpha,
-        stoppedSymbols: stoppedSinceCarry,
-      });
-      if (res.weights.size > 0) {
-        carryWeights = res.weights;
-        nextPrevCarryTrancheWeights = new Map(res.weights);
-        nextHeldCarryLongs = res.heldLongs;
-        nextHeldCarryShorts = res.heldShorts;
-        nextCarryMs = nowMs;
-        carryRefreshed = true;
-      }
-    }
+  if (
+    evaluatePrimaryRebalanceSlot({
+      nowMs,
+      lastRebalanceMs: nextCarryMs,
+      anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+    }).due
+  ) {
+    stillPendingSlotSleeves.push('资金费');
   }
-
-  if (needFlowAttnRefresh && universe.carrySymbols.length > 0) {
-    const flowAttnInputs = universe.carrySymbols
-      .map((sym) => ({ symbol: sym, klines4h: klines4hBySym.get(sym) ?? [] }))
-      .filter((x) => x.klines4h.length >= V4_MIN_LISTING_BARS_4H);
-    if (flowAttnInputs.length >= 6) {
-      const res = computeFlowAttnSleeveWeights({
-        items: flowAttnInputs,
-        k: universe.capitalTier.carryK,
-        btcKlines4h,
-        prevHeldTbfaLongs: persisted.heldTbfaLongs.filter(
-          (s) => !stoppedSinceFlowAttn.has(normalizeSymbol(s)),
-        ),
-        prevHeldTbfaShorts: persisted.heldTbfaShorts.filter(
-          (s) => !stoppedSinceFlowAttn.has(normalizeSymbol(s)),
-        ),
-        prevEngineEWeights: recordToWeightMap(persisted.prevEngineEWeights),
-        stoppedSymbols: stoppedSinceFlowAttn,
-      });
-      if (res.weights.size > 0) {
-        flowAttnWeights = res.weights;
-        nextPrevEngineEWeights = new Map(res.engineEWeights);
-        nextHeldTbfaLongs = res.heldTbfaLongs;
-        nextHeldTbfaShorts = res.heldTbfaShorts;
-        nextFlowAttnMs = nowMs;
-        flowAttnRefreshed = true;
-      }
-    }
+  if (
+    csmomEnabled &&
+    evaluatePrimaryRebalanceSlot({
+      nowMs,
+      lastRebalanceMs: nextCsmomMs,
+      anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+    }).due
+  ) {
+    stillPendingSlotSleeves.push('动量');
+  }
+  if (
+    flowAttnEnabled &&
+    evaluatePrimaryRebalanceSlot({
+      nowMs,
+      lastRebalanceMs: nextFlowAttnMs,
+      anchorUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+      earlyToleranceMs: PRIMARY_SLOT_EARLY_TOLERANCE_MS,
+    }).due
+  ) {
+    stillPendingSlotSleeves.push('资金流');
+  }
+  if (stillPendingSlotSleeves.length > 0) {
+    const reason = `本槽（${new Date(phaseLock.currentSlotMs).toISOString().slice(0, 16)}Z）仍有引擎未补齐（${stillPendingSlotSleeves.join('、')}），保留旧槽位时间戳待短退避同槽补齐`;
+    ctx.emit('warn', `[量化组合] ${reason}`);
+    ctx.requestShortRetry?.(5 * 60_000, reason);
   }
 
   // 防同周期止损后"接飞刀"：未刷新的缓存引擎（含 Carry 分批、Engine E 与 TBFA 迟滞名单）中，
@@ -1352,8 +1797,15 @@ export async function runPortfolioQuantCycleForTrader(
           ]),
         ].sort();
 
-  // 剔除当前账户体量不再支持的最小下单额超标币种（如小资金账户跳过高 minNotional 合约）
-  const skippedSet = new Set(effectiveSkippedByMinNotional);
+  // 剔除当前账户体量不再支持的最小下单额超标币种与实时盘口微结构不达标币种（已持仓豁免，保障退出跟踪）
+  const skippedByMicrostructure = universe.skippedByMicrostructure ?? [];
+  if (skippedByMicrostructure.length > 0) {
+    ctx.emit(
+      'info',
+      `[量化组合] 实时盘口微结构地板拦截 ${skippedByMicrostructure.length} 个纸薄/宽点差新开候选：${skippedByMicrostructure.slice(0, 8).join('、')}`,
+    );
+  }
+  const skippedSet = new Set([...effectiveSkippedByMinNotional, ...skippedByMicrostructure]);
   for (const sym of skippedSet) {
     if (!heldSet.has(sym)) {
       trendWeights.delete(sym);
@@ -1406,13 +1858,14 @@ export async function runPortfolioQuantCycleForTrader(
     circuitBreakerBlocked: breakerInitial.blocked,
   });
 
-  const nextRegimeSnapshot: PersistedV4RegimeSnapshot = {
+  const alignedTargetVolPct = Math.round(profileSpec.targetPortAnnVol * 1000) / 10;
+  let nextRegimeSnapshot: PersistedV4RegimeSnapshot = {
     regime: riskScaling.regime,
     regimeLabel: riskScaling.regimeLabel,
     postureSummary: riskScaling.postureSummary,
     meanAbsTrendSignal: riskScaling.meanAbsTrendSignal,
     realizedVolPct: riskScaling.realizedVolPct,
-    targetVolPct: riskScaling.targetVolPct,
+    targetVolPct: alignedTargetVolPct,
     volScale: riskScaling.volTargetScale,
     netBetaToBtc: riskScaling.netBetaToBtc,
     dirVolScale: riskScaling.dirVolScale,
@@ -1469,6 +1922,12 @@ export async function runPortfolioQuantCycleForTrader(
     drawdownState: nextDrawdownState,
     executionStats: persisted.executionStats,
     skippedByMinNotional: effectiveSkippedByMinNotional,
+    scaledSleeves: persisted.scaledSleeves ?? null,
+    finalTargetWeights: persisted.finalTargetWeights ?? {},
+    sleeveEffectiveScales: persisted.sleeveEffectiveScales ?? null,
+    effectiveBudgetShares: persisted.effectiveBudgetShares ?? null,
+    sleeveAttribution: persisted.sleeveAttribution,
+    aiHistory: persisted.aiHistory ?? [],
     aiOverlaySnapshot: persisted.aiOverlaySnapshot ?? null,
     lastAiEventDefenseMs: persisted.lastAiEventDefenseMs ?? 0,
     lastUpdatedAt: new Date(nowMs).toISOString(),
@@ -1487,11 +1946,9 @@ export async function runPortfolioQuantCycleForTrader(
   /* --- 5. 若所有应刷新引擎因数据不足未能产出有效更新，退回静默巡检 --- */
   if (!shouldExecuteRebalance) {
     triggerNonBlockingOpenFundingWarm(ctx, exchangeKey, localPositions, nowMs);
-    const nextTrendHours = Math.max(0, (nextTrendMs + trendIntervalMs - nowMs) / 3_600_000);
-    const nextCarryHours = Math.max(0, (nextCarryMs + carryIntervalMs - nowMs) / 3_600_000);
-    const nextFlowAttnHours = flowAttnEnabled
-      ? Math.max(0, (nextFlowAttnMs + flowAttnIntervalMs - nowMs) / 3_600_000)
-      : 0;
+    const nextTrendHours = nextHoursForSlot(nextTrendMs);
+    const nextCarryHours = nextHoursForSlot(nextCarryMs);
+    const nextFlowAttnHours = flowAttnEnabled ? nextHoursForSlot(nextFlowAttnMs) : 0;
     const holdDecisions: Decision[] = localPositions.map((row) => ({
       symbol: row.symbol,
       action: 'hold',
@@ -1578,7 +2035,54 @@ export async function runPortfolioQuantCycleForTrader(
     }
   }
 
-  /* --- 6.5 可选 AI 投委协同叠加层（默认关闭 = 0 Token；开启时跨四引擎严格有界钳制 + Fail-Open） --- */
+  /* --- 6.2 P1-3 H3：启动/首轮预热 `leverageBracket`（如端口提供，防 5x 子账号首轮 7x 腿被单腿硬砍） --- */
+  let traderLeverageCache = warmedLeverageCapByTrader.get(traderId);
+  if (!traderLeverageCache) {
+    traderLeverageCache = new Map();
+    warmedLeverageCapByTrader.set(traderId, traderLeverageCache);
+  }
+  const leverageWarmSyms = [...allRelevantSyms].filter((sym) => {
+    const ctxCap = ctx.exchangeMaxLeverageOf(sym);
+    if (ctxCap !== null && Number.isFinite(ctxCap) && ctxCap > 0) return false;
+    const hit = traderLeverageCache!.get(sym);
+    return !hit || nowMs - hit.fetchedAtMs >= LEVERAGE_CAP_CACHE_TTL_MS;
+  });
+  if (leverageWarmSyms.length > 0 && !ctx.isStopping?.()) {
+    if (typeof ctx.prefetchLeverageCaps === 'function') {
+      await ctx.prefetchLeverageCaps(leverageWarmSyms).catch(() => undefined);
+    }
+    const stillMissingCaps = leverageWarmSyms.filter((sym) => {
+      const ctxCap = ctx.exchangeMaxLeverageOf(sym);
+      return !(ctxCap !== null && Number.isFinite(ctxCap) && ctxCap > 0);
+    });
+    if (stillMissingCaps.length > 0 && typeof ctx.broker.getMaxLeverage === 'function') {
+      await mapWithConcurrency(stillMissingCaps, 4, async (sym) => {
+        try {
+          const cap = await ctx.broker.getMaxLeverage(sym);
+          traderLeverageCache!.set(sym, {
+            cap: cap !== null && Number.isFinite(cap) && cap > 0 ? Math.floor(cap) : null,
+            fetchedAtMs: nowMs,
+          });
+        } catch {
+          /* 杠杆档位读取失败绝不阻断主调仓周期 */
+        }
+      });
+    }
+  }
+  const resolveExchangeMaxLeverage = (sym: string): number | null => {
+    const norm = normalizeSymbol(sym) || sym;
+    const fromCtx = ctx.exchangeMaxLeverageOf(norm);
+    const cached = traderLeverageCache?.get(norm);
+    const fromWarmed =
+      cached && nowMs - cached.fetchedAtMs < LEVERAGE_CAP_CACHE_TTL_MS ? cached.cap : null;
+    const validCtx = fromCtx !== null && Number.isFinite(fromCtx) && fromCtx > 0 ? fromCtx : null;
+    const validWarmed =
+      fromWarmed !== null && Number.isFinite(fromWarmed) && fromWarmed > 0 ? fromWarmed : null;
+    if (validCtx !== null && validWarmed !== null) return Math.min(validCtx, validWarmed);
+    return validCtx ?? validWarmed;
+  };
+
+  /* --- 6.5 可选 AI 投委协同叠加层（P0-4 原生四引擎签名 + 穿透死区 + 禁未审 B 表替补 + AI 历史落库） --- */
   let effectiveTrendWeights: Map<string, number> = trendWeights;
   let effectiveCarryWeights: Map<string, number> = carryWeights;
   let effectiveCsmomWeights: Map<string, number> = csmomWeights;
@@ -1595,6 +2099,11 @@ export async function runPortfolioQuantCycleForTrader(
     flowAttn: riskScaling.scaledSleeves.flowAttn,
   };
   let finalEffectiveRiskScale = riskScaling.effectiveRiskScale;
+  let aiRiskMultApplied = 1.0;
+  let aiVetoedSymbols: string[] = [];
+  let aiAllowedTargetSymbols: Set<string> | null = null;
+  let aiForceRebalanceSymbols: string[] = [];
+  let aiForcePortfolioDefenseRebalance = false;
   let aiOutcome: V4AiOverlayOutcome | null = null;
   let freshAiSnapshot: PersistedV4AiOverlaySnapshot | null = null;
 
@@ -1634,7 +2143,7 @@ export async function runPortfolioQuantCycleForTrader(
   if (aiAssistOn && ctx.model) {
     const overlayMode: 'rebalance' | 'event_defense' =
       eventDefenseTriggerSummary !== null ? 'event_defense' : 'rebalance';
-    // 先用纯数学底座做零副作用预演，精准识别哪些标的真会进入前 maxPositions 仓下单/调仓，哪些仅是候补
+    // 先用纯数学底座做零副作用预演，精准识别哪些标的真会进入前 maxPositions 仓下单/调仓（A 表），哪些仅是候补（B 表）
     const previewPlan = buildV4RebalancePlan({
       cycleNumber,
       equityUsd: account.equity,
@@ -1650,7 +2159,9 @@ export async function runPortfolioQuantCycleForTrader(
       openPositions: openViews,
       markPriceOf: (sym) => priceBySym.get(sym) ?? null,
       minNotionalOf: safeMinNotionalOf,
-      exchangeMaxLeverageOf: (sym) => ctx.exchangeMaxLeverageOf(sym),
+      lotStepSizeOf: lotStepSizeOfSym,
+      minQtyOf: minQtyOfSym,
+      exchangeMaxLeverageOf: resolveExchangeMaxLeverage,
       allowRiskIncrease: eventDefenseTriggerSummary !== null ? false : allowRiskIncrease,
       trendRefreshed,
       carryRefreshed,
@@ -1725,6 +2236,7 @@ export async function runPortfolioQuantCycleForTrader(
         trendContribution: tC,
         carryContribution: cC,
         csmomContribution: mC,
+        flowAttnWeight: fC,
         flowAttnContribution: fC,
         ret24hPct: stats.ret24hPct,
         ret5dPct: stats.ret5dPct,
@@ -1738,6 +2250,10 @@ export async function runPortfolioQuantCycleForTrader(
         plannedAction,
       });
     }
+
+    const selectedPreviewSymbols = new Set<string>(
+      candidates.filter((c) => c.selectionTier === 'selected').map((c) => c.symbol),
+    );
 
     // 优先把「拟入选」标的排在前面，确保事件雷达与爆仓流聚焦真实要交易的仓位
     const candList = [
@@ -1759,7 +2275,7 @@ export async function runPortfolioQuantCycleForTrader(
       equityUsd: account.equity,
       currentDrawdownPct: riskScaling.currentDrawdownPct,
       realizedVolPct: riskScaling.realizedVolPct,
-      targetVolPct: riskScaling.targetVolPct,
+      targetVolPct: alignedTargetVolPct,
       volScale: riskScaling.volTargetScale,
       ddBrakeScale: riskScaling.ddBrakeScale,
       regimeLabel: riskScaling.regimeLabel,
@@ -1776,11 +2292,6 @@ export async function runPortfolioQuantCycleForTrader(
     });
 
     if (aiOutcome.status === 'applied' || aiOutcome.status === 'event_defense') {
-      // 将第 4 引擎 FlowAttn 独有标的键以 0 权重并入 knownSymbols 检查集，确保四引擎全部标的均可接受 AI 有界钳制且不污染 csmom
-      const csmomWithFlowKeys = new Map<string, number>(csmomWeights);
-      for (const sym of flowAttnWeights.keys()) {
-        if (!csmomWithFlowKeys.has(sym)) csmomWithFlowKeys.set(sym, 0);
-      }
       const clamped = clampAndApplyV4AiOverlay({
         mode: overlayMode,
         payload: {
@@ -1791,36 +2302,32 @@ export async function runPortfolioQuantCycleForTrader(
         },
         trendWeights,
         carryWeights,
-        csmomWeights: csmomWithFlowKeys,
+        csmomWeights,
+        flowAttnWeights,
+        dualPodWeights: {
+          trend: riskScaling.scaledSleeves.trend,
+          carry: riskScaling.scaledSleeves.carry,
+          csmom: riskScaling.scaledSleeves.csmom,
+          flowAttn: riskScaling.scaledSleeves.flowAttn,
+        },
         openSymbols: heldSet,
+        rebalanceNeutralPods: true,
       });
-      const multBySym = new Map<string, number>();
-      for (const adj of clamped.appliedAdjustments) {
-        multBySym.set(adj.symbol, adj.multiplier);
-      }
-      const scaleWeightMap = (src: ReadonlyMap<string, number>, riskMult: number): Map<string, number> => {
-        const out = new Map<string, number>();
-        for (const [sym, w] of src.entries()) {
-          const m = (multBySym.get(sym) ?? 1.0) * riskMult;
-          const next = w * m;
-          if (Number.isFinite(next) && Math.abs(next) > 1e-8) {
-            out.set(sym, Math.sign(w) * Math.abs(next));
-          }
-        }
-        return out;
-      };
 
       effectiveTrendWeights = clamped.trendWeights;
       effectiveCarryWeights = clamped.carryWeights;
       effectiveCsmomWeights = clamped.csmomWeights;
-      effectiveFlowAttnWeights = scaleWeightMap(flowAttnWeights, 1.0);
-      effectiveDualPodWeights = {
-        trend: scaleWeightMap(riskScaling.scaledSleeves.trend, clamped.portfolioRiskMultiplier),
-        carry: scaleWeightMap(riskScaling.scaledSleeves.carry, clamped.portfolioRiskMultiplier),
-        csmom: scaleWeightMap(riskScaling.scaledSleeves.csmom, clamped.portfolioRiskMultiplier),
-        flowAttn: scaleWeightMap(riskScaling.scaledSleeves.flowAttn, clamped.portfolioRiskMultiplier),
-      };
+      effectiveFlowAttnWeights = clamped.flowAttnWeights;
+      if (clamped.scaledDualPodWeights) {
+        effectiveDualPodWeights = clamped.scaledDualPodWeights;
+      }
+      aiRiskMultApplied = clamped.portfolioRiskMultiplier;
       finalEffectiveRiskScale = riskScaling.effectiveRiskScale * clamped.portfolioRiskMultiplier;
+      aiVetoedSymbols = clamped.vetoedSymbols;
+      aiForceRebalanceSymbols = clamped.forceRebalanceSymbols;
+      aiForcePortfolioDefenseRebalance = clamped.forcePortfolioDefenseRebalance;
+      aiAllowedTargetSymbols = selectedPreviewSymbols.size > 0 ? selectedPreviewSymbols : null;
+
       freshAiSnapshot = {
         ...aiOutcome.snapshot,
         portfolioRiskMultiplier: clamped.portfolioRiskMultiplier,
@@ -1831,7 +2338,9 @@ export async function runPortfolioQuantCycleForTrader(
       };
       ctx.emit(
         'info',
-        `[量化组合 AI投委 · ${resolvedModelLabel}] ${aiOutcome.marketRegimeVerdict} · 风险乘数 ×${clamped.portfolioRiskMultiplier.toFixed(2)} · 否决 ${clamped.vetoCount} / 减半 ${clamped.cutCount} / 增权 ${clamped.boostCount}（${(aiOutcome.latencyMs / 1000).toFixed(1)}s）`,
+        `[量化组合 AI投委 · ${resolvedModelLabel}] ${aiOutcome.marketRegimeVerdict} · 风险乘数 ×${clamped.portfolioRiskMultiplier.toFixed(2)} · 否决 ${clamped.vetoCount} / 减半 ${clamped.cutCount} / 增权 ${clamped.boostCount}` +
+          (clamped.forcePortfolioDefenseRebalance ? ' · 防御穿透死区' : '') +
+          `（${(aiOutcome.latencyMs / 1000).toFixed(1)}s）`,
       );
     } else {
       freshAiSnapshot = aiOutcome.snapshot;
@@ -1846,19 +2355,61 @@ export async function runPortfolioQuantCycleForTrader(
     if (aiOutcome.cachedTokens !== null) progress.cachedTokens = aiOutcome.cachedTokens;
     if (aiOutcome.reasoningTokens !== null) progress.reasoningTokens = aiOutcome.reasoningTokens;
 
+    const evalPrices: Record<string, number> = {};
+    for (const adj of freshAiSnapshot.adjustments) {
+      const px = priceBySym.get(adj.symbol);
+      if (px !== undefined && Number.isFinite(px) && px > 0) evalPrices[adj.symbol] = px;
+    }
+    for (const sym of selectedPreviewSymbols) {
+      if (Object.keys(evalPrices).length >= 24) break;
+      const px = priceBySym.get(sym);
+      if (px !== undefined && Number.isFinite(px) && px > 0) evalPrices[sym] = px;
+    }
+    const nextAiHistory = appendV4AiHistory(persistedStateToSave.aiHistory, {
+      evaluatedAtMs: freshAiSnapshot.evaluatedAtMs || nowMs,
+      cycleNumber,
+      mode: overlayMode,
+      status: freshAiSnapshot.status,
+      modelLabel: freshAiSnapshot.modelLabel,
+      portfolioRiskMultiplier: freshAiSnapshot.portfolioRiskMultiplier,
+      marketRegimeVerdict: freshAiSnapshot.marketRegimeVerdict,
+      summary: freshAiSnapshot.summary,
+      adjustments: freshAiSnapshot.adjustments,
+      vetoCount: freshAiSnapshot.vetoCount,
+      cutCount: freshAiSnapshot.cutCount,
+      boostCount: freshAiSnapshot.boostCount,
+      equityAtEvalUsd: Math.round(account.equity * 100) / 100,
+      ...(Object.keys(evalPrices).length > 0 ? { evalPrices } : {}),
+      latencyMs: freshAiSnapshot.latencyMs,
+      promptTokens: freshAiSnapshot.promptTokens,
+      completionTokens: freshAiSnapshot.completionTokens,
+    });
+
     persistedStateToSave = {
       ...persistedStateToSave,
       aiOverlaySnapshot: freshAiSnapshot,
+      aiHistory: nextAiHistory,
       ...(eventDefenseTriggerSummary !== null ? { lastAiEventDefenseMs: nowMs } : {}),
-      lastUpdatedAt: new Date().toISOString(),
+      lastUpdatedAt: new Date(nowMs).toISOString(),
     };
     writeV4PortfolioState(traderId, persistedStateToSave);
   }
 
+  const finalRebalanceProfileParams =
+    aiRiskMultApplied < 0.9999
+      ? {
+          ...rebalanceProfileParams,
+          maxGrossLeverage:
+            Math.round(rebalanceProfileParams.maxGrossLeverage * aiRiskMultApplied * 1000) / 1000,
+          maxSingleWeight:
+            Math.round(rebalanceProfileParams.maxSingleWeight * aiRiskMultApplied * 1000) / 1000,
+        }
+      : rebalanceProfileParams;
+
   const plan = buildV4RebalancePlan({
     cycleNumber,
     equityUsd: account.equity,
-    profile: rebalanceProfileParams,
+    profile: finalRebalanceProfileParams,
     maxPositions: effectiveMaxPositions,
     trendWeights: effectiveTrendWeights,
     carryWeights: effectiveCarryWeights,
@@ -1870,7 +2421,13 @@ export async function runPortfolioQuantCycleForTrader(
     openPositions: openViews,
     markPriceOf: (sym) => priceBySym.get(sym) ?? null,
     minNotionalOf: safeMinNotionalOf,
-    exchangeMaxLeverageOf: (sym) => ctx.exchangeMaxLeverageOf(sym),
+    lotStepSizeOf: lotStepSizeOfSym,
+    minQtyOf: minQtyOfSym,
+    exchangeMaxLeverageOf: resolveExchangeMaxLeverage,
+    ...(aiVetoedSymbols.length > 0 ? { vetoedSymbols: aiVetoedSymbols } : {}),
+    ...(aiAllowedTargetSymbols ? { allowedTargetSymbols: aiAllowedTargetSymbols } : {}),
+    ...(aiForceRebalanceSymbols.length > 0 ? { forceRebalanceSymbols: aiForceRebalanceSymbols } : {}),
+    ...(aiForcePortfolioDefenseRebalance ? { forceDefenseReduce: true } : {}),
     allowRiskIncrease: eventDefenseTriggerSummary !== null ? false : allowRiskIncrease,
     trendRefreshed,
     carryRefreshed,
@@ -1879,6 +2436,58 @@ export async function runPortfolioQuantCycleForTrader(
     regimeLabel: riskScaling.regimeLabel,
     skippedByMinNotional: effectiveSkippedByMinNotional,
   });
+
+  /* --- 6.8 P0-3 & P1-3 H3：截断后真实事前波动回写 + 同源状态（scaledSleeves/finalTargetWeights/有效预算）持久化 --- */
+  const finalTargetWeightsMap = new Map<string, number>();
+  for (const alloc of plan.allocations) {
+    if (alloc.action === 'close' || alloc.action === 'skip_min') continue;
+    if (Number.isFinite(alloc.netWeight) && Math.abs(alloc.netWeight) > 1e-8) {
+      finalTargetWeightsMap.set(alloc.symbol, alloc.netWeight);
+    }
+  }
+  const postTruncVol =
+    finalTargetWeightsMap.size > 0
+      ? computeExAntePortfolioVol(finalTargetWeightsMap, klines4hBySym)
+      : null;
+  const postTruncRealizedVolPct = postTruncVol
+    ? Math.round(postTruncVol.exAnteAnnVol * 1000) / 10
+    : 0;
+  const postTruncNetBeta = postTruncVol
+    ? (postTruncVol.netBetaToBtc ?? riskScaling.netBetaToBtc)
+    : 0;
+
+  nextRegimeSnapshot = {
+    ...nextRegimeSnapshot,
+    realizedVolPct: postTruncRealizedVolPct,
+    targetVolPct: alignedTargetVolPct,
+    netBetaToBtc: postTruncNetBeta,
+  };
+
+  const persistedScaledSleeves: PersistedV4ScaledSleeves = {
+    trend: weightMapToRecord(effectiveDualPodWeights.trend),
+    carry: weightMapToRecord(effectiveDualPodWeights.carry),
+    csmom: weightMapToRecord(effectiveDualPodWeights.csmom),
+    flowAttn: weightMapToRecord(effectiveDualPodWeights.flowAttn),
+  };
+  const finalTargetWeightsRecord = weightMapToRecord(finalTargetWeightsMap);
+  const sleeveEffectiveScales: PersistedV4SleeveNumericMap = {
+    trend: Math.round(riskScaling.sleeveEffectiveScales.trend * aiRiskMultApplied * 1000) / 1000,
+    carry: Math.round(riskScaling.sleeveEffectiveScales.carry * aiRiskMultApplied * 1000) / 1000,
+    csmom: Math.round(riskScaling.sleeveEffectiveScales.csmom * aiRiskMultApplied * 1000) / 1000,
+    flowAttn: Math.round(riskScaling.sleeveEffectiveScales.flowAttn * aiRiskMultApplied * 1000) / 1000,
+  };
+  const effectiveBudgetShares = computeEffectiveBudgetSharesFromScaledSleeves(persistedScaledSleeves);
+
+  persistedStateToSave = {
+    ...persistedStateToSave,
+    regimeSnapshot: nextRegimeSnapshot,
+    scaledSleeves: persistedScaledSleeves,
+    finalTargetWeights: finalTargetWeightsRecord,
+    sleeveEffectiveScales,
+    effectiveBudgetShares,
+    lastUpdatedAt: new Date(nowMs).toISOString(),
+  };
+  writeV4PortfolioState(traderId, persistedStateToSave);
 
   const allDecisions: Decision[] = [
     ...plan.exitDecisions,
@@ -1900,15 +2509,23 @@ export async function runPortfolioQuantCycleForTrader(
     mode: 'portfolio_quant',
     engineVersion: 3,
     profile: profileSpec.id,
+    primarySlotUtcHour: PORTFOLIO_QUANT_PRIMARY_REBALANCE_UTC_HOUR,
+    currentSlotMs: phaseLock.currentSlotMs,
+    nextSlotMs: phaseLock.nextSlotMs,
     capitalTier: universe.capitalTier,
     regime: nextRegimeSnapshot,
     drawdown: nextDrawdownState,
+    effectiveBudgetShares,
+    sleeveEffectiveScales,
     crisisClampActive: riskScaling.crisisBetaClampActive,
     ...(freshAiSnapshot ? { aiOverlay: freshAiSnapshot } : {}),
     summary: {
       ...plan.summary,
+      realizedVolPct: postTruncRealizedVolPct,
+      targetAnnVolPct: alignedTargetVolPct,
       skippedByMinNotional: effectiveSkippedByMinNotional,
       skippedByMaturity: universe.skippedByMaturity,
+      skippedByMicrostructure,
     },
     allocations: plan.allocations,
   });
@@ -1916,7 +2533,7 @@ export async function runPortfolioQuantCycleForTrader(
   progress.candidateSymbols = Array.from(allRelevantSyms).slice(0, 60);
   progress.aiLatencyMs = aiOutcome ? aiOutcome.latencyMs : Date.now() - startedAt;
 
-  /* --- 7. 两段式风控审查与执行（先平/减释放保证金与槽位，再加/开） --- */
+  /* --- 7. 两段式风控审查与执行（P1-3 H2 异常资金费微排序 + P0-1 35s 黑窗 + 逐引擎 30d 归因） --- */
   state.phase = 'execute';
   const executionLog: ExecutionLogEntry[] = [];
   let exitsTaken = 0;
@@ -1930,6 +2547,21 @@ export async function runPortfolioQuantCycleForTrader(
   const allocBySym = new Map<string, V4TargetAllocation>();
   for (const a of plan.allocations) allocBySym.set(a.symbol, a);
   const executedChanges: V4RebalanceSummaryNotifyInput['topChanges'] = [];
+  const executedLegReceipts: Array<{
+    symbol: string;
+    action: Decision['action'];
+    side: 'long' | 'short' | undefined;
+    notionalUsd: number;
+    executionPolicy: Decision['executionPolicy'];
+  }> = [];
+
+  const prevScaledSleevesForAttr: SleeveWeightSource = persisted.scaledSleeves ?? {
+    trend: persisted.cachedTrendWeights,
+    carry: persisted.cachedCarryWeights,
+    csmom: persisted.cachedCsmomWeights,
+    flowAttn: persisted.cachedFlowAttnWeights,
+  };
+  const maxTradeIdBefore = recentTrades.reduce((maxId, t) => Math.max(maxId, t.id), 0);
 
   const hasExecutable = plan.exitDecisions.length > 0 || plan.entryDecisions.length > 0;
   let finalEquityUsd = account.equity;
@@ -1938,26 +2570,33 @@ export async function runPortfolioQuantCycleForTrader(
     // 清理本轮调仓前可能残留的智能执行事件，确保只统计本轮调仓腿
     ctx.drainSmartExecutionEvents?.();
 
-    // V5 资金费结算冲击黑窗守卫（00:00/08:00/16:00 UTC 前后 [T-15s, T+20s] 且 |nextFundingRate| >= 5bp，仅非测试生产等待 ≤20s）
-    const isTestEnv = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
-    if (!isTestEnv && !ctx.isStopping?.()) {
-      const plannedSymbols = [
-        ...new Set([...plan.exitDecisions, ...plan.entryDecisions].map((d) => d.symbol)),
-      ];
-      const blackout = computeFundingShockBlackoutDelayMs(Date.now(), plannedSymbols);
-      if (blackout.delayMs > 0) {
-        ctx.emit(
-          'info',
-          `[量化组合] 命中 8h 资金费冲击黑窗（${blackout.shockSymbols.slice(0, 5).join('、')} |rate|≥5bp），暂避 ${(blackout.delayMs / 1000).toFixed(1)}s 后再执行调仓。`,
-        );
-        let remaining = blackout.delayMs;
-        while (remaining > 0 && !ctx.isStopping?.()) {
-          const step = Math.min(200, remaining);
-          await new Promise<void>((resolve) => setTimeout(resolve, step));
-          remaining -= step;
-        }
+    const getLiveOrFallbackFundingRate = (sym: string): number | null => {
+      const norm = normalizeSymbol(sym) || sym;
+      const liveInfo = getSharedMarketStreams().getLiveMarkInfo(norm);
+      if (liveInfo && Number.isFinite(liveInfo.nextFundingRate)) {
+        return liveInfo.nextFundingRate;
       }
-    }
+      const fb = fundingFallbackBySym.get(norm);
+      return typeof fb === 'number' && Number.isFinite(fb) ? fb : null;
+    };
+
+    const getLiveOrFallbackMarkInfo = (
+      sym: string,
+    ): Pick<MarkPriceInfo, 'nextFundingRate'> | null => {
+      const rate = getLiveOrFallbackFundingRate(sym);
+      return rate !== null ? { nextFundingRate: rate } : null;
+    };
+
+    const execClockMs =
+      typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) && input.nowMs > 0
+        ? input.nowMs
+        : Date.now();
+    const exitPartition = partitionAndOrderExitsByFunding({
+      exitDecisions: plan.exitDecisions,
+      nowMs: execClockMs,
+      openSideBySym,
+      getFundingRate: getLiveOrFallbackFundingRate,
+    });
 
     const makerBudgetMs =
       typeof ctx.makerPatienceBudgetMs === 'number' &&
@@ -2017,8 +2656,14 @@ export async function runPortfolioQuantCycleForTrader(
       if (outcome.status !== 'ok') return;
       const normSym = normalizeSymbol(decision.symbol) || decision.symbol;
       const lev = Math.max(1, decision.leverage || profileSpec.defaultLeverage);
-      const marginUsd = Math.round((Math.abs(decision.positionSizeUsd || 0) / lev) * 100) / 100;
-      const sideHint = openSideBySym.get(normSym) ?? freshPosMap.get(normSym)?.side;
+      const absNotional = Math.abs(decision.positionSizeUsd || 0);
+      const marginUsd = Math.round((absNotional / lev) * 100) / 100;
+      const sideHint: 'long' | 'short' | undefined =
+        decision.action === 'open_long' || decision.action === 'close_long'
+          ? 'long'
+          : decision.action === 'open_short' || decision.action === 'close_short'
+            ? 'short'
+            : (openSideBySym.get(normSym) ?? freshPosMap.get(normSym)?.side);
       if (isCloseAction(decision.action)) {
         exitsTaken += 1;
         closeExecCount += 1;
@@ -2032,6 +2677,13 @@ export async function runPortfolioQuantCycleForTrader(
         entriesTaken += 1;
         openExecCount += 1;
       }
+      executedLegReceipts.push({
+        symbol: normSym,
+        action: decision.action,
+        side: sideHint,
+        notionalUsd: absNotional,
+        executionPolicy: decision.executionPolicy,
+      });
       executedChanges.push({
         symbol: normSym,
         actionLabel: actionLabelForDecision(decision, sideHint),
@@ -2073,7 +2725,7 @@ export async function runPortfolioQuantCycleForTrader(
           entriesThisCycle: entriesAlreadyTaken,
           entriesLastHour: entriesLastHour + entriesAlreadyTaken,
           roundTripFeeRate: config.riskControl.fallbackRoundTripFeeRate,
-          exchangeMaxLeverageOf: (sym: string) => ctx.exchangeMaxLeverageOf(sym),
+          exchangeMaxLeverageOf: resolveExchangeMaxLeverage,
           tickSizeOf: (sym: string) => ctx.registry.get(sym)?.tickSize ?? null,
           // 对齐 V5 安全逐仓杠杆公式 floor(100 / (stopPct * 1.45 + 1.0))（最高 4x）：
           minLiquidationToStopMultiple: 1.4,
@@ -2238,8 +2890,67 @@ export async function runPortfolioQuantCycleForTrader(
       }
     };
 
-    // Phase 1：全部清仓（含反手先平）与减仓（紧急市价先行 → Maker 并发 35s）
-    await runBatch('exit', plan.exitDecisions, 0);
+    // Phase 1a（P1-3 H2）：临近结算且付息 >= 5bp 的平仓/减仓腿抢在结算前优先执行，免付异常资金费
+    if (exitPartition.payerUrgentExits.length > 0) {
+      ctx.emit(
+        'info',
+        `[量化组合] 临近 8h 资金费结算，优先结算前平/减付息≥5bp仓位（${exitPartition.payerUrgentExits.map((d) => d.symbol).join('、')}）`,
+      );
+      await runBatch('exit', exitPartition.payerUrgentExits, 0);
+    }
+
+    // P0-1 资金费结算冲击黑窗守卫（[T-15s, T+20s] 且 |nextFundingRate| >= 5bp，上限 PRE+POST=35s，绝不在 T+8s 醒来）
+    if (!isTestEnv && !ctx.isStopping?.()) {
+      const remainingPlannedSymbols = [
+        ...new Set(
+          [
+            ...exitPartition.normalExits,
+            ...exitPartition.receiverDeferredExits,
+            ...plan.entryDecisions,
+          ].map((d) => d.symbol),
+        ),
+      ];
+      const blackout = computeFundingShockBlackoutDelayMs(
+        Date.now(),
+        remainingPlannedSymbols,
+        getLiveOrFallbackMarkInfo,
+      );
+      if (blackout.delayMs > 0) {
+        ctx.emit(
+          'info',
+          `[量化组合] 命中 8h 资金费冲击黑窗（${blackout.shockSymbols.slice(0, 5).join('、')} |rate|≥5bp），暂避 ${(blackout.delayMs / 1000).toFixed(1)}s 至 T+20s 后再执行调仓。`,
+        );
+        await sleepWithAbort(blackout.delayMs, ctx.isStopping);
+      }
+    }
+
+    // Phase 1b & 1c：执行常规平/减；临近结算且收息 >= 5bp 的平/减腿延后至结算后 T+20s 收息落袋再平
+    if (exitPartition.deferUntilMs === null) {
+      const combinedRemainingExits = [
+        ...exitPartition.normalExits,
+        ...exitPartition.receiverDeferredExits,
+      ];
+      await runBatch('exit', combinedRemainingExits, 0);
+    } else {
+      await runBatch('exit', exitPartition.normalExits, 0);
+      if (exitPartition.receiverDeferredExits.length > 0 && !ctx.isStopping?.()) {
+        if (!isTestEnv) {
+          const deferWaitMs = Math.min(
+            FUNDING_RECEIVER_DEFER_MAX_WAIT_MS + FUNDING_BLACKOUT_POST_MS,
+            Math.max(0, exitPartition.deferUntilMs - Date.now()),
+          );
+          if (deferWaitMs > 0) {
+            ctx.emit(
+              'info',
+              `[量化组合] 临近 8h 资金费结算，收息≥5bp平仓腿（${exitPartition.receiverDeferredExits.map((d) => d.symbol).join('、')}）延后 ${(deferWaitMs / 1000).toFixed(1)}s 至结算后 T+20s 执行。`,
+            );
+            await sleepWithAbort(deferWaitMs, ctx.isStopping);
+          }
+        }
+        await runBatch('exit', exitPartition.receiverDeferredExits, 0);
+      }
+    }
+
     // Phase 2：全部加仓与新开（含反手后新开），读取释放后的保证金并预留防并发 -2019（Maker 并发 40s + 即刻 SL）
     await runBatch('entry', plan.entryDecisions, 0);
 
@@ -2251,19 +2962,164 @@ export async function runPortfolioQuantCycleForTrader(
       await ctx.recordEquity(endAccount, endPositions);
     });
 
-    // 汇总并持久化本轮 Maker-First 智能执行质量统计（含独立 urgentMarketNotionalUsd）
+    // 汇总并持久化本轮 Maker-First 智能执行质量统计（含 driftCappedCount / skippedOpenCount）与 30d 逐引擎归因
+    const postExecNowMs =
+      typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) && input.nowMs > 0
+        ? input.nowMs
+        : Date.now();
     const smartEvents = ctx.drainSmartExecutionEvents?.() ?? [];
-    if (smartEvents.length > 0) {
-      const updatedStats = accumulateSmartExecutionStats(
-        persistedStateToSave.executionStats,
-        smartEvents,
-        Date.now(),
+    let batchDriftCappedCount = 0;
+    let batchSkippedOpenCount = 0;
+    for (const entry of executionLog) {
+      if (entry.status !== 'skipped') continue;
+      if (isDriftCappedLogDetail(entry.detail)) {
+        batchDriftCappedCount += 1;
+      } else if (
+        entry.action === 'open_long' ||
+        entry.action === 'open_short' ||
+        entry.action === 'add_to_position'
+      ) {
+        batchSkippedOpenCount += 1;
+      }
+    }
+
+    const updatedStats = accumulateSmartExecutionStats(
+      persistedStateToSave.executionStats,
+      smartEvents,
+      postExecNowMs,
+      {
+        driftCappedCount: batchDriftCappedCount,
+        skippedOpenCount: batchSkippedOpenCount,
+      },
+    );
+
+    // P0-3 30d 滚动逐引擎归因（成交额、手续费、资金费、已实现盈亏；净额由 stateStore 内 netPnlOf 单一实现计算）
+    let nextAttribution = persistedStateToSave.sleeveAttribution;
+    const prevAttrUpdatedAtMs = persisted.sleeveAttribution?.updatedAtMs ?? 0;
+    const attributedTradeIds = new Set<number>();
+
+    // 1) 周期之间（如硬止损）产生的新平仓回合
+    if (prevAttrUpdatedAtMs > 0) {
+      for (const t of recentTrades) {
+        if (attributedTradeIds.has(t.id)) continue;
+        const closedAtMs = Date.parse(t.closedAt);
+        if (!Number.isFinite(closedAtMs) || closedAtMs <= prevAttrUpdatedAtMs || closedAtMs > startedAt) {
+          continue;
+        }
+        attributedTradeIds.add(t.id);
+        const shares = resolveSymbolSleeveShares(t.symbol, t.side, [
+          prevScaledSleevesForAttr,
+          persistedScaledSleeves,
+        ]);
+        nextAttribution = recordV4SleeveAttributionEvent(
+          nextAttribution,
+          {
+            sleeveShares: shares,
+            realizedPnlUsd: t.pnl,
+            fundingPnlUsd: t.fundingFee,
+            feeUsd: t.fee,
+            turnoverUsd: Math.abs(t.quantity * t.exitPrice),
+            tradeCount: 1,
+          },
+          closedAtMs,
+        );
+      }
+    }
+
+    // 2) 本轮调仓平仓/减仓写入 tradeStore 的精确回合
+    const postTrades = tradeStore.list(traderId, 60);
+    const inCycleClosedBySym = new Map<string, number>();
+    for (const t of postTrades) {
+      if (t.id <= maxTradeIdBefore || attributedTradeIds.has(t.id)) continue;
+      attributedTradeIds.add(t.id);
+      const normSym = normalizeSymbol(t.symbol) || t.symbol;
+      inCycleClosedBySym.set(normSym, (inCycleClosedBySym.get(normSym) ?? 0) + 1);
+      const shares = resolveSymbolSleeveShares(normSym, t.side, [
+        prevScaledSleevesForAttr,
+        persistedScaledSleeves,
+      ]);
+      const closedAtMs = Date.parse(t.closedAt);
+      nextAttribution = recordV4SleeveAttributionEvent(
+        nextAttribution,
+        {
+          sleeveShares: shares,
+          realizedPnlUsd: t.pnl,
+          fundingPnlUsd: t.fundingFee,
+          feeUsd: t.fee,
+          turnoverUsd: Math.abs(t.quantity * t.exitPrice),
+          tradeCount: 1,
+        },
+        Number.isFinite(closedAtMs) ? closedAtMs : postExecNowMs,
       );
+    }
+
+    // 3) 本轮开仓/加仓（及单测 mock 未写 tradeStore 的平/减腿）按实际智能执行名义与费率记录周转/手续费归因
+    const smartEventsByKey = new Map<string, SmartExecutionTelemetryEvent[]>();
+    for (const ev of smartEvents) {
+      if (ev.outcome === 'skipped') continue;
+      const key = `${normalizeSymbol(ev.symbol) || ev.symbol}:${ev.action}`;
+      const list = smartEventsByKey.get(key) ?? [];
+      list.push(ev);
+      smartEventsByKey.set(key, list);
+    }
+    const takerFeeRate =
+      Number.isFinite(config.riskControl.fallbackRoundTripFeeRate) &&
+      config.riskControl.fallbackRoundTripFeeRate > 0
+        ? config.riskControl.fallbackRoundTripFeeRate / 2
+        : 0.0005;
+
+    for (const leg of executedLegReceipts) {
+      const isExitLeg = isCloseAction(leg.action) || leg.action === 'reduce_position';
+      if (isExitLeg) {
+        const coveredCount = inCycleClosedBySym.get(leg.symbol) ?? 0;
+        if (coveredCount > 0) {
+          inCycleClosedBySym.set(leg.symbol, coveredCount - 1);
+          continue;
+        }
+      }
+      const evKey = `${leg.symbol}:${leg.action}`;
+      const matchedEvent = smartEventsByKey.get(evKey)?.shift();
+      const makerNotional = matchedEvent?.makerNotionalUsd ?? 0;
+      const takerNotional = matchedEvent?.takerNotionalUsd ?? 0;
+      const urgentNotional = matchedEvent?.urgentMarketNotionalUsd ?? 0;
+      const eventNotional = makerNotional + takerNotional + urgentNotional;
+      const turnoverUsd = eventNotional > 0 ? eventNotional : leg.notionalUsd;
+      const feeUsd =
+        eventNotional > 0
+          ? makerNotional * PAPER_MAKER_FEE_RATE + (takerNotional + urgentNotional) * takerFeeRate
+          : turnoverUsd *
+            (leg.executionPolicy === 'maker_first' ? PAPER_MAKER_FEE_RATE : takerFeeRate);
+      const shares = resolveSymbolSleeveShares(
+        leg.symbol,
+        leg.side,
+        isExitLeg
+          ? [prevScaledSleevesForAttr, persistedScaledSleeves]
+          : [persistedScaledSleeves, prevScaledSleevesForAttr],
+      );
+      nextAttribution = recordV4SleeveAttributionEvent(
+        nextAttribution,
+        {
+          sleeveShares: shares,
+          realizedPnlUsd: 0,
+          fundingPnlUsd: 0,
+          feeUsd,
+          turnoverUsd,
+          tradeCount: 1,
+        },
+        postExecNowMs,
+      );
+    }
+
+    const statsChanged =
+      smartEvents.length > 0 || batchDriftCappedCount > 0 || batchSkippedOpenCount > 0;
+    const attributionChanged = nextAttribution !== persistedStateToSave.sleeveAttribution;
+    if (statsChanged || attributionChanged) {
       persistedStateToSave = {
         ...persistedStateToSave,
         executionStats: updatedStats,
         urgentMarketNotionalUsd: updatedStats.urgentMarketNotionalUsd ?? 0,
-        lastUpdatedAt: new Date().toISOString(),
+        sleeveAttribution: nextAttribution,
+        lastUpdatedAt: new Date(postExecNowMs).toISOString(),
       };
       writeV4PortfolioState(traderId, persistedStateToSave);
     }
@@ -2317,8 +3173,8 @@ export async function runPortfolioQuantCycleForTrader(
           netExposurePct: plan.summary.netExposure * 100,
           regimeLabel: riskScaling.regimeLabel,
           postureSummary: riskScaling.postureSummary,
-          realizedVolPct: riskScaling.realizedVolPct,
-          targetVolPct: riskScaling.targetVolPct,
+          realizedVolPct: nextRegimeSnapshot.realizedVolPct ?? riskScaling.realizedVolPct,
+          targetVolPct: nextRegimeSnapshot.targetVolPct ?? alignedTargetVolPct,
           drawdownBrakeLabel: riskScaling.drawdownBrakeLabel,
           drawdownBrakeScale: riskScaling.ddBrakeScale,
           crisisBetaClampActive: riskScaling.crisisBetaClampActive,
