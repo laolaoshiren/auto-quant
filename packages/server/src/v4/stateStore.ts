@@ -20,6 +20,7 @@ import {
   type V4DrawdownBrakeState,
   type V4RegimeId,
 } from '@aq/shared';
+import { netPnlOf } from '../binance/income.js';
 import { settings } from '../store/repositories.js';
 
 const KEY_PREFIX = 'v4_portfolio_state:';
@@ -55,6 +56,77 @@ export interface PersistedV4DrawdownState {
   updatedAtMs: number;
 }
 
+export const V4_AI_HISTORY_MAX_ENTRIES = 30;
+export const V4_ATTRIBUTION_WINDOW_DAYS = 30;
+
+export type V4SleeveId = 'trend' | 'carry' | 'csmom' | 'flowAttn';
+
+export interface PersistedV4ScaledSleeves {
+  trend: Record<string, number>;
+  carry: Record<string, number>;
+  csmom: Record<string, number>;
+  flowAttn: Record<string, number>;
+}
+
+export interface PersistedV4SleeveNumericMap {
+  trend: number;
+  carry: number;
+  csmom: number;
+  flowAttn: number;
+}
+
+export interface PersistedV4SleeveAttributionBucket {
+  realizedPnlUsd: number;
+  fundingPnlUsd: number;
+  feeUsd: number;
+  netPnlUsd: number;
+  turnoverUsd: number;
+  tradeCount: number;
+}
+
+export interface PersistedV4SleeveAttributionDay {
+  /** UTC 日期键 YYYY-MM-DD。 */
+  day: string;
+  sleeves: Record<V4SleeveId, PersistedV4SleeveAttributionBucket>;
+  totalTurnoverUsd: number;
+  totalFeeUsd: number;
+  totalGrossPnlUsd: number;
+  totalFundingPnlUsd: number;
+  totalNetPnlUsd: number;
+}
+
+export interface PersistedV4SleeveAttribution {
+  windowDays: number;
+  updatedAtMs: number;
+  sleeves: Record<V4SleeveId, PersistedV4SleeveAttributionBucket>;
+  totalTurnoverUsd: number;
+  totalFeeUsd: number;
+  totalGrossPnlUsd: number;
+  totalFundingPnlUsd: number;
+  totalNetPnlUsd: number;
+  dailyBuckets: PersistedV4SleeveAttributionDay[];
+}
+
+export interface PersistedV4AiHistoryEntry {
+  evaluatedAtMs: number;
+  cycleNumber?: number;
+  mode: 'rebalance' | 'event_defense';
+  status: V4AiOverlayStatus;
+  modelLabel: string;
+  portfolioRiskMultiplier: number;
+  marketRegimeVerdict: string;
+  summary: string;
+  adjustments: V4AiOverlayAdjustment[];
+  vetoCount: number;
+  cutCount: number;
+  boostCount: number;
+  equityAtEvalUsd?: number | null;
+  evalPrices?: Record<string, number>;
+  latencyMs: number;
+  promptTokens: number | null;
+  completionTokens: number | null;
+}
+
 export interface PersistedV4ExecutionStats {
   totalOrders: number;
   makerFills: number;
@@ -65,6 +137,10 @@ export interface PersistedV4ExecutionStats {
   takerNotionalUsd: number;
   /** 紧急市价单累计名义金额（USDT，V5 可选以向后兼容 V2 构造器，读出恒补数值）。 */
   urgentMarketNotionalUsd?: number;
+  /** 因入场滑点漂移超限被拦截的腿数（可选，向后兼容旧状态）。 */
+  driftCappedCount?: number;
+  /** 因预检查/保证金不足等跳过的开仓腿数（可选，向后兼容旧状态）。 */
+  skippedOpenCount?: number;
   estimatedFeeSavedUsd: number;
   lastRebalanceMakerPct: number | null;
   updatedAtMs: number;
@@ -114,6 +190,18 @@ export interface PersistedV4PortfolioState {
   drawdownState: PersistedV4DrawdownState | null;
   executionStats: PersistedV4ExecutionStats;
   skippedByMinNotional: string[];
+  /** 最近一轮真实入参 `rebalancer` 的四引擎已缩放权重（P0-3 同源持久化，可选以向后兼容旧写端）。 */
+  scaledSleeves?: PersistedV4ScaledSleeves | null;
+  /** 最近一轮经 `rebalancer` 截断、保证金守恒与 RedistOnly 后的真实净目标权重。 */
+  finalTargetWeights?: Record<string, number>;
+  /** 最近一轮 Dual-Pod 四引擎相对原始权重的最终有效乘数。 */
+  sleeveEffectiveScales?: PersistedV4SleeveNumericMap | null;
+  /** 最近一轮 Dual-Pod 四引擎真实有效预算占比（总和 1.0）。 */
+  effectiveBudgetShares?: PersistedV4SleeveNumericMap | null;
+  /** 近 30 日滚动逐引擎已实现/资金费/手续费/换手归因快照。 */
+  sleeveAttribution?: PersistedV4SleeveAttribution;
+  /** 近期 AI 叠加层干预历史（最多保留最近 30 条）。 */
+  aiHistory?: PersistedV4AiHistoryEntry[];
   aiOverlaySnapshot?: PersistedV4AiOverlaySnapshot | null;
   lastAiEventDefenseMs?: number;
   lastUpdatedAt: string;
@@ -155,10 +243,271 @@ export function emptyV4ExecutionStats(): PersistedV4ExecutionStats {
     makerNotionalUsd: 0,
     takerNotionalUsd: 0,
     urgentMarketNotionalUsd: 0,
+    driftCappedCount: 0,
+    skippedOpenCount: 0,
     estimatedFeeSavedUsd: 0,
     lastRebalanceMakerPct: null,
     updatedAtMs: 0,
   };
+}
+
+function emptyAttributionBucket(): PersistedV4SleeveAttributionBucket {
+  return {
+    realizedPnlUsd: 0,
+    fundingPnlUsd: 0,
+    feeUsd: 0,
+    netPnlUsd: 0,
+    turnoverUsd: 0,
+    tradeCount: 0,
+  };
+}
+
+function emptyAttributionSleeves(): Record<V4SleeveId, PersistedV4SleeveAttributionBucket> {
+  return {
+    trend: emptyAttributionBucket(),
+    carry: emptyAttributionBucket(),
+    csmom: emptyAttributionBucket(),
+    flowAttn: emptyAttributionBucket(),
+  };
+}
+
+export function emptyV4SleeveAttribution(
+  windowDays = V4_ATTRIBUTION_WINDOW_DAYS,
+): PersistedV4SleeveAttribution {
+  return {
+    windowDays,
+    updatedAtMs: 0,
+    sleeves: emptyAttributionSleeves(),
+    totalTurnoverUsd: 0,
+    totalFeeUsd: 0,
+    totalGrossPnlUsd: 0,
+    totalFundingPnlUsd: 0,
+    totalNetPnlUsd: 0,
+    dailyBuckets: [],
+  };
+}
+
+function round4(v: number): number {
+  return Math.round(v * 10_000) / 10_000;
+}
+
+function utcDayKey(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : Date.now();
+  return new Date(safeMs).toISOString().slice(0, 10);
+}
+
+function recomputeAttributionTotals(
+  dailyBuckets: PersistedV4SleeveAttributionDay[],
+  windowDays: number,
+  updatedAtMs: number,
+): PersistedV4SleeveAttribution {
+  const sleeves = emptyAttributionSleeves();
+  let totalTurnoverUsd = 0;
+  let totalFeeUsd = 0;
+  let totalGrossPnlUsd = 0;
+  let totalFundingPnlUsd = 0;
+  let totalNetPnlUsd = 0;
+
+  for (const bucket of dailyBuckets) {
+    totalTurnoverUsd += bucket.totalTurnoverUsd;
+    totalFeeUsd += bucket.totalFeeUsd;
+    totalGrossPnlUsd += bucket.totalGrossPnlUsd;
+    totalFundingPnlUsd += bucket.totalFundingPnlUsd;
+    totalNetPnlUsd += bucket.totalNetPnlUsd;
+    for (const id of ['trend', 'carry', 'csmom', 'flowAttn'] as const) {
+      const src = bucket.sleeves[id];
+      const dst = sleeves[id];
+      dst.realizedPnlUsd += src.realizedPnlUsd;
+      dst.fundingPnlUsd += src.fundingPnlUsd;
+      dst.feeUsd += src.feeUsd;
+      dst.netPnlUsd += src.netPnlUsd;
+      dst.turnoverUsd += src.turnoverUsd;
+      dst.tradeCount += src.tradeCount;
+    }
+  }
+
+  for (const id of ['trend', 'carry', 'csmom', 'flowAttn'] as const) {
+    const dst = sleeves[id];
+    dst.realizedPnlUsd = round4(dst.realizedPnlUsd);
+    dst.fundingPnlUsd = round4(dst.fundingPnlUsd);
+    dst.feeUsd = round4(dst.feeUsd);
+    dst.netPnlUsd = round4(dst.netPnlUsd);
+    dst.turnoverUsd = round4(dst.turnoverUsd);
+  }
+
+  return {
+    windowDays,
+    updatedAtMs,
+    sleeves,
+    totalTurnoverUsd: round4(totalTurnoverUsd),
+    totalFeeUsd: round4(totalFeeUsd),
+    totalGrossPnlUsd: round4(totalGrossPnlUsd),
+    totalFundingPnlUsd: round4(totalFundingPnlUsd),
+    totalNetPnlUsd: round4(totalNetPnlUsd),
+    dailyBuckets,
+  };
+}
+
+/**
+ * 纯函数：根据最近一轮 Dual-Pod `scaledSleeves` 的真实总权占比计算各引擎有效预算占比（总和 1.0）。
+ */
+export function computeEffectiveBudgetSharesFromScaledSleeves(
+  scaled:
+    | PersistedV4ScaledSleeves
+    | {
+        trend: ReadonlyMap<string, number>;
+        carry: ReadonlyMap<string, number>;
+        csmom?: ReadonlyMap<string, number>;
+        flowAttn?: ReadonlyMap<string, number>;
+      },
+): PersistedV4SleeveNumericMap {
+  const grossOf = (
+    src: ReadonlyMap<string, number> | Readonly<Record<string, number>> | undefined,
+  ): number => {
+    if (!src) return 0;
+    let sum = 0;
+    if (src instanceof Map) {
+      for (const v of src.values()) if (Number.isFinite(v)) sum += Math.abs(v);
+    } else {
+      for (const v of Object.values(src)) if (typeof v === 'number' && Number.isFinite(v)) sum += Math.abs(v);
+    }
+    return sum;
+  };
+  const t = grossOf(scaled.trend);
+  const c = grossOf(scaled.carry);
+  const m = grossOf(scaled.csmom);
+  const f = grossOf(scaled.flowAttn);
+  const total = t + c + m + f;
+  if (!(total > 1e-9)) {
+    return { trend: 0, carry: 0, csmom: 0, flowAttn: 0 };
+  }
+  return {
+    trend: round4(t / total),
+    carry: round4(c / total),
+    csmom: round4(m / total),
+    flowAttn: round4(f / total),
+  };
+}
+
+/**
+ * 纯函数：增量记录一笔成交/平仓/资金费事件到 30d 滚动逐引擎归因快照，并自动淘汰超窗天数。
+ */
+export function recordV4SleeveAttributionEvent(
+  prev: PersistedV4SleeveAttribution | null | undefined,
+  event: {
+    /** 四引擎权重归因占比（自动归一化；若全为空默认归入 carry）。 */
+    sleeveShares: Partial<Record<V4SleeveId, number>>;
+    /** 价差毛盈亏（不含手续费与资金费，USDT）。 */
+    realizedPnlUsd?: number;
+    /** 净资金费收益（收息为正，USDT）。 */
+    fundingPnlUsd?: number;
+    /** 手续费支出（非负，USDT）。 */
+    feeUsd?: number;
+    /** 名义成交额（非负，USDT）。 */
+    turnoverUsd?: number;
+    /** 计入成交笔数（默认 1）。 */
+    tradeCount?: number;
+  },
+  nowMs = Date.now(),
+): PersistedV4SleeveAttribution {
+  const windowDays = Math.max(1, Math.floor(prev?.windowDays ?? V4_ATTRIBUTION_WINDOW_DAYS));
+  const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
+  const day = utcDayKey(safeNow);
+  const cutoffDay = utcDayKey(safeNow - (windowDays - 1) * 86_400_000);
+
+  const rawShares: Record<V4SleeveId, number> = {
+    trend: Math.max(0, toFiniteNumber(event.sleeveShares.trend, 0)),
+    carry: Math.max(0, toFiniteNumber(event.sleeveShares.carry, 0)),
+    csmom: Math.max(0, toFiniteNumber(event.sleeveShares.csmom, 0)),
+    flowAttn: Math.max(0, toFiniteNumber(event.sleeveShares.flowAttn, 0)),
+  };
+  const shareSum = rawShares.trend + rawShares.carry + rawShares.csmom + rawShares.flowAttn;
+  const shares: Record<V4SleeveId, number> =
+    shareSum > 1e-9
+      ? {
+          trend: rawShares.trend / shareSum,
+          carry: rawShares.carry / shareSum,
+          csmom: rawShares.csmom / shareSum,
+          flowAttn: rawShares.flowAttn / shareSum,
+        }
+      : { trend: 0, carry: 1, csmom: 0, flowAttn: 0 };
+
+  const realizedDelta = toFiniteNumber(event.realizedPnlUsd, 0);
+  const fundingPnl = toFiniteNumber(event.fundingPnlUsd, 0);
+  const fee = Math.max(0, toFiniteNumber(event.feeUsd, 0));
+  const turnover = Math.max(0, toFiniteNumber(event.turnoverUsd, 0));
+  const trades = Math.max(0, Math.floor(toFiniteNumber(event.tradeCount, 1)));
+  const netPnl = netPnlOf({ grossPnl: realizedDelta, fee, fundingFee: fundingPnl });
+
+  const byDay = new Map<string, PersistedV4SleeveAttributionDay>();
+  for (const b of prev?.dailyBuckets ?? []) {
+    if (b.day >= cutoffDay) {
+      byDay.set(b.day, {
+        day: b.day,
+        sleeves: {
+          trend: { ...b.sleeves.trend },
+          carry: { ...b.sleeves.carry },
+          csmom: { ...b.sleeves.csmom },
+          flowAttn: { ...b.sleeves.flowAttn },
+        },
+        totalTurnoverUsd: b.totalTurnoverUsd,
+        totalFeeUsd: b.totalFeeUsd,
+        totalGrossPnlUsd: b.totalGrossPnlUsd,
+        totalFundingPnlUsd: b.totalFundingPnlUsd,
+        totalNetPnlUsd: b.totalNetPnlUsd,
+      });
+    }
+  }
+
+  let cur = byDay.get(day);
+  if (!cur) {
+    cur = {
+      day,
+      sleeves: emptyAttributionSleeves(),
+      totalTurnoverUsd: 0,
+      totalFeeUsd: 0,
+      totalGrossPnlUsd: 0,
+      totalFundingPnlUsd: 0,
+      totalNetPnlUsd: 0,
+    };
+    byDay.set(day, cur);
+  }
+
+  cur.totalTurnoverUsd = round4(cur.totalTurnoverUsd + turnover);
+  cur.totalFeeUsd = round4(cur.totalFeeUsd + fee);
+  cur.totalGrossPnlUsd = round4(cur.totalGrossPnlUsd + realizedDelta);
+  cur.totalFundingPnlUsd = round4(cur.totalFundingPnlUsd + fundingPnl);
+  cur.totalNetPnlUsd = round4(cur.totalNetPnlUsd + netPnl);
+
+  for (const id of ['trend', 'carry', 'csmom', 'flowAttn'] as const) {
+    const sh = shares[id];
+    if (!(sh > 0)) continue;
+    const dst = cur.sleeves[id];
+    dst.realizedPnlUsd = round4(dst.realizedPnlUsd + realizedDelta * sh);
+    dst.fundingPnlUsd = round4(dst.fundingPnlUsd + fundingPnl * sh);
+    dst.feeUsd = round4(dst.feeUsd + fee * sh);
+    dst.netPnlUsd = round4(dst.netPnlUsd + netPnl * sh);
+    dst.turnoverUsd = round4(dst.turnoverUsd + turnover * sh);
+    if (trades > 0 && sh >= 0.05) dst.tradeCount += trades;
+  }
+
+  const sorted = [...byDay.values()]
+    .sort((a, b) => a.day.localeCompare(b.day))
+    .slice(-windowDays);
+  return recomputeAttributionTotals(sorted, windowDays, safeNow);
+}
+
+/**
+ * 纯函数：追加一条 AI 叠加层干预记录并严格保留最近 `maxEntries`（默认 30）条。
+ */
+export function appendV4AiHistory(
+  prev: readonly PersistedV4AiHistoryEntry[] | null | undefined,
+  entry: PersistedV4AiHistoryEntry,
+  maxEntries = V4_AI_HISTORY_MAX_ENTRIES,
+): PersistedV4AiHistoryEntry[] {
+  const limit = Math.max(1, Math.floor(maxEntries));
+  const next = [...(prev ?? []), entry];
+  return next.length > limit ? next.slice(next.length - limit) : next;
 }
 
 export function emptyV4PortfolioState(): PersistedV4PortfolioState {
@@ -187,6 +536,12 @@ export function emptyV4PortfolioState(): PersistedV4PortfolioState {
     drawdownState: null,
     executionStats: emptyV4ExecutionStats(),
     skippedByMinNotional: [],
+    scaledSleeves: null,
+    finalTargetWeights: {},
+    sleeveEffectiveScales: null,
+    effectiveBudgetShares: null,
+    sleeveAttribution: emptyV4SleeveAttribution(),
+    aiHistory: [],
     aiOverlaySnapshot: null,
     lastAiEventDefenseMs: 0,
     lastUpdatedAt: '',
@@ -290,10 +645,185 @@ function parseExecutionStats(raw: unknown): PersistedV4ExecutionStats {
     makerNotionalUsd: Math.max(0, toFiniteNumber(o.makerNotionalUsd, 0)),
     takerNotionalUsd: Math.max(0, toFiniteNumber(o.takerNotionalUsd, 0)),
     urgentMarketNotionalUsd: Math.max(0, toFiniteNumber(o.urgentMarketNotionalUsd, 0)),
+    driftCappedCount: Math.max(0, Math.floor(toFiniteNumber(o.driftCappedCount, 0))),
+    skippedOpenCount: Math.max(0, Math.floor(toFiniteNumber(o.skippedOpenCount, 0))),
     estimatedFeeSavedUsd: toFiniteNumber(o.estimatedFeeSavedUsd, 0),
     lastRebalanceMakerPct: toNullableFiniteNumber(o.lastRebalanceMakerPct),
     updatedAtMs: toFiniteNumber(o.updatedAtMs, 0),
   };
+}
+
+function parseScaledSleeves(raw: unknown): PersistedV4ScaledSleeves | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (
+    o.trend === undefined &&
+    o.carry === undefined &&
+    o.csmom === undefined &&
+    o.flowAttn === undefined
+  ) {
+    return null;
+  }
+  return {
+    trend: toWeightRecord(o.trend),
+    carry: toWeightRecord(o.carry),
+    csmom: toWeightRecord(o.csmom),
+    flowAttn: toWeightRecord(o.flowAttn),
+  };
+}
+
+function parseSleeveNumericMap(raw: unknown): PersistedV4SleeveNumericMap | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.trend !== 'number' &&
+    typeof o.carry !== 'number' &&
+    typeof o.csmom !== 'number' &&
+    typeof o.flowAttn !== 'number'
+  ) {
+    return null;
+  }
+  return {
+    trend: toFiniteNumber(o.trend, 0),
+    carry: toFiniteNumber(o.carry, 0),
+    csmom: toFiniteNumber(o.csmom, 0),
+    flowAttn: toFiniteNumber(o.flowAttn, 0),
+  };
+}
+
+function parseAttributionBucket(raw: unknown): PersistedV4SleeveAttributionBucket {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyAttributionBucket();
+  const o = raw as Record<string, unknown>;
+  return {
+    realizedPnlUsd: toFiniteNumber(o.realizedPnlUsd, 0),
+    fundingPnlUsd: toFiniteNumber(o.fundingPnlUsd, 0),
+    feeUsd: Math.max(0, toFiniteNumber(o.feeUsd, 0)),
+    netPnlUsd: toFiniteNumber(o.netPnlUsd, 0),
+    turnoverUsd: Math.max(0, toFiniteNumber(o.turnoverUsd, 0)),
+    tradeCount: Math.max(0, Math.floor(toFiniteNumber(o.tradeCount, 0))),
+  };
+}
+
+function parseSleeveAttribution(raw: unknown): PersistedV4SleeveAttribution {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyV4SleeveAttribution();
+  const o = raw as Record<string, unknown>;
+  const windowDays = Math.max(
+    1,
+    Math.floor(toFiniteNumber(o.windowDays, V4_ATTRIBUTION_WINDOW_DAYS)),
+  );
+  const updatedAtMs = toFiniteNumber(o.updatedAtMs, 0);
+  const dailyBuckets: PersistedV4SleeveAttributionDay[] = [];
+  if (Array.isArray(o.dailyBuckets)) {
+    for (const item of o.dailyBuckets) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const d = item as Record<string, unknown>;
+      if (typeof d.day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.day)) continue;
+      const sl = (d.sleeves && typeof d.sleeves === 'object' ? d.sleeves : {}) as Record<
+        string,
+        unknown
+      >;
+      dailyBuckets.push({
+        day: d.day,
+        sleeves: {
+          trend: parseAttributionBucket(sl.trend),
+          carry: parseAttributionBucket(sl.carry),
+          csmom: parseAttributionBucket(sl.csmom),
+          flowAttn: parseAttributionBucket(sl.flowAttn),
+        },
+        totalTurnoverUsd: Math.max(0, toFiniteNumber(d.totalTurnoverUsd, 0)),
+        totalFeeUsd: Math.max(0, toFiniteNumber(d.totalFeeUsd, 0)),
+        totalGrossPnlUsd: toFiniteNumber(d.totalGrossPnlUsd, 0),
+        totalFundingPnlUsd: toFiniteNumber(d.totalFundingPnlUsd, 0),
+        totalNetPnlUsd: toFiniteNumber(d.totalNetPnlUsd, 0),
+      });
+    }
+  }
+  if (dailyBuckets.length > 0) {
+    dailyBuckets.sort((a, b) => a.day.localeCompare(b.day));
+    return recomputeAttributionTotals(dailyBuckets.slice(-windowDays), windowDays, updatedAtMs);
+  }
+  const sl = (o.sleeves && typeof o.sleeves === 'object' ? o.sleeves : {}) as Record<
+    string,
+    unknown
+  >;
+  return {
+    windowDays,
+    updatedAtMs,
+    sleeves: {
+      trend: parseAttributionBucket(sl.trend),
+      carry: parseAttributionBucket(sl.carry),
+      csmom: parseAttributionBucket(sl.csmom),
+      flowAttn: parseAttributionBucket(sl.flowAttn),
+    },
+    totalTurnoverUsd: Math.max(0, toFiniteNumber(o.totalTurnoverUsd, 0)),
+    totalFeeUsd: Math.max(0, toFiniteNumber(o.totalFeeUsd, 0)),
+    totalGrossPnlUsd: toFiniteNumber(o.totalGrossPnlUsd, 0),
+    totalFundingPnlUsd: toFiniteNumber(o.totalFundingPnlUsd, 0),
+    totalNetPnlUsd: toFiniteNumber(o.totalNetPnlUsd, 0),
+    dailyBuckets: [],
+  };
+}
+
+function parsePriceRecord(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  let cnt = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      out[k] = v;
+      cnt += 1;
+    }
+  }
+  return cnt > 0 ? out : undefined;
+}
+
+function parseAiHistory(raw: unknown): PersistedV4AiHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PersistedV4AiHistoryEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const o = item as Record<string, unknown>;
+    const adjustments: V4AiOverlayAdjustment[] = [];
+    if (Array.isArray(o.adjustments)) {
+      for (const aItem of o.adjustments) {
+        if (!aItem || typeof aItem !== 'object') continue;
+        const a = aItem as Record<string, unknown>;
+        if (typeof a.symbol !== 'string' || !a.symbol.trim() || !isAiOverlayAction(a.action)) continue;
+        adjustments.push({
+          symbol: a.symbol.trim(),
+          action: a.action,
+          multiplier: toFiniteNumber(a.multiplier, 1),
+          evidenceTag: typeof a.evidenceTag === 'string' ? a.evidenceTag : 'quant_core',
+          reason: typeof a.reason === 'string' ? a.reason : '',
+        });
+      }
+    }
+    const evalPrices = parsePriceRecord(o.evalPrices);
+    const equityAtEvalUsd = toNullableFiniteNumber(o.equityAtEvalUsd);
+    const cycleNumber = toNullableFiniteNumber(o.cycleNumber);
+    out.push({
+      evaluatedAtMs: toFiniteNumber(o.evaluatedAtMs, 0),
+      ...(cycleNumber !== null ? { cycleNumber: Math.floor(cycleNumber) } : {}),
+      mode: o.mode === 'event_defense' ? 'event_defense' : 'rebalance',
+      status: isAiOverlayStatus(o.status) ? o.status : 'idle',
+      modelLabel: typeof o.modelLabel === 'string' ? o.modelLabel : '',
+      portfolioRiskMultiplier: toFiniteNumber(o.portfolioRiskMultiplier, 1),
+      marketRegimeVerdict: typeof o.marketRegimeVerdict === 'string' ? o.marketRegimeVerdict : '',
+      summary: typeof o.summary === 'string' ? o.summary : '',
+      adjustments,
+      vetoCount: Math.max(0, Math.floor(toFiniteNumber(o.vetoCount, 0))),
+      cutCount: Math.max(0, Math.floor(toFiniteNumber(o.cutCount, 0))),
+      boostCount: Math.max(0, Math.floor(toFiniteNumber(o.boostCount, 0))),
+      ...(equityAtEvalUsd !== null ? { equityAtEvalUsd } : {}),
+      ...(evalPrices ? { evalPrices } : {}),
+      latencyMs: Math.max(0, Math.floor(toFiniteNumber(o.latencyMs, 0))),
+      promptTokens: toNullableFiniteNumber(o.promptTokens),
+      completionTokens: toNullableFiniteNumber(o.completionTokens),
+    });
+  }
+  return out.length > V4_AI_HISTORY_MAX_ENTRIES
+    ? out.slice(out.length - V4_AI_HISTORY_MAX_ENTRIES)
+    : out;
 }
 
 function isAiOverlayStatus(v: unknown): v is V4AiOverlayStatus {
@@ -395,6 +925,12 @@ export function readV4PortfolioState(traderId: number): PersistedV4PortfolioStat
       drawdownState: parseDrawdownState(parsed.drawdownState),
       executionStats,
       skippedByMinNotional: toStringArray(parsed.skippedByMinNotional),
+      scaledSleeves: parseScaledSleeves(parsed.scaledSleeves),
+      finalTargetWeights: toWeightRecord(parsed.finalTargetWeights),
+      sleeveEffectiveScales: parseSleeveNumericMap(parsed.sleeveEffectiveScales),
+      effectiveBudgetShares: parseSleeveNumericMap(parsed.effectiveBudgetShares),
+      sleeveAttribution: parseSleeveAttribution(parsed.sleeveAttribution),
+      aiHistory: parseAiHistory(parsed.aiHistory),
       aiOverlaySnapshot: parseAiOverlaySnapshot(parsed.aiOverlaySnapshot),
       lastAiEventDefenseMs: toFiniteNumber(parsed.lastAiEventDefenseMs, 0),
       lastUpdatedAt: typeof parsed.lastUpdatedAt === 'string' ? parsed.lastUpdatedAt : '',
@@ -412,6 +948,10 @@ export function writeV4PortfolioState(
     0,
     toFiniteNumber(state.urgentMarketNotionalUsd, state.executionStats.urgentMarketNotionalUsd ?? 0),
   );
+  const scaledSleeves = parseScaledSleeves(state.scaledSleeves);
+  const effectiveBudgetShares =
+    parseSleeveNumericMap(state.effectiveBudgetShares) ??
+    (scaledSleeves ? computeEffectiveBudgetSharesFromScaledSleeves(scaledSleeves) : null);
   const normalized: PersistedV4PortfolioState = {
     ...state,
     version: 3,
@@ -426,9 +966,17 @@ export function writeV4PortfolioState(
         ? state.crisisClampActive
         : state.regimeSnapshot?.crisisBetaClampActive === true,
     urgentMarketNotionalUsd: urgentNotional,
+    scaledSleeves,
+    finalTargetWeights: toWeightRecord(state.finalTargetWeights),
+    sleeveEffectiveScales: parseSleeveNumericMap(state.sleeveEffectiveScales),
+    effectiveBudgetShares,
+    sleeveAttribution: parseSleeveAttribution(state.sleeveAttribution),
+    aiHistory: parseAiHistory(state.aiHistory),
     executionStats: {
       ...state.executionStats,
       urgentMarketNotionalUsd: urgentNotional,
+      driftCappedCount: Math.max(0, Math.floor(toFiniteNumber(state.executionStats.driftCappedCount, 0))),
+      skippedOpenCount: Math.max(0, Math.floor(toFiniteNumber(state.executionStats.skippedOpenCount, 0))),
     },
   };
   settings.set(`${KEY_PREFIX}${traderId}`, JSON.stringify(normalized));

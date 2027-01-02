@@ -14,6 +14,7 @@ import { closeDb, initDb } from '../db/index.js';
 import type { MarketPort } from '../market/port.js';
 import { settings } from '../store/repositories.js';
 import {
+  appendV4AiHistory,
   buildV4RebalancePlan,
   clearV4MarketCacheForTest,
   clearV4OpenFundingCacheForTest,
@@ -24,6 +25,8 @@ import {
   computeCsmomSleeveWeights,
   computeDailyVol4h,
   computeDualPodPortfolioRiskScaling,
+  computeEffectiveBudgetSharesFromScaledSleeves,
+  computeEffectiveMinNotionalUsd,
   computeEffectiveVol4h,
   computeEngineEAttentionVolWeights,
   computeExAntePortfolioVol,
@@ -43,6 +46,7 @@ import {
   computeTrendSleeveWeights,
   computeVolAdaptiveStopPct,
   emptyV4ExecutionStats,
+  emptyV4SleeveAttribution,
   estimateDailyFundingUsd,
   fetch4hKlinesShared,
   fetch7dFundingShared,
@@ -50,8 +54,10 @@ import {
   fetchTicker24hShared,
   filterSmallCapNeutralPool,
   readV4PortfolioState,
+  recordV4SleeveAttributionEvent,
   resolveV4CapitalTier,
   selectV4Universe,
+  V4_AI_HISTORY_MAX_ENTRIES,
   V4_MAX_MIN_NOTIONAL_EQUITY_RATIO,
   V4_MIN_LISTING_AGE_MS,
   V4_MIN_LISTING_BARS_4H,
@@ -459,27 +465,27 @@ test('V4.5 carry sleeve: 非对称崩盘/死猫跳过滤（阻断极端恐慌做
     {
       symbol: 'PANICUSDT',
       klines4h: panicCrash,
-      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.010 }], // 最低费率但崩盘禁多
+      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.0042 }], // 最低费率但崩盘禁多
     },
     {
       symbol: 'SPIKEUSDT',
       klines4h: volSpikeCalm,
-      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.009 }], // 暴波缩权验证 volEff=vol5d
+      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.0038 }], // 暴波缩权验证 volEff=vol5d
     },
     {
       symbol: 'DIPOKUSDT',
       klines4h: gentleDip,
-      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.008 }], // 常规下跌允许做多
+      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: -0.0035 }], // 常规下跌允许做多
     },
     {
       symbol: 'DEADCATUSDT',
       klines4h: gentleDip,
-      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: +0.015 }], // 最高正费率但已跌>15%禁追空！
+      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: +0.0042 }], // 最高正费率但已跌>15%禁追空！
     },
     ...Array.from({ length: 12 }, (_, i) => ({
       symbol: `CALM${String(i).padStart(2, '0')}USDT`,
       klines4h: calmKlines,
-      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: (i - 5.5) * 0.0006 }],
+      fundingHistory: [{ fundingTime: nowMs - 8 * 3_600_000, fundingRate: (i - 5.5) * 0.0004 }],
     })),
   ];
 
@@ -1864,4 +1870,287 @@ test('★★★ V5 零前视截断铁证：在任意截断点 t 之后投毒未�
     if (diff > maxDiff) maxDiff = diff;
   }
   assert.equal(maxDiff, 0, `零前视截断测试最大权重差必须严格为 0，实际 ${maxDiff}`);
+});
+
+/* -------------------------------------------------------------------------- */
+/*  15. Stage 2A Regressions: P0-3 stateStore / P0-4 rebalancer / P1-1 openTime / A1 / A2 */
+/* -------------------------------------------------------------------------- */
+
+test('Stage 2A P0-3: stateStore 持久化 scaledSleeves/finalTargetWeights/30d归因滚动与最近30条AI历史（100%向后兼容）', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aq-v5-state-p03-'));
+  initDb(path.join(tmpDir, 'test.sqlite'));
+  try {
+    const traderId = 7701;
+    clearV4PortfolioState(traderId);
+
+    // 1) 滚动 30d 归因：第 1 天与第 35 天写入，第 1 天应自动滚出 30d 窗口
+    const day0 = Date.UTC(2026, 0, 1, 12, 0, 0);
+    const day35 = day0 + 35 * 86_400_000;
+    let attr = emptyV4SleeveAttribution(30);
+    attr = recordV4SleeveAttributionEvent(
+      attr,
+      { sleeveShares: { carry: 1 }, realizedPnlUsd: -50, fundingPnlUsd: 5, feeUsd: 1, turnoverUsd: 1000, tradeCount: 1 },
+      day0,
+    );
+    attr = recordV4SleeveAttributionEvent(
+      attr,
+      { sleeveShares: { csmom: 0.75, flowAttn: 0.25 }, realizedPnlUsd: 40, fundingPnlUsd: 4, feeUsd: 0.8, turnoverUsd: 800, tradeCount: 1 },
+      day35,
+    );
+    assert.equal(attr.dailyBuckets.length, 1, '超过 30 天的旧日桶必须被滚动裁剪');
+    assert.ok(Math.abs(attr.sleeves.carry.netPnlUsd) < 1e-6, '已过期的 Carry 历史记录不得残留在 30d 合计中');
+    assert.ok(Math.abs(attr.sleeves.csmom.netPnlUsd - (40 + 4 - 0.8) * 0.75) < 1e-4);
+    assert.ok(Math.abs(attr.sleeves.flowAttn.netPnlUsd - (40 + 4 - 0.8) * 0.25) < 1e-4);
+
+    // 2) aiHistory 严格保留最近 30 条
+    let hist = readV4PortfolioState(traderId).aiHistory ?? [];
+    for (let i = 1; i <= 35; i += 1) {
+      hist = appendV4AiHistory(hist, {
+        evaluatedAtMs: day35 + i * 3_600_000,
+        cycleNumber: i,
+        mode: 'rebalance',
+        status: 'applied',
+        modelLabel: 'test-model',
+        portfolioRiskMultiplier: 0.85,
+        marketRegimeVerdict: `verdict-${i}`,
+        summary: `summary-${i}`,
+        adjustments: [],
+        vetoCount: 0,
+        cutCount: 0,
+        boostCount: 0,
+        equityAtEvalUsd: 1000 + i,
+        evalPrices: { BTCUSDT: 80_000 + i },
+        latencyMs: 500,
+        promptTokens: 1000,
+        completionTokens: 100,
+      });
+    }
+    assert.equal(hist.length, V4_AI_HISTORY_MAX_ENTRIES);
+    assert.equal(hist[0]!.cycleNumber, 6);
+    assert.equal(hist[hist.length - 1]!.cycleNumber, 35);
+
+    const scaledSleeves = {
+      trend: { BTCUSDT: 0.30 },
+      carry: { SOLUSDT: 0.35, XRPUSDT: -0.35 },
+      csmom: { STRKUSDT: 0.15, OPUSDT: -0.15 },
+      flowAttn: { SUIUSDT: 0.10, LINKUSDT: -0.10 },
+    };
+    const budgetShares = computeEffectiveBudgetSharesFromScaledSleeves(scaledSleeves);
+    assert.ok(Math.abs(budgetShares.trend + budgetShares.carry + budgetShares.csmom + budgetShares.flowAttn - 1) < 1e-3);
+
+    writeV4PortfolioState(traderId, {
+      ...readV4PortfolioState(traderId),
+      scaledSleeves,
+      finalTargetWeights: { BTCUSDT: 0.30, SOLUSDT: 0.35, XRPUSDT: -0.35 },
+      sleeveEffectiveScales: { trend: 0.6, carry: 1.85, csmom: 0.72, flowAttn: 0.68 },
+      effectiveBudgetShares: budgetShares,
+      sleeveAttribution: attr,
+      aiHistory: hist,
+      executionStats: {
+        ...emptyV4ExecutionStats(),
+        driftCappedCount: 2,
+        skippedOpenCount: 1,
+      },
+      lastUpdatedAt: '2027-01-02T00:00:00.000Z',
+    });
+
+    const loaded = readV4PortfolioState(traderId);
+    assert.deepEqual(loaded.scaledSleeves, scaledSleeves);
+    assert.deepEqual(loaded.finalTargetWeights, { BTCUSDT: 0.30, SOLUSDT: 0.35, XRPUSDT: -0.35 });
+    assert.equal(loaded.sleeveEffectiveScales?.carry, 1.85);
+    assert.equal(loaded.effectiveBudgetShares?.carry, budgetShares.carry);
+    assert.equal(loaded.sleeveAttribution?.dailyBuckets.length, 1);
+    assert.equal(loaded.aiHistory?.length, 30);
+    assert.equal(loaded.executionStats.driftCappedCount, 2);
+    assert.equal(loaded.executionStats.skippedOpenCount, 1);
+  } finally {
+    closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 2A P0-4 & A2: rebalancer veto锁槽禁替补B表 + 强防御穿透25%死区 + 1手步长防零张拒单', () => {
+  const carryW = new Map<string, number>([
+    ['SOLUSDT', 0.30],
+    ['ETHUSDT', 0.25],
+    ['INITUSDT', 0.20], // B 表候补（maxPositions=2 时原本被截断）
+    ['AVAXUSDT', 0.14], // 1 手 AVAX @ $15 = $15.15（> $100U * 14% = $14）
+  ]);
+
+  // 1) veto SOLUSDT 必须锁掉 1 个槽位，绝不允许把未审 B 表 INITUSDT 顺位顶进组合！
+  const vetoedPlan = buildV4RebalancePlan({
+    cycleNumber: 10,
+    equityUsd: 1000,
+    profile: TEST_PROFILE,
+    maxPositions: 2,
+    trendWeights: new Map(),
+    carryWeights: new Map([
+      ['SOLUSDT', 0.30],
+      ['ETHUSDT', 0.25],
+      ['INITUSDT', 0.20],
+    ]),
+    dualPodWeights: {
+      trend: new Map(),
+      carry: new Map([
+        ['SOLUSDT', 0.30],
+        ['ETHUSDT', 0.25],
+        ['INITUSDT', 0.20],
+      ]),
+    },
+    vetoedSymbols: ['SOLUSDT'],
+    openPositions: [],
+    markPriceOf: () => 10,
+    minNotionalOf: () => 5,
+  });
+  const openedSyms = vetoedPlan.entryDecisions.map((d) => d.symbol);
+  assert.deepEqual(openedSyms, ['ETHUSDT'], 'SOLUSDT 被 veto 锁槽后严禁把 B 表 INITUSDT 替补顶上');
+
+  // 2) 强防御穿透 25% 死区：持仓 $100 降到 $80（差 $20 < 25%*$80=$20 边界或 $82 差 $18 < 死区），
+  //    普通模式应 HOLD；forceRebalanceSymbols 或 forceDefenseReduce 模式下必须穿透死区执行 reduce_position！
+  const heldEth = makeOpenPosition({ symbol: 'ETHUSDT', side: 'long', quantity: 10, entryPrice: 10, markPrice: 10, notional: 100 });
+  const commonDefenseInput = {
+    cycleNumber: 11,
+    equityUsd: 1000,
+    profile: { ...TEST_PROFILE, deadbandRatio: 0.25, minTradeDeltaUsd: 10 },
+    maxPositions: 4,
+    trendWeights: new Map<string, number>(),
+    carryWeights: new Map<string, number>(),
+    dualPodWeights: { trend: new Map<string, number>([['ETHUSDT', 0.082]]), carry: new Map<string, number>() },
+    openPositions: [heldEth],
+    markPriceOf: () => 10,
+    minNotionalOf: () => 5,
+  };
+  const normalPlan = buildV4RebalancePlan(commonDefenseInput);
+  assert.equal(normalPlan.exitDecisions.length, 0, '常规模式下 18U 差额应落在 20.5U 死区内静默 HOLD');
+
+  const forcedPlan = buildV4RebalancePlan({
+    ...commonDefenseInput,
+    forceDefenseReduce: true,
+  });
+  assert.equal(forcedPlan.exitDecisions.length, 1, 'forceDefenseReduce 必须穿透 25% 死区执行防御减仓');
+  assert.equal(forcedPlan.exitDecisions[0]!.action, 'reduce_position');
+
+  // 3) A2 零张步长边界保护：AVAXUSDT (minNotional=$5, stepSize=1, price=$15) 持仓 1 张减 20% 会取整为 0 张 → 静默 HOLD 不发拒单；
+  //    且 100U 账户在 selectV4Universe / computeEffectiveMinNotionalUsd 中正确识别有效最小名义为 $15.15
+  assert.ok(computeEffectiveMinNotionalUsd(5, 15, 1, 1) > 15);
+  const heldAvax = makeOpenPosition({ symbol: 'AVAXUSDT', side: 'long', quantity: 1, entryPrice: 15, markPrice: 15, notional: 15 });
+  const avaxPlan = buildV4RebalancePlan({
+    cycleNumber: 12,
+    equityUsd: 100,
+    profile: { ...TEST_PROFILE, deadbandRatio: 0.10, minTradeDeltaUsd: 5 },
+    maxPositions: 6,
+    trendWeights: new Map(),
+    carryWeights: carryW,
+    dualPodWeights: { trend: new Map([['AVAXUSDT', 0.115]]), carry: new Map() },
+    openPositions: [heldAvax],
+    markPriceOf: (s) => (s === 'AVAXUSDT' ? 15 : 1),
+    minNotionalOf: () => 5,
+    lotStepSizeOf: (s) => (s === 'AVAXUSDT' ? 1 : 0.01),
+    minQtyOf: (s) => (s === 'AVAXUSDT' ? 1 : 0.01),
+    forceDefenseReduce: true,
+  });
+  assert.equal(
+    avaxPlan.exitDecisions.some((d) => d.symbol === 'AVAXUSDT' && d.action === 'reduce_position'),
+    false,
+    '1 张 AVAX 无法按 stepSize=1 部分减仓，不得发出必定零张拒单的 reduce_position',
+  );
+});
+
+test('Stage 2A P1-1: portfolioRisk 与 flowAttnSleeve 按 openTime 精确对齐（免疫 1-bar 缓存滞后失真）', () => {
+  // 构造两根完全同涨同跌（相关系数 = 1.0，Beta = 1.0）的序列 BTC & ALT，然后故意让 ALT 滞后 1 根 4h bar
+  const btcBars = make4hKlines(190, 50_000, 0.0005, 0.025, 10_000_000);
+  const altSynced = btcBars.map((b) => ({ ...b, open: b.open / 500, high: b.high / 500, low: b.low / 500, close: b.close / 500 }));
+  const altLagged1Bar = altSynced.slice(0, altSynced.length - 1); // 缓存滞后 1 根 4h K 线
+
+  const kSynced = new Map<string, Kline[]>([['BTCUSDT', btcBars], ['ALTUSDT', altSynced]]);
+  const kLagged = new Map<string, Kline[]>([['BTCUSDT', btcBars], ['ALTUSDT', altLagged1Bar]]);
+
+  // 做多 BTC +1.0 同时做空 ALT -1.0：完美对冲组合，事前波动率应触底（MIN_EX_ANTE_ANN_VOL=0.10）且净 Beta ≈ 0
+  const hedged = new Map<string, number>([['BTCUSDT', 1.0], ['ALTUSDT', -1.0]]);
+  const resSynced = computeExAntePortfolioVol(hedged, kSynced);
+  const resLagged = computeExAntePortfolioVol(hedged, kLagged);
+
+  assert.ok(resSynced.netBetaToBtc !== null && Math.abs(resSynced.netBetaToBtc) < 0.02);
+  assert.ok(
+    resLagged.netBetaToBtc !== null && Math.abs(resLagged.netBetaToBtc) < 0.02,
+    `ALT 滞后 1 根 K 线时按 openTime 对齐净 Beta 仍须 ≈ 0，实际 ${resLagged.netBetaToBtc}`,
+  );
+  // 若按数组下标错位配对，做多 BTC - 做空 ALT(t-1) 会暴露 2× 波动；openTime 对齐后仅末棒无 ALT 贡献，整体 20d 波动显著受控
+  assert.ok(resLagged.sigma20d !== null && resLagged.sigma20d < 0.25);
+
+  // FlowAttn Beta Map 同样在 1-bar 滞后下精确得到 Beta ≈ 1.0
+  const betaMap = computeCausalBtcBetaMap(
+    [{ symbol: 'BTCUSDT', klines4h: btcBars }, { symbol: 'ALTUSDT', klines4h: altLagged1Bar }],
+    btcBars,
+    120,
+  );
+  assert.ok(Math.abs((betaMap.get('ALTUSDT') ?? 0) - 1.0) < 0.02);
+});
+
+test('Stage 2A A1: Carry 3.0 逼空/操纵排雷（1h紧急资金费 / 50bp极值 / 18%极高日波 / +50%抛物线逼空）与盘口微结构地板', () => {
+  const nowMs = Date.UTC(2026, 11, 29, 12, 0, 0);
+  const calm = make4hKlines(190, 100, 0.0002, 0.008);
+  // 1) 极端高波动妖币（dailyVol >= 18%，模拟 ICNTUSDT）
+  const wildCoin = make4hKlines(190, 1, 0, 0.14);
+  // 2) 抛物线逼空币（7d +60%，模拟 RIVERUSDT）
+  const parabolicCoin = makeTailCrashKlines({
+    count: 190,
+    baseAmp: 0.005,
+    tailBars: 42,
+    tailDriftPerBar: 0.012, // (1.012)^42 - 1 ≈ +65%
+    tailAmp: 0.005,
+  });
+
+  const normalFund = (rate: number) =>
+    Array.from({ length: 21 }, (_, j) => ({
+      fundingTime: nowMs - (j + 1) * 8 * 3_600_000,
+      fundingRate: rate,
+    }));
+  // 1h 紧急资金费 + 单期 -2% 极值（模拟 ICNTUSDT / BTWUSDT）
+  const emergency1hFund = Array.from({ length: 36 }, (_, j) => ({
+    fundingTime: nowMs - (j + 1) * 3_600_000,
+    fundingRate: j === 0 ? -0.02 : -0.003,
+  }));
+
+  const items = [
+    { symbol: 'ICNT_MOCK', klines4h: wildCoin, fundingHistory: emergency1hFund },
+    { symbol: 'RIVER_MOCK', klines4h: parabolicCoin, fundingHistory: normalFund(0.0008) },
+    ...Array.from({ length: 12 }, (_, i) => ({
+      symbol: `SAFE${String(i).padStart(2, '0')}USDT`,
+      klines4h: calm,
+      fundingHistory: normalFund((i - 5.5) * 0.00015),
+    })),
+  ];
+
+  const res = computeCarrySleeveWeights({
+    items,
+    nowMs,
+    k: 4,
+    holdRank: 8,
+    prevHeldLongs: [],
+    prevHeldShorts: [],
+    continuous: true,
+    trancheAlpha: 0.35,
+  });
+  assert.equal(res.weights.has('ICNT_MOCK'), false, '1h紧急费率/18%极波币必须被 Carry 3.0 双边阻断');
+  assert.equal(res.weights.has('RIVER_MOCK'), false, '+50% 抛物线逼空币禁止 Carry 逆势做空');
+  assert.equal(res.diagnostics.find((d) => d.symbol === 'ICNT_MOCK')?.blockedSide, 'both');
+  assert.equal(res.diagnostics.find((d) => d.symbol === 'RIVER_MOCK')?.blockedSide, 'short');
+
+  // 盘口微结构地板（spreadBps > 25 或 topDepthUsd < 15000 被拦截，已持仓豁免）
+  const u = selectV4Universe({
+    candidates: [
+      { symbol: 'LIQUIDUSDT', price: 10, avgDailyDollarVolUsd: 1e8, minNotionalUsd: 5, spreadBps: 2, topDepthUsd: 200_000, bars4hCount: 300 },
+      { symbol: 'THINSPREADUSDT', price: 1, avgDailyDollarVolUsd: 5e7, minNotionalUsd: 5, spreadBps: 42, topDepthUsd: 50_000, bars4hCount: 300 },
+      { symbol: 'THINDEPTHUSDT', price: 1, avgDailyDollarVolUsd: 5e7, minNotionalUsd: 5, spreadBps: 5, topDepthUsd: 4_000, bars4hCount: 300 },
+      { symbol: 'HELDTHINUSDT', price: 1, avgDailyDollarVolUsd: 5e7, minNotionalUsd: 5, spreadBps: 60, topDepthUsd: 1_000, bars4hCount: 300 },
+      { symbol: 'AVAXUSDT', price: 30, avgDailyDollarVolUsd: 5e8, minNotionalUsd: 5, stepSize: 1, minQty: 1, bars4hCount: 300 },
+    ],
+    equityUsd: 100,
+    nowMs,
+    heldSymbols: new Set(['HELDTHINUSDT']),
+  });
+  assert.deepEqual(u.skippedByMicrostructure, ['THINDEPTHUSDT', 'THINSPREADUSDT']);
+  assert.ok(u.carrySymbols.includes('HELDTHINUSDT'), '已持仓标的豁免微结构新开过滤以保障退出跟踪');
+  assert.ok(u.skippedByMinNotional.includes('AVAXUSDT'), 'AVAXUSDT 1手=$30.3 > 25%*$100=$25 必须在小资金宇宙层干净跳过');
 });

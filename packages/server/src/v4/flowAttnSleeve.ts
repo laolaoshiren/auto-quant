@@ -24,6 +24,47 @@ import {
 } from './carrySleeve.js';
 
 const MIN_BAR_VOL = 0.005;
+const FOUR_HOURS_MS = 4 * 3_600_000;
+const MAX_CONSECUTIVE_BAR_GAP_MS = FOUR_HOURS_MS * 1.5;
+
+/**
+ * 计算跨截面公共最新已收盘 `openTime` 参考轴（取有效标的最新 `openTime` 的中位数），
+ * 防止 4h 换仓边界上个别币种提前读入新棒或过期缓存币种造成截面错位。
+ */
+function resolveCrossSectionRefOpenTime(
+  items: readonly FlowAttnSymbolInput[],
+  minBars: number,
+  btcBars?: readonly Kline[] | null,
+): number | null {
+  if (btcBars && btcBars.length >= minBars) {
+    const t = btcBars[btcBars.length - 1]!.openTime;
+    if (Number.isFinite(t) && t > 0) return t;
+  }
+  const latest: number[] = [];
+  for (const it of items) {
+    if (it.klines4h && it.klines4h.length >= minBars) {
+      const t = it.klines4h[it.klines4h.length - 1]!.openTime;
+      if (Number.isFinite(t) && t > 0) latest.push(t);
+    }
+  }
+  if (latest.length === 0) return null;
+  latest.sort((a, b) => a - b);
+  return latest[Math.floor(latest.length / 2)]!;
+}
+
+/**
+ * 截取严格 `openTime <= refOpenTime` 的前缀视图（零前视、避免边界竞态超前读取 1 根新棒）。
+ */
+function sliceBarsUpToOpenTime(
+  bars: readonly Kline[],
+  refOpenTime: number | null,
+): readonly Kline[] {
+  if (refOpenTime === null || bars.length === 0) return bars;
+  if (bars[bars.length - 1]!.openTime <= refOpenTime) return bars;
+  let end = bars.length - 1;
+  while (end >= 0 && bars[end]!.openTime > refOpenTime) end -= 1;
+  return end >= 0 ? bars.slice(0, end + 1) : [];
+}
 
 export interface TbfaSleeveParams {
   w1Bars: number;
@@ -134,6 +175,8 @@ export function computeCausalBtcBetaMap(
   const btcSlice = btcBars.slice(-(windowBars + 2));
   const btcRetByTs = new Map<number, number>();
   for (let i = 1; i < btcSlice.length; i += 1) {
+    const dt = btcSlice[i]!.openTime - btcSlice[i - 1]!.openTime;
+    if (dt <= 0 || dt > MAX_CONSECUTIVE_BAR_GAP_MS) continue;
     const c0 = btcSlice[i - 1]!.close;
     const c1 = btcSlice[i]!.close;
     if (Number.isFinite(c0) && Number.isFinite(c1) && c0 > 0 && c1 > 0) {
@@ -141,23 +184,32 @@ export function computeCausalBtcBetaMap(
     }
   }
 
+  const btcRefLatestTs = btcBars[btcBars.length - 1]!.openTime;
+
   for (const it of items) {
     if (normalizeSymbol(it.symbol) === 'BTCUSDT') {
       betaMap.set(it.symbol, 1.0);
       continue;
     }
-    const bars = it.klines4h;
-    if (!bars || bars.length < 30) {
+    const rawBars = it.klines4h;
+    if (!rawBars || rawBars.length < 30) {
       betaMap.set(it.symbol, 1.0);
       continue;
     }
-    const sl = bars.slice(-(windowBars + 2));
+    const alignedBars = sliceBarsUpToOpenTime(rawBars, btcRefLatestTs);
+    if (alignedBars.length < 30) {
+      betaMap.set(it.symbol, 1.0);
+      continue;
+    }
+    const sl = alignedBars.slice(-(windowBars + 2));
     let sx = 0;
     let sy = 0;
     let sxx = 0;
     let sxy = 0;
     let n = 0;
     for (let i = 1; i < sl.length; i += 1) {
+      const dt = sl[i]!.openTime - sl[i - 1]!.openTime;
+      if (dt <= 0 || dt > MAX_CONSECUTIVE_BAR_GAP_MS) continue;
       const c0 = sl[i - 1]!.close;
       const c1 = sl[i]!.close;
       const rx = btcRetByTs.get(sl[i]!.openTime);
@@ -237,6 +289,7 @@ export function computeTbfaSleeveWeights(input: {
 }): TbfaSleeveResult {
   const cfg = { ...V5_TBFA_DEFAULTS, ...(input.params ?? {}) };
   const k = Math.max(1, Math.floor(input.k));
+  const refOpenTime = resolveCrossSectionRefOpenTime(input.items, cfg.minBars);
   const ranked: Array<{
     symbol: string;
     score: number;
@@ -245,40 +298,53 @@ export function computeTbfaSleeveWeights(input: {
   }> = [];
 
   for (const item of input.items) {
-    const bars = item.klines4h;
-    if (!bars || bars.length < cfg.minBars) continue;
+    const rawBars = item.klines4h;
+    if (!rawBars || rawBars.length < cfg.minBars) continue;
+    const bars = sliceBarsUpToOpenTime(rawBars, refOpenTime);
+    if (bars.length < cfg.minBars) continue;
     const volEff = computeEffectiveVol4h(bars);
     if (volEff === null) continue;
 
     const end = bars.length - 1;
-    const bStart = Math.max(0, end - cfg.baseBars + 1);
+    const endTs = bars[end]!.openTime;
+    const baseCutoffTs = endTs - cfg.baseBars * FOUR_HOURS_MS;
+    const w1CutoffTs = endTs - cfg.w1Bars * FOUR_HOURS_MS;
+    const w2CutoffTs = cfg.w2Bars > 0 ? endTs - cfg.w2Bars * FOUR_HOURS_MS : w1CutoffTs;
+
     let bSum = 0;
     let bCnt = 0;
-    for (let i = bStart; i <= end; i += 1) {
-      const tbq = bars[i]?.takerBuyQuote;
+    let w1Sum = 0;
+    let w1Cnt = 0;
+    let w2Sum = 0;
+    let w2Cnt = 0;
+    for (let i = Math.max(0, end - cfg.baseBars - 4); i <= end; i += 1) {
+      const bar = bars[i]!;
+      if (bar.openTime <= baseCutoffTs) continue;
+      const tbq = bar.takerBuyQuote;
       if (Number.isFinite(tbq) && (tbq as number) > 0) {
-        bSum += tbq as number;
+        const val = tbq as number;
+        bSum += val;
         bCnt += 1;
+        if (bar.openTime > w1CutoffTs) {
+          w1Sum += val;
+          w1Cnt += 1;
+        }
+        if (bar.openTime > w2CutoffTs) {
+          w2Sum += val;
+          w2Cnt += 1;
+        }
       }
     }
     if (bCnt < Math.floor(cfg.baseBars * 0.5)) continue;
     const avgBase = bSum / bCnt;
 
-    const meanW = (w: number): number => {
-      let sm = 0;
-      let cn = 0;
-      for (let i = Math.max(0, end - w + 1); i <= end; i += 1) {
-        const tbq = bars[i]?.takerBuyQuote;
-        if (Number.isFinite(tbq) && (tbq as number) > 0) {
-          sm += tbq as number;
-          cn += 1;
-        }
-      }
-      return cn >= Math.max(1, Math.floor(w * 0.75)) ? sm / cn : NaN;
-    };
-
-    const m1 = meanW(cfg.w1Bars);
-    const m2 = cfg.w2Bars > 0 ? meanW(cfg.w2Bars) : m1;
+    const m1 = w1Cnt >= Math.max(1, Math.floor(cfg.w1Bars * 0.75)) ? w1Sum / w1Cnt : NaN;
+    const m2 =
+      cfg.w2Bars > 0
+        ? w2Cnt >= Math.max(1, Math.floor(cfg.w2Bars * 0.75))
+          ? w2Sum / w2Cnt
+          : NaN
+        : m1;
     if (!Number.isFinite(m1) || !Number.isFinite(m2) || m1 <= 0 || m2 <= 0) continue;
 
     const score = 0.5 * Math.log(m1 / avgBase) + 0.5 * Math.log(m2 / avgBase);
@@ -413,6 +479,13 @@ export function computeEngineEAttentionVolWeights(input: {
   const minBars = input.minBars ?? V5_ENGINE_E_DEFAULTS.minBars;
   const k = Math.max(1, Math.floor(input.k));
 
+  const minReqBars = Math.max(minBars, slowBars + 1);
+  const btcBarsForRef =
+    input.btcKlines4h ??
+    input.items.find((it) => normalizeSymbol(it.symbol) === 'BTCUSDT')?.klines4h ??
+    null;
+  const refOpenTime = resolveCrossSectionRefOpenTime(input.items, minReqBars, btcBarsForRef);
+
   const rows: Array<{
     symbol: string;
     upVolSurge: number;
@@ -423,8 +496,10 @@ export function computeEngineEAttentionVolWeights(input: {
   }> = [];
 
   for (const item of input.items) {
-    const bars = item.klines4h;
-    if (!bars || bars.length < Math.max(minBars, slowBars + 1)) continue;
+    const rawBars = item.klines4h;
+    if (!rawBars || rawBars.length < minReqBars) continue;
+    const bars = sliceBarsUpToOpenTime(rawBars, refOpenTime);
+    if (bars.length < minReqBars) continue;
     const vol20d = computeRealizedVolNd4h(bars, slowBars, Math.floor(slowBars * 0.5));
     if (vol20d === null) continue;
     const vol5d = computeRealizedVolNd4h(bars, fastBars, Math.floor(fastBars * 0.75));
@@ -432,16 +507,21 @@ export function computeEngineEAttentionVolWeights(input: {
     const volEff = Math.max(vol5d, vol20d, MIN_BAR_VOL);
 
     const end = bars.length - 1;
+    const endTs = bars[end]!.openTime;
+    const fastCutoffTs = endTs - fastBars * FOUR_HOURS_MS;
+    const slowCutoffTs = endTs - slowBars * FOUR_HOURS_MS;
     let uF = 0;
     let uS = 0;
-    for (let i = end - fastBars + 1; i <= end; i += 1) {
-      if (bars[i]!.close > bars[i - 1]!.close) {
-        uF += Math.max(0, Number.isFinite(bars[i]!.quoteVolume) ? bars[i]!.quoteVolume : 0);
-      }
-    }
-    for (let i = end - slowBars + 1; i <= end; i += 1) {
-      if (bars[i]!.close > bars[i - 1]!.close) {
-        uS += Math.max(0, Number.isFinite(bars[i]!.quoteVolume) ? bars[i]!.quoteVolume : 0);
+    for (let i = Math.max(1, end - slowBars - 4); i <= end; i += 1) {
+      const cur = bars[i]!;
+      const prev = bars[i - 1]!;
+      if (cur.openTime <= slowCutoffTs) continue;
+      const dt = cur.openTime - prev.openTime;
+      if (dt <= 0 || dt > MAX_CONSECUTIVE_BAR_GAP_MS) continue;
+      if (cur.close > prev.close) {
+        const qv = Math.max(0, Number.isFinite(cur.quoteVolume) ? cur.quoteVolume : 0);
+        uS += qv;
+        if (cur.openTime > fastCutoffTs) uF += qv;
       }
     }
     const upVolSurge = uS > 0 ? Math.log(Math.max(0.1, (uF / fastBars) / (uS / slowBars))) : 0;

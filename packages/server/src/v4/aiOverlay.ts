@@ -27,11 +27,15 @@ import type { DecisionModel } from '../trader/traderHelpers.js';
 import type { PersistedV4AiOverlaySnapshot } from './stateStore.js';
 
 export const V4_AI_RISK_MULT_MIN = 0.50;
-export const V4_AI_RISK_MULT_MAX = 1.25;
+/** P0-4 风险帽铁律：常规与突发防御态均硬夹紧 `<= 1.00`，AI 绝不得放大击穿 Dual-Pod 波动/回撤/危机帽。 */
+export const V4_AI_RISK_MULT_MAX = 1.00;
 export const V4_AI_EVENT_DEFENSE_RISK_MULT_MAX = 1.00;
+/** 触发组合级防御性减仓穿透 25% 调仓死区的风险乘数阈值（<= 0.75 时穿透死区）。 */
+export const V4_AI_FORCE_REBALANCE_RISK_MULT_THRESHOLD = 0.75;
 export const V4_AI_MAX_VETOES = 3;
 export const V4_AI_MAX_CUTS = 5;
-export const V4_AI_MAX_BOOSTS = 4;
+/** P0-4 防御聚焦：禁用单币正向 boost 放大，避免击穿风控帽与被 25% 死区静默吞噬。 */
+export const V4_AI_MAX_BOOSTS = 0;
 export const V4_AI_OVERLAY_TIMEOUT_MS = 60_000;
 export const V4_AI_EVENT_DEFENSE_COOLDOWN_MS = 3 * 3_600_000;
 export const V4_AI_REASONING_MIN_MAX_TOKENS = 16_384;
@@ -40,7 +44,7 @@ export const V4_AI_ACTION_MULTIPLIER: Readonly<Record<V4AiOverlayAction, number>
   veto: 0,
   cut_half: 0.5,
   keep: 1.0,
-  boost: 1.25,
+  boost: 1.0,
 };
 
 export interface V4AiCandidateBrief {
@@ -194,12 +198,12 @@ export function buildV4AiSystemPrompt(mode: 'rebalance' | 'event_defense'): stri
     '2. 你的真正价值在于纯 K 线看不到的信息：重大宏观事件（FOMC/CPI/地缘冲击）、币安下架/解锁/黑客暴雷新闻、衍生品极端挤仓与强平潮、以及跨引擎高度共振确认。',
     isDefense
       ? '3. 当前为【4h 突发高危事件紧急避险复核】：只允许防御性降险（`portfolioRiskMultiplier` ∈ [0.50, 1.00]；单币只允许 `veto` 清仓或 `cut_half` 减半，严禁 `boost` 加仓）。若事件与持仓无实质冲击，返回 `1.0` 与空数组。'
-      : '3. 允许的唯一有界动作：`portfolioRiskMultiplier` ∈ [0.50, 1.25]；单币 `adjustments` 仅可从候选表中挑选并设为 `veto`（0×，最多 3 币，仅限确凿事件雷区或极端踩踏）、`cut_half`（0.5×，最多 5 币，轻度降险）、`boost`（1.25×，最多 4 币，仅限多引擎共振+外部顺风）。',
-    '4. 绝对禁止：发明候选表以外的币种、改变任何币的多空方向、建议修改止损或增加窄止盈。',
-    '5. 聚焦拟入选实盘标的：若清单分为【A. 拟入选实盘交易清单】与【B. 候补观察清单】，请优先审查 A 表（本轮真实下单/调仓/持仓的标的）；B 表排在仓位上限之外默认不会建仓，切勿把有限的 veto/cut_half 配额浪费在 B 表上（除非 A 表已有标的被你否决后该候补会顺位替补且存在确凿暴雷）。',
+      : '3. 允许的唯一有界防御动作：`portfolioRiskMultiplier` ∈ [0.50, 1.00]（严禁 >1.0 放大击穿 Dual-Pod 风控帽；若需对已有持仓实质降杠杆，请给出 ≤0.75 以穿透 25% 调仓死区，避免 0.85~0.95 类无效微调）；单币 `adjustments` 仅可从候选 A 表中挑选并设为 `veto`（0×，最多 3 币，锁槽绝不自动替补未审 B 表）或 `cut_half`（0.5×，最多 5 币，中性舱系统会自动对称配平对侧）。',
+    '4. 绝对禁止：发明候选表以外的币种、正向 boost 放大权重、改变任何币的多空方向、建议修改止损或增加窄止盈。',
+    '5. 聚焦拟入选实盘标的：若清单分为【A. 拟入选实盘交易清单】与【B. 候补观察清单】，请优先审查 A 表（本轮真实下单/调仓/持仓的标的）；B 表排在仓位上限之外不会建仓，被你 veto 的 A 表槽位将直接锁定空出、绝不自动替补 B 表，切勿把有限的 veto/cut_half 配额浪费在 B 表上。',
     '',
     '必须只输出一个合法 JSON 对象（不要 markdown 围栏外废话，字段精简）：',
-    '{"portfolioRiskMultiplier":1.0,"marketRegimeVerdict":"一句≤16字中文市场定性","summary":"一句≤60字中文投委复核结论","adjustments":[{"symbol":"BTCUSDT","action":"veto|cut_half|boost","evidenceTag":"macro_event|coin_news|crowd_squeeze|regime_alignment|vol_shock","reason":"≤35字中文事实依据"}]}',
+    '{"portfolioRiskMultiplier":1.0,"marketRegimeVerdict":"一句≤16字中文市场定性","summary":"一句≤60字中文投委复核结论","adjustments":[{"symbol":"BTCUSDT","action":"veto|cut_half","evidenceTag":"macro_event|coin_news|crowd_squeeze|regime_alignment|vol_shock","reason":"≤35字中文事实依据"}]}',
   ].join('\n');
 }
 
@@ -227,7 +231,7 @@ export function buildV4AiUserPrompt(input: Omit<V4AiOverlayInput, 'model' | 'mod
   }
 
   lines.push('');
-  lines.push(`【量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）拟定组合清单（仅可对此表内标的做 veto/cut_half/boost，严禁换方向）】`);
+  lines.push(`【量化组合四引擎（${PORTFOLIO_QUANT_ENGINE_VERSION}）拟定组合清单（仅可对此表内标的做 veto/cut_half 防御降险，严禁 boost 或换方向）】`);
   const formatCandidateRow = (c: V4AiCandidateBrief): string => {
     const dir = c.side === 'long' ? 'LONG' : 'SHORT';
     const wt = `${c.netWeight >= 0 ? '+' : ''}${(c.netWeight * 100).toFixed(1)}%`;
@@ -374,39 +378,131 @@ export function parseV4AiOverlayJson(rawText: string): ParsedV4AiOverlayPayload 
   return null;
 }
 
-/**
- * 纯函数硬钳制引擎：将 AI 投委输出严格钳制在数学安全边界内并作用到三引擎权重上。
- * - 永不发明池外标的；
- * - 永不翻转任何币的多空方向；
- * - 严格限制 veto / cut_half / boost 数量上限，防惊恐清仓。
- */
-export function clampAndApplyV4AiOverlay(input: {
+export interface ClampAndApplyV4AiOverlayInput {
   mode: 'rebalance' | 'event_defense';
   payload: ParsedV4AiOverlayPayload;
   trendWeights: ReadonlyMap<string, number>;
   carryWeights: ReadonlyMap<string, number>;
   csmomWeights: ReadonlyMap<string, number>;
+  /** 原生第 4 引擎（FlowAttn）权重（可选以向后兼容 3 引擎旧调用方）。 */
+  flowAttnWeights?: ReadonlyMap<string, number>;
+  /**
+   * 可选：Dual-Pod 预缩放四引擎权重。传入后将同步应用硬夹紧 `portfolioRiskMultiplier (<=1.0)`、
+   * 单币防御缩减与中性舱只降不升对称配平，直接产出可直接下发 `rebalancer` 的 `scaledDualPodWeights`。
+   */
+  dualPodWeights?: {
+    trend: ReadonlyMap<string, number>;
+    carry: ReadonlyMap<string, number>;
+    csmom?: ReadonlyMap<string, number>;
+    flowAttn?: ReadonlyMap<string, number>;
+  };
   openSymbols?: ReadonlySet<string>;
-}): {
+  /** 是否在单侧 veto / cut_half 打破中性舱平衡时对称压缩偏重对侧（只降不升，绝不放大，默认 true）。 */
+  rebalanceNeutralPods?: boolean;
+}
+
+export interface ClampAndApplyV4AiOverlayResult {
   portfolioRiskMultiplier: number;
   trendWeights: Map<string, number>;
   carryWeights: Map<string, number>;
   csmomWeights: Map<string, number>;
+  flowAttnWeights: Map<string, number>;
+  /** 当入参提供 `dualPodWeights` 时输出的已夹紧+已配平 Dual-Pod 权重。 */
+  scaledDualPodWeights?: {
+    trend: Map<string, number>;
+    carry: Map<string, number>;
+    csmom: Map<string, number>;
+    flowAttn: Map<string, number>;
+  };
   appliedAdjustments: V4AiOverlayAdjustment[];
+  /** 被 AI 否决的标的清单（供 `rebalancer` 锁定原槽位，禁止自动替补未审 B 表）。 */
+  vetoedSymbols: string[];
+  /** 强防御干预需在 `rebalancer` 穿透 25% 死区的标的清单（`veto`/`cut_half` 或 `portfolioRiskMultiplier <= 0.75` 时含全部受影响标的）。 */
+  forceRebalanceSymbols: string[];
+  /** 当 `portfolioRiskMultiplier <= 0.75` 时为 true，提示 `rebalancer` 对防御性减仓穿透死区。 */
+  forcePortfolioDefenseRebalance: boolean;
   vetoCount: number;
   cutCount: number;
   boostCount: number;
-} {
+}
+
+/**
+ * 中性舱只降不升对称配平（Down-Only Neutral Rebalance）：
+ * 若 AI 单侧 veto/cut_half 导致某中性引擎多头总权 != 空头总权，仅等比压缩较重一侧至与较轻一侧相等
+ * （若一侧已归零则对侧同归零），绝不放大任何单币权重、绝不击穿 Dual-Pod 风险帽。
+ */
+function rebalanceNeutralSleeveDownOnly(
+  before: ReadonlyMap<string, number>,
+  after: Map<string, number>,
+): Map<string, number> {
+  if (after.size === 0 || before.size === 0) return after;
+  let beforeL = 0;
+  let beforeS = 0;
+  for (const w of before.values()) {
+    if (w > 0) beforeL += w;
+    else if (w < 0) beforeS += -w;
+  }
+  // 原本就是单边（非多空对冲）时不做对称裁剪
+  if (beforeL <= 1e-8 || beforeS <= 1e-8) return after;
+
+  let afterL = 0;
+  let afterS = 0;
+  for (const w of after.values()) {
+    if (w > 0) afterL += w;
+    else if (w < 0) afterS += -w;
+  }
+  if (Math.abs(afterL - afterS) <= 1e-8) return after;
+
+  // 只压缩相对原平衡比超出的那一边（按原始比例 targetRatio = beforeL / beforeS 保持原有 Beta 配比）
+  const out = new Map<string, number>();
+  if (afterL <= 1e-8 || afterS <= 1e-8) {
+    return out; // 一侧已被清空，禁止保留裸奔单边残腿
+  }
+  const origRatio = beforeL / beforeS;
+  const curRatio = afterL / afterS;
+  let scaleL = 1.0;
+  let scaleS = 1.0;
+  if (curRatio > origRatio + 1e-6) {
+    scaleL = Math.min(1.0, (afterS * origRatio) / afterL);
+  } else if (curRatio < origRatio - 1e-6) {
+    scaleS = Math.min(1.0, afterL / (afterS * origRatio));
+  }
+  for (const [sym, w] of after.entries()) {
+    const next = w > 0 ? w * scaleL : w * scaleS;
+    if (Number.isFinite(next) && Math.abs(next) > 1e-8) {
+      out.set(sym, Math.sign(w) * Math.abs(next));
+    }
+  }
+  return out;
+}
+
+/**
+ * 纯函数硬钳制引擎（P0-4 升级版）：原生支持四引擎（Trend / Carry / CSMOM / FlowAttn）与 Dual-Pod 预缩放权重。
+ * - 全局风险乘数硬夹紧于 `[0.50, 1.00]`，禁止正向 boost 放大，绝不击穿 Dual-Pod 波动/回撤/危机帽；
+ * - 永不发明池外标的、永不翻转任何币的多空方向；
+ * - 单侧 `veto`/`cut_half` 自动对中性舱执行只降不升对称配平，保住多空对冲平衡；
+ * - 输出 `vetoedSymbols`（锁槽防未审 B 表替补）与 `forceRebalanceSymbols` / `forcePortfolioDefenseRebalance`（穿透 25% 死区）。
+ */
+export function clampAndApplyV4AiOverlay(
+  input: ClampAndApplyV4AiOverlayInput,
+): ClampAndApplyV4AiOverlayResult {
   const maxRiskMult =
     input.mode === 'event_defense' ? V4_AI_EVENT_DEFENSE_RISK_MULT_MAX : V4_AI_RISK_MULT_MAX;
   const portfolioRiskMultiplier = round2(
     clamp(input.payload.portfolioRiskMultiplier, V4_AI_RISK_MULT_MIN, maxRiskMult),
   );
+  const flowIn = input.flowAttnWeights ?? new Map<string, number>();
+  const rebalanceNeutral = input.rebalanceNeutralPods !== false;
 
   const knownSymbols = new Set<string>([
     ...input.trendWeights.keys(),
     ...input.carryWeights.keys(),
     ...input.csmomWeights.keys(),
+    ...flowIn.keys(),
+    ...(input.dualPodWeights ? input.dualPodWeights.trend.keys() : []),
+    ...(input.dualPodWeights ? input.dualPodWeights.carry.keys() : []),
+    ...(input.dualPodWeights?.csmom ? input.dualPodWeights.csmom.keys() : []),
+    ...(input.dualPodWeights?.flowAttn ? input.dualPodWeights.flowAttn.keys() : []),
   ]);
   const totalCandidates = knownSymbols.size;
   const maxVetoes =
@@ -416,30 +512,32 @@ export function clampAndApplyV4AiOverlay(input: {
 
   const seenSym = new Set<string>();
   const appliedAdjustments: V4AiOverlayAdjustment[] = [];
+  const vetoedSymbols: string[] = [];
+  const forceRebalanceSet = new Set<string>();
   let vetoCount = 0;
   let cutCount = 0;
-  let boostCount = 0;
+  const boostCount = 0;
 
   for (const adj of input.payload.adjustments) {
     const sym = normalizeSymbol(adj.symbol);
     if (!sym || seenSym.has(sym) || !knownSymbols.has(sym)) continue;
-    if (input.mode === 'event_defense') {
-      if (adj.action === 'boost') continue;
-      if (input.openSymbols && !input.openSymbols.has(sym)) continue;
+    // P0-4：禁止 boost 放大击穿 Dual-Pod 风险帽（同时忽略 keep）
+    if (adj.action === 'boost' || adj.action === 'keep') continue;
+    if (input.mode === 'event_defense' && input.openSymbols && !input.openSymbols.has(sym)) {
+      continue;
     }
     if (adj.action === 'veto') {
       if (vetoCount >= maxVetoes) continue;
       vetoCount += 1;
+      vetoedSymbols.push(sym);
     } else if (adj.action === 'cut_half') {
       if (cutCount >= V4_AI_MAX_CUTS) continue;
       cutCount += 1;
-    } else if (adj.action === 'boost') {
-      if (boostCount >= V4_AI_MAX_BOOSTS) continue;
-      boostCount += 1;
     } else {
       continue;
     }
     seenSym.add(sym);
+    forceRebalanceSet.add(sym);
     appliedAdjustments.push({
       symbol: sym,
       action: adj.action,
@@ -451,28 +549,77 @@ export function clampAndApplyV4AiOverlay(input: {
 
   const multBySym = new Map<string, number>();
   for (const a of appliedAdjustments) {
-    multBySym.set(a.symbol, a.multiplier);
+    multBySym.set(a.symbol, Math.min(1.0, Math.max(0, a.multiplier)));
   }
 
-  const scaleMap = (src: ReadonlyMap<string, number>): Map<string, number> => {
+  const scaleMap = (
+    src: ReadonlyMap<string, number>,
+    globalMult: number,
+    isNeutral: boolean,
+  ): Map<string, number> => {
     const out = new Map<string, number>();
+    let touchedBySingleSym = false;
     for (const [sym, w] of src.entries()) {
-      const m = multBySym.get(sym) ?? 1.0;
-      const next = w * m;
+      const symM = multBySym.get(sym) ?? 1.0;
+      if (symM < 0.9999) touchedBySingleSym = true;
+      const next = w * symM * globalMult;
       if (Number.isFinite(next) && Math.abs(next) > 1e-6) {
-        // 严格保号防反手：只允许同向缩放或归零
-        out.set(sym, Math.sign(w) * Math.abs(next));
+        // 严格保号防反手，且总缩放绝不超过原值
+        const capped = Math.min(Math.abs(w), Math.abs(next));
+        out.set(sym, Math.sign(w) * capped);
       }
+    }
+    if (isNeutral && rebalanceNeutral && touchedBySingleSym) {
+      return rebalanceNeutralSleeveDownOnly(src, out);
     }
     return out;
   };
 
+  const trendWeights = scaleMap(input.trendWeights, 1.0, false);
+  const carryWeights = scaleMap(input.carryWeights, 1.0, true);
+  const csmomWeights = scaleMap(input.csmomWeights, 1.0, true);
+  const flowAttnWeights = scaleMap(flowIn, 1.0, true);
+
+  const scaledDualPodWeights = input.dualPodWeights
+    ? {
+        trend: scaleMap(input.dualPodWeights.trend, portfolioRiskMultiplier, false),
+        carry: scaleMap(input.dualPodWeights.carry, portfolioRiskMultiplier, true),
+        csmom: scaleMap(
+          input.dualPodWeights.csmom ?? new Map<string, number>(),
+          portfolioRiskMultiplier,
+          true,
+        ),
+        flowAttn: scaleMap(
+          input.dualPodWeights.flowAttn ?? new Map<string, number>(),
+          portfolioRiskMultiplier,
+          true,
+        ),
+      }
+    : undefined;
+
+  const forcePortfolioDefenseRebalance =
+    portfolioRiskMultiplier <= V4_AI_FORCE_REBALANCE_RISK_MULT_THRESHOLD + 1e-9;
+  if (forcePortfolioDefenseRebalance) {
+    for (const sym of knownSymbols) forceRebalanceSet.add(sym);
+    if (input.openSymbols) {
+      for (const sym of input.openSymbols) {
+        const norm = normalizeSymbol(sym);
+        if (norm) forceRebalanceSet.add(norm);
+      }
+    }
+  }
+
   return {
     portfolioRiskMultiplier,
-    trendWeights: scaleMap(input.trendWeights),
-    carryWeights: scaleMap(input.carryWeights),
-    csmomWeights: scaleMap(input.csmomWeights),
+    trendWeights,
+    carryWeights,
+    csmomWeights,
+    flowAttnWeights,
+    ...(scaledDualPodWeights ? { scaledDualPodWeights } : {}),
     appliedAdjustments,
+    vetoedSymbols,
+    forceRebalanceSymbols: [...forceRebalanceSet].sort(),
+    forcePortfolioDefenseRebalance,
     vetoCount,
     cutCount,
     boostCount,
@@ -625,13 +772,15 @@ export async function evaluateV4AiOverlay(input: V4AiOverlayInput): Promise<V4Ai
         const safeMult = round2(clamp(parsed.portfolioRiskMultiplier, V4_AI_RISK_MULT_MIN, maxMult));
         const status: V4AiOverlayStatus =
           input.mode === 'event_defense' ? 'event_defense' : 'applied';
-        const sanitizedAdj: V4AiOverlayAdjustment[] = parsed.adjustments.map((a) => ({
-          symbol: a.symbol,
-          action: a.action,
-          multiplier: V4_AI_ACTION_MULTIPLIER[a.action],
-          evidenceTag: a.evidenceTag,
-          reason: a.reason,
-        }));
+        const sanitizedAdj: V4AiOverlayAdjustment[] = parsed.adjustments
+          .filter((a) => a.action === 'veto' || a.action === 'cut_half')
+          .map((a) => ({
+            symbol: a.symbol,
+            action: a.action,
+            multiplier: V4_AI_ACTION_MULTIPLIER[a.action],
+            evidenceTag: a.evidenceTag,
+            reason: a.reason,
+          }));
         const snapshot: PersistedV4AiOverlaySnapshot = {
           enabled: true,
           modelLabel: input.modelLabel,
@@ -642,7 +791,7 @@ export async function evaluateV4AiOverlay(input: V4AiOverlayInput): Promise<V4Ai
           adjustments: sanitizedAdj,
           vetoCount: sanitizedAdj.filter((a) => a.action === 'veto').length,
           cutCount: sanitizedAdj.filter((a) => a.action === 'cut_half').length,
-          boostCount: sanitizedAdj.filter((a) => a.action === 'boost').length,
+          boostCount: 0,
           latencyMs,
           promptTokens,
           completionTokens,
