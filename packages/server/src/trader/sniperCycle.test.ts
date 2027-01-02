@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -23,6 +23,9 @@ import {
   readSniperState,
   resolveSniperTraderDir,
   runSniperCommanderAgent,
+  scanSniperRadarShared,
+  syncSniperContextSummaryFile,
+  syncSniperLessonsFile,
   writeSniperState,
   createEmptySniperState,
   type SniperRadarHit,
@@ -1705,5 +1708,102 @@ test('Solo Commander V2 regression: strips synthetic tool headers and forces rea
     if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
     else process.env.AQ_SNIPER_DIR = prevEnvDir;
     rmSync(sniperTmpDir, { recursive: true, force: true });
+  }
+});
+
+test('★★★ 动量狙击无锁并发池遇 429 瞬时全池熔断 + 工作区文件未变零磁盘重写', async () => {
+  // 1. 429 瞬时全池熔断校验
+  let klinesDispatched = 0;
+  const mockMarket = {
+    ticker24h: async () =>
+      Array.from({ length: 40 }, (_, i) => ({
+        symbol: `POOL${i}USDT`,
+        quoteVolume: String((300 - i) * 1_000_000),
+        lastPrice: '10',
+        priceChangePercent: '3',
+      })),
+    premiumIndex: async () => [],
+    klines: async (sym: string) => {
+      if (sym === 'BTCUSDT') return [];
+      klinesDispatched += 1;
+      if (klinesDispatched === 3) {
+        throw new Error('HTTP 429 Too Many Requests (-1003)');
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      return [];
+    },
+  } as unknown as MarketPort;
+
+  await assert.rejects(
+    () =>
+      scanSniperRadarShared({
+        exchangeKey: 'test-429',
+        market: mockMarket,
+        thresholds: {
+          minVol24hM: 80,
+          minEff1h: 0.48,
+          minAtr1hPct: 1.25,
+          maxAtr1hPct: 4.8,
+          maxDistEma9Pct: 1.0,
+        },
+        bypassCache: true,
+      }),
+    /429/,
+  );
+  assert.ok(
+    klinesDispatched < 25,
+    `遇 429 后并发池必须立刻停止继续分发后续标的（实际分发 ${klinesDispatched}/40）`,
+  );
+
+  // 2. 工作区文件未变跳过重写，内容变更立即落盘
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'aq-sniper-memo-'));
+  const prevEnvDir = process.env.AQ_SNIPER_DIR;
+  process.env.AQ_SNIPER_DIR = tmpDir;
+  try {
+    syncSniperLessonsFile(999, {
+      lessons: ['守则A'],
+      excludedSymbols: ['STARUSDT'],
+      updatedAtMs: 1_000_000,
+    });
+    syncSniperContextSummaryFile(999, {
+      compactedSummary: 'summary-v1',
+      compactedTurnCount: 10,
+      totalWakeups: 15,
+      activeMessageCount: 8,
+      updatedAtMs: 1_000_000,
+    });
+    const lessonsPath = path.join(resolveSniperTraderDir(999), 'lessons.md');
+    const summaryPath = path.join(resolveSniperTraderDir(999), 'context-summary.md');
+    const stL1 = statSync(lessonsPath);
+    const stS1 = statSync(summaryPath);
+
+    // 仅 updatedAtMs 变化而内容未变时，不应触发磁盘重写（mtimeMs / ino 保持不变）
+    await new Promise((r) => setTimeout(r, 25));
+    syncSniperLessonsFile(999, {
+      lessons: ['守则A'],
+      excludedSymbols: ['STARUSDT'],
+      updatedAtMs: 2_000_000,
+    });
+    syncSniperContextSummaryFile(999, {
+      compactedSummary: 'summary-v1',
+      compactedTurnCount: 10,
+      totalWakeups: 15,
+      activeMessageCount: 8,
+      updatedAtMs: 2_000_000,
+    });
+    assert.equal(statSync(lessonsPath).mtimeMs, stL1.mtimeMs, 'lessons 未变时不得重写磁盘');
+    assert.equal(statSync(summaryPath).mtimeMs, stS1.mtimeMs, 'context-summary 未变时不得重写磁盘');
+
+    // 内容变化后立即原子更新落盘
+    syncSniperLessonsFile(999, {
+      lessons: ['守则A', '守则B'],
+      excludedSymbols: ['STARUSDT'],
+      updatedAtMs: 3_000_000,
+    });
+    assert.ok(readFileSync(lessonsPath, 'utf8').includes('守则B'));
+  } finally {
+    if (prevEnvDir === undefined) delete process.env.AQ_SNIPER_DIR;
+    else process.env.AQ_SNIPER_DIR = prevEnvDir;
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

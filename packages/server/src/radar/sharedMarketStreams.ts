@@ -118,6 +118,14 @@ interface MarkHistoryRing {
   count: number;
 }
 
+/** 单标的合并槽位：把原 4 次哈希查找（rawCache / markBySymbol / ring / listeners）折叠为 1 次 Map 查找。 */
+interface MarkSymbolSlot {
+  symbol: string;
+  info: MarkPriceInfo;
+  ring: MarkHistoryRing;
+  listeners: Set<(info: MarkPriceInfo) => void> | null;
+}
+
 /** 每标的保留最近 90 秒 1s 标记价样本（400 币总内存 < 600 KB，零每秒 GC 分配）。 */
 export const MARK_HISTORY_RING_CAPACITY = 90;
 /** 缓存的实时盘口 BBO 快照（扩展自 `BookTickerSnapshot`，含单调序列号）。 */
@@ -576,8 +584,11 @@ export class OrderFillBus {
 export class SharedMarketStreams {
   readonly orderFillBus = new OrderFillBus();
 
-  private readonly markBySymbol = new Map<string, MarkPriceInfo>();
-  private readonly markHistoryBySymbol = new Map<string, MarkHistoryRing>();
+  private readonly rawSymbolCache = new Map<string, string>();
+  /** 稳态 1Hz 热路径单次查找表（raw Binance symbol → 合并槽位），避免 4 次 Map.get。 */
+  private readonly markSlotByRaw = new Map<string, MarkSymbolSlot>();
+  private readonly markSlotByNorm = new Map<string, MarkSymbolSlot>();
+  private readonly markListeners = new Map<string, Set<(info: MarkPriceInfo) => void>>();
   private readonly bookTickerBySymbol = new Map<string, SharedBookTickerSnapshot>();
   private readonly bookTickerListeners = new Map<
     string,
@@ -657,55 +668,167 @@ export class SharedMarketStreams {
 
   /* ------------------------------ Mark Price ------------------------------ */
 
-  /** 吞入 `!markPrice@arr@1s` 数组帧（支持离线单元测试直接喂数据）。 */
+  /** 缓存常见原始合约名到标准大写名，消除 1Hz × 500 标的正则开销。 */
+  private resolveNormalizedSymbol(raw: string): string {
+    const hit = this.rawSymbolCache.get(raw);
+    if (hit !== undefined) return hit;
+    const norm = normalizeSymbol(raw);
+    if (this.rawSymbolCache.size < 2048) {
+      this.rawSymbolCache.set(raw, norm);
+    }
+    return norm;
+  }
+
+  /**
+   * 吞入 `!markPrice@arr@1s` 数组帧（支持离线单元测试直接喂数据）。
+   *
+   * 稳态热路径零堆分配：
+   * - 复用 `rawSymbolCache` 跳过正则归一化；
+   * - 原地覆写已有 `MarkPriceInfo` 槽位（消除 500 对象/秒 ≈ 4,320 万对象/天 GC 压力）；
+   * - 仅对存在活跃订阅者的标的执行 O(1) 实时推送（无订阅时仅 1 次整数判零）。
+   */
   ingestMarkPriceBatch(items: readonly BinanceMarkPriceItem[], nowMs = Date.now()): void {
     if (!Array.isArray(items) || items.length === 0) return;
     this.markFramesReceived += 1;
 
-    for (const item of items) {
-      if (!item || typeof item.s !== 'string') continue;
-      const symbol = normalizeSymbol(item.s);
-      if (!symbol) continue;
-      const markPrice = toFiniteNum(item.p);
-      if (!(markPrice > 0)) continue;
-      const indexPrice = toFiniteNum(item.i);
-      const estimatedSettlePrice = toFiniteNum(item.P);
-      const fundingRate = toFiniteNum(item.r);
+    for (let idx = 0, len = items.length; idx < len; idx += 1) {
+      const item = items[idx];
+      if (!item) continue;
+      const rawSym = item.s;
+      if (typeof rawSym !== 'string') continue;
+
+      const rawP = item.p;
+      const markPrice = typeof rawP === 'number' ? rawP : rawP === '' ? Number.NaN : +rawP;
+      if (!(markPrice > 0) || !Number.isFinite(markPrice)) continue;
+
+      const rawI = item.i;
+      const indexNum =
+        rawI === undefined || rawI === null || rawI === ''
+          ? Number.NaN
+          : typeof rawI === 'number'
+            ? rawI
+            : +rawI;
+      const safeIndex = indexNum > 0 && Number.isFinite(indexNum) ? indexNum : markPrice;
+
+      const rawSettle = item.P;
+      const settleNum =
+        rawSettle === undefined || rawSettle === null || rawSettle === ''
+          ? Number.NaN
+          : typeof rawSettle === 'number'
+            ? rawSettle
+            : +rawSettle;
+      const safeSettle = settleNum > 0 && Number.isFinite(settleNum) ? settleNum : 0;
+
+      const rawR = item.r;
+      const fundNum =
+        rawR === undefined || rawR === null || rawR === ''
+          ? Number.NaN
+          : typeof rawR === 'number'
+            ? rawR
+            : +rawR;
+      const safeFunding = Number.isFinite(fundNum) ? fundNum : 0;
+
+      const rawT = item.T;
       const nextFundingTime =
-        typeof item.T === 'number' && Number.isFinite(item.T) && item.T > 0 ? item.T : 0;
+        typeof rawT === 'number' && Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
+      const rawE = item.E;
       const eventTimeMs =
-        typeof item.E === 'number' && Number.isFinite(item.E) && item.E > 0 ? item.E : nowMs;
-      const safeFunding = Number.isFinite(fundingRate) ? fundingRate : 0;
+        typeof rawE === 'number' && Number.isFinite(rawE) && rawE > 0 ? rawE : nowMs;
 
-      this.markBySymbol.set(symbol, {
-        symbol,
-        markPrice,
-        indexPrice: Number.isFinite(indexPrice) && indexPrice > 0 ? indexPrice : markPrice,
-        estimatedSettlePrice:
-          Number.isFinite(estimatedSettlePrice) && estimatedSettlePrice > 0
-            ? estimatedSettlePrice
-            : 0,
-        nextFundingRate: safeFunding,
-        lastFundingRate: safeFunding,
-        nextFundingTime,
-        eventTimeMs,
-        updatedAtMs: nowMs,
-      });
+      // 稳态 99.99% 命中：单次 Map.get 拿到 info + ring + listeners，0 正则、0 堆分配
+      let slot = this.markSlotByRaw.get(rawSym);
+      if (slot !== undefined) {
+        const info = slot.info;
+        info.markPrice = markPrice;
+        info.indexPrice = safeIndex;
+        info.estimatedSettlePrice = safeSettle;
+        info.nextFundingRate = safeFunding;
+        info.lastFundingRate = safeFunding;
+        info.nextFundingTime = nextFundingTime;
+        info.eventTimeMs = eventTimeMs;
+        info.updatedAtMs = nowMs;
 
-      let ring = this.markHistoryBySymbol.get(symbol);
-      if (!ring) {
-        ring = {
+        const ring = slot.ring;
+        const head = ring.head;
+        ring.times[head] = nowMs;
+        ring.prices[head] = markPrice;
+        ring.head = head + 1 === MARK_HISTORY_RING_CAPACITY ? 0 : head + 1;
+        if (ring.count < MARK_HISTORY_RING_CAPACITY) ring.count += 1;
+
+        const listeners = slot.listeners;
+        if (listeners !== null) {
+          for (const fn of listeners) {
+            try {
+              fn(info);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        continue;
+      }
+
+      const symbol = this.resolveNormalizedSymbol(rawSym);
+      if (!symbol) continue;
+
+      slot = this.markSlotByNorm.get(symbol);
+      if (slot === undefined) {
+        const info: MarkPriceInfo = {
+          symbol,
+          markPrice,
+          indexPrice: safeIndex,
+          estimatedSettlePrice: safeSettle,
+          nextFundingRate: safeFunding,
+          lastFundingRate: safeFunding,
+          nextFundingTime,
+          eventTimeMs,
+          updatedAtMs: nowMs,
+        };
+        const ring: MarkHistoryRing = {
           times: new Float64Array(MARK_HISTORY_RING_CAPACITY),
           prices: new Float64Array(MARK_HISTORY_RING_CAPACITY),
-          head: 0,
-          count: 0,
+          head: 1,
+          count: 1,
         };
-        this.markHistoryBySymbol.set(symbol, ring);
+        ring.times[0] = nowMs;
+        ring.prices[0] = markPrice;
+        slot = {
+          symbol,
+          info,
+          ring,
+          listeners: this.markListeners.get(symbol) ?? null,
+        };
+        this.markSlotByNorm.set(symbol, slot);
+      } else {
+        const info = slot.info;
+        info.markPrice = markPrice;
+        info.indexPrice = safeIndex;
+        info.estimatedSettlePrice = safeSettle;
+        info.nextFundingRate = safeFunding;
+        info.lastFundingRate = safeFunding;
+        info.nextFundingTime = nextFundingTime;
+        info.eventTimeMs = eventTimeMs;
+        info.updatedAtMs = nowMs;
+        const ring = slot.ring;
+        const head = ring.head;
+        ring.times[head] = nowMs;
+        ring.prices[head] = markPrice;
+        ring.head = head + 1 === MARK_HISTORY_RING_CAPACITY ? 0 : head + 1;
+        if (ring.count < MARK_HISTORY_RING_CAPACITY) ring.count += 1;
       }
-      ring.times[ring.head] = nowMs;
-      ring.prices[ring.head] = markPrice;
-      ring.head = (ring.head + 1) % MARK_HISTORY_RING_CAPACITY;
-      if (ring.count < MARK_HISTORY_RING_CAPACITY) ring.count += 1;
+      if (this.markSlotByRaw.size < 2048) {
+        this.markSlotByRaw.set(rawSym, slot);
+      }
+      const listeners = slot.listeners;
+      if (listeners !== null) {
+        for (const fn of listeners) {
+          try {
+            fn(slot.info);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     }
 
     if (nowMs - this.lastPruneAtMs >= STALE_CACHE_PRUNE_MS) {
@@ -714,15 +837,45 @@ export class SharedMarketStreams {
     }
   }
 
+  /**
+   * 订阅指定标的的 1s 实时标记价推送（O(1) 分发，供 `AutoTrader` 突破 30s 轮询拐杖，
+   * 在标的价格触及 SL / TP / 动量狙击 TP1 / Shelf2 / 限价单入场线时 `< 5ms` 立刻触发守卫）。
+   */
+  onMarkPriceUpdate(
+    symbol: string,
+    listener: (info: MarkPriceInfo) => void,
+  ): () => void {
+    const sym = this.resolveNormalizedSymbol(symbol);
+    if (!sym) return () => {};
+    let set = this.markListeners.get(sym);
+    if (!set) {
+      set = new Set();
+      this.markListeners.set(sym, set);
+      const existingSlot = this.markSlotByNorm.get(sym);
+      if (existingSlot !== undefined) existingSlot.listeners = set;
+    }
+    set.add(listener);
+    return () => {
+      const cur = this.markListeners.get(sym);
+      if (!cur) return;
+      cur.delete(listener);
+      if (cur.size === 0) {
+        this.markListeners.delete(sym);
+        const existingSlot = this.markSlotByNorm.get(sym);
+        if (existingSlot !== undefined) existingSlot.listeners = null;
+      }
+    };
+  }
+
   /** 读取内存缓存的标记价与下一次资金费率信息（超时返回 `null`）。 */
   getMarkInfo(
     symbol: string,
     maxAgeMs = DEFAULT_MARK_PRICE_MAX_AGE_MS,
     nowMs = Date.now(),
   ): MarkPriceInfo | null {
-    const sym = normalizeSymbol(symbol);
+    const sym = this.resolveNormalizedSymbol(symbol);
     if (!sym) return null;
-    const hit = this.markBySymbol.get(sym);
+    const hit = this.markSlotByNorm.get(sym)?.info;
     if (!hit) return null;
     if (nowMs - hit.updatedAtMs > maxAgeMs) return null;
     return hit;
@@ -748,9 +901,9 @@ export class SharedMarketStreams {
     maxAgeMs = 15_000,
     nowMs = Date.now(),
   ): MarkPriceRangeWindow | null {
-    const sym = normalizeSymbol(symbol);
+    const sym = this.resolveNormalizedSymbol(symbol);
     if (!sym) return null;
-    const ring = this.markHistoryBySymbol.get(sym);
+    const ring = this.markSlotByNorm.get(sym)?.ring;
     if (!ring || ring.count === 0) return null;
 
     let minMark = Number.POSITIVE_INFINITY;
@@ -803,9 +956,9 @@ export class SharedMarketStreams {
     nowMs = Date.now(),
   ): MarkPriceInfo[] {
     const out: MarkPriceInfo[] = [];
-    for (const info of this.markBySymbol.values()) {
-      if (nowMs - info.updatedAtMs <= maxAgeMs) {
-        out.push(info);
+    for (const slot of this.markSlotByNorm.values()) {
+      if (nowMs - slot.info.updatedAtMs <= maxAgeMs) {
+        out.push(slot.info);
       }
     }
     return out;
@@ -1118,10 +1271,18 @@ export class SharedMarketStreams {
   }
 
   private pruneStaleCaches(nowMs: number): void {
-    for (const [sym, info] of this.markBySymbol) {
-      if (nowMs - info.updatedAtMs > STALE_CACHE_TTL_MS) {
-        this.markBySymbol.delete(sym);
-        this.markHistoryBySymbol.delete(sym);
+    let prunedAny = false;
+    for (const [sym, slot] of this.markSlotByNorm) {
+      if (nowMs - slot.info.updatedAtMs > STALE_CACHE_TTL_MS) {
+        this.markSlotByNorm.delete(sym);
+        prunedAny = true;
+      }
+    }
+    if (prunedAny) {
+      for (const [raw, slot] of this.markSlotByRaw) {
+        if (!this.markSlotByNorm.has(slot.symbol)) {
+          this.markSlotByRaw.delete(raw);
+        }
       }
     }
     for (const [sym, snap] of this.bookTickerBySymbol) {
@@ -1137,7 +1298,7 @@ export class SharedMarketStreams {
       disabled: isSharedMarketStreamsDisabled(),
       markStreamState: this.markStream?.currentState ?? 'idle',
       bookTickerStreamState: this.bookTickerStream?.currentState ?? 'idle',
-      cachedMarkSymbols: this.markBySymbol.size,
+      cachedMarkSymbols: this.markSlotByNorm.size,
       cachedBookTickerSymbols: this.bookTickerBySymbol.size,
       subscribedBookTickerCount: this.bookTickerRefCounts.size,
       bookTickerOwners: this.ownerBookTickerSets.size,
@@ -1158,8 +1319,10 @@ export class SharedMarketStreams {
       void this.bookTickerStream.stop().catch(() => undefined);
       this.bookTickerStream = null;
     }
-    this.markBySymbol.clear();
-    this.markHistoryBySymbol.clear();
+    this.rawSymbolCache.clear();
+    this.markSlotByRaw.clear();
+    this.markSlotByNorm.clear();
+    this.markListeners.clear();
     this.bookTickerBySymbol.clear();
     this.bookTickerListeners.clear();
     this.ownerBookTickerSets.clear();

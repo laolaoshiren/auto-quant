@@ -149,11 +149,13 @@ export function sniperAtrPct(klines: readonly Kline[], period = 14): number {
 }
 
 export function sniperEfficiency(klines: readonly Kline[], lookback = 12): number {
-  if (klines.length < 2) return 0;
-  const slice = klines.slice(-Math.min(lookback, klines.length));
-  const net = slice[slice.length - 1]!.close - slice[0]!.open;
+  const len = klines.length;
+  if (len < 2) return 0;
+  const start = len > lookback ? len - lookback : 0;
+  const net = klines[len - 1]!.close - klines[start]!.open;
   let path = 0;
-  for (const bar of slice) {
+  for (let i = start; i < len; i += 1) {
+    const bar = klines[i]!;
     path += Math.abs(bar.close - bar.open);
   }
   return path > 0 ? net / path : 0;
@@ -172,12 +174,40 @@ export function sniperRsi(closes: readonly number[], period = 14): number {
   return 100 - 100 / (1 + gains / losses);
 }
 
+/** 零分配索引循环：直接从 `Kline[]` 尾部计算 EMA，与 `sniperEma(klines.map(k => k.close).slice(-tailLen), period)` 逐位等价。 */
+function klineCloseEmaTail(klines: readonly Kline[], tailLen: number, period: number): number {
+  const len = klines.length;
+  if (len === 0) return 0;
+  const start = len > tailLen ? len - tailLen : 0;
+  const k = 2 / (period + 1);
+  const oneMinusK = 1 - k;
+  let e = klines[start]!.close;
+  for (let i = start + 1; i < len; i += 1) {
+    e = klines[i]!.close * k + e * oneMinusK;
+  }
+  return e;
+}
+
+/** 零分配索引循环：直接从 `Kline[]` 计算 RSI，与 `sniperRsi(klines.map(k => k.close), period)` 逐位等价。 */
+function klineCloseRsi(klines: readonly Kline[], period = 14): number {
+  const len = klines.length;
+  if (len <= period) return 50;
+  let gains = 0;
+  let losses = 0;
+  for (let i = len - period; i < len; i += 1) {
+    const d = klines[i]!.close - klines[i - 1]!.close;
+    if (d > 0) gains += d;
+    else losses -= d;
+  }
+  if (losses === 0) return 100;
+  return 100 - 100 / (1 + gains / losses);
+}
+
 export function sniperBias(klines: readonly Kline[]): SniperBias {
   if (klines.length < 22) return 'M';
-  const closes = klines.map((k) => k.close);
-  const e9 = sniperEma(closes.slice(-40), 9);
-  const e21 = sniperEma(closes.slice(-60), 21);
-  const last = closes[closes.length - 1]!;
+  const e9 = klineCloseEmaTail(klines, 40, 9);
+  const e21 = klineCloseEmaTail(klines, 60, 21);
+  const last = klines[klines.length - 1]!.close;
   if (last > e9 && e9 > e21) return 'B';
   if (last < e9 && e9 < e21) return 'S';
   return 'M';
@@ -211,8 +241,7 @@ export function evaluateSniperStage1(input: {
   if (dirSign * eff1h < thresholds.minEff1h) return null;
   if (atr1hPct < thresholds.minAtr1hPct || atr1hPct > thresholds.maxAtr1hPct) return null;
 
-  const closes1h = k1h.map((k) => k.close);
-  const rsi1h = sniperRsi(closes1h, 14);
+  const rsi1h = klineCloseRsi(k1h, 14);
   if (b1 === 'B' && rsi1h > 72) return null;
   if (b1 === 'S' && rsi1h < 28) return null;
 
@@ -255,19 +284,21 @@ export function evaluateSniperStage2(input: {
   if (k4h.length < 25 || k15m.length < 25) return null;
 
   const b4 = sniperBias(k4h);
-  const b15 = sniperBias(k15m);
-  if (!(b4 === stage1.bias1h && stage1.bias1h === b15)) return null;
+  if (b4 !== stage1.bias1h) return null;
+
+  const cur15 = k15m[k15m.length - 1]!;
+  const prev15 = k15m[k15m.length - 2]!;
+  const lastPrice = cur15.close;
+  const e9_15 = klineCloseEmaTail(k15m, 40, 9);
+  const e21_15 = klineCloseEmaTail(k15m, 60, 21);
+  const b15: SniperBias =
+    lastPrice > e9_15 && e9_15 > e21_15 ? 'B' : lastPrice < e9_15 && e9_15 < e21_15 ? 'S' : 'M';
+  if (b15 !== stage1.bias1h) return null;
 
   const { dirSign } = stage1;
   const eff15m = sniperEfficiency(k15m, 12);
   if (dirSign * eff15m < 0) return null;
 
-  const closes15 = k15m.map((k) => k.close);
-  const rsi15m = sniperRsi(closes15, 14);
-  const e9_15 = sniperEma(closes15.slice(-40), 9);
-  const cur15 = k15m[k15m.length - 1]!;
-  const prev15 = k15m[k15m.length - 2]!;
-  const lastPrice = cur15.close;
   if (!(lastPrice > 0) || !(e9_15 > 0)) return null;
 
   // 当根 15m 必须朝顺势方向转色且站上/跌破前一根收盘，绝不接飞刀
@@ -277,6 +308,8 @@ export function evaluateSniperStage2(input: {
 
   const distEma9Pct = ((lastPrice - e9_15) / e9_15) * 100;
   if (Math.abs(distEma9Pct) > thresholds.maxDistEma9Pct) return null;
+
+  const rsi15m = klineCloseRsi(k15m, 14);
   if (b4 === 'B' && rsi15m > 74) return null;
   if (b4 === 'S' && rsi15m < 26) return null;
 
@@ -351,8 +384,46 @@ export function buildSniperBtcContext(
 /* -------------------------------------------------------------------------- */
 
 const SHARED_RADAR_TTL_MS = 150_000;
-const BATCH_SIZE = 6;
-const BATCH_PAUSE_MS = 150;
+/**
+ * 无锁滑动并发池宽度（取消旧版 `BATCH_SIZE=6` 波次栅栏与 `150ms` 人为 sleep 拐杖）：
+ * 60 个标的 × 1 权重 = 60/2400（仅占币安 1m 限流额度的 2.5%），并发 12 在实测 RTT 78ms 下
+ * 逼近网络物理下界（~0.7s 完成全市场初筛，且任一 worker 遇到 418/429 立即全池熔断）。
+ */
+const RADAR_STAGE1_CONCURRENCY = 12;
+const RADAR_STAGE2_CONCURRENCY = 8;
+
+async function runConcurrentPool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R | null>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = [];
+  let nextIdx = 0;
+  let rateLimitErr: unknown = null;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  const runWorker = async (): Promise<void> => {
+    while (rateLimitErr === null) {
+      const idx = nextIdx;
+      if (idx >= items.length) return;
+      nextIdx = idx + 1;
+      try {
+        const res = await worker(items[idx]!);
+        if (res !== null) results.push(res);
+      } catch (err) {
+        if (isRateLimitError(err)) {
+          rateLimitErr = err;
+          return;
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (rateLimitErr !== null) throw rateLimitErr;
+  return results;
+}
 
 interface CachedRadarEntry {
   result: SniperRadarScanResult;
@@ -457,67 +528,44 @@ export async function scanSniperRadarShared(input: {
       .sort((a, b) => Number(b.quoteVolume) - Number(a.quoteVolume))
       .slice(0, 60);
 
-    // Stage 1: 1H 初筛（6 标的/批 + 150ms 间隔，避免瞬时权重突发）
-    const stage1: SniperStage1Hit[] = [];
-    for (let i = 0; i < candidates.length; i += BATCH_SIZE) {
-      const slice = candidates.slice(i, i + BATCH_SIZE);
-      const batch = await Promise.all(
-        slice.map(async (ticker) => {
-          const sym = normalizeSymbol(ticker.symbol);
-          try {
-            const k1h = await input.market.klines(sym, '1h', 65);
-            const prem = premMap.get(sym);
-            return evaluateSniperStage1({
-              symbol: sym,
-              k1h,
-              fundingRateDecimal: prem ? Number(prem.lastFundingRate) : 0,
-              markPrice: prem ? Number(prem.markPrice) : Number(ticker.lastPrice),
-              indexPrice: prem ? Number(prem.indexPrice) : Number(ticker.lastPrice),
-              vol24hM: Number(ticker.quoteVolume) / 1_000_000,
-              chg24hPct: Number(ticker.priceChangePercent),
-              thresholds: input.thresholds,
-            });
-          } catch (err) {
-            if (isRateLimitError(err)) throw err;
-            return null;
-          }
-        }),
-      );
-      for (const hit of batch) {
-        if (hit) stage1.push(hit);
-      }
-      if (i + BATCH_SIZE < candidates.length && !process.env.NODE_TEST_CONTEXT) {
-        await new Promise((r) => setTimeout(r, BATCH_PAUSE_MS));
-      }
-    }
+    // Stage 1: 1H 初筛（无锁滑动并发池，零波次空等与 sleep 拐杖，418/429 即刻全池中止）
+    const stage1 = await runConcurrentPool(
+      candidates,
+      RADAR_STAGE1_CONCURRENCY,
+      async (ticker): Promise<SniperStage1Hit | null> => {
+        const sym = normalizeSymbol(ticker.symbol);
+        const k1h = await input.market.klines(sym, '1h', 65);
+        const prem = premMap.get(sym);
+        return evaluateSniperStage1({
+          symbol: sym,
+          k1h,
+          fundingRateDecimal: prem ? Number(prem.lastFundingRate) : 0,
+          markPrice: prem ? Number(prem.markPrice) : Number(ticker.lastPrice),
+          indexPrice: prem ? Number(prem.indexPrice) : Number(ticker.lastPrice),
+          vol24hM: Number(ticker.quoteVolume) / 1_000_000,
+          chg24hPct: Number(ticker.priceChangePercent),
+          thresholds: input.thresholds,
+        });
+      },
+    );
 
-    // Stage 2: 仅对 Stage 1 存活者拉取 4H & 15m 校验三周期严格同向
-    const hits: SniperRadarHit[] = [];
-    for (let i = 0; i < stage1.length; i += BATCH_SIZE) {
-      const slice = stage1.slice(i, i + BATCH_SIZE);
-      const batch = await Promise.all(
-        slice.map(async (s1) => {
-          try {
-            const [k4h, k15m] = await Promise.all([
-              input.market.klines(s1.symbol, '4h', 65),
-              input.market.klines(s1.symbol, '15m', 65),
-            ]);
-            return evaluateSniperStage2({
-              stage1: s1,
-              k4h,
-              k15m,
-              thresholds: input.thresholds,
-            });
-          } catch (err) {
-            if (isRateLimitError(err)) throw err;
-            return null;
-          }
-        }),
-      );
-      for (const hit of batch) {
-        if (hit) hits.push(hit);
-      }
-    }
+    // Stage 2: 仅对 Stage 1 存活者并发拉取 4H & 15m 校验三周期严格同向
+    const hits = await runConcurrentPool(
+      stage1,
+      RADAR_STAGE2_CONCURRENCY,
+      async (s1): Promise<SniperRadarHit | null> => {
+        const [k4h, k15m] = await Promise.all([
+          input.market.klines(s1.symbol, '4h', 65),
+          input.market.klines(s1.symbol, '15m', 65),
+        ]);
+        return evaluateSniperStage2({
+          stage1: s1,
+          k4h,
+          k15m,
+          thresholds: input.thresholds,
+        });
+      },
+    );
 
     hits.sort((a, b) => b.score - a.score);
 

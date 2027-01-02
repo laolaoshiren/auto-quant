@@ -251,6 +251,7 @@ import {
   type SmartExecutionTelemetryEvent,
 } from './smartExecution.js';
 import { getSharedMarketStreams } from '../radar/sharedMarketStreams.js';
+import { readSniperState } from '../sniper/index.js';
 import {
   reconcileTradeHistoryForTrader,
   type ReconcileSymbolFillCacheEntry,
@@ -502,6 +503,24 @@ export class AutoTrader {
   private guardWatchTimer: NodeJS.Timeout | null = null;
   private guardInFlight = false;
   private guardPromise: Promise<void> | null = null;
+  /** 事件驱动 1s 标记价推送守卫：活跃持仓/限价单穿价即刻触发 `runGuardTick()`（<5ms），30s 定时仅作兜底。 */
+  private markGuardTargets = new Map<
+    string,
+    {
+      hasOpen: boolean;
+      openSide: 'long' | 'short';
+      openStopLoss: number | null;
+      openTakeProfit: number | null;
+      sniperTriggerPrice: number | null;
+      hasPending: boolean;
+      pendingSide: 'long' | 'short';
+      pendingEntryPrice: number;
+      pendingStopLoss: number | null;
+      sniperPendingTp1MissPrice: number | null;
+    }
+  >();
+  private markGuardUnsubs = new Map<string, () => void>();
+  private lastPushGuardTriggerMs = 0;
   /**
    * 交易所侧写操作与状态对账的 FIFO 异步互斥队列（P0-1）。
    * 串行化所有交易所写动作及关联账本状态变更，同时把 40–119s 的 LLM 推理彻底留在锁外。
@@ -1189,7 +1208,7 @@ export class AutoTrader {
   /*  回撤守卫实时监控                                                        */
   /* ---------------------------------------------------------------------- */
 
-  /** 启动实时回撤/保本守卫（每 30 秒，可用 `AQ_GUARD_WATCH_SECONDS` 调）。 */
+  /** 启动实时回撤/保本守卫（事件驱动 1s 标记价穿价 <5ms 触发 + 30s 定时兜底，可用 `AQ_GUARD_WATCH_SECONDS` 调）。 */
   private startGuardWatch(): void {
     if (this.guardWatchTimer !== null) return;
     const raw = Number(process.env.AQ_GUARD_WATCH_SECONDS ?? '');
@@ -1201,7 +1220,198 @@ export class AutoTrader {
     /* 不因为这个定时器把进程吊住 —— 它是可丢弃的。 */
     timer.unref();
     this.guardWatchTimer = timer;
-    this.emit('info', `回撤守卫实时监控已启动（每 ${seconds} 秒检查一次）。`);
+    this.syncMarkGuardSubscriptions();
+    this.emit('info', `回撤守卫实时监控已启动（1s 穿价事件直推 + 每 ${seconds} 秒兜底检查）。`);
+  }
+
+  /**
+   * 将当前在途持仓与待成交限价单的价格触发阈值同步到进程级 `!markPrice@arr@1s` 推送总线。
+   * 仅对实际持有/挂单的 0–16 个标的注册回调，空仓时零订阅、零 CPU 占用。
+   */
+  private syncMarkGuardSubscriptions(): void {
+    if (!this.running || !this.isBinanceExchange()) {
+      this.clearMarkGuardSubscriptions();
+      return;
+    }
+    try {
+      const openLocals = positionStore.open(this.deps.trader.id);
+      const pendingLocals = positionStore.pending(this.deps.trader.id);
+      if (openLocals.length === 0 && pendingLocals.length === 0) {
+        this.clearMarkGuardSubscriptions();
+        return;
+      }
+
+      const sniperState = isMomentumSniper(this.deps.trader.mode)
+        ? readSniperState(this.deps.trader.id)
+        : null;
+      const nextTargets = new Map<
+        string,
+        {
+          hasOpen: boolean;
+          openSide: 'long' | 'short';
+          openStopLoss: number | null;
+          openTakeProfit: number | null;
+          sniperTriggerPrice: number | null;
+          hasPending: boolean;
+          pendingSide: 'long' | 'short';
+          pendingEntryPrice: number;
+          pendingStopLoss: number | null;
+          sniperPendingTp1MissPrice: number | null;
+        }
+      >();
+
+      for (const row of openLocals) {
+        const sym = normalizeSymbol(row.symbol);
+        if (!sym) continue;
+        const plan = sniperState?.positions[sym];
+        let sniperTriggerPrice: number | null = null;
+        if (plan) {
+          if (plan.stage === 'INITIAL' && plan.tp1Price > 0) {
+            sniperTriggerPrice = plan.tp1Price;
+          } else if (plan.stage === 'TP1_BANKED_BE' && plan.shelf2Trigger > 0) {
+            sniperTriggerPrice = plan.shelf2Trigger;
+          }
+        }
+        nextTargets.set(sym, {
+          hasOpen: true,
+          openSide: row.side === 'short' ? 'short' : 'long',
+          openStopLoss:
+            row.stop_loss !== null && Number.isFinite(row.stop_loss) && row.stop_loss > 0
+              ? row.stop_loss
+              : null,
+          openTakeProfit:
+            row.take_profit !== null && Number.isFinite(row.take_profit) && row.take_profit > 0
+              ? row.take_profit
+              : null,
+          sniperTriggerPrice,
+          hasPending: false,
+          pendingSide: 'long',
+          pendingEntryPrice: 0,
+          pendingStopLoss: null,
+          sniperPendingTp1MissPrice: null,
+        });
+      }
+
+      for (const pend of pendingLocals) {
+        const sym = normalizeSymbol(pend.symbol);
+        if (!sym) continue;
+        const pPlan = sniperState?.pendingPlans[sym];
+        const tp1Miss = pPlan && pPlan.tp1Price > 0 ? pPlan.tp1Price : null;
+        const pSl =
+          pend.stop_loss !== null && Number.isFinite(pend.stop_loss) && pend.stop_loss > 0
+            ? pend.stop_loss
+            : pPlan && pPlan.initialSl > 0
+              ? pPlan.initialSl
+              : null;
+        const existing = nextTargets.get(sym);
+        if (existing) {
+          existing.hasPending = true;
+          existing.pendingSide = pend.side === 'short' ? 'short' : 'long';
+          existing.pendingEntryPrice = pend.entry_price > 0 ? pend.entry_price : 0;
+          existing.pendingStopLoss = pSl;
+          existing.sniperPendingTp1MissPrice = tp1Miss;
+        } else {
+          nextTargets.set(sym, {
+            hasOpen: false,
+            openSide: 'long',
+            openStopLoss: null,
+            openTakeProfit: null,
+            sniperTriggerPrice: null,
+            hasPending: true,
+            pendingSide: pend.side === 'short' ? 'short' : 'long',
+            pendingEntryPrice: pend.entry_price > 0 ? pend.entry_price : 0,
+            pendingStopLoss: pSl,
+            sniperPendingTp1MissPrice: tp1Miss,
+          });
+        }
+      }
+
+      this.markGuardTargets = nextTargets;
+      const streams = getSharedMarketStreams();
+      for (const [sym, unsub] of this.markGuardUnsubs) {
+        if (!nextTargets.has(sym)) {
+          unsub();
+          this.markGuardUnsubs.delete(sym);
+        }
+      }
+      for (const sym of nextTargets.keys()) {
+        if (!this.markGuardUnsubs.has(sym)) {
+          const unsub = streams.onMarkPriceUpdate(sym, (info) => {
+            this.onWatchedMarkTick(sym, info.markPrice);
+          });
+          this.markGuardUnsubs.set(sym, unsub);
+        }
+      }
+    } catch {
+      /* 同步失败时仍由 30s 定时器兜底 */
+    }
+  }
+
+  private clearMarkGuardSubscriptions(): void {
+    for (const unsub of this.markGuardUnsubs.values()) {
+      unsub();
+    }
+    this.markGuardUnsubs.clear();
+    this.markGuardTargets.clear();
+  }
+
+  /**
+   * 1s 标记价热路径回调（纯浮点比较 ~30ns，0 DB/REST/堆分配）：
+   * 仅在实盘/模拟盘触及 SL / TP / 狙击 TP1 / Shelf2 / 限价单成交或失效线时瞬间拉起守卫。
+   */
+  private onWatchedMarkTick(symbol: string, markPrice: number): void {
+    if (!this.running || this.guardInFlight || !(markPrice > 0)) return;
+    const target = this.markGuardTargets.get(symbol);
+    if (!target) return;
+
+    let crossed = false;
+    if (target.hasPending) {
+      const isLong = target.pendingSide === 'long';
+      if (
+        target.pendingEntryPrice > 0 &&
+        (isLong ? markPrice <= target.pendingEntryPrice : markPrice >= target.pendingEntryPrice)
+      ) {
+        crossed = true;
+      } else if (
+        target.pendingStopLoss !== null &&
+        (isLong ? markPrice <= target.pendingStopLoss : markPrice >= target.pendingStopLoss)
+      ) {
+        crossed = true;
+      } else if (
+        target.sniperPendingTp1MissPrice !== null &&
+        (isLong
+          ? markPrice >= target.sniperPendingTp1MissPrice
+          : markPrice <= target.sniperPendingTp1MissPrice)
+      ) {
+        crossed = true;
+      }
+    }
+
+    if (!crossed && target.hasOpen) {
+      const isLong = target.openSide === 'long';
+      if (
+        target.openStopLoss !== null &&
+        (isLong ? markPrice <= target.openStopLoss : markPrice >= target.openStopLoss)
+      ) {
+        crossed = true;
+      } else if (
+        target.openTakeProfit !== null &&
+        (isLong ? markPrice >= target.openTakeProfit : markPrice <= target.openTakeProfit)
+      ) {
+        crossed = true;
+      } else if (
+        target.sniperTriggerPrice !== null &&
+        (isLong ? markPrice >= target.sniperTriggerPrice : markPrice <= target.sniperTriggerPrice)
+      ) {
+        crossed = true;
+      }
+    }
+
+    if (!crossed) return;
+    const nowMs = Date.now();
+    if (nowMs - this.lastPushGuardTriggerMs < 1_000) return;
+    this.lastPushGuardTriggerMs = nowMs;
+    void this.runGuardTick();
   }
 
   /** 启动动量狙击后台 0-Token 雷达监控（每 180 秒静默扫描，命中 A+ 或持仓事件才瞬间唤醒 AI）。 */
@@ -1292,6 +1502,7 @@ export class AutoTrader {
       clearInterval(this.guardWatchTimer);
       this.guardWatchTimer = null;
     }
+    this.clearMarkGuardSubscriptions();
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1655,6 +1866,7 @@ export class AutoTrader {
     } finally {
       this.guardInFlight = false;
       this.guardPromise = null;
+      if (this.running) this.syncMarkGuardSubscriptions();
       done();
     }
   }
@@ -2206,6 +2418,7 @@ export class AutoTrader {
       this.cycleInFlight = false;
       this.cyclePromise = null;
       this.abortCurrentCycle = null;
+      if (this.running) this.syncMarkGuardSubscriptions();
       done();
     }
   }

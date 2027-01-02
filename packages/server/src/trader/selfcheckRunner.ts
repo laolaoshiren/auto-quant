@@ -56,45 +56,34 @@ export function collectEvidenceFromDb(traderId: number, windowHours = DEFAULT_WI
   const cycleIntervalMinutes = trader?.cycleIntervalMinutes ?? 15;
   const consecutiveFailures = trader?.consecutiveFailures ?? 0;
 
-  /* ── 决策记录：失败轮次 + 距上次成功 ── */
+  /* ── 决策记录：窄 SQL + 覆盖索引（0 BLOB 读、0 JSON.parse）── */
   const failedCycles: SelfCheckEvidence['failedCycles'] = [];
   let minutesSinceLastSuccess: number | null = null;
   try {
-    /* 取一批最近记录：既要找窗口内的失败，也要找"最后一次成功"（可能在窗口之外）。 */
-    const recent = decisions.list(traderId, 200);
-    for (const r of recent) {
-      if (r.timestamp >= since && !r.success) {
-        failedCycles.push({
-          cycleNumber: r.cycleNumber,
-          error: (r.error ?? '（没有错误信息）').slice(0, 200),
-          at: r.timestamp,
-        });
-      }
-      if (minutesSinceLastSuccess === null && r.success) {
-        const ms = Date.now() - new Date(r.timestamp).getTime();
-        if (Number.isFinite(ms)) minutesSinceLastSuccess = ms / 60_000;
-      }
+    const stats = decisions.selfCheckStats(traderId, since, 200);
+    for (const r of stats.failedCycles) {
+      failedCycles.push({
+        cycleNumber: r.cycleNumber,
+        error: (r.error ?? '（没有错误信息）').slice(0, 200),
+        at: r.timestamp,
+      });
+    }
+    if (stats.lastSuccessTimestamp !== null) {
+      const ms = Date.now() - new Date(stats.lastSuccessTimestamp).getTime();
+      if (Number.isFinite(ms)) minutesSinceLastSuccess = ms / 60_000;
     }
   } catch {
     /* 用默认值 */
   }
 
-  /* ── 日志：按 scope 归类（不逐条报，否则自检变成噪音源）── */
+  /* ── 日志：SQL 部分索引下推过滤，按 scope 归类（不逐条报，否则自检变成噪音源）── */
   const errorLogsByScope: SelfCheckEvidence['errorLogsByScope'] = [];
   const warnLogsByScope: SelfCheckEvidence['warnLogsByScope'] = [];
   try {
-    const logs = runtimeLogs
-      .list(500)
-      .filter(
-        (l) =>
-          (l.traderId === traderId || l.traderId === null) &&
-          (typeof l.createdAt !== 'string' || l.createdAt >= since),
-      );
+    const logs = runtimeLogs.listIssuesSince(traderId, since);
     const errMap = new Map<string, { count: number; sample: string }>();
     const warnMap = new Map<string, { count: number; sample: string }>();
     for (const l of logs) {
-      /* 自检自己的日志不算问题来源 —— 否则它会报自己。 */
-      if (l.scope === SELFCHECK_SCOPE) continue;
       const target = l.level === 'error' ? errMap : l.level === 'warn' ? warnMap : null;
       if (target === null) continue;
       const cur = target.get(l.scope);

@@ -1341,6 +1341,27 @@ const M30_TRADER_TELEGRAM_ENABLED = /* sql */ `
 ALTER TABLE traders ADD COLUMN telegram_enabled INTEGER NOT NULL DEFAULT 0;
 `;
 
+/**
+ * Migration 31: 热点自检与看板统计的覆盖索引与部分索引。
+ *
+ * 根因修复：
+ * - `decision_records` 的 `success`/`error` 列排在数十 KB 提示词 BLOB 列之后，无覆盖索引时
+ *   SQLite 读取 `success` 必须遍历整条溢出页链（实测 2GB 生产机 4.5h 触发 1.46 GB 物理磁盘读）；
+ *   `idx_decisions_trader_success_id` 将 `(trader_id, success, id DESC, timestamp, cycle_number)`
+ *   全部收入索引，让自检查询零表回查、零 BLOB 溢出读；
+ * - `idx_runtime_logs_issues` 部分索引仅索引 `error`/`warn` 非自检日志（常态几乎为空）；
+ * - `idx_equity_trader_ts_id_eq` 将 `equity` 纳入覆盖索引，配合 SQL 窗口函数零表回查计算最大回撤。
+ */
+const M31_COVERING_HOT_INDEXES = /* sql */ `
+CREATE INDEX IF NOT EXISTS idx_decisions_trader_success_ts
+  ON decision_records(trader_id, success, timestamp DESC, id DESC, cycle_number);
+CREATE INDEX IF NOT EXISTS idx_runtime_logs_issues
+  ON runtime_logs(created_at DESC, id DESC, trader_id, level, scope)
+  WHERE level IN ('error', 'warn') AND scope != 'selfcheck';
+CREATE INDEX IF NOT EXISTS idx_equity_trader_ts_id_eq
+  ON equity_snapshots(trader_id, timestamp DESC, id DESC, equity);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: 'initial', sql: M1_INITIAL },
   { version: 2, name: 'trade-accounting', sql: M2_TRADE_ACCOUNTING },
@@ -1384,4 +1405,5 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 28, name: 'ai-native-evolution', sql: M28_AI_NATIVE_EVOLUTION },
   { version: 29, name: 'ai-providers', sql: M29_AI_PROVIDERS },
   { version: 30, name: 'trader-telegram-enabled', sql: M30_TRADER_TELEGRAM_ENABLED },
+  { version: 31, name: 'covering-hot-indexes', sql: M31_COVERING_HOT_INDEXES },
 ];

@@ -461,14 +461,20 @@ export async function runSniperBackgroundRadarTick(input: {
     return null;
   }
 
-  // 4. 在唤醒 AI 前用 0-Token 流动性地板过滤纸薄垃圾币（省掉无效唤醒）
-  const liquidHits: SniperRadarHit[] = [];
-  for (const hit of eligibleHits.slice(0, 5)) {
-    const micro = await evaluateSniperMicrostructure({
-      market,
+  // 4. 在唤醒 AI 前用 0-Token 流动性地板并发过滤纸薄垃圾币（5× 串行 RTT 压降至 1× RTT）
+  const topCandidates = eligibleHits.slice(0, 5);
+  const microChecks = await Promise.all(
+    topCandidates.map(async (hit) => ({
       hit,
-      btcContext: scan.btcContext,
-    });
+      micro: await evaluateSniperMicrostructure({
+        market,
+        hit,
+        btcContext: scan.btcContext,
+      }),
+    })),
+  );
+  const liquidHits: SniperRadarHit[] = [];
+  for (const { hit, micro } of microChecks) {
     const okToWake = aiEnabled ? micro.liquiditySafe : micro.approved;
     if (okToWake) {
       liquidHits.push(hit);

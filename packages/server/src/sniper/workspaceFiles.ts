@@ -31,6 +31,17 @@ import { env } from '../env.js';
 const JOURNAL_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 const ARCHIVE_MAX_BYTES = 5 * 1024 * 1024; // 5 MB
 
+/**
+ * 按绝对文件路径记录最近一次落盘的内容签名，内容未变时跳过同步 `writeFileSync + renameSync`：
+ * 路径包含 `AQ_SNIPER_DIR` 与 `trader-<id>`，天然隔离不同机器人及测试临时目录。
+ */
+const lastWrittenSigByPath = new Map<string, string>();
+
+/** 单测辅助：清空内存落盘签名缓存。 */
+export function clearSniperWorkspaceMemoForTest(): void {
+  lastWrittenSigByPath.clear();
+}
+
 function fmtUtc8Full(ms: number): string {
   const safe = Number.isFinite(ms) && ms > 0 ? ms : Date.now();
   const d = new Date(safe + 8 * 3_600_000);
@@ -118,8 +129,11 @@ export function syncSniperLessonsFile(
   input: { lessons: readonly string[]; excludedSymbols: readonly string[]; updatedAtMs: number },
 ): void {
   try {
-    const dir = ensureTraderDir(traderId);
+    const dir = resolveSniperTraderDir(traderId);
     const filePath = path.join(dir, 'lessons.md');
+    const sig = JSON.stringify([input.excludedSymbols, input.lessons]);
+    if (lastWrittenSigByPath.get(filePath) === sig) return;
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const lines: string[] = [
       `# Solo Commander V2 自进化守则与排雷名单（Trader #${traderId}）`,
       '',
@@ -137,6 +151,7 @@ export function syncSniperLessonsFile(
       '',
     ];
     writeFileAtomic(filePath, lines.join('\n'));
+    lastWrittenSigByPath.set(filePath, sig);
   } catch {
     /* 容错 */
   }
@@ -154,8 +169,16 @@ export function syncSniperContextSummaryFile(
   },
 ): void {
   try {
-    const dir = ensureTraderDir(traderId);
+    const dir = resolveSniperTraderDir(traderId);
     const filePath = path.join(dir, 'context-summary.md');
+    const sig = JSON.stringify([
+      input.compactedSummary,
+      input.compactedTurnCount,
+      input.totalWakeups,
+      input.activeMessageCount,
+    ]);
+    if (lastWrittenSigByPath.get(filePath) === sig) return;
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const body = [
       `# Solo Commander V2 连续上下文压缩快照（Trader #${traderId}）`,
       '',
@@ -168,6 +191,7 @@ export function syncSniperContextSummaryFile(
       '',
     ].join('\n');
     writeFileAtomic(filePath, body);
+    lastWrittenSigByPath.set(filePath, sig);
   } catch {
     /* 容错 */
   }
@@ -199,9 +223,13 @@ export function archiveCompactedSniperTurns(
 /** 原子同步 `state.json`（完整状态快照，便于离线检查与崩溃审计）。 */
 export function syncSniperStateFile(traderId: number, state: unknown): void {
   try {
-    const dir = ensureTraderDir(traderId);
+    const dir = resolveSniperTraderDir(traderId);
     const filePath = path.join(dir, 'state.json');
-    writeFileAtomic(filePath, JSON.stringify(state, null, 2));
+    const body = JSON.stringify(state, null, 2);
+    if (lastWrittenSigByPath.get(filePath) === body) return;
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    writeFileAtomic(filePath, body);
+    lastWrittenSigByPath.set(filePath, body);
   } catch {
     /* 容错 */
   }
@@ -211,6 +239,10 @@ export function syncSniperStateFile(traderId: number, state: unknown): void {
 export function removeSniperTraderWorkspace(traderId: number): void {
   try {
     const dir = resolveSniperTraderDir(traderId);
+    const prefix = `${dir}${path.sep}`;
+    for (const key of lastWrittenSigByPath.keys()) {
+      if (key.startsWith(prefix)) lastWrittenSigByPath.delete(key);
+    }
     if (existsSync(dir)) {
       rmSync(dir, { recursive: true, force: true });
     }

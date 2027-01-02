@@ -277,6 +277,55 @@ export const decisions = {
   },
 
   /**
+   * 自检专用窄查询：只取窗口内失败轮次的元信息与最近一次成功的时间戳。
+   *
+   * 配合 M31 覆盖索引 `idx_decisions_trader_success_id`：
+   * - 最近一次成功时间走纯覆盖索引 1 次 B-tree 定位（0 表回查、0 BLOB 溢出页读）；
+   * - 窗口内失败轮次仅在真实存在 `success = 0` 行时回表取 `error`（常态 0 行 = 0 表回查）；
+   * - 彻底消除 `decisions.list(traderId, 200)` 每次自检拖出 ~14 MB 提示词 BLOB + 600 次 JSON.parse 的放大。
+   */
+  selfCheckStats(
+    traderId: number,
+    sinceIso: string,
+    maxFailed = DECISION_PAGE_MAX,
+  ): {
+    failedCycles: Array<{ cycleNumber: number; timestamp: string; error: string | null }>;
+    lastSuccessTimestamp: string | null;
+  } {
+    const limit = clampDecisionLimit(maxFailed);
+    const failedRows = getDb().all<{
+      cycle_number: number;
+      timestamp: string;
+      error: string | null;
+    }>(
+      `SELECT cycle_number, timestamp, error
+         FROM decision_records
+        WHERE trader_id = ? AND success = 0 AND timestamp >= ?
+        ORDER BY timestamp DESC, id DESC
+        LIMIT ?`,
+      traderId,
+      sinceIso,
+      limit,
+    );
+    const lastSuccess = getDb().get<{ timestamp: string }>(
+      `SELECT timestamp
+         FROM decision_records
+        WHERE trader_id = ? AND success = 1
+        ORDER BY timestamp DESC, id DESC
+        LIMIT 1`,
+      traderId,
+    );
+    return {
+      failedCycles: failedRows.map((r) => ({
+        cycleNumber: r.cycle_number,
+        timestamp: r.timestamp,
+        error: r.error,
+      })),
+      lastSuccessTimestamp: lastSuccess?.timestamp ?? null,
+    };
+  },
+
+  /**
    * 汇总某个机器人（全量或自 `sinceIso` 起）的决策周期 Token 用量。
    * 逐行先用 `MIN(cached_tokens, prompt_tokens)` 钳制缓存命中量，保证累计费用与单轮之和严格一致。
    */

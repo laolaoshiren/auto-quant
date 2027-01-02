@@ -578,3 +578,76 @@ test('★ M25 迁移幂等且为 positions 增加 booked_partial_entry_fee（默
     }
   }
 });
+
+test('★★★ M31 热点覆盖索引与部分索引：自检与回撤查询零 TEMP B-TREE 且命中覆盖/部分索引', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aq-mig31-'));
+  const file = path.join(dir, 'mig31.sqlite');
+  let db: Db | null = null;
+  try {
+    const raw = new DatabaseSync(file);
+    pushTo(raw, 30);
+    raw.close();
+
+    db = new Db(file);
+    db.migrate();
+
+    const expectedIndexes = [
+      'idx_decisions_trader_success_ts',
+      'idx_runtime_logs_issues',
+      'idx_equity_trader_ts_id_eq',
+    ];
+    const existing = new Set(
+      db
+        .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .map((row) => row.name),
+    );
+    for (const idx of expectedIndexes) {
+      assert.ok(existing.has(idx), `缺少 M31 索引 ${idx}`);
+    }
+
+    const plans: Array<[string, string, string]> = [
+      [
+        'decisions.selfCheckStats.failed',
+        "SELECT cycle_number, timestamp, error FROM decision_records WHERE trader_id = 1 AND success = 0 AND timestamp >= '2026-01-01' ORDER BY timestamp DESC, id DESC LIMIT 200",
+        'idx_decisions_trader_success_ts',
+      ],
+      [
+        'decisions.selfCheckStats.lastSuccess',
+        'SELECT timestamp FROM decision_records WHERE trader_id = 1 AND success = 1 ORDER BY timestamp DESC, id DESC LIMIT 1',
+        'COVERING INDEX idx_decisions_trader_success_ts',
+      ],
+      [
+        'runtimeLogs.listIssuesSince',
+        "SELECT level, scope, message FROM runtime_logs WHERE level IN ('error', 'warn') AND scope != 'selfcheck' AND created_at >= '2026-01-01' AND COALESCE(trader_id, 1) = 1 ORDER BY created_at DESC, id DESC LIMIT 500",
+        'idx_runtime_logs_issues',
+      ],
+      [
+        'equity.drawdownAndStart',
+        'SELECT equity FROM equity_snapshots WHERE trader_id = 1 ORDER BY timestamp DESC, id DESC LIMIT 5000',
+        'COVERING INDEX idx_equity_trader_ts_id_eq',
+      ],
+    ];
+
+    for (const [label, sql, expectedIdx] of plans) {
+      const plan = db
+        .all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+        .map((r) => r.detail)
+        .join(' | ');
+      assert.ok(plan.includes(expectedIdx), `${label} 必须命中 ${expectedIdx}，实际：${plan}`);
+      assert.ok(!plan.includes('TEMP B-TREE'), `${label} 不得触发 TEMP B-TREE，实际：${plan}`);
+    }
+
+    assert.doesNotThrow(() => db!.migrate(), '重复 migrate() 对 M31 必须幂等');
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      /* ignore */
+    }
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+});

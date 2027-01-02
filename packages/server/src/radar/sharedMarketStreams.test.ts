@@ -649,3 +649,48 @@ test('★★★ SharedMarketStreams 1s 标记价极值水位环形缓冲：毫�
   // 最新样本超过 maxAgeMs 时返回 null
   assert.equal(streams.getMarkRangeSince('RIVERUSDT', t0 + 95_000, 15_000, latestT + 16_000), null);
 });
+
+test('★★★ SharedMarketStreams 稳态零分配原地更新与 O(1) onMarkPriceUpdate 实时推送', () => {
+  const streams = new SharedMarketStreams();
+  const t0 = 1_760_000_000_000;
+  const receivedBefore: number[] = [];
+  const receivedAfter: number[] = [];
+
+  // 帧前订阅：首帧到达即刻收到推送
+  const unsubEarly = streams.onMarkPriceUpdate('btcusdt', (info) => {
+    receivedBefore.push(info.markPrice);
+  });
+
+  streams.ingestMarkPriceBatch(
+    [{ s: 'BTCUSDT', p: '90000', i: '90010', r: '0.0001', T: t0 + 3_600_000, E: t0 }],
+    t0,
+  );
+  const firstRef = streams.getMarkInfo('BTCUSDT', 10_000, t0);
+  assert.ok(firstRef);
+  assert.equal(firstRef.markPrice, 90000);
+  assert.deepEqual(receivedBefore, [90000]);
+
+  // 帧后订阅：复用已有 slot 挂载回调
+  const unsubLate = streams.onMarkPriceUpdate('BTCUSDT', (info) => {
+    receivedAfter.push(info.markPrice);
+  });
+
+  // 后续帧必须原地更新同一 MarkPriceInfo 实例（零堆分配）且同步触发两路回调
+  streams.ingestMarkPriceBatch(
+    [{ s: 'BTCUSDT', p: '91234.5', i: '91240', r: '-0.0002', T: t0 + 3_600_000, E: t0 + 1_000 }],
+    t0 + 1_000,
+  );
+  const secondRef = streams.getMarkInfo('BTCUSDT', 10_000, t0 + 1_000);
+  assert.equal(secondRef, firstRef, '稳态标记价帧必须原地更新对象，消除每秒 500 次堆分配');
+  assert.equal(secondRef?.markPrice, 91234.5);
+  assert.equal(secondRef?.lastFundingRate, -0.0002);
+  assert.deepEqual(receivedBefore, [90000, 91234.5]);
+  assert.deepEqual(receivedAfter, [91234.5]);
+
+  // 退订后不得再收到推送
+  unsubEarly();
+  unsubLate();
+  streams.ingestMarkPriceBatch([{ s: 'BTCUSDT', p: '92000', E: t0 + 2_000 }], t0 + 2_000);
+  assert.deepEqual(receivedBefore, [90000, 91234.5]);
+  assert.deepEqual(receivedAfter, [91234.5]);
+});
