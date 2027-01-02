@@ -23,6 +23,7 @@ import {
   type PortfolioQuantProfileId,
   type PositionView,
 } from '@aq/shared';
+import { computeEffectiveMinNotionalUsd } from './universe.js';
 
 const DEFAULT_FALLBACK_DAILY_VOL = 0.045;
 const DEFAULT_STOP_VOL_MULT = 4.0;
@@ -276,7 +277,19 @@ export function buildV4RebalancePlan(input: {
   openPositions: readonly PositionView[];
   markPriceOf: (symbol: string) => number | null;
   minNotionalOf: (symbol: string) => number;
+  /** 可选：交易所最小下单步长回调（LOT_SIZE.stepSize，用于消除如 AVAXUSDT 1 张 > $5 造成的 0 张取整拒单）。 */
+  lotStepSizeOf?: (symbol: string) => number | null;
+  /** 可选：交易所最小下单数量回调（LOT_SIZE.minQty）。 */
+  minQtyOf?: (symbol: string) => number | null;
   exchangeMaxLeverageOf?: (symbol: string) => number | null;
+  /** P0-4：被 AI 投委否决的标的列表；强制归零并锁定原槽位，严禁自动从 B 表替补未审标的。 */
+  vetoedSymbols?: ReadonlySet<string> | readonly string[];
+  /** 可选：锁定本轮允许入选的目标白名单（如 AI 预审 A 表）；传入后绝不拉起表外未审候补。 */
+  allowedTargetSymbols?: ReadonlySet<string> | readonly string[];
+  /** P0-4：强防御干预需穿透 25% 调仓死区（仅保留交易所物理最小下单额底线）的标的列表。 */
+  forceRebalanceSymbols?: ReadonlySet<string> | readonly string[];
+  /** P0-4：当组合级 AI 风险乘数 <= 0.75 时设为 true，使全组合防御性减仓穿透 25% 死区。 */
+  forceDefenseReduce?: boolean;
   /** 本轮是否允许开新仓/加仓（熔断或安全模式下设为 false，仅允许平仓/减仓降风险）。 */
   allowRiskIncrease?: boolean;
   /** 是否启用死区感知事前保证金守恒（默认 `true`）。 */
@@ -345,6 +358,45 @@ export function buildV4RebalancePlan(input: {
     if (sym) posBySym.set(sym, p);
   }
 
+  const normalizeSymSet = (src: ReadonlySet<string> | readonly string[] | undefined): Set<string> => {
+    const out = new Set<string>();
+    if (!src) return out;
+    for (const raw of src) {
+      const s = normalizeSymbol(raw);
+      if (s) out.add(s);
+    }
+    return out;
+  };
+  const vetoedSet = normalizeSymSet(input.vetoedSymbols);
+  const allowedTargetSet =
+    input.allowedTargetSymbols !== undefined ? normalizeSymSet(input.allowedTargetSymbols) : null;
+  const forceRebalanceSet = normalizeSymSet(input.forceRebalanceSymbols);
+  const forceDefenseReduce = input.forceDefenseReduce === true;
+
+  const effectiveMinNotionalOf = (sym: string): number => {
+    const cur = posBySym.get(sym);
+    const px = input.markPriceOf(sym) ?? cur?.markPrice ?? cur?.entryPrice ?? null;
+    return computeEffectiveMinNotionalUsd(
+      input.minNotionalOf(sym) || 6,
+      px,
+      input.lotStepSizeOf?.(sym),
+      input.minQtyOf?.(sym),
+    );
+  };
+
+  const oneLotNotionalOf = (sym: string): number => {
+    const cur = posBySym.get(sym);
+    const px = input.markPriceOf(sym) ?? cur?.markPrice ?? cur?.entryPrice ?? null;
+    if (!px || !(px > 0)) return 0;
+    const step = input.lotStepSizeOf?.(sym) ?? 0;
+    const mq = input.minQtyOf?.(sym) ?? 0;
+    const unit = Math.max(
+      Number.isFinite(step) && step > 0 ? step : 0,
+      Number.isFinite(mq) && mq > 0 ? mq : 0,
+    );
+    return unit > 0 ? unit * px * 1.01 : 0;
+  };
+
   const stopPctCache = new Map<string, number>();
   const levCache = new Map<string, number>();
   const stopPctOf = (sym: string): number => {
@@ -388,6 +440,8 @@ export function buildV4RebalancePlan(input: {
   let fullyOffsetSavedUsd = 0;
 
   for (const sym of allTargetSyms) {
+    if (vetoedSet.has(sym)) continue;
+    if (allowedTargetSet !== null && !allowedTargetSet.has(sym)) continue;
     const tC = useDualPod
       ? (trendMap.get(sym) ?? 0)
       : (trendMap.get(sym) ?? 0) * profile.ctaScale * riskScale;
@@ -419,11 +473,18 @@ export function buildV4RebalancePlan(input: {
     }
   }
 
-  // 按绝对权重降序保留前 maxPositions 个标的
+  // 按绝对权重降序保留前 maxPositions 个标的；若存在 AI 否决且未显式传入白名单，同步扣减已锁槽位严禁从 B 表顺位替补
   mergedList.sort((a, b) =>
     Math.abs(b.w) !== Math.abs(a.w) ? Math.abs(b.w) - Math.abs(a.w) : a.symbol.localeCompare(b.symbol),
   );
-  let picked = mergedList.slice(0, Math.max(1, Math.floor(input.maxPositions)));
+  const baseSlotCap = Math.max(1, Math.floor(input.maxPositions));
+  const slotCap =
+    allowedTargetSet !== null
+      ? baseSlotCap
+      : vetoedSet.size > 0
+        ? Math.max(0, baseSlotCap - vetoedSet.size)
+        : baseSlotCap;
+  let picked = mergedList.slice(0, slotCap);
 
   // 死区感知保证金占用估算（精确计入同向旧杠杆 cur.lev 与死区静默持仓漂移名义）
   const estimateMarginRatio = (items: readonly WorkingTargetEntry[]): number => {
@@ -438,7 +499,7 @@ export function buildV4RebalancePlan(input: {
         if (sameSide && Number.isFinite(mk) && mk > 0) {
           const curNot = cur.quantity * mk;
           const tgtNot = Math.abs(r.w) * eq;
-          const minN = Math.max(5, input.minNotionalOf(r.symbol) || 6);
+          const minN = effectiveMinNotionalOf(r.symbol);
           const db = Math.max(minN, profile.minTradeDeltaUsd, tgtNot * profile.deadbandRatio);
           if (Math.abs(tgtNot - curNot) < db) {
             effAbsW = Math.max(effAbsW, curNot / eq);
@@ -497,7 +558,7 @@ export function buildV4RebalancePlan(input: {
           }
         }
         const last = active[active.length - 1]!;
-        const minN = Math.max(5, input.minNotionalOf(last.symbol) || 6);
+        const minN = effectiveMinNotionalOf(last.symbol);
         if (Math.abs(last.w) * eq >= minN) break;
         pool += Math.abs(last.w);
         droppedByMinNotionalCount += 1;
@@ -532,7 +593,7 @@ export function buildV4RebalancePlan(input: {
 
   for (const r of picked) {
     const targetNotional = r.w * eq;
-    const minN = Math.max(5, input.minNotionalOf(r.symbol) || 6);
+    const minN = effectiveMinNotionalOf(r.symbol);
     if (Math.abs(targetNotional) < minN) {
       droppedByMinNotionalCount += 1;
       continue;
@@ -584,7 +645,8 @@ export function buildV4RebalancePlan(input: {
       : 0;
     const tgtSignedNotional = tgt?.targetNotionalUsd ?? 0;
     const deltaNotional = tgtSignedNotional - curSignedNotional;
-    const minN = Math.max(5, input.minNotionalOf(sym) || 6);
+    const minN = effectiveMinNotionalOf(sym);
+    const oneLotUsd = oneLotNotionalOf(sym);
     const trendC = tgt?.trendContrib ?? 0;
     const carryC = tgt?.carryContrib ?? 0;
     const csmomC = tgt?.csmomContrib ?? 0;
@@ -782,13 +844,19 @@ export function buildV4RebalancePlan(input: {
       continue;
     }
 
-    // Case D: 同方向持仓调仓（严格死区过滤，消除无意义换手费）
+    // Case D: 同方向持仓调仓（严格死区过滤，强防御干预可穿透 25% 死区仅保物理最小下单底线）
     if (curPos && tgt) {
-      const deadbandUsd = Math.max(
-        minN,
-        profile.minTradeDeltaUsd,
-        Math.abs(tgtSignedNotional) * profile.deadbandRatio,
-      );
+      const isScalingUp = Math.abs(tgtSignedNotional) > Math.abs(curSignedNotional);
+      const bypassDeadband =
+        !isScalingUp && (forceRebalanceSet.has(sym) || forceDefenseReduce);
+      const physicalDeltaFloor = isScalingUp ? minN : Math.max(minN, oneLotUsd);
+      const deadbandUsd = bypassDeadband
+        ? physicalDeltaFloor
+        : Math.max(
+            physicalDeltaFloor,
+            profile.minTradeDeltaUsd,
+            Math.abs(tgtSignedNotional) * profile.deadbandRatio,
+          );
       if (Math.abs(deltaNotional) < deadbandUsd) {
         holdCount += 1;
         holdDecisions.push({
@@ -825,7 +893,6 @@ export function buildV4RebalancePlan(input: {
         continue;
       }
 
-      const isScalingUp = Math.abs(tgtSignedNotional) > Math.abs(curSignedNotional);
       if (isScalingUp) {
         if (!allowRiskIncrease) {
           holdCount += 1;
@@ -906,7 +973,24 @@ export function buildV4RebalancePlan(input: {
           5,
           Math.min(90, Math.round((reduceUsd / Math.max(1, Math.abs(curSignedNotional))) * 100)),
         );
-        // 若减仓后剩余名义不足最小下单额，直接市价整仓平掉避免遗留无法平仓的碎尘仓
+        const stepSize = input.lotStepSizeOf?.(sym) ?? 0;
+        const minQty = input.minQtyOf?.(sym) ?? 0;
+        const minLotStep = Math.max(
+          Number.isFinite(stepSize) && stepSize > 0 ? stepSize : 0,
+          Number.isFinite(minQty) && minQty > 0 ? minQty : 0,
+        );
+        const plannedReduceQty = curPos.quantity * (reducePct / 100);
+        const flooredReduceQty =
+          minLotStep > 0
+            ? Math.floor(plannedReduceQty / minLotStep + 1e-12) * minLotStep
+            : plannedReduceQty;
+        const residualQtyAfterReduce = curPos.quantity - flooredReduceQty;
+        const cannotPartialReduceLot =
+          minLotStep > 0 &&
+          (flooredReduceQty < minLotStep - 1e-12 ||
+            (residualQtyAfterReduce > 1e-12 && residualQtyAfterReduce < minLotStep - 1e-12));
+
+        // 若减仓后剩余名义不足最小下单额（或剩余数量不足 1 手步长），直接市价整仓平掉避免遗留无法平仓的碎尘仓
         if (Math.abs(tgtSignedNotional) < minN * 1.15) {
           const closeAction = curPos.side === 'long' ? 'close_long' : 'close_short';
           exitDecisions.push({
@@ -941,6 +1025,40 @@ export function buildV4RebalancePlan(input: {
             deltaNotionalUsd: -curSignedNotional,
             action: 'close',
             note: '防尘仓市价整平',
+          });
+        } else if (cannotPartialReduceLot) {
+          // 当前持仓按交易所 stepSize 无法合法部分减仓（如 1 张 AVAX 减 30% 取整为 0 张），静默持有避免零张拒单
+          holdCount += 1;
+          holdDecisions.push({
+            symbol: sym,
+            action: 'hold',
+            leverage: curPos.leverage,
+            positionSizeUsd: round2(Math.abs(curSignedNotional)),
+            stopLoss: curPos.stopLoss,
+            takeProfit: curPos.takeProfit,
+            confidence: 100,
+            riskUsd: 0,
+            reducePercent: null,
+            reduceQuantity: null,
+            setupScore: null,
+            setupScoreBasis: 'V4_HOLD',
+            adjustments: [],
+            reasoning: `${sleeveDesc}：拟减仓数量按步长取整不足 1 手，静默持仓防零张拒单。`,
+          });
+          allocations.push({
+            symbol: sym,
+            trendContribution: trendC,
+            carryContribution: carryC,
+            csmomContribution: csmomC,
+            flowAttnContribution: flowAttnC,
+            netOffsetSavedUsd: offsetSaved,
+            stopLossPct: stopPct,
+            netWeight: netW,
+            targetNotionalUsd: tgtSignedNotional,
+            currentNotionalUsd: curSignedNotional,
+            deltaNotionalUsd: deltaNotional,
+            action: 'hold',
+            note: '不足 1 手减仓步长，静默持仓防零张拒单',
           });
         } else {
           exitDecisions.push({

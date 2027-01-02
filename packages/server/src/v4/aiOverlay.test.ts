@@ -113,16 +113,88 @@ describe('V4.5 可选 AI 投委协同叠加层（aiOverlay）', () => {
       csmomWeights: csmom,
     });
 
-    assert.equal(res.portfolioRiskMultiplier, 1.25);
+    assert.equal(res.portfolioRiskMultiplier, 1.0, 'P0-4: 全局风险乘数硬夹紧 <= 1.00，绝不击穿 Dual-Pod 风控帽');
     assert.equal(res.vetoCount, 3, '12 币组合最多否决 3 个（25% 上限）');
     assert.equal(res.cutCount, 1);
-    assert.equal(res.boostCount, 1);
+    assert.equal(res.boostCount, 0, 'P0-4: 禁用正向 boost 放大');
     assert.equal(res.trendWeights.has('FAKECOINUSDT'), false);
     assert.equal(res.trendWeights.has('SOLUSDT'), false, 'veto 归零移除');
     assert.equal(res.csmomWeights.get('DOTUSDT'), -0.08, '超额第 4 个 veto 必须被忽略');
-    assert.ok(Math.abs((res.trendWeights.get('BTCUSDT') ?? 0) - 0.3125) < 1e-6, 'BTC 增权 1.25×');
+    assert.ok(Math.abs((res.trendWeights.get('BTCUSDT') ?? 0) - 0.25) < 1e-6, 'BTC boost 不得放大原权重');
     assert.ok(Math.abs((res.trendWeights.get('ETHUSDT') ?? 0) - 0.10) < 1e-6, 'ETH 减半 0.5×');
     assert.ok((res.trendWeights.get('BTCUSDT') ?? 0) > 0, '绝不翻转多空方向');
+    assert.deepEqual(res.vetoedSymbols, ['SOLUSDT', 'DOGEUSDT', 'AVAXUSDT']);
+    assert.ok(res.forceRebalanceSymbols.includes('ETHUSDT'), 'cut_half 标的必须进入强防御穿透死区集合');
+    assert.equal(res.forcePortfolioDefenseRebalance, false);
+  });
+
+  it('P0-4: 原生 4 引擎 FlowAttn 钳制 + 中性舱只降不升对称配平 + portfolioRiskMultiplier<=0.75 全组合穿透死区', () => {
+    const trend = new Map<string, number>([['BTCUSDT', 0.30]]);
+    const carry = new Map<string, number>([
+      ['SOLUSDT', 0.20],
+      ['ETHUSDT', 0.20],
+      ['XRPUSDT', -0.20],
+      ['ADAUSDT', -0.20],
+    ]);
+    const csmom = new Map<string, number>([
+      ['STRKUSDT', 0.15],
+      ['OPUSDT', -0.15],
+    ]);
+    const flowAttn = new Map<string, number>([
+      ['SUIUSDT', 0.12],
+      ['NEARUSDT', 0.12],
+      ['LINKUSDT', -0.12],
+      ['LTCUSDT', -0.12],
+    ]);
+
+    const res = clampAndApplyV4AiOverlay({
+      mode: 'rebalance',
+      payload: {
+        portfolioRiskMultiplier: 0.70,
+        marketRegimeVerdict: '宏观避险降杠',
+        summary: '否决单侧 FlowAttn 与 Carry 雷区并整体防御降杠。',
+        adjustments: [
+          { symbol: 'SOLUSDT', action: 'veto', evidenceTag: 'coin_news', reason: 'Carry 多腿暴雷' },
+          { symbol: 'SUIUSDT', action: 'cut_half', evidenceTag: 'vol_shock', reason: 'FlowAttn 多腿减半' },
+          { symbol: 'BTCUSDT', action: 'boost', evidenceTag: 'regime_alignment', reason: '应被拒绝' },
+        ],
+      },
+      trendWeights: trend,
+      carryWeights: carry,
+      csmomWeights: csmom,
+      flowAttnWeights: flowAttn,
+      dualPodWeights: { trend, carry, csmom, flowAttn },
+      openSymbols: new Set(['BTCUSDT', 'SOLUSDT', 'SUIUSDT', 'XRPUSDT']),
+    });
+
+    assert.equal(res.portfolioRiskMultiplier, 0.70);
+    assert.equal(res.boostCount, 0);
+    assert.equal(res.vetoCount, 1);
+    assert.equal(res.cutCount, 1);
+    assert.deepEqual(res.vetoedSymbols, ['SOLUSDT']);
+    assert.equal(res.forcePortfolioDefenseRebalance, true, '乘数 <= 0.75 必须激活全组合穿透死区标志');
+    assert.ok(res.forceRebalanceSymbols.includes('BTCUSDT'));
+    assert.ok(res.forceRebalanceSymbols.includes('SUIUSDT'));
+
+    // Carry 原先多空各 0.40；SOLUSDT veto 后多头剩 0.20，空头须只降不升压缩至 -0.20（单腿各 -0.10）
+    assert.equal(res.carryWeights.has('SOLUSDT'), false);
+    assert.ok(Math.abs((res.carryWeights.get('ETHUSDT') ?? 0) - 0.20) < 1e-6);
+    assert.ok(Math.abs((res.carryWeights.get('XRPUSDT') ?? 0) + 0.10) < 1e-6, 'Carry 空侧必须对称压缩保中性');
+    assert.ok(Math.abs((res.carryWeights.get('ADAUSDT') ?? 0) + 0.10) < 1e-6);
+
+    // FlowAttn 原先多空各 0.24；SUIUSDT cut_half 后多头剩 0.18，空头须压缩至 -0.18（单腿各 -0.09）
+    assert.ok(Math.abs((res.flowAttnWeights.get('SUIUSDT') ?? 0) - 0.06) < 1e-6);
+    assert.ok(Math.abs((res.flowAttnWeights.get('NEARUSDT') ?? 0) - 0.12) < 1e-6);
+    assert.ok(Math.abs((res.flowAttnWeights.get('LINKUSDT') ?? 0) + 0.09) < 1e-6);
+    assert.ok(Math.abs((res.flowAttnWeights.get('LTCUSDT') ?? 0) + 0.09) < 1e-6);
+
+    // scaledDualPodWeights 额外乘以 portfolioRiskMultiplier = 0.70 且绝不超原始权重
+    assert.ok(res.scaledDualPodWeights);
+    assert.ok(Math.abs((res.scaledDualPodWeights!.trend.get('BTCUSDT') ?? 0) - 0.21) < 1e-6);
+    assert.ok(Math.abs((res.scaledDualPodWeights!.carry.get('ETHUSDT') ?? 0) - 0.14) < 1e-6);
+    assert.ok(Math.abs((res.scaledDualPodWeights!.carry.get('XRPUSDT') ?? 0) + 0.07) < 1e-6);
+    assert.ok(Math.abs((res.scaledDualPodWeights!.flowAttn.get('SUIUSDT') ?? 0) - 0.042) < 1e-6);
+    assert.ok(Math.abs((res.scaledDualPodWeights!.flowAttn.get('LINKUSDT') ?? 0) + 0.063) < 1e-6);
   });
 
   it('event_defense 模式严格限制乘数 ≤1.00、禁止 boost 且只允许对当前持仓降险', () => {

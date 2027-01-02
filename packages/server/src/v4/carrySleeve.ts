@@ -23,6 +23,36 @@ export const V5_CARRY_WFSH = 0.50;
 export const V5_CARRY_FFLOOR = 0.0015;
 export const V5_CARRY_TRANCHE_ALPHA = 0.35;
 
+/**
+ * Carry 3.0 逼空/操纵排雷硬护栏（多宇宙 4Y-45 / 2Y-35 / U16 / Strict-U10 / Live-105d OOS 实证高原中心）：
+ *   1. `maxDailyVol = 0.18`：日化有效波动 ≥ 18%（~344% 年化，1σ 日波动已超灾难止损下限，禁止 Carry 捡芝麻扛炮弹）；
+ *   2. `maxAbsSingleFunding = 0.0050` / `emergencyFundingCount3d = 24` / `7d = 56`：
+ *      币安启用 1h 紧急高频结算或单期资金费触及 ≥50bp 极值时属极端逼空/操纵态，双边阻断；
+ *   3. `parabolicShortRet7d = 0.50` / `parabolicBothRet7d = 0.70`：
+ *      对称补齐 `blockShort` 盲区，禁止在 +50% 抛物线逼空中逆势做空 Carry，+70% 垂直拉升双边回避。
+ */
+export interface CarryMinefieldGuardConfig {
+  enabled?: boolean;
+  maxDailyVol?: number;
+  maxAbsSingleFunding?: number;
+  emergencyFundingCount3d?: number;
+  emergencyFundingCount7d?: number;
+  max4hRange5d?: number | null;
+  parabolicShortRet7d?: number;
+  parabolicBothRet7d?: number;
+}
+
+export const V5_CARRY_MINEFIELD_DEFAULTS: Readonly<Required<Omit<CarryMinefieldGuardConfig, 'max4hRange5d'>> & { max4hRange5d: number | null }> = {
+  enabled: true,
+  maxDailyVol: 0.18,
+  maxAbsSingleFunding: 0.0050,
+  emergencyFundingCount3d: 24,
+  emergencyFundingCount7d: 56,
+  max4hRange5d: null,
+  parabolicShortRet7d: 0.50,
+  parabolicBothRet7d: 0.70,
+};
+
 const MIN_BAR_VOL = 0.005;
 const FUNDING_CLAMP_ABS = 0.05;
 
@@ -124,11 +154,12 @@ export function computeTrailingFundingStats(
   history: readonly FundingPoint[],
   nowMs: number,
   windowMs = V4_CARRY_FUNDING_WINDOW_MS,
-): { sum: number; count: number; std: number | null } {
+): { sum: number; count: number; std: number | null; maxAbs: number } {
   const cutoff = nowMs - windowMs;
   const seenSec = new Set<number>();
   const vals: number[] = [];
   let sum = 0;
+  let maxAbs = 0;
   for (const row of history) {
     if (!Number.isFinite(row.fundingTime) || !Number.isFinite(row.fundingRate)) continue;
     if (row.fundingTime > nowMs || row.fundingTime <= cutoff) continue;
@@ -136,6 +167,8 @@ export function computeTrailingFundingStats(
     if (seenSec.has(secKey)) continue;
     seenSec.add(secKey);
     sum += row.fundingRate;
+    const absRate = Math.abs(row.fundingRate);
+    if (absRate > maxAbs) maxAbs = absRate;
     vals.push(row.fundingRate);
   }
   const n = vals.length;
@@ -146,7 +179,7 @@ export function computeTrailingFundingStats(
     for (let i = 0; i < n; i += 1) s2 += (vals[i]! - m) ** 2;
     std = Math.sqrt(Math.max(1e-14, s2 / n));
   }
-  return { sum, count: n, std };
+  return { sum, count: n, std, maxAbs };
 }
 
 /**
@@ -328,6 +361,8 @@ export function computeCarrySleeveWeights(input: {
   trancheAlpha?: number;
   /** 同周期已触发硬止损/强平的标的集合（EMA 平滑时强制清零禁止接飞刀）。 */
   stoppedSymbols?: ReadonlySet<string> | null;
+  /** 可选覆盖 Carry 3.0 逼空/操纵排雷护栏（默认启用多宇宙实证锁定阈值）。 */
+  minefieldGuard?: CarryMinefieldGuardConfig;
   /** 是否严格要求 30 天成熟度（默认 `true`，要求 ≥ 180 根 4h K 线；传 `false` 时允许旧测试 61 根起）。 */
   requireMaturity?: boolean;
   /** 显式覆盖最小 4h K 线数（默认 180；`requireMaturity: false` 时回落 61）。 */
@@ -355,6 +390,26 @@ export function computeCarrySleeveWeights(input: {
       : input.requireMaturity === false
         ? 61
         : V4_CARRY_MIN_BARS_4H;
+  const guard = {
+    enabled: input.minefieldGuard?.enabled ?? V5_CARRY_MINEFIELD_DEFAULTS.enabled,
+    maxDailyVol: input.minefieldGuard?.maxDailyVol ?? V5_CARRY_MINEFIELD_DEFAULTS.maxDailyVol,
+    maxAbsSingleFunding:
+      input.minefieldGuard?.maxAbsSingleFunding ?? V5_CARRY_MINEFIELD_DEFAULTS.maxAbsSingleFunding,
+    emergencyFundingCount3d:
+      input.minefieldGuard?.emergencyFundingCount3d ??
+      V5_CARRY_MINEFIELD_DEFAULTS.emergencyFundingCount3d,
+    emergencyFundingCount7d:
+      input.minefieldGuard?.emergencyFundingCount7d ??
+      V5_CARRY_MINEFIELD_DEFAULTS.emergencyFundingCount7d,
+    max4hRange5d:
+      input.minefieldGuard?.max4hRange5d !== undefined
+        ? input.minefieldGuard.max4hRange5d
+        : V5_CARRY_MINEFIELD_DEFAULTS.max4hRange5d,
+    parabolicShortRet7d:
+      input.minefieldGuard?.parabolicShortRet7d ?? V5_CARRY_MINEFIELD_DEFAULTS.parabolicShortRet7d,
+    parabolicBothRet7d:
+      input.minefieldGuard?.parabolicBothRet7d ?? V5_CARRY_MINEFIELD_DEFAULTS.parabolicBothRet7d,
+  };
 
   const ranked: Array<{
     symbol: string;
@@ -440,10 +495,45 @@ export function computeCarrySleeveWeights(input: {
     const ema120 = emaLast(closes, 120);
     const belowEma20d = ema120 !== null && lastClose < ema120;
     const volRatio = (vol5d ?? vol20d) / Math.max(vol20d, MIN_BAR_VOL);
+    const dailyVol = volEff * Math.sqrt(6);
+
+    // Carry 3.0 逼空/操纵排雷（极高日波 / 1h 紧急资金费或单期费率极值 / 可选极端 4h 插针 / 对称抛物线逼空）
+    let max4hRange5dHit = false;
+    if (guard.enabled && guard.max4hRange5d !== null && guard.max4hRange5d > 0) {
+      const rStart = Math.max(0, bars.length - 30);
+      for (let j = rStart; j <= lastIdx; j += 1) {
+        const b = bars[j]!;
+        if (b.open > 0 && Number.isFinite(b.high) && Number.isFinite(b.low)) {
+          if ((b.high - b.low) / b.open >= guard.max4hRange5d) {
+            max4hRange5dHit = true;
+            break;
+          }
+        }
+      }
+    }
+    const maxSingleFundingAbs =
+      trailing7d.count > 0
+        ? trailing7d.maxAbs
+        : item.fallbackFundingRate !== undefined &&
+            item.fallbackFundingRate !== null &&
+            Number.isFinite(item.fallbackFundingRate)
+          ? Math.abs(item.fallbackFundingRate)
+          : 0;
+    const isDistressedMinefield =
+      guard.enabled &&
+      (dailyVol >= guard.maxDailyVol ||
+        trailing3d.count >= guard.emergencyFundingCount3d ||
+        trailing7d.count >= guard.emergencyFundingCount7d ||
+        maxSingleFundingAbs >= guard.maxAbsSingleFunding ||
+        max4hRange5dHit ||
+        ret7d > guard.parabolicBothRet7d);
+    const isParabolicSqueezeShort = guard.enabled && ret7d > guard.parabolicShortRet7d;
 
     const blockLong =
-      (ret7d < -0.28 && dd30d < -0.40 && belowEma20d) || (volRatio > 2.0 && ret7d < -0.18);
-    const blockShort = ret7d < -0.15;
+      isDistressedMinefield ||
+      (ret7d < -0.28 && dd30d < -0.40 && belowEma20d) ||
+      (volRatio > 2.0 && ret7d < -0.18);
+    const blockShort = isDistressedMinefield || ret7d < -0.15 || isParabolicSqueezeShort;
     const blockedSide: 'long' | 'short' | 'both' | null =
       blockLong && blockShort ? 'both' : blockLong ? 'long' : blockShort ? 'short' : null;
 

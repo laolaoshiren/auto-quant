@@ -245,23 +245,83 @@ function normalizeWeights(
   return out;
 }
 
+const FOUR_HOURS_MS = 4 * 3_600_000;
+const MAX_CONSECUTIVE_BAR_GAP_MS = FOUR_HOURS_MS * 1.5;
+
+function buildAlignedLogReturnMap(
+  bars: readonly Kline[],
+  lookbackBars: number,
+): Map<number, number> {
+  const retByTs = new Map<number, number>();
+  if (bars.length < 2) return retByTs;
+  const startIdx = Math.max(1, bars.length - (lookbackBars + 4));
+  for (let i = startIdx; i < bars.length; i += 1) {
+    const prev = bars[i - 1]!;
+    const cur = bars[i]!;
+    const dt = cur.openTime - prev.openTime;
+    if (dt <= 0 || dt > MAX_CONSECUTIVE_BAR_GAP_MS) continue;
+    if (
+      Number.isFinite(cur.close) &&
+      Number.isFinite(prev.close) &&
+      cur.close > 0 &&
+      prev.close > 0
+    ) {
+      retByTs.set(cur.openTime, Math.log(cur.close / prev.close));
+    }
+  }
+  return retByTs;
+}
+
 function computeSyntheticWindowSigma(
   activeWeights: ReadonlyArray<{ symbol: string; weight: number; bars: readonly Kline[] }>,
   windowBars: number,
+  btcBars?: readonly Kline[],
 ): { sigma: number | null; validBars: number } {
+  if (activeWeights.length === 0) return { sigma: null, validBars: 0 };
+
+  // 选择严格因果 openTime 对齐轴：优先 BTCUSDT，否则选最新收盘且最长的活跃标的序列
+  let refBars: readonly Kline[] | undefined =
+    btcBars && btcBars.length >= Math.min(windowBars, MIN_EX_ANTE_VALID_BARS) + 1
+      ? btcBars
+      : undefined;
+  if (!refBars) {
+    let bestLastTs = -Infinity;
+    let bestLen = 0;
+    for (const item of activeWeights) {
+      if (item.bars.length < 2) continue;
+      const lastTs = item.bars[item.bars.length - 1]!.openTime;
+      if (lastTs > bestLastTs || (lastTs === bestLastTs && item.bars.length > bestLen)) {
+        bestLastTs = lastTs;
+        bestLen = item.bars.length;
+        refBars = item.bars;
+      }
+    }
+  }
+  if (!refBars || refBars.length < 2) {
+    return { sigma: null, validBars: 0 };
+  }
+
+  const L = Math.min(windowBars, refBars.length - 1);
+  const refTs: number[] = [];
+  for (let i = refBars.length - L; i < refBars.length; i += 1) {
+    refTs.push(refBars[i]!.openTime);
+  }
+
+  // 每个活跃标的按 openTime 精确索引对数收益（彻底消除 1-bar 缓存滞后导致的协方差错位失真）
+  const perAssetRets = activeWeights.map((item) => ({
+    weight: item.weight,
+    retByTs: buildAlignedLogReturnMap(item.bars, windowBars),
+  }));
+
   const returns: number[] = [];
-  for (let offset = 0; offset < windowBars; offset += 1) {
+  for (let idx = 0; idx < refTs.length; idx += 1) {
+    const ts = refTs[idx]!;
     let rp = 0;
     let validTerms = 0;
-    for (let i = 0; i < activeWeights.length; i += 1) {
-      const item = activeWeights[i]!;
-      const idx1 = item.bars.length - 1 - offset;
-      const idx0 = idx1 - 1;
-      if (idx0 < 0) continue;
-      const c1 = item.bars[idx1]!.close;
-      const c0 = item.bars[idx0]!.close;
-      if (Number.isFinite(c1) && Number.isFinite(c0) && c1 > 0 && c0 > 0) {
-        rp += item.weight * Math.log(c1 / c0);
+    for (let i = 0; i < perAssetRets.length; i += 1) {
+      const r = perAssetRets[i]!.retByTs.get(ts);
+      if (r !== undefined && Number.isFinite(r)) {
+        rp += perAssetRets[i]!.weight * r;
         validTerms += 1;
       }
     }
@@ -286,6 +346,11 @@ function computeNetBetaToBtc(
     return null;
   }
 
+  const btcRetByTs = buildAlignedLogReturnMap(btcBars, 120);
+  if (btcRetByTs.size < MIN_EX_ANTE_VALID_BARS) {
+    return null;
+  }
+
   let totalBeta = 0;
   let computedAny = false;
 
@@ -295,28 +360,16 @@ function computeNetBetaToBtc(
       computedAny = true;
       continue;
     }
-    const maxOffsets = Math.min(120, item.bars.length - 1, btcBars.length - 1);
-    if (maxOffsets < MIN_EX_ANTE_VALID_BARS) continue;
+    if (item.bars.length < MIN_EX_ANTE_VALID_BARS + 1) continue;
 
+    const symRetByTs = buildAlignedLogReturnMap(item.bars, 120);
     const rs: number[] = [];
     const rb: number[] = [];
-    for (let offset = 0; offset < maxOffsets; offset += 1) {
-      const s1 = item.bars[item.bars.length - 1 - offset]!.close;
-      const s0 = item.bars[item.bars.length - 2 - offset]!.close;
-      const b1 = btcBars[btcBars.length - 1 - offset]!.close;
-      const b0 = btcBars[btcBars.length - 2 - offset]!.close;
-      if (
-        Number.isFinite(s1) &&
-        Number.isFinite(s0) &&
-        s1 > 0 &&
-        s0 > 0 &&
-        Number.isFinite(b1) &&
-        Number.isFinite(b0) &&
-        b1 > 0 &&
-        b0 > 0
-      ) {
-        rs.push(Math.log(s1 / s0));
-        rb.push(Math.log(b1 / b0));
+    for (const [ts, rSym] of symRetByTs.entries()) {
+      const rBtc = btcRetByTs.get(ts);
+      if (rBtc !== undefined && Number.isFinite(rBtc) && Number.isFinite(rSym)) {
+        rs.push(rSym);
+        rb.push(rBtc);
       }
     }
     if (rs.length < MIN_EX_ANTE_VALID_BARS) continue;
@@ -367,8 +420,9 @@ function computeExAnteVolFromNormalizedMap(
     };
   }
 
-  const w20 = computeSyntheticWindowSigma(active, 120);
-  const w5 = computeSyntheticWindowSigma(active, 30);
+  const btcBars = klineMap.get('BTCUSDT');
+  const w20 = computeSyntheticWindowSigma(active, 120, btcBars);
+  const w5 = computeSyntheticWindowSigma(active, 30, btcBars);
 
   let exAnteAnnVol: number;
   if (w20.sigma === null && w5.sigma === null) {
@@ -377,7 +431,7 @@ function computeExAnteVolFromNormalizedMap(
     exAnteAnnVol = Math.max(w20.sigma ?? 0, 0.85 * (w5.sigma ?? 0), minAnnVol);
   }
 
-  const netBetaToBtc = computeNetBetaToBtc(active, klineMap.get('BTCUSDT'));
+  const netBetaToBtc = computeNetBetaToBtc(active, btcBars);
 
   return {
     exAnteAnnVol,

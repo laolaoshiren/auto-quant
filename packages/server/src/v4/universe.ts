@@ -52,6 +52,36 @@ export const V4_MIN_LISTING_BARS_4H = 180;
 /** V4.5/V5 上市成熟度毫秒门槛：至少上市满 30 天。 */
 export const V4_MIN_LISTING_AGE_MS = 30 * 24 * 3_600_000;
 
+/** 可选实时盘口微结构点差上限（bps）：仅当调用方传入 `spreadBps` 时生效，拦截纸薄操纵盘口。 */
+export const V5_MAX_LIVE_SPREAD_BPS = 25;
+
+/** 可选实时盘口近端深度下限（USDT）：仅当调用方传入 `topDepthUsd` 时生效。 */
+export const V5_MIN_LIVE_TOP_DEPTH_USD = 15_000;
+
+/**
+ * 计算单标的真实可执行最小下单名义额（USDT）：
+ * 同时计入交易所 `minNotional` 与 1 手合约步长价值 `max(stepSize, minQty) * price * 1.01`，
+ * 彻底消除如 `AVAXUSDT (minNotional=$5, stepSize=1)` 在小资金账户下取整为 0 张拒单的边界 BUG。
+ */
+export function computeEffectiveMinNotionalUsd(
+  minNotionalUsd: number,
+  price?: number | null,
+  stepSize?: number | null,
+  minQty?: number | null,
+): number {
+  const base =
+    Number.isFinite(minNotionalUsd) && minNotionalUsd > 0 ? Math.max(5, minNotionalUsd) : 6;
+  if (price === undefined || price === null || !Number.isFinite(price) || price <= 0) return base;
+  const qtyFloor = Math.max(
+    stepSize !== undefined && stepSize !== null && Number.isFinite(stepSize) && stepSize > 0
+      ? stepSize
+      : 0,
+    minQty !== undefined && minQty !== null && Number.isFinite(minQty) && minQty > 0 ? minQty : 0,
+  );
+  if (!(qtyFloor > 0)) return base;
+  return Math.max(base, qtyFloor * price * 1.01);
+}
+
 /**
  * 计算近 7 日中位日均成交额（USDT，免疫单日拉盘尖峰）。
  *
@@ -105,6 +135,14 @@ export interface V4UniverseCandidate {
   avgDailyDollarVolUsd: number;
   /** 交易所该标的最小合法下单名义额（USDT）。 */
   minNotionalUsd: number;
+  /** 可选：交易所最小数量步长（LOT_SIZE.stepSize，用于拦截如 AVAXUSDT 1 张 > $5 造成的 0 张取整拒单）。 */
+  stepSize?: number;
+  /** 可选：交易所最小下单数量（LOT_SIZE.minQty）。 */
+  minQty?: number;
+  /** 可选：实时盘口买卖点差（bps；提供且超 `maxSpreadBps` 时视为纸薄操纵盘口过滤，已持仓豁免）。 */
+  spreadBps?: number | null;
+  /** 可选：实时近端盘口深度（USDT；提供且低于 `minTopDepthUsd` 时过滤，已持仓豁免）。 */
+  topDepthUsd?: number | null;
   /** 合约交易状态（若传入且非 TRADING 则过滤）。 */
   status?: string;
   /** 已收盘 4h K 线根数（提供且 `< 180` 时视为上市未满 30 天予以过滤，已持仓豁免）。 */
@@ -179,6 +217,8 @@ export interface V4UniverseSelection {
   skippedByMinNotional: string[];
   /** 因上市未满 30 天（`<180` 根 4h K 线或 `onboardDate < 30d`）而跳过的次新标的。 */
   skippedByMaturity: string[];
+  /** 因实时盘口点差过大或深度纸薄而跳过的微结构高危标的（可选字段有传入时生效）。 */
+  skippedByMicrostructure?: string[];
   /** 资金自适应宽度档位。 */
   capitalTier: V4CapitalTier;
 }
@@ -193,9 +233,13 @@ export function selectV4Universe(input: {
   maxCarrySymbols?: number;
   /** 可选覆盖单标的最小下单额占权益上限比例（默认 `V4_MAX_MIN_NOTIONAL_EQUITY_RATIO = 0.25`）。 */
   maxMinNotionalRatio?: number;
+  /** 可选覆盖实时盘口最大允许点差（bps，默认 `V5_MAX_LIVE_SPREAD_BPS = 25`）。 */
+  maxSpreadBps?: number;
+  /** 可选覆盖实时盘口最小允许近端深度（USDT，默认 `V5_MIN_LIVE_TOP_DEPTH_USD = 15_000`）。 */
+  minTopDepthUsd?: number;
   /** 当前时间戳（ms），用于 `onboardDate` 30 天上市成熟度校验。 */
   nowMs?: number;
-  /** 当前已持仓标的集合：豁免成熟度新开过滤，确保永不从退出跟踪中丢失。 */
+  /** 当前已持仓标的集合：豁免成熟度与盘口微结构新开过滤，确保永不从退出跟踪中丢失。 */
   heldSymbols?: ReadonlySet<string>;
 }): V4UniverseSelection {
   const minVol = input.minDailyDollarVolUsd ?? 10_000_000;
@@ -206,10 +250,21 @@ export function selectV4Universe(input: {
     input.maxMinNotionalRatio > 0
       ? input.maxMinNotionalRatio
       : V4_MAX_MIN_NOTIONAL_EQUITY_RATIO;
+  const maxSpreadBps =
+    input.maxSpreadBps !== undefined && Number.isFinite(input.maxSpreadBps) && input.maxSpreadBps > 0
+      ? input.maxSpreadBps
+      : V5_MAX_LIVE_SPREAD_BPS;
+  const minTopDepthUsd =
+    input.minTopDepthUsd !== undefined &&
+    Number.isFinite(input.minTopDepthUsd) &&
+    input.minTopDepthUsd >= 0
+      ? input.minTopDepthUsd
+      : V5_MIN_LIVE_TOP_DEPTH_USD;
   const eq = Number.isFinite(input.equityUsd) && input.equityUsd > 0 ? input.equityUsd : 100;
   const capitalTier = resolveV4CapitalTier(eq);
   const skippedByMinNotional: string[] = [];
   const skippedByMaturity: string[] = [];
+  const skippedByMicrostructure: string[] = [];
 
   const heldNorm = new Set<string>();
   if (input.heldSymbols) {
@@ -249,6 +304,20 @@ export function selectV4Universe(input: {
         skippedByMaturity.push(sym);
         continue;
       }
+      const wideSpread =
+        raw.spreadBps !== undefined &&
+        raw.spreadBps !== null &&
+        Number.isFinite(raw.spreadBps) &&
+        raw.spreadBps > maxSpreadBps;
+      const thinDepth =
+        raw.topDepthUsd !== undefined &&
+        raw.topDepthUsd !== null &&
+        Number.isFinite(raw.topDepthUsd) &&
+        raw.topDepthUsd < minTopDepthUsd;
+      if (wideSpread || thinDepth) {
+        skippedByMicrostructure.push(sym);
+        continue;
+      }
     }
 
     dedup.set(sym, { ...raw, symbol: sym });
@@ -257,7 +326,12 @@ export function selectV4Universe(input: {
   const eligible: V4UniverseCandidate[] = [];
   const minNotionalBySym = new Map<string, number>();
   for (const row of dedup.values()) {
-    const minN = Number.isFinite(row.minNotionalUsd) && row.minNotionalUsd > 0 ? row.minNotionalUsd : 6;
+    const minN = computeEffectiveMinNotionalUsd(
+      row.minNotionalUsd,
+      row.price,
+      row.stepSize,
+      row.minQty,
+    );
     if (minN > eq * maxMinRatio) {
       skippedByMinNotional.push(row.symbol);
       continue;
@@ -287,6 +361,7 @@ export function selectV4Universe(input: {
     trendSymbols,
     skippedByMinNotional: skippedByMinNotional.sort(),
     skippedByMaturity: [...new Set(skippedByMaturity)].sort(),
+    skippedByMicrostructure: [...new Set(skippedByMicrostructure)].sort(),
     capitalTier,
   };
 }
