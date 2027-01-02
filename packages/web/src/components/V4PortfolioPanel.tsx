@@ -787,7 +787,7 @@ export function V4PortfolioPanel({
           <p>{loading ? `正在加载${PORTFOLIO_QUANT_BRAND_NAME}状态…` : '等待首轮 4h 建仓后生成组合权重透视'}</p>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-x-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden">
           {/* 块 1 · 机构姿态与风控预算头卡（兼容老版 v1 载荷，缺省时优雅隐藏） */}
           {showRegimeHeader && (
             <div className="shrink-0 space-y-2 border-b border-base-800/80 bg-base-950/35 px-3 py-2.5">
@@ -1593,13 +1593,13 @@ export function V4PortfolioPanel({
             })}
           </div>
 
-          <div className="grid shrink-0 grid-cols-[minmax(0,1.15fr)_minmax(92px,1fr)_auto] items-center gap-2 border-b border-base-800/70 bg-base-950/30 px-3 py-1 text-[10px] font-medium text-ink-faint">
+          <div className="sticky top-0 z-10 grid shrink-0 grid-cols-[minmax(0,1.15fr)_minmax(92px,1fr)_auto] items-center gap-2 border-b border-base-800/70 bg-base-950/95 px-3 py-1 text-[10px] font-medium text-ink-faint backdrop-blur-xs">
             <span>标的 / 归因</span>
             <span>目标权重 · 现持偏离</span>
             <span className="text-right">保证金 / 浮盈</span>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden divide-y divide-base-800/70">
+          <div className="shrink-0 divide-y divide-base-800/70">
             {visibleRows.length === 0 ? (
               <div className="px-4 py-8 text-center text-xs text-ink-faint">当前筛选下暂无标的</div>
             ) : (
