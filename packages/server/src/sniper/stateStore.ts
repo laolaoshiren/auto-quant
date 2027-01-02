@@ -47,6 +47,16 @@ export interface PersistedSniperPositionPlan {
   lastGuardAtMs: number;
   tp1FilledAtMs: number | null;
   shelf2TrailedAtMs: number | null;
+  /** 可选：交易所原生 `LIMIT GTX` 45% reduceOnly TP1 委托单号（供 1s/30s 守卫同步成交态）。 */
+  tp1OrderId?: string | null;
+  /** 持仓期间观测到的最高顺向浮盈 R 倍数（供平仓反事实复盘注入 AI `POSITION_EVENT`）。 */
+  peakMfeR?: number;
+  /** 持仓期间观测到的最大不利浮亏 R 倍数（非负数，供平仓反事实复盘）。 */
+  worstMaeR?: number;
+  /** 持仓期间距 TP1 的最近价格百分比距离（0 表示已触达或越过 TP1）。 */
+  minDistToTp1Pct?: number | null;
+  /** 长横盘时间衰减保护（6h 未推进至 0.8R）是否已触发标记（供 30s 机械守卫幂等防重）。 */
+  timeDecayed?: boolean;
 }
 
 export interface PersistedSniperBtcSnapshot {
@@ -88,6 +98,12 @@ export interface PersistedSniperWatchNote {
   price: number;
   atMs: number;
   action?: 'wait' | 'reject';
+  /** 可选：结构化 1s WS 穿价唤醒触发价（如突破位/回踩企稳位），交由运行期注册零分配价格守卫。 */
+  triggerPrice?: number | null;
+  /** 可选：穿价触发方向（`above` = 价格 ≥ triggerPrice 唤醒，`below` = 价格 ≤ triggerPrice 唤醒）。 */
+  triggerSide?: 'above' | 'below' | null;
+  /** 可选：观察失效价（跌破/涨破该价即自动清除该观察条件，防无效唤醒）。 */
+  invalidatePrice?: number | null;
 }
 
 export interface PersistedSniperJournalEntry {
@@ -103,6 +119,18 @@ export interface PersistedSniperPendingEvent {
   kind: 'tp1_filled' | 'shelf2_locked' | 'limit_filled' | 'limit_cancelled' | 'position_closed';
   symbol: string;
   detail: string;
+  /** 可选反事实硬指标：最高浮盈 R（供 `POSITION_EVENT` 注入 AI 自进化复盘）。 */
+  peakMfeR?: number | null;
+  /** 可选反事实硬指标：最大不利偏移 R（非负数）。 */
+  worstMaeR?: number | null;
+  /** 可选反事实硬指标：实际持仓时长（小时）。 */
+  holdHours?: number | null;
+  /** 可选反事实硬指标：持仓期距 TP1 最近距离（%，0 表示已触达）。 */
+  minDistToTp1Pct?: number | null;
+  /** 可选：本笔净盈亏（USDT）。 */
+  netPnlUsd?: number | null;
+  /** 可选：平仓原因（`stop_loss` / `take_profit` / `manual_partial` 等）。 */
+  closeReason?: string | null;
 }
 
 export interface PersistedSniperStats {
